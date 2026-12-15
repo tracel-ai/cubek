@@ -13,7 +13,7 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
 use cubek_matmul::Matmul;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
-use cubek_matmul::kernels::{MatmulRoutine, MatmulTensors, MatmulWorkspace};
+use cubek_matmul::kernels::{MatmulRoutine, MatmulTensors};
 use cubek_matmul::tiled::storage::{StoredValues, stored_tile, tile_words};
 use cubek_microkernel::matmul::cube::MatmulCubeWrite;
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
@@ -25,7 +25,7 @@ use half::bf16;
 
 use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
 use crate::tiled::packed::{HostSlabs, PackedFormat, PackedSlabs, PackedSlabsSpec};
-use crate::tiled::{RoutineProduct, upload};
+use crate::tiled::{RoutineProduct, upload, used_workspace};
 
 /// Loose enough for a `bf16` output.
 const BF16_TOLERANCE: f32 = 1e-2;
@@ -304,7 +304,7 @@ impl RoutineProduct for PackedProduct {
         )?;
         let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
             match Matmul::workspace_bytes_for_problem(hw, &tensors.problem()) {
-                Some(bytes) => tensors.with_workspace(MatmulWorkspace::allocate(client, bytes)),
+                Some(bytes) => tensors.with_workspace(used_workspace(client, bytes)),
                 None => tensors,
             }
         } else {

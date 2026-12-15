@@ -5,6 +5,7 @@ use crate::definition::{MatmulElems, MatmulSetupError};
 use crate::error::MatmulError;
 use crate::kernels::prepared::MatmulSettingLauncher;
 use crate::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
+use crate::kernels::workspace_sizer::WorkspaceSizer;
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutine,
@@ -87,8 +88,8 @@ impl MatmulExecutor {
     /// Bounds scratch buffer byte sizes required across every
     /// [`HypercubeLastArrivalMatmulRoutine`] setting that admits `key` on `hw`.
     pub fn workspace_bytes(hw: &Hardware, key: &MatmulKey) -> Option<MatmulWorkspaceBytes> {
-        let problem = key.to_problem(hw)?;
-        Self::workspace_bytes_for_problem(hw, &problem)
+        static SIZER: WorkspaceSizer = WorkspaceSizer::new();
+        SIZER.size(hw, key)
     }
 
     /// Bounds scratch buffer byte sizes required across every

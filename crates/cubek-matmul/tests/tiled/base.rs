@@ -14,7 +14,7 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
 use cubek_matmul::Matmul;
 use cubek_matmul::kernels::{
-    MatmulRoutine, MatmulTensors, MatmulWorkspace,
+    MatmulRoutine, MatmulTensors, MatmulWorkspace, MatmulWorkspaceBytes,
     tensor::{PlainTensor, StoredTensor},
 };
 use cubek_microkernel::matmul::MatmulMicrokernel;
@@ -23,6 +23,14 @@ use cubek_std::Hardware;
 use cubek_test_utils::{HostData, ScopeChecker, TestInput, Written};
 
 use crate::matmul::{Declines, F16, F32, I32, Product};
+
+/// A workspace of `bytes` on `client` that an earlier launch left its counters away from zero in.
+pub(crate) fn used_workspace(client: &Client, bytes: MatmulWorkspaceBytes) -> MatmulWorkspace {
+    MatmulWorkspace {
+        arrivals: client.create_from_slice(&vec![7; bytes.arrivals_bytes as usize]),
+        ..MatmulWorkspace::allocate(client, bytes)
+    }
+}
 
 /// A product a routine launches by name: the tensors it hands the routine, and what the host says
 /// the routine writes.
@@ -84,7 +92,7 @@ impl RoutineProduct for Product {
         )?;
         let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
             match Matmul::workspace_bytes_for_problem(hw, &tensors.problem()) {
-                Some(bytes) => tensors.with_workspace(MatmulWorkspace::allocate(client, bytes)),
+                Some(bytes) => tensors.with_workspace(used_workspace(client, bytes)),
                 None => tensors,
             }
         } else {

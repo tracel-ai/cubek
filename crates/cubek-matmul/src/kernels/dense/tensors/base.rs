@@ -12,7 +12,6 @@ use crate::kernels::{
 };
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
-use cubecl::prelude::BufferArg;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::{Bound, Decline, Unbound};
 use cubecl::tile::{Dimension, Launcher, StageStorage, TileTensorLaunch};
@@ -23,6 +22,7 @@ use cubek_microkernel::matmul::{
 use cubek_std::layout::stored::BlockScales;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::routine::Grid;
+use cubek_std::tensor::ArrivalCounters;
 use std::borrow::Cow;
 
 /// What a launch writing into its caller's output declines: an output of another shape than the
@@ -634,6 +634,6 @@ pub fn blocks<Out: MatmulLanding>(tensors: &MatmulTensors<Out>) -> MatmulBlocks 
 pub struct MatmulLastArrivalBinding {
     /// Two cube boxes a cube, in the sum's element, for the parts of the boxes it shares.
     pub slots: Bound,
-    /// An arrival counter a box, holding zero.
-    pub arrivals: BufferArg,
+    /// An arrival counter a box.
+    pub arrivals: ArrivalCounters,
 }

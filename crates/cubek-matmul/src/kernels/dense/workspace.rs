@@ -88,20 +88,16 @@ impl MatmulWorkspaceCapacity {
 ///
 /// - Both handles live on the same device client as the matmul operands and do not alias the
 ///   operands or each other.
-/// - `arrivals` holds zeroed `u32` words before every launch (and is reset to zero by the last
-///   arriving cube of each box during execution, or cleared by the caller before reuse after a
-///   failed/aborted launch).
 #[derive(Debug, Clone)]
 pub struct MatmulWorkspace {
     /// Scratch buffer holding partial cube-box sums in the product's accumulation element.
     pub partials: Handle,
-    /// Zeroed `u32` arrival counters, one per output box.
+    /// `u32` arrival counters, one per output box, which a launch zeroes before it counts in them.
     pub arrivals: Handle,
 }
 
 impl MatmulWorkspace {
-    /// Allocates a [`MatmulWorkspace`] on `client` holding at least `bytes`, with `arrivals`
-    /// initialized to zero.
+    /// Allocates an uninitialized [`MatmulWorkspace`] on `client` holding at least `bytes`.
     ///
     /// # Panics
     ///
@@ -112,8 +108,7 @@ impl MatmulWorkspace {
         let arrivals_len = usize::try_from(bytes.arrivals_bytes.max(4))
             .expect("workspace arrivals bytes fit in usize");
         let partials = client.empty(partials_len);
-        let zeros = vec![0u8; arrivals_len];
-        let arrivals = client.create_from_slice(&zeros);
+        let arrivals = client.empty(arrivals_len);
         Self { partials, arrivals }
     }
 
