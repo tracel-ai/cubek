@@ -1,81 +1,85 @@
-//! The problem a routine computes.
+//! Declarative [`ProblemComposition`] builder for 2-D NHWC max pooling.
 
-use crate::kernels::geometry::TileGeometry;
-use crate::kernels::space::{CHANNEL, PoolSpace, WindowDimension};
 use cubecl::ir::ElemType;
-use cubecl::tile::Partitioning;
-use cubecl::tile::launch::{VectorRequirement, Vectorization};
-use cubecl::tile::layout::ElemAlignment;
-use cubecl::tune::Work;
-use cubek_microkernel::pool::PoolOperand;
-use cubek_std::Hardware;
-use cubek_std::routine::EstimatedProblem;
+use cubecl::tile::{Dimension, Space};
+use cubek_compose::{ProblemComposition, ValueSpec};
 
-/// An NHWC input max pooled to the output's height and width, as the host describes it.
-#[derive(Debug, Clone)]
-pub struct PoolRoutineProblem {
+use crate::definition::MaxPoolOptions;
+
+/// Batch dimension `N`.
+pub const N: Dimension = Dimension(0);
+/// Output height `OH`.
+pub const OH: Dimension = Dimension(1);
+/// Output width `OW`.
+pub const OW: Dimension = Dimension(2);
+/// Channel dimension `C`.
+pub const C: Dimension = Dimension(3);
+/// Input height `IH`.
+pub const IH: Dimension = Dimension(4);
+/// Input width `IW`.
+pub const IW: Dimension = Dimension(5);
+
+/// Domain-transform payload carrying the static pooling window geometry for `PoolMicrokernelSet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MaxPool2dTransform {
+    pub kernel_h: usize,
+    pub kernel_w: usize,
+    pub stride_h: usize,
+    pub stride_w: usize,
+    pub pad_h: usize,
+    pub pad_w: usize,
+    pub dilation_h: usize,
+    pub dilation_w: usize,
+}
+
+impl From<&MaxPoolOptions<2>> for MaxPool2dTransform {
+    fn from(opt: &MaxPoolOptions<2>) -> Self {
+        Self {
+            kernel_h: opt.window.kernel_size[0],
+            kernel_w: opt.window.kernel_size[1],
+            stride_h: opt.window.stride[0],
+            stride_w: opt.window.stride[1],
+            pad_h: opt.window.padding[0],
+            pad_w: opt.window.padding[1],
+            dilation_h: opt.dilation[0],
+            dilation_w: opt.dilation[1],
+        }
+    }
+}
+
+/// Mathematical specification of 2-D NHWC max pooling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaxPool2dProblem {
     pub batch: usize,
-    pub input: [usize; 2],
-    pub output: [usize; 2],
+    pub in_h: usize,
+    pub in_w: usize,
+    pub out_h: usize,
+    pub out_w: usize,
     pub channels: usize,
-    /// The window along the rows, then along the columns.
-    pub windows: [WindowDimension; 2],
-    /// The element both tensors are stored in.
-    pub element: ElemType,
-    /// The alignment of the input's and the output's buffers in elements.
-    pub elem_alignments: [ElemAlignment; 2],
+    pub elem: ElemType,
+    pub transform: MaxPool2dTransform,
 }
 
-impl PoolRoutineProblem {
-    /// The space `geometry` cuts on planes of `plane_width` units.
-    pub fn space(&self, geometry: TileGeometry, plane_width: usize) -> PoolSpace {
-        PoolSpace {
-            batch: self.batch,
-            height: self.output[0],
-            width: self.output[1],
-            channels: self.channels,
-            plane_size: plane_width,
-            taps: self.windows.map(|window| window.taps),
-            geometry,
-        }
-    }
-
-    /// Whether every tap of every output position reads inside the input, so the gather's reads
-    /// go unchecked.
-    pub fn taps_in_bounds(&self) -> bool {
-        (0..2).all(|axis| self.windows[axis].in_bounds(self.output[axis], self.input[axis]))
-    }
-
-    /// The width both operands bind at on `hw`: to the requirements the routine enqueued in
-    /// `vectorization`, the binding adds each buffer's alignment.
-    pub fn width(
-        &self,
-        hw: &Hardware,
-        partitioning: &Partitioning,
-        mut vectorization: Vectorization<PoolOperand>,
-    ) -> usize {
-        for (operand, alignment) in [PoolOperand::Input, PoolOperand::Output]
-            .into_iter()
-            .zip(self.elem_alignments)
-        {
-            vectorization.require(VectorRequirement::Aligned { operand, alignment });
-            if partitioning.overhangs(CHANNEL) {
-                vectorization.require(VectorRequirement::Elementwise { operand });
-            }
-        }
-        vectorization.width(PoolOperand::Input, |_| hw.vector_ceiling(self.element))
-    }
-}
-
-impl EstimatedProblem for PoolRoutineProblem {
-    /// One comparison a tap, every input read once and every output written once.
-    fn demand(&self) -> Work {
-        let outputs = self.batch * self.output[0] * self.output[1] * self.channels;
-        let taps = self.windows[0].taps * self.windows[1].taps;
-        let inputs = self.batch * self.input[0] * self.input[1] * self.channels;
-        Work {
-            compute_ops: outputs * taps,
-            bytes: (inputs + outputs) * self.element.size(),
-        }
+impl MaxPool2dProblem {
+    /// Build a 1-node [`ProblemComposition<MaxPool2dTransform>`] mapping `input[N, IH, IW, C]`
+    /// to `output[N, OH, OW, C]`.
+    pub fn composition(&self) -> ProblemComposition<MaxPool2dTransform> {
+        let space = Space::new(&[
+            (N, self.batch),
+            (OH, self.out_h),
+            (OW, self.out_w),
+            (C, self.channels),
+            (IH, self.in_h),
+            (IW, self.in_w),
+        ]);
+        let mut comp = ProblemComposition::new(space);
+        let input = comp.add_input(ValueSpec::input(vec![N, IH, IW, C], self.elem));
+        let outputs = comp.extension(
+            vec![input],
+            vec![ValueSpec::intermediate(vec![N, OH, OW, C], self.elem)],
+            self.transform,
+        );
+        comp.mark_output(outputs[0]);
+        comp
     }
 }

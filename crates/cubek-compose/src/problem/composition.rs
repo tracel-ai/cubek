@@ -211,6 +211,22 @@ impl<E> ProblemComposition<E> {
                     }
                 }
             }
+            if let ProblemNode::Extension {
+                inputs, outputs, ..
+            } = node
+            {
+                let out_dims: HashSet<Dimension> = outputs
+                    .iter()
+                    .flat_map(|&oid| self.value(oid).dimensions.iter().copied())
+                    .collect();
+                for &iid in inputs {
+                    for &d in &self.value(iid).dimensions {
+                        if !out_dims.contains(&d) {
+                            reduced.insert(d);
+                        }
+                    }
+                }
+            }
         }
         for spec in &self.values {
             if let Some(d) = spec.role_dimension {
