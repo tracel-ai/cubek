@@ -1,6 +1,6 @@
 use crate::kernels::tiled::{
-    ConvTensors, CubeStagedConvPrepared, CubeStagedConvPreparer, CubeStagedConvSettings,
-    CubeStagedConvTuneKey,
+    ConvPreparer, ConvTensors, CubeStagedConvPrepared, CubeStagedConvRoutine,
+    CubeStagedConvSettings, CubeStagedConvTuneKey,
 };
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
@@ -14,14 +14,14 @@ use cubek_std::microkernel::KernelEstimate;
 /// Clones share the launches the candidate prepared, each problem prepared once.
 #[derive(Debug, Clone)]
 pub struct CubeStagedConvCandidate {
-    preparer: CubeStagedConvPreparer,
+    preparer: ConvPreparer<CubeStagedConvRoutine>,
 }
 
 impl CubeStagedConvCandidate {
     /// `settings` on `hw`, having prepared nothing yet.
     pub fn new(settings: CubeStagedConvSettings, hw: &Hardware) -> Self {
         Self {
-            preparer: CubeStagedConvPreparer::new(settings, hw),
+            preparer: ConvPreparer::new(CubeStagedConvRoutine, settings, hw),
         }
     }
 
@@ -32,7 +32,7 @@ impl CubeStagedConvCandidate {
     /// The same settings in the same order for the same `hw`, so a set raced over them checksums
     /// alike.
     pub fn list(hw: &Hardware) -> Vec<Self> {
-        CubeStagedConvPreparer::list(hw)
+        ConvPreparer::list(CubeStagedConvRoutine, hw)
             .into_iter()
             .map(|preparer| Self { preparer })
             .collect()
@@ -83,7 +83,8 @@ impl CubeStagedConvCandidate {
     /// batch up to a power of two, which sets the stage walk, and omits the output's layout, which
     /// sets the masking.
     pub fn prepared(&self, key: &CubeStagedConvTuneKey) -> Option<CubeStagedConvPrepared> {
-        self.preparer.prepare_keyed(key)
+        let (problem, blueprint, cube_dim) = self.preparer.prepare_keyed(key)?;
+        Some(CubeStagedConvPrepared::new(&problem, blueprint, cube_dim))
     }
 
     /// The estimate of the launch this candidate prepares for the problem `key` describes, its

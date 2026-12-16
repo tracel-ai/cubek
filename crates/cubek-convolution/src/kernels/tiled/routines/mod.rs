@@ -3,11 +3,13 @@
 mod cube;
 mod kind;
 mod plane;
+mod routine_settings;
 mod settings;
 
 pub use cube::*;
 pub use kind::*;
 pub use plane::*;
+pub use routine_settings::*;
 pub use settings::*;
 
 #[cfg(test)]

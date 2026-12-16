@@ -13,6 +13,8 @@ mod binding;
 mod candidate;
 #[cfg(test)]
 mod component_support;
+mod conv_candidate;
+mod conv_prepared;
 mod decline;
 mod key;
 mod launch;
@@ -29,13 +31,18 @@ mod staging;
 mod tensors;
 
 pub use candidate::CubeStagedConvCandidate;
+pub use conv_candidate::ConvCandidate;
+pub use conv_prepared::ConvPrepared;
 pub use decline::ConvDecline;
 pub use key::CubeStagedConvTuneKey;
 pub use partitioning::ConvCoverage;
 pub use prepared::CubeStagedConvPrepared;
 pub use problem::ConvBias;
 pub use roles::ConvFlatten;
-pub use routines::{ConvRoutineKind, CubeStagedConvSettings};
+pub use routines::{
+    ConvRoutineKind, ConvRoutineSettings, CubeStagedConvSettings, PlaneWindowConvSettings,
+    UnitBlock,
+};
 pub use spatial::SpatialDim;
 pub use tensors::ConvTensors;
 
@@ -45,10 +52,13 @@ pub(crate) use launch::ConvRoutine;
 pub(crate) use launcher::ConvLauncher;
 pub(crate) use partitioning::{ConvPartitioning, ConvTiles, InstructionShape};
 pub(crate) use placement::ConvPlacement;
-pub(crate) use preparer::CubeStagedConvPreparer;
+pub(crate) use preparer::ConvPreparer;
 pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, P, SpatialDimCount};
 pub(crate) use roles::{
     ChannelAxis, ConvChannelOperands, ConvGather, ConvGrouping, ConvPhasing, ConvRoles,
 };
-pub(crate) use routines::{CubeStagedConvBlueprint, CubeStagedConvRoutine};
+pub(crate) use routines::{
+    CubeStagedConvBlueprint, CubeStagedConvRoutine, PlaneWindowConvBlueprint,
+    PlaneWindowConvRoutine,
+};
 pub(crate) use staging::ConvStaging;
