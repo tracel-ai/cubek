@@ -1,0 +1,31 @@
+[package]
+authors = ["louisfd <louisfd94@gmail.com>"]
+description = "CubeK: Compositional Microkernel Engine"
+edition.workspace = true
+license.workspace = true
+name = "cubek-compose"
+readme.workspace = true
+rust-version.workspace = true
+repository = "https://github.com/tracel-ai/cubek/tree/main/crates/cubek-compose"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std", "cubecl/default"]
+std = ["cubecl/std", "cubek-std/std", "cubek-microkernel/std"]
+
+[dependencies]
+cubek-std = { workspace = true }
+cubek-microkernel = { workspace = true, features = ["contract", "map", "reduce", "scan", "scatter"] }
+cubecl = { workspace = true, features = ["stdlib", "tile"] }
+cubecl-common = { workspace = true }
+cubecl-ir = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+cubecl = { workspace = true, features = ["test-runtime"] }
+cubek-test-utils = { workspace = true }
+half = { workspace = true }

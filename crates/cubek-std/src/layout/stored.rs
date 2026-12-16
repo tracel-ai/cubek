@@ -682,7 +682,7 @@ fn finest_dimension(dimensions: &[Dimension], dimension: Dimension) -> Option<Di
 type Stored<'a> = (&'a [Dimension], &'a [(Dimension, usize)]);
 
 /// How a kernel reads a packed matrix's block scales, which they are bound as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockScales {
     /// Each scale a number, widened where its values are decoded: fields of the scheme's scale
     /// type, as many a word as fit.

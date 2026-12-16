@@ -18,11 +18,15 @@
 //! every routine states alike.
 
 mod base;
+mod contract;
 mod cube_planes;
 mod estimate;
+mod residency;
 mod staging;
 
 pub use base::*;
+pub use contract::*;
 pub use cube_planes::*;
 pub use estimate::*;
+pub use residency::*;
 pub use staging::*;

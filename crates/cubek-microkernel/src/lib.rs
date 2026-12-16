@@ -55,8 +55,12 @@
 pub mod attention;
 #[cfg(feature = "attention-backward")]
 pub mod attention_backward;
+#[cfg(feature = "contract")]
+pub mod contract;
 #[cfg(feature = "interpolate")]
 pub mod interpolate;
+#[cfg(feature = "map")]
+pub mod map;
 #[cfg(feature = "matmul")]
 pub mod matmul;
 #[cfg(feature = "pool")]
@@ -69,6 +73,10 @@ pub mod reduce;
 pub mod rms_norm;
 #[cfg(feature = "row-store")]
 pub mod row_store;
+#[cfg(feature = "scan")]
+pub mod scan;
+#[cfg(feature = "scatter")]
+pub mod scatter;
 #[cfg(feature = "split-keys-merge")]
 pub mod split_keys_merge;
 #[cfg(feature = "swiglu")]

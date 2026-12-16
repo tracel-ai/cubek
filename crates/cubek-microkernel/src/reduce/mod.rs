@@ -18,6 +18,7 @@ mod testing;
 mod accumulator;
 mod columns;
 pub mod cube;
+pub mod elementary;
 pub mod hypercube;
 mod operand;
 mod operation;

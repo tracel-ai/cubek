@@ -16,6 +16,12 @@ workspace = true
 default = ["std", "matmul", "cubecl/default"]
 std = ["cubecl/std", "cubek-std/std"]
 
+# Elementary single-task microkernel families.
+contract = ["map", "scan"]
+map = []
+scan = []
+scatter = ["scan"]
+
 # A family's microkernels, each usable without the next one's.
 matmul = []
 attention = ["matmul", "split-keys-merge"]
@@ -23,7 +29,7 @@ attention-backward = ["attention"]
 random = []
 # How the cubes of a split-keys attention merge their partial rows.
 split-keys-merge = []
-reduce = []
+reduce = ["map", "scan"]
 # The host's answer to each reduce operation, for the tests that check the reduce microkernels and
 # kernels against it.
 cpu-reference = ["reduce"]
