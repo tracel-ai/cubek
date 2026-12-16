@@ -9,6 +9,9 @@ use crate::indexing::{
     UNIT_START, UNIT_STRIDE, advance_along_dims, extract_lane, monoid_combine_f32,
     monoid_identity_f32, project_base_offset, subspace_strides,
 };
+use crate::reduce::cooperative::{
+    is_contiguous_trailing_reduction, reduce_trailing_cube_wide, reduce_trailing_plane_per_row,
+};
 
 #[cube]
 fn read_reduced_f32(
@@ -316,6 +319,9 @@ pub fn unit_reduce_microkernel(
 
 /// Plane-scope single-task reduction microkernel.
 ///
+/// Uses warp-cooperative vectorized reductions (`plane_sum`/`plane_max`/`plane_min`/`plane_prod`)
+/// along contiguous trailing reduced dimensions, falling back to strided distribution otherwise.
+///
 /// # Assumptions
 ///
 /// - Every dimension in `dims` belongs to `input.space()` and is absent from `out.space()`.
@@ -333,17 +339,34 @@ pub fn plane_reduce_microkernel(
     #[comptime] algebra: ReductionAlgebra,
     #[comptime] dims: Vec<Dimension>,
 ) {
-    reduce_strided(
-        input,
-        out,
-        algebra,
-        dims,
-        UNIT_POS_PLANE as usize,
-        PLANE_DIM as usize,
+    let in_space = input.space();
+    let out_space = out.space();
+    let size!(InW) = input.vector_size();
+    let in_w = InW::value();
+    let (_, r_total) = comptime!(subspace_strides(&in_space, &dims));
+    let can_coop = comptime!(
+        is_contiguous_trailing_reduction(&in_space, &out_space, &dims)
+            && r_total.is_multiple_of(in_w)
     );
+    if comptime!(can_coop) {
+        reduce_trailing_plane_per_row(input, out, algebra, r_total, false);
+    } else {
+        reduce_strided(
+            input,
+            out,
+            algebra,
+            dims,
+            UNIT_POS_PLANE as usize,
+            PLANE_DIM as usize,
+        );
+    }
 }
 
 /// Cube-scope single-task reduction microkernel.
+///
+/// Uses hardware-parallel warp- and cube-cooperative vectorized reductions along contiguous
+/// trailing reduced dimensions (whole-cube merge for few-row decode shapes, zero-barrier
+/// plane-per-row for multi-row prefill shapes), falling back to strided distribution otherwise.
 ///
 /// # Assumptions
 ///
@@ -361,14 +384,35 @@ pub fn cube_reduce_microkernel(
     #[comptime] algebra: ReductionAlgebra,
     #[comptime] dims: Vec<Dimension>,
 ) {
-    reduce_strided(
-        input,
-        out,
-        algebra,
-        dims,
-        UNIT_POS as usize,
-        CUBE_DIM as usize,
+    let in_space = input.space();
+    let out_space = out.space();
+    let size!(InW) = input.vector_size();
+    let size!(OutW) = out.vector_size();
+    let in_w = InW::value();
+    let out_w = OutW::value();
+    let (_, r_total) = comptime!(subspace_strides(&in_space, &dims));
+    let out_cells = comptime!(out_space.cells().max(1));
+    let total_out_lines = comptime!(out_cells.div_ceil(out_w));
+    let can_coop = comptime!(
+        is_contiguous_trailing_reduction(&in_space, &out_space, &dims)
+            && r_total.is_multiple_of(in_w)
     );
+    if comptime!(can_coop) {
+        if comptime!(total_out_lines < 4) {
+            reduce_trailing_cube_wide(input, out, algebra, r_total);
+        } else {
+            reduce_trailing_plane_per_row(input, out, algebra, r_total, true);
+        }
+    } else {
+        reduce_strided(
+            input,
+            out,
+            algebra,
+            dims,
+            UNIT_POS as usize,
+            CUBE_DIM as usize,
+        );
+    }
 }
 
 #[cube]
@@ -549,4 +593,61 @@ pub fn cube_online_softmax_product_microkernel(
         UNIT_POS as usize,
         CUBE_DIM as usize,
     );
+}
+
+/// Compile-time facade for elementary reduction microkernels (`Unit`, `Plane`, `Cube`).
+#[derive(CubeType, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReduceMicrokernel {
+    #[cube(comptime)]
+    pub algebra: ReductionAlgebra,
+    #[cube(comptime)]
+    pub dims: Vec<Dimension>,
+}
+
+impl ReduceMicrokernel {
+    /// Construct a [`ReduceMicrokernel`] facade.
+    pub fn new(algebra: ReductionAlgebra, dims: Vec<Dimension>) -> Self {
+        Self { algebra, dims }
+    }
+}
+
+#[cube]
+impl ReduceMicrokernel {
+    /// Construct a device-side facade handle from comptime configuration `config`.
+    pub fn from_comptime(#[comptime] config: ReduceMicrokernel) -> Self {
+        ReduceMicrokernel {
+            algebra: comptime!(config.algebra),
+            dims: comptime!(config.dims.clone()),
+        }
+    }
+
+    /// Execute the reduction within one unit.
+    pub fn run_unit(&self, input: &Tile, out: &mut Tile) {
+        unit_reduce_microkernel(
+            input,
+            out,
+            comptime!(self.algebra),
+            comptime!(self.dims.clone()),
+        );
+    }
+
+    /// Execute the reduction across one plane.
+    pub fn run_plane(&self, input: &Tile, out: &mut Tile) {
+        plane_reduce_microkernel(
+            input,
+            out,
+            comptime!(self.algebra),
+            comptime!(self.dims.clone()),
+        );
+    }
+
+    /// Execute the reduction across one cube.
+    pub fn run_cube(&self, input: &Tile, out: &mut Tile) {
+        cube_reduce_microkernel(
+            input,
+            out,
+            comptime!(self.algebra),
+            comptime!(self.dims.clone()),
+        );
+    }
 }

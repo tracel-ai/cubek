@@ -9,6 +9,52 @@ use crate::indexing::{UNIT_START, UNIT_STRIDE};
 /// Register budget passed to `SoftwareMatmul` when `use_register_mma` is enabled.
 const SOFTWARE_MMA_REGISTER_COUNT: usize = 64;
 
+/// Compile-time facade for unit-scope register contraction microkernels.
+#[derive(CubeType, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnitRegistersContractMicrokernel {
+    #[cube(comptime)]
+    pub semiring: Semiring,
+    #[cube(comptime)]
+    pub contracted: Vec<Dimension>,
+    #[cube(comptime)]
+    pub use_register_mma: bool,
+}
+
+impl UnitRegistersContractMicrokernel {
+    /// Construct a [`UnitRegistersContractMicrokernel`] facade.
+    pub fn new(semiring: Semiring, contracted: Vec<Dimension>, use_register_mma: bool) -> Self {
+        Self {
+            semiring,
+            contracted,
+            use_register_mma,
+        }
+    }
+}
+
+#[cube]
+impl UnitRegistersContractMicrokernel {
+    /// Construct a device-side facade handle from comptime configuration `config`.
+    pub fn from_comptime(#[comptime] config: UnitRegistersContractMicrokernel) -> Self {
+        UnitRegistersContractMicrokernel {
+            semiring: comptime!(config.semiring),
+            contracted: comptime!(config.contracted.clone()),
+            use_register_mma: comptime!(config.use_register_mma),
+        }
+    }
+
+    /// Execute the unit-scope register contraction on `lhs` and `rhs` into `out`.
+    pub fn contract(&self, lhs: &Tile, rhs: &Tile, out: &mut Tile) {
+        unit_registers_contract_microkernel(
+            lhs,
+            rhs,
+            out,
+            comptime!(self.semiring),
+            comptime!(self.contracted.clone()),
+            comptime!(self.use_register_mma),
+        );
+    }
+}
+
 /// Execute a single-task `UnitRegisters` contraction on `lhs` and `rhs` into `out`.
 ///
 /// # Assumptions

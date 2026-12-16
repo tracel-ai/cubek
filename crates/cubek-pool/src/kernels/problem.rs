@@ -61,10 +61,10 @@ pub struct MaxPool2dProblem {
 }
 
 impl MaxPool2dProblem {
-    /// Build a 1-node [`ProblemComposition<MaxPool2dTransform>`] mapping `input[N, IH, IW, C]`
-    /// to `output[N, OH, OW, C]`.
+    /// Build a pure-math 1-node [`ProblemComposition<MaxPool2dTransform>`] mapping
+    /// `input[N, IH, IW, C]` to `output[N, OH, OW, C]`.
     pub fn composition(&self) -> ProblemComposition<MaxPool2dTransform> {
-        let mut g = ProblemComposition::builder(Space::new(&[
+        let mut pc = ProblemComposition::builder(Space::new(&[
             (N, self.batch),
             (OH, self.out_h),
             (OW, self.out_w),
@@ -72,9 +72,9 @@ impl MaxPool2dProblem {
             (IH, self.in_h),
             (IW, self.in_w),
         ]));
-        let input = g.input(&[N, IH, IW, C], self.elem);
-        let outputs = g.extension(&[input], &[(&[N, OH, OW, C], self.elem)], self.transform);
-        g.output(outputs[0]);
-        g.build().expect("valid max_pool2d composition")
+        let input = pc.input(&[N, IH, IW, C]);
+        let outputs = pc.extension(&[input], &[&[N, OH, OW, C]], self.transform);
+        pc.output(outputs[0]);
+        pc.build().expect("valid max_pool2d composition")
     }
 }

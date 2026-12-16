@@ -37,6 +37,9 @@ fn bind_one_tile(
         TileBinding::Input(idx) => inputs.index(idx).tile(partitioning).at(region),
         TileBinding::Output(idx) => outputs.index_mut(idx).tile_mut(partitioning).at(region),
         TileBinding::Intermediate { space, elem } => allocate_shared_tile(space, elem),
+        TileBinding::OutputBox(idx) => outputs.index(idx).tile(partitioning).at(region).smem_box(),
+        // Virtual intermediates are never read; reuse output[0] handle with zero smem allocation.
+        TileBinding::Virtual => outputs.index(0usize).tile(partitioning).at(region),
     }
 }
 

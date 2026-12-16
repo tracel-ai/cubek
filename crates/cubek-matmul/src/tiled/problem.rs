@@ -3,8 +3,7 @@
 
 use cubecl::ir::ElemType;
 use cubecl::tile::{Dimension, Semiring, Space};
-use cubek_compose::ProblemComposition;
-use cubek_std::expr::ExprTree;
+use cubek_compose::{ProblemComposition, ProblemFormats};
 
 /// Row dimension `M` (for 2-D matrices; shifted by batch rank for batched matmuls).
 pub const M: Dimension = Dimension(0);
@@ -60,7 +59,7 @@ impl MatmulProblem {
         Self { has_bias, ..self }
     }
 
-    /// Build the declarative [`ProblemComposition`] over one shared [`Space`].
+    /// Build the pure-math [`ProblemComposition`] over one shared [`Space`].
     pub fn composition(&self) -> ProblemComposition {
         let b_rank = self.batch.len();
         let batch_dims: Vec<Dimension> = (0..b_rank).map(|i| Dimension(i as u8)).collect();
@@ -77,27 +76,34 @@ impl MatmulProblem {
         space_pairs.push((dim_k, self.k));
         space_pairs.push((dim_n, self.n));
 
-        let mut g = ProblemComposition::builder(Space::new(&space_pairs));
+        let mut pc = ProblemComposition::builder(Space::new(&space_pairs));
 
         let mut lhs_dims = batch_dims.clone();
         lhs_dims.extend_from_slice(&[dim_m, dim_k]);
-        let mut rhs_dims = batch_dims.clone();
+        let mut rhs_dims = batch_dims;
         rhs_dims.extend_from_slice(&[dim_k, dim_n]);
-        let mut out_dims = batch_dims;
-        out_dims.extend_from_slice(&[dim_m, dim_n]);
 
-        let lhs = g.input(&lhs_dims, self.lhs_elem);
-        let rhs = g.input(&rhs_dims, self.rhs_elem);
-        let prod = g.contract(Semiring::SumProd, &[dim_k], lhs, rhs, &out_dims, self.out_elem);
+        let lhs = pc.input(&lhs_dims);
+        let rhs = pc.input(&rhs_dims);
+        let prod = pc.contract(Semiring::SumProd, &[dim_k], lhs, rhs);
 
         if self.has_bias {
-            let bias = g.input(&[dim_n], self.out_elem);
-            let biased = g.map(&[prod, bias], ExprTree::add(), &out_dims, self.out_elem);
-            g.output(biased);
+            let bias = pc.input(&[dim_n]);
+            let biased = pc.map(&[prod, bias], |e, [p, b]| e.add(p, b));
+            pc.output(biased);
         } else {
-            g.output(prod);
+            pc.output(prod);
         }
 
-        g.build().expect("valid matmul composition")
+        pc.build().expect("valid matmul composition")
+    }
+
+    /// Binding-time element formats corresponding to [`Self::composition`].
+    pub fn formats(&self) -> ProblemFormats {
+        let mut inputs = vec![self.lhs_elem, self.rhs_elem];
+        if self.has_bias {
+            inputs.push(self.out_elem);
+        }
+        ProblemFormats::new(inputs, vec![self.out_elem])
     }
 }

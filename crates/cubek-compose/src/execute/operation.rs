@@ -9,7 +9,7 @@ use cubek_std::Hardware;
 
 use crate::execute::{ComposedCandidate, GraphInputs};
 use crate::expand::{MicrokernelSet, StandardMicrokernelSet};
-use crate::plan::{CompositionKey, Planner, PreparedPlan, Strategy};
+use crate::plan::{CompositionKey, Planner, PreparedPlan, ProblemFormats, Strategy};
 use crate::problem::{DomainError, ProblemComposition};
 use crate::rewrite::Rewriter;
 use crate::routines::max_vector_width_for_tensor;
@@ -58,12 +58,17 @@ impl<
         &self.normalized
     }
 
-    /// Borrow the idempotent autotune [`CompositionKey`].
+    /// Borrow the format-independent structural autotune [`CompositionKey`].
     pub fn key(&self) -> &CompositionKey<E> {
         &self.key
     }
 
-    /// Enumerate ranked, launchable [`ComposedCandidate`]s for `strategy` on `hw`.
+    /// Derive a format-bound [`CompositionKey`] for `formats`.
+    pub fn key_for(&self, formats: &ProblemFormats) -> CompositionKey<E> {
+        CompositionKey::from_composition_with_formats(&self.normalized, formats.clone(), Vec::new())
+    }
+
+    /// Enumerate ranked, launchable [`ComposedCandidate`]s for `formats` and `strategy` on `hw`.
     ///
     /// # Errors
     ///
@@ -71,12 +76,13 @@ impl<
     pub fn candidates(
         &self,
         hw: &Hardware,
+        formats: &ProblemFormats,
         strategy: &Strategy,
     ) -> Result<Vec<ComposedCandidate<E, M>>, Decline> {
-        PlanExecutor::candidates(&self.normalized, hw, strategy, None)
+        PlanExecutor::candidates(&self.normalized, hw, formats, strategy, None)
     }
 
-    /// Enumerate ranked [`PreparedPlan`]s for `strategy` on `hw`.
+    /// Enumerate ranked [`PreparedPlan`]s for `formats` and `strategy` on `hw`.
     ///
     /// # Errors
     ///
@@ -84,9 +90,10 @@ impl<
     pub fn plans(
         &self,
         hw: &Hardware,
+        formats: &ProblemFormats,
         strategy: &Strategy,
     ) -> Result<Vec<PreparedPlan<E>>, Decline> {
-        PlanExecutor::plans(&self.normalized, hw, strategy, None)
+        PlanExecutor::plans(&self.normalized, hw, formats, strategy, None)
     }
 
     /// Plan (respecting actual tensor strides/alignments) and execute on `client` over `inputs`.
@@ -114,13 +121,15 @@ impl PlanExecutor {
     fn plans<E: Clone + PartialEq>(
         normalized: &ProblemComposition<E>,
         hw: &Hardware,
+        formats: &ProblemFormats,
         strategy: &Strategy,
         alignments: Option<&[usize]>,
     ) -> Result<Vec<PreparedPlan<E>>, Decline> {
         match strategy {
-            Strategy::Heuristic => Planner::plan_candidates(hw, normalized, alignments),
+            Strategy::Heuristic => Planner::plan_candidates(hw, normalized, formats, alignments),
             Strategy::Configured(settings) => {
-                Planner::prepare_configured(hw, normalized, settings, alignments).map(|p| vec![p])
+                Planner::prepare_configured(hw, normalized, formats, settings, alignments)
+                    .map(|p| vec![p])
             }
         }
     }
@@ -131,13 +140,14 @@ impl PlanExecutor {
     >(
         normalized: &ProblemComposition<E>,
         hw: &Hardware,
+        formats: &ProblemFormats,
         strategy: &Strategy,
         alignments: Option<&[usize]>,
     ) -> Result<Vec<ComposedCandidate<E, M>>, Decline> {
-        let plans = Self::plans(normalized, hw, strategy, alignments)?;
+        let plans = Self::plans(normalized, hw, formats, strategy, alignments)?;
         Ok(plans
             .into_iter()
-            .map(|plan| ComposedCandidate::new(normalized.clone(), plan))
+            .map(|plan| ComposedCandidate::new(normalized.clone(), formats.clone(), plan))
             .collect())
     }
 
@@ -151,8 +161,10 @@ impl PlanExecutor {
         strategy: &Strategy,
         inputs: &GraphInputs,
     ) -> Result<(), Decline> {
+        let formats = ProblemFormats::from_graph_inputs(inputs);
         let alignments = value_alignments_for_inputs(normalized, hw, inputs);
-        let candidates = Self::candidates::<E, M>(normalized, hw, strategy, Some(&alignments))?;
+        let candidates =
+            Self::candidates::<E, M>(normalized, hw, &formats, strategy, Some(&alignments))?;
         let mut last_unserved = Decline::Unserved {
             why: "no candidate launched",
         };

@@ -9,7 +9,8 @@ use cubek_std::workspace::WorkspaceSpec;
 
 use crate::expand::MicrokernelSet;
 use crate::plan::{
-    ContractChoice, LaunchBlueprint, PreparedLaunch, RoutineSettings, UnitBlueprint, UnitSettings,
+    ContractChoice, LaunchBlueprint, PreparedLaunch, ProblemFormats, RoutineSettings,
+    UnitBlueprint, UnitSettings,
 };
 use crate::problem::ProblemComposition;
 use crate::routines::launch_common::run_composed_partitioning;
@@ -43,12 +44,14 @@ impl UnitRoutine {
     pub fn prepare<E: Clone>(
         hw: &Hardware,
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         settings: &UnitSettings,
         value_alignment_ceilings: Option<&[usize]>,
     ) -> Result<PreparedLaunch<E>, Decline> {
         let stage = StagePreparer::prepare(
             hw,
             problem,
+            formats,
             &settings.region_extents,
             ExecScope::Unit,
             ContractChoice::Shuffle,
@@ -104,7 +107,6 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Dimension, Space};
     use cubek_std::devices;
-    use cubek_std::expr::ExprTree;
 
     use super::*;
 
@@ -113,14 +115,15 @@ mod tests {
         let hw = devices::lacking_every_feature(devices::h100());
         let d = Dimension(0);
         let f32_ty = ElemType::Float(FloatKind::F32);
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(d, 16)]));
-        let x = b.input(&[d], f32_ty);
-        let out = b.map(&[x], ExprTree::square(), &[d], f32_ty);
-        b.output(out);
-        let comp = b.build().expect("valid");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(d, 16)]));
+        let x = pc.input(&[d]);
+        let out = pc.map(&[x], |e, [x]| e.mul(x, x));
+        pc.output(out);
+        let comp = pc.build().expect("valid");
+        let formats = ProblemFormats::uniform(1, 1, f32_ty);
 
         let settings = UnitRoutine::settings_for(&comp);
-        let launch = UnitRoutine::prepare(&hw, &comp, &settings[0], None).expect("admitted");
+        let launch = UnitRoutine::prepare(&hw, &comp, &formats, &settings[0], None).expect("admitted");
         assert!(matches!(launch.blueprint, LaunchBlueprint::Unit(_)));
     }
 }

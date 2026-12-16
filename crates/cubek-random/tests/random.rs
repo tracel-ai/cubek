@@ -14,7 +14,6 @@ use cubek_random::{
     seed,
 };
 use cubek_std::Hardware;
-use cubek_std::expr::ExprTree;
 use cubek_std::tensor::PlainTensor;
 
 fn draw_over_zeros(
@@ -107,14 +106,14 @@ fn fused_random_plus_square_map_executes_in_one_composition() {
     let f32_ty = ElemType::Float(FloatKind::F32);
     let len = 1029usize;
 
-    let mut g = ProblemComposition::builder(Space::new(&[(VALUES, len)]));
+    let mut pc = ProblemComposition::builder(Space::new(&[(VALUES, len)]));
     for _ in 0..4 {
-        g.scalar();
+        pc.scalar();
     }
-    let raw = g.extension(&[], &[(&[VALUES], f32_ty)], RandomTransform::Uniform)[0];
-    let sq = g.map(&[raw], ExprTree::square(), &[VALUES], f32_ty);
-    g.output(sq);
-    let comp = g.build().expect("valid");
+    let raw = pc.extension(&[], &[&[VALUES]], RandomTransform::Uniform)[0];
+    let sq = pc.map(&[raw], |e, [x]| e.mul(x, x));
+    pc.output(sq);
+    let comp = pc.build().expect("valid");
 
     let (out_h, out_p) = PlainTensor::empty_contiguous(&client, vec![len].into(), f32_ty);
     let op = ComposedOp::<RandomTransform, RandomMicrokernelSet>::new(comp).expect("valid");

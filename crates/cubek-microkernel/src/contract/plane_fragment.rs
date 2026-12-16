@@ -5,6 +5,52 @@ use cubecl::{self as cubecl, cube, prelude::*};
 
 use crate::contract::strided::contract_strided;
 
+/// Compile-time facade for plane-fragment contraction microkernels.
+#[derive(CubeType, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlaneFragmentContractMicrokernel {
+    #[cube(comptime)]
+    pub semiring: Semiring,
+    #[cube(comptime)]
+    pub contracted: Vec<Dimension>,
+    #[cube(comptime)]
+    pub use_hardware_mma: bool,
+}
+
+impl PlaneFragmentContractMicrokernel {
+    /// Construct a [`PlaneFragmentContractMicrokernel`] facade.
+    pub fn new(semiring: Semiring, contracted: Vec<Dimension>, use_hardware_mma: bool) -> Self {
+        Self {
+            semiring,
+            contracted,
+            use_hardware_mma,
+        }
+    }
+}
+
+#[cube]
+impl PlaneFragmentContractMicrokernel {
+    /// Construct a device-side facade handle from comptime configuration `config`.
+    pub fn from_comptime(#[comptime] config: PlaneFragmentContractMicrokernel) -> Self {
+        PlaneFragmentContractMicrokernel {
+            semiring: comptime!(config.semiring),
+            contracted: comptime!(config.contracted.clone()),
+            use_hardware_mma: comptime!(config.use_hardware_mma),
+        }
+    }
+
+    /// Execute the plane-fragment contraction on `lhs` and `rhs` into `out`.
+    pub fn contract(&self, lhs: &Tile, rhs: &Tile, out: &mut Tile) {
+        plane_fragment_contract_microkernel(
+            lhs,
+            rhs,
+            out,
+            comptime!(self.semiring),
+            comptime!(self.contracted.clone()),
+            comptime!(self.use_hardware_mma),
+        );
+    }
+}
+
 /// Execute a single-task `PlaneFragment` contraction on `lhs` and `rhs` into `out`.
 ///
 /// # Assumptions

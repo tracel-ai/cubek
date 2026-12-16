@@ -9,14 +9,16 @@ use cubek_std::workspace::WorkspaceSpec;
 
 use crate::expand::MicrokernelSet;
 use crate::plan::{
-    ContractChoice, CubeBlueprint, CubeSettings, LaunchBlueprint, PreparedLaunch, RoutineSettings,
+    ContractChoice, CubeBlueprint, CubeSettings, LaunchBlueprint, PreparedLaunch, ProblemFormats,
+    RoutineSettings,
 };
-use crate::problem::{DimensionRole, ProblemComposition};
+use crate::problem::{DimensionRole, ProblemComposition, ProblemNode};
 use crate::routines::launch_common::run_composed_partitioning;
 use crate::routines::preparer::StagePreparer;
+use crate::routines::walked::{try_prepare_cube_staged_contract, try_prepare_streamed_attention};
 
-/// Parallel leaf extents explored by `CubeRoutine`.
-const CUBE_PARALLEL_TILE_EXTENTS: [u32; 2] = [16, 32];
+/// Parallel leaf extents explored by `CubeRoutine` for general flat stages.
+const CUBE_PARALLEL_TILE_EXTENTS: [u32; 3] = [1, 4, 16];
 /// Plane counts per cube explored by `CubeRoutine`.
 const CUBE_PLANE_COUNTS: [u32; 3] = [2, 4, 8];
 
@@ -36,6 +38,15 @@ impl CubeRoutine {
         if !has_parallel {
             return Vec::new();
         }
+        let has_contract = problem
+            .nodes
+            .iter()
+            .any(|node| matches!(node, ProblemNode::Contract { .. }));
+        let contract_choices: &[ContractChoice] = if has_contract {
+            &[ContractChoice::Fragment, ContractChoice::Shuffle]
+        } else {
+            &[ContractChoice::Shuffle]
+        };
 
         let mut settings = Vec::new();
         for &tile in &CUBE_PARALLEL_TILE_EXTENTS {
@@ -45,13 +56,15 @@ impl CubeRoutine {
                 {
                     continue;
                 }
-                let candidate = CubeSettings {
-                    region_extents: region_extents.clone(),
-                    plane_count,
-                    contract: ContractChoice::Shuffle,
-                };
-                if !settings.contains(&candidate) {
-                    settings.push(candidate);
+                for &contract in contract_choices {
+                    let candidate = CubeSettings {
+                        region_extents: region_extents.clone(),
+                        plane_count,
+                        contract,
+                    };
+                    if !settings.contains(&candidate) {
+                        settings.push(candidate);
+                    }
                 }
             }
         }
@@ -62,6 +75,7 @@ impl CubeRoutine {
     pub fn prepare<E: Clone>(
         hw: &Hardware,
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         settings: &CubeSettings,
         value_alignment_ceilings: Option<&[usize]>,
     ) -> Result<PreparedLaunch<E>, Decline> {
@@ -80,9 +94,58 @@ impl CubeRoutine {
                 why: "CubeRoutine requires at least one parallel dimension to distribute across planes",
             });
         }
+        StagePreparer::check_unroll_bounds(problem)?;
+
+        // 1. Single-launch KV-streaming FlashAttention (`Stages::smem` + `walk_every(&[KV])`).
+        if let Some(stage) = try_prepare_streamed_attention(
+            hw,
+            problem,
+            formats,
+            settings.plane_count,
+            plane_size,
+            value_alignment_ceilings,
+        )? {
+            return Ok(PreparedLaunch {
+                settings: RoutineSettings::Cube(settings.clone()),
+                partitioning: stage.partitioning,
+                widths: stage.widths,
+                blueprint: LaunchBlueprint::Cube(CubeBlueprint {
+                    kernel: stage.kernel,
+                }),
+                grid: stage.grid,
+                estimate: stage.estimate,
+                workspace: WorkspaceSpec::default(),
+            });
+        }
+
+        // 2. K-walked multi-plane CubeStaged GEMM (`Stages::smem_factors` + MMA / software tiled).
+        if let Some(stage) = try_prepare_cube_staged_contract(
+            hw,
+            problem,
+            formats,
+            settings.contract,
+            settings.plane_count,
+            plane_size,
+            value_alignment_ceilings,
+        )? {
+            return Ok(PreparedLaunch {
+                settings: RoutineSettings::Cube(settings.clone()),
+                partitioning: stage.partitioning,
+                widths: stage.widths,
+                blueprint: LaunchBlueprint::Cube(CubeBlueprint {
+                    kernel: stage.kernel,
+                }),
+                grid: stage.grid,
+                estimate: stage.estimate,
+                workspace: WorkspaceSpec::default(),
+            });
+        }
+
+        // 3. General flat cube-scoped composition (RMSNorm, SwiGLU, Reduce, Scan, Conv, etc.).
         let stage = StagePreparer::prepare(
             hw,
             problem,
+            formats,
             &settings.region_extents,
             ExecScope::Cube,
             settings.contract,
@@ -138,7 +201,6 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Dimension, Space};
     use cubek_std::devices;
-    use cubek_std::expr::ExprTree;
 
     use super::*;
 
@@ -147,11 +209,12 @@ mod tests {
         let hw = devices::lacking_every_feature(devices::h100());
         let d = Dimension(0);
         let f32_ty = ElemType::Float(FloatKind::F32);
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(d, 32)]));
-        let x = b.input(&[d], f32_ty);
-        let out = b.map(&[x], ExprTree::square(), &[d], f32_ty);
-        b.output(out);
-        let comp = b.build().expect("valid");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(d, 32)]));
+        let x = pc.input(&[d]);
+        let out = pc.map(&[x], |e, [x]| e.mul(x, x));
+        pc.output(out);
+        let comp = pc.build().expect("valid");
+        let formats = ProblemFormats::uniform(1, 1, f32_ty);
 
         let settings = CubeSettings {
             region_extents: vec![(d, 16)],
@@ -159,7 +222,7 @@ mod tests {
             contract: ContractChoice::Shuffle,
         };
         assert!(matches!(
-            CubeRoutine::prepare(&hw, &comp, &settings, None),
+            CubeRoutine::prepare(&hw, &comp, &formats, &settings, None),
             Err(err) if !matches!(err, Decline::Broken { .. })
         ));
     }

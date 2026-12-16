@@ -9,12 +9,13 @@ use cubek_std::workspace::WorkspaceSpec;
 
 use crate::expand::MicrokernelSet;
 use crate::plan::{
-    ContractChoice, LaunchBlueprint, PlaneBlueprint, PlaneSettings, PreparedLaunch,
+    ContractChoice, LaunchBlueprint, PlaneBlueprint, PlaneSettings, PreparedLaunch, ProblemFormats,
     RoutineSettings,
 };
 use crate::problem::{ProblemComposition, ProblemNode};
 use crate::routines::launch_common::run_composed_partitioning;
 use crate::routines::preparer::StagePreparer;
+use crate::routines::walked::try_prepare_plane_shuffle_gemv;
 
 /// Number of planes per cube launched by `PlaneRoutine`.
 const PLANE_ROUTINE_PLANE_COUNT: u32 = 1;
@@ -60,13 +61,37 @@ impl PlaneRoutine {
     pub fn prepare<E: Clone>(
         hw: &Hardware,
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         settings: &PlaneSettings,
         value_alignment_ceilings: Option<&[usize]>,
     ) -> Result<PreparedLaunch<E>, Decline> {
         let plane_size = hw.plane_size()?;
+        StagePreparer::check_unroll_bounds(problem)?;
+        if settings.contract == ContractChoice::Shuffle
+            && let Some(stage) = try_prepare_plane_shuffle_gemv(
+                hw,
+                problem,
+                formats,
+                plane_size,
+                value_alignment_ceilings,
+            )?
+        {
+            return Ok(PreparedLaunch {
+                settings: RoutineSettings::Plane(settings.clone()),
+                partitioning: stage.partitioning,
+                widths: stage.widths,
+                blueprint: LaunchBlueprint::Plane(PlaneBlueprint {
+                    kernel: stage.kernel,
+                }),
+                grid: stage.grid,
+                estimate: stage.estimate,
+                workspace: WorkspaceSpec::default(),
+            });
+        }
         let stage = StagePreparer::prepare(
             hw,
             problem,
+            formats,
             &settings.region_extents,
             ExecScope::Plane,
             settings.contract,
@@ -122,7 +147,6 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Dimension, Space};
     use cubek_std::devices;
-    use cubek_std::expr::ExprTree;
 
     use super::*;
 
@@ -131,18 +155,19 @@ mod tests {
         let hw = devices::lacking_every_feature(devices::h100());
         let d = Dimension(0);
         let f32_ty = ElemType::Float(FloatKind::F32);
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(d, 16)]));
-        let x = b.input(&[d], f32_ty);
-        let out = b.map(&[x], ExprTree::square(), &[d], f32_ty);
-        b.output(out);
-        let comp = b.build().expect("valid");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(d, 16)]));
+        let x = pc.input(&[d]);
+        let out = pc.map(&[x], |e, [x]| e.mul(x, x));
+        pc.output(out);
+        let comp = pc.build().expect("valid");
+        let formats = ProblemFormats::uniform(1, 1, f32_ty);
 
         let settings = PlaneSettings {
             region_extents: vec![(d, 8)],
             contract: ContractChoice::Shuffle,
         };
         assert!(matches!(
-            PlaneRoutine::prepare(&hw, &comp, &settings, None),
+            PlaneRoutine::prepare(&hw, &comp, &formats, &settings, None),
             Err(err) if !matches!(err, Decline::Broken { .. })
         ));
     }

@@ -5,6 +5,7 @@ use cubecl::tile::{Dimension, Space};
 use cubecl::tune::Work;
 use cubek_std::expr::{ExprNode, ExprTree, ReductionAlgebra};
 
+use crate::plan::ProblemFormats;
 use crate::problem::{
     CompositionBuilder, DimensionRole, DomainError, NodeId, ProblemNode, ValueId, ValueSpec,
 };
@@ -101,20 +102,39 @@ impl<E> ProblemComposition<E> {
         self.validate_nodes_and_order()
     }
 
-    /// Minimum compute operations and external bytes required by this composition.
-    pub fn demand(&self) -> Work {
-        let compute_ops: usize = self
-            .nodes
+    /// Minimum compute operations required by this pure-math composition.
+    pub fn compute_ops(&self) -> usize {
+        self.nodes
             .iter()
             .map(|node| node_compute_ops(node, &self.space, &self.values))
-            .sum();
-        let bytes: usize = self
+            .sum()
+    }
+
+    /// Minimum compute operations and external bytes required by this composition under `formats`.
+    pub fn demand(&self, formats: &ProblemFormats) -> Work {
+        let compute_ops = self.compute_ops();
+        let in_bytes: usize = self
             .inputs
             .iter()
-            .chain(&self.outputs)
-            .map(|&id| self.values[usize::from(id.0)].byte_count(&self.space))
+            .enumerate()
+            .map(|(i, &id)| {
+                let elem = formats.inputs.get(i).copied().unwrap_or(formats.accum);
+                self.values[usize::from(id.0)].byte_count(&self.space, elem)
+            })
             .sum();
-        Work { compute_ops, bytes }
+        let out_bytes: usize = self
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                let elem = formats.outputs.get(i).copied().unwrap_or(formats.accum);
+                self.values[usize::from(id.0)].byte_count(&self.space, elem)
+            })
+            .sum();
+        Work {
+            compute_ops,
+            bytes: in_bytes + out_bytes,
+        }
     }
 }
 
@@ -221,7 +241,7 @@ impl<E> ProblemComposition<E> {
                 dim, input, out, ..
             } => {
                 self.validate_dim_in_value(nid, *dim, *input)?;
-                if self.value(*out).dimensions != self.value(*input).dimensions {
+                if !self.value(*out).same_dimensions(self.value(*input)) {
                     return Err(DomainError::InvalidNodeDimension(nid, *dim));
                 }
             }
@@ -471,12 +491,12 @@ mod tests {
 
     #[test]
     fn valid_matmul_composition_passes_validation_and_computes_demand() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 8), (N, 4), (K, 16)]));
-        let lhs = b.input(&[M, K], F32);
-        let rhs = b.input(&[K, N], F32);
-        let out = b.contract(Semiring::SumProd, &[K], lhs, rhs, &[M, N], F32);
-        b.output(out);
-        let comp = b.build().expect("valid matmul");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(M, 8), (N, 4), (K, 16)]));
+        let lhs = pc.input(&[M, K]);
+        let rhs = pc.input(&[K, N]);
+        let out = pc.contract(Semiring::SumProd, &[K], lhs, rhs);
+        pc.output(out);
+        let comp = pc.build().expect("valid matmul");
 
         assert_eq!(
             comp.dimension_roles(),
@@ -486,36 +506,37 @@ mod tests {
                 (K, DimensionRole::Reduced),
             ]
         );
-        let work = comp.demand();
+        let formats = ProblemFormats::uniform(2, 1, F32);
+        let work = comp.demand(&formats);
         assert_eq!(work.compute_ops, 2 * 8 * 4 * 16);
         assert_eq!(work.bytes, (8 * 16 + 16 * 4 + 8 * 4) * 4);
     }
 
     #[test]
     fn validate_rejects_no_outputs() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
-        let x = b.input(&[M], F32);
-        let _ = b.map(&[x], ExprTree::identity(), &[M], F32);
-        assert_eq!(b.build().unwrap_err(), DomainError::NoOutputs);
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
+        let x = pc.input(&[M]);
+        let _ = pc.map(&[x], |_, [x]| x);
+        assert_eq!(pc.build().unwrap_err(), DomainError::NoOutputs);
     }
 
     #[test]
     fn validate_rejects_dimension_outside_space_and_duplicates() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
-        let x = b.input(&[M, N], F32);
-        let y = b.map(&[x], ExprTree::identity(), &[M], F32);
-        b.output(y);
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
+        let x = pc.input(&[M, N]);
+        let y = pc.map_tree_on(&[x], ExprTree::identity(), &[M]);
+        pc.output(y);
         assert_eq!(
-            b.build().unwrap_err(),
+            pc.build().unwrap_err(),
             DomainError::DimensionOutsideSpace(ValueId(0), N)
         );
 
-        let mut b2 = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
-        let x2 = b2.input(&[M, M], F32);
-        let y2 = b2.map(&[x2], ExprTree::identity(), &[M], F32);
-        b2.output(y2);
+        let mut pc2 = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
+        let x2 = pc2.input(&[M, M]);
+        let y2 = pc2.map_tree_on(&[x2], ExprTree::identity(), &[M]);
+        pc2.output(y2);
         assert_eq!(
-            b2.build().unwrap_err(),
+            pc2.build().unwrap_err(),
             DomainError::DuplicateDimension(ValueId(0), M)
         );
     }
@@ -524,7 +545,7 @@ mod tests {
     fn validate_rejects_input_as_output_and_write_to_input() {
         let comp = ProblemComposition::<()> {
             space: Space::new(&[(M, 4)]),
-            values: vec![ValueSpec::new(&[M], F32)],
+            values: vec![ValueSpec::new(&[M])],
             inputs: vec![ValueId(0)],
             outputs: vec![ValueId(0)],
             nodes: vec![],
@@ -537,7 +558,7 @@ mod tests {
 
         let comp2 = ProblemComposition::<()> {
             space: Space::new(&[(M, 4)]),
-            values: vec![ValueSpec::new(&[M], F32), ValueSpec::new(&[M], F32)],
+            values: vec![ValueSpec::new(&[M]), ValueSpec::new(&[M])],
             inputs: vec![ValueId(0)],
             outputs: vec![ValueId(1)],
             nodes: vec![ProblemNode::Map {
@@ -557,7 +578,7 @@ mod tests {
     fn validate_rejects_duplicate_producer_and_non_topological_order() {
         let dup = ProblemComposition::<()> {
             space: Space::new(&[(M, 4)]),
-            values: vec![ValueSpec::new(&[M], F32), ValueSpec::new(&[M], F32)],
+            values: vec![ValueSpec::new(&[M]), ValueSpec::new(&[M])],
             inputs: vec![ValueId(0)],
             outputs: vec![ValueId(1)],
             nodes: vec![
@@ -582,9 +603,9 @@ mod tests {
         let backward = ProblemComposition::<()> {
             space: Space::new(&[(M, 4)]),
             values: vec![
-                ValueSpec::new(&[M], F32),
-                ValueSpec::new(&[M], F32),
-                ValueSpec::new(&[M], F32),
+                ValueSpec::new(&[M]),
+                ValueSpec::new(&[M]),
+                ValueSpec::new(&[M]),
             ],
             inputs: vec![ValueId(0)],
             outputs: vec![ValueId(2)],
@@ -610,30 +631,30 @@ mod tests {
 
     #[test]
     fn validate_rejects_bad_expr_reference_and_missing_auxiliary() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
-        let x = b.input(&[M], F32);
-        let y = b.map(&[x], ExprTree::add(), &[M], F32);
-        b.output(y);
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
+        let x = pc.input(&[M]);
+        let y = pc.map_tree(&[x], ExprTree::add());
+        pc.output(y);
         assert_eq!(
-            b.build().unwrap_err(),
+            pc.build().unwrap_err(),
             DomainError::InvalidExprReference(NodeId(0))
         );
 
-        let mut b2 = ProblemComposition::<()>::builder(Space::new(&[(M, 4), (N, 8)]));
-        let scores = b2.input(&[M, N], F32);
-        let out = b2.reduce(ReductionAlgebra::OnlineSoftmaxProduct, &[N], scores, F32);
-        b2.output(out);
+        let mut pc2 = ProblemComposition::<()>::builder(Space::new(&[(M, 4), (N, 8)]));
+        let scores = pc2.input(&[M, N]);
+        let out = pc2.reduce(ReductionAlgebra::OnlineSoftmaxProduct, &[N], scores);
+        pc2.output(out);
         assert_eq!(
-            b2.build().unwrap_err(),
+            pc2.build().unwrap_err(),
             DomainError::MissingAuxiliaryValue(NodeId(0))
         );
 
-        let mut b3 = ProblemComposition::<()>::builder(Space::new(&[(M, 4), (N, 8)]));
-        let v = b3.input(&[M], F32);
-        let out3 = b3.reduce(Monoid::Sum, &[N], v, F32);
-        b3.output(out3);
+        let mut pc3 = ProblemComposition::<()>::builder(Space::new(&[(M, 4), (N, 8)]));
+        let v = pc3.input(&[M]);
+        let out3 = pc3.reduce(Monoid::Sum, &[N], v);
+        pc3.output(out3);
         assert_eq!(
-            b3.build().unwrap_err(),
+            pc3.build().unwrap_err(),
             DomainError::InvalidNodeDimension(NodeId(0), N)
         );
     }

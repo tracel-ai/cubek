@@ -632,45 +632,41 @@ fn for_each_point(extents: &[usize], mut f: impl FnMut(&[usize])) {
 
 #[cfg(test)]
 mod tests {
-    use cubecl::ir::{ElemType, FloatKind};
-    use cubek_std::expr::ExprTree;
-
     use super::*;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
     const K: Dimension = Dimension(2);
-    const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     #[test]
     fn evaluates_matmul_and_reductions_and_scan() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 2), (N, 2), (K, 2)]));
-        let a = b.input(&[M, K], F32);
-        let w = b.input(&[K, N], F32);
-        let out = b.contract(Semiring::SumProd, &[K], a, w, &[M, N], F32);
-        b.output(out);
-        let comp = b.build().expect("valid");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(M, 2), (N, 2), (K, 2)]));
+        let a = pc.input(&[M, K]);
+        let w = pc.input(&[K, N]);
+        let out = pc.contract(Semiring::SumProd, &[K], a, w);
+        pc.output(out);
+        let comp = pc.build().expect("valid");
 
         let lhs = HostTensor::from_data(vec![M, K], vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]);
         let rhs = HostTensor::from_data(vec![K, N], vec![2, 2], vec![5.0, 6.0, 7.0, 8.0]);
         let res = CompositionReference::eval(&comp, &[lhs, rhs], &[]).expect("eval");
         assert_eq!(res[0].data, vec![19.0, 22.0, 43.0, 50.0]);
 
-        let mut sb = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
-        let x = sb.input(&[M], F32);
-        let scanned = sb.scan(Monoid::Sum, M, true, x, F32);
-        sb.output(scanned);
-        let scan_comp = sb.build().expect("valid");
+        let mut spc = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
+        let x = spc.input(&[M]);
+        let scanned = spc.scan(Monoid::Sum, M, true, x);
+        spc.output(scanned);
+        let scan_comp = spc.build().expect("valid");
         let in_t = HostTensor::from_data(vec![M], vec![4], vec![1.0, 2.0, 3.0, 4.0]);
         let scan_res = CompositionReference::eval(&scan_comp, &[in_t], &[]).expect("scan");
         assert_eq!(scan_res[0].data, vec![1.0, 3.0, 6.0, 10.0]);
 
-        let mut mb = ProblemComposition::<()>::builder(Space::new(&[(M, 3)]));
-        let mx = mb.input(&[M], F32);
-        let sq = mb.map(&[mx], ExprTree::square(), &[M], F32);
-        let sum = mb.reduce(Monoid::Sum, &[M], sq, F32);
-        mb.output(sum);
-        let red_comp = mb.build().expect("valid");
+        let mut mpc = ProblemComposition::<()>::builder(Space::new(&[(M, 3)]));
+        let mx = mpc.input(&[M]);
+        let sq = mpc.map(&[mx], |e, [x]| e.mul(x, x));
+        let sum = mpc.reduce(Monoid::Sum, &[M], sq);
+        mpc.output(sum);
+        let red_comp = mpc.build().expect("valid");
         let red_res = CompositionReference::eval(
             &red_comp,
             &[HostTensor::from_data(vec![M], vec![3], vec![2.0, 3.0, 4.0])],

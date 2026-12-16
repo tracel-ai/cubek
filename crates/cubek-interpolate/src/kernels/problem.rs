@@ -44,10 +44,10 @@ pub struct InterpolateComposeProblem {
 }
 
 impl InterpolateComposeProblem {
-    /// Build a 1-node [`ProblemComposition<InterpolateTransform>`] mapping `input[N, IH, IW, C]`
-    /// to `output[N, OH, OW, C]`.
+    /// Build a pure-math 1-node [`ProblemComposition<InterpolateTransform>`] mapping
+    /// `input[N, IH, IW, C]` to `output[N, OH, OW, C]`.
     pub fn composition(&self) -> ProblemComposition<InterpolateTransform> {
-        let mut g = ProblemComposition::builder(Space::new(&[
+        let mut pc = ProblemComposition::builder(Space::new(&[
             (N, self.batch),
             (OH, self.out_h),
             (OW, self.out_w),
@@ -55,10 +55,10 @@ impl InterpolateComposeProblem {
             (IH, self.in_h),
             (IW, self.in_w),
         ]));
-        let input = g.input(&[N, IH, IW, C], self.elem);
-        let outputs = g.extension(
+        let input = pc.input(&[N, IH, IW, C]);
+        let outputs = pc.extension(
             &[input],
-            &[(&[N, OH, OW, C], self.elem)],
+            &[&[N, OH, OW, C]],
             InterpolateTransform {
                 mode: self.options.mode,
                 align_corners: self.options.align_corners,
@@ -68,7 +68,7 @@ impl InterpolateComposeProblem {
                 out_w: self.out_w,
             },
         );
-        g.output(outputs[0]);
-        g.build().expect("valid interpolate composition")
+        pc.output(outputs[0]);
+        pc.build().expect("valid interpolate composition")
     }
 }

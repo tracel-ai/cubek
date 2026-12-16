@@ -56,7 +56,7 @@ impl Swiglu {
                 why: "invalid SwiGLU problem dimensions",
             }
         })?;
-        op.candidates(hw, &self.strategy)
+        op.candidates(hw, &problem.paired_formats(), &self.strategy)
     }
 
     /// Execute paired SwiGLU over `both` (`(..., 2 * d)` laid out `[gate | up]`), allocating and

@@ -52,7 +52,7 @@ impl Attention {
         let op = ComposedOp::<()>::new(problem.composition()).map_err(|_| Decline::Unserved {
             why: "invalid attention problem dimensions",
         })?;
-        op.candidates(hw, &self.strategy)
+        op.candidates(hw, &problem.formats(), &self.strategy)
     }
 
     /// Execute attention over 4-D `[B, H, S, D]` tensors with `scoring`.

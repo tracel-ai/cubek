@@ -1,4 +1,4 @@
-//! Identifiers, operand value specifications, and dimension roles in a
+//! Identifiers, pure-math operand subspace specifications, and dimension roles in a
 //! [`ProblemComposition`](crate::problem::ProblemComposition).
 
 use cubecl::ir::ElemType;
@@ -13,7 +13,12 @@ pub struct ValueId(pub u16);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u16);
 
-/// Logical specification of one tensor value on a subspace of the composition's shared `Space`.
+/// Pure mathematical subspace of one tensor value within a composition's shared `Space`.
+///
+/// Semantically, a value's subspace is an **unordered set** of [`Dimension`]s; no storage element
+/// type or precision policy lives here (formats are bound at planning and launch time via
+/// [`ProblemFormats`](crate::ProblemFormats)). For external inputs and outputs, `dimensions` also
+/// preserves the caller's physical axis-to-dimension order for tensor binding.
 ///
 /// # Assumptions
 ///
@@ -22,22 +27,28 @@ pub struct NodeId(pub u16);
 ///
 /// # Guarantees
 ///
-/// Uniquely identifies the subspace and element type of one logical tensor value.
+/// Uniquely identifies the subspace of one logical tensor value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ValueSpec {
-    /// Subspace dimensions this value spans in logical order (Position Usage and Arrival Usage).
+    /// Subspace dimensions this value spans (unique set; axis order retained for external binding).
     pub dimensions: Vec<Dimension>,
-    /// Logical element type of the value.
-    pub elem: ElemType,
 }
 
 impl ValueSpec {
-    /// Create a value specification spanning `dimensions` with element type `elem`.
-    pub fn new(dimensions: &[Dimension], elem: ElemType) -> Self {
+    /// Create a pure-math value specification spanning `dimensions`.
+    pub fn new(dimensions: &[Dimension]) -> Self {
         Self {
             dimensions: dimensions.to_vec(),
-            elem,
         }
+    }
+
+    /// Whether `self` and `other` span the exact same set of dimensions, regardless of order.
+    pub fn same_dimensions(&self, other: &Self) -> bool {
+        self.dimensions.len() == other.dimensions.len()
+            && self
+                .dimensions
+                .iter()
+                .all(|dim| other.dimensions.contains(dim))
     }
 
     /// Total number of logical elements spanned by this value in `space`.
@@ -48,9 +59,9 @@ impl ValueSpec {
             .product()
     }
 
-    /// Total logical byte size of this value in `space`.
-    pub fn byte_count(&self, space: &Space) -> usize {
-        self.cell_count(space) * self.elem.size()
+    /// Total logical byte size of this value in `space` under storage element type `elem`.
+    pub fn byte_count(&self, space: &Space, elem: ElemType) -> usize {
+        self.cell_count(space) * elem.size()
     }
 
     /// Return this value's dimensions with every dimension in `removed` excluded.

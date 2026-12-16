@@ -13,7 +13,7 @@ use cubek_std::workspace::WorkspaceSpec;
 
 use crate::execute::GraphInputs;
 use crate::expand::{MicrokernelSet, StandardMicrokernelSet};
-use crate::plan::{CutEnumerator, LaunchBlueprint, PreparedLaunch, PreparedPlan};
+use crate::plan::{CutEnumerator, LaunchBlueprint, PreparedLaunch, PreparedPlan, ProblemFormats};
 use crate::problem::{ProblemComposition, ValueId};
 use crate::routines::{cube_kernel, plane_kernel, unit_kernel};
 
@@ -21,7 +21,7 @@ use crate::routines::{cube_kernel, plane_kernel, unit_kernel};
 ///
 /// # Assumptions
 ///
-/// `plan` was prepared for `problem` on the target device's `Hardware`.
+/// `plan` was prepared for `problem` and `formats` on the target device's `Hardware`.
 ///
 /// # Guarantees
 ///
@@ -31,18 +31,29 @@ use crate::routines::{cube_kernel, plane_kernel, unit_kernel};
 #[derive(Debug, Clone)]
 pub struct ComposedCandidate<E = (), M = StandardMicrokernelSet> {
     problem: ProblemComposition<E>,
+    formats: ProblemFormats,
     plan: PreparedPlan<E>,
     _microkernels: PhantomData<M>,
 }
 
 impl<E, M> ComposedCandidate<E, M> {
-    /// Wrap a prepared `plan` for `problem`.
-    pub fn new(problem: ProblemComposition<E>, plan: PreparedPlan<E>) -> Self {
+    /// Wrap a prepared `plan` for `problem` and `formats`.
+    pub fn new(
+        problem: ProblemComposition<E>,
+        formats: ProblemFormats,
+        plan: PreparedPlan<E>,
+    ) -> Self {
         Self {
             problem,
+            formats,
             plan,
             _microkernels: PhantomData,
         }
+    }
+
+    /// Borrow the bound [`ProblemFormats`] this candidate was prepared for.
+    pub fn formats(&self) -> &ProblemFormats {
+        &self.formats
     }
 
     /// Borrow the underlying [`PreparedPlan`].
@@ -78,7 +89,7 @@ impl<
     /// Returns [`Decline::Unserved`] if tensor or scalar counts do not match the composition, or
     /// [`Decline::Broken`] if the runtime rejects a previously admitted binding.
     pub fn launch(&self, client: &Client, inputs: &GraphInputs) -> Result<(), Decline> {
-        PlanLauncher::launch::<E, M>(client, &self.problem, &self.plan, inputs)
+        PlanLauncher::launch::<E, M>(client, &self.problem, &self.formats, &self.plan, inputs)
     }
 }
 
@@ -91,26 +102,29 @@ impl PlanLauncher {
     >(
         client: &Client,
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         plan: &PreparedPlan<E>,
         inputs: &GraphInputs,
     ) -> Result<(), Decline> {
-        validate_input_counts(problem, inputs)?;
+        validate_input_counts(problem, formats, inputs)?;
         if plan.launches.len() == 1 {
             return launch_stage::<E, M>(
                 client,
                 problem,
+                formats,
                 &plan.launches[0],
                 &inputs.inputs,
                 &inputs.outputs,
                 &inputs.scalars,
             );
         }
-        launch_multi_stage::<E, M>(client, problem, plan, inputs)
+        launch_multi_stage::<E, M>(client, problem, formats, plan, inputs)
     }
 }
 
 fn validate_input_counts<E>(
     problem: &ProblemComposition<E>,
+    formats: &ProblemFormats,
     inputs: &GraphInputs,
 ) -> Result<(), Decline> {
     if inputs.inputs.len() != problem.inputs().len() {
@@ -128,11 +142,13 @@ fn validate_input_counts<E>(
             why: "runtime scalar count is smaller than composition scalar_count",
         });
     }
-    for (&vid, tensor) in problem.inputs().iter().zip(&inputs.inputs) {
-        validate_tensor_matches_spec(problem, vid, tensor)?;
+    for (idx, (&vid, tensor)) in problem.inputs().iter().zip(&inputs.inputs).enumerate() {
+        let expected_elem = formats.inputs.get(idx).copied().unwrap_or(formats.accum);
+        validate_tensor_matches_spec(problem, vid, expected_elem, tensor)?;
     }
-    for (&vid, tensor) in problem.outputs().iter().zip(&inputs.outputs) {
-        validate_tensor_matches_spec(problem, vid, tensor)?;
+    for (idx, (&vid, tensor)) in problem.outputs().iter().zip(&inputs.outputs).enumerate() {
+        let expected_elem = formats.outputs.get(idx).copied().unwrap_or(formats.accum);
+        validate_tensor_matches_spec(problem, vid, expected_elem, tensor)?;
     }
     Ok(())
 }
@@ -140,12 +156,13 @@ fn validate_input_counts<E>(
 fn validate_tensor_matches_spec<E>(
     problem: &ProblemComposition<E>,
     vid: ValueId,
+    expected_elem: cubecl::ir::ElemType,
     tensor: &PlainTensor,
 ) -> Result<(), Decline> {
     let spec = problem.value(vid);
-    if tensor.elem() != spec.elem {
+    if tensor.elem() != expected_elem {
         return Err(Decline::Unserved {
-            why: "runtime tensor element type does not match ProblemComposition ValueSpec",
+            why: "runtime tensor element type does not match prepared ProblemFormats",
         });
     }
     let shape = tensor.shape();
@@ -170,10 +187,11 @@ fn launch_multi_stage<
 >(
     client: &Client,
     problem: &ProblemComposition<E>,
+    formats: &ProblemFormats,
     plan: &PreparedPlan<E>,
     inputs: &GraphInputs,
 ) -> Result<(), Decline> {
-    let cut = CutEnumerator::resolve(problem, plan.settings.cut).ok_or(Decline::Broken {
+    let cut = CutEnumerator::resolve(problem, formats, plan.settings.cut).ok_or(Decline::Broken {
         condition: "prepared plan cut resolves inside CutEnumerator",
         cause: None,
     })?;
@@ -190,12 +208,13 @@ fn launch_multi_stage<
     for &vid in &cut.scratch_values {
         live_tensors.entry(vid).or_insert_with(|| {
             let spec = problem.value(vid);
+            let elem = formats.elem_for_value(problem, vid);
             let shape: Vec<usize> = spec
                 .dimensions
                 .iter()
                 .map(|&d| problem.space.extent(d))
                 .collect();
-            let (handle, plain) = PlainTensor::empty_contiguous(client, shape.into(), spec.elem);
+            let (handle, plain) = PlainTensor::empty_contiguous(client, shape.into(), elem);
             scratch_handles.push(handle);
             plain
         });
@@ -207,6 +226,7 @@ fn launch_multi_stage<
         .zip(&cut.value_maps)
         .zip(&plan.launches)
     {
+        let stage_formats = formats.project_for_stage(problem, stage_problem, value_map);
         let stage_inputs: Vec<PlainTensor> = stage_problem
             .inputs()
             .iter()
@@ -220,6 +240,7 @@ fn launch_multi_stage<
         launch_stage::<E, M>(
             client,
             stage_problem,
+            &stage_formats,
             prepared,
             &stage_inputs,
             &stage_outputs,
@@ -237,6 +258,7 @@ fn launch_stage<
 >(
     client: &Client,
     problem: &ProblemComposition<E>,
+    formats: &ProblemFormats,
     prepared: &PreparedLaunch<E>,
     stage_inputs: &[PlainTensor],
     stage_outputs: &[PlainTensor],
@@ -247,11 +269,12 @@ fn launch_stage<
     })?;
 
     let mut in_seq: SequenceArg<TileTensor<'static>> = SequenceArg::new();
-    for (&vid, tensor) in problem.inputs().iter().zip(stage_inputs) {
+    for (idx, (&vid, tensor)) in problem.inputs().iter().zip(stage_inputs).enumerate() {
         let spec = problem.value(vid);
+        let elem = formats.inputs.get(idx).copied().unwrap_or(tensor.elem());
         let width = prepared.widths[usize::from(vid.0)];
         let bound = launcher
-            .arg(tensor.binding().clone(), spec.elem)
+            .arg(tensor.binding().clone(), elem)
             .dimensions(&spec.dimensions)
             .vectorize(width)
             .build()?;
@@ -259,11 +282,12 @@ fn launch_stage<
     }
 
     let mut out_seq: SequenceArg<TileTensor<'static>> = SequenceArg::new();
-    for (&vid, tensor) in problem.outputs().iter().zip(stage_outputs) {
+    for (idx, (&vid, tensor)) in problem.outputs().iter().zip(stage_outputs).enumerate() {
         let spec = problem.value(vid);
+        let elem = formats.outputs.get(idx).copied().unwrap_or(tensor.elem());
         let width = prepared.widths[usize::from(vid.0)];
         let bound = launcher
-            .arg(tensor.binding().clone(), spec.elem)
+            .arg(tensor.binding().clone(), elem)
             .dimensions(&spec.dimensions)
             .vectorize(width)
             .build()?;

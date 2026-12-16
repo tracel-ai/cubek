@@ -2,17 +2,27 @@
 //! [`KernelPlan`](crate::plan::KernelPlan).
 
 use cubecl::tile::{Dimension, Semiring};
+use cubek_microkernel::contract::CubeStagedContractMicrokernel;
+use cubek_microkernel::reduce::CubeFlashAttentionMicrokernel;
 use cubek_std::expr::{ExprTree, ReductionAlgebra};
 use cubek_std::scope::Scope;
 
 use crate::problem::ValueId;
 
 /// Concrete contraction microkernel algorithm and instruction choice settled by Kernel Selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ContractMicrokernelKind {
+    /// Unit-scope register contraction (optionally via `Tile::register_accumulator`).
     UnitRegisters { use_register_mma: bool },
+    /// Flat plane/cube strided contraction.
     PlaneShuffle,
+    /// `K`-walked `Tile::register_accumulator` GEMV with automatic `plane_sum` across `K`-lanes.
+    PlaneShuffleWalked { multi_plane: bool },
+    /// Single-plane hardware MMA contraction over already-staged tiles.
     PlaneFragment { use_hardware_mma: bool },
+    /// Multi-plane `K`-walked staged contraction via `Stages::smem_factors` + `Pipelining` +
+    /// hardware MMA (`Tile::accumulator`) or software register blocking (`Tile::register_accumulator`).
+    CubeStaged(CubeStagedContractMicrokernel),
 }
 
 /// One standard elementary microkernel invocation from `cubek-microkernel`.
@@ -26,6 +36,16 @@ pub enum StandardCall {
         lhs: ValueId,
         rhs: ValueId,
         out: ValueId,
+    },
+    /// Fused `KV`-streaming FlashAttention (`Q @ K^T [-> score_expr] -> OnlineSoftmaxProduct(KV, V)`
+    /// with optional `lse` output) executed through `Stages::smem` + register `(m, l, O)`.
+    StreamedAttention {
+        q: ValueId,
+        k: ValueId,
+        v: ValueId,
+        out: ValueId,
+        lse_out: Option<ValueId>,
+        config: CubeFlashAttentionMicrokernel,
     },
     Map {
         scope: Scope,

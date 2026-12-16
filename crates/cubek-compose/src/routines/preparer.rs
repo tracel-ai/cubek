@@ -12,7 +12,7 @@ use cubek_std::tensor::PlainTensor;
 
 use crate::plan::{
     ContractChoice, ContractMicrokernelKind, KernelPlan, MicrokernelCall, MicrokernelComposition,
-    StandardCall, TileBinding,
+    ProblemFormats, StandardCall, TileBinding,
 };
 use crate::problem::{DimensionRole, ProblemComposition, ProblemNode, ValueId};
 
@@ -80,6 +80,7 @@ impl StagePreparer {
     pub fn prepare<E: Clone>(
         hw: &Hardware,
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         region_extents: &[(Dimension, u32)],
         enclosing_scope: Scope,
         contract_choice: ContractChoice,
@@ -89,11 +90,13 @@ impl StagePreparer {
     ) -> Result<PreparedStage<E>, Decline> {
         Self::check_unroll_bounds(problem)?;
         let partitioning = Self::build_partitioning(problem, region_extents, plane_count)?;
-        let (bindings, mut shared_bytes) = Self::build_bindings(problem, &partitioning);
-        let widths = Self::resolve_widths(hw, problem, &partitioning, value_alignment_ceilings);
+        let (bindings, mut shared_bytes) = Self::build_bindings(problem, formats, &partitioning);
+        let widths =
+            Self::resolve_widths(hw, problem, formats, &partitioning, value_alignment_ceilings);
         let composition = Self::assign_microkernels(
             hw,
             problem,
+            formats,
             &partitioning,
             &bindings,
             &widths,
@@ -105,6 +108,7 @@ impl StagePreparer {
         let (kernel, grid, estimate) = Self::check_resources(
             hw,
             problem,
+            formats,
             &partitioning,
             bindings,
             composition,
@@ -167,6 +171,27 @@ impl StagePreparer {
         let batch_dims = &parallel_dims[..batch_count];
 
         let mut leaf = Vec::with_capacity(space.rank());
+        let parallel_split = (!parallel_dims.is_empty())
+            .then(|| choose_plane_split_dim(&parallel_dims, space));
+        // If every parallel dim is smaller than `plane_count` (e.g. `[1, 4096]` RMSNorm decode),
+        // split planes along a divisible `Reduced` dim so all `plane_count` planes cooperate on
+        // the single row without padding extra dummy output rows.
+        let reduced_split = if plane_count > 1
+            && parallel_split.is_none_or(|d| space.extent(d) < plane_count as usize)
+        {
+            roles
+                .iter()
+                .rev()
+                .find(|&&(dim, role)| {
+                    role == DimensionRole::Reduced
+                        && space.extent(dim) >= plane_count as usize
+                        && space.extent(dim).is_multiple_of(plane_count as usize)
+                })
+                .map(|&(dim, _)| dim)
+        } else {
+            None
+        };
+
         for &(dim, role) in &roles {
             let extent = space.extent(dim);
             if extent == 0 {
@@ -174,13 +199,17 @@ impl StagePreparer {
                     why: "composition has a zero-extent dimension",
                 });
             }
-            let tile_size = leaf_extent_for_dim(dim, role, extent, batch_dims, region_extents);
+            let mut tile_size = leaf_extent_for_dim(dim, role, extent, batch_dims, region_extents);
+            if Some(dim) == reduced_split {
+                tile_size = extent / (plane_count as usize);
+            }
             leaf.push((dim, tile_size));
         }
 
         let mut builder = Levels::leaf(&leaf);
-        if plane_count > 1 && !parallel_dims.is_empty() {
-            let split_dim = choose_plane_split_dim(&parallel_dims, space);
+        if plane_count > 1
+            && let Some(split_dim) = reduced_split.or(parallel_split)
+        {
             builder = builder.planes(&[(split_dim, plane_count as usize)]);
         }
 
@@ -200,6 +229,7 @@ impl StagePreparer {
     /// Build `TileBinding`s and total shared memory bytes for all intermediates in `problem`.
     pub fn build_bindings<E>(
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         partitioning: &Partitioning,
     ) -> (Vec<TileBinding>, usize) {
         let region_space = region_space_of(partitioning);
@@ -208,7 +238,8 @@ impl StagePreparer {
 
         for (idx, spec) in problem.values.iter().enumerate() {
             let vid = ValueId(idx as u16);
-            let binding = binding_for_value(problem, vid, spec, &region_space, &mut shared_bytes);
+            let binding =
+                binding_for_value(problem, formats, vid, spec, &region_space, &mut shared_bytes);
             bindings.push(binding);
         }
         (bindings, shared_bytes)
@@ -220,6 +251,7 @@ impl StagePreparer {
     pub fn assign_microkernels<E: Clone>(
         hw: &Hardware,
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         partitioning: &Partitioning,
         bindings: &[TileBinding],
         widths: &[usize],
@@ -234,6 +266,7 @@ impl StagePreparer {
             let call = assign_node_call(
                 hw,
                 problem,
+                formats,
                 &region_space,
                 bindings,
                 widths,
@@ -248,15 +281,28 @@ impl StagePreparer {
         Ok(wrap_composition_children(children))
     }
 
-    /// Resolve per-value vector widths from `Hardware` ceilings, global/region inner extents,
+    /// Resolve per-value vector widths from `Hardware` ceilings, global/leaf inner extents,
     /// caller tensor alignment ceilings, and scan/scatter vector safety constraints.
     pub fn resolve_widths<E>(
         hw: &Hardware,
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         partitioning: &Partitioning,
         value_alignment_ceilings: Option<&[usize]>,
     ) -> Vec<usize> {
-        let region_space = region_space_of(partitioning);
+        Self::resolve_widths_for_leaf(hw, problem, formats, partitioning, value_alignment_ceilings)
+    }
+
+    /// Resolve per-value vector widths dividing both global and finest-leaf extents of
+    /// `partitioning`.
+    pub fn resolve_widths_for_leaf<E>(
+        hw: &Hardware,
+        problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
+        partitioning: &Partitioning,
+        value_alignment_ceilings: Option<&[usize]>,
+    ) -> Vec<usize> {
+        let leaf_space = leaf_space_of(partitioning);
         problem
             .values
             .iter()
@@ -266,7 +312,8 @@ impl StagePreparer {
                 let mut width = base_vector_width(
                     hw,
                     problem,
-                    &region_space,
+                    formats,
+                    &leaf_space,
                     spec,
                     vid,
                     value_alignment_ceilings,
@@ -284,6 +331,7 @@ impl StagePreparer {
     pub fn check_resources<E: Clone>(
         hw: &Hardware,
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         partitioning: &Partitioning,
         bindings: Vec<TileBinding>,
         composition: MicrokernelComposition<E>,
@@ -310,7 +358,7 @@ impl StagePreparer {
                 units: grid.launch.units_per_cube(),
                 shared_memory: shared_memory_bytes,
             },
-            demand: Some(problem.demand()),
+            demand: Some(problem.demand(formats)),
             staging: None,
             work: Some(UnitWork {
                 instruction,
@@ -435,8 +483,17 @@ fn region_space_of(partitioning: &Partitioning) -> Space {
     top.child(root)
 }
 
+fn leaf_space_of(partitioning: &Partitioning) -> Space {
+    let mut cur = partitioning.space().clone();
+    for level in partitioning.levels() {
+        cur = level.child(&cur);
+    }
+    cur
+}
+
 fn binding_for_value<E>(
     problem: &ProblemComposition<E>,
+    formats: &ProblemFormats,
     vid: ValueId,
     spec: &crate::problem::ValueSpec,
     region_space: &Space,
@@ -448,11 +505,12 @@ fn binding_for_value<E>(
     if let Some(pos) = problem.outputs.iter().position(|&id| id == vid) {
         return TileBinding::Output(pos);
     }
+    let elem = formats.accum;
     let sub_space = region_space.subspace(&spec.dimensions);
-    *shared_bytes += sub_space.cells() * spec.elem.size();
+    *shared_bytes += sub_space.cells() * elem.size();
     TileBinding::Intermediate {
         space: sub_space,
-        elem: spec.elem,
+        elem,
     }
 }
 
@@ -460,6 +518,7 @@ fn binding_for_value<E>(
 fn assign_node_call<E: Clone>(
     hw: &Hardware,
     problem: &ProblemComposition<E>,
+    formats: &ProblemFormats,
     region_space: &Space,
     bindings: &[TileBinding],
     widths: &[usize],
@@ -480,6 +539,7 @@ fn assign_node_call<E: Clone>(
             let variant = select_contract_variant(
                 hw,
                 problem,
+                formats,
                 region_space,
                 bindings,
                 widths,
@@ -622,6 +682,7 @@ fn assign_scatter_call<E>(
 fn select_contract_variant<E>(
     hw: &Hardware,
     problem: &ProblemComposition<E>,
+    formats: &ProblemFormats,
     region_space: &Space,
     bindings: &[TileBinding],
     widths: &[usize],
@@ -650,6 +711,7 @@ fn select_contract_variant<E>(
         Scope::Plane | Scope::Cube => select_plane_contract_variant(
             hw,
             problem,
+            formats,
             region_space,
             bindings,
             semiring,
@@ -670,6 +732,7 @@ fn select_contract_variant<E>(
 fn select_plane_contract_variant<E>(
     hw: &Hardware,
     problem: &ProblemComposition<E>,
+    formats: &ProblemFormats,
     region_space: &Space,
     bindings: &[TileBinding],
     semiring: Semiring,
@@ -686,6 +749,7 @@ fn select_plane_contract_variant<E>(
             if !can_use_hardware_mma(
                 hw,
                 problem,
+                formats,
                 region_space,
                 bindings,
                 semiring,
@@ -729,7 +793,7 @@ fn can_use_register_mma<E>(
 
 fn effective_tile_width(bindings: &[TileBinding], widths: &[usize], vid: ValueId) -> usize {
     match bindings[usize::from(vid.0)] {
-        TileBinding::Intermediate { .. } => 1,
+        TileBinding::Intermediate { .. } | TileBinding::OutputBox(_) | TileBinding::Virtual => 1,
         TileBinding::Input(_) | TileBinding::Output(_) => widths[usize::from(vid.0)],
     }
 }
@@ -738,6 +802,7 @@ fn effective_tile_width(bindings: &[TileBinding], widths: &[usize], vid: ValueId
 fn can_use_hardware_mma<E>(
     hw: &Hardware,
     problem: &ProblemComposition<E>,
+    formats: &ProblemFormats,
     region_space: &Space,
     bindings: &[TileBinding],
     semiring: Semiring,
@@ -765,7 +830,9 @@ fn can_use_hardware_mma<E>(
     let m = region_space.extent(out_spec.dimensions[0]);
     let n = region_space.extent(out_spec.dimensions[1]);
     let k = region_space.extent(dims[0]);
-    hw_has_dividing_mma(hw, lhs_spec.elem, rhs_spec.elem, m, n, k)
+    let lhs_elem = formats.elem_for_value(problem, lhs);
+    let rhs_elem = formats.elem_for_value(problem, rhs);
+    hw_has_dividing_mma(hw, lhs_elem, rhs_elem, m, n, k)
 }
 
 fn hw_has_dividing_mma(
@@ -817,6 +884,7 @@ fn wrap_composition_children<E>(
 fn base_vector_width<E>(
     hw: &Hardware,
     problem: &ProblemComposition<E>,
+    formats: &ProblemFormats,
     region_space: &Space,
     spec: &crate::problem::ValueSpec,
     vid: ValueId,
@@ -825,7 +893,8 @@ fn base_vector_width<E>(
     let Some(&inner_dim) = spec.dimensions.last() else {
         return 1;
     };
-    let hw_ceiling = hw.vector_ceiling(spec.elem).max(1);
+    let elem = formats.elem_for_value(problem, vid);
+    let hw_ceiling = hw.vector_ceiling(elem).max(1);
     let align_ceiling = value_alignment_ceilings
         .and_then(|table| table.get(usize::from(vid.0)).copied())
         .unwrap_or(hw_ceiling);
@@ -871,6 +940,10 @@ fn stage_arithmetic_instruction<E>(comp: &MicrokernelComposition<E>) -> Arithmet
             variant: ContractMicrokernelKind::PlaneFragment { use_hardware_mma: true },
             ..
         })) => ArithmeticInstruction::Matrix,
+        MicrokernelComposition::Call(MicrokernelCall::Standard(StandardCall::Contract {
+            variant: ContractMicrokernelKind::CubeStaged(cfg),
+            ..
+        })) if cfg.use_hardware_mma => ArithmeticInstruction::Matrix,
         MicrokernelComposition::Sequence(children) => {
             let has_matrix = children
                 .iter()

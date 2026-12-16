@@ -245,7 +245,6 @@ fn is_gt_neg_inf_node(
 
 #[cfg(test)]
 mod tests {
-    use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Dimension, Space};
 
     use super::*;
@@ -253,27 +252,20 @@ mod tests {
     const Q: Dimension = Dimension(0);
     const KV: Dimension = Dimension(1);
     const DV: Dimension = Dimension(2);
-    const F32: ElemType = ElemType::Float(FloatKind::F32);
-
-    fn exp_sub_expr() -> ExprTree {
-        let mut e = ExprTree::builder();
-        let s = e.input(0);
-        let lse = e.input(1);
-        let diff = e.sub(s, lse);
-        let out = e.exp(diff);
-        e.finish(out)
-    }
 
     #[test]
     fn couples_exact_exp_sub_softmax_chain() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(Q, 4), (KV, 8), (DV, 4)]));
-        let scores = b.input(&[Q, KV], F32);
-        let values = b.input(&[KV, DV], F32);
-        let lse = b.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores, F32);
-        let probs = b.map(&[scores, lse], exp_sub_expr(), &[Q, KV], F32);
-        let out = b.contract(Semiring::SumProd, &[KV], probs, values, &[Q, DV], F32);
-        b.output(out);
-        let comp = b.build().expect("valid");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(Q, 4), (KV, 8), (DV, 4)]));
+        let scores = pc.input(&[Q, KV]);
+        let values = pc.input(&[KV, DV]);
+        let lse = pc.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores);
+        let probs = pc.map(&[scores, lse], |e, [s, lse]| {
+            let diff = e.sub(s, lse);
+            e.exp(diff)
+        });
+        let out = pc.contract(Semiring::SumProd, &[KV], probs, values);
+        pc.output(out);
+        let comp = pc.build().expect("valid");
 
         let coupled = OnlineSoftmaxCoupler::couple(&comp);
         assert_eq!(coupled.nodes.len(), 1);
@@ -289,24 +281,27 @@ mod tests {
 
     #[test]
     fn does_not_couple_when_map_is_not_exp_sub_or_lse_is_output() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(Q, 4), (KV, 8), (DV, 4)]));
-        let scores = b.input(&[Q, KV], F32);
-        let values = b.input(&[KV, DV], F32);
-        let lse = b.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores, F32);
-        let probs = b.map(&[scores, lse], ExprTree::add(), &[Q, KV], F32);
-        let out = b.contract(Semiring::SumProd, &[KV], probs, values, &[Q, DV], F32);
-        b.output(out);
-        let comp = b.build().expect("valid");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(Q, 4), (KV, 8), (DV, 4)]));
+        let scores = pc.input(&[Q, KV]);
+        let values = pc.input(&[KV, DV]);
+        let lse = pc.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores);
+        let probs = pc.map(&[scores, lse], |e, [s, lse]| e.add(s, lse));
+        let out = pc.contract(Semiring::SumProd, &[KV], probs, values);
+        pc.output(out);
+        let comp = pc.build().expect("valid");
         assert_eq!(OnlineSoftmaxCoupler::couple(&comp).nodes.len(), 3);
 
-        let mut b2 = ProblemComposition::<()>::builder(Space::new(&[(Q, 4), (KV, 8), (DV, 4)]));
-        let scores2 = b2.input(&[Q, KV], F32);
-        let values2 = b2.input(&[KV, DV], F32);
-        let lse2 = b2.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores2, F32);
-        let probs2 = b2.map(&[scores2, lse2], exp_sub_expr(), &[Q, KV], F32);
-        let out2 = b2.contract(Semiring::SumProd, &[KV], probs2, values2, &[Q, DV], F32);
-        b2.outputs(&[out2, lse2]);
-        let comp2 = b2.build().expect("valid");
+        let mut pc2 = ProblemComposition::<()>::builder(Space::new(&[(Q, 4), (KV, 8), (DV, 4)]));
+        let scores2 = pc2.input(&[Q, KV]);
+        let values2 = pc2.input(&[KV, DV]);
+        let lse2 = pc2.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores2);
+        let probs2 = pc2.map(&[scores2, lse2], |e, [s, lse]| {
+            let diff = e.sub(s, lse);
+            e.exp(diff)
+        });
+        let out2 = pc2.contract(Semiring::SumProd, &[KV], probs2, values2);
+        pc2.outputs(&[out2, lse2]);
+        let comp2 = pc2.build().expect("valid");
         assert_eq!(OnlineSoftmaxCoupler::couple(&comp2).nodes.len(), 3);
     }
 }

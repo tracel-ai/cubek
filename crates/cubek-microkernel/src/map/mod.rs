@@ -7,5 +7,6 @@ mod plane;
 mod unit;
 
 pub use cube::cube_map_microkernel;
+pub use eval::eval_expr_f32;
 pub use plane::plane_map_microkernel;
-pub use unit::unit_map_microkernel;
+pub use unit::{MapMicrokernel, unit_map_microkernel};

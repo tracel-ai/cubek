@@ -20,6 +20,12 @@ pub enum TileBinding {
     Output(usize),
     /// Fused intermediate tile allocated in local shared memory over its static subspace `space`.
     Intermediate { space: Space, elem: ElemType },
+    /// Shared-memory staging box mirroring `outputs[index]`'s exact partitioning placement
+    /// (`output.smem_box()`), enabling walked accumulators to drain into shared memory before a
+    /// fused cube epilogue reads them.
+    OutputBox(usize),
+    /// Intermediate fused inside a streamed/walked microkernel (zero shared memory allocated).
+    Virtual,
 }
 
 /// Minimal compile-time plan shared across scope blueprints: tile bindings and microkernel tree.

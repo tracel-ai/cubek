@@ -6,6 +6,7 @@ mod launch_common;
 mod plane;
 mod preparer;
 mod unit;
+mod walked;
 
 pub use cube::{CubeRoutine, cube_kernel};
 pub use plane::{PlaneRoutine, plane_kernel};

@@ -3,8 +3,7 @@
 
 use cubecl::ir::ElemType;
 use cubecl::tile::{Dimension, Space};
-use cubek_compose::ProblemComposition;
-use cubek_std::expr::ExprTree;
+use cubek_compose::{ProblemComposition, ProblemFormats};
 use serde::{Deserialize, Serialize};
 
 use crate::components::ConvolutionOperation;
@@ -167,32 +166,37 @@ pub struct TiledConvProblem {
 }
 
 impl TiledConvProblem {
-    /// Build a [`ProblemComposition<ConvTransform>`] executing the convolution and optionally
-    /// fusing per-channel bias addition in the same kernel launch.
+    /// Build a pure-math [`ProblemComposition<ConvTransform>`] executing the convolution and
+    /// optionally fusing per-channel bias addition in the same kernel launch.
     pub fn composition(&self) -> ProblemComposition<ConvTransform> {
         let (out_rows, out_cols) = self.transform.out_rows_cols();
         let (in0_len, in1_len) = self.transform.input_lens();
-        let mut g = ProblemComposition::builder(Space::new(&[
+        let mut pc = ProblemComposition::builder(Space::new(&[
             (OUT_0, out_rows),
             (OUT_1, out_cols),
             (IN_0, in0_len),
             (IN_1, in1_len),
         ]));
-        let lhs = g.input(&[IN_0], self.lhs_elem);
-        let rhs = g.input(&[IN_1], self.rhs_elem);
-        let conv_out = g.extension(
-            &[lhs, rhs],
-            &[(&[OUT_0, OUT_1], self.out_elem)],
-            self.transform,
-        )[0];
+        let lhs = pc.input(&[IN_0]);
+        let rhs = pc.input(&[IN_1]);
+        let conv_out = pc.extension(&[lhs, rhs], &[&[OUT_0, OUT_1]], self.transform)[0];
 
         if self.has_bias {
-            let bias = g.input(&[OUT_1], self.out_elem);
-            let biased = g.map(&[conv_out, bias], ExprTree::add(), &[OUT_0, OUT_1], self.out_elem);
-            g.output(biased);
+            let bias = pc.input(&[OUT_1]);
+            let biased = pc.map(&[conv_out, bias], |e, [c, b]| e.add(c, b));
+            pc.output(biased);
         } else {
-            g.output(conv_out);
+            pc.output(conv_out);
         }
-        g.build().expect("valid tiled convolution composition")
+        pc.build().expect("valid tiled convolution composition")
+    }
+
+    /// Binding-time element formats corresponding to [`Self::composition`].
+    pub fn formats(&self) -> ProblemFormats {
+        let mut inputs = vec![self.lhs_elem, self.rhs_elem];
+        if self.has_bias {
+            inputs.push(self.out_elem);
+        }
+        ProblemFormats::new(inputs, vec![self.out_elem])
     }
 }

@@ -1,8 +1,8 @@
 //! Attention scoring options ([`AttentionScoring`], [`AttentionMask`]) lowered into
-//! [`ExprTree`]s over the shared attention [`Space`](cubecl::tile::Space).
+//! [`ExprTree`]s via [`ExprBuilder`] over the shared attention [`Space`](cubecl::tile::Space).
 
 use cubecl::tile::Dimension;
-use cubek_std::expr::{BinaryOp, ExprId, ExprInput, ExprNode, ExprTree, UnaryOp};
+use cubek_std::expr::{ExprBuilder, ExprId, ExprTree};
 
 /// Visibility mask applied to query-key attention scores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -52,183 +52,58 @@ impl AttentionScoring {
         self
     }
 
-    /// Build the [`ExprTree`] transforming raw dot-product scores `input[0]` into masked, scaled
-    /// logits over `(q_dim, kv_dim)`.
-    pub fn score_expr(&self, q_dim: Dimension, kv_dim: Dimension) -> ExprTree {
-        let mut nodes = vec![
-            ExprNode::Input(ExprInput(0)),
-            ExprNode::ConstantBits(self.scale.to_bits()),
-            ExprNode::Binary {
-                op: BinaryOp::Mul,
-                lhs: ExprId(0),
-                rhs: ExprId(1),
-            },
-        ];
-        let mut cur = ExprId(2);
+    /// Append scaling, optional softcap, and visibility masking onto `raw_score` inside `e`.
+    pub fn apply(
+        &self,
+        e: &mut ExprBuilder,
+        raw_score: ExprId,
+        q_dim: Dimension,
+        kv_dim: Dimension,
+    ) -> ExprId {
+        let scale = e.constant(self.scale);
+        let mut cur = e.mul(raw_score, scale);
 
         if let Some(cap) = self.softcap {
-            let cap_id = push(&mut nodes, ExprNode::ConstantBits(cap.to_bits()));
-            let inv_cap = push(&mut nodes, ExprNode::ConstantBits((1.0 / cap).to_bits()));
-            let div = push(
-                &mut nodes,
-                ExprNode::Binary {
-                    op: BinaryOp::Mul,
-                    lhs: cur,
-                    rhs: inv_cap,
-                },
-            );
-            let t = push(
-                &mut nodes,
-                ExprNode::Unary {
-                    op: UnaryOp::Tanh,
-                    operand: div,
-                },
-            );
-            cur = push(
-                &mut nodes,
-                ExprNode::Binary {
-                    op: BinaryOp::Mul,
-                    lhs: t,
-                    rhs: cap_id,
-                },
-            );
+            let inv_cap = e.constant(1.0 / cap);
+            let scaled = e.mul(cur, inv_cap);
+            let t = e.tanh(scaled);
+            let cap_c = e.constant(cap);
+            cur = e.mul(t, cap_c);
         }
 
         match self.mask {
-            AttentionMask::Full => {}
+            AttentionMask::Full => cur,
             AttentionMask::Causal { offset } => {
-                let q = push(&mut nodes, ExprNode::Coord(q_dim));
-                let kv = push(&mut nodes, ExprNode::Coord(kv_dim));
-                let off = push(&mut nodes, ExprNode::ConstantBits((offset as f32).to_bits()));
-                let limit = push(
-                    &mut nodes,
-                    ExprNode::Binary {
-                        op: BinaryOp::Add,
-                        lhs: q,
-                        rhs: off,
-                    },
-                );
-                let visible = push(
-                    &mut nodes,
-                    ExprNode::Binary {
-                        op: BinaryOp::Le,
-                        lhs: kv,
-                        rhs: limit,
-                    },
-                );
-                let neg_inf = push(
-                    &mut nodes,
-                    ExprNode::ConstantBits(f32::NEG_INFINITY.to_bits()),
-                );
-                cur = push(
-                    &mut nodes,
-                    ExprNode::Select {
-                        cond: visible,
-                        then_val: cur,
-                        else_val: neg_inf,
-                    },
-                );
+                let q = e.coord(q_dim);
+                let kv = e.coord(kv_dim);
+                let off = e.constant(offset as f32);
+                let limit = e.add(q, off);
+                let visible = e.le(kv, limit);
+                let neg_inf = e.constant(f32::NEG_INFINITY);
+                e.select(visible, cur, neg_inf)
             }
             AttentionMask::SlidingWindow { window, offset } => {
-                let q = push(&mut nodes, ExprNode::Coord(q_dim));
-                let kv = push(&mut nodes, ExprNode::Coord(kv_dim));
-                let off = push(&mut nodes, ExprNode::ConstantBits((offset as f32).to_bits()));
-                let win = push(&mut nodes, ExprNode::ConstantBits((window as f32).to_bits()));
-                let hi = push(
-                    &mut nodes,
-                    ExprNode::Binary {
-                        op: BinaryOp::Add,
-                        lhs: q,
-                        rhs: off,
-                    },
-                );
-                let lo = push(
-                    &mut nodes,
-                    ExprNode::Binary {
-                        op: BinaryOp::Sub,
-                        lhs: hi,
-                        rhs: win,
-                    },
-                );
-                let le_hi = push(
-                    &mut nodes,
-                    ExprNode::Binary {
-                        op: BinaryOp::Le,
-                        lhs: kv,
-                        rhs: hi,
-                    },
-                );
-                let gt_lo = push(
-                    &mut nodes,
-                    ExprNode::Binary {
-                        op: BinaryOp::Gt,
-                        lhs: kv,
-                        rhs: lo,
-                    },
-                );
-                let visible = push(
-                    &mut nodes,
-                    ExprNode::Binary {
-                        op: BinaryOp::Mul,
-                        lhs: le_hi,
-                        rhs: gt_lo,
-                    },
-                );
-                let neg_inf = push(
-                    &mut nodes,
-                    ExprNode::ConstantBits(f32::NEG_INFINITY.to_bits()),
-                );
-                cur = push(
-                    &mut nodes,
-                    ExprNode::Select {
-                        cond: visible,
-                        then_val: cur,
-                        else_val: neg_inf,
-                    },
-                );
+                let q = e.coord(q_dim);
+                let kv = e.coord(kv_dim);
+                let off = e.constant(offset as f32);
+                let win = e.constant(window as f32);
+                let hi = e.add(q, off);
+                let lo = e.sub(hi, win);
+                let le_hi = e.le(kv, hi);
+                let gt_lo = e.gt(kv, lo);
+                let visible = e.mul(le_hi, gt_lo);
+                let neg_inf = e.constant(f32::NEG_INFINITY);
+                e.select(visible, cur, neg_inf)
             }
         }
-
-        ExprTree { nodes, root: cur }
     }
-}
 
-/// Build the softmax probability map `exp(scores - lse)` (0 where `scores == -inf`).
-pub(crate) fn softmax_prob_expr() -> ExprTree {
-    // input[0] = scores, input[1] = lse
-    let nodes = vec![
-        ExprNode::Input(ExprInput(0)),                         // 0: s
-        ExprNode::Input(ExprInput(1)),                         // 1: lse
-        ExprNode::ConstantBits(f32::NEG_INFINITY.to_bits()),   // 2: -inf
-        ExprNode::Binary {
-            op: BinaryOp::Gt,
-            lhs: ExprId(0),
-            rhs: ExprId(2),
-        },                                                     // 3: s > -inf
-        ExprNode::Binary {
-            op: BinaryOp::Sub,
-            lhs: ExprId(0),
-            rhs: ExprId(1),
-        },                                                     // 4: s - lse
-        ExprNode::Unary {
-            op: UnaryOp::Exp,
-            operand: ExprId(4),
-        },                                                     // 5: exp(s - lse)
-        ExprNode::ConstantBits(0.0f32.to_bits()),              // 6: 0.0
-        ExprNode::Select {
-            cond: ExprId(3),
-            then_val: ExprId(5),
-            else_val: ExprId(6),
-        },                                                     // 7: prob
-    ];
-    ExprTree {
-        nodes,
-        root: ExprId(7),
+    /// Build a standalone [`ExprTree`] transforming raw dot-product scores `input[0]` into masked,
+    /// scaled logits over `(q_dim, kv_dim)`.
+    pub fn score_expr(&self, q_dim: Dimension, kv_dim: Dimension) -> ExprTree {
+        let mut e = ExprTree::builder();
+        let raw = e.input(0);
+        let root = self.apply(&mut e, raw, q_dim, kv_dim);
+        e.finish(root)
     }
-}
-
-fn push(nodes: &mut Vec<ExprNode>, node: ExprNode) -> ExprId {
-    let id = ExprId(nodes.len() as u16);
-    nodes.push(node);
-    id
 }

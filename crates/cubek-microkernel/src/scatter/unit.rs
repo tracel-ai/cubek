@@ -28,6 +28,35 @@ fn scatter_one<OutElem: Numeric, OutW: Size>(
     }
 }
 
+/// Compile-time facade for unit-scope indexed push-combine scatter microkernels.
+#[derive(CubeType, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnitScatterMicrokernel {
+    #[cube(comptime)]
+    pub monoid: Monoid,
+}
+
+impl UnitScatterMicrokernel {
+    /// Construct a [`UnitScatterMicrokernel`] facade.
+    pub fn new(monoid: Monoid) -> Self {
+        Self { monoid }
+    }
+}
+
+#[cube]
+impl UnitScatterMicrokernel {
+    /// Construct a device-side facade handle from comptime configuration `config`.
+    pub fn from_comptime(#[comptime] config: UnitScatterMicrokernel) -> Self {
+        UnitScatterMicrokernel {
+            monoid: comptime!(config.monoid),
+        }
+    }
+
+    /// Execute the scatter-combine on `input` and `index` into `out`.
+    pub fn run(&self, input: &Tile, index: &Tile, out: &mut Tile) {
+        unit_scatter_microkernel(input, index, out, comptime!(self.monoid));
+    }
+}
+
 /// Scatter each element of `input` into `out` at the flat index given by `index`, combining
 /// collisions under `monoid` from one unit.
 ///

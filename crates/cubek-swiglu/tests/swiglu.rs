@@ -260,7 +260,10 @@ fn full_three_projection_swiglu_ffn_matches_reference_for_both_1_launch_and_2_la
     .expect("reference eval succeeds");
 
     let op = ComposedOp::<()>::new(comp).expect("valid full FFN composition");
-    let candidates = op.candidates(&hw, &Strategy::Heuristic).expect("candidates prepared");
+    let formats = cubek_compose::ProblemFormats::uniform(4, 1, F32);
+    let candidates = op
+        .candidates(&hw, &formats, &Strategy::Heuristic)
+        .expect("candidates prepared");
 
     let x = upload_f32(&client, &[m, k], &x_data);
     let wg = upload_f32(&client, &[k, hidden], &wg_data);

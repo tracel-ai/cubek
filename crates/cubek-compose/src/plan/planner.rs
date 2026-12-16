@@ -7,7 +7,7 @@ use cubek_std::workspace::WorkspaceSpec;
 
 use crate::plan::{
     CutEnumerator, FusionCut, LaunchBlueprint, PlanSettings, PreparedLaunch, PreparedPlan,
-    RoutineSettings,
+    ProblemFormats, RoutineSettings,
 };
 use crate::problem::ProblemComposition;
 use crate::routines::{CubeRoutine, PlaneRoutine, UnitRoutine};
@@ -27,14 +27,15 @@ impl Planner {
     pub fn plan_candidates<E: Clone + PartialEq>(
         hw: &Hardware,
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         value_alignment_ceilings: Option<&[usize]>,
     ) -> Result<Vec<PreparedPlan<E>>, Decline> {
-        let cuts = CutEnumerator::enumerate(problem);
-        let demand = problem.demand();
+        let cuts = CutEnumerator::enumerate(problem, formats);
+        let demand = problem.demand(formats);
         let mut plans = Vec::new();
 
         for cut in &cuts {
-            collect_cut_plans(hw, cut, demand, value_alignment_ceilings, &mut plans);
+            collect_cut_plans(hw, problem, formats, cut, demand, value_alignment_ceilings, &mut plans);
         }
 
         if plans.is_empty() {
@@ -54,10 +55,11 @@ impl Planner {
     pub fn prepare_configured<E: Clone>(
         hw: &Hardware,
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         settings: &PlanSettings,
         value_alignment_ceilings: Option<&[usize]>,
     ) -> Result<PreparedPlan<E>, Decline> {
-        let cut = CutEnumerator::resolve(problem, settings.cut).ok_or(Decline::Unserved {
+        let cut = CutEnumerator::resolve(problem, formats, settings.cut).ok_or(Decline::Unserved {
             why: "configured cut is not legal for this composition",
         })?;
         if cut.launches.len() != settings.launches.len() {
@@ -74,9 +76,10 @@ impl Planner {
             .zip(&cut.value_maps)
             .zip(&settings.launches)
         {
+            let stage_formats = formats.project_for_stage(problem, stage, value_map);
             let stage_align = map_stage_alignments(value_alignment_ceilings, value_map);
             let prepared =
-                prepare_stage(hw, stage, routine_settings, stage_align.as_deref())?;
+                prepare_stage(hw, stage, &stage_formats, routine_settings, stage_align.as_deref())?;
             workspace = merge_workspace(workspace, prepared.workspace);
             launches.push(prepared);
         }
@@ -85,13 +88,15 @@ impl Planner {
             settings: settings.clone(),
             launches,
             workspace,
-            demand: problem.demand(),
+            demand: problem.demand(formats),
         })
     }
 }
 
 fn collect_cut_plans<E: Clone>(
     hw: &Hardware,
+    parent: &ProblemComposition<E>,
+    parent_formats: &ProblemFormats,
     cut: &FusionCut<E>,
     demand: cubecl::tune::Work,
     value_alignment_ceilings: Option<&[usize]>,
@@ -102,8 +107,9 @@ fn collect_cut_plans<E: Clone>(
         .iter()
         .zip(&cut.value_maps)
         .map(|(stage, value_map)| {
+            let stage_formats = parent_formats.project_for_stage(parent, stage, value_map);
             let stage_align = map_stage_alignments(value_alignment_ceilings, value_map);
-            plan_stage(hw, stage, stage_align.as_deref())
+            plan_stage(hw, stage, &stage_formats, stage_align.as_deref())
         })
         .collect();
     if stage_candidates.iter().any(Vec::is_empty) {
@@ -182,21 +188,22 @@ fn push_stage_combination<E: Clone>(
 fn plan_stage<E: Clone>(
     hw: &Hardware,
     stage: &ProblemComposition<E>,
+    formats: &ProblemFormats,
     alignments: Option<&[usize]>,
 ) -> Vec<PreparedLaunch<E>> {
     let mut launches = Vec::new();
     for settings in UnitRoutine::settings_for(stage) {
-        if let Ok(prepared) = UnitRoutine::prepare(hw, stage, &settings, alignments) {
+        if let Ok(prepared) = UnitRoutine::prepare(hw, stage, formats, &settings, alignments) {
             launches.push(prepared);
         }
     }
     for settings in PlaneRoutine::settings_for(hw, stage) {
-        if let Ok(prepared) = PlaneRoutine::prepare(hw, stage, &settings, alignments) {
+        if let Ok(prepared) = PlaneRoutine::prepare(hw, stage, formats, &settings, alignments) {
             launches.push(prepared);
         }
     }
     for settings in CubeRoutine::settings_for(hw, stage) {
-        if let Ok(prepared) = CubeRoutine::prepare(hw, stage, &settings, alignments) {
+        if let Ok(prepared) = CubeRoutine::prepare(hw, stage, formats, &settings, alignments) {
             launches.push(prepared);
         }
     }
@@ -206,13 +213,14 @@ fn plan_stage<E: Clone>(
 fn prepare_stage<E: Clone>(
     hw: &Hardware,
     stage: &ProblemComposition<E>,
+    formats: &ProblemFormats,
     settings: &RoutineSettings,
     alignments: Option<&[usize]>,
 ) -> Result<PreparedLaunch<E>, Decline> {
     match settings {
-        RoutineSettings::Unit(s) => UnitRoutine::prepare(hw, stage, s, alignments),
-        RoutineSettings::Plane(s) => PlaneRoutine::prepare(hw, stage, s, alignments),
-        RoutineSettings::Cube(s) => CubeRoutine::prepare(hw, stage, s, alignments),
+        RoutineSettings::Unit(s) => UnitRoutine::prepare(hw, stage, formats, s, alignments),
+        RoutineSettings::Plane(s) => PlaneRoutine::prepare(hw, stage, formats, s, alignments),
+        RoutineSettings::Cube(s) => CubeRoutine::prepare(hw, stage, formats, s, alignments),
     }
 }
 
@@ -294,15 +302,16 @@ mod tests {
         let n = Dimension(1);
         let k = Dimension(2);
         let f32_ty = ElemType::Float(FloatKind::F32);
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(m, 64), (n, 64), (k, 32)]));
-        let a = b.input(&[m, k], f32_ty);
-        let w = b.input(&[k, n], f32_ty);
-        let out = b.contract(Semiring::SumProd, &[k], a, w, &[m, n], f32_ty);
-        b.output(out);
-        let comp = b.build().expect("valid");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(m, 64), (n, 64), (k, 32)]));
+        let a = pc.input(&[m, k]);
+        let w = pc.input(&[k, n]);
+        let out = pc.contract(Semiring::SumProd, &[k], a, w);
+        pc.output(out);
+        let comp = pc.build().expect("valid");
+        let formats = ProblemFormats::uniform(2, 1, f32_ty);
 
         for hw in [devices::h100(), devices::m2_pro()] {
-            let plans = Planner::plan_candidates(&hw, &comp, None).expect("plans");
+            let plans = Planner::plan_candidates(&hw, &comp, &formats, None).expect("plans");
             assert!(
                 !matches!(plans[0].launches[0].blueprint, LaunchBlueprint::Unit(_)),
                 "top candidate on GPU hardware should use Plane or Cube, not 1-unit floor"
@@ -314,7 +323,7 @@ mod tests {
         }
 
         let featureless = devices::lacking_every_feature(devices::h100());
-        let floor = Planner::plan_candidates(&featureless, &comp, None).expect("floor");
+        let floor = Planner::plan_candidates(&featureless, &comp, &formats, None).expect("floor");
         assert!(is_unit_floor_plan(&floor[0]));
     }
 }

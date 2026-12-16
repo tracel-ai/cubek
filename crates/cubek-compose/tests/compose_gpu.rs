@@ -1,5 +1,6 @@
 //! End-to-end GPU execution tests verifying `cubek-compose` against the canonical `f64`
-//! [`CompositionReference`] at non-power-of-two shapes and non-contiguous layouts.
+//! [`CompositionReference`] at non-power-of-two shapes, large `KV`-streaming FlashAttention,
+//! decode RMSNorm, hardware MMA GEMM, and non-contiguous layouts.
 
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
@@ -7,10 +8,10 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Monoid, Semiring, Space};
 use cubek_compose::{
     ComposedOp, ComposedSink, CompositionReference, GraphInputs, HostTensor, ProblemComposition,
-    Relayout, Strategy, ValueId,
+    ProblemFormats, Relayout, Strategy, ValueId,
 };
 use cubek_std::Hardware;
-use cubek_std::expr::ExprTree;
+use cubek_std::expr::ReductionAlgebra;
 use cubek_std::scope::Scope;
 use cubek_std::tensor::PlainTensor;
 
@@ -68,30 +69,26 @@ fn assert_close(actual: &[f32], expected: &[f64], atol: f64, rtol: f64, label: &
     }
 }
 
-fn swiglu_paired_expr(role: Dimension) -> ExprTree {
-    let mut e = ExprTree::builder();
-    let gate = e.restrict(0, role, 0);
-    let up = e.restrict(0, role, 1);
-    let s = e.silu(gate);
-    let out = e.mul(s, up);
-    e.finish(out)
-}
-
 fn matmul_problem(m: usize, k: usize, n: usize) -> ProblemComposition {
-    let mut g = ProblemComposition::builder(Space::new(&[(M, m), (K, k), (N, n)]));
-    let lhs = g.input(&[M, K], F32);
-    let rhs = g.input(&[K, N], F32);
-    let out = g.contract(Semiring::SumProd, &[K], lhs, rhs, &[M, N], F32);
-    g.output(out);
-    g.build().expect("valid matmul")
+    let mut pc = ProblemComposition::builder(Space::new(&[(M, m), (K, k), (N, n)]));
+    let lhs = pc.input(&[M, K]);
+    let rhs = pc.input(&[K, N]);
+    let out = pc.contract(Semiring::SumProd, &[K], lhs, rhs);
+    pc.output(out);
+    pc.build().expect("valid matmul")
 }
 
 fn swiglu_paired_problem(rows: usize, d: usize) -> ProblemComposition {
-    let mut g = ProblemComposition::builder(Space::new(&[(M, rows), (H, 2), (N, d)]));
-    let both = g.input(&[M, H, N], F32);
-    let out = g.map(&[both], swiglu_paired_expr(H), &[M, N], F32);
-    g.output(out);
-    g.build().expect("valid swiglu")
+    let mut pc = ProblemComposition::builder(Space::new(&[(M, rows), (H, 2), (N, d)]));
+    let both = pc.input(&[M, H, N]);
+    let out = pc.map(&[both], |e, [_]| {
+        let gate = e.restrict(0, H, 0);
+        let up = e.restrict(0, H, 1);
+        let s = e.silu(gate);
+        e.mul(s, up)
+    });
+    pc.output(out);
+    pc.build().expect("valid swiglu")
 }
 
 #[test]
@@ -111,7 +108,6 @@ fn gpu_relayout_matches_reference_for_contiguous_and_transposed_inputs() {
     let expected: Vec<f64> = data.iter().map(|&v| f64::from(v)).collect();
     assert_close(&download_f32(&client, &handle), &expected, 1e-6, 1e-6, "relayout");
 
-    // Transposed [23, 17] view with strides [1, 23] must resolve to width 1 without breaking.
     let transposed_meta =
         cubecl::zspace::metadata::Metadata::new(vec![shape[1], shape[0]], vec![1, shape[1]]);
     let src_t = src.viewed(transposed_meta);
@@ -181,7 +177,7 @@ fn gpu_swiglu_paired_matches_reference_at_non_pow2_shape() {
 fn gpu_matmul_matches_reference_across_unit_plane_and_cube_routines() {
     let client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
-    let (m, k, n) = (17usize, 23usize, 19usize);
+    let (m, k, n) = (37usize, 53usize, 41usize);
     let problem = matmul_problem(m, k, n);
 
     let lhs_data = deterministic_f32(m * k, 33);
@@ -202,8 +198,9 @@ fn gpu_matmul_matches_reference_across_unit_plane_and_cube_routines() {
         CompositionReference::eval(&problem, &ref_inputs, &[]).expect("reference eval succeeds");
 
     let op = ComposedOp::<()>::new(problem).expect("valid Matmul composition");
+    let formats = ProblemFormats::uniform(2, 1, F32);
     let candidates = op
-        .candidates(&hw, &Strategy::Heuristic)
+        .candidates(&hw, &formats, &Strategy::Heuristic)
         .expect("candidates prepared");
 
     let lhs = upload_f32(&client, &[m, k], &lhs_data);
@@ -235,6 +232,191 @@ fn gpu_matmul_matches_reference_across_unit_plane_and_cube_routines() {
         }
     }
     assert!(tested_scopes.contains(&Scope::Unit), "UnitRoutine must execute");
+    assert!(tested_scopes.contains(&Scope::Plane), "PlaneRoutine walked GEMV must execute");
+    assert!(tested_scopes.contains(&Scope::Cube), "CubeRoutine staged GEMM must execute");
+}
+
+#[test]
+fn gpu_streamed_flash_attention_runs_single_launch_at_seq_1024() {
+    const B: Dimension = Dimension(0);
+    const H_KV: Dimension = Dimension(1);
+    const Q: Dimension = Dimension(2);
+    const KV: Dimension = Dimension(3);
+    const D: Dimension = Dimension(4);
+    const DV: Dimension = Dimension(5);
+
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let (batch, heads, q_len, kv_len, d, dv) = (1usize, 2usize, 19usize, 1024usize, 64usize, 64usize);
+    let scale = 1.0f32 / (d as f32).sqrt();
+    let offset = (kv_len - q_len) as f32;
+
+    let mut pc = ProblemComposition::builder(Space::new(&[
+        (B, batch),
+        (H_KV, heads),
+        (Q, q_len),
+        (KV, kv_len),
+        (D, d),
+        (DV, dv),
+    ]));
+    let q = pc.input(&[B, H_KV, Q, D]);
+    let k = pc.input(&[B, H_KV, KV, D]);
+    let v = pc.input(&[B, H_KV, KV, DV]);
+    let scale_s = pc.scalar();
+
+    let raw = pc.contract(Semiring::SumProd, &[D], q, k);
+    let scores = pc.map(&[raw], |e, [s]| {
+        let sc = e.scalar(scale_s);
+        let scaled = e.mul(s, sc);
+        let q_c = e.coord(Q);
+        let kv_c = e.coord(KV);
+        let off = e.constant(offset);
+        let lim = e.add(q_c, off);
+        let vis = e.le(kv_c, lim);
+        let neg_inf = e.constant(f32::NEG_INFINITY);
+        e.select(vis, scaled, neg_inf)
+    });
+    let lse = pc.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores);
+    let probs = pc.map(&[scores, lse], |e, [s, lse]| {
+        let neg_inf = e.constant(f32::NEG_INFINITY);
+        let active = e.gt(s, neg_inf);
+        let diff = e.sub(s, lse);
+        let p = e.exp(diff);
+        let zero = e.constant(0.0);
+        e.select(active, p, zero)
+    });
+    let out = pc.contract(Semiring::SumProd, &[KV], probs, v);
+    pc.output(out);
+    let problem = pc.build().expect("valid FlashAttention composition");
+
+    let op = ComposedOp::<()>::new(problem.clone()).expect("valid op");
+    let formats = ProblemFormats::uniform(3, 1, F32);
+    let plans = op
+        .plans(&hw, &formats, &Strategy::Heuristic)
+        .expect("plans prepared");
+    assert_eq!(
+        plans[0].launches.len(),
+        1,
+        "seq=1024 FlashAttention top plan must be a single KV-streaming launch (zero [Q, KV] global scratch)"
+    );
+    assert_eq!(plans[0].workspace.scratch_bytes, 0);
+
+    let q_data = deterministic_f32(batch * heads * q_len * d, 71);
+    let k_data = deterministic_f32(batch * heads * kv_len * d, 72);
+    let v_data = deterministic_f32(batch * heads * kv_len * dv, 73);
+    let ref_outs = CompositionReference::eval(
+        &problem,
+        &[
+            HostTensor::from_data(
+                vec![B, H_KV, Q, D],
+                vec![batch, heads, q_len, d],
+                q_data.iter().map(|&x| f64::from(x)).collect(),
+            ),
+            HostTensor::from_data(
+                vec![B, H_KV, KV, D],
+                vec![batch, heads, kv_len, d],
+                k_data.iter().map(|&x| f64::from(x)).collect(),
+            ),
+            HostTensor::from_data(
+                vec![B, H_KV, KV, DV],
+                vec![batch, heads, kv_len, dv],
+                v_data.iter().map(|&x| f64::from(x)).collect(),
+            ),
+        ],
+        &[f64::from(scale)],
+    )
+    .expect("reference eval");
+
+    let q_gpu = upload_f32(&client, &[batch, heads, q_len, d], &q_data);
+    let k_gpu = upload_f32(&client, &[batch, heads, kv_len, d], &k_data);
+    let v_gpu = upload_f32(&client, &[batch, heads, kv_len, dv], &v_data);
+    let (out_handle, out_gpu) =
+        PlainTensor::empty_contiguous(&client, vec![batch, heads, q_len, dv].into(), F32);
+
+    op.launch(
+        &client,
+        &hw,
+        &Strategy::Heuristic,
+        &GraphInputs::new(vec![q_gpu, k_gpu, v_gpu], vec![out_gpu]).with_scalars(vec![scale]),
+    )
+    .expect("FlashAttention seq=1024 launch succeeds");
+
+    assert_close(
+        &download_f32(&client, &out_handle),
+        &ref_outs[0].data,
+        1e-3,
+        1e-3,
+        "streamed_flash_attention_1024",
+    );
+}
+
+#[test]
+fn gpu_decode_rms_norm_single_row_4096_matches_reference() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let (rows, dim) = (1usize, 4096usize);
+    let eps = 1e-5f32;
+    let inv_d = 1.0f32 / (dim as f32);
+
+    let mut pc = ProblemComposition::builder(Space::new(&[(M, rows), (K, dim)]));
+    let x = pc.input(&[M, K]);
+    let w = pc.input(&[K]);
+    let s_inv_d = pc.scalar();
+    let s_eps = pc.scalar();
+    let sq = pc.map(&[x], |e, [x]| e.mul(x, x));
+    let sum_sq = pc.reduce(Monoid::Sum, &[K], sq);
+    let out = pc.map(&[x, sum_sq, w], |e, [x, sum_sq, w]| {
+        let inv_d = e.scalar(s_inv_d);
+        let eps = e.scalar(s_eps);
+        let mean_sq = e.mul(sum_sq, inv_d);
+        let denom = e.add(mean_sq, eps);
+        let inv_rms = e.rsqrt(denom);
+        let scaled = e.mul(x, inv_rms);
+        e.mul(scaled, w)
+    });
+    pc.output(out);
+    let problem = pc.build().expect("valid RMSNorm");
+
+    let x_data = deterministic_f32(rows * dim, 81);
+    let w_data = deterministic_f32(dim, 82);
+    let ref_outs = CompositionReference::eval(
+        &problem,
+        &[
+            HostTensor::from_data(
+                vec![M, K],
+                vec![rows, dim],
+                x_data.iter().map(|&v| f64::from(v)).collect(),
+            ),
+            HostTensor::from_data(
+                vec![K],
+                vec![dim],
+                w_data.iter().map(|&v| f64::from(v)).collect(),
+            ),
+        ],
+        &[f64::from(inv_d), f64::from(eps)],
+    )
+    .expect("reference eval");
+
+    let x_gpu = upload_f32(&client, &[rows, dim], &x_data);
+    let w_gpu = upload_f32(&client, &[dim], &w_data);
+    let (handle, dst) = PlainTensor::empty_contiguous(&client, vec![rows, dim].into(), F32);
+
+    let op = ComposedOp::<()>::new(problem).expect("valid RMSNorm op");
+    op.launch(
+        &client,
+        &hw,
+        &Strategy::Heuristic,
+        &GraphInputs::new(vec![x_gpu, w_gpu], vec![dst]).with_scalars(vec![inv_d, eps]),
+    )
+    .expect("RMSNorm [1, 4096] launch succeeds");
+
+    assert_close(
+        &download_f32(&client, &handle),
+        &ref_outs[0].data,
+        1e-3,
+        1e-3,
+        "decode_rms_norm_4096",
+    );
 }
 
 #[test]
@@ -243,12 +425,12 @@ fn gpu_fused_matmul_plus_swiglu_epilogue_via_composed_sink_matches_reference() {
     let hw = Hardware::from_client(&client);
     let (m, k, d) = (13usize, 19usize, 11usize);
 
-    let mut p = ProblemComposition::builder(Space::new(&[(M, m), (K, k), (H, 2), (N, d)]));
-    let x = p.input(&[M, K], F32);
-    let w = p.input(&[K, H, N], F32);
-    let gate_up = p.contract(Semiring::SumProd, &[K], x, w, &[M, H, N], F32);
-    p.output(gate_up);
-    let producer = p.build().expect("valid producer");
+    let mut pc = ProblemComposition::builder(Space::new(&[(M, m), (K, k), (H, 2), (N, d)]));
+    let x = pc.input(&[M, K]);
+    let w = pc.input(&[K, H, N]);
+    let gate_up = pc.contract(Semiring::SumProd, &[K], x, w);
+    pc.output(gate_up);
+    let producer = pc.build().expect("valid producer");
 
     let epilogue = swiglu_paired_problem(m, d);
     let sink = ComposedSink::new(epilogue, ValueId(0)).expect("valid sink");
@@ -306,11 +488,11 @@ fn gpu_prefix_scan_matches_reference_along_inner_and_outer_dims() {
     let x_data = deterministic_f32(rows * cols, 99);
 
     for scan_dim in [K, M] {
-        let mut g = ProblemComposition::builder(Space::new(&[(M, rows), (K, cols)]));
-        let x = g.input(&[M, K], F32);
-        let out = g.scan(Monoid::Sum, scan_dim, true, x, F32);
-        g.output(out);
-        let comp = g.build().expect("valid scan");
+        let mut pc = ProblemComposition::builder(Space::new(&[(M, rows), (K, cols)]));
+        let x = pc.input(&[M, K]);
+        let out = pc.scan(Monoid::Sum, scan_dim, true, x);
+        pc.output(out);
+        let comp = pc.build().expect("valid scan");
 
         let ref_inputs = vec![HostTensor::from_data(
             vec![M, K],

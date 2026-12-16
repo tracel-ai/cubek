@@ -1,12 +1,12 @@
-//! Declarative [`ProblemComposition`] builder for FlashAttention (`MHA`, `GQA`, `MQA`, causal,
-//! sliding-window, softcap, and optional `logsumexp` training output).
+//! Declarative pure-math [`ProblemComposition`] builder for FlashAttention (`MHA`, `GQA`, `MQA`,
+//! causal, sliding-window, softcap, and optional `logsumexp` training output).
 
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::{Dimension, Semiring, Space};
-use cubek_compose::ProblemComposition;
+use cubek_compose::{ProblemComposition, ProblemFormats};
 use cubek_std::expr::ReductionAlgebra;
 
-use crate::scoring::{AttentionScoring, softmax_prob_expr};
+use crate::scoring::AttentionScoring;
 
 /// Batch dimension `B`.
 pub const B: Dimension = Dimension(0);
@@ -41,15 +41,24 @@ pub struct AttentionProblem {
 }
 
 impl AttentionProblem {
-    /// Build the declarative FlashAttention [`ProblemComposition`]:
-    /// 1. `raw = Contract(SumProd, [D], Q, K)`
-    /// 2. `scores = Map(scoring.score_expr(Q, KV), raw)`
-    /// 3. `lse = Reduce(OnlineSoftmax, [KV], scores)`
-    /// 4. `probs = Map(softmax_prob_expr(), [scores, lse])`
-    /// 5. `out = Contract(SumProd, [KV], probs, V)`
+    /// Binding-time storage formats matching [`Self::composition`].
+    pub fn formats(&self) -> ProblemFormats {
+        let outputs = if self.emit_logsumexp {
+            vec![ElemType::Float(FloatKind::F32), self.elem]
+        } else {
+            vec![self.elem]
+        };
+        ProblemFormats::new(vec![self.elem, self.elem, self.elem], outputs)
+    }
+
+    /// Build the pure-math FlashAttention [`ProblemComposition`]:
+    /// 1. `raw = Q @ K^T` over `D`
+    /// 2. `scores = scale + softcap + mask(raw)`
+    /// 3. `lse = OnlineSoftmax(KV, scores)` (optional training output)
+    /// 4. `probs = select(scores > -inf, exp(scores - lse), 0)`
+    /// 5. `out = probs @ V` over `KV`
     pub fn composition(&self) -> ProblemComposition {
-        let f32_ty = ElemType::Float(FloatKind::F32);
-        let mut g = ProblemComposition::builder(Space::new(&[
+        let mut pc = ProblemComposition::builder(Space::new(&[
             (B, self.batch),
             (H_KV, self.kv_heads),
             (G, self.group_size),
@@ -58,24 +67,26 @@ impl AttentionProblem {
             (D, self.head_dim),
             (DV, self.value_dim),
         ]));
-        let q = g.input(&[B, H_KV, G, Q, D], self.elem);
-        let k = g.input(&[B, H_KV, KV, D], self.elem);
-        let v = g.input(&[B, H_KV, KV, DV], self.elem);
+        let q = pc.input(&[B, H_KV, G, Q, D]);
+        let k = pc.input(&[B, H_KV, KV, D]);
+        let v = pc.input(&[B, H_KV, KV, DV]);
 
-        let raw_scores = g.contract(Semiring::SumProd, &[D], q, k, &[B, H_KV, G, Q, KV], f32_ty);
-        let scores = g.map(
-            &[raw_scores],
-            self.scoring.score_expr(Q, KV),
-            &[B, H_KV, G, Q, KV],
-            f32_ty,
-        );
-        let lse = g.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores, f32_ty);
+        let raw_scores = pc.contract(Semiring::SumProd, &[D], q, k);
+        let scores = pc.map(&[raw_scores], |e, [s]| self.scoring.apply(e, s, Q, KV));
+        let lse = pc.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores);
         if self.emit_logsumexp {
-            g.output(lse);
+            pc.output(lse);
         }
-        let probs = g.map(&[scores, lse], softmax_prob_expr(), &[B, H_KV, G, Q, KV], f32_ty);
-        let out = g.contract(Semiring::SumProd, &[KV], probs, v, &[B, H_KV, G, Q, DV], self.elem);
-        g.output(out);
-        g.build().expect("valid attention composition")
+        let probs = pc.map(&[scores, lse], |e, [s, lse]| {
+            let neg_inf = e.constant(f32::NEG_INFINITY);
+            let active = e.gt(s, neg_inf);
+            let diff = e.sub(s, lse);
+            let prob = e.exp(diff);
+            let zero = e.constant(0.0);
+            e.select(active, prob, zero)
+        });
+        let out = pc.contract(Semiring::SumProd, &[KV], probs, v);
+        pc.output(out);
+        pc.build().expect("valid attention composition")
     }
 }

@@ -5,9 +5,9 @@ use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Space};
-use cubek_compose::{ComposedOp, GraphInputs, ProblemComposition, Strategy};
+use cubek_compose::{ComposedOp, GraphInputs, ProblemComposition, ProblemFormats, Strategy};
 use cubek_std::Hardware;
-use cubek_std::expr::{ExprTree, ReductionAlgebra};
+use cubek_std::expr::ReductionAlgebra;
 use cubek_std::tensor::PlainTensor;
 
 /// Row dimension `M`.
@@ -27,18 +27,38 @@ pub struct SymmetricRowQuantizeProblem {
 }
 
 impl SymmetricRowQuantizeProblem {
-    /// Build a 3-node [`ProblemComposition`] returning `(quantized[M, K], scale[M])`.
+    /// Build a pure-math 3-node [`ProblemComposition`] returning `(quantized[M, K], scale[M])`.
     pub fn composition(&self) -> ProblemComposition {
-        let f32_ty = ElemType::Float(FloatKind::F32);
-        let mut g = ProblemComposition::builder(Space::new(&[(M, self.rows), (K, self.cols)]));
-        let x = g.input(&[M, K], self.in_elem);
+        let mut pc = ProblemComposition::builder(Space::new(&[(M, self.rows), (K, self.cols)]));
+        let x = pc.input(&[M, K]);
 
-        let amax = g.reduce(ReductionAlgebra::MaxAbs, &[K], x, f32_ty);
-        let scale = g.map(&[amax], scale_from_amax_expr(self.q_max), &[M], f32_ty);
-        let quant = g.map(&[x, scale], quantize_clamp_expr(self.q_max), &[M, K], self.out_elem);
+        let amax = pc.reduce(ReductionAlgebra::MaxAbs, &[K], x);
+        let q_max = self.q_max;
+        let scale = pc.map(&[amax], |e, [a]| {
+            let inv_qmax = e.constant(1.0 / q_max);
+            let eps = e.constant(1e-12);
+            let scaled = e.mul(a, inv_qmax);
+            e.max(scaled, eps)
+        });
+        let quant = pc.map(&[x, scale], |e, [v, s]| {
+            let lo = e.constant(-q_max);
+            let hi = e.constant(q_max);
+            let q = e.div(v, s);
+            let r = e.round(q);
+            let clamped_lo = e.max(r, lo);
+            e.min(clamped_lo, hi)
+        });
 
-        g.outputs(&[quant, scale]);
-        g.build().expect("valid symmetric row quantize composition")
+        pc.outputs(&[quant, scale]);
+        pc.build().expect("valid symmetric row quantize composition")
+    }
+
+    /// Binding-time element formats corresponding to [`Self::composition`].
+    pub fn formats(&self) -> ProblemFormats {
+        ProblemFormats::new(
+            vec![self.in_elem],
+            vec![self.out_elem, ElemType::Float(FloatKind::F32)],
+        )
     }
 
     /// Execute dynamic symmetric per-row quantization on `client`.
@@ -77,15 +97,22 @@ pub struct SymmetricRowDequantizeProblem {
 }
 
 impl SymmetricRowDequantizeProblem {
-    /// Build a 1-node [`ProblemComposition`] dequantizing `q[M, K]` by `scale[M]`.
+    /// Build a pure-math 1-node [`ProblemComposition`] dequantizing `q[M, K]` by `scale[M]`.
     pub fn composition(&self) -> ProblemComposition {
-        let f32_ty = ElemType::Float(FloatKind::F32);
-        let mut g = ProblemComposition::builder(Space::new(&[(M, self.rows), (K, self.cols)]));
-        let q = g.input(&[M, K], self.in_elem);
-        let scale = g.input(&[M], f32_ty);
-        let out = g.map(&[q, scale], ExprTree::mul(), &[M, K], self.out_elem);
-        g.output(out);
-        g.build().expect("valid symmetric row dequantize composition")
+        let mut pc = ProblemComposition::builder(Space::new(&[(M, self.rows), (K, self.cols)]));
+        let q = pc.input(&[M, K]);
+        let scale = pc.input(&[M]);
+        let out = pc.map(&[q, scale], |e, [v, s]| e.mul(v, s));
+        pc.output(out);
+        pc.build().expect("valid symmetric row dequantize composition")
+    }
+
+    /// Binding-time element formats corresponding to [`Self::composition`].
+    pub fn formats(&self) -> ProblemFormats {
+        ProblemFormats::new(
+            vec![self.in_elem, ElemType::Float(FloatKind::F32)],
+            vec![self.out_elem],
+        )
     }
 
     /// Execute symmetric per-row dequantization on `client`.
@@ -112,29 +139,6 @@ impl SymmetricRowDequantizeProblem {
             &GraphInputs::new(vec![quant_in, scale_in], vec![out]),
         )
     }
-}
-
-fn scale_from_amax_expr(q_max: f32) -> ExprTree {
-    let mut e = ExprTree::builder();
-    let amax = e.input(0);
-    let inv_qmax = e.constant(1.0 / q_max);
-    let eps = e.constant(1e-12);
-    let scaled = e.mul(amax, inv_qmax);
-    let out = e.max(scaled, eps);
-    e.finish(out)
-}
-
-fn quantize_clamp_expr(q_max: f32) -> ExprTree {
-    let mut e = ExprTree::builder();
-    let x = e.input(0);
-    let scale = e.input(1);
-    let lo = e.constant(-q_max);
-    let hi = e.constant(q_max);
-    let q = e.div(x, scale);
-    let r = e.round(q);
-    let clamped_lo = e.max(r, lo);
-    let out = e.min(clamped_lo, hi);
-    e.finish(out)
 }
 
 #[cfg(test)]

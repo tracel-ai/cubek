@@ -13,7 +13,6 @@ use cubek_matmul::{
     MatmulProblem, MatmulStrategy, N, PlainTensor, Relayout,
 };
 use cubek_std::Hardware;
-use cubek_std::expr::ExprTree;
 use half::f16;
 
 const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -213,20 +212,17 @@ fn matmul_composed_sink_epilogue_and_shape_decline() {
 
     let base = MatmulProblem::matrix(m, k, n, F32).composition();
     let base_out = base.outputs()[0];
-    let mut e = ExprTree::builder();
-    let e0 = e.input(0);
-    let e1 = e.input(1);
-    let s = e.silu(e0);
-    let prod = e.mul(s, e1);
-    let expr = e.finish(prod);
 
     let mut eb = cubek_compose::ProblemComposition::builder(cubecl::tile::Space::new(&[
         (M, m),
         (N, n),
     ]));
-    let entry = eb.input(&[M, N], F32);
-    let extra = eb.input(&[M, N], F32);
-    let ep_out = eb.map(&[entry, extra], expr, &[M, N], F32);
+    let entry = eb.input(&[M, N]);
+    let extra = eb.input(&[M, N]);
+    let ep_out = eb.map(&[entry, extra], |e, [x, gate]| {
+        let s = e.silu(x);
+        e.mul(s, gate)
+    });
     eb.output(ep_out);
     let epilogue = eb.build().expect("valid epilogue");
 

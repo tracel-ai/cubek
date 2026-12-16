@@ -7,4 +7,4 @@ mod unit;
 
 pub use cube::cube_scan_microkernel;
 pub use plane::plane_scan_microkernel;
-pub use unit::unit_scan_microkernel;
+pub use unit::{ScanMicrokernel, unit_scan_microkernel};

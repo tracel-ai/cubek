@@ -3,11 +3,8 @@
 
 use std::collections::HashMap;
 
-use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Monoid;
-use cubek_std::expr::{BinaryOp, ExprInput, ExprNode, ExprTree, ReductionAlgebra};
-
-const F32: ElemType = ElemType::Float(FloatKind::F32);
+use cubek_std::expr::{BinaryOp, ExprInput, ExprNode, ExprTree, ReductionAlgebra, UnaryOp};
 
 use crate::problem::{ProblemComposition, ProblemNode, ValueId};
 use crate::rewrite::compact::{compact_composition, consumer_counts};
@@ -73,11 +70,34 @@ fn rewrite_one_node<E: Clone>(
             input,
             auxiliary: None,
             out,
-        } => fold_square_reduce(
+        } => fold_unary_reduce(
             problem,
             dims,
             *input,
             *out,
+            Monoid::Sum,
+            ReductionAlgebra::SumOfSquares,
+            is_square_expr,
+            uses,
+            live_maps,
+            dropped,
+            rewritten_nodes,
+            node_index_of,
+        ),
+        ProblemNode::Reduce {
+            algebra: ReductionAlgebra::Scalar(Monoid::Max),
+            dims,
+            input,
+            auxiliary: None,
+            out,
+        } => fold_unary_reduce(
+            problem,
+            dims,
+            *input,
+            *out,
+            Monoid::Max,
+            ReductionAlgebra::MaxAbs,
+            is_abs_expr,
             uses,
             live_maps,
             dropped,
@@ -139,7 +159,6 @@ fn can_inline_map_input<E>(
     let slot = ExprInput(slot_idx as u16);
     if uses[usize::from(vid.0)] != 1
         || problem.is_output(vid)
-        || problem.value(vid).elem != F32
         || consumer_expr.restricts_input(slot)
     {
         return false;
@@ -188,24 +207,27 @@ fn shift_removed_slot(index: usize, removed: usize) -> u16 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fold_square_reduce<E: Clone>(
+fn fold_unary_reduce<E: Clone>(
     problem: &ProblemComposition<E>,
     dims: &[cubecl::tile::Dimension],
     input: ValueId,
     out: ValueId,
+    original: Monoid,
+    folded: ReductionAlgebra,
+    matches_expr: fn(&ExprTree) -> bool,
     uses: &[usize],
     live_maps: &mut HashMap<ValueId, (Vec<ValueId>, ExprTree)>,
     dropped: &mut Vec<ValueId>,
     rewritten_nodes: &mut [Option<ProblemNode<E>>],
     node_index_of: &HashMap<ValueId, usize>,
 ) -> ProblemNode<E> {
-    let folded_source = find_square_source(problem, input, uses, live_maps);
+    let folded_source = find_unary_source(problem, input, matches_expr, uses, live_maps);
     match folded_source {
         Some(source) => {
             live_maps.remove(&input);
             drop_producer(input, dropped, rewritten_nodes, node_index_of);
             ProblemNode::Reduce {
-                algebra: ReductionAlgebra::SumOfSquares,
+                algebra: folded,
                 dims: dims.to_vec(),
                 input: source,
                 auxiliary: None,
@@ -213,7 +235,7 @@ fn fold_square_reduce<E: Clone>(
             }
         }
         None => ProblemNode::Reduce {
-            algebra: ReductionAlgebra::Scalar(Monoid::Sum),
+            algebra: ReductionAlgebra::Scalar(original),
             dims: dims.to_vec(),
             input,
             auxiliary: None,
@@ -222,25 +244,37 @@ fn fold_square_reduce<E: Clone>(
     }
 }
 
-fn find_square_source<E>(
+fn find_unary_source<E>(
     problem: &ProblemComposition<E>,
     input: ValueId,
+    matches_expr: fn(&ExprTree) -> bool,
     uses: &[usize],
     live_maps: &HashMap<ValueId, (Vec<ValueId>, ExprTree)>,
 ) -> Option<ValueId> {
-    if uses[usize::from(input.0)] != 1
-        || problem.is_output(input)
-        || problem.value(input).elem != F32
-    {
+    if uses[usize::from(input.0)] != 1 || problem.is_output(input) {
         return None;
     }
     let (prod_inputs, prod_expr) = live_maps.get(&input)?;
-    if prod_inputs.len() != 1 || !is_square_expr(prod_expr) {
+    if prod_inputs.len() != 1 || !matches_expr(prod_expr) {
         return None;
     }
     let src = prod_inputs[0];
-    let same_dims = problem.value(src).dimensions == problem.value(input).dimensions;
+    let same_dims = problem.value(src).same_dimensions(problem.value(input));
     same_dims.then_some(src)
+}
+
+fn is_abs_expr(expr: &ExprTree) -> bool {
+    let Some(ExprNode::Unary {
+        op: UnaryOp::Abs,
+        operand,
+    }) = expr.nodes.get(usize::from(expr.root.0))
+    else {
+        return false;
+    };
+    matches!(
+        expr.nodes.get(usize::from(operand.0)),
+        Some(ExprNode::Input(ExprInput(0)))
+    )
 }
 
 fn drop_producer<E>(
@@ -278,23 +312,21 @@ fn is_square_expr(expr: &ExprTree) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Dimension, Monoid, Space};
 
     use super::*;
 
     const R: Dimension = Dimension(0);
     const D: Dimension = Dimension(1);
-    const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     #[test]
     fn folds_square_into_sum_of_squares() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(R, 4), (D, 8)]));
-        let x = b.input(&[R, D], F32);
-        let sq = b.map(&[x], ExprTree::square(), &[R, D], F32);
-        let sum = b.reduce(Monoid::Sum, &[D], sq, F32);
-        b.output(sum);
-        let comp = b.build().expect("valid");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(R, 4), (D, 8)]));
+        let x = pc.input(&[R, D]);
+        let sq = pc.map(&[x], |e, [x]| e.mul(x, x));
+        let sum = pc.reduce(Monoid::Sum, &[D], sq);
+        pc.output(sum);
+        let comp = pc.build().expect("valid");
 
         let fused = MapFuser::fuse(&comp);
         assert_eq!(fused.nodes.len(), 1);
@@ -309,15 +341,36 @@ mod tests {
     }
 
     #[test]
+    fn folds_abs_into_max_abs() {
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(R, 4), (D, 8)]));
+        let x = pc.input(&[R, D]);
+        let abs_x = pc.map(&[x], |e, [x]| e.abs(x));
+        let max = pc.reduce(Monoid::Max, &[D], abs_x);
+        pc.output(max);
+        let comp = pc.build().expect("valid");
+
+        let fused = MapFuser::fuse(&comp);
+        assert_eq!(fused.nodes.len(), 1);
+        assert!(matches!(
+            fused.nodes[0],
+            ProblemNode::Reduce {
+                algebra: ReductionAlgebra::MaxAbs,
+                input: ValueId(0),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn three_node_add_square_reduce_keeps_add_semantics() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(R, 4), (D, 8)]));
-        let a = b.input(&[R, D], F32);
-        let c = b.input(&[R, D], F32);
-        let sum = b.map(&[a, c], ExprTree::add(), &[R, D], F32);
-        let sq = b.map(&[sum], ExprTree::square(), &[R, D], F32);
-        let total = b.reduce(Monoid::Sum, &[D], sq, F32);
-        b.output(total);
-        let comp = b.build().expect("valid");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(R, 4), (D, 8)]));
+        let a = pc.input(&[R, D]);
+        let c = pc.input(&[R, D]);
+        let sum = pc.map(&[a, c], |e, [a, c]| e.add(a, c));
+        let sq = pc.map(&[sum], |e, [s]| e.mul(s, s));
+        let total = pc.reduce(Monoid::Sum, &[D], sq);
+        pc.output(total);
+        let comp = pc.build().expect("valid");
 
         let fused = MapFuser::fuse(&comp);
         assert!(fused.validate().is_ok());

@@ -39,6 +39,26 @@ fn projected_flat_index(
     }
 }
 
+fn shares_innermost_contiguous_dim(in_space: &Space, out_space: &Space, width: usize) -> bool {
+    if in_space.rank() == 0 || out_space.rank() == 0 {
+        return false;
+    }
+    let in_inner = in_space.dimension_at(in_space.rank() - 1);
+    let out_inner = out_space.dimension_at(out_space.rank() - 1);
+    in_inner == out_inner
+        && in_space.extent(in_inner) == out_space.extent(out_inner)
+        && out_space.extent(out_inner).is_multiple_of(width)
+}
+
+fn is_constant_along_innermost_dim(in_space: &Space, out_space: &Space, width: usize) -> bool {
+    if out_space.rank() == 0 {
+        return false;
+    }
+    let out_inner = out_space.dimension_at(out_space.rank() - 1);
+    let constant_in_inner = !in_space.contains(out_inner) || in_space.extent(out_inner) <= 1;
+    constant_in_inner && out_space.extent(out_inner).is_multiple_of(width)
+}
+
 #[cube]
 fn read_line_f32<OutW: Size>(
     tile: &Tile,
@@ -52,6 +72,14 @@ fn read_line_f32<OutW: Size>(
     let out_w = OutW::value();
     if comptime!(in_space == out_space && in_w == out_w) {
         read_line_direct::<OutW>(tile, line)
+    } else if comptime!(
+        in_w == out_w && shares_innermost_contiguous_dim(&in_space, &out_space, out_w)
+    ) {
+        let in_elem = project_base_offset(line * out_w, out_space, in_space);
+        read_line_direct::<OutW>(tile, in_elem / out_w)
+    } else if comptime!(is_constant_along_innermost_dim(&in_space, &out_space, out_w)) {
+        let val = read_projected_f32(tile, line * out_w, out_space);
+        Vector::<f32, OutW>::new(val)
     } else {
         read_line_projected::<OutW>(tile, line, out_space, total_cells)
     }

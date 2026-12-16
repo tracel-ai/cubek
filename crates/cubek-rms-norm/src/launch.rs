@@ -132,7 +132,7 @@ impl RmsNormExecutor {
         }
         let comp = problem.composition().map_err(|_| RMS_NORM_SHAPE_MISMATCH)?;
         let op = ComposedOp::<()>::new(comp).map_err(|_| RMS_NORM_SHAPE_MISMATCH)?;
-        op.candidates(hw, strategy)
+        op.candidates(hw, &problem.formats(), strategy)
     }
 
     fn execute(

@@ -2,7 +2,7 @@
 
 use cubek_std::workspace::WorkspaceSpec;
 
-use crate::plan::CutChoice;
+use crate::plan::{CutChoice, ProblemFormats};
 use crate::problem::{NodeId, ProblemComposition, ProblemNode, ValueId, ValueSpec};
 
 /// One valid partition of a [`ProblemComposition`] into one or two sequential GPU launches.
@@ -27,7 +27,10 @@ pub struct CutEnumerator;
 impl CutEnumerator {
     /// Enumerate the single-launch fused cut plus valid two-launch cuts before non-initial
     /// `Contract` or `Reduce` boundaries.
-    pub fn enumerate<E: Clone>(problem: &ProblemComposition<E>) -> Vec<FusionCut<E>> {
+    pub fn enumerate<E: Clone>(
+        problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
+    ) -> Vec<FusionCut<E>> {
         let mut cuts = vec![single_launch_cut(problem)];
         if problem.nodes.len() <= 1 {
             return cuts;
@@ -36,7 +39,7 @@ impl CutEnumerator {
             if !is_cut_boundary(&problem.nodes[split]) {
                 continue;
             }
-            if let Some(cut) = split_at(problem, split) {
+            if let Some(cut) = split_at(problem, formats, split) {
                 cuts.push(cut);
             }
         }
@@ -46,11 +49,12 @@ impl CutEnumerator {
     /// Resolve a specific [`CutChoice`] on `problem`, if valid.
     pub fn resolve<E: Clone>(
         problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
         choice: CutChoice,
     ) -> Option<FusionCut<E>> {
         match choice {
             CutChoice::SingleLaunch => Some(single_launch_cut(problem)),
-            CutChoice::SplitBefore(NodeId(idx)) => split_at(problem, usize::from(idx)),
+            CutChoice::SplitBefore(NodeId(idx)) => split_at(problem, formats, usize::from(idx)),
         }
     }
 }
@@ -72,7 +76,11 @@ fn is_cut_boundary<E>(node: &ProblemNode<E>) -> bool {
     matches!(node, ProblemNode::Contract { .. } | ProblemNode::Reduce { .. })
 }
 
-fn split_at<E: Clone>(problem: &ProblemComposition<E>, split: usize) -> Option<FusionCut<E>> {
+fn split_at<E: Clone>(
+    problem: &ProblemComposition<E>,
+    formats: &ProblemFormats,
+    split: usize,
+) -> Option<FusionCut<E>> {
     if split == 0 || split >= problem.nodes.len() {
         return None;
     }
@@ -95,7 +103,7 @@ fn split_at<E: Clone>(problem: &ProblemComposition<E>, split: usize) -> Option<F
         .collect();
     let scratch_bytes: usize = scratch_values
         .iter()
-        .map(|&vid| problem.value(vid).byte_count(&problem.space))
+        .map(|&vid| problem.value(vid).byte_count(&problem.space, formats.elem_for_value(problem, vid)))
         .sum();
 
     Some(FusionCut {
@@ -204,7 +212,6 @@ fn compact_stage<E: Clone>(
 mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Dimension, Monoid, Semiring, Space};
-    use cubek_std::expr::ExprTree;
 
     use super::*;
 
@@ -215,27 +222,29 @@ mod tests {
 
     #[test]
     fn single_node_has_only_single_launch_cut() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 8), (K, 16)]));
-        let x = b.input(&[M, K], F32);
-        let out = b.reduce(Monoid::Sum, &[K], x, F32);
-        b.output(out);
-        let comp = b.build().expect("valid");
-        let cuts = CutEnumerator::enumerate(&comp);
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(M, 8), (K, 16)]));
+        let x = pc.input(&[M, K]);
+        let out = pc.reduce(Monoid::Sum, &[K], x);
+        pc.output(out);
+        let comp = pc.build().expect("valid");
+        let formats = ProblemFormats::uniform(1, 1, F32);
+        let cuts = CutEnumerator::enumerate(&comp, &formats);
         assert_eq!(cuts.len(), 1);
         assert_eq!(cuts[0].choice, CutChoice::SingleLaunch);
     }
 
     #[test]
     fn matmul_then_reduce_offers_fused_and_split_cuts() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 4), (N, 8), (K, 8)]));
-        let a = b.input(&[M, K], F32);
-        let w = b.input(&[K, N], F32);
-        let mm = b.contract(Semiring::SumProd, &[K], a, w, &[M, N], F32);
-        let sum = b.reduce(Monoid::Sum, &[N], mm, F32);
-        b.output(sum);
-        let comp = b.build().expect("valid");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(M, 4), (N, 8), (K, 8)]));
+        let a = pc.input(&[M, K]);
+        let w = pc.input(&[K, N]);
+        let mm = pc.contract(Semiring::SumProd, &[K], a, w);
+        let sum = pc.reduce(Monoid::Sum, &[N], mm);
+        pc.output(sum);
+        let comp = pc.build().expect("valid");
 
-        let cuts = CutEnumerator::enumerate(&comp);
+        let formats = ProblemFormats::uniform(2, 1, F32);
+        let cuts = CutEnumerator::enumerate(&comp, &formats);
         assert_eq!(cuts.len(), 2);
         assert_eq!(cuts[1].choice, CutChoice::SplitBefore(NodeId(1)));
         assert_eq!(cuts[1].workspace.scratch_bytes, 4 * 8 * 4);
@@ -243,14 +252,15 @@ mod tests {
 
     #[test]
     fn split_does_not_charge_scratch_for_caller_output_crossing() {
-        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 4), (K, 8)]));
-        let x = b.input(&[M, K], F32);
-        let y = b.map(&[x], ExprTree::square(), &[M, K], F32);
-        let sum = b.reduce(Monoid::Sum, &[K], y, F32);
-        b.outputs(&[y, sum]);
-        let comp = b.build().expect("valid");
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&[(M, 4), (K, 8)]));
+        let x = pc.input(&[M, K]);
+        let y = pc.map(&[x], |e, [x]| e.mul(x, x));
+        let sum = pc.reduce(Monoid::Sum, &[K], y);
+        pc.outputs(&[y, sum]);
+        let comp = pc.build().expect("valid");
 
-        let cuts = CutEnumerator::enumerate(&comp);
+        let formats = ProblemFormats::uniform(1, 2, F32);
+        let cuts = CutEnumerator::enumerate(&comp, &formats);
         assert_eq!(cuts.len(), 2);
         assert_eq!(cuts[1].workspace.scratch_bytes, 0);
     }

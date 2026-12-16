@@ -4,11 +4,13 @@
 use cubecl::prelude::*;
 use cubecl::tile::{Dimension, Monoid, Region, Semiring, Tile};
 use cubek_microkernel::contract::{
-    plane_fragment_contract_microkernel, plane_shuffle_contract_microkernel,
+    cube_staged_contract_microkernel, plane_fragment_contract_microkernel,
+    plane_shuffle_contract_microkernel, plane_shuffle_walked_contract_microkernel,
     unit_registers_contract_microkernel,
 };
 use cubek_microkernel::map::{cube_map_microkernel, plane_map_microkernel, unit_map_microkernel};
 use cubek_microkernel::reduce::{
+    CubeFlashAttentionMicrokernel, cube_flash_attention_microkernel,
     cube_online_softmax_product_microkernel, cube_reduce_microkernel,
     plane_online_softmax_product_microkernel, plane_reduce_microkernel,
     unit_online_softmax_product_microkernel, unit_reduce_microkernel,
@@ -59,7 +61,15 @@ fn dispatch_standard(#[comptime] call: StandardCall, region: &Region, tiles: &mu
             lhs,
             rhs,
             out,
-        } => dispatch_contract(tiles, variant, semiring, dims, lhs, rhs, out),
+        } => dispatch_contract(region, tiles, variant, semiring, dims, lhs, rhs, out),
+        StandardCall::StreamedAttention {
+            q,
+            k,
+            v,
+            out,
+            lse_out,
+            config,
+        } => dispatch_streamed_attention(region, tiles, q, k, v, out, lse_out, config),
         StandardCall::Map {
             scope: exec_scope,
             inputs,
@@ -91,8 +101,10 @@ fn dispatch_standard(#[comptime] call: StandardCall, region: &Region, tiles: &mu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[cube]
 fn dispatch_contract(
+    region: &Region,
     tiles: &mut TileTable,
     #[comptime] variant: ContractMicrokernelKind,
     #[comptime] semiring: Semiring,
@@ -118,6 +130,16 @@ fn dispatch_contract(
         ContractMicrokernelKind::PlaneShuffle => {
             plane_shuffle_contract_microkernel(&lhs_tile, &rhs_tile, out_tile, semiring, dims);
         }
+        ContractMicrokernelKind::PlaneShuffleWalked { multi_plane } => {
+            plane_shuffle_walked_contract_microkernel(
+                region,
+                &lhs_tile,
+                &rhs_tile,
+                out_tile,
+                semiring,
+                multi_plane,
+            );
+        }
         ContractMicrokernelKind::PlaneFragment { use_hardware_mma } => {
             plane_fragment_contract_microkernel(
                 &lhs_tile,
@@ -128,7 +150,44 @@ fn dispatch_contract(
                 use_hardware_mma,
             );
         }
+        ContractMicrokernelKind::CubeStaged(config) => {
+            cube_staged_contract_microkernel(region, &lhs_tile, &rhs_tile, out_tile, config);
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cube]
+fn dispatch_streamed_attention(
+    region: &Region,
+    tiles: &mut TileTable,
+    #[comptime] q: ValueId,
+    #[comptime] k: ValueId,
+    #[comptime] v: ValueId,
+    #[comptime] out: ValueId,
+    #[comptime] lse_out: Option<ValueId>,
+    #[comptime] config: CubeFlashAttentionMicrokernel,
+) {
+    let q_tile = tiles.tile_cloned(q);
+    let k_tile = tiles.tile_cloned(k);
+    let v_tile = tiles.tile_cloned(v);
+    let scalars = tiles.scalars().clone();
+    let mut out_tile = tiles.tile_cloned(out);
+    let mut lse_tile = if comptime!(lse_out.is_some()) {
+        tiles.tile_cloned(comptime!(lse_out.unwrap()))
+    } else {
+        out_tile.clone()
+    };
+    cube_flash_attention_microkernel(
+        region,
+        &q_tile,
+        &k_tile,
+        &v_tile,
+        &scalars,
+        &mut out_tile,
+        &mut lse_tile,
+        config,
+    );
 }
 
 #[allow(

@@ -1,16 +1,13 @@
-//! Declarative [`ProblemComposition`] builders for RMSNorm and fused Add+RMSNorm.
+//! Declarative pure-math [`ProblemComposition`] builders for RMSNorm and fused Add+RMSNorm.
 
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::ElemType;
 use cubecl::tile::{Dimension, Monoid, Space};
-use cubek_compose::{CompositionBuilder, DomainError, ProblemComposition, ValueId};
-use cubek_std::expr::{ExprTree, ScalarId};
+use cubek_compose::{CompositionBuilder, DomainError, ProblemComposition, ProblemFormats, ValueId};
 
 /// Row dimension `R` (flattened product of leading batch/token dimensions).
 pub const R: Dimension = Dimension(0);
 /// Normalized hidden width dimension `D`.
 pub const D: Dimension = Dimension(1);
-
-const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 /// Whether the scale weight `γ` is shared across all rows (`[D]`) or distinct per row (`[R, D]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,8 +36,8 @@ impl WeightRows {
 ///
 /// # Guarantees
 ///
-/// Produces shape-independent [`ProblemComposition`] graphs parameterized by runtime scalars
-/// `[1.0 / dim_count, eps]`.
+/// Produces shape-independent pure-math [`ProblemComposition`] graphs parameterized by runtime
+/// scalars `[1.0 / dim_count, eps]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RmsNormProblem {
     /// Number of rows `R`.
@@ -62,22 +59,27 @@ impl RmsNormProblem {
         [1.0 / (self.dim_count as f32), self.eps]
     }
 
-    /// Declarative RMSNorm composition:
-    /// `sq = Map(square, x)` -> `sum_sq = Reduce(Sum, [D], sq)` -> `out = x * rsqrt(sum_sq * inv_d + eps) * w`.
+    /// Binding-time storage formats matching [`Self::composition`].
+    pub fn formats(&self) -> ProblemFormats {
+        ProblemFormats::uniform(2, 1, self.elem)
+    }
+
+    /// Pure-math RMSNorm composition:
+    /// `sq = x * x` -> `sum_sq = sum_D(sq)` -> `out = x * rsqrt(sum_sq * inv_d + eps) * w`.
     ///
     /// # Errors
     ///
     /// Returns [`DomainError`] if `row_count == 0` or `dim_count == 0`.
     pub fn composition(&self) -> Result<ProblemComposition, DomainError> {
-        let mut g = ProblemComposition::builder(Space::new(&[
+        let mut pc = ProblemComposition::builder(Space::new(&[
             (R, self.row_count),
             (D, self.dim_count),
         ]));
-        let x = g.input(&[R, D], self.elem);
-        let w = g.input(self.weight.dims(), self.elem);
-        let out = append_rms_norm(&mut g, x, w, self.elem);
-        g.output(out);
-        g.build()
+        let x = pc.input(&[R, D]);
+        let w = pc.input(self.weight.dims());
+        let out = append_rms_norm(&mut pc, x, w);
+        pc.output(out);
+        pc.build()
     }
 
     /// Fused residual add + RMSNorm composition returning `[sum, norm]`.
@@ -86,52 +88,41 @@ impl RmsNormProblem {
     ///
     /// Returns [`DomainError`] if `row_count == 0` or `dim_count == 0`.
     pub fn add_rms_norm_composition(&self) -> Result<ProblemComposition, DomainError> {
-        let mut g = ProblemComposition::builder(Space::new(&[
+        let mut pc = ProblemComposition::builder(Space::new(&[
             (R, self.row_count),
             (D, self.dim_count),
         ]));
-        let residual = g.input(&[R, D], self.elem);
-        let x = g.input(&[R, D], self.elem);
-        let w = g.input(self.weight.dims(), self.elem);
+        let residual = pc.input(&[R, D]);
+        let x = pc.input(&[R, D]);
+        let w = pc.input(self.weight.dims());
 
-        let sum = g.map(&[residual, x], ExprTree::add(), &[R, D], self.elem);
-        let norm = append_rms_norm(&mut g, sum, w, self.elem);
-        g.outputs(&[sum, norm]);
-        g.build()
+        let sum = pc.map(&[residual, x], |e, [r, x]| e.add(r, x));
+        let norm = append_rms_norm(&mut pc, sum, w);
+        pc.outputs(&[sum, norm]);
+        pc.build()
     }
 }
 
-fn append_rms_norm(
-    g: &mut CompositionBuilder,
-    x: ValueId,
-    w: ValueId,
-    elem: ElemType,
-) -> ValueId {
-    let inv_d = g.scalar();
-    let eps = g.scalar();
-    let sq = g.map(&[x], ExprTree::square(), &[R, D], F32);
-    let sum_sq = g.reduce(Monoid::Sum, &[D], sq, F32);
-    g.map(&[x, sum_sq, w], rms_norm_scale_expr(inv_d, eps), &[R, D], elem)
-}
-
-fn rms_norm_scale_expr(inv_d: ScalarId, eps: ScalarId) -> ExprTree {
-    let mut e = ExprTree::builder();
-    let x = e.input(0);
-    let sum_sq = e.input(1);
-    let w = e.input(2);
-    let inv_d = e.scalar(inv_d);
-    let eps = e.scalar(eps);
-
-    let mean_sq = e.mul(sum_sq, inv_d);
-    let denom = e.add(mean_sq, eps);
-    let inv_rms = e.rsqrt(denom);
-    let scaled = e.mul(x, inv_rms);
-    let out = e.mul(scaled, w);
-    e.finish(out)
+fn append_rms_norm(pc: &mut CompositionBuilder, x: ValueId, w: ValueId) -> ValueId {
+    let s_inv_d = pc.scalar();
+    let s_eps = pc.scalar();
+    let sq = pc.map(&[x], |e, [x]| e.mul(x, x));
+    let sum_sq = pc.reduce(Monoid::Sum, &[D], sq);
+    pc.map(&[x, sum_sq, w], |e, [x, sum_sq, w]| {
+        let inv_d = e.scalar(s_inv_d);
+        let eps = e.scalar(s_eps);
+        let mean_sq = e.mul(sum_sq, inv_d);
+        let denom = e.add(mean_sq, eps);
+        let inv_rms = e.rsqrt(denom);
+        let scaled = e.mul(x, inv_rms);
+        e.mul(scaled, w)
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use cubecl::ir::FloatKind;
+
     use super::*;
 
     #[test]
@@ -140,7 +131,7 @@ mod tests {
             row_count: 8,
             dim_count: 64,
             eps: 1e-6,
-            elem: F32,
+            elem: ElemType::Float(FloatKind::F32),
             weight: WeightRows::Shared,
         };
         let c1 = p.composition().expect("valid rms_norm");

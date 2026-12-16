@@ -2,4 +2,4 @@
 
 mod unit;
 
-pub use unit::unit_scatter_microkernel;
+pub use unit::{UnitScatterMicrokernel, unit_scatter_microkernel};

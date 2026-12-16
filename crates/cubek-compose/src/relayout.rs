@@ -2,7 +2,6 @@
 //! `Map(identity)` composition.
 
 use cubecl::client::Client;
-use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Space};
 use cubek_std::Hardware;
@@ -39,14 +38,9 @@ impl Relayout {
         Self { strategy }
     }
 
-    /// Build the 1-node `Map(identity)` [`ProblemComposition`] copying `shape` from `src_elem`
-    /// to `dst_elem`.
-    pub fn problem(
-        shape: &[usize],
-        src_elem: ElemType,
-        dst_elem: ElemType,
-    ) -> ProblemComposition<()> {
-        RelayoutExecutor::build_problem(shape, src_elem, dst_elem)
+    /// Build the 1-node pure-math `Map(identity)` [`ProblemComposition`] copying `shape`.
+    pub fn problem(shape: &[usize]) -> ProblemComposition<()> {
+        RelayoutExecutor::build_problem(shape)
     }
 
     /// Execute relayout from `src` into `dst` on `client` using `self.strategy`.
@@ -85,18 +79,14 @@ impl Relayout {
 struct RelayoutExecutor;
 
 impl RelayoutExecutor {
-    fn build_problem(
-        shape: &[usize],
-        src_elem: ElemType,
-        dst_elem: ElemType,
-    ) -> ProblemComposition<()> {
+    fn build_problem(shape: &[usize]) -> ProblemComposition<()> {
         let dims: Vec<Dimension> = (0..shape.len()).map(|i| Dimension(i as u8)).collect();
         let pairs: Vec<(Dimension, usize)> = dims.iter().copied().zip(shape.iter().copied()).collect();
-        let mut builder = ProblemComposition::<()>::builder(Space::new(&pairs));
-        let x = builder.input(&dims, src_elem);
-        let y = builder.map(&[x], ExprTree::identity(), &dims, dst_elem);
-        builder.output(y);
-        builder.build().expect("valid 1-node relayout composition")
+        let mut pc = ProblemComposition::<()>::builder(Space::new(&pairs));
+        let x = pc.input(&dims);
+        let y = pc.map_tree_on(&[x], ExprTree::identity(), &dims);
+        pc.output(y);
+        pc.build().expect("valid 1-node relayout composition")
     }
 
     fn execute(
@@ -110,7 +100,7 @@ impl RelayoutExecutor {
         if src_shape != dst.shape() {
             return Err(RELAYOUT_SHAPE_MISMATCH);
         }
-        let problem = Self::build_problem(src_shape.as_slice(), src.elem(), dst.elem());
+        let problem = Self::build_problem(src_shape.as_slice());
         let op = ComposedOp::<()>::new(problem).map_err(|_| Decline::Unserved {
             why: "invalid relayout problem shape",
         })?;
@@ -125,15 +115,11 @@ impl RelayoutExecutor {
 
 #[cfg(test)]
 mod tests {
-    use cubecl::ir::{ElemType, FloatKind};
-
     use super::*;
 
     #[test]
     fn problem_builds_valid_identity_map() {
-        let f32_ty = ElemType::Float(FloatKind::F32);
-        let f16_ty = ElemType::Float(FloatKind::F16);
-        let comp = Relayout::problem(&[4, 8], f32_ty, f16_ty);
+        let comp = Relayout::problem(&[4, 8]);
         assert!(comp.validate().is_ok());
         assert_eq!(comp.inputs().len(), 1);
         assert_eq!(comp.outputs().len(), 1);

@@ -57,7 +57,7 @@ impl<E: Clone> ComposedSink<E> {
         }
         let prod_spec = producer.value(producer_output);
         let entry_spec = self.epilogue.value(self.entry_input);
-        if prod_spec != entry_spec {
+        if !prod_spec.same_dimensions(entry_spec) {
             return Err(DomainError::UnknownValue(producer_output));
         }
 
@@ -133,38 +133,33 @@ fn union_spaces(a: &Space, b: &Space) -> Result<Space, DomainError> {
 
 #[cfg(test)]
 mod tests {
-    use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::Dimension;
-    use cubek_std::expr::ExprTree;
 
     use super::*;
 
     #[test]
     fn splices_epilogue_and_shifts_scalars() {
         let m = Dimension(0);
-        let f32_ty = ElemType::Float(FloatKind::F32);
 
         let mut p = ProblemComposition::<()>::builder(Space::new(&[(m, 8)]));
-        let x = p.input(&[m], f32_ty);
+        let x = p.input(&[m]);
         let s0 = p.scalar();
-        let mut pe = ExprTree::builder();
-        let px = pe.input(0);
-        let ps = pe.scalar(s0);
-        let p_sum = pe.add(px, ps);
-        let prod_out = p.map(&[x], pe.finish(p_sum), &[m], f32_ty);
+        let prod_out = p.map(&[x], |e, [x]| {
+            let s = e.scalar(s0);
+            e.add(x, s)
+        });
         p.output(prod_out);
         let producer = p.build().expect("valid producer");
 
-        let mut e = ProblemComposition::<()>::builder(Space::new(&[(m, 8)]));
-        let entry = e.input(&[m], f32_ty);
-        let es0 = e.scalar();
-        let mut ee = ExprTree::builder();
-        let ex = ee.input(0);
-        let es = ee.scalar(es0);
-        let e_prod = ee.mul(ex, es);
-        let ep_out = e.map(&[entry], ee.finish(e_prod), &[m], f32_ty);
-        e.output(ep_out);
-        let epilogue = e.build().expect("valid epilogue");
+        let mut ep = ProblemComposition::<()>::builder(Space::new(&[(m, 8)]));
+        let entry = ep.input(&[m]);
+        let es0 = ep.scalar();
+        let ep_out = ep.map(&[entry], |e, [x]| {
+            let s = e.scalar(es0);
+            e.mul(x, s)
+        });
+        ep.output(ep_out);
+        let epilogue = ep.build().expect("valid epilogue");
 
         let sink = ComposedSink::new(epilogue, entry).expect("valid sink");
         let merged = sink.splice_onto(&producer, prod_out).expect("spliced");

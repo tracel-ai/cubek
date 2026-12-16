@@ -1,10 +1,10 @@
-//! Declarative [`ProblemComposition`] builder for FlashAttention backward (`dQ`, `dK`, `dV`).
+//! Declarative pure-math [`ProblemComposition`] builder for FlashAttention backward (`dQ`, `dK`,
+//! `dV`).
 
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::{Dimension, Monoid, Semiring, Space};
 use cubek_attention::AttentionScoring;
-use cubek_compose::ProblemComposition;
-use cubek_std::expr::ExprTree;
+use cubek_compose::{ProblemComposition, ProblemFormats};
 
 /// Batch dimension `B`.
 pub const B: Dimension = Dimension(0);
@@ -33,15 +33,23 @@ pub struct AttentionBackwardProblem {
 }
 
 impl AttentionBackwardProblem {
-    /// Build the declarative FlashAttention backward [`ProblemComposition`]:
+    /// Binding-time storage formats matching [`Self::composition`].
+    pub fn formats(&self) -> ProblemFormats {
+        let f32_ty = ElemType::Float(FloatKind::F32);
+        ProblemFormats::new(
+            vec![self.elem, self.elem, self.elem, self.elem, self.elem, f32_ty],
+            vec![self.elem, self.elem, self.elem],
+        )
+    }
+
+    /// Build the pure-math FlashAttention backward [`ProblemComposition`]:
     /// - `delta = sum_dv(dO * O)`
     /// - `P = exp(score(Q @ K^T) - lse)` (0 on masked entries)
     /// - `dV = P^T @ dO`
     /// - `dS = scale * P * (dO @ V^T - delta)`
     /// - `dQ = dS @ K`, `dK = dS^T @ Q`
     pub fn composition(&self) -> ProblemComposition {
-        let f32_ty = ElemType::Float(FloatKind::F32);
-        let mut g = ProblemComposition::builder(Space::new(&[
+        let mut pc = ProblemComposition::builder(Space::new(&[
             (B, self.batch),
             (H, self.heads),
             (Q, self.q_len),
@@ -49,62 +57,39 @@ impl AttentionBackwardProblem {
             (D, self.head_dim),
             (DV, self.value_dim),
         ]));
-        let q = g.input(&[B, H, Q, D], self.elem);
-        let k = g.input(&[B, H, KV, D], self.elem);
-        let v = g.input(&[B, H, KV, DV], self.elem);
-        let out = g.input(&[B, H, Q, DV], self.elem);
-        let d_out = g.input(&[B, H, Q, DV], self.elem);
-        let lse = g.input(&[B, H, Q], f32_ty);
+        let q = pc.input(&[B, H, Q, D]);
+        let k = pc.input(&[B, H, KV, D]);
+        let v = pc.input(&[B, H, KV, DV]);
+        let out = pc.input(&[B, H, Q, DV]);
+        let d_out = pc.input(&[B, H, Q, DV]);
+        let lse = pc.input(&[B, H, Q]);
 
-        let do_o = g.map(&[d_out, out], ExprTree::mul(), &[B, H, Q, DV], f32_ty);
-        let delta = g.reduce(Monoid::Sum, &[DV], do_o, f32_ty);
+        let do_o = pc.map(&[d_out, out], |e, [do_v, o]| e.mul(do_v, o));
+        let delta = pc.reduce(Monoid::Sum, &[DV], do_o);
 
-        let raw_scores = g.contract(Semiring::SumProd, &[D], q, k, &[B, H, Q, KV], f32_ty);
-        let scores = g.map(
-            &[raw_scores],
-            self.scoring.score_expr(Q, KV),
-            &[B, H, Q, KV],
-            f32_ty,
-        );
-        let probs = g.map(&[scores, lse], softmax_prob_expr(), &[B, H, Q, KV], f32_ty);
+        let raw_scores = pc.contract(Semiring::SumProd, &[D], q, k);
+        let scores = pc.map(&[raw_scores], |e, [s]| self.scoring.apply(e, s, Q, KV));
+        let probs = pc.map(&[scores, lse], |e, [s, lse]| {
+            let neg_inf = e.constant(f32::NEG_INFINITY);
+            let visible = e.gt(s, neg_inf);
+            let diff = e.sub(s, lse);
+            let prob = e.exp(diff);
+            let zero = e.constant(0.0);
+            e.select(visible, prob, zero)
+        });
 
-        let d_p = g.contract(Semiring::SumProd, &[DV], d_out, v, &[B, H, Q, KV], f32_ty);
-        let d_s = g.map(
-            &[probs, d_p, delta],
-            score_grad_expr(self.scoring.scale),
-            &[B, H, Q, KV],
-            f32_ty,
-        );
-        let d_q = g.contract(Semiring::SumProd, &[KV], d_s, k, &[B, H, Q, D], self.elem);
-        let d_k = g.contract(Semiring::SumProd, &[Q], d_s, q, &[B, H, KV, D], self.elem);
-        let d_v = g.contract(Semiring::SumProd, &[Q], probs, d_out, &[B, H, KV, DV], self.elem);
+        let d_p = pc.contract(Semiring::SumProd, &[DV], d_out, v);
+        let d_s = pc.map(&[probs, d_p, delta], |e, [p, dp, delta]| {
+            let diff = e.sub(dp, delta);
+            let pd = e.mul(p, diff);
+            let sc = e.constant(self.scoring.scale);
+            e.mul(pd, sc)
+        });
+        let d_q = pc.contract(Semiring::SumProd, &[KV], d_s, k);
+        let d_k = pc.contract(Semiring::SumProd, &[Q], d_s, q);
+        let d_v = pc.contract(Semiring::SumProd, &[Q], probs, d_out);
 
-        g.outputs(&[d_q, d_k, d_v]);
-        g.build().expect("valid attention backward composition")
+        pc.outputs(&[d_q, d_k, d_v]);
+        pc.build().expect("valid attention backward composition")
     }
-}
-
-fn softmax_prob_expr() -> ExprTree {
-    let mut e = ExprTree::builder();
-    let s = e.input(0);
-    let lse = e.input(1);
-    let neg_inf = e.constant(f32::NEG_INFINITY);
-    let zero = e.constant(0.0);
-    let visible = e.gt(s, neg_inf);
-    let diff = e.sub(s, lse);
-    let prob = e.exp(diff);
-    let out = e.select(visible, prob, zero);
-    e.finish(out)
-}
-
-fn score_grad_expr(scale: f32) -> ExprTree {
-    let mut e = ExprTree::builder();
-    let p = e.input(0);
-    let dp = e.input(1);
-    let delta = e.input(2);
-    let sc = e.constant(scale);
-    let diff = e.sub(dp, delta);
-    let pd = e.mul(p, diff);
-    let out = e.mul(pd, sc);
-    e.finish(out)
 }

@@ -3,6 +3,7 @@
 mod blueprint;
 mod composition;
 mod cuts;
+mod formats;
 mod key;
 mod planner;
 mod prepared;
@@ -16,6 +17,7 @@ pub use composition::{
     ContractMicrokernelKind, MicrokernelCall, MicrokernelComposition, StandardCall,
 };
 pub use cuts::{CutEnumerator, FusionCut};
+pub use formats::{DEFAULT_ACCUM_ELEM, ProblemFormats};
 pub use key::CompositionKey;
 pub use planner::Planner;
 pub use prepared::{PreparedLaunch, PreparedPlan};

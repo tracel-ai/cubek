@@ -25,6 +25,8 @@ const MATRIX_THROUGHPUT_FACTOR: f64 = 4.0;
 const BASE_COMPUTE_RATE: f64 = 1e12;
 /// Baseline memory bandwidth scaling per multiprocessor (bytes/s order of magnitude).
 const BASE_MEMORY_RATE: f64 = 1e10;
+/// Minimum per-launch kernel dispatch & synchronization overhead (seconds).
+const KERNEL_LAUNCH_OVERHEAD_SECS: f64 = 5e-6;
 
 /// One prepared GPU launch produced by a scope routine.
 #[derive(Debug, Clone)]
@@ -83,12 +85,22 @@ impl<E> PreparedPlan<E> {
         self.workspace
     }
 
-    /// Total analytical predicted execution time across all launches on `hw`.
+    /// Total analytical predicted execution time across all launches on `hw`, including
+    /// inter-stage global scratch traffic for multi-launch cuts.
     pub fn predicted_time_secs(&self, hw: &Hardware) -> f64 {
-        self.launches
+        let launches_time: f64 = self
+            .launches
             .iter()
             .map(|launch| launch.predicted_time_secs(hw))
-            .sum()
+            .sum();
+        if self.workspace.scratch_bytes == 0 {
+            return launches_time;
+        }
+        let workers = (hw.properties.hardware.num_streaming_multiprocessors.unwrap_or(1) as f64)
+            .max(1.0);
+        // Each cut scratch buffer is written by stage 1 and read back by stage 2 in global memory.
+        let scratch_time = (2.0 * self.workspace.scratch_bytes as f64) / (workers * BASE_MEMORY_RATE);
+        launches_time + scratch_time
     }
 }
 
@@ -122,5 +134,5 @@ fn estimate_time_secs(hw: &Hardware, estimate: &KernelEstimate) -> f64 {
     };
     let compute = (demand.compute_ops as f64) / (workers * BASE_COMPUTE_RATE * compute_boost);
     let memory = (demand.bytes as f64) / (workers * BASE_MEMORY_RATE);
-    compute.max(memory) * occupancy_factor / (saturation * simd_efficiency)
+    KERNEL_LAUNCH_OVERHEAD_SECS + compute.max(memory) * occupancy_factor / (saturation * simd_efficiency)
 }

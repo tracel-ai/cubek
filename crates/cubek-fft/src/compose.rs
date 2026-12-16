@@ -2,7 +2,6 @@
 //! [`MicrokernelSet`].
 
 use cubecl::client::Client;
-use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Region, Space, Tile};
@@ -42,28 +41,27 @@ pub struct Fft1dProblem {
 }
 
 impl Fft1dProblem {
-    /// Build a 1-node [`ProblemComposition<Fft1dTransform>`] mapping `(in_re, in_im)` to
+    /// Build a pure-math 1-node [`ProblemComposition<Fft1dTransform>`] mapping `(in_re, in_im)` to
     /// `(out_re, out_im)`.
     pub fn composition(&self) -> ProblemComposition<Fft1dTransform> {
-        let f32_ty = ElemType::Float(FloatKind::F32);
-        let mut g = ProblemComposition::builder(Space::new(&[
+        let mut pc = ProblemComposition::builder(Space::new(&[
             (B, self.batch),
             (OUT_F, self.len),
             (IN_F, self.len),
         ]));
-        let in_re = g.input(&[B, IN_F], f32_ty);
-        let in_im = g.input(&[B, IN_F], f32_ty);
-        let outs = g.extension(
+        let in_re = pc.input(&[B, IN_F]);
+        let in_im = pc.input(&[B, IN_F]);
+        let outs = pc.extension(
             &[in_re, in_im],
-            &[(&[B, OUT_F], f32_ty), (&[B, OUT_F], f32_ty)],
+            &[&[B, OUT_F], &[B, OUT_F]],
             Fft1dTransform {
                 len: self.len,
                 inverse: self.inverse,
                 normalization: self.normalization,
             },
         );
-        g.outputs(&outs);
-        g.build().expect("valid fft1d composition")
+        pc.outputs(&outs);
+        pc.build().expect("valid fft1d composition")
     }
 
     /// Execute the batched 1-D complex transform through `cubek-compose`.
@@ -255,6 +253,7 @@ impl MicrokernelSet<Fft1dTransform> for FftMicrokernelSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubecl::ir::{ElemType, FloatKind};
     use cubecl::zspace::metadata::Metadata;
     use cubecl::zspace::striding::row_major_contiguous_strides;
 

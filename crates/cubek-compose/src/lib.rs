@@ -25,9 +25,10 @@ pub use execute::{ComposedCandidate, ComposedOp, ComposedSink, GraphInputs};
 pub use expand::{MicrokernelSet, StandardMicrokernelSet, TileTable};
 pub use plan::{
     CompositionKey, ContractChoice, ContractMicrokernelKind, CubeBlueprint, CubeSettings,
-    CutChoice, FusionCut, KernelPlan, LaunchBlueprint, MicrokernelCall, MicrokernelComposition,
-    PlanSettings, PlaneBlueprint, PlaneSettings, PreparedLaunch, PreparedPlan, RoutineSettings,
-    StandardCall, Strategy, TileBinding, UnitBlueprint, UnitSettings,
+    CutChoice, DEFAULT_ACCUM_ELEM, FusionCut, KernelPlan, LaunchBlueprint, MicrokernelCall,
+    MicrokernelComposition, PlanSettings, PlaneBlueprint, PlaneSettings, PreparedLaunch,
+    PreparedPlan, ProblemFormats, RoutineSettings, StandardCall, Strategy, TileBinding,
+    UnitBlueprint, UnitSettings,
 };
 pub use problem::{
     CompositionBuilder, DimensionRole, DomainError, NodeId, ProblemComposition, ProblemNode,

@@ -1,8 +1,8 @@
-//! Declarative [`ProblemComposition`] builders for standalone SwiGLU (`silu(gate) ⊙ up`).
+//! Declarative pure-math [`ProblemComposition`] builders for standalone SwiGLU (`silu(gate) ⊙ up`).
 
 use cubecl::ir::ElemType;
 use cubecl::tile::{Dimension, Space};
-use cubek_compose::{ComposedSink, DomainError, ProblemComposition, ValueId};
+use cubek_compose::{ComposedSink, DomainError, ProblemComposition, ProblemFormats, ValueId};
 use cubek_std::expr::ExprTree;
 
 /// Row dimension of a standalone SwiGLU tensor `[R, H, D]` -> `[R, D]`.
@@ -44,25 +44,38 @@ pub struct SwigluProblem {
 }
 
 impl SwigluProblem {
+    /// Binding-time storage formats matching [`Self::paired_composition`].
+    pub fn paired_formats(&self) -> ProblemFormats {
+        ProblemFormats::uniform(1, 1, self.elem)
+    }
+
     /// Build a 1-node `Pointwise Map` [`ProblemComposition`] over a paired `[R, H, D]` tensor
     /// (`H = 0` gate, `H = 1` up) writing `[R, D]`.
     pub fn paired_composition(&self) -> ProblemComposition {
-        let mut g = ProblemComposition::builder(Space::new(&[(R, self.rows), (H, 2), (D, self.dim)]));
-        let both = g.input(&[R, H, D], self.elem);
-        let out = g.map(&[both], swiglu_paired_expr(H), &[R, D], self.elem);
-        g.output(out);
-        g.build().expect("valid paired SwiGLU composition")
+        let mut pc = ProblemComposition::builder(Space::new(&[(R, self.rows), (H, 2), (D, self.dim)]));
+        let both = pc.input(&[R, H, D]);
+        let out = pc.map(&[both], |e, [_]| {
+            let gate = e.restrict(0, H, 0);
+            let up = e.restrict(0, H, 1);
+            let s = e.silu(gate);
+            e.mul(s, up)
+        });
+        pc.output(out);
+        pc.build().expect("valid paired SwiGLU composition")
     }
 
     /// Build a 1-node `Pointwise Map` [`ProblemComposition`] over separate `gate[R, D]` and
     /// `up[R, D]` tensors writing `[R, D]`.
     pub fn split_composition(&self) -> ProblemComposition {
-        let mut g = ProblemComposition::builder(Space::new(&[(R, self.rows), (D, self.dim)]));
-        let gate = g.input(&[R, D], self.elem);
-        let up = g.input(&[R, D], self.elem);
-        let out = g.map(&[gate, up], swiglu_expr(), &[R, D], self.elem);
-        g.output(out);
-        g.build().expect("valid split SwiGLU composition")
+        let mut pc = ProblemComposition::builder(Space::new(&[(R, self.rows), (D, self.dim)]));
+        let gate = pc.input(&[R, D]);
+        let up = pc.input(&[R, D]);
+        let out = pc.map(&[gate, up], |e, [g, u]| {
+            let s = e.silu(g);
+            e.mul(s, u)
+        });
+        pc.output(out);
+        pc.build().expect("valid split SwiGLU composition")
     }
 
     /// Wrap [`paired_composition`](Self::paired_composition) as a [`ComposedSink`] ready to be
