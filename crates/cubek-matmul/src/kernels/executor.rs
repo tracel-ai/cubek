@@ -9,11 +9,11 @@ use crate::kernels::workspace_sizer::WorkspaceSizer;
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine, MatmulKey, MatmulRace,
-    MatmulReading, MatmulRoutine, MatmulRoutineProblem, MatmulRoutineSettings, MatmulTensors,
-    MatmulWorkspace, MatmulWorkspaceBytes, NO_FRAMEWORK_DEQUANTIZE, PlaneDequantizeMatmulRoutine,
-    PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutineSettings,
-    UnitWholeKMatmulRoutine,
+    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine, MatmulInputs, MatmulKey,
+    MatmulRace, MatmulReading, MatmulRoutine, MatmulRoutineProblem, MatmulRoutineSettings,
+    MatmulTensors, MatmulWorkspace, MatmulWorkspaceBytes, NO_FRAMEWORK_DEQUANTIZE,
+    PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine, TensorDequantizer,
+    UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutine,
 };
 use crate::strategy::{MatmulKernel, MatmulStrategy};
 use cubecl::client::Client;
@@ -22,7 +22,7 @@ use cubecl::prelude::TensorBinding;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
-use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_std::matmul_dimensions::{M, N};
 use cubek_std::routine::{ROUTINE_LISTS_NO_SETTING, first_served};
 use cubek_std::{Hardware, InputBinding};
 
@@ -65,7 +65,6 @@ pub fn decode_operand(
         return Ok(input.values().clone());
     }
     let matrix = input.clone().renamed(M, N);
-    let laid_along_k = matrix.dimensions()[0] == K;
     match PlaneDequantizeMatmulRoutine::launch_on(
         hw,
         client,
@@ -73,7 +72,7 @@ pub fn decode_operand(
         out_elem,
         &PlaneDequantizeMatmulRoutine::for_hardware(hw),
     ) {
-        Ok(handle) => Ok(orient_decoded(handle, laid_along_k)),
+        Ok(handle) => Ok(orient_decoded(handle, operand)),
         Err(broken) if broken.is_broken() => Err(broken),
         Err(_) if input.values().is_tiled() => Err(TILED_INPUT_UNDECODED),
         Err(_) => dequantizer.dequantize(operand, out_elem),
@@ -309,12 +308,14 @@ impl MatmulExecutor {
         tensors: &MatmulTensors,
         dequantizer: &dyn TensorDequantizer,
     ) -> Result<MatmulTensors, Decline> {
-        let out_elem = tensors.out().elem();
+        // After decoding, the two plain inputs must agree even when the output is wider or narrower.
+        let decode_elem = MatmulInputs::plain_element(tensors.lhs(), tensors.rhs())
+            .unwrap_or_else(|| tensors.out().elem());
         let lhs = decode_operand(
             hw,
             tensors.client(),
             tensors.lhs(),
-            out_elem,
+            decode_elem,
             MatmulOperand::Lhs,
             dequantizer,
         )?;
@@ -322,7 +323,7 @@ impl MatmulExecutor {
             hw,
             tensors.client(),
             tensors.rhs(),
-            out_elem,
+            decode_elem,
             MatmulOperand::Rhs,
             dequantizer,
         )?;
@@ -344,11 +345,15 @@ impl MatmulExecutor {
     }
 }
 
-fn orient_decoded(handle: cubecl::std::tensor::TensorHandle, laid_along_k: bool) -> PlainTensor {
+// The decoder always produces [K, N], with M renamed to N for the left operand.
+fn orient_decoded(
+    handle: cubecl::std::tensor::TensorHandle,
+    operand: MatmulOperand,
+) -> PlainTensor {
     let decoded = PlainTensor::from_handle(handle);
-    match laid_along_k {
-        true => decoded,
-        false => decoded.transposed(),
+    match operand {
+        MatmulOperand::Lhs => decoded.transposed(),
+        MatmulOperand::Rhs | MatmulOperand::Out => decoded,
     }
 }
 

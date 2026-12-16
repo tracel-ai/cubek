@@ -1,13 +1,11 @@
-use crate::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
+use crate::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::{GroupedLhs, MATMUL_ELEMENT_UNVERIFIED, MatmulIndex, SlabRows, TableBuffer};
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, IntKind};
 use cubecl::tile::launch::Decline;
 
-/// A product's two operands, on one device and of one element the routines are
-/// verified at: what every launch's tensors are read from, before a launch prepares them as it
-/// reads them.
+/// Two plain operands of the same supported element type on one device.
 #[derive(Debug, Clone)]
 pub struct MatmulInputs {
     lhs: PlainTensor,
@@ -15,33 +13,15 @@ pub struct MatmulInputs {
 }
 
 impl MatmulInputs {
-    /// The float elements the routines are verified at: what a packed operand decodes into.
-    pub const FLOATS: [ElemType; 3] = [
-        ElemType::Float(FloatKind::F32),
-        ElemType::Float(FloatKind::F16),
-        ElemType::Float(FloatKind::BF16),
-    ];
-
-    /// The elements the routines are verified at, inputs and output alike: the floats, and `i32`,
-    /// which sums in itself ([`MatmulRoutineProblem::sum`](crate::kernels::MatmulRoutineProblem::sum)).
-    pub const VERIFIED: [ElemType; 4] = [
+    /// Input and output elements accepted by tiled matmul, subject to device support.
+    /// Packed operands decode into the floating-point subset.
+    pub const SUPPORTED_ELEMENTS: [ElemType; 5] = [
+        ElemType::Float(FloatKind::F64),
         ElemType::Float(FloatKind::F32),
         ElemType::Float(FloatKind::F16),
         ElemType::Float(FloatKind::BF16),
         ElemType::Int(IntKind::I32),
     ];
-
-    pub(super) fn plain_input(elem: ElemType) -> bool {
-        elem == ElemType::Float(FloatKind::F64) || Self::VERIFIED.contains(&elem)
-    }
-
-    // Only homogeneous plain products may read or write doubles.
-    pub(super) fn plain_output(input: ElemType, output: ElemType) -> bool {
-        if input == ElemType::Float(FloatKind::F64) {
-            return input == output;
-        }
-        Self::VERIFIED.contains(&output)
-    }
 
     /// `lhs` and `rhs`, on `client`'s device, checked as every routine needs them.
     ///
@@ -50,7 +30,7 @@ impl MatmulInputs {
     /// [`MATMUL_ELEMENT_UNVERIFIED`]: what the routines decline whatever the device, and
     /// [`ELEMENT_NOT_ON_DEVICE`]: an element this device's runtime does not run.
     pub fn new(client: &Client, lhs: PlainTensor, rhs: PlainTensor) -> Result<Self, Decline> {
-        if lhs.elem() != rhs.elem() || !Self::plain_input(lhs.elem()) {
+        if lhs.elem() != rhs.elem() || !Self::SUPPORTED_ELEMENTS.contains(&lhs.elem()) {
             return Err(MATMUL_ELEMENT_UNVERIFIED);
         }
         if !lhs.runs_on(client) {
@@ -72,6 +52,19 @@ impl MatmulInputs {
     /// unchecked.
     pub fn into_parts(self) -> (PlainTensor, PlainTensor) {
         (self.lhs, self.rhs)
+    }
+}
+
+impl MatmulInputs {
+    pub(crate) fn plain_element(lhs: &StoredTensor, rhs: &StoredTensor) -> Option<ElemType> {
+        [lhs, rhs]
+            .into_iter()
+            .find(|input| input.read() == StoredRead::Float)
+            .map(|input| input.values().elem())
+    }
+
+    pub(crate) fn supports_float(elem: ElemType) -> bool {
+        elem.is_float() && Self::SUPPORTED_ELEMENTS.contains(&elem)
     }
 }
 

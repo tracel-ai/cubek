@@ -20,9 +20,23 @@ use cubek_matmul::kernels::{
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::cube::MatmulCubeWrite;
 use cubek_std::Hardware;
-use cubek_test_utils::{HostData, ScopeChecker, TestInput, Written};
+use cubek_test_utils::{HostData, ScopeChecker, TestInput, TestOutcome, ValidationResult, Written};
 
-use crate::matmul::{Declines, F16, F32, I32, Product};
+use crate::matmul::{Declines, F16, F32, F64, I32, Product};
+
+/// Reports a skip on devices without double-precision arithmetic or storage.
+#[track_caller]
+pub(crate) fn f64_client() -> Option<Client> {
+    let client = cubecl::test_device().client();
+    if PlainTensor::elem_runs_on(&client, F64) {
+        return Some(client);
+    }
+    TestOutcome::Validated(ValidationResult::Skipped(
+        "the device cannot run f64 matmul".into(),
+    ))
+    .enforce();
+    None
+}
 
 /// A workspace of `bytes` on `client` that an earlier launch left its counters away from zero in.
 pub(crate) fn used_workspace(client: &Client, bytes: MatmulWorkspaceBytes) -> MatmulWorkspace {

@@ -1,5 +1,5 @@
 use super::kernel::plane_dequantize_matmul_kernel;
-use crate::kernels::tensor::{PlainTensor, StoredTensor};
+use crate::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor, StoredTensor};
 use crate::kernels::{
     MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED, MATMUL_STREAMED_INPUT_FLOAT, MatmulBlueprint,
     MatmulDequantizeBinding, MatmulInputs, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
@@ -111,7 +111,8 @@ impl PlaneDequantizeMatmulRoutine {
     ///
     /// # Errors
     ///
-    /// [`MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED`] for an unverified `element`,
+    /// [`MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED`] for an unsupported `element`,
+    /// [`ELEMENT_NOT_ON_DEVICE`] when the device cannot run it,
     /// [`MATMUL_STREAMED_INPUT_FLOAT`] when `packed` is not packed, why `hw` cannot place the
     /// decode, and [`Decline::Broken`] on binding/grid refusal.
     pub fn launch_on(
@@ -121,8 +122,11 @@ impl PlaneDequantizeMatmulRoutine {
         element: ElemType,
         settings: &PlaneDequantizeMatmulRoutineSettings,
     ) -> Result<TensorHandle, Decline> {
-        if !MatmulInputs::FLOATS.contains(&element) {
+        if !MatmulInputs::supports_float(element) {
             return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
+        }
+        if !PlainTensor::elem_runs_on(client, element) {
+            return Err(ELEMENT_NOT_ON_DEVICE);
         }
         let Some(packing) = packed.packing() else {
             return Err(MATMUL_STREAMED_INPUT_FLOAT);
@@ -247,7 +251,7 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         problem.check_outer_scales()?;
         problem.check_unindexed()?;
         problem.check_single_role()?;
-        if !MatmulInputs::FLOATS.contains(&problem.elements.out) {
+        if !MatmulInputs::supports_float(problem.elements.out) {
             return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
         }
         let alone = Self::alone(problem);

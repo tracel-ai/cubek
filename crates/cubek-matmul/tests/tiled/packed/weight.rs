@@ -298,3 +298,37 @@ fn a_weight_scaled_by_row_decodes_each_row_under_its_scale() {
         .as_test_outcome()
         .enforce();
 }
+
+#[test]
+fn packed_weight_decodes_to_match_f64_input_with_f32_output() {
+    use crate::matmul::F32;
+    use crate::tiled::{f64_client, upload};
+    use cubek_matmul::Matmul;
+    use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
+    use cubek_matmul::strategy::MatmulKernel;
+
+    let Some(client) = f64_client() else {
+        return;
+    };
+    let spec = PackedSlabsSpec {
+        format: PackedFormat::Nvfp4,
+        operand: MatmulOperand::Rhs,
+        slabs: 1,
+        rows: 16,
+        k: 128,
+        seed: 6,
+    };
+    let weight = PackedSlabs::new(&client, spec);
+    let mut row = vec![0.0_f64; spec.k];
+    row[3] = 1.0;
+    let lhs = StoredTensor::plain(upload(&client, &[1, spec.k], &row));
+    let (output, out) =
+        PlainTensor::empty_contiguous(&client, Shape::from(vec![1, spec.rows]), F32);
+    Matmul::new(MatmulKernel::UnitRegisters.into())
+        .execute(&client, lhs, weight.matrix(), out)
+        .unwrap();
+    let bytes = client.read_one(output.handle).unwrap();
+    for (column, value) in bytemuck::cast_slice::<u8, f32>(&bytes).iter().enumerate() {
+        assert_eq!(*value, weight.cell(0, 3, column));
+    }
+}

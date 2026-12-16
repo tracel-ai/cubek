@@ -102,7 +102,7 @@ impl MatmulAdmitter {
         dimensions: [Dimension; 2],
         k: usize,
     ) -> Result<PlainTensor, Decline> {
-        if !MatmulInputs::FLOATS.contains(&tensor.elem()) {
+        if !MatmulInputs::supports_float(tensor.elem()) {
             return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
         }
         if !tensor.runs_on(client) {
@@ -163,7 +163,7 @@ impl MatmulAdmitter {
         if half.is_tiled()
             || !half.is_nonoverlapping()
             || half.shape().as_slice() != [rows, columns]
-            || !MatmulInputs::VERIFIED.contains(&half.elem())
+            || !MatmulInputs::SUPPORTED_ELEMENTS.contains(&half.elem())
         {
             return Err(MATMUL_REGION_OUTPUT_MISSHAPEN);
         }
@@ -271,7 +271,7 @@ fn float_into(
     if out.is_tiled()
         || !out.is_nonoverlapping()
         || out.shape().as_slice() != out_shape.as_slice()
-        || !MatmulInputs::plain_output(lhs.elem(), out.elem())
+        || !MatmulInputs::SUPPORTED_ELEMENTS.contains(&out.elem())
     {
         return Err(MATMUL_OUTPUT_UNREAD);
     }
@@ -341,10 +341,7 @@ fn region_inputs(
 }
 
 fn packed_output(lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {
-    [lhs, rhs]
-        .into_iter()
-        .find(|input| input.read() == StoredRead::Float)
-        .map_or(MatmulRoutineProblem::PACKED, |input| input.values().elem())
+    MatmulInputs::plain_element(lhs, rhs).unwrap_or(MatmulRoutineProblem::PACKED)
 }
 
 fn stored_inputs(
@@ -372,12 +369,12 @@ fn sink_float(
     rows_kind: MatmulRowsKind,
 ) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
     if let Some(out) = elem
-        && !MatmulInputs::plain_output(lhs.elem(), out)
+        && !MatmulInputs::SUPPORTED_ELEMENTS.contains(&out)
     {
         return Err(MATMUL_OUTPUT_UNREAD);
     }
     Operands::out_shape(&lhs, &rhs, rows_kind)?;
-    if lhs.elem() != rhs.elem() || !MatmulInputs::plain_input(lhs.elem()) {
+    if lhs.elem() != rhs.elem() || !MatmulInputs::SUPPORTED_ELEMENTS.contains(&lhs.elem()) {
         return Err(MATMUL_ELEMENT_UNVERIFIED);
     }
     if let Some(out) = elem
@@ -414,7 +411,7 @@ fn sink_packed(
     elem: Option<ElemType>,
 ) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
     let elem = elem.unwrap_or_else(|| packed_output(&lhs, &rhs));
-    if !MatmulInputs::FLOATS.contains(&elem) {
+    if !MatmulInputs::supports_float(elem) {
         return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
     }
     if rhs.packing().is_none() && lhs.packing().is_none() {
@@ -688,7 +685,7 @@ fn packed(
     rhs: StoredTensor,
     out: ElemType,
 ) -> Result<MatmulTensors, Decline> {
-    if !MatmulInputs::VERIFIED.contains(&out) {
+    if !MatmulInputs::SUPPORTED_ELEMENTS.contains(&out) {
         return Err(MATMUL_OUTPUT_UNREAD);
     }
     let (lhs, rhs, shape) = beside_packed_inputs(client, lhs, rhs)?;
@@ -716,7 +713,10 @@ fn packed_into(
     out: PlainTensor,
 ) -> Result<MatmulTensors, Decline> {
     // Check tiled and non-overlapping before restriding lone axes or copying inputs.
-    if out.is_tiled() || !out.is_nonoverlapping() || !MatmulInputs::VERIFIED.contains(&out.elem()) {
+    if out.is_tiled()
+        || !out.is_nonoverlapping()
+        || !MatmulInputs::SUPPORTED_ELEMENTS.contains(&out.elem())
+    {
         return Err(MATMUL_OUTPUT_UNREAD);
     }
     if !out.runs_on(client) {
@@ -960,23 +960,29 @@ mod tests {
     }
 
     fn supported_float_override(client: &Client) -> Option<ElemType> {
-        [F16, BF16]
+        [F64, F16, BF16]
             .into_iter()
             .find(|&elem| PlainTensor::elem_runs_on(client, elem))
     }
 
+    fn unsupported_float(client: &Client) -> Option<ElemType> {
+        MatmulInputs::SUPPORTED_ELEMENTS
+            .into_iter()
+            .filter(ElemType::is_float)
+            .find(|&elem| !PlainTensor::elem_runs_on(client, elem))
+    }
+
     #[test]
-    fn plain_f64_product_keeps_a_double_precision_sum() {
+    fn packed_lhs_with_f64_rhs_accumulates_in_f64() {
         let client = client();
         if !PlainTensor::elem_runs_on(&client, F64) {
             return;
         }
-        let product = MatmulAdmitter::admit_writing_into(
+        let product = MatmulAdmitter::admit_new(
             &client,
-            StoredTensor::plain(zeros(&client, &[2, 1, 3], F64)),
-            StoredTensor::plain(zeros(&client, &[2, 3, 8], F64)),
-            zeros(&client, &[2, 1, 8], F64),
-            MatmulRowsKind::Tiled,
+            nvfp4_operand(&client, M, 4, 64),
+            StoredTensor::plain(zeros(&client, &[64, 8], F64)),
+            MatmulRowsKind::Whole,
         )
         .unwrap();
         assert_eq!(product.problem().sum(), F64);
@@ -1021,13 +1027,13 @@ mod tests {
     }
 
     #[test]
-    fn sink_written_in_declines_unverified_output_element() {
+    fn sink_written_in_declines_unsupported_output_element() {
         let client = client();
         let declined = MatmulAdmitter::admit_sink_written_in(
             &client,
             StoredTensor::plain(zeros(&client, &[4, 8], F32)),
             StoredTensor::plain(zeros(&client, &[8, 16], F32)),
-            F64,
+            U32,
             MatmulRowsKind::Tiled,
         )
         .err();
@@ -1038,10 +1044,7 @@ mod tests {
     #[test]
     fn sink_written_in_declines_unsupported_device_element() {
         let client = client();
-        let Some(unsupported) = MatmulInputs::FLOATS
-            .into_iter()
-            .find(|&elem| !PlainTensor::elem_runs_on(&client, elem))
-        else {
+        let Some(unsupported) = unsupported_float(&client) else {
             return;
         };
         let declined = MatmulAdmitter::admit_sink_written_in(
@@ -1059,10 +1062,7 @@ mod tests {
     #[test]
     fn admit_sink_written_in_declines_unsupported_device_element_for_packed() {
         let client = client();
-        let Some(unsupported) = MatmulInputs::FLOATS
-            .into_iter()
-            .find(|&elem| !PlainTensor::elem_runs_on(&client, elem))
-        else {
+        let Some(unsupported) = unsupported_float(&client) else {
             return;
         };
         let declined = MatmulAdmitter::admit_sink_written_in(

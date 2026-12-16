@@ -32,10 +32,9 @@ pub const MATMUL_OUTPUT_UNREAD: Decline = Decline::Unserved {
     why: "the output handed in is not the product's shape, in an element the routines write, laid in non-overlapping rows",
 };
 
-/// What a launch beside a packed input declines before preparing anything: a float operand of an
-/// element it is not verified at.
+/// A packed operand requires a supported floating-point element for decoding.
 pub const MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
-    why: "the packed routines are verified at f32, f16 or bf16 float operands",
+    why: "packed matmul requires f64, f32, f16 or bf16 float operands",
 };
 
 /// What a launch declines of tensors a caller read for another way of holding the rows than its
@@ -269,8 +268,8 @@ impl MatmulTensors<MatmulSinkOutput> {
     ///
     /// # Errors
     ///
-    /// Returns [`Decline`] if `out` is unverified, incompatible with the input element family, or
-    /// unsupported on `client`, or if the operand shapes or layouts are outside the matmul domain.
+    /// Returns [`Decline`] if matmul or `client` cannot write `out`, if it is incompatible with
+    /// the input element family, or if the operand shapes or layouts are outside the matmul domain.
     pub fn sink_written_in(
         client: &Client,
         lhs: StoredTensor,
