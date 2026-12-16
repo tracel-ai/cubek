@@ -293,6 +293,13 @@ pub enum MatmulRead {
 }
 
 impl MatmulOperands<MatmulRead> {
+    /// The contraction type of two F32 operands rounded by the stage fill.
+    /// Packed inputs keep their own scale and decode rules.
+    pub(crate) fn rounded_stage(&self) -> Option<ElemType> {
+        let tf32 = ElemType::Float(FloatKind::TF32);
+        (self.lhs.staged() == Some(tf32) && self.rhs.staged() == Some(tf32)).then_some(tf32)
+    }
+
     /// Every operand read as bound.
     pub const AS_BOUND: Self = Self {
         lhs: MatmulRead::AsBound,

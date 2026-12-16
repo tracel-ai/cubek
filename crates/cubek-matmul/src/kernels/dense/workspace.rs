@@ -1,11 +1,13 @@
 //! Caller-owned scratch workspace and lossy reading descriptors for dense matmul launches.
 
 use crate::kernels::{
-    HypercubeLastArrivalMatmulRoutine, MatmulRoutineProblem, MatmulRoutineSettings,
+    HypercubeLastArrivalMatmulRoutine, MatmulRoutineProblem, MatmulRoutineSettings, OperandKind,
 };
 use cubecl::client::Client;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::server::Handle;
 use cubek_std::Hardware;
+use cubek_std::config::MatmulConfig;
 use serde::{Deserialize, Serialize};
 
 /// Minimum byte length allocated for a workspace handle so no runtime receives a zero-byte buffer.
@@ -25,6 +27,17 @@ pub enum MatmulReading {
 }
 
 impl MatmulReading {
+    /// Apply the caller's precision policy to ordinary F32 products only.
+    /// Hardware support and indexed reads are checked when preparing the routine.
+    pub fn from_config(config: &MatmulConfig, inputs: [(OperandKind, ElemType); 2]) -> Self {
+        let f32 = (OperandKind::Float, ElemType::Float(FloatKind::F32));
+        if config.allow_tf32 && inputs == [f32; 2] {
+            Self::RoundedTf32
+        } else {
+            Self::AsStored
+        }
+    }
+
     /// Converts to the microkernel reading flag, suppressing TF32 rounding when a launch uses an
     /// index table (where packed word bindings cannot be indexed along a line).
     pub(crate) fn for_microkernel(
@@ -161,6 +174,33 @@ impl MatmulWorkspace {
             arrivals_bytes: arrivals_binding.size_in_used(),
             partials_start_bytes: partials_binding.offset_start.unwrap_or(0),
             arrivals_start_bytes: arrivals_binding.offset_start.unwrap_or(0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_rounding_requires_permission_and_two_plain_f32_inputs() {
+        let f32 = (OperandKind::Float, ElemType::Float(FloatKind::F32));
+        let f16 = (OperandKind::Float, ElemType::Float(FloatKind::F16));
+        let codes = (OperandKind::Quantized(Default::default()), f32.1);
+        let config = MatmulConfig::default();
+        assert_eq!(
+            MatmulReading::from_config(&config, [f32; 2]),
+            MatmulReading::RoundedTf32
+        );
+        assert_eq!(
+            MatmulReading::from_config(&MatmulConfig { allow_tf32: false }, [f32; 2]),
+            MatmulReading::AsStored
+        );
+        for inputs in [[f32, f16], [codes, f32]] {
+            assert_eq!(
+                MatmulReading::from_config(&config, inputs),
+                MatmulReading::AsStored
+            );
         }
     }
 }

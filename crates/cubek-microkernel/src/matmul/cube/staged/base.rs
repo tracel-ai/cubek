@@ -1096,7 +1096,9 @@ impl CubeStagedMatmulPlan {
             MatmulRead::AsBound => false,
         };
         match (decoded, packed, self.fill.engine) {
-            (true, _, _) => Some(FragmentSource::Decoded),
+            (true, _, _) => {
+                Some(FragmentSource::Decoded.with_decoded_element(self.reads.rounded_stage()))
+            }
             (false, true, _) => None,
             (false, false, CopyEngine::Tma) => Some(FragmentSource::Landed(element)),
             (false, false, _) => Some(FragmentSource::Values(element)),
@@ -1710,7 +1712,6 @@ mod tests {
     use cubecl::features::MmaConfig;
     use cubecl::ir::FloatKind;
     use cubecl::tile::Instruction;
-    use cubecl::tile::space::ComputeScope;
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
@@ -1783,13 +1784,9 @@ mod tests {
         );
     }
 
-    /// An `f32` product read rounded stages both inputs decoded from their words, and the tile
-    /// layer names no element two decoded inputs contract at: the sum its kernel would open has no
-    /// instruction, so no plane on the device's tf32 instruction is admitted, rather than one
-    /// whose kernel fails to expand. Read as stored, it runs no plane either, as the device offers
-    /// no instruction for `f32`.
+    /// Rounded inputs name their TF32 stage type when the accumulator picks its instruction.
     #[test]
-    fn a_product_decoding_both_inputs_admits_no_plane_its_sum_has_no_instruction_for() {
+    fn only_rounded_f32_can_use_a_tf32_instruction() {
         let (f32, tf32) = (
             ElemType::Float(FloatKind::F32),
             ElemType::Float(FloatKind::TF32),
@@ -1818,27 +1815,9 @@ mod tests {
         };
         let settings = CubeStagedMatmulMicrokernelSettings::DEFAULT;
         let rounded = item(MatmulReading::Rounded);
-        assert!(
-            PlaneFragmentMatmulMicrokernel::candidates(
-                &hw,
-                &rounded.read_as(tf32),
-                &settings.plane
-            )
-            .any(|plane| plane.tile_instruction() == Instruction::Cmma),
-            "the device's tf32 instruction is listed for the rounded inputs"
-        );
-        let opened = Instruction::for_accumulator(
-            &hw.properties,
-            &hw.target,
-            ComputeScope::Plane,
-            FragmentSource::Decoded,
-            FragmentSource::Decoded,
-            f32,
-            [16, 16, 8],
-        );
-        assert_eq!(opened, None);
-        let rounded = CubeStagedMatmulMicrokernel::best(&hw, &rounded, &settings);
-        assert!(rounded.is_err(), "{rounded:?}");
+        let staged = CubeStagedMatmulMicrokernel::best(&hw, &rounded, &settings).unwrap();
+        assert_eq!(staged.statement().decoded_stage, Some(tf32));
+        assert_eq!(staged.plane().tile_instruction(), Instruction::Cmma);
         let exact =
             CubeStagedMatmulMicrokernel::best(&hw, &item(MatmulReading::AsStored), &settings);
         assert!(exact.is_err(), "{exact:?}");
