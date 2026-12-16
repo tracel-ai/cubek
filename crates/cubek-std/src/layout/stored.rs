@@ -446,22 +446,34 @@ impl Operand {
     ///
     /// A grouped dimension is distributed a word of scales a unit per turn
     /// ([`spread_across`](Self::spread_across)), so a group distributes it evenly
-    /// where its width divides the dimension's words of scales. `units` as they are
-    /// where they already do, where no scale groups the dimension, and where its
-    /// blocks are not whole words, which no group distributes.
+    /// where its width divides the dimension's words of scales. An ungrouped one is a run
+    /// of whole reads each, so a group distributes it evenly where its width divides the
+    /// dimension's reads: a read of a whole scale block over a `K` of one block is one
+    /// unit's. `units` as they are where they already do, and where no group does: where
+    /// its blocks are not whole words, or the dimension is not positive whole reads.
+    ///
+    /// # Assumptions
+    ///
+    /// - `units` is non-zero, and this operand's read and scale extents are non-zero.
+    /// - When a scale groups `dimension` at `extent`, `extent` is a multiple of that scale.
+    ///
+    /// # Guarantees
+    ///
+    /// The returned group is in `1..=units` and divides `units`. When `dimension` is
+    /// distributable (whole words of scales when grouped; positive whole reads when
+    /// ungrouped), the returned group is the widest divisor of `units` that also divides
+    /// those words or reads.
+    ///
+    /// # Panics
+    ///
+    /// When a scale groups `dimension` at `extent` and `extent` is not a multiple of that
+    /// scale.
     pub fn units_distributing(&self, dimension: Dimension, extent: usize, units: usize) -> usize {
         if self.grouping(dimension, extent).is_none() {
-            return units;
+            return widest_distributing_group(extent, self.read(dimension), units);
         }
         let [(_, blocks), _] = self.dimensions(dimension, extent);
-        if !blocks.is_multiple_of(self.scales_per_word()) {
-            return units;
-        }
-        let words = blocks / self.scales_per_word();
-        (1..=units)
-            .rev()
-            .find(|&group| units.is_multiple_of(group) && words.is_multiple_of(group))
-            .unwrap_or(1)
+        widest_distributing_group(blocks, self.scales_per_word(), units)
     }
 
     /// The run of values the TMA engine moves at full speed into a stage of this operand's, its
@@ -541,13 +553,26 @@ impl Operand {
     /// position inside a block is never cut: whoever holds a block's scale
     /// holds the whole block, so the walk over what the units do not span sits
     /// *above* them and counts blocks alone. An ungrouped dimension is a contiguous
-    /// run each, walked *below* the units — and no unit cut at all where they
-    /// do not divide it, every unit then walking the whole of it and computing
-    /// the same sum.
+    /// run of whole reads each, walked *below* the units.
+    ///
+    /// # Assumptions
+    ///
+    /// - `units` is non-zero, and this operand's read and scale extents are non-zero.
+    /// - When a scale groups `dimension` at `extent`, `extent` is a multiple of that scale.
+    ///
+    /// # Guarantees
+    ///
+    /// A walk below the units ([`Walked::Below`]) steps at least one read, and its reads across
+    /// `units` cover `extent` exactly.
     ///
     /// # Errors
     ///
-    /// Units that do not distribute the scales' words evenly.
+    /// Units that do not distribute the scales' words evenly, or that do not divide an ungrouped
+    /// `extent` into positive whole reads per unit.
+    ///
+    /// # Panics
+    ///
+    /// When a scale groups `dimension` at `extent` and `extent` is not a multiple of that scale.
     pub fn spread_across(
         &self,
         dimension: Dimension,
@@ -557,18 +582,17 @@ impl Operand {
         let (groups, inside) = blocked(dimension);
         let read = self.read(dimension);
         let Some(scale) = self.grouping(dimension, extent) else {
-            let per_unit = match extent.is_multiple_of(units) {
-                true => extent / units,
-                false => extent,
+            let Some(reads_per_unit) = whole_reads_per_unit(extent, read, units) else {
+                return Err(Decline::Unserved {
+                    why: "a unit's run of the dimension is not positive whole reads: the units \
+                          cut it finer than one read brings",
+                });
             };
             return Ok(Spread {
                 leaf: vec![(inside, read)],
-                units: match extent.is_multiple_of(units) {
-                    true => vec![(inside, units)],
-                    false => Vec::new(),
-                },
+                units: vec![(inside, units)],
                 interleaved: Vec::new(),
-                walk: Walked::Below(inside, per_unit / read),
+                walk: Walked::Below(inside, reads_per_unit),
             });
         };
         let [(_, blocks), _] = self.dimensions(dimension, extent);
@@ -576,7 +600,10 @@ impl Operand {
         // Each unit takes a word of scales a turn, so a turn is `units` words: the floor a
         // contraction has to reach for this many units, and the unit a longer one is distributed
         // in.
-        if !blocks.is_multiple_of(word * units) {
+        if word
+            .checked_mul(units)
+            .is_none_or(|turn| !blocks.is_multiple_of(turn))
+        {
             return Err(Decline::Unserved {
                 why: "the units do not distribute the scales' words evenly: a turn is a word of \
                           scales a unit, and the blocks are not whole turns",
@@ -666,6 +693,33 @@ fn read_off(
         (taken, last) = (taken * count, dimension);
     }
     Some(read)
+}
+
+/// The widest divisor of `units` that divides `total / piece` evenly, or `units` when `total` is
+/// zero or not a multiple of `piece`.
+///
+/// Assumes `piece` is non-zero.
+fn widest_distributing_group(total: usize, piece: usize, units: usize) -> usize {
+    if total == 0 || !total.is_multiple_of(piece) {
+        return units;
+    }
+    let pieces = total / piece;
+    (1..=units)
+        .rev()
+        .find(|&group| units.is_multiple_of(group) && pieces.is_multiple_of(group))
+        .unwrap_or(units)
+}
+
+/// Whole reads of `read` each of `units` units walks across an ungrouped `extent`, or `None` when
+/// `extent` is zero or does not divide evenly into `units` runs of whole reads.
+///
+/// Assumes `read` and `units` are non-zero.
+fn whole_reads_per_unit(extent: usize, read: usize, units: usize) -> Option<usize> {
+    let turn = read.checked_mul(units)?;
+    if extent == 0 || !extent.is_multiple_of(turn) {
+        return None;
+    }
+    Some(extent / turn)
 }
 
 /// The finer of the two dimensions `dimension` is split into ([`blocked`]) a buffer over
@@ -976,8 +1030,7 @@ impl Packing {
 pub struct Spread {
     /// The tile one unit holds at the bottom, per split dimension.
     pub leaf: Vec<(Dimension, usize)>,
-    /// How many of the thing below each split dimension distributes to the units. Empty where
-    /// the units take none of this dimension and every one of them walks it whole.
+    /// How many of the thing below each split dimension distributes to the units.
     pub units: Vec<(Dimension, usize)>,
     /// Split dimensions the units take in turns rather than in runs.
     pub interleaved: Vec<Dimension>,
@@ -999,10 +1052,11 @@ pub enum Walked {
 
 #[cfg(test)]
 mod tests {
-    use crate::layout::stored::{Operand, OuterScaleSpread, Packing};
+    use crate::layout::stored::{Operand, OuterScaleSpread, Packing, Spread, Walked};
     use crate::layout::tile_order::{self, TileOrder, TileWords};
     use crate::matmul_dimensions::{K, KB, KI, N, NI};
     use cubecl::quant::scheme::{BlockScale, BlockSize, ScaleDtype};
+    use cubecl::tile::launch::Decline;
     use cubecl::tile::layout::Run;
 
     /// Words one 128-bit load holds.
@@ -1011,6 +1065,127 @@ mod tests {
     /// NVFP4 read along `k`: eight values a word, sixteen a scale, four `ue4m3` scales a word.
     fn nvfp4() -> Operand {
         Operand::packed(K, 8, K, 16, 4)
+    }
+
+    /// A `K` of one block of 32, read a block at a time: one scale a word, which groups nothing.
+    fn one_block() -> Operand {
+        let block = 32;
+        let scales_per_word = 1;
+        Operand::packed(K, block, K, block, scales_per_word)
+    }
+
+    /// Reads of 16 along `K` with scales along `N`, so `K` is ungrouped at every extent.
+    fn ungrouped_k_reads() -> Operand {
+        let read = 16;
+        let scale = 32;
+        let scales_per_word = 1;
+        Operand::packed(K, read, N, scale, scales_per_word)
+    }
+
+    /// A plane of 32 units would each take one value of a `K` of 32, short of the read of 32.
+    #[test]
+    fn a_unit_run_short_of_a_read_is_declined() {
+        assert!(matches!(
+            one_block().spread_across(K, 32, 32),
+            Err(Decline::Unserved { .. })
+        ));
+    }
+
+    /// An ungrouped run longer than one read that leaves a partial read is declined.
+    #[test]
+    fn a_unit_run_with_partial_read_is_declined() {
+        assert!(matches!(
+            ungrouped_k_reads().spread_across(K, 24, 1),
+            Err(Decline::Unserved { .. })
+        ));
+    }
+
+    /// An empty ungrouped extent has no positive read walk and is declined.
+    #[test]
+    fn an_empty_ungrouped_extent_is_declined() {
+        assert!(matches!(
+            one_block().spread_across(K, 0, 1),
+            Err(Decline::Unserved { .. })
+        ));
+    }
+
+    /// An ungrouped dimension of whole reads spreads across units that divide those reads.
+    #[test]
+    fn an_ungrouped_dimension_spreads_whole_reads_across_units() {
+        let spread = ungrouped_k_reads()
+            .spread_across(K, 64, 2)
+            .expect("four reads divide across two units");
+        assert_eq!(
+            spread,
+            Spread {
+                leaf: vec![(KI, 16)],
+                units: vec![(KI, 2)],
+                interleaved: Vec::new(),
+                walk: Walked::Below(KI, 2),
+            }
+        );
+    }
+
+    /// The units an ungrouped `K` of one read takes are the one whose run is that read.
+    #[test]
+    fn an_ungrouped_dimension_goes_to_units_whose_runs_are_whole_reads() {
+        assert_eq!(one_block().units_distributing(K, 32, 32), 1);
+    }
+
+    /// A single-read dimension narrower than the plane still splits down to one unit.
+    #[test]
+    fn an_ungrouped_dimension_narrower_than_the_plane_goes_to_one_unit() {
+        assert_eq!(one_block().units_distributing(K, 32, 64), 1);
+    }
+
+    /// An ungrouped dimension of multiple reads picks the widest dividing group of units.
+    #[test]
+    fn an_ungrouped_dimension_of_several_reads_picks_its_widest_group() {
+        assert_eq!(ungrouped_k_reads().units_distributing(K, 32, 32), 2);
+    }
+
+    /// An ungrouped dimension that is not whole reads falls back to all `units`.
+    #[test]
+    fn an_ungrouped_dimension_not_whole_reads_keeps_all_units() {
+        assert_eq!(ungrouped_k_reads().units_distributing(K, 24, 32), 32);
+    }
+
+    /// A grouped dimension of whole scale words picks the widest dividing group of units.
+    #[test]
+    fn a_grouped_dimension_goes_to_units_dividing_its_scale_words() {
+        assert_eq!(nvfp4().units_distributing(K, 128, 32), 2);
+    }
+
+    /// A grouped dimension whose blocks are not whole scale words falls back to all `units`.
+    #[test]
+    fn a_grouped_dimension_of_partial_scale_words_keeps_all_units() {
+        assert_eq!(nvfp4().units_distributing(K, 96, 32), 32);
+    }
+
+    /// A grouped dimension spreads whole scale words in turns across dividing units.
+    #[test]
+    fn a_grouped_dimension_spreads_whole_scale_words_across_units() {
+        let spread = nvfp4()
+            .spread_across(K, 128, 2)
+            .expect("two words of scales divide across two units");
+        assert_eq!(
+            spread,
+            Spread {
+                leaf: vec![(KB, 4), (KI, 16)],
+                units: vec![(KB, 2)],
+                interleaved: vec![KB],
+                walk: Walked::Above(vec![KB]),
+            }
+        );
+    }
+
+    /// A grouped dimension whose scale words do not form whole turns is declined.
+    #[test]
+    fn a_grouped_dimension_with_uneven_scale_turns_is_declined() {
+        assert!(matches!(
+            nvfp4().spread_across(K, 128, 4),
+            Err(Decline::Unserved { .. })
+        ));
     }
 
     /// NVFP4 laid out in `tile` as `words` asks.

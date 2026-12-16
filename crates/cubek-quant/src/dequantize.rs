@@ -292,14 +292,15 @@ fn dequantize_native(
     let input_dtype = ElemType::from_quant_value(scheme.value);
 
     let candidates = client.io_optimized_vector_sizes(input_dtype.size().max(output_dtype.size()));
-    let vector_size = tensor_vector_size_parallel(
+    let vector_size = crate::native_vector_size(
         candidates,
+        &scheme,
         &input.shape,
         &input.strides,
-        input.shape.len() - 1,
+        &output.strides,
     );
 
-    let working_units = num_elems / vector_size as usize;
+    let working_units = num_elems / vector_size;
     let cube_dim = CubeDim::new(client, working_units);
     let cube_count = calculate_cube_count_elemwise(client, working_units, cube_dim);
 
