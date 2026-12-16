@@ -13,7 +13,6 @@ use cubecl::zspace::striding::row_major_contiguous_strides;
 use cubecl::zspace::{Shape, Strides, Tiling};
 
 use crate::layout::{Fragments, fragments, is_dense, is_nonoverlapping, one_matrix};
-use crate::storage::{Relayout, RelayoutStrategy};
 
 /// A plain tensor operand as routines read it: cubecl's binding of its buffer and the element it
 /// holds. Pure view methods read the same buffer under new metadata without allocating.
@@ -332,46 +331,39 @@ impl PlainTensor {
         }
     }
 
-    /// Returns a gapless row-major tensor on `client`, untiling first if storage-tiled, restriding
-    /// if already dense, and using scalar reads when `start_bytes` is misaligned for device
-    /// vectorization.
+    /// Returns a gapless row-major tensor on `client`, restriding if already dense and using
+    /// scalar reads when `start_bytes` is misaligned for device vectorization.
+    ///
+    /// Storage-tiled tensors should be relaid out first via `cubek_compose::Relayout::run`.
     pub fn make_contiguous(self, client: &Client) -> Self {
-        let tensor = match self.is_tiled() {
-            true => Self::from_handle(
-                Relayout::new(RelayoutStrategy::Heuristic)
-                    .untile(client, self.binding, self.elem)
-                    .expect("a storage-tiled binding describes its own tiles"),
-            ),
-            false => self,
-        };
-        if tensor.is_contiguous() {
-            return tensor;
+        assert!(
+            !self.is_tiled(),
+            "storage-tiled tensors should be relaid out via cubek_compose::Relayout::run"
+        );
+        if self.is_contiguous() {
+            return self;
         }
-        if tensor.is_dense() {
-            let shape = tensor.binding.shape.clone();
+        if self.is_dense() {
+            let shape = self.binding.shape.clone();
             let strides = row_major_contiguous_strides(&shape);
-            return tensor.viewed(Metadata::new(shape, strides));
+            return self.viewed(Metadata::new(shape, strides));
         }
-        copy_contiguous_safe(client, tensor)
+        copy_contiguous_safe(client, self)
     }
 
     /// Returns a dense row-major tensor starting on a multiple of `read_bytes` on `client`,
     /// copying with scalar reads whenever the view is not dense or its `start_bytes` is not
     /// aligned to `read_bytes`.
     pub fn make_dense_aligned(self, client: &Client, read_bytes: u64) -> Self {
+        assert!(
+            !self.is_tiled(),
+            "storage-tiled tensors should be relaid out via cubek_compose::Relayout::run"
+        );
         let alignment = read_bytes.max(1);
-        let tensor = match self.is_tiled() {
-            true => Self::from_handle(
-                Relayout::new(RelayoutStrategy::Heuristic)
-                    .untile(client, self.binding, self.elem)
-                    .expect("a storage-tiled binding describes its own tiles"),
-            ),
-            false => self,
-        };
-        if tensor.start_bytes().is_multiple_of(alignment) {
-            return tensor.make_contiguous(client);
+        if self.start_bytes().is_multiple_of(alignment) {
+            return self.make_contiguous(client);
         }
-        copy_scalar_contiguous(client, tensor)
+        copy_scalar_contiguous(client, self)
     }
 
     /// Views this tensor as `[entries, rows, line_value_count]` rows in evenly stepped batch

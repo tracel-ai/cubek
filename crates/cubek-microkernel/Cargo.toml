@@ -1,6 +1,6 @@
 [package]
 authors = ["louisfd <louisfd94@gmail.com>"]
-description = "CubeK: Microkernels"
+description = "CubeK: Elementary single-task microkernels (contract, map, reduce, scan, scatter)"
 edition.workspace = true
 license.workspace = true
 name = "cubek-microkernel"
@@ -13,46 +13,16 @@ version.workspace = true
 workspace = true
 
 [features]
-default = ["std", "matmul", "cubecl/default"]
+default = ["std", "contract", "map", "reduce", "scan", "scatter", "cubecl/default"]
 std = ["cubecl/std", "cubek-std/std"]
 
-# Elementary single-task microkernel families.
+# The five elementary single-task microkernel families.
 contract = ["map", "scan"]
 map = []
+reduce = ["map", "scan"]
 scan = []
 scatter = ["scan"]
 
-# A family's microkernels, each usable without the next one's.
-matmul = []
-attention = ["matmul", "split-keys-merge"]
-attention-backward = ["attention"]
-random = []
-# How the cubes of a split-keys attention merge their partial rows.
-split-keys-merge = []
-reduce = ["map", "scan"]
-# The host's answer to each reduce operation, for the tests that check the reduce microkernels and
-# kernels against it.
-cpu-reference = ["reduce"]
-zero = []
-rms-norm = ["row-store"]
-swiglu = ["row-store", "dep:half"]
-interpolate = []
-pool = []
-# Where a producer of rows writes them, as computed or packed for a product's lhs.
-row-store = []
-# Items only tests outside the crate reach: the queries a consumer's tests read off a microkernel
-# its routine prepared. Only dev-dependencies turn it on.
-testing = []
-
 [dependencies]
 cubek-std = { workspace = true }
-
 cubecl = { workspace = true, features = ["stdlib", "tile"] }
-half = { workspace = true, optional = true }
-serde = { workspace = true }
-
-[dev-dependencies]
-# This crate's own tests reach the items its `testing` feature opens.
-cubek-microkernel = { path = ".", default-features = false, features = ["testing"] }
-cubek-test-utils = { workspace = true }
-half = { workspace = true }

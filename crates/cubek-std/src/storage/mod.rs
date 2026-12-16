@@ -1,11 +1,9 @@
-//! Storage-tiled tensor relayout ([`Relayout`]), layout planning ([`StoredLayout`]), and errors
-//! ([`StorageError`]).
+//! Pure storage layout planning ([`StoredLayout`]) and error types ([`StorageError`]).
+//!
+//! Runtime relayout execution lives in `cubek-compose` (`Relayout` as a 1-node identity `Map`).
 
 mod error;
-mod kernel;
 mod layout;
-mod operation;
-mod routine;
 
 pub use crate::layout::stored::StoredValues;
 pub use cubecl::tile::{
@@ -13,6 +11,4 @@ pub use cubecl::tile::{
     layout::{StorageLevels, StoragePartitioning},
 };
 pub use error::StorageError;
-pub use layout::StoredLayout;
-pub use operation::{Relayout, RelayoutStrategy};
-pub use routine::CubeRelayoutRoutineSettings;
+pub use layout::{RelayoutGeometry, StoredLayout, StoredLayoutSpec};

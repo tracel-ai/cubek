@@ -340,15 +340,9 @@ name = "benchmarks"
 version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
- "cubek",
- "cubek-attention-backward",
- "cubek-convolution",
  "cubek-fft",
- "cubek-interpolate",
  "cubek-matmul",
  "cubek-pool",
- "cubek-random",
- "cubek-reduce",
  "cubek-std",
  "cubek-test-utils",
  "half",
@@ -1487,11 +1481,7 @@ name = "cubek-microkernel"
 version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
- "cubek-microkernel",
  "cubek-std",
- "cubek-test-utils",
- "half",
- "serde",
 ]
 
 [[package]]

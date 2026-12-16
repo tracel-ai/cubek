@@ -3,6 +3,3 @@
 
 mod basic;
 mod bias;
-
-#[cfg(feature = "benchmarks")]
-mod bench_catalog;

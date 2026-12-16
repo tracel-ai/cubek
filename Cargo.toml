@@ -76,9 +76,6 @@ half = { version = "2.5", features = [
     "num-traits",
     "serde",
 ], default-features = false }
-num-traits = { version = "0.2.19", default-features = false, features = [
-    "libm",
-] } # libm is for no_std
 num-complex = "0.4.6"
 
 thiserror = { version = "2", default-features = false }
