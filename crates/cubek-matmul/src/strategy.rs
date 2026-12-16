@@ -1,90 +1,43 @@
-//! Unified matmul strategy ([`MatmulStrategy`]) and kernel selector ([`MatmulKernel`]).
+//! Unified matmul strategy ([`MatmulStrategy`]).
 
 use core::fmt::{Display, Formatter};
-#[cfg(feature = "tiled")]
-use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "tiled")]
-use crate::kernels::MatmulRoutineSettings;
 #[cfg(feature = "multi-level")]
 use crate::multi_level;
+#[cfg(feature = "tiled")]
+use cubek_compose::{PlanSettings, Strategy as ComposeStrategy};
 
 /// Compatibility alias for [`MatmulStrategy`].
 pub type Strategy = MatmulStrategy;
 
-/// Specific tiled kernel family that can be pinned via [`MatmulStrategy::Specific`].
-#[cfg(feature = "tiled")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum MatmulKernel {
-    /// Unit-level register-blocked matmul (floor routine serving any float shape on any device).
-    UnitRegisters,
-    /// Unit-level whole-`K` matmul for devices without fixed subgroup width.
-    UnitWholeK,
-    /// Plane-level shuffle matmul for few-rows float or packed products.
-    #[serde(alias = "PlaneFold")]
-    PlaneShuffle,
-    /// Cube-level shuffle matmul splitting `K` across planes for few-rows products.
-    CubeShuffle,
-    /// Cube-level staged matmul over shared memory.
-    CubeStaged,
-    /// Cube-level staged matmul with dedicated TMA filling planes.
-    CubeStagedFiller,
-    /// Cube-level staged matmul storing each output box via TMA.
-    CubeStagedTmaStored,
-    /// Cube-level staged matmul using plane-group MMA (`wgmma`).
-    CubeStagedWgmma,
-    /// Hypercube last-arrival matmul sharing output boxes across cubes (requires `MatmulWorkspace`).
-    HypercubeLastArrival,
-    /// Hardware block-scaled tensor cores (NVFP4/MXFP4/MXFP8) on two packed inputs.
-    #[serde(alias = "Nvfp4TensorCores")]
-    BlockScaledTensorCores,
-}
-
-#[cfg(feature = "tiled")]
-impl Display for MatmulKernel {
-    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::UnitRegisters => f.write_str("unit_registers"),
-            Self::UnitWholeK => f.write_str("unit_whole_k"),
-            Self::PlaneShuffle => f.write_str("plane_shuffle"),
-            Self::CubeShuffle => f.write_str("cube_shuffle"),
-            Self::CubeStaged => f.write_str("cube_staged"),
-            Self::CubeStagedFiller => f.write_str("cube_staged_filler"),
-            Self::CubeStagedTmaStored => f.write_str("cube_staged_tma_stored"),
-            Self::CubeStagedWgmma => f.write_str("cube_staged_wgmma"),
-            Self::HypercubeLastArrival => f.write_str("hypercube_last_arrival"),
-            Self::BlockScaledTensorCores => f.write_str("block_scaled_tensor_cores"),
-        }
-    }
-}
-
 /// How [`Matmul`](crate::Matmul) selects and configures its kernel.
 #[derive(Clone, Default)]
 pub enum MatmulStrategy {
-    /// Heuristic selection with automatic fallback to the universal floor routine.
+    /// Heuristic selection through `cubek-compose` (with multi-level fallback for legacy bindings).
     #[default]
     Heuristic,
-    /// Pin a specific tiled kernel family (first serving configuration).
+    /// Run a pinned `cubek-compose` [`PlanSettings`] configuration (e.g. an autotune winner).
     #[cfg(feature = "tiled")]
-    Specific(MatmulKernel),
-    /// Run a specific tiled routine configuration (e.g., an autotune winner).
-    #[cfg(feature = "tiled")]
-    Configured(MatmulRoutineSettings),
-    /// Run a multi-level (batch/global/stage/tile) matmul strategy.
+    Configured(PlanSettings),
+    /// Run a legacy multi-level (batch/global/stage/tile) matmul strategy.
     #[cfg(feature = "multi-level")]
     MultiLevel(multi_level::Strategy),
 }
 
 #[cfg(feature = "tiled")]
-impl From<MatmulKernel> for MatmulStrategy {
-    fn from(kernel: MatmulKernel) -> Self {
-        Self::Specific(kernel)
+impl MatmulStrategy {
+    /// Translate this strategy into a `cubek-compose` [`Strategy`](ComposeStrategy).
+    pub fn as_compose_strategy(&self) -> ComposeStrategy {
+        match self {
+            Self::Configured(settings) => ComposeStrategy::Configured(settings.clone()),
+            _ => ComposeStrategy::Heuristic,
+        }
     }
 }
 
 #[cfg(feature = "tiled")]
-impl From<MatmulRoutineSettings> for MatmulStrategy {
-    fn from(settings: MatmulRoutineSettings) -> Self {
+impl From<PlanSettings> for MatmulStrategy {
+    fn from(settings: PlanSettings) -> Self {
         Self::Configured(settings)
     }
 }
@@ -101,9 +54,7 @@ impl Display for MatmulStrategy {
         match self {
             Self::Heuristic => f.write_str("matmul_heuristic"),
             #[cfg(feature = "tiled")]
-            Self::Specific(kernel) => write!(f, "matmul_{kernel}"),
-            #[cfg(feature = "tiled")]
-            Self::Configured(settings) => Display::fmt(settings, f),
+            Self::Configured(_) => f.write_str("matmul_configured"),
             #[cfg(feature = "multi-level")]
             Self::MultiLevel(strategy) => Display::fmt(strategy, f),
         }

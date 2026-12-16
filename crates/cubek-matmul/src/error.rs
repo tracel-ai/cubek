@@ -4,6 +4,7 @@ use core::fmt::{Display, Formatter};
 #[cfg(feature = "tiled")]
 use cubecl::tile::launch::Decline;
 
+#[cfg(feature = "multi-level")]
 use crate::definition::MatmulSetupError;
 
 /// Error returned by [`Matmul`](crate::Matmul) execution entry points.
@@ -16,6 +17,7 @@ pub enum MatmulError {
     #[cfg(feature = "tiled")]
     Declined(Decline),
     /// Setup or configuration error returned by a matmul backend.
+    #[cfg(feature = "multi-level")]
     Setup(MatmulSetupError),
 }
 
@@ -25,6 +27,7 @@ impl Display for MatmulError {
             Self::UnsupportedLayout(why) => write!(f, "unsupported matmul layout: {why}"),
             #[cfg(feature = "tiled")]
             Self::Declined(decline) => Display::fmt(decline, f),
+            #[cfg(feature = "multi-level")]
             Self::Setup(err) => Display::fmt(err, f),
         }
     }
@@ -39,6 +42,7 @@ impl From<Decline> for MatmulError {
     }
 }
 
+#[cfg(feature = "multi-level")]
 impl From<MatmulSetupError> for MatmulError {
     fn from(err: MatmulSetupError) -> Self {
         Self::Setup(err)
@@ -52,6 +56,7 @@ impl MatmulError {
         match self {
             #[cfg(feature = "tiled")]
             Self::Declined(decline) => decline.is_broken(),
+            #[cfg(feature = "multi-level")]
             Self::Setup(MatmulSetupError::Broken(_)) => true,
             _ => false,
         }

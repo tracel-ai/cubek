@@ -45,35 +45,6 @@ pub(crate) enum Broadcast {
     LhsRows,
 }
 
-/// The size of the tiles the rhs is stored in, a tile `n` columns by `k` rows, laid along `n`
-/// first: a weight a checkpoint stored for the matrix instruction that reads it.
-#[cfg(feature = "tiled")]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RhsTiles {
-    pub n: usize,
-    pub k: usize,
-    /// Each tile's rows split at the widest read the device serves, as a load stores a weight
-    /// ([`matrix_storage`](cubek_matmul::tiled::storage::matrix_storage)).
-    pub in_reads: bool,
-}
-
-#[cfg(feature = "tiled")]
-impl RhsTiles {
-    /// `rhs`, `[k, n]` of `element`, copied into these tiles.
-    fn store(self, client: &Client, rhs: TensorHandle, element: ElemType) -> TensorHandle {
-        use cubecl::tile::Dimension;
-        use cubek_matmul::tiled::storage::{StorageLevels, matrix_storage, tile};
-        const K: Dimension = Dimension(0);
-        const N: Dimension = Dimension(1);
-        let storage = match self.in_reads {
-            true => matrix_storage(client, element, [(K, self.k), (N, self.n)]),
-            false => StorageLevels::new(&[(N, self.n), (K, self.k)]).grid(&[N, K]),
-        };
-        tile(client, rhs.binding(), &[K, N], element, None, storage)
-            .unwrap_or_else(|why| panic!("{self:?} store no such rhs: {why}"))
-    }
-}
-
 /// The values a product's inputs hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Values {
@@ -97,8 +68,6 @@ pub(crate) struct Product {
     elems: MatmulGlobalElems,
     broadcast: Option<Broadcast>,
     values: Values,
-    #[cfg(feature = "tiled")]
-    rhs_tiles: Option<RhsTiles>,
 }
 
 /// Which operand an input is.
@@ -122,8 +91,6 @@ impl Product {
             elems: MatmulElems::from_single_dtype(element).as_global_elems(),
             broadcast: None,
             values: Values::Seeded,
-            #[cfg(feature = "tiled")]
-            rhs_tiles: None,
         }
     }
 
@@ -205,14 +172,6 @@ impl Product {
     }
 
     /// The same product, its rhs stored in `tiles`.
-    #[cfg(feature = "tiled")]
-    pub(crate) fn rhs_in(self, tiles: RhsTiles) -> Self {
-        Self {
-            rhs_tiles: Some(tiles),
-            ..self
-        }
-    }
-
     /// The element both inputs hold.
     pub(crate) fn input_element(&self) -> ElemType {
         self.elems.lhs
@@ -311,11 +270,6 @@ impl Product {
     pub(crate) fn tensors(&self, client: &Client) -> (TensorHandle, TensorHandle, TensorHandle) {
         let (lhs, _) = self.operand(client, Side::Lhs);
         let (rhs, _) = self.operand(client, Side::Rhs);
-        #[cfg(feature = "tiled")]
-        let rhs = match self.rhs_tiles {
-            Some(tiles) => tiles.store(client, rhs, self.elems.rhs),
-            None => rhs,
-        };
         (lhs, rhs, self.poisoned_out(client))
     }
 
@@ -390,10 +344,6 @@ impl Debug for Product {
         }
         if self.values == Values::Eighths {
             write!(f, ", in eighths")?;
-        }
-        #[cfg(feature = "tiled")]
-        if let Some(tiles) = self.rhs_tiles {
-            write!(f, ", rhs in {tiles:?}")?;
         }
         Ok(())
     }

@@ -1473,7 +1473,7 @@ dependencies = [
  "cubecl-common",
  "cubecl-environment",
  "cubecl-ir",
- "cubek-microkernel",
+ "cubek-compose",
  "cubek-quant",
  "cubek-std",
  "cubek-test-utils",

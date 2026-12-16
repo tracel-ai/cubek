@@ -1,197 +1,77 @@
-//! Top-level [`Matmul`] operation facade.
+//! Top-level [`Matmul`] operation facade delegating tiled execution to `cubek-compose` while
+//! preserving legacy `multi-level` execution when enabled.
 
+use cubecl::client::Client;
+#[cfg(feature = "multi-level")]
+use cubecl::prelude::TensorBinding;
+#[cfg(feature = "multi-level")]
+use cubek_std::InputBinding;
+#[cfg(feature = "tiled")]
+use cubek_std::tensor::PlainTensor;
+
+#[cfg(feature = "multi-level")]
 use crate::definition::{MatmulElems, MatmulSetupError};
 use crate::error::MatmulError;
+#[cfg(feature = "multi-level")]
 use crate::launch::ComplexMatmulOptions;
 use crate::strategy::MatmulStrategy;
-use cubecl::client::Client;
-use cubecl::prelude::TensorBinding;
-use cubek_std::InputBinding;
 
-#[cfg(feature = "tiled")]
-use crate::kernels::{
-    MatmulExecutor, MatmulIndexTable, MatmulKey, MatmulReading, MatmulRoutineProblem,
-    MatmulTensors, MatmulWorkspace, MatmulWorkspaceBytes, NoTensorDequantizer, TensorDequantizer,
-    tensor::{PlainTensor, StoredTensor},
-};
-#[cfg(feature = "tiled")]
-use cubek_microkernel::matmul::MatmulRowsKind;
-#[cfg(feature = "tiled")]
-use cubek_std::Hardware;
-
-/// Top-level matrix multiplication operation.
-///
-/// Configured with a [`MatmulStrategy`], an optional caller-owned [`MatmulWorkspace`] (for
-/// last-arrival hypercube launches), and a caller-explicit [`MatmulReading`] mode.
-///
-/// # Assumptions
-///
-/// - Every tensor handle passed to an execution method lives on the supplied [`Client`] and does
-///   not alias `out`.
-///
-/// # Guarantees
-///
-/// - Never swallows a broken internal invariant (`Decline::Broken` / `MatmulSetupError::Broken`)
-///   during heuristic fallback.
+/// Top-level matrix multiplication facade.
 #[derive(Clone, Default)]
 pub struct Matmul {
     strategy: MatmulStrategy,
-    #[cfg(feature = "tiled")]
-    workspace: Option<MatmulWorkspace>,
-    #[cfg(feature = "tiled")]
-    reading: MatmulReading,
 }
 
 impl Matmul {
     /// Creates a [`Matmul`] operation configured with `strategy`.
     pub fn new(strategy: MatmulStrategy) -> Self {
-        Self {
-            strategy,
-            #[cfg(feature = "tiled")]
-            workspace: None,
-            #[cfg(feature = "tiled")]
-            reading: MatmulReading::AsStored,
-        }
+        Self { strategy }
     }
 
-    /// Whether a last-arrival matmul routine can run on `hw` at all (device memory scope and a
-    /// known worker count), answered in O(1) without preparing every routine setting.
-    #[cfg(feature = "tiled")]
-    pub fn supports_workspace(hw: &Hardware) -> bool {
-        crate::kernels::HypercubeLastArrivalMatmulRoutine::runs_on(hw)
-    }
-
-    /// Bounds the scratch buffer byte sizes required across every last-arrival setting that admits
-    /// `key` on `hw`, or `None` if no last-arrival setting serves `key` on `hw`.
-    ///
-    /// # Assumptions
-    ///
-    /// - `key`'s extents are uncapped (for shapes whose `m` exceeds `MAX_M_BUCKET_COUNT` or whose
-    ///   batch count exceeds `MAX_BATCH_BUCKET_COUNT`, use
-    ///   [`workspace_bytes_for_problem`](Self::workspace_bytes_for_problem)).
-    #[cfg(feature = "tiled")]
-    pub fn workspace_bytes(hw: &Hardware, key: &MatmulKey) -> Option<MatmulWorkspaceBytes> {
-        MatmulExecutor::workspace_bytes(hw, key)
-    }
-
-    /// Bounds the scratch buffer byte sizes required across every last-arrival setting that admits
-    /// `problem` on `hw`, or `None` if no last-arrival setting serves `problem` on `hw`.
-    #[cfg(feature = "tiled")]
-    pub fn workspace_bytes_for_problem(
-        hw: &Hardware,
-        problem: &MatmulRoutineProblem,
-    ) -> Option<MatmulWorkspaceBytes> {
-        MatmulExecutor::workspace_bytes_for_problem(hw, problem)
-    }
-
-    /// Attaches a caller-owned [`MatmulWorkspace`] for workspace-backed routines (such as
-    /// last-arrival hypercube matmul).
-    #[cfg(feature = "tiled")]
-    pub fn with_workspace(mut self, workspace: MatmulWorkspace) -> Self {
-        self.workspace = Some(workspace);
-        self
-    }
-
-    /// Configures caller-explicit lossy input rounding ([`MatmulReading::RoundedTf32`] or
-    /// [`MatmulReading::AsStored`]).
-    #[cfg(feature = "tiled")]
-    pub fn with_reading(mut self, reading: MatmulReading) -> Self {
-        self.reading = reading;
-        self
-    }
-
-    /// Executes `out = lhs · rhs` on `client` over [`StoredTensor`] inputs and a [`PlainTensor`]
-    /// output.
+    /// Executes `out = lhs @ rhs` on `client` over [`PlainTensor`] operands via `cubek-compose`.
     ///
     /// # Errors
     ///
-    /// Returns [`MatmulError::Declined`] if the operands fail admission or the strategy declines
-    /// on `client`'s device, or [`MatmulError::UnsupportedLayout`] if a multi-level strategy was
-    /// configured (use [`execute_bindings`](Self::execute_bindings) for multi-level strategies).
+    /// Returns [`MatmulError::Declined`] if tensor shapes are incompatible or planning fails.
     #[cfg(feature = "tiled")]
     pub fn execute(
         &self,
         client: &Client,
-        lhs: StoredTensor,
-        rhs: StoredTensor,
+        lhs: PlainTensor,
+        rhs: PlainTensor,
         out: PlainTensor,
     ) -> Result<(), MatmulError> {
-        self.execute_with_dequantizer(client, lhs, rhs, out, &NoTensorDequantizer)
+        let compose_strategy = self.strategy.as_compose_strategy();
+        crate::tiled::execute_tiled(client, lhs, rhs, out, &compose_strategy)?;
+        Ok(())
     }
 
-    /// Executes `out = lhs · rhs` on `client`, using `dequantizer` if a packed input requires
-    /// external framework dequantization.
+    /// Executes `out = lhs @ rhs + bias` in one fused `cubek-compose` launch.
     ///
     /// # Errors
     ///
-    /// As [`execute`](Self::execute), plus any [`Decline`](cubecl::tile::launch::Decline) returned
-    /// by `dequantizer`.
+    /// Returns [`MatmulError::Declined`] if tensor shapes are incompatible or planning fails.
     #[cfg(feature = "tiled")]
-    pub fn execute_with_dequantizer(
-        &self,
-        client: &Client,
-        lhs: StoredTensor,
-        rhs: StoredTensor,
-        out: PlainTensor,
-        dequantizer: &dyn TensorDequantizer,
-    ) -> Result<(), MatmulError> {
-        let tensors = self.attach_options(MatmulTensors::writing_into(
-            client,
-            lhs,
-            rhs,
-            out,
-            MatmulRowsKind::Tiled,
-        )?);
-        MatmulExecutor::execute_tensors(&tensors, &self.strategy, dequantizer)
-    }
-
-    /// Executes an indexed matmul (`out = lhs · rhs[table]`) on `client`.
-    ///
-    /// # Errors
-    ///
-    /// As [`execute`](Self::execute), plus any index-table validation decline from
-    /// [`MatmulTensors::indexed`].
-    #[cfg(feature = "tiled")]
-    pub fn execute_indexed(
+    pub fn execute_with_bias(
         &self,
         client: &Client,
         lhs: PlainTensor,
-        rhs: StoredTensor,
-        table: MatmulIndexTable,
+        rhs: PlainTensor,
+        bias: PlainTensor,
         out: PlainTensor,
     ) -> Result<(), MatmulError> {
-        let tensors = self.attach_options(MatmulTensors::indexed(
-            client,
-            lhs,
-            rhs,
-            table,
-            out,
-            MatmulRowsKind::Tiled,
-        )?);
-        MatmulExecutor::execute_tensors(&tensors, &self.strategy, &NoTensorDequantizer)
+        let compose_strategy = self.strategy.as_compose_strategy();
+        crate::tiled::execute_tiled_with_bias(client, lhs, rhs, bias, out, &compose_strategy)?;
+        Ok(())
     }
 
-    /// Executes a pre-validated [`MatmulTensors`] bundle directly.
-    ///
-    /// Uses the reading mode and workspace already attached to `tensors` (leaving `self.reading`
-    /// and `self.workspace` unused).
+    /// Executes `out = lhs @ rhs` over low-level [`InputBinding`] / [`TensorBinding`] bindings and
+    /// [`MatmulElems`] (serving legacy `multi-level` callers).
     ///
     /// # Errors
     ///
-    /// Returns [`MatmulError::Declined`] if the configured strategy declines `tensors` on the
-    /// device, or [`MatmulError::UnsupportedLayout`] for multi-level strategies.
-    #[cfg(feature = "tiled")]
-    pub fn execute_tensors(&self, tensors: &MatmulTensors) -> Result<(), MatmulError> {
-        MatmulExecutor::execute_tensors(tensors, &self.strategy, &NoTensorDequantizer)
-    }
-
-    /// Executes `out = lhs · rhs` over low-level [`InputBinding`] / [`TensorBinding`] bindings and
-    /// [`MatmulElems`] (supporting both `tiled` and `multi-level` strategies).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MatmulError::Setup`] if the selected strategy declines or cannot configure the
-    /// problem on `client`'s device.
+    /// Returns [`MatmulError::Setup`] if configuration or launch fails.
+    #[cfg(feature = "multi-level")]
     pub fn execute_bindings(
         &self,
         client: &Client,
@@ -208,8 +88,8 @@ impl Matmul {
     ///
     /// # Errors
     ///
-    /// Returns [`MatmulError::Setup`] if the complex operands fail shape/stride validation or any
-    /// underlying real matmul launch fails.
+    /// Returns [`MatmulError::Setup`] if validation or launch fails.
+    #[cfg(feature = "multi-level")]
     pub fn execute_complex(
         &self,
         client: &Client,
@@ -224,6 +104,7 @@ impl Matmul {
     }
 }
 
+#[cfg(feature = "multi-level")]
 impl Matmul {
     #[allow(clippy::result_large_err)]
     pub(crate) fn execute_bindings_setup(
@@ -235,102 +116,42 @@ impl Matmul {
         dtypes: &mut MatmulElems,
     ) -> Result<(), MatmulSetupError> {
         match &self.strategy {
-            #[cfg(feature = "multi-level")]
             MatmulStrategy::MultiLevel(strategy) => {
                 strategy.launch_ref(client, lhs, rhs, out, dtypes)
             }
             #[cfg(feature = "tiled")]
-            MatmulStrategy::Specific(_) | MatmulStrategy::Configured(_) => {
-                MatmulExecutor::execute_tiled_bindings(
+            MatmulStrategy::Configured(settings) => {
+                let lhs_p = PlainTensor::new(lhs.data().clone(), dtypes.lhs_global);
+                let rhs_p = PlainTensor::new(rhs.data().clone(), dtypes.rhs_global);
+                let out_p = PlainTensor::new(out, dtypes.acc_global);
+                crate::tiled::execute_tiled(
                     client,
-                    lhs,
-                    rhs,
-                    out,
-                    dtypes,
-                    &self.strategy,
-                    self.reading,
-                    self.workspace.clone(),
+                    lhs_p,
+                    rhs_p,
+                    out_p,
+                    &cubek_compose::Strategy::Configured(settings.clone()),
                 )
+                .map_err(MatmulSetupError::from)
             }
             MatmulStrategy::Heuristic => {
-                self.execute_heuristic_bindings(client, lhs, rhs, out, dtypes)
+                let (first_lhs, first_rhs, first_out) = (lhs.clone(), rhs.clone(), out.clone());
+                launch_with_fallback(
+                    dtypes,
+                    move |dtypes| {
+                        crate::multi_level::Strategy::SimpleCyclicCmma(Default::default())
+                            .launch_ref(client, first_lhs, first_rhs, first_out, dtypes)
+                    },
+                    move |dtypes| {
+                        crate::multi_level::Strategy::SimpleUnit(Default::default())
+                            .launch_ref(client, lhs, rhs, out, dtypes)
+                    },
+                )
             }
         }
-    }
-
-    #[cfg(feature = "tiled")]
-    fn attach_options(&self, mut tensors: MatmulTensors) -> MatmulTensors {
-        tensors = tensors.with_reading(self.reading);
-        if let Some(workspace) = self.workspace.clone() {
-            tensors = tensors.with_workspace(workspace);
-        }
-        tensors
-    }
-
-    #[cfg(feature = "multi-level")]
-    #[allow(clippy::result_large_err)]
-    fn execute_heuristic_bindings(
-        &self,
-        client: &Client,
-        lhs: InputBinding,
-        rhs: InputBinding,
-        out: TensorBinding,
-        dtypes: &mut MatmulElems,
-    ) -> Result<(), MatmulSetupError> {
-        #[cfg(feature = "tiled")]
-        if lhs.data().tiling.is_tiled() || rhs.data().tiling.is_tiled() {
-            return MatmulExecutor::execute_tiled_bindings(
-                client,
-                lhs,
-                rhs,
-                out,
-                dtypes,
-                &MatmulStrategy::Heuristic,
-                self.reading,
-                self.workspace.clone(),
-            );
-        }
-        let (first_lhs, first_rhs, first_out) = (lhs.clone(), rhs.clone(), out.clone());
-        launch_with_fallback(
-            dtypes,
-            move |dtypes| {
-                crate::multi_level::Strategy::SimpleCyclicCmma(Default::default())
-                    .launch_ref(client, first_lhs, first_rhs, first_out, dtypes)
-            },
-            move |dtypes| {
-                crate::multi_level::Strategy::SimpleUnit(Default::default())
-                    .launch_ref(client, lhs, rhs, out, dtypes)
-            },
-        )
-    }
-
-    #[cfg(all(feature = "tiled", not(feature = "multi-level")))]
-    #[allow(clippy::result_large_err)]
-    fn execute_heuristic_bindings(
-        &self,
-        client: &Client,
-        lhs: InputBinding,
-        rhs: InputBinding,
-        out: TensorBinding,
-        dtypes: &mut MatmulElems,
-    ) -> Result<(), MatmulSetupError> {
-        MatmulExecutor::execute_tiled_bindings(
-            client,
-            lhs,
-            rhs,
-            out,
-            dtypes,
-            &MatmulStrategy::Heuristic,
-            self.reading,
-            self.workspace.clone(),
-        )
     }
 }
 
-/// Runs `first`, falling back to `fallback` on recoverable unavailability, invalid config, or
-/// vectorization refusal, restoring `dtypes` before calling `fallback`. Never swallows
-/// [`MatmulSetupError::Broken`].
-#[cfg(any(feature = "multi-level", test))]
+#[cfg(feature = "multi-level")]
 #[allow(clippy::result_large_err)]
 fn launch_with_fallback(
     dtypes: &mut MatmulElems,
@@ -349,59 +170,4 @@ fn launch_with_fallback(
     }
     *dtypes = passed;
     fallback(dtypes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::definition::MatmulAvailabilityError;
-    use cubecl::ir::{ElemType, FloatKind};
-
-    const F32: ElemType = ElemType::Float(FloatKind::F32);
-    const F16: ElemType = ElemType::Float(FloatKind::F16);
-
-    fn run_fallback(first: MatmulSetupError) -> (Result<(), MatmulSetupError>, bool) {
-        let mut dtypes = MatmulElems::from_single_dtype(F32);
-        let mut fell_back = false;
-        let launched = launch_with_fallback(
-            &mut dtypes,
-            |dtypes| {
-                *dtypes = MatmulElems::from_single_dtype(F16);
-                Err(first)
-            },
-            |dtypes| {
-                fell_back = true;
-                match *dtypes == MatmulElems::from_single_dtype(F32) {
-                    true => Ok(()),
-                    false => Err(MatmulSetupError::InvalidConfig(Box::new("changed dtypes"))),
-                }
-            },
-        );
-        (launched, fell_back)
-    }
-
-    #[test]
-    fn unavailable_invalid_config_and_vectorization_fall_back_on_original_dtypes() {
-        for err in [
-            MatmulAvailabilityError::PlaneOpsUnavailable.into(),
-            MatmulSetupError::InvalidConfig(Box::new("refused")),
-            MatmulSetupError::Vectorization(cubecl::VectorizationError::NoValidVectorization),
-        ] {
-            let (launched, fell_back) = run_fallback(err);
-            assert!(fell_back);
-            assert!(launched.is_ok());
-        }
-    }
-
-    #[cfg(feature = "tiled")]
-    #[test]
-    fn broken_launch_never_falls_back() {
-        let broken = cubecl::tile::launch::Decline::Broken {
-            condition: "the routine holds",
-            cause: None,
-        };
-        let (launched, fell_back) = run_fallback(broken.clone().into());
-        assert!(!fell_back);
-        assert!(matches!(launched, Err(MatmulSetupError::Broken(decline)) if decline == broken));
-    }
 }

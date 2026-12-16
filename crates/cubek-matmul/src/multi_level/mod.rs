@@ -6,6 +6,12 @@ pub mod args;
 pub mod components;
 /// Blueprint, tiling scheme, and precision vocabulary specific to multi-level.
 pub mod definition;
+/// Legacy shared problem, element types, and setup errors serving `multi_level`.
+pub mod shared_definition;
+/// Legacy multi-level routine contract.
+pub mod routine_contract;
+/// Autotune key for the multi-level architecture.
+pub mod tune_key;
 /// Contains matmul kernels
 pub mod routines;
 /// Shared memory stages the levels read tiles out of.
