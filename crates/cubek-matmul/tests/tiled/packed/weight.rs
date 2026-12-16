@@ -55,8 +55,7 @@ fn a_transposed_packed_matrix_is_read_as_the_matrix_it_views() {
 }
 
 /// An MXFP4 weight whose `K` is one scale block of 32, read a block at a time: one unit of a
-/// plane walks the block, the rest of the plane takes columns. The plane once cut the block a
-/// value a unit and panicked planning a walk of no read.
+/// plane walks the block, the rest of the plane takes columns.
 #[test]
 fn a_weight_one_scale_block_deep_answers_read_by_block() {
     let weight = PackedProduct::of(
@@ -67,11 +66,15 @@ fn a_weight_one_scale_block_deep_answers_read_by_block() {
         },
     );
     let products = [weight.clone().m(1).n(64).k(32), weight.m(3).n(64).k(32)];
-    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
-    plane.check_some(plane.at(
-        [PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK],
-        &products,
-    ));
+    let settings = [PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK];
+    let probe = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let first = probe.at(settings, &products[..1]);
+    let declines = match probe.outcome(&cubecl::test_device().client(), &first[0]) {
+        TestOutcome::Validated(ValidationResult::Skipped(_)) => Declines::AsItStates,
+        _ => Declines::Never,
+    };
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, declines);
+    plane.check(plane.at(settings, &products));
 }
 
 /// The cube shuffle's split of `K` against an NVFP4 weight, as a decode step runs a projection:

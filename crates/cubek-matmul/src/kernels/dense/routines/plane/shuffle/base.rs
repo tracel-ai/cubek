@@ -1093,15 +1093,21 @@ mod tests {
 
     /// A `K` of one scale block, which no scale groups, gives the plane's units runs of it, and
     /// a by-block read takes the whole block: the plane walks it with one unit and lays the rest
-    /// along `N`, rather than cutting it finer than a read.
+    /// along `N`, rather than cutting it finer than a read, on both 32- and 64-wide planes.
     #[test]
     fn by_block_prepares_a_k_of_one_scale_block() {
         let problem = packed(1, 64, 32, K, QuantValue::E2M1);
         let settings = PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK;
-        assert!(
-            PlaneShuffleMatmulRoutine::prepare(&devices::rtx_pro_6000(), &problem, &settings)
-                .is_ok()
-        );
+        for hw in [devices::rtx_pro_6000(), devices::cdna_wave64()] {
+            let (blueprint, _) = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings)
+                .expect("one scale block prepares by block");
+            assert_eq!(blueprint.microkernel.units_along_k(), 1, "{hw:?}");
+            assert_eq!(
+                blueprint.microkernel.groups_along_n(),
+                hw.plane_size().expect("committed width") as usize,
+                "{hw:?}"
+            );
+        }
     }
 
     /// A cube's box, the planes its order groups, holds `n` over the cubes in columns: what the
