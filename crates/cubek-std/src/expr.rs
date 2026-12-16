@@ -310,6 +310,43 @@ impl ExprTree {
         Self { nodes, root }
     }
 
+    /// Remap every `ExprNode::Input` and `ExprNode::Restrict` input index via `table`.
+    pub fn remap_inputs(&self, table: &[u16]) -> Self {
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|node| match node {
+                ExprNode::Input(ExprInput(i)) => {
+                    ExprNode::Input(ExprInput(table[usize::from(*i)]))
+                }
+                ExprNode::Restrict {
+                    input: ExprInput(i),
+                    dimension,
+                    index,
+                } => ExprNode::Restrict {
+                    input: ExprInput(table[usize::from(*i)]),
+                    dimension: *dimension,
+                    index: *index,
+                },
+                other => other.clone(),
+            })
+            .collect();
+        Self {
+            nodes,
+            root: self.root,
+        }
+    }
+
+    /// Returns whether any `ExprNode::Restrict` in `self` references `slot`.
+    pub fn restricts_input(&self, slot: ExprInput) -> bool {
+        self.nodes.iter().any(|node| {
+            matches!(
+                node,
+                ExprNode::Restrict { input, .. } if *input == slot
+            )
+        })
+    }
+
     /// Evaluate this expression tree in `f64` on the host for reference validation.
     pub fn eval_f64(
         &self,

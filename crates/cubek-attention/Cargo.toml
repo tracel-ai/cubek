@@ -1,7 +1,7 @@
 [package]
 authors = ["louisfd <louisfd94@gmail.com>"]
 categories = ["science", "mathematics", "algorithms"]
-description = "CubeK: Attention Kernels"
+description = "CubeK: Attention Operation"
 edition.workspace = true
 keywords = []
 license.workspace = true
@@ -15,32 +15,17 @@ workspace = true
 
 [features]
 default = ["std", "tiled", "cubecl/default"]
-std = ["cubecl/std"]
-
-# The tiled attention's kernels, on the attention microkernels: without it the crate holds none.
-tiled = [
-    "cubecl/tile",
-    "dep:cubek-microkernel",
-    "dep:cubek-std",
-    "dep:cubecl-common",
-    "dep:bytemuck",
-    "dep:half",
-    "dep:serde",
-]
+std = ["cubecl/std", "cubek-std/std", "cubek-compose/std"]
+tiled = ["cubecl/tile"]
 
 [dependencies]
-cubek-microkernel = { workspace = true, optional = true, features = ["attention"] }
-cubek-std = { workspace = true, optional = true }
+cubek-compose = { workspace = true }
+cubek-std = { workspace = true }
 
-cubecl = { workspace = true, features = ["stdlib"] }
-cubecl-common = { workspace = true, optional = true }
-
-bytemuck = { workspace = true, optional = true }
-half = { workspace = true, optional = true, features = ["bytemuck"] }
-serde = { workspace = true, optional = true }
+cubecl = { workspace = true, features = ["stdlib", "tile"] }
 
 [dev-dependencies]
-cubek-microkernel = { workspace = true, features = ["testing"] }
 cubek-test-utils = { workspace = true }
+half = { workspace = true }
 
 cubecl = { workspace = true, features = ["test-runtime"] }

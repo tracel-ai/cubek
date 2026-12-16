@@ -35,10 +35,18 @@ pub fn fuse_maps<E: Clone>(composition: &ProblemComposition<E>) -> ProblemCompos
             ProblemNode::Map { inputs, expr, out } => {
                 let mut new_inputs = inputs.clone();
                 let mut new_expr = expr.clone();
+                let mut removed_slots: HashSet<usize> = HashSet::new();
                 let mut changed = true;
                 while changed {
                     changed = false;
                     for slot_idx in 0..new_inputs.len() {
+                        if removed_slots.contains(&slot_idx) {
+                            continue;
+                        }
+                        let slot = ExprInput(slot_idx as u16);
+                        if new_expr.restricts_input(slot) {
+                            continue;
+                        }
                         let candidate = new_inputs[slot_idx];
                         let is_output = composition.value(candidate).is_output;
                         let single_use = consumer_counts.get(&candidate).copied().unwrap_or(0) == 1;
@@ -47,17 +55,27 @@ pub fn fuse_maps<E: Clone>(composition: &ProblemComposition<E>) -> ProblemCompos
                             && let Some((prod_inputs, prod_expr)) = map_producers.get(&candidate)
                         {
                             let offset = new_inputs.len() as u16;
-                            new_expr = new_expr.inline_input(
-                                ExprInput(slot_idx as u16),
-                                prod_expr,
-                                offset,
-                            );
+                            new_expr = new_expr.inline_input(slot, prod_expr, offset);
                             new_inputs.extend_from_slice(prod_inputs);
+                            removed_slots.insert(slot_idx);
                             inlined.insert(candidate);
                             changed = true;
                             break;
                         }
                     }
+                }
+                if !removed_slots.is_empty() {
+                    let mut table = vec![0u16; new_inputs.len()];
+                    let mut compacted = Vec::with_capacity(new_inputs.len() - removed_slots.len());
+                    for (idx, vid) in new_inputs.into_iter().enumerate() {
+                        if removed_slots.contains(&idx) {
+                            continue;
+                        }
+                        table[idx] = compacted.len() as u16;
+                        compacted.push(vid);
+                    }
+                    new_inputs = compacted;
+                    new_expr = new_expr.remap_inputs(&table);
                 }
                 rewritten_nodes.push(ProblemNode::Map {
                     inputs: new_inputs,

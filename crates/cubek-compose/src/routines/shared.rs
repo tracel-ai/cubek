@@ -33,6 +33,15 @@ pub(crate) fn build_partitioning<E>(
     let mut leaf: Vec<(Dimension, usize)> = Vec::with_capacity(space.rank());
     let mut cube_dims: Vec<Dimension> = Vec::new();
     let roles = problem.dimension_roles();
+    let parallel_dims: Vec<Dimension> = roles
+        .iter()
+        .filter(|(_, r)| *r == DimensionRole::Parallel)
+        .map(|&(d, _)| d)
+        .collect();
+    // When there are more than 2 parallel dimensions, leading dimensions act as batch/head axes
+    // with tile size 1 so each cube works on one batch slice and fits grid (X, Y, Z).
+    let batch_count = parallel_dims.len().saturating_sub(2);
+    let batch_dims = &parallel_dims[..batch_count];
 
     for (dim, role) in roles {
         let extent = space.extent(dim);
@@ -47,7 +56,13 @@ pub(crate) fn build_partitioning<E>(
             .map(|(_, s)| *s as usize)
             .unwrap_or(1);
         let tile_size = match role {
-            DimensionRole::Parallel => requested.max(1).min(extent),
+            DimensionRole::Parallel => {
+                if batch_dims.contains(&dim) {
+                    1
+                } else {
+                    requested.max(1).min(extent)
+                }
+            }
             DimensionRole::Reduced | DimensionRole::Role => extent,
         };
         leaf.push((dim, tile_size));
@@ -60,18 +75,28 @@ pub(crate) fn build_partitioning<E>(
         cube_dims.push(space.dimension_at(0));
     }
 
-    let levels = if plane_count > 1 {
-        let split_dim = cube_dims
+    let mut builder = Levels::leaf(&leaf);
+    if plane_count > 1 {
+        let split_candidates = if cube_dims.len() > 2 {
+            &cube_dims[cube_dims.len() - 2..]
+        } else {
+            &cube_dims[..]
+        };
+        let split_dim = split_candidates
             .iter()
             .copied()
             .max_by_key(|&d| space.extent(d))
             .unwrap_or(cube_dims[0]);
-        Levels::leaf(&leaf)
-            .planes(&[(split_dim, plane_count as usize)])
-            .cubes(&cube_dims)
-            .build()
+        builder = builder.planes(&[(split_dim, plane_count as usize)]);
+    }
+    let levels = if cube_dims.len() <= 3 {
+        builder.cubes(&cube_dims).build()
     } else {
-        Levels::leaf(&leaf).cubes(&cube_dims).build()
+        let split = cube_dims.len() - 2;
+        builder
+            .cubes(&cube_dims[split..])
+            .batches(&cube_dims[..split])
+            .build()
     };
 
     Ok(Partitioning::new(space.clone(), levels))

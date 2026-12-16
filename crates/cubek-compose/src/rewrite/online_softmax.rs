@@ -105,21 +105,46 @@ pub fn couple_online_softmax<E: Clone>(
         return (composition.clone(), couplings);
     }
 
+    let mut eliminated = std::collections::HashSet::new();
+    for (i, &was_removed) in remove.iter().enumerate() {
+        if was_removed {
+            for out_id in composition.nodes[i].output_ids() {
+                eliminated.insert(out_id);
+            }
+        }
+    }
+
     let mut nodes = composition.nodes.clone();
     for (idx, replacement) in replacements {
         nodes[idx] = replacement;
     }
-    let nodes = nodes
+    let nodes: Vec<ProblemNode<E>> = nodes
         .into_iter()
         .enumerate()
         .filter(|(i, _)| !remove[*i])
         .map(|(_, n)| n)
         .collect();
 
+    let mut remap = vec![ValueId(0); composition.values.len()];
+    let mut values = Vec::with_capacity(composition.values.len());
+    for (idx, spec) in composition.values.iter().enumerate() {
+        let old = ValueId(idx as u16);
+        if eliminated.contains(&old) && !spec.is_input && !spec.is_output {
+            continue;
+        }
+        let new_id = ValueId(values.len() as u16);
+        remap[idx] = new_id;
+        values.push(spec.clone());
+    }
+    let nodes = nodes
+        .into_iter()
+        .map(|node| node.remap_values(&remap))
+        .collect();
+
     (
         ProblemComposition {
             space: composition.space.clone(),
-            values: composition.values.clone(),
+            values,
             nodes,
             scalar_count: composition.scalar_count,
         },

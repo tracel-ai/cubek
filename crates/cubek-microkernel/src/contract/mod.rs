@@ -4,7 +4,7 @@
 use cubecl::tile::{Dimension, Region, Semiring, SoftwareMatmul, Space, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
-use crate::map::base::{extract_lane, insert_lane, row_major_strides};
+use crate::map::base::{extract_lane, row_major_strides};
 use crate::scan::{monoid_combine_f32, monoid_identity_f32};
 
 /// Combine two factors under `semiring`'s multiply operator in `f32`.
@@ -80,84 +80,86 @@ fn contract_strided(
     let lhs_view = lhs.flat::<LhsE, LhsW>();
     let rhs_view = rhs.flat::<RhsE, RhsW>();
     let mut out_view = out.flat_mut::<OutE, OutW>();
+    let out_w = OutW::value();
+    let total_lines = comptime!(out_cells.div_ceil(out_w));
 
-    let mut out_idx = start;
-    while out_idx < out_cells {
-        let mut lhs_base = 0usize;
-        let lhs_rank = comptime!(lhs_space.rank());
+    let mut line = start;
+    while line < total_lines {
+        let mut out_vec = Vector::<OutE, OutW>::empty();
         #[unroll]
-        for i in 0..lhs_rank {
-            let dim = comptime!(lhs_space.dimension_at(i));
-            let out_pos =
-                comptime!((0..out_space.rank()).find(|&k| out_space.dimension_at(k) == dim));
-            if comptime!(out_pos.is_some()) {
-                let k = comptime!(out_pos.unwrap());
-                let coord =
-                    (out_idx / comptime!(out_strides[k])) % comptime!(out_space.extent(dim));
-                lhs_base += coord * comptime!(lhs_strides[i]);
-            }
-        }
-
-        let mut rhs_base = 0usize;
-        let rhs_rank = comptime!(rhs_space.rank());
-        #[unroll]
-        for i in 0..rhs_rank {
-            let dim = comptime!(rhs_space.dimension_at(i));
-            let out_pos =
-                comptime!((0..out_space.rank()).find(|&k| out_space.dimension_at(k) == dim));
-            if comptime!(out_pos.is_some()) {
-                let k = comptime!(out_pos.unwrap());
-                let coord =
-                    (out_idx / comptime!(out_strides[k])) % comptime!(out_space.extent(dim));
-                rhs_base += coord * comptime!(rhs_strides[i]);
-            }
-        }
-
-        let mut acc = monoid_identity_f32(add_monoid);
-        for k_flat in 0..k_total {
-            let mut lhs_off = lhs_base;
-            let mut rhs_off = rhs_base;
-            #[unroll]
-            for c in 0..contract_count {
-                let cdim = comptime!(contracted[c]);
-                let cext = comptime!(lhs_space.extent(cdim).max(1));
-                let k_coord = (k_flat / comptime!(k_strides[c])) % cext;
-                let lhs_pos =
-                    comptime!((0..lhs_space.rank()).find(|&i| lhs_space.dimension_at(i) == cdim));
-                let rhs_pos =
-                    comptime!((0..rhs_space.rank()).find(|&i| rhs_space.dimension_at(i) == cdim));
-                if comptime!(lhs_pos.is_some()) {
-                    lhs_off += k_coord * comptime!(lhs_strides[lhs_pos.unwrap()]);
+        for lane in 0..OutW::value() {
+            let out_idx = line * OutW::value() + lane;
+            if out_idx < out_cells {
+                let mut lhs_base = 0usize;
+                let lhs_rank = comptime!(lhs_space.rank());
+                #[unroll]
+                for i in 0..lhs_rank {
+                    let dim = comptime!(lhs_space.dimension_at(i));
+                    let out_pos = comptime!(
+                        (0..out_space.rank()).find(|&k| out_space.dimension_at(k) == dim)
+                    );
+                    if comptime!(out_pos.is_some()) {
+                        let k = comptime!(out_pos.unwrap());
+                        let coord = (out_idx / comptime!(out_strides[k]))
+                            % comptime!(out_space.extent(dim));
+                        lhs_base += coord * comptime!(lhs_strides[i]);
+                    }
                 }
-                if comptime!(rhs_pos.is_some()) {
-                    rhs_off += k_coord * comptime!(rhs_strides[rhs_pos.unwrap()]);
+
+                let mut rhs_base = 0usize;
+                let rhs_rank = comptime!(rhs_space.rank());
+                #[unroll]
+                for i in 0..rhs_rank {
+                    let dim = comptime!(rhs_space.dimension_at(i));
+                    let out_pos = comptime!(
+                        (0..out_space.rank()).find(|&k| out_space.dimension_at(k) == dim)
+                    );
+                    if comptime!(out_pos.is_some()) {
+                        let k = comptime!(out_pos.unwrap());
+                        let coord = (out_idx / comptime!(out_strides[k]))
+                            % comptime!(out_space.extent(dim));
+                        rhs_base += coord * comptime!(rhs_strides[i]);
+                    }
                 }
+
+                let mut acc = monoid_identity_f32(add_monoid);
+                for k_flat in 0..k_total {
+                    let mut lhs_off = lhs_base;
+                    let mut rhs_off = rhs_base;
+                    #[unroll]
+                    for c in 0..contract_count {
+                        let cdim = comptime!(contracted[c]);
+                        let cext = comptime!(lhs_space.extent(cdim).max(1));
+                        let k_coord = (k_flat / comptime!(k_strides[c])) % cext;
+                        let lhs_pos = comptime!(
+                            (0..lhs_space.rank()).find(|&i| lhs_space.dimension_at(i) == cdim)
+                        );
+                        let rhs_pos = comptime!(
+                            (0..rhs_space.rank()).find(|&i| rhs_space.dimension_at(i) == cdim)
+                        );
+                        if comptime!(lhs_pos.is_some()) {
+                            lhs_off += k_coord * comptime!(lhs_strides[lhs_pos.unwrap()]);
+                        }
+                        if comptime!(rhs_pos.is_some()) {
+                            rhs_off += k_coord * comptime!(rhs_strides[rhs_pos.unwrap()]);
+                        }
+                    }
+                    let a = f32::cast_from(extract_lane::<LhsE, LhsW>(
+                        lhs_view.read(lhs_off / LhsW::value()),
+                        lhs_off % LhsW::value(),
+                    ));
+                    let b = f32::cast_from(extract_lane::<RhsE, RhsW>(
+                        rhs_view.read(rhs_off / RhsW::value()),
+                        rhs_off % RhsW::value(),
+                    ));
+                    acc = monoid_combine_f32(add_monoid, acc, semiring_mul_f32(semiring, a, b));
+                }
+
+                out_vec.insert(lane, OutE::cast_from(acc));
             }
-            let a = f32::cast_from(extract_lane::<LhsE, LhsW>(
-                lhs_view.read(lhs_off / LhsW::value()),
-                lhs_off % LhsW::value(),
-            ));
-            let b = f32::cast_from(extract_lane::<RhsE, RhsW>(
-                rhs_view.read(rhs_off / RhsW::value()),
-                rhs_off % RhsW::value(),
-            ));
-            acc = monoid_combine_f32(add_monoid, acc, semiring_mul_f32(semiring, a, b));
         }
-
-        let line = out_idx / OutW::value();
-        let lane = out_idx % OutW::value();
-        let out_w = OutW::value();
-        let vec = if comptime!(out_w == 1) {
-            Vector::<OutE, OutW>::empty()
-        } else {
-            out_view.read(line)
-        };
-        out_view.write(
-            line,
-            insert_lane::<OutE, OutW>(vec, lane, OutE::cast_from(acc)),
-        );
-
-        out_idx += stride;
+        out_view.write(line, out_vec);
+        line += stride;
     }
 }
 

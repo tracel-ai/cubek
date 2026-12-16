@@ -111,26 +111,51 @@ impl MicrokernelSet<()> for StandardMicrokernelSet {
                 algebra,
                 dims,
                 input,
-                auxiliary: _,
+                auxiliary,
                 out,
             } => {
                 let src = tiles.tile_cloned(input);
-                let dst = tiles.tile_mut(out);
-                match comptime!(exec_scope) {
-                    ExecScope::Unit | ExecScope::UnitGroup(_) => {
-                        cubek_microkernel::reduce::elementary::unit_reduce_microkernel(
-                            &src, dst, algebra, dims,
-                        );
+                if comptime!(
+                    algebra == ReductionAlgebra::OnlineSoftmaxProduct && auxiliary.is_some()
+                ) {
+                    let aux_id = comptime!(auxiliary.expect("checked is_some"));
+                    let aux = tiles.tile_cloned(aux_id);
+                    let dst = tiles.tile_mut(out);
+                    match comptime!(exec_scope) {
+                        ExecScope::Unit | ExecScope::UnitGroup(_) => {
+                            cubek_microkernel::reduce::elementary::unit_online_softmax_product_microkernel(
+                                &src, &aux, dst, dims,
+                            );
+                        }
+                        ExecScope::Plane | ExecScope::PlaneGroup(_) => {
+                            cubek_microkernel::reduce::elementary::plane_online_softmax_product_microkernel(
+                                &src, &aux, dst, dims,
+                            );
+                        }
+                        ExecScope::Cube | ExecScope::CubeGroup(_) | ExecScope::Hypercube => {
+                            cubek_microkernel::reduce::elementary::cube_online_softmax_product_microkernel(
+                                &src, &aux, dst, dims,
+                            );
+                        }
                     }
-                    ExecScope::Plane | ExecScope::PlaneGroup(_) => {
-                        cubek_microkernel::reduce::elementary::plane_reduce_microkernel(
-                            &src, dst, algebra, dims,
-                        );
-                    }
-                    ExecScope::Cube | ExecScope::CubeGroup(_) | ExecScope::Hypercube => {
-                        cubek_microkernel::reduce::elementary::cube_reduce_microkernel(
-                            &src, dst, algebra, dims,
-                        );
+                } else {
+                    let dst = tiles.tile_mut(out);
+                    match comptime!(exec_scope) {
+                        ExecScope::Unit | ExecScope::UnitGroup(_) => {
+                            cubek_microkernel::reduce::elementary::unit_reduce_microkernel(
+                                &src, dst, algebra, dims,
+                            );
+                        }
+                        ExecScope::Plane | ExecScope::PlaneGroup(_) => {
+                            cubek_microkernel::reduce::elementary::plane_reduce_microkernel(
+                                &src, dst, algebra, dims,
+                            );
+                        }
+                        ExecScope::Cube | ExecScope::CubeGroup(_) | ExecScope::Hypercube => {
+                            cubek_microkernel::reduce::elementary::cube_reduce_microkernel(
+                                &src, dst, algebra, dims,
+                            );
+                        }
                     }
                 }
             }

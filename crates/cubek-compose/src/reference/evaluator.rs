@@ -250,8 +250,9 @@ impl CompositionReference {
                                     };
                                     let x = in_t.get(&lookup);
                                     let new_m = m.max(x);
-                                    l = if l > 0.0 { l * (m - new_m).exp() } else { 0.0 }
-                                        + (x - new_m).exp();
+                                    let rescale = if l > 0.0 { (m - new_m).exp() } else { 0.0 };
+                                    let p = if x.is_finite() { (x - new_m).exp() } else { 0.0 };
+                                    l = l * rescale + p;
                                     m = new_m;
                                 });
                                 m + l.ln()
@@ -274,7 +275,7 @@ impl CompositionReference {
                                     let v = v_t.get(&lookup);
                                     let new_m = m.max(s);
                                     let rescale = if l > 0.0 { (m - new_m).exp() } else { 0.0 };
-                                    let p = (s - new_m).exp();
+                                    let p = if s.is_finite() { (s - new_m).exp() } else { 0.0 };
                                     l = l * rescale + p;
                                     o = o * rescale + p * v;
                                     m = new_m;

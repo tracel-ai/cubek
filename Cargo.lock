@@ -1384,14 +1384,11 @@ dependencies = [
 name = "cubek-attention"
 version = "0.4.0-pre.3"
 dependencies = [
- "bytemuck",
  "cubecl",
- "cubecl-common",
- "cubek-microkernel",
+ "cubek-compose",
  "cubek-std",
  "cubek-test-utils",
  "half",
- "serde",
 ]
 
 [[package]]
@@ -1400,11 +1397,10 @@ version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
  "cubek-attention",
- "cubek-microkernel",
+ "cubek-compose",
  "cubek-std",
  "cubek-test-utils",
  "half",
- "serde",
 ]
 
 [[package]]
@@ -1556,12 +1552,10 @@ name = "cubek-rms-norm"
 version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
- "cubek-matmul",
- "cubek-microkernel",
+ "cubek-compose",
  "cubek-std",
  "cubek-test-utils",
  "half",
- "serde",
 ]
 
 [[package]]
