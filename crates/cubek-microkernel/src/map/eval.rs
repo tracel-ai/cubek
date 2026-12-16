@@ -101,6 +101,7 @@ fn eval_unary_f32(#[comptime] op: UnaryOp, x: f32) -> f32 {
         UnaryOp::Relu => select(x > 0.0f32, x, 0.0f32),
         UnaryOp::Silu => select(x < SILU_UNDERFLOW, 0.0f32, x / (1.0f32 + (-x).exp())),
         UnaryOp::Recip => x.recip(),
+        UnaryOp::Round => x.round(),
     }
 }
 

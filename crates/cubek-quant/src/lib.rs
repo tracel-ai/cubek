@@ -3,6 +3,9 @@
 extern crate alloc;
 
 #[cfg(feature = "kernels")]
+pub mod compose;
+
+#[cfg(feature = "kernels")]
 pub mod dequantize;
 
 #[cfg(feature = "kernels")]

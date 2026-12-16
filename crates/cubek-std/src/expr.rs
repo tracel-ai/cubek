@@ -30,6 +30,7 @@ pub enum UnaryOp {
     Relu,
     Silu,
     Recip,
+    Round,
 }
 
 /// Binary scalar operation inside a [`Pointwise Map`](ExprTree).
@@ -436,6 +437,7 @@ fn eval_unary_f64(op: UnaryOp, x: f64) -> f64 {
             }
         }
         UnaryOp::Recip => 1.0 / x,
+        UnaryOp::Round => x.round(),
     }
 }
 

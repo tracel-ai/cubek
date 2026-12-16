@@ -1,4 +1,5 @@
 mod complex;
+pub mod compose;
 mod error;
 mod fft;
 mod interleaved_layout;

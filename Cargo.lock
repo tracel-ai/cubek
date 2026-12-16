@@ -1441,7 +1441,9 @@ version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-fft",
+ "cubek-std",
  "cubek-test-utils",
  "num-complex",
  "thiserror 2.0.21",
@@ -1511,6 +1513,7 @@ version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-std",
  "cubek-test-utils",
  "half",
