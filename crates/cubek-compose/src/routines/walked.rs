@@ -2,7 +2,7 @@
 //! `PlaneShuffle` walked GEMV) compiling `ProblemComposition` stages onto `cubecl-tile`'s
 //! `Stages`, `Pipelining`, `Tile::accumulator`, and `Tile::register_accumulator` primitives.
 
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Levels, Partitioning, Scratch, Semiring, StageStorage};
@@ -67,6 +67,11 @@ pub(crate) fn try_prepare_streamed_attention<E: Clone>(
     let Some(pat) = match_attention_pattern(problem) else {
         return Ok(None);
     };
+    if (0..problem.space.rank()).any(|i| problem.space.extent(problem.space.dimension_at(i)) == 0) {
+        return Err(Decline::Unserved {
+            why: "zero-extent dimension is not served by streamed FlashAttention",
+        });
+    }
     let q_len = problem.space.extent(pat.q_dim);
     let kv_len = problem.space.extent(pat.kv_dim);
     let d_ext = problem.space.extent(pat.d_dim);
@@ -74,6 +79,7 @@ pub(crate) fn try_prepare_streamed_attention<E: Clone>(
     let k_bytes = formats.elem_for_value(problem, pat.k).size();
     let v_bytes = formats.elem_for_value(problem, pat.v).size();
     let smem_budget = hw.shared_memory_budget();
+    const TMA_ALIGN_PAD_BYTES: usize = 256;
 
     // Choose `(eff_planes, bq_plane, bkv)` balancing SM saturation (smaller `bq_plane` for small
     // `Q`), register budget, and double-buffered shared memory fit.
@@ -102,9 +108,9 @@ pub(crate) fn try_prepare_streamed_attention<E: Clone>(
             let b_q = bq_plane * eff_planes;
             let q_smem = b_q * d_ext * 4;
             let p_smem = eff_planes * bkv * 4;
-            let one_stage = bkv * d_ext * k_bytes + bkv * dv_ext * v_bytes;
-            let double_total = q_smem + p_smem + 2 * one_stage;
-            let single_total = q_smem + p_smem + one_stage;
+            let one_stage = bkv * d_ext * k_bytes + bkv * dv_ext * v_bytes + TMA_ALIGN_PAD_BYTES;
+            let double_total = q_smem + p_smem + 2 * one_stage + TMA_ALIGN_PAD_BYTES;
+            let single_total = q_smem + p_smem + one_stage + TMA_ALIGN_PAD_BYTES;
             if double_total <= smem_budget {
                 chosen = Some((eff_planes, bq_plane, bkv, Pipelining::DOUBLE, double_total));
                 break 'search;
@@ -184,13 +190,20 @@ pub(crate) fn try_prepare_streamed_attention<E: Clone>(
             shared_memory: shared_bytes,
         },
     )?;
+    let mut demand = problem.demand(formats);
+    demand.bytes = StagePreparer::actual_traffic_bytes(
+        problem,
+        formats,
+        &partitioning,
+        grid.cubes().unwrap_or(1),
+    );
     let estimate = KernelEstimate {
         cubes: grid.cubes(),
         cube: CubeFootprint {
             units: grid.launch.units_per_cube(),
             shared_memory: shared_bytes,
         },
-        demand: Some(problem.demand(formats)),
+        demand: Some(demand),
         staging: None,
         work: Some(UnitWork {
             instruction: ArithmeticInstruction::Vector,
@@ -220,13 +233,28 @@ pub(crate) fn try_prepare_cube_staged_contract<E: Clone>(
     contract_choice: ContractChoice,
     plane_count: u32,
     plane_size: u32,
+    region_extents: &[(Dimension, u32)],
     value_alignment_ceilings: Option<&[usize]>,
 ) -> Result<Option<PreparedStage<E>>, Decline> {
     let Some(pat) = match_matrix_contract_pattern(problem) else {
         return Ok(None);
     };
+    if (0..problem.space.rank()).any(|i| problem.space.extent(problem.space.dimension_at(i)) == 0) {
+        return Err(Decline::Unserved {
+            why: "zero-extent dimension is not served by CubeStaged contraction",
+        });
+    }
+    if pat.semiring != Semiring::SumProd
+        || formats.accum != ElemType::Float(FloatKind::F32)
+    {
+        return Ok(None);
+    }
     let lhs_elem = formats.elem_for_value(problem, pat.lhs);
     let rhs_elem = formats.elem_for_value(problem, pat.rhs);
+    let tile_hint = region_extents
+        .iter()
+        .find(|&&(d, _)| d == pat.m_dim || d == pat.n_dim)
+        .map_or(4, |&(_, e)| e);
 
     match contract_choice {
         ContractChoice::Fragment => prepare_cube_staged_mma(
@@ -238,6 +266,7 @@ pub(crate) fn try_prepare_cube_staged_contract<E: Clone>(
             rhs_elem,
             plane_count,
             plane_size,
+            tile_hint,
             value_alignment_ceilings,
         )
         .map(Some),
@@ -250,6 +279,7 @@ pub(crate) fn try_prepare_cube_staged_contract<E: Clone>(
             rhs_elem,
             plane_count,
             plane_size,
+            tile_hint,
             value_alignment_ceilings,
         )
         .map(Some),
@@ -269,8 +299,16 @@ pub(crate) fn try_prepare_plane_shuffle_gemv<E: Clone>(
     let Some(pat) = match_matrix_contract_pattern(problem) else {
         return Ok(None);
     };
-    // Walked GEMV currently handles pure Contraction (no fused epilogue map).
-    if pat.epilogue.is_some() {
+    if (0..problem.space.rank()).any(|i| problem.space.extent(problem.space.dimension_at(i)) == 0) {
+        return Err(Decline::Unserved {
+            why: "zero-extent dimension is not served by PlaneShuffle GEMV",
+        });
+    }
+    // Walked GEMV currently handles pure SumProd f32-accumulated contractions (no fused epilogue).
+    if pat.epilogue.is_some()
+        || pat.semiring != Semiring::SumProd
+        || formats.accum != ElemType::Float(FloatKind::F32)
+    {
         return Ok(None);
     }
     let ps = plane_size as usize;
@@ -278,6 +316,7 @@ pub(crate) fn try_prepare_plane_shuffle_gemv<E: Clone>(
         return Ok(None);
     }
     let n_ext = problem.space.extent(pat.n_dim);
+    let k_ext = problem.space.extent(pat.k_dim);
     let gn = if n_ext >= 4 && ps >= 8 {
         4usize
     } else if n_ext >= 2 && ps >= 4 {
@@ -286,8 +325,15 @@ pub(crate) fn try_prepare_plane_shuffle_gemv<E: Clone>(
         1usize
     };
     let uk = (ps / gn).max(1);
+    let lhs_elem = formats.elem_for_value(problem, pat.lhs);
+    let max_k_vec = (16 / lhs_elem.size().max(1)).clamp(1, 8);
+    let mut k_leaf = 1usize;
+    while k_leaf * 2 <= max_k_vec && k_ext.is_multiple_of(k_leaf * 2) && k_ext / (k_leaf * 2) >= uk
+    {
+        k_leaf *= 2;
+    }
 
-    let mut builder = Levels::leaf(&[(pat.m_dim, 1), (pat.n_dim, 1), (pat.k_dim, 1)])
+    let mut builder = Levels::leaf(&[(pat.m_dim, 1), (pat.n_dim, 1), (pat.k_dim, k_leaf)])
         .units(&[(pat.n_dim, gn), (pat.m_dim, 1), (pat.k_dim, uk)])
         .interleaved(pat.k_dim)
         .walk_every(&[pat.k_dim])
@@ -297,13 +343,21 @@ pub(crate) fn try_prepare_plane_shuffle_gemv<E: Clone>(
     }
     let partitioning = Partitioning::new(problem.space.clone(), builder.build());
 
-    let widths = StagePreparer::resolve_widths_for_leaf(
+    let mut widths = StagePreparer::resolve_widths_for_leaf(
         hw,
         problem,
         formats,
         &partitioning,
         value_alignment_ceilings,
     );
+    // Keep `rhs` and `out` widths aligned when `k_leaf == 1` (`Tile::register_accumulator` invariant).
+    if k_leaf == 1 {
+        let rw = widths[usize::from(pat.rhs.0)];
+        let aw = widths[usize::from(pat.prod.0)];
+        let matched = rw.min(aw).max(1);
+        widths[usize::from(pat.rhs.0)] = matched;
+        widths[usize::from(pat.prod.0)] = matched;
+    }
     let bindings = build_io_or_virtual_bindings(problem, None);
     let composition = MicrokernelComposition::Call(MicrokernelCall::Standard(
         StandardCall::Contract {
@@ -323,13 +377,20 @@ pub(crate) fn try_prepare_plane_shuffle_gemv<E: Clone>(
             shared_memory: 0,
         },
     )?;
+    let mut demand = problem.demand(formats);
+    demand.bytes = StagePreparer::actual_traffic_bytes(
+        problem,
+        formats,
+        &partitioning,
+        grid.cubes().unwrap_or(1),
+    );
     let estimate = KernelEstimate {
         cubes: grid.cubes(),
         cube: CubeFootprint {
             units: grid.launch.units_per_cube(),
             shared_memory: 0,
         },
-        demand: Some(problem.demand(formats)),
+        demand: Some(demand),
         staging: None,
         work: Some(UnitWork {
             instruction: ArithmeticInstruction::Vector,
@@ -358,6 +419,7 @@ fn prepare_cube_staged_mma<E: Clone>(
     rhs_elem: ElemType,
     plane_count: u32,
     plane_size: u32,
+    tile_hint: u32,
     value_alignment_ceilings: Option<&[usize]>,
 ) -> Result<PreparedStage<E>, Decline> {
     if pat.semiring != Semiring::SumProd {
@@ -373,19 +435,24 @@ fn prepare_cube_staged_mma<E: Clone>(
     };
 
     let (pm, pn) = split_planes_2d(plane_count as usize);
-    let (fm, fn_, k_steps) = (2usize, 2usize, 2usize);
+    let (fm, fn_, k_steps) = match tile_hint {
+        0 | 1 => (2usize, 2usize, 2usize),
+        2..=4 => (4usize, 2usize, 2usize),
+        _ => (4usize, 4usize, 2usize),
+    };
     let bm = pm * fm * mma_m;
     let bn = pn * fn_ * mma_n;
     let bk = k_steps * mma_k;
 
+    const ALIGN_PAD_BYTES: usize = 256;
     let scratch = Scratch::OneTile;
-    let scratch_bytes = (pm * pn) * mma_m * mma_n * formats.accum.size();
-    let epilogue_bytes = if pat.epilogue.is_some() {
-        bm * bn * formats.accum.size()
+    let scratch_bytes = (pm * pn) * mma_m * mma_n * formats.accum.size() + ALIGN_PAD_BYTES;
+    let epilogue_bytes = if let Some((_, _, out_id)) = &pat.epilogue {
+        bm * bn * formats.elem_for_value(problem, *out_id).size() + ALIGN_PAD_BYTES
     } else {
         0
     };
-    let one_stage = bm * bk * lhs_elem.size() + bk * bn * rhs_elem.size();
+    let one_stage = bm * bk * lhs_elem.size() + bk * bn * rhs_elem.size() + ALIGN_PAD_BYTES;
     let smem_budget = hw.shared_memory_budget();
     let (pipelining, shared_bytes) = if 2 * one_stage + scratch_bytes + epilogue_bytes <= smem_budget
     {
@@ -447,21 +514,26 @@ fn prepare_cube_staged_software<E: Clone>(
     rhs_elem: ElemType,
     plane_count: u32,
     plane_size: u32,
+    tile_hint: u32,
     value_alignment_ceilings: Option<&[usize]>,
 ) -> Result<PreparedStage<E>, Decline> {
     let ps = plane_size as usize;
     let (um, un) = split_units_2d(ps);
     let (pm, pn) = split_planes_2d(plane_count as usize);
-    let (mr, nr, bk) = (2usize, 2usize, 8usize);
+    let (mr, nr, bk) = match tile_hint {
+        0 | 1 => (2usize, 2usize, 8usize),
+        _ => (4usize, 4usize, 8usize),
+    };
     let bm = pm * um * mr;
     let bn = pn * un * nr;
 
-    let epilogue_bytes = if pat.epilogue.is_some() {
-        bm * bn * formats.accum.size()
+    const ALIGN_PAD_BYTES: usize = 256;
+    let epilogue_bytes = if let Some((_, _, out_id)) = &pat.epilogue {
+        bm * bn * formats.elem_for_value(problem, *out_id).size() + ALIGN_PAD_BYTES
     } else {
         0
     };
-    let one_stage = bm * bk * lhs_elem.size() + bk * bn * rhs_elem.size();
+    let one_stage = bm * bk * lhs_elem.size() + bk * bn * rhs_elem.size() + ALIGN_PAD_BYTES;
     let smem_budget = hw.shared_memory_budget();
     let (pipelining, shared_bytes) = if 2 * one_stage + epilogue_bytes <= smem_budget {
         (Pipelining::DOUBLE, 2 * one_stage + epilogue_bytes)
@@ -519,13 +591,27 @@ fn finalize_cube_staged_stage<E: Clone>(
     instruction: ArithmeticInstruction,
     value_alignment_ceilings: Option<&[usize]>,
 ) -> Result<PreparedStage<E>, Decline> {
-    let widths = StagePreparer::resolve_widths_for_leaf(
+    let mut widths = StagePreparer::resolve_widths_for_leaf(
         hw,
         problem,
         formats,
         &partitioning,
         value_alignment_ceilings,
     );
+    // Software `Tile::register_accumulator` with `k_leaf == 1` requires `rhs` and accumulator
+    // drain tile vector widths to match (`OutputBox` / `smem_box()` always has vector width 1).
+    if !config.use_hardware_mma {
+        let rhs_idx = usize::from(pat.rhs.0);
+        let prod_idx = usize::from(pat.prod.0);
+        if pat.epilogue.is_some() {
+            widths[rhs_idx] = 1;
+            widths[prod_idx] = 1;
+        } else {
+            let matched = widths[rhs_idx].min(widths[prod_idx]).max(1);
+            widths[rhs_idx] = matched;
+            widths[prod_idx] = matched;
+        }
+    }
     let epilogue_output_box = pat.epilogue.as_ref().and_then(|(_, _, out)| {
         problem
             .outputs
@@ -571,13 +657,20 @@ fn finalize_cube_staged_stage<E: Clone>(
     } else {
         32
     };
+    let mut demand = problem.demand(formats);
+    demand.bytes = StagePreparer::actual_traffic_bytes(
+        problem,
+        formats,
+        &partitioning,
+        grid.cubes().unwrap_or(1),
+    );
     let estimate = KernelEstimate {
         cubes: grid.cubes(),
         cube: CubeFootprint {
             units: grid.launch.units_per_cube(),
             shared_memory: shared_bytes,
         },
-        demand: Some(problem.demand(formats)),
+        demand: Some(demand),
         staging: None,
         work: Some(UnitWork {
             instruction,
@@ -695,23 +788,34 @@ fn match_matrix_contract_pattern<E>(
     let m_dim = out_dims[batch_len];
     let n_dim = out_dims[batch_len + 1];
 
-    // Verify `lhs` has `{batch.., m, k}` and `rhs` has `{batch.., k, n}` (in any axis order!).
+    // Verify `lhs` has leading `batch_dims` + `{m, k}`, and `rhs` has either leading `batch_dims`
+    // + `{k, n}` or unbatched broadcast `{k, n}`.
     let lhs_valid = lhs_dims.len() == batch_len + 2
-        && lhs_dims.contains(&m_dim)
-        && lhs_dims.contains(&k_dim)
-        && batch_dims.iter().all(|b| lhs_dims.contains(b));
-    let rhs_valid = rhs_dims.len() == batch_len + 2
+        && lhs_dims[..batch_len] == batch_dims[..]
+        && lhs_dims[batch_len..].contains(&m_dim)
+        && lhs_dims[batch_len..].contains(&k_dim);
+    let rhs_batched = rhs_dims.len() == batch_len + 2
+        && rhs_dims[..batch_len] == batch_dims[..]
+        && rhs_dims[batch_len..].contains(&n_dim)
+        && rhs_dims[batch_len..].contains(&k_dim);
+    let rhs_broadcast = rhs_dims.len() == 2
         && rhs_dims.contains(&n_dim)
-        && rhs_dims.contains(&k_dim)
-        && batch_dims.iter().all(|b| rhs_dims.contains(b));
-    if !lhs_valid || !rhs_valid {
+        && rhs_dims.contains(&k_dim);
+    if !lhs_valid || !(rhs_batched || rhs_broadcast) {
         return None;
     }
 
     let epilogue = match epilogue_node {
         None => None,
         Some(ProblemNode::Map { inputs, expr, out }) => {
-            if problem.is_output(*prod) || !inputs.contains(prod) {
+            if problem.is_output(*prod)
+                || !problem.is_output(*out)
+                || !inputs.contains(prod)
+                || expr
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n, ExprNode::Restrict { .. }))
+            {
                 return None;
             }
             if !problem.value(*out).same_dimensions(problem.value(*prod)) {

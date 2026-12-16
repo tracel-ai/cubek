@@ -9,11 +9,11 @@ use cubek_std::expr::ReductionAlgebra;
 use crate::indexing::{monoid_combine_f32, monoid_identity_f32};
 
 /// Maximum planes per cube supported by CUDA/Metal/WGPU hardware (`32 * 32 = 1024` units).
-const MAX_CUBE_PLANES: usize = 32;
+const MAX_CUBE_PLANE_COUNT: usize = 32;
 
-/// Whether `dims` is a contiguous trailing suffix of `in_space` and the remaining prefix matches
-/// `out_space` in exact order, enabling direct coalesced cooperative reduction with zero per-item
-/// coordinate projection.
+/// Whether `dims` is a contiguous trailing suffix of `in_space` in exact order and the remaining
+/// prefix matches `out_space` in exact order, enabling direct coalesced cooperative reduction with
+/// zero per-item coordinate projection.
 pub fn is_contiguous_trailing_reduction(
     in_space: &Space,
     out_space: &Space,
@@ -32,7 +32,7 @@ pub fn is_contiguous_trailing_reduction(
         }
     }
     for i in out_rank..in_rank {
-        if !dims.contains(&in_space.dimension_at(i)) {
+        if in_space.dimension_at(i) != dims[i - out_rank] {
             return false;
         }
     }
@@ -612,10 +612,10 @@ pub fn reduce_trailing_cube_wide(
     let total_out_lines = comptime!(out_cells.div_ceil(out_w));
     let mut out_view = out.flat_mut::<OutE, OutW>();
 
-    let mut smem_a = Shared::<[f32]>::new_slice(MAX_CUBE_PLANES);
-    let mut smem_b = Shared::<[f32]>::new_slice(MAX_CUBE_PLANES);
-    let mut smem_c = Shared::<[f32]>::new_slice(MAX_CUBE_PLANES);
-    let mut smem_idx = Shared::<[u32]>::new_slice(MAX_CUBE_PLANES);
+    let mut smem_a = Shared::<[f32]>::new_slice(MAX_CUBE_PLANE_COUNT);
+    let mut smem_b = Shared::<[f32]>::new_slice(MAX_CUBE_PLANE_COUNT);
+    let mut smem_c = Shared::<[f32]>::new_slice(MAX_CUBE_PLANE_COUNT);
+    let mut smem_idx = Shared::<[u32]>::new_slice(MAX_CUBE_PLANE_COUNT);
 
     for out_line in 0..total_out_lines {
         let mut out_vec = Vector::<OutE, OutW>::empty();

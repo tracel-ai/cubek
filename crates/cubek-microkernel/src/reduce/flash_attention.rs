@@ -210,20 +210,79 @@ fn dot_q_k_row(
 }
 
 #[cube]
-fn read_v_elem(
+fn accumulate_pv_row(
     v_stage: &Tile,
-    k_local: usize,
-    dv_col: usize,
+    p_smem: &Shared<[f32]>,
+    p_base: usize,
+    acc: &mut Array<f32>,
+    r_acc_base: usize,
+    v_valid: usize,
+    lane: usize,
     #[comptime] dv_extent: usize,
-) -> f32 {
+    #[comptime] dv_per_lane: usize,
+) {
     let define!(VE) = v_stage.element();
     let size!(VW) = v_stage.vector_size();
+    let vw = VW::value();
     let v_view = v_stage.flat::<VE, VW>();
-    let v_idx = k_local * dv_extent + dv_col;
-    f32::cast_from(extract_lane::<VE, VW>(
-        v_view.read(v_idx / VW::value()),
-        v_idx % VW::value(),
-    ))
+    let col_base = lane * dv_per_lane;
+    let one_vec_per_lane =
+        comptime!(dv_extent.is_multiple_of(vw) && vw.is_multiple_of(dv_per_lane));
+    let multi_vec_per_lane =
+        comptime!(dv_extent.is_multiple_of(vw) && dv_per_lane.is_multiple_of(vw));
+
+    if comptime!(one_vec_per_lane) {
+        if col_base < dv_extent {
+            let dv_vlines = comptime!(dv_extent / vw);
+            let col_line = col_base / vw;
+            let sub_base = col_base % vw;
+            for k_local in 0..v_valid {
+                let p_k = p_smem[p_base + k_local];
+                let v_vec = v_view.read(k_local * dv_vlines + col_line);
+                #[unroll]
+                for j in 0..dv_per_lane {
+                    let v_val = f32::cast_from(extract_lane::<VE, VW>(v_vec, sub_base + j));
+                    acc[r_acc_base + j] += p_k * v_val;
+                }
+            }
+        }
+    } else if comptime!(multi_vec_per_lane) {
+        if col_base < dv_extent {
+            let dv_vlines = comptime!(dv_extent / vw);
+            let chunks = comptime!(dv_per_lane / vw);
+            let col_line_base = col_base / vw;
+            for k_local in 0..v_valid {
+                let p_k = p_smem[p_base + k_local];
+                let row_line = k_local * dv_vlines + col_line_base;
+                #[unroll]
+                for c in 0..chunks {
+                    let v_vec = v_view.read(row_line + c);
+                    #[unroll]
+                    for u in 0..VW::value() {
+                        let v_val = f32::cast_from(v_vec.extract(u));
+                        acc[r_acc_base + c * vw + u] += p_k * v_val;
+                    }
+                }
+            }
+        }
+    } else {
+        for k_local in 0..v_valid {
+            let p_k = p_smem[p_base + k_local];
+            let v_row_elem = k_local * dv_extent;
+            #[unroll]
+            for j in 0..dv_per_lane {
+                let dv_col = col_base + j;
+                if dv_col < dv_extent {
+                    let v_idx = v_row_elem + dv_col;
+                    let v_val = f32::cast_from(extract_lane::<VE, VW>(
+                        v_view.read(v_idx / VW::value()),
+                        v_idx % VW::value(),
+                    ));
+                    acc[r_acc_base + j] += p_k * v_val;
+                }
+            }
+        }
+    }
 }
 
 #[cube]
@@ -236,39 +295,16 @@ fn write_out_row<OutE: Numeric, OutW: Size>(
     lane: usize,
     #[comptime] dv_extent: usize,
     #[comptime] dv_per_lane: usize,
-    #[comptime] plane_size: usize,
 ) {
     let mut out_view = out.flat_mut::<OutE, OutW>();
-    let out_w = OutW::value();
-    if comptime!(out_w == 1) {
-        let row_base = local_q * dv_extent;
-        #[unroll]
-        for j in 0..dv_per_lane {
-            let dv_col = j * plane_size + lane;
-            if dv_col < dv_extent {
-                let val = OutE::cast_from(acc[r_acc_base + j] * inv_l);
-                out_view.write(row_base + dv_col, Vector::new(val));
-            }
-        }
-    } else {
-        // When OutW > 1, lanes pack contiguous OutW-wide vectors along DV via plane_size stride
-        // over dv_lines = dv_extent / OutW. Note: dv_per_lane is sized by dv_lines * OutW when
-        // OutW > 1; callers bind out with width 1 for streamed attention so the branch above runs.
-        let dv_lines = comptime!(dv_extent / out_w);
-        let row_line_base = local_q * dv_lines;
-        let lines_per_lane = comptime!(dv_lines.div_ceil(plane_size));
-        #[unroll]
-        for jl in 0..lines_per_lane {
-            let dv_line = jl * plane_size + lane;
-            if dv_line < dv_lines {
-                let mut vec = Vector::<OutE, OutW>::empty();
-                #[unroll]
-                for u in 0..OutW::value() {
-                    let val = OutE::cast_from(acc[r_acc_base + jl * out_w + u] * inv_l);
-                    vec.insert(u, val);
-                }
-                out_view.write(row_line_base + dv_line, vec);
-            }
+    let row_base = local_q * dv_extent;
+    let col_base = lane * dv_per_lane;
+    #[unroll]
+    for j in 0..dv_per_lane {
+        let dv_col = col_base + j;
+        if dv_col < dv_extent {
+            let val = OutE::cast_from(acc[r_acc_base + j] * inv_l);
+            out_view.write(row_base + dv_col, Vector::new(val));
         }
     }
 }
@@ -314,12 +350,7 @@ pub fn cube_flash_attention_microkernel(
     let d_extent = comptime!(q.space().extent(d_dim));
     let dv_extent = comptime!(out.space().extent(dv_dim));
     let size!(OutW) = out.vector_size();
-    let out_w = OutW::value();
-    let dv_per_lane = comptime!(if out_w == 1 {
-        dv_extent.div_ceil(plane_size)
-    } else {
-        (dv_extent / out_w).div_ceil(plane_size) * out_w
-    });
+    let dv_per_lane = comptime!(dv_extent.div_ceil(plane_size));
     let k_passes = comptime!(bkv.div_ceil(plane_size));
     let neg_inf = f32::new(f64::NEG_INFINITY);
 
@@ -428,35 +459,17 @@ pub fn cube_flash_attention_microkernel(
                     }
 
                     let v_valid = (kv_total - kv_origin).min(bkv);
-                    for k_local in 0..v_valid {
-                        let p_k = p_smem[p_base + k_local];
-                        if comptime!(out_w == 1) {
-                            #[unroll]
-                            for j in 0..dv_per_lane {
-                                let dv_col = j * plane_size + lane;
-                                if dv_col < dv_extent {
-                                    let v_val = read_v_elem(v_stage, k_local, dv_col, dv_extent);
-                                    acc[r_acc_base + j] += p_k * v_val;
-                                }
-                            }
-                        } else {
-                            let dv_lines = comptime!(dv_extent / out_w);
-                            let lines_per_lane = comptime!(dv_lines.div_ceil(plane_size));
-                            #[unroll]
-                            for jl in 0..lines_per_lane {
-                                let dv_line = jl * plane_size + lane;
-                                if dv_line < dv_lines {
-                                    #[unroll]
-                                    for u in 0..OutW::value() {
-                                        let dv_col = dv_line * out_w + u;
-                                        let v_val =
-                                            read_v_elem(v_stage, k_local, dv_col, dv_extent);
-                                        acc[r_acc_base + jl * out_w + u] += p_k * v_val;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    accumulate_pv_row(
+                        v_stage,
+                        &p_smem,
+                        p_base,
+                        &mut acc,
+                        r_acc_base,
+                        v_valid,
+                        lane,
+                        dv_extent,
+                        dv_per_lane,
+                    );
                 }
                 // Uniform across all planes before the next `r` reuses `p_smem`.
                 sync_plane();
@@ -482,7 +495,6 @@ pub fn cube_flash_attention_microkernel(
                 lane,
                 dv_extent,
                 dv_per_lane,
-                plane_size,
             );
             if comptime!(emit_lse) && lane == 0 {
                 let lse_val = select(l_val > 0.0f32, m[r] + l_val.ln(), neg_inf);

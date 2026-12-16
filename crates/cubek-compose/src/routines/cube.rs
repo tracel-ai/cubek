@@ -80,9 +80,9 @@ impl CubeRoutine {
         value_alignment_ceilings: Option<&[usize]>,
     ) -> Result<PreparedLaunch<E>, Decline> {
         let plane_size = hw.plane_size()?;
-        if settings.plane_count == 0 {
+        if settings.plane_count == 0 || settings.plane_count > 32 {
             return Err(Decline::Unserved {
-                why: "CubeRoutine requires at least one plane per cube",
+                why: "CubeRoutine requires between 1 and 32 planes per cube",
             });
         }
         let has_parallel = problem
@@ -126,6 +126,7 @@ impl CubeRoutine {
             settings.contract,
             settings.plane_count,
             plane_size,
+            &settings.region_extents,
             value_alignment_ceilings,
         )? {
             return Ok(PreparedLaunch {

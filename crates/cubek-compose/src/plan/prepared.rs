@@ -22,9 +22,9 @@ const MAX_SMEM_RATIO: f64 = 1.0;
 /// Relative compute throughput boost for hardware matrix instructions over scalar vector math.
 const MATRIX_THROUGHPUT_FACTOR: f64 = 4.0;
 /// Baseline peak compute scaling per multiprocessor (FLOP/s order of magnitude).
-const BASE_COMPUTE_RATE: f64 = 1e12;
+const BASE_COMPUTE_FLOPS_PER_SEC: f64 = 1e12;
 /// Baseline memory bandwidth scaling per multiprocessor (bytes/s order of magnitude).
-const BASE_MEMORY_RATE: f64 = 1e10;
+const BASE_MEMORY_BYTES_PER_SEC: f64 = 1e10;
 /// Minimum per-launch kernel dispatch & synchronization overhead (seconds).
 const KERNEL_LAUNCH_OVERHEAD_SECS: f64 = 5e-6;
 
@@ -99,7 +99,8 @@ impl<E> PreparedPlan<E> {
         let workers = (hw.properties.hardware.num_streaming_multiprocessors.unwrap_or(1) as f64)
             .max(1.0);
         // Each cut scratch buffer is written by stage 1 and read back by stage 2 in global memory.
-        let scratch_time = (2.0 * self.workspace.scratch_bytes as f64) / (workers * BASE_MEMORY_RATE);
+        let scratch_time =
+            (2.0 * self.workspace.scratch_bytes as f64) / (workers * BASE_MEMORY_BYTES_PER_SEC);
         launches_time + scratch_time
     }
 }
@@ -132,7 +133,7 @@ fn estimate_time_secs(hw: &Hardware, estimate: &KernelEstimate) -> f64 {
         Some(ArithmeticInstruction::Matrix) => MATRIX_THROUGHPUT_FACTOR,
         Some(ArithmeticInstruction::Vector) | None => 1.0,
     };
-    let compute = (demand.compute_ops as f64) / (workers * BASE_COMPUTE_RATE * compute_boost);
-    let memory = (demand.bytes as f64) / (workers * BASE_MEMORY_RATE);
+    let compute = (demand.compute_ops as f64) / (workers * BASE_COMPUTE_FLOPS_PER_SEC * compute_boost);
+    let memory = (demand.bytes as f64) / (workers * BASE_MEMORY_BYTES_PER_SEC);
     KERNEL_LAUNCH_OVERHEAD_SECS + compute.max(memory) * occupancy_factor / (saturation * simd_efficiency)
 }

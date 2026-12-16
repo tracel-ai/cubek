@@ -60,10 +60,10 @@ pub fn max_vector_width_for_tensor(hw: &Hardware, tensor: &PlainTensor) -> usize
     largest_pow2_divisor(inner, ceiling)
 }
 
-/// Pure host stage preparer turning a [`ProblemComposition`] and scope parameters into validated
 /// Prepared stage artifacts returned by [`StagePreparer::prepare`].
 pub struct PreparedStage<E> {
     pub partitioning: Partitioning,
+    /// Resolved vector width per `ValueId` (Position Usage).
     pub widths: Vec<usize>,
     pub kernel: KernelPlan<E>,
     pub grid: Grid,
@@ -148,7 +148,8 @@ impl StagePreparer {
     }
 
     /// Construct a `Partitioning` from `problem`'s `Space`, `DimensionRole`s, and per-dimension
-    /// leaf extents. Never splits a `Reduced` dimension across planes.
+    /// leaf extents. Splits planes across a divisible `Reduced` dimension for few-row cooperative
+    /// reductions when no parallel dimension has enough rows, otherwise across a parallel axis.
     pub fn build_partitioning<E>(
         problem: &ProblemComposition<E>,
         region_extents: &[(Dimension, u32)],
@@ -352,13 +353,44 @@ impl StagePreparer {
         } else {
             16
         };
+        let mut demand = problem.demand(formats);
+        let cubes = grid.cubes().unwrap_or(1);
+        demand.bytes = Self::actual_traffic_bytes(problem, formats, partitioning, cubes);
+        let has_element_parallel_coupled_reduce = problem.nodes.iter().any(|n| {
+            matches!(
+                n,
+                ProblemNode::Reduce {
+                    algebra: ReductionAlgebra::OnlineSoftmaxProduct,
+                    ..
+                }
+            )
+        });
+        let raw_units = grid.launch.units_per_cube();
+        let active_units = if has_element_parallel_coupled_reduce {
+            let cube_box = partitioning.box_of(cubecl::tile::space::ComputeScope::Cube);
+            let out_cells: u32 = problem
+                .outputs
+                .iter()
+                .map(|&vid| {
+                    cube_box
+                        .subspace(&problem.value(vid).dimensions)
+                        .cells()
+                        .min(u32::MAX as usize) as u32
+                })
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            raw_units.min(out_cells)
+        } else {
+            raw_units
+        };
         let estimate = KernelEstimate {
             cubes: grid.cubes(),
             cube: CubeFootprint {
-                units: grid.launch.units_per_cube(),
+                units: active_units,
                 shared_memory: shared_memory_bytes,
             },
-            demand: Some(problem.demand(formats)),
+            demand: Some(demand),
             staging: None,
             work: Some(UnitWork {
                 instruction,
@@ -370,6 +402,44 @@ impl StagePreparer {
             composition,
         };
         Ok((plan, grid, estimate))
+    }
+
+    /// Compute actual global memory traffic (bytes) across `cubes` launches by multiplying each
+    /// cube's external input slice volume by `cubes` and adding exact external output bytes.
+    pub fn actual_traffic_bytes<E>(
+        problem: &ProblemComposition<E>,
+        formats: &ProblemFormats,
+        partitioning: &Partitioning,
+        cubes: u64,
+    ) -> usize {
+        let cube_box = partitioning.box_of(cubecl::tile::space::ComputeScope::Cube);
+        let read_per_cube: u64 = problem
+            .inputs
+            .iter()
+            .map(|&vid| {
+                let cells = cube_box
+                    .subspace(&problem.value(vid).dimensions)
+                    .cells() as u64;
+                let elem = formats.elem_for_value(problem, vid).size() as u64;
+                cells.saturating_mul(elem)
+            })
+            .sum();
+        let write_bytes: u64 = problem
+            .outputs
+            .iter()
+            .map(|&vid| {
+                let cells = problem
+                    .space
+                    .subspace(&problem.value(vid).dimensions)
+                    .cells() as u64;
+                let elem = formats.elem_for_value(problem, vid).size() as u64;
+                cells.saturating_mul(elem)
+            })
+            .sum();
+        cubes
+            .saturating_mul(read_per_cube)
+            .saturating_add(write_bytes)
+            .min(usize::MAX as u64) as usize
     }
 
     /// Build default leaf region extents for a scope's parallel tile target.
@@ -400,7 +470,7 @@ fn check_node_unroll_bounds<E>(node: &ProblemNode<E>) -> Result<(), Decline> {
         ProblemNode::Reduce { algebra, dims, .. } => {
             if matches!(algebra, ReductionAlgebra::TopK { .. }) {
                 return Err(Decline::Unserved {
-                    why: "TopK reduction algebra is not yet implemented in elementary microkernels",
+                    why: "TopK reduction algebra is unsupported by elementary reduction microkernels",
                 });
             }
             if dims.len() > MAX_FOLDED_DIM_COUNT {
@@ -584,14 +654,20 @@ fn assign_node_call<E: Clone>(
             input,
             auxiliary,
             out,
-        } => Ok(MicrokernelCall::Standard(StandardCall::Reduce {
-            scope: enclosing_scope,
-            algebra: *algebra,
-            dims: dims.clone(),
-            input: *input,
-            auxiliary: *auxiliary,
-            out: *out,
-        })),
+        } => {
+            if matches!(enclosing_scope, Scope::Cube) && auxiliary.is_none() {
+                // Account for cooperative cube-wide cross-plane scratch (4 * 32 * 4 = 512 bytes).
+                *shared_bytes = shared_bytes.saturating_add(512);
+            }
+            Ok(MicrokernelCall::Standard(StandardCall::Reduce {
+                scope: enclosing_scope,
+                algebra: *algebra,
+                dims: dims.clone(),
+                input: *input,
+                auxiliary: *auxiliary,
+                out: *out,
+            }))
+        }
         ProblemNode::Scan {
             algebra,
             dim,
@@ -645,7 +721,7 @@ fn assign_scatter_call<E>(
 ) -> Result<MicrokernelCall<E>, Decline> {
     if enclosing_scope != Scope::Unit {
         return Err(Decline::Unserved {
-            why: "scatter requires unit scope until atomic cross-unit scatter is wired",
+            why: "scatter microkernel requires unit scope",
         });
     }
     if !matches!(algebra, ReductionAlgebra::Scalar(_)) {
@@ -722,8 +798,8 @@ fn select_contract_variant<E>(
             choice,
             plane_count,
         ),
-        _ => Ok(ContractMicrokernelKind::UnitRegisters {
-            use_register_mma: false,
+        _ => Err(Decline::Unserved {
+            why: "unsupported execution scope for contraction microkernel",
         }),
     }
 }

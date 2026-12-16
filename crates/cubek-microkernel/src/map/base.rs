@@ -135,7 +135,7 @@ fn coord_along_f32(
             comptime!(out_space.extent(dim)),
         )
     } else {
-        f32::new(0.0)
+        f32::cast_from(region.origin(dim))
     }
 }
 

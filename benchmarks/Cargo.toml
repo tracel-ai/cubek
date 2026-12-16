@@ -36,6 +36,16 @@ cubek-test-utils = { workspace = true, default-features = true }
 cubecl = { workspace = true, features = ["test-runtime", "stdlib"] }
 half = { workspace = true }
 
+[dev-dependencies]
+cubek-attention = { workspace = true, default-features = true }
+cubek-compose = { workspace = true, default-features = true }
+cubek-rms-norm = { workspace = true, default-features = true }
+cubek-swiglu = { workspace = true, default-features = true }
+
+[[bench]]
+harness = false
+name = "compose"
+
 [[bench]]
 harness = false
 name = "gemv"

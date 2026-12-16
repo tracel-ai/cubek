@@ -526,3 +526,121 @@ fn gpu_prefix_scan_matches_reference_along_inner_and_outer_dims() {
         );
     }
 }
+
+#[test]
+fn gpu_cube_staged_matmul_even_n_bias_epilogue_and_broadcast_batched_match_reference() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+
+    // 1. Even N = 32 with fused bias epilogue (exercises OutputBox width matching with software CubeStaged).
+    let (m, k, n) = (17usize, 32usize, 32usize);
+    let a = deterministic_f32(m * k, 301);
+    let b = deterministic_f32(k * n, 307);
+    let bias = deterministic_f32(n, 311);
+
+    let mut pc = ProblemComposition::builder(Space::new(&[(M, m), (K, k), (N, n)]));
+    let a_id = pc.input(&[M, K]);
+    let b_id = pc.input(&[K, N]);
+    let bias_id = pc.input(&[N]);
+    let prod = pc.contract(Semiring::SumProd, &[K], a_id, b_id);
+    let biased = pc.map(&[prod, bias_id], |e, [p, bi]| e.add(p, bi));
+    pc.output(biased);
+    let comp = pc.build().expect("valid matmul+bias");
+
+    let ref_outs = CompositionReference::eval(
+        &comp,
+        &[
+            HostTensor::from_data(vec![M, K], vec![m, k], a.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![K, N], vec![k, n], b.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![N], vec![n], bias.iter().map(|&v| f64::from(v)).collect()),
+        ],
+        &[],
+    )
+    .expect("ref matmul+bias");
+
+    let (out_h, out_p) = PlainTensor::empty_contiguous(&client, vec![m, n].into(), F32);
+    let op = ComposedOp::<()>::new(comp).expect("valid op");
+    op.launch(
+        &client,
+        &hw,
+        &Strategy::Heuristic,
+        &GraphInputs::new(
+            vec![
+                upload_f32(&client, &[m, k], &a),
+                upload_f32(&client, &[k, n], &b),
+                upload_f32(&client, &[n], &bias),
+            ],
+            vec![out_p],
+        ),
+    )
+    .expect("even-N matmul+bias launch succeeds");
+    assert_close(
+        &download_f32(&client, &out_h),
+        &ref_outs[0].data,
+        1e-3,
+        1e-3,
+        "even_n_matmul_bias",
+    );
+
+    // 2. Broadcast batched matmul `[B, M, K] @ [K, N] -> [B, M, N]` (transformer weight projection).
+    let (batch, bm, bk, bn) = (3usize, 7usize, 24usize, 16usize);
+    let x = deterministic_f32(batch * bm * bk, 401);
+    let w = deterministic_f32(bk * bn, 409);
+    let b_dim = Dimension(0);
+    let m_dim = Dimension(1);
+    let k_dim = Dimension(2);
+    let n_dim = Dimension(3);
+
+    let mut bpc = ProblemComposition::builder(Space::new(&[
+        (b_dim, batch),
+        (m_dim, bm),
+        (k_dim, bk),
+        (n_dim, bn),
+    ]));
+    let x_id = bpc.input(&[b_dim, m_dim, k_dim]);
+    let w_id = bpc.input(&[k_dim, n_dim]);
+    let y_id = bpc.contract(Semiring::SumProd, &[k_dim], x_id, w_id);
+    bpc.output(y_id);
+    let bcomp = bpc.build().expect("valid broadcast batched matmul");
+
+    let bref_outs = CompositionReference::eval(
+        &bcomp,
+        &[
+            HostTensor::from_data(
+                vec![b_dim, m_dim, k_dim],
+                vec![batch, bm, bk],
+                x.iter().map(|&v| f64::from(v)).collect(),
+            ),
+            HostTensor::from_data(
+                vec![k_dim, n_dim],
+                vec![bk, bn],
+                w.iter().map(|&v| f64::from(v)).collect(),
+            ),
+        ],
+        &[],
+    )
+    .expect("ref broadcast batched");
+
+    let (bout_h, bout_p) = PlainTensor::empty_contiguous(&client, vec![batch, bm, bn].into(), F32);
+    let bop = ComposedOp::<()>::new(bcomp).expect("valid broadcast op");
+    bop.launch(
+        &client,
+        &hw,
+        &Strategy::Heuristic,
+        &GraphInputs::new(
+            vec![
+                upload_f32(&client, &[batch, bm, bk], &x),
+                upload_f32(&client, &[bk, bn], &w),
+            ],
+            vec![bout_p],
+        ),
+    )
+    .expect("broadcast batched matmul launch succeeds");
+    assert_close(
+        &download_f32(&client, &bout_h),
+        &bref_outs[0].data,
+        1e-3,
+        1e-3,
+        "broadcast_batched_matmul",
+    );
+}

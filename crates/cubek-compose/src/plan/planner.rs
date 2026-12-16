@@ -35,7 +35,15 @@ impl Planner {
         let mut plans = Vec::new();
 
         for cut in &cuts {
-            collect_cut_plans(hw, problem, formats, cut, demand, value_alignment_ceilings, &mut plans);
+            collect_cut_plans(
+                hw,
+                problem,
+                formats,
+                cut,
+                demand,
+                value_alignment_ceilings,
+                &mut plans,
+            )?;
         }
 
         if plans.is_empty() {
@@ -80,7 +88,7 @@ impl Planner {
             let stage_align = map_stage_alignments(value_alignment_ceilings, value_map);
             let prepared =
                 prepare_stage(hw, stage, &stage_formats, routine_settings, stage_align.as_deref())?;
-            workspace = merge_workspace(workspace, prepared.workspace);
+            workspace = add_cut_workspace(workspace, prepared.workspace);
             launches.push(prepared);
         }
 
@@ -101,19 +109,16 @@ fn collect_cut_plans<E: Clone>(
     demand: cubecl::tune::Work,
     value_alignment_ceilings: Option<&[usize]>,
     out: &mut Vec<PreparedPlan<E>>,
-) {
-    let stage_candidates: Vec<Vec<PreparedLaunch<E>>> = cut
-        .launches
-        .iter()
-        .zip(&cut.value_maps)
-        .map(|(stage, value_map)| {
-            let stage_formats = parent_formats.project_for_stage(parent, stage, value_map);
-            let stage_align = map_stage_alignments(value_alignment_ceilings, value_map);
-            plan_stage(hw, stage, &stage_formats, stage_align.as_deref())
-        })
-        .collect();
-    if stage_candidates.iter().any(Vec::is_empty) {
-        return;
+) -> Result<(), Decline> {
+    let mut stage_candidates = Vec::with_capacity(cut.launches.len());
+    for (stage, value_map) in cut.launches.iter().zip(&cut.value_maps) {
+        let stage_formats = parent_formats.project_for_stage(parent, stage, value_map);
+        let stage_align = map_stage_alignments(value_alignment_ceilings, value_map);
+        let candidates = plan_stage(hw, stage, &stage_formats, stage_align.as_deref())?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        stage_candidates.push(candidates);
     }
 
     if stage_candidates.len() == 1 {
@@ -124,12 +129,12 @@ fn collect_cut_plans<E: Clone>(
             };
             out.push(PreparedPlan {
                 settings,
-                workspace: merge_workspace(cut.workspace, launch.workspace),
+                workspace: add_cut_workspace(cut.workspace, launch.workspace),
                 launches: vec![launch],
                 demand,
             });
         }
-        return;
+        return Ok(());
     }
 
     // Two-launch cut: pick the fastest candidate per stage plus the all-Unit floor combination.
@@ -160,6 +165,7 @@ fn collect_cut_plans<E: Clone>(
     if let Some(unit_combo) = unit_launches {
         push_stage_combination(out, cut, unit_combo, demand);
     }
+    Ok(())
 }
 
 fn push_stage_combination<E: Clone>(
@@ -185,29 +191,46 @@ fn push_stage_combination<E: Clone>(
     });
 }
 
+fn push_admitted<E>(
+    launches: &mut Vec<PreparedLaunch<E>>,
+    result: Result<PreparedLaunch<E>, Decline>,
+) -> Result<(), Decline> {
+    match result {
+        Ok(prepared) => {
+            launches.push(prepared);
+            Ok(())
+        }
+        Err(err @ Decline::Broken { .. }) => Err(err),
+        Err(_) => Ok(()),
+    }
+}
+
 fn plan_stage<E: Clone>(
     hw: &Hardware,
     stage: &ProblemComposition<E>,
     formats: &ProblemFormats,
     alignments: Option<&[usize]>,
-) -> Vec<PreparedLaunch<E>> {
+) -> Result<Vec<PreparedLaunch<E>>, Decline> {
     let mut launches = Vec::new();
     for settings in UnitRoutine::settings_for(stage) {
-        if let Ok(prepared) = UnitRoutine::prepare(hw, stage, formats, &settings, alignments) {
-            launches.push(prepared);
-        }
+        push_admitted(
+            &mut launches,
+            UnitRoutine::prepare(hw, stage, formats, &settings, alignments),
+        )?;
     }
     for settings in PlaneRoutine::settings_for(hw, stage) {
-        if let Ok(prepared) = PlaneRoutine::prepare(hw, stage, formats, &settings, alignments) {
-            launches.push(prepared);
-        }
+        push_admitted(
+            &mut launches,
+            PlaneRoutine::prepare(hw, stage, formats, &settings, alignments),
+        )?;
     }
     for settings in CubeRoutine::settings_for(hw, stage) {
-        if let Ok(prepared) = CubeRoutine::prepare(hw, stage, formats, &settings, alignments) {
-            launches.push(prepared);
-        }
+        push_admitted(
+            &mut launches,
+            CubeRoutine::prepare(hw, stage, formats, &settings, alignments),
+        )?;
     }
-    launches
+    Ok(launches)
 }
 
 fn prepare_stage<E: Clone>(
@@ -235,10 +258,6 @@ fn map_stage_alignments(
             .map(|&vid| parent.get(usize::from(vid.0)).copied().unwrap_or(usize::MAX))
             .collect(),
     )
-}
-
-fn merge_workspace(cut_ws: WorkspaceSpec, stage_ws: WorkspaceSpec) -> WorkspaceSpec {
-    add_cut_workspace(cut_ws, stage_ws)
 }
 
 fn max_workspace(a: WorkspaceSpec, b: WorkspaceSpec) -> WorkspaceSpec {
