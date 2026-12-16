@@ -50,17 +50,7 @@ pub fn legal_cuts<E: Clone>(composition: &ProblemComposition<E>) -> Vec<FusionCu
             node,
             ProblemNode::Contract { .. } | ProblemNode::Reduce { .. }
         );
-        if !is_heavy {
-            continue;
-        }
-        // Only split if an upstream Contract/Reduce already ran before `idx`.
-        let has_upstream_heavy = (0..idx).any(|p| {
-            matches!(
-                composition.nodes[p],
-                ProblemNode::Contract { .. } | ProblemNode::Reduce { .. }
-            )
-        });
-        if has_upstream_heavy {
+        if is_heavy {
             cut_points.push(idx);
         }
     }

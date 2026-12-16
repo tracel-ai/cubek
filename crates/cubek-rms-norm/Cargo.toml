@@ -1,7 +1,7 @@
 [package]
 authors = ["louisfd <louisfd94@gmail.com>"]
 categories = ["science", "mathematics", "algorithms"]
-description = "CubeK: RMS Norm Kernels"
+description = "CubeK: RMS Norm Operation"
 edition.workspace = true
 keywords = []
 license.workspace = true
@@ -15,15 +15,13 @@ workspace = true
 
 [features]
 default = ["std", "cubecl/default"]
-std = ["cubecl/std", "cubek-std/std"]
+std = ["cubecl/std", "cubek-std/std", "cubek-compose/std"]
 
 [dependencies]
-cubek-matmul = { workspace = true, features = ["tiled"] }
-cubek-microkernel = { workspace = true, features = ["rms-norm"] }
+cubek-compose = { workspace = true }
 cubek-std = { workspace = true }
 
 cubecl = { workspace = true, features = ["stdlib", "tile"] }
-serde = { workspace = true }
 
 [dev-dependencies]
 cubek-test-utils = { workspace = true }

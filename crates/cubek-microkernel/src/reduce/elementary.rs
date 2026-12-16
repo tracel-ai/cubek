@@ -118,6 +118,30 @@ fn reduce_strided(
                 }
                 acc
             }
+            ReductionAlgebra::SumOfSquares => {
+                let mut acc = 0.0f32;
+                for r_flat in 0..r_total {
+                    let mut in_off = in_base;
+                    #[unroll]
+                    for r in 0..r_count {
+                        let rdim = comptime!(dims[r]);
+                        let rext = comptime!(in_space.extent(rdim).max(1));
+                        let r_coord = (r_flat / comptime!(r_strides[r])) % rext;
+                        let in_pos = comptime!(
+                            (0..in_space.rank()).find(|&i| in_space.dimension_at(i) == rdim)
+                        );
+                        if comptime!(in_pos.is_some()) {
+                            in_off += r_coord * comptime!(in_strides[in_pos.unwrap()]);
+                        }
+                    }
+                    let x = f32::cast_from(extract_lane::<InE, InW>(
+                        in_view.read(in_off / InW::value()),
+                        in_off % InW::value(),
+                    ));
+                    acc += x * x;
+                }
+                acc
+            }
             ReductionAlgebra::ArgMax => {
                 let mut best_val = f32::new(f64::NEG_INFINITY);
                 let mut best_idx = 0u32;

@@ -307,17 +307,30 @@ pub(crate) fn check_resources<E: Clone + core::fmt::Debug>(
     plane_width: u32,
     shared_memory: usize,
 ) -> Result<(Blueprint<E>, Grid, KernelEstimate), Decline> {
+    let bindings = build_bindings(problem, intermediate_residency);
+    let region_space = region_space_of(&partitioning);
+    let intermediate_bytes: usize = bindings
+        .iter()
+        .filter_map(|binding| match binding {
+            TileBinding::Intermediate {
+                dimensions, elem, ..
+            } => {
+                let cells: usize = dimensions.iter().map(|&d| region_space.extent(d)).product();
+                Some(cells.saturating_mul(elem.size()))
+            }
+            _ => None,
+        })
+        .sum();
+    let total_shared_memory = shared_memory.saturating_add(intermediate_bytes);
     let grid = Grid::new(
         hw,
         &partitioning,
         CubeResources {
             plane_width,
-            shared_memory,
+            shared_memory: total_shared_memory,
         },
     )?;
 
-    let bindings = build_bindings(problem, intermediate_residency);
-    let region_space = region_space_of(&partitioning);
     let block_scales = vec![BlockScales::Fields; problem.values.len()];
     let blueprint = Blueprint {
         scope,
@@ -344,7 +357,7 @@ pub(crate) fn check_resources<E: Clone + core::fmt::Debug>(
         cubes: grid.cubes(),
         cube: CubeFootprint {
             units: grid.launch.units_per_cube(),
-            shared_memory,
+            shared_memory: total_shared_memory,
         },
         demand: Some(problem.demand()),
         staging: None,

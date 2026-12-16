@@ -178,6 +178,21 @@ impl CompositionReference {
                                 });
                                 acc
                             }
+                            ReductionAlgebra::SumOfSquares => {
+                                let mut acc = 0.0f64;
+                                for_each_point(dims, &red_extents, |red_coords| {
+                                    let lookup = |d: Dimension| {
+                                        red_coords
+                                            .get(&d)
+                                            .or_else(|| out_coords.get(&d))
+                                            .copied()
+                                            .unwrap_or(0)
+                                    };
+                                    let x = in_t.get(&lookup);
+                                    acc += x * x;
+                                });
+                                acc
+                            }
                             ReductionAlgebra::ArgMax | ReductionAlgebra::ArgMin => {
                                 let is_max = matches!(algebra, ReductionAlgebra::ArgMax);
                                 let mut best_val =

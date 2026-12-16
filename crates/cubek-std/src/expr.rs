@@ -364,6 +364,8 @@ pub enum ReductionAlgebra {
     Scalar(Monoid),
     /// Maximum absolute magnitude (`max(acc, |x|)`), identity `0.0`.
     MaxAbs,
+    /// Sum of squares (`acc + x * x`), identity `0.0`.
+    SumOfSquares,
     /// Value-index pair selecting the largest value (lowest index on tie).
     ArgMax,
     /// Value-index pair selecting the smallest value (lowest index on tie).

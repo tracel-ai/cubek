@@ -1,12 +1,16 @@
-//! Pass 1 rewrite: fuse adjacent `Map -> Map` nodes into a single `Map` expression tree.
+//! Pass 1 rewrite: fuse adjacent `Map -> Map` nodes into a single `Map` expression tree and
+//! fold single-consumer `Map(square) -> Reduce(Sum)` into `Reduce(SumOfSquares)`, compacting
+//! away eliminated intermediate values.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use cubek_std::expr::ExprInput;
+use cubecl::tile::Monoid;
+use cubek_std::expr::{ExprInput, ExprTree, ReductionAlgebra};
 
 use crate::problem::{ProblemComposition, ProblemNode, ValueId};
 
-/// Inline single-consumer non-output `Map` producers into downstream `Map` consumers.
+/// Inline single-consumer non-output `Map` producers into downstream `Map` consumers and fold
+/// `Map(square) -> Reduce(Sum)` into `Reduce(SumOfSquares)`, removing eliminated intermediates.
 pub fn fuse_maps<E: Clone>(composition: &ProblemComposition<E>) -> ProblemComposition<E> {
     let mut consumer_counts: HashMap<ValueId, usize> = HashMap::new();
     for node in &composition.nodes {
@@ -15,15 +19,15 @@ pub fn fuse_maps<E: Clone>(composition: &ProblemComposition<E>) -> ProblemCompos
         }
     }
 
-    let mut map_producers: HashMap<ValueId, (Vec<ValueId>, cubek_std::expr::ExprTree)> =
-        HashMap::new();
+    let mut map_producers: HashMap<ValueId, (Vec<ValueId>, ExprTree)> = HashMap::new();
     for node in &composition.nodes {
         if let ProblemNode::Map { inputs, expr, out } = node {
             map_producers.insert(*out, (inputs.clone(), expr.clone()));
         }
     }
 
-    let mut inlined = std::collections::HashSet::new();
+    let square_expr = ExprTree::square();
+    let mut inlined = HashSet::new();
     let mut rewritten_nodes = Vec::with_capacity(composition.nodes.len());
 
     for node in &composition.nodes {
@@ -61,6 +65,33 @@ pub fn fuse_maps<E: Clone>(composition: &ProblemComposition<E>) -> ProblemCompos
                     out: *out,
                 });
             }
+            ProblemNode::Reduce {
+                algebra: ReductionAlgebra::Scalar(Monoid::Sum),
+                dims,
+                input,
+                auxiliary: None,
+                out,
+            } => {
+                let is_output = composition.value(*input).is_output;
+                let single_use = consumer_counts.get(input).copied().unwrap_or(0) == 1;
+                if !is_output
+                    && single_use
+                    && let Some((prod_inputs, prod_expr)) = map_producers.get(input)
+                    && *prod_expr == square_expr
+                    && prod_inputs.len() == 1
+                {
+                    inlined.insert(*input);
+                    rewritten_nodes.push(ProblemNode::Reduce {
+                        algebra: ReductionAlgebra::SumOfSquares,
+                        dims: dims.clone(),
+                        input: prod_inputs[0],
+                        auxiliary: None,
+                        out: *out,
+                    });
+                } else {
+                    rewritten_nodes.push(node.clone());
+                }
+            }
             other => rewritten_nodes.push(other.clone()),
         }
     }
@@ -73,10 +104,36 @@ pub fn fuse_maps<E: Clone>(composition: &ProblemComposition<E>) -> ProblemCompos
         }
     });
 
+    if inlined.is_empty() {
+        return ProblemComposition {
+            space: composition.space.clone(),
+            values: composition.values.clone(),
+            nodes: rewritten_nodes,
+            scalar_count: composition.scalar_count,
+        };
+    }
+
+    // Compact away eliminated non-input, non-output intermediates so ValueIds stay dense.
+    let mut remap = vec![ValueId(0); composition.values.len()];
+    let mut values = Vec::with_capacity(composition.values.len());
+    for (idx, spec) in composition.values.iter().enumerate() {
+        let old = ValueId(idx as u16);
+        if inlined.contains(&old) && !spec.is_input && !spec.is_output {
+            continue;
+        }
+        let new_id = ValueId(values.len() as u16);
+        remap[idx] = new_id;
+        values.push(spec.clone());
+    }
+    let nodes = rewritten_nodes
+        .into_iter()
+        .map(|node| node.remap_values(&remap))
+        .collect();
+
     ProblemComposition {
         space: composition.space.clone(),
-        values: composition.values.clone(),
-        nodes: rewritten_nodes,
+        values,
+        nodes,
         scalar_count: composition.scalar_count,
     }
 }
