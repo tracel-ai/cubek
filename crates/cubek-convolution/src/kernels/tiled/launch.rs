@@ -1,118 +1,213 @@
-use super::{ConvFlatten, ConvLaunch, ConvPartitioning, ConvPlacement, ConvProblem, ConvTensors};
+//! Thin tiled convolution facade (`ConvTensors`, `ConvLauncher`) delegating to `cubek-compose`.
+
+use cubecl::client::Client;
+use cubecl::prelude::TensorBinding;
 use cubecl::tile::launch::Decline;
+use cubek_compose::{ComposedOp, GraphInputs, Strategy};
+use cubek_matmul::definition::MatmulElems;
 use cubek_std::Hardware;
-use cubek_std::routine::{Grid, Routine};
+use cubek_std::tensor::PlainTensor;
 
-/// A routine around a microkernel: it prepares a blueprint holding a [`ConvPlacement`] and
-/// launches it on tensors.
-///
-/// A routine states how it places its microkernel and which kernel it dispatches; the launch
-/// around those is written once, here.
-///
-/// # Assumptions
-///
-/// The `hw` of every function that takes one describes the device of the tensors' client.
-///
-/// # Guarantees
-///
-/// Every `Unsupported` decline of a launch is returned by `prepare_launch`,
-/// `prepare_first_served_launch` or `bind_prepared`, before any kernel launches. `dispatch` reads
-/// only its launch.
-pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartitioning> {
-    /// Whether `settings` flatten the batch and the output positions into one dimension.
-    fn flatten(_settings: &Self::Settings) -> ConvFlatten {
-        ConvFlatten::Unflattened
-    }
+use crate::components::ConvolutionOperation;
+use crate::kernels::tiled::microkernel::ConvMicrokernelSet;
+use crate::kernels::tiled::problem::{ConvRoutineKind, ConvTransform, TiledConvProblem};
+use crate::launch::{ConvolutionInputs, SpatialWindow};
 
-    /// `problem` with its batch and output positions flattened as `settings` say.
-    fn flatten_problem(problem: ConvProblem, settings: &Self::Settings) -> ConvProblem {
-        problem.with_flatten(Self::flatten(settings))
-    }
+/// Declined when tiled convolution receives incompatible tensor shapes or non-contiguous layouts.
+pub const CONV_TILED_INVALID: Decline = Decline::Unserved {
+    why: "tiled convolution requires valid 1-D..3-D NHWC/NDHWC shapes and contiguous tensors",
+};
 
-    fn placement(blueprint: &Self::Blueprint) -> &ConvPlacement;
+/// Validated tensors and problem specification for a tiled compositional convolution launch.
+pub struct ConvTensors {
+    client: Client,
+    problem: TiledConvProblem,
+    lhs: PlainTensor,
+    rhs: PlainTensor,
+    bias: Option<PlainTensor>,
+    out: PlainTensor,
+}
 
-    /// Launch the kernel `launch`'s blueprint compiles over its binding.
-    fn dispatch(launch: ConvLaunch<Self::Blueprint>);
-
-    /// The convolution `tensors` state, prepared for `hw` at `settings` and bound, nothing launched.
+impl ConvTensors {
+    /// Validate `inputs` and `windows` and prepare flattened views for `cubek-compose`.
     ///
     /// # Errors
     ///
-    /// Why `hw` cannot run the convolution at these settings.
-    fn prepare_launch(
-        hw: &Hardware,
-        tensors: ConvTensors,
-        settings: &Self::Settings,
-    ) -> Result<ConvLaunch<Self::Blueprint>, Decline> {
-        let problem = Self::flatten_problem(tensors.problem(), settings);
-        let (blueprint, grid) = Self::prepare(hw, &problem, settings)?;
-        Self::bind_prepared(&problem, tensors, (blueprint, &grid))
+    /// Returns [`Decline`] if tensor ranks, channel groups, or layouts are unsupported.
+    pub fn of(
+        client: &Client,
+        inputs: ConvolutionInputs,
+        windows: &[SpatialWindow],
+        dtypes: MatmulElems,
+    ) -> Result<Self, Decline> {
+        let (op, lhs_b, rhs_b, bias_b, out_b, in_shape, w_shape, out_shape) = match inputs {
+            ConvolutionInputs::Forward {
+                input,
+                weight,
+                bias,
+                out,
+            } => {
+                let in_b = input.data().clone();
+                let w_b = weight.data().clone();
+                let in_s = in_b.shape.to_vec();
+                let w_s = w_b.shape.to_vec();
+                let out_s = out.shape.to_vec();
+                (
+                    ConvolutionOperation::Forward,
+                    in_b,
+                    w_b,
+                    bias.map(|b| b.data().clone()),
+                    out,
+                    in_s,
+                    w_s,
+                    out_s,
+                )
+            }
+            ConvolutionInputs::BackwardData {
+                out_grad,
+                weights,
+                in_grad,
+            } => {
+                let og_b = out_grad.data().clone();
+                let w_b = weights.data().clone();
+                let in_s = in_grad.shape.to_vec();
+                let w_s = w_b.shape.to_vec();
+                let out_s = og_b.shape.to_vec();
+                (
+                    ConvolutionOperation::BackwardData,
+                    og_b,
+                    w_b,
+                    None,
+                    in_grad,
+                    in_s,
+                    w_s,
+                    out_s,
+                )
+            }
+            ConvolutionInputs::BackwardWeight {
+                input,
+                out_grad,
+                weight_grad,
+            } => {
+                let in_b = input.data().clone();
+                let og_b = out_grad.data().clone();
+                let in_s = in_b.shape.to_vec();
+                let w_s = weight_grad.shape.to_vec();
+                let out_s = og_b.shape.to_vec();
+                (
+                    ConvolutionOperation::BackwardWeight,
+                    in_b,
+                    og_b,
+                    None,
+                    weight_grad,
+                    in_s,
+                    w_s,
+                    out_s,
+                )
+            }
+        };
+
+        let transform =
+            ConvTransform::new(op, &in_shape, &w_shape, &out_shape, windows).ok_or(CONV_TILED_INVALID)?;
+        let (in0_len, in1_len) = transform.input_lens();
+        let (out_rows, out_cols) = transform.out_rows_cols();
+
+        let lhs = flatten_1d(lhs_b, in0_len, dtypes.lhs_global)?;
+        let rhs = flatten_1d(rhs_b, in1_len, dtypes.rhs_global)?;
+        let out = reshape_2d(out_b, out_rows, out_cols, dtypes.acc_global)?;
+        let bias = match bias_b {
+            Some(b) => Some(flatten_1d(b, out_cols, dtypes.acc_global)?),
+            None => None,
+        };
+
+        Ok(Self {
+            client: client.clone(),
+            problem: TiledConvProblem {
+                transform,
+                lhs_elem: dtypes.lhs_global,
+                rhs_elem: dtypes.rhs_global,
+                out_elem: dtypes.acc_global,
+                has_bias: bias.is_some(),
+            },
+            lhs,
+            rhs,
+            bias,
+            out,
+        })
+    }
+}
+
+/// Launcher executing [`ConvTensors`] through `cubek-compose`.
+#[derive(Debug, Clone, Copy)]
+pub struct ConvLauncher {
+    _kind: ConvRoutineKind,
+}
+
+impl ConvLauncher {
+    /// Construct a compositional tiled convolution launcher.
+    pub fn new(kind: ConvRoutineKind) -> Self {
+        Self { _kind: kind }
     }
 
-    /// The convolution `tensors` state, prepared at the first of the routine's own settings that
-    /// prepares it on `hw` and bound, nothing launched.
+    /// Execute `tensors` on `hw` via `cubek-compose`.
     ///
     /// # Errors
     ///
-    /// Why the last setting declines it where none serves.
-    fn prepare_first_served_launch(
-        hw: &Hardware,
-        tensors: ConvTensors,
-    ) -> Result<ConvLaunch<Self::Blueprint>, Decline> {
-        let problem = tensors.problem();
-        let (blueprint, grid) = Self::prepare_first_served(hw, &problem)?;
-        Self::bind_prepared(&problem, tensors, (blueprint, &grid))
-    }
-
-    /// The `tensors` of `problem`, bound for the blueprint `grid` was prepared with.
-    ///
-    /// # Assumptions
-    ///
-    /// The blueprint and the grid come from preparing `problem`, and `tensors` state it, flattened
-    /// as the blueprint was prepared. Every call on a grid and its clones states the same
-    /// partitioning and space, and the grid's launcher was built for the client of the tensors
-    /// being bound: a grid is kept for one client.
-    ///
-    /// # Errors
-    ///
-    /// A device that refuses a grid it admitted, or a width the binding cannot serve one of the
-    /// operands at.
-    fn bind_prepared(
-        problem: &ConvProblem,
-        tensors: ConvTensors,
-        (blueprint, grid): (Self::Blueprint, &Grid),
-    ) -> Result<ConvLaunch<Self::Blueprint>, Decline> {
-        let operands = tensors.into_operands();
-        let placement = Self::placement(&blueprint);
-        let partitioning = &placement.partitioning;
-        let roles = problem.roles();
-        let launcher = grid.launcher(&operands.client, || {
-            (partitioning.kernel(&roles), partitioning.space().clone())
+    /// Returns [`Decline`] if planning or launch fails.
+    pub fn launch(self, hw: &Hardware, tensors: ConvTensors) -> Result<(), Decline> {
+        let op = ComposedOp::<ConvTransform, ConvMicrokernelSet>::new(
+            tensors.problem.composition(),
+        )
+        .map_err(|_| Decline::Unserved {
+            why: "invalid tiled convolution composition",
         })?;
-        ConvLaunch::bind::<Self>(launcher, operands, problem, blueprint)
+        let mut ins = vec![tensors.lhs, tensors.rhs];
+        if let Some(bias) = tensors.bias {
+            ins.push(bias);
+        }
+        op.launch(
+            &tensors.client,
+            hw,
+            &Strategy::Heuristic,
+            &GraphInputs::new(ins, vec![tensors.out]),
+        )
     }
+}
 
-    /// The convolution `tensors` state, prepared for `hw` at `settings` and launched on their
-    /// client's device.
-    ///
-    /// # Errors
-    ///
-    /// Why `hw` cannot run the convolution at these settings.
-    fn launch_on(
-        hw: &Hardware,
-        tensors: ConvTensors,
-        settings: &Self::Settings,
-    ) -> Result<(), Decline> {
-        Self::prepare_launch(hw, tensors, settings).map(Self::dispatch)
+fn is_row_major_contiguous(binding: &TensorBinding) -> bool {
+    let mut expected = 1usize;
+    for (&dim, &stride) in binding.shape.iter().zip(binding.strides.iter()).rev() {
+        if dim > 1 && stride != expected {
+            return false;
+        }
+        expected = expected.saturating_mul(dim);
     }
+    true
+}
 
-    /// The convolution `tensors` state, launched at the first of the routine's own settings that
-    /// prepares it on `hw`.
-    ///
-    /// # Errors
-    ///
-    /// Why the last setting declines it where none serves.
-    fn launch_first_served(hw: &Hardware, tensors: ConvTensors) -> Result<(), Decline> {
-        Self::prepare_first_served_launch(hw, tensors).map(Self::dispatch)
+fn flatten_1d(
+    mut binding: TensorBinding,
+    len: usize,
+    elem: cubecl::ir::ElemType,
+) -> Result<PlainTensor, Decline> {
+    if !is_row_major_contiguous(&binding) || binding.shape.iter().product::<usize>() != len {
+        return Err(CONV_TILED_INVALID);
     }
+    binding.shape = vec![len].into();
+    binding.strides = vec![1].into();
+    Ok(PlainTensor::new(binding, elem))
+}
+
+fn reshape_2d(
+    mut binding: TensorBinding,
+    rows: usize,
+    cols: usize,
+    elem: cubecl::ir::ElemType,
+) -> Result<PlainTensor, Decline> {
+    if !is_row_major_contiguous(&binding) || binding.shape.iter().product::<usize>() != rows * cols {
+        return Err(CONV_TILED_INVALID);
+    }
+    binding.shape = vec![rows, cols].into();
+    binding.strides = vec![cols, 1].into();
+    Ok(PlainTensor::new(binding, elem))
 }

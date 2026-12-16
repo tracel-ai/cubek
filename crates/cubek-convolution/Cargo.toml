@@ -28,8 +28,8 @@ cpu-reference = ["dep:cubek-test-utils", "cubek-matmul/cpu-reference"]
 benchmarks = ["cpu-reference", "cubecl/test-runtime"]
 
 [dependencies]
+cubek-compose = { workspace = true }
 cubek-matmul = { workspace = true, features = ["multi-level", "tiled"] }
-cubek-microkernel = { workspace = true, features = ["std", "matmul"] }
 cubek-std = { workspace = true }
 cubek-test-utils = { workspace = true, optional = true }
 

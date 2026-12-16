@@ -207,6 +207,7 @@ impl ConvolutionInputs {
 impl SpatialWindow {
     /// This window with its end padding stated one way: omitting none is mirroring none, and
     /// one convolution takes one tune key.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn canonical(self) -> Self {
         match self.padding {
             0 => Self {
