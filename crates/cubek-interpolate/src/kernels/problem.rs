@@ -2,7 +2,7 @@
 
 use cubecl::ir::ElemType;
 use cubecl::tile::{Dimension, Space};
-use cubek_compose::{ProblemComposition, ValueSpec};
+use cubek_compose::ProblemComposition;
 
 use crate::definition::{InterpolateMode, InterpolateOptions};
 
@@ -47,19 +47,18 @@ impl InterpolateComposeProblem {
     /// Build a 1-node [`ProblemComposition<InterpolateTransform>`] mapping `input[N, IH, IW, C]`
     /// to `output[N, OH, OW, C]`.
     pub fn composition(&self) -> ProblemComposition<InterpolateTransform> {
-        let space = Space::new(&[
+        let mut g = ProblemComposition::builder(Space::new(&[
             (N, self.batch),
             (OH, self.out_h),
             (OW, self.out_w),
             (C, self.channels),
             (IH, self.in_h),
             (IW, self.in_w),
-        ]);
-        let mut comp = ProblemComposition::new(space);
-        let input = comp.add_input(ValueSpec::input(vec![N, IH, IW, C], self.elem));
-        let outputs = comp.extension(
-            vec![input],
-            vec![ValueSpec::intermediate(vec![N, OH, OW, C], self.elem)],
+        ]));
+        let input = g.input(&[N, IH, IW, C], self.elem);
+        let outputs = g.extension(
+            &[input],
+            &[(&[N, OH, OW, C], self.elem)],
             InterpolateTransform {
                 mode: self.options.mode,
                 align_corners: self.options.align_corners,
@@ -69,7 +68,7 @@ impl InterpolateComposeProblem {
                 out_w: self.out_w,
             },
         );
-        comp.mark_output(outputs[0]);
-        comp
+        g.output(outputs[0]);
+        g.build().expect("valid interpolate composition")
     }
 }

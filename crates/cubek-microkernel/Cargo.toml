@@ -26,3 +26,6 @@ scatter = ["scan"]
 [dependencies]
 cubek-std = { workspace = true }
 cubecl = { workspace = true, features = ["stdlib", "tile"] }
+
+[dev-dependencies]
+cubecl = { workspace = true, features = ["test-runtime"] }

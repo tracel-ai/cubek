@@ -1,21 +1,41 @@
 //! Prepared single-launch ([`PreparedLaunch`]) and multi-launch ([`PreparedPlan`]) handles
-//! carrying deduplicable [`Blueprint`]s, [`Grid`]s, [`KernelEstimate`]s, and [`WorkspaceSpec`].
+//! carrying host launch state (`Partitioning`, `Grid`, vector widths), per-routine
+//! [`LaunchBlueprint`]s, [`KernelEstimate`]s, and [`WorkspaceSpec`].
 
+use cubecl::tile::Partitioning;
 use cubecl::tune::Work;
 use cubek_std::Hardware;
-use cubek_std::microkernel::KernelEstimate;
+use cubek_std::microkernel::{ArithmeticInstruction, KernelEstimate};
 use cubek_std::routine::Grid;
-use cubek_std::scope::Scope;
 use cubek_std::workspace::WorkspaceSpec;
 
-use crate::plan::{Blueprint, PlanSettings, RoutineSettings};
+use crate::plan::{LaunchBlueprint, PlanSettings, RoutineSettings};
 
-/// One prepared GPU launch produced by one of the four scope Routines.
+/// Minimum fraction of hardware parallelism credited in the roofline saturation proxy.
+const MIN_SATURATION: f64 = 0.02;
+/// Maximum saturation cap.
+const MAX_SATURATION: f64 = 1.0;
+/// Shared-memory occupancy pressure floor.
+const MIN_SMEM_RATIO: f64 = 0.0;
+/// Shared-memory occupancy pressure ceiling.
+const MAX_SMEM_RATIO: f64 = 1.0;
+/// Relative compute throughput boost for hardware matrix instructions over scalar vector math.
+const MATRIX_THROUGHPUT_FACTOR: f64 = 4.0;
+/// Baseline peak compute scaling per multiprocessor (FLOP/s order of magnitude).
+const BASE_COMPUTE_RATE: f64 = 1e12;
+/// Baseline memory bandwidth scaling per multiprocessor (bytes/s order of magnitude).
+const BASE_MEMORY_RATE: f64 = 1e10;
+
+/// One prepared GPU launch produced by a scope routine.
 #[derive(Debug, Clone)]
 pub struct PreparedLaunch<E = ()> {
-    pub scope: Scope,
     pub settings: RoutineSettings,
-    pub blueprint: Blueprint<E>,
+    /// Host-side partitioning passed as a runtime kernel argument.
+    pub partitioning: Partitioning,
+    /// Resolved vector width per `ValueId` used by host tensor binding (Position Usage).
+    pub widths: Vec<usize>,
+    /// Per-routine compile-time blueprint.
+    pub blueprint: LaunchBlueprint<E>,
     pub grid: Grid,
     pub estimate: KernelEstimate,
     pub workspace: WorkspaceSpec,
@@ -32,28 +52,30 @@ impl<E> PreparedLaunch<E> {
 #[derive(Debug, Clone)]
 pub struct PreparedPlan<E = ()> {
     pub settings: PlanSettings,
+    /// Sequential launches of this plan (Position Usage and Arrival Usage).
     pub launches: Vec<PreparedLaunch<E>>,
     pub workspace: WorkspaceSpec,
     pub demand: Work,
 }
 
 impl<E: PartialEq> PreparedPlan<E> {
-    /// Whether `self` and `other` compile to the exact same sequence of launch `Blueprint`s
-    /// (used for autotune candidate deduplication).
+    /// Whether `self` and `other` compile to the exact same sequence of launch blueprints.
     pub fn blueprints_eq(&self, other: &Self) -> bool {
-        self.launches.len() == other.launches.len()
-            && self
-                .launches
-                .iter()
-                .zip(&other.launches)
-                .all(|(a, b)| a.scope == b.scope && a.blueprint == b.blueprint)
+        self.settings.cut == other.settings.cut
+            && self.launches.len() == other.launches.len()
+            && self.launches.iter().zip(&other.launches).all(|(a, b)| {
+                a.blueprint == b.blueprint
+                    && a.widths == b.widths
+                    && a.grid.launch.cube_dim == b.grid.launch.cube_dim
+                    && a.grid.cubes() == b.grid.cubes()
+            })
     }
 }
 
 impl<E> PreparedPlan<E> {
-    /// Borrow per-launch analytical estimates for external autotune predictors.
-    pub fn estimates(&self) -> Vec<KernelEstimate> {
-        self.launches.iter().map(|l| l.estimate.clone()).collect()
+    /// Iterate over per-launch analytical estimates without allocating.
+    pub fn estimates(&self) -> impl Iterator<Item = &KernelEstimate> + '_ {
+        self.launches.iter().map(|launch| &launch.estimate)
     }
 
     /// Total workspace required across all launches in this plan.
@@ -65,28 +87,40 @@ impl<E> PreparedPlan<E> {
     pub fn predicted_time_secs(&self, hw: &Hardware) -> f64 {
         self.launches
             .iter()
-            .map(|l| l.predicted_time_secs(hw))
+            .map(|launch| launch.predicted_time_secs(hw))
             .sum()
     }
 }
 
-/// Simple roofline analytical time proxy from `KernelEstimate` and `Hardware` properties
-/// (used for ordering candidates from shortest to longest predicted time).
-pub(crate) fn estimate_time_secs(hw: &Hardware, estimate: &KernelEstimate) -> f64 {
+/// Analytical roofline time proxy accounting for SIMD lane occupancy (`cube.units` vs
+/// `plane_size`), multiprocessor saturation, matrix instruction throughput, and shared memory.
+fn estimate_time_secs(hw: &Hardware, estimate: &KernelEstimate) -> f64 {
     let demand = estimate.demand.unwrap_or(Work {
         compute_ops: 0,
         bytes: 0,
     });
     let workers = (hw.properties.hardware.num_streaming_multiprocessors.unwrap_or(1) as f64)
         .max(1.0);
+    let plane_size = (hw.plane_size().unwrap_or(32) as f64).max(1.0);
     let cubes = estimate.cubes.unwrap_or(1) as f64;
-    // Penalize plans that leave streaming multiprocessors idle.
-    let saturation = (cubes / workers).clamp(0.05, 1.0);
-    // Relative compute vs memory cost weighted by shared-memory occupancy pressure.
+    let units = (estimate.cube.units.max(1)) as f64;
+
+    // A 1-unit cube leaves (plane_size - 1) SIMD lanes dark; full planes/multi-plane cubes utilize
+    // hardware SIMD lanes and saturate streaming multiprocessors far more efficiently.
+    let simd_efficiency = (units / plane_size).clamp(1.0 / plane_size, 1.0);
+    let active_planes = (cubes * (units / plane_size).max(1.0)) / (workers * 2.0);
+    let saturation = active_planes.clamp(MIN_SATURATION, MAX_SATURATION);
+
     let smem_budget = hw.shared_memory_budget().max(1) as f64;
-    let smem_ratio = (estimate.cube.shared_memory as f64 / smem_budget).clamp(0.0, 1.0);
-    let occupancy_factor = 1.0 + 0.5 * smem_ratio;
-    let compute = (demand.compute_ops as f64) / (workers * 1e12);
-    let memory = (demand.bytes as f64) / (workers * 1e10);
-    compute.max(memory) * occupancy_factor / saturation
+    let smem_ratio = (estimate.cube.shared_memory as f64 / smem_budget)
+        .clamp(MIN_SMEM_RATIO, MAX_SMEM_RATIO);
+    let occupancy_factor = 1.0 + 0.25 * smem_ratio;
+
+    let compute_boost = match estimate.work.as_ref().map(|w| w.instruction) {
+        Some(ArithmeticInstruction::Matrix) => MATRIX_THROUGHPUT_FACTOR,
+        Some(ArithmeticInstruction::Vector) | None => 1.0,
+    };
+    let compute = (demand.compute_ops as f64) / (workers * BASE_COMPUTE_RATE * compute_boost);
+    let memory = (demand.bytes as f64) / (workers * BASE_MEMORY_RATE);
+    compute.max(memory) * occupancy_factor / (saturation * simd_efficiency)
 }

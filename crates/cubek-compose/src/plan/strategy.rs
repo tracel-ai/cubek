@@ -1,14 +1,14 @@
-//! Execution [`Strategy`] Data Enum for [`ComposedOp`](crate::execute::ComposedOp).
+//! Strategy Data Enum selecting how a composed operation plans its launches.
 
 use crate::plan::PlanSettings;
 
-/// How a composed operation selects its Routine or sequence of Routines.
+/// Strategy governing how a composed operation chooses its launch plan.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum Strategy {
-    /// Select the lowest predicted-time valid plan from `KernelEstimate`, falling back on
-    /// `Decline::Unserved` to the universal `UnitRoutine` floor.
+    /// Rank all legal plans analytically and execute the fastest admitted candidate, falling back
+    /// through remaining candidates on `Decline::Unserved`.
     #[default]
     Heuristic,
-    /// Execute a caller-chosen [`PlanSettings`] directly (used by autotune and targeted tests).
+    /// Execute one explicit [`PlanSettings`] (used by autotune callers and targeted tests).
     Configured(PlanSettings),
 }

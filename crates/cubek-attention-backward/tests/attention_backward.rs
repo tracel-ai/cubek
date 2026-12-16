@@ -113,12 +113,12 @@ fn run_backward_case(scoring: AttentionScoring, label: &str) {
     let ref_outs = CompositionReference::eval(
         &problem.composition(),
         &[
-            HostTensor::new(vec![B, H, Q, D], vec![batch, heads, q_len, head_dim], q_raw.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![B, H, KV, D], vec![batch, heads, kv_len, head_dim], k_raw.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![B, H, KV, DV], vec![batch, heads, kv_len, value_dim], v_raw.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![B, H, Q, DV], vec![batch, heads, q_len, value_dim], out_raw.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![B, H, Q, DV], vec![batch, heads, q_len, value_dim], do_raw.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![B, H, Q], vec![batch, heads, q_len], lse_raw.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![B, H, Q, D], vec![batch, heads, q_len, head_dim], q_raw.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![B, H, KV, D], vec![batch, heads, kv_len, head_dim], k_raw.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![B, H, KV, DV], vec![batch, heads, kv_len, value_dim], v_raw.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![B, H, Q, DV], vec![batch, heads, q_len, value_dim], out_raw.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![B, H, Q, DV], vec![batch, heads, q_len, value_dim], do_raw.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![B, H, Q], vec![batch, heads, q_len], lse_raw.iter().map(|&v| f64::from(v)).collect()),
         ],
         &[],
     )

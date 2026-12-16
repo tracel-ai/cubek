@@ -109,7 +109,7 @@ fn run_case(problem: AttentionProblem, label: &str) {
     let ref_outs = CompositionReference::eval(
         &comp,
         &[
-            HostTensor::new(
+            HostTensor::from_data(
                 vec![B, H_KV, G, Q, D],
                 vec![
                     problem.batch,
@@ -120,7 +120,7 @@ fn run_case(problem: AttentionProblem, label: &str) {
                 ],
                 to_f64(&q_raw),
             ),
-            HostTensor::new(
+            HostTensor::from_data(
                 vec![B, H_KV, KV, D],
                 vec![
                     problem.batch,
@@ -130,7 +130,7 @@ fn run_case(problem: AttentionProblem, label: &str) {
                 ],
                 to_f64(&k_raw),
             ),
-            HostTensor::new(
+            HostTensor::from_data(
                 vec![B, H_KV, KV, DV],
                 vec![
                     problem.batch,

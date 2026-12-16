@@ -6,7 +6,17 @@ use cubek_std::expr::ExprTree;
 
 use crate::map::base::map_strided;
 
-/// Evaluate `expr` pointwise over `region` into `out`, striding across lanes of the plane.
+/// Evaluate `expr` over every element of `out`, distributing output vector lines across all lanes
+/// of the active plane.
+///
+/// # Assumptions
+///
+/// - `inputs` and `scalars` cover every `ExprInput` and `ScalarId` referenced by `expr`.
+/// - Only one plane writes to `out`.
+///
+/// # Guarantees
+///
+/// Writes `out[p] = eval(expr, inputs, scalars, coord(p))` for every point `p` in `out.space()`.
 #[cube]
 pub fn plane_map_microkernel(
     region: &Region,

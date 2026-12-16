@@ -3,7 +3,7 @@
 
 use cubecl::ir::ElemType;
 use cubecl::tile::{Dimension, Space};
-use cubek_compose::{ProblemComposition, ValueSpec};
+use cubek_compose::ProblemComposition;
 use cubek_std::expr::ExprTree;
 use serde::{Deserialize, Serialize};
 
@@ -172,32 +172,27 @@ impl TiledConvProblem {
     pub fn composition(&self) -> ProblemComposition<ConvTransform> {
         let (out_rows, out_cols) = self.transform.out_rows_cols();
         let (in0_len, in1_len) = self.transform.input_lens();
-        let space = Space::new(&[
+        let mut g = ProblemComposition::builder(Space::new(&[
             (OUT_0, out_rows),
             (OUT_1, out_cols),
             (IN_0, in0_len),
             (IN_1, in1_len),
-        ]);
-        let mut comp = ProblemComposition::new(space);
-        let lhs = comp.add_input(ValueSpec::input(vec![IN_0], self.lhs_elem));
-        let rhs = comp.add_input(ValueSpec::input(vec![IN_1], self.rhs_elem));
-        let conv_out = comp.extension(
-            vec![lhs, rhs],
-            vec![ValueSpec::intermediate(vec![OUT_0, OUT_1], self.out_elem)],
+        ]));
+        let lhs = g.input(&[IN_0], self.lhs_elem);
+        let rhs = g.input(&[IN_1], self.rhs_elem);
+        let conv_out = g.extension(
+            &[lhs, rhs],
+            &[(&[OUT_0, OUT_1], self.out_elem)],
             self.transform,
         )[0];
 
         if self.has_bias {
-            let bias = comp.add_input(ValueSpec::input(vec![OUT_1], self.out_elem));
-            let biased = comp.map(
-                vec![conv_out, bias],
-                ExprTree::add(),
-                ValueSpec::intermediate(vec![OUT_0, OUT_1], self.out_elem),
-            );
-            comp.mark_output(biased);
+            let bias = g.input(&[OUT_1], self.out_elem);
+            let biased = g.map(&[conv_out, bias], ExprTree::add(), &[OUT_0, OUT_1], self.out_elem);
+            g.output(biased);
         } else {
-            comp.mark_output(conv_out);
+            g.output(conv_out);
         }
-        comp
+        g.build().expect("valid tiled convolution composition")
     }
 }

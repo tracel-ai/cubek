@@ -1,27 +1,40 @@
-//! Domain validation errors ([`DomainError`]) for [`ProblemComposition`](crate::problem::ProblemComposition).
+//! Domain validation errors for [`ProblemComposition`](crate::problem::ProblemComposition).
 
 use cubecl::tile::Dimension;
-use thiserror::Error;
 
 use crate::problem::{NodeId, ValueId};
 
-/// Structural error found while validating a [`ProblemComposition`](crate::problem::ProblemComposition).
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+/// Reason a [`ProblemComposition`](crate::problem::ProblemComposition) fails domain validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomainError {
-    #[error("value {0:?} is not defined in the composition")]
+    /// A value's subspace names a dimension absent from the composition's `Space`.
+    DimensionOutsideSpace(ValueId, Dimension),
+    /// A value lists the same dimension more than once.
+    DuplicateDimension(ValueId, Dimension),
+    /// A node references a value identifier outside `values`.
     UnknownValue(ValueId),
-    #[error("dimension {0:?} of value {1:?} is not in the composition's shared space")]
-    DimensionOutsideSpace(Dimension, ValueId),
-    #[error("node {0:?} writes to input value {1:?}")]
-    WriteToInput(NodeId, ValueId),
-    #[error("value {0:?} is produced by more than one node")]
+    /// A node writes to an external input value.
+    WriteToInput(ValueId),
+    /// A value is declared as both an external input and an output.
+    ValueIsInputAndOutput(ValueId),
+    /// Two nodes write to the same output value.
     DuplicateProducer(ValueId),
-    #[error("composition contains a dependency cycle involving node {0:?}")]
-    Cycle(NodeId),
-    #[error("node {0:?} contains an invalid expression tree")]
+    /// A non-input value is consumed or marked as output without any producing node.
+    UnproducedValue(ValueId),
+    /// A node reads a value produced by itself or a later node (violating topological order).
+    NonTopologicalOrder(NodeId),
+    /// A `Map` or `Scatter` node contains a structurally invalid `ExprTree`.
     InvalidExpr(NodeId),
-    #[error("reduced dimension {0:?} of node {1:?} is not in the composition's shared space")]
-    ReducedDimensionOutsideSpace(Dimension, NodeId),
-    #[error("composition has no outputs")]
+    /// An `ExprTree` references an out-of-bounds input, scalar, coordinate, or restriction.
+    InvalidExprReference(NodeId),
+    /// A `Reduce`, `Contract`, or `Scan` names a dimension missing from its operand or space.
+    InvalidNodeDimension(NodeId, Dimension),
+    /// An `OnlineSoftmaxProduct` reduction node is missing its auxiliary value operand.
+    MissingAuxiliaryValue(NodeId),
+    /// The composition declares no output values.
     NoOutputs,
+    /// The composition lists the same output value more than once.
+    DuplicateOutput(ValueId),
+    /// A space dimension has extent zero.
+    ZeroExtent(Dimension),
 }

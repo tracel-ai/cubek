@@ -5,9 +5,10 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
-use cubek_compose::{ComposedOp, GraphInputs, Strategy, ValueSpec};
+use cubecl::tile::Space;
+use cubek_compose::{ComposedOp, GraphInputs, ProblemComposition, Strategy};
 use cubek_random::{
-    RandomMicrokernelSet, RandomProblem, RandomTransform, VALUES,
+    RandomMicrokernelSet, RandomTransform, VALUES,
     assert_normal_respects_68_95_99_rule, assert_number_of_1_proportional_to_prob,
     assert_wald_wolfowitz_runs_test, next_seed, random_bernoulli, random_normal, random_uniform,
     seed,
@@ -106,20 +107,14 @@ fn fused_random_plus_square_map_executes_in_one_composition() {
     let f32_ty = ElemType::Float(FloatKind::F32);
     let len = 1029usize;
 
-    let mut comp = RandomProblem {
-        len,
-        elem: f32_ty,
-        transform: RandomTransform::Uniform,
+    let mut g = ProblemComposition::builder(Space::new(&[(VALUES, len)]));
+    for _ in 0..4 {
+        g.scalar();
     }
-    .composition();
-    let raw = comp.outputs()[0];
-    comp.values[usize::from(raw.0)].is_output = false;
-    let sq = comp.map(
-        vec![raw],
-        ExprTree::square(),
-        ValueSpec::intermediate(vec![VALUES], f32_ty),
-    );
-    comp.mark_output(sq);
+    let raw = g.extension(&[], &[(&[VALUES], f32_ty)], RandomTransform::Uniform)[0];
+    let sq = g.map(&[raw], ExprTree::square(), &[VALUES], f32_ty);
+    g.output(sq);
+    let comp = g.build().expect("valid");
 
     let (out_h, out_p) = PlainTensor::empty_contiguous(&client, vec![len].into(), f32_ty);
     let op = ComposedOp::<RandomTransform, RandomMicrokernelSet>::new(comp).expect("valid");

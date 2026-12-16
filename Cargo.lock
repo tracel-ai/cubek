@@ -1551,6 +1551,7 @@ dependencies = [
  "cubecl-environment",
  "cubecl-ir",
  "cubek-test-utils",
+ "half",
  "log",
  "serde",
  "tempfile",

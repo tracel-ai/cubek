@@ -195,7 +195,9 @@ impl MicrokernelSet<MaxPool2dTransform> for PoolMicrokernelSet {
                 }
             }
         } else {
-            let std_call = comptime!(call.into_standard().expect("non-extension call"));
+            let std_call = comptime!(MicrokernelCall::Standard(
+                call.into_standard().expect("non-extension call")
+            ));
             StandardMicrokernelSet::call(std_call, region, tiles);
         }
     }

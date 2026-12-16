@@ -1,153 +1,312 @@
-//! Pass 1 rewrite: couple `Reduce(OnlineSoftmax, d)` feeding `Contract(SumProd, d, probs, V)`
-//! into a single-pass `Reduce(OnlineSoftmaxProduct, d)` over the product monoid `(m, l, O)`.
+//! Exact algebraic rewrite coupling `Reduce(OnlineSoftmax)` -> `Map(exp(scores - lse))` ->
+//! `Contract(probs, V)` into a single `Reduce(OnlineSoftmaxProduct)` node.
 
 use cubecl::tile::Semiring;
-use cubek_std::expr::ReductionAlgebra;
+use cubek_std::expr::{BinaryOp, ExprInput, ExprNode, ExprTree, ReductionAlgebra, UnaryOp};
 
-use crate::problem::{NodeId, ProblemComposition, ProblemNode, ValueId};
+use crate::problem::{ProblemComposition, ProblemNode, ValueId};
+use crate::rewrite::compact::{compact_composition, consumer_counts};
 
-/// A detected online-softmax contraction coupling over a shared reduced dimension.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CoupledOnlineSoftmax {
-    pub softmax_node: NodeId,
-    pub weight_map_node: NodeId,
-    pub value_contract_node: NodeId,
-    pub scores: ValueId,
-    pub values: ValueId,
-    pub output: ValueId,
+/// Couples exact unfused softmax-value contractions into `Reduce(OnlineSoftmaxProduct)`.
+pub struct OnlineSoftmaxCoupler;
+
+impl OnlineSoftmaxCoupler {
+    /// Couple every eligible single-use `OnlineSoftmax -> exp(scores - lse) -> Contract(V)` chain.
+    pub fn couple<E: Clone>(problem: &ProblemComposition<E>) -> ProblemComposition<E> {
+        let uses = consumer_counts(problem);
+        let mut skip_nodes = vec![false; problem.nodes.len()];
+        let mut dropped_values = Vec::new();
+        let mut replacements: Vec<(usize, ProblemNode<E>)> = Vec::new();
+
+        for (red_idx, node) in problem.nodes.iter().enumerate() {
+            if let Some(found) = find_coupled_chain(problem, red_idx, node, &uses, &skip_nodes) {
+                skip_nodes[red_idx] = true;
+                skip_nodes[found.map_idx] = true;
+                dropped_values.push(found.sm_out);
+                dropped_values.push(found.probs_out);
+                replacements.push((found.contract_idx, found.replacement));
+            }
+        }
+
+        if replacements.is_empty() {
+            return problem.clone();
+        }
+
+        let mut new_nodes = Vec::with_capacity(problem.nodes.len());
+        for (idx, node) in problem.nodes.iter().enumerate() {
+            if skip_nodes[idx] {
+                continue;
+            }
+            let next = replacements
+                .iter()
+                .find(|(target, _)| *target == idx)
+                .map_or_else(|| node.clone(), |(_, rep)| rep.clone());
+            new_nodes.push(next);
+        }
+        compact_composition(problem, new_nodes, &dropped_values)
+    }
 }
 
-/// Detect `Reduce(OnlineSoftmax, d, S) -> Map(exp(S - m) / l) -> Contract(SumProd, d, P, V)`
-/// chains and rewrite them into a single-pass `OnlineSoftmaxProduct` reduction.
-pub fn couple_online_softmax<E: Clone>(
-    composition: &ProblemComposition<E>,
-) -> (ProblemComposition<E>, Vec<CoupledOnlineSoftmax>) {
-    let mut couplings = Vec::new();
-    let mut remove = vec![false; composition.nodes.len()];
-    let mut replacements: Vec<(usize, ProblemNode<E>)> = Vec::new();
+struct CoupledChain<E> {
+    map_idx: usize,
+    contract_idx: usize,
+    sm_out: ValueId,
+    probs_out: ValueId,
+    replacement: ProblemNode<E>,
+}
 
-    for (s_idx, s_node) in composition.nodes.iter().enumerate() {
-        let ProblemNode::Reduce {
-            algebra: ReductionAlgebra::OnlineSoftmax,
-            dims: s_dims,
-            input: scores,
-            out: sm_out,
-            ..
-        } = s_node
-        else {
-            continue;
-        };
-        if s_dims.len() != 1 || composition.value(*sm_out).is_output {
+fn find_coupled_chain<E>(
+    problem: &ProblemComposition<E>,
+    red_idx: usize,
+    node: &ProblemNode<E>,
+    uses: &[usize],
+    skip_nodes: &[bool],
+) -> Option<CoupledChain<E>> {
+    let ProblemNode::Reduce {
+        algebra: ReductionAlgebra::OnlineSoftmax,
+        dims: sm_dims,
+        input: scores,
+        auxiliary: None,
+        out: sm_out,
+    } = node
+    else {
+        return None;
+    };
+    if problem.is_output(*sm_out) || uses[usize::from(sm_out.0)] != 1 {
+        return None;
+    }
+
+    let (map_idx, probs_out) = find_exp_sub_map(problem, red_idx, *scores, *sm_out, uses, skip_nodes)?;
+    let (contract_idx, values_vid, out_vid) =
+        find_value_contract(problem, map_idx, probs_out, sm_dims, skip_nodes)?;
+
+    Some(CoupledChain {
+        map_idx,
+        contract_idx,
+        sm_out: *sm_out,
+        probs_out,
+        replacement: ProblemNode::Reduce {
+            algebra: ReductionAlgebra::OnlineSoftmaxProduct,
+            dims: sm_dims.clone(),
+            input: *scores,
+            auxiliary: Some(values_vid),
+            out: out_vid,
+        },
+    })
+}
+
+fn find_exp_sub_map<E>(
+    problem: &ProblemComposition<E>,
+    red_idx: usize,
+    scores: ValueId,
+    sm_out: ValueId,
+    uses: &[usize],
+    skip_nodes: &[bool],
+) -> Option<(usize, ValueId)> {
+    for (idx, node) in problem.nodes.iter().enumerate().skip(red_idx + 1) {
+        if skip_nodes[idx] {
             continue;
         }
-        let shared_dim = s_dims[0];
+        if let ProblemNode::Map { inputs, expr, out } = node
+            && !problem.is_output(*out)
+            && uses[usize::from(out.0)] == 1
+            && is_exact_exp_sub(inputs, expr, scores, sm_out)
+        {
+            return Some((idx, *out));
+        }
+    }
+    None
+}
 
-        // Find Map(scores, sm_out -> probs)
-        let Some((m_idx, probs)) = composition.nodes.iter().enumerate().find_map(|(i, n)| {
-            if let ProblemNode::Map { inputs, out, .. } = n
-                && inputs.contains(scores)
-                && inputs.contains(sm_out)
-                && !composition.value(*out).is_output
-            {
-                Some((i, *out))
-            } else {
-                None
-            }
-        }) else {
+fn find_value_contract<E>(
+    problem: &ProblemComposition<E>,
+    map_idx: usize,
+    probs_out: ValueId,
+    sm_dims: &[cubecl::tile::Dimension],
+    skip_nodes: &[bool],
+) -> Option<(usize, ValueId, ValueId)> {
+    for (idx, node) in problem.nodes.iter().enumerate().skip(map_idx + 1) {
+        if skip_nodes[idx] {
             continue;
-        };
+        }
+        if let ProblemNode::Contract {
+            semiring: Semiring::SumProd,
+            dims,
+            lhs,
+            rhs,
+            out,
+        } = node
+            && dims == sm_dims
+            && (*lhs == probs_out || *rhs == probs_out)
+        {
+            let values_vid = other_operand(*lhs, *rhs, probs_out);
+            return Some((idx, values_vid, *out));
+        }
+    }
+    None
+}
 
-        // Find Contract(SumProd, [shared_dim], probs, V -> O)
-        let Some((c_idx, values, final_out)) =
-            composition.nodes.iter().enumerate().find_map(|(i, n)| {
-                if let ProblemNode::Contract {
-                    semiring: Semiring::SumProd,
-                    dims,
-                    lhs,
-                    rhs,
-                    out,
-                } = n
-                    && dims.as_slice() == [shared_dim]
-                    && *lhs == probs
-                {
-                    Some((i, *rhs, *out))
-                } else {
-                    None
-                }
-            })
-        else {
-            continue;
-        };
+fn other_operand(lhs: ValueId, rhs: ValueId, probs: ValueId) -> ValueId {
+    if lhs == probs {
+        rhs
+    } else {
+        lhs
+    }
+}
 
-        remove[s_idx] = true;
-        remove[m_idx] = true;
-        replacements.push((
-            c_idx,
+/// Strictly match `exp(scores - lse)` or `select(scores > -inf, exp(scores - lse), 0.0)` over
+/// exactly two inputs `[scores, lse]`.
+fn is_exact_exp_sub(
+    inputs: &[ValueId],
+    expr: &ExprTree,
+    scores: ValueId,
+    lse: ValueId,
+) -> bool {
+    if inputs.len() != 2 {
+        return false;
+    }
+    let root = expr.root;
+    if is_exp_sub_node(expr, root, inputs, scores, lse) {
+        return true;
+    }
+    let Some(ExprNode::Select {
+        cond,
+        then_val,
+        else_val,
+    }) = expr.nodes.get(usize::from(root.0))
+    else {
+        return false;
+    };
+    is_gt_neg_inf_node(expr, *cond, inputs, scores)
+        && is_exp_sub_node(expr, *then_val, inputs, scores, lse)
+        && matches!(
+            expr.nodes.get(usize::from(else_val.0)),
+            Some(ExprNode::ConstantBits(b)) if f32::from_bits(*b) == 0.0
+        )
+}
+
+fn is_exp_sub_node(
+    expr: &ExprTree,
+    node_id: cubek_std::expr::ExprId,
+    inputs: &[ValueId],
+    scores: ValueId,
+    lse: ValueId,
+) -> bool {
+    let Some(ExprNode::Unary {
+        op: UnaryOp::Exp,
+        operand,
+    }) = expr.nodes.get(usize::from(node_id.0))
+    else {
+        return false;
+    };
+    let Some(ExprNode::Binary {
+        op: BinaryOp::Sub,
+        lhs,
+        rhs,
+    }) = expr.nodes.get(usize::from(operand.0))
+    else {
+        return false;
+    };
+    let (Some(ExprNode::Input(ExprInput(a))), Some(ExprNode::Input(ExprInput(b)))) = (
+        expr.nodes.get(usize::from(lhs.0)),
+        expr.nodes.get(usize::from(rhs.0)),
+    ) else {
+        return false;
+    };
+    inputs.get(usize::from(*a)) == Some(&scores) && inputs.get(usize::from(*b)) == Some(&lse)
+}
+
+fn is_gt_neg_inf_node(
+    expr: &ExprTree,
+    node_id: cubek_std::expr::ExprId,
+    inputs: &[ValueId],
+    scores: ValueId,
+) -> bool {
+    let Some(ExprNode::Binary {
+        op: BinaryOp::Gt,
+        lhs,
+        rhs,
+    }) = expr.nodes.get(usize::from(node_id.0))
+    else {
+        return false;
+    };
+    matches!(
+        (
+            expr.nodes.get(usize::from(lhs.0)),
+            expr.nodes.get(usize::from(rhs.0))
+        ),
+        (
+            Some(ExprNode::Input(ExprInput(a))),
+            Some(ExprNode::ConstantBits(b))
+        ) if inputs.get(usize::from(*a)) == Some(&scores)
+            && f32::from_bits(*b) == f32::NEG_INFINITY
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::{Dimension, Space};
+
+    use super::*;
+
+    const Q: Dimension = Dimension(0);
+    const KV: Dimension = Dimension(1);
+    const DV: Dimension = Dimension(2);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn exp_sub_expr() -> ExprTree {
+        let mut e = ExprTree::builder();
+        let s = e.input(0);
+        let lse = e.input(1);
+        let diff = e.sub(s, lse);
+        let out = e.exp(diff);
+        e.finish(out)
+    }
+
+    #[test]
+    fn couples_exact_exp_sub_softmax_chain() {
+        let mut b = ProblemComposition::<()>::builder(Space::new(&[(Q, 4), (KV, 8), (DV, 4)]));
+        let scores = b.input(&[Q, KV], F32);
+        let values = b.input(&[KV, DV], F32);
+        let lse = b.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores, F32);
+        let probs = b.map(&[scores, lse], exp_sub_expr(), &[Q, KV], F32);
+        let out = b.contract(Semiring::SumProd, &[KV], probs, values, &[Q, DV], F32);
+        b.output(out);
+        let comp = b.build().expect("valid");
+
+        let coupled = OnlineSoftmaxCoupler::couple(&comp);
+        assert_eq!(coupled.nodes.len(), 1);
+        assert!(matches!(
+            coupled.nodes[0],
             ProblemNode::Reduce {
                 algebra: ReductionAlgebra::OnlineSoftmaxProduct,
-                dims: vec![shared_dim],
-                input: *scores,
-                auxiliary: Some(values),
-                out: final_out,
-            },
-        ));
-        couplings.push(CoupledOnlineSoftmax {
-            softmax_node: NodeId(s_idx as u16),
-            weight_map_node: NodeId(m_idx as u16),
-            value_contract_node: NodeId(c_idx as u16),
-            scores: *scores,
-            values,
-            output: final_out,
-        });
-    }
-
-    if couplings.is_empty() {
-        return (composition.clone(), couplings);
-    }
-
-    let mut eliminated = std::collections::HashSet::new();
-    for (i, &was_removed) in remove.iter().enumerate() {
-        if was_removed {
-            for out_id in composition.nodes[i].output_ids() {
-                eliminated.insert(out_id);
+                auxiliary: Some(_),
+                ..
             }
-        }
+        ));
     }
 
-    let mut nodes = composition.nodes.clone();
-    for (idx, replacement) in replacements {
-        nodes[idx] = replacement;
-    }
-    let nodes: Vec<ProblemNode<E>> = nodes
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| !remove[*i])
-        .map(|(_, n)| n)
-        .collect();
+    #[test]
+    fn does_not_couple_when_map_is_not_exp_sub_or_lse_is_output() {
+        let mut b = ProblemComposition::<()>::builder(Space::new(&[(Q, 4), (KV, 8), (DV, 4)]));
+        let scores = b.input(&[Q, KV], F32);
+        let values = b.input(&[KV, DV], F32);
+        let lse = b.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores, F32);
+        let probs = b.map(&[scores, lse], ExprTree::add(), &[Q, KV], F32);
+        let out = b.contract(Semiring::SumProd, &[KV], probs, values, &[Q, DV], F32);
+        b.output(out);
+        let comp = b.build().expect("valid");
+        assert_eq!(OnlineSoftmaxCoupler::couple(&comp).nodes.len(), 3);
 
-    let mut remap = vec![ValueId(0); composition.values.len()];
-    let mut values = Vec::with_capacity(composition.values.len());
-    for (idx, spec) in composition.values.iter().enumerate() {
-        let old = ValueId(idx as u16);
-        if eliminated.contains(&old) && !spec.is_input && !spec.is_output {
-            continue;
-        }
-        let new_id = ValueId(values.len() as u16);
-        remap[idx] = new_id;
-        values.push(spec.clone());
+        let mut b2 = ProblemComposition::<()>::builder(Space::new(&[(Q, 4), (KV, 8), (DV, 4)]));
+        let scores2 = b2.input(&[Q, KV], F32);
+        let values2 = b2.input(&[KV, DV], F32);
+        let lse2 = b2.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores2, F32);
+        let probs2 = b2.map(&[scores2, lse2], exp_sub_expr(), &[Q, KV], F32);
+        let out2 = b2.contract(Semiring::SumProd, &[KV], probs2, values2, &[Q, DV], F32);
+        b2.outputs(&[out2, lse2]);
+        let comp2 = b2.build().expect("valid");
+        assert_eq!(OnlineSoftmaxCoupler::couple(&comp2).nodes.len(), 3);
     }
-    let nodes = nodes
-        .into_iter()
-        .map(|node| node.remap_values(&remap))
-        .collect();
-
-    (
-        ProblemComposition {
-            space: composition.space.clone(),
-            values,
-            nodes,
-            scalar_count: composition.scalar_count,
-        },
-        couplings,
-    )
 }

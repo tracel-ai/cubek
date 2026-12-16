@@ -1,157 +1,335 @@
-//! Pass 1 rewrite: fuse adjacent `Map -> Map` nodes into a single `Map` expression tree and
-//! fold single-consumer `Map(square) -> Reduce(Sum)` into `Reduce(SumOfSquares)`, compacting
-//! away eliminated intermediate values.
+//! Exact pointwise map fusion (`Map -> Map` inlining and `Map(square) -> Reduce(Sum)` folding
+//! into `Reduce(SumOfSquares)`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Monoid;
-use cubek_std::expr::{ExprInput, ExprTree, ReductionAlgebra};
+use cubek_std::expr::{BinaryOp, ExprInput, ExprNode, ExprTree, ReductionAlgebra};
+
+const F32: ElemType = ElemType::Float(FloatKind::F32);
 
 use crate::problem::{ProblemComposition, ProblemNode, ValueId};
+use crate::rewrite::compact::{compact_composition, consumer_counts};
 
-/// Inline single-consumer non-output `Map` producers into downstream `Map` consumers and fold
-/// `Map(square) -> Reduce(Sum)` into `Reduce(SumOfSquares)`, removing eliminated intermediates.
-pub fn fuse_maps<E: Clone>(composition: &ProblemComposition<E>) -> ProblemComposition<E> {
-    let mut consumer_counts: HashMap<ValueId, usize> = HashMap::new();
-    for node in &composition.nodes {
-        for input in node.input_ids() {
-            *consumer_counts.entry(input).or_insert(0) += 1;
-        }
-    }
+/// Rewrites single-use `Map -> Map` chains and `Map(square) -> Reduce(Sum)` into fused nodes.
+pub struct MapFuser;
 
-    let mut map_producers: HashMap<ValueId, (Vec<ValueId>, ExprTree)> = HashMap::new();
-    for node in &composition.nodes {
-        if let ProblemNode::Map { inputs, expr, out } = node {
-            map_producers.insert(*out, (inputs.clone(), expr.clone()));
-        }
-    }
+impl MapFuser {
+    /// Fuse eligible `Map` chains in `problem`, preserving exact semantics.
+    pub fn fuse<E: Clone>(problem: &ProblemComposition<E>) -> ProblemComposition<E> {
+        let uses = consumer_counts(problem);
+        let mut live_maps: HashMap<ValueId, (Vec<ValueId>, ExprTree)> = HashMap::new();
+        let mut dropped: Vec<ValueId> = Vec::new();
+        let mut rewritten_nodes: Vec<Option<ProblemNode<E>>> = Vec::with_capacity(problem.nodes.len());
+        let mut node_index_of: HashMap<ValueId, usize> = HashMap::new();
 
-    let square_expr = ExprTree::square();
-    let mut inlined = HashSet::new();
-    let mut rewritten_nodes = Vec::with_capacity(composition.nodes.len());
-
-    for node in &composition.nodes {
-        match node {
-            ProblemNode::Map { inputs, expr, out } => {
-                let mut new_inputs = inputs.clone();
-                let mut new_expr = expr.clone();
-                let mut removed_slots: HashSet<usize> = HashSet::new();
-                let mut changed = true;
-                while changed {
-                    changed = false;
-                    for slot_idx in 0..new_inputs.len() {
-                        if removed_slots.contains(&slot_idx) {
-                            continue;
-                        }
-                        let slot = ExprInput(slot_idx as u16);
-                        if new_expr.restricts_input(slot) {
-                            continue;
-                        }
-                        let candidate = new_inputs[slot_idx];
-                        let is_output = composition.value(candidate).is_output;
-                        let single_use = consumer_counts.get(&candidate).copied().unwrap_or(0) == 1;
-                        if !is_output
-                            && single_use
-                            && let Some((prod_inputs, prod_expr)) = map_producers.get(&candidate)
-                        {
-                            let offset = new_inputs.len() as u16;
-                            new_expr = new_expr.inline_input(slot, prod_expr, offset);
-                            new_inputs.extend_from_slice(prod_inputs);
-                            removed_slots.insert(slot_idx);
-                            inlined.insert(candidate);
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-                if !removed_slots.is_empty() {
-                    let mut table = vec![0u16; new_inputs.len()];
-                    let mut compacted = Vec::with_capacity(new_inputs.len() - removed_slots.len());
-                    for (idx, vid) in new_inputs.into_iter().enumerate() {
-                        if removed_slots.contains(&idx) {
-                            continue;
-                        }
-                        table[idx] = compacted.len() as u16;
-                        compacted.push(vid);
-                    }
-                    new_inputs = compacted;
-                    new_expr = new_expr.remap_inputs(&table);
-                }
-                rewritten_nodes.push(ProblemNode::Map {
-                    inputs: new_inputs,
-                    expr: new_expr,
-                    out: *out,
-                });
+        for node in &problem.nodes {
+            let new_node = rewrite_one_node(
+                problem,
+                node,
+                &uses,
+                &mut live_maps,
+                &mut dropped,
+                &mut rewritten_nodes,
+                &node_index_of,
+            );
+            let idx = rewritten_nodes.len();
+            if let ProblemNode::Map { out, .. } = &new_node {
+                node_index_of.insert(*out, idx);
             }
+            rewritten_nodes.push(Some(new_node));
+        }
+
+        let kept: Vec<ProblemNode<E>> = rewritten_nodes.into_iter().flatten().collect();
+        compact_composition(problem, kept, &dropped)
+    }
+}
+
+fn rewrite_one_node<E: Clone>(
+    problem: &ProblemComposition<E>,
+    node: &ProblemNode<E>,
+    uses: &[usize],
+    live_maps: &mut HashMap<ValueId, (Vec<ValueId>, ExprTree)>,
+    dropped: &mut Vec<ValueId>,
+    rewritten_nodes: &mut [Option<ProblemNode<E>>],
+    node_index_of: &HashMap<ValueId, usize>,
+) -> ProblemNode<E> {
+    match node {
+        ProblemNode::Map { inputs, expr, out } => fuse_map_node(
+            problem,
+            inputs,
+            expr,
+            *out,
+            uses,
+            live_maps,
+            dropped,
+            rewritten_nodes,
+            node_index_of,
+        ),
+        ProblemNode::Reduce {
+            algebra: ReductionAlgebra::Scalar(Monoid::Sum),
+            dims,
+            input,
+            auxiliary: None,
+            out,
+        } => fold_square_reduce(
+            problem,
+            dims,
+            *input,
+            *out,
+            uses,
+            live_maps,
+            dropped,
+            rewritten_nodes,
+            node_index_of,
+        ),
+        other => other.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fuse_map_node<E: Clone>(
+    problem: &ProblemComposition<E>,
+    inputs: &[ValueId],
+    expr: &ExprTree,
+    out: ValueId,
+    uses: &[usize],
+    live_maps: &mut HashMap<ValueId, (Vec<ValueId>, ExprTree)>,
+    dropped: &mut Vec<ValueId>,
+    rewritten_nodes: &mut [Option<ProblemNode<E>>],
+    node_index_of: &HashMap<ValueId, usize>,
+) -> ProblemNode<E> {
+    let mut new_inputs = inputs.to_vec();
+    let mut new_expr = expr.clone();
+
+    let mut slot_idx = 0usize;
+    while slot_idx < new_inputs.len() {
+        let vid = new_inputs[slot_idx];
+        let can_inline =
+            can_inline_map_input(problem, vid, out, slot_idx, &new_expr, uses, live_maps);
+        if can_inline {
+            let (prod_inputs, prod_expr) = live_maps.remove(&vid).expect("checked live");
+            inline_producer(&mut new_inputs, &mut new_expr, slot_idx, &prod_inputs, &prod_expr);
+            drop_producer(vid, dropped, rewritten_nodes, node_index_of);
+        } else {
+            slot_idx += 1;
+        }
+    }
+
+    if !problem.is_output(out) {
+        live_maps.insert(out, (new_inputs.clone(), new_expr.clone()));
+    }
+    ProblemNode::Map {
+        inputs: new_inputs,
+        expr: new_expr,
+        out,
+    }
+}
+
+fn can_inline_map_input<E>(
+    problem: &ProblemComposition<E>,
+    vid: ValueId,
+    consumer_out: ValueId,
+    slot_idx: usize,
+    consumer_expr: &ExprTree,
+    uses: &[usize],
+    live_maps: &HashMap<ValueId, (Vec<ValueId>, ExprTree)>,
+) -> bool {
+    let slot = ExprInput(slot_idx as u16);
+    if uses[usize::from(vid.0)] != 1
+        || problem.is_output(vid)
+        || problem.value(vid).elem != F32
+        || consumer_expr.restricts_input(slot)
+    {
+        return false;
+    }
+    let Some((prod_inputs, prod_expr)) = live_maps.get(&vid) else {
+        return false;
+    };
+    let prod_dims = &problem.value(vid).dimensions;
+    let cons_dims = &problem.value(consumer_out).dimensions;
+    let inputs_preserved = prod_inputs.iter().all(|&in_id| {
+        problem.value(in_id).dimensions.iter().all(|d| {
+            !cons_dims.contains(d) || prod_dims.contains(d)
+        })
+    });
+    let coords_preserved = prod_expr.nodes.iter().all(|node| match node {
+        ExprNode::Coord(d) => !cons_dims.contains(d) || prod_dims.contains(d),
+        _ => true,
+    });
+    inputs_preserved && coords_preserved
+}
+
+fn inline_producer(
+    new_inputs: &mut Vec<ValueId>,
+    new_expr: &mut ExprTree,
+    slot_idx: usize,
+    prod_inputs: &[ValueId],
+    prod_expr: &ExprTree,
+) {
+    let slot = ExprInput(slot_idx as u16);
+    let offset = new_inputs.len() as u16;
+    new_inputs.extend_from_slice(prod_inputs);
+    *new_expr = new_expr.inline_input(slot, prod_expr, offset);
+    new_inputs.remove(slot_idx);
+    let table: Vec<u16> = (0..=new_inputs.len())
+        .map(|i| shift_removed_slot(i, slot_idx))
+        .collect();
+    *new_expr = new_expr.remap_inputs(&table);
+}
+
+fn shift_removed_slot(index: usize, removed: usize) -> u16 {
+    if index > removed {
+        (index - 1) as u16
+    } else {
+        index as u16
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_square_reduce<E: Clone>(
+    problem: &ProblemComposition<E>,
+    dims: &[cubecl::tile::Dimension],
+    input: ValueId,
+    out: ValueId,
+    uses: &[usize],
+    live_maps: &mut HashMap<ValueId, (Vec<ValueId>, ExprTree)>,
+    dropped: &mut Vec<ValueId>,
+    rewritten_nodes: &mut [Option<ProblemNode<E>>],
+    node_index_of: &HashMap<ValueId, usize>,
+) -> ProblemNode<E> {
+    let folded_source = find_square_source(problem, input, uses, live_maps);
+    match folded_source {
+        Some(source) => {
+            live_maps.remove(&input);
+            drop_producer(input, dropped, rewritten_nodes, node_index_of);
             ProblemNode::Reduce {
-                algebra: ReductionAlgebra::Scalar(Monoid::Sum),
-                dims,
-                input,
+                algebra: ReductionAlgebra::SumOfSquares,
+                dims: dims.to_vec(),
+                input: source,
                 auxiliary: None,
                 out,
-            } => {
-                let is_output = composition.value(*input).is_output;
-                let single_use = consumer_counts.get(input).copied().unwrap_or(0) == 1;
-                if !is_output
-                    && single_use
-                    && let Some((prod_inputs, prod_expr)) = map_producers.get(input)
-                    && *prod_expr == square_expr
-                    && prod_inputs.len() == 1
-                {
-                    inlined.insert(*input);
-                    rewritten_nodes.push(ProblemNode::Reduce {
-                        algebra: ReductionAlgebra::SumOfSquares,
-                        dims: dims.clone(),
-                        input: prod_inputs[0],
-                        auxiliary: None,
-                        out: *out,
-                    });
-                } else {
-                    rewritten_nodes.push(node.clone());
-                }
             }
-            other => rewritten_nodes.push(other.clone()),
         }
+        None => ProblemNode::Reduce {
+            algebra: ReductionAlgebra::Scalar(Monoid::Sum),
+            dims: dims.to_vec(),
+            input,
+            auxiliary: None,
+            out,
+        },
+    }
+}
+
+fn find_square_source<E>(
+    problem: &ProblemComposition<E>,
+    input: ValueId,
+    uses: &[usize],
+    live_maps: &HashMap<ValueId, (Vec<ValueId>, ExprTree)>,
+) -> Option<ValueId> {
+    if uses[usize::from(input.0)] != 1
+        || problem.is_output(input)
+        || problem.value(input).elem != F32
+    {
+        return None;
+    }
+    let (prod_inputs, prod_expr) = live_maps.get(&input)?;
+    if prod_inputs.len() != 1 || !is_square_expr(prod_expr) {
+        return None;
+    }
+    let src = prod_inputs[0];
+    let same_dims = problem.value(src).dimensions == problem.value(input).dimensions;
+    same_dims.then_some(src)
+}
+
+fn drop_producer<E>(
+    vid: ValueId,
+    dropped: &mut Vec<ValueId>,
+    rewritten_nodes: &mut [Option<ProblemNode<E>>],
+    node_index_of: &HashMap<ValueId, usize>,
+) {
+    dropped.push(vid);
+    if let Some(&idx) = node_index_of.get(&vid) {
+        rewritten_nodes[idx] = None;
+    }
+}
+
+fn is_square_expr(expr: &ExprTree) -> bool {
+    let Some(ExprNode::Binary {
+        op: BinaryOp::Mul,
+        lhs,
+        rhs,
+    }) = expr.nodes.get(usize::from(expr.root.0))
+    else {
+        return false;
+    };
+    matches!(
+        (
+            expr.nodes.get(usize::from(lhs.0)),
+            expr.nodes.get(usize::from(rhs.0))
+        ),
+        (
+            Some(ExprNode::Input(ExprInput(0))),
+            Some(ExprNode::Input(ExprInput(0)))
+        )
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::{Dimension, Monoid, Space};
+
+    use super::*;
+
+    const R: Dimension = Dimension(0);
+    const D: Dimension = Dimension(1);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    #[test]
+    fn folds_square_into_sum_of_squares() {
+        let mut b = ProblemComposition::<()>::builder(Space::new(&[(R, 4), (D, 8)]));
+        let x = b.input(&[R, D], F32);
+        let sq = b.map(&[x], ExprTree::square(), &[R, D], F32);
+        let sum = b.reduce(Monoid::Sum, &[D], sq, F32);
+        b.output(sum);
+        let comp = b.build().expect("valid");
+
+        let fused = MapFuser::fuse(&comp);
+        assert_eq!(fused.nodes.len(), 1);
+        assert!(matches!(
+            fused.nodes[0],
+            ProblemNode::Reduce {
+                algebra: ReductionAlgebra::SumOfSquares,
+                input: ValueId(0),
+                ..
+            }
+        ));
     }
 
-    rewritten_nodes.retain(|node| {
-        if let ProblemNode::Map { out, .. } = node {
-            !inlined.contains(out)
-        } else {
-            true
-        }
-    });
+    #[test]
+    fn three_node_add_square_reduce_keeps_add_semantics() {
+        let mut b = ProblemComposition::<()>::builder(Space::new(&[(R, 4), (D, 8)]));
+        let a = b.input(&[R, D], F32);
+        let c = b.input(&[R, D], F32);
+        let sum = b.map(&[a, c], ExprTree::add(), &[R, D], F32);
+        let sq = b.map(&[sum], ExprTree::square(), &[R, D], F32);
+        let total = b.reduce(Monoid::Sum, &[D], sq, F32);
+        b.output(total);
+        let comp = b.build().expect("valid");
 
-    if inlined.is_empty() {
-        return ProblemComposition {
-            space: composition.space.clone(),
-            values: composition.values.clone(),
-            nodes: rewritten_nodes,
-            scalar_count: composition.scalar_count,
-        };
-    }
-
-    // Compact away eliminated non-input, non-output intermediates so ValueIds stay dense.
-    let mut remap = vec![ValueId(0); composition.values.len()];
-    let mut values = Vec::with_capacity(composition.values.len());
-    for (idx, spec) in composition.values.iter().enumerate() {
-        let old = ValueId(idx as u16);
-        if inlined.contains(&old) && !spec.is_input && !spec.is_output {
-            continue;
-        }
-        let new_id = ValueId(values.len() as u16);
-        remap[idx] = new_id;
-        values.push(spec.clone());
-    }
-    let nodes = rewritten_nodes
-        .into_iter()
-        .map(|node| node.remap_values(&remap))
-        .collect();
-
-    ProblemComposition {
-        space: composition.space.clone(),
-        values,
-        nodes,
-        scalar_count: composition.scalar_count,
+        let fused = MapFuser::fuse(&comp);
+        assert!(fused.validate().is_ok());
+        // Add + Square fuse into one Map(square(a + c)) followed by Reduce(Sum); Add is never dropped.
+        assert_eq!(fused.nodes.len(), 2);
+        assert!(matches!(fused.nodes[0], ProblemNode::Map { .. }));
+        assert!(matches!(
+            fused.nodes[1],
+            ProblemNode::Reduce {
+                algebra: ReductionAlgebra::Scalar(Monoid::Sum),
+                ..
+            }
+        ));
     }
 }

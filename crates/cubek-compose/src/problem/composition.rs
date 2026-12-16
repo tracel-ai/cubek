@@ -1,480 +1,640 @@
-//! Pure mathematical problem DAG ([`ProblemComposition`]) over one shared `Space`.
+//! Pure mathematical [`ProblemComposition`] Data Struct with full domain validation,
+//! dimension-role inference, and analytical demand accounting.
 
-use std::collections::{HashMap, HashSet};
-
-use cubecl::ir::ElemType;
-use cubecl::tile::{Dimension, Semiring, Space};
+use cubecl::tile::{Dimension, Space};
 use cubecl::tune::Work;
-use cubek_std::expr::{ExprTree, ReductionAlgebra};
-use cubek_std::routine::EstimatedProblem;
+use cubek_std::expr::{ExprNode, ExprTree, ReductionAlgebra};
 
-use crate::problem::{DimensionRole, DomainError, NodeId, ProblemNode, ValueId, ValueSpec};
+use crate::problem::{
+    CompositionBuilder, DimensionRole, DomainError, NodeId, ProblemNode, ValueId, ValueSpec,
+};
 
-/// A directed acyclic graph of elementary problems whose subspaces all live in one shared
-/// [`Space`].
+/// Declarative mathematical problem over one shared [`Space`]: pure data holding value
+/// specifications, input/output lists, and topologically ordered [`ProblemNode`]s.
 ///
 /// # Assumptions
 ///
-/// External input and output values bound at launch match the dimensions, extents, and element
-/// types recorded in `space` and `values`.
+/// Constructed through [`CompositionBuilder`] or validated with [`ProblemComposition::validate`].
 ///
 /// # Guarantees
 ///
-/// [`validate`](Self::validate) accepts a composition if and only if it is acyclic, every
-/// value's dimensions belong to `space`, no value is produced twice, and every expression tree is
-/// well-formed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A validated [`ProblemComposition`] has unique producers, topologically ordered nodes, valid
+/// expression/dimension references, disjoint inputs and outputs, and at least one output.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProblemComposition<E = ()> {
+    /// Shared mathematical problem space holding extents for all dimensions.
     pub space: Space,
+    /// Value specifications indexed by [`ValueId`] (Position Usage and Arrival Usage).
     pub values: Vec<ValueSpec>,
+    /// External input value identifiers in caller argument order (Position Usage and Arrival Usage).
+    pub inputs: Vec<ValueId>,
+    /// Caller-observed output value identifiers in caller argument order (Position Usage and Arrival Usage).
+    pub outputs: Vec<ValueId>,
+    /// Topologically ordered elementary nodes (Position Usage and Arrival Usage).
     pub nodes: Vec<ProblemNode<E>>,
+    /// Number of runtime scalar parameters referenced by `ExprNode::Scalar`.
     pub scalar_count: u16,
 }
 
 impl<E> ProblemComposition<E> {
-    /// Start an empty composition over one shared `space`.
-    pub fn new(space: Space) -> Self {
-        Self {
-            space,
-            values: Vec::new(),
-            nodes: Vec::new(),
-            scalar_count: 0,
-        }
+    /// Start an incremental [`CompositionBuilder`] over `space`.
+    pub fn builder(space: Space) -> CompositionBuilder<E> {
+        CompositionBuilder::new(space)
     }
 
-    /// Declare an external input value on a subspace of `self.space`.
-    pub fn add_input(&mut self, spec: ValueSpec) -> ValueId {
-        let mut spec = spec;
-        spec.is_input = true;
-        let id = ValueId(self.values.len() as u16);
-        self.values.push(spec);
-        id
-    }
-
-    /// Mark an existing value as a caller-observed output.
-    pub fn mark_output(&mut self, id: ValueId) {
-        if let Some(spec) = self.values.get_mut(usize::from(id.0)) {
-            spec.is_output = true;
-        }
-    }
-
-    /// Append a [`ProblemNode::Map`] node producing a new value on `out_spec`.
-    pub fn map(&mut self, inputs: Vec<ValueId>, expr: ExprTree, out_spec: ValueSpec) -> ValueId {
-        let out = self.push_intermediate(out_spec);
-        self.nodes.push(ProblemNode::Map { inputs, expr, out });
-        out
-    }
-
-    /// Append a [`ProblemNode::Reduce`] node folding `input` along `dims` under `algebra`.
-    pub fn reduce(
-        &mut self,
-        algebra: ReductionAlgebra,
-        dims: Vec<Dimension>,
-        input: ValueId,
-        out_elem: ElemType,
-    ) -> ValueId {
-        let out_dims = self.value(input).dimensions_without(&dims);
-        let out = self.push_intermediate(ValueSpec::intermediate(out_dims, out_elem));
-        self.nodes.push(ProblemNode::Reduce {
-            algebra,
-            dims,
-            input,
-            auxiliary: None,
-            out,
-        });
-        out
-    }
-
-    /// Append a [`ProblemNode::Contract`] node contracting `lhs` and `rhs` along `dims`.
-    pub fn contract(
-        &mut self,
-        semiring: Semiring,
-        dims: Vec<Dimension>,
-        lhs: ValueId,
-        rhs: ValueId,
-        out_elem: ElemType,
-    ) -> ValueId {
-        let mut out_dims = self.value(lhs).dimensions_without(&dims);
-        for &d in &self.value(rhs).dimensions {
-            if !dims.contains(&d) && !out_dims.contains(&d) {
-                out_dims.push(d);
-            }
-        }
-        let out = self.push_intermediate(ValueSpec::intermediate(out_dims, out_elem));
-        self.nodes.push(ProblemNode::Contract {
-            semiring,
-            dims,
-            lhs,
-            rhs,
-            out,
-        });
-        out
-    }
-
-    /// Append a [`ProblemNode::Scan`] node scanning `input` along `dim` under `algebra`.
-    pub fn scan(
-        &mut self,
-        algebra: ReductionAlgebra,
-        dim: Dimension,
-        inclusive: bool,
-        input: ValueId,
-        out_elem: ElemType,
-    ) -> ValueId {
-        let out_dims = self.value(input).dimensions.clone();
-        let out = self.push_intermediate(ValueSpec::intermediate(out_dims, out_elem));
-        self.nodes.push(ProblemNode::Scan {
-            algebra,
-            dim,
-            inclusive,
-            input,
-            out,
-        });
-        out
-    }
-
-    /// Append a [`ProblemNode::Scatter`] node scattering `input` into `out_spec`.
-    pub fn scatter(
-        &mut self,
-        algebra: ReductionAlgebra,
-        index: ExprTree,
-        index_inputs: Vec<ValueId>,
-        input: ValueId,
-        out_spec: ValueSpec,
-    ) -> ValueId {
-        let out = self.push_intermediate(out_spec);
-        self.nodes.push(ProblemNode::Scatter {
-            algebra,
-            index,
-            index_inputs,
-            input,
-            out,
-        });
-        out
-    }
-
-    /// Append a [`ProblemNode::Extension`] domain-transform node.
-    pub fn extension(
-        &mut self,
-        inputs: Vec<ValueId>,
-        output_specs: Vec<ValueSpec>,
-        payload: E,
-    ) -> Vec<ValueId> {
-        let outputs: Vec<ValueId> = output_specs
-            .into_iter()
-            .map(|spec| self.push_intermediate(spec))
-            .collect();
-        self.nodes.push(ProblemNode::Extension {
-            inputs,
-            outputs: outputs.clone(),
-            payload,
-        });
-        outputs
-    }
-
-    /// Borrow the specification of `id`.
+    /// Borrow the [`ValueSpec`] of `id`.
+    ///
+    /// # Assumptions
+    ///
+    /// `id` is a valid index into `self.values`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is out of bounds.
     pub fn value(&self, id: ValueId) -> &ValueSpec {
         &self.values[usize::from(id.0)]
     }
 
-    /// Input value identifiers declared on this composition.
-    pub fn inputs(&self) -> Vec<ValueId> {
-        self.values
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.is_input)
-            .map(|(i, _)| ValueId(i as u16))
-            .collect()
+    /// External input value identifiers in declaration order.
+    pub fn inputs(&self) -> &[ValueId] {
+        &self.inputs
     }
 
-    /// Caller-observed output value identifiers declared on this composition.
-    pub fn outputs(&self) -> Vec<ValueId> {
-        self.values
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.is_output)
-            .map(|(i, _)| ValueId(i as u16))
-            .collect()
+    /// Caller-observed output value identifiers in declaration order.
+    pub fn outputs(&self) -> &[ValueId] {
+        &self.outputs
     }
 
-    /// Classify every dimension in `self.space` into its structural [`DimensionRole`].
+    /// Whether `id` is an external input.
+    pub fn is_input(&self, id: ValueId) -> bool {
+        self.inputs.contains(&id)
+    }
+
+    /// Whether `id` is a caller-observed output.
+    pub fn is_output(&self, id: ValueId) -> bool {
+        self.outputs.contains(&id)
+    }
+
+    /// Infer the [`DimensionRole`] (`Parallel`, `Reduced`, or `Role`) of every dimension in `space`.
     pub fn dimension_roles(&self) -> Vec<(Dimension, DimensionRole)> {
-        let mut reduced = HashSet::new();
-        let mut roles = HashSet::new();
+        let mut reduced = Vec::new();
+        let mut restricted = Vec::new();
         for node in &self.nodes {
-            for &d in node.reduced_dims() {
-                reduced.insert(d);
-            }
-            if let ProblemNode::Map { expr, .. } = node {
-                for expr_node in &expr.nodes {
-                    if let cubek_std::expr::ExprNode::Restrict { dimension, .. } = *expr_node {
-                        roles.insert(dimension);
-                    }
-                }
-            }
-            if let ProblemNode::Extension {
-                inputs, outputs, ..
-            } = node
-            {
-                let out_dims: HashSet<Dimension> = outputs
-                    .iter()
-                    .flat_map(|&oid| self.value(oid).dimensions.iter().copied())
-                    .collect();
-                for &iid in inputs {
-                    for &d in &self.value(iid).dimensions {
-                        if !out_dims.contains(&d) {
-                            reduced.insert(d);
-                        }
-                    }
-                }
-            }
-        }
-        for spec in &self.values {
-            if let Some(d) = spec.role_dimension {
-                roles.insert(d);
-            }
+            collect_node_dim_roles(node, &self.values, &mut reduced, &mut restricted);
         }
         (0..self.space.rank())
             .map(|i| {
-                let d = self.space.dimension_at(i);
-                let role = if roles.contains(&d) {
-                    DimensionRole::Role
-                } else if reduced.contains(&d) {
-                    DimensionRole::Reduced
-                } else {
-                    DimensionRole::Parallel
-                };
-                (d, role)
+                let dim = self.space.dimension_at(i);
+                (dim, classify_dimension(dim, &reduced, &restricted))
             })
             .collect()
     }
 
-    /// Validate all structural preconditions of this composition.
+    /// Validate all structural invariants of this composition.
     ///
     /// # Errors
     ///
-    /// Returns the first [`DomainError`] violating acyclicity, subspace membership, single
-    /// assignment, or expression validity.
+    /// Returns [`DomainError`] describing the first violated invariant.
     pub fn validate(&self) -> Result<(), DomainError> {
-        let space_dims: HashSet<Dimension> = (0..self.space.rank())
-            .map(|i| self.space.dimension_at(i))
-            .collect();
+        self.validate_values()?;
+        self.validate_io()?;
+        self.validate_nodes_and_order()
+    }
 
-        for (i, spec) in self.values.iter().enumerate() {
-            let vid = ValueId(i as u16);
-            for &d in &spec.dimensions {
-                if !space_dims.contains(&d) {
-                    return Err(DomainError::DimensionOutsideSpace(d, vid));
-                }
-            }
-        }
+    /// Minimum compute operations and external bytes required by this composition.
+    pub fn demand(&self) -> Work {
+        let compute_ops: usize = self
+            .nodes
+            .iter()
+            .map(|node| node_compute_ops(node, &self.space, &self.values))
+            .sum();
+        let bytes: usize = self
+            .inputs
+            .iter()
+            .chain(&self.outputs)
+            .map(|&id| self.values[usize::from(id.0)].byte_count(&self.space))
+            .sum();
+        Work { compute_ops, bytes }
+    }
+}
 
-        if !self.values.iter().any(|v| v.is_output) {
-            return Err(DomainError::NoOutputs);
-        }
-
-        let mut producer: HashMap<ValueId, NodeId> = HashMap::new();
-        for (i, node) in self.nodes.iter().enumerate() {
-            let nid = NodeId(i as u16);
-            for input in node.input_ids() {
-                if usize::from(input.0) >= self.values.len() {
-                    return Err(DomainError::UnknownValue(input));
-                }
-            }
-            for &d in node.reduced_dims() {
-                if !space_dims.contains(&d) {
-                    return Err(DomainError::ReducedDimensionOutsideSpace(d, nid));
-                }
-            }
-            if let ProblemNode::Map { expr, .. } | ProblemNode::Scatter { index: expr, .. } = node
-                && !expr.is_valid()
-            {
-                return Err(DomainError::InvalidExpr(nid));
-            }
-            for out in node.output_ids() {
-                if usize::from(out.0) >= self.values.len() {
-                    return Err(DomainError::UnknownValue(out));
-                }
-                if self.values[usize::from(out.0)].is_input {
-                    return Err(DomainError::WriteToInput(nid, out));
-                }
-                if producer.insert(out, nid).is_some() {
-                    return Err(DomainError::DuplicateProducer(out));
-                }
+impl<E> ProblemComposition<E> {
+    fn validate_values(&self) -> Result<(), DomainError> {
+        for i in 0..self.space.rank() {
+            let dim = self.space.dimension_at(i);
+            if self.space.extent(dim) == 0 {
+                return Err(DomainError::ZeroExtent(dim));
             }
         }
-
-        // Cycle check via topological order (Kahn's algorithm).
-        let n = self.nodes.len();
-        let mut indegree = vec![0usize; n];
-        let mut adj = vec![Vec::new(); n];
-        for (i, node) in self.nodes.iter().enumerate() {
-            let mut seen_deps = HashSet::new();
-            for input in node.input_ids() {
-                if let Some(&dep) = producer.get(&input)
-                    && seen_deps.insert(dep)
-                {
-                    adj[usize::from(dep.0)].push(i);
-                    indegree[i] += 1;
-                }
-            }
+        for (idx, spec) in self.values.iter().enumerate() {
+            let vid = ValueId(idx as u16);
+            validate_value_spec(vid, spec, &self.space)?;
         }
-        let mut queue: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
-        let mut visited = 0usize;
-        while let Some(u) = queue.pop() {
-            visited += 1;
-            for &v in &adj[u] {
-                indegree[v] -= 1;
-                if indegree[v] == 0 {
-                    queue.push(v);
-                }
-            }
-        }
-        if visited != n {
-            let cyclic = (0..n)
-                .find(|&i| indegree[i] > 0)
-                .map(|i| NodeId(i as u16))
-                .expect("at least one node should remain in a cycle");
-            return Err(DomainError::Cycle(cyclic));
-        }
-
         Ok(())
     }
 
-    fn push_intermediate(&mut self, mut spec: ValueSpec) -> ValueId {
-        spec.is_input = false;
-        let id = ValueId(self.values.len() as u16);
-        self.values.push(spec);
-        id
+    fn validate_io(&self) -> Result<(), DomainError> {
+        if self.outputs.is_empty() {
+            return Err(DomainError::NoOutputs);
+        }
+        for &id in &self.inputs {
+            self.check_value_exists(id)?;
+        }
+        for (idx, &id) in self.outputs.iter().enumerate() {
+            self.check_value_exists(id)?;
+            if self.inputs.contains(&id) {
+                return Err(DomainError::ValueIsInputAndOutput(id));
+            }
+            if self.outputs[..idx].contains(&id) {
+                return Err(DomainError::DuplicateOutput(id));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_nodes_and_order(&self) -> Result<(), DomainError> {
+        let mut produced = vec![false; self.values.len()];
+        for &id in &self.inputs {
+            produced[usize::from(id.0)] = true;
+        }
+        let mut written = vec![false; self.values.len()];
+
+        for (node_idx, node) in self.nodes.iter().enumerate() {
+            let nid = NodeId(node_idx as u16);
+            self.validate_node(nid, node, &produced)?;
+            for out in node.output_ids() {
+                self.check_value_exists(*out)?;
+                if self.inputs.contains(out) {
+                    return Err(DomainError::WriteToInput(*out));
+                }
+                let slot = usize::from(out.0);
+                if written[slot] {
+                    return Err(DomainError::DuplicateProducer(*out));
+                }
+                written[slot] = true;
+                produced[slot] = true;
+            }
+        }
+        for &out in &self.outputs {
+            if !produced[usize::from(out.0)] {
+                return Err(DomainError::UnproducedValue(out));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_node(
+        &self,
+        nid: NodeId,
+        node: &ProblemNode<E>,
+        produced: &[bool],
+    ) -> Result<(), DomainError> {
+        for input in node.input_ids() {
+            self.check_value_exists(input)?;
+            if !produced[usize::from(input.0)] {
+                return Err(DomainError::NonTopologicalOrder(nid));
+            }
+        }
+        match node {
+            ProblemNode::Map { inputs, expr, .. } => {
+                self.validate_expr(nid, expr, inputs)?;
+            }
+            ProblemNode::Reduce {
+                algebra,
+                dims,
+                input,
+                auxiliary,
+                out,
+            } => {
+                self.validate_reduce_node(nid, *algebra, dims, *input, *auxiliary, *out)?;
+            }
+            ProblemNode::Contract {
+                dims,
+                lhs,
+                rhs,
+                out,
+                ..
+            } => {
+                self.validate_contract_node(nid, dims, *lhs, *rhs, *out)?;
+            }
+            ProblemNode::Scan {
+                dim, input, out, ..
+            } => {
+                self.validate_dim_in_value(nid, *dim, *input)?;
+                if self.value(*out).dimensions != self.value(*input).dimensions {
+                    return Err(DomainError::InvalidNodeDimension(nid, *dim));
+                }
+            }
+            ProblemNode::Scatter {
+                index,
+                index_inputs,
+                ..
+            } => {
+                self.validate_expr(nid, index, index_inputs)?;
+            }
+            ProblemNode::Extension { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn validate_reduce_node(
+        &self,
+        nid: NodeId,
+        algebra: ReductionAlgebra,
+        dims: &[Dimension],
+        input: ValueId,
+        auxiliary: Option<ValueId>,
+        out: ValueId,
+    ) -> Result<(), DomainError> {
+        if matches!(algebra, ReductionAlgebra::OnlineSoftmaxProduct) && auxiliary.is_none() {
+            return Err(DomainError::MissingAuxiliaryValue(nid));
+        }
+        self.check_value_exists(out)?;
+        for (idx, &dim) in dims.iter().enumerate() {
+            self.validate_dim_in_value(nid, dim, input)?;
+            if dims[..idx].contains(&dim) || self.value(out).dimensions.contains(&dim) {
+                return Err(DomainError::InvalidNodeDimension(nid, dim));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_contract_node(
+        &self,
+        nid: NodeId,
+        dims: &[Dimension],
+        lhs: ValueId,
+        rhs: ValueId,
+        out: ValueId,
+    ) -> Result<(), DomainError> {
+        self.check_value_exists(out)?;
+        for (idx, &dim) in dims.iter().enumerate() {
+            self.validate_dim_in_value(nid, dim, lhs)?;
+            self.validate_dim_in_value(nid, dim, rhs)?;
+            if dims[..idx].contains(&dim) || self.value(out).dimensions.contains(&dim) {
+                return Err(DomainError::InvalidNodeDimension(nid, dim));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_dim_in_value(
+        &self,
+        nid: NodeId,
+        dim: Dimension,
+        vid: ValueId,
+    ) -> Result<(), DomainError> {
+        if !self.space.contains(dim) || !self.value(vid).dimensions.contains(&dim) {
+            return Err(DomainError::InvalidNodeDimension(nid, dim));
+        }
+        Ok(())
+    }
+
+    fn validate_expr(
+        &self,
+        nid: NodeId,
+        expr: &ExprTree,
+        inputs: &[ValueId],
+    ) -> Result<(), DomainError> {
+        if !expr.is_valid() {
+            return Err(DomainError::InvalidExpr(nid));
+        }
+        for node in &expr.nodes {
+            if !self.expr_node_refs_valid(node, inputs) {
+                return Err(DomainError::InvalidExprReference(nid));
+            }
+        }
+        Ok(())
+    }
+
+    fn expr_node_refs_valid(&self, node: &ExprNode, inputs: &[ValueId]) -> bool {
+        match *node {
+            ExprNode::Input(slot) => usize::from(slot.0) < inputs.len(),
+            ExprNode::Restrict {
+                input,
+                dimension,
+                index,
+            } => self.restrict_ref_valid(input, dimension, index, inputs),
+            ExprNode::Coord(dim) => self.space.contains(dim),
+            ExprNode::Scalar(id) => id.0 < self.scalar_count,
+            ExprNode::ConstantBits(_)
+            | ExprNode::Unary { .. }
+            | ExprNode::Binary { .. }
+            | ExprNode::Select { .. }
+            | ExprNode::Cast { .. } => true,
+        }
+    }
+
+    fn restrict_ref_valid(
+        &self,
+        input: cubek_std::expr::ExprInput,
+        dimension: Dimension,
+        index: u32,
+        inputs: &[ValueId],
+    ) -> bool {
+        let Some(&vid) = inputs.get(usize::from(input.0)) else {
+            return false;
+        };
+        self.space.contains(dimension)
+            && self.value(vid).dimensions.contains(&dimension)
+            && (index as usize) < self.space.extent(dimension)
+    }
+
+    fn check_value_exists(&self, id: ValueId) -> Result<(), DomainError> {
+        if usize::from(id.0) >= self.values.len() {
+            return Err(DomainError::UnknownValue(id));
+        }
+        Ok(())
     }
 }
 
-impl ValueSpec {
-    fn dimensions_without(&self, excluded: &[Dimension]) -> Vec<Dimension> {
-        self.dimensions
+fn validate_value_spec(vid: ValueId, spec: &ValueSpec, space: &Space) -> Result<(), DomainError> {
+    for (idx, &dim) in spec.dimensions.iter().enumerate() {
+        if !space.contains(dim) {
+            return Err(DomainError::DimensionOutsideSpace(vid, dim));
+        }
+        if spec.dimensions[..idx].contains(&dim) {
+            return Err(DomainError::DuplicateDimension(vid, dim));
+        }
+    }
+    Ok(())
+}
+
+fn collect_node_dim_roles<E>(
+    node: &ProblemNode<E>,
+    values: &[ValueSpec],
+    reduced: &mut Vec<Dimension>,
+    restricted: &mut Vec<Dimension>,
+) {
+    for &dim in node.reduced_dims() {
+        push_unique(reduced, dim);
+    }
+    if let ProblemNode::Map { expr, .. } | ProblemNode::Scatter { index: expr, .. } = node {
+        collect_restricted_dims(expr, restricted);
+    }
+    if let ProblemNode::Scatter {
+        index_inputs,
+        input,
+        out,
+        ..
+    } = node
+    {
+        for vid in index_inputs.iter().copied().chain([*input, *out]) {
+            for &dim in &values[usize::from(vid.0)].dimensions {
+                push_unique(reduced, dim);
+            }
+        }
+    }
+    if let ProblemNode::Extension {
+        inputs, outputs, ..
+    } = node
+    {
+        collect_extension_consumed_dims(inputs, outputs, values, reduced);
+    }
+}
+
+fn collect_extension_consumed_dims(
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    values: &[ValueSpec],
+    reduced: &mut Vec<Dimension>,
+) {
+    for &in_id in inputs {
+        for &dim in &values[usize::from(in_id.0)].dimensions {
+            let in_any_output = outputs
+                .iter()
+                .any(|&out_id| values[usize::from(out_id.0)].dimensions.contains(&dim));
+            if !in_any_output {
+                push_unique(reduced, dim);
+            }
+        }
+    }
+}
+
+fn collect_restricted_dims(expr: &ExprTree, restricted: &mut Vec<Dimension>) {
+    for expr_node in &expr.nodes {
+        if let ExprNode::Restrict { dimension, .. } = *expr_node {
+            push_unique(restricted, dimension);
+        }
+    }
+}
+
+fn push_unique(list: &mut Vec<Dimension>, dim: Dimension) {
+    if !list.contains(&dim) {
+        list.push(dim);
+    }
+}
+
+fn classify_dimension(
+    dim: Dimension,
+    reduced: &[Dimension],
+    restricted: &[Dimension],
+) -> DimensionRole {
+    match (reduced.contains(&dim), restricted.contains(&dim)) {
+        (true, _) => DimensionRole::Reduced,
+        (false, true) => DimensionRole::Role,
+        (false, false) => DimensionRole::Parallel,
+    }
+}
+
+fn node_compute_ops<E>(node: &ProblemNode<E>, space: &Space, values: &[ValueSpec]) -> usize {
+    match node {
+        ProblemNode::Map { expr, out, .. } => {
+            values[usize::from(out.0)].cell_count(space) * expr.nodes.len().max(1)
+        }
+        ProblemNode::Reduce { input, .. }
+        | ProblemNode::Scan { input, .. }
+        | ProblemNode::Scatter { input, .. } => values[usize::from(input.0)].cell_count(space),
+        ProblemNode::Contract { dims, out, .. } => {
+            let out_cells = values[usize::from(out.0)].cell_count(space);
+            let k_cells: usize = dims.iter().map(|&d| space.extent(d)).product();
+            2 * out_cells * k_cells
+        }
+        ProblemNode::Extension { outputs, .. } => outputs
             .iter()
-            .copied()
-            .filter(|d| !excluded.contains(d))
-            .collect()
-    }
-}
-
-impl<E: Clone + core::fmt::Debug> EstimatedProblem for ProblemComposition<E> {
-    fn demand(&self) -> Work {
-        let mut flops = 0u64;
-        for node in &self.nodes {
-            match node {
-                ProblemNode::Contract { dims, lhs, rhs, .. } => {
-                    let mut all_dims = self.value(*lhs).dimensions.clone();
-                    for &d in &self.value(*rhs).dimensions {
-                        if !all_dims.contains(&d) {
-                            all_dims.push(d);
-                        }
-                    }
-                    let cells: u64 = all_dims
-                        .iter()
-                        .map(|&d| self.space.extent(d) as u64)
-                        .product();
-                    let _ = dims;
-                    flops = flops.saturating_add(cells.saturating_mul(2));
-                }
-                ProblemNode::Reduce { input, .. } | ProblemNode::Scan { input, .. } => {
-                    let cells: u64 = self
-                        .value(*input)
-                        .dimensions
-                        .iter()
-                        .map(|&d| self.space.extent(d) as u64)
-                        .product();
-                    flops = flops.saturating_add(cells);
-                }
-                ProblemNode::Map { expr, out, .. } => {
-                    let cells: u64 = self
-                        .value(*out)
-                        .dimensions
-                        .iter()
-                        .map(|&d| self.space.extent(d) as u64)
-                        .product();
-                    flops = flops.saturating_add(cells.saturating_mul(expr.nodes.len() as u64));
-                }
-                ProblemNode::Scatter { input, .. } => {
-                    let cells: u64 = self
-                        .value(*input)
-                        .dimensions
-                        .iter()
-                        .map(|&d| self.space.extent(d) as u64)
-                        .product();
-                    flops = flops.saturating_add(cells);
-                }
-                ProblemNode::Extension { .. } => {}
-            }
-        }
-        let mut bytes = 0u64;
-        for spec in &self.values {
-            if spec.is_input || spec.is_output {
-                let cells: u64 = spec
-                    .dimensions
-                    .iter()
-                    .map(|&d| self.space.extent(d) as u64)
-                    .product();
-                bytes = bytes.saturating_add(cells.saturating_mul(spec.elem.size() as u64));
-            }
-        }
-        Work {
-            compute_ops: flops as usize,
-            bytes: bytes as usize,
-        }
+            .map(|id| values[usize::from(id.0)].cell_count(space))
+            .sum(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::{Monoid, Semiring};
+
+    use super::*;
 
     const M: Dimension = Dimension(0);
-    const K: Dimension = Dimension(1);
-    const H: Dimension = Dimension(2);
-    const N: Dimension = Dimension(3);
+    const N: Dimension = Dimension(1);
+    const K: Dimension = Dimension(2);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     #[test]
-    fn swiglu_ffn_composition_validates_and_classifies_dims() {
-        let f16 = ElemType::Float(FloatKind::F16);
-        let space = Space::new(&[(M, 16), (K, 64), (H, 128), (N, 64)]);
-        let mut g: ProblemComposition = ProblemComposition::new(space);
-        let x = g.add_input(ValueSpec::input(vec![M, K], f16));
-        let w_gate = g.add_input(ValueSpec::input(vec![K, H], f16));
-        let w_up = g.add_input(ValueSpec::input(vec![K, H], f16));
-        let w_down = g.add_input(ValueSpec::input(vec![H, N], f16));
+    fn valid_matmul_composition_passes_validation_and_computes_demand() {
+        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 8), (N, 4), (K, 16)]));
+        let lhs = b.input(&[M, K], F32);
+        let rhs = b.input(&[K, N], F32);
+        let out = b.contract(Semiring::SumProd, &[K], lhs, rhs, &[M, N], F32);
+        b.output(out);
+        let comp = b.build().expect("valid matmul");
 
-        let gate = g.contract(Semiring::SumProd, vec![K], x, w_gate, f16);
-        let up = g.contract(Semiring::SumProd, vec![K], x, w_up, f16);
-        let hidden = g.map(
-            vec![gate, up],
-            ExprTree::swiglu(),
-            ValueSpec::intermediate(vec![M, H], f16),
+        assert_eq!(
+            comp.dimension_roles(),
+            vec![
+                (M, DimensionRole::Parallel),
+                (N, DimensionRole::Parallel),
+                (K, DimensionRole::Reduced),
+            ]
         );
-        let out = g.contract(Semiring::SumProd, vec![H], hidden, w_down, f16);
-        g.mark_output(out);
-
-        assert_eq!(g.validate(), Ok(()));
-        let roles: HashMap<Dimension, DimensionRole> = g.dimension_roles().into_iter().collect();
-        assert_eq!(roles[&M], DimensionRole::Parallel);
-        assert_eq!(roles[&N], DimensionRole::Parallel);
-        assert_eq!(roles[&K], DimensionRole::Reduced);
-        assert_eq!(roles[&H], DimensionRole::Reduced);
+        let work = comp.demand();
+        assert_eq!(work.compute_ops, 2 * 8 * 4 * 16);
+        assert_eq!(work.bytes, (8 * 16 + 16 * 4 + 8 * 4) * 4);
     }
 
     #[test]
-    fn rejects_dimension_outside_shared_space() {
-        let f32_ty = ElemType::Float(FloatKind::F32);
-        let space = Space::new(&[(M, 8), (K, 8)]);
-        let mut g: ProblemComposition = ProblemComposition::new(space);
-        let a = g.add_input(ValueSpec::input(vec![M, H], f32_ty));
-        let out = g.map(
-            vec![a],
-            ExprTree::identity(),
-            ValueSpec::intermediate(vec![M, K], f32_ty),
+    fn validate_rejects_no_outputs() {
+        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
+        let x = b.input(&[M], F32);
+        let _ = b.map(&[x], ExprTree::identity(), &[M], F32);
+        assert_eq!(b.build().unwrap_err(), DomainError::NoOutputs);
+    }
+
+    #[test]
+    fn validate_rejects_dimension_outside_space_and_duplicates() {
+        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
+        let x = b.input(&[M, N], F32);
+        let y = b.map(&[x], ExprTree::identity(), &[M], F32);
+        b.output(y);
+        assert_eq!(
+            b.build().unwrap_err(),
+            DomainError::DimensionOutsideSpace(ValueId(0), N)
         );
-        g.mark_output(out);
-        assert_eq!(g.validate(), Err(DomainError::DimensionOutsideSpace(H, a)));
+
+        let mut b2 = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
+        let x2 = b2.input(&[M, M], F32);
+        let y2 = b2.map(&[x2], ExprTree::identity(), &[M], F32);
+        b2.output(y2);
+        assert_eq!(
+            b2.build().unwrap_err(),
+            DomainError::DuplicateDimension(ValueId(0), M)
+        );
+    }
+
+    #[test]
+    fn validate_rejects_input_as_output_and_write_to_input() {
+        let comp = ProblemComposition::<()> {
+            space: Space::new(&[(M, 4)]),
+            values: vec![ValueSpec::new(&[M], F32)],
+            inputs: vec![ValueId(0)],
+            outputs: vec![ValueId(0)],
+            nodes: vec![],
+            scalar_count: 0,
+        };
+        assert_eq!(
+            comp.validate().unwrap_err(),
+            DomainError::ValueIsInputAndOutput(ValueId(0))
+        );
+
+        let comp2 = ProblemComposition::<()> {
+            space: Space::new(&[(M, 4)]),
+            values: vec![ValueSpec::new(&[M], F32), ValueSpec::new(&[M], F32)],
+            inputs: vec![ValueId(0)],
+            outputs: vec![ValueId(1)],
+            nodes: vec![ProblemNode::Map {
+                inputs: vec![ValueId(0)],
+                expr: ExprTree::identity(),
+                out: ValueId(0),
+            }],
+            scalar_count: 0,
+        };
+        assert_eq!(
+            comp2.validate().unwrap_err(),
+            DomainError::WriteToInput(ValueId(0))
+        );
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_producer_and_non_topological_order() {
+        let dup = ProblemComposition::<()> {
+            space: Space::new(&[(M, 4)]),
+            values: vec![ValueSpec::new(&[M], F32), ValueSpec::new(&[M], F32)],
+            inputs: vec![ValueId(0)],
+            outputs: vec![ValueId(1)],
+            nodes: vec![
+                ProblemNode::Map {
+                    inputs: vec![ValueId(0)],
+                    expr: ExprTree::identity(),
+                    out: ValueId(1),
+                },
+                ProblemNode::Map {
+                    inputs: vec![ValueId(0)],
+                    expr: ExprTree::identity(),
+                    out: ValueId(1),
+                },
+            ],
+            scalar_count: 0,
+        };
+        assert_eq!(
+            dup.validate().unwrap_err(),
+            DomainError::DuplicateProducer(ValueId(1))
+        );
+
+        let backward = ProblemComposition::<()> {
+            space: Space::new(&[(M, 4)]),
+            values: vec![
+                ValueSpec::new(&[M], F32),
+                ValueSpec::new(&[M], F32),
+                ValueSpec::new(&[M], F32),
+            ],
+            inputs: vec![ValueId(0)],
+            outputs: vec![ValueId(2)],
+            nodes: vec![
+                ProblemNode::Map {
+                    inputs: vec![ValueId(1)],
+                    expr: ExprTree::identity(),
+                    out: ValueId(2),
+                },
+                ProblemNode::Map {
+                    inputs: vec![ValueId(0)],
+                    expr: ExprTree::identity(),
+                    out: ValueId(1),
+                },
+            ],
+            scalar_count: 0,
+        };
+        assert_eq!(
+            backward.validate().unwrap_err(),
+            DomainError::NonTopologicalOrder(NodeId(0))
+        );
+    }
+
+    #[test]
+    fn validate_rejects_bad_expr_reference_and_missing_auxiliary() {
+        let mut b = ProblemComposition::<()>::builder(Space::new(&[(M, 4)]));
+        let x = b.input(&[M], F32);
+        let y = b.map(&[x], ExprTree::add(), &[M], F32);
+        b.output(y);
+        assert_eq!(
+            b.build().unwrap_err(),
+            DomainError::InvalidExprReference(NodeId(0))
+        );
+
+        let mut b2 = ProblemComposition::<()>::builder(Space::new(&[(M, 4), (N, 8)]));
+        let scores = b2.input(&[M, N], F32);
+        let out = b2.reduce(ReductionAlgebra::OnlineSoftmaxProduct, &[N], scores, F32);
+        b2.output(out);
+        assert_eq!(
+            b2.build().unwrap_err(),
+            DomainError::MissingAuxiliaryValue(NodeId(0))
+        );
+
+        let mut b3 = ProblemComposition::<()>::builder(Space::new(&[(M, 4), (N, 8)]));
+        let v = b3.input(&[M], F32);
+        let out3 = b3.reduce(Monoid::Sum, &[N], v, F32);
+        b3.output(out3);
+        assert_eq!(
+            b3.build().unwrap_err(),
+            DomainError::InvalidNodeDimension(NodeId(0), N)
+        );
     }
 }

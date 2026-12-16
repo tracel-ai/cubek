@@ -1,4 +1,5 @@
-//! Elementary problem nodes ([`ProblemNode`]) of a [`ProblemComposition`](crate::problem::ProblemComposition).
+//! Elementary problem nodes ([`ProblemNode`]) of a
+//! [`ProblemComposition`](crate::problem::ProblemComposition).
 
 use cubecl::tile::{Dimension, Semiring};
 use cubek_std::expr::{ExprTree, ReductionAlgebra};
@@ -6,11 +7,13 @@ use cubek_std::microkernel::ElementaryKind;
 
 use crate::problem::ValueId;
 
-/// One indivisible elementary problem node in a [`ProblemComposition`](crate::problem::ProblemComposition).
+/// One indivisible elementary problem node in a
+/// [`ProblemComposition`](crate::problem::ProblemComposition).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProblemNode<E = ()> {
     /// Pointwise map evaluating `expr` independently at every point of `out`'s subspace.
     Map {
+        /// Positional input value identifiers matching `ExprInput` indices (Position Usage).
         inputs: Vec<ValueId>,
         expr: ExprTree,
         out: ValueId,
@@ -18,15 +21,17 @@ pub enum ProblemNode<E = ()> {
     /// Associative fold along `dims` under `algebra`.
     Reduce {
         algebra: ReductionAlgebra,
+        /// Reduced dimensions folded away (Arrival Usage).
         dims: Vec<Dimension>,
         input: ValueId,
-        /// Optional auxiliary value input (e.g. `V` when coupled with `OnlineSoftmaxProduct`).
+        /// Optional auxiliary value input (e.g. `V` for `OnlineSoftmaxProduct`).
         auxiliary: Option<ValueId>,
         out: ValueId,
     },
     /// Bilinear contraction of `lhs` and `rhs` along shared `dims` under `semiring`.
     Contract {
         semiring: Semiring,
+        /// Contracted dimensions shared by `lhs` and `rhs` (Arrival Usage).
         dims: Vec<Dimension>,
         lhs: ValueId,
         rhs: ValueId,
@@ -44,13 +49,16 @@ pub enum ProblemNode<E = ()> {
     Scatter {
         algebra: ReductionAlgebra,
         index: ExprTree,
+        /// Positional input values read by `index` (Position Usage).
         index_inputs: Vec<ValueId>,
         input: ValueId,
         out: ValueId,
     },
     /// Domain-specific indivisible transform outside the five algebraic forms.
     Extension {
+        /// External/intermediate input values read by `payload` (Position Usage).
         inputs: Vec<ValueId>,
+        /// Output values written by `payload` (Position Usage).
         outputs: Vec<ValueId>,
         payload: E,
     },
@@ -69,47 +77,39 @@ impl<E> ProblemNode<E> {
         }
     }
 
-    /// Input value identifiers read by this node.
-    pub fn input_ids(&self) -> Vec<ValueId> {
-        match self {
-            Self::Map { inputs, .. } => inputs.clone(),
+    /// Iterate over every input [`ValueId`] read by this node without allocating.
+    pub fn input_ids(&self) -> impl Iterator<Item = ValueId> + '_ {
+        let (head, tail): (&[ValueId], &[ValueId]) = match self {
+            Self::Map { inputs, .. } | Self::Extension { inputs, .. } => (inputs, &[]),
             Self::Reduce {
                 input, auxiliary, ..
-            } => {
-                let mut ids = vec![*input];
-                if let Some(aux) = auxiliary {
-                    ids.push(*aux);
-                }
-                ids
+            } => (core::slice::from_ref(input), auxiliary.as_slice()),
+            Self::Contract { lhs, rhs, .. } => {
+                (core::slice::from_ref(lhs), core::slice::from_ref(rhs))
             }
-            Self::Contract { lhs, rhs, .. } => vec![*lhs, *rhs],
-            Self::Scan { input, .. } => vec![*input],
+            Self::Scan { input, .. } => (core::slice::from_ref(input), &[]),
             Self::Scatter {
-                index_inputs,
                 input,
+                index_inputs,
                 ..
-            } => {
-                let mut ids = vec![*input];
-                ids.extend_from_slice(index_inputs);
-                ids
-            }
-            Self::Extension { inputs, .. } => inputs.clone(),
-        }
+            } => (core::slice::from_ref(input), index_inputs),
+        };
+        head.iter().chain(tail.iter()).copied()
     }
 
-    /// Output value identifiers produced by this node.
-    pub fn output_ids(&self) -> Vec<ValueId> {
+    /// Output [`ValueId`]s produced by this node.
+    pub fn output_ids(&self) -> &[ValueId] {
         match self {
             Self::Map { out, .. }
             | Self::Reduce { out, .. }
             | Self::Contract { out, .. }
             | Self::Scan { out, .. }
-            | Self::Scatter { out, .. } => vec![*out],
-            Self::Extension { outputs, .. } => outputs.clone(),
+            | Self::Scatter { out, .. } => core::slice::from_ref(out),
+            Self::Extension { outputs, .. } => outputs,
         }
     }
 
-    /// Reduced or scanned dimensions folded by this node, if any.
+    /// Reduced or scanned dimensions folded by this node.
     pub fn reduced_dims(&self) -> &[Dimension] {
         match self {
             Self::Reduce { dims, .. } | Self::Contract { dims, .. } => dims,
@@ -121,6 +121,18 @@ impl<E> ProblemNode<E> {
 
 impl<E: Clone> ProblemNode<E> {
     /// Return a copy of this node with every [`ValueId`] remapped through `remap`.
+    ///
+    /// # Assumptions
+    ///
+    /// `remap` covers every [`ValueId`] referenced by `self`.
+    ///
+    /// # Guarantees
+    ///
+    /// Preserves node structure and algebra while replacing every `ValueId(i)` with `remap[i]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any referenced [`ValueId`] is out of bounds for `remap`.
     pub fn remap_values(&self, remap: &[ValueId]) -> Self {
         let map = |id: ValueId| remap[usize::from(id.0)];
         match self {
@@ -190,6 +202,32 @@ impl<E: Clone> ProblemNode<E> {
                 outputs: outputs.iter().copied().map(map).collect(),
                 payload: payload.clone(),
             },
+        }
+    }
+
+    /// Return a copy of this node with every [`ScalarId`](cubek_std::expr::ScalarId) shifted by
+    /// `scalar_offset`.
+    pub fn shift_scalars(&self, scalar_offset: u16) -> Self {
+        match self {
+            Self::Map { inputs, expr, out } => Self::Map {
+                inputs: inputs.clone(),
+                expr: expr.shift_scalars(scalar_offset),
+                out: *out,
+            },
+            Self::Scatter {
+                algebra,
+                index,
+                index_inputs,
+                input,
+                out,
+            } => Self::Scatter {
+                algebra: *algebra,
+                index: index.shift_scalars(scalar_offset),
+                index_inputs: index_inputs.clone(),
+                input: *input,
+                out: *out,
+            },
+            other => other.clone(),
         }
     }
 }

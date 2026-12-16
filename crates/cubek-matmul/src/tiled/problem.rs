@@ -3,7 +3,7 @@
 
 use cubecl::ir::ElemType;
 use cubecl::tile::{Dimension, Semiring, Space};
-use cubek_compose::{ProblemComposition, ValueSpec};
+use cubek_compose::ProblemComposition;
 use cubek_std::expr::ExprTree;
 
 /// Row dimension `M` (for 2-D matrices; shifted by batch rank for batched matmuls).
@@ -56,9 +56,8 @@ impl MatmulProblem {
     }
 
     /// Attach a fused `[n]` bias addition epilogue (`out = lhs @ rhs + bias`).
-    pub fn with_bias(mut self, has_bias: bool) -> Self {
-        self.has_bias = has_bias;
-        self
+    pub fn with_bias(self, has_bias: bool) -> Self {
+        Self { has_bias, ..self }
     }
 
     /// Build the declarative [`ProblemComposition`] over one shared [`Space`].
@@ -78,36 +77,27 @@ impl MatmulProblem {
         space_pairs.push((dim_k, self.k));
         space_pairs.push((dim_n, self.n));
 
-        let mut comp = ProblemComposition::new(Space::new(&space_pairs));
+        let mut g = ProblemComposition::builder(Space::new(&space_pairs));
 
         let mut lhs_dims = batch_dims.clone();
-        lhs_dims.push(dim_m);
-        lhs_dims.push(dim_k);
-
+        lhs_dims.extend_from_slice(&[dim_m, dim_k]);
         let mut rhs_dims = batch_dims.clone();
-        rhs_dims.push(dim_k);
-        rhs_dims.push(dim_n);
-
+        rhs_dims.extend_from_slice(&[dim_k, dim_n]);
         let mut out_dims = batch_dims;
-        out_dims.push(dim_m);
-        out_dims.push(dim_n);
+        out_dims.extend_from_slice(&[dim_m, dim_n]);
 
-        let lhs = comp.add_input(ValueSpec::input(lhs_dims, self.lhs_elem));
-        let rhs = comp.add_input(ValueSpec::input(rhs_dims, self.rhs_elem));
-        let prod = comp.contract(Semiring::SumProd, vec![dim_k], lhs, rhs, self.out_elem);
+        let lhs = g.input(&lhs_dims, self.lhs_elem);
+        let rhs = g.input(&rhs_dims, self.rhs_elem);
+        let prod = g.contract(Semiring::SumProd, &[dim_k], lhs, rhs, &out_dims, self.out_elem);
 
         if self.has_bias {
-            let bias = comp.add_input(ValueSpec::input(vec![dim_n], self.out_elem));
-            let biased = comp.map(
-                vec![prod, bias],
-                ExprTree::add(),
-                ValueSpec::intermediate(out_dims, self.out_elem),
-            );
-            comp.mark_output(biased);
+            let bias = g.input(&[dim_n], self.out_elem);
+            let biased = g.map(&[prod, bias], ExprTree::add(), &out_dims, self.out_elem);
+            g.output(biased);
         } else {
-            comp.mark_output(prod);
+            g.output(prod);
         }
 
-        comp
+        g.build().expect("valid matmul composition")
     }
 }

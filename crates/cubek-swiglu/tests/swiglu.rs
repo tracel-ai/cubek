@@ -188,12 +188,12 @@ fn fused_paired_ffn_with_row_amax_matches_reference() {
     let ref_outs = CompositionReference::eval(
         &comp,
         &[
-            HostTensor::new(
+            HostTensor::from_data(
                 vec![M, K],
                 vec![m, k],
                 x_data.iter().map(|&v| f64::from(v)).collect(),
             ),
-            HostTensor::new(
+            HostTensor::from_data(
                 vec![K, S, N],
                 vec![k, 2, hidden],
                 w_data.iter().map(|&v| f64::from(v)).collect(),
@@ -250,10 +250,10 @@ fn full_three_projection_swiglu_ffn_matches_reference_for_both_1_launch_and_2_la
     let ref_outs = CompositionReference::eval(
         &comp,
         &[
-            HostTensor::new(vec![M, K], vec![m, k], x_data.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![K, N], vec![k, hidden], wg_data.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![K, N], vec![k, hidden], wu_data.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![N, O], vec![hidden, out_dim], wd_data.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![M, K], vec![m, k], x_data.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![K, N], vec![k, hidden], wg_data.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![K, N], vec![k, hidden], wu_data.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![N, O], vec![hidden, out_dim], wd_data.iter().map(|&v| f64::from(v)).collect()),
         ],
         &[],
     )

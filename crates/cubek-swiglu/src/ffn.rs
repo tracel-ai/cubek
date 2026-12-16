@@ -1,12 +1,14 @@
 //! Declarative [`ProblemComposition`] builders for fused SwiGLU FFN graphs:
 //! - paired gate/up projection + SwiGLU (`x @ W_gate_up -> silu(gate) ⊙ up`), with optional `amax`
-//! - separate gate & up projections + SwiGLU (shared-input pairing via `cubek-compose` rewrite)
-//! - full 3-projection SwiGLU FFN (`x @ W_gate`, `x @ W_up -> silu * mul -> @ W_down`)
+//! - separate gate & up projections + SwiGLU
+//! - full 3-projection SwiGLU FFN (`(silu(x @ W_gate) * (x @ W_up)) @ W_down`)
 
-use cubecl::ir::ElemType;
-use cubecl::tile::{Dimension, Monoid, Semiring, Space};
-use cubek_compose::{ProblemComposition, ValueSpec};
-use cubek_std::expr::{ExprTree, ReductionAlgebra};
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::tile::{Dimension, Semiring, Space};
+use cubek_compose::ProblemComposition;
+use cubek_std::expr::ReductionAlgebra;
+
+use crate::problem::{swiglu_expr, swiglu_paired_expr};
 
 /// Token/row dimension `M`.
 pub const M: Dimension = Dimension(0);
@@ -39,94 +41,77 @@ impl SwigluFfnProblem {
     /// `gate_up[M, S, N] = x[M, K] @ w_gate_up[K, S, N]`,
     /// `out[M, N] = silu(gate_up[M, 0, N]) * gate_up[M, 1, N]`.
     pub fn paired_composition(&self) -> ProblemComposition {
-        let space = Space::new(&[(M, self.rows), (K, self.k), (S, 2), (N, self.hidden)]);
-        let mut comp = ProblemComposition::new(space);
-        let x = comp.add_input(ValueSpec::input(vec![M, K], self.elem));
-        let mut w_spec = ValueSpec::input(vec![K, S, N], self.elem);
-        w_spec.role_dimension = Some(S);
-        let w = comp.add_input(w_spec);
-
-        let gate_up = comp.contract(Semiring::SumProd, vec![K], x, w, self.elem);
-        let out = comp.map(
-            vec![gate_up],
-            ExprTree::swiglu_paired(S),
-            ValueSpec::intermediate(vec![M, N], self.elem),
-        );
-        comp.mark_output(out);
-        comp
+        let mut g = ProblemComposition::builder(Space::new(&[
+            (M, self.rows),
+            (K, self.k),
+            (S, 2),
+            (N, self.hidden),
+        ]));
+        let x = g.input(&[M, K], self.elem);
+        let w = g.input(&[K, S, N], self.elem);
+        let gate_up = g.contract(Semiring::SumProd, &[K], x, w, &[M, S, N], self.elem);
+        let out = g.map(&[gate_up], swiglu_paired_expr(S), &[M, N], self.elem);
+        g.output(out);
+        g.build().expect("valid paired SwiGLU FFN composition")
     }
 
     /// [`paired_composition`](Self::paired_composition) with an additional per-row `amax`
     /// (`Reduce(MaxAbs)` along `N`) output for dynamic quantization calibration.
     pub fn paired_with_row_amax_composition(&self) -> ProblemComposition {
-        let mut comp = self.paired_composition();
-        let gated_out = comp.outputs()[0];
-        let row_amax = comp.reduce(
+        let mut g = ProblemComposition::builder(Space::new(&[
+            (M, self.rows),
+            (K, self.k),
+            (S, 2),
+            (N, self.hidden),
+        ]));
+        let x = g.input(&[M, K], self.elem);
+        let w = g.input(&[K, S, N], self.elem);
+        let gate_up = g.contract(Semiring::SumProd, &[K], x, w, &[M, S, N], self.elem);
+        let gated = g.map(&[gate_up], swiglu_paired_expr(S), &[M, N], self.elem);
+        let row_amax = g.reduce(
             ReductionAlgebra::MaxAbs,
-            vec![N],
-            gated_out,
-            ElemType::Float(cubecl::ir::FloatKind::F32),
+            &[N],
+            gated,
+            ElemType::Float(FloatKind::F32),
         );
-        comp.mark_output(row_amax);
-        comp
+        g.outputs(&[gated, row_amax]);
+        g.build().expect("valid paired SwiGLU + amax composition")
     }
 
     /// Separate gate and up projections fused with SwiGLU:
     /// `gate = x @ w_gate`, `up = x @ w_up`, `out = silu(gate) * up`.
-    /// `cubek-compose`'s shared-input rewrite pairs `w_gate` and `w_up` automatically.
     pub fn split_weights_composition(&self) -> ProblemComposition {
-        let space = Space::new(&[(M, self.rows), (K, self.k), (N, self.hidden)]);
-        let mut comp = ProblemComposition::new(space);
-        let x = comp.add_input(ValueSpec::input(vec![M, K], self.elem));
-        let w_gate = comp.add_input(ValueSpec::input(vec![K, N], self.elem));
-        let w_up = comp.add_input(ValueSpec::input(vec![K, N], self.elem));
-
-        let gate = comp.contract(Semiring::SumProd, vec![K], x, w_gate, self.elem);
-        let up = comp.contract(Semiring::SumProd, vec![K], x, w_up, self.elem);
-        let out = comp.map(
-            vec![gate, up],
-            ExprTree::swiglu(),
-            ValueSpec::intermediate(vec![M, N], self.elem),
-        );
-        comp.mark_output(out);
-        comp
+        let mut g =
+            ProblemComposition::builder(Space::new(&[(M, self.rows), (K, self.k), (N, self.hidden)]));
+        let x = g.input(&[M, K], self.elem);
+        let w_gate = g.input(&[K, N], self.elem);
+        let w_up = g.input(&[K, N], self.elem);
+        let gate = g.contract(Semiring::SumProd, &[K], x, w_gate, &[M, N], self.elem);
+        let up = g.contract(Semiring::SumProd, &[K], x, w_up, &[M, N], self.elem);
+        let out = g.map(&[gate, up], swiglu_expr(), &[M, N], self.elem);
+        g.output(out);
+        g.build().expect("valid split-weights SwiGLU FFN composition")
     }
 
     /// Full 3-projection SwiGLU FFN:
     /// `out = (silu(x @ w_gate) * (x @ w_up)) @ w_down`.
-    ///
-    /// Both 1-launch fused and 2-launch `Workspace`-cut plans are enumerated automatically by
-    /// `cubek-compose`.
     pub fn full_ffn_composition(&self) -> ProblemComposition {
         let out_dim = self.out_dim.unwrap_or(self.k);
-        let space = Space::new(&[
+        let mut g = ProblemComposition::builder(Space::new(&[
             (M, self.rows),
             (K, self.k),
             (N, self.hidden),
             (O, out_dim),
-        ]);
-        let mut comp = ProblemComposition::new(space);
-        let x = comp.add_input(ValueSpec::input(vec![M, K], self.elem));
-        let w_gate = comp.add_input(ValueSpec::input(vec![K, N], self.elem));
-        let w_up = comp.add_input(ValueSpec::input(vec![K, N], self.elem));
-        let w_down = comp.add_input(ValueSpec::input(vec![N, O], self.elem));
-
-        let gate = comp.contract(Semiring::SumProd, vec![K], x, w_gate, self.elem);
-        let up = comp.contract(Semiring::SumProd, vec![K], x, w_up, self.elem);
-        let hidden = comp.map(
-            vec![gate, up],
-            ExprTree::swiglu(),
-            ValueSpec::intermediate(vec![M, N], self.elem),
-        );
-        let out = comp.contract(Semiring::SumProd, vec![N], hidden, w_down, self.elem);
-        comp.mark_output(out);
-        comp
-    }
-
-    /// Helper: global `amax` reduction over `[M, N]` into scalar `[1]` (unused helper kept private
-    /// unless caller asks for global reduction).
-    #[allow(dead_code)]
-    fn _scalar_max_monoid() -> Monoid {
-        Monoid::Max
+        ]));
+        let x = g.input(&[M, K], self.elem);
+        let w_gate = g.input(&[K, N], self.elem);
+        let w_up = g.input(&[K, N], self.elem);
+        let w_down = g.input(&[N, O], self.elem);
+        let gate = g.contract(Semiring::SumProd, &[K], x, w_gate, &[M, N], self.elem);
+        let up = g.contract(Semiring::SumProd, &[K], x, w_up, &[M, N], self.elem);
+        let hidden = g.map(&[gate, up], swiglu_expr(), &[M, N], self.elem);
+        let out = g.contract(Semiring::SumProd, &[N], hidden, w_down, &[M, O], self.elem);
+        g.output(out);
+        g.build().expect("valid full SwiGLU FFN composition")
     }
 }

@@ -1,13 +1,11 @@
-//! Single-task pointwise map microkernels (`Unit`, `Plane`, `Cube`) evaluating [`ExprTree`]s
-//! at compile time over [`Tile`](cubecl::tile::Tile)s.
+//! Pointwise `ExprTree` map microkernels (`Unit`, `Plane`, `Cube`).
 
-pub(crate) mod base;
-pub mod cube;
-pub mod eval;
-pub mod plane;
-pub mod unit;
+mod base;
+mod cube;
+mod eval;
+mod plane;
+mod unit;
 
 pub use cube::cube_map_microkernel;
-pub use eval::eval_expr_f32;
 pub use plane::plane_map_microkernel;
 pub use unit::unit_map_microkernel;

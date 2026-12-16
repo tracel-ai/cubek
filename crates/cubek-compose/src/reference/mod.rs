@@ -1,4 +1,5 @@
-//! Single canonical `f64` host reference evaluator for [`ProblemComposition`](crate::problem::ProblemComposition).
+//! Host `f64` reference evaluator ([`CompositionReference`]) and dense host tensor
+//! ([`HostTensor`]) for verifying composed GPU kernels.
 
 mod evaluator;
 mod tensor;

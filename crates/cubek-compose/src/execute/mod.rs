@@ -1,4 +1,5 @@
-//! Execution facades: [`GraphInputs`], [`ComposedCandidate`], [`ComposedOp`], and [`ComposedSink`].
+//! Runtime execution facades ([`ComposedOp`], [`ComposedCandidate`], [`ComposedSink`], and
+//! [`GraphInputs`]).
 
 mod candidate;
 mod inputs;

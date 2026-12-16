@@ -3,7 +3,7 @@
 
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::{Dimension, Semiring, Space};
-use cubek_compose::{ProblemComposition, ValueSpec};
+use cubek_compose::ProblemComposition;
 use cubek_std::expr::ReductionAlgebra;
 
 use crate::scoring::{AttentionScoring, softmax_prob_expr};
@@ -45,14 +45,11 @@ impl AttentionProblem {
     /// 1. `raw = Contract(SumProd, [D], Q, K)`
     /// 2. `scores = Map(scoring.score_expr(Q, KV), raw)`
     /// 3. `lse = Reduce(OnlineSoftmax, [KV], scores)`
-    /// 4. `probs = Map(exp(scores - lse), [scores, lse])`
+    /// 4. `probs = Map(softmax_prob_expr(), [scores, lse])`
     /// 5. `out = Contract(SumProd, [KV], probs, V)`
-    ///
-    /// When `emit_logsumexp` is `false`, `cubek-compose::rewrite` automatically couples steps 3–5
-    /// into a single-pass `Reduce(OnlineSoftmaxProduct, [KV], scores, aux = V)`.
     pub fn composition(&self) -> ProblemComposition {
         let f32_ty = ElemType::Float(FloatKind::F32);
-        let space = Space::new(&[
+        let mut g = ProblemComposition::builder(Space::new(&[
             (B, self.batch),
             (H_KV, self.kv_heads),
             (G, self.group_size),
@@ -60,29 +57,25 @@ impl AttentionProblem {
             (KV, self.kv_len),
             (D, self.head_dim),
             (DV, self.value_dim),
-        ]);
-        let mut comp = ProblemComposition::new(space);
-        let q = comp.add_input(ValueSpec::input(vec![B, H_KV, G, Q, D], self.elem));
-        let k = comp.add_input(ValueSpec::input(vec![B, H_KV, KV, D], self.elem));
-        let v = comp.add_input(ValueSpec::input(vec![B, H_KV, KV, DV], self.elem));
+        ]));
+        let q = g.input(&[B, H_KV, G, Q, D], self.elem);
+        let k = g.input(&[B, H_KV, KV, D], self.elem);
+        let v = g.input(&[B, H_KV, KV, DV], self.elem);
 
-        let raw_scores = comp.contract(Semiring::SumProd, vec![D], q, k, f32_ty);
-        let scores = comp.map(
-            vec![raw_scores],
+        let raw_scores = g.contract(Semiring::SumProd, &[D], q, k, &[B, H_KV, G, Q, KV], f32_ty);
+        let scores = g.map(
+            &[raw_scores],
             self.scoring.score_expr(Q, KV),
-            ValueSpec::intermediate(vec![B, H_KV, G, Q, KV], f32_ty),
+            &[B, H_KV, G, Q, KV],
+            f32_ty,
         );
-        let lse = comp.reduce(ReductionAlgebra::OnlineSoftmax, vec![KV], scores, f32_ty);
+        let lse = g.reduce(ReductionAlgebra::OnlineSoftmax, &[KV], scores, f32_ty);
         if self.emit_logsumexp {
-            comp.mark_output(lse);
+            g.output(lse);
         }
-        let probs = comp.map(
-            vec![scores, lse],
-            softmax_prob_expr(),
-            ValueSpec::intermediate(vec![B, H_KV, G, Q, KV], f32_ty),
-        );
-        let out = comp.contract(Semiring::SumProd, vec![KV], probs, v, self.elem);
-        comp.mark_output(out);
-        comp
+        let probs = g.map(&[scores, lse], softmax_prob_expr(), &[B, H_KV, G, Q, KV], f32_ty);
+        let out = g.contract(Semiring::SumProd, &[KV], probs, v, &[B, H_KV, G, Q, DV], self.elem);
+        g.output(out);
+        g.build().expect("valid attention composition")
     }
 }

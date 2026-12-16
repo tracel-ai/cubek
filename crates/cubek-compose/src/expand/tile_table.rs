@@ -1,26 +1,58 @@
-//! Compile-time [`TileTable`] mapping each [`ValueId`] of a [`MicrokernelComposition`] to its
-//! region-scoped [`Tile`] during CubeCL expansion.
+//! Compile-time [`TileTable`] mapping each [`ValueId`] of a [`KernelPlan`](crate::plan::KernelPlan)
+//! to its region-scoped [`Tile`] during CubeCL expansion.
 
 use cubecl::prelude::*;
-use cubecl::tile::{Partitioning, Region, Space, StageStorage, Tile, TileTensor};
+use cubecl::tile::{Partitioning, Region, StageStorage, Tile, TileTensor};
 
 use crate::plan::TileBinding;
 use crate::problem::ValueId;
 
 /// Compile-time table holding the live [`Tile`]s for every [`ValueId`] of one active region.
 ///
-/// Exists purely during CubeCL expansion: every lookup resolves at compile time to the
-/// underlying SSA tile with zero GPU runtime overhead.
+/// # Assumptions
+///
+/// Every [`ValueId`] looked up through [`TileTable::tile`], [`TileTable::tile_mut`], or
+/// [`TileTable::tile_cloned`] is within `0..bindings.len()`.
+///
+/// # Guarantees
+///
+/// Every tile lookup resolves at CubeCL expansion time with zero GPU runtime dispatch.
 #[derive(CubeType)]
 pub struct TileTable {
+    /// Live region tiles indexed by `ValueId` (Position Usage).
     tiles: Sequence<Tile>,
+    /// Runtime scalar parameters indexed by `ScalarId` (Position Usage).
     scalars: Sequence<f32>,
 }
 
 #[cube]
+fn bind_one_tile(
+    inputs: &Sequence<TileTensor<'_>>,
+    outputs: &mut Sequence<TileTensor<'_>>,
+    partitioning: &Partitioning,
+    region: &Region,
+    #[comptime] binding: TileBinding,
+) -> Tile {
+    match comptime!(binding) {
+        TileBinding::Input(idx) => inputs.index(idx).tile(partitioning).at(region),
+        TileBinding::Output(idx) => outputs.index_mut(idx).tile_mut(partitioning).at(region),
+        TileBinding::Intermediate { space, elem } => allocate_shared_tile(space, elem),
+    }
+}
+
+#[cube]
+fn allocate_shared_tile(
+    #[comptime] space: cubecl::tile::Space,
+    #[comptime] elem: cubecl::ir::ElemType,
+) -> Tile {
+    let define!(Elem) = elem;
+    Tile::shared::<Elem>(space, StageStorage::STRIDED)
+}
+
+#[cube]
 impl TileTable {
-    /// Open a [`TileTable`] for `region`, windowing every external input and output to `region`
-    /// and allocating any fused intermediate tiles over `region_space`'s subspace.
+    /// Open a [`TileTable`] for `region`, windowing external inputs/outputs and allocating any
+    /// fused shared-memory intermediates declared in `bindings`.
     #[allow(
         clippy::needless_range_loop,
         reason = "cube #[unroll] loops require integer range iteration"
@@ -31,7 +63,6 @@ impl TileTable {
         scalars: &Sequence<f32>,
         partitioning: &Partitioning,
         region: &Region,
-        #[comptime] region_space: Space,
         #[comptime] bindings: Vec<TileBinding>,
     ) -> TileTable {
         let mut tiles = Sequence::<Tile>::new();
@@ -40,23 +71,7 @@ impl TileTable {
         #[unroll]
         for i in 0..count {
             let binding = comptime!(bindings[i].clone());
-            match comptime!(binding) {
-                TileBinding::Input(idx) => {
-                    tiles.push(inputs.index(idx).tile(partitioning).at(region));
-                }
-                TileBinding::Output(idx) => {
-                    tiles.push(outputs.index_mut(idx).tile_mut(partitioning).at(region));
-                }
-                TileBinding::Intermediate {
-                    dimensions,
-                    elem,
-                    residency: _,
-                } => {
-                    let sub_space = comptime!(region_space.subspace(&dimensions));
-                    let define!(Elem) = elem;
-                    tiles.push(Tile::shared::<Elem>(sub_space, StageStorage::STRIDED));
-                }
-            }
+            tiles.push(bind_one_tile(inputs, outputs, partitioning, region, binding));
         }
 
         TileTable {
@@ -65,22 +80,22 @@ impl TileTable {
         }
     }
 
-    /// Borrow the tile at `id`.
+    /// Borrow the region-scoped tile for `id`.
     pub fn tile(&self, #[comptime] id: ValueId) -> &Tile {
         self.tiles.index(comptime!(usize::from(id.0)))
     }
 
-    /// Mutably borrow the tile at `id`.
+    /// Mutably borrow the region-scoped tile for `id`.
     pub fn tile_mut(&mut self, #[comptime] id: ValueId) -> &mut Tile {
         self.tiles.index_mut(comptime!(usize::from(id.0)))
     }
 
-    /// Clone the tile at `id`.
+    /// Clone the lightweight `Tile` handle for `id`.
     pub fn tile_cloned(&self, #[comptime] id: ValueId) -> Tile {
         self.tiles.index(comptime!(usize::from(id.0))).clone()
     }
 
-    /// Borrow runtime scalar parameters.
+    /// Borrow the launch's runtime `f32` scalar sequence.
     pub fn scalars(&self) -> &Sequence<f32> {
         &self.scalars
     }

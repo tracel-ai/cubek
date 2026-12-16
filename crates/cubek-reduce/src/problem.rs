@@ -1,9 +1,9 @@
-//! Declarative [`ProblemComposition`] builder for tensor reductions along one or more axes.
+//! Declarative [`ProblemComposition`] builder for tensor reductions along one axis.
 
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::{Dimension, Monoid, Space};
-use cubek_compose::{ProblemComposition, ValueSpec};
-use cubek_std::expr::{BinaryOp, ExprId, ExprInput, ExprNode, ExprTree, ReductionAlgebra, UnaryOp};
+use cubek_compose::ProblemComposition;
+use cubek_std::expr::{ExprTree, ReductionAlgebra};
 
 /// Supported reduction operations expressed over [`ProblemComposition`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,130 +36,72 @@ pub struct ReduceProblem {
 
 impl ReduceProblem {
     /// Build the declarative [`ProblemComposition`] for this reduction.
-    ///
-    /// Note: when all dimensions are reduced (rank-1 full reduction), the output is a 0-D scalar
-    /// value in `Space` (mapped to a 1-element `[1]` buffer at launch time via a size-1 batch dim
-    /// when needed).
     pub fn composition(&self) -> ProblemComposition {
-        let dims: Vec<Dimension> = (0..self.shape.len())
-            .map(|i| Dimension(i as u8))
-            .collect();
+        let dims: Vec<Dimension> = (0..self.shape.len()).map(|i| Dimension(i as u8)).collect();
         let pairs: Vec<(Dimension, usize)> =
             dims.iter().copied().zip(self.shape.iter().copied()).collect();
-        let space = Space::new(&pairs);
-        let mut comp = ProblemComposition::new(space);
+        let mut g = ProblemComposition::builder(Space::new(&pairs));
 
-        let x = comp.add_input(ValueSpec::input(dims.clone(), self.in_elem));
+        let x = g.input(&dims, self.in_elem);
         let red_dim = dims[self.axis];
-        let out_dims: Vec<Dimension> = dims
-            .iter()
-            .copied()
-            .filter(|&d| d != red_dim)
-            .collect();
+        let out_dims: Vec<Dimension> = dims.iter().copied().filter(|&d| d != red_dim).collect();
         let f32_ty = ElemType::Float(FloatKind::F32);
 
         let out = match self.op {
-            ReduceOp::Sum => {
-                comp.reduce(ReductionAlgebra::Scalar(Monoid::Sum), vec![red_dim], x, self.out_elem)
-            }
-            ReduceOp::Prod => {
-                comp.reduce(ReductionAlgebra::Scalar(Monoid::Prod), vec![red_dim], x, self.out_elem)
-            }
-            ReduceOp::Max => {
-                comp.reduce(ReductionAlgebra::Scalar(Monoid::Max), vec![red_dim], x, self.out_elem)
-            }
-            ReduceOp::Min => {
-                comp.reduce(ReductionAlgebra::Scalar(Monoid::Min), vec![red_dim], x, self.out_elem)
-            }
-            ReduceOp::MaxAbs => {
-                comp.reduce(ReductionAlgebra::MaxAbs, vec![red_dim], x, self.out_elem)
-            }
+            ReduceOp::Sum => g.reduce(Monoid::Sum, &[red_dim], x, self.out_elem),
+            ReduceOp::Prod => g.reduce(Monoid::Prod, &[red_dim], x, self.out_elem),
+            ReduceOp::Max => g.reduce(Monoid::Max, &[red_dim], x, self.out_elem),
+            ReduceOp::Min => g.reduce(Monoid::Min, &[red_dim], x, self.out_elem),
+            ReduceOp::MaxAbs => g.reduce(ReductionAlgebra::MaxAbs, &[red_dim], x, self.out_elem),
             ReduceOp::SumOfSquares => {
-                comp.reduce(ReductionAlgebra::SumOfSquares, vec![red_dim], x, self.out_elem)
+                g.reduce(ReductionAlgebra::SumOfSquares, &[red_dim], x, self.out_elem)
             }
-            ReduceOp::ArgMax => {
-                comp.reduce(ReductionAlgebra::ArgMax, vec![red_dim], x, self.out_elem)
-            }
-            ReduceOp::ArgMin => {
-                comp.reduce(ReductionAlgebra::ArgMin, vec![red_dim], x, self.out_elem)
-            }
+            ReduceOp::ArgMax => g.reduce(ReductionAlgebra::ArgMax, &[red_dim], x, self.out_elem),
+            ReduceOp::ArgMin => g.reduce(ReductionAlgebra::ArgMin, &[red_dim], x, self.out_elem),
             ReduceOp::WelfordVariance => {
-                comp.reduce(ReductionAlgebra::Welford, vec![red_dim], x, self.out_elem)
+                g.reduce(ReductionAlgebra::Welford, &[red_dim], x, self.out_elem)
             }
             ReduceOp::LogSumExp => {
-                comp.reduce(ReductionAlgebra::OnlineSoftmax, vec![red_dim], x, self.out_elem)
+                g.reduce(ReductionAlgebra::OnlineSoftmax, &[red_dim], x, self.out_elem)
             }
             ReduceOp::TopK { k } => {
-                comp.reduce(ReductionAlgebra::TopK { k }, vec![red_dim], x, self.out_elem)
+                g.reduce(ReductionAlgebra::TopK { k }, &[red_dim], x, self.out_elem)
             }
             ReduceOp::Mean => {
-                let sum = comp.reduce(ReductionAlgebra::Scalar(Monoid::Sum), vec![red_dim], x, f32_ty);
+                let sum = g.reduce(Monoid::Sum, &[red_dim], x, f32_ty);
                 let inv_n = 1.0f32 / (self.shape[self.axis].max(1) as f32);
-                comp.map(
-                    vec![sum],
-                    scale_expr(inv_n),
-                    ValueSpec::intermediate(out_dims, self.out_elem),
-                )
+                g.map(&[sum], scale_expr(inv_n), &out_dims, self.out_elem)
             }
             ReduceOp::Any => {
-                let flag = comp.map(
-                    vec![x],
-                    nonzero_flag_expr(),
-                    ValueSpec::intermediate(dims, f32_ty),
-                );
-                comp.reduce(ReductionAlgebra::Scalar(Monoid::Max), vec![red_dim], flag, self.out_elem)
+                let flag = g.map(&[x], nonzero_flag_expr(), &dims, f32_ty);
+                g.reduce(Monoid::Max, &[red_dim], flag, self.out_elem)
             }
             ReduceOp::All => {
-                let flag = comp.map(
-                    vec![x],
-                    nonzero_flag_expr(),
-                    ValueSpec::intermediate(dims, f32_ty),
-                );
-                comp.reduce(ReductionAlgebra::Scalar(Monoid::Min), vec![red_dim], flag, self.out_elem)
+                let flag = g.map(&[x], nonzero_flag_expr(), &dims, f32_ty);
+                g.reduce(Monoid::Min, &[red_dim], flag, self.out_elem)
             }
         };
 
-        comp.mark_output(out);
-        comp
+        g.output(out);
+        g.build().expect("valid reduce composition")
     }
 }
 
 fn scale_expr(factor: f32) -> ExprTree {
-    ExprTree {
-        nodes: vec![
-            ExprNode::Input(ExprInput(0)),
-            ExprNode::ConstantBits(factor.to_bits()),
-            ExprNode::Binary {
-                op: BinaryOp::Mul,
-                lhs: ExprId(0),
-                rhs: ExprId(1),
-            },
-        ],
-        root: ExprId(2),
-    }
+    let mut e = ExprTree::builder();
+    let x = e.input(0);
+    let c = e.constant(factor);
+    let out = e.mul(x, c);
+    e.finish(out)
 }
 
 fn nonzero_flag_expr() -> ExprTree {
-    ExprTree {
-        nodes: vec![
-            ExprNode::Input(ExprInput(0)),
-            ExprNode::Unary {
-                op: UnaryOp::Abs,
-                operand: ExprId(0),
-            },
-            ExprNode::ConstantBits(0.0f32.to_bits()),
-            ExprNode::Binary {
-                op: BinaryOp::Gt,
-                lhs: ExprId(1),
-                rhs: ExprId(2),
-            },
-            ExprNode::ConstantBits(1.0f32.to_bits()),
-            ExprNode::Select {
-                cond: ExprId(3),
-                then_val: ExprId(4),
-                else_val: ExprId(2),
-            },
-        ],
-        root: ExprId(5),
-    }
+    let mut e = ExprTree::builder();
+    let x = e.input(0);
+    let abs_x = e.abs(x);
+    let zero = e.constant(0.0);
+    let one = e.constant(1.0);
+    let gt = e.gt(abs_x, zero);
+    let out = e.select(gt, one, zero);
+    e.finish(out)
 }

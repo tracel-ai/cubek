@@ -2,10 +2,10 @@
 //! [`ProblemComposition`](crate::problem::ProblemComposition).
 
 use cubecl::ir::ElemType;
-use cubecl::quant::scheme::QuantScheme;
-use cubecl::tile::Dimension;
+use cubecl::tile::{Dimension, Space};
 
-/// Index of a tensor value (input, intermediate, or output) in a [`ProblemComposition`](crate::problem::ProblemComposition).
+/// Index of a tensor value (input, intermediate, or output) in a
+/// [`ProblemComposition`](crate::problem::ProblemComposition).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ValueId(pub u16);
 
@@ -14,71 +14,57 @@ pub struct ValueId(pub u16);
 pub struct NodeId(pub u16);
 
 /// Logical specification of one tensor value on a subspace of the composition's shared `Space`.
+///
+/// # Assumptions
+///
+/// `dimensions` contains no duplicate dimensions and every dimension belongs to the enclosing
+/// `ProblemComposition`'s `Space`.
+///
+/// # Guarantees
+///
+/// Uniquely identifies the subspace and element type of one logical tensor value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ValueSpec {
-    /// Subspace dimensions this value spans, in logical order.
+    /// Subspace dimensions this value spans in logical order (Position Usage and Arrival Usage).
     pub dimensions: Vec<Dimension>,
     /// Logical element type of the value.
     pub elem: ElemType,
-    /// Optional quantization scheme under which this value is stored.
-    pub scheme: Option<QuantScheme>,
-    /// Optional storage tiling shape (for pre-tiled weights or tiled outputs).
-    pub tile_shape: Option<Vec<usize>>,
-    /// Optional role dimension paired with distinct indices (e.g. gate vs up projections).
-    pub role_dimension: Option<Dimension>,
-    /// Whether this value is an external input to the composition.
-    pub is_input: bool,
-    /// Whether this value is a caller-observed output of the composition.
-    pub is_output: bool,
 }
 
 impl ValueSpec {
-    /// Create a plain unquantized input value spec spanning `dimensions`.
-    pub fn input(dimensions: Vec<Dimension>, elem: ElemType) -> Self {
+    /// Create a value specification spanning `dimensions` with element type `elem`.
+    pub fn new(dimensions: &[Dimension], elem: ElemType) -> Self {
         Self {
-            dimensions,
+            dimensions: dimensions.to_vec(),
             elem,
-            scheme: None,
-            tile_shape: None,
-            role_dimension: None,
-            is_input: true,
-            is_output: false,
         }
     }
 
-    /// Create a plain unquantized intermediate value spec spanning `dimensions`.
-    pub fn intermediate(dimensions: Vec<Dimension>, elem: ElemType) -> Self {
-        Self {
-            dimensions,
-            elem,
-            scheme: None,
-            tile_shape: None,
-            role_dimension: None,
-            is_input: false,
-            is_output: false,
-        }
+    /// Total number of logical elements spanned by this value in `space`.
+    pub fn cell_count(&self, space: &Space) -> usize {
+        self.dimensions
+            .iter()
+            .map(|&dim| space.extent(dim))
+            .product()
     }
 
-    /// Return a copy of this spec marked as a caller output.
-    pub fn as_output(mut self) -> Self {
-        self.is_output = true;
-        self
+    /// Total logical byte size of this value in `space`.
+    pub fn byte_count(&self, space: &Space) -> usize {
+        self.cell_count(space) * self.elem.size()
     }
 
-    /// Return a copy of this spec carrying quantization `scheme`.
-    pub fn with_scheme(mut self, scheme: QuantScheme) -> Self {
-        self.scheme = Some(scheme);
-        self
-    }
-
-    /// Return a copy of this spec carrying storage tiling `shape`.
-    pub fn with_tile_shape(mut self, shape: Vec<usize>) -> Self {
-        self.tile_shape = Some(shape);
-        self
+    /// Return this value's dimensions with every dimension in `removed` excluded.
+    pub fn dimensions_without(&self, removed: &[Dimension]) -> Vec<Dimension> {
+        self.dimensions
+            .iter()
+            .copied()
+            .filter(|dim| !removed.contains(dim))
+            .collect()
     }
 }
 
-/// Structural classification of each `Dimension` in a [`ProblemComposition`](crate::problem::ProblemComposition).
+/// Structural classification of each `Dimension` in a
+/// [`ProblemComposition`](crate::problem::ProblemComposition).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DimensionRole {
     /// Parallel output dimension never reduced by any node in the stage.

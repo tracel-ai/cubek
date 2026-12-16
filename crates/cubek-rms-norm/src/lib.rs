@@ -9,5 +9,8 @@ pub mod launch;
 pub mod problem;
 
 pub use cubek_compose::{ComposedCandidate, Strategy};
-pub use launch::{AddRmsNormTensors, RMS_NORM_NON_FLOAT, RMS_NORM_SHAPE_MISMATCH, RmsNorm};
+pub use launch::{
+    AddRmsNormTensors, RMS_NORM_NON_FLOAT, RMS_NORM_OUTPUT_LAYOUT_UNSUPPORTED,
+    RMS_NORM_SHAPE_MISMATCH, RmsNorm,
+};
 pub use problem::{D, R, RmsNormProblem, WeightRows};

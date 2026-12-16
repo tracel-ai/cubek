@@ -4,139 +4,91 @@ use cubecl::tile::{Dimension, Region, Space, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::expr::{ExprInput, ExprNode, ExprTree};
 
+use crate::indexing::{extract_lane, project_base_offset, row_major_strides};
 use crate::map::eval::eval_expr_f32;
 
-/// Compute row-major strides for every dimension of `space`.
-pub(crate) fn row_major_strides(space: &Space) -> Vec<usize> {
-    let rank = space.rank();
-    let mut strides = vec![1usize; rank];
-    let mut acc = 1usize;
-    for i in (0..rank).rev() {
-        strides[i] = acc;
-        acc = acc.saturating_mul(space.extent(space.dimension_at(i)).max(1));
-    }
-    strides
-}
-
-/// Extract runtime `lane` from a `Vector<E, W>` using unrolled branchless `select`s.
-#[cube]
-pub(crate) fn extract_lane<E: Numeric, W: Size>(vec: Vector<E, W>, lane: usize) -> E {
-    let mut out = vec.extract(0usize);
-    #[unroll]
-    for i in 1..W::value() {
-        out = select(lane == i, vec.extract(i), out);
-    }
-    out
-}
-
-/// Write `val` at runtime `lane` of `vec` using unrolled branchless `select`s.
-#[cube]
-pub(crate) fn insert_lane<E: Numeric, W: Size>(
-    mut vec: Vector<E, W>,
-    lane: usize,
-    val: E,
-) -> Vector<E, W> {
-    #[unroll]
-    for i in 0..W::value() {
-        let cur = vec.extract(i);
-        vec.insert(i, select(lane == i, val, cur));
-    }
-    vec
-}
-
-/// Returns whether `expr` reads `ExprNode::Input(ExprInput(index))` directly (not only through
-/// `ExprNode::Restrict`).
 fn expr_uses_direct_input(expr: &ExprTree, index: usize) -> bool {
     expr.nodes
         .iter()
         .any(|node| matches!(node, ExprNode::Input(ExprInput(i)) if usize::from(*i) == index))
 }
 
-/// Read one `f32` value from `tile` corresponding to flat element `out_elem_idx` in `out_space`.
-#[allow(
-    clippy::needless_range_loop,
-    reason = "cube #[unroll] loops require integer range iteration"
-)]
 #[cube]
-fn read_projected_f32(
-    tile: &Tile,
-    out_elem_idx: usize,
-    #[comptime] out_space: Space,
-) -> f32 {
+fn read_projected_f32(tile: &Tile, out_elem_idx: usize, #[comptime] out_space: Space) -> f32 {
     let define!(InElem) = tile.element();
     let size!(InW) = tile.vector_size();
     let in_space = tile.space();
-
-    let in_elem_idx = if comptime!(in_space == out_space) {
-        out_elem_idx
-    } else {
-        let out_strides = comptime!(row_major_strides(&out_space));
-        let in_strides = comptime!(row_major_strides(&in_space));
-        let in_rank = comptime!(in_space.rank());
-        let mut flat = 0usize;
-        #[unroll]
-        for i in 0..in_rank {
-            let dim = comptime!(in_space.dimension_at(i));
-            let in_stride = comptime!(in_strides[i]);
-            let in_ext = comptime!(in_space.extent(dim));
-            let out_pos = comptime!(
-                (0..out_space.rank()).find(|&k| out_space.dimension_at(k) == dim)
-            );
-            if comptime!(out_pos.is_some()) {
-                let k = comptime!(out_pos.unwrap());
-                let out_stride = comptime!(out_strides[k]);
-                let out_ext = comptime!(out_space.extent(dim));
-                let coord = (out_elem_idx / out_stride) % out_ext;
-                let clamped = select(in_ext <= 1usize, 0usize, coord);
-                flat += clamped * in_stride;
-            }
-        }
-        flat
-    };
-
+    let in_elem_idx = projected_flat_index(out_elem_idx, out_space, in_space);
     let view = tile.flat::<InElem, InW>();
-    let line_idx = in_elem_idx / InW::value();
-    let lane = in_elem_idx % InW::value();
-    f32::cast_from(extract_lane::<InElem, InW>(view.read(line_idx), lane))
+    f32::cast_from(extract_lane::<InElem, InW>(
+        view.read(in_elem_idx / InW::value()),
+        in_elem_idx % InW::value(),
+    ))
 }
 
-/// Read one full line of `OutW` `f32` values from `tile` at `line`, taking the single coalesced
-/// vector read when `tile` matches `out_space` and `OutW`, or projecting elementwise otherwise.
+#[cube]
+fn projected_flat_index(
+    out_elem_idx: usize,
+    #[comptime] out_space: Space,
+    #[comptime] in_space: Space,
+) -> usize {
+    if comptime!(in_space == out_space) {
+        out_elem_idx
+    } else {
+        project_base_offset(out_elem_idx, out_space, in_space)
+    }
+}
+
 #[cube]
 fn read_line_f32<OutW: Size>(
     tile: &Tile,
     line: usize,
     #[comptime] out_space: Space,
+    #[comptime] total_cells: usize,
 ) -> Vector<f32, OutW> {
-    let define!(InElem) = tile.element();
     let size!(InW) = tile.vector_size();
     let in_space = tile.space();
-
     let in_w = InW::value();
     let out_w = OutW::value();
     if comptime!(in_space == out_space && in_w == out_w) {
-        let raw = tile.flat::<InElem, OutW>().read(line);
-        let mut out = Vector::<f32, OutW>::empty();
-        #[unroll]
-        for lane in 0..OutW::value() {
-            out.insert(lane, f32::cast_from(raw.extract(lane)));
-        }
-        out
+        read_line_direct::<OutW>(tile, line)
     } else {
-        let mut out = Vector::<f32, OutW>::empty();
-        #[unroll]
-        for lane in 0..OutW::value() {
-            let elem_idx = line * OutW::value() + lane;
-            out.insert(
-                lane,
-                read_projected_f32(tile, elem_idx, comptime!(out_space.clone())),
-            );
-        }
-        out
+        read_line_projected::<OutW>(tile, line, out_space, total_cells)
     }
 }
 
-/// Compute the global coordinate along `dim` for flat local index `out_elem_idx` inside `region`.
+#[cube]
+fn read_line_direct<OutW: Size>(tile: &Tile, line: usize) -> Vector<f32, OutW> {
+    let define!(InElem) = tile.element();
+    let raw = tile.flat::<InElem, OutW>().read(line);
+    let mut out = Vector::<f32, OutW>::empty();
+    #[unroll]
+    for lane in 0..OutW::value() {
+        out.insert(lane, f32::cast_from(raw.extract(lane)));
+    }
+    out
+}
+
+#[cube]
+fn read_line_projected<OutW: Size>(
+    tile: &Tile,
+    line: usize,
+    #[comptime] out_space: Space,
+    #[comptime] total_cells: usize,
+) -> Vector<f32, OutW> {
+    let mut out = Vector::<f32, OutW>::empty();
+    #[unroll]
+    for lane in 0..OutW::value() {
+        let elem_idx = line * OutW::value() + lane;
+        let safe_idx = select(elem_idx < total_cells, elem_idx, 0usize);
+        out.insert(
+            lane,
+            read_projected_f32(tile, safe_idx, comptime!(out_space.clone())),
+        );
+    }
+    out
+}
+
 #[cube]
 fn coord_along_f32(
     region: &Region,
@@ -147,23 +99,151 @@ fn coord_along_f32(
     let out_strides = comptime!(row_major_strides(&out_space));
     let out_pos = comptime!((0..out_space.rank()).find(|&k| out_space.dimension_at(k) == dim));
     if comptime!(out_pos.is_some()) {
-        let k = comptime!(out_pos.unwrap());
-        let stride = comptime!(out_strides[k]);
-        let ext = comptime!(out_space.extent(dim));
-        let local = (out_elem_idx / stride) % ext;
-        f32::cast_from(region.origin(dim) + local)
+        coord_in_space(
+            region,
+            out_elem_idx,
+            dim,
+            comptime!(out_strides[out_pos.unwrap()]),
+            comptime!(out_space.extent(dim)),
+        )
     } else {
-        f32::cast_from(region.origin(dim))
+        f32::new(0.0)
     }
 }
 
-/// Evaluate `expr` over every line of `out` owned by lanes starting at `start` with `stride`.
+#[cube]
+fn coord_in_space(
+    region: &Region,
+    out_elem_idx: usize,
+    #[comptime] dim: Dimension,
+    #[comptime] stride: usize,
+    #[comptime] extent: usize,
+) -> f32 {
+    let local = (out_elem_idx / stride) % extent;
+    f32::cast_from(region.origin(dim) + local)
+}
+
 #[allow(
     clippy::needless_range_loop,
     reason = "cube #[unroll] loops require integer range iteration"
 )]
 #[cube]
-pub(crate) fn map_strided(
+fn collect_restricted_tiles(inputs: &Sequence<Tile>, #[comptime] expr: ExprTree) -> Sequence<Tile> {
+    let mut restricted_tiles = Sequence::<Tile>::new();
+    let node_count = comptime!(expr.nodes.len());
+    #[unroll]
+    for idx in 0..node_count {
+        let node = comptime!(expr.nodes[idx].clone());
+        push_if_restricted(inputs, node, &mut restricted_tiles);
+    }
+    restricted_tiles
+}
+
+#[cube]
+fn push_if_restricted(
+    inputs: &Sequence<Tile>,
+    #[comptime] node: ExprNode,
+    out: &mut Sequence<Tile>,
+) {
+    if let ExprNode::Restrict {
+        input,
+        dimension,
+        index,
+    } = comptime!(node)
+    {
+        let tile = inputs.index(comptime!(usize::from(input.0)));
+        out.push(tile.restricted(dimension, comptime!(index as usize)));
+    }
+}
+
+#[cube]
+fn read_input_line_or_empty<OutW: Size>(
+    tile: &Tile,
+    line: usize,
+    #[comptime] out_space: Space,
+    #[comptime] total_cells: usize,
+    #[comptime] used: bool,
+) -> Vector<f32, OutW> {
+    if comptime!(used) {
+        read_line_f32::<OutW>(tile, line, out_space, total_cells)
+    } else {
+        Vector::<f32, OutW>::empty()
+    }
+}
+
+#[allow(
+    clippy::needless_range_loop,
+    reason = "cube #[unroll] loops require integer range iteration"
+)]
+#[cube]
+fn collect_coord_vals(
+    region: &Region,
+    elem_idx: usize,
+    #[comptime] out_space: Space,
+    #[comptime] expr: ExprTree,
+) -> Sequence<f32> {
+    let mut coord_vals = Sequence::<f32>::new();
+    let node_count = comptime!(expr.nodes.len());
+    #[unroll]
+    for idx in 0..node_count {
+        let node = comptime!(expr.nodes[idx].clone());
+        push_if_coord(
+            region,
+            elem_idx,
+            comptime!(out_space.clone()),
+            node,
+            &mut coord_vals,
+        );
+    }
+    coord_vals
+}
+
+#[cube]
+fn push_if_coord(
+    region: &Region,
+    elem_idx: usize,
+    #[comptime] out_space: Space,
+    #[comptime] node: ExprNode,
+    out: &mut Sequence<f32>,
+) {
+    if let ExprNode::Coord(dim) = comptime!(node) {
+        out.push(coord_along_f32(region, elem_idx, out_space, dim));
+    }
+}
+
+#[cube]
+fn eval_lane_into_vec<OutElem: Numeric, OutW: Size>(
+    region: &Region,
+    input_lines: &Sequence<Vector<f32, OutW>>,
+    restricted_lines: &Sequence<Vector<f32, OutW>>,
+    scalars: &Sequence<f32>,
+    out_vec: &mut Vector<OutElem, OutW>,
+    #[comptime] lane: usize,
+    elem_idx: usize,
+    #[comptime] out_space: Space,
+    #[comptime] total_cells: usize,
+    #[comptime] expr: ExprTree,
+) {
+    if elem_idx < total_cells {
+        let mut in_vals = Sequence::<f32>::new();
+        #[unroll]
+        for i in 0..input_lines.len() {
+            in_vals.push(input_lines.index(i).extract(lane));
+        }
+        let mut res_vals = Sequence::<f32>::new();
+        #[unroll]
+        for r in 0..restricted_lines.len() {
+            res_vals.push(restricted_lines.index(r).extract(lane));
+        }
+        let coord_vals = collect_coord_vals(region, elem_idx, out_space, comptime!(expr.clone()));
+        let result = eval_expr_f32(expr, &in_vals, &res_vals, &coord_vals, scalars);
+        out_vec.insert(lane, OutElem::cast_from(result));
+    }
+}
+
+/// Evaluate `expr` over every line of `out` owned by lanes starting at `start` with `stride`.
+#[cube]
+pub fn map_strided(
     region: &Region,
     inputs: &Sequence<Tile>,
     scalars: &Sequence<f32>,
@@ -178,89 +258,48 @@ pub(crate) fn map_strided(
     let total_cells = comptime!(out_space.cells());
     let out_w = OutW::value();
     let total_lines = comptime!(total_cells.div_ceil(out_w));
-
-    // Pre-resolve any `ExprNode::Restrict` sub-tiles once outside the loop.
-    let mut restricted_tiles = Sequence::<Tile>::new();
-    let node_count = comptime!(expr.nodes.len());
-    #[unroll]
-    for idx in 0..node_count {
-        let node = comptime!(expr.nodes[idx].clone());
-        if let ExprNode::Restrict {
-            input,
-            dimension,
-            index,
-        } = comptime!(node)
-        {
-            let tile = inputs.index(comptime!(usize::from(input.0)));
-            restricted_tiles.push(tile.restricted(dimension, comptime!(index as usize)));
-        }
-    }
-
-    let input_count = inputs.len();
-    let restricted_count = restricted_tiles.len();
+    let restricted_tiles = collect_restricted_tiles(inputs, comptime!(expr.clone()));
 
     let mut out_view = out.flat_mut::<OutElem, OutW>();
     let mut line = start;
     while line < total_lines {
-        // Hoist coalesced vector reads outside the per-lane evaluation loop.
         let mut input_lines = Sequence::<Vector<f32, OutW>>::new();
         #[unroll]
-        for i in 0..input_count {
-            if comptime!(expr_uses_direct_input(&expr, i)) {
-                input_lines.push(read_line_f32::<OutW>(
-                    inputs.index(i),
-                    line,
-                    comptime!(out_space.clone()),
-                ));
-            } else {
-                input_lines.push(Vector::<f32, OutW>::empty());
-            }
+        for i in 0..inputs.len() {
+            input_lines.push(read_input_line_or_empty::<OutW>(
+                inputs.index(i),
+                line,
+                comptime!(out_space.clone()),
+                total_cells,
+                comptime!(expr_uses_direct_input(&expr, i)),
+            ));
         }
         let mut restricted_lines = Sequence::<Vector<f32, OutW>>::new();
         #[unroll]
-        for r in 0..restricted_count {
+        for r in 0..restricted_tiles.len() {
             restricted_lines.push(read_line_f32::<OutW>(
                 restricted_tiles.index(r),
                 line,
                 comptime!(out_space.clone()),
+                total_cells,
             ));
         }
-
         let mut out_vec = Vector::<OutElem, OutW>::empty();
         #[unroll]
         for lane in 0..OutW::value() {
             let elem_idx = line * OutW::value() + lane;
-            let mut in_vals = Sequence::<f32>::new();
-            #[unroll]
-            for i in 0..input_count {
-                in_vals.push(input_lines.index(i).extract(lane));
-            }
-            let mut res_vals = Sequence::<f32>::new();
-            #[unroll]
-            for r in 0..restricted_count {
-                res_vals.push(restricted_lines.index(r).extract(lane));
-            }
-            let mut coord_vals = Sequence::<f32>::new();
-            #[unroll]
-            for idx in 0..node_count {
-                let node = comptime!(expr.nodes[idx].clone());
-                if let ExprNode::Coord(dim) = comptime!(node) {
-                    coord_vals.push(coord_along_f32(
-                        region,
-                        elem_idx,
-                        comptime!(out_space.clone()),
-                        dim,
-                    ));
-                }
-            }
-            let result = eval_expr_f32(
-                comptime!(expr.clone()),
-                &in_vals,
-                &res_vals,
-                &coord_vals,
+            eval_lane_into_vec::<OutElem, OutW>(
+                region,
+                &input_lines,
+                &restricted_lines,
                 scalars,
+                &mut out_vec,
+                lane,
+                elem_idx,
+                comptime!(out_space.clone()),
+                total_cells,
+                comptime!(expr.clone()),
             );
-            out_vec.insert(lane, OutElem::cast_from(result));
         }
         out_view.write(line, out_vec);
         line += stride;

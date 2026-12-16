@@ -2,7 +2,7 @@
 
 use cubecl::ir::ElemType;
 use cubecl::tile::{Dimension, Space};
-use cubek_compose::{ProblemComposition, ValueSpec};
+use cubek_compose::ProblemComposition;
 
 /// Flat value axis of a random draw.
 pub const VALUES: Dimension = Dimension(0);
@@ -31,15 +31,12 @@ impl RandomProblem {
     ///
     /// Runtime scalars are `[seed_s0, seed_s1, param0, param1]`.
     pub fn composition(&self) -> ProblemComposition<RandomTransform> {
-        let space = Space::new(&[(VALUES, self.len)]);
-        let mut comp = ProblemComposition::new(space);
-        comp.scalar_count = 4;
-        let outputs = comp.extension(
-            Vec::new(),
-            vec![ValueSpec::intermediate(vec![VALUES], self.elem)],
-            self.transform,
-        );
-        comp.mark_output(outputs[0]);
-        comp
+        let mut g = ProblemComposition::builder(Space::new(&[(VALUES, self.len)]));
+        for _ in 0..4 {
+            g.scalar();
+        }
+        let outputs = g.extension(&[], &[(&[VALUES], self.elem)], self.transform);
+        g.output(outputs[0]);
+        g.build().expect("valid random composition")
     }
 }

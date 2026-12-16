@@ -1,13 +1,13 @@
-//! The four scope Routines (`UnitRoutine`, `PlaneRoutine`, `CubeRoutine`, `HypercubeRoutine`)
-//! and their four generic Launch Functions.
+//! Scope-level Routines (`UnitRoutine`, `PlaneRoutine`, `CubeRoutine`) and their generic Launch
+//! Functions (`unit_kernel`, `plane_kernel`, `cube_kernel`).
 
-pub mod cube;
-pub mod hypercube;
-pub mod plane;
-mod shared;
-pub mod unit;
+mod cube;
+mod launch_common;
+mod plane;
+mod preparer;
+mod unit;
 
 pub use cube::{CubeRoutine, cube_kernel};
-pub use hypercube::{HypercubeRoutine, hypercube_kernel};
 pub use plane::{PlaneRoutine, plane_kernel};
+pub use preparer::max_vector_width_for_tensor;
 pub use unit::{UnitRoutine, unit_kernel};

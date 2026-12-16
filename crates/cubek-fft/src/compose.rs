@@ -8,7 +8,7 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Region, Space, Tile};
 use cubek_compose::{
     ComposedOp, GraphInputs, MicrokernelCall, MicrokernelSet, ProblemComposition,
-    StandardMicrokernelSet, Strategy, TileTable, ValueSpec,
+    StandardMicrokernelSet, Strategy, TileTable,
 };
 use cubek_std::Hardware;
 use cubek_std::scope::Scope as ExecScope;
@@ -46,25 +46,24 @@ impl Fft1dProblem {
     /// `(out_re, out_im)`.
     pub fn composition(&self) -> ProblemComposition<Fft1dTransform> {
         let f32_ty = ElemType::Float(FloatKind::F32);
-        let space = Space::new(&[(B, self.batch), (OUT_F, self.len), (IN_F, self.len)]);
-        let mut comp = ProblemComposition::new(space);
-        let in_re = comp.add_input(ValueSpec::input(vec![B, IN_F], f32_ty));
-        let in_im = comp.add_input(ValueSpec::input(vec![B, IN_F], f32_ty));
-        let outs = comp.extension(
-            vec![in_re, in_im],
-            vec![
-                ValueSpec::intermediate(vec![B, OUT_F], f32_ty),
-                ValueSpec::intermediate(vec![B, OUT_F], f32_ty),
-            ],
+        let mut g = ProblemComposition::builder(Space::new(&[
+            (B, self.batch),
+            (OUT_F, self.len),
+            (IN_F, self.len),
+        ]));
+        let in_re = g.input(&[B, IN_F], f32_ty);
+        let in_im = g.input(&[B, IN_F], f32_ty);
+        let outs = g.extension(
+            &[in_re, in_im],
+            &[(&[B, OUT_F], f32_ty), (&[B, OUT_F], f32_ty)],
             Fft1dTransform {
                 len: self.len,
                 inverse: self.inverse,
                 normalization: self.normalization,
             },
         );
-        comp.mark_output(outs[0]);
-        comp.mark_output(outs[1]);
-        comp
+        g.outputs(&outs);
+        g.build().expect("valid fft1d composition")
     }
 
     /// Execute the batched 1-D complex transform through `cubek-compose`.
@@ -245,7 +244,9 @@ impl MicrokernelSet<Fft1dTransform> for FftMicrokernelSet {
                 }
             }
         } else {
-            let std_call = comptime!(call.into_standard().expect("non-extension call"));
+            let std_call = comptime!(MicrokernelCall::Standard(
+                call.into_standard().expect("non-extension call")
+            ));
             StandardMicrokernelSet::call(std_call, region, tiles);
         }
     }

@@ -1,5 +1,5 @@
-//! High-level [`ComposedOp`] entry point: validate, rewrite, plan, enumerate candidates, and
-//! launch any [`ProblemComposition`].
+//! Top-level [`ComposedOp`] Facade Struct normalizing, planning, and launching any
+//! [`ProblemComposition`].
 
 use core::marker::PhantomData;
 
@@ -9,16 +9,22 @@ use cubek_std::Hardware;
 
 use crate::execute::{ComposedCandidate, GraphInputs};
 use crate::expand::{MicrokernelSet, StandardMicrokernelSet};
-use crate::plan::{
-    CompositionKey, MicrokernelCatalog, PreparedPlan, Strategy, plan_candidates, prepare_configured,
-};
+use crate::plan::{CompositionKey, Planner, PreparedPlan, Strategy};
 use crate::problem::{DomainError, ProblemComposition};
-use crate::rewrite::rewrite;
+use crate::rewrite::Rewriter;
+use crate::routines::max_vector_width_for_tensor;
 
-/// Non-generic-by-default facade executing any [`ProblemComposition`] through the compositional
-/// planner and four scope Routines.
+/// Top-level execution facade for a validated, algebraically normalized [`ProblemComposition`].
 ///
-/// Downstream crates with domain-specific extensions instantiate `ComposedOp<MyExt, MyMicrokernelSet>`.
+/// # Assumptions
+///
+/// Runtime tensors passed to [`ComposedOp::launch`] reside on `client`'s device and match the
+/// normalized composition's inputs, outputs, and scalar count.
+///
+/// # Guarantees
+///
+/// Normalizes the composition once at construction time, respects actual tensor layout alignments
+/// when planning launches, and falls back across ranked candidates on `Decline::Unserved`.
 #[derive(Debug, Clone)]
 pub struct ComposedOp<E = (), M = StandardMicrokernelSet> {
     normalized: ProblemComposition<E>,
@@ -26,90 +32,71 @@ pub struct ComposedOp<E = (), M = StandardMicrokernelSet> {
     _microkernels: PhantomData<M>,
 }
 
-impl<E: Clone + PartialEq + Eq + core::hash::Hash + core::fmt::Debug, M> ComposedOp<E, M> {
-    /// Validate `problem` and normalize it with all exact algebraic rewrites.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] when `problem` violates DAG or subspace invariants.
-    pub fn new(problem: ProblemComposition<E>) -> Result<Self, DomainError> {
-        problem.validate()?;
-        let rewritten = rewrite(&problem);
-        rewritten.composition.validate()?;
-        let key = CompositionKey::from_composition(&rewritten.composition, Vec::new());
-        Ok(Self {
-            normalized: rewritten.composition,
-            key,
-            _microkernels: PhantomData,
-        })
-    }
-
-    /// Borrow the rewritten, normalized [`ProblemComposition`].
-    pub fn problem(&self) -> &ProblemComposition<E> {
-        &self.normalized
-    }
-
-    /// Borrow the canonical autotune [`CompositionKey`].
-    pub fn key(&self) -> &CompositionKey<E> {
-        &self.key
-    }
-
-    /// Enumerate ranked [`ComposedCandidate`]s on `hw` according to `strategy`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Decline::Unserved`] if no valid plan can run on `hw`.
-    pub fn candidates(
-        &self,
-        hw: &Hardware,
-        strategy: &Strategy,
-    ) -> Result<Vec<ComposedCandidate<E, M>>, Decline> {
-        let plans = self.plans(hw, strategy)?;
-        Ok(plans
-            .into_iter()
-            .map(|plan| ComposedCandidate::new(self.normalized.clone(), plan))
-            .collect())
-    }
-
-    /// Prepare ranked [`PreparedPlan`]s on `hw` according to `strategy`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Decline::Unserved`] if no valid plan can run on `hw`.
-    pub fn plans(
-        &self,
-        hw: &Hardware,
-        strategy: &Strategy,
-    ) -> Result<Vec<PreparedPlan<E>>, Decline> {
-        match strategy {
-            Strategy::Configured(settings) => {
-                Ok(vec![prepare_configured(hw, &self.normalized, settings)?])
-            }
-            Strategy::Heuristic => {
-                let catalog = MicrokernelCatalog::standard();
-                let plans = plan_candidates(hw, &self.normalized, &catalog);
-                if plans.is_empty() {
-                    return Err(Decline::Unserved {
-                        why: "no valid plan could be prepared for this composition on this hardware",
-                    });
-                }
-                Ok(plans)
-            }
-        }
-    }
-}
-
 impl<
     E: Clone + PartialEq + Eq + core::hash::Hash + core::fmt::Debug + Send + Sync + 'static,
     M: MicrokernelSet<E>,
 > ComposedOp<E, M>
 {
-    /// Plan on `hw` using `strategy` and immediately launch the highest-ranked candidate on
-    /// `client` over `inputs`.
+    /// Validate `problem` and normalize it with exact algebraic rewrites to a fixed point.
     ///
     /// # Errors
     ///
-    /// Returns [`Decline`] if planning or binding declines the composition.
+    /// Returns [`DomainError`] if `problem` fails domain validation.
+    pub fn new(problem: ProblemComposition<E>) -> Result<Self, DomainError> {
+        problem.validate()?;
+        let normalized = Rewriter::rewrite(&problem);
+        let key = CompositionKey::from_composition(&normalized, Vec::new());
+        Ok(Self {
+            normalized,
+            key,
+            _microkernels: PhantomData,
+        })
+    }
+
+    /// Borrow the algebraically normalized [`ProblemComposition`].
+    pub fn problem(&self) -> &ProblemComposition<E> {
+        &self.normalized
+    }
+
+    /// Borrow the idempotent autotune [`CompositionKey`].
+    pub fn key(&self) -> &CompositionKey<E> {
+        &self.key
+    }
+
+    /// Enumerate ranked, launchable [`ComposedCandidate`]s for `strategy` on `hw`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if no plan is admitted on `hw`.
+    pub fn candidates(
+        &self,
+        hw: &Hardware,
+        strategy: &Strategy,
+    ) -> Result<Vec<ComposedCandidate<E, M>>, Decline> {
+        PlanExecutor::candidates(&self.normalized, hw, strategy, None)
+    }
+
+    /// Enumerate ranked [`PreparedPlan`]s for `strategy` on `hw`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if no plan is admitted on `hw`.
+    pub fn plans(
+        &self,
+        hw: &Hardware,
+        strategy: &Strategy,
+    ) -> Result<Vec<PreparedPlan<E>>, Decline> {
+        PlanExecutor::plans(&self.normalized, hw, strategy, None)
+    }
+
+    /// Plan (respecting actual tensor strides/alignments) and execute on `client` over `inputs`.
+    ///
+    /// Falls back through remaining candidates when a candidate declines with `Decline::Unserved`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if every candidate declines, or [`Decline::Broken`] if an
+    /// admitted binding fails at launch.
     pub fn launch(
         &self,
         client: &Client,
@@ -117,10 +104,80 @@ impl<
         strategy: &Strategy,
         inputs: &GraphInputs,
     ) -> Result<(), Decline> {
-        let candidates = self.candidates(hw, strategy)?;
-        let best = candidates.first().ok_or(Decline::Unserved {
-            why: "planner produced zero candidates",
-        })?;
-        best.launch(client, inputs)
+        PlanExecutor::execute::<E, M>(&self.normalized, client, hw, strategy, inputs)
     }
+}
+
+struct PlanExecutor;
+
+impl PlanExecutor {
+    fn plans<E: Clone + PartialEq>(
+        normalized: &ProblemComposition<E>,
+        hw: &Hardware,
+        strategy: &Strategy,
+        alignments: Option<&[usize]>,
+    ) -> Result<Vec<PreparedPlan<E>>, Decline> {
+        match strategy {
+            Strategy::Heuristic => Planner::plan_candidates(hw, normalized, alignments),
+            Strategy::Configured(settings) => {
+                Planner::prepare_configured(hw, normalized, settings, alignments).map(|p| vec![p])
+            }
+        }
+    }
+
+    fn candidates<
+        E: Clone + PartialEq + Eq + core::hash::Hash + core::fmt::Debug + Send + Sync + 'static,
+        M: MicrokernelSet<E>,
+    >(
+        normalized: &ProblemComposition<E>,
+        hw: &Hardware,
+        strategy: &Strategy,
+        alignments: Option<&[usize]>,
+    ) -> Result<Vec<ComposedCandidate<E, M>>, Decline> {
+        let plans = Self::plans(normalized, hw, strategy, alignments)?;
+        Ok(plans
+            .into_iter()
+            .map(|plan| ComposedCandidate::new(normalized.clone(), plan))
+            .collect())
+    }
+
+    fn execute<
+        E: Clone + PartialEq + Eq + core::hash::Hash + core::fmt::Debug + Send + Sync + 'static,
+        M: MicrokernelSet<E>,
+    >(
+        normalized: &ProblemComposition<E>,
+        client: &Client,
+        hw: &Hardware,
+        strategy: &Strategy,
+        inputs: &GraphInputs,
+    ) -> Result<(), Decline> {
+        let alignments = value_alignments_for_inputs(normalized, hw, inputs);
+        let candidates = Self::candidates::<E, M>(normalized, hw, strategy, Some(&alignments))?;
+        let mut last_unserved = Decline::Unserved {
+            why: "no candidate launched",
+        };
+        for candidate in &candidates {
+            match candidate.launch(client, inputs) {
+                Ok(()) => return Ok(()),
+                Err(broken @ Decline::Broken { .. }) => return Err(broken),
+                Err(other) => last_unserved = other,
+            }
+        }
+        Err(last_unserved)
+    }
+}
+
+fn value_alignments_for_inputs<E>(
+    problem: &ProblemComposition<E>,
+    hw: &Hardware,
+    inputs: &GraphInputs,
+) -> Vec<usize> {
+    let mut table = vec![usize::MAX; problem.values.len()];
+    for (&vid, tensor) in problem.inputs().iter().zip(&inputs.inputs) {
+        table[usize::from(vid.0)] = max_vector_width_for_tensor(hw, tensor);
+    }
+    for (&vid, tensor) in problem.outputs().iter().zip(&inputs.outputs) {
+        table[usize::from(vid.0)] = max_vector_width_for_tensor(hw, tensor);
+    }
+    table
 }

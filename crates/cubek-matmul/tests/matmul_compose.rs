@@ -7,7 +7,7 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Dimension;
 use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::striding::row_major_contiguous_strides;
-use cubek_compose::{CompositionReference, HostTensor, ValueSpec};
+use cubek_compose::{CompositionReference, HostTensor};
 use cubek_matmul::{
     ComposeStrategy, ComposedOp, ComposedSink, K, M, MATMUL_SHAPE_MISMATCH, Matmul, MatmulError,
     MatmulProblem, MatmulStrategy, N, PlainTensor, Relayout,
@@ -106,8 +106,8 @@ fn matmul_2d_gemv_and_non_pow2_f32_and_f16() {
         let ref_f32 = CompositionReference::eval(
             &prob.composition(),
             &[
-                HostTensor::new(vec![M, K], vec![m, k], a.iter().map(|&v| f64::from(v)).collect()),
-                HostTensor::new(vec![K, N], vec![k, n], b.iter().map(|&v| f64::from(v)).collect()),
+                HostTensor::from_data(vec![M, K], vec![m, k], a.iter().map(|&v| f64::from(v)).collect()),
+                HostTensor::from_data(vec![K, N], vec![k, n], b.iter().map(|&v| f64::from(v)).collect()),
             ],
             &[],
         )
@@ -126,8 +126,8 @@ fn matmul_2d_gemv_and_non_pow2_f32_and_f16() {
         let ref_f16 = CompositionReference::eval(
             &MatmulProblem::matrix(m, k, n, F16).composition(),
             &[
-                HostTensor::new(vec![M, K], vec![m, k], a16),
-                HostTensor::new(vec![K, N], vec![k, n], b16),
+                HostTensor::from_data(vec![M, K], vec![m, k], a16),
+                HostTensor::from_data(vec![K, N], vec![k, n], b16),
             ],
             &[],
         )
@@ -158,9 +158,9 @@ fn batched_matmul_with_fused_bias_and_transposed_rhs() {
     let ref_out = CompositionReference::eval(
         &prob.composition(),
         &[
-            HostTensor::new(vec![d0, d1, d2], vec![batch, m, k], a.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![d0, d2, d3], vec![batch, k, n], b.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![d3], vec![n], bias.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![d0, d1, d2], vec![batch, m, k], a.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![d0, d2, d3], vec![batch, k, n], b.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![d3], vec![n], bias.iter().map(|&v| f64::from(v)).collect()),
         ],
         &[],
     )
@@ -213,18 +213,22 @@ fn matmul_composed_sink_epilogue_and_shape_decline() {
 
     let base = MatmulProblem::matrix(m, k, n, F32).composition();
     let base_out = base.outputs()[0];
-    let mut epilogue = cubek_compose::ProblemComposition::new(cubecl::tile::Space::new(&[
+    let mut e = ExprTree::builder();
+    let e0 = e.input(0);
+    let e1 = e.input(1);
+    let s = e.silu(e0);
+    let prod = e.mul(s, e1);
+    let expr = e.finish(prod);
+
+    let mut eb = cubek_compose::ProblemComposition::builder(cubecl::tile::Space::new(&[
         (M, m),
         (N, n),
     ]));
-    let entry = epilogue.add_input(ValueSpec::input(vec![M, N], F32));
-    let extra = epilogue.add_input(ValueSpec::input(vec![M, N], F32));
-    let ep_out = epilogue.map(
-        vec![entry, extra],
-        ExprTree::swiglu(),
-        ValueSpec::intermediate(vec![M, N], F32),
-    );
-    epilogue.mark_output(ep_out);
+    let entry = eb.input(&[M, N], F32);
+    let extra = eb.input(&[M, N], F32);
+    let ep_out = eb.map(&[entry, extra], expr, &[M, N], F32);
+    eb.output(ep_out);
+    let epilogue = eb.build().expect("valid epilogue");
 
     let sink = ComposedSink::new(epilogue, entry).expect("valid sink");
     let fused = sink.splice_onto(&base, base_out).expect("valid splice");
@@ -232,9 +236,9 @@ fn matmul_composed_sink_epilogue_and_shape_decline() {
     let ref_out = CompositionReference::eval(
         &fused,
         &[
-            HostTensor::new(vec![M, K], vec![m, k], a.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![K, N], vec![k, n], b.iter().map(|&v| f64::from(v)).collect()),
-            HostTensor::new(vec![M, N], vec![m, n], g.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![M, K], vec![m, k], a.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![K, N], vec![k, n], b.iter().map(|&v| f64::from(v)).collect()),
+            HostTensor::from_data(vec![M, N], vec![m, n], g.iter().map(|&v| f64::from(v)).collect()),
         ],
         &[],
     )

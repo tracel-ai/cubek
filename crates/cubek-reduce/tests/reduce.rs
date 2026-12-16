@@ -120,7 +120,7 @@ fn reduce_all_algebras_match_reference_across_axes() {
             };
             let ref_outs = CompositionReference::eval(
                 &problem.composition(),
-                &[HostTensor::new(
+                &[HostTensor::from_data(
                     in_dims.clone(),
                     shape.clone(),
                     raw.iter().map(|&v| f64::from(v)).collect(),
@@ -162,7 +162,7 @@ fn reduce_keepdim_rank1_boolean_and_f16() {
     };
     let ref_outs = CompositionReference::eval(
         &problem.composition(),
-        &[HostTensor::new(
+        &[HostTensor::from_data(
             vec![Dimension(0), Dimension(1)],
             shape.clone(),
             rounded,

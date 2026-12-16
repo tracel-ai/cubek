@@ -1,5 +1,4 @@
-//! Compositional planning: `CompositionKey`, `FusionCut`, `MicrokernelComposition`, `Blueprint`,
-//! per-Routine `Settings`, `Strategy`, `PreparedPlan`, and `MicrokernelCatalog` / `Planner`.
+//! Structural planning, per-routine launch blueprints, settings, fusion cuts, and autotune keys.
 
 mod blueprint;
 mod composition;
@@ -10,17 +9,18 @@ mod prepared;
 mod settings;
 mod strategy;
 
-pub use blueprint::{Blueprint, StagingPlan, TileBinding};
-pub use composition::{ContractMicrokernelKind, MicrokernelCall, MicrokernelComposition};
-pub use cuts::{FusionCut, legal_cuts};
-pub use key::CompositionKey;
-pub use planner::{
-    CatalogEntry, DEFAULT_MAX_CANDIDATES, MicrokernelCatalog, plan_candidates, prepare_configured,
-    prepare_stage_with,
+pub use blueprint::{
+    CubeBlueprint, KernelPlan, LaunchBlueprint, PlaneBlueprint, TileBinding, UnitBlueprint,
 };
+pub use composition::{
+    ContractMicrokernelKind, MicrokernelCall, MicrokernelComposition, StandardCall,
+};
+pub use cuts::{CutEnumerator, FusionCut};
+pub use key::CompositionKey;
+pub use planner::Planner;
 pub use prepared::{PreparedLaunch, PreparedPlan};
 pub use settings::{
-    CubeSettings, HypercubeMerge, HypercubeSchedule, HypercubeSettings, NodeMicrokernelSetting,
-    PlanSettings, PlaneSettings, RoutineSettings, UnitSettings,
+    ContractChoice, CubeSettings, CutChoice, PlanSettings, PlaneSettings, RoutineSettings,
+    UnitSettings,
 };
 pub use strategy::Strategy;

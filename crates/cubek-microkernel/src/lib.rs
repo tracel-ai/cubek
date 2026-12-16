@@ -1,12 +1,14 @@
-//! Single-task elementary microkernels parameterized by mathematical algebra (`Semiring`, `Monoid`,
-//! `ExprTree`, `ReductionAlgebra`) and execution scope (`Unit`, `Plane`, `Cube`, `Hypercube`).
+//! Single-task elementary microkernels parameterized by mathematical algebra (`Semiring`,
+//! `Monoid`, `ExprTree`, `ReductionAlgebra`) and execution scope (`Unit`, `Plane`, `Cube`).
 //!
-//! Organized strictly into the five elementary families consumed by `cubek-compose`:
-//! - [`contract`]: bilinear `Semiring` contractions (`UnitRegisters`, `PlaneShuffle`, `PlaneFragment`)
-//! - [`map`]: `ExprTree` pointwise maps (`Unit`, `Plane`, `Cube`)
-//! - [`reduce`]: `ReductionAlgebra` reductions including coupled `OnlineSoftmaxProduct` (`Unit`, `Plane`, `Cube`)
-//! - [`scan`]: `Monoid` inclusive/exclusive prefix scans (`Unit`, `Plane`, `Cube`)
-//! - [`scatter`]: `Monoid` indexed scatter-combines (`Unit`, `Hypercube`)
+//! Organized into the five elementary families consumed by `cubek-compose`:
+//! - [`contract`]: bilinear `Semiring` contractions
+//! - [`map`]: `ExprTree` pointwise maps
+//! - [`reduce`]: `ReductionAlgebra` reductions including coupled `OnlineSoftmaxProduct`
+//! - [`scan`]: `Monoid` inclusive/exclusive prefix scans
+//! - [`scatter`]: `Monoid` indexed scatter-combines
+
+mod indexing;
 
 #[cfg(feature = "contract")]
 pub mod contract;

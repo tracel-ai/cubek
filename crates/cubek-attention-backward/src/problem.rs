@@ -3,8 +3,8 @@
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::{Dimension, Monoid, Semiring, Space};
 use cubek_attention::AttentionScoring;
-use cubek_compose::{ProblemComposition, ValueSpec};
-use cubek_std::expr::{BinaryOp, ExprId, ExprInput, ExprNode, ExprTree, ReductionAlgebra, UnaryOp};
+use cubek_compose::ProblemComposition;
+use cubek_std::expr::ExprTree;
 
 /// Batch dimension `B`.
 pub const B: Dimension = Dimension(0);
@@ -41,114 +41,70 @@ impl AttentionBackwardProblem {
     /// - `dQ = dS @ K`, `dK = dS^T @ Q`
     pub fn composition(&self) -> ProblemComposition {
         let f32_ty = ElemType::Float(FloatKind::F32);
-        let space = Space::new(&[
+        let mut g = ProblemComposition::builder(Space::new(&[
             (B, self.batch),
             (H, self.heads),
             (Q, self.q_len),
             (KV, self.kv_len),
             (D, self.head_dim),
             (DV, self.value_dim),
-        ]);
-        let mut comp = ProblemComposition::new(space);
-        let q = comp.add_input(ValueSpec::input(vec![B, H, Q, D], self.elem));
-        let k = comp.add_input(ValueSpec::input(vec![B, H, KV, D], self.elem));
-        let v = comp.add_input(ValueSpec::input(vec![B, H, KV, DV], self.elem));
-        let out = comp.add_input(ValueSpec::input(vec![B, H, Q, DV], self.elem));
-        let d_out = comp.add_input(ValueSpec::input(vec![B, H, Q, DV], self.elem));
-        let lse = comp.add_input(ValueSpec::input(vec![B, H, Q], f32_ty));
+        ]));
+        let q = g.input(&[B, H, Q, D], self.elem);
+        let k = g.input(&[B, H, KV, D], self.elem);
+        let v = g.input(&[B, H, KV, DV], self.elem);
+        let out = g.input(&[B, H, Q, DV], self.elem);
+        let d_out = g.input(&[B, H, Q, DV], self.elem);
+        let lse = g.input(&[B, H, Q], f32_ty);
 
-        let do_o = comp.map(
-            vec![d_out, out],
-            ExprTree::mul(),
-            ValueSpec::intermediate(vec![B, H, Q, DV], f32_ty),
-        );
-        let delta = comp.reduce(ReductionAlgebra::Scalar(Monoid::Sum), vec![DV], do_o, f32_ty);
+        let do_o = g.map(&[d_out, out], ExprTree::mul(), &[B, H, Q, DV], f32_ty);
+        let delta = g.reduce(Monoid::Sum, &[DV], do_o, f32_ty);
 
-        let raw_scores = comp.contract(Semiring::SumProd, vec![D], q, k, f32_ty);
-        let scores = comp.map(
-            vec![raw_scores],
+        let raw_scores = g.contract(Semiring::SumProd, &[D], q, k, &[B, H, Q, KV], f32_ty);
+        let scores = g.map(
+            &[raw_scores],
             self.scoring.score_expr(Q, KV),
-            ValueSpec::intermediate(vec![B, H, Q, KV], f32_ty),
+            &[B, H, Q, KV],
+            f32_ty,
         );
-        let probs = comp.map(
-            vec![scores, lse],
-            softmax_prob_expr(),
-            ValueSpec::intermediate(vec![B, H, Q, KV], f32_ty),
-        );
+        let probs = g.map(&[scores, lse], softmax_prob_expr(), &[B, H, Q, KV], f32_ty);
 
-        let d_p = comp.contract(Semiring::SumProd, vec![DV], d_out, v, f32_ty);
-        let d_s = comp.map(
-            vec![probs, d_p, delta],
+        let d_p = g.contract(Semiring::SumProd, &[DV], d_out, v, &[B, H, Q, KV], f32_ty);
+        let d_s = g.map(
+            &[probs, d_p, delta],
             score_grad_expr(self.scoring.scale),
-            ValueSpec::intermediate(vec![B, H, Q, KV], f32_ty),
+            &[B, H, Q, KV],
+            f32_ty,
         );
-        let d_q = comp.contract(Semiring::SumProd, vec![KV], d_s, k, self.elem);
-        let d_k = comp.contract(Semiring::SumProd, vec![Q], d_s, q, self.elem);
-        let d_v = comp.contract(Semiring::SumProd, vec![Q], probs, d_out, self.elem);
+        let d_q = g.contract(Semiring::SumProd, &[KV], d_s, k, &[B, H, Q, D], self.elem);
+        let d_k = g.contract(Semiring::SumProd, &[Q], d_s, q, &[B, H, KV, D], self.elem);
+        let d_v = g.contract(Semiring::SumProd, &[Q], probs, d_out, &[B, H, KV, DV], self.elem);
 
-        comp.mark_output(d_q);
-        comp.mark_output(d_k);
-        comp.mark_output(d_v);
-        comp
+        g.outputs(&[d_q, d_k, d_v]);
+        g.build().expect("valid attention backward composition")
     }
 }
 
-/// `exp(s - lse)` guarded against masked `-inf` entries.
 fn softmax_prob_expr() -> ExprTree {
-    ExprTree {
-        nodes: vec![
-            ExprNode::Input(ExprInput(0)),
-            ExprNode::Input(ExprInput(1)),
-            ExprNode::ConstantBits(f32::NEG_INFINITY.to_bits()),
-            ExprNode::Binary {
-                op: BinaryOp::Gt,
-                lhs: ExprId(0),
-                rhs: ExprId(2),
-            },
-            ExprNode::Binary {
-                op: BinaryOp::Sub,
-                lhs: ExprId(0),
-                rhs: ExprId(1),
-            },
-            ExprNode::Unary {
-                op: UnaryOp::Exp,
-                operand: ExprId(4),
-            },
-            ExprNode::ConstantBits(0.0f32.to_bits()),
-            ExprNode::Select {
-                cond: ExprId(3),
-                then_val: ExprId(5),
-                else_val: ExprId(6),
-            },
-        ],
-        root: ExprId(7),
-    }
+    let mut e = ExprTree::builder();
+    let s = e.input(0);
+    let lse = e.input(1);
+    let neg_inf = e.constant(f32::NEG_INFINITY);
+    let zero = e.constant(0.0);
+    let visible = e.gt(s, neg_inf);
+    let diff = e.sub(s, lse);
+    let prob = e.exp(diff);
+    let out = e.select(visible, prob, zero);
+    e.finish(out)
 }
 
-/// `scale * P * (dP - delta)` over `inputs = [P, dP, delta]`.
 fn score_grad_expr(scale: f32) -> ExprTree {
-    ExprTree {
-        nodes: vec![
-            ExprNode::Input(ExprInput(0)),                 // 0: P
-            ExprNode::Input(ExprInput(1)),                 // 1: dP
-            ExprNode::Input(ExprInput(2)),                 // 2: delta
-            ExprNode::ConstantBits(scale.to_bits()),       // 3: scale
-            ExprNode::Binary {
-                op: BinaryOp::Sub,
-                lhs: ExprId(1),
-                rhs: ExprId(2),
-            },                                             // 4: dP - delta
-            ExprNode::Binary {
-                op: BinaryOp::Mul,
-                lhs: ExprId(0),
-                rhs: ExprId(4),
-            },                                             // 5: P * (dP - delta)
-            ExprNode::Binary {
-                op: BinaryOp::Mul,
-                lhs: ExprId(5),
-                rhs: ExprId(3),
-            },                                             // 6: scale * P * (dP - delta)
-        ],
-        root: ExprId(6),
-    }
+    let mut e = ExprTree::builder();
+    let p = e.input(0);
+    let dp = e.input(1);
+    let delta = e.input(2);
+    let sc = e.constant(scale);
+    let diff = e.sub(dp, delta);
+    let pd = e.mul(p, diff);
+    let out = e.mul(pd, sc);
+    e.finish(out)
 }

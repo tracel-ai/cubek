@@ -1,494 +1,320 @@
-//! Structural microkernel catalog and candidate planner ([`MicrokernelCatalog`], [`plan_candidates`]).
+//! Pure host `Planner` enumerating, preparing, deduplicating, and ranking [`PreparedPlan`]s.
 
 use cubecl::tile::launch::Decline;
+use cubecl::tune::Work;
 use cubek_std::Hardware;
-use cubek_std::microkernel::{ElementaryKind, MicrokernelContract, Residency};
-use cubek_std::routine::EstimatedProblem;
-use cubek_std::scope::Scope;
+use cubek_std::workspace::WorkspaceSpec;
 
 use crate::plan::{
-    ContractMicrokernelKind, NodeMicrokernelSetting, PlanSettings, PreparedLaunch, PreparedPlan,
-    RoutineSettings, legal_cuts,
+    CutEnumerator, FusionCut, LaunchBlueprint, PlanSettings, PreparedLaunch, PreparedPlan,
+    RoutineSettings,
 };
-use crate::problem::{DimensionRole, ProblemComposition, ProblemNode};
-use crate::rewrite::rewrite;
-use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
+use crate::problem::ProblemComposition;
+use crate::routines::{CubeRoutine, PlaneRoutine, UnitRoutine};
 
-/// Maximum number of top-ranked distinct plans returned to autotune per composition.
-pub const DEFAULT_MAX_CANDIDATES: usize = 32;
+/// Default maximum candidate plans retained after deduplication and roofline ranking.
+const DEFAULT_MAX_CANDIDATE_COUNT: usize = 32;
 
-/// One registered single-task microkernel entry in [`MicrokernelCatalog`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CatalogEntry {
-    pub contract: MicrokernelContract,
-    pub setting: NodeMicrokernelSetting,
-}
+/// Pure host planner mapping a validated, normalized [`ProblemComposition`] to ranked
+/// [`PreparedPlan`] candidates on `Hardware`.
+pub struct Planner;
 
-/// Host-side registry of single-task microkernels queried strictly by [`ElementaryKind`] and
-/// [`Scope`] (never by Operation name).
-#[derive(Debug, Clone, Default)]
-pub struct MicrokernelCatalog {
-    entries: Vec<CatalogEntry>,
-}
+impl Planner {
+    /// Enumerate, prepare, deduplicate, and rank all legal plans for `problem` on `hw`.
+    ///
+    /// Always preserves at least one `UnitRoutine` floor plan when admitted, even if truncation
+    /// trims higher-scope candidates.
+    pub fn plan_candidates<E: Clone + PartialEq>(
+        hw: &Hardware,
+        problem: &ProblemComposition<E>,
+        value_alignment_ceilings: Option<&[usize]>,
+    ) -> Result<Vec<PreparedPlan<E>>, Decline> {
+        let cuts = CutEnumerator::enumerate(problem);
+        let demand = problem.demand();
+        let mut plans = Vec::new();
 
-impl MicrokernelCatalog {
-    /// Build the standard catalog covering all single-task microkernels in `cubek-microkernel`.
-    pub fn standard() -> Self {
-        let entries = vec![
-            // Contraction (3 core algorithms: UnitRegisters, PlaneShuffle, PlaneFragment)
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Contraction,
-                    scope: Scope::Unit,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Registers,
-                },
-                setting: NodeMicrokernelSetting::Contract(ContractMicrokernelKind::UnitRegisters),
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Contraction,
-                    scope: Scope::Plane,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Registers,
-                },
-                setting: NodeMicrokernelSetting::Contract(ContractMicrokernelKind::PlaneShuffle),
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Contraction,
-                    scope: Scope::Plane,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Registers,
-                },
-                setting: NodeMicrokernelSetting::Contract(ContractMicrokernelKind::PlaneFragment),
-            },
-            // Pointwise Map (Unit, Plane, Cube — accepts any tile backing)
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::PointwiseMap,
-                    scope: Scope::Unit,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Any,
-                },
-                setting: NodeMicrokernelSetting::Map,
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::PointwiseMap,
-                    scope: Scope::Plane,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Any,
-                },
-                setting: NodeMicrokernelSetting::Map,
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::PointwiseMap,
-                    scope: Scope::Cube,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Any,
-                },
-                setting: NodeMicrokernelSetting::Map,
-            },
-            // Reduction (Unit, Plane, Cube, Hypercube — Monoid-generic)
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Reduction,
-                    scope: Scope::Unit,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Any,
-                },
-                setting: NodeMicrokernelSetting::Reduce,
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Reduction,
-                    scope: Scope::Plane,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Any,
-                },
-                setting: NodeMicrokernelSetting::Reduce,
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Reduction,
-                    scope: Scope::Cube,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::SharedMemory,
-                },
-                setting: NodeMicrokernelSetting::Reduce,
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Reduction,
-                    scope: Scope::Hypercube,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::GlobalMemory,
-                },
-                setting: NodeMicrokernelSetting::Reduce,
-            },
-            // Scan (Unit, Plane, Cube — Monoid-generic)
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Scan,
-                    scope: Scope::Unit,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Any,
-                },
-                setting: NodeMicrokernelSetting::Scan,
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Scan,
-                    scope: Scope::Plane,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Any,
-                },
-                setting: NodeMicrokernelSetting::Scan,
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Scan,
-                    scope: Scope::Cube,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::SharedMemory,
-                },
-                setting: NodeMicrokernelSetting::Scan,
-            },
-            // Scatter (Unit, Hypercube — Monoid-generic)
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Scatter,
-                    scope: Scope::Unit,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::GlobalMemory,
-                },
-                setting: NodeMicrokernelSetting::Scatter,
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::Scatter,
-                    scope: Scope::Hypercube,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::GlobalMemory,
-                },
-                setting: NodeMicrokernelSetting::Scatter,
-            },
-            // DomainTransform extensions (Unit, Plane, Cube — dispatched by custom MicrokernelSet)
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::DomainTransform,
-                    scope: Scope::Unit,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Any,
-                },
-                setting: NodeMicrokernelSetting::Extension,
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::DomainTransform,
-                    scope: Scope::Plane,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Any,
-                },
-                setting: NodeMicrokernelSetting::Extension,
-            },
-            CatalogEntry {
-                contract: MicrokernelContract {
-                    elementary: ElementaryKind::DomainTransform,
-                    scope: Scope::Cube,
-                    input_residency: Residency::Any,
-                    output_residency: Residency::Any,
-                },
-                setting: NodeMicrokernelSetting::Extension,
-            },
-        ];
-        Self { entries }
-    }
-
-    /// Layer an additional microkernel entry (e.g. a downstream `DomainTransform`).
-    pub fn with_entry(mut self, entry: CatalogEntry) -> Self {
-        self.entries.push(entry);
-        self
-    }
-
-    /// Return every registered entry computing `elementary` within `enclosing_scope`.
-    pub fn matching(
-        &self,
-        elementary: ElementaryKind,
-        enclosing_scope: Scope,
-    ) -> Vec<CatalogEntry> {
-        self.entries
-            .iter()
-            .copied()
-            .filter(|entry| entry.contract.matches(elementary, enclosing_scope))
-            .collect()
-    }
-}
-
-/// Enumerate, prepare, deduplicate, and rank candidate [`PreparedPlan`]s for `problem` on `hw`.
-pub fn plan_candidates<E: Clone + PartialEq + core::fmt::Debug>(
-    hw: &Hardware,
-    problem: &ProblemComposition<E>,
-    catalog: &MicrokernelCatalog,
-) -> Vec<PreparedPlan<E>> {
-    let rewritten = rewrite(problem);
-    let cuts = legal_cuts(&rewritten.composition);
-    let total_demand = problem.demand();
-    let mut plans = Vec::new();
-
-    for (cut_idx, cut) in cuts.iter().enumerate() {
-        let stage_lists: Vec<Vec<PreparedLaunch<E>>> = cut
-            .launches
-            .iter()
-            .map(|stage| plan_stage(hw, stage, catalog))
-            .collect();
-
-        if stage_lists.iter().any(Vec::is_empty) {
-            continue;
+        for cut in &cuts {
+            collect_cut_plans(hw, cut, demand, value_alignment_ceilings, &mut plans);
         }
 
-        if stage_lists.len() == 1 {
-            for launch in stage_lists.into_iter().next().unwrap_or_default() {
-                let workspace = cut.workspace.max(launch.workspace);
-                let settings = PlanSettings {
-                    cut_index: cut_idx as u16,
-                    launches: vec![launch.settings.clone()],
-                };
-                plans.push(PreparedPlan {
-                    settings,
-                    launches: vec![launch],
-                    workspace,
-                    demand: total_demand,
-                });
-            }
-        } else {
-            // Take top-4 candidates per stage for multi-launch cuts to avoid cartesian blow-up.
-            let per_stage_limit = 4usize;
-            let trimmed: Vec<Vec<PreparedLaunch<E>>> = stage_lists
-                .into_iter()
-                .map(|mut list| {
-                    list.sort_by(|a, b| {
-                        a.predicted_time_secs(hw)
-                            .total_cmp(&b.predicted_time_secs(hw))
-                    });
-                    list.truncate(per_stage_limit);
-                    list
-                })
-                .collect();
-
-            combine_stages(&trimmed, 0, &mut Vec::new(), &mut |combo| {
-                let mut workspace = cut.workspace;
-                let mut launch_settings = Vec::with_capacity(combo.len());
-                for launch in combo {
-                    workspace = workspace.max(launch.workspace);
-                    launch_settings.push(launch.settings.clone());
-                }
-                plans.push(PreparedPlan {
-                    settings: PlanSettings {
-                        cut_index: cut_idx as u16,
-                        launches: launch_settings,
-                    },
-                    launches: combo.to_vec(),
-                    workspace,
-                    demand: total_demand,
-                });
+        if plans.is_empty() {
+            return Err(Decline::Unserved {
+                why: "no composed plan admitted on this hardware",
             });
         }
+
+        plans.sort_by(|a, b| {
+            a.predicted_time_secs(hw)
+                .total_cmp(&b.predicted_time_secs(hw))
+        });
+        Ok(dedup_and_bound_plans(plans, DEFAULT_MAX_CANDIDATE_COUNT))
     }
 
-    plans.sort_by(|a, b| {
-        a.predicted_time_secs(hw)
-            .total_cmp(&b.predicted_time_secs(hw))
+    /// Prepare one explicit [`PlanSettings`] on `hw` for an already-normalized `problem`.
+    pub fn prepare_configured<E: Clone>(
+        hw: &Hardware,
+        problem: &ProblemComposition<E>,
+        settings: &PlanSettings,
+        value_alignment_ceilings: Option<&[usize]>,
+    ) -> Result<PreparedPlan<E>, Decline> {
+        let cut = CutEnumerator::resolve(problem, settings.cut).ok_or(Decline::Unserved {
+            why: "configured cut is not legal for this composition",
+        })?;
+        if cut.launches.len() != settings.launches.len() {
+            return Err(Decline::Unserved {
+                why: "configured launch count does not match cut stage count",
+            });
+        }
+
+        let mut launches = Vec::with_capacity(cut.launches.len());
+        let mut workspace = cut.workspace;
+        for ((stage, value_map), routine_settings) in cut
+            .launches
+            .iter()
+            .zip(&cut.value_maps)
+            .zip(&settings.launches)
+        {
+            let stage_align = map_stage_alignments(value_alignment_ceilings, value_map);
+            let prepared =
+                prepare_stage(hw, stage, routine_settings, stage_align.as_deref())?;
+            workspace = merge_workspace(workspace, prepared.workspace);
+            launches.push(prepared);
+        }
+
+        Ok(PreparedPlan {
+            settings: settings.clone(),
+            launches,
+            workspace,
+            demand: problem.demand(),
+        })
+    }
+}
+
+fn collect_cut_plans<E: Clone>(
+    hw: &Hardware,
+    cut: &FusionCut<E>,
+    demand: cubecl::tune::Work,
+    value_alignment_ceilings: Option<&[usize]>,
+    out: &mut Vec<PreparedPlan<E>>,
+) {
+    let stage_candidates: Vec<Vec<PreparedLaunch<E>>> = cut
+        .launches
+        .iter()
+        .zip(&cut.value_maps)
+        .map(|(stage, value_map)| {
+            let stage_align = map_stage_alignments(value_alignment_ceilings, value_map);
+            plan_stage(hw, stage, stage_align.as_deref())
+        })
+        .collect();
+    if stage_candidates.iter().any(Vec::is_empty) {
+        return;
+    }
+
+    if stage_candidates.len() == 1 {
+        for launch in stage_candidates.into_iter().next().expect("one stage") {
+            let settings = PlanSettings {
+                cut: cut.choice,
+                launches: vec![launch.settings.clone()],
+            };
+            out.push(PreparedPlan {
+                settings,
+                workspace: merge_workspace(cut.workspace, launch.workspace),
+                launches: vec![launch],
+                demand,
+            });
+        }
+        return;
+    }
+
+    // Two-launch cut: pick the fastest candidate per stage plus the all-Unit floor combination.
+    let best_launches: Vec<PreparedLaunch<E>> = stage_candidates
+        .iter()
+        .map(|stage_list| {
+            stage_list
+                .iter()
+                .min_by(|a, b| {
+                    a.predicted_time_secs(hw)
+                        .total_cmp(&b.predicted_time_secs(hw))
+                })
+                .expect("non-empty stage candidates")
+                .clone()
+        })
+        .collect();
+    push_stage_combination(out, cut, best_launches, demand);
+
+    let unit_launches: Option<Vec<PreparedLaunch<E>>> = stage_candidates
+        .iter()
+        .map(|stage_list| {
+            stage_list
+                .iter()
+                .find(|l| matches!(l.blueprint, crate::plan::LaunchBlueprint::Unit(_)))
+                .cloned()
+        })
+        .collect();
+    if let Some(unit_combo) = unit_launches {
+        push_stage_combination(out, cut, unit_combo, demand);
+    }
+}
+
+fn push_stage_combination<E: Clone>(
+    out: &mut Vec<PreparedPlan<E>>,
+    cut: &FusionCut<E>,
+    launches: Vec<PreparedLaunch<E>>,
+    demand: Work,
+) {
+    let stage_scratch = launches
+        .iter()
+        .map(|l| l.workspace)
+        .fold(WorkspaceSpec::default(), max_workspace);
+    let workspace = add_cut_workspace(cut.workspace, stage_scratch);
+    let settings = PlanSettings {
+        cut: cut.choice,
+        launches: launches.iter().map(|l| l.settings.clone()).collect(),
+    };
+    out.push(PreparedPlan {
+        settings,
+        launches,
+        workspace,
+        demand,
     });
+}
+
+fn plan_stage<E: Clone>(
+    hw: &Hardware,
+    stage: &ProblemComposition<E>,
+    alignments: Option<&[usize]>,
+) -> Vec<PreparedLaunch<E>> {
+    let mut launches = Vec::new();
+    for settings in UnitRoutine::settings_for(stage) {
+        if let Ok(prepared) = UnitRoutine::prepare(hw, stage, &settings, alignments) {
+            launches.push(prepared);
+        }
+    }
+    for settings in PlaneRoutine::settings_for(hw, stage) {
+        if let Ok(prepared) = PlaneRoutine::prepare(hw, stage, &settings, alignments) {
+            launches.push(prepared);
+        }
+    }
+    for settings in CubeRoutine::settings_for(hw, stage) {
+        if let Ok(prepared) = CubeRoutine::prepare(hw, stage, &settings, alignments) {
+            launches.push(prepared);
+        }
+    }
+    launches
+}
+
+fn prepare_stage<E: Clone>(
+    hw: &Hardware,
+    stage: &ProblemComposition<E>,
+    settings: &RoutineSettings,
+    alignments: Option<&[usize]>,
+) -> Result<PreparedLaunch<E>, Decline> {
+    match settings {
+        RoutineSettings::Unit(s) => UnitRoutine::prepare(hw, stage, s, alignments),
+        RoutineSettings::Plane(s) => PlaneRoutine::prepare(hw, stage, s, alignments),
+        RoutineSettings::Cube(s) => CubeRoutine::prepare(hw, stage, s, alignments),
+    }
+}
+
+fn map_stage_alignments(
+    parent_alignments: Option<&[usize]>,
+    value_map: &[crate::problem::ValueId],
+) -> Option<Vec<usize>> {
+    let parent = parent_alignments?;
+    Some(
+        value_map
+            .iter()
+            .map(|&vid| parent.get(usize::from(vid.0)).copied().unwrap_or(usize::MAX))
+            .collect(),
+    )
+}
+
+fn merge_workspace(cut_ws: WorkspaceSpec, stage_ws: WorkspaceSpec) -> WorkspaceSpec {
+    add_cut_workspace(cut_ws, stage_ws)
+}
+
+fn max_workspace(a: WorkspaceSpec, b: WorkspaceSpec) -> WorkspaceSpec {
+    WorkspaceSpec {
+        scratch_bytes: a.scratch_bytes.max(b.scratch_bytes),
+        arrival_counter_count: a.arrival_counter_count.max(b.arrival_counter_count),
+    }
+}
+
+fn add_cut_workspace(cut_ws: WorkspaceSpec, stage_ws: WorkspaceSpec) -> WorkspaceSpec {
+    WorkspaceSpec {
+        scratch_bytes: cut_ws.scratch_bytes.saturating_add(stage_ws.scratch_bytes),
+        arrival_counter_count: cut_ws
+            .arrival_counter_count
+            .max(stage_ws.arrival_counter_count),
+    }
+}
+
+fn dedup_and_bound_plans<E: Clone + PartialEq>(
+    plans: Vec<PreparedPlan<E>>,
+    max_count: usize,
+) -> Vec<PreparedPlan<E>> {
     let mut unique: Vec<PreparedPlan<E>> = Vec::with_capacity(plans.len());
     for plan in plans {
         if !unique.iter().any(|existing| existing.blueprints_eq(&plan)) {
             unique.push(plan);
         }
     }
-    unique.truncate(DEFAULT_MAX_CANDIDATES);
+    if unique.len() <= max_count {
+        return unique;
+    }
+    let has_unit_in_head = unique[..max_count].iter().any(is_unit_floor_plan);
+    let fallback_unit = (!has_unit_in_head)
+        .then(|| unique.iter().skip(max_count).find(|p| is_unit_floor_plan(p)).cloned())
+        .flatten();
+    unique.truncate(max_count);
+    if let Some(unit_plan) = fallback_unit {
+        unique.pop();
+        unique.push(unit_plan);
+    }
     unique
 }
 
-/// Prepare one specific [`PlanSettings`] on `hw` for `problem`.
-///
-/// # Errors
-///
-/// Returns the `Decline` of the failing cut or stage Routine.
-pub fn prepare_configured<E: Clone + PartialEq + core::fmt::Debug>(
-    hw: &Hardware,
-    problem: &ProblemComposition<E>,
-    settings: &PlanSettings,
-) -> Result<PreparedPlan<E>, Decline> {
-    let rewritten = rewrite(problem);
-    let cuts = legal_cuts(&rewritten.composition);
-    let cut = cuts
-        .get(usize::from(settings.cut_index))
-        .ok_or(Decline::Unserved {
-            why: "requested fusion cut index is outside legal cuts for this composition",
-        })?;
-    if cut.launches.len() != settings.launches.len() {
-        return Err(Decline::Unserved {
-            why: "configured launch count does not match the chosen fusion cut",
-        });
-    }
-    let mut launches = Vec::with_capacity(cut.launches.len());
-    let mut workspace = cut.workspace;
-    for (stage, launch_settings) in cut.launches.iter().zip(&settings.launches) {
-        let prepared = prepare_stage_with(hw, stage, launch_settings)?;
-        workspace = workspace.max(prepared.workspace);
-        launches.push(prepared);
-    }
-    Ok(PreparedPlan {
-        settings: settings.clone(),
-        launches,
-        workspace,
-        demand: problem.demand(),
-    })
-}
-
-/// Prepare a single stage subgraph using one specific [`RoutineSettings`].
-pub fn prepare_stage_with<E: Clone + PartialEq + core::fmt::Debug>(
-    hw: &Hardware,
-    stage: &ProblemComposition<E>,
-    settings: &RoutineSettings,
-) -> Result<PreparedLaunch<E>, Decline> {
-    match settings {
-        RoutineSettings::Unit(s) => UnitRoutine::prepare_launch(hw, stage, s),
-        RoutineSettings::Plane(s) => PlaneRoutine::prepare_launch(hw, stage, s),
-        RoutineSettings::Cube(s) => CubeRoutine::prepare_launch(hw, stage, s),
-        RoutineSettings::Hypercube(s) => HypercubeRoutine::prepare_launch(hw, stage, s),
-    }
-}
-
-fn plan_stage<E: Clone + PartialEq + core::fmt::Debug>(
-    hw: &Hardware,
-    stage: &ProblemComposition<E>,
-    catalog: &MicrokernelCatalog,
-) -> Vec<PreparedLaunch<E>> {
-    let roles = stage.dimension_roles();
-    let has_reduced = roles.iter().any(|(_, r)| *r == DimensionRole::Reduced);
-    let has_contract = stage
-        .nodes
+fn is_unit_floor_plan<E>(plan: &PreparedPlan<E>) -> bool {
+    plan.launches
         .iter()
-        .any(|n| matches!(n, ProblemNode::Contract { .. }));
-    let has_reused_intermediate = stage.nodes.len() > 1;
-    let mut out = Vec::new();
-
-    // 1. UnitRoutine (universal floor — always attempted)
-    if let Some(microkernels) = pick_microkernels(stage, Scope::Unit, catalog, false) {
-        for settings in UnitRoutine::settings_for(hw, &roles, microkernels) {
-            if let Ok(prepared) = UnitRoutine::prepare_launch(hw, stage, &settings) {
-                out.push(prepared);
-            }
-        }
-    }
-
-    // 2. PlaneRoutine
-    for prefer_fragment in [false, true] {
-        if prefer_fragment && !has_contract {
-            continue;
-        }
-        if let Some(microkernels) = pick_microkernels(stage, Scope::Plane, catalog, prefer_fragment)
-        {
-            for settings in PlaneRoutine::settings_for(
-                hw,
-                &roles,
-                microkernels,
-                has_reused_intermediate,
-            ) {
-                if let Ok(prepared) = PlaneRoutine::prepare_launch(hw, stage, &settings) {
-                    out.push(prepared);
-                }
-            }
-        }
-    }
-
-    // 3. CubeRoutine (multi-plane cubes for coalesced memory maps, reductions, and staged contractions)
-    if let Some(microkernels) = pick_microkernels(stage, Scope::Cube, catalog, has_contract) {
-        for settings in CubeRoutine::settings_for(
-            hw,
-            &roles,
-            microkernels,
-            has_contract,
-            has_reused_intermediate,
-        ) {
-            if let Ok(prepared) = CubeRoutine::prepare_launch(hw, stage, &settings) {
-                out.push(prepared);
-            }
-        }
-    }
-
-    // 4. HypercubeRoutine (only when the stage has a reduced dim to split across cubes)
-    if has_reduced
-        && let Some(microkernels) =
-            pick_microkernels(stage, Scope::Hypercube, catalog, has_contract)
-    {
-        for settings in HypercubeRoutine::settings_for(
-            hw,
-            &roles,
-            microkernels,
-            has_contract,
-            has_reused_intermediate,
-        ) {
-            if let Ok(prepared) = HypercubeRoutine::prepare_launch(hw, stage, &settings) {
-                out.push(prepared);
-            }
-        }
-    }
-
-    out
+        .all(|launch| matches!(launch.blueprint, LaunchBlueprint::Unit(_)))
 }
 
-fn pick_microkernels<E>(
-    stage: &ProblemComposition<E>,
-    enclosing_scope: Scope,
-    catalog: &MicrokernelCatalog,
-    prefer_fragment: bool,
-) -> Option<Vec<NodeMicrokernelSetting>> {
-    let mut chosen = Vec::with_capacity(stage.nodes.len());
-    for node in &stage.nodes {
-        let matches = catalog.matching(node.elementary(), enclosing_scope);
-        if matches.is_empty() {
-            return None;
-        }
-        let picked = match node.elementary() {
-            ElementaryKind::Contraction => {
-                let desired = if enclosing_scope == Scope::Unit {
-                    ContractMicrokernelKind::UnitRegisters
-                } else if prefer_fragment {
-                    ContractMicrokernelKind::PlaneFragment
-                } else {
-                    ContractMicrokernelKind::PlaneShuffle
-                };
-                matches
-                    .iter()
-                    .find(|e| e.setting == NodeMicrokernelSetting::Contract(desired))
-                    .unwrap_or(&matches[0])
-                    .setting
-            }
-            _ => matches.last().expect("non-empty matches").setting,
-        };
-        chosen.push(picked);
-    }
-    Some(chosen)
-}
+#[cfg(test)]
+mod tests {
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::{Dimension, Semiring, Space};
+    use cubek_std::devices;
 
-fn combine_stages<T: Clone>(
-    lists: &[Vec<T>],
-    depth: usize,
-    current: &mut Vec<T>,
-    emit: &mut impl FnMut(&[T]),
-) {
-    if depth == lists.len() {
-        emit(current);
-        return;
-    }
-    for item in &lists[depth] {
-        current.push(item.clone());
-        combine_stages(lists, depth + 1, current, emit);
-        current.pop();
+    use super::*;
+
+    #[test]
+    fn planner_ranks_plane_or_cube_ahead_of_unit_and_preserves_unit_floor() {
+        let m = Dimension(0);
+        let n = Dimension(1);
+        let k = Dimension(2);
+        let f32_ty = ElemType::Float(FloatKind::F32);
+        let mut b = ProblemComposition::<()>::builder(Space::new(&[(m, 64), (n, 64), (k, 32)]));
+        let a = b.input(&[m, k], f32_ty);
+        let w = b.input(&[k, n], f32_ty);
+        let out = b.contract(Semiring::SumProd, &[k], a, w, &[m, n], f32_ty);
+        b.output(out);
+        let comp = b.build().expect("valid");
+
+        for hw in [devices::h100(), devices::m2_pro()] {
+            let plans = Planner::plan_candidates(&hw, &comp, None).expect("plans");
+            assert!(
+                !matches!(plans[0].launches[0].blueprint, LaunchBlueprint::Unit(_)),
+                "top candidate on GPU hardware should use Plane or Cube, not 1-unit floor"
+            );
+            assert!(
+                plans.iter().any(is_unit_floor_plan),
+                "guaranteed UnitRoutine floor must never be evicted"
+            );
+        }
+
+        let featureless = devices::lacking_every_feature(devices::h100());
+        let floor = Planner::plan_candidates(&featureless, &comp, None).expect("floor");
+        assert!(is_unit_floor_plan(&floor[0]));
     }
 }

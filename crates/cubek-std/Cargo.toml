@@ -37,6 +37,7 @@ cubecl = { workspace = true, features = ["tile"] }
 cubecl-common = { workspace = true }
 cubecl-environment = { workspace = true }
 cubecl-ir = { workspace = true, features = ["amd", "nvidia"] }
+half = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 

@@ -5,9 +5,9 @@ use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Space};
-use cubek_compose::{ComposedOp, GraphInputs, ProblemComposition, Strategy, ValueSpec};
+use cubek_compose::{ComposedOp, GraphInputs, ProblemComposition, Strategy};
 use cubek_std::Hardware;
-use cubek_std::expr::{BinaryOp, ExprId, ExprInput, ExprNode, ExprTree, ReductionAlgebra, UnaryOp};
+use cubek_std::expr::{ExprTree, ReductionAlgebra};
 use cubek_std::tensor::PlainTensor;
 
 /// Row dimension `M`.
@@ -30,25 +30,15 @@ impl SymmetricRowQuantizeProblem {
     /// Build a 3-node [`ProblemComposition`] returning `(quantized[M, K], scale[M])`.
     pub fn composition(&self) -> ProblemComposition {
         let f32_ty = ElemType::Float(FloatKind::F32);
-        let space = Space::new(&[(M, self.rows), (K, self.cols)]);
-        let mut comp = ProblemComposition::new(space);
-        let x = comp.add_input(ValueSpec::input(vec![M, K], self.in_elem));
+        let mut g = ProblemComposition::builder(Space::new(&[(M, self.rows), (K, self.cols)]));
+        let x = g.input(&[M, K], self.in_elem);
 
-        let amax = comp.reduce(ReductionAlgebra::MaxAbs, vec![K], x, f32_ty);
-        let scale = comp.map(
-            vec![amax],
-            scale_from_amax_expr(self.q_max),
-            ValueSpec::intermediate(vec![M], f32_ty),
-        );
-        let quant = comp.map(
-            vec![x, scale],
-            quantize_clamp_expr(self.q_max),
-            ValueSpec::intermediate(vec![M, K], self.out_elem),
-        );
+        let amax = g.reduce(ReductionAlgebra::MaxAbs, &[K], x, f32_ty);
+        let scale = g.map(&[amax], scale_from_amax_expr(self.q_max), &[M], f32_ty);
+        let quant = g.map(&[x, scale], quantize_clamp_expr(self.q_max), &[M, K], self.out_elem);
 
-        comp.mark_output(quant);
-        comp.mark_output(scale);
-        comp
+        g.outputs(&[quant, scale]);
+        g.build().expect("valid symmetric row quantize composition")
     }
 
     /// Execute dynamic symmetric per-row quantization on `client`.
@@ -68,12 +58,11 @@ impl SymmetricRowQuantizeProblem {
         let op = ComposedOp::<()>::new(self.composition()).map_err(|_| Decline::Unserved {
             why: "invalid symmetric row quantize composition",
         })?;
-        // ValueId order: `scale` was created before `quant`, so outputs are `[scale, quant]`.
         op.launch(
             client,
             &hw,
             strategy,
-            &GraphInputs::new(vec![input], vec![scale_out, quant_out]),
+            &GraphInputs::new(vec![input], vec![quant_out, scale_out]),
         )
     }
 }
@@ -91,17 +80,12 @@ impl SymmetricRowDequantizeProblem {
     /// Build a 1-node [`ProblemComposition`] dequantizing `q[M, K]` by `scale[M]`.
     pub fn composition(&self) -> ProblemComposition {
         let f32_ty = ElemType::Float(FloatKind::F32);
-        let space = Space::new(&[(M, self.rows), (K, self.cols)]);
-        let mut comp = ProblemComposition::new(space);
-        let q = comp.add_input(ValueSpec::input(vec![M, K], self.in_elem));
-        let scale = comp.add_input(ValueSpec::input(vec![M], f32_ty));
-        let out = comp.map(
-            vec![q, scale],
-            ExprTree::mul(),
-            ValueSpec::intermediate(vec![M, K], self.out_elem),
-        );
-        comp.mark_output(out);
-        comp
+        let mut g = ProblemComposition::builder(Space::new(&[(M, self.rows), (K, self.cols)]));
+        let q = g.input(&[M, K], self.in_elem);
+        let scale = g.input(&[M], f32_ty);
+        let out = g.map(&[q, scale], ExprTree::mul(), &[M, K], self.out_elem);
+        g.output(out);
+        g.build().expect("valid symmetric row dequantize composition")
     }
 
     /// Execute symmetric per-row dequantization on `client`.
@@ -131,55 +115,26 @@ impl SymmetricRowDequantizeProblem {
 }
 
 fn scale_from_amax_expr(q_max: f32) -> ExprTree {
-    ExprTree {
-        nodes: vec![
-            ExprNode::Input(ExprInput(0)),
-            ExprNode::ConstantBits((1.0f32 / q_max).to_bits()),
-            ExprNode::Binary {
-                op: BinaryOp::Mul,
-                lhs: ExprId(0),
-                rhs: ExprId(1),
-            },
-            ExprNode::ConstantBits(1e-12f32.to_bits()),
-            ExprNode::Binary {
-                op: BinaryOp::Max,
-                lhs: ExprId(2),
-                rhs: ExprId(3),
-            },
-        ],
-        root: ExprId(4),
-    }
+    let mut e = ExprTree::builder();
+    let amax = e.input(0);
+    let inv_qmax = e.constant(1.0 / q_max);
+    let eps = e.constant(1e-12);
+    let scaled = e.mul(amax, inv_qmax);
+    let out = e.max(scaled, eps);
+    e.finish(out)
 }
 
 fn quantize_clamp_expr(q_max: f32) -> ExprTree {
-    ExprTree {
-        nodes: vec![
-            ExprNode::Input(ExprInput(0)),                  // 0: x
-            ExprNode::Input(ExprInput(1)),                  // 1: scale
-            ExprNode::Binary {
-                op: BinaryOp::Div,
-                lhs: ExprId(0),
-                rhs: ExprId(1),
-            },                                              // 2: x / scale
-            ExprNode::Unary {
-                op: UnaryOp::Round,
-                operand: ExprId(2),
-            },                                              // 3: round(x / scale)
-            ExprNode::ConstantBits((-q_max).to_bits()),     // 4: -q_max
-            ExprNode::ConstantBits(q_max.to_bits()),        // 5: q_max
-            ExprNode::Binary {
-                op: BinaryOp::Max,
-                lhs: ExprId(3),
-                rhs: ExprId(4),
-            },                                              // 6: max(r, -q_max)
-            ExprNode::Binary {
-                op: BinaryOp::Min,
-                lhs: ExprId(6),
-                rhs: ExprId(5),
-            },                                              // 7: clamp
-        ],
-        root: ExprId(7),
-    }
+    let mut e = ExprTree::builder();
+    let x = e.input(0);
+    let scale = e.input(1);
+    let lo = e.constant(-q_max);
+    let hi = e.constant(q_max);
+    let q = e.div(x, scale);
+    let r = e.round(q);
+    let clamped_lo = e.max(r, lo);
+    let out = e.min(clamped_lo, hi);
+    e.finish(out)
 }
 
 #[cfg(test)]
