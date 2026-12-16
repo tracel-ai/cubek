@@ -1,17 +1,11 @@
 [package]
-authors = ["nathanielsimard <nathaniel.simard.42@gmail.com>"]
-categories = ["science", "mathematics", "algorithms"]
-description = "CubeK: Random Number Generation"
-edition.workspace = true
-keywords = []
-license.workspace = true
 name = "cubek-random"
-readme.workspace = true
-repository = "https://github.com/tracel-ai/cubek/tree/main/crates/cubek-random"
 version.workspace = true
-
-[lints]
-workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "README.md"
+description = "Random number generation expressed over cubek-compose with a DomainTransform MicrokernelSet"
+repository = "https://github.com/tracel-ai/cubek/tree/main/crates/cubek-random"
 
 [features]
 default = ["std", "cubecl/default"]
@@ -20,24 +14,17 @@ std = ["cubecl/std"]
 heavy = []
 extended = ["heavy"]
 full = ["extended", "benchmarks"]
-
-# Enables `pub mod benchmarks`: catalogue of random benchmark problems,
-# strategies, and the bench harness.
-benchmarks = ["dep:cubek-test-utils", "cubecl/test-runtime"]
+benchmarks = ["cubecl/test-runtime"]
 
 [dependencies]
-cubek-microkernel = { workspace = true, features = ["random"] }
+cubek-compose = { workspace = true }
 cubek-std = { workspace = true }
-cubek-test-utils = { workspace = true, optional = true }
-
 cubecl = { workspace = true, features = ["tile"] }
-cubecl-common = { workspace = true }
 cubecl-environment = { workspace = true }
-
-num-traits = { workspace = true }
 rand = { workspace = true }
-serde = { workspace = true }
-half = { workspace = true }
 
 [dev-dependencies]
 cubecl = { workspace = true, features = ["test-runtime"] }
+
+[lints]
+workspace = true

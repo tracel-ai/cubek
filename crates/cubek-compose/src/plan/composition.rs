@@ -63,6 +63,88 @@ pub enum MicrokernelCall<E = ()> {
     },
 }
 
+impl<E> MicrokernelCall<E> {
+    /// Convert any non-`Extension` call into a standard `MicrokernelCall<()>` so custom
+    /// [`MicrokernelSet`](crate::expand::MicrokernelSet) implementations can delegate standard
+    /// elementary calls to [`StandardMicrokernelSet`](crate::expand::StandardMicrokernelSet).
+    pub fn into_standard(self) -> Option<MicrokernelCall<()>> {
+        match self {
+            Self::Contract {
+                variant,
+                semiring,
+                dims,
+                lhs,
+                rhs,
+                out,
+            } => Some(MicrokernelCall::Contract {
+                variant,
+                semiring,
+                dims,
+                lhs,
+                rhs,
+                out,
+            }),
+            Self::Map {
+                scope,
+                inputs,
+                expr,
+                out,
+            } => Some(MicrokernelCall::Map {
+                scope,
+                inputs,
+                expr,
+                out,
+            }),
+            Self::Reduce {
+                scope,
+                algebra,
+                dims,
+                input,
+                auxiliary,
+                out,
+            } => Some(MicrokernelCall::Reduce {
+                scope,
+                algebra,
+                dims,
+                input,
+                auxiliary,
+                out,
+            }),
+            Self::Scan {
+                scope,
+                algebra,
+                dim,
+                inclusive,
+                input,
+                out,
+            } => Some(MicrokernelCall::Scan {
+                scope,
+                algebra,
+                dim,
+                inclusive,
+                input,
+                out,
+            }),
+            Self::Scatter {
+                scope,
+                algebra,
+                index,
+                index_inputs,
+                input,
+                out,
+            } => Some(MicrokernelCall::Scatter {
+                scope,
+                algebra,
+                index,
+                index_inputs,
+                input,
+                out,
+            }),
+            Self::Extension { .. } => None,
+        }
+    }
+}
+
 /// Concrete contraction microkernel algorithm in `cubek-microkernel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContractMicrokernelKind {

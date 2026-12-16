@@ -1,22 +1,12 @@
-//! Tensors filled with random draws: [`random_uniform`], [`random_normal`] and
-//! [`random_bernoulli`], each off the seed it is handed, which [`next_seed`] reserves.
-//!
-//! Each launches through [`kernels::RandomTensor`], an output and its problem, on a routine of
-//! [`kernels::RandomRoutine`]: [`kernels::UnitRandomRoutine`] or [`kernels::PlaneRandomRoutine`],
-//! as [`kernels::RandomStrategy`] picks.
+//! Random tensor draws (`random_uniform`, `random_normal`, `random_bernoulli`) implemented as a
+//! `DomainTransform` [`MicrokernelSet`](cubek_compose::MicrokernelSet) over `cubek-compose`.
 
-mod base;
-mod bernoulli;
-pub mod kernels;
-mod normal;
+mod launch;
+mod microkernel;
+mod problem;
 mod tests_utils;
-mod uniform;
 
-pub use base::{next_seed, seed};
-pub use bernoulli::*;
-pub use normal::*;
+pub use launch::{next_seed, random_bernoulli, random_normal, random_uniform, seed};
+pub use microkernel::RandomMicrokernelSet;
+pub use problem::{RandomProblem, RandomTransform, VALUES};
 pub use tests_utils::*;
-pub use uniform::*;
-
-#[cfg(feature = "benchmarks")]
-pub mod eval;

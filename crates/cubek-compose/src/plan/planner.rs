@@ -175,6 +175,34 @@ impl MicrokernelCatalog {
                 },
                 setting: NodeMicrokernelSetting::Scatter,
             },
+            // DomainTransform extensions (Unit, Plane, Cube — dispatched by custom MicrokernelSet)
+            CatalogEntry {
+                contract: MicrokernelContract {
+                    elementary: ElementaryKind::DomainTransform,
+                    scope: Scope::Unit,
+                    input_residency: Residency::Any,
+                    output_residency: Residency::Any,
+                },
+                setting: NodeMicrokernelSetting::Extension,
+            },
+            CatalogEntry {
+                contract: MicrokernelContract {
+                    elementary: ElementaryKind::DomainTransform,
+                    scope: Scope::Plane,
+                    input_residency: Residency::Any,
+                    output_residency: Residency::Any,
+                },
+                setting: NodeMicrokernelSetting::Extension,
+            },
+            CatalogEntry {
+                contract: MicrokernelContract {
+                    elementary: ElementaryKind::DomainTransform,
+                    scope: Scope::Cube,
+                    input_residency: Residency::Any,
+                    output_residency: Residency::Any,
+                },
+                setting: NodeMicrokernelSetting::Extension,
+            },
         ];
         Self { entries }
     }
