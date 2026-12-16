@@ -11,7 +11,6 @@ use cubecl::{
             layout::linear::{LinearView, LinearViewMut, linear_view},
         },
     },
-    tensor_vector_size_parallel,
 };
 
 use crate::scale::inner_level;
@@ -388,14 +387,15 @@ fn quantize_native(
     let output_dtype = ElemType::from_quant_value(scheme.value);
 
     let candidates = client.io_optimized_vector_sizes(input_dtype.size().max(output_dtype.size()));
-    let vector_size = tensor_vector_size_parallel(
-        candidates.filter(|&width| crate::utils::fits_scale_blocks(scheme, width)),
+    let vector_size = crate::native_vector_size(
+        candidates,
+        scheme,
         &input.shape,
         &input.strides,
-        input.shape.len() - 1,
+        &output.strides,
     );
 
-    let working_units = num_elems / vector_size as usize;
+    let working_units = num_elems / vector_size;
     let cube_dim = CubeDim::new(client, working_units);
     let cube_count = calculate_cube_count_elemwise(client, working_units, cube_dim);
     let (range_min, range_max) = scheme.value.range();

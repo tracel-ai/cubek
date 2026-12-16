@@ -8,7 +8,7 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
-use cubek_quant::scheme::QuantScheme;
+use cubek_quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, Written};
 
 use super::harness::{dequantize, f32_tensor, quantize, scale_shape};
@@ -138,4 +138,22 @@ impl ScopeChecker for Quantized {
     fn tolerance(&self, trip: &RoundTrip) -> f32 {
         trip.tolerance
     }
+}
+
+#[test]
+fn native_vectors_use_distinct_scales_for_adjacent_blocks() {
+    // The second block clips at 127 if both kernels incorrectly use the first scale.
+    let input = [1.0, 2.0, 200.0, 202.0].repeat(3);
+    Quantized.check([RoundTrip {
+        scheme: QuantScheme::new(QuantValue::Q8S, QuantStore::Native)
+            .with_levels([BlockScale::per_block([2], ScaleDtype::F32)]),
+        shape: shape![3, 4],
+        expected: input.clone(),
+        input,
+        scales: [1.0, 2.0].repeat(3),
+        global: None,
+        out: f32::elem_type_native(),
+        tolerance: 0.0,
+        needs: Needs::Byte,
+    }]);
 }
