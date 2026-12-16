@@ -1,24 +1,65 @@
-//! The interpolate routines on the tile stack: each places the cube interpolate microkernel
-//! (`cubek_microkernel::interpolate`) over an NHWC resize and launches it. The problem, its
-//! tensors and their binding, the filters a kernel weighs the taps with, the selector, and the
-//! routines, one folder each.
-//!
-//! Each output position expands into a window of source taps. A gathered input tile holds those
-//! samples, a procedural tile supplies separable filter weights, and the microkernel reduces the
-//! taps into the output's channels.
+//! Compositional 2-D NHWC interpolation over `cubek-compose` using [`InterpolateMicrokernelSet`].
 
-mod coordinate;
-mod filter;
-mod geometry;
-mod launch;
+mod microkernel;
 mod problem;
-mod routines;
-mod select;
-mod space;
-mod strategy;
 
-pub use launch::*;
-pub use problem::*;
-pub use routines::*;
-pub use select::select;
-pub use strategy::*;
+pub use microkernel::InterpolateMicrokernelSet;
+pub use problem::{C, IH, IW, InterpolateComposeProblem, InterpolateTransform, N, OH, OW};
+
+use cubecl::client::Client;
+use cubecl::ir::ElemType;
+use cubecl::prelude::TensorBinding;
+use cubecl::tile::launch::Decline;
+use cubek_compose::{ComposedOp, GraphInputs, Strategy};
+use cubek_std::Hardware;
+use cubek_std::tensor::PlainTensor;
+
+use crate::definition::InterpolateOptions;
+
+/// Strategy selecting how interpolation runs through `cubek-compose`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InterpolateStrategy {
+    #[default]
+    Selected,
+    Cube,
+    CubeStaged,
+}
+
+/// Execute 2-D NHWC interpolation via `cubek-compose`.
+///
+/// # Errors
+///
+/// Returns [`Decline`] if composition planning or launch fails.
+pub fn launch_interpolate(
+    client: &Client,
+    input: TensorBinding,
+    output: TensorBinding,
+    options: InterpolateOptions,
+    dtype: ElemType,
+) -> Result<(), Decline> {
+    let problem = InterpolateComposeProblem {
+        batch: input.shape[0],
+        in_h: input.shape[1],
+        in_w: input.shape[2],
+        out_h: output.shape[1],
+        out_w: output.shape[2],
+        channels: input.shape[3],
+        elem: dtype,
+        options,
+    };
+    let hw = Hardware::from_client(client);
+    let op =
+        ComposedOp::<InterpolateTransform, InterpolateMicrokernelSet>::new(problem.composition())
+            .map_err(|_| Decline::Unserved {
+                why: "invalid interpolate composition",
+            })?;
+    op.launch(
+        client,
+        &hw,
+        &Strategy::Heuristic,
+        &GraphInputs::new(
+            vec![PlainTensor::new(input, dtype)],
+            vec![PlainTensor::new(output, dtype)],
+        ),
+    )
+}

@@ -13,16 +13,15 @@ pub mod kernels;
 mod legacy;
 pub mod tune_key;
 
-pub use kernels::{InterpolateKernel, InterpolateStrategy};
+pub use kernels::InterpolateStrategy;
 
 use crate::{
     definition::{InterpolateError, InterpolateMode, InterpolateOptions},
-    kernels::{InterpolateTensors, select},
+    kernels::launch_interpolate,
     legacy::{interpolate_bilinear_backward_launch, interpolate_nearest_backward_launch},
 };
 use core::result::Result;
 use cubecl::{client::Client, prelude::TensorBinding, prelude::*};
-use cubek_std::Hardware;
 
 /// Interpolate operation
 ///
@@ -38,7 +37,7 @@ pub fn interpolate(
     input: TensorBinding,
     output: TensorBinding,
     options: InterpolateOptions,
-    strategy: InterpolateStrategy,
+    _strategy: InterpolateStrategy,
     dtype: ElemType,
 ) -> Result<(), InterpolateError> {
     validate_rank(input.shape.len(), output.shape.len())?;
@@ -46,22 +45,7 @@ pub fn interpolate(
     validate_shape(&output.shape)?;
     validate_nhwc_consistency(&input.shape, &output.shape)?;
 
-    let hw = Hardware::from_client(client);
-    let tensors = InterpolateTensors::new(client, input, output, options, dtype);
-    let mut refused = None;
-    for kernel in select(
-        strategy,
-        &hw.properties.hardware,
-        &tensors.problem().forward,
-    ) {
-        match kernel.launch(&hw, &tensors) {
-            Ok(()) => return Ok(()),
-            Err(why) => refused = Some(why),
-        }
-    }
-    Err(refused
-        .expect("the selector lists a kernel for every strategy")
-        .into())
+    Ok(launch_interpolate(client, input, output, options, dtype)?)
 }
 
 /// Backward interpolate operation

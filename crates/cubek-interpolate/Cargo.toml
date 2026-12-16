@@ -1,7 +1,7 @@
 [package]
 authors = ["samuelbelanger <samuel.belanger.11@ulaval.ca>"]
 categories = ["science", "mathematics", "algorithms"]
-description = "CubeK: Interpolation"
+description = "CubeK: Interpolate"
 edition.workspace = true
 keywords = []
 license.workspace = true
@@ -22,13 +22,10 @@ extended = ["heavy"]
 full = ["extended", "benchmarks"]
 
 cpu-reference = ["dep:cubek-test-utils"]
-# Enables `pub mod benchmarks` — catalogue of interpolate benchmark problems
-# and the bench harness. The seeded `InterpolateCorrectness` impl inside
-# that module is additionally gated on `cpu-reference`.
 benchmarks = ["cpu-reference", "cubecl/test-runtime"]
 
 [dependencies]
-cubek-microkernel = { workspace = true, features = ["interpolate"] }
+cubek-compose = { workspace = true }
 cubek-std = { workspace = true }
 cubek-test-utils = { workspace = true, optional = true }
 
@@ -42,5 +39,4 @@ serde = { workspace = true }
 [dev-dependencies]
 cubek-interpolate = { path = ".", features = ["cpu-reference"] }
 cubek-test-utils = { workspace = true }
-
 cubecl = { workspace = true, features = ["test-runtime"] }
