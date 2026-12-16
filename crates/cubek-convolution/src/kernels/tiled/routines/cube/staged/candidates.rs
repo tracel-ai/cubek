@@ -19,15 +19,16 @@ const BASE_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(2, 2);
 const NARROW_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(1, 2);
 const ONE_PLANE: MatmulPlaneLayout = MatmulPlaneLayout::new(1, 1);
 
-/// Planes down the rows of a tall flattened setting.
+/// Planes down the rows of a tall setting.
 const TALL_PLANE_COUNT: usize = 4;
 
-/// The planes a flattened setting holds besides the base's: four down the rows by two and by four
-/// along the columns. Flattening the batch into the rows gives a small map enough rows for cubes
-/// this tall.
-const FLATTENED_PLANES: [MatmulPlaneLayout; 2] = [
+/// The planes a setting holds besides the base's: four down the rows by two and by four along the
+/// columns. A small map has the rows for cubes this tall once the batch is flattened into them.
+const TALL_PLANES: [MatmulPlaneLayout; 4] = [
     MatmulPlaneLayout::new(TALL_PLANE_COUNT, BASE_PLANES.along_n.get()),
     MatmulPlaneLayout::new(TALL_PLANE_COUNT, TALL_PLANE_COUNT),
+    MatmulPlaneLayout::new(8, BASE_PLANES.along_n.get()),
+    MatmulPlaneLayout::new(8, TALL_PLANE_COUNT),
 ];
 
 /// The counts of row fragments tried besides the base's.
@@ -39,7 +40,7 @@ const FEWEST_ROW_FRAGMENT_COUNT: usize = 1;
 
 /// The settings worth measuring on a device: a base setting and, around it, each setting moved off
 /// it one at a time (the rows' fragments crossed with the ring, which share one budget; the
-/// planes; a plane's fragments grown to the register budget down the rows; planes across the
+/// planes, narrower and taller; a plane's fragments grown to the register budget down the rows; planes across the
 /// output rows over the instruction of fewest rows; the batch and the output positions flattened
 /// into the rows, on the base's planes, on taller grids of them and in the shortest boxes, the
 /// rows of those boxes' stages in order too).
@@ -134,7 +135,7 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
     /// The settings around `base`, an instruction of `shape`, the base first: fragments along the
     /// rows crossed with the ring up to the base's count, the planes cut, a plane grown to the
     /// register budget down the rows with its planes across the columns, the batch and the output
-    /// positions flattened on the base's planes, on [`FLATTENED_PLANES`] and with the fewest row
+    /// positions flattened on the base's planes, on [`TALL_PLANES`] and with the fewest row
     /// fragments, the last one with the rows of its stages in order too, and, where `across`, one
     /// instruction a plane with the planes spent across the output rows.
     fn around(
@@ -171,10 +172,10 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
                 around.push(with_rows(rows).double_ring());
             }
         }
-        for planes in [NARROW_PLANES, ONE_PLANE] {
+        for planes in [NARROW_PLANES, ONE_PLANE].into_iter().chain(TALL_PLANES) {
             around.push(with(fragments, planes));
         }
-        for planes in [planes].into_iter().chain(FLATTENED_PLANES) {
+        for planes in [planes].into_iter().chain(TALL_PLANES) {
             around.push(with(fragments, planes).flattened());
         }
         let shortest = with_rows(FEWEST_ROW_FRAGMENT_COUNT).flattened();
@@ -366,7 +367,7 @@ mod tests {
     #[test]
     fn the_list_stays_short() {
         let len = list(&nvidia()).len();
-        assert!((15..=31).contains(&len), "{len} settings");
+        assert!((15..=43).contains(&len), "{len} settings");
     }
 
     /// Each instruction's base is also listed with the output positions flattened into its rows.
