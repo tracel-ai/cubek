@@ -102,7 +102,7 @@ impl MatmulAdmitter {
         dimensions: [Dimension; 2],
         k: usize,
     ) -> Result<PlainTensor, Decline> {
-        if !MatmulInputs::supports_float(tensor.elem()) {
+        if !MatmulInputs::PACKED_FLOAT_ELEMENTS.contains(&tensor.elem()) {
             return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
         }
         if !tensor.runs_on(client) {
@@ -163,7 +163,7 @@ impl MatmulAdmitter {
         if half.is_tiled()
             || !half.is_nonoverlapping()
             || half.shape().as_slice() != [rows, columns]
-            || !MatmulInputs::SUPPORTED_ELEMENTS.contains(&half.elem())
+            || !MatmulInputs::supports_packed_output(half.elem())
         {
             return Err(MATMUL_REGION_OUTPUT_MISSHAPEN);
         }
@@ -341,7 +341,10 @@ fn region_inputs(
 }
 
 fn packed_output(lhs: &StoredTensor, rhs: &StoredTensor) -> ElemType {
-    MatmulInputs::plain_element(lhs, rhs).unwrap_or(MatmulRoutineProblem::PACKED)
+    [lhs, rhs]
+        .into_iter()
+        .find(|input| input.read() == StoredRead::Float)
+        .map_or(MatmulRoutineProblem::PACKED, |input| input.values().elem())
 }
 
 fn stored_inputs(
@@ -411,7 +414,7 @@ fn sink_packed(
     elem: Option<ElemType>,
 ) -> Result<MatmulTensors<MatmulSinkOutput>, Decline> {
     let elem = elem.unwrap_or_else(|| packed_output(&lhs, &rhs));
-    if !MatmulInputs::supports_float(elem) {
+    if !MatmulInputs::PACKED_FLOAT_ELEMENTS.contains(&elem) {
         return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
     }
     if rhs.packing().is_none() && lhs.packing().is_none() {
@@ -685,7 +688,7 @@ fn packed(
     rhs: StoredTensor,
     out: ElemType,
 ) -> Result<MatmulTensors, Decline> {
-    if !MatmulInputs::SUPPORTED_ELEMENTS.contains(&out) {
+    if !MatmulInputs::supports_packed_output(out) {
         return Err(MATMUL_OUTPUT_UNREAD);
     }
     let (lhs, rhs, shape) = beside_packed_inputs(client, lhs, rhs)?;
@@ -715,7 +718,7 @@ fn packed_into(
     // Check tiled and non-overlapping before restriding lone axes or copying inputs.
     if out.is_tiled()
         || !out.is_nonoverlapping()
-        || !MatmulInputs::SUPPORTED_ELEMENTS.contains(&out.elem())
+        || !MatmulInputs::supports_packed_output(out.elem())
     {
         return Err(MATMUL_OUTPUT_UNREAD);
     }
@@ -960,32 +963,23 @@ mod tests {
     }
 
     fn supported_float_override(client: &Client) -> Option<ElemType> {
-        [F64, F16, BF16]
+        [F16, BF16]
             .into_iter()
             .find(|&elem| PlainTensor::elem_runs_on(client, elem))
     }
 
-    fn unsupported_float(client: &Client) -> Option<ElemType> {
-        MatmulInputs::SUPPORTED_ELEMENTS
-            .into_iter()
-            .filter(ElemType::is_float)
-            .find(|&elem| !PlainTensor::elem_runs_on(client, elem))
-    }
-
     #[test]
-    fn packed_lhs_with_f64_rhs_accumulates_in_f64() {
+    fn packed_product_declines_f64_output() {
         let client = client();
-        if !PlainTensor::elem_runs_on(&client, F64) {
-            return;
-        }
-        let product = MatmulAdmitter::admit_new(
+        let declined = MatmulAdmitter::admit_written_in(
             &client,
             nvfp4_operand(&client, M, 4, 64),
-            StoredTensor::plain(zeros(&client, &[64, 8], F64)),
-            MatmulRowsKind::Whole,
+            nvfp4_operand(&client, N, 16, 64),
+            F64,
         )
-        .unwrap();
-        assert_eq!(product.problem().sum(), F64);
+        .err();
+
+        assert_eq!(declined, Some(MATMUL_OUTPUT_UNREAD));
     }
 
     #[test]
@@ -1044,7 +1038,11 @@ mod tests {
     #[test]
     fn sink_written_in_declines_unsupported_device_element() {
         let client = client();
-        let Some(unsupported) = unsupported_float(&client) else {
+        let Some(unsupported) = MatmulInputs::SUPPORTED_ELEMENTS
+            .into_iter()
+            .filter(ElemType::is_float)
+            .find(|&elem| !PlainTensor::elem_runs_on(&client, elem))
+        else {
             return;
         };
         let declined = MatmulAdmitter::admit_sink_written_in(
@@ -1062,7 +1060,10 @@ mod tests {
     #[test]
     fn admit_sink_written_in_declines_unsupported_device_element_for_packed() {
         let client = client();
-        let Some(unsupported) = unsupported_float(&client) else {
+        let Some(unsupported) = MatmulInputs::PACKED_FLOAT_ELEMENTS
+            .into_iter()
+            .find(|&elem| !PlainTensor::elem_runs_on(&client, elem))
+        else {
             return;
         };
         let declined = MatmulAdmitter::admit_sink_written_in(

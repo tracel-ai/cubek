@@ -1,4 +1,4 @@
-use crate::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor, StoredRead, StoredTensor};
+use crate::kernels::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 use crate::kernels::{GroupedLhs, MATMUL_ELEMENT_UNVERIFIED, MatmulIndex, SlabRows, TableBuffer};
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
@@ -13,8 +13,14 @@ pub struct MatmulInputs {
 }
 
 impl MatmulInputs {
-    /// Input and output elements accepted by tiled matmul, subject to device support.
-    /// Packed operands decode into the floating-point subset.
+    /// Floating-point elements accepted beside packed operands and for dequantization.
+    pub const PACKED_FLOAT_ELEMENTS: [ElemType; 3] = [
+        ElemType::Float(FloatKind::F32),
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::BF16),
+    ];
+
+    /// Input and output elements accepted by plain tiled matmul, subject to device support.
     pub const SUPPORTED_ELEMENTS: [ElemType; 5] = [
         ElemType::Float(FloatKind::F64),
         ElemType::Float(FloatKind::F32),
@@ -53,18 +59,10 @@ impl MatmulInputs {
     pub fn into_parts(self) -> (PlainTensor, PlainTensor) {
         (self.lhs, self.rhs)
     }
-}
 
-impl MatmulInputs {
-    pub(crate) fn plain_element(lhs: &StoredTensor, rhs: &StoredTensor) -> Option<ElemType> {
-        [lhs, rhs]
-            .into_iter()
-            .find(|input| input.read() == StoredRead::Float)
-            .map(|input| input.values().elem())
-    }
-
-    pub(crate) fn supports_float(elem: ElemType) -> bool {
-        elem.is_float() && Self::SUPPORTED_ELEMENTS.contains(&elem)
+    /// Packed output buffers also accept `i32`, while packed sinks require a float.
+    pub(super) fn supports_packed_output(elem: ElemType) -> bool {
+        elem == ElemType::Int(IntKind::I32) || Self::PACKED_FLOAT_ELEMENTS.contains(&elem)
     }
 }
 

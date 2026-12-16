@@ -726,14 +726,11 @@ impl MatmulRoutineProblem {
         }
     }
 
-    /// Integer products accumulate in their input type. Floating-point products
-    /// accumulate in `f64` if either input is `f64`, otherwise in `f32`.
+    /// Integer and double-precision products accumulate in their own element.
+    /// Lower-precision floating-point products accumulate in f32.
     pub fn sum(&self) -> ElemType {
-        match (self.elements.lhs, self.elements.rhs) {
-            (integer @ ElemType::Int(_), _) => integer,
-            (ElemType::Float(FloatKind::F64), _) | (_, ElemType::Float(FloatKind::F64)) => {
-                ElemType::Float(FloatKind::F64)
-            }
+        match self.elements.lhs {
+            elem @ (ElemType::Int(_) | ElemType::Float(FloatKind::F64)) => elem,
             _ => ElemType::Float(FloatKind::F32),
         }
     }

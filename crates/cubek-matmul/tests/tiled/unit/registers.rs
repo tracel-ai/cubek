@@ -7,10 +7,10 @@ use cubek_matmul::kernels::{
     tensor::{PlainTensor, StoredTensor},
 };
 use cubek_std::Hardware;
-use cubek_test_utils::ScopeChecker;
+use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::matmul::{Broadcast, Declines, F16, F32, F64, Product};
-use crate::tiled::{ByRoutine, f64_client, upload};
+use crate::tiled::{ByRoutine, upload};
 
 /// The default on every shape a product takes: blocks it divides and blocks it does not, a single
 /// row or column, batches stated on both sides, broadcast from either, along two batch axes, and
@@ -147,9 +147,14 @@ fn the_default_writes_a_wider_output() {
 
 #[test]
 fn f64_product_preserves_terms_below_f32_precision() {
-    let Some(client) = f64_client() else {
+    let client = cubecl::test_device().client();
+    if !PlainTensor::elem_runs_on(&client, F64) {
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "the device cannot run f64 matmul".into(),
+        ))
+        .enforce();
         return;
-    };
+    }
     // Both terms are exactly representable in f32, but their sum is not.
     let small = 2.0_f64.powi(-30);
     let lhs = upload(&client, &[1, 3], &[1.0, small, 0.0]);
