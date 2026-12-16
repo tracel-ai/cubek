@@ -1,49 +1,31 @@
 [package]
-authors = [
-    "nathanielsimard <nathaniel.simard.42@gmail.com>",
-    "louisfd <louisfd94@gmail.com>",
-    "maxtremblay <t.maxime@pm.me>",
-]
-categories = ["science", "mathematics", "algorithms"]
-description = "CubeK: Reduce Kernels"
-edition.workspace = true
-keywords = []
-license.workspace = true
 name = "cubek-reduce"
-readme.workspace = true
-repository = "https://github.com/tracel-ai/cubek/tree/main/crates/cubek-reduce"
 version.workspace = true
-
-[lints]
-workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "README.md"
+description = "Reduction operations expressed as declarative ProblemCompositions over cubek-compose"
+repository = "https://github.com/tracel-ai/cubek/tree/main/crates/cubek-reduce"
 
 [features]
 default = ["std", "cubecl/default"]
-std = ["cubecl/std", "thiserror/std"]
+std = ["cubecl/std"]
 
 heavy = []
 extended = ["heavy"]
 full = ["extended", "benchmarks"]
 
-cpu-reference = ["dep:cubek-test-utils", "cubek-microkernel/cpu-reference"]
-# Enables `pub mod eval::benchmarks` — catalogue of reduce benchmark problems,
-# strategies, and the bench harness with CPU reference verification.
+cpu-reference = []
 benchmarks = ["cpu-reference", "cubecl/test-runtime"]
 
 [dependencies]
+cubek-compose = { workspace = true }
 cubek-std = { workspace = true }
-cubek-microkernel = { workspace = true, features = ["reduce", "zero"] }
-cubek-test-utils = { workspace = true, optional = true }
-
 cubecl = { workspace = true }
 
-serde = { workspace = true }
-half = { workspace = true }
-thiserror = { workspace = true }
-
 [dev-dependencies]
-cubek-microkernel = { workspace = true, features = ["reduce", "zero", "cpu-reference"] }
-cubek-test-utils = { workspace = true }
-
 cubecl = { workspace = true, features = ["test-runtime"] }
-cubecl-common = { workspace = true }
+half = { workspace = true }
+
+[lints]
+workspace = true

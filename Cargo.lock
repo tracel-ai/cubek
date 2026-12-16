@@ -1538,13 +1538,9 @@ name = "cubek-reduce"
 version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
- "cubecl-common",
- "cubek-microkernel",
+ "cubek-compose",
  "cubek-std",
- "cubek-test-utils",
  "half",
- "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]
