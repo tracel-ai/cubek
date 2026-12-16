@@ -23,7 +23,6 @@ redundant_field_names = "allow"
 ### Internal cubek crates ###
 # Declared here so each consumer Cargo.toml can use `workspace = true` instead of
 # repeating the path and version.
-cubek = { path = "crates/cubek", version = "0.4.0-pre.3", default-features = false }
 cubek-attention = { path = "crates/cubek-attention", version = "0.4.0-pre.3", default-features = false }
 cubek-attention-backward = { path = "crates/cubek-attention-backward", version = "0.4.0-pre.3", default-features = false }
 cubek-convolution = { path = "crates/cubek-convolution", version = "0.4.0-pre.3", default-features = false }

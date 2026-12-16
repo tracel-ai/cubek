@@ -34,18 +34,6 @@ cpu-reference = [
 path = "src/lib.rs"
 
 [dependencies]
-cubek = { workspace = true, features = [
-    "stdlib",
-    "random",
-    "reduce",
-    "matmul",
-    "convolution",
-    "attention",
-    "interpolate",
-    "pool",
-    "fft",
-    "quantization",
-] }
 cubek-attention-backward = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-convolution = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-fft = {workspace = true, default-features = true, features = ["benchmarks"] }
