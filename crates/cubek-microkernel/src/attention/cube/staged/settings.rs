@@ -22,6 +22,8 @@ pub struct CubeStagedAttentionMicrokernelSettings {
     pub planes_along_queries: NonZeroUsize,
     /// Planes along the keys of the same rows, each taking its block of every stage.
     pub planes_along_keys: NonZeroUsize,
+    /// Planes splitting the value dim of the same rows, each accumulating its slice of the output.
+    pub planes_along_values: NonZeroUsize,
     /// Stages of keys and values in flight while its planes take one, that one included, and how
     /// its planes' products load their fragments out of them. Where each stage waits and the
     /// engine that fills it are the tile's.
@@ -40,6 +42,7 @@ impl CubeStagedAttentionMicrokernelSettings {
         heads: NonZeroUsize::new(4).unwrap(),
         planes_along_queries: NonZeroUsize::new(1).unwrap(),
         planes_along_keys: NonZeroUsize::new(1).unwrap(),
+        planes_along_values: NonZeroUsize::new(1).unwrap(),
         pipelining: Pipelining::SINGLE,
         layout: StageLayout::PaddedRows,
     };
@@ -49,7 +52,11 @@ impl CubeStagedAttentionMicrokernelSettings {
     pub fn listed(self, hw: &Hardware) -> Vec<Self> {
         Self::fragments_listed(self, self.plane)
             .into_iter()
-            .filter(|settings| settings.laid_as_named(hw) && settings.held_as_named(hw))
+            .filter(|settings| {
+                settings.laid_as_named(hw)
+                    && settings.held_as_named(hw)
+                    && settings.splits_values_as_named(hw)
+            })
             .collect()
     }
 }
@@ -62,6 +69,7 @@ impl CubeStagedAttentionMicrokernelSettings {
             self.planes_along_queries,
             self.planes_along_keys,
         )
+        .with_planes_along_values(self.planes_along_values)
     }
 
     /// Why a cube declines planes that split the keys beside more than one plane along a head's
@@ -75,12 +83,20 @@ impl CubeStagedAttentionMicrokernelSettings {
     pub(crate) const SPLIT_KEYS_ON_ONE_HEAD: &str = "planes that split the keys hold one head of \
          the item's group, and run on plane fragments the device runs";
 
+    /// Why a cube declines splitting both keys and values across planes at once.
+    pub(crate) const SPLIT_KEYS_AND_VALUES: &str = "planes that split the value dim hold all keys \
+         of their rows in one plane (planes_along_keys == 1)";
+
     /// Why a cube at these settings may find no candidate: the planes that split the keys, where
     /// they cannot merge whatever the item; both causes where the item's group decides whether
     /// their heads share slots; else the plane fragments' reason.
     pub(crate) fn decline(&self) -> &'static str {
         let merges = self.planes_along_keys.get() > 1;
+        let splits_values = self.planes_along_values.get() > 1;
         let along_queries = self.planes_along_queries.get() > 1;
+        if merges && splits_values {
+            return Self::SPLIT_KEYS_AND_VALUES;
+        }
         match (
             merges,
             along_queries,
@@ -110,6 +126,13 @@ impl CubeStagedAttentionMicrokernelSettings {
     /// `A` of the manual `mma`, which a device that offers none declines.
     pub(crate) fn held_as_named(&self, hw: &Hardware) -> bool {
         self.plane.query == QueryHolder::Stage || manual_mma(hw).next().is_some()
+    }
+
+    /// Whether a plane on `hw` can split `val_dim` across planes: splitting requires keeping the
+    /// score in manual-MMA fragments (`ScoreHolder::Fragments`) so each `DV` plane owns independent
+    /// score registers without colliding in a shared `[G, Q, S]` score window.
+    pub(crate) fn splits_values_as_named(&self, hw: &Hardware) -> bool {
+        self.planes_along_values.get() == 1 || manual_mma(hw).next().is_some()
     }
 
     /// Append `item` to `listed` unless `listed` already contains an equal entry.
@@ -336,13 +359,15 @@ impl CubeStagedAttentionMicrokernelSettings {
             (1, 2, 4, Pipelining::SINGLE, StageLayout::SwizzledBlocks),
             (1, 1, 4, Pipelining::SINGLE, StageLayout::SwizzledBlocks),
         ]
-        .map(|(heads, planes_along_queries, seq_kv, pipelining, layout)| Self {
-            heads: count(heads),
-            planes_along_queries: count(planes_along_queries),
-            pipelining,
-            layout,
-            ..fragments(1, seq_kv)
-        });
+        .map(
+            |(heads, planes_along_queries, seq_kv, pipelining, layout)| Self {
+                heads: count(heads),
+                planes_along_queries: count(planes_along_queries),
+                pipelining,
+                layout,
+                ..fragments(1, seq_kv)
+            },
+        );
         let compact_held_query_pipelined = [
             (4, 2, 4, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
             (2, 4, 4, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
@@ -354,20 +379,51 @@ impl CubeStagedAttentionMicrokernelSettings {
             (2, 2, 6, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
             (4, 2, 6, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
         ]
-        .map(|(heads, planes_along_queries, seq_kv, pipelining, layout)| Self {
-            heads: count(heads),
-            planes_along_queries: count(planes_along_queries),
-            pipelining,
-            layout,
-            ..with(
-                PlaneFragmentAttentionMicrokernelSettings {
-                    seq_q: NonZeroUsize::MIN,
-                    seq_kv: count(seq_kv),
-                    ..plane
-                }
-                .querying(QueryHolder::Registers),
-            )
-        });
+        .map(
+            |(heads, planes_along_queries, seq_kv, pipelining, layout)| Self {
+                heads: count(heads),
+                planes_along_queries: count(planes_along_queries),
+                pipelining,
+                layout,
+                ..with(
+                    PlaneFragmentAttentionMicrokernelSettings {
+                        seq_q: NonZeroUsize::MIN,
+                        seq_kv: count(seq_kv),
+                        ..plane
+                    }
+                    .querying(QueryHolder::Registers),
+                )
+            },
+        );
+        // Value-dim split boxes for wide head dims (e.g. `head_dim = val_dim = 512`, where a
+        // single plane's `f32` `16 × 512` accumulator needs 256 regs/thread > 255): splitting `DV`
+        // across 2 (or 4) planes cuts each plane's output accumulator to 128 (or 64) regs/thread
+        // while sharing the staged Q, K, and V tiles within the cube.
+        let compact_split_values = [
+            (1, 2, 2, 2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (2, 1, 2, 2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 1, 2, 2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 2, 2, 2, Pipelining::DOUBLE, StageLayout::PaddedBlocks),
+            (1, 4, 2, 1, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (2, 2, 2, 1, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 2, 2, 1, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 2, 2, 1, Pipelining::TRIPLE, StageLayout::SwizzledBlocks),
+            (1, 2, 2, 4, Pipelining::SINGLE, StageLayout::SwizzledBlocks),
+            (1, 1, 2, 4, Pipelining::SINGLE, StageLayout::SwizzledBlocks),
+            (1, 2, 4, 2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 1, 4, 2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 2, 4, 1, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+        ]
+        .map(
+            |(heads, planes_along_queries, planes_along_values, seq_kv, pipelining, layout)| Self {
+                heads: count(heads),
+                planes_along_queries: count(planes_along_queries),
+                planes_along_values: count(planes_along_values),
+                pipelining,
+                layout,
+                ..fragments(1, seq_kv)
+            },
+        );
         // Compact query-in-registers boxes (4 to 8 planes per cube) for tight shared-memory
         // budgets at large head dims (e.g. `head_dim = 256` within `32 KiB`): holding Q in
         // registers eliminates Q staging so K/V stages hold 4 fragments along keys (`32` keys per
@@ -441,6 +497,7 @@ impl CubeStagedAttentionMicrokernelSettings {
             .chain(four_small_planes)
             .chain(compact_pipelined)
             .chain(compact_held_query_pipelined)
+            .chain(compact_split_values)
             .chain([held_query])
             .chain(compact_held_query)
             .chain(fragments_ahead)
@@ -455,14 +512,13 @@ impl core::fmt::Display for CubeStagedAttentionMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "{} heads={} planes_along_queries={} planes_along_keys={}{}{}",
-            self.plane,
-            self.heads,
-            self.planes_along_queries,
-            self.planes_along_keys,
-            self.pipelining,
-            self.layout
-        )
+            "{} heads={} planes_along_queries={} planes_along_keys={}",
+            self.plane, self.heads, self.planes_along_queries, self.planes_along_keys
+        )?;
+        if self.planes_along_values.get() > 1 {
+            write!(f, " planes_along_values={}", self.planes_along_values)?;
+        }
+        write!(f, "{}{}", self.pipelining, self.layout)
     }
 }
 
@@ -482,5 +538,17 @@ mod tests {
     fn push_unique_skips_duplicate_preserving_order() {
         let listed = CubeStagedAttentionMicrokernelSettings::push_unique(vec![3usize, 1, 2], 1);
         assert_eq!(listed, vec![3, 1, 2]);
+    }
+
+    /// `Display` omits `planes_along_values` when 1 and prints it when greater than 1.
+    #[test]
+    fn display_includes_planes_along_values_only_above_one() {
+        let lead = CubeStagedAttentionMicrokernelSettings::DEFAULT;
+        assert!(!lead.to_string().contains("planes_along_values"));
+        let split = CubeStagedAttentionMicrokernelSettings {
+            planes_along_values: NonZeroUsize::new(2).unwrap(),
+            ..lead
+        };
+        assert!(split.to_string().contains("planes_along_values=2"));
     }
 }

@@ -13,10 +13,10 @@ use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
     AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward, PROMPT,
-    PROMPT_HEAD_DIM_256, PROMPT_MASKED, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG,
-    PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE,
-    PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE,
-    PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
+    PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512, PROMPT_MASKED, PROMPT_SUNK_FP8, PROMPT_WIDE,
+    PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS,
+    PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED,
+    PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 
@@ -290,4 +290,29 @@ fn the_cube_staged_routine_adds_a_distance_bias() {
 fn the_cube_staged_routine_reads_a_distance_bias_over_a_paged_cache() {
     let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_PAGED_DISTANCE));
+}
+
+/// Planes splitting `val_dim` across 2 or 4 planes match the host at `head_dim = val_dim = 512`
+/// (and `256`), including `logsumexp`, where only the first `DV` plane writes each row.
+#[test]
+fn the_cube_staged_routine_splits_value_dim_across_planes() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
+    let settings = [(1, 2, 2, 2), (1, 1, 2, 2), (1, 2, 4, 2)].map(
+        |(heads, planes_along_queries, planes_along_values, seq_kv)| {
+            CubeStagedAttentionRoutineSettings {
+                microkernel: CubeStagedAttentionMicrokernelSettings {
+                    plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, seq_kv),
+                    heads: NonZeroUsize::new(heads).unwrap(),
+                    planes_along_queries: NonZeroUsize::new(planes_along_queries).unwrap(),
+                    planes_along_values: NonZeroUsize::new(planes_along_values).unwrap(),
+                    pipelining: Pipelining::DOUBLE,
+                    layout: StageLayout::SwizzledBlocks,
+                    ..lead.microkernel
+                },
+                ..lead
+            }
+        },
+    );
+    forward.check(forward.at(settings, &[PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512]));
 }

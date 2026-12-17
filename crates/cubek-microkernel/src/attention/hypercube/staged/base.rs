@@ -237,9 +237,10 @@ impl Microkernel for HypercubeStagedAttentionMicrokernel {
         item: &AttentionWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let one_along_keys = settings.cube.planes_along_keys.get() == 1;
+        let one_along_keys_and_values = settings.cube.planes_along_keys.get() == 1
+            && settings.cube.planes_along_values.get() == 1;
         CubeStagedAttentionMicrokernel::candidates(hw, item, &settings.cube)
-            .filter(move |_| one_along_keys)
+            .filter(move |_| one_along_keys_and_values)
             .map(|cube| Self { cube })
     }
 

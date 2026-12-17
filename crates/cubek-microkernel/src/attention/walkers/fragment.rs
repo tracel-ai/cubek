@@ -172,9 +172,26 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     /// `logsumexp`, `region`'s window of it, from their state kept where the score is
     /// ([`OnlineSoftmax::store_logsumexp`]).
     pub fn store_logsumexp(&self, region: &Region, logsumexp: &Tile) {
-        for plane in region.planes() {
-            self.softmax
-                .store_logsumexp(&self.score.at(&plane).scores(), &mut logsumexp.at(&plane));
+        let split_values = comptime!(
+            self.planes
+                .iter()
+                .any(|&(dimension, count)| dimension == DV && count > 1)
+        );
+        #[comptime]
+        if split_values {
+            for plane in region.planes() {
+                if plane.origin(DV) == 0usize {
+                    self.softmax.store_logsumexp(
+                        &self.score.at(&plane).scores(),
+                        &mut logsumexp.at(&plane),
+                    );
+                }
+            }
+        } else {
+            for plane in region.planes() {
+                self.softmax
+                    .store_logsumexp(&self.score.at(&plane).scores(), &mut logsumexp.at(&plane));
+            }
         }
     }
 
