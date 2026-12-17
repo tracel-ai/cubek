@@ -2,6 +2,9 @@
 
 extern crate alloc;
 
+#[cfg(feature = "benchmarks")]
+pub mod eval;
+
 #[cfg(feature = "kernels")]
 pub mod dequantize;
 

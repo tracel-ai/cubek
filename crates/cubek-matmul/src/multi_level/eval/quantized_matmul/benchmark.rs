@@ -70,14 +70,14 @@ struct QuantMatmulBench {
     samples: usize,
 }
 
-struct QuantOperand {
-    data: TensorHandle,
-    scale: TensorHandle,
-    shape: Shape,
-    scheme: QuantScheme,
+pub(super) struct QuantOperand {
+    pub(super) data: TensorHandle,
+    pub(super) scale: TensorHandle,
+    pub(super) shape: Shape,
+    pub(super) scheme: QuantScheme,
 }
 
-enum Operand {
+pub(super) enum Operand {
     Float(TensorHandle),
     Quant(Box<QuantOperand>),
 }
@@ -140,7 +140,11 @@ pub(super) fn scales_shape(scheme: &QuantScheme, shape: &[usize]) -> Vec<usize> 
         .collect()
 }
 
-fn quantize_operand(client: &Client, input: TensorHandle, scheme: &QuantScheme) -> QuantOperand {
+pub(super) fn quantize_operand(
+    client: &Client,
+    input: TensorHandle,
+    scheme: &QuantScheme,
+) -> QuantOperand {
     let shape: Shape = input.shape().clone();
     let scale_shape_vec = scales_shape(scheme, &shape);
 
@@ -192,7 +196,12 @@ fn quantize_operand(client: &Client, input: TensorHandle, scheme: &QuantScheme) 
     }
 }
 
-fn float_operand(client: &Client, shape: Vec<usize>, dtype: ElemType, seed: u64) -> TensorHandle {
+pub(super) fn float_operand(
+    client: &Client,
+    shape: Vec<usize>,
+    dtype: ElemType,
+    seed: u64,
+) -> TensorHandle {
     TestInput::builder(client.clone(), Shape::from(shape))
         .dtype(dtype)
         .uniform(seed, -1.0, 1.0)
@@ -202,7 +211,7 @@ fn float_operand(client: &Client, shape: Vec<usize>, dtype: ElemType, seed: u64)
 /// For a ColMajor operand we allocate with the last two dims swapped and then
 /// swap them back on the `InputBinding`, which uniformly handles shape, strides,
 /// scale dims, and the quant packing axis for both float and quantized paths.
-fn alloc_shape(logical: &[usize], layout: Layout) -> Vec<usize> {
+pub(super) fn alloc_shape(logical: &[usize], layout: Layout) -> Vec<usize> {
     let mut s = logical.to_vec();
     if layout == Layout::ColMajor {
         let n = s.len();
@@ -211,7 +220,7 @@ fn alloc_shape(logical: &[usize], layout: Layout) -> Vec<usize> {
     s
 }
 
-fn to_binding(op: Operand, layout: Layout) -> InputBinding {
+pub(super) fn to_binding(op: Operand, layout: Layout) -> InputBinding {
     let mut binding = op.into_binding();
     if layout == Layout::ColMajor {
         let rank = binding.data().shape.len();
@@ -318,7 +327,7 @@ fn matmul_elems<E: cubecl::frontend::Float>() -> MatmulElems {
 /// alloc-space dim) too small for `num_quants`, or whose block-size divides
 /// a dim unevenly. Both cases otherwise trip divide-by-zero panics deep in
 /// the quant/matmul kernels.
-fn validate_spec(problem: &QuantizedMatmulProblem) -> Result<(), String> {
+pub(super) fn validate_spec(problem: &QuantizedMatmulProblem) -> Result<(), String> {
     let Mode::Quant { scheme, side } = problem.mode else {
         return Ok(());
     };

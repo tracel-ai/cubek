@@ -39,7 +39,7 @@ fn run_gemm(strategy_id: &str, problem_id: &str) {
 
     let eps = match problem.precision {
         Precision::F32 => F32_EPS,
-        Precision::F16 => F16_EPS,
+        Precision::F16 | Precision::Bf16 => F16_EPS,
     };
     assert_equals_approx(&actual, &expected, eps)
         .as_test_outcome()

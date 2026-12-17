@@ -322,3 +322,49 @@ fn a_weight_scaled_by_row_decodes_each_row_under_its_scale() {
         .as_test_outcome()
         .enforce();
 }
+
+/// `Q8F`, `Q4F`, and `E5M2` packed weights against a `bf16` activation at power-of-two and
+/// non-power-of-two shapes: every setting that admits a format must match the host reference,
+/// while unsupported settings decline cleanly as skipped.
+#[test]
+fn q8f_q4f_and_e5m2_packed_weights_answer_or_decline() {
+    let formats = [
+        PackedFormat::Q8F,
+        PackedFormat::Q4F,
+        PackedFormat::Mxfp8E5M2,
+    ];
+    let decode: Vec<PackedProduct> = formats
+        .into_iter()
+        .map(|format| {
+            PackedProduct::of(Stored::Bf16, Stored::Packed { format, seed: 9 })
+                .m(3)
+                .n(64)
+                .k(128)
+        })
+        .collect();
+    let prefill: Vec<PackedProduct> = formats
+        .into_iter()
+        .flat_map(|format| {
+            let proj = PackedProduct::of(Stored::Bf16, Stored::Packed { format, seed: 11 });
+            [proj.clone().m(64).n(64).k(64), proj.m(33).n(96).k(64)]
+        })
+        .collect();
+
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    plane.check(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
+        &decode,
+    ));
+
+    let cube_shuffle = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    cube_shuffle.check(cube_shuffle.at(
+        CubeShuffleMatmulRoutine::packed_settings(cube_shuffle.hw()),
+        &decode,
+    ));
+
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    staged.check(staged.at(
+        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
+        &prefill,
+    ));
+}

@@ -2,7 +2,6 @@
 //! its stage once, for every query of the cube. Its output is the host's attention over the
 //! decoded rows.
 
-use super::reference::Case;
 use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
@@ -18,6 +17,48 @@ use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     HostAttention, HostData, HostDataType, PackedVectors, TestInput, TestOutcome, ValidationResult,
 };
+
+/// Shape and causal visibility of one packed-cache forward attention case.
+#[derive(Debug, Clone, Copy)]
+struct Case {
+    batch: usize,
+    heads: usize,
+    kv_heads: usize,
+    seq_q: usize,
+    seq_kv: usize,
+    head_dim: usize,
+    val_dim: usize,
+    visibility: AttentionVisibility,
+    hidden: Option<fn([usize; 4]) -> bool>,
+}
+
+impl Case {
+    fn scale(&self) -> f64 {
+        1. / (self.head_dim as f64).sqrt()
+    }
+
+    fn sees(&self, b: usize, h: usize, i: usize, j: usize) -> bool {
+        let (queries, keys) = (self.seq_q, self.seq_kv);
+        let queries_end = match self.visibility.queries() {
+            Some(QueryPlacement::First) => queries,
+            Some(QueryPlacement::Last) | None => keys,
+        };
+        let mut seen = true;
+        if self.visibility.is_causal() {
+            seen &= j + queries <= i + queries_end;
+        }
+        if let Some(window) = self.visibility.window() {
+            seen &= match self.visibility.is_causal() {
+                true => j + queries + window.get() > i + queries_end,
+                false => j + window.get() >= keys,
+            };
+        }
+        if let Some(hidden) = self.hidden {
+            seen &= !hidden([b, h, i, j]);
+        }
+        seen
+    }
+}
 
 /// Bits per coordinate of the codes, keys and values alike.
 const BITS: u32 = 4;
