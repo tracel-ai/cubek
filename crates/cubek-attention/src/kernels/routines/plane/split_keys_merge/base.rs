@@ -1,4 +1,3 @@
-use super::kernel::plane_split_keys_merge_attention_kernel;
 use super::microkernel::{PlaneSplitKeysMergeMicrokernel, PlaneSplitKeysMergeOperand};
 use crate::kernels::{
     ATTENTION_EXTENT_EMPTY, AttentionBinder, AttentionMergeArgs, AttentionPartialSlots,
@@ -6,10 +5,16 @@ use crate::kernels::{
 };
 use core::fmt::{self, Display};
 use cubecl::ir::ElemType;
+use cubecl::prelude::ComptimeOptionArgs;
+use cubecl::tile::launch::StoredTileOperand;
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning, Space};
 use cubecl::tune::Work;
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch, RawTensorLaunch, VoidDestination,
+    plane_composition_kernel,
+};
 use cubek_microkernel::attention::{B, G, KV, Q};
 use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel as MergeMicrokernel;
 use cubek_std::Hardware;
@@ -265,22 +270,34 @@ impl PlaneSplitKeysMergeAttentionRoutine {
             slots: [slot_out, slot_max, slot_sum],
         } = binder.merge_args(slots);
         let (slot_width, elements) = (problem.slot_width_scalars, problem.elements);
+        let composed = CompositionBlueprint::for_plane_split_keys_merge(
+            partitioning.clone().all_dynamic(),
+            blueprint.merge,
+        );
+        let [sum_elem, out_elem] = elements;
+        let raw_out = RawOutputsLaunch::attention_slots(
+            RawTensorLaunch::vectorized(slot_out, sum_elem, slot_width),
+            RawTensorLaunch::scalar(slot_max, sum_elem),
+            RawTensorLaunch::scalar(slot_sum, sum_elem),
+            Some(RawTensorLaunch::scalar(out, out_elem)),
+            logsumexp.map(|t| RawTensorLaunch::scalar(t, sum_elem)),
+        );
         // SAFETY: a plane for every query, of its cube's region, reads that query's slots, all
         // written by the launch before, and writes that query of the output at its own strides.
         Ok(move || unsafe {
-            plane_split_keys_merge_attention_kernel::launch_unchecked(
+            plane_composition_kernel::launch_unchecked::<VoidDestination, StoredTileOperand>(
                 client,
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 slot_width,
-                out,
-                logsumexp.into(),
-                slot_out,
-                slot_max,
-                slot_sum,
+                KernelOperandsLaunch::empty(),
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::Some(raw_out),
                 walk,
-                blueprint.merge,
-                elements,
+                composed,
+                [sum_elem, out_elem, out_elem, out_elem],
             );
         })
     }

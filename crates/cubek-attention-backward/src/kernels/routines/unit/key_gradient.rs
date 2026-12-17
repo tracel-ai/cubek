@@ -1,15 +1,17 @@
 //! [`UnitKeyGradientRoutine`]: the unit walk owned by the keys.
 
-use super::kernel::unit_key_gradient_kernel;
 use super::unit_cube;
 use crate::kernels::{
     AttentionBackwardProblem, AttentionBackwardTensors, AttentionBackwardWalk, KeyGradientElement,
     WalkCount,
 };
 use core::num::NonZeroUsize;
+use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::space::ComputeScope;
+use cubek_compose::{CompositionBlueprint, KernelOperandsLaunch, unit_composition_kernel};
 use cubek_microkernel::attention::{B, KV, S};
 use cubek_microkernel::attention_backward::key_gradient::unit::{
     UnitKeyGradientMicrokernel, UnitKeyGradientMicrokernelSettings,
@@ -100,29 +102,42 @@ impl UnitKeyGradientRoutine {
         let binding = tensors.bind(walk)?;
         let operands = binding.operands;
 
-        // SAFETY: every operand is bound through the launcher, which masks the reads and writes
-        // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
-        // its tiles. Each unit writes only its own keys' and values' gradients.
-        unsafe {
-            unit_key_gradient_kernel::launch_unchecked(
-                tensors.client(),
-                walk.grid.launch.cube_count.clone(),
-                walk.grid.launch.cube_dim,
+        let composed = CompositionBlueprint::for_unit_key_gradient(
+            walk.partitioning.clone().all_dynamic(),
+            walk.microkernel,
+            problem.visibility,
+        );
+        let sum = AttentionBackwardProblem::SUM;
+        let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(
+            [
                 operands.query.arg(),
                 operands.key.arg(),
                 operands.value.arg(),
                 operands.out_gradient.arg(),
                 operands.logsumexp.arg(),
                 operands.delta.arg(),
-                operands.key_gradient.arg(),
-                operands.value_gradient.arg(),
-                problem.seq_q as u32,
-                problem.seq_kv as u32,
-                tensors.scale(),
+            ],
+            problem.seq_q as u32,
+            problem.seq_kv as u32,
+            tensors.scale(),
+        );
+        // SAFETY: every operand is bound through the launcher, which masks the reads and writes
+        // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
+        // its tiles. Each unit writes only its own keys' and values' gradients.
+        unsafe {
+            unit_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
+                tensors.client(),
+                walk.grid.launch.cube_count.clone(),
+                walk.grid.launch.cube_dim,
+                1,
+                kb_operands,
+                ComptimeOptionArgs::None,
+                OutputArgs::Tensor(operands.key_gradient.arg()),
+                ComptimeOptionArgs::Some(operands.value_gradient.arg()),
+                ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                walk.microkernel,
-                problem.visibility,
-                AttentionBackwardProblem::SUM,
+                composed,
+                [sum, problem.element, problem.element, problem.element],
             );
         }
         Ok(())

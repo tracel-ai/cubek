@@ -1,11 +1,15 @@
-use super::kernel::cube_shuffle_attention_kernel;
 use crate::kernels::routines::cube::packed::{COMPACT_REQUIRES_QUERY_ENDS, PackedQueryGrid};
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs,
     EmptyAttentionWorkspaceView, QueryOrder,
 };
+use cubecl::prelude::ComptimeOptionArgs;
+use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::launch::{Decline, Vectorization};
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, RawTensorLaunch, cube_composition_kernel,
+};
 use cubek_microkernel::attention::AttentionOperand;
 use cubek_microkernel::attention::cube::{
     CubeUnstagedAttentionMicrokernel, CubeUnstagedAttentionMicrokernelSettings,
@@ -177,6 +181,26 @@ impl AttentionRoutine<CubeUnstagedAttentionMicrokernel> for CubeShuffleAttention
             binding.query_count as usize,
             blueprint.microkernel.seq_q(),
         );
+        let composed = CompositionBlueprint::for_cube_shuffle_attention(
+            blueprint.partitioning.kernel().clone(),
+            blueprint.microkernel,
+            problem.value_dim_count,
+            problem.visibility,
+            blueprint.compact_packed_queries,
+        );
+        let [sum, eq, ek, _ev, eo] = problem.work_item().operand_elements();
+        let operands = KernelOperandsLaunch::attention(
+            binding.query,
+            key,
+            value,
+            None,
+            binding.tables.mask,
+            binding.tables.distance_bias,
+            RawTensorLaunch::u32(binding.lengths),
+            binding.query_ends.map(RawTensorLaunch::u32),
+            &[binding.query_count, max_q_blocks, problem.key_count as u32],
+            binding.scale,
+        );
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
         // a tile the problem's edge cuts short, the keys and values are read no further than the
         // attended length, capped at the keys the launch is given, the problem's positions the
@@ -184,29 +208,19 @@ impl AttentionRoutine<CubeUnstagedAttentionMicrokernel> for CubeShuffleAttention
         // each sequence's entry of the lengths and of the query ends; the slots the planes merge in
         // are the cube's own.
         Ok(move || unsafe {
-            cube_shuffle_attention_kernel::launch_unchecked(
+            cube_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.widths.query,
-                binding.query,
-                key,
-                value,
-                binding.out,
+                operands,
+                ComptimeOptionArgs::None,
+                OutputArgs::Tensor(binding.out),
                 binding.logsumexp.into(),
-                binding.tables,
-                binding.lengths,
-                binding.query_ends.into(),
-                binding.query_count,
-                max_q_blocks,
-                problem.key_count as u32,
-                binding.scale,
+                ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                problem.value_dim_count,
-                problem.visibility,
-                blueprint.compact_packed_queries,
-                problem.work_item().operand_elements(),
+                composed,
+                [sum, eq, ek, eo],
             );
         })
     }

@@ -221,6 +221,7 @@ impl ReduceRoutine for HypercubeAtomicReduceRoutine {
                 ComptimeOptionArgs::None,
                 ComptimeOptionArgs::None,
                 ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
                 launcher.partitioning_arg(),
                 composed,
                 [

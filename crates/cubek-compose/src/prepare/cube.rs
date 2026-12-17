@@ -44,6 +44,7 @@ use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 use crate::blueprint::CompositionBlueprint;
 use crate::compile::{Pattern, StagePlan};
 use crate::launch::sink_validator::{SinkValidationInput, SinkValidator};
+use crate::prepare::attention::{extract_attention, prepare_cube_attention};
 use crate::prepare::contraction::{
     ContractionSpecs, MAX_REDUCTION_UNROLL_COUNT, build_buffers, build_cube_space_from_levels,
     build_packings, build_work_item, build_work_space, compute_output_width, extract_contraction,
@@ -159,6 +160,15 @@ impl LaunchPreparer for CubeLaunchPreparer {
                     })
                     .collect()
             }
+            Pattern::AttentionDiamond => {
+                if hw.plane_dim().is_err()
+                    || extract_attention(stage).is_err_and(|_| true)
+                    || extract_attention(stage).is_ok_and(|s| s.has_qjl_residual)
+                {
+                    return Vec::new();
+                }
+                vec![ScopeSettings::Cube(CubeCompositionSettings::DEFAULT)]
+            }
             _ => Vec::new(),
         }
     }
@@ -187,6 +197,9 @@ impl LaunchPreparer for CubeLaunchPreparer {
             },
             Pattern::RadixSelect => prepare_cube_reduce(hw, stage, &cube, effective_contract),
             Pattern::Pointwise => prepare_cube_swiglu(hw, stage, &cube, effective_contract),
+            Pattern::AttentionDiamond => {
+                prepare_cube_attention(hw, stage, &cube, effective_contract)
+            }
             _ => Err(Decline::Unserved {
                 why: UNSUPPORTED_PATTERN,
             }),

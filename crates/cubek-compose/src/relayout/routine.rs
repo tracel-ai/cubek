@@ -277,6 +277,7 @@ impl CubeRelayoutRoutine {
                 ComptimeOptionArgs::None,
                 Buffered::arg((d, Write::Replace)),
                 ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
                 launcher.partitioning_arg(),
                 composed,
                 [dtype, dtype, dtype, dtype],

@@ -20,6 +20,7 @@ use cubek_std::sink::{SinkContract, SinkError, SinkOutputShape};
 use crate::blueprint::CompositionBlueprint;
 use crate::compile::{Pattern, StagePlan};
 use crate::launch::sink_validator::{SinkValidationInput, SinkValidator};
+use crate::prepare::attention::{extract_attention, prepare_unit_attention};
 use crate::prepare::contraction::{
     MAX_REDUCTION_UNROLL_COUNT, build_work_item, build_work_space, compute_output_width,
     extract_contraction, find_binding, is_packed, output_element_count, total_workspace_bytes,
@@ -58,6 +59,12 @@ impl LaunchPreparer for UnitLaunchPreparer {
     fn prepare_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<ScopeSettings> {
         let supported = match stage.problem.pattern {
             Pattern::Contraction => true,
+            Pattern::AttentionDiamond => extract_attention(stage).is_ok_and(|s| {
+                !matches!(
+                    s.cache_kind,
+                    cubek_microkernel::attention::AttentionCacheKind::Packed
+                )
+            }),
             Pattern::RowReduction | Pattern::RadixSelect => extract_reduce(stage).is_ok(),
             _ => false,
         };
@@ -99,6 +106,9 @@ impl LaunchPreparer for UnitLaunchPreparer {
         let effective_contract = contract.or(stage.sink_contract.as_ref());
         match stage.problem.pattern {
             Pattern::Contraction => prepare_unit_contraction(hw, stage, &unit, effective_contract),
+            Pattern::AttentionDiamond => {
+                prepare_unit_attention(hw, stage, &unit, effective_contract)
+            }
             Pattern::RowReduction | Pattern::RadixSelect => {
                 prepare_unit_reduce(hw, stage, &unit, effective_contract)
             }

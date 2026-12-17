@@ -1,7 +1,23 @@
 //! Compile-time composition blueprint ([`CompositionBlueprint`]) holding only undeducible
 //! launch decisions.
 
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, StageStorage};
+use cubek_microkernel::attention::AttentionVisibility;
+use cubek_microkernel::attention::cube::{
+    CubeStagedAttentionMicrokernel, CubeUnstagedAttentionMicrokernel,
+};
+use cubek_microkernel::attention::hypercube::{
+    HypercubeStagedAttentionMicrokernel, HypercubeUnstagedAttentionMicrokernel,
+};
+use cubek_microkernel::attention::unit::UnitAttentionMicrokernel;
+use cubek_microkernel::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernel;
+use cubek_microkernel::attention_backward::key_gradient::hypercube::HypercubeKeyGradientMicrokernel;
+use cubek_microkernel::attention_backward::key_gradient::plane::PlaneKeyGradientMicrokernel;
+use cubek_microkernel::attention_backward::key_gradient::unit::UnitKeyGradientMicrokernel;
+use cubek_microkernel::attention_backward::query_gradient::cube::CubeQueryGradientMicrokernel;
+use cubek_microkernel::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
+use cubek_microkernel::attention_backward::query_gradient::unit::UnitQueryGradientMicrokernel;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
@@ -16,13 +32,15 @@ use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
 use cubek_microkernel::rms_norm::cube::{CubeGroupsRmsNormMicrokernel, CubeRmsNormMicrokernel};
 use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
 use cubek_microkernel::row_store::RowStore;
+use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
+use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
 use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 use cubek_std::scope::Scope;
 
 use crate::compile::{
-    ContractMicrokernel, MapMicrokernel, MicrokernelComposition, MicrokernelNode,
-    ReduceMicrokernel, RowNormMicrokernel,
+    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel,
 };
 
 /// Compile-time decisions crossed into a composition kernel launch.
@@ -474,6 +492,577 @@ impl CompositionBlueprint {
             Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeStaged(walk))) => {
                 Some(*walk)
             }
+            _ => None,
+        }
+    }
+
+    /// Constructs a unit-scope blueprint composing listed block indices with a cache page table.
+    pub fn for_unit_block_pages(partitioning: Partitioning) -> Self {
+        Self::single_node(
+            Scope::Unit,
+            partitioning,
+            MicrokernelNode::Map(MapMicrokernel::UnitBlockPages),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a unit-scope blueprint converting a strided query into a contiguous buffer.
+    pub fn for_unit_convert_query(partitioning: Partitioning) -> Self {
+        Self::single_node(
+            Scope::Unit,
+            partitioning,
+            MicrokernelNode::Map(MapMicrokernel::UnitConvertQuery),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a unit-scope blueprint executing a single unit attention microkernel.
+    pub fn for_unit_attention(
+        partitioning: Partitioning,
+        microkernel: UnitAttentionMicrokernel,
+        visibility: AttentionVisibility,
+    ) -> Self {
+        Self::single_node(
+            Scope::Unit,
+            partitioning,
+            MicrokernelNode::Attention(AttentionMicrokernel::Unit {
+                microkernel,
+                visibility,
+            }),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a cube-scope blueprint executing a single staged attention microkernel.
+    pub fn for_cube_staged_attention(
+        partitioning: Partitioning,
+        microkernel: CubeStagedAttentionMicrokernel,
+        storage: StageStorage,
+        visibility: AttentionVisibility,
+        compact: bool,
+    ) -> Self {
+        Self::single_node(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::Attention(AttentionMicrokernel::CubeStaged {
+                microkernel,
+                visibility,
+                compact,
+            }),
+            storage,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a cube-scope blueprint executing a single shuffle attention microkernel.
+    pub fn for_cube_shuffle_attention(
+        partitioning: Partitioning,
+        microkernel: CubeUnstagedAttentionMicrokernel,
+        value_dim_count: usize,
+        visibility: AttentionVisibility,
+        compact: bool,
+    ) -> Self {
+        Self::single_node(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::Attention(AttentionMicrokernel::CubeShuffle {
+                microkernel,
+                value_dim_count,
+                visibility,
+                compact,
+            }),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a hypercube-scope blueprint executing last-arrival shuffle attention.
+    pub fn for_hypercube_last_arrival_shuffle_attention(
+        partitioning: Partitioning,
+        microkernel: HypercubeUnstagedAttentionMicrokernel,
+        merge: HypercubeSplitKeysMergeMicrokernel,
+        visibility: AttentionVisibility,
+        packed: bool,
+    ) -> Self {
+        Self::single_node(
+            Scope::Hypercube,
+            partitioning,
+            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeLastArrivalShuffle {
+                microkernel,
+                merge,
+                visibility,
+                packed,
+            }),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a hypercube-scope blueprint executing partial shuffle attention.
+    pub fn for_hypercube_shuffle_partial_attention(
+        partitioning: Partitioning,
+        microkernel: HypercubeUnstagedAttentionMicrokernel,
+        cube_count: usize,
+        value_dim_count: usize,
+        visibility: AttentionVisibility,
+        packed: bool,
+    ) -> Self {
+        Self::single_node(
+            Scope::Hypercube,
+            partitioning,
+            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeShufflePartial {
+                microkernel,
+                cube_count,
+                value_dim_count,
+                visibility,
+                packed,
+            }),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a hypercube-scope blueprint executing partial staged fragment attention.
+    pub fn for_hypercube_fragment_partial_attention(
+        partitioning: Partitioning,
+        microkernel: HypercubeStagedAttentionMicrokernel,
+        cube_count: usize,
+        visibility: AttentionVisibility,
+        storage: StageStorage,
+    ) -> Self {
+        Self::single_node(
+            Scope::Hypercube,
+            partitioning,
+            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeFragmentPartial {
+                microkernel,
+                cube_count,
+                visibility,
+            }),
+            storage,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a hypercube-scope blueprint executing streaming staged fragment attention.
+    pub fn for_hypercube_stream_fragment_attention(
+        partitioning: Partitioning,
+        microkernel: HypercubeStagedAttentionMicrokernel,
+        split_count: usize,
+        visibility: AttentionVisibility,
+        storage: StageStorage,
+    ) -> Self {
+        Self::single_node(
+            Scope::Hypercube,
+            partitioning,
+            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeStreamFragment {
+                microkernel,
+                split_count,
+                visibility,
+            }),
+            storage,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a plane-scope blueprint executing a split-keys merge microkernel.
+    pub fn for_plane_split_keys_merge(
+        partitioning: Partitioning,
+        merge: PlaneSplitKeysMergeMicrokernel,
+    ) -> Self {
+        Self::single_node(
+            Scope::Plane,
+            partitioning,
+            MicrokernelNode::Attention(AttentionMicrokernel::PlaneSplitKeysMerge(merge)),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a unit-scope blueprint executing unit query-gradient backward attention.
+    pub fn for_unit_query_gradient(
+        partitioning: Partitioning,
+        microkernel: UnitQueryGradientMicrokernel,
+        visibility: AttentionVisibility,
+    ) -> Self {
+        Self::single_node(
+            Scope::Unit,
+            partitioning,
+            MicrokernelNode::AttentionBackward(AttentionBackwardMicrokernel::UnitQueryGradient {
+                microkernel,
+                visibility,
+            }),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a unit-scope blueprint executing unit key/value-gradient backward attention.
+    pub fn for_unit_key_gradient(
+        partitioning: Partitioning,
+        microkernel: UnitKeyGradientMicrokernel,
+        visibility: AttentionVisibility,
+    ) -> Self {
+        Self::single_node(
+            Scope::Unit,
+            partitioning,
+            MicrokernelNode::AttentionBackward(AttentionBackwardMicrokernel::UnitKeyGradient {
+                microkernel,
+                visibility,
+            }),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a plane-scope blueprint executing fragment query-gradient backward attention.
+    pub fn for_plane_fragment_query_gradient(
+        partitioning: Partitioning,
+        microkernel: PlaneQueryGradientMicrokernel,
+        pipelining: Pipelining,
+        plane_count: usize,
+        visibility: AttentionVisibility,
+    ) -> Self {
+        Self::single_node(
+            Scope::Plane,
+            partitioning,
+            MicrokernelNode::AttentionBackward(
+                AttentionBackwardMicrokernel::PlaneFragmentQueryGradient {
+                    microkernel,
+                    pipelining,
+                    plane_count,
+                    visibility,
+                },
+            ),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a plane-scope blueprint executing fragment key/value-gradient backward attention.
+    pub fn for_plane_fragment_key_gradient(
+        partitioning: Partitioning,
+        microkernel: PlaneKeyGradientMicrokernel,
+        pipelining: Pipelining,
+        plane_count: usize,
+        visibility: AttentionVisibility,
+    ) -> Self {
+        Self::single_node(
+            Scope::Plane,
+            partitioning,
+            MicrokernelNode::AttentionBackward(
+                AttentionBackwardMicrokernel::PlaneFragmentKeyGradient {
+                    microkernel,
+                    pipelining,
+                    plane_count,
+                    visibility,
+                },
+            ),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a plane-scope blueprint executing attention backward `delta` dot products.
+    pub fn for_plane_delta(partitioning: Partitioning) -> Self {
+        Self::single_node(
+            Scope::Plane,
+            partitioning,
+            MicrokernelNode::AttentionBackward(AttentionBackwardMicrokernel::PlaneDelta),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a plane-scope blueprint casting atomic key and value gradient sums.
+    pub fn for_plane_cast_key_gradient(partitioning: Partitioning) -> Self {
+        Self::single_node(
+            Scope::Plane,
+            partitioning,
+            MicrokernelNode::AttentionBackward(AttentionBackwardMicrokernel::PlaneCastKeyGradient),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a plane-scope blueprint casting an atomic query gradient sum.
+    pub fn for_plane_cast_query_gradient(partitioning: Partitioning) -> Self {
+        Self::single_node(
+            Scope::Plane,
+            partitioning,
+            MicrokernelNode::AttentionBackward(
+                AttentionBackwardMicrokernel::PlaneCastQueryGradient,
+            ),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a cube-scope blueprint executing staged query-gradient backward attention.
+    pub fn for_cube_staged_query_gradient(
+        partitioning: Partitioning,
+        microkernel: CubeQueryGradientMicrokernel,
+        pipelining: Pipelining,
+        visibility: AttentionVisibility,
+    ) -> Self {
+        Self::single_node(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::AttentionBackward(
+                AttentionBackwardMicrokernel::CubeStagedQueryGradient {
+                    microkernel,
+                    pipelining,
+                    visibility,
+                },
+            ),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a cube-scope blueprint executing staged key/value-gradient backward attention.
+    pub fn for_cube_staged_key_gradient(
+        partitioning: Partitioning,
+        microkernel: CubeKeyGradientMicrokernel,
+        pipelining: Pipelining,
+        visibility: AttentionVisibility,
+        atomic_sum: bool,
+    ) -> Self {
+        Self::single_node(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::AttentionBackward(
+                AttentionBackwardMicrokernel::CubeStagedKeyGradient {
+                    microkernel,
+                    pipelining,
+                    visibility,
+                    atomic_sum,
+                },
+            ),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a hypercube-scope blueprint executing staged key/value/query backward attention.
+    pub fn for_hypercube_key_gradient(
+        partitioning: Partitioning,
+        microkernel: HypercubeKeyGradientMicrokernel,
+        pipelining: Pipelining,
+        visibility: AttentionVisibility,
+        atomic_kv: bool,
+    ) -> Self {
+        Self::single_node(
+            Scope::Hypercube,
+            partitioning,
+            MicrokernelNode::AttentionBackward(
+                AttentionBackwardMicrokernel::HypercubeKeyGradient {
+                    microkernel,
+                    pipelining,
+                    visibility,
+                    atomic_kv,
+                },
+            ),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Returns whether the node at `index` is a unit-scope block-pages composition.
+    pub fn is_unit_block_pages_at(&self, index: usize) -> bool {
+        matches!(
+            self.composition.nodes.get(index),
+            Some(MicrokernelNode::Map(MapMicrokernel::UnitBlockPages))
+        )
+    }
+
+    /// Returns whether the node at `index` is a unit-scope query conversion.
+    pub fn is_unit_convert_query_at(&self, index: usize) -> bool {
+        matches!(
+            self.composition.nodes.get(index),
+            Some(MicrokernelNode::Map(MapMicrokernel::UnitConvertQuery))
+        )
+    }
+
+    /// Returns the resolved unit attention node at `index`, if present.
+    pub fn unit_attention_at(
+        &self,
+        index: usize,
+    ) -> Option<(UnitAttentionMicrokernel, AttentionVisibility)> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Attention(AttentionMicrokernel::Unit {
+                microkernel,
+                visibility,
+            })) => Some((*microkernel, *visibility)),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved cube staged attention node at `index`, if present.
+    pub fn cube_staged_attention_at(
+        &self,
+        index: usize,
+    ) -> Option<(CubeStagedAttentionMicrokernel, AttentionVisibility, bool)> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Attention(AttentionMicrokernel::CubeStaged {
+                microkernel,
+                visibility,
+                compact,
+            })) => Some((*microkernel, *visibility, *compact)),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved cube shuffle attention node at `index`, if present.
+    pub fn cube_shuffle_attention_at(
+        &self,
+        index: usize,
+    ) -> Option<(
+        CubeUnstagedAttentionMicrokernel,
+        usize,
+        AttentionVisibility,
+        bool,
+    )> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Attention(AttentionMicrokernel::CubeShuffle {
+                microkernel,
+                value_dim_count,
+                visibility,
+                compact,
+            })) => Some((*microkernel, *value_dim_count, *visibility, *compact)),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved hypercube last-arrival shuffle attention node at `index`, if present.
+    pub fn hypercube_last_arrival_shuffle_attention_at(
+        &self,
+        index: usize,
+    ) -> Option<(
+        HypercubeUnstagedAttentionMicrokernel,
+        HypercubeSplitKeysMergeMicrokernel,
+        AttentionVisibility,
+        bool,
+    )> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Attention(
+                AttentionMicrokernel::HypercubeLastArrivalShuffle {
+                    microkernel,
+                    merge,
+                    visibility,
+                    packed,
+                },
+            )) => Some((*microkernel, *merge, *visibility, *packed)),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved hypercube shuffle partial attention node at `index`, if present.
+    pub fn hypercube_shuffle_partial_attention_at(
+        &self,
+        index: usize,
+    ) -> Option<(
+        HypercubeUnstagedAttentionMicrokernel,
+        usize,
+        usize,
+        AttentionVisibility,
+        bool,
+    )> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Attention(AttentionMicrokernel::HypercubeShufflePartial {
+                microkernel,
+                cube_count,
+                value_dim_count,
+                visibility,
+                packed,
+            })) => Some((
+                *microkernel,
+                *cube_count,
+                *value_dim_count,
+                *visibility,
+                *packed,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved hypercube fragment partial attention node at `index`, if present.
+    pub fn hypercube_fragment_partial_attention_at(
+        &self,
+        index: usize,
+    ) -> Option<(
+        HypercubeStagedAttentionMicrokernel,
+        usize,
+        AttentionVisibility,
+    )> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Attention(AttentionMicrokernel::HypercubeFragmentPartial {
+                microkernel,
+                cube_count,
+                visibility,
+            })) => Some((*microkernel, *cube_count, *visibility)),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved hypercube stream fragment attention node at `index`, if present.
+    pub fn hypercube_stream_fragment_attention_at(
+        &self,
+        index: usize,
+    ) -> Option<(
+        HypercubeStagedAttentionMicrokernel,
+        usize,
+        AttentionVisibility,
+    )> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Attention(AttentionMicrokernel::HypercubeStreamFragment {
+                microkernel,
+                split_count,
+                visibility,
+            })) => Some((*microkernel, *split_count, *visibility)),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved plane split-keys merge node at `index`, if present.
+    pub fn plane_split_keys_merge_at(
+        &self,
+        index: usize,
+    ) -> Option<PlaneSplitKeysMergeMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Attention(AttentionMicrokernel::PlaneSplitKeysMerge(merge))) => {
+                Some(*merge)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved attention backward node at `index`, if present.
+    pub fn attention_backward_at(&self, index: usize) -> Option<AttentionBackwardMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::AttentionBackward(node)) => Some(*node),
             _ => None,
         }
     }

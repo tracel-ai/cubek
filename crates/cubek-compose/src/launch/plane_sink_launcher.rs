@@ -171,6 +171,7 @@ fn launch_plane_kernel<O: DestinationLaunch>(
             ComptimeOptionArgs::None,
             O::arg(out),
             ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
             partitioning,
             blueprint,
             elements,

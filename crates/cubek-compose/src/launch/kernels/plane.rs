@@ -15,8 +15,11 @@ use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
 use cubek_microkernel::row_store::OwnerLines;
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::kernels::attention::run_optional_plane_split_keys_merge;
+use crate::launch::kernels::attention_backward::run_optional_plane_attention_backward;
 use crate::launch::kernels::reduce_input::serve_reduce_input;
 use crate::launch::operands::KernelOperands;
+use crate::launch::raw_outputs::RawOutputs;
 
 /// Runs a plane-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -35,9 +38,11 @@ use crate::launch::operands::KernelOperands;
 ///   scalar leaves.
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, with overhanging writes masked by its spec.
+/// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
 #[allow(
     clippy::extra_unused_type_parameters,
+    clippy::too_many_arguments,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
 )]
 #[cube(launch_unchecked)]
@@ -54,6 +59,7 @@ pub fn plane_composition_kernel<
     unbound_in: &ComptimeOption<I::Arg>,
     dest: &mut O::Arg<E>,
     aux_out: ComptimeOption<&mut TileTensor<'static>>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[define(EA, EL, ER, E)] _elements: [ElemType; 4],
@@ -86,6 +92,16 @@ pub fn plane_composition_kernel<
             &aux0,
             &partitioning,
             maybe_reduce,
+        );
+        let maybe_merge = comptime!(blueprint.plane_split_keys_merge_at(node_index));
+        run_optional_plane_split_keys_merge::<EA, E, VO>(raw_outputs, &partitioning, maybe_merge);
+        let maybe_bwd = comptime!(blueprint.attention_backward_at(node_index));
+        run_optional_plane_attention_backward::<EA, EL, O::Served<E>>(
+            operands,
+            &served,
+            &aux0,
+            &partitioning,
+            maybe_bwd,
         );
     }
 

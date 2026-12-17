@@ -1,14 +1,18 @@
 //! [`HypercubeGradientSumRoutine`]: the hypercube walk, the heads of a group apart: every gradient
 //! as a sum.
 
-use super::kernel::hypercube_gradient_sum_kernel;
 use super::{HypercubeKeyWalkBlueprint, HypercubeKeyWalkSettings, key_walk, key_walk_estimate};
 use crate::kernels::routines::heads_apart::cubes_with_heads_apart;
 use crate::kernels::{
     AttentionBackwardProblem, AttentionBackwardTensors, KeyGradientElement, KeyGradientSums,
     QueryGradientSum,
 };
+use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::launch::{Buffered, StoredTileOperand};
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch, hypercube_composition_kernel,
+};
 use cubek_microkernel::attention_backward::AttentionBackwardOperand;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
@@ -81,32 +85,52 @@ impl HypercubeGradientSumRoutine {
         let query_summed = bind_sum(&query_sum.0, AttentionBackwardOperand::QueryGradient)?;
         let operands = binding.operands;
 
-        // SAFETY: every operand is bound through the launcher, which masks the reads and writes
-        // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
-        // its tiles. Each plane only adds into its own keys' and values' sums and the query's
-        // gradient's sum, atomically; each cube's shared memory is its own.
-        unsafe {
-            hypercube_gradient_sum_kernel::launch_unchecked(
-                tensors.client(),
-                walk.grid.launch.cube_count.clone(),
-                walk.grid.launch.cube_dim,
+        let composed = CompositionBlueprint::for_hypercube_key_gradient(
+            walk.partitioning.clone().all_dynamic(),
+            walk.microkernel,
+            walk.shared_memory,
+            problem.visibility,
+            true,
+        );
+        let sum = AttentionBackwardProblem::SUM;
+        let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(
+            [
                 operands.query.arg(),
                 operands.key.arg(),
                 operands.value.arg(),
                 operands.out_gradient.arg(),
                 operands.logsumexp.arg(),
                 operands.delta.arg(),
-                key_summed.atomic::<f32>(),
-                value_summed.atomic::<f32>(),
-                query_summed.atomic::<f32>(),
-                problem.seq_q as u32,
-                problem.seq_kv as u32,
-                tensors.scale(),
+            ],
+            problem.seq_q as u32,
+            problem.seq_kv as u32,
+            tensors.scale(),
+        );
+        let raw_out = RawOutputsLaunch::two_atomics(
+            value_summed.atomic::<f32>(),
+            query_summed.atomic::<f32>(),
+        );
+        // SAFETY: every operand is bound through the launcher, which masks the reads and writes
+        // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
+        // its tiles. Each plane only adds into its own keys' and values' sums and the query's
+        // gradient's sum, atomically; each cube's shared memory is its own.
+        unsafe {
+            hypercube_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
+                tensors.client(),
+                walk.grid.launch.cube_count.clone(),
+                walk.grid.launch.cube_dim,
+                1,
+                kb_operands,
+                ComptimeOptionArgs::None,
+                key_summed.atomic(),
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::Some(raw_out),
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                walk.microkernel,
-                walk.shared_memory,
-                problem.visibility,
-                problem.element,
+                composed,
+                [sum, problem.element, problem.element, sum],
             );
         }
         Ok(())

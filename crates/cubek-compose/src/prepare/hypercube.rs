@@ -24,6 +24,7 @@ use cubek_std::sink::{SinkContract, SinkError, SinkOutputShape};
 use crate::blueprint::CompositionBlueprint;
 use crate::compile::{Pattern, StagePlan};
 use crate::launch::sink_validator::{SinkValidationInput, SinkValidator};
+use crate::prepare::attention::{extract_attention, prepare_hypercube_attention};
 use crate::prepare::contraction::{
     build_buffers, build_cube_space_from_levels, build_packings, build_work_item, build_work_space,
     compute_output_width, extract_contraction, find_binding, output_element_count,
@@ -79,6 +80,17 @@ impl LaunchPreparer for HypercubeLaunchPreparer {
                     HypercubeCompositionSettings::DEFAULT,
                 )];
             }
+            Pattern::AttentionDiamond => {
+                if hw.plane_dim().is_err()
+                    || HypercubeArrivalGate::runs_on(hw).is_err()
+                    || extract_attention(stage).is_err()
+                {
+                    return Vec::new();
+                }
+                return vec![ScopeSettings::Hypercube(
+                    HypercubeCompositionSettings::DEFAULT,
+                )];
+            }
             Pattern::Contraction => {}
             _ => return Vec::new(),
         }
@@ -125,6 +137,9 @@ impl LaunchPreparer for HypercubeLaunchPreparer {
         match stage.problem.pattern {
             Pattern::Contraction => {
                 prepare_hypercube_contraction(hw, stage, &hc, effective_contract)
+            }
+            Pattern::AttentionDiamond => {
+                prepare_hypercube_attention(hw, stage, &hc, effective_contract)
             }
             Pattern::RowReduction | Pattern::RadixSelect => {
                 prepare_hypercube_reduce(hw, stage, &hc, effective_contract)

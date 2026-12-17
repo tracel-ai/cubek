@@ -18,8 +18,13 @@ use cubek_microkernel::row_store::CubeStage;
 use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::kernels::attention::{
+    run_optional_cube_shuffle_attention, run_optional_cube_staged_attention,
+};
+use crate::launch::kernels::attention_backward::run_optional_cube_attention_backward;
 use crate::launch::kernels::reduce_input::serve_reduce_input;
 use crate::launch::operands::KernelOperands;
+use crate::launch::raw_outputs::RawOutputs;
 
 /// Runs a cube-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -38,9 +43,11 @@ use crate::launch::operands::KernelOperands;
 ///   scalar leaves.
 /// - `dest`: destination operand `O::Arg<E>` (buffer, TMA store descriptor, external sink, or
 ///   region handoff) served at vector width `VO`; must not alias any input operand.
+/// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
 #[allow(
     clippy::extra_unused_type_parameters,
+    clippy::too_many_arguments,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
 )]
 #[cube(launch_unchecked)]
@@ -57,6 +64,7 @@ pub fn cube_composition_kernel<
     unbound_in: &ComptimeOption<I::Arg>,
     dest: &mut O::Arg<E>,
     aux_out: ComptimeOption<&mut TileTensor<'static>>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[define(EA, EL, ER, E)] _elements: [ElemType; 4],
@@ -128,6 +136,33 @@ pub fn cube_composition_kernel<
             &served,
             &partitioning,
             is_relayout,
+        );
+        let maybe_staged_attn = comptime!(blueprint.cube_staged_attention_at(node_index));
+        let attn_storage = comptime!(blueprint.storage.clone());
+        run_optional_cube_staged_attention::<EA, ER, O::Served<E>>(
+            operands,
+            &served,
+            &aux0,
+            &partitioning,
+            maybe_staged_attn,
+            attn_storage,
+        );
+        let maybe_shuffle_attn = comptime!(blueprint.cube_shuffle_attention_at(node_index));
+        run_optional_cube_shuffle_attention::<EA, EL, ER, E, VO, O::Served<E>>(
+            operands,
+            &served,
+            &aux0,
+            &partitioning,
+            maybe_shuffle_attn,
+        );
+        let maybe_bwd = comptime!(blueprint.attention_backward_at(node_index));
+        run_optional_cube_attention_backward::<EA, EL, O::Served<E>>(
+            operands,
+            &served,
+            &aux0,
+            raw_outputs,
+            &partitioning,
+            maybe_bwd,
         );
     }
 

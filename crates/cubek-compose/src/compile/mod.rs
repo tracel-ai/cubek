@@ -11,8 +11,8 @@ mod stage_plan;
 mod validator;
 
 pub use ir::{
-    ContractMicrokernel, MapMicrokernel, MicrokernelComposition, MicrokernelNode,
-    ReduceMicrokernel, RowNormMicrokernel,
+    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel,
 };
 pub use pattern::Pattern;
 pub use stage::StageProblem;

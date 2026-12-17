@@ -25,13 +25,15 @@ mod select;
 pub use blueprint::CompositionBlueprint;
 pub use candidate::Candidate;
 pub use compile::{
-    ContractMicrokernel, MapMicrokernel, MicrokernelComposition, MicrokernelNode, Pattern,
-    ReduceMicrokernel, RowNormMicrokernel, StagePlan, StageProblem,
+    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode, Pattern, ReduceMicrokernel, RowNormMicrokernel,
+    StagePlan, StageProblem,
 };
 pub use launch::{
     CubeSinkBinding, HypercubeSinkBinding, KernelOperands, KernelOperandsLaunch, LaunchOperands,
-    PartitioningArg, PlaneSinkBinding, PreparedLaunch, PreparedSink, SinkBinding,
-    SinkValidationInput, UnitSinkBinding, cube_composition_kernel, hypercube_composition_kernel,
+    PackedTileRoute, PartitioningArg, PlaneSinkBinding, PreparedLaunch, PreparedSink, RawOutputs,
+    RawOutputsLaunch, RawTensor, RawTensorLaunch, SinkBinding, SinkValidationInput,
+    UnitSinkBinding, VoidDestination, cube_composition_kernel, hypercube_composition_kernel,
     plane_composition_kernel, unit_composition_kernel, zero_arrival_counters,
 };
 pub use plan::ExecutionPlan;

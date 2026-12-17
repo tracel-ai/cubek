@@ -10,7 +10,7 @@ use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::{CubeCount, CubeDim, TensorArg};
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubecl::tile::{Launcher, TileTensorLaunch};
+use cubecl::tile::{Launcher, Partitioning, TileTensorLaunch};
 use cubek_microkernel::attention::cube::CubeUnstagedAttentionMicrokernelSettings;
 use cubek_microkernel::attention::hypercube::{
     HypercubeUnstagedAttentionMicrokernel, HypercubeUnstagedAttentionMicrokernelSettings,
@@ -47,6 +47,7 @@ pub struct HypercubeShuffleLaunch<'a> {
     /// Scalars a vector of every operand holds: the plane shuffle lines every one alike.
     pub width_scalars: usize,
     pub launcher: Launcher,
+    pub partitioning: Partitioning,
     pub query: TileTensorLaunch,
     pub tables: ScoreTablesLaunch,
     pub lengths: TensorArg,
@@ -82,6 +83,7 @@ impl<'a> HypercubeShuffleLaunch<'a> {
             cube_dim: grid.launch.cube_dim,
             width_scalars: blueprint.widths.query,
             launcher: binding.launcher,
+            partitioning: blueprint.partitioning.kernel().clone(),
             query: binding.query,
             tables: binding.tables,
             lengths: binding.lengths,

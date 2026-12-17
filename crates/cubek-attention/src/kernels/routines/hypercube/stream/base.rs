@@ -1,4 +1,3 @@
-use super::kernel::hypercube_stream_fragment_attention_kernel;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, ArrivingSlotsAttentionWorkspaceView, AttentionArrivingSlots,
     AttentionBinder, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
@@ -6,8 +5,14 @@ use crate::kernels::{
     AttentionWorkspaceView, HypercubeMerge, PACKED_QUERIES_UNREAD, QueryLayout,
 };
 use core::num::NonZeroUsize;
+use cubecl::prelude::ComptimeOptionArgs;
+use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::{Space, StageStorage};
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch, RawTensorLaunch,
+    hypercube_composition_kernel,
+};
 use cubek_microkernel::attention::hypercube::{
     HypercubeStagedAttentionMicrokernel, HypercubeStagedAttentionMicrokernelSettings,
 };
@@ -265,6 +270,32 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
         let [sum, out, staged, probabilities] = microkernel
             .served(&problem.work_item())
             .served_kernel_elements();
+        let composed = CompositionBlueprint::for_hypercube_stream_fragment_attention(
+            blueprint.partitioning.kernel().clone(),
+            microkernel,
+            splits,
+            problem.visibility,
+            blueprint.shared_memory.clone(),
+        );
+        let operands = KernelOperandsLaunch::attention(
+            binding.query,
+            key,
+            value,
+            None,
+            binding.tables.mask,
+            binding.tables.distance_bias,
+            RawTensorLaunch::u32(binding.lengths),
+            None,
+            &[problem.query_count as u32, problem.key_count as u32],
+            binding.scale,
+        );
+        let raw_out = RawOutputsLaunch::attention_slots(
+            RawTensorLaunch::vectorized(slot_out, sum, 1),
+            RawTensorLaunch::scalar(slot_max, sum),
+            RawTensorLaunch::scalar(slot_sum, sum),
+            None,
+            None,
+        );
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
         // a tile the problem's edge cuts short, and the keys and values are read no further than
         // the attended length, capped at the keys the launch is given, the problem's positions the
@@ -275,30 +306,22 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
         // zero, as every launch leaves it; a box whose counter does not is merged early or never,
         // which costs its answer: no access leaves its buffer.
         Ok(move || unsafe {
-            hypercube_stream_fragment_attention_kernel::launch_unchecked(
+            hypercube_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
-                binding.query,
-                key,
-                value,
-                binding.out,
+                1,
+                operands,
+                ComptimeOptionArgs::None,
+                OutputArgs::Tensor(binding.out),
                 binding.logsumexp.into(),
-                slot_out,
-                slot_max,
-                slot_sum,
-                arrivals,
-                binding.tables,
-                binding.lengths,
-                problem.query_count as u32,
-                problem.key_count as u32,
-                binding.scale,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::Some(raw_out),
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::Some(arrivals),
                 binding.launcher.partitioning_arg(),
-                microkernel,
-                splits,
-                problem.visibility,
-                blueprint.shared_memory.clone(),
-                [sum, out, staged, probabilities],
+                composed,
+                [sum, staged, probabilities, out],
             );
         })
     }

@@ -4,7 +4,15 @@
 //! attention. The query of a prompt chunk read at its keys' `e4m3` is one: a few megabytes,
 //! against a cache of gigabytes.
 
-use super::kernel::{ELEMENT, unit_convert_query_attention_kernel};
+use cubecl::tile::Dimension;
+use cubecl::tile::launch::StoredTileOperand;
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch, RawTensorLaunch, VoidDestination,
+    unit_composition_kernel,
+};
+
+/// The query's elements, one a unit: the only dimension of the conversion's space.
+const ELEMENT: Dimension = Dimension(0);
 use super::microkernel::{UnitConvertQueryMicrokernel, UnitConvertQueryOperand};
 use crate::kernels::{ATTENTION_EXTENT_EMPTY, AttentionRoutineProblem, AttentionWorkspaceBytes};
 use core::fmt::{self, Display};
@@ -245,18 +253,34 @@ impl UnitConvertQueryAttentionRoutine {
             [query.elem(), converted.elem()],
         );
         let (cube_count, cube_dim) = (grid.launch.cube_count.clone(), grid.launch.cube_dim);
+        let composed =
+            CompositionBlueprint::for_unit_convert_query(partitioning.clone().all_dynamic());
+        let (src_elem, dst_elem) = (query.elem(), converted.elem());
+        let operands = KernelOperandsLaunch::raw_inputs(
+            RawTensorLaunch::scalar(read.binding().clone().into_tensor_arg(), src_elem),
+            None,
+            &[elements],
+        );
+        let raw_out = RawOutputsLaunch::one_raw(RawTensorLaunch::scalar(
+            written.binding().clone().into_tensor_arg(),
+            dst_elem,
+        ));
         // SAFETY: every unit past the problem's elements writes nothing; each reads `query` at its
         // own coordinate through its strides and writes its own element of `converted`.
         Ok(move || unsafe {
-            unit_convert_query_attention_kernel::launch_unchecked(
+            unit_composition_kernel::launch_unchecked::<VoidDestination, StoredTileOperand>(
                 client,
                 cube_count,
                 cube_dim,
-                read.binding().clone().into_tensor_arg(),
-                written.binding().clone().into_tensor_arg(),
-                elements,
+                1,
+                operands,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::Some(raw_out),
                 walk,
-                types,
+                composed,
+                [types[0], types[0], types[1], types[1]],
             );
         })
     }

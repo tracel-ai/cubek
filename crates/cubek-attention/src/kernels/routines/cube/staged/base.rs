@@ -1,12 +1,16 @@
-use super::kernel::cube_staged_attention_kernel;
 use crate::kernels::routines::cube::packed::{COMPACT_REQUIRES_QUERY_ENDS, PackedQueryGrid};
 use crate::kernels::{
     AttentionBinder, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
     AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs, EmptyAttentionWorkspaceView,
     KeyFixup, PackedLayout, QueryOrder,
 };
+use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::StageStorage;
+use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::launch::{Decline, Vectorization};
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, RawTensorLaunch, cube_composition_kernel,
+};
 use cubek_microkernel::attention::cube::{
     CubeStagedAttentionMicrokernel, CubeStagedAttentionMicrokernelSettings,
 };
@@ -220,6 +224,26 @@ impl AttentionRoutine<CubeStagedAttentionMicrokernel, StageStorage> for CubeStag
             binding.query_count as usize,
             blueprint.microkernel.seq_q(),
         );
+        let composed = CompositionBlueprint::for_cube_staged_attention(
+            blueprint.partitioning.kernel().clone(),
+            blueprint.microkernel,
+            blueprint.shared_memory.clone(),
+            problem.visibility,
+            blueprint.compact_packed_queries,
+        );
+        let out_elem = problem.elements.out;
+        let operands = KernelOperandsLaunch::attention(
+            binding.query,
+            key,
+            value,
+            None,
+            binding.tables.mask,
+            binding.tables.distance_bias,
+            RawTensorLaunch::u32(binding.lengths),
+            binding.query_ends.map(RawTensorLaunch::u32),
+            &[binding.query_count, max_q_blocks, problem.key_count as u32],
+            binding.scale,
+        );
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
         // a tile the problem's edge cuts short, the keys and values are read no further than the
         // attended length, capped at the keys the launch is given, the problem's positions the
@@ -227,28 +251,19 @@ impl AttentionRoutine<CubeStagedAttentionMicrokernel, StageStorage> for CubeStag
         // each sequence's entry of the lengths and of the query ends; each plane's windows are its
         // own.
         Ok(move || unsafe {
-            cube_staged_attention_kernel::launch_unchecked(
+            cube_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
-                binding.query,
-                key,
-                value,
-                binding.out,
+                1,
+                operands,
+                ComptimeOptionArgs::None,
+                OutputArgs::Tensor(binding.out),
                 binding.logsumexp.into(),
-                binding.tables,
-                binding.lengths,
-                binding.query_ends.into(),
-                binding.query_count,
-                max_q_blocks,
-                problem.key_count as u32,
-                binding.scale,
+                ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                blueprint.shared_memory.clone(),
-                problem.visibility,
-                blueprint.compact_packed_queries,
-                [sum, staged, probabilities],
+                composed,
+                [sum, staged, probabilities, out_elem],
             );
         })
     }

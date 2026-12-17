@@ -42,6 +42,7 @@ macro_rules! launch_reduce_kernel {
                 ComptimeOptionArgs::Some($binding.input),
                 Buffered::arg(($binding.out, Write::Replace)),
                 $binding.indices.map(Bound::arg).into(),
+                ComptimeOptionArgs::None,
                 $launcher.partitioning_arg(),
                 $composed,
                 elements,

@@ -12,8 +12,13 @@ use cubek_microkernel::reduce::{
 use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::kernels::attention::{
+    run_optional_unit_attention, run_optional_unit_block_pages, run_optional_unit_convert_query,
+};
+use crate::launch::kernels::attention_backward::run_optional_unit_attention_backward;
 use crate::launch::kernels::reduce_input::serve_reduce_input;
 use crate::launch::operands::KernelOperands;
+use crate::launch::raw_outputs::RawOutputs;
 
 /// Runs a unit-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -34,9 +39,11 @@ use crate::launch::operands::KernelOperands;
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, with overhanging writes masked by its spec.
 /// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices).
+/// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
 #[allow(
     clippy::extra_unused_type_parameters,
+    clippy::too_many_arguments,
     reason = "each element is defined from its operand at launch, which the kernel is compiled for"
 )]
 #[cube(launch_unchecked)]
@@ -53,6 +60,7 @@ pub fn unit_composition_kernel<
     unbound_in: &ComptimeOption<I::Arg>,
     dest: &mut O::Arg<E>,
     aux_out: ComptimeOption<&mut TileTensor<'static>>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[define(EA, EL, ER, E)] _elements: [ElemType; 4],
@@ -88,6 +96,31 @@ pub fn unit_composition_kernel<
         );
         let maybe_zero = comptime!(blueprint.unit_zero_at(node_index));
         run_optional_unit_zero::<O::Served<E>>(&served, &partitioning, maybe_zero);
+        let is_block_pages = comptime!(blueprint.is_unit_block_pages_at(node_index));
+        run_optional_unit_block_pages(operands, raw_outputs, &partitioning, is_block_pages);
+        let is_convert_query = comptime!(blueprint.is_unit_convert_query_at(node_index));
+        run_optional_unit_convert_query::<EL, E>(
+            operands,
+            raw_outputs,
+            &partitioning,
+            is_convert_query,
+        );
+        let maybe_attention = comptime!(blueprint.unit_attention_at(node_index));
+        run_optional_unit_attention::<EA, O::Served<E>>(
+            operands,
+            &served,
+            &aux0,
+            &partitioning,
+            maybe_attention,
+        );
+        let maybe_bwd = comptime!(blueprint.attention_backward_at(node_index));
+        run_optional_unit_attention_backward::<EA, O::Served<E>>(
+            operands,
+            &served,
+            &aux0,
+            &partitioning,
+            maybe_bwd,
+        );
     }
 
     served.finish();

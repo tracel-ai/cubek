@@ -670,6 +670,7 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
                 O::arg(binding.out),
                 cubecl::prelude::ComptimeOptionArgs::None,
                 cubecl::prelude::ComptimeOptionArgs::None,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 cubecl::prelude::ComptimeOptionArgs::Some(merge.slots.arg()),
                 cubecl::prelude::ComptimeOptionArgs::Some(arrivals),
                 binding.launcher.partitioning_arg(),

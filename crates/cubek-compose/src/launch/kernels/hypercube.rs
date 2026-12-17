@@ -13,8 +13,14 @@ use cubek_microkernel::reduce::{
 };
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::kernels::attention::{
+    run_hypercube_fragment_partial_attention, run_hypercube_last_arrival_shuffle_attention,
+    run_hypercube_shuffle_partial_attention, run_hypercube_stream_fragment_attention,
+};
+use crate::launch::kernels::attention_backward::run_optional_hypercube_attention_backward;
 use crate::launch::kernels::reduce_input::{serve_reduce_input, split_place};
 use crate::launch::operands::KernelOperands;
+use crate::launch::raw_outputs::RawOutputs;
 
 /// Runs a hypercube-scope [`CompositionBlueprint`] over `operands`, coordinating split reduction
 /// partials through optional `slots` and `arrivals` and delivering each completed output tile
@@ -64,6 +70,7 @@ pub fn hypercube_composition_kernel<
     dest: &mut O::Arg<E>,
     aux_out0: ComptimeOption<&mut TileTensor<'static>>,
     aux_out1: ComptimeOption<&mut TileTensor<'static>>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     slots: &mut ComptimeOption<TileTensor<'static>>,
     arrivals: ComptimeOption<&[Atomic<u32>]>,
     partitioning: Partitioning,
@@ -117,6 +124,85 @@ pub fn hypercube_composition_kernel<
             &served,
             &partitioning,
             maybe_atomic,
+        );
+        let maybe_hc_last_arrival =
+            comptime!(blueprint.hypercube_last_arrival_shuffle_attention_at(node_index));
+        if comptime!(maybe_hc_last_arrival.is_some()) {
+            let (mk, merge, visibility, packed) = comptime!(maybe_hc_last_arrival.unwrap());
+            let raw = raw_outputs.as_mut().unwrap();
+            let arrival_slice = arrivals.unwrap();
+            run_hypercube_last_arrival_shuffle_attention::<EA, EL, ER, E, VO>(
+                operands,
+                raw,
+                arrival_slice,
+                &partitioning,
+                mk,
+                merge,
+                visibility,
+                packed,
+            );
+        }
+        let maybe_hc_partial =
+            comptime!(blueprint.hypercube_shuffle_partial_attention_at(node_index));
+        if comptime!(maybe_hc_partial.is_some()) {
+            let (mk, cubes, val_dim, visibility, packed) = comptime!(maybe_hc_partial.unwrap());
+            let raw = raw_outputs.as_mut().unwrap();
+            run_hypercube_shuffle_partial_attention::<EA, EL, ER, VO>(
+                operands,
+                raw,
+                &partitioning,
+                mk,
+                cubes,
+                val_dim,
+                visibility,
+                packed,
+            );
+        }
+        let maybe_hc_frag =
+            comptime!(blueprint.hypercube_fragment_partial_attention_at(node_index));
+        if comptime!(maybe_hc_frag.is_some()) {
+            let (mk, cubes, visibility) = comptime!(maybe_hc_frag.unwrap());
+            let raw = raw_outputs.as_mut().unwrap();
+            let attn_storage = comptime!(blueprint.storage.clone());
+            run_hypercube_fragment_partial_attention::<EA, ER, O::Served<E>>(
+                operands,
+                &served,
+                raw,
+                &partitioning,
+                mk,
+                cubes,
+                visibility,
+                attn_storage,
+            );
+        }
+        let maybe_hc_stream =
+            comptime!(blueprint.hypercube_stream_fragment_attention_at(node_index));
+        if comptime!(maybe_hc_stream.is_some()) {
+            let (mk, splits, visibility) = comptime!(maybe_hc_stream.unwrap());
+            let raw = raw_outputs.as_mut().unwrap();
+            let arrival_slice = arrivals.unwrap();
+            let attn_storage = comptime!(blueprint.storage.clone());
+            run_hypercube_stream_fragment_attention::<EA, ER, E, O::Served<E>>(
+                operands,
+                &served,
+                &aux0,
+                raw,
+                arrival_slice,
+                &partitioning,
+                mk,
+                splits,
+                visibility,
+                attn_storage,
+            );
+        }
+        let maybe_bwd = comptime!(blueprint.attention_backward_at(node_index));
+        run_optional_hypercube_attention_backward::<EA, EL, O::Served<E>>(
+            operands,
+            &served,
+            &aux0,
+            raw_outputs,
+            &partitioning,
+            maybe_bwd,
         );
     }
 
