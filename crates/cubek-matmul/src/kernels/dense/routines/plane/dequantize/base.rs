@@ -121,7 +121,7 @@ impl PlaneDequantizeMatmulRoutine {
         element: ElemType,
         settings: &PlaneDequantizeMatmulRoutineSettings,
     ) -> Result<TensorHandle, Decline> {
-        if !MatmulInputs::FLOATS.contains(&element) {
+        if !MatmulInputs::PACKED_FLOAT_ELEMENTS.contains(&element) {
             return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
         }
         let Some(packing) = packed.packing() else {
@@ -247,7 +247,7 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         problem.check_outer_scales()?;
         problem.check_unindexed()?;
         problem.check_single_role()?;
-        if !MatmulInputs::FLOATS.contains(&problem.elements.out) {
+        if !MatmulInputs::PACKED_FLOAT_ELEMENTS.contains(&problem.elements.out) {
             return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
         }
         let alone = Self::alone(problem);
