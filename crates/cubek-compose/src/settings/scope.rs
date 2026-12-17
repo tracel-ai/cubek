@@ -36,6 +36,7 @@ mod tests {
             pipelining: Pipelining::SINGLE,
             planes_per_cube_count: 4,
             reduction_unroll_count: 2,
+            ..CubeCompositionSettings::DEFAULT
         };
         let variants = [
             ScopeSettings::Unit(UnitCompositionSettings {

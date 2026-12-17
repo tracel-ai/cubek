@@ -4,7 +4,6 @@
 //! engines refuse, which each routine checks between [`CubeStagedPlacement::new`] and
 //! [`CubeStagedPlacement::prepare`].
 
-use super::kernel::cube_staged_matmul_kernel;
 use crate::kernels::{
     CubeStagedMatmulRoutine, MATMUL_INDEX_UNREAD_BY_TMA, MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA,
     MATMUL_PACKED_WALK_PAST_K, MATMUL_TILE_LANDS_NO_TMA_BOX, MatmulBinding, MatmulBlueprint,
@@ -12,7 +11,8 @@ use crate::kernels::{
     MatmulTensors, MatmulView,
 };
 use cubecl::cmma::MatrixLayout;
-use cubecl::ir::{ElemType, UIntKind};
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
+use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
 use cubecl::tile::launch::{
     CopyEngine, Decline, DestinationLaunch, MemoryKind, MoveDestination, MoveFill, MoveSource,
     TensorMapFacts, TmaStored, VectorRequirement, Vectorization,
@@ -20,7 +20,9 @@ use cubecl::tile::launch::{
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::RowChunks;
-use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
+use cubecl::tile::{Launcher, Space, StageStorage, TileTensorLaunch};
+use cubek_compose::problem::{ElementaryProblem, ProblemComposition, ProblemNode};
+use cubek_compose::{CompositionBlueprint, KernelOperandsLaunch, cube_composition_kernel};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBoxDecline, CubeStagedFill, CubeStagedMatmulMicrokernel,
     CubeStagedMatmulMicrokernelSettings, CubeStagedMatmulResolution, CubeStagedMatmulResolved,
@@ -28,13 +30,16 @@ use cubek_microkernel::matmul::cube::{
     MatmulCubeSpace, MatmulCubeWrite,
 };
 use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
+    MatmulBlocks, MatmulDim, MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands,
+    MatmulWorkItem,
 };
+use cubek_std::algebra::Semiring;
 use cubek_std::layout::stored::{BlockScales, Packing};
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
-use cubek_std::matmul_dimensions::{K, KB, KI, N};
+use cubek_std::matmul_dimensions::{K, KB, KI, M, N, batch_dimension};
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::operand::{NodeId, OperandSpec, ProjectionKind, TensorId};
 use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 use std::borrow::Cow;
@@ -706,6 +711,122 @@ pub(crate) fn dispatch<O: DestinationLaunch, Out: MatmulOutput>(
     }
 }
 
+/// Builds the compile-time [`CompositionBlueprint`] passed into [`cube_composition_kernel`] for a
+/// prepared cube-staged matmul, preserving dynamic extents and block-scaled compiled dimensions.
+pub(crate) fn composition_blueprint(
+    item: &MatmulWorkItem,
+    blueprint: &CubeStagedMatmulRoutineBlueprint,
+) -> CompositionBlueprint {
+    let compiled = item
+        .blocks
+        .as_ref()
+        .map(MatmulBlocks::scaled_dimensions)
+        .unwrap_or_default();
+    CompositionBlueprint::for_cube_staged(
+        blueprint.partitioning.kernel_compiling(&compiled),
+        blueprint.shared_memory.walk,
+        blueprint.shared_memory.storage.clone(),
+        blueprint.microkernel.pipelining().stage_count() as u16,
+        1,
+    )
+}
+
+/// Builds a pure, mechanism-free [`ProblemComposition`] representing `problem`.
+pub(crate) fn problem_composition(problem: &MatmulRoutineProblem) -> ProblemComposition {
+    let mut extents = Vec::with_capacity(problem.batches.len() + 3);
+    let mut batch_dims = Vec::with_capacity(problem.batches.len());
+    for (index, &extent) in problem.batches.iter().enumerate() {
+        let dim = batch_dimension(index);
+        batch_dims.push(dim);
+        extents.push((dim, extent));
+    }
+    extents.push((M, problem.stated_rows));
+    extents.push((N, problem.n));
+    extents.push((K, problem.k));
+
+    let lhs_inner = match problem.layouts.lhs {
+        MatmulLayout::Col => [K, M],
+        MatmulLayout::Row | MatmulLayout::Strided => [M, K],
+    };
+    let rhs_inner = match problem.layouts.rhs {
+        MatmulLayout::Col => [N, K],
+        MatmulLayout::Row | MatmulLayout::Strided => [K, N],
+    };
+    let with_batches = |inner: [cubecl::tile::Dimension; 2]| {
+        batch_dims.iter().copied().chain(inner).collect::<Vec<_>>()
+    };
+    let scheme_of = |operand: MatmulOperand| {
+        problem.inputs.get(operand).packing().map_or_else(
+            || native_scheme(problem.elements.get(operand)),
+            |p| p.scheme,
+        )
+    };
+    let accum_elem = match problem.elements.lhs {
+        ElemType::Float(FloatKind::F64) => ElemType::Float(FloatKind::F64),
+        _ => ElemType::Float(FloatKind::F32),
+    };
+    let subspace_dims = batch_dims.iter().copied().chain([M, N, K]).collect();
+
+    ProblemComposition {
+        space: Space::new(&extents),
+        operands: vec![
+            OperandSpec {
+                id: TensorId::new(0),
+                scheme: scheme_of(MatmulOperand::Lhs),
+                storage_elem: problem.elements.lhs,
+                dims: with_batches(lhs_inner),
+                codebook: None,
+                projection: ProjectionKind::Direct,
+                roles: ColumnRoles::Single,
+                is_scalar: false,
+            },
+            OperandSpec {
+                id: TensorId::new(1),
+                scheme: scheme_of(MatmulOperand::Rhs),
+                storage_elem: problem.elements.rhs,
+                dims: with_batches(rhs_inner),
+                codebook: None,
+                projection: ProjectionKind::Direct,
+                roles: problem.roles,
+                is_scalar: false,
+            },
+            OperandSpec {
+                id: TensorId::new(2),
+                scheme: native_scheme(problem.elements.out),
+                storage_elem: problem.elements.out,
+                dims: with_batches([M, N]),
+                codebook: None,
+                projection: ProjectionKind::Direct,
+                roles: ColumnRoles::Single,
+                is_scalar: false,
+            },
+        ],
+        nodes: vec![ProblemNode {
+            id: NodeId::new(0),
+            problem: ElementaryProblem::Contract {
+                semiring: Semiring::AddMul,
+                dims: vec![K],
+                accum_elem,
+            },
+            inputs: vec![TensorId::new(0), TensorId::new(1)],
+            outputs: vec![TensorId::new(2)],
+            subspace_dims,
+        }],
+        inputs: vec![TensorId::new(0), TensorId::new(1)],
+        outputs: vec![TensorId::new(2)],
+        dynamic_dims: vec![],
+    }
+}
+
+fn native_scheme(elem: ElemType) -> QuantScheme {
+    let value = match elem {
+        ElemType::Float(FloatKind::F16) => QuantValue::F16,
+        ElemType::Float(FloatKind::BF16) => QuantValue::BF16,
+        _ => QuantValue::F32,
+    };
+    QuantScheme::new(value, QuantStore::Native)
+}
+
 /// The cube staged kernel launched over `binding`, its box reaching the output through the
 /// destination `D`.
 pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
@@ -714,12 +835,12 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     blueprint: CubeStagedMatmulRoutineBlueprint,
     grid: Grid,
 ) {
+    let item = tensors.work_item();
     // The elements of the item its planes contract: packed inputs it decodes at the element
     // they decode into, ones it reads as stored at the element their values name.
-    let elements = blueprint
-        .microkernel
-        .contracted(&tensors.work_item())
-        .kernel_elements();
+    let elements = blueprint.microkernel.contracted(&item).kernel_elements();
+    let composed = composition_blueprint(&item, &blueprint);
+    let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
     // SAFETY: every operand is bound through the launcher, which masks the reads and writes
     // of a tile the problem's edge cuts short, or by a descriptor, whose copies fill what lies
     // past the operand with zeros and whose stores leave what lies past it unwritten; the
@@ -727,17 +848,15 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     // of the grid it launches on: the stage fill counts `grid.launch.cube_dim`'s units, the
     // scratch windows `grid.planes()`.
     unsafe {
-        cube_staged_matmul_kernel::launch_unchecked::<D>(
+        cube_composition_kernel::launch_unchecked::<D>(
             tensors.client(),
             grid.launch.cube_count.clone(),
             grid.launch.cube_dim,
             blueprint.widths.out,
-            binding.lhs,
-            binding.rhs,
+            operands,
             D::arg(binding.out),
             binding.launcher.partitioning_arg(),
-            blueprint.shared_memory.walk,
-            blueprint.shared_memory.storage,
+            composed,
             elements,
         );
     }

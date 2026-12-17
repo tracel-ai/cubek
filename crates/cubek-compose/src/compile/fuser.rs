@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cubek_std::algebra::Algebra;
-use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, TensorId};
+use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 use cubek_std::routine::ScratchSpec;
 
 use crate::problem::{ElementaryProblem, ProblemComposition, ProblemNode};
@@ -205,10 +205,12 @@ fn build_one_stage(
     let reads_after = (stage_index + 1 < stage_count).then(|| &later_reads[stage_index + 1]);
     let outputs = collect_stage_outputs(&group.nodes, external_outputs, reads_after);
     let scratch = collect_inter_stage_scratch(space, &outputs, external_outputs, operands);
+    let stage_operands = collect_stage_operands(&group.nodes, &inputs, &outputs, operands);
     let stage_bindings = collect_stage_bindings(&inputs, &outputs, bindings);
     StagePlan {
         problem: StageProblem {
             space: space.clone(),
+            operands: stage_operands,
             nodes: group.nodes,
             inputs,
             outputs,
@@ -217,6 +219,59 @@ fn build_one_stage(
         scratch,
         bindings: stage_bindings,
         sink_contract: None,
+    }
+}
+
+fn collect_stage_operands(
+    nodes: &[ProblemNode],
+    inputs: &[TensorId],
+    outputs: &[TensorId],
+    operands: &HashMap<TensorId, &OperandSpec>,
+) -> Vec<OperandSpec> {
+    let mut seen = HashSet::new();
+    let mut queue: Vec<TensorId> = Vec::new();
+    for &id in inputs.iter().chain(outputs.iter()) {
+        if seen.insert(id) {
+            queue.push(id);
+        }
+    }
+    for node in nodes {
+        for &id in node.inputs.iter().chain(node.outputs.iter()) {
+            if seen.insert(id) {
+                queue.push(id);
+            }
+        }
+    }
+    let mut collected = Vec::new();
+    let mut index = 0usize;
+    while index < queue.len() {
+        let id = queue[index];
+        index += 1;
+        let Some(&spec) = operands.get(&id) else {
+            continue;
+        };
+        if let Some(aux) = projection_auxiliary_id(&spec.projection)
+            && seen.insert(aux)
+        {
+            queue.push(aux);
+        }
+        collected.push(spec.clone());
+    }
+    collected
+}
+
+fn projection_auxiliary_id(projection: &ProjectionKind) -> Option<TensorId> {
+    match *projection {
+        ProjectionKind::Shifted { offset_input } => Some(offset_input),
+        ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
+            Some(table_input)
+        }
+        ProjectionKind::Paged {
+            page_table_input, ..
+        } => Some(page_table_input),
+        ProjectionKind::Direct
+        | ProjectionKind::Windowed { .. }
+        | ProjectionKind::Resampled { .. } => None,
     }
 }
 
