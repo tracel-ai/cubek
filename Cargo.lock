@@ -1536,6 +1536,7 @@ version = "0.4.0-pre.4"
 dependencies = [
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-microkernel",
  "cubek-std",
  "cubek-test-utils",

@@ -1,27 +1,58 @@
-use super::kernel::{
-    ReduceSplitExtents, ReduceSplitExtentsLaunch, hypercube_last_arrival_reduce_kernel,
-};
+use crate::kernels::composition::ReducePreparer;
 use crate::kernels::{
-    LaneCountLimits, PARTIALS, REDUCED, ReduceBinder, ReduceBinding, ReduceBlueprint,
-    ReducePlanner, ReduceRoutine, ReduceRoutineProblem, ReduceStagingShape,
-    ReduceWorkspaceCapacity, WORKSPACE_CHECKED_BY_PREPARE,
+    PARTIALS, REDUCED, ReduceBinder, ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine,
+    ReduceRoutineProblem, ReduceStagingShape, ReduceWorkspaceCapacity,
+    WORKSPACE_CHECKED_BY_PREPARE,
 };
 use cubecl::client::Client;
 use cubecl::ir::features::AtomicUsage;
 use cubecl::ir::{ElemType, Type, UIntKind};
-use cubecl::prelude::LaunchArg;
+use cubecl::prelude::{ComptimeOptionArgs, LaunchArg};
 use cubecl::std::tensor::TensorHandle;
-use cubecl::tile::Launcher;
-use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
+use cubecl::tile::kind::Write;
+use cubecl::tile::launch::{
+    Bound, Buffered, Decline, DestinationLaunch, TileOperand, Vectorization,
+};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::ComputeScope;
+use cubecl::tile::{Launcher, Partitioning};
+use cubek_compose::settings::HypercubeReduceMode;
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel,
+    hypercube_composition_kernel,
+};
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
 use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
-use cubek_std::routine::{Breakable, CubeResources, Grid, Routine};
+use cubek_std::routine::{Breakable, Grid, Routine};
+use cubek_std::scope::Scope;
+
+/// The extents a hypercube launch is handed at run time, which its kernel does not compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReduceSplitExtents {
+    /// Parts a row is split into, a cube each.
+    pub part_count: u32,
+    /// Values a row holds, which a mean divides by.
+    pub value_count: u32,
+}
+
+impl ReduceSplitExtents {
+    /// The extents of `problem` split by `partitioning`, as a routine prepared it.
+    ///
+    /// # Assumptions
+    ///
+    /// - `problem.reduced_extent()` fits in `u32`.
+    /// - `partitioning`'s cube box has a positive extent along [`REDUCED`].
+    pub fn new(problem: &ReduceRoutineProblem, partitioning: &Partitioning) -> Self {
+        let part = partitioning.box_of(ComputeScope::Cube).extent(REDUCED);
+        Self {
+            part_count: problem.reduced_extent().div_ceil(part) as u32,
+            value_count: problem.reduced_extent() as u32,
+        }
+    }
+}
 
 /// Every row split into parts along the reduced dim, a cube a part, which reduces it as the cube
 /// routine reduces a row; the last of a row's cubes to finish merges the parts: few rows, too long
@@ -198,49 +229,23 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
         {
             return Err(NO_U32_ATOMIC_COUNTER);
         }
-        let microkernel = HypercubeLastArrivalReduceMicrokernel::best(
-            hw,
-            &problem.work_item(),
-            &settings.microkernel,
-        )?;
         let carries_indices = problem.operation.carrier().carries_indices();
-        let extra_elements = [
-            Some(problem.elements.accumulator),
-            carries_indices.then_some(ElemType::UInt(UIntKind::U32)),
-        ];
         let extra_alignments = workspace_start_alignments(problem, carries_indices);
-        let lane_count = Self::lane_count(
-            hw,
-            problem,
-            &microkernel,
-            LaneCountLimits {
-                widest_line: problem.work_item().widest_line(hw),
-                extra_elements,
-                extra_alignments,
-            },
-        )?;
-        let cube = CubeResources {
-            plane_width: microkernel.part().units() as u32,
-            shared_memory: microkernel.shared_memory_bytes_at_lane_count(lane_count),
-        };
-        let (partitioning, grid) = ReducePlanner::plan_split_launch(
-            hw,
-            problem,
-            |part| {
-                ReducePlanner::split_space_with_partial_count(
-                    problem,
-                    partial_count(problem, part, lane_count),
-                )
-            },
-            cube,
+        let scope_settings = ReducePreparer::hypercube_settings(
+            settings.microkernel.plane_count,
             settings.unit_line_count,
-            lane_count,
+            HypercubeReduceMode::LastArrival,
+        );
+        let (blueprint, grid) = ReducePreparer::prepare_routine(
+            problem,
+            hw,
+            scope_settings,
+            extra_alignments,
+            |node| match node {
+                MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(mk)) => Some(*mk),
+                _ => None,
+            },
         )?;
-        let blueprint = ReduceBlueprint {
-            microkernel,
-            partitioning,
-            lane_count,
-        };
         let capacity = problem.workspace_capacity.ok_or(WRITES_NO_PARTIALS)?;
         if !capacity.holds(&capacity_of(problem, &blueprint)) {
             return Err(PARTIALS_TOO_SHORT);
@@ -377,17 +382,17 @@ fn push_output_index_stream(
 impl ReduceRoutine for HypercubeLastArrivalReduceRoutine {
     const NAME: &'static str = "hypercube-last-arrival-reduce";
 
-    type Out = TileTensorLaunch;
+    type Out = Bound;
 
-    fn out_arg(out: Bound) -> TileTensorLaunch {
-        out.arg()
+    fn out_arg(out: Bound) -> Bound {
+        out
     }
 
     fn dispatch<F: ReduceCarrierFamily, I: TileOperand>(
         problem: &ReduceRoutineProblem,
         client: &Client,
         launcher: &Launcher,
-        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, TileTensorLaunch>,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, Bound>,
         blueprint: HypercubeLastArrivalReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
@@ -441,19 +446,37 @@ impl ReduceRoutine for HypercubeLastArrivalReduceRoutine {
             })
             .transpose()?;
         let arrivals = arrivals.binding().into_tensor_arg().into_buffer_arg();
-        launch_reduce_kernel!(
-            hypercube_last_arrival_reduce_kernel::<F, I>,
-            problem,
-            client,
-            launcher,
-            binding,
-            blueprint,
-            grid,
-            partials.arg(),
-            partial_indices.map(Bound::arg).into(),
-            arrivals,
-            ReduceSplitExtentsLaunch::new(extents.part_count, extents.value_count),
+        let composed = CompositionBlueprint::single(
+            Scope::Hypercube,
+            problem.kernel(&blueprint.partitioning),
+            MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(
+                blueprint.microkernel,
+            )),
         );
+        let operands =
+            KernelOperandsLaunch::two_u32_scalars(extents.part_count, extents.value_count);
+        let elements = ReducePreparer::compose_elements(problem);
+        // SAFETY: every tensor is bound through the launcher, which masks overhanging accesses;
+        // `partials`, `partial_indices`, and zeroed `arrivals` match the prepared capacity; shared
+        // memory matches what `grid` counted.
+        unsafe {
+            hypercube_composition_kernel::launch_unchecked::<Buffered, I>(
+                client,
+                grid.launch.cube_count,
+                grid.launch.cube_dim,
+                blueprint.lane_count,
+                operands,
+                ComptimeOptionArgs::Some(binding.input),
+                Buffered::arg((binding.out, Write::Replace)),
+                binding.indices.map(Bound::arg).into(),
+                partial_indices.map(Bound::arg).into(),
+                ComptimeOptionArgs::Some(partials.arg()),
+                ComptimeOptionArgs::Some(arrivals),
+                launcher.partitioning_arg(),
+                composed,
+                elements,
+            );
+        }
         Ok(())
     }
 }
@@ -790,4 +813,21 @@ mod tests {
 
     reduces_more_row_axes_than_the_grid_has!(launch_shortest_parts);
     reduces_with_indices!(launch_shortest_parts);
+
+    #[test]
+    fn a_row_is_split_into_as_many_parts_as_cover_it() {
+        use cubecl::tile::Levels;
+        const PART_VALUE_COUNT: usize = 128;
+        let problem = ReduceRoutineProblem::dense(&[2, 300], 1, ReduceOperation::Sum);
+        let levels = Levels::leaf(&ReducePlanner::split_owner_box(
+            &problem,
+            1,
+            PART_VALUE_COUNT,
+        ))
+        .cubes(&[REDUCED, crate::kernels::BATCH])
+        .build();
+        let partitioning = Partitioning::new(problem.space(), levels);
+        let extents = ReduceSplitExtents::new(&problem, &partitioning);
+        assert_eq!((extents.part_count, extents.value_count), (3, 300));
+    }
 }
