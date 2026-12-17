@@ -1,22 +1,26 @@
-use super::kernel::cube_groups_rms_norm_kernel;
 use crate::kernels::RmsNormPartitioning;
 use crate::kernels::{
     RmsNormBinding, RmsNormBlueprint, RmsNormCubeRows, RmsNormRoutine, RmsNormRoutineProblem,
     RmsNormTensors,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::Levels;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
+use cubek_compose::settings::{CubeCompositionSettings, CubeRowNormMode, ScopeSettings};
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, RowNormMicrokernel,
+    cube_composition_kernel,
+};
 use cubek_microkernel::rms_norm::cube::{
     CubeGroupsRmsNormMicrokernel, CubeGroupsRmsNormMicrokernelSettings,
 };
 use cubek_microkernel::rms_norm::{R, RmsNormOperand};
-use cubek_microkernel::row_store::OwnerMemory;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::routine::{Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// The norm with every row owned by a group of units, a cube holding several groups side by
 /// side. Into a plain output it asks nothing of the hardware, so it runs everywhere: this kind's
@@ -42,17 +46,6 @@ impl CubeGroupsRmsNormRoutineSettings {
         microkernel: CubeGroupsRmsNormMicrokernelSettings::DEFAULT,
         groups: NonZeroUsize::MIN,
     };
-}
-
-impl CubeGroupsRmsNormRoutineSettings {
-    /// Groups a cube of `units`-unit groups holds on `hw`: the target, as many as the cube's units
-    /// allow, and no more than `staged`, the owners its store's stage fits.
-    fn groups_of(&self, hw: &Hardware, units: usize, staged: usize) -> usize {
-        self.groups
-            .get()
-            .min((hw.properties.hardware.max_units_per_cube as usize / units).max(1))
-            .min(staged)
-    }
 }
 
 impl core::fmt::Display for CubeGroupsRmsNormRoutineSettings {
@@ -129,36 +122,24 @@ impl Routine for CubeGroupsRmsNormRoutine {
         problem: &RmsNormRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        let item = problem.work_item_at_width(problem.widest_width(hw));
-        let microkernel = CubeGroupsRmsNormMicrokernel::best(hw, &item, &settings.microkernel)?;
-        let store = problem.store;
-        store.runs_on(hw)?;
-        let staged = store.owners_staged(
+        let scope_settings = ScopeSettings::Cube(CubeCompositionSettings {
+            planes_per_cube_count: u32::try_from(settings.groups.get()).unwrap_or(u32::MAX),
+            row_norm: CubeRowNormMode::Groups,
+            units_per_group_count: Some(settings.microkernel.units),
+            ..CubeCompositionSettings::DEFAULT
+        });
+        problem.prepare_routine(
             hw,
-            OwnerMemory {
-                staged_elements: problem.dim,
-                element: problem.element,
-                scratch_bytes: microkernel.shared_memory(),
+            scope_settings,
+            |node| match node {
+                MicrokernelNode::RowNorm(RowNormMicrokernel::CubeGroupsRmsNorm {
+                    microkernel,
+                    ..
+                }) => Some(*microkernel),
+                _ => None,
             },
-        );
-        let groups = settings.groups_of(hw, microkernel.units(), staged);
-        let row_box = [vec![(R, 1)], store.width_dimensions(problem.dim)].concat();
-        let partitioning = RmsNormPartitioning::new(
-            problem.space(),
-            Levels::leaf(&row_box).planes(&[(R, groups)]),
-            store,
-        );
-        let stage = store.stage_bytes(groups * problem.dim, problem.element);
-        let cube = CubeResources {
-            plane_width: microkernel.units() as u32,
-            shared_memory: groups * microkernel.shared_memory() + stage,
-        };
-        let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
-        let mut vectorization = Vectorization::new();
-        Self::vectorize(&microkernel, &partitioning, &mut vectorization);
-        let blueprint =
-            RmsNormBlueprint::new(hw, problem, microkernel, partitioning, vectorization);
-        Ok((blueprint, grid))
+            Self::vectorize,
+        )
     }
 }
 
@@ -172,27 +153,38 @@ impl RmsNormRoutine<CubeGroupsRmsNormMicrokernel> for CubeGroupsRmsNormRoutine {
         epsilon: f32,
     ) {
         let problem = tensors.problem();
-        let groups = blueprint.partitioning.cube_box().extent(R);
+        let composed = CompositionBlueprint::single(
+            Scope::Cube,
+            blueprint.partitioning.to_kernel(),
+            MicrokernelNode::RowNorm(RowNormMicrokernel::CubeGroupsRmsNorm {
+                microkernel: blueprint.microkernel,
+                store: problem.store,
+            }),
+        );
+        let operands = KernelOperandsLaunch::two_inputs_with_f32_scalar(
+            binding.input.arg(),
+            binding.weight.arg(),
+            epsilon,
+        );
+        let accum = ElemType::Float(FloatKind::F32);
         // SAFETY: every operand is bound through the launcher, and the output through `O`, which
         // mask the reads and writes of a tile the problem's edge cuts short, and the kernel indexes
         // no buffer but through its tiles; its shared memory is the groups' slots, indexed by group
         // and by unit or plane, and a packed store's stage, each group writing its own row, encoded
         // only once the cube has synced.
         unsafe {
-            cube_groups_rms_norm_kernel::launch_unchecked::<O>(
+            cube_composition_kernel::launch_unchecked::<O, cubecl::tile::launch::StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.width,
-                binding.input.arg(),
-                binding.weight.arg(),
+                operands,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 O::arg(binding.out),
-                epsilon,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                groups,
-                blueprint.stage,
-                problem.element,
+                composed,
+                [accum, problem.element, problem.element, problem.element],
             );
         }
     }

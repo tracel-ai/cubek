@@ -3,13 +3,12 @@
 
 mod base;
 mod microkernel;
-mod nvfp4_packing;
 mod region;
 mod region_nvfp4;
 mod settings;
 
+pub use crate::row_store::Nvfp4Packing;
 pub use base::CubeSwigluMicrokernel;
-pub use nvfp4_packing::Nvfp4Packing;
 pub use region::{CubeRegionSwigluMicrokernel, SwigluBoxBounds};
 pub use region_nvfp4::{
     BoundScalar, BoundScalarArgs, BoundScalarExpand, CubeRegionNvfp4SwigluMicrokernel,

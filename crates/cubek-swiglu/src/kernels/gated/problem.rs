@@ -1,11 +1,21 @@
 //! The problem a gated product solves ([`GatedProductProblem`]).
 
 use cubecl::quant::scheme::QuantScheme;
+use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
+use cubecl::tile::{Semiring, Space};
 use cubecl::tune::Work;
+use cubek_compose::Composable;
+use cubek_compose::problem::{MapOp, ProblemComposition};
 use cubek_matmul::kernels::MatmulRoutineProblem;
-use cubek_microkernel::swiglu::cube::Nvfp4Packing;
+use cubek_microkernel::row_store::Nvfp4Packing;
+use cubek_std::algebra::Algebra;
+use cubek_std::matmul_dimensions::{K, M, N, S};
+use cubek_std::operand::{OperandBindingSpec, TensorId};
 use cubek_std::routine::EstimatedProblem;
+
+const UNEXPECTED_COMPOSITION_SHAPE: &str =
+    "gated product composition did not match expected operand arity";
 
 /// `out[m, j] = silu((lhs · w)[m, 0, j]) · (lhs · w)[m, 1, j]`, over a weight `w` whose columns
 /// hold a gate and an up in pairs: the product's problem, stated in its roles, and what its
@@ -75,12 +85,72 @@ impl GatedOutputFormat {
     }
 }
 
+impl Composable for GatedProductProblem {
+    fn to_composition(&self) -> ProblemComposition {
+        let product = &self.product;
+        let mut pc = ProblemComposition::new(Space::new(&[
+            (M, product.stated_rows),
+            (S, product.roles.count()),
+            (N, product.n),
+            (K, product.k),
+        ]));
+        let lhs = pc.input(&[M, K]);
+        let rhs = pc.input(&[K, S, N]);
+        pc.set_roles(rhs, product.roles);
+        let proj = pc.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        pc.set_roles(proj, product.roles);
+        let gated = pc.map(MapOp::GatedSilu { role_dim: S }, &[proj]);
+
+        let primary_out = match self.epilogue.output {
+            GatedOutputFormat::Float { .. } => gated,
+            GatedOutputFormat::Quantized { scheme, .. } => pc.map(
+                MapOp::QuantizeTo {
+                    target_scheme: scheme,
+                },
+                &[gated],
+            ),
+        };
+        pc.output(primary_out);
+        if self.epilogue.amax {
+            append_amax_output(&mut pc, gated);
+        }
+        pc.dynamic(&[M]);
+        pc
+    }
+
+    fn to_bindings(
+        &self,
+        composition: &ProblemComposition,
+    ) -> Result<Vec<OperandBindingSpec>, Decline> {
+        let [_, _] = *composition.inputs() else {
+            return Err(Decline::Broken {
+                condition: UNEXPECTED_COMPOSITION_SHAPE,
+                cause: None,
+            });
+        };
+        let expected_outputs = 1 + usize::from(self.epilogue.amax);
+        if composition.outputs().len() != expected_outputs {
+            return Err(Decline::Broken {
+                condition: UNEXPECTED_COMPOSITION_SHAPE,
+                cause: None,
+            });
+        }
+        Ok(Vec::new())
+    }
+}
+
 impl GatedProductProblem {
     /// The operations gating one element of the half costs: the negation, the exponential, the
     /// sum, the division and the product.
     const GATING_OPERATIONS: usize = 5;
     /// Operations per element for fused SwiGLU + NVFP4 quantization.
     const NVFP4_GATING_OPERATIONS: usize = 8;
+}
+
+/// Appends the full-tensor absolute-maximum reduction of `gated` as a composition output.
+fn append_amax_output(pc: &mut ProblemComposition, gated: TensorId) {
+    let amax = pc.reduce(gated, Algebra::MaxAbs, &[M, N]);
+    pc.output(amax);
 }
 
 impl EstimatedProblem for GatedProductProblem {
@@ -227,5 +297,34 @@ mod tests {
                 bytes: float_work.bytes - 2 * ELEMENTS,
             }
         );
+    }
+
+    #[test]
+    fn gated_composition_compiles_for_float_amax_and_nvfp4() {
+        use cubek_compose::ExecutionPlan;
+        use cubek_std::devices;
+
+        let hw = devices::rtx_pro_6000();
+
+        let float_plan = ExecutionPlan::plan_composable(&hw, &sample_problem(float_output()))
+            .expect("float gated product compiles");
+        assert_eq!(float_plan.stages().len(), 1);
+        assert!(float_plan.stages()[0].problem.has_contraction());
+
+        let mut amax_problem = sample_problem(float_output());
+        amax_problem.epilogue.amax = true;
+        let amax_plan = ExecutionPlan::plan_composable(&hw, &amax_problem)
+            .expect("float + amax gated product compiles");
+        assert_eq!(amax_plan.stages().len(), 2);
+        assert!(amax_plan.stages()[0].problem.has_contraction());
+        assert!(amax_plan.stages()[1].problem.has_reduction());
+
+        let nvfp4_plan = ExecutionPlan::plan_composable(
+            &hw,
+            &sample_problem(quantized_output(QuantScheme::nvfp4())),
+        )
+        .expect("nvfp4 gated product compiles");
+        assert_eq!(nvfp4_plan.stages().len(), 1);
+        assert!(nvfp4_plan.stages()[0].problem.has_contraction());
     }
 }

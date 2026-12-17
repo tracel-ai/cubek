@@ -72,6 +72,18 @@ impl SwigluPartitioning {
     }
 }
 
+impl SwigluPartitioning {
+    /// Rebuilds the static launch partitioning from the compiled `kernel` partitioning's levels.
+    ///
+    /// Assumes `kernel`'s levels partition `space` under `store`.
+    pub(crate) fn from_prepared(space: Space, kernel: &Partitioning, store: RowStore) -> Self {
+        Self {
+            partitioning: Partitioning::new(space, kernel.levels().to_vec()),
+            store,
+        }
+    }
+}
+
 /// `partitioning` with the dimensions `store` leaves to the launch dynamic.
 fn kernel_of(partitioning: &Partitioning, store: RowStore) -> Partitioning {
     Partitioning::new(

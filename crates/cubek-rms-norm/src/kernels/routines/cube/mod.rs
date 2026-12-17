@@ -3,7 +3,6 @@
 
 mod base;
 mod groups;
-mod kernel;
 
 pub use base::*;
 pub use groups::*;
