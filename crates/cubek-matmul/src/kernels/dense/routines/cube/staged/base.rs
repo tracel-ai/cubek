@@ -845,13 +845,15 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     // of the grid it launches on: the stage fill counts `grid.launch.cube_dim`'s units, the
     // scratch windows `grid.planes()`.
     unsafe {
-        cube_composition_kernel::launch_unchecked::<D>(
+        cube_composition_kernel::launch_unchecked::<D, cubecl::tile::launch::StoredTileOperand>(
             tensors.client(),
             grid.launch.cube_count.clone(),
             grid.launch.cube_dim,
             blueprint.widths.out,
             operands,
+            cubecl::prelude::ComptimeOptionArgs::None,
             D::arg(binding.out),
+            cubecl::prelude::ComptimeOptionArgs::None,
             binding.launcher.partitioning_arg(),
             composed,
             elements,

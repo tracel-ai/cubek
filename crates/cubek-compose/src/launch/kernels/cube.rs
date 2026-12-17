@@ -1,17 +1,23 @@
 //! Cube-scope composition launch function ([`cube_composition_kernel`]).
 
-use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
+use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
 use cubecl::tile::space::ComputeScope;
-use cubecl::tile::{Partitioning, StageStorage};
+use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
+use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
+use cubek_microkernel::reduce::{
+    IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
+    TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
+};
 use cubek_microkernel::rms_norm::R;
 use cubek_microkernel::rms_norm::cube::{CubeGroupsRmsNormMicrokernel, CubeRmsNormMicrokernel};
 use cubek_microkernel::row_store::CubeStage;
 use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::kernels::reduce_input::serve_reduce_input;
 use crate::launch::operands::KernelOperands;
 
 /// Runs a cube-scope [`CompositionBlueprint`] over `operands`, delivering its output through
@@ -44,14 +50,18 @@ pub fn cube_composition_kernel<
     E: Numeric,
     VO: Size,
     O: Destination,
+    I: TileOperand,
 >(
     operands: &KernelOperands,
+    unbound_in: &ComptimeOption<I::Arg>,
     dest: &mut O::Arg<E>,
+    aux_out: ComptimeOption<&mut TileTensor<'static>>,
     partitioning: Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[define(EA, EL, ER, E)] _elements: [ElemType; 4],
 ) {
     let served = O::serve::<E, VO>(dest, &partitioning);
+    let aux0: ComptimeOption<Tile> = aux_out.map(|tensor| tensor.tile_mut(&partitioning));
     let node_count = comptime!(blueprint.composition.nodes.len());
 
     #[unroll]
@@ -102,6 +112,15 @@ pub fn cube_composition_kernel<
             (mk, stage)
         }));
         run_optional_cube_swiglu::<O::Served<E>>(operands, &served, &partitioning, maybe_swiglu);
+        let maybe_reduce = comptime!(blueprint.cube_staged_reduce_at(node_index));
+        run_optional_cube_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
+            operands,
+            unbound_in,
+            &served,
+            &aux0,
+            &partitioning,
+            maybe_reduce,
+        );
     }
 
     served.finish();
@@ -238,5 +257,92 @@ fn run_optional_cube_swiglu<D: ServedDestination>(
                 .runtime()
                 .swiglu::<EF>(&cube, &x.at(&cube), &o.at(&cube), stage.clone());
         }
+    }
+}
+
+#[cube]
+fn run_optional_cube_reduce<
+    In: Numeric,
+    Acc: Numeric,
+    Out: Numeric,
+    Idx: Numeric,
+    N: Size,
+    D: ServedDestination,
+    I: TileOperand,
+>(
+    operands: &KernelOperands,
+    unbound_in: &ComptimeOption<I::Arg>,
+    served: &D,
+    indices: &ComptimeOption<Tile>,
+    partitioning: &Partitioning,
+    #[comptime] maybe_microkernel: Option<CubeStagedReduceMicrokernel>,
+) {
+    if comptime!(maybe_microkernel.is_some()) {
+        let microkernel = comptime!(maybe_microkernel.unwrap());
+        let item = comptime!(microkernel.item());
+        let size!(K) = comptime!(item.operation.written_per_row());
+        let carrier = comptime!(item.operation.carrier());
+        let x = serve_reduce_input::<In, I>(operands, unbound_in, partitioning);
+        let o = served.tile();
+
+        if comptime!(matches!(carrier, ReduceCarrier::Values)) {
+            run_cube_reduce_carrier::<In, Acc, Out, Idx, N, K, ValuesReduceCarrierFamily>(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                partitioning,
+            );
+        }
+        if comptime!(matches!(carrier, ReduceCarrier::Indexed)) {
+            run_cube_reduce_carrier::<In, Acc, Out, Idx, N, K, IndexedReduceCarrierFamily>(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                partitioning,
+            );
+        }
+        if comptime!(matches!(carrier, ReduceCarrier::TopK { .. })) {
+            run_cube_reduce_carrier::<In, Acc, Out, Idx, N, K, TopKReduceCarrierFamily>(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                partitioning,
+            );
+        }
+        if comptime!(matches!(carrier, ReduceCarrier::TopValues { .. })) {
+            run_cube_reduce_carrier::<In, Acc, Out, Idx, N, K, TopValuesReduceCarrierFamily>(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                partitioning,
+            );
+        }
+    }
+}
+
+#[cube]
+fn run_cube_reduce_carrier<
+    In: Numeric,
+    Acc: Numeric,
+    Out: Numeric,
+    Idx: Numeric,
+    N: Size,
+    K: Size,
+    F: ReduceCarrierFamily,
+>(
+    #[comptime] microkernel: CubeStagedReduceMicrokernel,
+    x: &Tile,
+    o: &Tile,
+    indices: &ComptimeOption<Tile>,
+    partitioning: &Partitioning,
+) {
+    for cube in partitioning {
+        microkernel
+            .runtime()
+            .reduce::<In, Acc, Out, Idx, N, F::Carrier<Acc, N, K>>(&cube, x, o, indices);
     }
 }

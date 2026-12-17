@@ -664,15 +664,21 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
         // fill counts `grid.launch.cube_dim`'s units, the scratch windows `grid.planes()`. The
         // counters arrive holding zero.
         unsafe {
-            hypercube_composition_kernel::launch_unchecked::<O>(
+            hypercube_composition_kernel::launch_unchecked::<
+                O,
+                cubecl::tile::launch::StoredTileOperand,
+            >(
                 tensors.client(),
                 grid.launch.cube_count.clone(),
                 grid.launch.cube_dim,
                 out_width,
                 operands,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 O::arg(binding.out),
-                merge.slots.arg(),
-                arrivals,
+                cubecl::prelude::ComptimeOptionArgs::None,
+                cubecl::prelude::ComptimeOptionArgs::None,
+                cubecl::prelude::ComptimeOptionArgs::Some(merge.slots.arg()),
+                cubecl::prelude::ComptimeOptionArgs::Some(arrivals),
                 binding.launcher.partitioning_arg(),
                 composed,
                 elements,

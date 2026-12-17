@@ -33,6 +33,7 @@ use crate::prepare::cube::{
     check_tma_fill_guards, check_unroll_and_planes, to_microkernel_settings,
 };
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
+use crate::prepare::reduce::{extract_reduce, prepare_hypercube_reduce};
 use crate::settings::{CubeCompositionSettings, HypercubeCompositionSettings, ScopeSettings};
 
 const ARRIVAL_SLOT_BYTES: usize = size_of::<u32>();
@@ -66,8 +67,22 @@ impl HypercubeLaunchPreparer {
 
 impl LaunchPreparer for HypercubeLaunchPreparer {
     fn prepare_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<ScopeSettings> {
-        if stage.problem.pattern != Pattern::Contraction
-            || HypercubeArrivalGate::runs_on(hw).is_err()
+        match stage.problem.pattern {
+            Pattern::RowReduction | Pattern::RadixSelect => {
+                if hw.plane_size().is_err()
+                    || HypercubeArrivalGate::runs_on(hw).is_err()
+                    || extract_reduce(stage).is_err()
+                {
+                    return Vec::new();
+                }
+                return vec![ScopeSettings::Hypercube(
+                    HypercubeCompositionSettings::DEFAULT,
+                )];
+            }
+            Pattern::Contraction => {}
+            _ => return Vec::new(),
+        }
+        if HypercubeArrivalGate::runs_on(hw).is_err()
             || hw.workers().is_none_or(|workers| workers == 0)
             || hw.plane_dim().is_err()
         {
@@ -107,7 +122,17 @@ impl LaunchPreparer for HypercubeLaunchPreparer {
             });
         };
         let effective_contract = contract.or(stage.sink_contract.as_ref());
-        prepare_hypercube_contraction(hw, stage, &hc, effective_contract)
+        match stage.problem.pattern {
+            Pattern::Contraction => {
+                prepare_hypercube_contraction(hw, stage, &hc, effective_contract)
+            }
+            Pattern::RowReduction | Pattern::RadixSelect => {
+                prepare_hypercube_reduce(hw, stage, &hc, effective_contract)
+            }
+            _ => Err(Decline::Unserved {
+                why: UNSUPPORTED_PATTERN,
+            }),
+        }
     }
 
     fn estimate(

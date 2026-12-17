@@ -3,7 +3,8 @@
 
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{Decline, DestinationLaunch, Unbound};
+use cubecl::prelude::ComptimeOptionArgs;
+use cubecl::tile::launch::{Decline, DestinationLaunch, StoredTileOperand, Unbound};
 use cubek_std::Hardware;
 use cubek_std::routine::Grid;
 use cubek_std::scope::Scope;
@@ -161,13 +162,15 @@ fn launch_plane_kernel<O: DestinationLaunch>(
     // reads and writes; `grid` and `blueprint` were validated against the target device's plane
     // width and limits.
     unsafe {
-        plane_composition_kernel::launch_unchecked::<O>(
+        plane_composition_kernel::launch_unchecked::<O, StoredTileOperand>(
             client,
             grid.launch.cube_count.clone(),
             grid.launch.cube_dim,
             output_width_count,
             operands,
+            ComptimeOptionArgs::None,
             O::arg(out),
+            ComptimeOptionArgs::None,
             partitioning,
             blueprint,
             elements,

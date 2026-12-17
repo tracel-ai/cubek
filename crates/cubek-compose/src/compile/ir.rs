@@ -6,10 +6,17 @@ use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
+use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
+use cubek_microkernel::reduce::hypercube::{
+    HypercubeAtomicReduceMicrokernel, HypercubeLastArrivalReduceMicrokernel,
+};
+use cubek_microkernel::reduce::plane::PlaneShuffleReduceMicrokernel;
+use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
 use cubek_microkernel::rms_norm::cube::{CubeGroupsRmsNormMicrokernel, CubeRmsNormMicrokernel};
 use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
 use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
+use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 use cubek_std::scope::Scope;
 
 /// Resolved contraction microkernel selected during launch preparation.
@@ -61,11 +68,34 @@ pub enum RowNormMicrokernel {
     },
 }
 
+/// Resolved reduction microkernel selected during launch preparation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
+)]
+pub enum ReduceMicrokernel {
+    /// Unbound placeholder reduction step.
+    Unbound,
+    /// Unit-scope direct reduction where each unit reduces its assigned rows alone.
+    UnitDirect(UnitDirectReduceMicrokernel),
+    /// Plane-scope shuffle reduction combining lanes across a plane.
+    PlaneShuffle(PlaneShuffleReduceMicrokernel),
+    /// Cube-scope staged reduction combining planes through shared memory.
+    CubeStaged(CubeStagedReduceMicrokernel),
+    /// Hypercube-scope split reduction merged across cubes by the last-arriving cube.
+    HypercubeLastArrival(HypercubeLastArrivalReduceMicrokernel),
+    /// Hypercube-scope split sum reduction accumulated directly into the output via atomics.
+    HypercubeAtomic(HypercubeAtomicReduceMicrokernel),
+}
+
 /// Resolved pointwise map microkernel selected during launch preparation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MapMicrokernel {
     /// Unbound placeholder pointwise step.
     Unbound,
+    /// Unit-scope zero fill over each unit's assigned cells.
+    UnitZero(UnitDirectZeroMicrokernel),
     /// Cube-scope SwiGLU activation over fused gate-and-up rows.
     CubeSwiglu {
         /// Resolved cube SwiGLU microkernel.
@@ -88,8 +118,8 @@ pub enum MicrokernelNode {
     Store,
     /// Applies a pointwise map microkernel.
     Map(MapMicrokernel),
-    /// Runs a reduction microkernel.
-    Reduce,
+    /// Runs a resolved reduction microkernel.
+    Reduce(ReduceMicrokernel),
     /// Runs a resolved row-normalization microkernel.
     RowNorm(RowNormMicrokernel),
     /// Runs a resolved contraction microkernel.

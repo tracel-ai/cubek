@@ -51,6 +51,51 @@ pub struct KernelOperands {
 }
 
 impl KernelOperandsLaunch {
+    /// Builds launch operands with every tensor slot absent and empty scalar sequences.
+    pub fn empty() -> Self {
+        Self::new(
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            SequenceArg::new(),
+            SequenceArg::new(),
+        )
+    }
+
+    /// Builds launch operands carrying two runtime `u32` scalar leaves (`u32_scalars[0..2]`).
+    pub fn two_u32_scalars(first: u32, second: u32) -> Self {
+        let mut u32_scalars = SequenceArg::new();
+        u32_scalars.push(first);
+        u32_scalars.push(second);
+        Self::new(
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            u32_scalars,
+            SequenceArg::new(),
+        )
+    }
+
     /// Builds launch operands carrying a single input tensor (`in0`), with all other slots absent
     /// and scalar sequences empty.
     pub fn one_input(input: TileTensorLaunch) -> Self {
@@ -133,6 +178,15 @@ impl KernelOperands {
     /// - `in0` is `ComptimeOption::Some` for this launch.
     pub fn input0_element(&self) -> comptime_type!(ElemType) {
         self.in0.as_ref().unwrap().element()
+    }
+
+    /// Reads the runtime `u32` scalar leaf at compile-time `index`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `index < self.u32_scalars.len()`.
+    pub fn u32_scalar(&self, #[comptime] index: usize) -> u32 {
+        *self.u32_scalars.index(index)
     }
 
     /// Reads the runtime `f32` scalar leaf at compile-time `index`.

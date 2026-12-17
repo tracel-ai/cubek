@@ -12,7 +12,7 @@ mod validator;
 
 pub use ir::{
     ContractMicrokernel, MapMicrokernel, MicrokernelComposition, MicrokernelNode,
-    RowNormMicrokernel,
+    ReduceMicrokernel, RowNormMicrokernel,
 };
 pub use pattern::Pattern;
 pub use stage::StageProblem;

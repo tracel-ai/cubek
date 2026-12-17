@@ -3,9 +3,9 @@
 
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
-use cubecl::prelude::BufferArg;
+use cubecl::prelude::{BufferArg, ComptimeOptionArgs};
 use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Decline, DestinationLaunch, Unbound};
+use cubecl::tile::launch::{Decline, DestinationLaunch, StoredTileOperand, Unbound};
 use cubek_microkernel::arrival::HypercubeArrivalGate;
 use cubek_std::Hardware;
 use cubek_std::routine::Grid;
@@ -189,15 +189,18 @@ fn launch_hypercube_kernel<O: DestinationLaunch>(
     // `grid` and `blueprint` were validated against the target device's limits and shared-memory
     // budget.
     unsafe {
-        hypercube_composition_kernel::launch_unchecked::<O>(
+        hypercube_composition_kernel::launch_unchecked::<O, StoredTileOperand>(
             client,
             grid.launch.cube_count.clone(),
             grid.launch.cube_dim,
             output_width_count,
             operands,
+            ComptimeOptionArgs::None,
             O::arg(out),
-            slots,
-            arrivals,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::Some(slots),
+            ComptimeOptionArgs::Some(arrivals),
             partitioning,
             blueprint,
             elements,

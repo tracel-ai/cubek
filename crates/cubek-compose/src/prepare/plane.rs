@@ -31,6 +31,7 @@ use crate::prepare::contraction::{
     extract_contraction, find_binding, is_packed, output_element_count, total_workspace_bytes,
 };
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
+use crate::prepare::reduce::{extract_reduce, is_standalone_reduce, prepare_plane_reduce};
 use crate::prepare::row_ops::{
     extract_rms_norm, rms_norm_widest_width, rms_norm_work_space, validate_row_sink,
     with_dynamic_row_dims,
@@ -89,6 +90,22 @@ impl LaunchPreparer for PlaneLaunchPreparer {
                     .collect()
             }
             Pattern::RowReduction => {
+                if is_standalone_reduce(stage) {
+                    if hw.plane_size().is_err() || extract_reduce(stage).is_err() {
+                        return Vec::new();
+                    }
+                    let max_planes = hw.full_cube_planes().max(1) as u32;
+                    return [4u32, 1, 8]
+                        .into_iter()
+                        .filter(|&count| count <= max_planes)
+                        .map(|planes_per_cube_count| {
+                            ScopeSettings::Plane(PlaneCompositionSettings {
+                                planes_per_cube_count,
+                                reduction_unroll_count: 1,
+                            })
+                        })
+                        .collect();
+                }
                 if hw.plane_dim().is_err() {
                     return Vec::new();
                 }
@@ -100,6 +117,22 @@ impl LaunchPreparer for PlaneLaunchPreparer {
                 }
                 let max_planes = hw.full_cube_planes().max(1) as u32;
                 [4u32, 1, 2, 8]
+                    .into_iter()
+                    .filter(|&count| count <= max_planes)
+                    .map(|planes_per_cube_count| {
+                        ScopeSettings::Plane(PlaneCompositionSettings {
+                            planes_per_cube_count,
+                            reduction_unroll_count: 1,
+                        })
+                    })
+                    .collect()
+            }
+            Pattern::RadixSelect => {
+                if hw.plane_size().is_err() || extract_reduce(stage).is_err() {
+                    return Vec::new();
+                }
+                let max_planes = hw.full_cube_planes().max(1) as u32;
+                [4u32, 1, 8]
                     .into_iter()
                     .filter(|&count| count <= max_planes)
                     .map(|planes_per_cube_count| {
@@ -131,7 +164,11 @@ impl LaunchPreparer for PlaneLaunchPreparer {
             Pattern::Contraction => {
                 prepare_plane_contraction(hw, stage, &plane, effective_contract)
             }
-            Pattern::RowReduction => prepare_plane_rms_norm(hw, stage, &plane, effective_contract),
+            Pattern::RowReduction => match is_standalone_reduce(stage) {
+                true => prepare_plane_reduce(hw, stage, &plane, effective_contract),
+                false => prepare_plane_rms_norm(hw, stage, &plane, effective_contract),
+            },
+            Pattern::RadixSelect => prepare_plane_reduce(hw, stage, &plane, effective_contract),
             _ => Err(Decline::Unserved {
                 why: UNSUPPORTED_PATTERN,
             }),
