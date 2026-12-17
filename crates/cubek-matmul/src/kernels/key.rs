@@ -7,7 +7,7 @@ use crate::kernels::{
     MatmulTensors, MatmulWorkspaceCapacity, QUANTIZED_FEW_ROWS, SlabRows,
 };
 use cubecl::ir::{ElemType, UIntKind};
-use cubecl::quant::scheme::QuantScheme;
+use cubecl::quant::scheme::{QuantScheme, QuantStore};
 use cubecl::tile::Dimension;
 use cubecl::tile::layout::{ElemAlignment, Stagger};
 use cubecl::zspace::metadata::Metadata;
@@ -351,12 +351,17 @@ impl OperandKey {
         let operand = Operand::of_scheme(&scheme, along, dimensions)?;
         let operand = match self.layout {
             OperandLayout::Tiles(_, tile, words, strips) => {
-                let (tile, across) = match dimensions {
-                    [K, across] => (tile, across),
-                    [across, _] => ((tile.1, tile.0), across),
+                let (tile, across, laid_scheme) = match dimensions {
+                    [K, across] => (tile, across, scheme),
+                    [across, _] => {
+                        let mut down_k = scheme;
+                        down_k.swap_block_dims(2, 0, 1);
+                        down_k.store = QuantStore::PackedU32(1);
+                        ((tile.1, tile.0), across, down_k)
+                    }
                 };
                 let order = strips
-                    .laid(TileOrder::laid(&scheme, words, tile)?)?
+                    .laid(TileOrder::laid(&laid_scheme, words, tile)?)?
                     .in_roles(self.roles);
                 let word = ElemType::UInt(UIntKind::U32);
                 operand.in_tile_order(order, across, hw.load_values(word))?
@@ -1900,5 +1905,30 @@ mod tests {
         // The products below the ceiling decide only a setting that serves one past it.
         let within = (0..highest_within).any(|power| serves(&power));
         Some((!within).then_some(first_past))
+    }
+
+    #[test]
+    fn tiled_row_packed_lhs_reconstructs_tile_order_packing() {
+        use cubek_std::devices;
+        use cubek_std::layout::tile_order::nvfp4_row_scheme;
+
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let lhs = OperandKey {
+            kind: OperandKind::Quantized(nvfp4_row_scheme()),
+            layout: OperandLayout::Tiles(
+                K,
+                (16, 128),
+                TileWords::RowByRow,
+                TileStrips::Staggered {
+                    transaction_bits: hw.transaction_bytes() * 8,
+                },
+            ),
+            ..OperandKey::float(Some(K), MatmulBatching::Shared)
+        };
+        let packing = lhs
+            .packing([M, K], &hw)
+            .expect("tiled row-packed NVFP4 lhs must reconstruct packing")
+            .expect("NVFP4 lhs is packed");
+        assert!(packing.operand.tile_order().is_some());
     }
 }
