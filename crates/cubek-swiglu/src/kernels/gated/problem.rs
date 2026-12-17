@@ -1,10 +1,17 @@
 //! The problem a gated product solves ([`GatedProductProblem`]).
 
-use cubecl::quant::scheme::QuantScheme;
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
+use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
+use cubecl::tile::Space;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tune::Work;
+use cubek_compose::problem::{ElementaryProblem, MapOp, ProblemComposition, ProblemNode};
 use cubek_matmul::kernels::MatmulRoutineProblem;
-use cubek_microkernel::swiglu::cube::Nvfp4Packing;
+use cubek_microkernel::row_store::Nvfp4Packing;
+use cubek_std::algebra::{Algebra, Semiring};
+use cubek_std::layout::ColumnRoles;
+use cubek_std::matmul_dimensions::{K, M, N, S};
+use cubek_std::operand::{NodeId, OperandSpec, ProjectionKind, TensorId};
 use cubek_std::routine::EstimatedProblem;
 
 /// `out[m, j] = silu((lhs · w)[m, 0, j]) · (lhs · w)[m, 1, j]`, over a weight `w` whose columns
@@ -81,6 +88,144 @@ impl GatedProductProblem {
     const GATING_OPERATIONS: usize = 5;
     /// Operations per element for fused SwiGLU + NVFP4 quantization.
     const NVFP4_GATING_OPERATIONS: usize = 8;
+
+    /// Builds the elementary [`ProblemComposition`] representing this gated product:
+    /// `Contract → Map(GatedSilu)` followed by an optional `Map(QuantizeTo)` or `Reduce(MaxAbs)`.
+    pub fn composition(&self) -> ProblemComposition {
+        let product = &self.product;
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let lhs_elem = product.elements.lhs;
+        let rhs_elem = product.elements.rhs;
+        let out_elem = product.elements.out;
+        let space = Space::new(&[
+            (M, product.stated_rows),
+            (S, product.roles.count()),
+            (N, product.n),
+            (K, product.k),
+        ]);
+        let mut operands = vec![
+            tensor_spec(0, &[M, K], lhs_elem, ColumnRoles::Single),
+            tensor_spec(1, &[K, S, N], rhs_elem, product.roles),
+            tensor_spec(2, &[M, S, N], out_elem, product.roles),
+            tensor_spec(3, &[M, N], out_elem, ColumnRoles::Single),
+        ];
+        let mut nodes = vec![
+            ProblemNode {
+                id: NodeId::new(0),
+                problem: ElementaryProblem::Contract {
+                    semiring: Semiring::AddMul,
+                    dims: vec![K],
+                    accum_elem: f32_elem,
+                },
+                inputs: vec![TensorId::new(0), TensorId::new(1)],
+                outputs: vec![TensorId::new(2)],
+                subspace_dims: vec![M, S, N, K],
+            },
+            ProblemNode {
+                id: NodeId::new(1),
+                problem: ElementaryProblem::Map(MapOp::GatedSilu { role_dim: S }),
+                inputs: vec![TensorId::new(2)],
+                outputs: vec![TensorId::new(3)],
+                subspace_dims: vec![M, S, N],
+            },
+        ];
+        let mut outputs = vec![TensorId::new(3)];
+        let mut next_tensor = 4u16;
+        let mut next_node = 2u16;
+
+        if let GatedOutputFormat::Quantized { scheme, .. } = self.epilogue.output {
+            let storage_elem = match scheme.store {
+                QuantStore::Native => out_elem,
+                QuantStore::PackedU32(_) | QuantStore::PackedNative(_) => {
+                    ElemType::UInt(UIntKind::U32)
+                }
+            };
+            let quant_id = TensorId::new(next_tensor);
+            next_tensor += 1;
+            operands.push(OperandSpec {
+                id: quant_id,
+                scheme,
+                storage_elem,
+                dims: vec![M, N],
+                codebook: None,
+                projection: ProjectionKind::Direct,
+                roles: ColumnRoles::Single,
+                is_scalar: false,
+            });
+            nodes.push(ProblemNode {
+                id: NodeId::new(next_node),
+                problem: ElementaryProblem::Map(MapOp::QuantizeTo {
+                    target_scheme: scheme,
+                }),
+                inputs: vec![TensorId::new(3)],
+                outputs: vec![quant_id],
+                subspace_dims: vec![M, N],
+            });
+            next_node += 1;
+            outputs[0] = quant_id;
+        }
+
+        if self.epilogue.amax {
+            let amax_id = TensorId::new(next_tensor);
+            operands.push(OperandSpec {
+                id: amax_id,
+                scheme: QuantScheme::new(QuantValue::F32, QuantStore::Native),
+                storage_elem: f32_elem,
+                dims: Vec::new(),
+                codebook: None,
+                projection: ProjectionKind::Direct,
+                roles: ColumnRoles::Single,
+                is_scalar: true,
+            });
+            nodes.push(ProblemNode {
+                id: NodeId::new(next_node),
+                problem: ElementaryProblem::Reduce {
+                    algebra: Algebra::MaxAbs,
+                    dims: vec![M, N],
+                    runtime_k_input: None,
+                },
+                inputs: vec![TensorId::new(3)],
+                outputs: vec![amax_id],
+                subspace_dims: vec![M, N],
+            });
+            outputs.push(amax_id);
+        }
+
+        ProblemComposition {
+            space,
+            operands,
+            nodes,
+            inputs: vec![TensorId::new(0), TensorId::new(1)],
+            outputs,
+            dynamic_dims: vec![M],
+        }
+    }
+}
+
+fn tensor_spec(
+    id: u16,
+    dims: &[cubecl::tile::Dimension],
+    elem: ElemType,
+    roles: ColumnRoles,
+) -> OperandSpec {
+    let value = match elem {
+        ElemType::Float(FloatKind::F16) => QuantValue::F16,
+        ElemType::Float(FloatKind::BF16) => QuantValue::BF16,
+        ElemType::Float(FloatKind::E4M3) => QuantValue::E4M3,
+        ElemType::Float(FloatKind::E5M2) => QuantValue::E5M2,
+        ElemType::Float(FloatKind::E2M1) => QuantValue::E2M1,
+        _ => QuantValue::F32,
+    };
+    OperandSpec {
+        id: TensorId::new(id),
+        scheme: QuantScheme::new(value, QuantStore::Native),
+        storage_elem: elem,
+        dims: dims.to_vec(),
+        codebook: None,
+        projection: ProjectionKind::Direct,
+        roles,
+        is_scalar: false,
+    }
 }
 
 impl EstimatedProblem for GatedProductProblem {
@@ -227,5 +372,36 @@ mod tests {
                 bytes: float_work.bytes - 2 * ELEMENTS,
             }
         );
+    }
+
+    #[test]
+    fn gated_composition_compiles_for_float_amax_and_nvfp4() {
+        use cubek_compose::{ExecutionPlan, Pattern};
+        use cubek_std::devices;
+
+        let hw = devices::rtx_pro_6000();
+
+        let float_plan =
+            ExecutionPlan::compile(&hw, sample_problem(float_output()).composition(), &[])
+                .expect("float gated product compiles");
+        assert_eq!(float_plan.stages().len(), 1);
+        assert_eq!(float_plan.stages()[0].problem.pattern, Pattern::Contraction);
+
+        let mut amax_problem = sample_problem(float_output());
+        amax_problem.epilogue.amax = true;
+        let amax_plan = ExecutionPlan::compile(&hw, amax_problem.composition(), &[])
+            .expect("float + amax gated product compiles");
+        assert_eq!(amax_plan.stages().len(), 2);
+        assert_eq!(amax_plan.stages()[0].problem.pattern, Pattern::Contraction);
+        assert_eq!(amax_plan.stages()[1].problem.pattern, Pattern::RowReduction);
+
+        let nvfp4_plan = ExecutionPlan::compile(
+            &hw,
+            sample_problem(quantized_output(QuantScheme::nvfp4())).composition(),
+            &[],
+        )
+        .expect("nvfp4 gated product compiles");
+        assert_eq!(nvfp4_plan.stages().len(), 1);
+        assert_eq!(nvfp4_plan.stages()[0].problem.pattern, Pattern::Contraction);
     }
 }

@@ -1,11 +1,15 @@
-//! Closed compile-time microkernel composition IR ([`ContractMicrokernel`], [`MicrokernelNode`],
-//! [`MicrokernelComposition`]).
+//! Closed compile-time microkernel composition IR ([`ContractMicrokernel`],
+//! [`RowNormMicrokernel`], [`MapMicrokernel`], [`MicrokernelNode`], [`MicrokernelComposition`]).
 
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
+use cubek_microkernel::rms_norm::cube::{CubeGroupsRmsNormMicrokernel, CubeRmsNormMicrokernel};
+use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
+use cubek_microkernel::row_store::RowStore;
+use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
 use cubek_std::scope::Scope;
 
 /// Resolved contraction microkernel selected during launch preparation.
@@ -36,6 +40,41 @@ pub enum ContractMicrokernel {
     HypercubeStaged(HypercubeStagedMatmulResolved),
 }
 
+/// Resolved row-normalization microkernel selected during launch preparation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowNormMicrokernel {
+    /// Plane-scope RMS normalization where each plane owns one whole row.
+    PlaneRmsNorm(PlaneRmsNormMicrokernel),
+    /// Cube-scope RMS normalization where each cube splits one row across its planes.
+    CubeRmsNorm {
+        /// Resolved cube RMS-norm microkernel.
+        microkernel: CubeRmsNormMicrokernel,
+        /// Row storage layout selecting direct writes or staged encoding.
+        store: RowStore,
+    },
+    /// Cube-scope RMS normalization where each unit group owns one row.
+    CubeGroupsRmsNorm {
+        /// Resolved cube-groups RMS-norm microkernel.
+        microkernel: CubeGroupsRmsNormMicrokernel,
+        /// Row storage layout selecting direct writes or staged encoding.
+        store: RowStore,
+    },
+}
+
+/// Resolved pointwise map microkernel selected during launch preparation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MapMicrokernel {
+    /// Unbound placeholder pointwise step.
+    Unbound,
+    /// Cube-scope SwiGLU activation over fused gate-and-up rows.
+    CubeSwiglu {
+        /// Resolved cube SwiGLU microkernel.
+        microkernel: CubeSwigluMicrokernel,
+        /// Row storage layout selecting direct writes or staged encoding.
+        store: RowStore,
+    },
+}
+
 /// Closed compile-time step expanding directly into a microkernel invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(
@@ -48,9 +87,11 @@ pub enum MicrokernelNode {
     /// Stores a tile to an output operand.
     Store,
     /// Applies a pointwise map microkernel.
-    Map,
+    Map(MapMicrokernel),
     /// Runs a reduction microkernel.
     Reduce,
+    /// Runs a resolved row-normalization microkernel.
+    RowNorm(RowNormMicrokernel),
     /// Runs a resolved contraction microkernel.
     Contract(ContractMicrokernel),
     /// Runs one fused online-softmax attention step.

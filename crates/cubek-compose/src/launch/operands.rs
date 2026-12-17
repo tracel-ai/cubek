@@ -51,6 +51,28 @@ pub struct KernelOperands {
 }
 
 impl KernelOperandsLaunch {
+    /// Builds launch operands carrying a single input tensor (`in0`), with all other slots absent
+    /// and scalar sequences empty.
+    pub fn one_input(input: TileTensorLaunch) -> Self {
+        Self::new(
+            ComptimeOptionArgs::Some(input),
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            SequenceArg::new(),
+            SequenceArg::new(),
+        )
+    }
+
     /// Builds launch operands carrying only two input tensors (`in0` and `in1`), with all other
     /// slots absent and scalar sequences empty.
     pub fn two_inputs(lhs: TileTensorLaunch, rhs: TileTensorLaunch) -> Self {
@@ -72,10 +94,56 @@ impl KernelOperandsLaunch {
             SequenceArg::new(),
         )
     }
+
+    /// Builds launch operands carrying two input tensors (`in0` and `in1`) and one runtime `f32`
+    /// scalar leaf (`f32_scalars[0]`).
+    pub fn two_inputs_with_f32_scalar(
+        in0: TileTensorLaunch,
+        in1: TileTensorLaunch,
+        scalar: f32,
+    ) -> Self {
+        let mut f32_scalars = SequenceArg::new();
+        f32_scalars.push(scalar);
+        Self::new(
+            ComptimeOptionArgs::Some(in0),
+            ComptimeOptionArgs::Some(in1),
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            SequenceArg::new(),
+            f32_scalars,
+        )
+    }
 }
 
 #[cube]
 impl KernelOperands {
+    /// Returns the compile-time [`ElemType`] of `in0`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `in0` is `ComptimeOption::Some` for this launch.
+    pub fn input0_element(&self) -> comptime_type!(ElemType) {
+        self.in0.as_ref().unwrap().element()
+    }
+
+    /// Reads the runtime `f32` scalar leaf at compile-time `index`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `index < self.f32_scalars.len()`.
+    pub fn f32_scalar(&self, #[comptime] index: usize) -> f32 {
+        *self.f32_scalars.index(index)
+    }
+
     /// Serves `in0` as a [`Tile`] under `partitioning`.
     ///
     /// # Assumptions

@@ -1,10 +1,15 @@
 //! Cube-scope composition launch function ([`cube_composition_kernel`]).
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
+use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Partitioning, StageStorage};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
+use cubek_microkernel::rms_norm::R;
+use cubek_microkernel::rms_norm::cube::{CubeGroupsRmsNormMicrokernel, CubeRmsNormMicrokernel};
+use cubek_microkernel::row_store::CubeStage;
+use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::KernelOperands;
@@ -67,6 +72,36 @@ pub fn cube_composition_kernel<
             &partitioning,
             maybe_shuffle,
         );
+        let maybe_rms_norm =
+            comptime!(blueprint.cube_rms_norm_at(node_index).map(|(mk, store)| {
+                let stage = store.cube_stage(&blueprint.partitioning.box_of(ComputeScope::Cube));
+                (mk, stage)
+            }));
+        run_optional_cube_rms_norm::<O::Served<E>>(
+            operands,
+            &served,
+            &partitioning,
+            maybe_rms_norm,
+        );
+        let maybe_groups_rms_norm = comptime!(blueprint.cube_groups_rms_norm_at(node_index).map(
+            |(mk, store)| {
+                let cube_box = blueprint.partitioning.box_of(ComputeScope::Cube);
+                let groups = cube_box.extent(R);
+                let stage = store.cube_stage(&cube_box);
+                (mk, groups, stage)
+            }
+        ));
+        run_optional_cube_groups_rms_norm::<O::Served<E>>(
+            operands,
+            &served,
+            &partitioning,
+            maybe_groups_rms_norm,
+        );
+        let maybe_swiglu = comptime!(blueprint.cube_swiglu_at(node_index).map(|(mk, store)| {
+            let stage = store.cube_stage(&blueprint.partitioning.box_of(ComputeScope::Cube));
+            (mk, stage)
+        }));
+        run_optional_cube_swiglu::<O::Served<E>>(operands, &served, &partitioning, maybe_swiglu);
     }
 
     served.finish();
@@ -124,6 +159,84 @@ fn run_optional_cube_shuffle<EA: Numeric, D: ServedDestination>(
             microkernel
                 .runtime()
                 .matmul::<EA, D>(&cube, served, &a.at(&cube), &b.at(&cube), reads);
+        }
+    }
+}
+
+#[cube]
+fn run_optional_cube_rms_norm<D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] maybe_node: Option<(CubeRmsNormMicrokernel, CubeStage)>,
+) {
+    if comptime!(maybe_node.is_some()) {
+        let (microkernel, stage) = comptime!(maybe_node.clone().unwrap());
+        let define!(EF) = operands.input0_element();
+        let x = operands.input0_tile(partitioning);
+        let w = operands.input1_tile(partitioning);
+        let o = served.tile();
+        let epsilon = operands.f32_scalar(0usize);
+
+        for cube in partitioning {
+            microkernel.runtime().rms_norm::<EF>(
+                &cube,
+                &x.at(&cube),
+                &w.at(&cube),
+                &o.at(&cube),
+                epsilon,
+                stage.clone(),
+            );
+        }
+    }
+}
+
+#[cube]
+fn run_optional_cube_groups_rms_norm<D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] maybe_node: Option<(CubeGroupsRmsNormMicrokernel, usize, CubeStage)>,
+) {
+    if comptime!(maybe_node.is_some()) {
+        let (microkernel, groups, stage) = comptime!(maybe_node.clone().unwrap());
+        let define!(EF) = operands.input0_element();
+        let x = operands.input0_tile(partitioning);
+        let w = operands.input1_tile(partitioning);
+        let o = served.tile();
+        let epsilon = operands.f32_scalar(0usize);
+
+        for cube in partitioning {
+            microkernel.runtime().rms_norm::<EF>(
+                &cube,
+                &x.at(&cube),
+                &w.at(&cube),
+                &o.at(&cube),
+                epsilon,
+                groups,
+                stage.clone(),
+            );
+        }
+    }
+}
+
+#[cube]
+fn run_optional_cube_swiglu<D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] maybe_node: Option<(CubeSwigluMicrokernel, CubeStage)>,
+) {
+    if comptime!(maybe_node.is_some()) {
+        let (microkernel, stage) = comptime!(maybe_node.clone().unwrap());
+        let define!(EF) = operands.input0_element();
+        let x = operands.input0_tile(partitioning);
+        let o = served.tile();
+
+        for cube in partitioning {
+            microkernel
+                .runtime()
+                .swiglu::<EF>(&cube, &x.at(&cube), &o.at(&cube), stage.clone());
         }
     }
 }

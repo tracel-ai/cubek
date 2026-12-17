@@ -7,6 +7,7 @@ pub mod cube;
 pub mod hypercube;
 pub mod plane;
 pub mod preparer;
+pub mod row_ops;
 pub mod unit;
 
 pub use preparer::PreparedStage;

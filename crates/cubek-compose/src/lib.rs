@@ -24,7 +24,8 @@ mod select;
 pub use blueprint::CompositionBlueprint;
 pub use candidate::Candidate;
 pub use compile::{
-    ContractMicrokernel, MicrokernelComposition, MicrokernelNode, Pattern, StagePlan, StageProblem,
+    ContractMicrokernel, MapMicrokernel, MicrokernelComposition, MicrokernelNode, Pattern,
+    RowNormMicrokernel, StagePlan, StageProblem,
 };
 pub use launch::{
     CubeSinkBinding, HypercubeSinkBinding, KernelOperands, KernelOperandsLaunch, LaunchOperands,

@@ -5,6 +5,9 @@ use cubecl::tile::{Partitioning, Semiring};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::MatmulOperands;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
+use cubek_microkernel::rms_norm::D;
+use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
+use cubek_microkernel::row_store::OwnerLines;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::KernelOperands;
@@ -58,6 +61,13 @@ pub fn plane_composition_kernel<
             &partitioning,
             maybe_shuffle,
         );
+        let maybe_rms_norm = comptime!(blueprint.plane_rms_norm_at(node_index));
+        run_optional_plane_rms_norm::<O::Served<E>>(
+            operands,
+            &served,
+            &partitioning,
+            maybe_rms_norm,
+        );
     }
 
     served.finish();
@@ -97,6 +107,35 @@ fn run_optional_plane_shuffle<EA: Numeric, D: ServedDestination>(
             sum.mul(&a_scale)
                 .mul(&b_scale)
                 .consumed_by::<D>(served, &plane);
+        }
+    }
+}
+
+#[cube]
+fn run_optional_plane_rms_norm<S: ServedDestination>(
+    operands: &KernelOperands,
+    served: &S,
+    partitioning: &Partitioning,
+    #[comptime] maybe_microkernel: Option<PlaneRmsNormMicrokernel>,
+) {
+    if comptime!(maybe_microkernel.is_some()) {
+        let microkernel = comptime!(maybe_microkernel.unwrap());
+        let define!(EF) = operands.input0_element();
+        let x = operands.input0_tile(partitioning);
+        let w = operands.input1_tile(partitioning);
+        let o = served.tile();
+        let epsilon = operands.f32_scalar(0usize);
+        let dim = comptime!(x.space().extent(D));
+
+        for plane in partitioning {
+            let mut row_out = OwnerLines::from_window(o.at(&plane));
+            microkernel.runtime().rms_norm::<EF>(
+                &x.at(&plane),
+                &w.at(&plane),
+                &mut row_out,
+                epsilon,
+                dim,
+            );
         }
     }
 }

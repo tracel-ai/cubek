@@ -1,13 +1,14 @@
-use super::kernel::cube_rms_norm_kernel;
 use crate::kernels::RmsNormPartitioning;
 use crate::kernels::{
     RmsNormBinding, RmsNormBlueprint, RmsNormCubeRows, RmsNormRoutine, RmsNormRoutineProblem,
     RmsNormTensors,
 };
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Levels;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
+use cubek_compose::{CompositionBlueprint, KernelOperandsLaunch, cube_composition_kernel};
 use cubek_microkernel::rms_norm::cube::{CubeRmsNormMicrokernel, CubeRmsNormMicrokernelSettings};
 use cubek_microkernel::rms_norm::{R, RmsNormOperand};
 use cubek_std::Hardware;
@@ -126,25 +127,33 @@ impl RmsNormRoutine<CubeRmsNormMicrokernel> for CubeRmsNormRoutine {
         epsilon: f32,
     ) {
         let problem = tensors.problem();
+        let composed = CompositionBlueprint::for_cube_rms_norm(
+            blueprint.partitioning.to_kernel(),
+            blueprint.microkernel,
+            problem.store,
+        );
+        let operands = KernelOperandsLaunch::two_inputs_with_f32_scalar(
+            binding.input.arg(),
+            binding.weight.arg(),
+            epsilon,
+        );
+        let accum = ElemType::Float(FloatKind::F32);
         // SAFETY: every operand is bound through the launcher, and the output through `O`, which
         // mask the reads and writes of a tile the problem's edge cuts short, and the kernel
         // indexes no buffer but through its tiles; its shared memory is a slot a plane, indexed
         // by plane, and a packed store's stage, each plane writing its own run, encoded only once
         // the cube has synced.
         unsafe {
-            cube_rms_norm_kernel::launch_unchecked::<O>(
+            cube_composition_kernel::launch_unchecked::<O>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.width,
-                binding.input.arg(),
-                binding.weight.arg(),
+                operands,
                 O::arg(binding.out),
-                epsilon,
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                blueprint.stage,
-                problem.element,
+                composed,
+                [accum, problem.element, problem.element, problem.element],
             );
         }
     }

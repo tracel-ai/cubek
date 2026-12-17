@@ -1,6 +1,7 @@
 //! Plane-scope launch preparer ([`PlaneLaunchPreparer`]) backed by
 //! [`PlaneShuffleMatmulMicrokernel`].
 
+use cubecl::tile::Levels;
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
@@ -8,6 +9,11 @@ use cubek_microkernel::matmul::plane::{
     PlaneShuffleMatmulMicrokernel, PlaneShuffleMatmulMicrokernelSettings,
 };
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperands, MatmulRows};
+use cubek_microkernel::rms_norm::plane::{
+    PlaneRmsNormMicrokernel, PlaneRmsNormMicrokernelSettings,
+};
+use cubek_microkernel::rms_norm::{D, R};
+use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::matmul_dimensions::N;
@@ -25,12 +31,19 @@ use crate::prepare::contraction::{
     extract_contraction, find_binding, is_packed, output_element_count, total_workspace_bytes,
 };
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
+use crate::prepare::row_ops::{
+    extract_rms_norm, rms_norm_widest_width, rms_norm_work_space, validate_row_sink,
+    with_dynamic_row_dims,
+};
 use crate::settings::{PlaneCompositionSettings, ScopeSettings};
 
 const DEFAULT_PLANE_COUNTS: [u32; 3] = [4, 1, 8];
 
 const UNSUPPORTED_SCOPE_SETTINGS: &str = "plane launch preparer accepts only plane scope settings";
-const UNSUPPORTED_PATTERN: &str = "plane launch preparer currently serves only contraction stages";
+const UNSUPPORTED_PATTERN: &str =
+    "plane launch preparer currently serves contraction and RMS normalization stages";
+const ENCODED_STORE_NEEDS_CUBE: &str =
+    "plane RMS normalization requires a plain output store; encoded stores require cube scope";
 const UNSUPPORTED_UNROLL_COUNT: &str =
     "plane composition reduction_unroll_count must be between 1 and 16";
 const ZERO_PLANES: &str = "plane composition requires at least one plane per cube";
@@ -51,27 +64,54 @@ impl PlaneLaunchPreparer {
 
 impl LaunchPreparer for PlaneLaunchPreparer {
     fn prepare_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<ScopeSettings> {
-        if stage.problem.pattern != Pattern::Contraction || hw.plane_size().is_err() {
-            return Vec::new();
+        match stage.problem.pattern {
+            Pattern::Contraction => {
+                if hw.plane_size().is_err() {
+                    return Vec::new();
+                }
+                let Ok(specs) = extract_contraction(stage) else {
+                    return Vec::new();
+                };
+                let m_len = stage.problem.space.extent(specs.m_dim);
+                if m_len == 0 || m_len > PlaneShuffleMatmulMicrokernel::MAX_ROWS {
+                    return Vec::new();
+                }
+                let max_planes = hw.full_cube_planes().max(1) as u32;
+                DEFAULT_PLANE_COUNTS
+                    .into_iter()
+                    .filter(|&count| count <= max_planes)
+                    .map(|planes_per_cube_count| {
+                        ScopeSettings::Plane(PlaneCompositionSettings {
+                            planes_per_cube_count,
+                            reduction_unroll_count: 1,
+                        })
+                    })
+                    .collect()
+            }
+            Pattern::RowReduction => {
+                if hw.plane_dim().is_err() {
+                    return Vec::new();
+                }
+                let Ok(specs) = extract_rms_norm(stage) else {
+                    return Vec::new();
+                };
+                if specs.store != RowStore::Plain {
+                    return Vec::new();
+                }
+                let max_planes = hw.full_cube_planes().max(1) as u32;
+                [4u32, 1, 2, 8]
+                    .into_iter()
+                    .filter(|&count| count <= max_planes)
+                    .map(|planes_per_cube_count| {
+                        ScopeSettings::Plane(PlaneCompositionSettings {
+                            planes_per_cube_count,
+                            reduction_unroll_count: 1,
+                        })
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
         }
-        let Ok(specs) = extract_contraction(stage) else {
-            return Vec::new();
-        };
-        let m_len = stage.problem.space.extent(specs.m_dim);
-        if m_len == 0 || m_len > PlaneShuffleMatmulMicrokernel::MAX_ROWS {
-            return Vec::new();
-        }
-        let max_planes = hw.full_cube_planes().max(1) as u32;
-        DEFAULT_PLANE_COUNTS
-            .into_iter()
-            .filter(|&count| count <= max_planes)
-            .map(|planes_per_cube_count| {
-                ScopeSettings::Plane(PlaneCompositionSettings {
-                    planes_per_cube_count,
-                    reduction_unroll_count: 1,
-                })
-            })
-            .collect()
     }
 
     fn prepare(
@@ -87,7 +127,15 @@ impl LaunchPreparer for PlaneLaunchPreparer {
             });
         };
         let effective_contract = contract.or(stage.sink_contract.as_ref());
-        prepare_plane_contraction(hw, stage, &plane, effective_contract)
+        match stage.problem.pattern {
+            Pattern::Contraction => {
+                prepare_plane_contraction(hw, stage, &plane, effective_contract)
+            }
+            Pattern::RowReduction => prepare_plane_rms_norm(hw, stage, &plane, effective_contract),
+            _ => Err(Decline::Unserved {
+                why: UNSUPPORTED_PATTERN,
+            }),
+        }
     }
 
     fn estimate(
@@ -216,6 +264,69 @@ fn prepare_plane_contraction(
         microkernel,
         settings.reduction_unroll_count,
     );
+    Ok(PreparedStage {
+        blueprint,
+        grid,
+        output_shape,
+        workspace_bytes: total_workspace_bytes(&stage.scratch),
+        estimate: Some(estimate),
+    })
+}
+
+fn prepare_plane_rms_norm(
+    hw: &Hardware,
+    stage: &StagePlan,
+    settings: &PlaneCompositionSettings,
+    contract: Option<&SinkContract>,
+) -> Result<PreparedStage, Decline> {
+    if settings.planes_per_cube_count == 0 {
+        return Err(Decline::Unserved { why: ZERO_PLANES });
+    }
+    let specs = extract_rms_norm(stage)?;
+    if specs.store != RowStore::Plain {
+        return Err(Decline::Unserved {
+            why: ENCODED_STORE_NEEDS_CUBE,
+        });
+    }
+    let item = rms_norm_widest_width(hw, &specs, stage);
+    let microkernel = PlaneRmsNormMicrokernel::best(hw, &item, &PlaneRmsNormMicrokernelSettings)?;
+    let space = rms_norm_work_space(&specs);
+    let levels = Levels::leaf(&[(R, 1), (D, specs.dim_count)])
+        .launch_planes(
+            &[R, cubek_microkernel::rms_norm::B],
+            PlaneOrder::new(
+                &[(R, settings.planes_per_cube_count as usize)],
+                CubeOrder::RowMajor,
+            ),
+        )
+        .build();
+    let partitioning = Partitioning::new(space, levels);
+    let grid = Grid::new(
+        hw,
+        &partitioning,
+        CubeResources {
+            plane_width: microkernel.lanes() as u32,
+            shared_memory: 0,
+        },
+    )?;
+    let element_count = specs
+        .batch_count
+        .saturating_mul(specs.row_count)
+        .saturating_mul(specs.dim_count);
+    let output_shape = validate_row_sink(
+        hw,
+        &grid,
+        Scope::Plane,
+        item.lane_count,
+        element_count,
+        specs.out_elem_size_bytes,
+        true,
+        contract,
+    )?;
+    let mut estimate = KernelEstimate::from(&grid);
+    microkernel.estimate(&item, &(), grid.planes(), &mut estimate);
+    let kernel_partitioning = with_dynamic_row_dims(&partitioning, true, RowStore::Plain);
+    let blueprint = CompositionBlueprint::for_plane_rms_norm(kernel_partitioning, microkernel);
     Ok(PreparedStage {
         blueprint,
         grid,
