@@ -312,6 +312,62 @@ impl CubeStagedAttentionMicrokernelSettings {
                 .along(CacheLines::AlongKeys),
             )
         };
+        // Compact pipelined boxes (1 to 2 heads, 1 to 4 planes along queries) for wide head dims
+        // (e.g. `head_dim = 256` and `512` within `99 KiB` of shared memory): wider 4×2 boxes
+        // exceed shared memory when double-buffered, so smaller query tiles leave room for two or
+        // three swizzled/padded stages in flight. At `head_dim = 256`, holding Q in registers
+        // drops Q staging to zero while keeping Q+O registers (64+128) under 255/thread.
+        let compact_pipelined = [
+            // d=256 and d=512 staged-Q double/triple-buffered boxes (99 KiB SMEM budget).
+            (2, 2, 4, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 4, 4, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 2, 4, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (2, 1, 4, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 4, 2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 2, 2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (2, 1, 2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 1, 2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 2, 2, Pipelining::DOUBLE, StageLayout::PaddedBlocks),
+            (1, 2, 2, Pipelining::TRIPLE, StageLayout::SwizzledBlocks),
+            (1, 4, 1, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (2, 2, 1, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 2, 1, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 2, 1, Pipelining::TRIPLE, StageLayout::SwizzledBlocks),
+            (1, 2, 4, Pipelining::SINGLE, StageLayout::SwizzledBlocks),
+            (1, 1, 4, Pipelining::SINGLE, StageLayout::SwizzledBlocks),
+        ]
+        .map(|(heads, planes_along_queries, seq_kv, pipelining, layout)| Self {
+            heads: count(heads),
+            planes_along_queries: count(planes_along_queries),
+            pipelining,
+            layout,
+            ..fragments(1, seq_kv)
+        });
+        let compact_held_query_pipelined = [
+            (4, 2, 4, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (2, 4, 4, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (4, 2, 4, Pipelining::DOUBLE, StageLayout::PaddedBlocks),
+            (2, 2, 4, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (1, 4, 4, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (4, 2, 2, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (4, 2, 2, Pipelining::TRIPLE, StageLayout::SwizzledBlocks),
+            (2, 2, 6, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+            (4, 2, 6, Pipelining::DOUBLE, StageLayout::SwizzledBlocks),
+        ]
+        .map(|(heads, planes_along_queries, seq_kv, pipelining, layout)| Self {
+            heads: count(heads),
+            planes_along_queries: count(planes_along_queries),
+            pipelining,
+            layout,
+            ..with(
+                PlaneFragmentAttentionMicrokernelSettings {
+                    seq_q: NonZeroUsize::MIN,
+                    seq_kv: count(seq_kv),
+                    ..plane
+                }
+                .querying(QueryHolder::Registers),
+            )
+        });
         // Compact query-in-registers boxes (4 to 8 planes per cube) for tight shared-memory
         // budgets at large head dims (e.g. `head_dim = 256` within `32 KiB`): holding Q in
         // registers eliminates Q staging so K/V stages hold 4 fragments along keys (`32` keys per
@@ -383,6 +439,8 @@ impl CubeStagedAttentionMicrokernelSettings {
             .chain(eight_warps)
             .chain(pipelined)
             .chain(four_small_planes)
+            .chain(compact_pipelined)
+            .chain(compact_held_query_pipelined)
             .chain([held_query])
             .chain(compact_held_query)
             .chain(fragments_ahead)
