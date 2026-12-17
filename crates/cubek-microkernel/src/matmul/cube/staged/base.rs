@@ -225,10 +225,9 @@ impl CubeStagedMatmulMicrokernel {
         self.plan.reads
     }
 
-    /// The element the fill decodes its packed inputs into, which their stages hold: `None` where
-    /// it stages every input as it lies.
+    /// The element of inputs decoded by the fill, or `None` when both are staged as stored.
     pub fn decoded(&self) -> Option<ElemType> {
-        self.plan.decoded()
+        self.plan.reads.decoded_stage()
     }
 
     /// The item its planes contract, of `item`: `item` itself where every input is float, or its
@@ -875,10 +874,15 @@ impl CubeStagedMatmulMicrokernel {
         item: &MatmulWorkItem,
         settings: &CubeStagedMatmulMicrokernelSettings,
     ) -> Option<Self> {
+        let space = item.blocks?;
+        // This fill decodes a packed input at its floating-point partner's element.
+        // Two packed inputs can still use the as-stored candidates.
+        if space.packings.lhs.is_some() && space.packings.rhs.is_some() {
+            return None;
+        }
         // The step is planned on every packed input's finest reads, which every wider read is
         // whole numbers of; the inputs are then read as widely as they were bound and the stage,
         // the window its units fill, holds whole.
-        let space = item.blocks?;
         let finest = space.finest();
         let item = &item.with_blocks(finest);
         let (block, read) = (CubeStagedMatmulPlan::block(item)?, item.decoded_element());
@@ -923,14 +927,9 @@ impl CubeStagedMatmulMicrokernel {
 }
 
 impl CubeStagedMatmulPlan {
-    /// As [`CubeStagedMatmulMicrokernel::decoded`].
-    fn decoded(&self) -> Option<ElemType> {
-        self.reads.lhs.staged().or(self.reads.rhs.staged())
-    }
-
     /// As [`CubeStagedMatmulMicrokernel::contracted`].
     fn contracted(&self, item: &MatmulWorkItem) -> MatmulWorkItem {
-        match (item.blocks, self.decoded()) {
+        match (item.blocks, self.reads.decoded_stage()) {
             (None, None) => *item,
             (None, Some(read)) => item.read_as(read),
             (Some(_), Some(_)) => item.decoded(),
@@ -1076,12 +1075,9 @@ impl CubeStagedMatmulPlan {
         }
     }
 
-    /// What its kernel's planes load `input` of `item` from, as the tile layer states it where
-    /// the kernel opens the sum on it ([`CubeStagedMatmulResolved::open_sum`]): values its fill decodes,
-    /// packed fields or the words of a float its stages hold as another
-    /// ([`FragmentSource::Decoded`]); a float input's values as bound, as the TMA engine lands
-    /// them where it fills the stages. `None` for packed codes staged as they are stored, whose
-    /// source the scales the routine binds beside them decide.
+    /// The fragment source the kernel opens its sum over. A decoded input holds its
+    /// stage element. For packed codes staged as stored, the bound scales decide the
+    /// source during expansion.
     fn fragment_source(
         &self,
         item: &MatmulWorkItem,
@@ -1091,15 +1087,11 @@ impl CubeStagedMatmulPlan {
         let packed = item
             .blocks
             .is_some_and(|blocks| blocks.packings.get(input).is_some());
-        let decoded = match self.reads.get(input) {
-            MatmulRead::Dequantized(read) => packed || read != element,
-            MatmulRead::AsBound => false,
-        };
-        match (decoded, packed, self.fill.engine) {
-            (true, _, _) => Some(FragmentSource::Decoded),
-            (false, true, _) => None,
-            (false, false, CopyEngine::Tma) => Some(FragmentSource::Landed(element)),
-            (false, false, _) => Some(FragmentSource::Values(element)),
+        match self.reads.get(input).staged() {
+            Some(read) if packed || read != element => Some(FragmentSource::Values(read)),
+            _ if packed => None,
+            _ if self.fill.engine == CopyEngine::Tma => Some(FragmentSource::Landed(element)),
+            _ => Some(FragmentSource::Values(element)),
         }
     }
 
@@ -1305,7 +1297,7 @@ impl CubeStagedMatmulPlan {
         let Some(blocks) = item.blocks else {
             return 0;
         };
-        if self.decoded().is_some() {
+        if self.reads.decoded_stage().is_some() {
             return 0;
         }
         let dimensions = stage.dimensions();
@@ -1360,7 +1352,7 @@ impl CubeStagedMatmulPlan {
             block_scales,
             outer_scale: plane.outer_scale,
             planned_space: self.planned,
-            decoded_stage: self.decoded(),
+            decoded_stage: self.reads.decoded_stage(),
             ..MatmulStatement::new(self.tiling_in(1), plane.orders)
         }
     }
@@ -1710,7 +1702,6 @@ mod tests {
     use cubecl::features::MmaConfig;
     use cubecl::ir::FloatKind;
     use cubecl::tile::Instruction;
-    use cubecl::tile::space::ComputeScope;
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
@@ -1783,13 +1774,9 @@ mod tests {
         );
     }
 
-    /// An `f32` product read rounded stages both inputs decoded from their words, and the tile
-    /// layer names no element two decoded inputs contract at: the sum its kernel would open has no
-    /// instruction, so no plane on the device's tf32 instruction is admitted, rather than one
-    /// whose kernel fails to expand. Read as stored, it runs no plane either, as the device offers
-    /// no instruction for `f32`.
+    /// Rounded inputs name their TF32 stage type when the accumulator picks its instruction.
     #[test]
-    fn a_product_decoding_both_inputs_admits_no_plane_its_sum_has_no_instruction_for() {
+    fn only_rounded_f32_can_use_a_tf32_instruction() {
         let (f32, tf32) = (
             ElemType::Float(FloatKind::F32),
             ElemType::Float(FloatKind::TF32),
@@ -1818,36 +1805,15 @@ mod tests {
         };
         let settings = CubeStagedMatmulMicrokernelSettings::DEFAULT;
         let rounded = item(MatmulReading::Rounded);
-        assert!(
-            PlaneFragmentMatmulMicrokernel::candidates(
-                &hw,
-                &rounded.read_as(tf32),
-                &settings.plane
-            )
-            .any(|plane| plane.tile_instruction() == Instruction::Cmma),
-            "the device's tf32 instruction is listed for the rounded inputs"
-        );
-        let opened = Instruction::for_accumulator(
-            &hw.properties,
-            &hw.target,
-            ComputeScope::Plane,
-            FragmentSource::Decoded,
-            FragmentSource::Decoded,
-            f32,
-            [16, 16, 8],
-        );
-        assert_eq!(opened, None);
-        let rounded = CubeStagedMatmulMicrokernel::best(&hw, &rounded, &settings);
-        assert!(rounded.is_err(), "{rounded:?}");
+        let staged = CubeStagedMatmulMicrokernel::best(&hw, &rounded, &settings).unwrap();
+        assert_eq!(staged.statement().decoded_stage, Some(tf32));
+        assert_eq!(staged.plane().tile_instruction(), Instruction::Cmma);
         let exact =
             CubeStagedMatmulMicrokernel::best(&hw, &item(MatmulReading::AsStored), &settings);
         assert!(exact.is_err(), "{exact:?}");
     }
 
-    /// A packed input its fill decodes contracts at the float input's element, and its planes are
-    /// admitted; two decoded inputs, NVFP4 against NVFP4, name no element, so the sum the kernel
-    /// would open has no instruction and no plane is admitted, rather than one whose kernel fails
-    /// to expand.
+    /// The decoding fill requires a float partner even when the output is F16.
     #[test]
     fn decoded_inputs_are_admitted_only_beside_a_float_one() {
         let (f16, f32) = (

@@ -2,12 +2,15 @@
 //! of every product, it serves any on any device, so it may decline none.
 
 use cubecl::zspace::shape;
-use cubek_matmul::kernels::{UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings};
+use cubek_matmul::kernels::{
+    MatmulRoutine, UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings,
+    tensor::{PlainTensor, StoredTensor},
+};
 use cubek_std::Hardware;
-use cubek_test_utils::ScopeChecker;
+use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
-use crate::matmul::{Broadcast, Declines, F16, F32, Product};
-use crate::tiled::ByRoutine;
+use crate::matmul::{Broadcast, Declines, F16, F32, F64, Product};
+use crate::tiled::{ByRoutine, upload};
 
 /// The default on every shape a product takes: blocks it divides and blocks it does not, a single
 /// row or column, batches stated on both sides, broadcast from either, along two batch axes, and
@@ -140,4 +143,32 @@ fn the_default_writes_a_wider_output() {
     let registers = ByRoutine::new(UnitRegistersMatmulRoutine, Declines::Never);
     let product = Product::of(F16).m(64).n(48).k(96).writing(F32);
     registers.check(registers.at_its_lead(&[product]));
+}
+
+#[test]
+fn f64_product_preserves_terms_below_f32_precision() {
+    let client = cubecl::test_device().client();
+    if !PlainTensor::elem_runs_on(&client, F64) {
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "the device cannot run f64 matmul".into(),
+        ))
+        .enforce();
+        return;
+    }
+    // Both terms are exactly representable in f32, but their sum is not.
+    let small = 2.0_f64.powi(-30);
+    let lhs = upload(&client, &[1, 3], &[1.0, small, 0.0]);
+    let rhs = upload(&client, &[3, 1], &[1.0_f64; 3]);
+    let (output, out) = PlainTensor::empty_contiguous(&client, shape![1, 1], F64);
+    UnitRegistersMatmulRoutine::launch_into(
+        &Hardware::from_client(&client),
+        &client,
+        StoredTensor::plain(lhs),
+        StoredTensor::plain(rhs),
+        out,
+        &UnitRegistersMatmulRoutineSettings::DEFAULT,
+    )
+    .unwrap();
+    let bytes = client.read_one(output.handle).unwrap();
+    assert_eq!(bytemuck::cast_slice::<u8, f64>(&bytes), &[1.0 + small]);
 }

@@ -169,9 +169,14 @@ impl CubeStagedMatmulResolved {
         b: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
     ) -> Tile {
+        let decoded = walk.reads.decoded_stage();
         let mut sum = match walk.plane.grid().rows_along {
-            PlaneFragmentRowsAlong::M => over.accumulator::<EA>(a, b, Semiring::SumProd),
-            PlaneFragmentRowsAlong::N => over.accumulator::<EA>(b, a, Semiring::SumProd),
+            PlaneFragmentRowsAlong::M => {
+                over.accumulator_with_decoded::<EA>(a, b, Semiring::SumProd, decoded)
+            }
+            PlaneFragmentRowsAlong::N => {
+                over.accumulator_with_decoded::<EA>(b, a, Semiring::SumProd, decoded)
+            }
         };
 
         sum.zero();
@@ -182,7 +187,7 @@ impl CubeStagedMatmulResolved {
     /// the fill copies the inputs as stored and the planes decode them as they load; as it is
     /// where the fill decodes it. A float input carries no scales and stages as before.
     fn as_staged(input: &Tile, #[comptime] walk: CubeStagedMatmulResolved) -> Tile {
-        if walk.decoded().is_none() {
+        if walk.reads.decoded_stage().is_none() {
             input.scales_kept_beside()
         } else {
             input.clone()
@@ -288,7 +293,7 @@ impl CubeStagedMatmulResolved {
             storage,
             walk.pipelining,
             comptime!(Some(walk.room)),
-            walk.decoded(),
+            walk.reads.decoded_stage(),
         );
 
         match stages.role() {
@@ -572,7 +577,7 @@ impl CubeStagedMatmulResolved {
             storage,
             walk.pipelining,
             comptime!(Some(walk.room)),
-            walk.decoded(),
+            walk.reads.decoded_stage(),
         );
 
         let contractor = CubeStagedStepContractor::new(sum, walk);
@@ -612,12 +617,6 @@ impl CubeStagedMatmulResolved {
                 panic!("a walk staging both inputs contracts each stage whole")
             }
         }
-    }
-
-    /// The element the fill decodes its packed inputs into, which their stages hold: `None` where
-    /// it stages every input as it lies.
-    fn decoded(&self) -> Option<ElemType> {
-        self.reads.lhs.staged().or(self.reads.rhs.staged())
     }
 }
 
