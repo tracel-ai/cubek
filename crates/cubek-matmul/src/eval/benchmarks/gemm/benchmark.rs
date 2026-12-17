@@ -24,6 +24,7 @@ pub fn bench(
     let dtype = match problem.precision {
         Precision::F32 => f32::elem_type_native(),
         Precision::F16 => half::f16::elem_type_native(),
+        Precision::Bf16 => half::bf16::elem_type_native(),
     };
     bench_with_dtype(dtype, problem, strategy, num_samples)
 }

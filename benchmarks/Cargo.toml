@@ -34,15 +34,19 @@ cpu-reference = [
 path = "src/lib.rs"
 
 [dependencies]
+cubek-attention = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-attention-backward = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-convolution = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-fft = {workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-interpolate = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-matmul = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-pool = { workspace = true, default-features = true, features = ["benchmarks"] }
+cubek-quant = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-random = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-reduce = { workspace = true, default-features = true, features = ["benchmarks"] }
+cubek-rms-norm = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-std = { workspace = true, default-features = true, features = ["benchmarks"] }
+cubek-swiglu = { workspace = true, default-features = true, features = ["benchmarks"] }
 cubek-test-utils = { workspace = true, default-features = true }
 
 cubecl = { workspace = true, features = ["test-runtime", "stdlib"] }
@@ -115,3 +119,23 @@ name = "quantized_matmul"
 [[bench]]
 harness = false
 name = "random"
+
+[[bench]]
+harness = false
+name = "attention"
+
+[[bench]]
+harness = false
+name = "rms_norm"
+
+[[bench]]
+harness = false
+name = "swiglu"
+
+[[bench]]
+harness = false
+name = "quant"
+
+[[bench]]
+harness = false
+name = "tiled_matmul"

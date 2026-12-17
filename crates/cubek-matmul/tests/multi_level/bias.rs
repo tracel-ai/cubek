@@ -12,7 +12,9 @@ use cubecl::{
     std::tensor::{TensorHandle, launch::ViewArg, layout::VirtualLayoutLaunch},
 };
 use cubek_matmul::{
-    definition::{AccumulatorOperand, AvailableVectorSizes, MatmulElems, MatmulProblem},
+    definition::{
+        AccumulatorOperand, AvailableVectorSizes, MatmulElems, MatmulProblem, MatmulSetupError,
+    },
     multi_level::{
         BatchMatmulRoutine,
         args::{TensorArgs, TensorInputsLaunch, TensorOutputLaunch},
@@ -20,14 +22,17 @@ use cubek_matmul::{
             BatchLayout, BatchLayoutLaunch, GlobalLayout, GlobalLayoutLaunch,
         },
         definition::{Blueprint as _, cube_mapping_launch},
-        routines::batch::simple_unit::SimpleUnitAlgorithm,
+        routines::batch::{
+            simple::{SimpleAlgorithm, SimpleArgs},
+            simple_unit::SimpleUnitAlgorithm,
+        },
     },
     routine::BlueprintStrategy,
 };
 use cubek_std::MatrixLayout;
 use cubek_test_utils::{
     HostData, HostDataType, HostDataVec, HostMatmul, StridedLayout, TestInput, TestOutcome,
-    assert_equals_approx,
+    ValidationResult, assert_equals_approx,
 };
 
 #[test]
@@ -119,7 +124,102 @@ pub fn test_matmul_with_bias_simple_unit_f32() {
                 .as_test_outcome()
                 .enforce();
         }
-        Err(e) => TestOutcome::CompileError(e).enforce(),
+        Err(BiasLaunchError::Unsupported(e) | BiasLaunchError::Other(e)) => {
+            TestOutcome::CompileError(e).enforce()
+        }
+        Err(BiasLaunchError::Broken(e)) => panic!("broken: {e}"),
+    }
+}
+
+#[test]
+pub fn test_matmul_with_bias_simple_cyclic_cmma_f16() {
+    type Algorithm = SimpleAlgorithm;
+
+    let client = cubecl::test_device().client();
+    let elems = MatmulElems::from_single_dtype(half::f16::elem_type_native()).as_global_elems();
+
+    let mut problem = MatmulProblem::from_parameters(
+        64,
+        48,
+        64,
+        [1].into(),
+        [1].into(),
+        MatrixLayout::RowMajor,
+        MatrixLayout::RowMajor,
+        MatrixLayout::RowMajor,
+        None,
+        None,
+        elems,
+        AddressType::default(),
+    );
+
+    let (lhs, lhs_data) = TestInput::builder(client.clone(), problem.lhs_shape.clone())
+        .dtype(problem.global_dtypes.lhs)
+        .layout(StridedLayout::RowMajor)
+        .uniform(1234, -1., 1.)
+        .generate_with_f32_host_data();
+
+    let (rhs, rhs_data) = TestInput::builder(client.clone(), problem.rhs_shape.clone())
+        .dtype(problem.global_dtypes.rhs)
+        .layout(StridedLayout::RowMajor)
+        .uniform(5678, -1., 1.)
+        .generate_with_f32_host_data();
+
+    let (bias, bias_data) = TestInput::builder(client.clone(), problem.out_shape.clone())
+        .dtype(problem.global_dtypes.out)
+        .uniform(9999, -1., 1.)
+        .generate_with_f32_host_data();
+
+    let out = TestInput::builder(client.clone(), problem.out_shape.clone())
+        .dtype(problem.global_dtypes.out)
+        .zeros()
+        .generate_without_host_data();
+
+    problem.lhs_strides = lhs.strides().clone();
+    problem.rhs_strides = rhs.strides().clone();
+    problem.accumulator = AccumulatorOperand::Present;
+
+    let dtypes = MatmulElems::from_globals(&problem.global_dtypes.clone());
+    let strategy = BlueprintStrategy::Inferred(SimpleArgs::default());
+
+    match launch_with_bias_strategy::<Algorithm>(
+        &client, &problem, &lhs, &rhs, &bias, &out, &dtypes, &strategy,
+    ) {
+        Ok(()) => {
+            let no_bias_reference = HostMatmul::evaluate(
+                &lhs_data,
+                &rhs_data,
+                ElemType::Float(cubecl::ir::FloatKind::F32),
+                None,
+            );
+            let mut expected = no_bias_reference.clone();
+            add_bias_to_reference(&mut expected, &bias_data);
+
+            let actual = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+            let (HostDataVec::F32(actual_vec), HostDataVec::F32(no_bias_vec)) =
+                (&actual.data, &no_bias_reference.data)
+            else {
+                unreachable!("F32 data by construction")
+            };
+            let bias_contribution: f32 = actual_vec
+                .iter()
+                .zip(no_bias_vec.iter())
+                .map(|(x, y)| (x - y).abs())
+                .sum();
+            assert!(
+                bias_contribution > 1e-3,
+                "kernel output matches the no-bias reference; bias was not applied",
+            );
+
+            assert_equals_approx(&actual, &expected, 0.25)
+                .as_test_outcome()
+                .enforce();
+        }
+        Err(BiasLaunchError::Unsupported(reason)) => {
+            TestOutcome::Validated(ValidationResult::Skipped(reason)).enforce();
+        }
+        Err(BiasLaunchError::Broken(reason)) => panic!("broken: {reason}"),
+        Err(BiasLaunchError::Other(reason)) => TestOutcome::CompileError(reason).enforce(),
     }
 }
 
@@ -138,6 +238,24 @@ fn add_bias_to_reference(reference: &mut HostData, bias: &HostData) {
     }
 }
 
+enum BiasLaunchError {
+    Unsupported(String),
+    Broken(String),
+    Other(String),
+}
+
+fn classify_setup(stage: &str, err: MatmulSetupError) -> BiasLaunchError {
+    match err {
+        MatmulSetupError::Broken(decline) => BiasLaunchError::Broken(format!("{stage}: {decline}")),
+        MatmulSetupError::Unavailable(_)
+        | MatmulSetupError::InvalidConfig(_)
+        | MatmulSetupError::Vectorization(_) => {
+            BiasLaunchError::Unsupported(format!("{stage}: {err}"))
+        }
+        other => BiasLaunchError::Other(format!("{stage}: {other}")),
+    }
+}
+
 fn launch_with_bias<A: BatchMatmulRoutine<()>>(
     client: &Client,
     problem: &MatmulProblem,
@@ -146,7 +264,25 @@ fn launch_with_bias<A: BatchMatmulRoutine<()>>(
     bias: &TensorHandle,
     out: &TensorHandle,
     dtypes: &MatmulElems,
-) -> Result<(), String> {
+) -> Result<(), BiasLaunchError>
+where
+    BlueprintStrategy<A>: Default,
+{
+    let strategy = BlueprintStrategy::default();
+    launch_with_bias_strategy::<A>(client, problem, lhs, rhs, bias, out, dtypes, &strategy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_with_bias_strategy<A: BatchMatmulRoutine<()>>(
+    client: &Client,
+    problem: &MatmulProblem,
+    lhs: &TensorHandle,
+    rhs: &TensorHandle,
+    bias: &TensorHandle,
+    out: &TensorHandle,
+    dtypes: &MatmulElems,
+    strategy: &BlueprintStrategy<A>,
+) -> Result<(), BiasLaunchError> {
     let vector_sizes = AvailableVectorSizes::from_type_sizes(
         client,
         dtypes.lhs_global.size(),
@@ -157,13 +293,13 @@ fn launch_with_bias<A: BatchMatmulRoutine<()>>(
     .filter_rhs_with_tensor(rhs.strides(), rhs.shape(), problem.rhs_layout)
     .filter_out_with_tensor(out.strides(), out.shape())
     .pick_max()
-    .map_err(|e| format!("vector size: {e}"))?;
+    .map_err(|e| BiasLaunchError::Unsupported(format!("vector size: {e}")))?;
 
     let device_settings = A::device_settings(client, vector_sizes);
-    let expand_info = A::expand_blueprint(problem, &device_settings, &BlueprintStrategy::default())
-        .map_err(|e| format!("expand: {e}"))?;
-    let launch_info =
-        A::prepare(problem, &device_settings, expand_info).map_err(|e| format!("prepare: {e}"))?;
+    let expand_info = A::expand_blueprint(problem, &device_settings, strategy)
+        .map_err(|e| classify_setup("expand", e))?;
+    let launch_info = A::prepare(problem, &device_settings, expand_info)
+        .map_err(|e| classify_setup("prepare", e))?;
 
     let blueprint = launch_info.blueprint;
     let dtypes = launch_info.dtypes.clone();
@@ -247,8 +383,10 @@ fn launch_with_bias<A: BatchMatmulRoutine<()>>(
         &dtypes,
         &vector_sizes,
     )
-    .map_err(|e| format!("launch: {e:?}"))?;
+    .map_err(|e| classify_setup("launch", e))?;
 
-    client.flush().map_err(|e| format!("flush: {e:?}"))?;
+    client
+        .flush()
+        .map_err(|e| BiasLaunchError::Other(format!("flush: {e:?}")))?;
     Ok(())
 }

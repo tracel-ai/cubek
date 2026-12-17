@@ -14,9 +14,10 @@ use cubecl::{
 };
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
-    CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings, MATMUL_BOX_OTHER_THAN_ROW_GROUP,
-    MATMUL_PACKED_WALK_PAST_K, MatmulIndexTable, MatmulRoutine, PlaneShuffleMatmulRoutine,
-    PlaneShuffleMatmulRoutineSettings, RowGroups,
+    CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
+    HypercubeLastArrivalMatmulRoutine, MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_PACKED_WALK_PAST_K,
+    MatmulIndexTable, MatmulRoutine, PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings,
+    RowGroups,
 };
 use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
@@ -853,6 +854,34 @@ fn skip_refused_by_device(refused: &[Decline], lacking: fn(&Decline) -> bool) {
     );
     let skipped = ValidationResult::Skipped("the device refuses every setting".into());
     TestOutcome::Validated(skipped).enforce();
+}
+
+/// Grouped rows over an NVFP4 stack on `CubeShuffleMatmulRoutine`: settings that admit grouped
+/// rows match the host reference, and unsupported settings skip cleanly.
+#[test]
+fn cube_shuffle_grouped_rows_answer_or_decline() {
+    let shuffle = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    let products = [128, 160].map(|k| GroupedRowsProduct {
+        format: PackedFormat::Nvfp4,
+        k,
+        max_rows: 4,
+    });
+    let settings = CubeShuffleMatmulRoutine::packed_settings(shuffle.hw());
+    shuffle.check(shuffle.at(settings, &products));
+}
+
+/// Grouped rows over an NVFP4 stack on `HypercubeLastArrivalMatmulRoutine`: settings that admit
+/// grouped rows match the host reference, and unsupported settings skip cleanly.
+#[test]
+fn hypercube_last_arrival_grouped_rows_answer_or_decline() {
+    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+    let products = [16, 32, 64, 128].map(|max_rows| GroupedRowsProduct {
+        format: PackedFormat::Nvfp4,
+        k: 128,
+        max_rows,
+    });
+    let settings = HypercubeLastArrivalMatmulRoutine::packed_settings(hypercube.hw());
+    hypercube.check(hypercube.at(settings, &products));
 }
 
 /// What a routine declines where the device runs none of its microkernel's planes.

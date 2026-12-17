@@ -1,8 +1,10 @@
 mod benchmark;
+mod correctness;
 mod problem;
 mod strategy;
 
 pub use benchmark::bench;
+pub use correctness::QuantizedMatmulCorrectness;
 pub use problem::{Layout, Mode, QuantSide, QuantizedMatmulProblem, problems};
 pub use strategy::strategies;
 
@@ -42,6 +44,14 @@ impl cubek_test_utils::Category for Category {
         num_samples: usize,
     ) -> Result<RunSamples, String> {
         bench(strategy, problem, num_samples)
+    }
+
+    fn correctness(
+        &self,
+    ) -> Option<
+        &dyn cubek_test_utils::Correctness<Problem = QuantizedMatmulProblem, Strategy = Strategy>,
+    > {
+        Some(&QuantizedMatmulCorrectness)
     }
 
     /// The compute count is the same dot-product term count either way (the launch
