@@ -1170,6 +1170,15 @@ pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {
           launch's levels reach past the end of k",
 };
 
+/// What a launch over a storage-tiled packed input declines where a partitioning level's static
+/// window matches a contiguous storage tile and the launch overhangs a dimension that operand
+/// addresses: inside its storage tile a window is read as one unmasked run, so binding refuses
+/// the launch ([`Decline::CheckedInsideStorageTile`]).
+pub const MATMUL_STORAGE_TILE_OVERHANGS: Decline = Decline::Unserved {
+    why: "a storage-tiled packed input is read as one unmasked run at a matching partitioning \
+          level, and this launch overhangs a dimension it addresses",
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

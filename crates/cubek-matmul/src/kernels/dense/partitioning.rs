@@ -1,12 +1,21 @@
-use crate::kernels::{CubeBlock, MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED};
+use crate::kernels::{
+    CubeBlock, MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED,
+    MATMUL_STORAGE_TILE_OVERHANGS, MatmulIndex, MatmulRoutineProblem,
+};
+use cubecl::CubeCount;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{
-    Dimension, Levels, Partitioning, Space, TileSpec,
+    Dimension, Level, Levels, Partitioning, Space, TileSpec,
     space::{ComputeScope, Coverage, CubeOrder, PlaneOrder},
 };
+use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::matmul::cube::MatmulCubeSpace;
-use cubek_microkernel::matmul::{MatmulDimensionsKind, MatmulRowsKind, MatmulStage};
-use cubek_std::matmul_dimensions::{K, KB, KI, M, MB, MI, N, NB, NI};
+use cubek_microkernel::matmul::{
+    MatmulBlocks, MatmulDimensionsKind, MatmulOperand, MatmulOperands, MatmulRowsKind, MatmulStage,
+};
+use cubek_std::layout::stored::BlockScales;
+use cubek_std::layout::tile_order::{self, TileOrder};
+use cubek_std::matmul_dimensions::{EXPERT, K, KB, KI, M, MB, MI, N, NB, NI, blocked};
 use cubek_std::routine::Breakable;
 
 /// What should hold of a tiled launch's output.
@@ -355,6 +364,44 @@ impl MatmulPartitioning {
     pub fn as_tile(&self) -> &Partitioning {
         &self.partitioning
     }
+
+    /// Checks that no storage-tiled packed input of `problem` will hit
+    /// [`Decline::CheckedInsideStorageTile`] at bind time: when the launch on `cube_count`
+    /// overhangs a dimension the operand addresses (including its tiled block scales under
+    /// [`BlockScales::Fields`]), no level of the compiled partitioning may cut a static window
+    /// equal to a contiguous storage tile of that operand.
+    ///
+    /// Pass `blocks` matching the [`kernel_compiling`](Self::kernel_compiling) call used when
+    /// building the launch's [`Launcher`](cubecl::tile::Launcher) (`None` for
+    /// [`kernel`](Self::kernel)).
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_STORAGE_TILE_OVERHANGS`].
+    pub fn check_storage_tiles(
+        &self,
+        problem: &MatmulRoutineProblem,
+        blocks: Option<&MatmulBlocks>,
+        widths: MatmulOperands<usize>,
+        block_scales: MatmulOperands<BlockScales>,
+        cube_count: &CubeCount,
+    ) -> Result<(), Decline> {
+        let scaled = blocks.map(MatmulBlocks::scaled_dimensions);
+        let scaled_dimensions = scaled.as_deref().unwrap_or(&[]);
+        for which in [MatmulOperand::Lhs, MatmulOperand::Rhs] {
+            if self.operand_storage_tile_overhangs(
+                problem,
+                which,
+                scaled_dimensions,
+                widths.get(which),
+                block_scales.get(which),
+                cube_count,
+            ) {
+                return Err(MATMUL_STORAGE_TILE_OVERHANGS);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl MatmulPartitioning {
@@ -398,6 +445,248 @@ impl MatmulPartitioning {
     fn masks_only_where_overhanging(&self, out: &TileSpec) -> bool {
         self.rows_kind == MatmulRowsKind::Whole || !out.is_checked() || self.overhangs_output()
     }
+
+    /// Whether `dimension` overhangs on this partitioning or on its stated 2D launch `cube_count`.
+    fn dimension_overhangs(&self, dimension: Dimension, cube_count: &CubeCount) -> bool {
+        if self.overhangs(dimension) {
+            return true;
+        }
+        let Some(level) = self.partitioning.levels().first() else {
+            return false;
+        };
+        level.tile(dimension).is_some()
+            && plane_order_overruns(level, self.partitioning.space(), cube_count)
+    }
+
+    /// Whether storage-tiled packed input `which` of `problem` has an overhanging addressed
+    /// dimension while matching a contiguous storage tile at some level of the compiled
+    /// partitioning.
+    fn operand_storage_tile_overhangs(
+        &self,
+        problem: &MatmulRoutineProblem,
+        which: MatmulOperand,
+        scaled_dimensions: &[Dimension],
+        width: usize,
+        block_scale: BlockScales,
+        cube_count: &CubeCount,
+    ) -> bool {
+        let Some(packing) = problem.inputs.get(which).packing() else {
+            return false;
+        };
+        let Some(order) = packing.operand.tile_order() else {
+            return false;
+        };
+        let across = match which {
+            MatmulOperand::Lhs => M,
+            MatmulOperand::Rhs | MatmulOperand::Out => N,
+        };
+        let row_dim = blocked(across).1;
+        let row_hangs = self.dimension_overhangs(row_dim, cube_count);
+        let kb_hangs = self.dimension_overhangs(KB, cube_count);
+        let ki_hangs = self.dimension_overhangs(KI, cube_count);
+        if !row_hangs && !kb_hangs && !ki_hangs {
+            return false;
+        }
+        let concrete = self.partitioning.space();
+        let slabs = match (which, problem.index) {
+            (MatmulOperand::Rhs, Some(MatmulIndex::Slab { slabs, .. })) => Some(slabs),
+            _ => None,
+        };
+        let role_rows = match which {
+            MatmulOperand::Lhs => concrete.extent(MB) * concrete.extent(MI),
+            MatmulOperand::Rhs | MatmulOperand::Out => problem.n,
+        };
+        let rows = match which {
+            MatmulOperand::Lhs => role_rows,
+            MatmulOperand::Rhs | MatmulOperand::Out => role_rows * problem.roles.count(),
+        };
+        let (tile_k, tile_rows) = order.tile();
+        if problem.k == 0
+            || rows == 0
+            || slabs == Some(0)
+            || !problem.k.is_multiple_of(tile_k)
+            || !role_rows.is_multiple_of(tile_rows)
+        {
+            return false;
+        }
+        let total_rows = slabs.unwrap_or(1) * rows;
+        let kernel = self.kernel_compiling(scaled_dimensions);
+        let words_per_load = width / packing.scheme.num_quants();
+        if words_per_load > 0
+            && let Some(meta) = tiled_metadata(
+                order.kernel_values_read(problem.k, (across, total_rows), words_per_load),
+                slabs,
+            )
+            && level_matches_storage_tile(
+                concrete,
+                kernel.space(),
+                kernel.levels(),
+                &operand_dimensions(slabs.is_some(), &tile_order::values_dimensions(across)),
+                &meta,
+            )
+        {
+            return true;
+        }
+        if block_scale != BlockScales::Fields || (!row_hangs && !kb_hangs) {
+            return false;
+        }
+        let rows_a_read = match packing.reads_scales_alone() {
+            true => 1,
+            false => packing.operand.scale_read(across),
+        };
+        let Some(raw) = order.kernel_scales_read(problem.k, (across, total_rows), rows_a_read)
+        else {
+            return false;
+        };
+        tiled_metadata(raw, slabs).is_some_and(|meta| {
+            level_matches_storage_tile(
+                concrete,
+                kernel.space(),
+                kernel.levels(),
+                &operand_dimensions(slabs.is_some(), &tile_order::scales_dimensions(across)),
+                &meta,
+            )
+        })
+    }
+}
+
+/// Whether `level`'s launch-plane order spans more planes across `cube_count` than `space` holds.
+fn plane_order_overruns(level: &Level, space: &Space, cube_count: &CubeCount) -> bool {
+    let Some(order) = level.plane_order() else {
+        return false;
+    };
+    let CubeCount::Static(x, y, _) = *cube_count else {
+        return false;
+    };
+    let (total_blocks, block_planes) = space
+        .extents()
+        .filter_map(|(dimension, extent)| {
+            level.tile(dimension).map(|tile| (dimension, extent, tile))
+        })
+        .fold(
+            (1usize, 1usize),
+            |(blocks, planes), (dimension, extent, tile)| {
+                let block = order.block_along(dimension);
+                (
+                    blocks.saturating_mul(extent.div_ceil(tile).div_ceil(block)),
+                    planes.saturating_mul(block),
+                )
+            },
+        );
+    (x as usize)
+        .saturating_mul(y as usize)
+        .saturating_mul(order.planes_per_cube())
+        > total_blocks.saturating_mul(block_planes)
+}
+
+/// `whole` metadata, stacked into `slabs` along the leading axis when `slabs` is `Some`.
+fn tiled_metadata(whole: Metadata, slabs: Option<usize>) -> Option<Metadata> {
+    match slabs {
+        Some(count) => TileOrder::stacked(&whole, count),
+        None => Some(whole),
+    }
+}
+
+/// `dimensions`, prefixed with [`EXPERT`] when bound from a stacked slab tensor.
+fn operand_dimensions(stacked: bool, dimensions: &[Dimension]) -> Vec<Dimension> {
+    stacked
+        .then_some(EXPERT)
+        .into_iter()
+        .chain(dimensions.iter().copied())
+        .collect()
+}
+
+/// Contiguous storage tiles of `meta` over `dims` whose volume lies within the leading dense run,
+/// mirroring `cubecl-tile`'s `ArgBuilder::tiled_storage`.
+fn contiguous_storage_tiles(dims: &[Dimension], meta: &Metadata) -> Vec<Vec<(Dimension, usize)>> {
+    if !meta.tiling.is_tiled() || dims.is_empty() {
+        return Vec::new();
+    }
+    let mut labels = vec![dims[0]; meta.shape.len()];
+    for (dimension, physical) in dims
+        .iter()
+        .copied()
+        .zip(meta.tiling.physical_dims(dims.len()))
+    {
+        for axis in physical {
+            labels[axis] = dimension;
+        }
+    }
+    let mut axes: Vec<(usize, usize, Dimension)> = meta
+        .shape
+        .iter()
+        .copied()
+        .zip(meta.strides.iter().copied())
+        .zip(labels)
+        .filter_map(|((extent, stride), dimension)| {
+            (extent > 1).then_some((stride, extent, dimension))
+        })
+        .collect();
+    axes.sort_by_key(|&(stride, extent, _)| (stride, extent));
+    let mut tiles = Vec::new();
+    let mut current: Vec<(Dimension, usize)> = Vec::new();
+    let mut run = 1usize;
+    for (stride, extent, dimension) in axes {
+        if stride != run {
+            break;
+        }
+        run *= extent;
+        let continues = current.last().is_some_and(|&(last, _)| last == dimension);
+        match current.iter_mut().find(|(seen, _)| *seen == dimension) {
+            Some(_) if !continues => break,
+            Some((_, total)) => *total *= extent,
+            None => current.push((dimension, extent)),
+        }
+        tiles.push(current.clone());
+    }
+    tiles
+}
+
+/// Whether any level in `levels` cuts `dims` to a static window equal to a contiguous storage tile
+/// of `meta`.
+fn level_matches_storage_tile(
+    concrete: &Space,
+    kernel_space: &Space,
+    levels: &[Level],
+    dims: &[Dimension],
+    meta: &Metadata,
+) -> bool {
+    let tiles = contiguous_storage_tiles(dims, meta);
+    if tiles.is_empty() {
+        return false;
+    }
+    let mut window: Vec<(usize, bool)> = dims
+        .iter()
+        .map(|&dimension| {
+            (
+                concrete.extent(dimension),
+                kernel_space.is_dynamic(dimension),
+            )
+        })
+        .collect();
+    for level in levels {
+        for (&dimension, cut) in dims.iter().zip(window.iter_mut()) {
+            let Some(tile) = level.tile(dimension) else {
+                continue;
+            };
+            *cut = (tile, false);
+        }
+        let matched = tiles.iter().any(|tile| {
+            dims.iter()
+                .zip(&window)
+                .all(|(&dimension, &(extent, dynamic))| {
+                    let tile_extent = tile
+                        .iter()
+                        .find_map(|&(own, size)| (own == dimension).then_some(size))
+                        .unwrap_or(1);
+                    !dynamic && extent == tile_extent
+                })
+        });
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
