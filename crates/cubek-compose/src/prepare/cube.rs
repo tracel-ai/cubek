@@ -21,6 +21,7 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use crate::planning::{MapMicrokernel, MicrokernelNode, RowNormMicrokernel, StagePlan};
+use crate::prepare::pool::{PoolPreparer, PoolSpecs};
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
 use crate::prepare::row_ops::{RmsNormSpecs, RowOpLaunch, RowOpPreparer, SwigluSpecs};
@@ -29,13 +30,12 @@ use crate::settings::{CubeCompositionSettings, CubeRowNormMode, ScopeSettings};
 const MAX_REDUCTION_UNROLL_COUNT: u8 = 16;
 
 const UNSUPPORTED_SCOPE_SETTINGS: &str = "cube launch preparer accepts only cube scope settings";
-const UNSUPPORTED_STAGE: &str =
-    "cube launch preparer currently serves reduction, RMS normalization, and SwiGLU stages";
+const UNSUPPORTED_STAGE: &str = "cube launch preparer currently serves reduction, pooling, RMS normalization, and SwiGLU stages";
 const UNSUPPORTED_UNROLL_COUNT: &str =
     "cube composition reduction_unroll_count must be between 1 and 16";
 const ZERO_PLANES: &str = "cube composition requires at least one compute plane";
 
-/// Prepares and estimates cube-scope reduction, RMS normalization, and SwiGLU stages.
+/// Prepares and estimates cube-scope reduction, pooling, RMS normalization, and SwiGLU stages.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CubeLaunchPreparer {}
 
@@ -65,6 +65,9 @@ impl LaunchPreparer for CubeLaunchPreparer {
         let problem = &stage.problem;
         if problem.has_contraction() {
             return Vec::new();
+        }
+        if problem.has_reduction() && PoolSpecs::extract(stage).is_ok() {
+            return PoolSpecs::default_settings();
         }
         if problem.has_selection() || (problem.has_reduction() && ReduceSpecs::is_standalone(stage))
         {
@@ -105,6 +108,11 @@ impl LaunchPreparer for CubeLaunchPreparer {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_STAGE,
             });
+        }
+        if problem.has_reduction()
+            && let Ok(specs) = PoolSpecs::extract(stage)
+        {
+            return PoolPreparer::prepare_cube(hw, stage, &specs, &cube, effective_contract);
         }
         if problem.has_selection() || (problem.has_reduction() && ReduceSpecs::is_standalone(stage))
         {

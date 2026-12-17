@@ -6,6 +6,7 @@ pub mod cube;
 mod extract;
 pub mod hypercube;
 pub mod plane;
+mod pool;
 pub mod preparer;
 mod reduce;
 mod row_ops;

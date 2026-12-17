@@ -39,6 +39,10 @@ pub struct CubeCompositionSettings {
     /// Target lines processed per unit in a pointwise row microkernel; uses the microkernel
     /// default when `None`.
     pub lines_per_unit_count: Option<NonZeroUsize>,
+    /// Output rows walked by each plane in a 2-D windowed pooling stage; defaults to 2 when `None`.
+    pub rows_per_plane_count: Option<usize>,
+    /// Output columns owned by each unit in a 2-D windowed pooling stage; defaults to 1 when `None`.
+    pub cols_per_unit_count: Option<usize>,
 }
 
 impl CubeCompositionSettings {
@@ -52,6 +56,8 @@ impl CubeCompositionSettings {
         row_norm: CubeRowNormMode::Auto,
         units_per_group_count: None,
         lines_per_unit_count: None,
+        rows_per_plane_count: None,
+        cols_per_unit_count: None,
     };
 }
 
