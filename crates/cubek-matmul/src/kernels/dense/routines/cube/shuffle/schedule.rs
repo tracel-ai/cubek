@@ -73,7 +73,7 @@ impl LoadingSchedule {
 
     /// [`ONE_TRANSACTION`](Self::ONE_TRANSACTION) capped at two cubes a compute unit: one
     /// resident wave of 32-plane cubes on RDNA3/3.5 WGPs, avoiding a second wave's launch tail
-    /// while keeping lock-free [`CubeMeet::InSlots`] reduction for epilogue fusion. Measured at
+    /// while keeping lock-free [`CubeMeet::InSlots`](cubek_microkernel::matmul::cube::CubeMeet::InSlots) reduction for epilogue fusion. Measured at
     /// 105–114% of raw word read across Qwen3-8B NVFP4 tile-order `o`, `qkv`, and `down` on a
     /// Radeon 8060S.
     pub const ONE_TRANSACTION_RESIDENT: Self = Self {
