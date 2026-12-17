@@ -216,11 +216,70 @@ impl CubeStagedMatmulRoutine {
 
     /// The settings a product of a handful of rows against a packed input races: one step of `M`
     /// and `N` a plane, on one, two or four planes along `N`, split four or eight ways along `K`,
-    /// one stage at a time or three in flight. Measured on Qwen3-4B's projections at one to sixteen
-    /// rows on an RTX PRO 6000: these were the fastest of every box, split and ring tried. The
-    /// first, one plane split four ways one stage at a time, is the lead a caller that measures
-    /// nothing takes. Its cubes in the grid's order.
+    /// one stage at a time or three in flight, followed by compact two-step-tall wide boxes
+    /// (`(2, 4)` and `(2, 2)` at `1` or `2` scale blocks per stage, split `1..=8` ways along `K`)
+    /// so `9..=16` rows on `8 × 8 × 8` matrix units cover every row in one pass over the weight
+    /// within `32 KiB` of shared memory. The first, one plane split four ways one stage at a time,
+    /// is the lead a caller that measures nothing takes. Its cubes in the grid's order.
     pub fn packed_one_step_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
+        #[derive(Clone, Copy)]
+        struct CompactFewRowsShape {
+            pub steps: (usize, usize),
+            pub planes: (usize, usize),
+            pub along_k: usize,
+            pub stage_steps: usize,
+        }
+        const COMPACT_FEW_ROWS: [CompactFewRowsShape; 8] = [
+            CompactFewRowsShape {
+                steps: (2, 4),
+                planes: (1, 1),
+                along_k: 4,
+                stage_steps: 1,
+            },
+            CompactFewRowsShape {
+                steps: (2, 4),
+                planes: (1, 1),
+                along_k: 2,
+                stage_steps: 2,
+            },
+            CompactFewRowsShape {
+                steps: (2, 4),
+                planes: (1, 1),
+                along_k: 4,
+                stage_steps: 2,
+            },
+            CompactFewRowsShape {
+                steps: (2, 4),
+                planes: (1, 4),
+                along_k: 1,
+                stage_steps: 1,
+            },
+            CompactFewRowsShape {
+                steps: (2, 2),
+                planes: (1, 2),
+                along_k: 2,
+                stage_steps: 2,
+            },
+            CompactFewRowsShape {
+                steps: (2, 2),
+                planes: (1, 4),
+                along_k: 2,
+                stage_steps: 2,
+            },
+            CompactFewRowsShape {
+                steps: (2, 4),
+                planes: (1, 1),
+                along_k: 8,
+                stage_steps: 1,
+            },
+            CompactFewRowsShape {
+                steps: (2, 4),
+                planes: (1, 2),
+                along_k: 2,
+                stage_steps: 2,
+            },
+        ];
+
         let mut settings = Vec::new();
         for ring in [Pipelining::SINGLE, Pipelining::TRIPLE] {
             for (steps, planes) in Self::PACKED_ONE_STEP_BOXES {
@@ -231,6 +290,20 @@ impl CubeStagedMatmulRoutine {
                             .stage_steps(Self::PACKED_STAGE_STEPS[0]),
                     ));
                 }
+            }
+        }
+        for shape in COMPACT_FEW_ROWS {
+            let candidate = CubeStagedMatmulRoutineSettings::on_grid(
+                CubeStagedMatmulMicrokernelSettings::in_steps(
+                    shape.steps,
+                    shape.planes,
+                    Pipelining::SINGLE,
+                )
+                .split_along_k(shape.along_k)
+                .stage_steps(shape.stage_steps),
+            );
+            if !settings.contains(&candidate) {
+                settings.push(candidate);
             }
         }
         settings
