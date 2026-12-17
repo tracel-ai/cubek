@@ -44,8 +44,6 @@ pub const MATMUL_TENSORS_READ_FOR_OTHER_ROWS: Decline = Decline::Unserved {
     why: "the tensors were read for a launch holding its rows another way than this routine",
 };
 
-/// What a product of 8-bit floats under scales declines: another input that is not packed, or a
-/// stack read slab by slab.
 pub const MATMUL_SCALED_BESIDE_FLOAT: Decline = Decline::Unserved {
     why: "8-bit floats under scales are multiplied with a packed input, as one matrix",
 };
@@ -189,11 +187,11 @@ impl MatmulTensors<MatmulOutputBuffer> {
         MatmulAdmitter::admit_writing_into(client, lhs, rhs, out, rows_kind)
     }
 
-    /// The float `lhs` against `rhs`, every batch reading its entry of `table`, written into
-    /// `out`.
+    /// `lhs` against `rhs`, every batch reading its entry of `table`, written into `out`. A
+    /// packed `lhs` takes a packed `rhs`, and `out` states the element the product is written in.
     pub fn indexed(
         client: &Client,
-        lhs: PlainTensor,
+        lhs: StoredTensor,
         rhs: StoredTensor,
         table: MatmulIndexTable,
         out: PlainTensor,
@@ -419,7 +417,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
         let mut rebuilt = match &self.table {
             Some(table) => Self::indexed(
                 &self.client,
-                self.lhs.values().clone(),
+                self.lhs.clone(),
                 self.rhs.clone(),
                 table.clone(),
                 self.out.plain().clone(),
@@ -449,7 +447,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
         let mut rebuilt = match &self.table {
             Some(table) => Self::indexed(
                 &self.client,
-                new_lhs.values().clone(),
+                new_lhs,
                 self.rhs.clone(),
                 table.clone(),
                 self.out.plain().clone(),
@@ -480,7 +478,7 @@ impl MatmulTensors<MatmulOutputBuffer> {
         let mut rebuilt = match &self.table {
             Some(table) => Self::indexed(
                 &self.client,
-                new_lhs.values().clone(),
+                new_lhs,
                 new_rhs,
                 table.clone(),
                 self.out.plain().clone(),

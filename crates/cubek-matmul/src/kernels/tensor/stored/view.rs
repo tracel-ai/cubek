@@ -5,6 +5,7 @@ use super::base::{
     PACKED_BATCH_UNREAD, PACKED_STACK_UNREAD, PackedStack, RowWindow, StoredRead, StoredRepr,
     StoredTensor, StoredTiles, matrix_of, packed_ref,
 };
+use cubecl::quant::scheme::BlockSize;
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::Dimension;
 use cubecl::tile::Projection;
@@ -13,7 +14,7 @@ use cubecl::tile::layout::{AxesBuilder, Offset, PhysicalAxisMap};
 use cubecl::zspace::metadata::Metadata;
 use cubek_std::layout::stored::Operand;
 use cubek_std::layout::tile_order::TileOrder;
-use cubek_std::matmul_dimensions::{EXPERT, K};
+use cubek_std::matmul_dimensions::{EXPERT, K, blocked};
 
 /// No slab splits a read, a scale block or a word of block scales; in tile order each slab is whole
 /// strips (rows of tiles).
@@ -86,7 +87,13 @@ pub fn batched(
     let rows_dimension = other_dimension_of(packed.matrix, packed.lined);
     let rows = extent_of(packed.matrix, rows_dimension);
     let unread = packed.tiles.is_some()
-        || packed.outer_scales.is_some()
+        || (packed.outer_scales.is_some()
+            && batches != 1
+            && !packed
+                .scheme
+                .levels()
+                .skip(1)
+                .all(|level| level.size == BlockSize::TENSOR))
         || packed.stack.is_some()
         || packed.window.is_some()
         || batches == 0
@@ -294,10 +301,18 @@ pub fn stored_rows(tensor: &StoredTensor) -> usize {
         })
 }
 
+/// Rows no scale groups are one axis alone, which a table of row runs can place a window along.
 pub fn rows_dim(tensor: &StoredTensor, rows_along: Dimension) -> PhysicalAxisMap {
+    let grouped = tensor
+        .operand()
+        .grouping(rows_along, tensor.matrix_extent(rows_along));
+    let rows = match grouped {
+        Some(_) => dim(tensor, rows_along),
+        None => PhysicalAxisMap::of(blocked(rows_along).1),
+    };
     match packed_ref(tensor).window {
-        Some(_) => dim(tensor, rows_along).shifted(Offset::Dynamic),
-        None => dim(tensor, rows_along),
+        Some(_) => rows.shifted(Offset::Dynamic),
+        None => rows,
     }
 }
 

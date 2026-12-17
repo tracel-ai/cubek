@@ -377,6 +377,22 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
             .or_broken(ADMITTED_PLAN_RUNS)
             .map(Bound::arg)
     };
+    let blocks = |which: MatmulOperand, operand: &StoredTensor, planned, width: usize| {
+        let scales = blueprint.block_scales.get(which);
+        let outer = problem.outer_scale(which, statement.outer_scale);
+        // Each row its own page, so the table picks a row where it lies.
+        let pages = |rows| -> Result<TileTensorLaunch, Decline> {
+            let through = || row_table(tensors, rows);
+            operand
+                .clone()
+                .batched(operand.matrix_extent(M), TablePlacement::page_group())?
+                .bind_through(&launcher, planned, width, scales, outer, &through)
+        };
+        match placement(tensors, which) {
+            Some(TablePlacement::RowPages { rows }) => pages(rows),
+            _ => operand.bind(&launcher, planned, width, scales, outer),
+        }
+    };
     let bind = |which: MatmulOperand,
                 operand: &StoredTensor,
                 read: StoredRead,
@@ -388,13 +404,7 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
             &blks,
             values(which, operand.values(), dimensions, width)?,
         ),
-        StoredRead::Blocks(planned) => operand.bind(
-            &launcher,
-            planned,
-            width,
-            blueprint.block_scales.get(which),
-            problem.outer_scale(which, statement.outer_scale),
-        ),
+        StoredRead::Blocks(planned) => blocks(which, operand, planned, width),
     };
     let [lhs_read, rhs_read] = MatmulBinder::planned_reads(tensors, statement.planned_space);
     let lhs = bind(
@@ -411,7 +421,11 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
         [K, N],
         blueprint.widths.rhs,
     )?;
-    let lhs = read_through_table(tensors, MatmulOperand::Lhs, lhs)?;
+    // A gathered packed lhs is bound through its table already, its scales with it.
+    let lhs = match (placement(tensors, MatmulOperand::Lhs), lhs_read) {
+        (Some(TablePlacement::RowPages { .. }), StoredRead::Blocks(_)) => lhs,
+        _ => read_through_table(tensors, MatmulOperand::Lhs, lhs)?,
+    };
     let rhs = read_through_table(tensors, MatmulOperand::Rhs, rhs)?;
     Ok(MatmulBinding {
         launcher,
@@ -529,6 +543,26 @@ fn output_through_table<Out: MatmulLanding>(
         Some((table, indexing)) => out.indexed(table, indexing).or_broken(ADMITTED_PLAN_RUNS),
         None => Ok(out),
     }
+}
+
+/// The table of a gathered lhs, its positions along `rows`.
+fn row_table<Out: MatmulLanding>(
+    tensors: &MatmulTensors<Out>,
+    rows: Dimension,
+) -> (TileTensorLaunch, Indexing) {
+    let table = tensors
+        .table
+        .as_ref()
+        .expect("a gathered operand is read through a table");
+    let placement = TablePlacement::RowPages { rows };
+    let tensor = table.buffer(placement.buffer());
+    let launch = TileTensorLaunch::new(
+        tensor.binding().clone().into_tensor_arg(),
+        tensor.elem(),
+        1,
+        TileSpec::direct(&placement.keys(table_batches(tensors))),
+    );
+    (launch, placement.indexing())
 }
 
 fn table_placing<Out: MatmulLanding>(

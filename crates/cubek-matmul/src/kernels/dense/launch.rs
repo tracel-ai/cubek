@@ -175,7 +175,7 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
     fn launch_indexed_into(
         hw: &Hardware,
         client: &Client,
-        lhs: PlainTensor,
+        lhs: StoredTensor,
         rhs: StoredTensor,
         table: MatmulIndexTable,
         out: PlainTensor,

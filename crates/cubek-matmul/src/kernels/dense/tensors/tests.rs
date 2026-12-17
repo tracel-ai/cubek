@@ -93,7 +93,7 @@ fn declined_indexed(
     let table = table(zeros(&[2], entries));
     MatmulTensors::indexed(
         &client(),
-        zeros(lhs, F32),
+        StoredTensor::plain(zeros(lhs, F32)),
         StoredTensor::plain(zeros(rhs, F32)),
         table,
         zeros(&[2, 1, 16], F32),
@@ -121,7 +121,7 @@ fn a_stack_storing_its_slab_dim_in_two_dims_declines() {
     );
     let declined = MatmulTensors::indexed(
         &client(),
-        zeros(&[2, 1, 8], F32),
+        StoredTensor::plain(zeros(&[2, 1, 8], F32)),
         StoredTensor::plain(stack),
         four_slabs(zeros(&[2], U32)),
         zeros(&[2, 1, 16], F32),
@@ -206,7 +206,7 @@ fn declined_gathered(source_rows: PlainTensor, lhs: PlainTensor) -> Option<Decli
     };
     MatmulTensors::indexed(
         &client(),
-        lhs,
+        StoredTensor::plain(lhs),
         StoredTensor::plain(zeros(&[4, 8, 16], F32)),
         table,
         zeros(&[8, 16], F32),
@@ -387,7 +387,7 @@ fn a_packed_stack_of_other_slabs_than_its_table_declines() {
     let table = four_slabs(zeros(&[2], U32));
     let declined = MatmulTensors::indexed(
         &client(),
-        zeros(&[2, 1, 64], F32),
+        StoredTensor::plain(zeros(&[2, 1, 64], F32)),
         packed_stack_of_two(),
         table,
         zeros(&[2, 1, 8], F32),

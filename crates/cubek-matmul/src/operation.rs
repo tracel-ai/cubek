@@ -155,7 +155,7 @@ impl Matmul {
     pub fn execute_indexed(
         &self,
         client: &Client,
-        lhs: PlainTensor,
+        lhs: StoredTensor,
         rhs: StoredTensor,
         table: MatmulIndexTable,
         out: PlainTensor,

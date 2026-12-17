@@ -9,6 +9,7 @@ use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::{TensorBinding, TensorMapSwizzle};
 use cubecl::quant::scheme::{BlockScale, QuantScheme};
 use cubecl::server::BufferBinding;
+use cubecl::tile::Indexing;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::Stagger;
 use cubecl::tile::{Dimension, Launcher, Space, TileTensorLaunch};
@@ -344,7 +345,25 @@ impl StoredTensor {
         scales: BlockScales,
         outer: OuterScale,
     ) -> Result<TileTensorLaunch, Decline> {
-        bind::bind(self, launcher, operand, width, scales, outer)
+        bind::bind(self, launcher, operand, width, scales, outer, None)
+    }
+
+    /// [`bind`](Self::bind) for a matrix read as a pool of pages, its words and block scales each
+    /// read through `table`.
+    ///
+    /// # Errors
+    ///
+    /// As [`bind`](Self::bind).
+    pub fn bind_through(
+        &self,
+        launcher: &Launcher,
+        operand: Operand,
+        width: usize,
+        scales: BlockScales,
+        outer: OuterScale,
+        table: &dyn Fn() -> (TileTensorLaunch, Indexing),
+    ) -> Result<TileTensorLaunch, Decline> {
+        bind::bind(self, launcher, operand, width, scales, outer, Some(table))
     }
 
     /// `values`, its values bound as a tile, under its scales: one operand the kernel factors them
