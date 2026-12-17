@@ -11,6 +11,7 @@ use cubecl::tile::{
     launch::{Bound, Unbound},
 };
 use cubecl::zspace::metadata::Metadata;
+use cubek_compose::Relayout;
 use cubek_matmul::kernels::tensor::{
     ELEMENT_NOT_ON_DEVICE, EncodedRows, Placement, PlainTensor, StoredTensor, TiledRows,
 };
@@ -196,15 +197,17 @@ impl RmsNormInputs {
         let starts_on_a_read = input.start_bytes().is_multiple_of(read_bytes.max(1));
         let input = match input.as_batched_rows(dim) {
             Some(rows) if starts_on_a_read && !(admitted.one_entry && rows.shape()[0] > 1) => rows,
-            _ => input
-                .make_dense_aligned(client, read_bytes)
+            _ => Relayout::make_dense_aligned(input, client, read_bytes)
                 .as_batched_rows(dim)
                 .expect("dense rows are one batch entry"),
         };
-        let weight = RmsNormWeight::new(weight.make_dense_aligned(client, read_bytes), dim);
+        let weight = RmsNormWeight::new(
+            Relayout::make_dense_aligned(weight, client, read_bytes),
+            dim,
+        );
         let input = match weight.rows() {
             Some(each) if input.shape()[1] != each => {
-                let dense = input.make_dense_aligned(client, read_bytes);
+                let dense = Relayout::make_dense_aligned(input, client, read_bytes);
                 let rows = dense.shape().iter().product::<usize>() / dim;
                 dense.viewed(Metadata::new(
                     [rows / each, each, dim],

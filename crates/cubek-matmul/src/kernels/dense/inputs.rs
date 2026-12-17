@@ -66,8 +66,8 @@ impl MatmulInputs {
     /// reads, by strides.
     pub fn addressable(self, client: &Client) -> Self {
         Self {
-            lhs: self.lhs.make_addressable(client),
-            rhs: self.rhs.make_addressable(client),
+            lhs: cubek_compose::Relayout::make_addressable(self.lhs, client),
+            rhs: cubek_compose::Relayout::make_addressable(self.rhs, client),
         }
     }
 

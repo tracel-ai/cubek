@@ -2,19 +2,24 @@
 //! ([`HypercubeSinkBinding`]).
 
 use cubecl::client::Client;
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::{BufferArg, ComptimeOptionArgs};
-use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Decline, DestinationLaunch, StoredTileOperand, Unbound};
+use cubecl::std::tensor::TensorHandle;
+use cubecl::tile::kind::Write;
+use cubecl::tile::launch::{Buffered, Decline, DestinationLaunch, StoredTileOperand, Unbound};
+use cubecl::tile::space::UnitCube;
+use cubecl::tile::{Dimension, Levels, Partitioning, Space, TileTensorLaunch};
 use cubek_microkernel::arrival::HypercubeArrivalGate;
+use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 use cubek_std::Hardware;
-use cubek_std::routine::Grid;
+use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::scope::Scope;
 use cubek_std::sink::{SinkContract, SinkError, SinkOutputShape};
 use cubek_std::tensor::ArrivalCounters;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::kernels::hypercube::hypercube_composition_kernel;
+use crate::launch::kernels::unit::unit_composition_kernel;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::sink_validator::{SinkValidationInput, SinkValidator};
 
@@ -103,7 +108,7 @@ impl HypercubeSinkLauncher {
 
     /// Zeroes the arrival counters and launches [`hypercube_composition_kernel`] into `O`.
     pub fn launch<O: DestinationLaunch>(self, sink: impl FnOnce(Unbound) -> O::Operand) {
-        let arrivals = self.arrivals.into_zeroed_arg(&self.client);
+        let arrivals = zero_arrival_counters(&self.client, self.arrivals);
         launch_hypercube_kernel::<O>(
             &self.client,
             &self.grid,
@@ -205,5 +210,91 @@ fn launch_hypercube_kernel<O: DestinationLaunch>(
             blueprint,
             elements,
         );
+    }
+}
+
+/// Zeroes the bounded counter region of `counters` on `client` via [`unit_composition_kernel`] and
+/// returns its raw [`BufferArg`] without touching words past `counters`'s count.
+pub fn zero_arrival_counters(client: &Client, counters: ArrivalCounters) -> BufferArg {
+    let (memory, count) = counters.into_raw();
+    if count > 0 {
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        let hw = Hardware::from_client(client);
+        let limits = &hw.properties.hardware;
+        let plane_width = hw
+            .dispatch_plane_size()
+            .min(limits.max_units_per_cube)
+            .min(limits.max_cube_dim.0)
+            .max(1);
+        let dim = Dimension(0);
+        let space = Space::new(&[(dim, count)]);
+        let levels = Levels::leaf(&[(dim, 1)])
+            .launch_units(
+                &[dim],
+                UnitCube {
+                    plane_unit_count: plane_width as usize,
+                    plane_count: 1,
+                },
+            )
+            .build();
+        let partitioning = Partitioning::new(space, levels);
+        let grid = Grid::new(
+            &hw,
+            &partitioning,
+            CubeResources {
+                plane_width,
+                shared_memory: 0,
+            },
+        )
+        .expect("1D arrival-counter zeroing grid fits every device");
+        let dynamic = partitioning.clone().all_dynamic();
+        let launcher = grid
+            .launcher(client, || (dynamic.clone(), partitioning.space().clone()))
+            .expect("1D arrival-counter launcher matches its grid");
+        let handle = TensorHandle::new_contiguous([count], memory.clone(), u32_elem);
+        let out = launcher
+            .arg(handle.binding(), u32_elem)
+            .dimensions(&[dim])
+            .vectorize(1)
+            .build()
+            .expect("contiguous u32 arrival counters bind");
+        let composed = CompositionBlueprint::for_unit_zero(dynamic, UnitDirectZeroMicrokernel {});
+        // SAFETY: `memory` holds at least `count` `u32` words; the launcher masks any unit past
+        // `count`, leaving words past `count` untouched.
+        unsafe {
+            unit_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
+                client,
+                grid.launch.cube_count,
+                grid.launch.cube_dim,
+                1,
+                KernelOperandsLaunch::empty(),
+                ComptimeOptionArgs::None,
+                Buffered::arg((out, Write::Replace)),
+                ComptimeOptionArgs::None,
+                launcher.partitioning_arg(),
+                composed,
+                [u32_elem, u32_elem, u32_elem, u32_elem],
+            );
+        }
+    }
+    // SAFETY: `memory` holds at least `count` `u32` words, checked by `ArrivalCounters::new`.
+    unsafe { BufferArg::from_raw_parts(memory, count) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::zero_arrival_counters;
+    use cubecl::prelude::CubeElement;
+    use cubek_std::tensor::ArrivalCounters;
+
+    #[test]
+    fn zeroes_its_counters_and_no_word_past_them() {
+        let client = cubecl::test_device().client();
+        let memory = client.create_from_slice(u32::as_bytes(&[7; 1003]));
+        let _ = zero_arrival_counters(&client, ArrivalCounters::new(memory.clone(), 1001));
+        let words = client.read_one(memory).expect("the counters read back");
+        let words = u32::from_bytes(&words);
+        assert!(words[..1001].iter().all(|word| *word == 0));
+        assert_eq!(words[1001..], [7, 7]);
     }
 }

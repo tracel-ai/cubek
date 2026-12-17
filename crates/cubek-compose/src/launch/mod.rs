@@ -13,7 +13,7 @@ pub mod sink_validator;
 pub mod unit_sink_launcher;
 
 pub use cube_sink_launcher::CubeSinkBinding;
-pub use hypercube_sink_launcher::HypercubeSinkBinding;
+pub use hypercube_sink_launcher::{HypercubeSinkBinding, zero_arrival_counters};
 pub use kernels::cube::cube_composition_kernel;
 pub use kernels::hypercube::hypercube_composition_kernel;
 pub use kernels::plane::plane_composition_kernel;

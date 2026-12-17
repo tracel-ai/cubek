@@ -13,7 +13,6 @@ use cubecl::zspace::striding::row_major_contiguous_strides;
 use cubecl::zspace::{Shape, Strides, Tiling};
 
 use crate::layout::{Fragments, fragments, is_dense, is_nonoverlapping, one_matrix};
-use crate::storage::{Relayout, RelayoutStrategy};
 
 /// A plain tensor operand as routines read it: cubecl's binding of its buffer and the element it
 /// holds. Pure view methods read the same buffer under new metadata without allocating.
@@ -323,57 +322,6 @@ impl PlainTensor {
         is_nonoverlapping(&self.binding.shape, &self.binding.strides)
     }
 
-    /// Returns this tensor unchanged if tiled, contiguous, or non-overlapping; otherwise copies it
-    /// into a contiguous row-major buffer on `client`.
-    pub fn make_addressable(self, client: &Client) -> Self {
-        match self.is_tiled() || self.is_contiguous() || self.is_nonoverlapping() {
-            true => self,
-            false => self.make_contiguous(client),
-        }
-    }
-
-    /// Returns a gapless row-major tensor on `client`, untiling first if storage-tiled, restriding
-    /// if already dense, and using scalar reads when `start_bytes` is misaligned for device
-    /// vectorization.
-    pub fn make_contiguous(self, client: &Client) -> Self {
-        let tensor = match self.is_tiled() {
-            true => Self::from_handle(
-                Relayout::new(RelayoutStrategy::Heuristic)
-                    .untile(client, self.binding, self.elem)
-                    .expect("a storage-tiled binding describes its own tiles"),
-            ),
-            false => self,
-        };
-        if tensor.is_contiguous() {
-            return tensor;
-        }
-        if tensor.is_dense() {
-            let shape = tensor.binding.shape.clone();
-            let strides = row_major_contiguous_strides(&shape);
-            return tensor.viewed(Metadata::new(shape, strides));
-        }
-        copy_contiguous_safe(client, tensor)
-    }
-
-    /// Returns a dense row-major tensor starting on a multiple of `read_bytes` on `client`,
-    /// copying with scalar reads whenever the view is not dense or its `start_bytes` is not
-    /// aligned to `read_bytes`.
-    pub fn make_dense_aligned(self, client: &Client, read_bytes: u64) -> Self {
-        let alignment = read_bytes.max(1);
-        let tensor = match self.is_tiled() {
-            true => Self::from_handle(
-                Relayout::new(RelayoutStrategy::Heuristic)
-                    .untile(client, self.binding, self.elem)
-                    .expect("a storage-tiled binding describes its own tiles"),
-            ),
-            false => self,
-        };
-        if tensor.start_bytes().is_multiple_of(alignment) {
-            return tensor.make_contiguous(client);
-        }
-        copy_scalar_contiguous(client, tensor)
-    }
-
     /// Views this tensor as `[entries, rows, line_value_count]` rows in evenly stepped batch
     /// entries, or `None` when tiled, rank 0, non-contiguous on the innermost dim, or unevenly
     /// strided.
@@ -486,48 +434,11 @@ fn elem_runs_on(client: &Client, elem: ElemType) -> bool {
         .is_superset(TypeUsage::Arithmetic | TypeUsage::Buffer)
 }
 
-/// Use scalar reads unless the offset is aligned for the widest vector `into_contiguous` can load.
-fn copy_contiguous_safe(client: &Client, tensor: PlainTensor) -> PlainTensor {
-    let elem_size = tensor.elem.size();
-    let max_vec_size = client
-        .io_optimized_vector_sizes(elem_size)
-        .next()
-        .unwrap_or(1);
-    let max_vec_bytes = (max_vec_size * elem_size) as u64;
-    if tensor.start_bytes().is_multiple_of(max_vec_bytes) {
-        return PlainTensor::from_handle(cubecl::std::tensor::into_contiguous(
-            client,
-            tensor.binding,
-            tensor.elem,
-        ));
-    }
-    copy_scalar_contiguous(client, tensor)
-}
-
-/// Copies `tensor` element-by-element into a fresh contiguous buffer by appending a trailing
-/// extent-1 axis so `cubecl::std::tensor::into_contiguous` uses scalar width 1 regardless of
-/// `start_bytes`, then views the copy back in the original shape.
-fn copy_scalar_contiguous(client: &Client, tensor: PlainTensor) -> PlainTensor {
-    let shape = tensor.binding.shape.clone();
-    let mut scalar_shape = shape.to_vec();
-    scalar_shape.push(1);
-    let mut scalar_strides = tensor.binding.strides.to_vec();
-    scalar_strides.push(1);
-    let one_a_read = tensor.bound_as(Metadata::new(scalar_shape, scalar_strides));
-    let copy = cubecl::std::tensor::into_contiguous(client, one_a_read, tensor.elem);
-    PlainTensor::from_handle(copy).viewed(Metadata::new(
-        shape.clone(),
-        row_major_contiguous_strides(&shape),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::PlainTensor;
     use crate::layout::Fragments;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::prelude::CubeElement;
-    use cubecl::std::tensor::TensorHandle;
 
     fn tiles_of_8() -> Fragments {
         Fragments::from_slice(&[(8, 128), (8, 1)])
@@ -545,22 +456,6 @@ mod tests {
     #[test]
     fn blocks_that_cut_a_piece_unevenly_are_none() {
         assert!(PlainTensor::split_pieces(&tiles_of_8(), 12).is_none());
-    }
-
-    #[test]
-    fn make_contiguous_copies_f32_rows_without_padding() {
-        let client = cubecl::test_device().client();
-        let data = [1.0, 2.0, 0.0, 0.0, 3.0, 4.0, 0.0, 0.0];
-        let handle = client.create_from_slice(f32::as_bytes(&data));
-        let elem = ElemType::Float(FloatKind::F32);
-        let tensor = PlainTensor::from_handle(TensorHandle::new(handle, [2, 2], [4, 1], elem));
-
-        let copy = tensor.make_contiguous(&client);
-
-        assert!(copy.is_contiguous());
-        let bytes =
-            client.read_one_unchecked_tensor(copy.into_binding().into_copy_descriptor(elem.size()));
-        assert_eq!(f32::from_bytes(&bytes), &[1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]

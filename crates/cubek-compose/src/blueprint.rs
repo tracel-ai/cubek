@@ -214,6 +214,18 @@ impl CompositionBlueprint {
         )
     }
 
+    /// Constructs a cube-scope blueprint executing a single storage relayout copy.
+    pub fn for_cube_relayout(partitioning: Partitioning) -> Self {
+        Self::single_node(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::Map(MapMicrokernel::CubeRelayout),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
     /// Constructs a unit-scope blueprint executing a single zero-fill microkernel.
     pub fn for_unit_zero(
         partitioning: Partitioning,
@@ -301,6 +313,14 @@ impl CompositionBlueprint {
             StageStorage::STRIDED,
             1,
             1,
+        )
+    }
+
+    /// Returns whether the node at `index` is a cube-scope storage relayout copy.
+    pub fn is_cube_relayout_at(&self, index: usize) -> bool {
+        matches!(
+            self.composition.nodes.get(index),
+            Some(MicrokernelNode::Map(MapMicrokernel::CubeRelayout))
         )
     }
 

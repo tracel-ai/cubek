@@ -103,6 +103,8 @@ pub enum MapMicrokernel {
         /// Row storage layout selecting direct writes or staged encoding.
         store: RowStore,
     },
+    /// Cube-scope storage relayout copy walking the partitioning's outermost cube level.
+    CubeRelayout,
 }
 
 /// Closed compile-time step expanding directly into a microkernel invocation.

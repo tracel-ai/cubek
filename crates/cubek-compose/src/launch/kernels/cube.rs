@@ -1,5 +1,6 @@
 //! Cube-scope composition launch function ([`cube_composition_kernel`]).
 
+use cubecl::std::tensor::layout::CoordsDyn;
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
@@ -120,6 +121,13 @@ pub fn cube_composition_kernel<
             &aux0,
             &partitioning,
             maybe_reduce,
+        );
+        let is_relayout = comptime!(blueprint.is_cube_relayout_at(node_index));
+        run_optional_cube_relayout::<E, VO, O::Served<E>>(
+            operands,
+            &served,
+            &partitioning,
+            is_relayout,
         );
     }
 
@@ -344,5 +352,47 @@ fn run_cube_reduce_carrier<
         microkernel
             .runtime()
             .reduce::<In, Acc, Out, Idx, N, F::Carrier<Acc, N, K>>(&cube, x, o, indices);
+    }
+}
+
+#[cube]
+fn run_optional_cube_relayout<E: Numeric, V: Size, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] is_relayout: bool,
+) {
+    if comptime!(is_relayout) {
+        let src = operands.input0_tile(partitioning);
+        let dst = served.tile();
+        let rank = comptime!(partitioning.space().rank());
+        let level = comptime!(partitioning.levels()[0].clone());
+        for cube in partitioning.over(&level) {
+            let s = src.at(&cube);
+            let mut d = dst.at(&cube);
+            let r = s.view::<E, V>();
+            let mut w = d.view_mut::<E, V>();
+            let shape = r.shape();
+            let mut total = 1u32;
+            #[unroll]
+            for p in 0..rank {
+                total *= shape[p];
+            }
+            let mut i = UNIT_POS;
+            while i < total {
+                let mut pos = CoordsDyn::new();
+                #[unroll]
+                for p in 0..rank {
+                    let mut finer = 1u32;
+                    #[unroll]
+                    for q in p + 1..rank {
+                        finer *= shape[q];
+                    }
+                    pos.push((i / finer) % shape[p]);
+                }
+                w.write(pos.clone(), r.read(pos));
+                i += CUBE_DIM;
+            }
+        }
     }
 }

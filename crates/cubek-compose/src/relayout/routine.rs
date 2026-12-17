@@ -1,90 +1,30 @@
 //! Routine and settings for storage relayout ([`CubeRelayoutRoutine`]).
 
 use core::fmt::{self, Display};
+
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
-use cubecl::prelude::TensorBinding;
+use cubecl::prelude::{ComptimeOptionArgs, TensorBinding};
+use cubecl::tile::kind::Write;
 use cubecl::tile::launch::{
-    CopyEngine, Decline, Grid as TileGrid, MoveFill, VectorRequirement, Vectorization,
+    Buffered, CopyEngine, Decline, DestinationLaunch, Grid as TileGrid, MoveFill,
+    StoredTileOperand, VectorRequirement, Vectorization,
 };
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Dimension, Geometry, Launcher, Level, Levels, Partitioning, Space};
+use cubecl::tile::{Dimension, Geometry, Launcher, Levels, Partitioning, Space};
 use cubecl::tune::Work;
+use cubek_std::Hardware;
+use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
+use cubek_std::routine::{CubeResources, EstimatedProblem, Grid, Routine};
+use cubek_std::storage::RelayoutGeometry;
 
-use crate::Hardware;
-use crate::microkernel::{
-    ArithmeticInstruction, CubePlanes, CubeStaging, GlobalStream, KernelEstimate, Microkernel,
-    UnitWork,
-};
-use crate::routine::{CubeResources, EstimatedProblem, Grid, Routine};
+use crate::blueprint::CompositionBlueprint;
+use crate::launch::kernels::cube::cube_composition_kernel;
+use crate::launch::operands::KernelOperandsLaunch;
 
-use super::kernel::cube_relayout_kernel;
-use super::layout::RelayoutGeometry;
-
-/// Operand identity for [`CubeRelayoutRoutine`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RelayoutOperand {
-    Src,
-    Dst,
-}
-
-/// Unit settings for [`CubeRelayoutMicrokernel`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct CubeRelayoutMicrokernelSettings;
-
-impl Display for CubeRelayoutMicrokernelSettings {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("default")
-    }
-}
-
-/// Marker microkernel for [`CubeRelayoutRoutine`]: one cube copies one storage tile across its
-/// units.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct CubeRelayoutMicrokernel;
-
-impl Microkernel for CubeRelayoutMicrokernel {
-    type WorkItem = ();
-    type Settings = CubeRelayoutMicrokernelSettings;
-    type Operand = RelayoutOperand;
-    type CubeSpace = ();
-
-    const DECLINE: &'static str = "cube relayout microkernel has no candidate on this device";
-
-    fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        vec![CubeRelayoutMicrokernelSettings]
-    }
-
-    fn candidates(
-        _hw: &Hardware,
-        _item: &(),
-        _settings: &Self::Settings,
-    ) -> impl Iterator<Item = Self> {
-        core::iter::once(Self)
-    }
-
-    fn vectorize(&self, _space: &(), vectorization: &mut Vectorization<RelayoutOperand>) {
-        vectorization.require(VectorRequirement::Together {
-            operand: RelayoutOperand::Src,
-            with: RelayoutOperand::Dst,
-        });
-    }
-
-    fn estimate(
-        &self,
-        _work_item: &(),
-        _space: &(),
-        _planes: CubePlanes,
-        estimate: &mut KernelEstimate,
-    ) {
-        estimate.work = Some(UnitWork {
-            instruction: ArithmeticInstruction::Vector,
-            registers: 4,
-        });
-    }
-}
+use super::microkernel::{CubeRelayoutMicrokernel, RelayoutOperand};
 
 /// Tunable settings for [`CubeRelayoutRoutine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,15 +47,22 @@ impl Display for CubeRelayoutRoutineSettings {
 /// Host problem description for one storage relayout launch.
 #[derive(Debug, Clone)]
 pub struct RelayoutProblem {
+    /// Storage element type of source and destination.
     pub dtype: ElemType,
+    /// Logical geometry of the source tensor.
     pub src_geometry: Geometry,
+    /// Logical geometry of the destination tensor.
     pub dst_geometry: Geometry,
+    /// Starting byte offset of the source buffer view.
     pub src_start_bytes: u64,
+    /// Starting byte offset of the destination buffer view.
     pub dst_start_bytes: u64,
+    /// Shared tiling/untiling geometry.
     pub geometry: RelayoutGeometry,
 }
 
 impl RelayoutProblem {
+    /// Total number of elements copied by this relayout.
     pub fn total_element_count(&self) -> usize {
         let batch_product: usize = self.geometry.batches.iter().product();
         let extent_product: usize = self.geometry.extents.iter().map(|&(_, e)| e).product();
@@ -136,13 +83,13 @@ impl EstimatedProblem for RelayoutProblem {
 /// Compiled launch decisions for [`CubeRelayoutRoutine`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CubeRelayoutRoutineBlueprint {
+    /// Partitioning with a single cube level covering each storage tile.
     pub partitioning: Partitioning,
-    pub level: Level,
-    /// Trailing named dimensions in logical order, iterated and indexed at launch to bind `src`
-    /// and `dst` and compute tile element counts in `estimate`.
+    /// Trailing named dimensions in logical order.
     pub named: Vec<Dimension>,
-    /// Leading batch dimensions outside `named`, passed to `Arg::batches` at launch.
+    /// Leading batch dimensions outside `named`.
     pub batch_dimensions: Vec<Dimension>,
+    /// Vector width in elements shared by source and destination.
     pub vector_size: usize,
 }
 
@@ -220,7 +167,7 @@ impl Routine for CubeRelayoutRoutine {
             .batches(&batch.iter().map(|&(a, _)| a).collect::<Vec<_>>())
             .build()
             .remove(0);
-        let partitioning = Partitioning::new(space, vec![level.clone()]);
+        let partitioning = Partitioning::new(space, vec![level]);
         let limits = &hw.properties.hardware;
         let plane_width = hw
             .dispatch_plane_size()
@@ -244,7 +191,6 @@ impl Routine for CubeRelayoutRoutine {
         Ok((
             CubeRelayoutRoutineBlueprint {
                 partitioning,
-                level,
                 named,
                 batch_dimensions,
                 vector_size,
@@ -285,7 +231,8 @@ impl Routine for CubeRelayoutRoutine {
 }
 
 impl CubeRelayoutRoutine {
-    /// Launches `dst = src` using a prepared `blueprint` and `grid`.
+    /// Launches `dst = src` through [`cube_composition_kernel`] using a prepared `blueprint` and
+    /// `grid`.
     pub fn launch(
         client: &Client,
         src: TensorBinding,
@@ -295,9 +242,10 @@ impl CubeRelayoutRoutine {
         grid: Grid,
     ) -> Result<(), Decline> {
         let concrete = blueprint.partitioning.space().clone();
+        let dynamic_partitioning = blueprint.partitioning.all_dynamic();
         let launcher = Launcher::new(
             client,
-            blueprint.partitioning.all_dynamic(),
+            dynamic_partitioning.clone(),
             &concrete,
             TileGrid::Stated {
                 cube_count: grid.launch.cube_count.clone(),
@@ -316,17 +264,24 @@ impl CubeRelayoutRoutine {
             .batches(&blueprint.batch_dimensions)
             .vectorize(blueprint.vector_size)
             .build()?;
-        cube_relayout_kernel::launch(
-            client,
-            grid.launch.cube_count,
-            grid.launch.cube_dim,
-            blueprint.vector_size,
-            s.arg(),
-            d.arg(),
-            launcher.partitioning_arg(),
-            blueprint.level,
-            dtype,
-        );
+        let composed = CompositionBlueprint::for_cube_relayout(dynamic_partitioning);
+        // SAFETY: `s` and `d` are bound through the launcher, which masks overhanging coordinates;
+        // the relayout loop strides strictly within each tile's element count `total`.
+        unsafe {
+            cube_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
+                client,
+                grid.launch.cube_count,
+                grid.launch.cube_dim,
+                blueprint.vector_size,
+                KernelOperandsLaunch::one_input(s.arg()),
+                ComptimeOptionArgs::None,
+                Buffered::arg((d, Write::Replace)),
+                ComptimeOptionArgs::None,
+                launcher.partitioning_arg(),
+                composed,
+                [dtype, dtype, dtype, dtype],
+            );
+        }
         Ok(())
     }
 }
@@ -388,8 +343,8 @@ fn settle_vector_size(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::devices;
     use cubecl::ir::FloatKind;
+    use cubek_std::devices;
 
     #[test]
     fn prepares_lacking_every_feature() {

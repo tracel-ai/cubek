@@ -114,7 +114,9 @@ pub fn of_quantized(
     if block_scales.binding().shape.rank() != 2 || !block_scales.is_nonoverlapping() {
         return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
     }
-    let in_rows_of_words = |scale: PlainTensor| bound_to_whole_words(scale.make_contiguous(client));
+    let in_rows_of_words = |scale: PlainTensor| {
+        bound_to_whole_words(cubek_compose::Relayout::make_contiguous(scale, client))
+    };
     Ok(new_packed(
         words,
         in_rows_of_words(block_scales.in_buffer_order()),
@@ -190,7 +192,7 @@ fn scaled(
         repr: StoredRepr::Scaled(Box::new(ScaledMatrix {
             values,
             scheme,
-            scales: scales.make_contiguous(client),
+            scales: cubek_compose::Relayout::make_contiguous(scales, client),
             matrix: [(dimensions[0], extents[0]), (dimensions[1], extents[1])],
             scaled_along,
         })),
@@ -207,7 +209,9 @@ fn of_tile_order(
     operand: Operand,
     (tiles, sized): (StoredTiles, [(Dimension, usize); 2]),
 ) -> Result<StoredTensor, Decline> {
-    let in_rows_of_words = |scale: PlainTensor| bound_to_whole_words(scale.make_contiguous(client));
+    let in_rows_of_words = |scale: PlainTensor| {
+        bound_to_whole_words(cubek_compose::Relayout::make_contiguous(scale, client))
+    };
     let block_scales = match tiles.order.scales_in_tiles() {
         true => bound_to_whole_words(block_scales),
         false => {

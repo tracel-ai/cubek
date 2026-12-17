@@ -14,7 +14,7 @@ use super::StorageError;
 /// shared buffer takes, as a packed tensor keeps its words, scales, and per-tensor scale together.
 #[derive(Debug, Clone)]
 pub struct StoredLayout {
-    /// Its metadata, stated in values as [`Relayout::tile`](super::Relayout::tile)'s result is.
+    /// Its metadata, stated in values as storage relayout tiling produces it.
     pub values: Metadata,
     /// The elements of its `dtype` its buffer holds.
     pub element_count: usize,

@@ -634,7 +634,7 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
     ) {
         let (lhs, rhs) = extras.inputs.unwrap_or((binding.lhs, binding.rhs));
         let merge = extras.merge;
-        let arrivals = merge.arrivals.into_zeroed_arg(tensors.client());
+        let arrivals = cubek_compose::zero_arrival_counters(tensors.client(), merge.arrivals);
         let item = tensors.work_item();
         // The elements its cubes contract: packed inputs a fill decodes at the element they decode
         // into, ones read as stored at the element their values name.

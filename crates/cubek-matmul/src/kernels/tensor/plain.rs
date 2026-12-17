@@ -104,7 +104,7 @@ impl PlainTensorMatmulExt for PlainTensor {
         };
         match self.is_tiled() && splits && !self.is_tiled_column_first() {
             true => self,
-            false => self.make_contiguous(client),
+            false => cubek_compose::Relayout::make_contiguous(self, client),
         }
     }
 }
