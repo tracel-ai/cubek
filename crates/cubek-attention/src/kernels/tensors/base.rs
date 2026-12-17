@@ -1,7 +1,7 @@
 //! The tensors of one attention ([`AttentionTensors`]).
 
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionCache, AttentionKey, AttentionQueries,
+    ATTENTION_PACKED_UNREAD, AttentionCache, AttentionKey, AttentionPagePool, AttentionQueries,
     AttentionRoutineProblem, AttentionScoring, AttentionWorkspace, KvSource, PackedAttentionCache,
     QueryDimension, QueryLayout,
 };
@@ -58,6 +58,23 @@ pub const ATTENTION_QUERIES_UNCOUNTED: Decline = Decline::Unserved {
 /// a sequence.
 pub const ATTENTION_LENGTHS_UNREAD: Decline = Decline::Unserved {
     why: "attended lengths are u32 of rank one, one value or one a sequence",
+};
+
+/// What an attention declines when replacing the page table over keys read through an index list:
+/// listed keys compose their block table at admission.
+pub const ATTENTION_PAGES_OVER_LISTED_KEYS: Decline = Decline::Unserved {
+    why: "keys read through an index list compose their block table at admission",
+};
+
+/// What an attention declines when replacing the page table on a cache laid out as sequences.
+pub const ATTENTION_CACHE_UNPAGED: Decline = Decline::Unserved {
+    why: "replacing a page table requires a cache laid out in pools of pages",
+};
+
+/// What an attention declines when replacing the page table with a tensor that is not `u32` of the
+/// admitted `[b, pages_per_sequence]` shape.
+pub const ATTENTION_PAGES_UNREAD: Decline = Decline::Unserved {
+    why: "a replacement page table is u32 of the admitted table's [b, pages_per_sequence] shape",
 };
 
 /// What an attention declines of a mask: another shape than the scores', or queries that lie end
@@ -363,6 +380,25 @@ impl AttentionTensors {
         Ok(self)
     }
 
+    /// The same attention, reading each sequence's pages through `pages` in place of its own:
+    /// `u32` of the admitted page table's `[b, pages_per_sequence]` shape, read where it lies.
+    ///
+    /// # Guarantees
+    ///
+    /// Replaces only the page table, leaving the problem, cache pools, scales, lengths, output,
+    /// workspace, and any attached mask, distance bias, or logsumexp unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_PAGES_OVER_LISTED_KEYS`] over keys read through an index list;
+    /// [`ATTENTION_CACHE_UNPAGED`] over a cache laid out as sequences; and
+    /// [`ATTENTION_PAGES_UNREAD`] for a table of another element or shape than the admitted one.
+    pub fn with_pages(mut self, pages: PlainTensor) -> Result<Self, Decline> {
+        AttentionAdmitter::admit_replacement_pages(self.keys, self.kv.pages.as_ref(), &pages)?;
+        self.kv.pages = Some(pages);
+        Ok(self)
+    }
+
     /// The same attention, query `q` of head `h` of sequence `b` not seeing key `s` where
     /// `mask[b, h, q, s]` is not zero, on top of what its visibility hides. A dim the mask does
     /// not vary along is read at stride zero, so a mask broadcast over the batch or the heads is
@@ -493,6 +529,21 @@ impl AttentionTensors {
     /// The problem the tensors state, read off them at admission.
     pub fn problem(&self) -> &AttentionRoutineProblem {
         &self.problem
+    }
+
+    /// Geometry of the cache's page pools and page table when the attention reads through a
+    /// replaceable page table, or `None` for sequence caches and keys read through an index list.
+    ///
+    /// # Guarantees
+    ///
+    /// When `Some(pool)` is returned, `pool.pool_page_count >= 1`, `pool.sequence_page_count >= 1`,
+    /// `pool.page_position_count >= 1`, and `[pool.sequence_count, pool.sequence_page_count]` is
+    /// the exact page-table shape accepted by [`with_pages`](Self::with_pages).
+    pub fn page_pool(&self) -> Option<AttentionPagePool> {
+        match self.keys {
+            AdmittedKeys::Positions => self.kv.page_pool(),
+            AdmittedKeys::Listed => None,
+        }
     }
 
     /// The key of this call over the first `depth_count` keys, as its caller buckets its depth

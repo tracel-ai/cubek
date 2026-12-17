@@ -56,6 +56,19 @@ pub const CACHE_SCALE_UNREAD: Decline = Decline::Unserved {
     why: "a cache's scale is one f32 over its whole side",
 };
 
+/// Geometry of an admitted paged cache's page pools and page table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AttentionPagePool {
+    /// Pages in each key and value pool.
+    pub pool_page_count: usize,
+    /// Sequences indexed by the page table.
+    pub sequence_count: usize,
+    /// Page slots per sequence in the page table.
+    pub sequence_page_count: usize,
+    /// Positions stored in each page.
+    pub page_position_count: usize,
+}
+
 /// The keys and values an attention reads, and where each sequence's positions lie in them.
 ///
 /// Two choices, of which the entry declines the combinations no routine reads
@@ -247,6 +260,23 @@ impl KvSource {
                 1,
                 TileSpec::direct(&[B, S]),
             )
+        })
+    }
+
+    /// Geometry of the pools and page table for an admitted paged source, or `None` when unpaged.
+    ///
+    /// # Assumptions
+    ///
+    /// `self` was admitted by [`admit`](Self::admit).
+    pub(crate) fn page_pool(&self) -> Option<AttentionPagePool> {
+        let pages = self.pages.as_ref()?;
+        let [pool_page_count, page_position_count] = self.rows();
+        let shape = pages.shape();
+        Some(AttentionPagePool {
+            pool_page_count,
+            sequence_count: shape[0],
+            sequence_page_count: shape[1],
+            page_position_count,
         })
     }
 
