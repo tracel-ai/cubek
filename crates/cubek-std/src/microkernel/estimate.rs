@@ -181,6 +181,22 @@ pub enum ArithmeticInstruction {
     Matrix,
 }
 
+/// Predicted execution time for a single kernel launch, decomposed by hardware resource, in
+/// nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub struct PredictedTime {
+    /// Combined predicted wall time of the launch after accounting for stream overlap, in
+    /// nanoseconds.
+    pub total_ns: f64,
+    /// Predicted arithmetic time at the device's compute rate, in nanoseconds.
+    pub compute_ns: f64,
+    /// Predicted global memory transfer time at the device's memory bandwidth, in nanoseconds.
+    pub memory_ns: f64,
+    /// Predicted shared memory transfer time at the device's shared memory bandwidth, in
+    /// nanoseconds.
+    pub shared_memory_ns: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
