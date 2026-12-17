@@ -14,12 +14,14 @@
 mod base;
 mod cube_store;
 mod encoded_destination;
+mod nvfp4_packing;
 mod owner_lines;
 mod run_share;
 
 pub use base::{CubeStage, OwnerMemory, PACKED_STORE_UNSERVED, ROWS, RowStore, WIDTH};
 pub use cube_store::CubeStore;
 pub use encoded_destination::EncodedDestination;
+pub use nvfp4_packing::Nvfp4Packing;
 pub use owner_lines::OwnerLines;
 pub use run_share::RunShare;
 #[cfg(any(feature = "rms-norm", feature = "swiglu"))]

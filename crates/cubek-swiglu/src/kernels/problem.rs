@@ -1,15 +1,25 @@
 //! The problem a routine computes.
 
-use cubecl::ir::ElemType;
-use cubecl::tile::Space;
-use cubecl::tile::launch::{VectorRequirement, Vectorization};
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
+use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
+use cubecl::tile::{Dimension, Space};
 use cubecl::tune::Work;
-use cubek_microkernel::row_store::RowStore;
-use cubek_microkernel::swiglu::{H, R, SwigluOperand, SwigluOperands, SwigluWorkItem};
+use cubek_compose::problem::{ElementaryProblem, MapOp, ProblemComposition, ProblemNode};
+use cubek_compose::settings::ScopeSettings;
+use cubek_compose::{Candidate, ExecutionPlan, PreparedLaunch};
+use cubek_microkernel::row_store::{PACKED_STORE_UNSERVED, RowStore};
+use cubek_microkernel::swiglu::{D, H, R, SwigluOperand, SwigluOperands, SwigluWorkItem};
 use cubek_std::Hardware;
+use cubek_std::layout::ColumnRoles;
+use cubek_std::layout::stored::OuterScaleSpread;
 use cubek_std::microkernel::{CubeStaging, GlobalStream};
+use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 use cubek_std::routine::EstimatedProblem;
+use cubek_std::tensor::Placement;
+
+const UNEXPECTED_STAGE_COUNT: &str = "SwiGLU compiled to an unexpected stage count";
 
 /// `out[r] = silu(gate[r]) ⊙ up[r]` over `rows` rows of `dim` elements, the gate and the up the
 /// two halves of each fused row, as the host describes it.
@@ -150,8 +160,120 @@ impl SwigluRoutineProblem {
         Self { store, ..self }
     }
 
+    /// Builds the elementary [`ProblemComposition`] representing this SwiGLU problem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PACKED_STORE_UNSERVED`] when `store` cannot be encoded as a quantization scheme.
+    pub fn composition(&self) -> Result<ProblemComposition, Decline> {
+        let in_scheme = plain_scheme(self.element);
+        let (out_elem, out_scheme) = store_scheme(self.store, self.element)?;
+        Ok(ProblemComposition {
+            space: Space::new(&[(R, self.rows), (H, 2), (D, self.dim)]),
+            operands: vec![
+                operand_spec(0, &[R, H, D], self.element, in_scheme),
+                operand_spec(1, &[R, D], out_elem, out_scheme),
+            ],
+            nodes: vec![ProblemNode {
+                id: NodeId::new(0),
+                problem: ElementaryProblem::Map(MapOp::GatedSilu { role_dim: H }),
+                inputs: vec![TensorId::new(0)],
+                outputs: vec![TensorId::new(1)],
+                subspace_dims: vec![R, H, D],
+            }],
+            inputs: vec![TensorId::new(0)],
+            outputs: vec![TensorId::new(1)],
+            dynamic_dims: vec![R],
+        })
+    }
+
+    pub(crate) fn bindings(&self) -> Vec<OperandBindingSpec> {
+        vec![
+            binding_spec(0, self.elem_alignments.input, self.start_bytes.input),
+            binding_spec(1, self.elem_alignments.out, self.start_bytes.out),
+        ]
+    }
+
+    pub(crate) fn prepare_composed(
+        &self,
+        hw: &Hardware,
+        settings: ScopeSettings,
+    ) -> Result<PreparedLaunch, Decline> {
+        let plan = ExecutionPlan::compile(hw, self.composition()?, &self.bindings())?;
+        let [stage] = plan.stages() else {
+            return Err(Decline::Broken {
+                condition: UNEXPECTED_STAGE_COUNT,
+                cause: None,
+            });
+        };
+        Candidate::prepare_with_settings(hw, stage, &settings)
+    }
+
     /// The operations an element costs ([`demand`](EstimatedProblem::demand) names them).
     const OPERATIONS: usize = 5;
+}
+
+fn operand_spec(id: u16, dims: &[Dimension], elem: ElemType, scheme: QuantScheme) -> OperandSpec {
+    OperandSpec {
+        id: TensorId::new(id),
+        scheme,
+        storage_elem: elem,
+        dims: dims.to_vec(),
+        codebook: None,
+        projection: ProjectionKind::Direct,
+        roles: ColumnRoles::Single,
+        is_scalar: false,
+    }
+}
+
+fn plain_scheme(element: ElemType) -> QuantScheme {
+    let value = match element {
+        ElemType::Float(FloatKind::F16) => QuantValue::F16,
+        ElemType::Float(FloatKind::BF16) => QuantValue::BF16,
+        ElemType::Float(FloatKind::E4M3) => QuantValue::E4M3,
+        ElemType::Float(FloatKind::E5M2) => QuantValue::E5M2,
+        ElemType::Float(FloatKind::E2M1) => QuantValue::E2M1,
+        _ => QuantValue::F32,
+    };
+    QuantScheme::new(value, QuantStore::Native)
+}
+
+fn store_scheme(store: RowStore, element: ElemType) -> Result<(ElemType, QuantScheme), Decline> {
+    match store {
+        RowStore::Plain => Ok((element, plain_scheme(element))),
+        RowStore::Scaled => Ok((ElemType::Float(FloatKind::E4M3), QuantScheme::fp8_per_row())),
+        RowStore::Packed {
+            block,
+            scales_per_word,
+        } => {
+            let block = u8::try_from(block.get()).map_err(|_| PACKED_STORE_UNSERVED)?;
+            let scale = match scales_per_word.get() {
+                4 => ScaleDtype::UE8M0,
+                2 => ScaleDtype::F16,
+                1 => ScaleDtype::F32,
+                _ => return Err(PACKED_STORE_UNSERVED),
+            };
+            Ok((
+                ElemType::UInt(UIntKind::U32),
+                QuantScheme::new(QuantValue::E4M3, QuantStore::PackedU32(0))
+                    .with_levels([BlockScale::per_block([block], scale)]),
+            ))
+        }
+    }
+}
+
+fn binding_spec(id: u16, elem_alignment: ElemAlignment, start_bytes: u64) -> OperandBindingSpec {
+    OperandBindingSpec {
+        id: TensorId::new(id),
+        alignment_bytes: 0,
+        tile_order: None,
+        placement: Placement {
+            elem_alignment,
+            start_bytes,
+        },
+        outer_scale_spread: OuterScaleSpread::Whole,
+        static_dims: Vec::new(),
+    }
 }
 
 impl EstimatedProblem for SwigluRoutineProblem {
@@ -162,6 +284,70 @@ impl EstimatedProblem for SwigluRoutineProblem {
         Work {
             compute_ops: Self::OPERATIONS * elements,
             bytes: 3 * elements * self.element.size(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::CubeSwigluRoutine;
+    use core::num::NonZeroUsize;
+    use cubek_compose::settings::CubeCompositionSettings;
+    use cubek_std::devices;
+    use cubek_std::microkernel::KernelEstimate;
+    use cubek_std::routine::Routine;
+
+    #[test]
+    fn composed_estimate_matches_routine_estimate_across_stores() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let packed = RowStore::Packed {
+            block: NonZeroUsize::new(32).unwrap(),
+            scales_per_word: NonZeroUsize::new(4).unwrap(),
+        };
+        let mut misaligned = SwigluRoutineProblem::dense(8, 256, f16);
+        misaligned.start_bytes.input = 2;
+        let problems = [
+            SwigluRoutineProblem::dense(1, 8192, f16),
+            SwigluRoutineProblem::dense(4, 1028, f16),
+            SwigluRoutineProblem::dense(3, 111, f32),
+            misaligned,
+            SwigluRoutineProblem::dense(16, 256, f16).stored(RowStore::Scaled),
+            SwigluRoutineProblem::dense(16, 256, f16).stored(packed),
+        ];
+        for hw in [
+            devices::h100(),
+            devices::strix_halo(),
+            devices::wgpu_no_subgroups(),
+        ] {
+            for problem in &problems {
+                let plan = ExecutionPlan::compile(
+                    &hw,
+                    problem.composition().expect("valid composition"),
+                    &problem.bindings(),
+                )
+                .expect("compiles");
+                let stage = &plan.stages()[0];
+                for s in CubeSwigluRoutine::settings(&hw) {
+                    let scope = ScopeSettings::Cube(CubeCompositionSettings {
+                        planes_per_cube_count: s.groups.get() as u32,
+                        units_per_group_count: Some(s.microkernel.units),
+                        lines_per_unit_count: Some(s.microkernel.lines),
+                        ..CubeCompositionSettings::DEFAULT
+                    });
+                    let composed = Candidate::estimate_with_settings(&hw, stage, &scope);
+                    match CubeSwigluRoutine::prepare(&hw, problem, &s) {
+                        Ok((blueprint, grid)) => {
+                            let mut expected = KernelEstimate::from(&grid);
+                            CubeSwigluRoutine::estimate(problem, &blueprint, &grid, &mut expected);
+                            assert!(expected.staging.is_some());
+                            assert_eq!(composed, Some(expected));
+                        }
+                        Err(_) => assert!(composed.is_none()),
+                    }
+                }
+            }
         }
     }
 }

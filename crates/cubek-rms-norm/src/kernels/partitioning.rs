@@ -93,6 +93,14 @@ impl RmsNormPartitioning {
     pub fn as_tile(&self) -> &Partitioning {
         &self.partitioning
     }
+
+    /// Rebuilds the static launch partitioning from the compiled `kernel` partitioning's levels.
+    pub(crate) fn from_prepared(space: Space, kernel: &Partitioning, store: RowStore) -> Self {
+        Self {
+            partitioning: Partitioning::new(space, kernel.levels().to_vec()),
+            store,
+        }
+    }
 }
 
 /// The box one cube of `partitioning` covers, its planes' rows where they span the launch.
