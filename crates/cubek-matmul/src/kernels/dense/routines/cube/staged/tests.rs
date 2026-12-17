@@ -187,7 +187,12 @@ mod base {
             product: problem(),
             spec: MatmulRegionSpec::default(),
         };
-        let regions = CubeStagedRegionMatmulRoutine::settings(&full);
+        let non_tma = devices::rdna4();
+        let regions = [
+            CubeStagedRegionMatmulRoutine::settings(&full),
+            CubeStagedRegionMatmulRoutine::all_settings(&non_tma),
+        ]
+        .concat();
         assert!(!regions.is_empty(), "the full device runs the region path");
         for settings in regions {
             let prepared =
@@ -1184,23 +1189,138 @@ mod base {
         assert_eq!(split.err(), Some(CubeStagedBoxDecline::SplitAlongK.into()));
     }
 
-    /// On a device with no bulk tensor copy the region path, which the TMA engine fills, is
-    /// Unsupported, never Broken.
+    /// On a device with no bulk tensor copy the region path declines settings that set aside TMA
+    /// filling planes as unsupported, never broken.
     #[test]
-    fn prepare_for_region_without_bulk_tensor_copy_is_unsupported() {
+    fn prepare_for_region_without_bulk_tensor_copy_declines_filling_planes() {
         let hw = devices::offering_mma(devices::strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
-        let settings = CubeStagedRegionMatmulRoutineSettings {
-            microkernel: default_with(|_| {}).microkernel,
-            filling_planes: 0,
-            cube_order: CubeOrder::default(),
-        };
         let problem = CubeStagedRegionProblem {
             product: col_rhs_of(256, 512, 64),
             spec: MatmulRegionSpec::default(),
         };
-        let decline = CubeStagedRegionMatmulRoutine::prepare(&hw, &problem, &settings)
-            .expect_err("no bulk tensor copy fills the stages");
+        let tma_only = CubeStagedRegionMatmulRoutineSettings {
+            microkernel: default_with(|_| {}).microkernel,
+            filling_planes: 1,
+            cube_order: CubeOrder::default(),
+        };
+        let decline = CubeStagedRegionMatmulRoutine::prepare(&hw, &problem, &tma_only)
+            .expect_err("filling planes require a bulk tensor copy");
         assert!(!decline.is_broken(), "{decline:?}");
+    }
+
+    /// On a device with no bulk tensor copy the region path fills stages via `CubeStagedFill::on`
+    /// and stores through `CubeStagedStore::Tma` when `filling_planes == 0`.
+    #[test]
+    fn prepare_for_region_without_bulk_tensor_copy_uses_unit_fill() {
+        let hw = devices::offering_mma(devices::strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
+        let problem = CubeStagedRegionProblem {
+            product: col_rhs_of(256, 512, 64),
+            spec: MatmulRegionSpec::default(),
+        };
+        let unit = CubeStagedRegionMatmulRoutineSettings {
+            microkernel: default_with(|_| {}).microkernel,
+            filling_planes: 0,
+            cube_order: CubeOrder::default(),
+        };
+        let (blueprint, _) = CubeStagedRegionMatmulRoutine::prepare(&hw, &problem, &unit)
+            .expect("unit-filled region path prepares without bulk tensor copy");
+        assert_eq!(blueprint.microkernel.fill().engine, CopyEngine::Units);
+        assert_eq!(blueprint.microkernel.store(), CubeStagedStore::Tma);
+    }
+
+    #[test]
+    fn region_packed_settings_gate_on_tma_and_matrix_instructions() {
+        assert!(CubeStagedRegionMatmulRoutine::packed_settings(&devices::h100()).is_empty());
+        let no_mma = devices::m2_pro();
+        assert!(!no_mma.offers_matrix_instruction());
+        assert!(CubeStagedRegionMatmulRoutine::packed_settings(&no_mma).is_empty());
+        assert!(!CubeStagedRegionMatmulRoutine::packed_settings(&devices::rdna4()).is_empty());
+    }
+
+    #[test]
+    fn region_block_scaled_settings_require_unit_async_copy_without_tma() {
+        let hw = devices::rdna4();
+        assert!(!hw.unit_async_copy());
+        assert!(CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw).is_empty());
+    }
+
+    #[test]
+    fn region_non_tma_paired_declines_untiled_scales_roles_apart_and_column_outer_scales() {
+        use cubek_std::layout::ColumnRoles;
+
+        let hw = devices::rdna4();
+        let settings = CubeStagedRegionMatmulRoutine::packed_settings(&hw)[0];
+        let scheme = tile_order::nvfp4_scheme();
+        let words = hw.load_values(ElemType::UInt(cubecl::ir::UIntKind::U32));
+        let make_problem = |order: Option<TileOrder>, outer: OuterScaleSpread| {
+            let mut operand = Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 operand");
+            let stored = order.map(|order| {
+                operand = operand
+                    .in_tile_order(order, N, words)
+                    .expect("tile order operand");
+                let (columns, rows) = order.tile();
+                MatmulStoredTile { rows, columns }
+            });
+            let mut product = MatmulRoutineProblem {
+                stored_tiles: MatmulOperands {
+                    lhs: None,
+                    rhs: stored,
+                    out: None,
+                },
+                ..MatmulRoutineProblem::packed(
+                    64,
+                    128,
+                    256,
+                    F16,
+                    MatmulOperands {
+                        lhs: None,
+                        rhs: Some(Packing { operand, scheme }),
+                        out: None,
+                    },
+                )
+            }
+            .in_roles(ColumnRoles::Pairs);
+            product.inputs.rhs.outer_spread = outer;
+            CubeStagedRegionProblem {
+                product,
+                spec: MatmulRegionSpec::default(),
+            }
+        };
+
+        let untiled = TileOrder::laid(&scheme, TileWords::RowByRow, (32, 8))
+            .expect("32 x 8 tile")
+            .in_roles(ColumnRoles::Pairs);
+        assert_eq!(
+            CubeStagedRegionMatmulRoutine::prepare(
+                &hw,
+                &make_problem(Some(untiled), OuterScaleSpread::Whole),
+                &settings,
+            )
+            .err(),
+            Some(CubeStagedRegionMatmulRoutine::SCALES_NOT_IN_TILES)
+        );
+
+        let single = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8)).expect("128 x 8 tile");
+        assert_eq!(
+            CubeStagedRegionMatmulRoutine::prepare(
+                &hw,
+                &make_problem(Some(single), OuterScaleSpread::Whole),
+                &settings,
+            )
+            .err(),
+            Some(CubeStagedTmaDecline::RolesApart.into())
+        );
+
+        let paired = single.in_roles(ColumnRoles::Pairs);
+        assert_eq!(
+            CubeStagedRegionMatmulRoutine::prepare(
+                &hw,
+                &make_problem(Some(paired), OuterScaleSpread::PerRow),
+                &settings,
+            )
+            .err(),
+            Some(CubeStagedRegionMatmulRoutine::OUTER_SCALES_BY_COLUMN)
+        );
     }
 
     /// A weight whose roles lie in pairs, its strips of every role side by side, lands both roles
