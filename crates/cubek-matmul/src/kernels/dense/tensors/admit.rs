@@ -163,7 +163,7 @@ impl MatmulAdmitter {
         if half.is_tiled()
             || !half.is_nonoverlapping()
             || half.shape().as_slice() != [rows, columns]
-            || !MatmulInputs::supports_packed_output(half.elem())
+            || !MatmulInputs::PACKED_OUTPUT_ELEMENTS.contains(&half.elem())
         {
             return Err(MATMUL_REGION_OUTPUT_MISSHAPEN);
         }
@@ -688,7 +688,7 @@ fn packed(
     rhs: StoredTensor,
     out: ElemType,
 ) -> Result<MatmulTensors, Decline> {
-    if !MatmulInputs::supports_packed_output(out) {
+    if !MatmulInputs::PACKED_OUTPUT_ELEMENTS.contains(&out) {
         return Err(MATMUL_OUTPUT_UNREAD);
     }
     let (lhs, rhs, shape) = beside_packed_inputs(client, lhs, rhs)?;
@@ -718,7 +718,7 @@ fn packed_into(
     // Check tiled and non-overlapping before restriding lone axes or copying inputs.
     if out.is_tiled()
         || !out.is_nonoverlapping()
-        || !MatmulInputs::supports_packed_output(out.elem())
+        || !MatmulInputs::PACKED_OUTPUT_ELEMENTS.contains(&out.elem())
     {
         return Err(MATMUL_OUTPUT_UNREAD);
     }

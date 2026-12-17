@@ -13,13 +13,6 @@ pub struct MatmulInputs {
 }
 
 impl MatmulInputs {
-    /// Floating-point elements accepted beside packed operands and for dequantization.
-    pub const PACKED_FLOAT_ELEMENTS: [ElemType; 3] = [
-        ElemType::Float(FloatKind::F32),
-        ElemType::Float(FloatKind::F16),
-        ElemType::Float(FloatKind::BF16),
-    ];
-
     /// Input and output elements accepted by plain tiled matmul, subject to device support.
     pub const SUPPORTED_ELEMENTS: [ElemType; 5] = [
         ElemType::Float(FloatKind::F64),
@@ -29,12 +22,36 @@ impl MatmulInputs {
         ElemType::Int(IntKind::I32),
     ];
 
-    /// `lhs` and `rhs`, on `client`'s device, checked as every routine needs them.
+    /// Floating-point elements accepted beside packed operands, for decoding and by packed sinks.
+    pub const PACKED_FLOAT_ELEMENTS: [ElemType; 3] = [
+        ElemType::Float(FloatKind::F32),
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::BF16),
+    ];
+
+    /// Packed products can also cast the floating-point sum to `i32` when writing a buffer.
+    pub const PACKED_OUTPUT_ELEMENTS: [ElemType; 4] = [
+        ElemType::Float(FloatKind::F32),
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::BF16),
+        ElemType::Int(IntKind::I32),
+    ];
+
+    /// Checks the element types of two plain operands.
+    ///
+    /// # Assumptions
+    ///
+    /// Both operands reside on `client`'s device.
+    ///
+    /// # Guarantees
+    ///
+    /// Both operands use the same type from [`Self::SUPPORTED_ELEMENTS`], and the
+    /// device supports arithmetic and buffer storage for that type.
     ///
     /// # Errors
     ///
-    /// [`MATMUL_ELEMENT_UNVERIFIED`]: what the routines decline whatever the device, and
-    /// [`ELEMENT_NOT_ON_DEVICE`]: an element this device's runtime does not run.
+    /// Returns [`MATMUL_ELEMENT_UNVERIFIED`] for mismatched or unsupported types
+    /// and [`ELEMENT_NOT_ON_DEVICE`] if the device cannot use the type.
     pub fn new(client: &Client, lhs: PlainTensor, rhs: PlainTensor) -> Result<Self, Decline> {
         if lhs.elem() != rhs.elem() || !Self::SUPPORTED_ELEMENTS.contains(&lhs.elem()) {
             return Err(MATMUL_ELEMENT_UNVERIFIED);
@@ -58,11 +75,6 @@ impl MatmulInputs {
     /// unchecked.
     pub fn into_parts(self) -> (PlainTensor, PlainTensor) {
         (self.lhs, self.rhs)
-    }
-
-    /// Packed output buffers also accept `i32`, while packed sinks require a float.
-    pub(super) fn supports_packed_output(elem: ElemType) -> bool {
-        elem == ElemType::Int(IntKind::I32) || Self::PACKED_FLOAT_ELEMENTS.contains(&elem)
     }
 }
 
