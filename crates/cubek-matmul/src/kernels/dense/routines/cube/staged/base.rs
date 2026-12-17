@@ -12,7 +12,7 @@ use crate::kernels::{
     MatmulTensors, MatmulView,
 };
 use cubecl::cmma::MatrixLayout;
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, UIntKind};
 use cubecl::tile::launch::{
     CopyEngine, Decline, DestinationLaunch, MemoryKind, MoveDestination, MoveFill, MoveSource,
     TensorMapFacts, TmaStored, VectorRequirement, Vectorization,
@@ -30,7 +30,7 @@ use cubek_microkernel::matmul::cube::{
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
 };
-use cubek_std::layout::stored::BlockScales;
+use cubek_std::layout::stored::{BlockScales, Packing};
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{K, KB, KI, N};
@@ -772,11 +772,7 @@ pub(crate) fn check_decoded_widths(
         if microkernel.reads().get(operand).staged().is_some()
             && let Some(packing) = problem.inputs.get(operand).packing()
         {
-            let width = decoded_width(
-                microkernel.plane().leaf_extent(MatmulDim::K),
-                storage,
-                contracted.elements.get(operand),
-            );
+            let width = decoded_width(microkernel, storage, contracted.elements.get(operand));
             if width < packing.scheme.num_quants() {
                 return Err(MATMUL_DECODED_LINE_NARROWER_THAN_WORD);
             }
@@ -819,7 +815,7 @@ fn blueprint_in_blocks(
 /// lays it:
 /// what [`blueprint_in_blocks`] holds, and every routine whose cubes
 /// run that microkernel over such a space. A packed input its fill decodes binds at
-/// [`decoded_width`]; every other input at a device's load of the element
+/// [`decoded_load_width`]; every other input at a device's load of the element
 /// its planes contract it at, at most a block, a float one narrowed as its dimensions require
 /// ([`float_width_in_blocks`]); the output at the widest vector store its microkernel, alignments
 /// and `out_extra` requirements admit ([`out_width_in_blocks`]).
@@ -837,28 +833,29 @@ pub(crate) fn widths_in_blocks(
         .blocks
         .expect("a product over a block-split space has blocks");
     let contracted = microkernel.contracted(item);
-    let width = |operand: MatmulOperand| match microkernel.reads().get(operand).staged() {
-        Some(_) => decoded_width(
-            microkernel.plane().leaf_extent(MatmulDim::K),
-            storage,
-            contracted.elements.get(operand),
+    let width = |operand: MatmulOperand| match (
+        microkernel.reads().get(operand).staged(),
+        problem.inputs.get(operand).packing(),
+    ) {
+        (Some(_), Some(packing)) => decoded_load_width(
+            decoded_width(microkernel, storage, contracted.elements.get(operand)),
+            &packing,
+            hw.vector_ceiling(PACKED_WORD),
+            problem.start_bytes.get(operand),
+            block,
+            stage_operand_cells(partitioning, microkernel, operand),
+            filling_units(hw, microkernel),
         ),
-        None => {
-            let widest = hw.load_values(contracted.elements.get(operand)).min(block);
-            match problem.inputs.get(operand).packing() {
-                // In tile order a read is the load the input is bound at, as its microkernel
-                // planned it; in rows a read is a word, and a load as many as the device takes,
-                // within a unit's run where its planes decode the input as they load it.
-                Some(packing) => match packing.operand.tile_order() {
-                    Some(_) => packing.operand.read_values().min(widest),
-                    None => microkernel
-                        .plane()
-                        .decoding_run(hw)
-                        .map_or(widest, |run| widest.min(run)),
-                },
-                None => float_width_in_blocks(problem, &blocks, partitioning, operand, widest),
-            }
-        }
+        (Some(_), None) => decoded_width(microkernel, storage, contracted.elements.get(operand)),
+        (None, _) => unstaged_width_in_blocks(
+            hw,
+            problem,
+            &blocks,
+            microkernel,
+            partitioning,
+            operand,
+            hw.load_values(contracted.elements.get(operand)).min(block),
+        ),
     };
     MatmulOperands {
         lhs: width(MatmulOperand::Lhs),
@@ -960,11 +957,71 @@ fn float_width_in_blocks(
     vectorization.width(operand, |_| widest)
 }
 
-/// The width a packed input the fill decodes binds at: `step`, one instruction step of `K`, a
-/// line of the stage it decodes into, so every unit of the cube decodes one; at most a chunk
-/// of the stage's rows where `storage` swizzles them. A swizzled stage is read a chunk a unit,
-/// and a line of `decoded` values wider than one would be read back value by value.
-fn decoded_width(step: usize, storage: &StageStorage, decoded: ElemType) -> usize {
+/// The element type of one packed quantization word.
+const PACKED_WORD: ElemType = ElemType::UInt(UIntKind::U32);
+
+/// The width of one [`PACKED_WORD`] in bytes.
+const PACKED_WORD_BYTES: usize = size_of::<u32>();
+
+/// The width an unstaged `operand` binds at over a block-split space, at most `widest`.
+/// In tile order a packed read is the load its microkernel planned; in rows a read is a word,
+/// and a load as many as the device takes, within a unit's run where its planes decode the input
+/// as they load it. A float input narrows as its dimensions require ([`float_width_in_blocks`]).
+fn unstaged_width_in_blocks(
+    hw: &Hardware,
+    problem: &MatmulRoutineProblem,
+    blocks: &MatmulBlocks,
+    microkernel: &CubeStagedMatmulMicrokernel,
+    partitioning: &MatmulPartitioning,
+    operand: MatmulOperand,
+    widest: usize,
+) -> usize {
+    match problem.inputs.get(operand).packing() {
+        Some(packing) => match packing.operand.tile_order() {
+            Some(_) => packing.operand.read_values().min(widest),
+            None => microkernel
+                .plane()
+                .decoding_run(hw)
+                .map_or(widest, |run| widest.min(run)),
+        },
+        None => float_width_in_blocks(problem, blocks, partitioning, operand, widest),
+    }
+}
+
+/// The total cells `operand` holds across every block and role of one stage.
+fn stage_operand_cells(
+    partitioning: &MatmulPartitioning,
+    microkernel: &CubeStagedMatmulMicrokernel,
+    operand: MatmulOperand,
+) -> usize {
+    let stage = partitioning.stage();
+    let orders = microkernel.plane().statement().orders;
+    stage.operand_space(operand, orders).cells() * stage.blocks() * stage.roles_of(operand)
+}
+
+/// The number of units in a cube that cooperate to fill one stage.
+fn filling_units(hw: &Hardware, microkernel: &CubeStagedMatmulMicrokernel) -> usize {
+    let planes = match microkernel.fill().filling_planes {
+        0 => {
+            microkernel.planes().count()
+                * microkernel.planes_along_k().get()
+                * microkernel.plane().instruction().planes()
+        }
+        fillers => fillers,
+    };
+    planes * hw.plane_size().unwrap_or(1) as usize
+}
+
+/// The width of one stage line a packed input decoded into a stage lands as: one instruction
+/// step of `K`, narrowed to one chunk of the stage's rows where `storage` swizzles them. A
+/// swizzled stage is read a chunk a unit, and a line of `decoded` values wider than one would
+/// be read back value by value.
+fn decoded_width(
+    microkernel: &CubeStagedMatmulMicrokernel,
+    storage: &StageStorage,
+    decoded: ElemType,
+) -> usize {
+    let step = microkernel.plane().leaf_extent(MatmulDim::K);
     match storage {
         StageStorage::Tiled {
             chunks: RowChunks::Swizzled,
@@ -976,20 +1033,72 @@ fn decoded_width(step: usize, storage: &StageStorage, decoded: ElemType) -> usiz
     }
 }
 
+/// The global load width a packed input decoded into a stage binds at: at least one stage line
+/// (`line`), widened up to a full scale block (`block`) and the device's widest word vector
+/// (`max_word_vector`) so a single coalesced load and one scale decode feed multiple destination
+/// lines where start alignment and stage cell count keep every filling unit busy.
+///
+/// # Assumptions
+///
+/// - `packing` stores values in 4-byte `u32` words with `packing.scheme.num_quants() > 0`.
+/// - `line >= packing.scheme.num_quants()`, as validated by [`check_decoded_widths`].
+/// - `block > 0`.
+fn decoded_load_width(
+    line: usize,
+    packing: &Packing,
+    max_word_vector: usize,
+    start_bytes: u64,
+    block: usize,
+    stage_cells: usize,
+    filling_units: usize,
+) -> usize {
+    let num_quants = packing.scheme.num_quants();
+    let hw_max = max_word_vector.saturating_mul(num_quants);
+    let widest = match packing.operand.tile_order() {
+        Some(_) => block.min(hw_max).min(packing.operand.read_values()),
+        None => block.min(hw_max),
+    };
+    let max_words = widest / num_quants;
+    if max_words <= 1 {
+        return line;
+    }
+    let mut words = 1usize << max_words.ilog2();
+    while words * num_quants > line {
+        let width = words * num_quants;
+        let align_bytes = words as u64 * PACKED_WORD_BYTES as u64;
+        let valid = start_bytes.is_multiple_of(align_bytes)
+            && width.is_multiple_of(line)
+            && block.is_multiple_of(width)
+            && stage_cells.is_multiple_of(width)
+            && stage_cells / width >= filling_units;
+        if valid {
+            return width;
+        }
+        words /= 2;
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::CubeStagedTmaStoredMatmulRoutine;
-    use cubecl::ir::{FloatKind, UIntKind};
-    use cubecl::quant::scheme::QuantScheme;
+    use crate::kernels::{
+        CubeStagedFillerMatmulRoutine, CubeStagedTmaStoredMatmulRoutine, MatmulBatching, MatmulKey,
+        OperandKey,
+    };
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::FloatKind;
+    use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubecl::tile::Dimension;
+    use cubecl::tile::stage::Pipelining;
     use cubek_microkernel::matmul::MatmulStoredTile;
     use cubek_std::devices;
-    use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::stored::Operand;
     use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
     use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
     use cubek_std::matmul_dimensions::M;
     use cubek_std::routine::Routine;
+    use std::num::NonZeroUsize;
 
     /// A packed lhs whose tiles lay its words block by block is declined by the routines the TMA
     /// engine fills, before anything binds, beside an rhs in tiles a descriptor lands: a
@@ -1048,6 +1157,156 @@ mod tests {
                 .iter()
                 .any(|prepared| prepared.as_ref().err() == Some(&in_tiles)),
             "a TMA fill declines an lhs laid block by block as stored in tiles it cannot land"
+        );
+    }
+
+    fn packed_rows_of_block_values(block_values: u8) -> Packing {
+        let scheme = QuantScheme::default()
+            .with_value(QuantValue::Q4S)
+            .with_levels([BlockScale::per_block([block_values, 1], ScaleDtype::F16)])
+            .with_store(QuantStore::PackedU32(1));
+        Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("one dimension a block"),
+            scheme,
+        }
+    }
+
+    fn packed_tile_order_of_read_words(read_words: usize) -> Packing {
+        let scheme = QuantScheme::default()
+            .with_value(QuantValue::E2M1)
+            .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)])
+            .with_store(QuantStore::PackedU32(1));
+        let order = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+            .expect("MXFP4 lays a 128 x 8 tile");
+        let operand = Operand::of_scheme(&scheme, K, [K, N])
+            .and_then(|operand| operand.in_tile_order(order, N, read_words))
+            .expect("MXFP4 reads in tile order");
+        Packing { operand, scheme }
+    }
+
+    #[test]
+    fn decoded_load_width_widens_to_full_scale_block() {
+        let packing = packed_rows_of_block_values(32);
+        assert_eq!(decoded_load_width(8, &packing, 4, 0, 32, 4096, 128), 32);
+    }
+
+    #[test]
+    fn decoded_load_width_caps_at_tile_order_read_values() {
+        let packing = packed_tile_order_of_read_words(2);
+        assert_eq!(decoded_load_width(8, &packing, 4, 0, 32, 4096, 128), 16);
+    }
+
+    #[test]
+    fn decoded_load_width_caps_at_device_word_vector() {
+        let packing = packed_rows_of_block_values(32);
+        assert_eq!(decoded_load_width(8, &packing, 2, 0, 32, 4096, 128), 16);
+    }
+
+    #[test]
+    fn decoded_load_width_returns_line_at_single_word_vector() {
+        let packing = packed_rows_of_block_values(32);
+        assert_eq!(decoded_load_width(8, &packing, 1, 0, 32, 4096, 128), 8);
+    }
+
+    #[test]
+    fn decoded_load_width_halves_for_untiled_start_bytes_alignment() {
+        let packing = packed_rows_of_block_values(32);
+        assert_eq!(decoded_load_width(8, &packing, 4, 8, 32, 4096, 128), 16);
+    }
+
+    #[test]
+    fn decoded_load_width_halves_for_tile_order_start_bytes_alignment() {
+        let packing = packed_tile_order_of_read_words(4);
+        assert_eq!(decoded_load_width(8, &packing, 4, 8, 32, 4096, 128), 16);
+    }
+
+    #[test]
+    fn decoded_load_width_falls_back_to_line_for_three_word_block() {
+        let packing = packed_rows_of_block_values(24);
+        assert_eq!(decoded_load_width(8, &packing, 4, 0, 24, 3072, 64), 8);
+    }
+
+    #[test]
+    fn decoded_load_width_widens_to_power_of_two_divisor_of_six_word_block() {
+        let packing = packed_rows_of_block_values(48);
+        assert_eq!(decoded_load_width(8, &packing, 4, 0, 48, 6144, 128), 16);
+    }
+
+    #[test]
+    fn decoded_load_width_halves_when_widest_underfills_units() {
+        let packing = packed_rows_of_block_values(32);
+        assert_eq!(decoded_load_width(8, &packing, 4, 0, 32, 2048, 128), 16);
+    }
+
+    #[test]
+    fn decoded_load_width_falls_back_to_line_when_all_widened_widths_underfill_units() {
+        let packing = packed_rows_of_block_values(32);
+        assert_eq!(decoded_load_width(8, &packing, 4, 0, 32, 1024, 128), 8);
+    }
+
+    fn rtx_f16_mma() -> Hardware {
+        let f16 = ElemType::Float(FloatKind::F16);
+        devices::offering_mma(
+            devices::rtx_pro_6000(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 8,
+                k: 16,
+            }],
+        )
+    }
+
+    #[test]
+    fn filling_units_counts_planes_along_k() {
+        let hw = rtx_f16_mma();
+        let problem = MatmulRoutineProblem::dense(512, 512, 512, ElemType::Float(FloatKind::F16));
+        let mut settings = CubeStagedMatmulRoutine::settings(&hw)
+            .into_iter()
+            .next()
+            .expect("RTX Pro 6000 lists staged settings");
+        settings.microkernel =
+            CubeStagedMatmulMicrokernelSettings::in_steps((2, 2), (2, 2), Pipelining::SINGLE);
+        settings.microkernel.planes_along_k = NonZeroUsize::new(2).expect("non-zero");
+        let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
+            .expect("staged setting with planes_along_k = 2 prepares");
+        let expected_planes = blueprint.microkernel.planes().count()
+            * blueprint.microkernel.planes_along_k().get()
+            * blueprint.microkernel.plane().instruction().planes();
+        assert_eq!(blueprint.microkernel.fill().filling_planes, 0);
+        assert_eq!(blueprint.microkernel.planes_along_k().get(), 2);
+        assert_eq!(
+            filling_units(&hw, &blueprint.microkernel),
+            expected_planes * hw.plane_size().unwrap_or(1) as usize
+        );
+    }
+
+    #[test]
+    fn filling_units_counts_dedicated_filling_planes() {
+        let hw = rtx_f16_mma();
+        let problem = MatmulKey::dense(
+            ElemType::Float(FloatKind::F16),
+            256,
+            512,
+            64,
+            1,
+            OperandKey::float(Some(K), MatmulBatching::Batched),
+            OperandKey::float(Some(K), MatmulBatching::Shared),
+        )
+        .to_problem(&hw)
+        .expect("dense key builds a problem");
+        let (blueprint, _) = CubeStagedFillerMatmulRoutine::settings(&hw)
+            .into_iter()
+            .find_map(|settings| {
+                CubeStagedFillerMatmulRoutine::prepare(&hw, &problem, &settings).ok()
+            })
+            .expect("dedicated filling planes setting prepares");
+        assert!(blueprint.microkernel.fill().filling_planes > 0);
+        assert_eq!(
+            filling_units(&hw, &blueprint.microkernel),
+            blueprint.microkernel.fill().filling_planes * hw.plane_size().unwrap_or(1) as usize
         );
     }
 }
