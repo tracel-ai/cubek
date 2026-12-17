@@ -1355,6 +1355,7 @@ dependencies = [
  "cubecl",
  "cubek-attention",
  "cubek-attention-backward",
+ "cubek-compose",
  "cubek-convolution",
  "cubek-fft",
  "cubek-interpolate",
@@ -1393,6 +1394,19 @@ dependencies = [
  "cubek-std",
  "cubek-test-utils",
  "half",
+ "serde",
+]
+
+[[package]]
+name = "cubek-compose"
+version = "0.4.0-pre.3"
+dependencies = [
+ "cubecl",
+ "cubecl-common",
+ "cubecl-environment",
+ "cubek-microkernel",
+ "cubek-std",
+ "cubek-test-utils",
  "serde",
 ]
 

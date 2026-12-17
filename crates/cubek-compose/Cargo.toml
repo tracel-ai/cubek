@@ -1,0 +1,30 @@
+[package]
+authors = ["louisfd <louisfd94@gmail.com>"]
+description = "CubeK: Problem Composition and Kernel Selection"
+edition.workspace = true
+license.workspace = true
+name = "cubek-compose"
+readme.workspace = true
+rust-version.workspace = true
+repository = "https://github.com/tracel-ai/cubek/tree/main/crates/cubek-compose"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std", "cubecl/default"]
+std = ["cubecl/std", "cubek-std/std", "cubek-microkernel/std"]
+
+[dependencies]
+cubek-microkernel = { workspace = true, features = ["row-store", "arrival", "rms-norm", "swiglu", "reduce", "zero"] }
+cubek-std = { workspace = true }
+
+cubecl = { workspace = true, features = ["stdlib", "tile"] }
+serde = { workspace = true }
+
+[dev-dependencies]
+cubecl = { workspace = true, features = ["test-runtime"] }
+cubecl-common = { workspace = true }
+cubecl-environment = { workspace = true }
+cubek-test-utils = { workspace = true }

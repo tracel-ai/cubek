@@ -40,6 +40,7 @@ mod candidate;
 mod grid;
 mod launch_settings;
 mod prepared;
+mod scratch;
 
 pub use base::*;
 pub use breakable::*;
@@ -47,3 +48,4 @@ pub use candidate::*;
 pub use grid::*;
 pub use launch_settings::*;
 pub use prepared::*;
+pub use scratch::ScratchSpec;
