@@ -25,7 +25,7 @@ attention-backward = ["attention"]
 random = []
 # How the cubes of a split-keys attention merge their partial rows.
 split-keys-merge = []
-reduce = []
+reduce = ["arrival"]
 # The host's answer to each reduce operation, for the tests that check the reduce microkernels and
 # kernels against it.
 cpu-reference = ["reduce"]

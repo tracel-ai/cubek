@@ -1,19 +1,30 @@
 //! Kernel-selection planning shared across reduce routines: hardware admission, vectorization
 //! width, launch placement, split geometry, and performance staging estimates.
 
-use crate::kernels::{BATCH, PARTIALS, REDUCED, ReduceRoutineProblem, UNBOUND_LINES_NARROWER};
+#[cfg(test)]
+use crate::kernels::{BATCH, REDUCED, UNBOUND_LINES_NARROWER};
+use crate::kernels::{PARTIALS, ReduceRoutineProblem};
 use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind, IntKind, UIntKind};
-use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
+use cubecl::tile::Space;
+use cubecl::tile::launch::{CopyEngine, Decline, MoveFill};
+#[cfg(test)]
+use cubecl::tile::launch::{VectorRequirement, Vectorization};
+#[cfg(test)]
 use cubecl::tile::layout::ElemAlignment;
+#[cfg(test)]
 use cubecl::tile::space::UnitCube;
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Dimension, Level, Levels, Partitioning, Space};
-use cubek_microkernel::reduce::{ReduceOperand, ReduceWorkItem, ReduceWrites};
-use cubek_microkernel::zero::ZeroOperand;
+#[cfg(test)]
+use cubecl::tile::{Dimension, Level, Levels, Partitioning};
+#[cfg(test)]
+use cubek_microkernel::reduce::ReduceOperand;
+use cubek_microkernel::reduce::{ReduceWorkItem, ReduceWrites};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, CubeStaging, GlobalStream};
-use cubek_std::routine::{CubeResources, Grid};
+#[cfg(test)]
+use cubek_std::routine::CubeResources;
+use cubek_std::routine::Grid;
 
 /// Why a problem with a storage-tiled operand declines: reduce routines bind plain strided buffers.
 pub const TILED_OPERAND_UNSUPPORTED: Decline = Decline::Unserved {
@@ -27,6 +38,7 @@ const INDICES_UNKEPT: Decline = Decline::Unserved {
 };
 
 /// Upper bounds supplied by a routine when settling its vectorization width.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LaneCountLimits {
     /// Microkernel's widest supported vector line, if bounded.
@@ -146,6 +158,7 @@ impl ReducePlanner {
     ///
     /// [`UNBOUND_LINES_NARROWER`] where `problem`'s input is caller-bound (`stored_piece`) and
     /// requires a narrower width than stated.
+    #[cfg(test)]
     pub fn plan_lane_count(
         hw: &Hardware,
         problem: &ReduceRoutineProblem,
@@ -202,37 +215,12 @@ impl ReducePlanner {
         Ok(lane_count)
     }
 
-    /// Settles the vectorization lane count for zeroing `problem`'s output on `hw`, respecting
-    /// both stride alignment and start byte offset.
-    pub fn plan_zero_lane_count(
-        hw: &Hardware,
-        problem: &ReduceRoutineProblem,
-        mut vectorization: Vectorization<ZeroOperand>,
-    ) -> usize {
-        vectorization.require(VectorRequirement::Aligned {
-            operand: ZeroOperand::Out,
-            alignment: problem.out_layout.elem_alignment,
-        });
-        vectorization.require(VectorRequirement::Aligned {
-            operand: ZeroOperand::Out,
-            alignment: ElemAlignment::at_start(
-                problem.out_layout.start_bytes,
-                problem.elements.out.size(),
-            ),
-        });
-        vectorization.require(VectorRequirement::Access {
-            operand: ZeroOperand::Out,
-            elements: problem.box_row_count_at_lane_count(problem.line_stays_in()),
-        });
-        let ceiling = hw.vector_ceiling(problem.elements.out);
-        vectorization.width(ZeroOperand::Out, |_| ceiling)
-    }
-
     /// Places `levels` over `space` on `hw` with cube footprint `cube`.
     ///
     /// # Errors
     ///
     /// Where `hw` cannot launch the resulting grid.
+    #[cfg(test)]
     pub fn place(
         hw: &Hardware,
         space: Space,
@@ -251,6 +239,7 @@ impl ReducePlanner {
     /// # Errors
     ///
     /// Where `hw` cannot launch the resulting grid.
+    #[cfg(test)]
     pub fn plan_unit_launch(
         hw: &Hardware,
         problem: &ReduceRoutineProblem,
@@ -290,6 +279,7 @@ impl ReducePlanner {
 
     /// The box a cube owns when a row is split across cubes: the owner's box at `lane_count`,
     /// `part` values long along [`REDUCED`].
+    #[cfg(test)]
     pub fn split_owner_box(
         problem: &ReduceRoutineProblem,
         lane_count: usize,
@@ -314,6 +304,7 @@ impl ReducePlanner {
     /// # Errors
     ///
     /// Where `hw` cannot launch the resulting grid.
+    #[cfg(test)]
     pub fn plan_split_launch(
         hw: &Hardware,
         problem: &ReduceRoutineProblem,
@@ -390,6 +381,7 @@ impl ReducePlanner {
     }
 }
 
+#[cfg(test)]
 fn require_operand_alignment(
     vectorization: &mut Vectorization<ReduceOperand>,
     operand: ReduceOperand,
@@ -406,6 +398,7 @@ fn require_operand_alignment(
     });
 }
 
+#[cfg(test)]
 fn require_indices_alignment(
     vectorization: &mut Vectorization<ReduceOperand>,
     indices: Option<crate::kernels::ReduceIndices>,
@@ -420,6 +413,7 @@ fn require_indices_alignment(
     }
 }
 
+#[cfg(test)]
 fn require_extra_alignments(
     vectorization: &mut Vectorization<ReduceOperand>,
     extra_alignments: [Option<ElemAlignment>; 2],
