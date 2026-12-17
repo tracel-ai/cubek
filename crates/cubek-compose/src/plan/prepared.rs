@@ -26,7 +26,9 @@ const BASE_COMPUTE_FLOPS_PER_SEC: f64 = 1e12;
 /// Baseline memory bandwidth scaling per multiprocessor (bytes/s order of magnitude).
 const BASE_MEMORY_BYTES_PER_SEC: f64 = 1e10;
 /// Minimum per-launch kernel dispatch & synchronization overhead (seconds).
-const KERNEL_LAUNCH_OVERHEAD_SECS: f64 = 5e-6;
+const KERNEL_LAUNCH_OVERHEAD_SECS: f64 = 10e-6;
+/// Target concurrent active planes per multiprocessor to hide memory and instruction latency.
+const TARGET_PLANES_PER_WORKER: f64 = 8.0;
 
 /// One prepared GPU launch produced by a scope routine.
 #[derive(Debug, Clone)]
@@ -121,13 +123,22 @@ fn estimate_time_secs(hw: &Hardware, estimate: &KernelEstimate) -> f64 {
     // A 1-unit cube leaves (plane_size - 1) SIMD lanes dark; full planes/multi-plane cubes utilize
     // hardware SIMD lanes and saturate streaming multiprocessors far more efficiently.
     let simd_efficiency = (units / plane_size).clamp(1.0 / plane_size, 1.0);
-    let active_planes = (cubes * (units / plane_size).max(1.0)) / (workers * 2.0);
+    let planes_per_cube = (units / plane_size).max(1.0);
+    let active_planes = (cubes * planes_per_cube) / (workers * TARGET_PLANES_PER_WORKER);
     let saturation = active_planes.clamp(MIN_SATURATION, MAX_SATURATION);
 
     let smem_budget = hw.shared_memory_budget().max(1) as f64;
     let smem_ratio = (estimate.cube.shared_memory as f64 / smem_budget)
         .clamp(MIN_SMEM_RATIO, MAX_SMEM_RATIO);
-    let occupancy_factor = 1.0 + 0.25 * smem_ratio;
+    let occupancy_factor = 1.0 + 0.25 * (smem_ratio - 0.25).max(0.0);
+    let wave_hiding = 1.0
+        + if planes_per_cube < 4.0 {
+            0.02 / planes_per_cube
+        } else {
+            0.0
+        }
+        + if cubes < workers * 2.0 { 0.05 } else { 0.0 };
+    let cube_dispatch = 2e-9 * (cubes / workers);
 
     let compute_boost = match estimate.work.as_ref().map(|w| w.instruction) {
         Some(ArithmeticInstruction::Matrix) => MATRIX_THROUGHPUT_FACTOR,
@@ -135,5 +146,7 @@ fn estimate_time_secs(hw: &Hardware, estimate: &KernelEstimate) -> f64 {
     };
     let compute = (demand.compute_ops as f64) / (workers * BASE_COMPUTE_FLOPS_PER_SEC * compute_boost);
     let memory = (demand.bytes as f64) / (workers * BASE_MEMORY_BYTES_PER_SEC);
-    KERNEL_LAUNCH_OVERHEAD_SECS + compute.max(memory) * occupancy_factor / (saturation * simd_efficiency)
+    KERNEL_LAUNCH_OVERHEAD_SECS
+        + cube_dispatch
+        + compute.max(memory) * occupancy_factor * wave_hiding / (saturation * simd_efficiency)
 }

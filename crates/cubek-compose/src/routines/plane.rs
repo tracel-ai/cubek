@@ -19,8 +19,12 @@ use crate::routines::walked::try_prepare_plane_shuffle_gemv;
 
 /// Number of planes per cube launched by `PlaneRoutine`.
 const PLANE_ROUTINE_PLANE_COUNT: u32 = 1;
-/// Parallel leaf extents explored by `PlaneRoutine`.
+/// Parallel leaf extents explored by `PlaneRoutine` for contractions (explores GEMV K-splits).
+const PLANE_CONTRACT_TILE_EXTENTS: [u32; 3] = [4, 8, 16];
+/// Parallel leaf extents explored by `PlaneRoutine` for general compositions.
 const PLANE_PARALLEL_TILE_EXTENTS: [u32; 2] = [8, 16];
+/// Parallel leaf extents explored by `PlaneRoutine` for reductions (includes 1 row per plane).
+const PLANE_REDUCE_TILE_EXTENTS: [u32; 3] = [1, 4, 8];
 
 /// Scope-level Routine preparing single-plane launches (`PlaneBlueprint` + `plane_kernel`).
 pub struct PlaneRoutine;
@@ -41,8 +45,20 @@ impl PlaneRoutine {
             &[ContractChoice::Shuffle]
         };
 
+        let has_reduce = problem
+            .nodes
+            .iter()
+            .any(|node| matches!(node, ProblemNode::Reduce { .. }));
+        let tiles: &[u32] = if has_contract {
+            &PLANE_CONTRACT_TILE_EXTENTS
+        } else if has_reduce {
+            &PLANE_REDUCE_TILE_EXTENTS
+        } else {
+            &PLANE_PARALLEL_TILE_EXTENTS
+        };
+
         let mut settings = Vec::new();
-        for &tile in &PLANE_PARALLEL_TILE_EXTENTS {
+        for &tile in tiles {
             let region_extents = StagePreparer::default_region_extents(problem, tile);
             for &contract in choices {
                 let candidate = PlaneSettings {
@@ -73,6 +89,7 @@ impl PlaneRoutine {
                 problem,
                 formats,
                 plane_size,
+                &settings.region_extents,
                 value_alignment_ceilings,
             )?
         {

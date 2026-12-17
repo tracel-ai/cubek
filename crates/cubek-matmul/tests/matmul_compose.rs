@@ -91,6 +91,8 @@ fn matmul_2d_gemv_and_non_pow2_f32_and_f16() {
     let client = cubecl::test_device().client();
     let shapes = [
         (1usize, 37usize, 19usize),
+        (1, 128, 256),
+        (4, 128, 256),
         (13, 29, 1),
         (7, 17, 11),
         (32, 64, 48),

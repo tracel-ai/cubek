@@ -365,22 +365,39 @@ impl StagePreparer {
                 }
             )
         });
+        let is_pure_map = problem
+            .nodes
+            .iter()
+            .all(|n| matches!(n, ProblemNode::Map { .. }));
         let raw_units = grid.launch.units_per_cube();
-        let active_units = if has_element_parallel_coupled_reduce {
+        let active_units = if has_element_parallel_coupled_reduce || is_pure_map {
             let cube_box = partitioning.box_of(cubecl::tile::space::ComputeScope::Cube);
-            let out_cells: u32 = problem
+            let leaf_box = leaf_space_of(partitioning);
+            let out_work: u32 = problem
                 .outputs
                 .iter()
                 .map(|&vid| {
-                    cube_box
-                        .subspace(&problem.value(vid).dimensions)
-                        .cells()
-                        .min(u32::MAX as usize) as u32
+                    let cells = cube_box.subspace(&problem.value(vid).dimensions).cells();
+                    let work = if is_pure_map {
+                        let width = base_vector_width(
+                            hw,
+                            problem,
+                            formats,
+                            &leaf_box,
+                            problem.value(vid),
+                            vid,
+                            None,
+                        );
+                        cells.div_ceil(width.max(1))
+                    } else {
+                        cells
+                    };
+                    work.min(u32::MAX as usize) as u32
                 })
                 .max()
                 .unwrap_or(1)
                 .max(1);
-            raw_units.min(out_cells)
+            raw_units.min(out_work)
         } else {
             raw_units
         };

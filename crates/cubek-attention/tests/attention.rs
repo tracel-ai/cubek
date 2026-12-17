@@ -295,3 +295,54 @@ fn sliding_window_with_softcap_and_logsumexp() {
         "sliding_window_softcap_lse",
     );
 }
+
+#[test]
+fn prefill_mma_f16_and_simt_f32_causal_and_full() {
+    for (q_len, kv_len, elem, scoring, lse, label) in [
+        (64, 64, F16, AttentionScoring::scaled(64), false, "mma_f16_full"),
+        (64, 64, F16, AttentionScoring::causal(64, 0), true, "mma_f16_causal_lse"),
+        (50, 70, F16, AttentionScoring::causal(64, 20), false, "mma_f16_overhang_causal"),
+        (64, 64, F32, AttentionScoring::causal(64, 0), true, "simt_f32_causal_lse"),
+    ] {
+        run_case(
+            AttentionProblem {
+                batch: 1,
+                kv_heads: 2,
+                group_size: 1,
+                q_len,
+                kv_len,
+                head_dim: 64,
+                value_dim: 64,
+                elem,
+                scoring,
+                emit_logsumexp: lse,
+            },
+            label,
+        );
+    }
+}
+
+#[test]
+fn decode_kv_split_f16_and_f32() {
+    for (kv_len, elem, scoring, lse, label) in [
+        (64, F16, AttentionScoring::scaled(64), false, "decode_f16_full"),
+        (64, F16, AttentionScoring::causal(64, 63), true, "decode_f16_causal_lse"),
+        (128, F32, AttentionScoring::scaled(64), false, "decode_f32_full"),
+    ] {
+        run_case(
+            AttentionProblem {
+                batch: 1,
+                kv_heads: 2,
+                group_size: 2,
+                q_len: 1,
+                kv_len,
+                head_dim: 64,
+                value_dim: 64,
+                elem,
+                scoring,
+                emit_logsumexp: lse,
+            },
+            label,
+        );
+    }
+}

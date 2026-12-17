@@ -11,4 +11,7 @@ pub use elementary::{
     plane_online_softmax_product_microkernel, plane_reduce_microkernel,
     unit_online_softmax_product_microkernel, unit_reduce_microkernel,
 };
-pub use flash_attention::{CubeFlashAttentionMicrokernel, cube_flash_attention_microkernel};
+pub use flash_attention::{
+    AttentionFastScore, CubeFlashAttentionMicrokernel, FlashAttentionMode,
+    cube_flash_attention_microkernel,
+};

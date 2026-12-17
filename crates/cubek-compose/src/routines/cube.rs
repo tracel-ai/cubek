@@ -17,10 +17,14 @@ use crate::routines::launch_common::run_composed_partitioning;
 use crate::routines::preparer::StagePreparer;
 use crate::routines::walked::{try_prepare_cube_staged_contract, try_prepare_streamed_attention};
 
-/// Parallel leaf extents explored by `CubeRoutine` for general flat stages.
+/// Parallel leaf extents explored by `CubeRoutine` for reductions and contractions.
 const CUBE_PARALLEL_TILE_EXTENTS: [u32; 3] = [1, 4, 16];
+/// Parallel leaf extents explored by `CubeRoutine` for pure pointwise maps (preserves vector width).
+const CUBE_MAP_TILE_EXTENTS: [u32; 2] = [16, 32];
 /// Plane counts per cube explored by `CubeRoutine`.
 const CUBE_PLANE_COUNTS: [u32; 3] = [2, 4, 8];
+/// Plane counts per cube explored for attention stages (enables 16-plane KV-split decode).
+const CUBE_ATTENTION_PLANE_COUNTS: [u32; 4] = [2, 4, 8, 16];
 
 /// Scope-level Routine preparing multi-plane cube launches (`CubeBlueprint` + `cube_kernel`).
 pub struct CubeRoutine;
@@ -42,16 +46,40 @@ impl CubeRoutine {
             .nodes
             .iter()
             .any(|node| matches!(node, ProblemNode::Contract { .. }));
+        let has_reduce = problem
+            .nodes
+            .iter()
+            .any(|node| matches!(node, ProblemNode::Reduce { .. }));
+        let has_softmax = problem.nodes.iter().any(|node| {
+            matches!(
+                node,
+                ProblemNode::Reduce {
+                    algebra: cubek_std::expr::ReductionAlgebra::OnlineSoftmax
+                        | cubek_std::expr::ReductionAlgebra::OnlineSoftmaxProduct,
+                    ..
+                }
+            )
+        });
         let contract_choices: &[ContractChoice] = if has_contract {
             &[ContractChoice::Fragment, ContractChoice::Shuffle]
         } else {
             &[ContractChoice::Shuffle]
         };
+        let tiles: &[u32] = if !has_contract && !has_reduce {
+            &CUBE_MAP_TILE_EXTENTS
+        } else {
+            &CUBE_PARALLEL_TILE_EXTENTS
+        };
+        let plane_counts: &[u32] = if has_contract && has_softmax {
+            &CUBE_ATTENTION_PLANE_COUNTS
+        } else {
+            &CUBE_PLANE_COUNTS
+        };
 
         let mut settings = Vec::new();
-        for &tile in &CUBE_PARALLEL_TILE_EXTENTS {
+        for &tile in tiles {
             let region_extents = StagePreparer::default_region_extents(problem, tile);
-            for &plane_count in &CUBE_PLANE_COUNTS {
+            for &plane_count in plane_counts {
                 if plane_count.saturating_mul(plane_size) > hw.properties.hardware.max_units_per_cube
                 {
                     continue;
@@ -103,6 +131,7 @@ impl CubeRoutine {
             formats,
             settings.plane_count,
             plane_size,
+            &settings.region_extents,
             value_alignment_ceilings,
         )? {
             return Ok(PreparedLaunch {
