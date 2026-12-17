@@ -50,6 +50,7 @@ use crate::prepare::contraction::{
     find_binding, is_packed, output_element_count, total_workspace_bytes,
 };
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
+use crate::prepare::reduce::{extract_reduce, is_standalone_reduce, prepare_cube_reduce};
 use crate::prepare::row_ops::{
     extract_rms_norm, extract_swiglu, rms_norm_widest_width, rms_norm_work_space,
     swiglu_widest_width, swiglu_work_space, validate_row_sink, with_dynamic_row_dims,
@@ -113,7 +114,25 @@ impl LaunchPreparer for CubeLaunchPreparer {
                     .collect()
             }
             Pattern::RowReduction => {
-                if extract_rms_norm(stage).is_err() {
+                if is_standalone_reduce(stage) {
+                    if hw.plane_size().is_err() || extract_reduce(stage).is_err() {
+                        return Vec::new();
+                    }
+                } else if extract_rms_norm(stage).is_err() {
+                    return Vec::new();
+                }
+                [4u32, 1, 2, 8]
+                    .into_iter()
+                    .map(|planes_per_cube_count| {
+                        ScopeSettings::Cube(CubeCompositionSettings {
+                            planes_per_cube_count,
+                            ..CubeCompositionSettings::DEFAULT
+                        })
+                    })
+                    .collect()
+            }
+            Pattern::RadixSelect => {
+                if hw.plane_size().is_err() || extract_reduce(stage).is_err() {
                     return Vec::new();
                 }
                 [4u32, 1, 2, 8]
@@ -162,7 +181,11 @@ impl LaunchPreparer for CubeLaunchPreparer {
                 true => prepare_cube_shuffle(hw, stage, &cube, effective_contract),
                 false => prepare_cube_contraction(hw, stage, &cube, effective_contract),
             },
-            Pattern::RowReduction => prepare_cube_rms_norm(hw, stage, &cube, effective_contract),
+            Pattern::RowReduction => match is_standalone_reduce(stage) {
+                true => prepare_cube_reduce(hw, stage, &cube, effective_contract),
+                false => prepare_cube_rms_norm(hw, stage, &cube, effective_contract),
+            },
+            Pattern::RadixSelect => prepare_cube_reduce(hw, stage, &cube, effective_contract),
             Pattern::Pointwise => prepare_cube_swiglu(hw, stage, &cube, effective_contract),
             _ => Err(Decline::Unserved {
                 why: UNSUPPORTED_PATTERN,

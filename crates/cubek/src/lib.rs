@@ -1,3 +1,9 @@
+#[cfg(feature = "compose")]
+pub use cubek_compose as compose;
+
+#[cfg(feature = "compose")]
+pub use cubek_compose::Relayout;
+
 #[cfg(feature = "quantization")]
 pub use cubek_quant as quantization;
 

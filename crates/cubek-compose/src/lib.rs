@@ -14,6 +14,7 @@ pub mod blueprint;
 pub mod candidate;
 pub mod plan;
 pub mod problem;
+pub mod relayout;
 pub mod settings;
 
 mod compile;
@@ -25,13 +26,14 @@ pub use blueprint::CompositionBlueprint;
 pub use candidate::Candidate;
 pub use compile::{
     ContractMicrokernel, MapMicrokernel, MicrokernelComposition, MicrokernelNode, Pattern,
-    RowNormMicrokernel, StagePlan, StageProblem,
+    ReduceMicrokernel, RowNormMicrokernel, StagePlan, StageProblem,
 };
 pub use launch::{
     CubeSinkBinding, HypercubeSinkBinding, KernelOperands, KernelOperandsLaunch, LaunchOperands,
     PartitioningArg, PlaneSinkBinding, PreparedLaunch, PreparedSink, SinkBinding,
     SinkValidationInput, UnitSinkBinding, cube_composition_kernel, hypercube_composition_kernel,
-    plane_composition_kernel, unit_composition_kernel,
+    plane_composition_kernel, unit_composition_kernel, zero_arrival_counters,
 };
 pub use plan::ExecutionPlan;
+pub use relayout::{CubeRelayoutRoutineSettings, Relayout, RelayoutStrategy};
 pub use select::{CostModelCoefficients, HardwareRates};

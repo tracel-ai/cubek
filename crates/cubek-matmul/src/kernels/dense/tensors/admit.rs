@@ -111,7 +111,7 @@ impl MatmulAdmitter {
         if !contracts(tensor.shape().as_slice(), dimensions, k) {
             return Err(MATMUL_CONTRACTIONS_DISAGREE);
         }
-        Ok(tensor.make_contiguous(client))
+        Ok(cubek_compose::Relayout::make_contiguous(tensor, client))
     }
 
     pub fn admit_sink(
@@ -874,7 +874,7 @@ impl Operands {
     fn with_mergeable_rows(client: &Client, lhs: PlainTensor) -> PlainTensor {
         match Self::merges_into_rows(&lhs) {
             true => lhs,
-            false => lhs.make_contiguous(client),
+            false => cubek_compose::Relayout::make_contiguous(lhs, client),
         }
     }
 

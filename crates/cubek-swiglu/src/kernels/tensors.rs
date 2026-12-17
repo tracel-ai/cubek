@@ -8,6 +8,7 @@ use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Launcher, launch::Bound};
 use cubecl::zspace::metadata::Metadata;
+use cubek_compose::Relayout;
 use cubek_matmul::kernels::tensor::{
     ELEMENT_NOT_ON_DEVICE, EncodedRows, Placement, PlainTensor, StoredTensor, TiledRows,
 };
@@ -350,7 +351,7 @@ impl SwigluInput {
     fn new(client: &Client, hw: &Hardware, both: PlainTensor, shape: Vec<usize>) -> Self {
         let [rows, dim] = rows_and_dim(&shape);
         let read_bytes = hw.properties.io_width() as u64 / 8;
-        let both = both.make_dense_aligned(client, read_bytes);
+        let both = Relayout::make_dense_aligned(both, client, read_bytes);
         let fused = both.viewed(Metadata::new([rows, 2, dim], [2 * dim, dim, 1]));
         Self {
             client: client.clone(),

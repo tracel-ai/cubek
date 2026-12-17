@@ -25,13 +25,15 @@ use crate::prepare::contraction::{
     extract_contraction, find_binding, is_packed, output_element_count, total_workspace_bytes,
 };
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
+use crate::prepare::reduce::{extract_reduce, prepare_unit_reduce};
 use crate::settings::{ScopeSettings, UnitCompositionSettings};
 
 const DEFAULT_BLOCKS_PER_PLANE: usize = 32;
 const DEFAULT_UNIT_COUNTS: [u32; 3] = [128, 64, 256];
 
 const UNSUPPORTED_SCOPE_SETTINGS: &str = "unit launch preparer accepts only unit scope settings";
-const UNSUPPORTED_PATTERN: &str = "unit launch preparer currently serves only contraction stages";
+const UNSUPPORTED_PATTERN: &str =
+    "unit launch preparer currently serves contraction and reduction stages";
 const UNSUPPORTED_UNROLL_COUNT: &str =
     "unit composition reduction_unroll_count must be between 1 and 16";
 const ZERO_UNITS: &str = "unit composition requires at least one unit per cube";
@@ -54,7 +56,12 @@ impl UnitLaunchPreparer {
 
 impl LaunchPreparer for UnitLaunchPreparer {
     fn prepare_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<ScopeSettings> {
-        if stage.problem.pattern != Pattern::Contraction {
+        let supported = match stage.problem.pattern {
+            Pattern::Contraction => true,
+            Pattern::RowReduction | Pattern::RadixSelect => extract_reduce(stage).is_ok(),
+            _ => false,
+        };
+        if !supported {
             return Vec::new();
         }
         let max_units = hw.properties.hardware.max_units_per_cube.max(1);
@@ -90,7 +97,15 @@ impl LaunchPreparer for UnitLaunchPreparer {
             });
         };
         let effective_contract = contract.or(stage.sink_contract.as_ref());
-        prepare_unit_contraction(hw, stage, &unit, effective_contract)
+        match stage.problem.pattern {
+            Pattern::Contraction => prepare_unit_contraction(hw, stage, &unit, effective_contract),
+            Pattern::RowReduction | Pattern::RadixSelect => {
+                prepare_unit_reduce(hw, stage, &unit, effective_contract)
+            }
+            _ => Err(Decline::Unserved {
+                why: UNSUPPORTED_PATTERN,
+            }),
+        }
     }
 
     fn estimate(

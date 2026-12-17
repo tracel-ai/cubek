@@ -1,12 +1,11 @@
-use super::kernel::cube_staged_reduce_kernel;
 use crate::kernels::{
     BATCH, ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine, ReduceRoutineProblem,
 };
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
-use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
+use cubek_compose::{CompositionBlueprint, cube_composition_kernel};
 use cubek_microkernel::reduce::cube::{
     CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings,
 };
@@ -121,28 +120,34 @@ impl Routine for CubeStagedReduceRoutine {
 impl ReduceRoutine for CubeStagedReduceRoutine {
     const NAME: &'static str = "cube-staged-reduce";
 
-    type Out = TileTensorLaunch;
+    type Out = Bound;
 
-    fn out_arg(out: Bound) -> TileTensorLaunch {
-        out.arg()
+    fn out_arg(out: Bound) -> Bound {
+        out
     }
 
     fn dispatch<F: ReduceCarrierFamily, I: TileOperand>(
         problem: &ReduceRoutineProblem,
         client: &Client,
         launcher: &Launcher,
-        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, TileTensorLaunch>,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, Bound>,
         blueprint: CubeStagedReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
+        let composed = CompositionBlueprint::for_cube_staged_reduce(
+            problem.kernel(&blueprint.partitioning),
+            blueprint.microkernel,
+        );
         launch_reduce_kernel!(
-            cube_staged_reduce_kernel::<F, I>,
+            cube_composition_kernel,
+            composed,
+            I,
             problem,
             client,
             launcher,
             binding,
             blueprint,
-            grid,
+            grid
         );
         Ok(())
     }

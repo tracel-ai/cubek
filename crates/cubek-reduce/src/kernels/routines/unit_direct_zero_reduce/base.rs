@@ -1,9 +1,13 @@
-use super::kernel::unit_direct_zero_reduce_kernel;
 use crate::kernels::{
     ReduceBinder, ReduceBlueprint, ReducePlanner, ReduceRoutineProblem, ReduceStagingShape,
     ReduceTensors, TILED_OPERAND_UNSUPPORTED,
 };
-use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::prelude::ComptimeOptionArgs;
+use cubecl::tile::kind::Write;
+use cubecl::tile::launch::{
+    Buffered, Decline, DestinationLaunch, StoredTileOperand, Vectorization,
+};
+use cubek_compose::{CompositionBlueprint, KernelOperandsLaunch, unit_composition_kernel};
 use cubek_microkernel::zero::ZeroOperand;
 use cubek_microkernel::zero::unit::{UnitDirectZeroMicrokernel, UnitDirectZeroMicrokernelSettings};
 use cubek_std::Hardware;
@@ -137,19 +141,29 @@ impl UnitDirectZeroReduceRoutine {
         grid: Grid,
     ) -> Result<(), Decline> {
         let (launcher, out) = ReduceBinder::bind_out(tensors, &blueprint, &grid)?;
+        let problem = tensors.problem();
+        let out_elem = problem.elements.out;
+        let composed = CompositionBlueprint::for_unit_zero(
+            problem.kernel(&blueprint.partitioning),
+            blueprint.microkernel,
+        );
         // SAFETY: the output is bound through the launcher, which masks the writes of a tile the
         // problem's edge cuts short, and the kernel indexes no buffer but through its tile; it
         // holds no shared memory.
         unsafe {
-            unit_direct_zero_reduce_kernel::launch_unchecked(
+            unit_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
-                out.arg(),
+                1,
+                KernelOperandsLaunch::empty(),
+                ComptimeOptionArgs::None,
+                Buffered::arg((out, Write::Replace)),
+                ComptimeOptionArgs::None,
                 launcher.partitioning_arg(),
-                blueprint.microkernel,
-                tensors.problem().elements.out,
-            )
+                composed,
+                [out_elem, out_elem, out_elem, out_elem],
+            );
         }
         Ok(())
     }

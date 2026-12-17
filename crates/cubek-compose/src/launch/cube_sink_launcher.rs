@@ -3,8 +3,9 @@
 
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
+use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Decline, DestinationLaunch, TmaStored, Unbound};
+use cubecl::tile::launch::{Decline, DestinationLaunch, StoredTileOperand, TmaStored, Unbound};
 use cubek_std::Hardware;
 use cubek_std::routine::Grid;
 use cubek_std::scope::Scope;
@@ -181,13 +182,15 @@ fn launch_cube_kernel<O: DestinationLaunch>(
     // and writes) or a TMA descriptor (zero-filling reads and clipping stores); `grid` and
     // `blueprint` were validated against the target device's limits and shared-memory budget.
     unsafe {
-        cube_composition_kernel::launch_unchecked::<O>(
+        cube_composition_kernel::launch_unchecked::<O, StoredTileOperand>(
             client,
             grid.launch.cube_count.clone(),
             grid.launch.cube_dim,
             output_width_count,
             operands,
+            ComptimeOptionArgs::None,
             O::arg(out),
+            ComptimeOptionArgs::None,
             partitioning,
             blueprint,
             elements,

@@ -7,15 +7,22 @@ use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
+use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
+use cubek_microkernel::reduce::hypercube::{
+    HypercubeAtomicReduceMicrokernel, HypercubeLastArrivalReduceMicrokernel,
+};
+use cubek_microkernel::reduce::plane::PlaneShuffleReduceMicrokernel;
+use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
 use cubek_microkernel::rms_norm::cube::{CubeGroupsRmsNormMicrokernel, CubeRmsNormMicrokernel};
 use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
 use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
+use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 use cubek_std::scope::Scope;
 
 use crate::compile::{
     ContractMicrokernel, MapMicrokernel, MicrokernelComposition, MicrokernelNode,
-    RowNormMicrokernel,
+    ReduceMicrokernel, RowNormMicrokernel,
 };
 
 /// Compile-time decisions crossed into a composition kernel launch.
@@ -205,6 +212,170 @@ impl CompositionBlueprint {
             1,
             1,
         )
+    }
+
+    /// Constructs a cube-scope blueprint executing a single storage relayout copy.
+    pub fn for_cube_relayout(partitioning: Partitioning) -> Self {
+        Self::single_node(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::Map(MapMicrokernel::CubeRelayout),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a unit-scope blueprint executing a single zero-fill microkernel.
+    pub fn for_unit_zero(
+        partitioning: Partitioning,
+        microkernel: UnitDirectZeroMicrokernel,
+    ) -> Self {
+        Self::single_node(
+            Scope::Unit,
+            partitioning,
+            MicrokernelNode::Map(MapMicrokernel::UnitZero(microkernel)),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a unit-scope blueprint executing a single direct reduction microkernel.
+    pub fn for_unit_reduce(
+        partitioning: Partitioning,
+        microkernel: UnitDirectReduceMicrokernel,
+    ) -> Self {
+        Self::single_node(
+            Scope::Unit,
+            partitioning,
+            MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(microkernel)),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a plane-scope blueprint executing a single shuffle reduction microkernel.
+    pub fn for_plane_shuffle_reduce(
+        partitioning: Partitioning,
+        microkernel: PlaneShuffleReduceMicrokernel,
+    ) -> Self {
+        Self::single_node(
+            Scope::Plane,
+            partitioning,
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneShuffle(microkernel)),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a cube-scope blueprint executing a single staged reduction microkernel.
+    pub fn for_cube_staged_reduce(
+        partitioning: Partitioning,
+        microkernel: CubeStagedReduceMicrokernel,
+    ) -> Self {
+        Self::single_node(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeStaged(microkernel)),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a hypercube-scope blueprint executing a single last-arrival split reduction.
+    pub fn for_hypercube_last_arrival_reduce(
+        partitioning: Partitioning,
+        microkernel: HypercubeLastArrivalReduceMicrokernel,
+    ) -> Self {
+        Self::single_node(
+            Scope::Hypercube,
+            partitioning,
+            MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(microkernel)),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a hypercube-scope blueprint executing a single atomic split reduction.
+    pub fn for_hypercube_atomic_reduce(
+        partitioning: Partitioning,
+        microkernel: HypercubeAtomicReduceMicrokernel,
+    ) -> Self {
+        Self::single_node(
+            Scope::Hypercube,
+            partitioning,
+            MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeAtomic(microkernel)),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Returns whether the node at `index` is a cube-scope storage relayout copy.
+    pub fn is_cube_relayout_at(&self, index: usize) -> bool {
+        matches!(
+            self.composition.nodes.get(index),
+            Some(MicrokernelNode::Map(MapMicrokernel::CubeRelayout))
+        )
+    }
+
+    /// Returns the resolved unit zero-fill node at `index`, if present.
+    pub fn unit_zero_at(&self, index: usize) -> Option<UnitDirectZeroMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Map(MapMicrokernel::UnitZero(mk))) => Some(*mk),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved unit direct-reduction node at `index`, if present.
+    pub fn unit_reduce_at(&self, index: usize) -> Option<UnitDirectReduceMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(mk))) => Some(*mk),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved plane shuffle-reduction node at `index`, if present.
+    pub fn plane_shuffle_reduce_at(&self, index: usize) -> Option<PlaneShuffleReduceMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneShuffle(mk))) => Some(*mk),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved cube staged-reduction node at `index`, if present.
+    pub fn cube_staged_reduce_at(&self, index: usize) -> Option<CubeStagedReduceMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeStaged(mk))) => Some(*mk),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved hypercube last-arrival reduction node at `index`, if present.
+    pub fn hypercube_last_arrival_reduce_at(
+        &self,
+        index: usize,
+    ) -> Option<HypercubeLastArrivalReduceMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(mk))) => Some(*mk),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved hypercube atomic reduction node at `index`, if present.
+    pub fn hypercube_atomic_reduce_at(
+        &self,
+        index: usize,
+    ) -> Option<HypercubeAtomicReduceMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeAtomic(mk))) => Some(*mk),
+            _ => None,
+        }
     }
 
     /// Returns the resolved plane RMS-norm node at `index`, if present.

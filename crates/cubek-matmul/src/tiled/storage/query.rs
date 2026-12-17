@@ -9,6 +9,7 @@ use cubecl::{
     tile::{Space, kind::Field, layout::Stagger},
     zspace::metadata::Metadata,
 };
+use cubek_compose::{Relayout, RelayoutStrategy};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::plane::{PlaneFragmentDecoding, PlaneFragmentMatmulMicrokernel};
 use cubek_std::{
@@ -18,10 +19,7 @@ use cubek_std::{
         tile_order::{TileOrder, TileWords},
     },
     matmul_dimensions::K,
-    storage::{
-        Dimension, Relayout, RelayoutStrategy, StorageLevels, StoragePartitioning, StoredLayout,
-        StoredValues,
-    },
+    storage::{Dimension, StorageLevels, StoragePartitioning, StoredLayout, StoredValues},
     value_element,
 };
 

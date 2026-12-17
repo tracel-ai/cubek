@@ -62,7 +62,9 @@ pub use operation::Matmul;
 pub use strategy::{MatmulStrategy, Strategy};
 
 #[cfg(feature = "tiled")]
-pub use cubek_std::storage::{Relayout, RelayoutStrategy, StoredLayout};
+pub use cubek_compose::{Relayout, RelayoutStrategy};
+#[cfg(feature = "tiled")]
+pub use cubek_std::storage::StoredLayout;
 #[cfg(feature = "tiled")]
 pub use kernels::tensor::{
     EncodedRows, Placement, PlainTensor, StoredRead, StoredTensor, StoredTiles, TiledRows,

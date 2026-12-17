@@ -16,6 +16,7 @@ mod unit_direct_zero_reduce;
 pub use cube_staged_reduce::*;
 pub use hypercube_atomic_reduce::*;
 pub use hypercube_last_arrival_reduce::*;
+pub use macros::compose_elements;
 pub use plane_shuffle_reduce::*;
 pub use reduce_routine::*;
 pub use unit_direct_reduce::*;
