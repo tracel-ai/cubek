@@ -583,7 +583,7 @@ impl StoredTensor {
         self.tensors().map(PlainTensor::meta)
     }
 
-    /// Logical element type of this operand as stated in a [`MatmulRoutineProblem`] and
+    /// Logical element type of this operand as stated in a [`MatmulRoutineProblem`](crate::kernels::MatmulRoutineProblem) and
     /// [`MatmulKey`](crate::kernels::MatmulKey): the stored value element for float and 8-bit
     /// scaled operands, or [`MatmulRoutineProblem::PACKED`](crate::kernels::MatmulRoutineProblem::PACKED)
     /// for packed word operands.
