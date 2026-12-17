@@ -2,20 +2,30 @@
 
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
+use cubecl::prelude::BufferArg;
+use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::{Decline, DestinationLaunch};
 use cubek_std::routine::Grid;
+use cubek_std::scope::Scope;
 use cubek_std::sink::SinkOutputShape;
 use cubek_std::tensor::PlainTensor;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::cube_sink_launcher::CubeSinkLauncher;
+use crate::launch::hypercube_sink_launcher::HypercubeSinkLauncher;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
+use crate::launch::plane_sink_launcher::PlaneSinkLauncher;
+use crate::launch::unit_sink_launcher::UnitSinkLauncher;
 use crate::prepare::PreparedStage;
 
 const WORKSPACE_TOO_SMALL: &str =
     "caller-supplied workspace buffer holds fewer bytes than PreparedLaunch::workspace_bytes";
 const ZERO_OUTPUT_WIDTH: &str = "prepared launch output vector width is at least one element";
 const EMPTY_COMPOSITION: &str = "prepared launch blueprint contains at least one microkernel node";
+const HYPERCUBE_NEEDS_MERGE_ARGS: &str =
+    "hypercube prepared launch requires execute_hypercube with bound scratch slots and arrivals";
+const UNSUPPORTED_EXECUTE_SCOPE: &str =
+    "prepared launch scope is not served by a composition kernel";
 
 /// Runtime operand payload supplied to [`PreparedLaunch::execute`].
 pub struct LaunchOperands {
@@ -106,12 +116,93 @@ impl PreparedLaunch {
             operands.output_width_count,
             self.blueprint.composition.nodes.is_empty(),
         )?;
-        CubeSinkLauncher::launch_direct::<O>(
+        match self.blueprint.composition.scope {
+            Scope::Unit => UnitSinkLauncher::launch_direct::<O>(
+                client,
+                &self.grid,
+                operands.output_width_count,
+                operands.operands,
+                out,
+                operands.partitioning,
+                self.blueprint.clone(),
+                operands.elements,
+            ),
+            Scope::Plane => PlaneSinkLauncher::launch_direct::<O>(
+                client,
+                &self.grid,
+                operands.output_width_count,
+                operands.operands,
+                out,
+                operands.partitioning,
+                self.blueprint.clone(),
+                operands.elements,
+            ),
+            Scope::Cube => CubeSinkLauncher::launch_direct::<O>(
+                client,
+                &self.grid,
+                operands.output_width_count,
+                operands.operands,
+                out,
+                operands.partitioning,
+                self.blueprint.clone(),
+                operands.elements,
+            ),
+            Scope::Hypercube => {
+                return Err(Decline::Broken {
+                    condition: HYPERCUBE_NEEDS_MERGE_ARGS,
+                    cause: None,
+                });
+            }
+            _ => {
+                return Err(Decline::Broken {
+                    condition: UNSUPPORTED_EXECUTE_SCOPE,
+                    cause: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates launch preconditions and dispatches a hypercube-scope composition kernel with
+    /// bound scratch `slots` and zeroed `arrivals` into `out` on `client`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Broken`] before launching when preconditions fail or the blueprint's
+    /// scope is not [`Scope::Hypercube`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards runtime operand bundle, destination, scratch slots, and arrival buffer"
+    )]
+    pub fn execute_hypercube<O: DestinationLaunch>(
+        &self,
+        client: &Client,
+        operands: LaunchOperands,
+        out: O::Operand,
+        slots: TileTensorLaunch,
+        arrivals: BufferArg,
+        workspace: Option<&PlainTensor>,
+    ) -> Result<(), Decline> {
+        check_execute_preconditions(
+            self.workspace_bytes,
+            workspace,
+            operands.output_width_count,
+            self.blueprint.composition.nodes.is_empty(),
+        )?;
+        if self.blueprint.composition.scope != Scope::Hypercube {
+            return Err(Decline::Broken {
+                condition: UNSUPPORTED_EXECUTE_SCOPE,
+                cause: None,
+            });
+        }
+        HypercubeSinkLauncher::launch_direct::<O>(
             client,
             &self.grid,
             operands.output_width_count,
             operands.operands,
             out,
+            slots,
+            arrivals,
             operands.partitioning,
             self.blueprint.clone(),
             operands.elements,

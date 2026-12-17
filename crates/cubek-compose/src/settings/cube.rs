@@ -29,6 +29,9 @@ pub struct CubeCompositionSettings {
     pub store: CubeStagedStore,
     /// Dispatch order of cubes across the output grid.
     pub cube_order: CubeOrder,
+    /// When `true`, lowers a whole-row contraction to [`CubeShuffleMatmulMicrokernel`] instead of
+    /// [`CubeStagedMatmulMicrokernel`].
+    pub use_shuffle: bool,
 }
 
 impl CubeCompositionSettings {
@@ -45,6 +48,7 @@ impl CubeCompositionSettings {
         holder: ComputeScope::Plane,
         store: CubeStagedStore::Fragments,
         cube_order: CubeOrder::RowMajor,
+        use_shuffle: false,
     };
 }
 

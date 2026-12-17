@@ -27,8 +27,10 @@ pub use compile::{
     ContractMicrokernel, MicrokernelComposition, MicrokernelNode, Pattern, StagePlan, StageProblem,
 };
 pub use launch::{
-    CubeSinkBinding, KernelOperands, KernelOperandsLaunch, LaunchOperands, PartitioningArg,
-    PreparedLaunch, PreparedSink, SinkValidationInput, cube_composition_kernel,
+    CubeSinkBinding, HypercubeSinkBinding, KernelOperands, KernelOperandsLaunch, LaunchOperands,
+    PartitioningArg, PlaneSinkBinding, PreparedLaunch, PreparedSink, SinkBinding,
+    SinkValidationInput, UnitSinkBinding, cube_composition_kernel, hypercube_composition_kernel,
+    plane_composition_kernel, unit_composition_kernel,
 };
 pub use plan::ExecutionPlan;
 pub use select::{CostModelCoefficients, HardwareRates};

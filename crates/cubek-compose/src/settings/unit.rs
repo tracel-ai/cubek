@@ -8,3 +8,17 @@ pub struct UnitCompositionSettings {
     /// Loop unroll factor along the reduction dimension.
     pub reduction_unroll_count: u8,
 }
+
+impl UnitCompositionSettings {
+    /// Baseline unit-scope configuration with 128 units per cube and unit unroll.
+    pub const DEFAULT: Self = Self {
+        units_per_cube_count: 128,
+        reduction_unroll_count: 1,
+    };
+}
+
+impl Default for UnitCompositionSettings {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}

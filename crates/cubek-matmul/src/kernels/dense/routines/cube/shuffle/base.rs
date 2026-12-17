@@ -1,4 +1,4 @@
-use super::{LoadingSchedule, cube_shuffle_matmul_kernel};
+use super::LoadingSchedule;
 use crate::kernels::{
     MatmulBinding, MatmulBlueprint, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors, MatmulView,
@@ -7,6 +7,8 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::{Launcher, TileTensorLaunch};
+use cubek_compose::{CompositionBlueprint, KernelOperandsLaunch, cube_composition_kernel};
+use cubek_microkernel::matmul::MatmulBlocks;
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
@@ -422,25 +424,35 @@ impl MatmulRoutine<CubeShuffleMatmulMicrokernel> for CubeShuffleMatmulRoutine {
     ) {
         let microkernel = blueprint.microkernel;
         let item = tensors.work_item();
-        let [sum, _, _, out] = item.kernel_elements();
+        let elements = item.kernel_elements();
         let persistent = blueprint.partitioning.shares_boxes();
+        let compiled = item
+            .blocks
+            .as_ref()
+            .map(MatmulBlocks::scaled_dimensions)
+            .unwrap_or_default();
+        let composed = CompositionBlueprint::for_cube_shuffle(
+            blueprint.partitioning.kernel_compiling(&compiled),
+            microkernel.resolved(),
+            microkernel.reads(&item),
+            persistent,
+            1,
+        );
+        let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles; its shared memory is the accumulator the tile DSL sizes to the cube's run.
         unsafe {
-            cube_shuffle_matmul_kernel::launch_unchecked::<O>(
+            cube_composition_kernel::launch_unchecked::<O>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.widths.out,
-                binding.lhs,
-                binding.rhs,
+                operands,
                 O::arg(binding.out),
                 binding.launcher.partitioning_arg(),
-                microkernel.resolved(),
-                microkernel.reads(&item),
-                persistent,
-                [sum, out],
+                composed,
+                elements,
             );
         }
     }

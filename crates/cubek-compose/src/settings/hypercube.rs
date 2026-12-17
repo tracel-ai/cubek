@@ -14,3 +14,18 @@ pub struct HypercubeCompositionSettings {
     /// Per-cube settings governing each cooperating cube.
     pub cube: CubeCompositionSettings,
 }
+
+impl HypercubeCompositionSettings {
+    /// Baseline hypercube-scope configuration with four cubes per worker and default cube settings.
+    pub const DEFAULT: Self = Self {
+        split_count: 4,
+        cube_order: CubeOrder::RowMajor,
+        cube: CubeCompositionSettings::DEFAULT,
+    };
+}
+
+impl Default for HypercubeCompositionSettings {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}

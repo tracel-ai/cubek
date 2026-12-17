@@ -1,4 +1,3 @@
-use super::kernel::unit_whole_k_matmul_kernel;
 use crate::kernels::{
     MatmulBinding, MatmulBlueprint, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors, MatmulView,
@@ -7,6 +6,7 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{Launcher, TileTensorLaunch};
+use cubek_compose::{CompositionBlueprint, KernelOperandsLaunch, unit_composition_kernel};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::unit::{
     UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
@@ -275,22 +275,27 @@ impl MatmulRoutine<UnitRegistersMatmulMicrokernel> for UnitWholeKMatmulRoutine {
         blueprint: UnitWholeKMatmulRoutineBlueprint,
         grid: Grid,
     ) {
-        let [sum, _, _, out] = tensors.work_item().kernel_elements();
+        let elements = tensors.work_item().kernel_elements();
+        let composed = CompositionBlueprint::for_unit_whole_k(
+            blueprint.partitioning.kernel(),
+            blueprint.microkernel,
+            1,
+        );
+        let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles; it holds no shared memory.
         unsafe {
-            unit_whole_k_matmul_kernel::launch_unchecked::<O>(
+            unit_composition_kernel::launch_unchecked::<O>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.widths.out,
-                binding.lhs,
-                binding.rhs,
+                operands,
                 O::arg(binding.out),
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                [sum, out],
+                composed,
+                elements,
             );
         }
     }
