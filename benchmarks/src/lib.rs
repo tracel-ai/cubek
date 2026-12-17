@@ -13,9 +13,11 @@ pub use cubek_matmul::multi_level::eval::quantized_matmul;
 pub use cubek_pool::eval::benchmarks as pool;
 pub use cubek_random::eval::benchmarks as random;
 pub use cubek_reduce::eval::benchmarks as reduce;
+pub use cubek_rms_norm::eval::benchmarks as rms_norm;
 pub use cubek_std::eval::benchmarks::contiguous;
 pub use cubek_std::eval::benchmarks::memcpy_async;
 pub use cubek_std::eval::benchmarks::unary;
+pub use cubek_swiglu::eval::benchmarks as swiglu;
 
 pub use cubek_test_utils::{
     BenchmarkCategory, CatalogEntry, Category, Correctness, HostData, ItemDescriptor, ResourceKind,
@@ -40,6 +42,8 @@ pub fn all() -> &'static [&'static dyn BenchmarkCategory] {
         &crate::quantized_matmul::Category,
         &crate::random::Category,
         &crate::reduce::ReduceCategory,
+        &crate::rms_norm::Category,
+        &crate::swiglu::Category,
         &crate::unary::Category,
     ]
 }
