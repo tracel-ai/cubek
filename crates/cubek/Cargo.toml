@@ -59,7 +59,7 @@ attention = ["cubek-attention"]
 # Attention's backward pass, for training: its own crate, off unless a caller asks for it.
 attention-backward = ["cubek-attention-backward"]
 interpolate = ["cubek-interpolate"]
-pool = ["cubek-pool"]
+pool = ["cubek-pool", "compose"]
 convolution = ["cubek-convolution"]
 compose = ["cubek-compose", "stdlib"]
 matmul = ["cubek-matmul", "stdlib"]

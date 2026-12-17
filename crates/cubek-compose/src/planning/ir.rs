@@ -1,6 +1,7 @@
 //! Closed compile-time microkernel composition IR ([`RowNormMicrokernel`],
 //! [`ReduceMicrokernel`], [`MapMicrokernel`], [`MicrokernelNode`], [`MicrokernelComposition`]).
 
+use cubek_microkernel::pool::cube::CubeMaxPoolMicrokernel;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
 use cubek_microkernel::reduce::hypercube::{
     HypercubeAtomicReduceMicrokernel, HypercubeLastArrivalReduceMicrokernel,
@@ -54,6 +55,8 @@ pub enum ReduceMicrokernel {
     HypercubeLastArrival(HypercubeLastArrivalReduceMicrokernel),
     /// Hypercube-scope split sum reduction accumulated directly into the output via atomics.
     HypercubeAtomic(HypercubeAtomicReduceMicrokernel),
+    /// Cube-scope 2-D windowed max pooling reduction across gathered window taps.
+    CubeMaxPool(CubeMaxPoolMicrokernel),
 }
 
 /// Resolved pointwise map microkernel selected during launch preparation.
