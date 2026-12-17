@@ -158,7 +158,9 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     /// Then what the product leaves out, off the default: two and four cubes on a box; one and
     /// eight keys in flight; four units on a key at one to eight keys in flight, and eight at one
     /// and eight, crossed because both size the step and the registers; and thirty-two units on a
-    /// key. A step spans one key a team to thirty-two a plane.
+    /// key — one entry on wide-register devices, or crossed with cube splits, planes along keys
+    /// and keys in flight on tight-register (`<= 128`) devices so wide heads avoid spilling. A
+    /// step spans one key a team to thirty-two a plane.
     ///
     /// Nothing where the device cannot merge this way, where every one of them declines.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
@@ -208,10 +210,48 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
                 ..lead_plane
             }));
         }
-        settings.push(with_plane(PlaneShuffleAttentionMicrokernelSettings {
-            units_per_key: count(32),
-            ..lead_plane
-        }));
+        // Full-plane teams (`units_per_key = 32`) halve per-unit register pressure at wide head
+        // dims (`head_dim = 256`) so `<= 128`-register units avoid spilling to memory; crossed
+        // with cube splits, multi-plane cubes and keys in flight on tight-register hardware, and
+        // kept as a single entry on wide-register hardware.
+        const COMPACT_UNIT_REGISTER_COUNT: usize = 128;
+        if hw
+            .properties
+            .hardware
+            .unit_register_count()
+            .is_some_and(|count| count <= COMPACT_UNIT_REGISTER_COUNT)
+        {
+            for cubes in [4, 8, 16, 32] {
+                for planes in [1, 2, 4] {
+                    for keys_in_flight in [1, 2, 4] {
+                        // Four planes with one key in flight adds sync/merge overhead without
+                        // pipelining reads; `planes = 4` is covered at `keys_in_flight = 2, 4`.
+                        if planes == 4 && keys_in_flight == 1 {
+                            continue;
+                        }
+                        settings.push(Self::Settings {
+                            microkernel: HypercubeUnstagedAttentionMicrokernelSettings {
+                                cube: CubeUnstagedAttentionMicrokernelSettings {
+                                    plane: PlaneShuffleAttentionMicrokernelSettings {
+                                        units_per_key: count(32),
+                                        keys_in_flight: count(keys_in_flight),
+                                        ..lead_plane
+                                    },
+                                    planes_along_keys: count(planes),
+                                    ..lead.microkernel.cube
+                                },
+                            },
+                            cubes_along_keys: count(cubes),
+                        });
+                    }
+                }
+            }
+        } else {
+            settings.push(with_plane(PlaneShuffleAttentionMicrokernelSettings {
+                units_per_key: count(32),
+                ..lead_plane
+            }));
+        }
         settings
     }
 
