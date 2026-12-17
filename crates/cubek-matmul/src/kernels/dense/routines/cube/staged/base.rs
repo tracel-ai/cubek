@@ -12,7 +12,7 @@ use crate::kernels::{
     MatmulTensors, MatmulView,
 };
 use cubecl::cmma::MatrixLayout;
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, UIntKind};
 use cubecl::tile::launch::{
     CopyEngine, Decline, DestinationLaunch, MemoryKind, MoveDestination, MoveFill, MoveSource,
     TensorMapFacts, TmaStored, VectorRequirement, Vectorization,
@@ -838,10 +838,15 @@ pub(crate) fn widths_in_blocks(
         .expect("a product over a block-split space has blocks");
     let contracted = microkernel.contracted(item);
     let width = |operand: MatmulOperand| match microkernel.reads().get(operand).staged() {
-        Some(_) => decoded_width(
-            microkernel.plane().leaf_extent(MatmulDim::K),
+        Some(_) => decoded_load_width(
+            hw,
+            problem,
+            microkernel,
+            partitioning,
             storage,
+            operand,
             contracted.elements.get(operand),
+            block,
         ),
         None => {
             let widest = hw.load_values(contracted.elements.get(operand)).min(block);
@@ -960,10 +965,10 @@ fn float_width_in_blocks(
     vectorization.width(operand, |_| widest)
 }
 
-/// The width a packed input the fill decodes binds at: `step`, one instruction step of `K`, a
-/// line of the stage it decodes into, so every unit of the cube decodes one; at most a chunk
-/// of the stage's rows where `storage` swizzles them. A swizzled stage is read a chunk a unit,
-/// and a line of `decoded` values wider than one would be read back value by value.
+/// The width of one stage line a packed input decoded into a stage lands as: `step`, one
+/// instruction step of `K`, narrowed to one chunk of the stage's rows where `storage` swizzles
+/// them. A swizzled stage is read a chunk a unit, and a line of `decoded` values wider than one
+/// would be read back value by value.
 fn decoded_width(step: usize, storage: &StageStorage, decoded: ElemType) -> usize {
     match storage {
         StageStorage::Tiled {
@@ -974,6 +979,66 @@ fn decoded_width(step: usize, storage: &StageStorage, decoded: ElemType) -> usiz
             step
         }
     }
+}
+
+/// The global load width a packed input decoded into a stage binds at: at least one stage line
+/// ([`decoded_width`]), widened up to a full scale block (`block`) and the device's widest word
+/// load so a single coalesced load and one scale decode feed multiple destination lines where the
+/// stage holds enough loads to keep every filling unit busy.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "load width balances hardware word width, scale block, alignment, stage lines and units"
+)]
+fn decoded_load_width(
+    hw: &Hardware,
+    problem: &MatmulRoutineProblem,
+    microkernel: &CubeStagedMatmulMicrokernel,
+    partitioning: &MatmulPartitioning,
+    storage: &StageStorage,
+    operand: MatmulOperand,
+    decoded: ElemType,
+    block: usize,
+) -> usize {
+    let line = decoded_width(
+        microkernel.plane().leaf_extent(MatmulDim::K),
+        storage,
+        decoded,
+    );
+    let Some(packing) = problem.inputs.get(operand).packing() else {
+        return line;
+    };
+    let num_quants = packing.scheme.num_quants();
+    let hw_max = hw.load_values(ElemType::UInt(UIntKind::U32)) * num_quants;
+    let mut widest = block.min(hw_max);
+    if packing.operand.tile_order().is_some() {
+        widest = widest.min(packing.operand.read_values());
+    } else {
+        let start_bytes = problem.start_bytes.get(operand);
+        while widest > line && !start_bytes.is_multiple_of((widest / num_quants) as u64 * 4) {
+            widest /= 2;
+        }
+    }
+    if widest <= line {
+        return line;
+    }
+    let stage = partitioning.stage();
+    let orders = microkernel.plane().statement().orders;
+    let stage_cells =
+        stage.operand_space(operand, orders).cells() * stage.blocks() * stage.roles_of(operand);
+    let planes = microkernel.planes().count();
+    let units = planes * hw.plane_size().unwrap_or(1) as usize;
+    let mut width = widest;
+    while width > line {
+        let valid = width.is_multiple_of(line)
+            && block.is_multiple_of(width)
+            && stage_cells.is_multiple_of(width)
+            && stage_cells / width >= units;
+        if valid {
+            return width;
+        }
+        width /= 2;
+    }
+    line
 }
 
 #[cfg(test)]
