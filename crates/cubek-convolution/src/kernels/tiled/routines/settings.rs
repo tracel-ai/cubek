@@ -50,6 +50,9 @@ pub struct CubeStagedConvSettings {
     pub vectors: CubeStagedConvVectors,
     /// Whether the batch and the output positions run flattened into one dimension.
     pub flatten: ConvFlatten,
+    /// The most pieces a weight gradient's contraction is split into, each taking cubes of its
+    /// own and summed afterwards; one leaves it whole.
+    pub split_count: NonZeroUsize,
 }
 
 impl CubeStagedConvSettings {
@@ -77,6 +80,7 @@ impl CubeStagedConvSettings {
             stage_steps: Self::STAGE_STEPS,
             vectors: CubeStagedConvVectors::Widest,
             flatten: ConvFlatten::Unflattened,
+            split_count: NonZeroUsize::MIN,
         }
     }
 
@@ -98,6 +102,20 @@ impl CubeStagedConvSettings {
     /// On a count of zero, against the assumption.
     pub const fn across(mut self, planes: usize) -> Self {
         self.across = NonZeroUsize::new(planes).expect("a cube holds a plane across");
+        self
+    }
+
+    /// These settings splitting a weight gradient's contraction into at most `pieces`.
+    ///
+    /// # Assumptions
+    ///
+    /// `pieces` is at least 1.
+    ///
+    /// # Panics
+    ///
+    /// On a count of zero, against the assumption.
+    pub const fn split(mut self, pieces: usize) -> Self {
+        self.split_count = NonZeroUsize::new(pieces).expect("a contraction has a piece");
         self
     }
 
@@ -188,6 +206,10 @@ impl core::fmt::Display for CubeStagedConvSettings {
             StageLayout::PaddedRows => write!(f, "_PADROWS")?,
             StageLayout::Blocks => write!(f, "_BLOCKS")?,
             StageLayout::PaddedBlocks => write!(f, "_PADBLOCKS")?,
+        }
+        match self.split_count.get() {
+            1 => {}
+            splits => write!(f, "_SPLIT{splits}")?,
         }
         match self.flatten {
             ConvFlatten::Unflattened => Ok(()),

@@ -147,6 +147,11 @@ impl ConvTensors {
 }
 
 impl ConvTensors {
+    /// The element the output is stored in.
+    pub(crate) fn out_element(&self) -> ElemType {
+        self.dtypes.acc_global
+    }
+
     /// These tensors as the buffers they bind.
     pub(crate) fn into_operands(self) -> ConvOperands {
         self.operands

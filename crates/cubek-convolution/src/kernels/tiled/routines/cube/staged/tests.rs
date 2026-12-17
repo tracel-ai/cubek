@@ -216,7 +216,7 @@ fn a_data_backward_step_across_taps_is_served_by_either_instruction() {
 
 /// `problem` with its output positions flattened as `settings` run it, as a launch flattens it.
 fn flattened(problem: &ConvProblem, settings: &CubeStagedConvSettings) -> ConvProblem {
-    CubeStagedConvRoutine::flatten_problem(problem.clone(), settings)
+    CubeStagedConvRoutine::arrange_problem(problem.clone(), settings)
 }
 
 /// The catalog problems as the launch states them.

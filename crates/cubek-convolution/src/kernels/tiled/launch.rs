@@ -1,4 +1,8 @@
-use super::{ConvFlatten, ConvLaunch, ConvPartitioning, ConvPlacement, ConvProblem, ConvTensors};
+use super::{
+    ConvFlatten, ConvLaunch, ConvPartitioning, ConvPlacement, ConvProblem, ConvReduction,
+    ConvTensors,
+};
+use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 use cubek_std::routine::{Grid, Routine};
@@ -24,15 +28,33 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
         ConvFlatten::Unflattened
     }
 
-    /// `problem` with its batch and output positions flattened as `settings` say.
-    fn flatten_problem(problem: ConvProblem, settings: &Self::Settings) -> ConvProblem {
-        problem.with_flatten(Self::flatten(settings))
+    /// The most pieces `settings` split a weight gradient's contraction into.
+    fn splits(_settings: &Self::Settings) -> NonZeroUsize {
+        NonZeroUsize::MIN
+    }
+
+    /// `problem` arranged as `settings` say: flattened, or split.
+    fn arrange_problem(problem: ConvProblem, settings: &Self::Settings) -> ConvProblem {
+        problem
+            .with_flatten(Self::flatten(settings))
+            .with_split(Self::splits(settings))
     }
 
     fn placement(blueprint: &Self::Blueprint) -> &ConvPlacement;
 
     /// Launch the kernel `launch`'s blueprint compiles over its binding.
     fn dispatch(launch: ConvLaunch<Self::Blueprint>);
+
+    /// [`Self::dispatch`], then the sum of the partials where the contraction is split.
+    ///
+    /// # Errors
+    ///
+    /// A [`Decline::Broken`], where the sum breaks what it prepared.
+    fn run(mut launch: ConvLaunch<Self::Blueprint>) -> Result<(), Decline> {
+        let reduction = launch.take_reduction();
+        Self::dispatch(launch);
+        reduction.map_or(Ok(()), ConvReduction::launch)
+    }
 
     /// The convolution `tensors` state, prepared for `hw` at `settings` and bound, nothing launched.
     ///
@@ -44,7 +66,7 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
         tensors: ConvTensors,
         settings: &Self::Settings,
     ) -> Result<ConvLaunch<Self::Blueprint>, Decline> {
-        let problem = Self::flatten_problem(tensors.problem(), settings);
+        let problem = Self::arrange_problem(tensors.problem(), settings);
         let (blueprint, grid) = Self::prepare(hw, &problem, settings)?;
         Self::bind_prepared(&problem, tensors, (blueprint, &grid))
     }
@@ -82,7 +104,16 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
         tensors: ConvTensors,
         (blueprint, grid): (Self::Blueprint, &Grid),
     ) -> Result<ConvLaunch<Self::Blueprint>, Decline> {
-        let operands = tensors.into_operands();
+        let element = tensors.out_element();
+        let mut operands = tensors.into_operands();
+        let (out, reduction) = match problem.split {
+            Some(split) => {
+                ConvReduction::new(&operands.client, operands.out, split.piece_count, element)
+                    .map(|(partials, sum)| (partials, Some(sum)))?
+            }
+            None => (operands.out, None),
+        };
+        operands.out = out;
         let placement = Self::placement(&blueprint);
         let partitioning = &placement.partitioning;
         let roles = problem.roles();
@@ -90,6 +121,7 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
             (partitioning.kernel(&roles), partitioning.space().clone())
         })?;
         ConvLaunch::bind::<Self>(launcher, operands, problem, blueprint)
+            .map(|launch| launch.reduced_by(reduction))
     }
 
     /// The convolution `tensors` state, prepared for `hw` at `settings` and launched on their
@@ -103,7 +135,7 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
         tensors: ConvTensors,
         settings: &Self::Settings,
     ) -> Result<(), Decline> {
-        Self::prepare_launch(hw, tensors, settings).map(Self::dispatch)
+        Self::prepare_launch(hw, tensors, settings).and_then(Self::run)
     }
 
     /// The convolution `tensors` state, launched at the first of the routine's own settings that
@@ -113,6 +145,6 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
     ///
     /// Why the last setting declines it where none serves.
     fn launch_first_served(hw: &Hardware, tensors: ConvTensors) -> Result<(), Decline> {
-        Self::prepare_first_served_launch(hw, tensors).map(Self::dispatch)
+        Self::prepare_first_served_launch(hw, tensors).and_then(Self::run)
     }
 }

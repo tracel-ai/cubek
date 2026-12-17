@@ -31,6 +31,9 @@ const TALL_PLANES: [MatmulPlaneLayout; 4] = [
     MatmulPlaneLayout::new(8, TALL_PLANE_COUNT),
 ];
 
+/// The pieces a weight gradient's contraction is split into.
+const SPLIT_COUNTS: [usize; 3] = [8, 32, 64];
+
 /// The counts of row fragments tried besides the base's.
 const OTHER_ROW_FRAGMENT_COUNTS: [usize; 2] = [FEWEST_ROW_FRAGMENT_COUNT, 4];
 
@@ -43,7 +46,7 @@ const FEWEST_ROW_FRAGMENT_COUNT: usize = 1;
 /// planes, narrower and taller; a plane's fragments grown to the register budget down the rows; planes across the
 /// output rows over the instruction of fewest rows; the batch and the output positions flattened
 /// into the rows, on the base's planes, on taller grids of them and in the shortest boxes, the
-/// rows of those boxes' stages in order too).
+/// rows of those boxes' stages in order too; a weight gradient's contraction split).
 /// Interactions between those moves are not listed. The device prunes the list; the problem only
 /// orders it.
 #[derive(Debug)]
@@ -181,6 +184,8 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
         let shortest = with_rows(FEWEST_ROW_FRAGMENT_COUNT).flattened();
         around.push(shortest);
         around.push(shortest.rows_in_order());
+        around.extend(SPLIT_COUNTS.map(|pieces| base.split(pieces)));
+        around.push(with_rows(FEWEST_ROW_FRAGMENT_COUNT).split(SPLIT_COUNTS[1]));
         let grown = PlaneFragmentMatmulMicrokernelSettings {
             along_m: count(self.fragments_in_budget(shape)),
             along_n: NonZeroUsize::MIN,

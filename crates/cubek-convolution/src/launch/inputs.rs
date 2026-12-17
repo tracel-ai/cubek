@@ -160,6 +160,22 @@ impl SpatialWindow {
             .shifted(-(self.padding as isize))
     }
 
+    /// [`Self::position_map`] with the output cut into pieces of `chunk` cells, `piece` naming
+    /// which.
+    pub fn split_position_map(
+        &self,
+        (piece, chunk): (Dimension, usize),
+        out: Dimension,
+        tap: Dimension,
+    ) -> PhysicalAxisMap {
+        PhysicalAxisMap::affine(&[
+            (piece, chunk * self.stride),
+            (out, self.stride),
+            (tap, self.dilation),
+        ])
+        .shifted(-(self.padding as isize))
+    }
+
     /// [`Self::gradient_position`] as a map over the dimensions `pos` and `tap`.
     pub fn gradient_position_map(&self, pos: Dimension, tap: Dimension) -> PhysicalAxisMap {
         PhysicalAxisMap::scaled(&[

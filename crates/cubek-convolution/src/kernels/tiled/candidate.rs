@@ -103,6 +103,7 @@ impl CubeStagedConvCandidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::ConvolutionOperation;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, settings};
     use crate::kernels::tiled::ConvProblem;
     use crate::kernels::tiled::routines::test_support::{cmma_8x32_only, dense, nvidia};
@@ -255,11 +256,16 @@ mod tests {
         let aligned = ConvProblem::from(&dense());
         let mut shifted = aligned.clone();
         shifted.start_bytes.lhs = 2;
-        for problem in [aligned, shifted] {
+        let uneven = ConvProblem::from(&Conv2dProblem {
+            operation: ConvolutionOperation::BackwardWeight,
+            input_shape: [6, 64, 58, 58],
+            ..dense()
+        });
+        for problem in [aligned, shifted, uneven] {
             let key = CubeStagedConvTuneKey::of_problem(&problem, &hw);
             for candidate in CubeStagedConvCandidate::list(&hw) {
                 let settings = candidate.settings();
-                let problem = CubeStagedConvRoutine::flatten_problem(problem.clone(), settings);
+                let problem = CubeStagedConvRoutine::arrange_problem(problem.clone(), settings);
                 let real = CubeStagedConvRoutine::prepare(&hw, &problem, settings)
                     .ok()
                     .map(|(blueprint, grid)| {

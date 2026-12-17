@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Every extent is exact, since a model has few layer shapes and anchoring would merge layers that
 /// want different settings, except the batch: a caller varies it freely, so it is anchored to the
-/// power of two above it. The widths are how wide each operand's alignment, and its view's start,
+/// power of two above it, the weight gradient's excepted. The widths are how wide each operand's alignment, and its view's start,
 /// lets it be read, the output's excepted: the cube staged routine writes it one element at a time.
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct CubeStagedConvTuneKey {
@@ -78,8 +78,9 @@ impl CubeStagedConvTuneKey {
         }
     }
 
-    /// The batch `problem` is keyed by: the power of two above it, unless a launch of that many
-    /// batches would put more cubes along the grid's third dimension (the batches beside the
+    /// The batch `problem` is keyed by: a weight gradient's own, since the pieces it splits into
+    /// divide it, else the power of two above it, unless a launch of that many batches would put
+    /// more cubes along the grid's third dimension (the batches beside the
     /// positions across) than the device spawns, which settings may then disagree on within one
     /// bucket.
     fn bucketed_batch_count(problem: &ConvProblem, hw: &Hardware) -> usize {
@@ -94,7 +95,8 @@ impl CubeStagedConvTuneKey {
             })
             .fold(1, usize::saturating_mul);
         let most_cubes = hw.properties.hardware.max_cube_count.2 as usize;
-        match rides_grid && cubes > most_cubes {
+        let splits = problem.operation == ConvolutionOperation::BackwardWeight;
+        match splits || (rides_grid && cubes > most_cubes) {
             true => problem.batch_count,
             false => bucket,
         }
@@ -137,6 +139,7 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
             out_strides: None,
             bias: key.bias,
             flatten: ConvFlatten::Unflattened,
+            split: None,
         }
     }
 }
@@ -233,10 +236,9 @@ mod tests {
         assert_ne!(batched(5), batched(7));
     }
 
-    /// A weight backward's batch is contracted, never a grid dimension, so it is bucketed however
-    /// large.
+    /// A split setting tuned on one batch declines another its pieces do not divide.
     #[test]
-    fn a_contracted_batch_is_keyed_by_its_bucket() {
+    fn a_weight_backward_is_keyed_by_its_own_batch() {
         let batched = |batch| {
             key(Conv2dProblem {
                 operation: ConvolutionOperation::BackwardWeight,
@@ -244,7 +246,7 @@ mod tests {
                 ..dense()
             })
         };
-        assert_eq!(batched(1200), batched(1201));
+        assert_ne!(batched(6), batched(8));
     }
 
     /// Reads the field names a type's `Deserialize` declares, which are its stored names.

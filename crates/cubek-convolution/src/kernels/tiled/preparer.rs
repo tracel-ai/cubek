@@ -49,7 +49,7 @@ impl<R: ConvRoutine + Copy> ConvPreparer<R> {
         &self,
         tensors: ConvTensors,
     ) -> Result<ConvLaunch<R::Blueprint>, Decline> {
-        let problem = R::flatten_problem(tensors.problem(), self.settings());
+        let problem = R::arrange_problem(tensors.problem(), self.settings());
         let (blueprint, grid) = self.candidate.prepare(&problem)?;
         R::bind_prepared(&problem, tensors, (blueprint, &grid))
     }
@@ -60,7 +60,7 @@ impl<R: ConvRoutine + Copy> ConvPreparer<R> {
     ///
     /// Why the device cannot run it at these settings.
     pub fn launch(&self, tensors: ConvTensors) -> Result<(), Decline> {
-        self.prepare_launch(tensors).map(R::dispatch)
+        self.prepare_launch(tensors).and_then(R::run)
     }
 
     /// Whether the device runs `tensors` at these settings: prepared and bound, nothing launched.
@@ -72,7 +72,7 @@ impl<R: ConvRoutine + Copy> ConvPreparer<R> {
         self.prepare_launch(tensors.clone()).map(drop)
     }
 
-    /// The problem `key` describes, flattened as these settings run it, with the blueprint and the
+    /// The problem `key` describes, arranged as these settings run it, with the blueprint and the
     /// cube prepared for it, or `None` where the routine declines it.
     pub fn prepare_keyed(
         &self,
@@ -92,8 +92,8 @@ impl<R: ConvRoutine + Copy> ConvPreparer<R> {
 }
 
 impl<R: ConvRoutine> ConvPreparer<R> {
-    /// The problem `key` describes, flattened as these settings run it.
+    /// The problem `key` describes, arranged as these settings run it.
     fn keyed_problem(&self, key: &CubeStagedConvTuneKey) -> ConvProblem {
-        R::flatten_problem(ConvProblem::from(key), self.candidate.settings())
+        R::arrange_problem(ConvProblem::from(key), self.candidate.settings())
     }
 }

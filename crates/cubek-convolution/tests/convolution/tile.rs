@@ -144,6 +144,9 @@ impl Accepts {
         let message = format!("{error:?}");
         message.contains(why(ConvDecline::WgmmaUnserved))
             || message.contains(why(ConvDecline::Unflattenable))
+            || message.contains(why(ConvDecline::NothingToSplit))
+            || message.contains(why(ConvDecline::SplitCutsStep))
+            || message.contains(why(ConvDecline::PartialsTooLarge))
             || matches!(
                 error,
                 ConvSetupError::Matmul(MatmulSetupError::Unavailable(
@@ -444,6 +447,20 @@ mod cube {
         two: pinned(settings::F1X2_P1X2_T16.across(2)), Instruction, conv(2, (32, 32), [6, 12], [3, 3], SAME);
         four: pinned(settings::F1X2_P1X2_T16.across(4)), Instruction, conv(2, (32, 32), [6, 12], [3, 3], SAME);
         stride_2: pinned(settings::F1X2_P1X2_T16.across(2)), Instruction, conv(2, (32, 32), [13, 11], [3, 3], STRIDE_2);
+    }
+
+    // A contraction split over the batch or the first spatial dim, its partials summed.
+    cases! {
+        split_weight_grad, BackwardWeight;
+        batch: pinned(settings::F2X2_P2X2_T16.split(4)), Instruction, conv(4, (64, 32), [9, 9], [3, 3], SAME);
+        rows: pinned(settings::F2X2_P2X2_T16.split(4)), Instruction, conv(1, (64, 32), [64, 9], [3, 3], SAME);
+        uneven_batch: pinned(settings::F2X2_P2X2_T16.split(8)), Instruction, conv(3, (16, 64), [9, 7], [3, 3], SAME);
+        no_padding: pinned(settings::F2X2_P2X2_T16.split(8)), Instruction, conv(1, (64, 32), [66, 9], [3, 3], VALID);
+        stride_2: pinned(settings::F2X2_P2X2_T16.split(4)), Instruction, conv(1, (64, 32), [64, 15], [3, 3], STRIDE_2);
+        groups: pinned(settings::F2X2_P2X2_T16.split(4)), Instruction, conv(4, (64, 64), [9, 9], [3, 3], SAME).groups(4);
+        one_dim_batch: pinned(settings::F2X2_P2X2_T16.split(4)), Instruction, conv(4, (64, 32), [57], [3], SAME_1D);
+        one_dim_positions: pinned(settings::F2X2_P2X2_T16.split(4)), Instruction, conv(1, (64, 32), [64], [3], SAME_1D);
+        three_dim: pinned(settings::F2X2_P2X2_T16.split(4)), Instruction, conv(1, (32, 32), [8, 6, 7], [3, 3, 3], SAME_3D);
     }
 
     // Whole steps read at width one, and the 56 row setting over a map it overhangs.

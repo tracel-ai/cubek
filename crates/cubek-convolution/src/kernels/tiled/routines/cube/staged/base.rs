@@ -5,6 +5,7 @@ use crate::kernels::tiled::{
     ConvBinding, ConvDecline, ConvFlatten, ConvLaunch, ConvPartitioning, ConvPlacement,
     ConvProblem, ConvRoutine, ConvStaging, ConvTiles, CubeStagedConvSettings,
 };
+use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMatmulMicrokernel,
@@ -16,6 +17,9 @@ use cubek_microkernel::matmul::{
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel, StageLayout};
 use cubek_std::routine::{CubeResources, Grid, Routine};
+
+/// Bounds the partials of a split contraction independently of the problem's extents.
+const MAX_PARTIAL_BYTES: usize = 128 * 1024 * 1024;
 
 /// A cube owning a box of the output rows and channels, staging the box's window of the input and
 /// of the rhs once for its planes, which each own a tile of it: the rhs once per position across
@@ -89,6 +93,12 @@ impl Routine for CubeStagedConvRoutine {
         if problem.flatten == ConvFlatten::Flattened && !problem.flattenable() {
             return Err(ConvDecline::Unflattenable.into());
         }
+        if settings.split_count.get() > 1 && problem.split.is_none() {
+            return Err(ConvDecline::NothingToSplit.into());
+        }
+        if problem.split.is_some() && problem.partial_bytes() > MAX_PARTIAL_BYTES {
+            return Err(ConvDecline::PartialsTooLarge.into());
+        }
         if problem.roles().grouping.is_depthwise() {
             return Err(ConvDecline::Depthwise.into());
         }
@@ -105,6 +115,12 @@ impl Routine for CubeStagedConvRoutine {
         let tiles = ConvTiles::new(problem, &plane, settings);
         let partitioning = ConvPartitioning::cube_staged(hw, problem, &tiles);
         let roles = problem.roles();
+        // A step past a piece's end reads the next piece's cells, which no check catches.
+        if let Some(split) = problem.split
+            && partitioning.overhangs(split.along)
+        {
+            return Err(ConvDecline::SplitCutsStep.into());
+        }
         // The stages in flight are the partitioning's to settle, within what the settings ask.
         let pipelined = settings
             .microkernel
@@ -161,6 +177,10 @@ impl Routine for CubeStagedConvRoutine {
 impl ConvRoutine for CubeStagedConvRoutine {
     fn flatten(settings: &CubeStagedConvSettings) -> ConvFlatten {
         settings.flatten
+    }
+
+    fn splits(settings: &CubeStagedConvSettings) -> NonZeroUsize {
+        settings.split_count
     }
 
     fn placement(blueprint: &CubeStagedConvBlueprint) -> &ConvPlacement {

@@ -6,7 +6,7 @@ use super::groups::{ConvChannelOperands, ConvGrouping};
 use super::phases::ConvPhasing;
 use super::views::ViewOrder;
 use crate::components::ConvolutionOperation;
-use crate::kernels::tiled::{B, CI, CO, ConvDecline, ConvDimension, G, P, SpatialDimCount};
+use crate::kernels::tiled::{B, CI, CO, ConvDecline, ConvDimension, G, P, SPLIT, SpatialDimCount};
 use crate::launch::SpatialWindow;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
@@ -104,7 +104,8 @@ impl ConvRoles {
     /// The dimensions of the rhs buffer's own axes: [`Self::rhs`] without the phases, [`P`] once
     /// for each axis it flattens, each a stored piece of it.
     pub fn rhs_axes(&self) -> Vec<Dimension> {
-        self.pieces(self.without_phases(self.rhs.iter().copied()))
+        let axes = self.rhs.iter().copied().filter(|&axis| axis != SPLIT);
+        self.pieces(self.without_phases(axes))
     }
 
     /// These roles with the batch and the output dimensions flattened into one, [`P`], run in their
@@ -141,6 +142,20 @@ impl ConvRoles {
         self.lhs = flatten(&self.lhs);
         self.rhs = flatten(&self.rhs);
         self.flatten = ConvFlatten::Flattened;
+        self
+    }
+
+    /// These roles with the pieces of a split contraction ([`SPLIT`]) as the first free
+    /// dimension, so that each takes cubes of its own, and with its own partial in the output.
+    pub fn split(mut self) -> Self {
+        let first = |dimensions: &[Dimension]| [&[SPLIT], dimensions].concat();
+        let free = first(&self.free.in_order().collect::<Vec<_>>());
+        self.space = (self.contracted.in_order())
+            .chain(free.iter().copied())
+            .collect();
+        self.free = ConvFreeDimensions::split(&free);
+        self.lhs = first(&self.lhs);
+        self.rhs = first(&self.rhs);
         self
     }
 

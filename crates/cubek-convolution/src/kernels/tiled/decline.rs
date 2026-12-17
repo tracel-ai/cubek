@@ -74,6 +74,13 @@ pub enum ConvDecline {
     StageNotInTiles,
     /// A routine that sums in the output's own element, asked for a sum wider than the output.
     SumWiderThanOutput,
+    /// A setting that splits the contraction of a problem that is no unflattened weight gradient,
+    /// or whose batch and first spatial dim divide into no pieces.
+    NothingToSplit,
+    /// A split whose pieces the steps of the contraction would overrun, into the next piece.
+    SplitCutsStep,
+    /// A split whose partials are past the memory a launch allocates for them.
+    PartialsTooLarge,
 }
 
 impl ConvDecline {
@@ -150,6 +157,15 @@ impl ConvDecline {
             }
             Self::SumWiderThanOutput => {
                 "the plane window sums in the output's element, which is narrower than the sum the problem asks for"
+            }
+            Self::NothingToSplit => {
+                "the setting splits the contraction of an unflattened weight gradient, whose batch or first spatial dimension divides into pieces"
+            }
+            Self::SplitCutsStep => {
+                "a piece of the split contraction holds a whole number of the steps that walk it"
+            }
+            Self::PartialsTooLarge => {
+                "the partials of the split contraction are past the memory a launch takes for them"
             }
         }
     }

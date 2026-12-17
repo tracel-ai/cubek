@@ -30,6 +30,7 @@ benchmarks = ["cpu-reference", "cubecl/test-runtime"]
 [dependencies]
 cubek-matmul = { workspace = true, features = ["multi-level", "tiled"] }
 cubek-microkernel = { workspace = true, features = ["std", "matmul"] }
+cubek-reduce = { workspace = true }
 cubek-std = { workspace = true }
 cubek-test-utils = { workspace = true, optional = true }
 

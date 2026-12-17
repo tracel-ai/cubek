@@ -1,12 +1,14 @@
 use super::tensors::ConvOperands;
 use super::{
-    ConvDecline, ConvFlatten, ConvGather, ConvGrouping, ConvPhasing, ConvRoles, SpatialDim,
+    ConvDecline, ConvFlatten, ConvGather, ConvGrouping, ConvPhasing, ConvRoles, ConvSplit,
+    SpatialDim,
 };
 use crate::components::ConvolutionOperation;
 use crate::definition::{ConvCost, ConvCostDim};
 use crate::launch::{SpatialExtent, SpatialWindow, TapCount};
+use core::num::NonZeroUsize;
 use cubecl::ir::ElemType;
-use cubecl::prelude::TensorBinding;
+use cubecl::prelude::*;
 use cubecl::tile::layout::{ElemAlignment, PhysicalAxisMap};
 use cubecl::tile::{Dimension, Projection, Space};
 use cubecl::tune::Work;
@@ -26,6 +28,8 @@ pub const CI: Dimension = Dimension(2);
 pub const G: Dimension = Dimension(3);
 /// The batch and the output positions flattened into one dimension ([`ConvFlatten::Flattened`]).
 pub const P: Dimension = Dimension(4);
+/// The piece of a split contraction a cube walks ([`ConvSplit`]).
+pub const SPLIT: Dimension = Dimension(5);
 
 /// The output dimension of each spatial dim.
 pub const OUT: [Dimension; ConvDimension::MAX_SPATIAL_DIM_COUNT] = spatial_labels(0);
@@ -60,6 +64,8 @@ pub enum ConvDimension {
     Groups,
     /// The batch and the output positions flattened into one dimension.
     Positions,
+    /// The pieces of a split contraction.
+    Split,
     /// The output dimension of a spatial dim.
     Out(usize),
     /// The tap dimension of a spatial dim, which the window slides along with its output dimension.
@@ -74,11 +80,12 @@ const CHANNELS_OUT_LABEL: u8 = CO.0;
 const CHANNELS_IN_LABEL: u8 = CI.0;
 const GROUPS_LABEL: u8 = G.0;
 const POSITIONS_LABEL: u8 = P.0;
+const SPLIT_LABEL: u8 = SPLIT.0;
 
 impl ConvDimension {
-    /// The label of the first spatial dimension, which follows the channel, batch, group and
-    /// positions labels.
-    const FIRST_SPATIAL: u8 = P.0 + 1;
+    /// The label of the first spatial dimension, which follows the channel, batch, group,
+    /// positions and split labels.
+    const FIRST_SPATIAL: u8 = SPLIT.0 + 1;
     /// A spatial dim takes three labels: its out, tap and phase dimensions.
     const LABEL_COUNT_PER_SPATIAL_DIM: u8 = 3;
     /// The most spatial dims whose labels, the last tap dimension included, fit in a label.
@@ -97,6 +104,7 @@ impl ConvDimension {
             Self::ChannelsIn => CI,
             Self::Groups => G,
             Self::Positions => P,
+            Self::Split => SPLIT,
             Self::Out(dim) => OUT[dim],
             Self::Tap(dim) => TAP[dim],
             Self::Phase(dim) => PHASE[dim],
@@ -115,6 +123,7 @@ impl ConvDimension {
             CHANNELS_IN_LABEL => Self::ChannelsIn,
             GROUPS_LABEL => Self::Groups,
             POSITIONS_LABEL => Self::Positions,
+            SPLIT_LABEL => Self::Split,
             label if label >= Self::FIRST_SPATIAL => Self::from_spatial_label(label),
             _ => panic!("{dimension:?} is not a dimension of a convolution"),
         }
@@ -183,6 +192,8 @@ pub struct ConvProblem {
     pub bias: ConvBias,
     /// Whether the batch and the output positions run flattened into one dimension.
     pub flatten: ConvFlatten,
+    /// How a weight gradient's contraction is split into pieces summed afterwards, if it is.
+    pub split: Option<ConvSplit>,
 }
 
 impl ConvProblem {
@@ -242,6 +253,7 @@ impl ConvProblem {
             out_strides: None,
             bias,
             flatten: ConvFlatten::Unflattened,
+            split: None,
         }
     }
 
@@ -334,6 +346,29 @@ impl ConvProblem {
         self
     }
 
+    /// This problem with its contraction split into at most `ceiling` equal pieces, its output
+    /// then a dense `f32` partial for each. It stays whole where it is no unflattened weight
+    /// gradient, or where neither the batch nor the first spatial dim divides.
+    pub fn with_split(mut self, ceiling: NonZeroUsize) -> Self {
+        let splittable = self.operation == ConvolutionOperation::BackwardWeight
+            && self.flatten == ConvFlatten::Unflattened;
+        self.split = splittable
+            .then(|| ConvSplit::of(&self, ceiling.get()))
+            .flatten();
+        match self.split {
+            Some(_) => self.into_partials(),
+            None => self,
+        }
+    }
+
+    /// Bytes the partials of a split contraction take.
+    pub fn partial_bytes(&self) -> usize {
+        (self.roles().out_axes().into_iter())
+            .map(|dimension| self.extent(dimension))
+            .product::<usize>()
+            * self.elements.out.size()
+    }
+
     /// Whether the batch and the output positions can run flattened into one dimension: not in a
     /// transposed forward or a phased data backward, nor over one spatial dim.
     pub fn flattenable(&self) -> bool {
@@ -360,9 +395,13 @@ impl ConvProblem {
         let windows: Vec<_> = self.spatial.iter().map(|dim| dim.window).collect();
         let roles = ConvRoles::of(self.operation, self.grouping(), &windows)
             .expect("a problem is stated by tensors that were checked");
-        match self.flatten {
+        let roles = match self.flatten {
             ConvFlatten::Unflattened => roles,
             ConvFlatten::Flattened => roles.flattened(),
+        };
+        match self.split {
+            None => roles,
+            Some(_) => roles.split(),
         }
     }
 
@@ -431,29 +470,10 @@ impl ConvProblem {
     /// On a dimension that is not one, or one of a spatial dim the problem lacks, against the
     /// assumption.
     pub fn extent(&self, dimension: Dimension) -> usize {
-        let phasing = self.phasing();
-        match ConvDimension::from_dimension(dimension) {
-            ConvDimension::Batch => self.batch_count,
-            ConvDimension::ChannelsOut => self.out_channel_count,
-            ConvDimension::ChannelsIn => self.in_channel_count,
-            ConvDimension::Groups => self.group_count,
-            ConvDimension::Positions => {
-                self.batch_count
-                    * self
-                        .spatial
-                        .iter()
-                        .map(|dim| dim.out_cells)
-                        .product::<usize>()
-            }
-            ConvDimension::Out(dim) if phasing.is_phased_spatial_dim(dim) => {
-                self.spatial[dim].phased_out()
-            }
-            ConvDimension::Out(dim) => self.spatial[dim].out_cells,
-            ConvDimension::Tap(dim) if phasing.is_phased_spatial_dim(dim) => {
-                self.spatial[dim].phased_taps()
-            }
-            ConvDimension::Tap(dim) => self.spatial[dim].tap_count,
-            ConvDimension::Phase(dim) => self.spatial[dim].window.stride,
+        let whole = self.whole_extent(dimension);
+        match self.split {
+            Some(split) if split.along == dimension => whole / split.piece_count,
+            _ => whole,
         }
     }
 
@@ -491,7 +511,12 @@ impl ConvProblem {
         let spatial = roles.spatial().zip(&self.spatial).enumerate().map(
             |(dim, ([out, tap], spatial_dim))| match roles.phasing.is_phased_spatial_dim(dim) {
                 true => spatial_dim.phased_gradient_map(out, tap),
-                false => roles.gather.map(&spatial_dim.window, out, tap),
+                false => match self.split_chunk(out) {
+                    Some(chunk) => spatial_dim
+                        .window
+                        .split_position_map((SPLIT, chunk), out, tap),
+                    None => roles.gather.map(&spatial_dim.window, out, tap),
+                },
             },
         );
         let groups = roles
@@ -499,7 +524,7 @@ impl ConvProblem {
             .dimensions()
             .iter()
             .map(|&dimension| PhysicalAxisMap::of(dimension));
-        let maps: Vec<_> = [PhysicalAxisMap::of(B)]
+        let maps: Vec<_> = [self.split_map(B)]
             .into_iter()
             .chain(spatial)
             .chain(groups)
@@ -510,6 +535,16 @@ impl ConvProblem {
             ConvFlatten::Unflattened => projection,
             ConvFlatten::Flattened => projection.flattened(P, &self.flattened_extents(&roles)),
         }
+    }
+
+    /// The output gradient of a split weight gradient over [`ConvRoles::rhs`], the split
+    /// dimension's axis addressed by a piece and a cell of it.
+    pub fn split_rhs_projection(&self) -> Projection {
+        let roles = self.roles();
+        let maps: Vec<_> = (roles.rhs_axes().into_iter())
+            .map(|dimension| self.split_map(dimension))
+            .collect();
+        Projection::new(&roles.rhs, &maps)
     }
 
     /// The weight of a phased data backward over [`ConvRoles::rhs`], whose tap axes are each
@@ -573,6 +608,59 @@ impl ConvProblem {
 }
 
 impl ConvProblem {
+    /// This problem writing the dense `f32` partials of a split contraction.
+    fn into_partials(mut self) -> Self {
+        self.elements.out = f32::elem_type_native();
+        self.alignments.out = ElemAlignment::dense_rows(1);
+        self.start_bytes.out = 0;
+        self.out_strides = None;
+        self
+    }
+
+    /// What `dimension` measures before any split.
+    fn whole_extent(&self, dimension: Dimension) -> usize {
+        let phasing = self.phasing();
+        match ConvDimension::from_dimension(dimension) {
+            ConvDimension::Batch => self.batch_count,
+            ConvDimension::ChannelsOut => self.out_channel_count,
+            ConvDimension::ChannelsIn => self.in_channel_count,
+            ConvDimension::Groups => self.group_count,
+            ConvDimension::Positions => {
+                self.batch_count
+                    * self
+                        .spatial
+                        .iter()
+                        .map(|dim| dim.out_cells)
+                        .product::<usize>()
+            }
+            ConvDimension::Out(dim) if phasing.is_phased_spatial_dim(dim) => {
+                self.spatial[dim].phased_out()
+            }
+            ConvDimension::Out(dim) => self.spatial[dim].out_cells,
+            ConvDimension::Tap(dim) if phasing.is_phased_spatial_dim(dim) => {
+                self.spatial[dim].phased_taps()
+            }
+            ConvDimension::Tap(dim) => self.spatial[dim].tap_count,
+            ConvDimension::Phase(dim) => self.spatial[dim].window.stride,
+            ConvDimension::Split => self.split.map_or(1, |split| split.piece_count),
+        }
+    }
+
+    /// The cells a piece holds along `dimension`, where the contraction is split along it.
+    fn split_chunk(&self, dimension: Dimension) -> Option<usize> {
+        self.split
+            .filter(|split| split.along == dimension)
+            .map(|_| self.extent(dimension))
+    }
+
+    /// The buffer axis `dimension` runs along, `piece * chunk + cell` where it is the split one.
+    fn split_map(&self, dimension: Dimension) -> PhysicalAxisMap {
+        match self.split_chunk(dimension) {
+            Some(chunk) => PhysicalAxisMap::disjoint(&[(SPLIT, chunk), (dimension, 1)]),
+            None => PhysicalAxisMap::of(dimension),
+        }
+    }
+
     /// How the channels are grouped: per channel for a forward of one input and one output
     /// channel a group, the one operation computed that way.
     fn grouping(&self) -> ConvGrouping {

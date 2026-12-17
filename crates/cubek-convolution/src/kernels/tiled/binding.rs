@@ -1,5 +1,5 @@
 use super::tensors::ConvOperands;
-use super::{ConvPhasing, ConvPlacement, ConvProblem, ConvRoutine};
+use super::{ConvPhasing, ConvPlacement, ConvProblem, ConvReduction, ConvRoutine};
 use cubecl::tile::kind::Boundary;
 use cubecl::tile::launch::{BoundaryPolicy, Decline};
 use cubecl::tile::{Launcher, TileTensorLaunch};
@@ -24,6 +24,8 @@ pub struct ConvBinding {
 pub struct ConvLaunch<B> {
     binding: ConvBinding,
     blueprint: B,
+    /// What runs after the kernel, where its contraction is split.
+    reduction: Option<ConvReduction>,
 }
 
 impl<B> ConvLaunch<B> {
@@ -43,7 +45,21 @@ impl<B> ConvLaunch<B> {
         blueprint: B,
     ) -> Result<Self, Decline> {
         let binding = ConvBinding::bind(launcher, operands, problem, R::placement(&blueprint))?;
-        Ok(Self { binding, blueprint })
+        Ok(Self {
+            binding,
+            blueprint,
+            reduction: None,
+        })
+    }
+
+    /// This launch, writing partials that `reduction` sums once it has run.
+    pub fn reduced_by(self, reduction: Option<ConvReduction>) -> Self {
+        Self { reduction, ..self }
+    }
+
+    /// What runs after the kernel, taken out of the launch.
+    pub fn take_reduction(&mut self) -> Option<ConvReduction> {
+        self.reduction.take()
     }
 
     /// The binding and the blueprint it was bound for.
@@ -94,11 +110,13 @@ impl ConvBinding {
             false => input.boundary(BoundaryPolicy::Every(Boundary::Zero)),
         };
         let phased = roles.phasing != ConvPhasing::Whole;
+        let split = problem.split.is_some();
         let rhs_axes = roles.rhs_axes();
         let rhs = launcher.arg(operands.rhs, problem.elements.rhs);
-        let rhs = match phased {
-            true => rhs.gathered(problem.phased_weight_projection()),
-            false => rhs.dimensions(&rhs_axes),
+        let rhs = match (phased, split) {
+            (true, _) => rhs.gathered(problem.phased_weight_projection()),
+            (false, true) => rhs.gathered(problem.split_rhs_projection()),
+            (false, false) => rhs.dimensions(&rhs_axes),
         }
         .vectorize(widths.rhs);
         // A tap past the weight's end reads zero, which only a checked axis does.

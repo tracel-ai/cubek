@@ -24,9 +24,11 @@ mod placement;
 mod prepared;
 mod preparer;
 mod problem;
+mod reduction;
 mod roles;
 mod routines;
 mod spatial;
+mod split;
 mod staging;
 mod tensors;
 
@@ -53,7 +55,8 @@ pub(crate) use launcher::ConvLauncher;
 pub(crate) use partitioning::{ConvPartitioning, ConvTiles, InstructionShape};
 pub(crate) use placement::ConvPlacement;
 pub(crate) use preparer::ConvPreparer;
-pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, P, SpatialDimCount};
+pub(crate) use problem::{B, CI, CO, ConvDimension, ConvProblem, G, P, SPLIT, SpatialDimCount};
+pub(crate) use reduction::ConvReduction;
 pub(crate) use roles::{
     ChannelAxis, ConvChannelOperands, ConvGather, ConvGrouping, ConvPhasing, ConvRoles,
 };
@@ -61,4 +64,5 @@ pub(crate) use routines::{
     CubeStagedConvBlueprint, CubeStagedConvRoutine, PlaneWindowConvBlueprint,
     PlaneWindowConvRoutine,
 };
+pub(crate) use split::ConvSplit;
 pub(crate) use staging::ConvStaging;
