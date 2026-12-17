@@ -507,10 +507,29 @@ impl TileOrder {
         rows_a_read: usize,
     ) -> Option<Metadata> {
         let storage = self.scales_storage(across, rows_a_read)?;
-        Some(stated(
+        Some(stated_in(
             &storage,
             self.roles,
             &[(blocked(across).1, rows), (KB, k / self.block)],
+            RoleStatement::InColumns,
+        ))
+    }
+
+    /// As [`kernel_scales_read`](Self::kernel_scales_read), over
+    /// [`scales_dimensions`](Self::scales_dimensions), keeping the column roles as the leading
+    /// [`S`] dimension under pairs.
+    pub fn kernel_scales_read_by_role(
+        self,
+        k: usize,
+        (across, rows): (Dimension, usize),
+        rows_a_read: usize,
+    ) -> Option<Metadata> {
+        let storage = self.scales_storage(across, rows_a_read)?;
+        Some(stated_in(
+            &storage,
+            self.roles,
+            &[(blocked(across).1, rows), (KB, k / self.block)],
+            RoleStatement::AsDimension,
         ))
     }
 
@@ -531,7 +550,7 @@ impl TileOrder {
         (across, rows): (Dimension, usize),
         words_per_load: usize,
     ) -> Metadata {
-        stated(
+        stated_in(
             &self.values_storage(across, words_per_load),
             self.roles,
             &[
@@ -539,6 +558,28 @@ impl TileOrder {
                 (KB, k / self.block),
                 (KI, self.block),
             ],
+            RoleStatement::InColumns,
+        )
+    }
+
+    /// As [`kernel_values_read`](Self::kernel_values_read), over
+    /// [`values_dimensions`](Self::values_dimensions), keeping the column roles as the leading
+    /// [`S`] dimension under pairs.
+    pub fn kernel_values_read_by_role(
+        self,
+        k: usize,
+        (across, rows): (Dimension, usize),
+        words_per_load: usize,
+    ) -> Metadata {
+        stated_in(
+            &self.values_storage(across, words_per_load),
+            self.roles,
+            &[
+                (blocked(across).1, rows),
+                (KB, k / self.block),
+                (KI, self.block),
+            ],
+            RoleStatement::AsDimension,
         )
     }
 
@@ -790,12 +831,13 @@ impl StripLayout {
 }
 
 /// The kernel's statement of a matrix of `extents`, the rows first, stored as `storage` states,
-/// its columns read in `roles`: under pairs, stored over the roles and each role's half of the
-/// rows, then stated over the rows again, the roles' fragment leading them.
-fn stated(
+/// its columns read in `roles`: under pairs, either kept with a leading [`S`] dimension
+/// ([`RoleStatement::AsDimension`]) or folded back into the rows ([`RoleStatement::InColumns`]).
+fn stated_in(
     storage: &StoragePartitioning,
     roles: ColumnRoles,
     extents: &[(Dimension, usize)],
+    statement: RoleStatement,
 ) -> Metadata {
     let ((rows, extent), finer) = extents
         .split_first()
@@ -820,9 +862,9 @@ fn stated(
     )
     .with_tiling(stored.tiling())
     .expect("cubek should state its own tiling");
-    match roles {
-        ColumnRoles::Single => stated,
-        ColumnRoles::Pairs => roles_in_rows(&stated),
+    match (roles, statement) {
+        (ColumnRoles::Single, _) | (ColumnRoles::Pairs, RoleStatement::AsDimension) => stated,
+        (ColumnRoles::Pairs, RoleStatement::InColumns) => roles_in_rows(&stated),
     }
 }
 

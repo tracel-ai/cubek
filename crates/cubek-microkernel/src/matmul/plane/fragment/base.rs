@@ -1229,6 +1229,45 @@ impl PlaneFragmentMatmulMicrokernel {
         self.tiling_levels(&[], &[blocks])
     }
 
+    /// Like [`tiling_over`](Self::tiling_over), with `PlaneUnit::Matrix` tiles explicitly split
+    /// into instruction-sized cells below the plane level so `Tile::accumulator` does not need to
+    /// cut a multi-dimension leaf (e.g., when a unit-extent `S` role axis sits between `M` and `N`).
+    pub(crate) fn tiling_in_cells(&self, outer: &[(Dimension, usize)]) -> Levels {
+        let (depth, steps) = match self.grid.fragment_depth {
+            PlaneFragmentDepth::Instruction => (1, self.steps_of_k()),
+            PlaneFragmentDepth::Stage => (self.grid.depth.get(), 1),
+        };
+        let tiling = match (self.instruction, self.unit) {
+            (
+                PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. },
+                PlaneUnit::Matrix { .. },
+            ) => {
+                let MatmulDimensions { m, n, .. } = self.dimensions;
+                let [tile_m, tile_n] = self.tile_edges();
+                let [(_, cell_m), (_, cell_n), _] = self.shape();
+                if tile_m.is_multiple_of(cell_m)
+                    && tile_n.is_multiple_of(cell_n)
+                    && (tile_m != cell_m || tile_n != cell_n)
+                {
+                    let leaf: Vec<_> = [(m, cell_m), (n, cell_n)]
+                        .into_iter()
+                        .chain(self.k_dimensions(depth))
+                        .collect();
+                    Levels::leaf(&leaf).walk(&[(m, tile_m / cell_m), (n, tile_n / cell_n)])
+                } else {
+                    self.cut_tile_levels(depth, &[])
+                }
+            }
+            _ => return self.tiling_levels(&[], outer),
+        };
+        let steps: Vec<(Dimension, usize)> = outer
+            .iter()
+            .copied()
+            .chain([(self.walked(), steps)])
+            .collect();
+        tiling.walk(&steps)
+    }
+
     /// The levels inside one plane's tile, its leaf also spanning `held`, its steps of `K`
     /// walking `outer` before the instruction's own steps.
     fn tiling_levels(&self, held: &[(Dimension, usize)], outer: &[(Dimension, usize)]) -> Levels {

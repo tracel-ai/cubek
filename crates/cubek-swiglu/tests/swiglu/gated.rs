@@ -14,7 +14,8 @@ use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, Strides, shape};
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
-    CubeStagedTmaStoredMatmulRoutine, CubeStagedTmaStoredMatmulRoutineSettings, MatmulRoutine,
+    CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
+    CubeStagedTmaStoredMatmulRoutineSettings, MatmulRoutine,
 };
 use cubek_matmul::tiled::storage;
 use cubek_std::Hardware;
@@ -180,6 +181,99 @@ fn the_gated_product_records_exact_amax_while_gating() {
     }
     if matched == 0 {
         println!("skipped: the device declined every setting as Unsupported");
+    }
+}
+
+/// On a non-TMA device (or any device admitting decoded-weight region settings), a float
+/// activation against an NVFP4 weight laid in pairs matches the plain staged matmul then SwiGLU
+/// across every listed setting that prepares.
+#[test]
+fn the_gated_f16_packed_product_matches_the_product_then_swiglu() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let k = 512;
+    let role = 64;
+    let weight = weight_in(&client, k, 2 * role, ColumnRoles::Pairs);
+    let alone = weight_in(&client, k, 2 * role, ColumnRoles::Single);
+    let mut matched = 0;
+    for rows in [1usize, 37, 128] {
+        let act_values: Vec<f32> = (0..rows * k)
+            .map(|i| ((hashed(i, 19 + rows) % 200) as f32 - 100.0) / 200.0)
+            .collect();
+        let act_handle = TestInput::builder(client.clone(), shape![rows, k])
+            .dtype(F16)
+            .custom(act_values)
+            .generate_without_host_data();
+        let activation = StoredTensor::plain(PlainTensor::from_handle(act_handle));
+        let both = TestInput::builder(client.clone(), shape![rows, 2 * role])
+            .dtype(F16)
+            .zeros()
+            .generate_without_host_data();
+        let plain_settings = CubeStagedMatmulRoutine::packed_settings(&hw);
+        let plain_ok = plain_settings.iter().any(|s| {
+            CubeStagedMatmulRoutine::launch_into(
+                &hw,
+                &client,
+                activation.clone(),
+                alone.clone(),
+                PlainTensor::from_handle(both.clone()),
+                s,
+            )
+            .is_ok()
+        });
+        if !plain_ok {
+            continue;
+        }
+        let swiglu = SwigluRoutineCandidate::list(CubeSwigluRoutine, &hw)
+            .into_iter()
+            .next()
+            .expect("the cube SwiGLU lists a setting");
+        let expected_handle = swiglu
+            .launch(&SwigluCall {
+                client: client.clone(),
+                both: PlainTensor::from_handle(both),
+            })
+            .expect("SwiGLU launches on plain output");
+        let expected = HostData::from_tensor_handle(&client, expected_handle, HostDataType::F32);
+        for settings in CubeStagedGatedProductRoutine::settings(&hw) {
+            if settings.product.filling_planes > 0 {
+                continue;
+            }
+            let call = gated_call(&client, &activation, &weight, rows, role);
+            let prepared = call.problem().and_then(|problem| {
+                CubeStagedGatedProductRoutine::prepare(&hw, &problem, &settings)
+            });
+            let (blueprint, grid) = match prepared {
+                Ok(prepared) => prepared,
+                Err(decline) if !decline.is_broken() => continue,
+                Err(decline) => panic!("{settings} at {rows} rows is broken: {decline:?}"),
+            };
+            CubeStagedGatedProductRoutine
+                .launch(&call, blueprint, grid)
+                .unwrap_or_else(|decline| panic!("{settings} at {rows} rows: {decline:?}"));
+            let GatedOutput::Half { half, .. } = call.output else {
+                unreachable!("gated_call builds a Half output");
+            };
+            let gated = HostData::from_tensor_handle(&client, half, HostDataType::F32);
+            for row in 0..rows {
+                for col in 0..role {
+                    let (a, e) = (gated.get_f32(&[row, col]), expected.get_f32(&[row, col]));
+                    assert!(
+                        (a - e).abs() <= 2e-2 * e.abs().max(1.0),
+                        "{settings} at {rows} rows: [{row}, {col}] is {a}, expected {e}"
+                    );
+                }
+            }
+            matched += 1;
+        }
+    }
+    if hw.offers_matrix_instruction() && !hw.bulk_tensor_copy() {
+        assert!(
+            matched > 0,
+            "non-TMA device with matrix instructions should run at least one gated F16 x packed setting"
+        );
+    } else if matched == 0 {
+        println!("skipped: the device declined every non-TMA gated F16 x packed setting");
     }
 }
 

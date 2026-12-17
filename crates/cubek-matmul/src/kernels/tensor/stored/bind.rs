@@ -14,9 +14,10 @@ use cubecl::tile::layout::PhysicalAxisMap;
 use cubecl::tile::{Dimension, Launcher, Projection, TileTensorLaunch};
 use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::matmul::MatmulBlocks;
+use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::{BlockScales, Operand, OuterScale};
 use cubek_std::layout::tile_order::{self, TileOrder};
-use cubek_std::matmul_dimensions::{K, M, MI, blocked};
+use cubek_std::matmul_dimensions::{K, M, MI, N, S, blocked};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
 /// What should hold of a matrix bound with its block scales as words.
@@ -51,10 +52,21 @@ pub fn bind(
         .axis(view::dim(tensor, lined))
         .build();
     let across = view::other_dimension(tensor, K);
-    let values_dimensions = tile_order::values_dimensions(across);
+    let by_role = across == N
+        && launcher.space().contains(S)
+        && operand
+            .tile_order()
+            .is_some_and(|order| order.roles() == ColumnRoles::Pairs);
+    let values_dimensions = match (by_role, operand.tile_order()) {
+        (true, Some(order)) => order.values_dimensions(across),
+        _ => tile_order::values_dimensions(across).to_vec(),
+    };
     let values_bound: Vec<Dimension> =
         view::stacked_dimensions(tensor, &values_dimensions).collect();
-    let scales_dimensions = tile_order::scales_dimensions(across);
+    let scales_dimensions = match (by_role, operand.tile_order()) {
+        (true, Some(order)) => order.scales_dimensions(across),
+        _ => tile_order::scales_dimensions(across).to_vec(),
+    };
     let scales_bound: Vec<Dimension> =
         view::stacked_dimensions(tensor, &scales_dimensions).collect();
     let (words_dimensions, words): (Vec<Dimension>, _) = match operand.tile_order() {
@@ -77,19 +89,19 @@ pub fn bind(
                 )
                 .gathered(dimensions),
         ),
-        Some(order) => (
-            values_dimensions.to_vec(),
-            launcher
-                .arg(
-                    packed.words.bound_as(view::values_in_tiles(
-                        tensor,
-                        order,
-                        width / packed.scheme.num_quants(),
-                    )),
-                    WORD,
-                )
-                .dimensions(&values_bound),
-        ),
+        Some(order) => {
+            let words_per_load = width / packed.scheme.num_quants();
+            let stated = match by_role {
+                true => view::values_in_tiles_by_role(tensor, order, words_per_load),
+                false => view::values_in_tiles(tensor, order, words_per_load),
+            };
+            (
+                values_dimensions.clone(),
+                launcher
+                    .arg(packed.words.bound_as(stated), WORD)
+                    .dimensions(&values_bound),
+            )
+        }
     };
     let words = words.vectorize(width);
     let tiled_along = operand
@@ -104,7 +116,7 @@ pub fn bind(
     let outer_scales = outer_scales(tensor, launcher, &words_dimensions, tiled_along)?;
     match scales {
         BlockScales::Fields if tensor.read_as(operand).reads_scales_alone() => {
-            let block_scales = scales_alone(
+            let block_scales = scales_alone_in_roles(
                 tensor,
                 launcher,
                 rows,
@@ -112,6 +124,7 @@ pub fn bind(
                 scale_rows,
                 blocks_dimension,
                 &scales_bound,
+                by_role,
             );
             shifted_words(tensor, words).and_then(|words| {
                 Ok(under_scales(
@@ -123,7 +136,7 @@ pub fn bind(
             })
         }
         BlockScales::Fields => {
-            let block_scales = scale_fields(
+            let block_scales = scale_fields_in_roles(
                 tensor,
                 &operand,
                 launcher,
@@ -132,6 +145,7 @@ pub fn bind(
                 scale_rows,
                 blocks_dimension,
                 &scales_bound,
+                by_role,
             );
             shifted_words(tensor, words).and_then(|words| {
                 let field = block_scale_field(tensor);
@@ -313,8 +327,38 @@ pub fn scales_alone<'l>(
     blocks_dimension: Dimension,
     scales_dimensions: &'l [Dimension],
 ) -> Arg<'l, Labelled> {
+    scales_alone_in_roles(
+        tensor,
+        launcher,
+        rows,
+        blocks,
+        scale_rows,
+        blocks_dimension,
+        scales_dimensions,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the planned reads beside the grid the scales are gathered over"
+)]
+fn scales_alone_in_roles<'l>(
+    tensor: &StoredTensor,
+    launcher: &'l Launcher,
+    rows: usize,
+    blocks: usize,
+    scale_rows: PhysicalAxisMap,
+    blocks_dimension: Dimension,
+    scales_dimensions: &'l [Dimension],
+    by_role: bool,
+) -> Arg<'l, Labelled> {
     let scale = ElemType::from_scale_dtype(block_scales_meta(packed_ref(tensor)).dtype);
-    match view::scales_in_tiles(tensor, 1) {
+    let tiled = match by_role {
+        true => view::scales_in_tiles_by_role(tensor, 1),
+        false => view::scales_in_tiles(tensor, 1),
+    };
+    match tiled {
         None => launcher
             .arg(
                 view::per_slab(tensor, block_scale_bytes(tensor, rows, blocks)),
@@ -342,8 +386,40 @@ pub fn scale_fields<'l>(
     blocks_dimension: Dimension,
     scales_dimensions: &'l [Dimension],
 ) -> Arg<'l, Labelled> {
+    scale_fields_in_roles(
+        tensor,
+        operand,
+        launcher,
+        rows,
+        blocks,
+        scale_rows,
+        blocks_dimension,
+        scales_dimensions,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the planned reads beside the grid the scales are gathered over"
+)]
+fn scale_fields_in_roles<'l>(
+    tensor: &StoredTensor,
+    operand: &Operand,
+    launcher: &'l Launcher,
+    rows: usize,
+    blocks: usize,
+    scale_rows: PhysicalAxisMap,
+    blocks_dimension: Dimension,
+    scales_dimensions: &'l [Dimension],
+    by_role: bool,
+) -> Arg<'l, Labelled> {
     let rows_a_read = operand.scale_read(view::other_dimension(tensor, K));
-    match view::scales_in_tiles(tensor, rows_a_read) {
+    let tiled = match by_role {
+        true => view::scales_in_tiles_by_role(tensor, rows_a_read),
+        false => view::scales_in_tiles(tensor, rows_a_read),
+    };
+    match tiled {
         None => launcher
             .arg(
                 view::per_slab(tensor, block_scale_tensor(tensor).rows(rows, blocks)),

@@ -537,6 +537,78 @@ mod tests {
         }
     }
 
+    /// On a non-TMA device offering matrix instructions (RDNA4), the routine lists settings and
+    /// prepares a float-by-packed gated product laid in pairs using unit fill.
+    #[test]
+    fn rdna4_lists_and_prepares_paired_packed_gated_product() {
+        use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
+        use cubek_std::layout::stored::{Operand, Packing};
+        use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+        use cubek_std::matmul_dimensions::{K, N};
+
+        let hw = devices::rdna4();
+        let settings = CubeStagedGatedProductRoutine::settings(&hw);
+        assert!(!settings.is_empty(), "RDNA4 should list gated settings");
+
+        let f16 = ElemType::Float(FloatKind::F16);
+        let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile")
+            .in_roles(ColumnRoles::Pairs);
+        let rhs_packing = Packing {
+            operand: Operand::of_scheme(&tile_order::nvfp4_scheme(), K, [K, N])
+                .and_then(|operand| {
+                    operand.in_tile_order(order, N, hw.load_values(ElemType::UInt(UIntKind::U32)))
+                })
+                .expect("NVFP4 reads in tile order"),
+            scheme: tile_order::nvfp4_scheme(),
+        };
+        let n_half = 128;
+        let product = MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: None,
+                rhs: Some(MatmulStoredTile {
+                    rows: 8,
+                    columns: 128,
+                }),
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                256,
+                2 * n_half,
+                512,
+                f16,
+                MatmulOperands {
+                    lhs: None,
+                    rhs: Some(rhs_packing),
+                    out: None,
+                },
+            )
+        }
+        .in_roles(ColumnRoles::Pairs);
+        let problem = GatedProductProblem {
+            product,
+            epilogue: epilogue_of(GatedSink::Swiglu, n_half),
+        };
+        let mut prepared = 0usize;
+        for setting in &settings {
+            match CubeStagedGatedProductRoutine::prepare(&hw, &problem, setting) {
+                Ok((bp, _)) => {
+                    assert_eq!(
+                        bp.product.blueprint().microkernel.fill().engine,
+                        cubecl::tile::launch::CopyEngine::Units
+                    );
+                    prepared += 1;
+                }
+                Err(decline) if !decline.is_broken() => {}
+                Err(decline) => panic!("{setting} is broken on RDNA4: {decline:?}"),
+            }
+        }
+        assert!(
+            prepared > 0,
+            "at least one non-TMA setting should prepare F16 x NVFP4 on RDNA4"
+        );
+    }
+
     fn gated_problem(hw: &Hardware, sink: GatedSink) -> GatedProductProblem {
         gated_problem_with_cols(hw, 37, 96, sink)
     }

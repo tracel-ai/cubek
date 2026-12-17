@@ -43,9 +43,10 @@ impl MatmulRegion {
         Self { strategy }
     }
 
-    /// Lists every region-handoff setting worth racing on `hw` (float and block-scaled).
+    /// Lists every region-handoff setting worth racing on `hw` (float, packed, and block-scaled).
     pub fn settings(hw: &Hardware) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
         let mut list = CubeStagedRegionMatmulRoutine::settings(hw);
+        list.extend(CubeStagedRegionMatmulRoutine::packed_settings(hw));
         list.extend(CubeStagedRegionMatmulRoutine::block_scaled_settings(hw));
         list
     }
@@ -54,9 +55,9 @@ impl MatmulRegion {
     ///
     /// # Errors
     ///
-    /// Returns [`Decline`] if `hw` lacks TMA support, shared memory (including
-    /// `spec.extra_shared_memory_bytes`) exceeds the device budget, or the configured setting
-    /// declines `product`.
+    /// Returns [`Decline`] if `hw` lacks TMA support for a setting with `filling_planes > 0`,
+    /// shared memory (including `spec.extra_shared_memory_bytes`) exceeds the device budget, or the
+    /// configured setting declines `product`.
     pub fn prepare(
         &self,
         hw: &Hardware,

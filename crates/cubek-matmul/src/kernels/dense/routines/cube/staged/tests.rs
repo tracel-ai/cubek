@@ -1184,23 +1184,33 @@ mod base {
         assert_eq!(split.err(), Some(CubeStagedBoxDecline::SplitAlongK.into()));
     }
 
-    /// On a device with no bulk tensor copy the region path, which the TMA engine fills, is
-    /// Unsupported, never Broken.
+    /// On a device with no bulk tensor copy the region path declines settings that set aside TMA
+    /// filling planes, and fills stages via `CubeStagedFill::on` when `filling_planes == 0`.
     #[test]
-    fn prepare_for_region_without_bulk_tensor_copy_is_unsupported() {
+    fn prepare_for_region_without_bulk_tensor_copy_uses_unit_fill() {
         let hw = devices::offering_mma(devices::strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
-        let settings = CubeStagedRegionMatmulRoutineSettings {
-            microkernel: default_with(|_| {}).microkernel,
-            filling_planes: 0,
-            cube_order: CubeOrder::default(),
-        };
         let problem = CubeStagedRegionProblem {
             product: col_rhs_of(256, 512, 64),
             spec: MatmulRegionSpec::default(),
         };
-        let decline = CubeStagedRegionMatmulRoutine::prepare(&hw, &problem, &settings)
-            .expect_err("no bulk tensor copy fills the stages");
+        let tma_only = CubeStagedRegionMatmulRoutineSettings {
+            microkernel: default_with(|_| {}).microkernel,
+            filling_planes: 1,
+            cube_order: CubeOrder::default(),
+        };
+        let decline = CubeStagedRegionMatmulRoutine::prepare(&hw, &problem, &tma_only)
+            .expect_err("filling planes require a bulk tensor copy");
         assert!(!decline.is_broken(), "{decline:?}");
+
+        let unit = CubeStagedRegionMatmulRoutineSettings {
+            microkernel: default_with(|_| {}).microkernel,
+            filling_planes: 0,
+            cube_order: CubeOrder::default(),
+        };
+        let (blueprint, _) = CubeStagedRegionMatmulRoutine::prepare(&hw, &problem, &unit)
+            .expect("unit-filled region path prepares without bulk tensor copy");
+        assert_eq!(blueprint.microkernel.fill().engine, CopyEngine::Units);
+        assert_eq!(blueprint.microkernel.store(), CubeStagedStore::Tma);
     }
 
     /// A weight whose roles lie in pairs, its strips of every role side by side, lands both roles

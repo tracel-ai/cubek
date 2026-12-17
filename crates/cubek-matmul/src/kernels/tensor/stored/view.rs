@@ -256,11 +256,31 @@ pub fn values_in_tiles(tensor: &StoredTensor, order: TileOrder, words_per_load: 
     .expect("tile order states the values of any matrix it stores")
 }
 
+pub fn values_in_tiles_by_role(
+    tensor: &StoredTensor,
+    order: TileOrder,
+    words_per_load: usize,
+) -> Metadata {
+    let (k, across) = (tensor.matrix_extent(K), other_dimension(tensor, K));
+    stated_by_slab(tensor.slabs(), tensor.matrix_extent(across), |rows| {
+        Some(order.kernel_values_read_by_role(k, (across, rows), words_per_load))
+    })
+    .expect("tile order states the values of any matrix it stores")
+}
+
 pub fn scales_in_tiles(tensor: &StoredTensor, rows_a_read: usize) -> Option<Metadata> {
     let (k, across) = (tensor.matrix_extent(K), other_dimension(tensor, K));
     let order = packed_ref(tensor).tiles?.order;
     stated_by_slab(tensor.slabs(), tensor.matrix_extent(across), |rows| {
         order.kernel_scales_read(k, (across, rows), rows_a_read)
+    })
+}
+
+pub fn scales_in_tiles_by_role(tensor: &StoredTensor, rows_a_read: usize) -> Option<Metadata> {
+    let (k, across) = (tensor.matrix_extent(K), other_dimension(tensor, K));
+    let order = packed_ref(tensor).tiles?.order;
+    stated_by_slab(tensor.slabs(), tensor.matrix_extent(across), |rows| {
+        order.kernel_scales_read_by_role(k, (across, rows), rows_a_read)
     })
 }
 

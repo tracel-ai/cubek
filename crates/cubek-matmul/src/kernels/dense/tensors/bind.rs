@@ -109,6 +109,15 @@ impl MatmulBinder {
         Ok((launcher, MatmulRegionBinding { product, half }))
     }
 
+    pub fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
+        tensors: &MatmulTensors<Out>,
+        launcher: Launcher,
+        blueprint: &MatmulBlueprint<Mk, SM>,
+        out: O,
+    ) -> Result<MatmulBinding<O, TileTensorLaunch, TileTensorLaunch>, Decline> {
+        bind_packed_inputs(tensors, launcher, blueprint, out)
+    }
+
     /// # Assumptions
     ///
     /// - `workspace.arrivals` holds at least `counters * size_of::<u32>()` bytes for the grid's
