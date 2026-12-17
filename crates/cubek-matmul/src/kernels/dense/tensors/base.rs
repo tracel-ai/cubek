@@ -58,7 +58,7 @@ pub const MATMUL_STREAMED_INPUT_FLOAT: Decline = Decline::Unserved {
 /// What a launch declines before preparing anything: operands of two elements, or of one the
 /// routines do not take.
 pub const MATMUL_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
-    why: "the microkernel matmul takes f32, f16, bf16 and i32 operands of one element",
+    why: "the microkernel matmul takes f64, f32, f16, bf16 and i32 operands of one element",
 };
 
 /// A table of entries other than untiled `u32`.

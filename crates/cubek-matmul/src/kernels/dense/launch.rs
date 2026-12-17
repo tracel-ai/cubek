@@ -259,6 +259,7 @@ mod tests {
         let (client, hw) = (client(), Hardware::from_client(&client()));
         let f32 = ElemType::Float(FloatKind::F32);
         let out_elem = [
+            ElemType::Float(FloatKind::F64),
             ElemType::Float(FloatKind::F16),
             ElemType::Float(FloatKind::BF16),
             f32,
@@ -278,22 +279,6 @@ mod tests {
         .expect("unit registers routine prepares a sink with explicit output element");
 
         assert_eq!(sink.elements(), 4 * 16);
-    }
-
-    #[test]
-    fn sink_launch_written_in_on_declines_unverified_output_element() {
-        let (client, hw) = (client(), Hardware::from_client(&client()));
-        let declined = UnitRegistersMatmulRoutine::sink_launch_written_in_on(
-            &hw,
-            &client,
-            zeros(&[4, 8]),
-            zeros(&[8, 16]),
-            ElemType::Float(FloatKind::F64),
-            &UnitRegistersMatmulRoutineSettings::DEFAULT,
-        )
-        .err();
-
-        assert_eq!(declined, Some(crate::kernels::MATMUL_OUTPUT_UNREAD));
     }
 
     #[test]
