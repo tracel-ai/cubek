@@ -2,8 +2,10 @@
 //! launch decisions.
 
 use cubecl::tile::{Partitioning, StageStorage};
+use cubek_microkernel::matmul::cube::CubeStagedMatmulResolved;
+use cubek_std::scope::Scope;
 
-use crate::compile::MicrokernelComposition;
+use crate::compile::{ContractMicrokernel, MicrokernelComposition, MicrokernelNode};
 
 /// Compile-time decisions crossed into a composition kernel launch.
 ///
@@ -19,6 +21,39 @@ pub struct CompositionBlueprint {
     pub storage: StageStorage,
     /// Bounded loop unroll count along the reduction dimension.
     pub reduction_unroll_count: u8,
+}
+
+impl CompositionBlueprint {
+    /// Constructs a cube-scope blueprint executing a single resolved staged contraction.
+    pub fn for_cube_staged(
+        partitioning: Partitioning,
+        walk: CubeStagedMatmulResolved,
+        storage: StageStorage,
+        tile_slot_count: u16,
+        reduction_unroll_count: u8,
+    ) -> Self {
+        Self {
+            partitioning,
+            composition: MicrokernelComposition {
+                scope: Scope::Cube,
+                nodes: vec![MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(
+                    walk,
+                ))],
+                tile_slot_count,
+                max_unroll_count: u16::from(reduction_unroll_count),
+            },
+            storage,
+            reduction_unroll_count,
+        }
+    }
+
+    /// Returns the resolved cube-staged contraction node at `index`, if present.
+    pub fn cube_staged_at(&self, index: usize) -> Option<CubeStagedMatmulResolved> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(walk))) => Some(*walk),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -14,14 +14,16 @@ workspace = true
 
 [features]
 default = ["std", "cubecl/default"]
-std = ["cubecl/std", "cubek-std/std"]
+std = ["cubecl/std", "cubek-std/std", "cubek-microkernel/std"]
 
 [dependencies]
+cubek-microkernel = { workspace = true, features = ["matmul", "row-store", "arrival"] }
 cubek-std = { workspace = true }
 
-cubecl = { workspace = true, features = ["tile"] }
+cubecl = { workspace = true, features = ["stdlib", "tile"] }
 serde = { workspace = true }
 
 [dev-dependencies]
 cubecl-common = { workspace = true }
 cubecl-environment = { workspace = true }
+cubek-test-utils = { workspace = true }

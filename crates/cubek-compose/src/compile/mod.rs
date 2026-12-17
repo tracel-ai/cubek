@@ -10,7 +10,7 @@ mod stage;
 mod stage_plan;
 mod validator;
 
-pub use ir::{MicrokernelComposition, MicrokernelNode};
+pub use ir::{ContractMicrokernel, MicrokernelComposition, MicrokernelNode};
 pub use pattern::Pattern;
 pub use stage::StageProblem;
 pub use stage_plan::StagePlan;

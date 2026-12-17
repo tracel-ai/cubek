@@ -1,10 +1,22 @@
-//! Closed compile-time microkernel composition IR ([`MicrokernelNode`],
+//! Closed compile-time microkernel composition IR ([`ContractMicrokernel`], [`MicrokernelNode`],
 //! [`MicrokernelComposition`]).
 
+use cubek_microkernel::matmul::cube::CubeStagedMatmulResolved;
 use cubek_std::scope::Scope;
 
+/// Resolved contraction microkernel selected during launch preparation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContractMicrokernel {
+    /// Cube-scope staged contraction microkernel resolved against its cube box and ring room.
+    CubeStaged(CubeStagedMatmulResolved),
+}
+
 /// Closed compile-time step expanding directly into a microkernel invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
+)]
 pub enum MicrokernelNode {
     /// Loads a tile from an input operand.
     Load,
@@ -14,8 +26,8 @@ pub enum MicrokernelNode {
     Map,
     /// Runs a reduction microkernel.
     Reduce,
-    /// Runs a contraction microkernel.
-    Contract,
+    /// Runs a resolved contraction microkernel.
+    Contract(ContractMicrokernel),
     /// Runs one fused online-softmax attention step.
     OnlineSoftmaxStep,
     /// Runs a prefix-scan microkernel.
@@ -33,7 +45,7 @@ pub enum MicrokernelNode {
 }
 
 /// Compile-time sequence of [`MicrokernelNode`]s executed at one [`Scope`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MicrokernelComposition {
     /// Execution scope owning this composition.
     pub scope: Scope,

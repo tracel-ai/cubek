@@ -1,7 +1,7 @@
 //! Pure, mechanism-free single-launch subgraph ([`StageProblem`]).
 
 use cubecl::tile::Space;
-use cubek_std::operand::TensorId;
+use cubek_std::operand::{OperandSpec, TensorId};
 
 use crate::problem::ProblemNode;
 
@@ -14,6 +14,9 @@ use super::Pattern;
 pub struct StageProblem {
     /// Shared coordinate space of the stage.
     pub space: Space,
+    /// Pure metadata for every operand referenced by this stage. Keyed Usage (by id) and Arrival
+    /// Usage.
+    pub operands: Vec<OperandSpec>,
     /// Nodes executed within this stage, in topological order. Arrival Usage.
     pub nodes: Vec<ProblemNode>,
     /// Operands read by this stage from outside the stage. Membership Usage and Arrival Usage.
