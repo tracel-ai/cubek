@@ -8,3 +8,17 @@ pub struct PlaneCompositionSettings {
     /// Loop unroll factor along the reduction dimension.
     pub reduction_unroll_count: u8,
 }
+
+impl PlaneCompositionSettings {
+    /// Baseline plane-scope configuration with four planes per cube and unit unroll.
+    pub const DEFAULT: Self = Self {
+        planes_per_cube_count: 4,
+        reduction_unroll_count: 1,
+    };
+}
+
+impl Default for PlaneCompositionSettings {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}

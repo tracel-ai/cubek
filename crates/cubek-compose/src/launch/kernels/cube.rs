@@ -3,7 +3,8 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, StageStorage};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::matmul::cube::CubeStagedMatmulResolved;
+use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
+use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::KernelOperands;
@@ -59,6 +60,13 @@ pub fn cube_composition_kernel<
             maybe_walk,
             storage,
         );
+        let maybe_shuffle = comptime!(blueprint.cube_shuffle_at(node_index));
+        run_optional_cube_shuffle::<EA, O::Served<E>>(
+            operands,
+            &served,
+            &partitioning,
+            maybe_shuffle,
+        );
     }
 
     served.finish();
@@ -87,6 +95,35 @@ fn run_optional_cube_staged<EA: Numeric, D: ServedDestination>(
                 &cube,
                 storage.clone(),
             );
+        }
+    }
+}
+
+#[cube]
+fn run_optional_cube_shuffle<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] maybe_shuffle: Option<(
+        CubeShuffleMatmulResolved,
+        MatmulOperands<MatmulRead>,
+        bool,
+    )>,
+) {
+    if comptime!(maybe_shuffle.is_some()) {
+        let (microkernel, reads, persistent) = comptime!(maybe_shuffle.unwrap());
+        let a = operands.input0_tile(partitioning);
+        let b = operands.input1_tile(partitioning);
+
+        let cubes = if comptime!(persistent) {
+            partitioning.walk().portion_of(1usize).regions()
+        } else {
+            partitioning.walk()
+        };
+        for cube in cubes {
+            microkernel
+                .runtime()
+                .matmul::<EA, D>(&cube, served, &a.at(&cube), &b.at(&cube), reads);
         }
     }
 }

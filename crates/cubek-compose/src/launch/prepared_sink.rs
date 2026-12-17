@@ -5,8 +5,12 @@ use cubek_std::Hardware;
 use cubek_std::sink::{SinkContract, SinkOutputShape};
 
 use crate::launch::cube_sink_launcher::{CubeSinkBinding, CubeSinkLauncher};
+use crate::launch::hypercube_sink_launcher::{HypercubeSinkBinding, HypercubeSinkLauncher};
+use crate::launch::plane_sink_launcher::{PlaneSinkBinding, PlaneSinkLauncher};
+use crate::launch::sink_binding::SinkBinding;
 use crate::launch::sink_launcher::SinkLauncher;
 use crate::launch::sink_validator::SinkValidator;
+use crate::launch::unit_sink_launcher::{UnitSinkBinding, UnitSinkLauncher};
 
 /// Non-generic prepared composition launch ready to stream its output into a caller-supplied
 /// [`DestinationLaunch`] sink.
@@ -34,6 +38,52 @@ pub struct PreparedSink {
 }
 
 impl PreparedSink {
+    /// Validates `binding` against `hw` and builds a scope-matched prepared sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] when `binding` violates its [`SinkContract`] on `hw`.
+    pub fn try_new(hw: &Hardware, binding: SinkBinding) -> Result<Self, Decline> {
+        match binding {
+            SinkBinding::Unit(inner) => Self::new_unit(hw, *inner),
+            SinkBinding::Plane(inner) => Self::new_plane(hw, *inner),
+            SinkBinding::Cube(inner) => Self::new_cube(hw, *inner),
+            SinkBinding::Hypercube(inner) => Self::new_hypercube(hw, *inner),
+        }
+    }
+
+    /// Validates `binding` against `hw` and builds a unit-scope prepared sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] when `binding` violates its [`SinkContract`] on `hw`.
+    pub fn new_unit(hw: &Hardware, binding: UnitSinkBinding) -> Result<Self, Decline> {
+        let contract = binding.contract;
+        let output_shape = binding.output_shape.clone();
+        let launcher = SinkLauncher::unit(UnitSinkLauncher::try_new(hw, binding)?);
+        Ok(Self {
+            launcher,
+            contract,
+            output_shape,
+        })
+    }
+
+    /// Validates `binding` against `hw` and builds a plane-scope prepared sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] when `binding` violates its [`SinkContract`] on `hw`.
+    pub fn new_plane(hw: &Hardware, binding: PlaneSinkBinding) -> Result<Self, Decline> {
+        let contract = binding.contract;
+        let output_shape = binding.output_shape.clone();
+        let launcher = SinkLauncher::plane(PlaneSinkLauncher::try_new(hw, binding)?);
+        Ok(Self {
+            launcher,
+            contract,
+            output_shape,
+        })
+    }
+
     /// Validates `binding` against `hw` and builds a cube-scope prepared sink.
     ///
     /// # Errors
@@ -43,6 +93,23 @@ impl PreparedSink {
         let contract = binding.contract;
         let output_shape = binding.output_shape.clone();
         let launcher = SinkLauncher::cube(CubeSinkLauncher::try_new(hw, binding)?);
+        Ok(Self {
+            launcher,
+            contract,
+            output_shape,
+        })
+    }
+
+    /// Validates `binding` against `hw` and builds a hypercube-scope prepared sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] when `hw` lacks cube-meeting support or `binding` violates
+    /// its [`SinkContract`] on `hw`.
+    pub fn new_hypercube(hw: &Hardware, binding: HypercubeSinkBinding) -> Result<Self, Decline> {
+        let contract = binding.contract;
+        let output_shape = binding.output_shape.clone();
+        let launcher = SinkLauncher::hypercube(HypercubeSinkLauncher::try_new(hw, binding)?);
         Ok(Self {
             launcher,
             contract,

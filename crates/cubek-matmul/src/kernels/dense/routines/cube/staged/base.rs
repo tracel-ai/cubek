@@ -754,10 +754,7 @@ pub(crate) fn problem_composition(problem: &MatmulRoutineProblem) -> ProblemComp
             |p| p.scheme,
         )
     };
-    let accum_elem = match problem.elements.lhs {
-        ElemType::Float(FloatKind::F64) => ElemType::Float(FloatKind::F64),
-        _ => ElemType::Float(FloatKind::F32),
-    };
+    let accum_elem = problem.sum();
     let subspace_dims = batch_dims.iter().copied().chain([M, N, K]).collect();
 
     ProblemComposition {

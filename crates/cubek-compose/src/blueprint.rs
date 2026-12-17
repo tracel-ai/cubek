@@ -2,7 +2,11 @@
 //! launch decisions.
 
 use cubecl::tile::{Partitioning, StageStorage};
-use cubek_microkernel::matmul::cube::CubeStagedMatmulResolved;
+use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
+use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
+use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
+use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
+use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
 use cubek_std::scope::Scope;
 
 use crate::compile::{ContractMicrokernel, MicrokernelComposition, MicrokernelNode};
@@ -24,6 +28,76 @@ pub struct CompositionBlueprint {
 }
 
 impl CompositionBlueprint {
+    /// Constructs a unit-scope blueprint executing a single tiled-row register contraction.
+    pub fn for_unit_registers(
+        partitioning: Partitioning,
+        microkernel: UnitRegistersMatmulMicrokernel,
+        reduction_unroll_count: u8,
+    ) -> Self {
+        Self::single_contract(
+            Scope::Unit,
+            partitioning,
+            ContractMicrokernel::UnitRegisters(microkernel),
+            StageStorage::STRIDED,
+            1,
+            reduction_unroll_count,
+        )
+    }
+
+    /// Constructs a unit-scope blueprint executing a single whole-row contraction.
+    pub fn for_unit_whole_k(
+        partitioning: Partitioning,
+        microkernel: UnitRegistersMatmulMicrokernel,
+        reduction_unroll_count: u8,
+    ) -> Self {
+        Self::single_contract(
+            Scope::Unit,
+            partitioning,
+            ContractMicrokernel::UnitWholeK(microkernel),
+            StageStorage::STRIDED,
+            1,
+            reduction_unroll_count,
+        )
+    }
+
+    /// Constructs a plane-scope blueprint executing a single shuffle contraction.
+    pub fn for_plane_shuffle(
+        partitioning: Partitioning,
+        microkernel: PlaneShuffleMatmulMicrokernel,
+        reduction_unroll_count: u8,
+    ) -> Self {
+        Self::single_contract(
+            Scope::Plane,
+            partitioning,
+            ContractMicrokernel::PlaneShuffle(microkernel),
+            StageStorage::STRIDED,
+            1,
+            reduction_unroll_count,
+        )
+    }
+
+    /// Constructs a cube-scope blueprint executing a single cube-shuffle contraction.
+    pub fn for_cube_shuffle(
+        partitioning: Partitioning,
+        microkernel: CubeShuffleMatmulResolved,
+        reads: MatmulOperands<MatmulRead>,
+        persistent: bool,
+        reduction_unroll_count: u8,
+    ) -> Self {
+        Self::single_contract(
+            Scope::Cube,
+            partitioning,
+            ContractMicrokernel::CubeShuffle {
+                microkernel,
+                reads,
+                persistent,
+            },
+            StageStorage::STRIDED,
+            1,
+            reduction_unroll_count,
+        )
+    }
+
     /// Constructs a cube-scope blueprint executing a single resolved staged contraction.
     pub fn for_cube_staged(
         partitioning: Partitioning,
@@ -32,18 +106,70 @@ impl CompositionBlueprint {
         tile_slot_count: u16,
         reduction_unroll_count: u8,
     ) -> Self {
-        Self {
+        Self::single_contract(
+            Scope::Cube,
             partitioning,
-            composition: MicrokernelComposition {
-                scope: Scope::Cube,
-                nodes: vec![MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(
-                    walk,
-                ))],
-                tile_slot_count,
-                max_unroll_count: u16::from(reduction_unroll_count),
-            },
+            ContractMicrokernel::CubeStaged(walk),
             storage,
+            tile_slot_count,
             reduction_unroll_count,
+        )
+    }
+
+    /// Constructs a hypercube-scope blueprint executing a single staged last-arrival contraction.
+    pub fn for_hypercube_staged(
+        partitioning: Partitioning,
+        walk: HypercubeStagedMatmulResolved,
+        storage: StageStorage,
+        tile_slot_count: u16,
+        reduction_unroll_count: u8,
+    ) -> Self {
+        Self::single_contract(
+            Scope::Hypercube,
+            partitioning,
+            ContractMicrokernel::HypercubeStaged(walk),
+            storage,
+            tile_slot_count,
+            reduction_unroll_count,
+        )
+    }
+
+    /// Returns the resolved unit-registers contraction node at `index`, if present.
+    pub fn unit_registers_at(&self, index: usize) -> Option<UnitRegistersMatmulMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Contract(ContractMicrokernel::UnitRegisters(mk))) => Some(*mk),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved unit-whole-K contraction node at `index`, if present.
+    pub fn unit_whole_k_at(&self, index: usize) -> Option<UnitRegistersMatmulMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Contract(ContractMicrokernel::UnitWholeK(mk))) => Some(*mk),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved plane-shuffle contraction node at `index`, if present.
+    pub fn plane_shuffle_at(&self, index: usize) -> Option<PlaneShuffleMatmulMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Contract(ContractMicrokernel::PlaneShuffle(mk))) => Some(*mk),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved cube-shuffle contraction node at `index`, if present.
+    pub fn cube_shuffle_at(
+        &self,
+        index: usize,
+    ) -> Option<(CubeShuffleMatmulResolved, MatmulOperands<MatmulRead>, bool)> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Contract(ContractMicrokernel::CubeShuffle {
+                microkernel,
+                reads,
+                persistent,
+            })) => Some((*microkernel, *reads, *persistent)),
+            _ => None,
         }
     }
 
@@ -52,6 +178,39 @@ impl CompositionBlueprint {
         match self.composition.nodes.get(index) {
             Some(MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(walk))) => Some(*walk),
             _ => None,
+        }
+    }
+
+    /// Returns the resolved hypercube-staged contraction node at `index`, if present.
+    pub fn hypercube_staged_at(&self, index: usize) -> Option<HypercubeStagedMatmulResolved> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeStaged(walk))) => {
+                Some(*walk)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl CompositionBlueprint {
+    fn single_contract(
+        scope: Scope,
+        partitioning: Partitioning,
+        contract: ContractMicrokernel,
+        storage: StageStorage,
+        tile_slot_count: u16,
+        reduction_unroll_count: u8,
+    ) -> Self {
+        Self {
+            partitioning,
+            composition: MicrokernelComposition {
+                scope,
+                nodes: vec![MicrokernelNode::Contract(contract)],
+                tile_slot_count,
+                max_unroll_count: u16::from(reduction_unroll_count),
+            },
+            storage,
+            reduction_unroll_count,
         }
     }
 }

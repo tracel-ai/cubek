@@ -1,34 +1,33 @@
-//! Cube-scope launch preparer ([`CubeLaunchPreparer`]) backed by [`CubeStagedMatmulMicrokernel`].
+//! Cube-scope launch preparer ([`CubeLaunchPreparer`]) backed by [`CubeStagedMatmulMicrokernel`]
+//! and [`CubeShuffleMatmulMicrokernel`].
 
 use core::num::NonZeroUsize;
 
-use cubecl::ir::ElemType;
 use cubecl::quant::scheme::QuantStore;
-use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
-use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::space::ComputeScope;
+use cubecl::tile::launch::{CopyEngine, Decline};
+use cubecl::tile::space::{ComputeScope, CubeOrder};
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Dimension, Partitioning, Scratch, Space, StageStorage};
+use cubecl::tile::{Partitioning, Scratch, StageStorage};
 use cubek_microkernel::matmul::cube::{
-    CubeStagedBoxDecline, CubeStagedFill, CubeStagedMatmulMicrokernel,
-    CubeStagedMatmulMicrokernelSettings, CubeStagedNeighbours, CubeStagedStore,
-    CubeStagedTmaDecline, CubeStagedTmaStoreDecline, MatmulCubeSpace, MatmulCubeWrite,
-    MatmulPlaneLayout,
+    CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings, CubeStagedBoxDecline,
+    CubeStagedFill, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
+    CubeStagedNeighbours, CubeStagedStore, CubeStagedTmaDecline, CubeStagedTmaStoreDecline,
+    MatmulCubeSpace, MatmulCubeWrite, MatmulPlaneLayout,
 };
-use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::plane::{
+    PlaneFragmentMatmulMicrokernelSettings, PlaneShuffleMatmulMicrokernel,
+};
 use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulBuffers, MatmulDestination, MatmulDim, MatmulDimensions,
-    MatmulDimensionsKind, MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands,
-    MatmulReading, MatmulRows, MatmulWorkItem,
+    MatmulBuffers, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRows,
+    MatmulWorkItem,
 };
-use cubek_std::algebra::Semiring;
 use cubek_std::launch::tma::swizzle_span_bytes;
 use cubek_std::layout::ColumnRoles;
-use cubek_std::layout::stored::{Operand, Packing};
-use cubek_std::matmul_dimensions::{K, M, N};
-use cubek_std::microkernel::{KernelEstimate, Microkernel, OperandSource, StageLayout};
-use cubek_std::operand::{OperandBindingSpec, OperandSpec, TensorId};
-use cubek_std::routine::{CubeResources, Grid, ScratchSpec};
+use cubek_std::layout::stored::Packing;
+use cubek_std::matmul_dimensions::{M, N};
+use cubek_std::microkernel::{KernelEstimate, Microkernel, StageLayout};
+use cubek_std::operand::OperandBindingSpec;
+use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::scope::Scope;
 use cubek_std::sink::{SinkContract, SinkError, SinkOutputShape};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
@@ -36,18 +35,19 @@ use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 use crate::blueprint::CompositionBlueprint;
 use crate::compile::{Pattern, StagePlan};
 use crate::launch::sink_validator::{SinkValidationInput, SinkValidator};
+use crate::prepare::contraction::{
+    ContractionSpecs, MAX_REDUCTION_UNROLL_COUNT, build_buffers, build_cube_space_from_levels,
+    build_packings, build_work_item, build_work_space, compute_output_width, extract_contraction,
+    find_binding, is_packed, output_element_count, total_workspace_bytes,
+};
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
-use crate::problem::ElementaryProblem;
 use crate::settings::{CubeCompositionSettings, ScopeSettings};
 
-const MAX_REDUCTION_UNROLL_COUNT: u8 = 16;
 const BITS_PER_BYTE_COUNT: usize = 8;
 const WGMMA_PLANE_GROUP_COUNT: u32 = 4;
 
 const UNSUPPORTED_SCOPE_SETTINGS: &str = "cube launch preparer accepts only cube scope settings";
 const UNSUPPORTED_PATTERN: &str = "cube launch preparer currently serves only contraction stages";
-const UNSUPPORTED_CONTRACTION_SHAPE: &str =
-    "cube launch preparer requires a single AddMul contraction with two inputs and one output";
 const UNSUPPORTED_UNROLL_COUNT: &str =
     "cube composition reduction_unroll_count must be between 1 and 16";
 const ZERO_PLANES: &str =
@@ -72,7 +72,8 @@ const BLOCK_SCALED_ALIGNMENT: &str =
     "block-scaled contraction requires 16-byte aligned operands and whole 16-byte words along K";
 const TMA_SCALES_READ_ALONE: &str =
     "TMA fill requires whole 32-bit block-scale words, not per-block scalar scale reads";
-const MISSING_OPERAND_SPEC: &str = "stage problem omits operand metadata referenced by its node";
+const SHUFFLE_PACKED_UNSUPPORTED: &str =
+    "cube shuffle launch preparer requires plain unquantized inputs with a single column role";
 
 /// Prepares and estimates cube-scope contraction stages using [`CubeStagedMatmulMicrokernel`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -90,7 +91,7 @@ impl LaunchPreparer for CubeLaunchPreparer {
         if stage.problem.pattern != Pattern::Contraction || hw.plane_dim().is_err() {
             return Vec::new();
         }
-        list_cube_settings(hw)
+        list_cube_settings(hw, stage)
             .into_iter()
             .map(ScopeSettings::Cube)
             .collect()
@@ -109,7 +110,10 @@ impl LaunchPreparer for CubeLaunchPreparer {
             });
         };
         let effective_contract = contract.or(stage.sink_contract.as_ref());
-        prepare_cube_contraction(hw, stage, &cube, effective_contract)
+        match cube.use_shuffle {
+            true => prepare_cube_shuffle(hw, stage, &cube, effective_contract),
+            false => prepare_cube_contraction(hw, stage, &cube, effective_contract),
+        }
     }
 
     fn estimate(
@@ -122,7 +126,7 @@ impl LaunchPreparer for CubeLaunchPreparer {
     }
 }
 
-fn list_cube_settings(hw: &Hardware) -> Vec<CubeCompositionSettings> {
+fn list_cube_settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
     let mut listed = Vec::new();
     let has_async = hw.unit_async_copy() || hw.bulk_tensor_copy();
     for planes_per_cube_count in [8, 4, 2, 1] {
@@ -148,22 +152,22 @@ fn list_cube_settings(hw: &Hardware) -> Vec<CubeCompositionSettings> {
             ..CubeCompositionSettings::DEFAULT
         });
     }
+    if hw.plane_size().is_ok()
+        && let Ok(specs) = extract_contraction(stage)
+    {
+        let m_len = stage.problem.space.extent(specs.m_dim);
+        if m_len > 0 && m_len <= PlaneShuffleMatmulMicrokernel::MAX_ROWS {
+            listed.push(CubeCompositionSettings {
+                use_shuffle: true,
+                ..CubeCompositionSettings::DEFAULT
+            });
+        }
+    }
     listed
 }
 
 fn has_wgmma(hw: &Hardware) -> bool {
     hw.properties.features.matmul.wgmma.iter().next().is_some()
-}
-
-struct ContractionSpecs<'a> {
-    lhs: &'a OperandSpec,
-    rhs: &'a OperandSpec,
-    out: &'a OperandSpec,
-    m_dim: Dimension,
-    n_dim: Dimension,
-    k_dim: Dimension,
-    batch_dims: Vec<Dimension>,
-    accum_elem: ElemType,
 }
 
 fn prepare_cube_contraction(
@@ -192,7 +196,7 @@ fn prepare_cube_contraction(
         stage.problem.space.extent(specs.n_dim),
         stage.problem.space.extent(specs.k_dim),
     );
-    let packings = build_packings(hw, &specs, lhs_binding, rhs_binding)?;
+    let packings = build_packings(hw, &specs, lhs_binding, rhs_binding);
     let is_block_scaled = packings.lhs.is_some() && packings.rhs.is_some();
     if is_block_scaled {
         check_block_scaled_guards(&specs, lhs_binding, rhs_binding, k_len)?;
@@ -204,7 +208,15 @@ fn prepare_cube_contraction(
         check_tma_scale_words(&packings)?;
     }
 
-    let item = build_work_item(&specs, packings, m_len, n_len, k_len, contract.is_some());
+    let item = build_work_item(
+        &specs,
+        packings,
+        m_len,
+        n_len,
+        k_len,
+        MatmulRows::Tiled,
+        contract.is_some(),
+    );
     CubeStagedMatmulMicrokernel::admits(&item)?;
     let microkernel = pick_microkernel(hw, &item, &mk_settings, fill, settings.store)?;
 
@@ -214,16 +226,16 @@ fn prepare_cube_contraction(
     }
     let work_space = build_work_space(&specs, m_len, n_len, k_len, &item, &stage.problem.space);
     let batch_count = specs.batch_dims.len();
-    let cube_space = build_cube_space(
+    let cube_space = build_cube_space_from_levels(
         &work_space,
-        &microkernel,
-        roles,
+        microkernel.tiling_in(roles),
         settings.cube_order,
         &item,
         batch_count > 0,
+        None,
     );
     let contracted = microkernel.contracted(&item);
-    let buffers = build_buffers(&specs, lhs_binding, rhs_binding, out_binding, &packings);
+    let buffers = build_buffers(&specs, lhs_binding, rhs_binding, out_binding);
 
     if fill.engine == CopyEngine::Tma {
         check_tma_fill_guards(
@@ -274,15 +286,10 @@ fn prepare_cube_contraction(
         hw,
         specs.out.storage_elem,
         out_binding,
-        &resolved.microkernel,
+        resolved.microkernel.plane().leaf_extent(MatmulDim::N),
         n_len,
     );
-    let element_count = specs
-        .batch_dims
-        .iter()
-        .fold(m_len.saturating_mul(n_len), |acc, &dim| {
-            acc.saturating_mul(stage.problem.space.extent(dim))
-        });
+    let element_count = output_element_count(&stage.problem.space, &specs.batch_dims, m_len, n_len);
     let output_shape = SinkOutputShape {
         width_count: out_width,
         element_count,
@@ -337,7 +344,119 @@ fn prepare_cube_contraction(
     })
 }
 
-fn check_unroll_and_planes(settings: &CubeCompositionSettings) -> Result<(), Decline> {
+fn prepare_cube_shuffle(
+    hw: &Hardware,
+    stage: &StagePlan,
+    settings: &CubeCompositionSettings,
+    contract: Option<&SinkContract>,
+) -> Result<PreparedStage, Decline> {
+    if stage.problem.pattern != Pattern::Contraction {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_PATTERN,
+        });
+    }
+    check_unroll_and_planes(settings)?;
+    hw.plane_size()?;
+
+    let specs = extract_contraction(stage)?;
+    if is_packed(specs.lhs) || is_packed(specs.rhs) || specs.rhs.roles != ColumnRoles::Single {
+        return Err(Decline::Unserved {
+            why: SHUFFLE_PACKED_UNSUPPORTED,
+        });
+    }
+    let out_binding = find_binding(&stage.bindings, specs.out.id);
+    let (m_len, n_len, k_len) = (
+        stage.problem.space.extent(specs.m_dim),
+        stage.problem.space.extent(specs.n_dim),
+        stage.problem.space.extent(specs.k_dim),
+    );
+    let item = build_work_item(
+        &specs,
+        MatmulOperands::all(None),
+        m_len,
+        n_len,
+        k_len,
+        MatmulRows::Whole(m_len),
+        contract.is_some(),
+    );
+    let microkernel = CubeShuffleMatmulMicrokernel::best(
+        hw,
+        &item,
+        &CubeShuffleMatmulMicrokernelSettings::DEFAULT,
+    )?;
+    let work_space = build_work_space(&specs, m_len, n_len, k_len, &item, &stage.problem.space);
+    let levels = microkernel
+        .statement()
+        .tiling
+        .cubes(&[M, N])
+        .ordered(CubeOrder::RowMajor)
+        .batches(&specs.batch_dims)
+        .build();
+    let partitioning = Partitioning::new(work_space, levels);
+    let cube_box = partitioning.box_of(ComputeScope::Cube);
+    let cells = cube_box.extent(M).saturating_mul(cube_box.extent(N));
+    let shared_memory = microkernel.shared_memory(&item, cells);
+    let grid = Grid::new(
+        hw,
+        &partitioning,
+        CubeResources {
+            plane_width: microkernel.plane_width() as u32,
+            shared_memory,
+        },
+    )?;
+
+    let out_width = compute_output_width(
+        hw,
+        specs.out.storage_elem,
+        out_binding,
+        partitioning.leaf().extent(N).max(1),
+        n_len,
+    );
+    let element_count = output_element_count(&stage.problem.space, &specs.batch_dims, m_len, n_len);
+    let output_shape = SinkOutputShape {
+        width_count: out_width,
+        element_count,
+        elem_size_bytes: specs.out.storage_elem.size().max(1),
+        cube_dim: grid.launch.cube_dim,
+        cube_count: grid.launch.cube_count.clone(),
+        cube_order: CubeOrder::RowMajor,
+    };
+    if let Some(sink_contract) = contract {
+        let validation = SinkValidationInput {
+            contract: *sink_contract,
+            output_shape: output_shape.clone(),
+            base_shared_memory_bytes: grid.shared_memory,
+            scope: Scope::Cube,
+            supports_sink: true,
+            has_uniform_control_flow: true,
+            supports_region_handoff: false,
+        };
+        SinkValidator::new()
+            .validate(hw, &validation)
+            .map_err(SinkError::into_decline)?;
+    }
+
+    let mut estimate = KernelEstimate::from(&grid);
+    microkernel.estimate(&item, &(), grid.planes(), &mut estimate);
+
+    let blueprint = CompositionBlueprint::for_cube_shuffle(
+        partitioning,
+        microkernel.resolved(),
+        microkernel.reads(&item),
+        false,
+        settings.reduction_unroll_count,
+    );
+    Ok(PreparedStage {
+        blueprint,
+        grid,
+        output_shape,
+        workspace_bytes: total_workspace_bytes(&stage.scratch),
+        estimate: Some(estimate),
+    })
+}
+
+/// Validates cube unroll count and plane counts are strictly within bounds.
+pub fn check_unroll_and_planes(settings: &CubeCompositionSettings) -> Result<(), Decline> {
     if settings.reduction_unroll_count == 0
         || settings.reduction_unroll_count > MAX_REDUCTION_UNROLL_COUNT
     {
@@ -429,115 +548,6 @@ fn check_wgmma_swizzle(
     Ok(())
 }
 
-fn extract_contraction(stage: &StagePlan) -> Result<ContractionSpecs<'_>, Decline> {
-    let [node] = stage.problem.nodes.as_slice() else {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_CONTRACTION_SHAPE,
-        });
-    };
-    let ElementaryProblem::Contract {
-        semiring: Semiring::AddMul,
-        dims,
-        accum_elem,
-    } = &node.problem
-    else {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_CONTRACTION_SHAPE,
-        });
-    };
-    let ([lhs_id, rhs_id], [out_id], [k_dim]) = (
-        node.inputs.as_slice(),
-        node.outputs.as_slice(),
-        dims.as_slice(),
-    ) else {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_CONTRACTION_SHAPE,
-        });
-    };
-    let lhs = find_operand(&stage.problem.operands, *lhs_id)?;
-    let rhs = find_operand(&stage.problem.operands, *rhs_id)?;
-    let out = find_operand(&stage.problem.operands, *out_id)?;
-    if out.dims.len() < 2 {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_CONTRACTION_SHAPE,
-        });
-    }
-    let m_dim = out.dims[out.dims.len() - 2];
-    let n_dim = out.dims[out.dims.len() - 1];
-    let batch_dims = out.dims[..out.dims.len() - 2].to_vec();
-    if !lhs.dims.contains(k_dim)
-        || !lhs.dims.contains(&m_dim)
-        || !rhs.dims.contains(k_dim)
-        || !rhs.dims.contains(&n_dim)
-    {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_CONTRACTION_SHAPE,
-        });
-    }
-    Ok(ContractionSpecs {
-        lhs,
-        rhs,
-        out,
-        m_dim,
-        n_dim,
-        k_dim: *k_dim,
-        batch_dims,
-        accum_elem: *accum_elem,
-    })
-}
-
-fn find_operand(operands: &[OperandSpec], id: TensorId) -> Result<&OperandSpec, Decline> {
-    operands
-        .iter()
-        .find(|spec| spec.id == id)
-        .ok_or(Decline::Unserved {
-            why: MISSING_OPERAND_SPEC,
-        })
-}
-
-fn find_binding(bindings: &[OperandBindingSpec], id: TensorId) -> Option<&OperandBindingSpec> {
-    bindings.iter().find(|spec| spec.id == id)
-}
-
-fn build_packings(
-    hw: &Hardware,
-    specs: &ContractionSpecs<'_>,
-    lhs_binding: Option<&OperandBindingSpec>,
-    rhs_binding: Option<&OperandBindingSpec>,
-) -> Result<MatmulOperands<Option<Packing>>, Decline> {
-    let lhs = build_one_packing(hw, specs.lhs, lhs_binding, [M, K], M);
-    let rhs = build_one_packing(hw, specs.rhs, rhs_binding, [K, N], N);
-    Ok(MatmulOperands {
-        lhs,
-        rhs,
-        out: None,
-    })
-}
-
-fn build_one_packing(
-    hw: &Hardware,
-    spec: &OperandSpec,
-    binding: Option<&OperandBindingSpec>,
-    dims: [Dimension; 2],
-    across: Dimension,
-) -> Option<Packing> {
-    if spec.scheme.levels().count() == 0 && matches!(spec.scheme.store, QuantStore::Native) {
-        return None;
-    }
-    let operand = Operand::of_scheme(&spec.scheme, K, dims)?;
-    let operand = match binding.and_then(|b| b.tile_order) {
-        Some(order) => {
-            let read = hw.load_values(ElemType::UInt(cubecl::ir::UIntKind::U32));
-            operand.in_tile_order(order, across, read)?
-        }
-        None => operand,
-    };
-    Some(Packing {
-        operand,
-        scheme: spec.scheme,
-    })
-}
-
 fn check_block_scaled_guards(
     specs: &ContractionSpecs<'_>,
     lhs_binding: Option<&OperandBindingSpec>,
@@ -592,7 +602,8 @@ fn check_tma_scale_words(packings: &MatmulOperands<Option<Packing>>) -> Result<(
     Ok(())
 }
 
-fn to_microkernel_settings(
+/// Converts [`CubeCompositionSettings`] into [`CubeStagedMatmulMicrokernelSettings`].
+pub fn to_microkernel_settings(
     settings: &CubeCompositionSettings,
 ) -> Result<CubeStagedMatmulMicrokernelSettings, Decline> {
     let planes_total = settings.planes_per_cube_count as usize;
@@ -652,53 +663,6 @@ fn choose_fill(hw: &Hardware, settings: &CubeCompositionSettings) -> CubeStagedF
     CubeStagedFill::on(hw)
 }
 
-fn build_work_item(
-    specs: &ContractionSpecs<'_>,
-    packings: MatmulOperands<Option<Packing>>,
-    m_len: usize,
-    n_len: usize,
-    k_len: usize,
-    is_sink: bool,
-) -> MatmulWorkItem {
-    let lhs_layout = match specs.lhs.dims.last().copied() == Some(specs.k_dim) {
-        true => MatmulLayout::Row,
-        false => MatmulLayout::Col,
-    };
-    let rhs_layout = match specs.rhs.dims.last().copied() == Some(specs.n_dim) {
-        true => MatmulLayout::Row,
-        false => MatmulLayout::Col,
-    };
-    let blocks = (packings.lhs.is_some() || packings.rhs.is_some()).then_some(MatmulBlocks {
-        packings,
-        m: m_len,
-        n: n_len,
-        k: k_len,
-    });
-    let destination = match is_sink {
-        true => MatmulDestination::Sink,
-        false => MatmulDestination::Buffer,
-    };
-    MatmulWorkItem {
-        elements: MatmulOperands {
-            lhs: specs.lhs.storage_elem,
-            rhs: specs.rhs.storage_elem,
-            out: specs.out.storage_elem,
-        },
-        sum: specs.accum_elem,
-        layouts: MatmulOperands {
-            lhs: lhs_layout,
-            rhs: rhs_layout,
-            out: MatmulLayout::Row,
-        },
-        blocks,
-        rows: MatmulRows::Tiled,
-        destination,
-        dimensions: MatmulDimensions::MNK,
-        reading: MatmulReading::AsStored,
-        sources: MatmulOperands::all(OperandSource::Direct),
-    }
-}
-
 fn pick_microkernel(
     hw: &Hardware,
     item: &MatmulWorkItem,
@@ -715,99 +679,8 @@ fn pick_microkernel(
         })
 }
 
-fn build_work_space(
-    specs: &ContractionSpecs<'_>,
-    m_len: usize,
-    n_len: usize,
-    k_len: usize,
-    item: &MatmulWorkItem,
-    original: &Space,
-) -> Space {
-    if item.blocks.is_some() {
-        return original.clone();
-    }
-    let mut extents = Vec::with_capacity(specs.batch_dims.len() + 3);
-    for &dim in &specs.batch_dims {
-        extents.push((dim, original.extent(dim)));
-    }
-    extents.push((M, m_len));
-    extents.push((N, n_len));
-    extents.push((K, k_len));
-    let mut dynamic = Vec::new();
-    for &(orig_dim, mapped_dim) in &[(specs.m_dim, M), (specs.n_dim, N), (specs.k_dim, K)] {
-        if original.is_dynamic(orig_dim) {
-            dynamic.push(mapped_dim);
-        }
-    }
-    for &dim in &specs.batch_dims {
-        if original.is_dynamic(dim) {
-            dynamic.push(dim);
-        }
-    }
-    Space::new(&extents).with_dynamic(&dynamic)
-}
-
-fn build_cube_space(
-    space: &Space,
-    microkernel: &CubeStagedMatmulMicrokernel,
-    roles: usize,
-    cube_order: cubecl::tile::space::CubeOrder,
-    item: &MatmulWorkItem,
-    batched: bool,
-) -> MatmulCubeSpace {
-    let levels = microkernel
-        .tiling_in(roles)
-        .cubes(&[item.dimensions.m, item.dimensions.n])
-        .ordered(cube_order)
-        .build();
-    let partitioning = Partitioning::new(space.clone(), levels);
-    let cube = partitioning.box_of(ComputeScope::Cube);
-    let leaf = partitioning.leaf();
-    let dimensions_kind = MatmulDimensionsKind::from_space(space);
-    let overhangs_output =
-        partitioning.overhangs(item.dimensions.m) || partitioning.overhangs(item.dimensions.n);
-    MatmulCubeSpace {
-        space: cube,
-        leaf,
-        dimensions_kind,
-        overhangs_output,
-        batched,
-    }
-}
-
-fn build_buffers(
-    specs: &ContractionSpecs<'_>,
-    lhs: Option<&OperandBindingSpec>,
-    rhs: Option<&OperandBindingSpec>,
-    out: Option<&OperandBindingSpec>,
-    packings: &MatmulOperands<Option<Packing>>,
-) -> MatmulBuffers {
-    let align_of = |binding: Option<&OperandBindingSpec>, elem: ElemType| match binding {
-        Some(spec) if spec.alignment_bytes > 0 => {
-            ElemAlignment::at_start(u64::from(spec.alignment_bytes), elem.size().max(1))
-        }
-        Some(spec) => ElemAlignment::at_start(spec.placement.start_bytes, elem.size().max(1)),
-        None => ElemAlignment::at_start(TMA_ALIGNMENT_BYTES as u64, elem.size().max(1)),
-    };
-    let start_of =
-        |binding: Option<&OperandBindingSpec>| binding.map_or(0, |spec| spec.placement.start_bytes);
-    let _ = packings;
-    MatmulBuffers {
-        alignments: MatmulOperands {
-            lhs: align_of(lhs, specs.lhs.storage_elem),
-            rhs: align_of(rhs, specs.rhs.storage_elem),
-            out: align_of(out, specs.out.storage_elem),
-        },
-        start_bytes: MatmulOperands {
-            lhs: start_of(lhs),
-            rhs: start_of(rhs),
-            out: start_of(out),
-        },
-        stored_tiles: MatmulOperands::all(None),
-    }
-}
-
-fn check_tma_fill_guards(
+/// Validates TMA bulk-tensor-copy fill preconditions for a staged cube microkernel.
+pub fn check_tma_fill_guards(
     hw: &Hardware,
     contracted: &MatmulWorkItem,
     buffers: &MatmulBuffers,
@@ -850,56 +723,21 @@ fn check_tma_store_guards(
     Ok(())
 }
 
-fn compute_output_width(
-    hw: &Hardware,
-    out_elem: ElemType,
-    out_binding: Option<&OperandBindingSpec>,
-    microkernel: &CubeStagedMatmulMicrokernel,
-    n_len: usize,
-) -> usize {
-    let mut vec = Vectorization::new();
-    let operand = MatmulOperand::Out;
-    vec.require(VectorRequirement::Access {
-        operand,
-        elements: n_len.max(1),
-    });
-    vec.require(VectorRequirement::Access {
-        operand,
-        elements: microkernel.plane().leaf_extent(MatmulDim::N).max(1),
-    });
-    if let Some(binding) = out_binding {
-        let align_bytes = binding.alignment_bytes.max(1) as u64;
-        vec.require(VectorRequirement::Aligned {
-            operand,
-            alignment: ElemAlignment::at_start(align_bytes, out_elem.size().max(1)),
-        });
-    }
-    vec.width(operand, |_| hw.vector_ceiling(out_elem)).max(1)
-}
-
-fn total_workspace_bytes(scratch: &[ScratchSpec]) -> usize {
-    scratch
-        .iter()
-        .filter(|spec| !spec.is_arrival_counter)
-        .fold(0usize, |acc, spec| {
-            let align = spec.alignment_bytes.max(1);
-            let bytes = spec.element_count.saturating_mul(spec.elem.size().max(1));
-            acc.saturating_add(bytes.next_multiple_of(align))
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plan::ExecutionPlan;
-    use crate::problem::{ProblemComposition, ProblemNode};
+    use crate::problem::{ElementaryProblem, ProblemComposition, ProblemNode};
     use cubecl::features::MmaConfig;
-    use cubecl::ir::FloatKind;
+    use cubecl::ir::{ElemType, FloatKind};
     use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
+    use cubecl::tile::{Dimension, Space};
+    use cubek_std::algebra::Semiring;
     use cubek_std::devices;
     use cubek_std::layout::stored::OuterScaleSpread;
     use cubek_std::layout::tile_order::{nvfp4_row_scheme, nvfp4_scheme};
-    use cubek_std::operand::{NodeId, ProjectionKind};
+    use cubek_std::matmul_dimensions::K;
+    use cubek_std::operand::{NodeId, OperandSpec, ProjectionKind, TensorId};
     use cubek_std::tensor::Placement;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -1209,6 +1047,55 @@ mod tests {
         let err = preparer
             .prepare(&hw, &stage, &settings, Some(&tight_units))
             .expect_err("over-budget total units must decline");
+        assert!(!err.is_broken());
+    }
+
+    #[test]
+    fn prepares_cube_shuffle_for_few_rows_and_declines_without_committed_plane() {
+        let hw = devices::strix_halo();
+        let comp = ProblemComposition {
+            space: Space::new(&[(M, 1), (N, 2048), (K, 2048)]),
+            operands: vec![
+                float_operand(0, &[M, K]),
+                float_operand(1, &[N, K]),
+                float_operand(2, &[M, N]),
+            ],
+            nodes: vec![ProblemNode {
+                id: NodeId::new(0),
+                problem: ElementaryProblem::Contract {
+                    semiring: Semiring::AddMul,
+                    dims: vec![K],
+                    accum_elem: F32,
+                },
+                inputs: vec![TensorId::new(0), TensorId::new(1)],
+                outputs: vec![TensorId::new(2)],
+                subspace_dims: vec![M, N, K],
+            }],
+            inputs: vec![TensorId::new(0), TensorId::new(1)],
+            outputs: vec![TensorId::new(2)],
+            dynamic_dims: vec![],
+        };
+        let stage = ExecutionPlan::compile(&hw, comp.clone(), &[])
+            .expect("valid stage")
+            .stages()[0]
+            .clone();
+        let settings = ScopeSettings::Cube(CubeCompositionSettings {
+            use_shuffle: true,
+            ..CubeCompositionSettings::DEFAULT
+        });
+        let prepared = CubeLaunchPreparer::new()
+            .prepare(&hw, &stage, &settings, None)
+            .expect("cube shuffle prepares on strix_halo");
+        assert!(prepared.blueprint.cube_shuffle_at(0).is_some());
+
+        let uncommitted = devices::rdna_range();
+        let uncommitted_stage = ExecutionPlan::compile(&uncommitted, comp, &[])
+            .expect("valid stage")
+            .stages()[0]
+            .clone();
+        let err = CubeLaunchPreparer::new()
+            .prepare(&uncommitted, &uncommitted_stage, &settings, None)
+            .expect_err("cube shuffle declines without committed plane width");
         assert!(!err.is_broken());
     }
 }

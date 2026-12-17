@@ -1,4 +1,3 @@
-use super::kernel::plane_shuffle_matmul_kernel;
 use crate::kernels::{
     MATMUL_STREAMED_INPUT_FLOAT, MatmulBinding, MatmulBlueprint, MatmulOutput, MatmulPartitioning,
     MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulView,
@@ -7,6 +6,8 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{Dimension, Launcher, TileTensorLaunch};
+use cubek_compose::{CompositionBlueprint, KernelOperandsLaunch, plane_composition_kernel};
+use cubek_microkernel::matmul::MatmulBlocks;
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
@@ -651,22 +652,33 @@ impl MatmulRoutine<PlaneShuffleMatmulMicrokernel> for PlaneShuffleMatmulRoutine 
         blueprint: PlaneShuffleMatmulRoutineBlueprint,
         grid: Grid,
     ) {
-        let [sum, _, _, out] = tensors.work_item().kernel_elements();
+        let item = tensors.work_item();
+        let elements = item.kernel_elements();
+        let compiled = item
+            .blocks
+            .as_ref()
+            .map(MatmulBlocks::scaled_dimensions)
+            .unwrap_or_default();
+        let composed = CompositionBlueprint::for_plane_shuffle(
+            blueprint.partitioning.kernel_compiling(&compiled),
+            blueprint.microkernel,
+            1,
+        );
+        let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles; it holds no shared memory.
         unsafe {
-            plane_shuffle_matmul_kernel::launch_unchecked::<O>(
+            plane_composition_kernel::launch_unchecked::<O>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.widths.out,
-                binding.lhs,
-                binding.rhs,
+                operands,
                 O::arg(binding.out),
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                [sum, out],
+                composed,
+                elements,
             );
         }
     }
