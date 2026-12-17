@@ -1503,6 +1503,7 @@ version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-std",
  "cubek-test-utils",
  "half",
@@ -1544,6 +1545,7 @@ name = "cubek-rms-norm"
 version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
+ "cubek-compose",
  "cubek-matmul",
  "cubek-microkernel",
  "cubek-std",
@@ -1571,6 +1573,7 @@ name = "cubek-swiglu"
 version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
+ "cubek-compose",
  "cubek-matmul",
  "cubek-microkernel",
  "cubek-std",

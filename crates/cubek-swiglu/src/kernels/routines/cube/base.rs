@@ -1,13 +1,14 @@
-use super::kernel::cube_swiglu_kernel;
 use crate::kernels::SwigluPartitioning;
 use crate::kernels::{
     SwigluBinding, SwigluBlueprint, SwigluRoutine, SwigluRoutineProblem, SwigluTensors,
 };
 use core::num::NonZeroUsize;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Levels;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
+use cubek_compose::{CompositionBlueprint, KernelOperandsLaunch, cube_composition_kernel};
 use cubek_microkernel::row_store::OwnerMemory;
 use cubek_microkernel::swiglu::cube::{CubeSwigluMicrokernel, CubeSwigluMicrokernelSettings};
 use cubek_microkernel::swiglu::{H, R, SwigluOperand};
@@ -195,22 +196,29 @@ impl SwigluRoutine<CubeSwigluMicrokernel> for CubeSwigluRoutine {
         blueprint: CubeSwigluRoutineBlueprint,
         grid: Grid,
     ) {
+        let problem = tensors.problem();
+        let composed = CompositionBlueprint::for_cube_swiglu(
+            blueprint.partitioning.to_kernel(),
+            blueprint.microkernel,
+            problem.store,
+        );
+        let operands = KernelOperandsLaunch::one_input(binding.input.arg());
+        let accum = ElemType::Float(FloatKind::F32);
         // SAFETY: every operand is bound through the launcher, and the output through `O`, which
         // mask the reads and writes of a tile the problem's edge cuts short, and the kernel
         // indexes no buffer but through its tiles; its shared memory is a packed store's stage,
         // each group writing its own run, encoded only once the cube has synced.
         unsafe {
-            cube_swiglu_kernel::launch_unchecked::<O>(
+            cube_composition_kernel::launch_unchecked::<O>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.width,
-                binding.input.arg(),
+                operands,
                 O::arg(binding.out),
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                blueprint.stage,
-                tensors.problem().element,
+                composed,
+                [accum, problem.element, problem.element, problem.element],
             );
         }
     }

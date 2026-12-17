@@ -7,7 +7,7 @@ use cubecl::quant::scheme::QuantStore;
 use cubecl::tile::launch::{CopyEngine, Decline};
 use cubecl::tile::space::{ComputeScope, CubeOrder};
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Partitioning, Scratch, StageStorage};
+use cubecl::tile::{Levels, Partitioning, Scratch, StageStorage};
 use cubek_microkernel::matmul::cube::{
     CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings, CubeStagedBoxDecline,
     CubeStagedFill, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
@@ -21,6 +21,15 @@ use cubek_microkernel::matmul::{
     MatmulBuffers, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRows,
     MatmulWorkItem,
 };
+use cubek_microkernel::rms_norm::cube::{
+    CubeGroupsRmsNormMicrokernel, CubeGroupsRmsNormMicrokernelSettings, CubeRmsNormMicrokernel,
+    CubeRmsNormMicrokernelSettings,
+};
+use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernelSettings;
+use cubek_microkernel::rms_norm::{B as RMS_B, R as RMS_R};
+use cubek_microkernel::row_store::OwnerMemory;
+use cubek_microkernel::swiglu::cube::{CubeSwigluMicrokernel, CubeSwigluMicrokernelSettings};
+use cubek_microkernel::swiglu::{H as SWIGLU_H, R as SWIGLU_R};
 use cubek_std::launch::tma::swizzle_span_bytes;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::Packing;
@@ -41,13 +50,18 @@ use crate::prepare::contraction::{
     find_binding, is_packed, output_element_count, total_workspace_bytes,
 };
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
+use crate::prepare::row_ops::{
+    extract_rms_norm, extract_swiglu, rms_norm_widest_width, rms_norm_work_space,
+    swiglu_widest_width, swiglu_work_space, validate_row_sink, with_dynamic_row_dims,
+};
 use crate::settings::{CubeCompositionSettings, ScopeSettings};
 
 const BITS_PER_BYTE_COUNT: usize = 8;
 const WGMMA_PLANE_GROUP_COUNT: u32 = 4;
 
 const UNSUPPORTED_SCOPE_SETTINGS: &str = "cube launch preparer accepts only cube scope settings";
-const UNSUPPORTED_PATTERN: &str = "cube launch preparer currently serves only contraction stages";
+const UNSUPPORTED_PATTERN: &str =
+    "cube launch preparer currently serves contraction, RMS normalization, and SwiGLU stages";
 const UNSUPPORTED_UNROLL_COUNT: &str =
     "cube composition reduction_unroll_count must be between 1 and 16";
 const ZERO_PLANES: &str =
@@ -88,13 +102,46 @@ impl CubeLaunchPreparer {
 
 impl LaunchPreparer for CubeLaunchPreparer {
     fn prepare_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<ScopeSettings> {
-        if stage.problem.pattern != Pattern::Contraction || hw.plane_dim().is_err() {
-            return Vec::new();
+        match stage.problem.pattern {
+            Pattern::Contraction => {
+                if hw.plane_dim().is_err() {
+                    return Vec::new();
+                }
+                list_cube_settings(hw, stage)
+                    .into_iter()
+                    .map(ScopeSettings::Cube)
+                    .collect()
+            }
+            Pattern::RowReduction => {
+                if extract_rms_norm(stage).is_err() {
+                    return Vec::new();
+                }
+                [4u32, 1, 2, 8]
+                    .into_iter()
+                    .map(|planes_per_cube_count| {
+                        ScopeSettings::Cube(CubeCompositionSettings {
+                            planes_per_cube_count,
+                            ..CubeCompositionSettings::DEFAULT
+                        })
+                    })
+                    .collect()
+            }
+            Pattern::Pointwise => {
+                if extract_swiglu(stage).is_err() {
+                    return Vec::new();
+                }
+                [1u32, 4]
+                    .into_iter()
+                    .map(|planes_per_cube_count| {
+                        ScopeSettings::Cube(CubeCompositionSettings {
+                            planes_per_cube_count,
+                            ..CubeCompositionSettings::DEFAULT
+                        })
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
         }
-        list_cube_settings(hw, stage)
-            .into_iter()
-            .map(ScopeSettings::Cube)
-            .collect()
     }
 
     fn prepare(
@@ -110,9 +157,16 @@ impl LaunchPreparer for CubeLaunchPreparer {
             });
         };
         let effective_contract = contract.or(stage.sink_contract.as_ref());
-        match cube.use_shuffle {
-            true => prepare_cube_shuffle(hw, stage, &cube, effective_contract),
-            false => prepare_cube_contraction(hw, stage, &cube, effective_contract),
+        match stage.problem.pattern {
+            Pattern::Contraction => match cube.use_shuffle {
+                true => prepare_cube_shuffle(hw, stage, &cube, effective_contract),
+                false => prepare_cube_contraction(hw, stage, &cube, effective_contract),
+            },
+            Pattern::RowReduction => prepare_cube_rms_norm(hw, stage, &cube, effective_contract),
+            Pattern::Pointwise => prepare_cube_swiglu(hw, stage, &cube, effective_contract),
+            _ => Err(Decline::Unserved {
+                why: UNSUPPORTED_PATTERN,
+            }),
         }
     }
 
@@ -446,6 +500,207 @@ fn prepare_cube_shuffle(
         false,
         settings.reduction_unroll_count,
     );
+    Ok(PreparedStage {
+        blueprint,
+        grid,
+        output_shape,
+        workspace_bytes: total_workspace_bytes(&stage.scratch),
+        estimate: Some(estimate),
+    })
+}
+
+fn prepare_cube_rms_norm(
+    hw: &Hardware,
+    stage: &StagePlan,
+    settings: &CubeCompositionSettings,
+    contract: Option<&SinkContract>,
+) -> Result<PreparedStage, Decline> {
+    check_unroll_and_planes(settings)?;
+    let specs = extract_rms_norm(stage)?;
+    let store = specs.store;
+    store.runs_on(hw)?;
+    let item = rms_norm_widest_width(hw, &specs, stage);
+    let space = rms_norm_work_space(&specs);
+    let element_count = specs
+        .batch_count
+        .saturating_mul(specs.row_count)
+        .saturating_mul(specs.dim_count);
+    let target_planes =
+        NonZeroUsize::new(settings.planes_per_cube_count as usize).unwrap_or(NonZeroUsize::MIN);
+
+    let plane_mk_settings = CubeRmsNormMicrokernelSettings {
+        plane: PlaneRmsNormMicrokernelSettings,
+        planes: target_planes,
+    };
+    if let Ok(microkernel) = CubeRmsNormMicrokernel::best(hw, &item, &plane_mk_settings) {
+        let plane_box = [vec![(RMS_R, 1)], store.width_dimensions(microkernel.run())].concat();
+        let levels = Levels::leaf(&plane_box)
+            .planes(&[(store.cut(), microkernel.planes())])
+            .cubes(&[RMS_R])
+            .batches(&[RMS_B])
+            .build();
+        let partitioning = Partitioning::new(space, levels);
+        let stage_bytes = store.stage_bytes(specs.dim_count, specs.element);
+        let grid = Grid::new(
+            hw,
+            &partitioning,
+            CubeResources {
+                plane_width: microkernel.lanes() as u32,
+                shared_memory: microkernel.shared_memory() + stage_bytes,
+            },
+        )?;
+        let output_shape = validate_row_sink(
+            hw,
+            &grid,
+            Scope::Cube,
+            item.lane_count,
+            element_count,
+            specs.out_elem_size_bytes,
+            true,
+            contract,
+        )?;
+        let mut estimate = KernelEstimate::from(&grid);
+        microkernel.estimate(&item, &(), grid.planes(), &mut estimate);
+        let kernel_partitioning = with_dynamic_row_dims(&partitioning, true, store);
+        let blueprint =
+            CompositionBlueprint::for_cube_rms_norm(kernel_partitioning, microkernel, store);
+        return Ok(PreparedStage {
+            blueprint,
+            grid,
+            output_shape,
+            workspace_bytes: total_workspace_bytes(&stage.scratch),
+            estimate: Some(estimate),
+        });
+    }
+
+    let microkernel = CubeGroupsRmsNormMicrokernel::best(
+        hw,
+        &item,
+        &CubeGroupsRmsNormMicrokernelSettings::DEFAULT,
+    )?;
+    let staged = store.owners_staged(
+        hw,
+        OwnerMemory {
+            staged_elements: specs.dim_count,
+            element: specs.element,
+            scratch_bytes: microkernel.shared_memory(),
+        },
+    );
+    let max_by_units =
+        (hw.properties.hardware.max_units_per_cube as usize / microkernel.units().max(1)).max(1);
+    let groups = target_planes.get().min(max_by_units).min(staged).max(1);
+    let row_box = [vec![(RMS_R, 1)], store.width_dimensions(specs.dim_count)].concat();
+    let levels = Levels::leaf(&row_box)
+        .planes(&[(RMS_R, groups)])
+        .cubes(&[RMS_R])
+        .batches(&[RMS_B])
+        .build();
+    let partitioning = Partitioning::new(space, levels);
+    let stage_bytes = store.stage_bytes(groups.saturating_mul(specs.dim_count), specs.element);
+    let grid = Grid::new(
+        hw,
+        &partitioning,
+        CubeResources {
+            plane_width: microkernel.units() as u32,
+            shared_memory: groups
+                .saturating_mul(microkernel.shared_memory())
+                .saturating_add(stage_bytes),
+        },
+    )?;
+    let output_shape = validate_row_sink(
+        hw,
+        &grid,
+        Scope::Cube,
+        item.lane_count,
+        element_count,
+        specs.out_elem_size_bytes,
+        true,
+        contract,
+    )?;
+    let mut estimate = KernelEstimate::from(&grid);
+    microkernel.estimate(&item, &(), grid.planes(), &mut estimate);
+    let kernel_partitioning = with_dynamic_row_dims(&partitioning, true, store);
+    let blueprint =
+        CompositionBlueprint::for_cube_groups_rms_norm(kernel_partitioning, microkernel, store);
+    Ok(PreparedStage {
+        blueprint,
+        grid,
+        output_shape,
+        workspace_bytes: total_workspace_bytes(&stage.scratch),
+        estimate: Some(estimate),
+    })
+}
+
+fn prepare_cube_swiglu(
+    hw: &Hardware,
+    stage: &StagePlan,
+    settings: &CubeCompositionSettings,
+    contract: Option<&SinkContract>,
+) -> Result<PreparedStage, Decline> {
+    check_unroll_and_planes(settings)?;
+    let specs = extract_swiglu(stage)?;
+    let store = specs.store;
+    store.runs_on(hw)?;
+    let item = swiglu_widest_width(hw, &specs, stage);
+    let max_cubes_x = hw.properties.hardware.max_cube_count.0.max(1) as usize;
+    let groups_to_fit = specs.row_count.div_ceil(max_cubes_x).max(1);
+    let max_units = hw.properties.hardware.max_units_per_cube as usize;
+    let capped_units = (max_units / groups_to_fit)
+        .max(1)
+        .min(CubeSwigluMicrokernelSettings::DEFAULT.units.get());
+    let mk_settings = CubeSwigluMicrokernelSettings {
+        units: NonZeroUsize::new(capped_units).unwrap_or(NonZeroUsize::MIN),
+        ..CubeSwigluMicrokernelSettings::DEFAULT
+    };
+    let microkernel = CubeSwigluMicrokernel::best(hw, &item, &mk_settings)?;
+    let staged = store.owners_staged(
+        hw,
+        OwnerMemory {
+            staged_elements: microkernel.run(),
+            element: specs.element,
+            scratch_bytes: 0,
+        },
+    );
+    let groups = (settings.planes_per_cube_count as usize)
+        .max(groups_to_fit)
+        .min((max_units / microkernel.units().max(1)).max(1))
+        .min(staged)
+        .max(1);
+    let run_box = [
+        vec![(SWIGLU_R, 1), (SWIGLU_H, 2)],
+        store.width_dimensions(microkernel.run()),
+    ]
+    .concat();
+    let space = swiglu_work_space(&specs);
+    let levels = Levels::leaf(&run_box)
+        .planes(&[(SWIGLU_R, groups)])
+        .cubes(&[SWIGLU_R, store.cut()])
+        .build();
+    let partitioning = Partitioning::new(space, levels);
+    let stage_bytes = store.stage_bytes(groups.saturating_mul(microkernel.run()), specs.element);
+    let grid = Grid::new(
+        hw,
+        &partitioning,
+        CubeResources {
+            plane_width: microkernel.units() as u32,
+            shared_memory: stage_bytes,
+        },
+    )?;
+    let element_count = specs.row_count.saturating_mul(specs.dim_count);
+    let output_shape = validate_row_sink(
+        hw,
+        &grid,
+        Scope::Cube,
+        item.lane_count,
+        element_count,
+        specs.out_elem_size_bytes,
+        true,
+        contract,
+    )?;
+    let mut estimate = KernelEstimate::from(&grid);
+    microkernel.estimate(&item, &(), grid.planes(), &mut estimate);
+    let kernel_partitioning = with_dynamic_row_dims(&partitioning, false, store);
+    let blueprint = CompositionBlueprint::for_cube_swiglu(kernel_partitioning, microkernel, store);
     Ok(PreparedStage {
         blueprint,
         grid,

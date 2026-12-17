@@ -13,6 +13,7 @@ use cubecl::ir::{ElemType, FloatKind, Type, UIntKind};
 use cubecl::quant::scheme::QuantScheme;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
+use cubek_compose::ExecutionPlan;
 use cubek_matmul::kernels::{
     CubeStagedRegionMatmulRoutine, CubeStagedRegionMatmulRoutineSettings, CubeStagedRegionProblem,
     MatmulPartitioning, MatmulRegion, MatmulRegionPrepared, MatmulRegionSpec, MatmulRegionStrategy,
@@ -373,6 +374,7 @@ impl Routine for CubeStagedGatedProductRoutine {
         settings: &CubeStagedGatedProductRoutineSettings,
     ) -> Result<(CubeStagedGatedProductRoutineBlueprint, Grid), Decline> {
         let mode = Self::check_sink_support(hw, problem)?;
+        let _plan = ExecutionPlan::compile(hw, problem.composition(), &[])?;
         let region = MatmulRegion::new(MatmulRegionStrategy::Specific(settings.product));
         let prepared = region.prepare(hw, &problem.product, Self::region_spec(problem))?;
         let grid = prepared.grid().clone();

@@ -206,7 +206,17 @@ pub fn launch_ref(
             )
         }
         QuantScheme {
-            store: QuantStore::Native | QuantStore::PackedNative(_),
+            store: QuantStore::PackedNative(dim),
+            value,
+            ..
+        } => Err(LaunchError::Unknown {
+            reason: format!(
+                "{value:?} with PackedNative({dim}) storage is not supported for dequantization"
+            ),
+            backtrace: cubecl_common::backtrace::BackTrace::capture(),
+        }),
+        QuantScheme {
+            store: QuantStore::Native,
             value,
             ..
         } => {

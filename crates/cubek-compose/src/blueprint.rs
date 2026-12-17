@@ -7,9 +7,16 @@ use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
+use cubek_microkernel::rms_norm::cube::{CubeGroupsRmsNormMicrokernel, CubeRmsNormMicrokernel};
+use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
+use cubek_microkernel::row_store::RowStore;
+use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
 use cubek_std::scope::Scope;
 
-use crate::compile::{ContractMicrokernel, MicrokernelComposition, MicrokernelNode};
+use crate::compile::{
+    ContractMicrokernel, MapMicrokernel, MicrokernelComposition, MicrokernelNode,
+    RowNormMicrokernel,
+};
 
 /// Compile-time decisions crossed into a composition kernel launch.
 ///
@@ -134,6 +141,115 @@ impl CompositionBlueprint {
         )
     }
 
+    /// Constructs a plane-scope blueprint executing a single RMS normalization microkernel.
+    pub fn for_plane_rms_norm(
+        partitioning: Partitioning,
+        microkernel: PlaneRmsNormMicrokernel,
+    ) -> Self {
+        Self::single_node(
+            Scope::Plane,
+            partitioning,
+            MicrokernelNode::RowNorm(RowNormMicrokernel::PlaneRmsNorm(microkernel)),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a cube-scope blueprint executing a single plane-split RMS normalization
+    /// microkernel with rows written or encoded according to `store`.
+    pub fn for_cube_rms_norm(
+        partitioning: Partitioning,
+        microkernel: CubeRmsNormMicrokernel,
+        store: RowStore,
+    ) -> Self {
+        Self::single_node(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::RowNorm(RowNormMicrokernel::CubeRmsNorm { microkernel, store }),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a cube-scope blueprint executing a single unit-group RMS normalization
+    /// microkernel with rows written or encoded according to `store`.
+    pub fn for_cube_groups_rms_norm(
+        partitioning: Partitioning,
+        microkernel: CubeGroupsRmsNormMicrokernel,
+        store: RowStore,
+    ) -> Self {
+        Self::single_node(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::RowNorm(RowNormMicrokernel::CubeGroupsRmsNorm { microkernel, store }),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Constructs a cube-scope blueprint executing a single SwiGLU microkernel with rows written
+    /// or encoded according to `store`.
+    pub fn for_cube_swiglu(
+        partitioning: Partitioning,
+        microkernel: CubeSwigluMicrokernel,
+        store: RowStore,
+    ) -> Self {
+        Self::single_node(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::Map(MapMicrokernel::CubeSwiglu { microkernel, store }),
+            StageStorage::STRIDED,
+            1,
+            1,
+        )
+    }
+
+    /// Returns the resolved plane RMS-norm node at `index`, if present.
+    pub fn plane_rms_norm_at(&self, index: usize) -> Option<PlaneRmsNormMicrokernel> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::RowNorm(RowNormMicrokernel::PlaneRmsNorm(mk))) => Some(*mk),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved cube RMS-norm node at `index`, if present.
+    pub fn cube_rms_norm_at(&self, index: usize) -> Option<(CubeRmsNormMicrokernel, RowStore)> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::RowNorm(RowNormMicrokernel::CubeRmsNorm {
+                microkernel,
+                store,
+            })) => Some((*microkernel, *store)),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved cube-groups RMS-norm node at `index`, if present.
+    pub fn cube_groups_rms_norm_at(
+        &self,
+        index: usize,
+    ) -> Option<(CubeGroupsRmsNormMicrokernel, RowStore)> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::RowNorm(RowNormMicrokernel::CubeGroupsRmsNorm {
+                microkernel,
+                store,
+            })) => Some((*microkernel, *store)),
+            _ => None,
+        }
+    }
+
+    /// Returns the resolved cube SwiGLU node at `index`, if present.
+    pub fn cube_swiglu_at(&self, index: usize) -> Option<(CubeSwigluMicrokernel, RowStore)> {
+        match self.composition.nodes.get(index) {
+            Some(MicrokernelNode::Map(MapMicrokernel::CubeSwiglu { microkernel, store })) => {
+                Some((*microkernel, *store))
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the resolved unit-registers contraction node at `index`, if present.
     pub fn unit_registers_at(&self, index: usize) -> Option<UnitRegistersMatmulMicrokernel> {
         match self.composition.nodes.get(index) {
@@ -201,11 +317,29 @@ impl CompositionBlueprint {
         tile_slot_count: u16,
         reduction_unroll_count: u8,
     ) -> Self {
+        Self::single_node(
+            scope,
+            partitioning,
+            MicrokernelNode::Contract(contract),
+            storage,
+            tile_slot_count,
+            reduction_unroll_count,
+        )
+    }
+
+    fn single_node(
+        scope: Scope,
+        partitioning: Partitioning,
+        node: MicrokernelNode,
+        storage: StageStorage,
+        tile_slot_count: u16,
+        reduction_unroll_count: u8,
+    ) -> Self {
         Self {
             partitioning,
             composition: MicrokernelComposition {
                 scope,
-                nodes: vec![MicrokernelNode::Contract(contract)],
+                nodes: vec![node],
                 tile_slot_count,
                 max_unroll_count: u16::from(reduction_unroll_count),
             },
@@ -218,7 +352,7 @@ impl CompositionBlueprint {
 #[cfg(test)]
 mod tests {
     use super::CompositionBlueprint;
-    use crate::compile::{MicrokernelComposition, MicrokernelNode};
+    use crate::compile::{MapMicrokernel, MicrokernelComposition, MicrokernelNode};
     use cubecl::tile::{Dimension, Levels, Partitioning, Space, StageStorage};
     use cubek_std::scope::Scope;
 
@@ -232,7 +366,7 @@ mod tests {
             scope: Scope::Unit,
             nodes: vec![
                 MicrokernelNode::Load,
-                MicrokernelNode::Map,
+                MicrokernelNode::Map(MapMicrokernel::Unbound),
                 MicrokernelNode::Store,
             ],
             tile_slot_count: 1,
