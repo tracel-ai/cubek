@@ -666,7 +666,7 @@ mod tests {
         tensors: &MatmulTensors,
     ) -> Option<(
         crate::kernels::HypercubeLastArrivalMatmulRoutineBlueprint,
-        Grid,
+        crate::kernels::MatmulWorkspaceBytes,
     )> {
         use crate::kernels::{
             HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings,
@@ -690,12 +690,33 @@ mod tests {
         let problem = tensors
             .problem()
             .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
-        HypercubeLastArrivalMatmulRoutine::prepare(
-            &hw,
-            &problem,
-            &HypercubeLastArrivalMatmulRoutineSettings::DEFAULT,
+        let settings = HypercubeLastArrivalMatmulRoutineSettings::DEFAULT;
+        let (blueprint, _grid) =
+            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings).ok()?;
+        let required =
+            HypercubeLastArrivalMatmulRoutine::workspace_bytes(&hw, &problem, &settings)?;
+        Some((blueprint, required))
+    }
+
+    fn client_launcher(client: &cubecl::client::Client) -> Launcher {
+        let hw = Hardware::from_client(client);
+        let tensors = MatmulTensors::new(
+            client,
+            zeros(&[4, 8]),
+            zeros(&[8, 16]),
+            MatmulRowsKind::Tiled,
         )
-        .ok()
+        .expect("dense float tensors");
+        let (blueprint, grid) =
+            UnitRegistersMatmulRoutine::prepare_first_served(&hw, &tensors.problem())
+                .expect("unit registers prepares small product");
+        grid.launcher(client, || {
+            (
+                blueprint.partitioning.kernel(),
+                blueprint.partitioning.as_tile().space().clone(),
+            )
+        })
+        .expect("grid launcher builds")
     }
 
     fn zeros_f16(shape: &[usize]) -> StoredTensor {
@@ -706,69 +727,63 @@ mod tests {
         )))
     }
 
-    #[test]
-    fn bind_last_arrival_declines_broken_when_arrivals_too_short() {
+    fn bind_last_arrival_with_arrivals(
+        make_arrivals: impl FnOnce(&cubecl::client::Client, u64) -> cubecl::server::Handle,
+    ) -> Result<MatmulLastArrivalBinding, Decline> {
         use crate::kernels::MatmulWorkspace;
 
         let client = client();
-        let workspace = MatmulWorkspace {
-            partials: client.empty(16 * 1024 * 1024),
-            arrivals: client.empty(0),
-        };
-        let tensors = MatmulTensors::new(
+        let probe = MatmulTensors::new(
             &client,
             zeros_f16(&[64, 128]),
             zeros_f16(&[128, 64]),
             MatmulRowsKind::Tiled,
         )
-        .expect("dense f16 tensors")
-        .with_workspace(workspace);
-        let (blueprint, grid) =
-            prepare_last_arrival_for_bind(&tensors).expect("last-arrival prepares f16 product");
-        let launcher = grid
-            .launcher(&client, || {
-                (
-                    blueprint.partitioning.kernel(),
-                    blueprint.partitioning.as_tile().space().clone(),
-                )
-            })
-            .expect("grid launcher builds");
+        .expect("dense f16 tensors");
+        let (blueprint, required) =
+            prepare_last_arrival_for_bind(&probe).expect("last-arrival prepares f16 product");
+        let tensors = probe.with_workspace(MatmulWorkspace {
+            partials: client.empty(required.partials_bytes as usize),
+            arrivals: make_arrivals(&client, required.arrivals_bytes),
+        });
+        let launcher = client_launcher(&client);
+        MatmulBinder::bind_last_arrival(&tensors, &blueprint, &launcher)
+    }
 
-        let err = MatmulBinder::bind_last_arrival(&tensors, &blueprint, &launcher).err();
+    #[test]
+    fn bind_last_arrival_declines_broken_when_arrivals_too_short() {
+        let err = bind_last_arrival_with_arrivals(|client, _| client.empty(0)).err();
 
-        assert!(matches!(err, Some(Decline::Broken { .. })));
+        assert!(
+            matches!(
+                err,
+                Some(Decline::Broken {
+                    condition: "workspace arrival counters hold every output box's counter",
+                    ..
+                })
+            ),
+            "got {err:?}"
+        );
     }
 
     #[test]
     fn bind_last_arrival_declines_broken_when_arrivals_misaligned() {
-        use crate::kernels::MatmulWorkspace;
+        let err = bind_last_arrival_with_arrivals(|client, arrivals_bytes| {
+            client
+                .empty((arrivals_bytes as usize).max(1024))
+                .offset_start(2)
+        })
+        .err();
 
-        let client = client();
-        let workspace = MatmulWorkspace {
-            partials: client.empty(16 * 1024 * 1024),
-            arrivals: client.empty(1024).offset_start(2),
-        };
-        let tensors = MatmulTensors::new(
-            &client,
-            zeros_f16(&[64, 128]),
-            zeros_f16(&[128, 64]),
-            MatmulRowsKind::Tiled,
-        )
-        .expect("dense f16 tensors")
-        .with_workspace(workspace);
-        let (blueprint, grid) =
-            prepare_last_arrival_for_bind(&tensors).expect("last-arrival prepares f16 product");
-        let launcher = grid
-            .launcher(&client, || {
-                (
-                    blueprint.partitioning.kernel(),
-                    blueprint.partitioning.as_tile().space().clone(),
-                )
-            })
-            .expect("grid launcher builds");
-
-        let err = MatmulBinder::bind_last_arrival(&tensors, &blueprint, &launcher).err();
-
-        assert!(matches!(err, Some(Decline::Broken { .. })));
+        assert!(
+            matches!(
+                err,
+                Some(Decline::Broken {
+                    condition: "workspace arrival counters start on a 4-byte boundary",
+                    ..
+                })
+            ),
+            "got {err:?}"
+        );
     }
 }

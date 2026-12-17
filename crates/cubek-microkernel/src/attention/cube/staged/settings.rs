@@ -312,6 +312,25 @@ impl CubeStagedAttentionMicrokernelSettings {
                 .along(CacheLines::AlongKeys),
             )
         };
+        // Compact query-in-registers boxes (4 to 8 planes per cube) for tight shared-memory
+        // budgets at large head dims (e.g. `head_dim = 256` within `32 KiB`): holding Q in
+        // registers eliminates Q staging so K/V stages hold 4 fragments along keys (`32` keys per
+        // step on `8 × 8 × 8` units) in a single strided stage (`32 KiB`).
+        let compact_held_query =
+            [(4, 2), (2, 4), (4, 1), (2, 2)].map(|(heads, planes_along_queries)| Self {
+                heads: count(heads),
+                planes_along_queries: count(planes_along_queries),
+                pipelining: Pipelining::SINGLE,
+                layout: StageLayout::Strided,
+                ..with(
+                    PlaneFragmentAttentionMicrokernelSettings {
+                        seq_kv: count(4),
+                        ..plane
+                    }
+                    .querying(QueryHolder::Registers)
+                    .along(CacheLines::AsStored),
+                )
+            });
         // Each with its fragments loaded ahead ([`FRAGMENTS_AHEAD`]). On a Radeon 8060S
         // (Qwen3-0.6B's prompt of 2048, 16/8 heads, head dim 128), the lead two stages in flight
         // went from 35 spilled registers and 4.15 ms to none and 3.19 ms with no step ahead;
@@ -365,6 +384,7 @@ impl CubeStagedAttentionMicrokernelSettings {
             .chain(pipelined)
             .chain(four_small_planes)
             .chain([held_query])
+            .chain(compact_held_query)
             .chain(fragments_ahead)
             .chain(one_head_planes)
             .chain(windowed_small_planes)
