@@ -169,7 +169,7 @@ impl CubeStagedMatmulResolved {
         b: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
     ) -> Tile {
-        let decoded = comptime!(walk.reads.decoded_stage());
+        let decoded = walk.reads.decoded_stage();
         let mut sum = match walk.plane.grid().rows_along {
             PlaneFragmentRowsAlong::M => {
                 over.accumulator_with_decoded::<EA>(a, b, Semiring::SumProd, decoded)
