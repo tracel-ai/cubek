@@ -78,3 +78,54 @@ fn every_wgmma_setting_matches_the_host() {
     let staged = ByRoutine::new(CubeStagedWgmmaMatmulRoutine, Declines::AsItStates);
     staged.check(staged.at_every_setting(&Product::many_rows()));
 }
+
+/// Both operands need a conversion. Pin the staged routine so a register fallback cannot pass.
+#[test]
+fn cube_staged_rounds_both_f32_inputs_to_tf32() {
+    use cubecl::prelude::{Scalar, tf32};
+    use cubecl::std::tensor::TensorHandle;
+    use cubek_matmul::kernels::{
+        MatmulReading,
+        tensor::{PlainTensor, StoredTensor},
+    };
+    use cubek_matmul::{Matmul, MatmulKernel};
+
+    let client = cubecl::test_device().client();
+    let tf32 = tf32::elem_type_native();
+    let features = &client.properties().features.matmul;
+    if !features
+        .cmma
+        .iter()
+        .chain(&features.mma)
+        .any(|cfg| cfg.a_type == tf32 && cfg.b_type == tf32 && cfg.cd_type == F32)
+    {
+        return;
+    }
+
+    const SIZE: usize = 128;
+    let tensor = |handle| {
+        PlainTensor::from_handle(TensorHandle::new_contiguous(
+            shape![SIZE, SIZE],
+            handle,
+            F32,
+        ))
+    };
+    let input = |value: f32| {
+        let handle = client.create_from_slice(bytemuck::cast_slice(&vec![value; SIZE * SIZE]));
+        StoredTensor::plain(tensor(handle))
+    };
+    let output = client.empty(SIZE * SIZE * size_of::<f32>());
+    // Each increment disappears in TF32. Keeping either one changes the F32 product.
+    Matmul::new(MatmulKernel::CubeStaged.into())
+        .with_reading(MatmulReading::RoundedTf32)
+        .execute(
+            &client,
+            input(1.0 + 1.0 / 4096.0),
+            input(2.0 + 1.0 / 4096.0),
+            tensor(output.clone()),
+        )
+        .unwrap();
+    let bytes = client.read_one(output).unwrap();
+    let actual: &[f32] = bytemuck::cast_slice(&bytes);
+    assert!(actual.iter().all(|&value| value == 2.0 * SIZE as f32));
+}

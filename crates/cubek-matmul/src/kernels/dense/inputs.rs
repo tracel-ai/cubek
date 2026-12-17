@@ -5,9 +5,7 @@ use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind, IntKind};
 use cubecl::tile::launch::Decline;
 
-/// A product's two operands, on one device and of one element the routines are
-/// verified at: what every launch's tensors are read from, before a launch prepares them as it
-/// reads them.
+/// Two plain operands of the same supported element type on one device.
 #[derive(Debug, Clone)]
 pub struct MatmulInputs {
     lhs: PlainTensor,
@@ -15,30 +13,47 @@ pub struct MatmulInputs {
 }
 
 impl MatmulInputs {
-    /// The float elements the routines are verified at: what a packed operand decodes into.
-    pub const FLOATS: [ElemType; 3] = [
-        ElemType::Float(FloatKind::F32),
-        ElemType::Float(FloatKind::F16),
-        ElemType::Float(FloatKind::BF16),
-    ];
-
-    /// The elements the routines are verified at, inputs and output alike: the floats, and `i32`,
-    /// which sums in itself ([`MatmulRoutineProblem::sum`](crate::kernels::MatmulRoutineProblem::sum)).
-    pub const VERIFIED: [ElemType; 4] = [
+    /// Input and output elements accepted by plain tiled matmul, subject to device support.
+    pub const SUPPORTED_ELEMENTS: [ElemType; 5] = [
+        ElemType::Float(FloatKind::F64),
         ElemType::Float(FloatKind::F32),
         ElemType::Float(FloatKind::F16),
         ElemType::Float(FloatKind::BF16),
         ElemType::Int(IntKind::I32),
     ];
 
-    /// `lhs` and `rhs`, on `client`'s device, checked as every routine needs them.
+    /// Floating-point elements accepted beside packed operands, for decoding and by packed sinks.
+    pub const PACKED_FLOAT_ELEMENTS: [ElemType; 3] = [
+        ElemType::Float(FloatKind::F32),
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::BF16),
+    ];
+
+    /// Packed products can also cast the floating-point sum to `i32` when writing a buffer.
+    pub const PACKED_OUTPUT_ELEMENTS: [ElemType; 4] = [
+        ElemType::Float(FloatKind::F32),
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::BF16),
+        ElemType::Int(IntKind::I32),
+    ];
+
+    /// Checks the element types of two plain operands.
+    ///
+    /// # Assumptions
+    ///
+    /// Both operands reside on `client`'s device.
+    ///
+    /// # Guarantees
+    ///
+    /// Both operands use the same type from [`Self::SUPPORTED_ELEMENTS`], and the
+    /// device supports arithmetic and buffer storage for that type.
     ///
     /// # Errors
     ///
-    /// [`MATMUL_ELEMENT_UNVERIFIED`]: what the routines decline whatever the device, and
-    /// [`ELEMENT_NOT_ON_DEVICE`]: an element this device's runtime does not run.
+    /// Returns [`MATMUL_ELEMENT_UNVERIFIED`] for mismatched or unsupported types
+    /// and [`ELEMENT_NOT_ON_DEVICE`] if the device cannot use the type.
     pub fn new(client: &Client, lhs: PlainTensor, rhs: PlainTensor) -> Result<Self, Decline> {
-        if lhs.elem() != rhs.elem() || !Self::VERIFIED.contains(&lhs.elem()) {
+        if lhs.elem() != rhs.elem() || !Self::SUPPORTED_ELEMENTS.contains(&lhs.elem()) {
             return Err(MATMUL_ELEMENT_UNVERIFIED);
         }
         if !lhs.runs_on(client) {
