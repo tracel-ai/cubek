@@ -145,6 +145,18 @@ pub(crate) const PROMPT_HEAD_DIM_256: AttentionCase = AttentionCase {
     ..PROMPT_WIDE
 };
 
+/// A causal prompt chunk at head dim 512 with non-power-of-two sequence extents, exercising
+/// `planes_along_values` splitting.
+pub(crate) const PROMPT_HEAD_DIM_512: AttentionCase = AttentionCase {
+    heads: 8,
+    kv_heads: 1,
+    seq_q: 35,
+    seq_kv: 130,
+    head_dim: 512,
+    val_dim: 512,
+    ..PROMPT
+};
+
 /// A small-query verification step at head dim 256 over six query heads sharing one key head.
 pub const VERIFY_HEAD_DIM_256: AttentionCase = AttentionCase {
     seq_q: 7,
