@@ -8,7 +8,7 @@ use cubecl::tile::{BaseRegion, Dimension, Space, VectorRegion};
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperands};
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
-use cubek_std::matmul_dimensions::{K, M, N, blocked};
+use cubek_std::matmul_dimensions::{K, KI, M, N, blocked};
 use cubek_std::{Hardware, devices};
 
 const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -268,13 +268,13 @@ mod cube_staged {
         assert!(tile_order_prepared > 0, "no setting prepared tile order");
     }
 
-    /// A swizzled stage is read a chunk a unit, so the rhs decoding into one binds a line no
-    /// wider than a chunk; a padded one takes a whole instruction step of `K` a line, so one unit
-    /// decodes a whole scale block. Every packed box under each transport: on a device offering
-    /// `f16` to `cmma` and to `mma`, where the tile layer picks `cmma`, and on one offering it to
-    /// `mma` alone.
+    /// A packed rhs decoded into a swizzled stage binds at a multiple of a swizzle chunk that
+    /// divides its scale block, widening past a single chunk up to the scale block where the
+    /// stage keeps every filling unit busy; a padded stage binds a whole instruction step of `K`
+    /// a line. Every packed box under each transport: on a device offering `f16` to `cmma` and to
+    /// `mma`, where the tile layer picks `cmma`, and on one offering it to `mma` alone.
     #[test]
-    fn a_packed_rhs_decoding_into_a_swizzled_stage_binds_a_chunk_a_line() {
+    fn a_packed_rhs_decoding_into_a_swizzled_stage_widens_within_its_scale_block() {
         let f16_into_f32 = |m, n, k| MmaConfig {
             a_type: F16,
             b_type: F16,
@@ -290,6 +290,7 @@ mod cube_staged {
             .find(|(name, _)| *name == "nvfp4 tile order")
             .expect("the problems hold tile order");
         let mut laid = Vec::new();
+        let mut widened_swizzled = false;
         for hw in [both, mma_alone] {
             for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
                 let Ok((blueprint, _)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
@@ -304,21 +305,26 @@ mod cube_staged {
                     panic!("{settings}: a matrix instruction's stage is tiled");
                 };
                 let step = blueprint.microkernel.plane().leaf_extent(MatmulDim::K);
+                let block = blueprint.partitioning.cube_space().extent(KI);
+                let chunk = step.min(RowChunks::CHUNK_BYTES / F16.size());
                 let rhs = blueprint.widths.rhs;
                 match chunks {
-                    RowChunks::Swizzled => {
-                        assert!(
-                            rhs * F16.size() <= RowChunks::CHUNK_BYTES,
-                            "{settings}: {rhs}"
-                        )
-                    }
+                    RowChunks::Swizzled => assert!(
+                        rhs.is_multiple_of(chunk) && block.is_multiple_of(rhs),
+                        "{settings}: rhs={rhs}, chunk={chunk}, block={block}"
+                    ),
                     RowChunks::Padded | RowChunks::InOrder => assert_eq!(rhs, step, "{settings}"),
                 }
+                widened_swizzled |= matches!(chunks, RowChunks::Swizzled) && rhs > chunk;
                 laid.push(chunks);
             }
         }
         assert!(laid.contains(&RowChunks::Swizzled), "no setting swizzled");
         assert!(laid.contains(&RowChunks::Padded), "no setting padded");
+        assert!(
+            widened_swizzled,
+            "no swizzled setting widened past a swizzle chunk"
+        );
     }
 }
 
