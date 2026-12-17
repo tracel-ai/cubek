@@ -21,6 +21,7 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use crate::compile::{MapMicrokernel, MicrokernelNode, Pattern, RowNormMicrokernel, StagePlan};
+use crate::prepare::pool::{PoolPreparer, PoolSpecs};
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
 use crate::prepare::row_ops::{RmsNormSpecs, RowOpLaunch, RowOpPreparer, SwigluSpecs};
@@ -29,13 +30,12 @@ use crate::settings::{CubeCompositionSettings, CubeRowNormMode, ScopeSettings};
 const MAX_REDUCTION_UNROLL_COUNT: u8 = 16;
 
 const UNSUPPORTED_SCOPE_SETTINGS: &str = "cube launch preparer accepts only cube scope settings";
-const UNSUPPORTED_PATTERN: &str =
-    "cube launch preparer currently serves reduction, RMS normalization, and SwiGLU stages";
+const UNSUPPORTED_PATTERN: &str = "cube launch preparer currently serves reduction, pooling, RMS normalization, and SwiGLU stages";
 const UNSUPPORTED_UNROLL_COUNT: &str =
     "cube composition reduction_unroll_count must be between 1 and 16";
 const ZERO_PLANES: &str = "cube composition requires at least one compute plane";
 
-/// Prepares and estimates cube-scope reduction, RMS normalization, and SwiGLU stages.
+/// Prepares and estimates cube-scope reduction, pooling, RMS normalization, and SwiGLU stages.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CubeLaunchPreparer {}
 
@@ -64,6 +64,9 @@ impl LaunchPreparer for CubeLaunchPreparer {
     fn prepare_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<ScopeSettings> {
         match stage.problem.pattern {
             Pattern::RowReduction => {
+                if PoolSpecs::extract(stage).is_ok() {
+                    return PoolSpecs::default_settings();
+                }
                 if ReduceSpecs::is_standalone(stage) {
                     if hw.plane_size().is_err() || ReduceSpecs::extract(stage).is_err() {
                         return Vec::new();
@@ -103,9 +106,14 @@ impl LaunchPreparer for CubeLaunchPreparer {
         };
         let effective_contract = contract.or(stage.sink_contract.as_ref());
         match stage.problem.pattern {
-            Pattern::RowReduction => match ReduceSpecs::is_standalone(stage) {
-                true => ReducePreparer::prepare_cube(hw, stage, &cube, effective_contract),
-                false => prepare_cube_rms_norm(hw, stage, &cube, effective_contract),
+            Pattern::RowReduction => match PoolSpecs::extract(stage) {
+                Ok(specs) => {
+                    PoolPreparer::prepare_cube(hw, stage, &specs, &cube, effective_contract)
+                }
+                Err(_) if ReduceSpecs::is_standalone(stage) => {
+                    ReducePreparer::prepare_cube(hw, stage, &cube, effective_contract)
+                }
+                Err(_) => prepare_cube_rms_norm(hw, stage, &cube, effective_contract),
             },
             Pattern::RadixSelect => {
                 ReducePreparer::prepare_cube(hw, stage, &cube, effective_contract)

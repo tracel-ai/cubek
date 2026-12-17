@@ -4,6 +4,7 @@ use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpa
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Partitioning, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::pool::cube::CubeMaxPoolMicrokernel;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
@@ -116,6 +117,9 @@ pub fn cube_composition_kernel<
                     &partitioning,
                     microkernel,
                 );
+            }
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeMaxPool(microkernel)) => {
+                run_cube_max_pool::<O::Served<E>>(operands, &served, &partitioning, microkernel);
             }
             _ => {}
         }
@@ -278,5 +282,24 @@ fn run_cube_reduce_carrier<
         microkernel
             .runtime()
             .reduce::<In, Acc, Out, Idx, N, F::Carrier<Acc, N, K>>(&cube, x, o, indices);
+    }
+}
+
+#[cube]
+fn run_cube_max_pool<D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: CubeMaxPoolMicrokernel,
+) {
+    let input = operands.input0_tile(partitioning);
+    let output = served.tile();
+
+    for cube in partitioning {
+        for block in cube.walk() {
+            microkernel
+                .runtime()
+                .pool(&block, &output.at(&block), &input.at(&block));
+        }
     }
 }
