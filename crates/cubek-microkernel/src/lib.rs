@@ -10,6 +10,7 @@
 //!
 //! Each family's public facades, behind its feature:
 //!
+//! - `arrival`: `HypercubeArrivalGate`.
 //! - `matmul`: `UnitRegistersMatmulMicrokernel`, `PlaneFragmentMatmulMicrokernel`,
 //!   `PlaneShuffleMatmulMicrokernel`, `PlaneWindowMatmulMicrokernel`,
 //!   `CubeStagedMatmulMicrokernel`, `CubeShuffleMatmulMicrokernel`,
@@ -51,6 +52,8 @@
 //! cubek-std's; what the producers of a product's lhs share, how they store their rows, is
 //! `row_store`.
 
+#[cfg(feature = "arrival")]
+pub mod arrival;
 #[cfg(feature = "attention")]
 pub mod attention;
 #[cfg(feature = "attention-backward")]

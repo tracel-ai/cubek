@@ -33,6 +33,11 @@ pub struct CubeStagedReduceMicrokernel {
 }
 
 impl CubeStagedReduceMicrokernel {
+    /// The work item this microkernel reduces.
+    pub const fn item(&self) -> ReduceWorkItem {
+        self.item
+    }
+
     /// This microkernel with each plane's units across as many lines of rows, `width` wide, as
     /// one memory transaction of `hw` holds and `hw`'s shared-memory budget fits, where its lines
     /// run across the reduced dimension and `rows` rows there are; one line of rows where its

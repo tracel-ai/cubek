@@ -28,6 +28,11 @@ pub struct PlaneShuffleReduceMicrokernel {
 }
 
 impl PlaneShuffleReduceMicrokernel {
+    /// The work item this microkernel reduces.
+    pub const fn item(&self) -> ReduceWorkItem {
+        self.item
+    }
+
     /// This microkernel with its units across as many lines of rows, `width` wide, as one memory
     /// transaction of `hw` holds, where its lines run across the reduced dimension and `rows`
     /// rows there are; one line of rows where its lines run along it.
