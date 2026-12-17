@@ -20,7 +20,7 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedStore, CubeStagedTmaDecline, MatmulPlaneLayout,
 };
 use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
-use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
+use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulStoredTile};
 use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::OuterScaleSpread;
@@ -116,8 +116,9 @@ impl core::fmt::Display for CubeStagedRegionMatmulRoutineSettings {
 
 impl CubeStagedRegionMatmulRoutine {
     /// Block-scaled settings raced by region-handoff launches on `hw`: the boxes
-    /// [`CubeStagedTmaStoredMatmulRoutine::block_scaled_settings`] races on TMA-capable devices,
-    /// or unit-async-copy whole-box shapes on non-TMA devices with async copy.
+    /// [`CubeStagedTmaStoredMatmulRoutine::block_scaled_settings`] races plus compact `16×N` and
+    /// `32×N` decode whole-box shapes on TMA-capable devices, or unit-async-copy whole-box shapes
+    /// on non-TMA devices with async copy.
     pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
         let probe = |product: &MatmulRoutineProblem,
                      setting: &CubeStagedRegionMatmulRoutineSettings| {
@@ -127,36 +128,60 @@ impl CubeStagedRegionMatmulRoutine {
             };
             Self::prepare(hw, &problem, setting)
         };
-        if hw.bulk_tensor_copy() {
-            return CubeStagedTmaStoredMatmulRoutine::block_scaled_whole_box_settings(
-                hw,
-                CubeStagedRegionMatmulRoutineSettings::new,
-                probe,
-            );
-        }
-        if !hw.unit_async_copy() {
-            return Vec::new();
-        }
         let shape = |steps, planes, pipelining| StagedShape {
             steps,
             planes,
             planes_along_k: 1,
             pipelining,
         };
+        if hw.bulk_tensor_copy() {
+            let mut listed = CubeStagedTmaStoredMatmulRoutine::block_scaled_whole_box_settings(
+                hw,
+                CubeStagedRegionMatmulRoutineSettings::new,
+                probe,
+            );
+            let (triple, quad) = (Pipelining::TRIPLE, Pipelining::QUAD);
+            let decode_shapes = [
+                shape((1, 1, 1), (1, 4), quad),
+                shape((1, 1, 1), (1, 4), triple),
+                shape((1, 2, 1), (1, 4), quad),
+                shape((1, 2, 1), (1, 4), triple),
+                shape((1, 4, 1), (1, 4), triple),
+                shape((2, 2, 1), (1, 4), triple),
+                shape((1, 2, 1), (2, 4), triple),
+                shape((2, 4, 1), (1, 4), triple),
+                shape((1, 4, 1), (2, 4), triple),
+            ];
+            for setting in block_scaled::block_scaled_settings(
+                hw,
+                &decode_shapes,
+                CubeStagedFill::BY_TMA,
+                CubeStagedStore::Tma,
+                on_grid,
+                probe,
+            ) {
+                push_unique(&mut listed, setting);
+            }
+            return listed;
+        }
+        if !hw.unit_async_copy() {
+            return Vec::new();
+        }
         let shapes = [
             shape((4, 4, 1), (2, 4), Pipelining::TRIPLE),
             shape((2, 4, 1), (4, 2), Pipelining::DOUBLE),
             shape((1, 1, 4), (1, 4), Pipelining::DOUBLE),
             shape((1, 2, 4), (1, 4), Pipelining::DOUBLE),
+            shape((2, 2, 4), (1, 4), Pipelining::DOUBLE),
+            shape((1, 4, 4), (1, 4), Pipelining::DOUBLE),
+            shape((2, 4, 4), (1, 4), Pipelining::DOUBLE),
         ];
         block_scaled::block_scaled_settings(
             hw,
             &shapes,
             CubeStagedFill::on(hw),
             CubeStagedStore::Tma,
-            |microkernel| {
-                CubeStagedRegionMatmulRoutineSettings::new(microkernel, 0, CubeOrder::RowMajor)
-            },
+            on_grid,
             probe,
         )
     }
@@ -219,13 +244,13 @@ impl CubeStagedRegionMatmulRoutine {
         why: "a non-TMA region launch over paired column roles does not support per-column outer scales",
     };
 
-    /// Packed (decoded-weight) settings raced by region-handoff launches on non-TMA devices with
-    /// matrix instructions: curated whole-box configurations (`planes_along_k == 1`, even
+    /// Packed (decoded-weight) settings raced by region-handoff launches on devices with matrix
+    /// instructions: curated whole-box configurations (`planes_along_k == 1`, even
     /// `planes.along_n` for paired column roles) covering FP8 in-place LHS, stored-as-packed
-    /// decoding, and decoded-in-stage boxes. Returns empty on TMA-capable devices (which use their
-    /// existing TMA settings) or devices without matrix instructions.
+    /// decoding, and decoded-in-stage boxes (including compact `16×N` and `32×N` decode boxes).
+    /// Returns empty on devices without matrix instructions.
     pub(crate) fn packed_settings(hw: &Hardware) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
-        if hw.bulk_tensor_copy() || !hw.offers_matrix_instruction() {
+        if !hw.offers_matrix_instruction() {
             return Vec::new();
         }
         let mut listed = Vec::new();
@@ -235,14 +260,60 @@ impl CubeStagedRegionMatmulRoutine {
         listed
     }
 
-    /// Every region-handoff setting worth racing on `hw` (float, packed, and block-scaled).
+    /// Every region-handoff setting worth racing on `hw` (float, packed, and block-scaled),
+    /// deduplicated in order.
     pub(crate) fn all_settings(hw: &Hardware) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
-        [
-            Self::settings(hw),
-            Self::packed_settings(hw),
-            Self::block_scaled_settings(hw),
-        ]
-        .concat()
+        let mut listed = Vec::new();
+        for setting in Self::settings(hw)
+            .into_iter()
+            .chain(Self::packed_settings(hw))
+            .chain(Self::block_scaled_settings(hw))
+        {
+            push_unique(&mut listed, setting);
+        }
+        listed
+    }
+
+    /// Prepares a region-handoff launch using a specific stage `fill` engine.
+    fn prepare_filled(
+        hw: &Hardware,
+        problem: &CubeStagedRegionProblem,
+        settings: &CubeStagedRegionMatmulRoutineSettings,
+        fill: CubeStagedFill,
+    ) -> Result<(CubeStagedRegionMatmulRoutineBlueprint, Grid), Decline> {
+        let rhs_order = problem
+            .product
+            .packings()
+            .rhs
+            .and_then(|packing| packing.operand.tile_order());
+        check_non_tma_roles(
+            fill,
+            problem.product.roles,
+            rhs_order,
+            problem.product.stored_tiles.rhs,
+            problem.product.inputs.rhs.outer_spread,
+        )?;
+        let store = CubeStagedStore::Tma;
+        let (read, picked) =
+            CubeStagedPlacement::planned(hw, &problem.product, &settings.microkernel, fill, store)?;
+        let placement = CubeStagedPlacement::taken_by(
+            hw,
+            &read,
+            &settings.microkernel,
+            settings.cube_order,
+            fill,
+            store,
+            picked,
+            CubeStagedBoxTaker::Destination,
+        )?;
+        if fill.engine == CopyEngine::Tma {
+            placement.check_tma_fill(hw)?;
+        }
+        let (mut blueprint, grid) =
+            placement.prepare_with_extra_smem(hw, problem.spec.extra_shared_memory_bytes)?;
+        blueprint.widths.out =
+            Self::region_output_width(hw, &problem.product, problem.spec, &blueprint);
+        Ok((blueprint, grid))
     }
 
     /// Computes the output vector width for the region consumer's destination buffer: the widest
@@ -373,7 +444,7 @@ fn stored_packed_settings(hw: &Hardware, listed: &mut Vec<CubeStagedRegionMatmul
 
 /// Appends decoded-in-stage packed region settings.
 fn decoded_packed_settings(listed: &mut Vec<CubeStagedRegionMatmulRoutineSettings>) {
-    const DECODED_BOXES: [((usize, usize), (usize, usize)); 7] = [
+    const DECODED_BOXES: [((usize, usize), (usize, usize)); 11] = [
         ((4, 2), (2, 4)),
         ((4, 2), (2, 2)),
         ((2, 4), (2, 2)),
@@ -381,6 +452,10 @@ fn decoded_packed_settings(listed: &mut Vec<CubeStagedRegionMatmulRoutineSetting
         ((4, 2), (1, 2)),
         ((2, 2), (1, 2)),
         ((1, 2), (1, 2)),
+        ((1, 2), (1, 4)),
+        ((1, 4), (1, 4)),
+        ((2, 2), (1, 4)),
+        ((2, 4), (1, 4)),
     ];
     for (steps, planes) in DECODED_BOXES {
         for pipelining in [Pipelining::DOUBLE, Pipelining::SINGLE] {
@@ -423,24 +498,11 @@ fn push_unique(
     }
 }
 
-fn fill_for(hw: &Hardware, filling_planes: usize) -> Result<CubeStagedFill, Decline> {
-    if filling_planes > 0 {
-        CopyEngine::Tma.runs_on(&hw.properties)?;
-        return Ok(CubeStagedFill {
-            engine: CopyEngine::Tma,
-            filling_planes,
-        });
-    }
-    Ok(match hw.bulk_tensor_copy() {
-        true => CubeStagedFill::BY_TMA,
-        false => CubeStagedFill::on(hw),
-    })
-}
-
 fn check_non_tma_roles(
     fill: CubeStagedFill,
     roles: ColumnRoles,
     rhs_order: Option<TileOrder>,
+    rhs_stored_tile: Option<MatmulStoredTile>,
     rhs_outer: OuterScaleSpread,
 ) -> Result<(), Decline> {
     if fill.engine == CopyEngine::Tma || roles == ColumnRoles::Single {
@@ -451,6 +513,9 @@ fn check_non_tma_roles(
         OuterScaleSpread::PerRow | OuterScaleSpread::PerSlabRow
     ) {
         return Err(CubeStagedRegionMatmulRoutine::OUTER_SCALES_BY_COLUMN);
+    }
+    if rhs_stored_tile.is_none() {
+        return Err(CubeStagedTmaDecline::RolesApart.into());
     }
     match rhs_order {
         Some(order) if order.roles() == roles && order.scales_in_tiles() => Ok(()),
@@ -468,26 +533,48 @@ impl Routine for CubeStagedRegionMatmulRoutine {
     type Blueprint = CubeStagedRegionMatmulRoutineBlueprint;
     type Partitioning = MatmulPartitioning;
 
-    /// [`CubeStagedTmaStoredMatmulRoutine`]'s float boxes on TMA-capable devices, or compact
-    /// unit/async-copy whole-box float settings on non-TMA devices offering matrix instructions.
+    /// [`CubeStagedTmaStoredMatmulRoutine`]'s float boxes plus compact `16×N` and `32×N` decode
+    /// boxes on TMA-capable devices, or compact unit/async-copy whole-box float settings on
+    /// non-TMA devices offering matrix instructions.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
+        let boxed = |(along_m, along_n, depth), (planes_m, planes_n), pipelining| {
+            let mk = CubeStagedMatmulMicrokernelSettings::boxed(
+                PlaneFragmentMatmulMicrokernelSettings::grid(along_m, along_n, depth),
+                MatmulPlaneLayout::new(planes_m, planes_n),
+            )
+            .pipelined(pipelining);
+            on_grid(mk)
+        };
         if hw.bulk_tensor_copy() {
-            return CubeStagedTmaStoredMatmulRoutine::whole_box_settings(hw, Self::Settings::new);
+            let mut listed =
+                CubeStagedTmaStoredMatmulRoutine::whole_box_settings(hw, Self::Settings::new);
+            for (grid, planes) in [
+                ((1, 2, 2), (1, 2)),
+                ((1, 2, 2), (1, 4)),
+                ((1, 4, 2), (1, 4)),
+                ((2, 2, 2), (1, 2)),
+                ((2, 2, 2), (1, 4)),
+                ((2, 4, 2), (1, 4)),
+            ] {
+                push_unique(&mut listed, boxed(grid, planes, Pipelining::TRIPLE));
+            }
+            return listed;
         }
         if !hw.offers_matrix_instruction() {
             return Vec::new();
         }
-        [((2, 2), (2, 2)), ((2, 4), (2, 2)), ((4, 2), (2, 2))]
-            .into_iter()
-            .map(|(grid, planes)| {
-                let mk = CubeStagedMatmulMicrokernelSettings::boxed(
-                    PlaneFragmentMatmulMicrokernelSettings::grid(grid.0, grid.1, 2),
-                    MatmulPlaneLayout::new(planes.0, planes.1),
-                )
-                .pipelined(Pipelining::DOUBLE);
-                Self::Settings::new(mk, 0, CubeOrder::RowMajor)
-            })
-            .collect()
+        [
+            ((2, 2, 2), (2, 2)),
+            ((2, 4, 2), (2, 2)),
+            ((4, 2, 2), (2, 2)),
+            ((1, 2, 2), (1, 2)),
+            ((1, 2, 2), (1, 4)),
+            ((2, 2, 2), (1, 2)),
+            ((2, 2, 2), (1, 4)),
+        ]
+        .into_iter()
+        .map(|(grid, planes)| boxed(grid, planes, Pipelining::DOUBLE))
+        .collect()
     }
 
     fn prepare_first_served(
@@ -528,38 +615,21 @@ impl Routine for CubeStagedRegionMatmulRoutine {
         problem: &CubeStagedRegionProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        let fill = fill_for(hw, settings.filling_planes)?;
-        let rhs_order = problem
-            .product
-            .packings()
-            .rhs
-            .and_then(|packing| packing.operand.tile_order());
-        check_non_tma_roles(
-            fill,
-            problem.product.roles,
-            rhs_order,
-            problem.product.inputs.rhs.outer_spread,
-        )?;
-        let store = CubeStagedStore::Tma;
-        let (read, picked) =
-            CubeStagedPlacement::planned(hw, &problem.product, &settings.microkernel, fill, store)?;
-        let placement = CubeStagedPlacement::taken_by(
-            hw,
-            &read,
-            &settings.microkernel,
-            settings.cube_order,
-            fill,
-            store,
-            picked,
-            CubeStagedBoxTaker::Destination,
-        )?;
-        if fill.engine == CopyEngine::Tma {
-            placement.check_tma_fill(hw)?;
+        if settings.filling_planes > 0 {
+            CopyEngine::Tma.runs_on(&hw.properties)?;
+            let fill = CubeStagedFill {
+                engine: CopyEngine::Tma,
+                filling_planes: settings.filling_planes,
+            };
+            return Self::prepare_filled(hw, problem, settings, fill);
         }
-        let (mut blueprint, grid) =
-            placement.prepare_with_extra_smem(hw, problem.spec.extra_shared_memory_bytes)?;
-        blueprint.widths.out =
-            Self::region_output_width(hw, &problem.product, problem.spec, &blueprint);
-        Ok((blueprint, grid))
+        if hw.bulk_tensor_copy() {
+            match Self::prepare_filled(hw, problem, settings, CubeStagedFill::BY_TMA) {
+                Ok(prepared) => return Ok(prepared),
+                Err(Decline::Unserved { .. }) => {}
+                Err(decline) => return Err(decline),
+            }
+        }
+        Self::prepare_filled(hw, problem, settings, CubeStagedFill::on(hw))
     }
 }

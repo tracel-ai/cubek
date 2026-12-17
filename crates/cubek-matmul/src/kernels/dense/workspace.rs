@@ -117,27 +117,46 @@ impl MatmulWorkspaceCapacity {
 ///
 /// - Both handles live on the same device client as the matmul operands and do not alias the
 ///   operands or each other.
+/// - `arrivals` starts holding `0u32` across the launch's arrival counter count.
 #[derive(Debug, Clone)]
 pub struct MatmulWorkspace {
     /// Scratch buffer holding partial cube-box sums in the product's accumulation element.
     pub partials: Handle,
-    /// `u32` arrival counters, one per output box, which a launch zeroes before it counts in them.
+    /// `u32` arrival counters, one per output box, starting at zero and reset to zero by each
+    /// last-arrival launch.
     pub arrivals: Handle,
 }
 
 impl MatmulWorkspace {
-    /// Allocates an uninitialized [`MatmulWorkspace`] on `client` holding at least `bytes`.
+    /// Allocates a [`MatmulWorkspace`] on `client` holding at least `bytes`, with `arrivals`
+    /// initialized to `0u32`.
+    ///
+    /// # Guarantees
+    ///
+    /// - `partials` holds at least `bytes.partials_bytes.max(4)` bytes.
+    /// - `arrivals` is 4-byte aligned, holds at least `bytes.arrivals_bytes.max(4)` bytes, and
+    ///   starts holding `0u32` across every counter it covers.
+    /// - Reuses the stream's retained arrival counters
+    ///   ([`cubek_std::launch::ArrivalCounters::kept`]) when available without launching a zeroing
+    ///   kernel, and falls back to a device-zeroed local buffer on a cache miss during capture.
     ///
     /// # Panics
     ///
-    /// If `bytes.partials_bytes` or `bytes.arrivals_bytes` exceeds `usize::MAX`.
+    /// If `bytes.partials_bytes` or `bytes.arrivals_bytes` (rounded up to a 4-byte `u32` counter
+    /// word) exceeds `usize::MAX`.
     pub fn allocate(client: &Client, bytes: MatmulWorkspaceBytes) -> Self {
         let partials_len = usize::try_from(bytes.partials_bytes.max(MIN_WORKSPACE_BYTES))
             .expect("workspace partials bytes fit in usize");
-        let arrivals_len = usize::try_from(bytes.arrivals_bytes.max(MIN_WORKSPACE_BYTES))
+        let arrivals_bytes = bytes.arrivals_bytes.max(MIN_WORKSPACE_BYTES);
+        let counter_count = usize::try_from(arrivals_bytes.div_ceil(size_of::<u32>() as u64))
+            .expect("workspace arrival counter count fits in usize");
+        let arrivals_len = counter_count
+            .checked_mul(size_of::<u32>())
             .expect("workspace arrivals bytes fit in usize");
         let partials = client.empty(partials_len);
-        let arrivals = client.empty(arrivals_len);
+        let arrivals =
+            cubek_std::launch::ArrivalCounters::kept(client, partials.stream, counter_count)
+                .unwrap_or_else(|| zeroed_local_arrivals(client, counter_count, arrivals_len));
         Self { partials, arrivals }
     }
 
@@ -178,9 +197,75 @@ impl MatmulWorkspace {
     }
 }
 
+/// Allocates and device-zeroes a launch-local arrival-counter buffer when the retained cache
+/// misses inside a capture window.
+fn zeroed_local_arrivals(client: &Client, counter_count: usize, arrivals_len: usize) -> Handle {
+    let local = client.empty(arrivals_len);
+    let _ = cubek_std::tensor::ArrivalCounters::new(local.clone(), counter_count)
+        .into_zeroed_arg(client);
+    local
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubecl::CubeElement;
+
+    #[test]
+    fn allocate_zeroes_arrivals_and_reuses_kept_buffer() {
+        std::thread::spawn(|| {
+            let client = cubecl::test_device().client();
+            let first_bytes = MatmulWorkspaceBytes {
+                partials_bytes: 37,
+                arrivals_bytes: 13,
+            };
+            let first = MatmulWorkspace::allocate(&client, first_bytes);
+            assert!(first.capacity().fits(first_bytes));
+
+            let bytes = client
+                .read_one(first.arrivals.clone())
+                .expect("arrival counters read back");
+            assert_eq!(u32::from_bytes(&bytes)[..4], [0u32; 4]);
+
+            let smaller = MatmulWorkspace::allocate(
+                &client,
+                MatmulWorkspaceBytes {
+                    partials_bytes: 16,
+                    arrivals_bytes: 8,
+                },
+            );
+            assert_eq!(
+                smaller.arrivals.binding().memory.id(),
+                first.arrivals.binding().memory.id()
+            );
+        })
+        .join()
+        .expect("workspace allocation check should finish");
+    }
+
+    #[test]
+    fn allocate_falls_back_to_device_zeroed_arrivals_on_cold_capture_miss() {
+        std::thread::spawn(|| {
+            let client = cubecl::test_device().client();
+            let bytes = MatmulWorkspaceBytes {
+                partials_bytes: 32,
+                arrivals_bytes: 20,
+            };
+            let Ok((graph, workspace)) =
+                client.capture(|| MatmulWorkspace::allocate(&client, bytes))
+            else {
+                return;
+            };
+            assert!(workspace.capacity().fits(bytes));
+            unsafe { graph.replay() }.expect("captured fallback replays");
+            let read = client
+                .read_one(workspace.arrivals)
+                .expect("fallback arrival counters read back");
+            assert_eq!(u32::from_bytes(&read)[..5], [0u32; 5]);
+        })
+        .join()
+        .expect("cold capture fallback check should finish");
+    }
 
     #[test]
     fn automatic_rounding_requires_permission_and_two_plain_f32_inputs() {

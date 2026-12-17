@@ -472,6 +472,8 @@ impl CubeStagedMatmulRoutine {
             shape((1, 1, 4), (1, 2), 4, double),
             shape((1, 1, 1), (1, 1), 4, double),
             shape((1, 2, 4), (1, 2), 2, double),
+            shape((2, 1, 1), (1, 4), 1, double),
+            shape((2, 2, 1), (1, 4), 1, double),
         ];
         // A box lands a stage row of at most a swizzle's 128 bytes, two steps of `K` sharing it
         // at most.
@@ -481,9 +483,14 @@ impl CubeStagedMatmulRoutine {
             shape((2, 4, 1), (2, 2), 1, double),
             shape((1, 1, 1), (1, 4), 1, quad),
             shape((1, 1, 1), (1, 4), 1, triple),
+            shape((1, 1, 1), (1, 2), 1, quad),
             shape((1, 2, 1), (1, 4), 1, triple),
             shape((1, 2, 1), (1, 2), 2, triple),
             shape((1, 1, 1), (1, 2), 2, quad),
+            shape((2, 1, 1), (1, 4), 1, quad),
+            shape((2, 2, 1), (1, 4), 1, quad),
+            shape((2, 2, 1), (1, 4), 1, triple),
+            shape((2, 4, 1), (1, 4), 1, triple),
             shape((4, 4, 1), (2, 4), 1, triple),
             shape((2, 8, 1), (4, 2), 1, triple),
         ];

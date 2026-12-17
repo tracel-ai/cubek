@@ -128,7 +128,7 @@ impl MatmulBinder {
     /// # Assumptions
     ///
     /// - `workspace.arrivals` holds at least `counters * size_of::<u32>()` bytes for the grid's
-    ///   arrival counter count.
+    ///   arrival counter count, initialized to `0u32`.
     pub fn bind_last_arrival<Out: MatmulLanding + MatmulOutput, Mk: MatmulMicrokernel, SM>(
         tensors: &MatmulTensors<Out>,
         blueprint: &MatmulBlueprint<Mk, SM>,
