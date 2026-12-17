@@ -503,34 +503,45 @@ impl TileOrder {
     pub fn kernel_scales_read(
         self,
         k: usize,
-        (across, rows): (Dimension, usize),
+        across: (Dimension, usize),
         rows_a_read: usize,
     ) -> Option<Metadata> {
-        let storage = self.scales_storage(across, rows_a_read)?;
-        Some(stated_in(
-            &storage,
-            self.roles,
-            &[(blocked(across).1, rows), (KB, k / self.block)],
-            RoleStatement::InColumns,
-        ))
+        scales_read(self, k, across, rows_a_read, RoleStatement::InColumns)
     }
 
-    /// As [`kernel_scales_read`](Self::kernel_scales_read), over
-    /// [`scales_dimensions`](Self::scales_dimensions), keeping the column roles as the leading
-    /// [`S`] dimension under pairs.
+    /// The kernel's statement of block scales over [`scales_dimensions`](Self::scales_dimensions),
+    /// keeping column roles as the leading [`S`] dimension under pairs.
+    ///
+    /// # Assumptions
+    ///
+    /// - `rows` is the total column count across all roles and is divisible by
+    ///   `self.roles().count()`.
+    /// - `k` is a multiple of the order's scale block size.
+    /// - `(k, rows / self.roles().count())` closes whole tiles.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns `None` when block scales are not stored in tiles of their own.
+    /// - Under pairs, preserves a leading [`S`] role dimension instead of folding roles into
+    ///   `across`; under a single role, matches [`kernel_scales_read`](Self::kernel_scales_read).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rows` is not divisible by `self.roles().count()` or if `(k, rows / count)` does
+    /// not close whole tiles.
     pub fn kernel_scales_read_by_role(
         self,
         k: usize,
         (across, rows): (Dimension, usize),
         rows_a_read: usize,
     ) -> Option<Metadata> {
-        let storage = self.scales_storage(across, rows_a_read)?;
-        Some(stated_in(
-            &storage,
-            self.roles,
-            &[(blocked(across).1, rows), (KB, k / self.block)],
+        scales_read(
+            self,
+            k,
+            (across, rows),
+            rows_a_read,
             RoleStatement::AsDimension,
-        ))
+        )
     }
 
     /// The kernel's statement of the values of a matrix `k` deep and `across` a dimension of some
@@ -547,38 +558,42 @@ impl TileOrder {
     pub fn kernel_values_read(
         self,
         k: usize,
-        (across, rows): (Dimension, usize),
+        across: (Dimension, usize),
         words_per_load: usize,
     ) -> Metadata {
-        stated_in(
-            &self.values_storage(across, words_per_load),
-            self.roles,
-            &[
-                (blocked(across).1, rows),
-                (KB, k / self.block),
-                (KI, self.block),
-            ],
-            RoleStatement::InColumns,
-        )
+        values_read(self, k, across, words_per_load, RoleStatement::InColumns)
     }
 
-    /// As [`kernel_values_read`](Self::kernel_values_read), over
-    /// [`values_dimensions`](Self::values_dimensions), keeping the column roles as the leading
-    /// [`S`] dimension under pairs.
+    /// The kernel's statement of packed values over [`values_dimensions`](Self::values_dimensions),
+    /// keeping column roles as the leading [`S`] dimension under pairs.
+    ///
+    /// # Assumptions
+    ///
+    /// - `rows` is the total column count across all roles and is divisible by
+    ///   `self.roles().count()`.
+    /// - `k` is a multiple of the order's scale block size.
+    /// - `(k, rows / self.roles().count())` closes whole tiles.
+    ///
+    /// # Guarantees
+    ///
+    /// - Under pairs, preserves a leading [`S`] role dimension instead of folding roles into
+    ///   `across`; under a single role, matches [`kernel_values_read`](Self::kernel_values_read).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rows` is not divisible by `self.roles().count()` or if `(k, rows / count)` does
+    /// not close whole tiles.
     pub fn kernel_values_read_by_role(
         self,
         k: usize,
         (across, rows): (Dimension, usize),
         words_per_load: usize,
     ) -> Metadata {
-        stated_in(
-            &self.values_storage(across, words_per_load),
-            self.roles,
-            &[
-                (blocked(across).1, rows),
-                (KB, k / self.block),
-                (KI, self.block),
-            ],
+        values_read(
+            self,
+            k,
+            (across, rows),
+            words_per_load,
             RoleStatement::AsDimension,
         )
     }
@@ -828,6 +843,41 @@ impl StripLayout {
             None => Self::Foreign,
         }
     }
+}
+
+fn scales_read(
+    order: TileOrder,
+    k: usize,
+    (across, rows): (Dimension, usize),
+    rows_a_read: usize,
+    statement: RoleStatement,
+) -> Option<Metadata> {
+    let storage = order.scales_storage(across, rows_a_read)?;
+    Some(stated_in(
+        &storage,
+        order.roles,
+        &[(blocked(across).1, rows), (KB, k / order.block)],
+        statement,
+    ))
+}
+
+fn values_read(
+    order: TileOrder,
+    k: usize,
+    (across, rows): (Dimension, usize),
+    words_per_load: usize,
+    statement: RoleStatement,
+) -> Metadata {
+    stated_in(
+        &order.values_storage(across, words_per_load),
+        order.roles,
+        &[
+            (blocked(across).1, rows),
+            (KB, k / order.block),
+            (KI, order.block),
+        ],
+        statement,
+    )
 }
 
 /// The kernel's statement of a matrix of `extents`, the rows first, stored as `storage` states,
@@ -1752,5 +1802,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn kernel_values_read_by_role_matches_single_and_keeps_role_axis_under_pairs() {
+        let k = STACK_K;
+        let single = TileOrder::laid(&nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile");
+        assert_eq!(
+            single.kernel_values_read_by_role(k, (N, 16), 4),
+            single.kernel_values_read(k, (N, 16), 4)
+        );
+        let pairs = single.in_roles(ColumnRoles::Pairs);
+        let paired = pairs.kernel_values_read(k, (N, 32), 4);
+        assert_eq!(
+            pairs.kernel_values_read_by_role(k, (N, 32), 4),
+            pairs
+                .kernel_values_by_role(&matrix_values(&paired))
+                .expect("a paired matrix states its roles")
+        );
+    }
+
+    #[test]
+    fn kernel_scales_read_by_role_matches_single_and_keeps_role_axis_under_pairs() {
+        let k = STACK_K;
+        let single = TileOrder::laid(&nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile");
+        assert_eq!(
+            single.kernel_scales_read_by_role(k, (N, 16), 1),
+            single.kernel_scales_read(k, (N, 16), 1)
+        );
+        let pairs = single.in_roles(ColumnRoles::Pairs);
+        let paired = pairs
+            .kernel_scales_read(k, (N, 32), 1)
+            .expect("scales in tiles");
+        let by_role = pairs
+            .kernel_scales_read_by_role(k, (N, 32), 1)
+            .expect("scales in tiles");
+        assert_eq!(by_role.shape()[0], 2);
+        for (s, col, kb) in [(0, 0, 0), (1, 0, 0), (0, 11, 3), (1, 15, k / BLOCK - 1)] {
+            assert_eq!(
+                offset(&by_role, &[s, col, kb]),
+                offset(&paired, &[s * 16 + col, kb])
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_scales_read_by_role_is_none_without_tiled_scales() {
+        let no_tiled_scales = TileOrder::laid(&nvfp4_scheme(), TileWords::RowByRow, (32, 8))
+            .expect("NVFP4 lays a 32 x 8 tile")
+            .in_roles(ColumnRoles::Pairs);
+        assert!(!no_tiled_scales.scales_in_tiles());
+        assert_eq!(
+            no_tiled_scales.kernel_scales_read_by_role(STACK_K, (N, 32), 1),
+            None
+        );
     }
 }

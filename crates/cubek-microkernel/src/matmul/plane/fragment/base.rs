@@ -433,7 +433,7 @@ impl PlaneFragmentMatmulMicrokernel {
     /// dimensions of the caller's that this product does not name, each whole at every leaf, as
     /// attention's value holds the head dim its score contracts.
     pub fn tiling_holding(&self, held: &[(Dimension, usize)]) -> Levels {
-        self.tiling_levels(held, &[])
+        self.tiling_levels(held, &[], MatrixTileLeaf::Whole)
     }
 
     /// The extent along `dimension`, one of the caller's, of the tile one plane holds: its edges
@@ -1226,39 +1226,60 @@ impl PlaneFragmentMatmulMicrokernel {
     /// inside one block. What a stage of several scale blocks of `K` is contracted in, the
     /// instruction stepping inside a block.
     pub(crate) fn tiling_over(&self, blocks: (Dimension, usize)) -> Levels {
-        self.tiling_levels(&[], &[blocks])
+        self.tiling_levels(&[], &[blocks], MatrixTileLeaf::Whole)
     }
 
     /// Like [`tiling_over`](Self::tiling_over), with `PlaneUnit::Matrix` tiles explicitly split
     /// into instruction-sized cells below the plane level so `Tile::accumulator` does not need to
     /// cut a multi-dimension leaf (e.g., when a unit-extent `S` role axis sits between `M` and `N`).
+    ///
+    /// Assumes that when `self.unit` is `PlaneUnit::Matrix`, `self.tile_edges()` are exact
+    /// multiples of `self.shape()`'s `(m, n)` edges (guaranteed by `cut_by_the_tile`).
     pub(crate) fn tiling_in_cells(&self, outer: &[(Dimension, usize)]) -> Levels {
+        self.tiling_levels(&[], outer, MatrixTileLeaf::Cells)
+    }
+
+    /// The levels inside one plane's tile, its leaf also spanning `held`, its steps of `K`
+    /// walking `outer` before the instruction's own steps.
+    fn tiling_levels(
+        &self,
+        held: &[(Dimension, usize)],
+        outer: &[(Dimension, usize)],
+        leaf: MatrixTileLeaf,
+    ) -> Levels {
+        // A fragment as deep as the stage's steps holds them all: the plane walks one step.
         let (depth, steps) = match self.grid.fragment_depth {
             PlaneFragmentDepth::Instruction => (1, self.steps_of_k()),
             PlaneFragmentDepth::Stage => (self.grid.depth.get(), 1),
         };
-        let tiling = match (self.instruction, self.unit) {
+        let tiling = match (self.instruction, self.unit, leaf) {
+            // The plane's tile, one step of `K` deep: the tile cuts it into its instruction's
+            // calls.
             (
                 PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. },
                 PlaneUnit::Matrix { .. },
-            ) => {
-                let MatmulDimensions { m, n, .. } = self.dimensions;
-                let [tile_m, tile_n] = self.tile_edges();
-                let [(_, cell_m), (_, cell_n), _] = self.shape();
-                if tile_m.is_multiple_of(cell_m)
-                    && tile_n.is_multiple_of(cell_n)
-                    && (tile_m != cell_m || tile_n != cell_n)
-                {
-                    let leaf: Vec<_> = [(m, cell_m), (n, cell_n)]
-                        .into_iter()
-                        .chain(self.k_dimensions(depth))
-                        .collect();
-                    Levels::leaf(&leaf).walk(&[(m, tile_m / cell_m), (n, tile_n / cell_n)])
-                } else {
-                    self.cut_tile_levels(depth, &[])
-                }
-            }
-            _ => return self.tiling_levels(&[], outer),
+                MatrixTileLeaf::Whole,
+            ) => self.cut_tile_levels(depth, held),
+            // Same matrix-unit tile, explicitly split into instruction-sized cells when it spans
+            // more than one cell.
+            (
+                PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. },
+                PlaneUnit::Matrix { .. },
+                MatrixTileLeaf::Cells,
+            ) => self.cell_tile_levels(depth),
+            // The plane's tile as it states it: the tile cuts it and walks its `K`.
+            (
+                PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. },
+                PlaneUnit::Elements { tile },
+                _,
+            ) => self.stated_tile_levels(tile, held),
+            (
+                PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. },
+                _,
+                _,
+            ) => self.fragment_grid_levels(depth, held),
+            // The steps along `n` are the instruction's own width: one instruction a group.
+            (PlaneFragmentInstruction::Wgmma { .. }, _, _) => self.group_levels(held),
         };
         let steps: Vec<(Dimension, usize)> = outer
             .iter()
@@ -1268,38 +1289,24 @@ impl PlaneFragmentMatmulMicrokernel {
         tiling.walk(&steps)
     }
 
-    /// The levels inside one plane's tile, its leaf also spanning `held`, its steps of `K`
-    /// walking `outer` before the instruction's own steps.
-    fn tiling_levels(&self, held: &[(Dimension, usize)], outer: &[(Dimension, usize)]) -> Levels {
-        // A fragment as deep as the stage's steps holds them all: the plane walks one step.
-        let (depth, steps) = match self.grid.fragment_depth {
-            PlaneFragmentDepth::Instruction => (1, self.steps_of_k()),
-            PlaneFragmentDepth::Stage => (self.grid.depth.get(), 1),
-        };
-        let tiling = match (self.instruction, self.unit) {
-            // The plane's tile, one step of `K` deep: the tile cuts it into its instruction's
-            // calls.
-            (
-                PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. },
-                PlaneUnit::Matrix { .. },
-            ) => self.cut_tile_levels(depth, held),
-            // The plane's tile as it states it: the tile cuts it and walks its `K`.
-            (
-                PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. },
-                PlaneUnit::Elements { tile },
-            ) => self.stated_tile_levels(tile, held),
-            (PlaneFragmentInstruction::Cmma { .. } | PlaneFragmentInstruction::Mma { .. }, _) => {
-                self.fragment_grid_levels(depth, held)
-            }
-            // The steps along `n` are the instruction's own width: one instruction a group.
-            (PlaneFragmentInstruction::Wgmma { .. }, _) => self.group_levels(held),
-        };
-        let steps: Vec<(Dimension, usize)> = outer
-            .iter()
-            .copied()
-            .chain([(self.walked(), steps)])
+    /// The plane's `PlaneUnit::Matrix` tile, `depth` steps of `K` deep, explicitly cut into
+    /// instruction-sized cells when it spans multiple cells.
+    fn cell_tile_levels(&self, depth: usize) -> Levels {
+        let MatmulDimensions { m, n, .. } = self.dimensions;
+        let [tile_m, tile_n] = self.tile_edges();
+        let [(_, cell_m), (_, cell_n), _] = self.shape();
+        assert!(
+            tile_m.is_multiple_of(cell_m) && tile_n.is_multiple_of(cell_n),
+            "a matrix-unit plane tile ({tile_m} x {tile_n}) is whole instruction cells ({cell_m} x {cell_n})"
+        );
+        if tile_m == cell_m && tile_n == cell_n {
+            return self.cut_tile_levels(depth, &[]);
+        }
+        let leaf: Vec<_> = [(m, cell_m), (n, cell_n)]
+            .into_iter()
+            .chain(self.k_dimensions(depth))
             .collect();
-        tiling.walk(&steps)
+        Levels::leaf(&leaf).walk(&[(m, tile_m / cell_m), (n, tile_n / cell_n)])
     }
 
     /// The plane's tile, `depth` steps of `K` deep, beside `held`, as one leaf.
@@ -1634,7 +1641,10 @@ impl MatmulMicrokernel for PlaneFragmentMatmulMicrokernel {
     fn statement(&self) -> MatmulStatement {
         MatmulStatement {
             outer_scale: OuterScale::of(self.tile_instruction()),
-            ..MatmulStatement::new(self.tiling_levels(&[], &[]), self.orders)
+            ..MatmulStatement::new(
+                self.tiling_levels(&[], &[], MatrixTileLeaf::Whole),
+                self.orders,
+            )
         }
     }
 
@@ -1703,6 +1713,14 @@ fn blocked_k_dimensions(space: &MatmulBlocks, span: usize) -> Vec<(Dimension, us
         Some(count) => vec![(blocks, count), (inside, block)],
         None => vec![(blocks, 1), (inside, span.along(K))],
     }
+}
+
+/// Whether a `PlaneUnit::Matrix` leaf stays whole (for the tile layer to cut) or is explicitly
+/// split into instruction-sized cells.
+#[derive(Clone, Copy)]
+enum MatrixTileLeaf {
+    Whole,
+    Cells,
 }
 
 /// The extent of `[m, n, k]` along `dim`; one along a dimension the product does not name.
@@ -2384,5 +2402,74 @@ mod tests {
             elements: plane.leaf_extent(MatmulDim::N),
         });
         assert_eq!(stated, expected);
+    }
+
+    #[test]
+    fn tiling_in_cells_splits_multi_cell_matrix_tile() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let cmma = PlaneFragmentInstruction::Cmma {
+            shape: MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 16,
+            },
+        };
+        let mut mk = plane(
+            cmma,
+            PlaneFragmentMatmulMicrokernelSettings::grid(2, 3, 1),
+            PlaneFragmentRowsAlong::M,
+        );
+        mk.unit = PlaneUnit::Matrix {
+            unit: [16, 16, 16],
+            calls: [1, 1, 1],
+        };
+        let expected = Levels::leaf(&[(M, 16), (N, 16), (K, 16)])
+            .walk(&[(M, 2), (N, 3)])
+            .walk(&[(K, 1)]);
+        assert_eq!(
+            format!("{:?}", mk.tiling_in_cells(&[])),
+            format!("{expected:?}")
+        );
+    }
+
+    #[test]
+    fn tiling_in_cells_keeps_single_cell_and_non_matrix_tilings_unchanged() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let cmma = PlaneFragmentInstruction::Cmma {
+            shape: MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 16,
+            },
+        };
+        let instruction = plane(
+            cmma,
+            PlaneFragmentMatmulMicrokernelSettings::grid(2, 2, 1),
+            PlaneFragmentRowsAlong::M,
+        );
+        assert_eq!(
+            format!("{:?}", instruction.tiling_in_cells(&[])),
+            format!("{:?}", instruction.tiling_holding(&[]))
+        );
+
+        let mut single_cell = plane(
+            cmma,
+            PlaneFragmentMatmulMicrokernelSettings::grid(1, 1, 1),
+            PlaneFragmentRowsAlong::M,
+        );
+        single_cell.unit = PlaneUnit::Matrix {
+            unit: [16, 16, 16],
+            calls: [1, 1, 1],
+        };
+        assert_eq!(
+            format!("{:?}", single_cell.tiling_in_cells(&[])),
+            format!("{:?}", single_cell.tiling_holding(&[]))
+        );
     }
 }

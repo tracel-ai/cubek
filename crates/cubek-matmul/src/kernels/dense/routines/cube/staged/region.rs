@@ -8,7 +8,6 @@ use crate::kernels::{
     CUBE_STRIPS, CubeOrderLabel, MatmulBinding, MatmulPartitioning, MatmulRegionBinding,
     MatmulRegionOutput, MatmulRoutineProblem, MatmulTensors,
 };
-use cubecl::tile::Scratch;
 use cubecl::tile::launch::{
     CopyEngine, Decline, DestinationLaunch, VectorRequirement, Vectorization,
 };
@@ -20,13 +19,11 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
     CubeStagedStore, CubeStagedTmaDecline, MatmulPlaneLayout,
 };
-use cubek_microkernel::matmul::plane::{
-    PlaneFragmentDecoding, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
-};
+use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
-use cubek_std::layout::stored::BlockScales;
+use cubek_std::layout::stored::OuterScaleSpread;
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::{EstimatedProblem, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
@@ -118,130 +115,6 @@ impl core::fmt::Display for CubeStagedRegionMatmulRoutineSettings {
 }
 
 impl CubeStagedRegionMatmulRoutine {
-    /// Packed (decoded-weight) settings raced by region-handoff launches on non-TMA devices with
-    /// matrix instructions: curated whole-box configurations (`planes_along_k == 1`, even
-    /// `planes.along_n` for paired column roles) covering FP8 in-place LHS, stored-as-packed
-    /// decoding, and decoded-in-stage boxes. Returns empty on TMA-capable devices (which use their
-    /// existing TMA settings) or devices without matrix instructions.
-    pub fn packed_settings(hw: &Hardware) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
-        if hw.bulk_tensor_copy() || !hw.offers_matrix_instruction() {
-            return Vec::new();
-        }
-        let [along_m, _] = CUBE_STRIPS;
-        let on_grid = |microkernel| {
-            CubeStagedRegionMatmulRoutineSettings::new(microkernel, 0, CubeOrder::RowMajor)
-        };
-        let stored_draining = |fragments, planes, pipelining| CubeStagedMatmulMicrokernelSettings {
-            scratch: Scratch::None,
-            ..CubeStagedMatmulMicrokernelSettings::stored(fragments, planes, pipelining)
-        };
-
-        let mut listed = Vec::new();
-        let mut push = |setting: CubeStagedRegionMatmulRoutineSettings| {
-            if !listed.contains(&setting) {
-                listed.push(setting);
-            }
-        };
-
-        if hw.contracts_fp8_in_registers() {
-            const IN_PLACE_BOXES: [((usize, usize), (usize, usize)); 6] = [
-                ((4, 2), (2, 4)),
-                ((4, 2), (4, 2)),
-                ((2, 4), (4, 2)),
-                ((4, 2), (2, 2)),
-                ((2, 4), (2, 2)),
-                ((4, 2), (1, 4)),
-            ];
-            for (steps, planes) in IN_PLACE_BOXES {
-                for (pipelining, stage_steps) in [
-                    (Pipelining::DOUBLE, 2),
-                    (Pipelining::SINGLE, 2),
-                    (Pipelining::SINGLE, 4),
-                ] {
-                    let mk =
-                        CubeStagedMatmulMicrokernelSettings::in_steps(steps, planes, pipelining)
-                            .staging(StagedOperands::Rhs)
-                            .stage_steps(stage_steps);
-                    push(on_grid(mk));
-                    if pipelining == Pipelining::DOUBLE
-                        && stage_steps == 2
-                        && planes.0 * planes.1 >= 8
-                    {
-                        push(CubeStagedRegionMatmulRoutineSettings::new(mk, 0, along_m));
-                    }
-                }
-            }
-        }
-
-        let decodes = match PlaneFragmentMatmulMicrokernel::decoding_on(hw) {
-            PlaneFragmentDecoding::EachCodeOnce | PlaneFragmentDecoding::EachCodeRepeated => {
-                !hw.unit_async_copy()
-            }
-            PlaneFragmentDecoding::Unoffered => false,
-        };
-        if decodes || hw.unit_async_copy() {
-            for (fragments, planes) in [
-                ((4, 2, 2), (2, 4)),
-                ((4, 4, 2), (2, 2)),
-                ((4, 2, 2), (2, 2)),
-                ((2, 4, 2), (2, 2)),
-                ((4, 2, 2), (1, 4)),
-            ] {
-                let double = stored_draining(fragments, planes, Pipelining::DOUBLE);
-                push(on_grid(double));
-                if planes.0 * planes.1 >= 8 {
-                    push(CubeStagedRegionMatmulRoutineSettings::new(
-                        double, 0, along_m,
-                    ));
-                }
-                push(on_grid(stored_draining(
-                    fragments,
-                    planes,
-                    Pipelining::SINGLE,
-                )));
-            }
-            for mk in [
-                CubeStagedMatmulRoutine::STORED[0],
-                CubeStagedMatmulRoutine::STORED[1],
-            ] {
-                push(on_grid(mk));
-            }
-            if decodes {
-                push(on_grid(CubeStagedMatmulRoutine::STORED_WIDEST[0]));
-            }
-        }
-
-        const DECODED_BOXES: [((usize, usize), (usize, usize)); 7] = [
-            ((4, 2), (2, 4)),
-            ((4, 2), (2, 2)),
-            ((2, 4), (2, 2)),
-            ((4, 2), (1, 4)),
-            ((4, 2), (1, 2)),
-            ((2, 2), (1, 2)),
-            ((1, 2), (1, 2)),
-        ];
-        for (steps, planes) in DECODED_BOXES {
-            for pipelining in [Pipelining::DOUBLE, Pipelining::SINGLE] {
-                push(on_grid(
-                    CubeStagedMatmulMicrokernelSettings::in_steps(steps, planes, pipelining)
-                        .stage_steps(2),
-                ));
-            }
-            if matches!(planes, (1, 4) | (2, 2)) {
-                push(on_grid(
-                    CubeStagedMatmulMicrokernelSettings::in_steps(
-                        steps,
-                        planes,
-                        Pipelining::SINGLE,
-                    )
-                    .stage_steps(4),
-                ));
-            }
-        }
-
-        listed
-    }
-
     /// Block-scaled settings raced by region-handoff launches on `hw`: the boxes
     /// [`CubeStagedTmaStoredMatmulRoutine::block_scaled_settings`] races on TMA-capable devices,
     /// or unit-async-copy whole-box shapes on non-TMA devices with async copy.
@@ -334,6 +207,44 @@ impl CubeStagedRegionMatmulRoutine {
 }
 
 impl CubeStagedRegionMatmulRoutine {
+    /// Declined when a non-TMA paired region launch reads a weight whose block scales are not
+    /// stored in tiles (so the `S` role axis cannot be indexed directly).
+    pub(crate) const SCALES_NOT_IN_TILES: Decline = Decline::Unserved {
+        why: "a non-TMA region launch over paired column roles requires block scales stored in tiles",
+    };
+
+    /// Declined when a non-TMA paired region launch reads a weight whose outer scales vary by
+    /// column (so the `S` role axis is not carried across the outer-scale projection).
+    pub(crate) const OUTER_SCALES_BY_COLUMN: Decline = Decline::Unserved {
+        why: "a non-TMA region launch over paired column roles does not support per-column outer scales",
+    };
+
+    /// Packed (decoded-weight) settings raced by region-handoff launches on non-TMA devices with
+    /// matrix instructions: curated whole-box configurations (`planes_along_k == 1`, even
+    /// `planes.along_n` for paired column roles) covering FP8 in-place LHS, stored-as-packed
+    /// decoding, and decoded-in-stage boxes. Returns empty on TMA-capable devices (which use their
+    /// existing TMA settings) or devices without matrix instructions.
+    pub(crate) fn packed_settings(hw: &Hardware) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
+        if hw.bulk_tensor_copy() || !hw.offers_matrix_instruction() {
+            return Vec::new();
+        }
+        let mut listed = Vec::new();
+        in_place_packed_settings(hw, &mut listed);
+        stored_packed_settings(hw, &mut listed);
+        decoded_packed_settings(&mut listed);
+        listed
+    }
+
+    /// Every region-handoff setting worth racing on `hw` (float, packed, and block-scaled).
+    pub(crate) fn all_settings(hw: &Hardware) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
+        [
+            Self::settings(hw),
+            Self::packed_settings(hw),
+            Self::block_scaled_settings(hw),
+        ]
+        .concat()
+    }
+
     /// Computes the output vector width for the region consumer's destination buffer: the widest
     /// device load admitted by `spec.output_alignment`, `spec.output_start_bytes`, one role's
     /// columns per cube box, and the total per-role column count `product.n`.
@@ -379,17 +290,176 @@ const MATMUL_REGION_PREPARED_FOR_OTHER_ROLES: Decline = Decline::Broken {
     cause: None,
 };
 
-/// Declined when a non-TMA paired region launch reads a weight whose block scales are not stored
-/// in tiles (so the `S` role axis cannot be indexed directly).
-const MATMUL_REGION_SCALES_NOT_IN_TILES: Decline = Decline::Unserved {
-    why: "a non-TMA region launch over paired column roles requires block scales stored in tiles",
-};
+/// Appends FP8 in-place LHS packed settings when `hw` contracts FP8 in registers.
+fn in_place_packed_settings(
+    hw: &Hardware,
+    listed: &mut Vec<CubeStagedRegionMatmulRoutineSettings>,
+) {
+    if !hw.contracts_fp8_in_registers() {
+        return;
+    }
+    const IN_PLACE_BOXES: [((usize, usize), (usize, usize)); 6] = [
+        ((4, 2), (2, 4)),
+        ((4, 2), (4, 2)),
+        ((2, 4), (4, 2)),
+        ((4, 2), (2, 2)),
+        ((2, 4), (2, 2)),
+        ((4, 2), (1, 4)),
+    ];
+    let [along_m, _] = CUBE_STRIPS;
+    for (steps, planes) in IN_PLACE_BOXES {
+        for (pipelining, stage_steps) in [
+            (Pipelining::DOUBLE, 2),
+            (Pipelining::SINGLE, 2),
+            (Pipelining::SINGLE, 4),
+        ] {
+            let mk = CubeStagedMatmulMicrokernelSettings::in_steps(steps, planes, pipelining)
+                .staging(StagedOperands::Rhs)
+                .stage_steps(stage_steps);
+            push_unique(listed, on_grid(mk));
+            if pipelining == Pipelining::DOUBLE && stage_steps == 2 && planes.0 * planes.1 >= 8 {
+                push_unique(
+                    listed,
+                    CubeStagedRegionMatmulRoutineSettings::new(mk, 0, along_m),
+                );
+            }
+        }
+    }
+}
 
-/// Declined when a non-TMA region launch asks for `BlockScales::Words` on a tile-ordered operand,
-/// which the non-TMA binder does not support.
-const MATMUL_REGION_SCALES_WORDS_UNSERVED: Decline = Decline::Unserved {
-    why: "a non-TMA region launch does not bind tiled block scales as packed u32 words",
-};
+/// Appends stored-as-packed region settings when `hw` decodes in registers or offers async unit copy.
+fn stored_packed_settings(hw: &Hardware, listed: &mut Vec<CubeStagedRegionMatmulRoutineSettings>) {
+    let decodes = CubeStagedMatmulRoutine::decodes_in_registers(hw);
+    if !decodes && !hw.unit_async_copy() {
+        return;
+    }
+    let [along_m, _] = CUBE_STRIPS;
+    for (fragments, planes) in [
+        ((4, 2, 2), (2, 4)),
+        ((4, 4, 2), (2, 2)),
+        ((4, 2, 2), (2, 2)),
+        ((2, 4, 2), (2, 2)),
+        ((4, 2, 2), (1, 4)),
+    ] {
+        let double =
+            CubeStagedMatmulRoutine::stored_draining(fragments, planes, Pipelining::DOUBLE);
+        push_unique(listed, on_grid(double));
+        if planes.0 * planes.1 >= 8 {
+            push_unique(
+                listed,
+                CubeStagedRegionMatmulRoutineSettings::new(double, 0, along_m),
+            );
+        }
+        push_unique(
+            listed,
+            on_grid(CubeStagedMatmulRoutine::stored_draining(
+                fragments,
+                planes,
+                Pipelining::SINGLE,
+            )),
+        );
+    }
+    for mk in [
+        CubeStagedMatmulRoutine::STORED[0],
+        CubeStagedMatmulRoutine::STORED[1],
+    ] {
+        push_unique(listed, on_grid(mk));
+    }
+    if !decodes {
+        return;
+    }
+    push_unique(listed, on_grid(CubeStagedMatmulRoutine::STORED_WIDEST[0]));
+}
+
+/// Appends decoded-in-stage packed region settings.
+fn decoded_packed_settings(listed: &mut Vec<CubeStagedRegionMatmulRoutineSettings>) {
+    const DECODED_BOXES: [((usize, usize), (usize, usize)); 7] = [
+        ((4, 2), (2, 4)),
+        ((4, 2), (2, 2)),
+        ((2, 4), (2, 2)),
+        ((4, 2), (1, 4)),
+        ((4, 2), (1, 2)),
+        ((2, 2), (1, 2)),
+        ((1, 2), (1, 2)),
+    ];
+    for (steps, planes) in DECODED_BOXES {
+        for pipelining in [Pipelining::DOUBLE, Pipelining::SINGLE] {
+            push_unique(
+                listed,
+                on_grid(
+                    CubeStagedMatmulMicrokernelSettings::in_steps(steps, planes, pipelining)
+                        .stage_steps(2),
+                ),
+            );
+        }
+        if matches!(planes, (1, 4) | (2, 2)) {
+            push_unique(
+                listed,
+                on_grid(
+                    CubeStagedMatmulMicrokernelSettings::in_steps(
+                        steps,
+                        planes,
+                        Pipelining::SINGLE,
+                    )
+                    .stage_steps(4),
+                ),
+            );
+        }
+    }
+}
+
+fn on_grid(
+    microkernel: CubeStagedMatmulMicrokernelSettings,
+) -> CubeStagedRegionMatmulRoutineSettings {
+    CubeStagedRegionMatmulRoutineSettings::new(microkernel, 0, CubeOrder::RowMajor)
+}
+
+fn push_unique(
+    listed: &mut Vec<CubeStagedRegionMatmulRoutineSettings>,
+    setting: CubeStagedRegionMatmulRoutineSettings,
+) {
+    if !listed.contains(&setting) {
+        listed.push(setting);
+    }
+}
+
+fn fill_for(hw: &Hardware, filling_planes: usize) -> Result<CubeStagedFill, Decline> {
+    if filling_planes > 0 {
+        CopyEngine::Tma.runs_on(&hw.properties)?;
+        return Ok(CubeStagedFill {
+            engine: CopyEngine::Tma,
+            filling_planes,
+        });
+    }
+    Ok(match hw.bulk_tensor_copy() {
+        true => CubeStagedFill::BY_TMA,
+        false => CubeStagedFill::on(hw),
+    })
+}
+
+fn check_non_tma_roles(
+    fill: CubeStagedFill,
+    roles: ColumnRoles,
+    rhs_order: Option<TileOrder>,
+    rhs_outer: OuterScaleSpread,
+) -> Result<(), Decline> {
+    if fill.engine == CopyEngine::Tma || roles == ColumnRoles::Single {
+        return Ok(());
+    }
+    if matches!(
+        rhs_outer,
+        OuterScaleSpread::PerRow | OuterScaleSpread::PerSlabRow
+    ) {
+        return Err(CubeStagedRegionMatmulRoutine::OUTER_SCALES_BY_COLUMN);
+    }
+    match rhs_order {
+        Some(order) if order.roles() == roles && order.scales_in_tiles() => Ok(()),
+        Some(order) if order.roles() == roles => {
+            Err(CubeStagedRegionMatmulRoutine::SCALES_NOT_IN_TILES)
+        }
+        _ => Err(CubeStagedTmaDecline::RolesApart.into()),
+    }
+}
 
 impl Routine for CubeStagedRegionMatmulRoutine {
     type Problem = CubeStagedRegionProblem;
@@ -425,11 +495,7 @@ impl Routine for CubeStagedRegionMatmulRoutine {
         problem: &Self::Problem,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let settings = match problem.product.packings() != MatmulOperands::all(None) {
-            true => {
-                let mut list = Self::block_scaled_settings(hw);
-                list.extend(Self::packed_settings(hw));
-                list
-            }
+            true => [Self::block_scaled_settings(hw), Self::packed_settings(hw)].concat(),
             false => Self::settings(hw),
         };
         first_served(
@@ -462,32 +528,18 @@ impl Routine for CubeStagedRegionMatmulRoutine {
         problem: &CubeStagedRegionProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        let fill = match settings.filling_planes > 0 {
-            true => {
-                CopyEngine::Tma.runs_on(&hw.properties)?;
-                CubeStagedFill {
-                    engine: CopyEngine::Tma,
-                    filling_planes: settings.filling_planes,
-                }
-            }
-            false if hw.bulk_tensor_copy() => CubeStagedFill::BY_TMA,
-            false => CubeStagedFill::on(hw),
-        };
+        let fill = fill_for(hw, settings.filling_planes)?;
         let rhs_order = problem
             .product
             .packings()
             .rhs
             .and_then(|packing| packing.operand.tile_order());
-        if fill.engine != CopyEngine::Tma && problem.product.roles != ColumnRoles::Single {
-            match rhs_order {
-                Some(order) if order.roles() == problem.product.roles => {
-                    if !order.scales_in_tiles() {
-                        return Err(MATMUL_REGION_SCALES_NOT_IN_TILES);
-                    }
-                }
-                _ => return Err(CubeStagedTmaDecline::RolesApart.into()),
-            }
-        }
+        check_non_tma_roles(
+            fill,
+            problem.product.roles,
+            rhs_order,
+            problem.product.inputs.rhs.outer_spread,
+        )?;
         let store = CubeStagedStore::Tma;
         let (read, picked) =
             CubeStagedPlacement::planned(hw, &problem.product, &settings.microkernel, fill, store)?;
@@ -506,12 +558,6 @@ impl Routine for CubeStagedRegionMatmulRoutine {
         }
         let (mut blueprint, grid) =
             placement.prepare_with_extra_smem(hw, problem.spec.extra_shared_memory_bytes)?;
-        if fill.engine != CopyEngine::Tma
-            && rhs_order.is_some_and(TileOrder::scales_in_tiles)
-            && blueprint.block_scales.get(MatmulOperand::Rhs) == BlockScales::Words
-        {
-            return Err(MATMUL_REGION_SCALES_WORDS_UNSERVED);
-        }
         blueprint.widths.out =
             Self::region_output_width(hw, &problem.product, problem.spec, &blueprint);
         Ok((blueprint, grid))

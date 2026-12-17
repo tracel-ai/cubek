@@ -108,11 +108,11 @@ pub fn bind_by_tma(
             let block_scales = bind::scales_alone(
                 tensor,
                 launcher,
-                rows,
-                blocks,
+                (rows, blocks),
                 scale_rows,
                 blocks_dimension,
                 &scales_dimensions,
+                false,
             )
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?
@@ -125,11 +125,11 @@ pub fn bind_by_tma(
                 tensor,
                 &operand,
                 launcher,
-                rows,
-                blocks,
+                (rows, blocks),
                 scale_rows,
                 blocks_dimension,
                 &scales_dimensions,
+                false,
             )
             .packed(field)
             .build()

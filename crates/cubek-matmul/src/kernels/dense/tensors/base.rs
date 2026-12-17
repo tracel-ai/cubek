@@ -521,6 +521,12 @@ impl MatmulTensors<MatmulRegionOutput> {
     }
 
     /// Binds the packed/float inputs of a non-TMA region launch under `launcher`.
+    ///
+    /// # Assumptions
+    ///
+    /// When `launcher.space()` contains `S` and a packed `rhs` uses paired tile order, its block
+    /// scales are stored in tiles and bound as fields (not packed `u32` words), and it has no
+    /// per-column outer scales.
     pub(crate) fn bind_packed_inputs<Mk: MatmulMicrokernel, SM, O>(
         &self,
         launcher: Launcher,

@@ -194,7 +194,7 @@ impl CubeStagedMatmulRoutine {
 
     /// A box staged as stored ([`CubeStagedMatmulMicrokernelSettings::stored`]), each plane draining
     /// its fragments straight to the output.
-    const fn stored_draining(
+    pub(crate) const fn stored_draining(
         fragments: (usize, usize, usize),
         planes: (usize, usize),
         pipelining: Pipelining,
@@ -202,6 +202,17 @@ impl CubeStagedMatmulRoutine {
         CubeStagedMatmulMicrokernelSettings {
             scratch: Scratch::None,
             ..CubeStagedMatmulMicrokernelSettings::stored(fragments, planes, pipelining)
+        }
+    }
+
+    /// Whether `hw` decodes packed weights in plane registers rather than relying on an async unit
+    /// copy engine to stage them.
+    pub(crate) fn decodes_in_registers(hw: &Hardware) -> bool {
+        match PlaneFragmentMatmulMicrokernel::decoding_on(hw) {
+            PlaneFragmentDecoding::EachCodeOnce | PlaneFragmentDecoding::EachCodeRepeated => {
+                !hw.unit_async_copy()
+            }
+            PlaneFragmentDecoding::Unoffered => false,
         }
     }
 
@@ -376,12 +387,7 @@ impl CubeStagedMatmulRoutine {
         let one_step = Self::packed_one_step_settings()
             .into_iter()
             .map(|settings| settings.microkernel);
-        let decodes = match PlaneFragmentMatmulMicrokernel::decoding_on(hw) {
-            PlaneFragmentDecoding::EachCodeOnce | PlaneFragmentDecoding::EachCodeRepeated => {
-                !hw.unit_async_copy()
-            }
-            PlaneFragmentDecoding::Unoffered => false,
-        };
+        let decodes = Self::decodes_in_registers(hw);
         let widest = Self::STORED_WIDEST
             .into_iter()
             .chain(Self::STORED_TALL)

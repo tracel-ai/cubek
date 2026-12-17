@@ -45,10 +45,7 @@ impl MatmulRegion {
 
     /// Lists every region-handoff setting worth racing on `hw` (float, packed, and block-scaled).
     pub fn settings(hw: &Hardware) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
-        let mut list = CubeStagedRegionMatmulRoutine::settings(hw);
-        list.extend(CubeStagedRegionMatmulRoutine::packed_settings(hw));
-        list.extend(CubeStagedRegionMatmulRoutine::block_scaled_settings(hw));
-        list
+        CubeStagedRegionMatmulRoutine::all_settings(hw)
     }
 
     /// Prepares a region-handoff matmul for `product` and `spec` on `hw`.

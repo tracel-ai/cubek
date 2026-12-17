@@ -15,7 +15,7 @@ use cubecl::tile::{Dimension, Launcher, Projection, TileTensorLaunch};
 use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::matmul::MatmulBlocks;
 use cubek_std::layout::ColumnRoles;
-use cubek_std::layout::stored::{BlockScales, Operand, OuterScale};
+use cubek_std::layout::stored::{BlockScales, Operand, OuterScale, OuterScaleSpread};
 use cubek_std::layout::tile_order::{self, TileOrder};
 use cubek_std::matmul_dimensions::{K, M, MI, N, S, blocked};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
@@ -28,6 +28,10 @@ const SCALE_WORDS_OF_WHOLE_ROWS: &str =
 const SCALE_WORDS_PITCH_ALIGNED: &str =
     "block scales bound as u32 words must have a 4-byte-aligned row pitch";
 
+/// What should hold when a paired packed matrix is bound with a role axis (`S`) in `launcher`.
+const PAIRED_ROLES_REQUIRES_TILED_SCALES: &str = "a paired packed tensor bound by role stores \
+    block scales in tiles as fields and has no per-column outer scales";
+
 /// The extents of one scale, and the strides of a column of them.
 const ONE_SCALE: [usize; 2] = [1, 1];
 
@@ -35,6 +39,13 @@ const ONE_SCALE: [usize; 2] = [1, 1];
 const ONE_COLUMN_STRIDES: [usize; 2] = [1, 1];
 
 /// Binds a packed [`StoredTensor`] under `launcher`.
+///
+/// # Assumptions
+///
+/// When `launcher.space()` contains [`S`] and `operand` is a tile-ordered matrix across [`N`] with
+/// [`ColumnRoles::Pairs`], `operand`'s block scales lie in tiles
+/// ([`TileOrder::scales_in_tiles`]), `scales` is not [`BlockScales::Words`], and `tensor` has no
+/// per-column outer scales ([`OuterScaleSpread::PerRow`] or [`OuterScaleSpread::PerSlabRow`]).
 pub fn bind(
     tensor: &StoredTensor,
     launcher: &Launcher,
@@ -57,6 +68,16 @@ pub fn bind(
         && operand
             .tile_order()
             .is_some_and(|order| order.roles() == ColumnRoles::Pairs);
+    if by_role
+        && (!operand.tile_order().is_some_and(TileOrder::scales_in_tiles)
+            || scales == BlockScales::Words
+            || matches!(
+                tensor.outer_spread(),
+                OuterScaleSpread::PerRow | OuterScaleSpread::PerSlabRow
+            ))
+    {
+        return Breakable::broken(PAIRED_ROLES_REQUIRES_TILED_SCALES);
+    }
     let values_dimensions = match (by_role, operand.tile_order()) {
         (true, Some(order)) => order.values_dimensions(across),
         _ => tile_order::values_dimensions(across).to_vec(),
@@ -89,19 +110,10 @@ pub fn bind(
                 )
                 .gathered(dimensions),
         ),
-        Some(order) => {
-            let words_per_load = width / packed.scheme.num_quants();
-            let stated = match by_role {
-                true => view::values_in_tiles_by_role(tensor, order, words_per_load),
-                false => view::values_in_tiles(tensor, order, words_per_load),
-            };
-            (
-                values_dimensions.clone(),
-                launcher
-                    .arg(packed.words.bound_as(stated), WORD)
-                    .dimensions(&values_bound),
-            )
-        }
+        Some(order) => (
+            values_dimensions.clone(),
+            bind_tiled_words(tensor, launcher, order, width, by_role, &values_bound),
+        ),
     };
     let words = words.vectorize(width);
     let tiled_along = operand
@@ -116,11 +128,10 @@ pub fn bind(
     let outer_scales = outer_scales(tensor, launcher, &words_dimensions, tiled_along)?;
     match scales {
         BlockScales::Fields if tensor.read_as(operand).reads_scales_alone() => {
-            let block_scales = scales_alone_in_roles(
+            let block_scales = scales_alone(
                 tensor,
                 launcher,
-                rows,
-                blocks,
+                (rows, blocks),
                 scale_rows,
                 blocks_dimension,
                 &scales_bound,
@@ -136,12 +147,11 @@ pub fn bind(
             })
         }
         BlockScales::Fields => {
-            let block_scales = scale_fields_in_roles(
+            let block_scales = scale_fields(
                 tensor,
                 &operand,
                 launcher,
-                rows,
-                blocks,
+                (rows, blocks),
                 scale_rows,
                 blocks_dimension,
                 &scales_bound,
@@ -173,6 +183,22 @@ pub fn bind(
         }),
     }
     .or_broken(ADMITTED_PLAN_RUNS)
+}
+
+fn bind_tiled_words<'l>(
+    tensor: &StoredTensor,
+    launcher: &'l Launcher,
+    order: TileOrder,
+    width: usize,
+    by_role: bool,
+    values_bound: &'l [Dimension],
+) -> Arg<'l, Labelled> {
+    let packed = packed_ref(tensor);
+    let words_per_load = width / packed.scheme.num_quants();
+    let stated = view::values_in_tiles(tensor, order, words_per_load, by_role);
+    launcher
+        .arg(packed.words.bound_as(stated), WORD)
+        .dimensions(values_bound)
 }
 
 /// Binds contraction-constant scales onto already-bound 8-bit float `values`.
@@ -321,44 +347,14 @@ fn shifted(tensor: &StoredTensor, arg: TileTensorLaunch) -> TileTensorLaunch {
 pub fn scales_alone<'l>(
     tensor: &StoredTensor,
     launcher: &'l Launcher,
-    rows: usize,
-    blocks: usize,
-    scale_rows: PhysicalAxisMap,
-    blocks_dimension: Dimension,
-    scales_dimensions: &'l [Dimension],
-) -> Arg<'l, Labelled> {
-    scales_alone_in_roles(
-        tensor,
-        launcher,
-        rows,
-        blocks,
-        scale_rows,
-        blocks_dimension,
-        scales_dimensions,
-        false,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the planned reads beside the grid the scales are gathered over"
-)]
-fn scales_alone_in_roles<'l>(
-    tensor: &StoredTensor,
-    launcher: &'l Launcher,
-    rows: usize,
-    blocks: usize,
+    (rows, blocks): (usize, usize),
     scale_rows: PhysicalAxisMap,
     blocks_dimension: Dimension,
     scales_dimensions: &'l [Dimension],
     by_role: bool,
 ) -> Arg<'l, Labelled> {
     let scale = ElemType::from_scale_dtype(block_scales_meta(packed_ref(tensor)).dtype);
-    let tiled = match by_role {
-        true => view::scales_in_tiles_by_role(tensor, 1),
-        false => view::scales_in_tiles(tensor, 1),
-    };
-    match tiled {
+    match view::scales_in_tiles(tensor, 1, by_role) {
         None => launcher
             .arg(
                 view::per_slab(tensor, block_scale_bytes(tensor, rows, blocks)),
@@ -380,46 +376,14 @@ pub fn scale_fields<'l>(
     tensor: &StoredTensor,
     operand: &Operand,
     launcher: &'l Launcher,
-    rows: usize,
-    blocks: usize,
-    scale_rows: PhysicalAxisMap,
-    blocks_dimension: Dimension,
-    scales_dimensions: &'l [Dimension],
-) -> Arg<'l, Labelled> {
-    scale_fields_in_roles(
-        tensor,
-        operand,
-        launcher,
-        rows,
-        blocks,
-        scale_rows,
-        blocks_dimension,
-        scales_dimensions,
-        false,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the planned reads beside the grid the scales are gathered over"
-)]
-fn scale_fields_in_roles<'l>(
-    tensor: &StoredTensor,
-    operand: &Operand,
-    launcher: &'l Launcher,
-    rows: usize,
-    blocks: usize,
+    (rows, blocks): (usize, usize),
     scale_rows: PhysicalAxisMap,
     blocks_dimension: Dimension,
     scales_dimensions: &'l [Dimension],
     by_role: bool,
 ) -> Arg<'l, Labelled> {
     let rows_a_read = operand.scale_read(view::other_dimension(tensor, K));
-    let tiled = match by_role {
-        true => view::scales_in_tiles_by_role(tensor, rows_a_read),
-        false => view::scales_in_tiles(tensor, rows_a_read),
-    };
-    match tiled {
+    match view::scales_in_tiles(tensor, rows_a_read, by_role) {
         None => launcher
             .arg(
                 view::per_slab(tensor, block_scale_tensor(tensor).rows(rows, blocks)),
@@ -560,5 +524,95 @@ mod tests {
             block_scale_words(&rank1, 4, 1),
             Err(Decline::Broken { .. })
         ));
+    }
+
+    #[test]
+    fn bind_by_role_rejects_untiled_scales_and_binds_tiled_scales() {
+        use super::super::base::StoredTiles;
+        use crate::kernels::{
+            CubeStagedRegionMatmulRoutine, CubeStagedRegionProblem, MatmulRegionOutput,
+            MatmulRegionSpec, MatmulTensors,
+        };
+        use cubecl::ir::FloatKind;
+        use cubek_std::devices;
+        use cubek_std::layout::tile_order::TileWords;
+        use cubek_std::routine::Routine;
+
+        let client = client();
+        let mut hw = devices::rdna4();
+        let client_hw = client.properties().hardware.max_shared_memory_size;
+        let topology = devices::topology(&mut hw);
+        topology.max_shared_memory_size = topology.max_shared_memory_size.min(client_hw);
+        let scheme = nvfp4_scheme();
+        let (m, n, k) = (64, 128, 256);
+        let tiled_order = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile")
+            .in_roles(ColumnRoles::Pairs);
+        let words_per_load = hw.load_values(WORD);
+        let tiled_rhs = StoredTensor::new(
+            PlainTensor::zeros(&client, &[n, k / 8], [k / 8, 1], WORD),
+            PlainTensor::zeros(
+                &client,
+                &[n, k / 16],
+                [k / 16, 1],
+                ElemType::UInt(UIntKind::U8),
+            ),
+            Some(PlainTensor::zeros(&client, &[1, 1], [1, 1], WORD)),
+            scheme,
+            K,
+            Some(StoredTiles {
+                order: tiled_order,
+                across: N,
+                words: words_per_load,
+            }),
+            [(K, k), (N, n)],
+        );
+        let f16 = ElemType::Float(FloatKind::F16);
+        let lhs = StoredTensor::plain(PlainTensor::zeros(&client, &[m, k], [k, 1], f16));
+        let half = PlainTensor::zeros(&client, &[m, n / 2], [n / 2, 1], f16);
+        let tensors: MatmulTensors<MatmulRegionOutput> =
+            MatmulTensors::for_region(&client, lhs, tiled_rhs.clone(), ColumnRoles::Pairs, half)
+                .expect("valid paired region tensors");
+        let problem = CubeStagedRegionProblem {
+            product: tensors.problem(),
+            spec: MatmulRegionSpec::default(),
+        };
+        let (blueprint, grid) = CubeStagedRegionMatmulRoutine::prepare_first_served(&hw, &problem)
+            .expect("RDNA4 prepares paired region");
+        let (launcher, _) = tensors
+            .bind_region(&blueprint, &grid)
+            .expect("region binds");
+        assert!(launcher.space().contains(S));
+        let tiled_operand = tiled_rhs.operand();
+        assert!(
+            bind(
+                &tiled_rhs,
+                &launcher,
+                tiled_operand,
+                blueprint.widths.rhs,
+                BlockScales::Fields,
+                OuterScale::Factored,
+            )
+            .is_ok()
+        );
+
+        let untiled_order = TileOrder::laid(&scheme, TileWords::RowByRow, (32, 8))
+            .expect("NVFP4 lays a 32 x 8 tile")
+            .in_roles(ColumnRoles::Pairs);
+        assert!(!untiled_order.scales_in_tiles());
+        let untiled_operand = Operand::of_scheme(&scheme, K, [K, N])
+            .and_then(|op| op.in_tile_order(untiled_order, N, words_per_load))
+            .expect("untiled-scale operand builds");
+        let err = bind(
+            &tiled_rhs,
+            &launcher,
+            untiled_operand,
+            blueprint.widths.rhs,
+            BlockScales::Fields,
+            OuterScale::Factored,
+        )
+        .err()
+        .expect("by-role bind rejects scales not stored in tiles");
+        assert!(matches!(err, Decline::Broken { .. }), "{err:?}");
     }
 }

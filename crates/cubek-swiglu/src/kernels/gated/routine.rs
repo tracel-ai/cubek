@@ -541,54 +541,11 @@ mod tests {
     /// prepares a float-by-packed gated product laid in pairs using unit fill.
     #[test]
     fn rdna4_lists_and_prepares_paired_packed_gated_product() {
-        use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
-        use cubek_std::layout::stored::{Operand, Packing};
-        use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
-        use cubek_std::matmul_dimensions::{K, N};
-
         let hw = devices::rdna4();
         let settings = CubeStagedGatedProductRoutine::settings(&hw);
         assert!(!settings.is_empty(), "RDNA4 should list gated settings");
 
-        let f16 = ElemType::Float(FloatKind::F16);
-        let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
-            .expect("NVFP4 lays a 128 x 8 tile")
-            .in_roles(ColumnRoles::Pairs);
-        let rhs_packing = Packing {
-            operand: Operand::of_scheme(&tile_order::nvfp4_scheme(), K, [K, N])
-                .and_then(|operand| {
-                    operand.in_tile_order(order, N, hw.load_values(ElemType::UInt(UIntKind::U32)))
-                })
-                .expect("NVFP4 reads in tile order"),
-            scheme: tile_order::nvfp4_scheme(),
-        };
-        let n_half = 128;
-        let product = MatmulRoutineProblem {
-            stored_tiles: MatmulOperands {
-                lhs: None,
-                rhs: Some(MatmulStoredTile {
-                    rows: 8,
-                    columns: 128,
-                }),
-                out: None,
-            },
-            ..MatmulRoutineProblem::packed(
-                256,
-                2 * n_half,
-                512,
-                f16,
-                MatmulOperands {
-                    lhs: None,
-                    rhs: Some(rhs_packing),
-                    out: None,
-                },
-            )
-        }
-        .in_roles(ColumnRoles::Pairs);
-        let problem = GatedProductProblem {
-            product,
-            epilogue: epilogue_of(GatedSink::Swiglu, n_half),
-        };
+        let problem = gated_problem_with_lhs(&hw, 256, 128, GatedSink::Swiglu, false);
         let mut prepared = 0usize;
         for setting in &settings {
             match CubeStagedGatedProductRoutine::prepare(&hw, &problem, setting) {
@@ -618,6 +575,16 @@ mod tests {
         rows: usize,
         n_half: usize,
         sink: GatedSink,
+    ) -> GatedProductProblem {
+        gated_problem_with_lhs(hw, rows, n_half, sink, true)
+    }
+
+    fn gated_problem_with_lhs(
+        hw: &Hardware,
+        rows: usize,
+        n_half: usize,
+        sink: GatedSink,
+        packed_lhs: bool,
     ) -> GatedProductProblem {
         use cubecl::tile::Dimension;
         use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
@@ -649,7 +616,7 @@ mod tests {
         });
         let product = MatmulRoutineProblem {
             stored_tiles: MatmulOperands {
-                lhs: tile,
+                lhs: tile.filter(|_| packed_lhs),
                 rhs: tile,
                 out: None,
             },
@@ -659,7 +626,8 @@ mod tests {
                 512,
                 f16,
                 MatmulOperands {
-                    lhs: Some(packing(tile_order::nvfp4_row_scheme(), [M, K], order, M)),
+                    lhs: packed_lhs
+                        .then(|| packing(tile_order::nvfp4_row_scheme(), [M, K], order, M)),
                     rhs: Some(packing(
                         tile_order::nvfp4_scheme(),
                         [K, N],
