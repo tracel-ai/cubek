@@ -136,6 +136,46 @@ impl AttentionPartitioning {
         )
     }
 
+    /// As [`new`](Self::new) with `cubes_along_keys > 1`, placing `[B, KV]` in its own outer cube
+    /// level above `[Q, G, S]` so end-to-end query runs indexed by `B` are placed whole before
+    /// the inner cube level cuts `Q` into boxes.
+    pub fn split_keys_packed_queries(
+        space: Space,
+        step: Levels,
+        page_steps: Option<NonZeroUsize>,
+        cubes_along_keys: NonZeroUsize,
+        queries: QueryOrder,
+    ) -> Self {
+        let walked = Self::paged(step, page_steps);
+        let cubes = cubes_along_keys.get();
+        let levels = Self::ordered(
+            walked.cubes(&[Q, S]).across(S, cubes).interleaved(S),
+            queries,
+        )
+        .cubes(&[B, KV, G])
+        .build();
+        let keys = space.extent(S);
+        let partitioning = Partitioning::new(space, levels);
+        let tile = partitioning.box_of(ComputeScope::Cube);
+        let run = keys.div_ceil(tile.extent(S)).max(1).div_ceil(cubes) * tile.extent(S);
+        let cube_space = Space::new(
+            &tile
+                .extents()
+                .map(|(dimension, extent)| (dimension, if dimension == S { run } else { extent }))
+                .collect::<Vec<_>>(),
+        );
+        let walks = match page_steps {
+            None => Stage::CubeTile,
+            Some(_) => Stage::Walk(0),
+        };
+        Self::computed(
+            partitioning,
+            cube_space,
+            walks,
+            KeyCubes::EveryBox(cubes_along_keys),
+        )
+    }
+
     /// As [`new`](Self::new) with one cube per box, placing `KV` alone on `Z` and walking `B` at
     /// the outermost level so each compact cube routes its own `(B, Q)` tile while `Partitioning`
     /// owns `G` and `KV`.

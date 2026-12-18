@@ -1,9 +1,9 @@
 use crate::kernels::ScoreTables;
 use cubecl::tile::{Partitioning, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::attention::AttentionVisibility;
 use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernel;
 use cubek_microkernel::attention::plane::{PackedStepReads, TileStepReads};
+use cubek_microkernel::attention::{AttentionVisibility, Q};
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 
 /// Every cube walking its run of its box over the keys its queries see, its planes reading the
@@ -40,6 +40,7 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
     arrivals: &[Atomic<u32>],
     tables: &ScoreTables,
     len: &Tensor<u32>,
+    query_ends: ComptimeOption<&Tensor<u32>>,
     queries: u32,
     keys: u32,
     scale: f32,
@@ -52,20 +53,23 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
     let tables = tables.tile(&partitioning);
     let key = TileStepReads::<EK>::from_tile(&key.tile(&partitioning));
     let value = TileStepReads::<EV>::from_tile(&value.tile(&partitioning));
-
-    // The cube level's walk: this cube's run of the steps, or pages, of keys.
-    let run = partitioning.walk();
-    let first_step = run.region(0);
     let q = query.tile(&partitioning);
 
-    let visible = tables.visible_keys(
-        len,
-        &ComptimeOption::new_None(),
-        &first_step,
-        queries,
-        keys,
-        visibility,
-    );
+    let run = if comptime!(query_ends.is_some()) {
+        partitioning.walk().region(0).walk()
+    } else {
+        partitioning.walk()
+    };
+    let first_step = run.region(0);
+
+    let visible = tables.visible_keys(len, &query_ends, &first_step, queries, keys, visibility);
+    #[allow(clippy::collapsible_if)]
+    #[comptime]
+    if query_ends.is_some() {
+        if first_step.origin(Q) >= visible.seq_q() as usize {
+            terminate!();
+        }
+    }
     let turn = visible.interleaved_key_turn(
         &first_step,
         &run,
@@ -94,6 +98,11 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
             merge.plane().splits(),
             merge.plane().val_dim(),
         );
+    let slot_box = if comptime!(query_ends.is_some()) {
+        slot_box.in_output_run(visible.first_query() as usize, visible.seq_q() as usize)
+    } else {
+        slot_box
+    };
 
     merge.runtime().merge::<EA, EO, N>(
         &slot_box,
@@ -127,6 +136,7 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
     arrivals: &[Atomic<u32>],
     tables: &ScoreTables,
     len: &Tensor<u32>,
+    query_ends: ComptimeOption<&Tensor<u32>>,
     queries: u32,
     keys: u32,
     scale: f32,
@@ -145,20 +155,23 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
         tile: value.tile(&partitioning),
         fixup: ComptimeOption::new_None(),
     };
-
-    // The cube level's walk: this cube's run of the steps, or pages, of keys.
-    let run = partitioning.walk();
-    let first_step = run.region(0);
     let q = query.tile(&partitioning);
 
-    let visible = tables.visible_keys(
-        len,
-        &ComptimeOption::new_None(),
-        &first_step,
-        queries,
-        keys,
-        visibility,
-    );
+    let run = if comptime!(query_ends.is_some()) {
+        partitioning.walk().region(0).walk()
+    } else {
+        partitioning.walk()
+    };
+    let first_step = run.region(0);
+
+    let visible = tables.visible_keys(len, &query_ends, &first_step, queries, keys, visibility);
+    #[allow(clippy::collapsible_if)]
+    #[comptime]
+    if query_ends.is_some() {
+        if first_step.origin(Q) >= visible.seq_q() as usize {
+            terminate!();
+        }
+    }
     let turn = visible.interleaved_key_turn(
         &first_step,
         &run,
@@ -187,6 +200,11 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
             merge.plane().splits(),
             merge.plane().val_dim(),
         );
+    let slot_box = if comptime!(query_ends.is_some()) {
+        slot_box.in_output_run(visible.first_query() as usize, visible.seq_q() as usize)
+    } else {
+        slot_box
+    };
 
     // A packed cache is read for inference: no backward pass reads its logsumexp.
     merge.runtime().merge::<EA, E, N>(

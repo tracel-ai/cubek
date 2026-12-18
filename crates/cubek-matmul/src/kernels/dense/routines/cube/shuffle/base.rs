@@ -134,17 +134,19 @@ impl CubeShuffleMatmulRoutine {
                 run_bytes: (run * size) as usize,
             }
         };
+        let (rhs_run, out_run) = match item.layouts.rhs {
+            cubek_microkernel::matmul::MatmulLayout::Row => (columns, columns),
+            _ => (k, 1),
+        };
         estimate.staging = Some(CubeStaging {
             shared_reads: 0,
             shared_writes: 0,
             operations: 2.0 * (rows * columns * k) as f64,
             reads: vec![
                 stream(MatmulOperand::Lhs, groups * rows * k, k),
-                stream(MatmulOperand::Rhs, k * columns, k),
+                stream(MatmulOperand::Rhs, k * columns, rhs_run),
             ],
-            // The copy out of the accumulator reads its atomics one element at a time, and the
-            // output binds elementwise to match, so each write is one element.
-            writes: vec![stream(MatmulOperand::Out, rows * columns, 1)],
+            writes: vec![stream(MatmulOperand::Out, rows * columns, out_run)],
             stages: k.div_ceil(k_per_stage),
             slot_count: 1,
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,
@@ -570,10 +572,11 @@ mod tests {
         );
     }
 
-    /// A col rhs is read down `K` beside the lhs in vectors, and the output copied out of the
-    /// accumulator an element at a time; a row rhs is declined with its reason.
+    /// A col rhs is read down `K` beside the lhs in vectors, a row rhs is read along `N` in
+    /// vectors while the lhs reads scalar steps along `K`, and both copy the output out of the
+    /// accumulator an element at a time.
     #[test]
-    fn a_col_rhs_is_read_in_vectors_and_a_row_rhs_declined() {
+    fn a_col_and_row_rhs_are_read_in_vectors() {
         let hw = devices::strix_halo();
         let settings = CubeShuffleMatmulRoutineSettings::DEFAULT;
         let (blueprint, _) = CubeShuffleMatmulRoutine::prepare(
@@ -585,10 +588,10 @@ mod tests {
         let widths = blueprint.widths;
         assert_eq!((widths.lhs, widths.rhs, widths.out), (8, 8, 1));
         let row = projection(1, 2048, MatmulLayout::Row);
-        assert!(matches!(
-            CubeShuffleMatmulRoutine::prepare(&hw, &row, &settings),
-            Err(error) if error == CubeShuffleMatmulMicrokernel::ROW_RHS_UNSUPPORTED
-        ));
+        let (row_bp, _) = CubeShuffleMatmulRoutine::prepare(&hw, &row, &settings)
+            .expect("row rhs prepares with planes splitting K");
+        let row_widths = row_bp.widths;
+        assert_eq!((row_widths.lhs, row_widths.rhs, row_widths.out), (1, 8, 8));
     }
 
     /// A product of no rows, or of more than a work item holds, is declined before anything is

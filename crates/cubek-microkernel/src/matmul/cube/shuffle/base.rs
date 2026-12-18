@@ -268,6 +268,7 @@ impl CubeShuffleMatmulMicrokernelSettings {
         use PlaneShuffleMatmulMicrokernelSettings as Plane;
         vec![
             Self::DEFAULT,
+            Self::new(Shuffle(Plane::ONE_READ), 8),
             Self::new(Shuffle(Plane::TWO_READS), 2),
             Self::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 4),
             Self::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 8),
@@ -425,15 +426,17 @@ impl CubeShuffleMatmulMicrokernel {
         settings: &PlaneShuffleMatmulMicrokernelSettings,
         target: usize,
     ) -> impl Iterator<Item = Self> {
-        let col_weight = item.layouts.rhs == MatmulLayout::Col;
-        let meet = CubeMeet::of(hw, item.sum);
+        let meet = match (item.blocks, item.layouts.rhs) {
+            (None, MatmulLayout::Row) => CubeMeet::InSlots,
+            _ => CubeMeet::of(hw, item.sum),
+        };
         let rhs_load = CubeShuffleRhsLoad::of(settings);
         let planes = PlaneShuffleMatmulMicrokernel::admits(item)
             .is_ok()
             .then(|| PlaneShuffleMatmulMicrokernel::candidates(hw, item, settings));
         flatten_optional(planes).filter_map(move |plane| {
             let planes = match plane.blocks() {
-                None => col_weight.then_some(target)?,
+                None => target,
                 Some(_) => target.min(plane.turns()?),
             };
             NonZeroUsize::new(planes)
@@ -492,7 +495,7 @@ impl CubeShufflePlaneDispatch {
     /// Columns one plane covers.
     fn columns(&self) -> usize {
         match self {
-            CubeShufflePlaneDispatch::Shuffle(plane) => plane.columns(),
+            CubeShufflePlaneDispatch::Shuffle(plane) => plane.columns() * plane.groups_along_n(),
             CubeShufflePlaneDispatch::Fragment(plane) => plane.tile_extent(plane.dimensions().n),
         }
     }
@@ -622,19 +625,27 @@ fn shuffle_vectors(
         operand,
         elements: plane.leaf_extent(orders.innermost(operand)),
     });
-    let merged = [
-        VectorRequirement::Together {
-            operand: MatmulOperand::Rhs,
-            with: MatmulOperand::Lhs,
+    let is_col = orders.rhs == BindingOrder::InBufferOrder;
+    let rhs_partner = VectorRequirement::Together {
+        operand: MatmulOperand::Rhs,
+        with: match is_col {
+            true => MatmulOperand::Lhs,
+            false => MatmulOperand::Out,
         },
-        VectorRequirement::Elementwise {
+    };
+    let out = match is_col {
+        true => VectorRequirement::Elementwise {
             operand: MatmulOperand::Out,
         },
-    ];
+        false => VectorRequirement::Access {
+            operand: MatmulOperand::Out,
+            elements: plane.leaf_extent(orders.innermost(MatmulOperand::Out)),
+        },
+    };
     let float = plane
         .blocks()
         .is_none()
-        .then_some(steps.into_iter().chain(merged));
+        .then_some(steps.into_iter().chain([rhs_partner, out]));
     float.into_iter().flatten()
 }
 
@@ -654,10 +665,7 @@ fn admits_item(item: &MatmulWorkItem) -> Result<(), Decline> {
     };
     MatmulCubeSpace::admits(item)?;
     PlaneShuffleMatmulMicrokernel::admits(item)?;
-    match item.layouts.rhs {
-        MatmulLayout::Row => Err(CubeShuffleMatmulMicrokernel::ROW_RHS_UNSUPPORTED),
-        MatmulLayout::Col | MatmulLayout::Strided => Ok(()),
-    }
+    Ok(())
 }
 
 impl core::fmt::Display for CubeShufflePlaneDispatch {
