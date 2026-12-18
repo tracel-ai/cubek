@@ -119,8 +119,9 @@ impl CubeGroupsRmsNormMicrokernel {
     ///
     /// The Scope Instance is one cube: every unit reads its lines of `input` and `weight`, and a
     /// group sums through shuffles or its own run of shared memory. Its barriers span the cube:
-    /// none a row under a group of one or within a plane, two a row across planes, one a step and
-    /// two more when halving, and two more under an encoded stage.
+    /// none a row under a group of one or within a plane, one a row across planes when
+    /// `groups == 1` (two when `groups > 1`), one a step plus one (`groups == 1`) or two
+    /// (`groups > 1`) when halving, and two more under an encoded stage.
     ///
     /// # Assumptions
     ///
