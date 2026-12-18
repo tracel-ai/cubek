@@ -1,5 +1,5 @@
 use super::base::{CubeMeet, CubeShuffleMatmulMicrokernel};
-use crate::matmul::plane::plane_shuffle_microkernel;
+use crate::matmul::plane::{PlaneFragmentRowsAlong, plane_shuffle_microkernel};
 use crate::matmul::{MatmulOperands, MatmulRead};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
@@ -24,6 +24,9 @@ pub struct CubeShuffleMatmulResolved {
     /// Planes sharing one run of columns, each on its own slice of every step of `K`.
     #[cube(comptime)]
     planes_along_k: NonZeroUsize,
+    /// The dimension a fragment plane's instruction lays its rows along.
+    #[cube(comptime)]
+    rows_along: PlaneFragmentRowsAlong,
 }
 
 #[cube]
@@ -67,6 +70,7 @@ impl CubeShuffleMatmulResolved {
             meet: self.meet,
             split: self.split,
             planes_along_k: self.planes_along_k,
+            rows_along: self.rows_along,
         })
     }
 }
@@ -79,6 +83,7 @@ impl CubeShuffleMatmulResolved {
             meet: microkernel.meet(),
             split: microkernel.split(),
             planes_along_k: microkernel.planes_along_k(),
+            rows_along: microkernel.rows_along(),
         }
     }
 }
@@ -96,19 +101,9 @@ fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
     #[comptime] microkernel: CubeShuffleMatmulResolved,
     #[comptime] reads: MatmulOperands<MatmulRead>,
 ) {
-    let block = microkernel.software_matmul;
     match microkernel.meet {
-        CubeMeet::Atomic => meet_atomically::<EA, D>(cube, dest, a, b, block, reads),
-        CubeMeet::InSlots => meet_in_slots::<EA, D>(
-            cube,
-            dest,
-            a,
-            b,
-            block,
-            microkernel.split,
-            microkernel.planes_along_k,
-            reads,
-        ),
+        CubeMeet::Atomic => meet_atomically::<EA, D>(cube, dest, a, b, microkernel, reads),
+        CubeMeet::InSlots => meet_in_slots::<EA, D>(cube, dest, a, b, microkernel, reads),
     }
 }
 
@@ -120,18 +115,24 @@ fn meet_atomically<EA: Numeric, D: ServedDestination>(
     dest: &D,
     a: &Tile,
     b: &Tile,
-    #[comptime] block: Option<SoftwareMatmul>,
+    #[comptime] microkernel: CubeShuffleMatmulResolved,
     #[comptime] reads: MatmulOperands<MatmulRead>,
 ) {
     let c = dest.tile().at(cube);
     let (a, a_scale) = a.factor();
     let (b, b_scale) = b.factor();
     let mut accumulator = c.smem_accumulation::<EA>();
-    let mut sum = open_sum::<EA>(accumulator.sink(), &a, &b, block);
+    let mut sum = open_sum::<EA>(
+        accumulator.sink(),
+        &a,
+        &b,
+        microkernel.software_matmul,
+        microkernel.rows_along,
+    );
     sum.zero();
 
     for step in cube {
-        plane_shuffle_microkernel(&step, &sum, &a, &b, reads);
+        plane_shuffle_microkernel(&step, &sum, &a, &b, reads, microkernel.rows_along);
     }
 
     accumulator
@@ -143,32 +144,36 @@ fn meet_atomically<EA: Numeric, D: ServedDestination>(
     accumulator.source().consumed_by::<D>(dest, cube);
 }
 
-/// The cube's run, each of its `planes` planes along `split` landing its partial in a slot of its
-/// own, which the output adds in plane order as the cube hands it to `dest` at `cube`.
+/// The cube's run, each of its planes along `microkernel.split` landing its partial in a slot of
+/// its own, which the output adds in plane order as the cube hands it to `dest` at `cube`.
 #[cube]
 fn meet_in_slots<EA: Numeric, D: ServedDestination>(
     cube: &Region,
     dest: &D,
     a: &Tile,
     b: &Tile,
-    #[comptime] block: Option<SoftwareMatmul>,
-    #[comptime] split: Dimension,
-    #[comptime] planes: NonZeroUsize,
+    #[comptime] microkernel: CubeShuffleMatmulResolved,
     #[comptime] reads: MatmulOperands<MatmulRead>,
 ) {
     let c = dest.tile().at(cube);
     let (a, a_scale) = a.factor();
     let (b, b_scale) = b.factor();
-    let accumulator = c.smem_slots_accumulation::<EA>(planes.get());
-    let mut sum = open_sum::<EA>(&c, &a, &b, block);
+    let accumulator = c.smem_slots_accumulation::<EA>(microkernel.planes_along_k.get());
+    let mut sum = open_sum::<EA>(
+        &c,
+        &a,
+        &b,
+        microkernel.software_matmul,
+        microkernel.rows_along,
+    );
     sum.zero();
 
     let steps = cube.walk();
 
     // A plane's place along the split, which is its slot among the writers.
-    let writer = steps.position(split);
+    let writer = steps.position(microkernel.split);
     for step in steps {
-        plane_shuffle_microkernel(&step, &sum, &a, &b, reads);
+        plane_shuffle_microkernel(&step, &sum, &a, &b, reads, microkernel.rows_along);
     }
 
     accumulator.drain(&sum.mul(&a_scale).mul(&b_scale), writer);
@@ -176,16 +181,20 @@ fn meet_in_slots<EA: Numeric, D: ServedDestination>(
 }
 
 /// The sum `over` opens for `a · b`: the register block `block` names, or the plane's fragments
-/// where it names none.
+/// where it names none, opened on the factor the instruction's rows lie along first.
 #[cube]
 fn open_sum<EA: Numeric>(
     over: &Tile,
     a: &Tile,
     b: &Tile,
     #[comptime] block: Option<SoftwareMatmul>,
+    #[comptime] rows_along: PlaneFragmentRowsAlong,
 ) -> Tile {
     match block {
         Some(block) => over.register_accumulator::<EA>(a, b, block, Semiring::SumProd),
-        None => over.accumulator::<EA>(a, b, Semiring::SumProd),
+        None => match rows_along {
+            PlaneFragmentRowsAlong::M => over.accumulator::<EA>(a, b, Semiring::SumProd),
+            PlaneFragmentRowsAlong::N => over.accumulator::<EA>(b, a, Semiring::SumProd),
+        },
     }
 }

@@ -1,6 +1,7 @@
 use super::plan::PlaneShufflePlan;
 use crate::matmul::plane::{
-    PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernelSettings, plane_shuffle_microkernel,
+    PlaneFragmentRowsAlong, PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernelSettings,
+    plane_shuffle_microkernel,
 };
 use crate::matmul::{
     MatmulBlocks, MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand,
@@ -70,7 +71,7 @@ impl PlaneShuffleMatmulMicrokernel {
         b: &Tile,
         #[comptime] reads: MatmulOperands<MatmulRead>,
     ) {
-        plane_shuffle_microkernel(step, sum, a, b, reads)
+        plane_shuffle_microkernel(step, sum, a, b, reads, PlaneFragmentRowsAlong::M)
     }
 }
 

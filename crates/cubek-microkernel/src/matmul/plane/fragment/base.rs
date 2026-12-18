@@ -660,13 +660,14 @@ impl PlaneFragmentMatmulMicrokernel {
             .operand(MatmulOperand::Rhs)
             .grouping(K, space.k)
             .is_some_and(|block| window.is_multiple_of(block));
+        let instruction = PlaneFragmentInstruction::mma(shape);
+        let [(_, rows_edge), (_, columns), _] = instruction.shape_along(grid.rows_along);
         // A plane holding every row whole holds one fragment of them; one whose rows are tiled, a
         // stage's, holds the grid's fragments along `M`, each against the rhs fragment decoded
         // once a step.
         let rows_fit = match item.rows {
             MatmulRows::Whole(rows) => {
-                grid.along_m == NonZeroUsize::MIN
-                    && (1..=Self::MAX_PACKED_ROW_COUNT).contains(&rows)
+                grid.along_m == NonZeroUsize::MIN && (1..=rows_edge).contains(&rows)
             }
             MatmulRows::Tiled => true,
         };
@@ -677,8 +678,6 @@ impl PlaneFragmentMatmulMicrokernel {
             && blocks_whole
             && space.k.is_multiple_of(window)
             && Self::decodes(hw, item.elements.lhs, item.sum);
-        let instruction = PlaneFragmentInstruction::mma(shape);
-        let [_, (_, columns), _] = instruction.shape_along(grid.rows_along);
         (1..=grid.along_n.get())
             .rev()
             .filter(move |&along_n| offered && space.n.is_multiple_of(along_n * columns))
@@ -2471,5 +2470,46 @@ mod tests {
             format!("{:?}", single_cell.tiling_in_cells(&[])),
             format!("{:?}", single_cell.tiling_holding(&[]))
         );
+    }
+
+    /// With rows laid along `n`, a `16 × 8 × 16` decoding fragment holds up to eight rows and
+    /// covers sixteen columns per fragment, declining nine through sixteen rows.
+    #[test]
+    fn rows_along_n_admits_up_to_eight_rows_and_covers_sixteen_columns_per_fragment() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let hw = devices::offering_mma(
+            devices::rtx_pro_6000(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: f32,
+                m: 16,
+                n: 8,
+                k: 16,
+            }],
+        );
+        for along_n in [1, 2] {
+            let settings = PlaneFragmentMatmulMicrokernelSettings::windowed(along_n, 8)
+                .rows_along(PlaneFragmentRowsAlong::N);
+            for rows in 1..=8 {
+                let (mut item, _) = against_blocks_of(16);
+                item.rows = MatmulRows::Whole(rows);
+                let plane = PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &settings)
+                    .next()
+                    .unwrap_or_else(|| panic!("m={rows}, along_n={along_n} should prepare"));
+                assert_eq!(plane.tile_extent(M), 8);
+                assert_eq!(plane.tile_extent(N), 16 * along_n);
+            }
+            for rows in 9..=16 {
+                let (mut item, _) = against_blocks_of(16);
+                item.rows = MatmulRows::Whole(rows);
+                assert_eq!(
+                    PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &settings).count(),
+                    0,
+                    "m={rows}, along_n={along_n} should decline"
+                );
+            }
+        }
     }
 }

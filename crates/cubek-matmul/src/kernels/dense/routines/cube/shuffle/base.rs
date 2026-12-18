@@ -14,6 +14,9 @@ use cubek_microkernel::matmul::cube::{
     CubeMeet, CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings,
     CubeShuffleRhsLoad,
 };
+use cubek_microkernel::matmul::plane::{
+    PlaneFragmentDecoding, PlaneFragmentMatmulMicrokernel, PlaneFragmentRowsAlong,
+};
 use cubek_std::Hardware;
 use cubek_std::layout::stored::Packing;
 use cubek_std::matmul_dimensions::{K, M, N};
@@ -74,7 +77,8 @@ pub type CubeShuffleMatmulRoutineBlueprint = MatmulBlueprint<CubeShuffleMatmulMi
 
 impl CubeShuffleMatmulRoutine {
     /// The settings worth racing against a packed rhs
-    /// ([`CubeShuffleMatmulMicrokernelSettings::packed`]), then the loading schedules measured fastest
+    /// ([`CubeShuffleMatmulMicrokernelSettings::packed`]), persistent tensor-core fragment
+    /// schedules on devices that decode each code once, and the loading schedules measured fastest
     /// ([`LoadingSchedule::MEASURED`]): what the packed few-rows table races, and
     /// what a caller naming the routine and no setting runs against a packed rhs, in this
     /// order.
@@ -85,6 +89,7 @@ impl CubeShuffleMatmulRoutine {
                 microkernel,
                 cubes_per_worker: None,
             })
+            .chain(Self::persistent_fragment_settings(hw))
             .chain(LoadingSchedule::MEASURED.map(LoadingSchedule::settings))
             .collect()
     }
@@ -106,6 +111,32 @@ impl CubeShuffleMatmulRoutine {
         why: "a cube shuffle's launch is capped at cubes a compute unit, and the device does \
               not say how many compute units it has",
     };
+
+    /// Persistent tensor-core fragment settings on devices that decode each code once.
+    fn persistent_fragment_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSettings> {
+        if PlaneFragmentMatmulMicrokernel::decoding_on(hw) != PlaneFragmentDecoding::EachCodeOnce {
+            return Vec::new();
+        }
+        let mut settings = Vec::new();
+        for rows_along in [PlaneFragmentRowsAlong::M, PlaneFragmentRowsAlong::N] {
+            for along_n in [1, 2] {
+                for planes in [8, 16] {
+                    for per_worker in [2, 4] {
+                        settings.push(CubeShuffleMatmulRoutineSettings {
+                            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(
+                                along_n, planes, rows_along,
+                            ),
+                            cubes_per_worker: Some(
+                                NonZeroUsize::new(per_worker)
+                                    .expect("cubes per worker is non-zero"),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        settings
+    }
 
     /// [`Routine::estimate`] against a float rhs: each group of units, across the cube's
     /// planes, reads the lhs's rows along the whole of `K` and the rhs's columns it owns,
@@ -564,9 +595,10 @@ mod tests {
         assert_eq!(grid.planes().width, 32);
         let cube = partitioning.cube_space().space;
         assert_eq!(cube.extent(K), 6144);
+        assert_eq!(microkernel.meet(), CubeMeet::InSlots);
         assert_eq!(
             grid.shared_memory,
-            8 * cube.extent(N) * core::mem::size_of::<f32>()
+            planes_along_k * 8 * cube.extent(N) * core::mem::size_of::<f32>()
         );
     }
 
@@ -685,9 +717,9 @@ mod tests {
     }
 
     /// Every tensor-core setting prepares on a device offering the 16-bit `16 × 8 × 16`
-    /// instruction, from one row to sixteen, on each of a decode's projections; and declines with
-    /// its plane's reason where the device offers no such instruction, the H100 fixture among
-    /// them.
+    /// instruction, from one row to sixteen for `RowsAlong::M` and from one to eight for
+    /// `RowsAlong::N`, on each of a decode's projections; and declines with its plane's reason
+    /// where the device offers no such instruction, the H100 fixture among them.
     #[test]
     fn a_fragment_setting_runs_where_the_device_offers_the_instruction() {
         let shapes = [(6144, 2560), (2560, 4096), (9728, 2560), (2560, 9728)];
@@ -697,8 +729,18 @@ mod tests {
         for m in [1, 3, 8, 11, 16] {
             for (n, k) in shapes {
                 for settings in &fragment_settings {
-                    CubeShuffleMatmulRoutine::prepare(&hw, &nvfp4(&hw, m, n, k), settings)
-                        .unwrap_or_else(|error| panic!("{m}x{n}x{k} at {settings}: {error:?}"));
+                    let rows_along = match settings.microkernel.plane {
+                        CubeShufflePlaneSettings::Fragment(fragment) => fragment.rows_along,
+                        CubeShufflePlaneSettings::Shuffle(_) => PlaneFragmentRowsAlong::M,
+                    };
+                    let expected_ok = rows_along == PlaneFragmentRowsAlong::M || m <= 8;
+                    let result =
+                        CubeShuffleMatmulRoutine::prepare(&hw, &nvfp4(&hw, m, n, k), settings);
+                    assert_eq!(
+                        result.is_ok(),
+                        expected_ok,
+                        "{m}x{n}x{k} at {settings}: {result:?}"
+                    );
                 }
             }
         }
@@ -793,5 +835,170 @@ mod tests {
                 .expect("a narrow rhs prepares");
         assert_eq!(blueprint.microkernel.columns(), 8);
         assert_eq!(blueprint.microkernel.planes_along_k().get(), 4);
+    }
+
+    /// An RTX PRO 6000 offering the 16-bit `16 × 8 × 16` manual mma for `f16` and `bf16`.
+    fn rtx_pro_6000_tensor_cores() -> Hardware {
+        let f32 = ElemType::Float(FloatKind::F32);
+        devices::offering_mma(
+            devices::rtx_pro_6000(),
+            [FloatKind::F16, FloatKind::BF16].map(|kind| MmaConfig {
+                a_type: ElemType::Float(kind),
+                b_type: ElemType::Float(kind),
+                cd_type: f32,
+                m: 16,
+                n: 8,
+                k: 16,
+            }),
+        )
+    }
+
+    /// `PlaneFragmentRowsAlong::N` prepares 1..=8 rows with `16 * along_n` columns per plane and
+    /// declines 9..=16 rows.
+    #[test]
+    fn rows_along_n_prepares_eight_rows_with_sixteen_columns_per_fragment() {
+        let hw = rtx_pro_6000_tensor_cores();
+        for along_n in [1, 2] {
+            let settings = CubeShuffleMatmulRoutineSettings {
+                microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(
+                    along_n,
+                    8,
+                    PlaneFragmentRowsAlong::N,
+                ),
+                cubes_per_worker: None,
+            };
+            for m in 1..=8 {
+                let (blueprint, _) =
+                    CubeShuffleMatmulRoutine::prepare(&hw, &nvfp4(&hw, m, 256, 4096), &settings)
+                        .unwrap_or_else(|e| panic!("m={m}, along_n={along_n}: {e:?}"));
+                assert_eq!(blueprint.microkernel.columns(), 16 * along_n);
+                assert_eq!(
+                    blueprint.microkernel.rows_along(),
+                    PlaneFragmentRowsAlong::N
+                );
+            }
+            for m in 9..=16 {
+                assert!(
+                    CubeShuffleMatmulRoutine::prepare(&hw, &nvfp4(&hw, m, 256, 4096), &settings)
+                        .is_err(),
+                    "m={m}, along_n={along_n} should decline"
+                );
+            }
+        }
+    }
+
+    /// Turn and window counts along `K` quantize cleanly via `divisor_at_most` on `K ∈ {4096,
+    /// 5120, 32768}` across target devices, with prime-turn fallback preserving valid preparation.
+    #[test]
+    fn divisor_quantizes_planes_along_k_across_shapes_and_devices() {
+        let rtx = rtx_pro_6000_tensor_cores();
+        let h100 = tensor_cores();
+        let medium = LoadingSchedule::ONE_TILE_MEDIUM_PERSISTENT.settings();
+        for hw in [&rtx, &h100, &devices::rdna4(), &devices::strix_halo()] {
+            for (k, expected) in [(4096, 16), (5120, 10), (32768, 16)] {
+                let (blueprint, _) =
+                    CubeShuffleMatmulRoutine::prepare(hw, &nvfp4(hw, 4, 256, k), &medium)
+                        .unwrap_or_else(|e| panic!("k={k}: {e:?}"));
+                assert_eq!(blueprint.microkernel.planes_along_k().get(), expected);
+            }
+        }
+        // Prime-turn shape (k = 640 -> 5 windows of 128) with target 4 falls back to 4.
+        let frag_n = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(
+                1,
+                4,
+                PlaneFragmentRowsAlong::N,
+            ),
+            cubes_per_worker: None,
+        };
+        let (blueprint, _) =
+            CubeShuffleMatmulRoutine::prepare(&rtx, &nvfp4(&rtx, 4, 256, 640), &frag_n)
+                .expect("prime-window shape falls back cleanly");
+        assert_eq!(blueprint.microkernel.planes_along_k().get(), 4);
+    }
+
+    /// Small boxes default to [`CubeMeet::InSlots`] while large uncapped boxes fall back to
+    /// [`CubeMeet::Atomic`], and persistent boxes always use [`CubeMeet::InSlots`].
+    #[test]
+    fn small_boxes_meet_in_slots_and_large_uncapped_boxes_meet_atomically() {
+        let hw = rtx_pro_6000_tensor_cores();
+        let problem = nvfp4(&hw, 8, 256, 4096);
+        let small = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(
+                1,
+                8,
+                PlaneFragmentRowsAlong::N,
+            ),
+            cubes_per_worker: None,
+        };
+        let large_uncapped = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(
+                2,
+                16,
+                PlaneFragmentRowsAlong::N,
+            ),
+            cubes_per_worker: None,
+        };
+        let large_persistent = CubeShuffleMatmulRoutineSettings {
+            cubes_per_worker: Some(NonZeroUsize::new(2).unwrap()),
+            ..large_uncapped
+        };
+
+        let (bp_small, grid_small) =
+            CubeShuffleMatmulRoutine::prepare(&hw, &problem, &small).expect("small box prepares");
+        assert_eq!(bp_small.microkernel.meet(), CubeMeet::InSlots);
+        assert_eq!(grid_small.shared_memory, 8 * 128 * 4);
+
+        let (bp_large, grid_large) =
+            CubeShuffleMatmulRoutine::prepare(&hw, &problem, &large_uncapped)
+                .expect("large uncapped box prepares");
+        assert_eq!(bp_large.microkernel.meet(), CubeMeet::Atomic);
+        assert_eq!(grid_large.shared_memory, 256 * 4);
+
+        let (bp_pers, grid_pers) =
+            CubeShuffleMatmulRoutine::prepare(&hw, &problem, &large_persistent)
+                .expect("large persistent box prepares");
+        assert_eq!(bp_pers.microkernel.meet(), CubeMeet::InSlots);
+        assert_eq!(grid_pers.shared_memory, 16 * 256 * 4);
+    }
+
+    /// Every packed setting prepares or declines cleanly (never `Broken`) across devices ranging
+    /// from feature-stripped and subgroup-less adapters to `m2_pro`, `cpu_12`, and
+    /// `rtx_pro_6000`.
+    #[test]
+    fn packed_settings_prepare_or_decline_cleanly_across_devices() {
+        let rtx = rtx_pro_6000_tensor_cores();
+        let lacking = devices::lacking_every_feature(rtx.clone());
+        let wgpu = devices::wgpu_no_subgroups();
+        let m2 = devices::m2_pro();
+        let cpu = devices::cpu_12();
+
+        // Devices lacking a committed plane width decline every packed setting as Unserved.
+        for hw in [&lacking, &wgpu] {
+            let problem = nvfp4(hw, 4, 256, 4096);
+            for settings in CubeShuffleMatmulRoutine::packed_settings(&rtx) {
+                let declined = CubeShuffleMatmulRoutine::prepare(hw, &problem, &settings);
+                assert!(
+                    matches!(declined, Err(Decline::Unserved { .. })),
+                    "{settings}: {declined:?}"
+                );
+            }
+        }
+
+        // Committed devices never produce Broken; rtx_pro_6000 serves every packed setting at M=4.
+        for (hw, all_serve) in [(&rtx, true), (&m2, false), (&cpu, false)] {
+            let problem = nvfp4(hw, 4, 256, 4096);
+            let mut served = 0usize;
+            for settings in CubeShuffleMatmulRoutine::packed_settings(hw) {
+                match CubeShuffleMatmulRoutine::prepare(hw, &problem, &settings) {
+                    Ok(_) => served += 1,
+                    Err(decline) if !decline.is_broken() => {
+                        assert!(!all_serve, "{settings} unexpectedly declined on rtx");
+                    }
+                    Err(broken) => panic!("{settings} returned broken decline: {broken:?}"),
+                }
+            }
+            assert!(served > 0, "expected at least one packed setting to serve");
+        }
     }
 }

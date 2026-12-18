@@ -90,15 +90,41 @@ impl LoadingSchedule {
         ..Self::ONE_TILE
     };
 
+    /// [`ONE_TILE_COMPACT`](Self::ONE_TILE_COMPACT) capped at four cubes a compute unit, each cube
+    /// walking boxes of columns persistently while keeping the activation rows hot in L1/L2.
+    pub const ONE_TILE_COMPACT_PERSISTENT: Self = Self {
+        cubes_per_worker: Some(NonZeroUsize::new(4).unwrap()),
+        ..Self::ONE_TILE_COMPACT
+    };
+
+    /// [`ONE_TILE_COMPACT`](Self::ONE_TILE_COMPACT) with two columns a unit and two cubes a
+    /// compute unit, doubling column reuse per activation load under a persistent grid.
+    pub const ONE_TILE_COMPACT_WIDE: Self = Self {
+        columns: NonZeroUsize::new(2).unwrap(),
+        cubes_per_worker: Some(NonZeroUsize::new(2).unwrap()),
+        ..Self::ONE_TILE_COMPACT
+    };
+
+    /// [`ONE_TILE_COMPACT`](Self::ONE_TILE_COMPACT) widened to sixteen planes along `K` on three
+    /// cubes a compute unit, trading cube count for deeper K-parallelism on long contractions.
+    pub const ONE_TILE_MEDIUM_PERSISTENT: Self = Self {
+        planes: NonZeroUsize::new(16).unwrap(),
+        cubes_per_worker: Some(NonZeroUsize::new(3).unwrap()),
+        ..Self::ONE_TILE_COMPACT
+    };
+
     /// The schedules measured fastest somewhere, which the few-rows autotune races against a
     /// packed rhs: the rest of [`space`](Self::space) would multiply every tune for points no
     /// projection has been measured to win on.
-    pub const MEASURED: [Self; 5] = [
+    pub const MEASURED: [Self; 8] = [
         Self::SPLIT_K,
         Self::ONE_TRANSACTION,
         Self::ONE_TILE,
         Self::ONE_TRANSACTION_RESIDENT,
         Self::ONE_TILE_COMPACT,
+        Self::ONE_TILE_COMPACT_PERSISTENT,
+        Self::ONE_TILE_COMPACT_WIDE,
+        Self::ONE_TILE_MEDIUM_PERSISTENT,
     ];
 
     /// Every schedule the cube shuffle can run: each load, each placement of a plane's units,
@@ -117,7 +143,7 @@ impl LoadingSchedule {
             ] {
                 for columns in [1, 2, 4, 8].map(count) {
                     for planes in [4, 8, 16, 32].map(count) {
-                        for cubes_per_worker in [None, Some(1), Some(2), Some(4)] {
+                        for cubes_per_worker in [None, Some(1), Some(2), Some(3), Some(4)] {
                             space.push(Self {
                                 by_block,
                                 units_along_k,
@@ -188,6 +214,12 @@ mod tests {
                 "cube-shuffle-matmul block=1x1 k_split=one-transaction planes_along_k=32 \
                  by_block cubes_per_worker=2",
                 "cube-shuffle-matmul block=1x1 k_split=one-tile planes_along_k=8 by_block",
+                "cube-shuffle-matmul block=1x1 k_split=one-tile planes_along_k=8 by_block \
+                 cubes_per_worker=4",
+                "cube-shuffle-matmul block=2x1 k_split=one-tile planes_along_k=8 by_block \
+                 cubes_per_worker=2",
+                "cube-shuffle-matmul block=1x1 k_split=one-tile planes_along_k=16 by_block \
+                 cubes_per_worker=3",
             ]
         );
     }
