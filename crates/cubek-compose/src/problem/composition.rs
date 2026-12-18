@@ -103,7 +103,7 @@ impl ProblemComposition {
 
     /// Appends a pointwise [`MapOp`] node over the first-seen union of `inputs`' dimensions.
     ///
-    /// For [`MapOp::GatedSilu`], the output drops `role_dim`; otherwise it keeps the full subspace.
+    /// For [`MapOp::Restrict`], the output drops `dim`; otherwise it keeps the full subspace.
     ///
     /// # Panics
     ///
@@ -119,6 +119,17 @@ impl ProblemComposition {
             subspace_dims,
         );
         out
+    }
+
+    /// Appends a role restriction selecting coordinate `index` along `dim` of `input`, dropping
+    /// `dim` from the output subspace.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input` was not created by this composition, or if the operand or node capacity
+    /// assumption (`u16::MAX`) is exceeded.
+    pub fn restrict(&mut self, input: TensorId, dim: Dimension, index: usize) -> TensorId {
+        self.map(MapOp::Restrict { dim, index }, &[input])
     }
 
     /// Appends a pointwise [`MapOp`] node with explicit output dimensions `out_dims` (for example,
@@ -422,8 +433,8 @@ fn map_dims(
 ) -> (Vec<Dimension>, Vec<Dimension>) {
     let subspace_dims = union_dims(operands, inputs, &[]);
     let mut out_dims = subspace_dims.clone();
-    if let MapOp::GatedSilu { role_dim } = op {
-        out_dims.retain(|&dim| dim != role_dim);
+    if let MapOp::Restrict { dim, .. } = op {
+        out_dims.retain(|&d| d != dim);
     }
     (subspace_dims, out_dims)
 }
@@ -503,18 +514,23 @@ mod tests {
     }
 
     #[test]
-    fn builder_handles_gated_silu_and_indexed_reduce() {
+    fn builder_handles_restrict_and_indexed_reduce() {
         let mut pc = ProblemComposition::new(Space::new(&[(M, 4), (S, 2), (N, 8), (K, 16)]));
         let x = pc.input(&[M, S, N]);
-        let gated = pc.map(MapOp::GatedSilu { role_dim: S }, &[x]);
+        let gate = pc.restrict(x, S, 0);
+        let up = pc.restrict(x, S, 1);
+        let silu = pc.map(MapOp::Silu, &[gate]);
+        let gated = pc.map(MapOp::Mul, &[silu, up]);
         let (vals, idx) = pc.reduce_indexed(gated, Algebra::TopK, &[N], &[M, S], None);
         pc.output(vals).output(idx);
 
+        assert_eq!(pc.operands[gate.index()].dims, vec![M, N]);
+        assert_eq!(pc.operands[up.index()].dims, vec![M, N]);
         assert_eq!(pc.operands[gated.index()].dims, vec![M, N]);
         assert_eq!(pc.nodes[0].subspace_dims, vec![M, S, N]);
         assert_eq!(pc.operands[vals.index()].dims, vec![M, S]);
         assert_eq!(pc.operands[idx.index()].dims, vec![M, S]);
-        assert_eq!(pc.nodes[1].subspace_dims, vec![M, N, S]);
+        assert_eq!(pc.nodes[4].subspace_dims, vec![M, N, S]);
     }
 
     #[test]

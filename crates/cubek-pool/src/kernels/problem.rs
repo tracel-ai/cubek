@@ -12,7 +12,7 @@ use cubecl::tune::Work;
 use cubek_compose::problem::ProblemComposition;
 use cubek_compose::settings::ScopeSettings;
 use cubek_compose::{Candidate, Composable, ExecutionPlan, PreparedLaunch};
-use cubek_microkernel::pool::PoolOperand;
+use cubek_microkernel::window_reduce::WindowReduceOperand;
 use cubek_std::Hardware;
 use cubek_std::operand::{OperandBindingSpec, ProjectionKind};
 use cubek_std::routine::EstimatedProblem;
@@ -63,9 +63,9 @@ impl PoolRoutineProblem {
         &self,
         hw: &Hardware,
         partitioning: &Partitioning,
-        mut vectorization: Vectorization<PoolOperand>,
+        mut vectorization: Vectorization<WindowReduceOperand>,
     ) -> usize {
-        for (operand, alignment) in [PoolOperand::Input, PoolOperand::Output]
+        for (operand, alignment) in [WindowReduceOperand::Input, WindowReduceOperand::Output]
             .into_iter()
             .zip(self.elem_alignments)
         {
@@ -74,7 +74,9 @@ impl PoolRoutineProblem {
                 vectorization.require(VectorRequirement::Elementwise { operand });
             }
         }
-        vectorization.width(PoolOperand::Input, |_| hw.vector_ceiling(self.element))
+        vectorization.width(WindowReduceOperand::Input, |_| {
+            hw.vector_ceiling(self.element)
+        })
     }
 }
 
@@ -169,8 +171,8 @@ mod tests {
     use crate::kernels::{CubeMaxPoolRoutine, CubeMaxPoolRoutineSettings, space};
     use cubecl::ir::{FloatKind, IntKind};
     use cubek_compose::settings::CubeCompositionSettings;
-    use cubek_microkernel::pool::PoolCubeSpace;
-    use cubek_microkernel::pool::cube::CubeMaxPoolMicrokernel;
+    use cubek_microkernel::window_reduce::WindowReduceCubeSpace;
+    use cubek_microkernel::window_reduce::cube::CubeWindowReduceMicrokernel;
     use cubek_std::devices;
     use cubek_std::microkernel::{KernelEstimate, Microkernel};
     use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -256,15 +258,15 @@ mod tests {
                 for s in settings_list {
                     let geometry = TileGeometry::new(&s, problem.channels, plane_width);
                     let expected_part = problem.space(geometry, plane_width).partitioning();
-                    let expected_mk = CubeMaxPoolMicrokernel::best(
+                    let expected_mk = CubeWindowReduceMicrokernel::best(
                         &hw,
                         &space::work_item(&expected_part),
                         &s.microkernel,
                     )
-                    .expect("cube max pool runs everywhere");
+                    .expect("cube window reduce runs everywhere");
                     let mut vec_req = Vectorization::new();
                     expected_mk.vectorize(
-                        &PoolCubeSpace {
+                        &WindowReduceCubeSpace {
                             channel_count: expected_part.leaf().extent(CHANNEL),
                         },
                         &mut vec_req,

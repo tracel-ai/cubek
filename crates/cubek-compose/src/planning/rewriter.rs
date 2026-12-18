@@ -349,8 +349,8 @@ fn collect_protected_dims(
 
 fn collect_node_special_dims(problem: &ElementaryProblem, protected: &mut IdSet) {
     match problem {
-        ElementaryProblem::Map(MapOp::GatedSilu { role_dim }) => {
-            protected.insert(usize::from(role_dim.0));
+        ElementaryProblem::Map(MapOp::Restrict { dim, .. }) => {
+            protected.insert(usize::from(dim.0));
         }
         ElementaryProblem::Map(_) => {}
         ElementaryProblem::Reduce { dims, .. }

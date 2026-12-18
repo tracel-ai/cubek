@@ -32,8 +32,10 @@ cpu-reference = ["reduce"]
 zero = []
 rms-norm = ["row-store"]
 swiglu = ["row-store", "dep:half"]
+map = ["row-store"]
 interpolate = []
 pool = []
+window-reduce = []
 # Where a producer of rows writes them, as computed or packed for a product's lhs.
 row-store = []
 # Items only tests outside the crate reach: the queries a consumer's tests read off a microkernel

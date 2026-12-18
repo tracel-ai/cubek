@@ -1,10 +1,14 @@
-//! Pure extraction and preparation helpers for 2-D windowed max pooling stages.
+//! Pure extraction and preparation helpers for 2-D windowed reduction stages over any [`Monoid`].
 
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::{Dimension, Levels, Monoid, Partitioning};
-use cubek_microkernel::pool::cube::{CubeMaxPoolMicrokernel, CubeMaxPoolMicrokernelSettings};
-use cubek_microkernel::pool::{PoolCubeSpace, PoolOperand, PoolWorkItem};
+use cubek_microkernel::window_reduce::cube::{
+    CubeWindowReduceMicrokernel, CubeWindowReduceMicrokernelSettings,
+};
+use cubek_microkernel::window_reduce::{
+    WindowReduceCubeSpace, WindowReduceOperand, WindowReduceWorkItem,
+};
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -28,13 +32,17 @@ const WINDOW_AXIS_COUNT: usize = 2;
 const SINGLE_UNIT_MAX_CHANNEL_BLOCK_COUNT: usize = 32;
 const MULTI_UNIT_MAX_CHANNEL_BLOCK_COUNT: usize = 4;
 
-const UNSUPPORTED_POOL: &str = "stage does not match a 2-D windowed max pooling reduction";
+const UNSUPPORTED_WINDOW_REDUCE: &str =
+    "stage does not match a 2-D gathered-window monoid reduction";
 const ZERO_TILE: &str =
-    "cube max pooling requires positive planes, rows per plane, and columns per unit";
+    "cube windowed reduction requires positive planes, rows per plane, and columns per unit";
 
-/// Extracted dimensions, element type, and operand ids of a 2-D windowed max pooling stage.
+/// Extracted dimensions, monoid, element type, and operand ids of a 2-D gathered-window reduction
+/// stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PoolSpecs {
+pub struct WindowReduceSpecs {
+    /// Associative monoid combining taps within each window.
+    pub monoid: Monoid,
     /// Batch axis dimension.
     pub batch: Dimension,
     /// Output row axis dimension.
@@ -51,24 +59,25 @@ pub struct PoolSpecs {
     pub out_id: TensorId,
 }
 
-impl PoolSpecs {
-    /// Structurally extracts a 2-D NHWC windowed max pooling specification from `stage`.
+impl WindowReduceSpecs {
+    /// Structurally extracts a 2-D NHWC gathered-window reduction specification from `stage`.
     ///
     /// # Errors
     ///
-    /// Returns [`Decline::Unserved`] if `stage` is not a single `Reduce(Max)` node over two tap
-    /// axes reading a 2-D windowed NHWC input into an NHWC output of the same element type.
+    /// Returns [`Decline::Unserved`] if `stage` is not a single `Reduce(Algebra::Monoid(_))` node
+    /// over two tap axes reading a 2-D windowed NHWC input into an NHWC output of the same element
+    /// type.
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
-        let node = extractor.single_node(UNSUPPORTED_POOL)?;
+        let node = extractor.single_node(UNSUPPORTED_WINDOW_REDUCE)?;
         let ElementaryProblem::Reduce {
-            algebra: Algebra::Monoid(Monoid::Max),
+            algebra: Algebra::Monoid(monoid),
             dims,
             runtime_k_input: None,
         } = &node.problem
         else {
             return Err(Decline::Unserved {
-                why: UNSUPPORTED_POOL,
+                why: UNSUPPORTED_WINDOW_REDUCE,
             });
         };
         let ([tap_h, tap_w], [input_id], [out_id]) = (
@@ -77,16 +86,16 @@ impl PoolSpecs {
             node.outputs.as_slice(),
         ) else {
             return Err(Decline::Unserved {
-                why: UNSUPPORTED_POOL,
+                why: UNSUPPORTED_WINDOW_REDUCE,
             });
         };
-        let input = extractor.operand(*input_id, UNSUPPORTED_POOL)?;
-        let output = extractor.operand(*out_id, UNSUPPORTED_POOL)?;
+        let input = extractor.operand(*input_id, UNSUPPORTED_WINDOW_REDUCE)?;
+        let output = extractor.operand(*out_id, UNSUPPORTED_WINDOW_REDUCE)?;
         let input_binding = extractor.binding(*input_id).ok_or(Decline::Unserved {
-            why: UNSUPPORTED_POOL,
+            why: UNSUPPORTED_WINDOW_REDUCE,
         })?;
         let output_binding = extractor.binding(*out_id).ok_or(Decline::Unserved {
-            why: UNSUPPORTED_POOL,
+            why: UNSUPPORTED_WINDOW_REDUCE,
         })?;
         let ProjectionKind::Windowed {
             stride_counts,
@@ -95,7 +104,7 @@ impl PoolSpecs {
         } = &input.projection
         else {
             return Err(Decline::Unserved {
-                why: UNSUPPORTED_POOL,
+                why: UNSUPPORTED_WINDOW_REDUCE,
             });
         };
         let valid_window = stride_counts.len() == WINDOW_AXIS_COUNT
@@ -103,22 +112,23 @@ impl PoolSpecs {
             && padding_counts.len() == WINDOW_AXIS_COUNT;
         if !valid_window || input_binding.storage_elem != output_binding.storage_elem {
             return Err(Decline::Unserved {
-                why: UNSUPPORTED_POOL,
+                why: UNSUPPORTED_WINDOW_REDUCE,
             });
         }
         let ([batch, output_h, output_w, channel], in_dims) =
             (output.dims.as_slice(), input.dims.as_slice())
         else {
             return Err(Decline::Unserved {
-                why: UNSUPPORTED_POOL,
+                why: UNSUPPORTED_WINDOW_REDUCE,
             });
         };
         if in_dims != [*batch, *output_h, *output_w, *tap_h, *tap_w, *channel] {
             return Err(Decline::Unserved {
-                why: UNSUPPORTED_POOL,
+                why: UNSUPPORTED_WINDOW_REDUCE,
             });
         }
         Ok(Self {
+            monoid: *monoid,
             batch: *batch,
             output_h: *output_h,
             output_w: *output_w,
@@ -129,7 +139,7 @@ impl PoolSpecs {
         })
     }
 
-    /// Default cube-scope settings matching `CubeMaxPoolRoutine`'s candidate list.
+    /// Default cube-scope settings for 2-D windowed reductions.
     pub fn default_settings() -> Vec<ScopeSettings> {
         DEFAULT_PLANE_COUNTS
             .into_iter()
@@ -145,12 +155,11 @@ impl PoolSpecs {
     }
 }
 
-/// Pure launch preparer for 2-D windowed cube max pooling stages.
-pub struct PoolPreparer;
+/// Pure launch preparer for 2-D gathered-window cube reductions.
+pub struct WindowReducePreparer;
 
-impl PoolPreparer {
-    /// Prepares `stage` on `hw` under cube `settings`, preserving exact grid, partitioning,
-    /// vector width, and estimate semantics.
+impl WindowReducePreparer {
+    /// Prepares `stage` on `hw` under cube `settings`.
     ///
     /// # Errors
     ///
@@ -159,7 +168,7 @@ impl PoolPreparer {
     pub fn prepare_cube(
         hw: &Hardware,
         stage: &StagePlan,
-        specs: &PoolSpecs,
+        specs: &WindowReduceSpecs,
         settings: &CubeCompositionSettings,
         contract: Option<&SinkContract>,
     ) -> Result<PreparedStage, Decline> {
@@ -195,13 +204,15 @@ impl PoolPreparer {
         .build();
         let partitioning = Partitioning::new(space.clone(), levels);
         let leaf = partitioning.leaf();
-        let item = PoolWorkItem {
+        let item = WindowReduceWorkItem {
+            monoid: specs.monoid,
             output_count: leaf.extent(specs.output_h)
                 * leaf.extent(specs.output_w)
                 * leaf.extent(specs.channel),
         };
-        let microkernel = CubeMaxPoolMicrokernel::best(hw, &item, &CubeMaxPoolMicrokernelSettings)?;
-        let cube_space = PoolCubeSpace {
+        let microkernel =
+            CubeWindowReduceMicrokernel::best(hw, &item, &CubeWindowReduceMicrokernelSettings)?;
+        let cube_space = WindowReduceCubeSpace {
             channel_count: leaf.extent(specs.channel),
         };
         let extractor = StageExtractor::new(stage);
@@ -236,7 +247,7 @@ impl PoolPreparer {
         let blueprint = CompositionBlueprint::single(
             Scope::Cube,
             partitioning,
-            MicrokernelNode::Reduce(ReduceMicrokernel::CubeMaxPool(microkernel)),
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeWindow(microkernel)),
         );
         Ok(PreparedStage {
             blueprint,
@@ -251,27 +262,29 @@ impl PoolPreparer {
 fn settled_width(
     hw: &Hardware,
     extractor: StageExtractor<'_>,
-    specs: &PoolSpecs,
-    microkernel: &CubeMaxPoolMicrokernel,
-    cube_space: &PoolCubeSpace,
+    specs: &WindowReduceSpecs,
+    microkernel: &CubeWindowReduceMicrokernel,
+    cube_space: &WindowReduceCubeSpace,
     partitioning: &Partitioning,
 ) -> usize {
     let mut vectorization = Vectorization::new();
     microkernel.vectorize(cube_space, &mut vectorization);
     let elem_bytes = specs.element.size().max(1);
     for (operand, id) in [
-        (PoolOperand::Input, specs.input_id),
-        (PoolOperand::Output, specs.out_id),
+        (WindowReduceOperand::Input, specs.input_id),
+        (WindowReduceOperand::Output, specs.out_id),
     ] {
         require_optional_binding(&mut vectorization, operand, &extractor, id, elem_bytes);
         require_overhang_elementwise(&mut vectorization, operand, partitioning, specs.channel);
     }
-    vectorization.width(PoolOperand::Input, |_| hw.vector_ceiling(specs.element))
+    vectorization.width(WindowReduceOperand::Input, |_| {
+        hw.vector_ceiling(specs.element)
+    })
 }
 
 fn require_optional_binding(
-    vectorization: &mut Vectorization<PoolOperand>,
-    operand: PoolOperand,
+    vectorization: &mut Vectorization<WindowReduceOperand>,
+    operand: WindowReduceOperand,
     extractor: &StageExtractor<'_>,
     id: TensorId,
     elem_bytes: usize,
@@ -282,8 +295,8 @@ fn require_optional_binding(
 }
 
 fn require_overhang_elementwise(
-    vectorization: &mut Vectorization<PoolOperand>,
-    operand: PoolOperand,
+    vectorization: &mut Vectorization<WindowReduceOperand>,
+    operand: WindowReduceOperand,
     partitioning: &Partitioning,
     channel: Dimension,
 ) {
@@ -307,4 +320,78 @@ fn unit_split(channels: usize, units: usize) -> (usize, usize, usize) {
 
 fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a.max(1) } else { gcd(b, a % b) }
+}
+
+#[cfg(test)]
+mod tests {
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::{Dimension, Monoid, Space};
+    use cubek_std::devices;
+    use cubek_std::operand::{OperandBindingSpec, ProjectionKind};
+
+    use crate::plan::ExecutionPlan;
+    use crate::planning::{MicrokernelNode, ReduceMicrokernel};
+    use crate::prepare::cube::CubeLaunchPreparer;
+    use crate::prepare::preparer::LaunchPreparer;
+    use crate::problem::ProblemComposition;
+    use crate::settings::{CubeCompositionSettings, ScopeSettings};
+
+    const BATCH: Dimension = Dimension(0);
+    const OH: Dimension = Dimension(1);
+    const OW: Dimension = Dimension(2);
+    const KH: Dimension = Dimension(3);
+    const KW: Dimension = Dimension(4);
+    const CH: Dimension = Dimension(5);
+
+    #[test]
+    fn gathered_window_min_and_sum_prepare_to_cube_window_reduce() {
+        let h100 = devices::h100();
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        for monoid in [Monoid::Min, Monoid::Sum] {
+            let mut pc = ProblemComposition::new(Space::new(&[
+                (BATCH, 2),
+                (OH, 8),
+                (OW, 8),
+                (KH, 3),
+                (KW, 3),
+                (CH, 32),
+            ]));
+            let input = pc.input(&[BATCH, OH, OW, KH, KW, CH]);
+            pc.set_projection(
+                input,
+                ProjectionKind::Windowed {
+                    stride_counts: vec![2, 2],
+                    dilation_counts: vec![1, 1],
+                    padding_counts: vec![1, 1],
+                },
+            );
+            let out = pc.reduce(input, monoid, &[KH, KW]);
+            pc.output(out);
+
+            let bindings = [
+                OperandBindingSpec::plain(input, f32_elem),
+                OperandBindingSpec::plain(out, f32_elem),
+            ];
+            let plan = ExecutionPlan::plan(&h100, pc, &bindings).expect("window reduce compiles");
+            assert_eq!(plan.stages().len(), 1);
+            let stage = &plan.stages()[0];
+
+            let prep = CubeLaunchPreparer::new();
+            assert!(!prep.prepare_settings(&h100, stage).is_empty());
+            let prepared = prep
+                .prepare(
+                    &h100,
+                    stage,
+                    &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
+                    None,
+                )
+                .expect("window reduce prepares");
+            let Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeWindow(microkernel))) =
+                prepared.blueprint.node_at(0)
+            else {
+                panic!("expected ReduceMicrokernel::CubeWindow");
+            };
+            assert_eq!(microkernel.monoid(), monoid);
+        }
+    }
 }

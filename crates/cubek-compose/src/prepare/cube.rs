@@ -28,8 +28,6 @@ use cubek_microkernel::rms_norm::cube::{
 use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernelSettings;
 use cubek_microkernel::rms_norm::{B as RMS_B, R as RMS_R, RmsNormWorkItem};
 use cubek_microkernel::row_store::OwnerMemory;
-use cubek_microkernel::swiglu::cube::{CubeSwigluMicrokernel, CubeSwigluMicrokernelSettings};
-use cubek_microkernel::swiglu::{H as SWIGLU_H, R as SWIGLU_R, SwigluWorkItem};
 use cubek_std::launch::tma::swizzle_span_bytes;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::Packing;
@@ -41,16 +39,15 @@ use cubek_std::sink::SinkContract;
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
 use crate::blueprint::CompositionBlueprint;
-use crate::planning::{
-    ContractMicrokernel, MapMicrokernel, MicrokernelNode, RowNormMicrokernel, StagePlan,
-};
+use crate::planning::{ContractMicrokernel, MicrokernelNode, RowNormMicrokernel, StagePlan};
 use crate::prepare::attention::{AttentionPreparer, AttentionSpecs};
 use crate::prepare::contraction::{ContractionSpecs, MAX_REDUCTION_UNROLL_COUNT};
 use crate::prepare::extract::{StageExtractor, StageSinkCheck};
-use crate::prepare::pool::{PoolPreparer, PoolSpecs};
+use crate::prepare::map::{MapPreparer, MapSpecs};
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
-use crate::prepare::row_ops::{RmsNormSpecs, RowOpLaunch, RowOpPreparer, SwigluSpecs};
+use crate::prepare::row_ops::{RmsNormSpecs, RowOpLaunch, RowOpPreparer};
+use crate::prepare::window_reduce::{WindowReducePreparer, WindowReduceSpecs};
 use crate::settings::{CubeCompositionSettings, CubeRowNormMode, ScopeSettings};
 
 const BITS_PER_BYTE_COUNT: usize = 8;
@@ -62,7 +59,7 @@ const WGMMA_PLANES_M_COUNT: usize = 2;
 const WGMMA_PLANES_N_COUNT: usize = 1;
 
 const UNSUPPORTED_SCOPE_SETTINGS: &str = "cube launch preparer accepts only cube scope settings";
-const UNSUPPORTED_STAGE: &str = "cube launch preparer currently serves contraction, reduction, pooling, RMS normalization, and SwiGLU stages";
+const UNSUPPORTED_STAGE: &str = "cube launch preparer currently serves contraction, reduction, windowed reduction, RMS normalization, and pointwise map stages";
 const UNSUPPORTED_UNROLL_COUNT: &str =
     "cube composition reduction_unroll_count must be between 1 and 16";
 const ZERO_PLANES: &str =
@@ -90,8 +87,8 @@ const TMA_SCALES_READ_ALONE: &str =
 const SHUFFLE_PACKED_UNSUPPORTED: &str =
     "cube shuffle launch preparer requires plain unquantized inputs with a single column role";
 
-/// Prepares and estimates cube-scope contraction, reduction, pooling, RMS normalization, and SwiGLU
-/// stages.
+/// Prepares and estimates cube-scope contraction, reduction, windowed reduction, RMS
+/// normalization, and pointwise map stages.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CubeLaunchPreparer {}
 
@@ -194,8 +191,8 @@ impl LaunchPreparer for CubeLaunchPreparer {
                 .map(ScopeSettings::Cube)
                 .collect();
         }
-        if problem.has_reduction() && PoolSpecs::extract(stage).is_ok() {
-            return PoolSpecs::default_settings();
+        if problem.has_reduction() && WindowReduceSpecs::extract(stage).is_ok() {
+            return WindowReduceSpecs::default_settings();
         }
         if problem.has_selection() || (problem.has_reduction() && ReduceSpecs::is_standalone(stage))
         {
@@ -211,7 +208,7 @@ impl LaunchPreparer for CubeLaunchPreparer {
             };
         }
         if problem.is_pointwise() {
-            return match SwigluSpecs::extract(stage).is_ok() {
+            return match MapSpecs::extract(stage).is_ok() {
                 true => cube_settings_for(&[1, 4]),
                 false => Vec::new(),
             };
@@ -243,9 +240,15 @@ impl LaunchPreparer for CubeLaunchPreparer {
             };
         }
         if problem.has_reduction()
-            && let Ok(specs) = PoolSpecs::extract(stage)
+            && let Ok(specs) = WindowReduceSpecs::extract(stage)
         {
-            return PoolPreparer::prepare_cube(hw, stage, &specs, &cube, effective_contract);
+            return WindowReducePreparer::prepare_cube(
+                hw,
+                stage,
+                &specs,
+                &cube,
+                effective_contract,
+            );
         }
         if problem.has_selection() || (problem.has_reduction() && ReduceSpecs::is_standalone(stage))
         {
@@ -255,7 +258,8 @@ impl LaunchPreparer for CubeLaunchPreparer {
             return prepare_cube_rms_norm(hw, stage, &cube, effective_contract);
         }
         if problem.is_pointwise() {
-            return prepare_cube_swiglu(hw, stage, &cube, effective_contract);
+            CubeLaunchPreparer::check_unroll_and_planes(&cube)?;
+            return MapPreparer::prepare_cube(hw, stage, &cube, effective_contract);
         }
         Err(Decline::Unserved {
             why: UNSUPPORTED_STAGE,
@@ -758,91 +762,6 @@ fn finalize_cube_groups_rms_norm(
             store,
         },
         MicrokernelNode::RowNorm(RowNormMicrokernel::CubeGroupsRmsNorm { microkernel, store }),
-        |grid, estimate| {
-            estimate.staging = Some(staging);
-            microkernel.estimate(&settled_item, &(), grid.planes(), estimate);
-        },
-    )
-}
-
-fn prepare_cube_swiglu(
-    hw: &Hardware,
-    stage: &StagePlan,
-    settings: &CubeCompositionSettings,
-    contract: Option<&SinkContract>,
-) -> Result<PreparedStage, Decline> {
-    CubeLaunchPreparer::check_unroll_and_planes(settings)?;
-    let specs = SwigluSpecs::extract(stage)?;
-    let item = specs.widest_width(hw, stage);
-    let max_cubes_x = hw.properties.hardware.max_cube_count.0.max(1) as usize;
-    let groups_to_fit = specs.row_count.div_ceil(max_cubes_x).max(1);
-    let max_units = hw.properties.hardware.max_units_per_cube as usize;
-    let target_units = settings
-        .units_per_group_count
-        .unwrap_or(CubeSwigluMicrokernelSettings::DEFAULT.units)
-        .get();
-    let capped_units = (max_units / groups_to_fit).max(1).min(target_units);
-    let mk_settings = CubeSwigluMicrokernelSettings {
-        units: NonZeroUsize::new(capped_units).unwrap_or(NonZeroUsize::MIN),
-        lines: settings
-            .lines_per_unit_count
-            .unwrap_or(CubeSwigluMicrokernelSettings::DEFAULT.lines),
-    };
-    let microkernel = CubeSwigluMicrokernel::best(hw, &item, &mk_settings)?;
-    let store = specs.store;
-    store.runs_on(hw)?;
-    let staged = store.owners_staged(
-        hw,
-        OwnerMemory {
-            staged_elements: microkernel.run(),
-            element: specs.element,
-            scratch_bytes: 0,
-        },
-    );
-    let groups = (settings.planes_per_cube_count as usize)
-        .max(groups_to_fit)
-        .min((max_units / microkernel.units().max(1)).max(1))
-        .min(staged)
-        .max(1);
-    let run_box = [
-        vec![(SWIGLU_R, 1), (SWIGLU_H, 2)],
-        store.width_dimensions(microkernel.run()),
-    ]
-    .concat();
-    let levels = Levels::leaf(&run_box)
-        .planes(&[(SWIGLU_R, groups)])
-        .cubes(&[SWIGLU_R, store.cut()])
-        .build();
-    let partitioning = Partitioning::new(specs.work_space(), levels);
-    let width = specs.settled_width(hw, stage, &partitioning, |v| {
-        microkernel.vectorize(&(), v);
-    });
-    let settled_item = SwigluWorkItem {
-        lane_count: width,
-        ..item
-    };
-    let cube_box = partitioning.box_of(ComputeScope::Cube);
-    let staging = specs.cube_staging(&cube_box);
-    let stage_bytes = store.stage_bytes(groups.saturating_mul(microkernel.run()), specs.element);
-    let element_count = specs.row_count.saturating_mul(specs.dim_count);
-    RowOpPreparer::finalize(
-        hw,
-        stage,
-        contract,
-        RowOpLaunch {
-            scope: Scope::Cube,
-            partitioning,
-            resources: CubeResources {
-                plane_width: microkernel.units() as u32,
-                shared_memory: stage_bytes,
-            },
-            lane_count: width,
-            element_count,
-            out_elem_size_bytes: specs.out_elem_size_bytes,
-            include_batch: false,
-            store,
-        },
-        MicrokernelNode::Map(MapMicrokernel::CubeSwiglu { microkernel, store }),
         |grid, estimate| {
             estimate.staging = Some(staging);
             microkernel.estimate(&settled_item, &(), grid.planes(), estimate);

@@ -4,9 +4,9 @@ use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpa
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::map::cube::CubeMapMicrokernel;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
-use cubek_microkernel::pool::cube::CubeMaxPoolMicrokernel;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
@@ -15,10 +15,12 @@ use cubek_microkernel::reduce::{
 use cubek_microkernel::rms_norm::R;
 use cubek_microkernel::rms_norm::cube::{CubeGroupsRmsNormMicrokernel, CubeRmsNormMicrokernel};
 use cubek_microkernel::row_store::CubeStage;
-use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
+use cubek_microkernel::window_reduce::cube::CubeWindowReduceMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
-use crate::launch::kernels::attention::{run_cube_shuffle_attention, run_cube_staged_attention};
+use crate::launch::kernels::attention::{
+    elem_of, run_cube_shuffle_attention, run_cube_staged_attention,
+};
 use crate::launch::kernels::attention_backward::run_cube_attention_backward;
 use crate::launch::kernels::reduce_input::serve_reduce_input;
 use crate::launch::operands::KernelOperands;
@@ -128,10 +130,10 @@ pub fn cube_composition_kernel<
                     stage,
                 );
             }
-            MicrokernelNode::Map(MapMicrokernel::CubeSwiglu { microkernel, store }) => {
+            MicrokernelNode::Map(MapMicrokernel::Cube { microkernel, store }) => {
                 let stage =
                     comptime!(store.cube_stage(&blueprint.partitioning.box_of(ComputeScope::Cube)));
-                run_cube_swiglu::<O::Served<E>>(
+                run_cube_map::<E, O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
@@ -149,8 +151,13 @@ pub fn cube_composition_kernel<
                     microkernel,
                 );
             }
-            MicrokernelNode::Reduce(ReduceMicrokernel::CubeMaxPool(microkernel)) => {
-                run_cube_max_pool::<O::Served<E>>(operands, &served, &partitioning, microkernel);
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeWindow(microkernel)) => {
+                run_cube_window_reduce::<O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    microkernel,
+                );
             }
             MicrokernelNode::Attention(AttentionMicrokernel::CubeStaged {
                 microkernel,
@@ -310,22 +317,51 @@ fn run_cube_groups_rms_norm<D: ServedDestination>(
 }
 
 #[cube]
-fn run_cube_swiglu<D: ServedDestination>(
+fn run_cube_map<E: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
     partitioning: &Partitioning,
-    #[comptime] microkernel: CubeSwigluMicrokernel,
+    #[comptime] microkernel: CubeMapMicrokernel,
     #[comptime] stage: CubeStage,
 ) {
-    let define!(EF) = operands.input0_element();
-    let x = operands.input0_tile(partitioning);
+    let operand_count = comptime!(microkernel.program().distinct_operand_count());
+    let define!(EF) = match comptime!(operand_count > 0) {
+        true => operands.input0_element(),
+        false => elem_of::<E>(),
+    };
+    let input_tiles = collect_map_input_tiles(operands, partitioning, operand_count);
     let o = served.tile();
 
     for cube in partitioning {
+        let mut cube_inputs = Sequence::<Tile>::new();
+        #[unroll]
+        for idx in 0..operand_count {
+            cube_inputs.push(input_tiles.index(idx).at(&cube));
+        }
         microkernel
             .runtime()
-            .swiglu::<EF>(&cube, &x.at(&cube), &o.at(&cube), stage.clone());
+            .run::<EF>(&cube, &cube_inputs, &o.at(&cube), stage.clone());
     }
+}
+
+#[cube]
+fn collect_map_input_tiles(
+    operands: &KernelOperands,
+    partitioning: &Partitioning,
+    #[comptime] operand_count: usize,
+) -> Sequence<Tile> {
+    let mut tiles = Sequence::<Tile>::new();
+    #[unroll]
+    for idx in 0..operand_count {
+        let tile = match comptime!(idx) {
+            0 => operands.input0_tile(partitioning),
+            1 => operands.input1_tile(partitioning),
+            2 => operands.input2_tile(partitioning),
+            _ => operands.input3_tile(partitioning),
+        };
+        tiles.push(tile);
+    }
+    tiles
 }
 
 #[cube]
@@ -413,11 +449,11 @@ fn run_cube_reduce_carrier<
 }
 
 #[cube]
-fn run_cube_max_pool<D: ServedDestination>(
+fn run_cube_window_reduce<D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
     partitioning: &Partitioning,
-    #[comptime] microkernel: CubeMaxPoolMicrokernel,
+    #[comptime] microkernel: CubeWindowReduceMicrokernel,
 ) {
     let input = operands.input0_tile(partitioning);
     let output = served.tile();
@@ -426,7 +462,7 @@ fn run_cube_max_pool<D: ServedDestination>(
         for block in cube.walk() {
             microkernel
                 .runtime()
-                .pool(&block, &output.at(&block), &input.at(&block));
+                .reduce(&block, &output.at(&block), &input.at(&block));
         }
     }
 }

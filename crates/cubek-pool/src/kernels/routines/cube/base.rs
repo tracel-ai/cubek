@@ -11,8 +11,10 @@ use cubek_compose::{
     CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel,
     cube_composition_kernel,
 };
-use cubek_microkernel::pool::cube::{CubeMaxPoolMicrokernel, CubeMaxPoolMicrokernelSettings};
-use cubek_microkernel::pool::{PoolCubeSpace, PoolOperand};
+use cubek_microkernel::window_reduce::cube::{
+    CubeWindowReduceMicrokernel, CubeWindowReduceMicrokernelSettings,
+};
+use cubek_microkernel::window_reduce::{WindowReduceCubeSpace, WindowReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
@@ -31,7 +33,7 @@ pub struct CubeMaxPoolRoutine;
 /// of channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeMaxPoolRoutineSettings {
-    pub microkernel: CubeMaxPoolMicrokernelSettings,
+    pub microkernel: CubeWindowReduceMicrokernelSettings,
     pub planes: usize,
     pub rows_per_plane: usize,
     pub cols_per_unit: usize,
@@ -41,7 +43,7 @@ impl CubeMaxPoolRoutineSettings {
     /// `planes` a cube, each walking `rows_per_plane` rows, each unit `cols_per_unit` columns.
     pub const fn new(planes: usize, rows_per_plane: usize, cols_per_unit: usize) -> Self {
         Self {
-            microkernel: CubeMaxPoolMicrokernelSettings,
+            microkernel: CubeWindowReduceMicrokernelSettings,
             planes,
             rows_per_plane,
             cols_per_unit,
@@ -62,7 +64,7 @@ impl core::fmt::Display for CubeMaxPoolRoutineSettings {
 /// What a launch of [`CubeMaxPoolRoutine`] compiles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CubeMaxPoolRoutineBlueprint {
-    pub microkernel: CubeMaxPoolMicrokernel,
+    pub microkernel: CubeWindowReduceMicrokernel,
     pub partitioning: Partitioning,
     /// The width both operands bind at.
     pub width: usize,
@@ -72,14 +74,14 @@ pub struct CubeMaxPoolRoutineBlueprint {
 
 impl Routine for CubeMaxPoolRoutine {
     type Problem = PoolRoutineProblem;
-    type Microkernel = CubeMaxPoolMicrokernel;
+    type Microkernel = CubeWindowReduceMicrokernel;
     type Settings = CubeMaxPoolRoutineSettings;
     type Blueprint = CubeMaxPoolRoutineBlueprint;
     type Partitioning = Partitioning;
 
     /// Four planes of two rows a cube by default, then eight and sixteen planes.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        CubeMaxPoolMicrokernel::settings(hw)
+        CubeWindowReduceMicrokernel::settings(hw)
             .into_iter()
             .flat_map(|microkernel| {
                 [4, 8, 16].map(|planes| CubeMaxPoolRoutineSettings {
@@ -92,11 +94,11 @@ impl Routine for CubeMaxPoolRoutine {
 
     /// Its own code reads nothing: every access is its microkernel's, over a unit's channel run.
     fn vectorize(
-        microkernel: &CubeMaxPoolMicrokernel,
+        microkernel: &CubeWindowReduceMicrokernel,
         partitioning: &Partitioning,
-        vectorization: &mut Vectorization<PoolOperand>,
+        vectorization: &mut Vectorization<WindowReduceOperand>,
     ) {
-        let cube_space = PoolCubeSpace {
+        let cube_space = WindowReduceCubeSpace {
             channel_count: partitioning.leaf().extent(space::CHANNEL),
         };
         microkernel.vectorize(&cube_space, vectorization);
@@ -114,7 +116,7 @@ impl Routine for CubeMaxPoolRoutine {
             ..CubeCompositionSettings::DEFAULT
         });
         let prepared = problem.prepare_composed(hw, scope_settings)?;
-        let Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeMaxPool(microkernel))) =
+        let Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeWindow(microkernel))) =
             prepared.blueprint().node_at(0)
         else {
             return Err(Decline::Broken {
@@ -137,7 +139,7 @@ impl Routine for CubeMaxPoolRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        let cube_space = PoolCubeSpace {
+        let cube_space = WindowReduceCubeSpace {
             channel_count: blueprint.partitioning.leaf().extent(space::CHANNEL),
         };
         blueprint.microkernel.estimate(
@@ -175,7 +177,7 @@ impl PoolRoutine for CubeMaxPoolRoutine {
         let composed = CompositionBlueprint::single(
             Scope::Cube,
             blueprint.partitioning,
-            MicrokernelNode::Reduce(ReduceMicrokernel::CubeMaxPool(blueprint.microkernel)),
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeWindow(blueprint.microkernel)),
         );
         let operands = KernelOperandsLaunch::one_input(binding.input.arg());
         // SAFETY: both tensors are bound through `binding.launcher`, masking out-of-bounds reads
