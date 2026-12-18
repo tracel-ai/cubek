@@ -17,6 +17,13 @@ pub struct UnitDirectReduceMicrokernel {
     item: ReduceWorkItem,
 }
 
+impl UnitDirectReduceMicrokernel {
+    /// The work item this microkernel reduces.
+    pub const fn item(&self) -> ReduceWorkItem {
+        self.item
+    }
+}
+
 #[cube]
 impl UnitDirectReduceMicrokernel {
     /// One unit's rows of `input` reduced into `out` and `indices`.

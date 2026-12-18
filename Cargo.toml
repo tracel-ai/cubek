@@ -25,6 +25,7 @@ redundant_field_names = "allow"
 # repeating the path and version.
 cubek-attention = { path = "crates/cubek-attention", version = "0.4.0-pre.3", default-features = false }
 cubek-attention-backward = { path = "crates/cubek-attention-backward", version = "0.4.0-pre.3", default-features = false }
+cubek-compose = { path = "crates/cubek-compose", version = "0.4.0-pre.3", default-features = false }
 cubek-convolution = { path = "crates/cubek-convolution", version = "0.4.0-pre.3", default-features = false }
 cubek-fft = { path = "crates/cubek-fft", version = "0.4.0-pre.3", default-features = false }
 cubek-interpolate = { path = "crates/cubek-interpolate", version = "0.4.0-pre.3", default-features = false }

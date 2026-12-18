@@ -39,6 +39,11 @@ impl ArrivalCounters {
         Self { memory, count }
     }
 
+    /// Consumes this handle wrapper and returns its bounded backing handle and counter count.
+    pub fn into_raw(self) -> (Handle, usize) {
+        (self.memory, self.count)
+    }
+
     /// The counters as a kernel's argument, zero whatever they held.
     pub fn into_zeroed_arg(self, client: &Client) -> BufferArg {
         let cube_dim = CubeDim::new(client, self.count);

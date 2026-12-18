@@ -11,7 +11,9 @@ use cubecl::{
     CubeCount, CubeDim,
     client::Client,
     features::{AtomicUsage, MmaConfig, Plane, ScaledMmaConfig},
-    ir::{DeviceProperties, ElemType, FloatKind, TargetProperties, Type, VectorRegisters},
+    ir::{
+        DeviceProperties, ElemType, FloatKind, TargetProperties, Type, UIntKind, VectorRegisters,
+    },
     quant::scheme::{QuantScheme, QuantValue},
     tile::BlockScaledOperands,
 };
@@ -322,6 +324,18 @@ impl Hardware {
         self.properties
             .shared_atomic_type_usage(Type::atomic(ElemType::Float(FloatKind::F32)))
             .contains(AtomicUsage::Add)
+    }
+
+    /// Whether distinct cubes within one launch can exchange global storage writes through an
+    /// atomic `u32` arrival counter: requires device-scope memory visibility and global `u32`
+    /// atomic add and load/store operations.
+    pub fn supports_cube_meeting(&self) -> bool {
+        let counter = Type::atomic(ElemType::UInt(UIntKind::U32));
+        self.properties.features.device_memory_scope
+            && self
+                .properties
+                .atomic_type_usage(counter)
+                .is_superset(AtomicUsage::Add | AtomicUsage::LoadStore)
     }
 
     /// Whether the device offers any matrix instruction, a cmma or a manual MMA: what a plane that
@@ -988,5 +1002,32 @@ mod tests {
             .mma
             .insert(shape(16, 16, 16));
         assert!(!hw.contracts_fp8_in_registers());
+    }
+
+    #[test]
+    fn supports_cube_meeting_requires_device_scope_and_u32_atomics() {
+        assert!(devices::h100().supports_cube_meeting());
+        assert!(devices::strix_halo().supports_cube_meeting());
+        assert!(!devices::wgpu_no_subgroups().supports_cube_meeting());
+
+        let mut no_scope = devices::h100();
+        devices::features(&mut no_scope).device_memory_scope = false;
+        assert!(!no_scope.supports_cube_meeting());
+
+        let mut only_add = devices::lacking_every_feature(devices::h100());
+        devices::features(&mut only_add).device_memory_scope = true;
+        Arc::make_mut(&mut only_add.properties).register_atomic_type_usage(
+            Type::atomic(ElemType::UInt(UIntKind::U32)),
+            AtomicUsage::Add,
+        );
+        assert!(!only_add.supports_cube_meeting());
+
+        let mut only_load_store = devices::lacking_every_feature(devices::h100());
+        devices::features(&mut only_load_store).device_memory_scope = true;
+        Arc::make_mut(&mut only_load_store.properties).register_atomic_type_usage(
+            Type::atomic(ElemType::UInt(UIntKind::U32)),
+            AtomicUsage::LoadStore,
+        );
+        assert!(!only_load_store.supports_cube_meeting());
     }
 }

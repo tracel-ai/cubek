@@ -16,6 +16,8 @@ workspace = true
 default = ["std", "matmul", "cubecl/default"]
 std = ["cubecl/std", "cubek-std/std"]
 
+# Cross-cube last-arrival synchronization gate.
+arrival = []
 # A family's microkernels, each usable without the next one's.
 matmul = []
 attention = ["matmul", "split-keys-merge"]
