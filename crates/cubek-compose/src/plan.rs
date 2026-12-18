@@ -6,13 +6,14 @@ use cubek_std::operand::OperandBindingSpec;
 
 use crate::planning::StagePlan;
 use crate::planning::planner::CompositionPlanner;
-use crate::problem::ProblemComposition;
+use crate::problem::{Composable, ProblemComposition};
 
 /// Planned, deterministic sequence of one or more [`StagePlan`]s for a [`ProblemComposition`].
 ///
 /// # Assumptions
 ///
-/// - The [`Hardware`] supplied to [`plan`](Self::plan) accurately describes the target device.
+/// - The [`Hardware`] supplied to [`plan`](Self::plan) or [`plan_composable`](Self::plan_composable)
+///   accurately describes the target device.
 ///
 /// # Guarantees
 ///
@@ -39,6 +40,18 @@ impl ExecutionPlan {
         Ok(Self { stages })
     }
 
+    /// Lowers `problem` through [`Composable`] and plans the resulting composition and bindings
+    /// for `hw`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`Decline`] reported by [`Composable::to_bindings`] or [`Self::plan`].
+    pub fn plan_composable(hw: &Hardware, problem: &impl Composable) -> Result<Self, Decline> {
+        let composition = problem.to_composition();
+        let bindings = problem.to_bindings(&composition)?;
+        Self::plan(hw, composition, &bindings)
+    }
+
     /// Borrows the planned stages in execution order.
     pub fn stages(&self) -> &[StagePlan] {
         &self.stages
@@ -49,11 +62,84 @@ impl ExecutionPlan {
 mod tests {
     use super::ExecutionPlan;
     use crate::planning::{ProblemCompositionParts, ProblemNode};
-    use crate::problem::{ElementaryProblem, MapOp, ProblemComposition};
+    use crate::problem::{Composable, ElementaryProblem, MapOp, ProblemComposition};
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::launch::Decline;
     use cubecl::tile::{Dimension, Space};
     use cubek_std::devices;
     use cubek_std::layout::ColumnRoles;
-    use cubek_std::operand::{NodeId, OperandSpec, ProjectionKind, TensorId};
+    use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
+
+    struct SiluProblem {
+        len: usize,
+        fail_bindings: bool,
+    }
+
+    impl Composable for SiluProblem {
+        fn to_composition(&self) -> ProblemComposition {
+            const M: Dimension = Dimension(0);
+            let mut comp = ProblemComposition::new(Space::new(&[(M, self.len)]));
+            let input = comp.input(&[M]);
+            let out = comp.map(MapOp::Silu, &[input]);
+            comp.output(out);
+            comp
+        }
+
+        fn to_bindings(
+            &self,
+            composition: &ProblemComposition,
+        ) -> Result<Vec<OperandBindingSpec>, Decline> {
+            if self.fail_bindings {
+                return Err(Decline::Unserved {
+                    why: "binding rejected",
+                });
+            }
+            let [input] = composition.inputs() else {
+                return Err(Decline::Broken {
+                    condition: "expected one input operand",
+                    cause: None,
+                });
+            };
+            let [out] = composition.outputs() else {
+                return Err(Decline::Broken {
+                    condition: "expected one output operand",
+                    cause: None,
+                });
+            };
+            Ok(vec![
+                OperandBindingSpec::plain(*input, ElemType::Float(FloatKind::F32)),
+                OperandBindingSpec::plain(*out, ElemType::Float(FloatKind::F32)),
+            ])
+        }
+    }
+
+    #[test]
+    fn plan_composable_lowers_and_plans_problem() {
+        let hw = devices::h100();
+        let problem = SiluProblem {
+            len: 8,
+            fail_bindings: false,
+        };
+        let plan = ExecutionPlan::plan_composable(&hw, &problem).expect("composable plan");
+        assert_eq!(plan.stages().len(), 1);
+        assert!(plan.stages()[0].problem.is_pointwise());
+    }
+
+    #[test]
+    fn plan_composable_propagates_binding_decline() {
+        let hw = devices::h100();
+        let problem = SiluProblem {
+            len: 8,
+            fail_bindings: true,
+        };
+        let err = ExecutionPlan::plan_composable(&hw, &problem).expect_err("declined bindings");
+        assert_eq!(
+            err,
+            Decline::Unserved {
+                why: "binding rejected"
+            }
+        );
+    }
 
     #[test]
     fn plans_deterministically_into_stages() {

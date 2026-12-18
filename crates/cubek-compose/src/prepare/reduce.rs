@@ -184,6 +184,7 @@ struct MeanNodes {
     reduce_dim: Dimension,
     input_id: TensorId,
     mid_id: TensorId,
+    count_id: TensorId,
     out_id: TensorId,
 }
 
@@ -229,6 +230,7 @@ fn match_mean_nodes(stage: &StagePlan, extractor: StageExtractor<'_>) -> Option<
         reduce_dim: *reduce_dim,
         input_id: *input_id,
         mid_id: *mid_id,
+        count_id: *count_id,
         out_id: *out_id,
     })
 }
@@ -247,10 +249,13 @@ fn extract_mean(
     let out_binding = extractor.binding(mean.out_id).ok_or(Decline::Unserved {
         why: UNSUPPORTED_REDUCE,
     })?;
-    let accum_elem = extractor.binding(mean.mid_id).map_or_else(
-        || accumulator_for(ReduceOperation::Mean, input_binding.storage_elem),
-        |binding| binding.storage_elem,
-    );
+    let accum_elem = extractor
+        .binding(mean.mid_id)
+        .or_else(|| extractor.binding(mean.count_id))
+        .map_or_else(
+            || accumulator_for(ReduceOperation::Mean, input_binding.storage_elem),
+            |binding| binding.storage_elem,
+        );
     let space = stage.problem.space();
     let reduced_count = space.extent(mean.reduce_dim);
     if reduced_count == 0 {
@@ -1758,5 +1763,28 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn mean_reads_accumulator_elem_from_count_when_mid_unbound() {
+        let hw = devices::h100();
+        let mut comp = ProblemComposition::new(Space::new(&[(R, 4), (K, 32)]));
+        let input = comp.input(&[R, K]);
+        let count = comp.scalar();
+        let sum = comp.reduce(input, Monoid::Sum, &[K]);
+        let mean = comp.map(crate::problem::MapOp::Div, &[sum, count]);
+        comp.output(mean);
+        let bindings = [
+            OperandBindingSpec::plain(input, ElemType::Float(FloatKind::F16)),
+            OperandBindingSpec::plain(count, ElemType::Float(FloatKind::F64)),
+            OperandBindingSpec::plain(mean, ElemType::Float(FloatKind::F16)),
+        ];
+        let stage = ExecutionPlan::plan(&hw, comp, &bindings)
+            .expect("mean plan")
+            .stages()[0]
+            .clone();
+        let specs = ReduceSpecs::extract(&stage).expect("mean specs");
+        assert_eq!(specs.operation, ReduceOperation::Mean);
+        assert_eq!(specs.accum_elem, ElemType::Float(FloatKind::F64));
     }
 }
