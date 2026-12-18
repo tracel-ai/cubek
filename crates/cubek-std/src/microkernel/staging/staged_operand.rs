@@ -365,16 +365,15 @@ impl StagedOperand {
     /// values per line (`u32` vector ceiling times values per word), which can exceed a plain
     /// vector of the decoded element.
     fn widths(&self, hw: &Hardware) -> impl Iterator<Item = usize> {
-        let ceiling = match self.fill {
+        let plain = hw.vector_ceiling(self.element);
+        let packed = match self.fill {
             MoveFill::Decoded { value_bits } if value_bits > 0 => {
-                let per_word = (u32::BITS as usize / value_bits).max(1);
-                let packed = hw.vector_ceiling(ElemType::UInt(UIntKind::U32)) * per_word;
-                hw.vector_ceiling(self.element).max(packed)
+                hw.vector_ceiling(ElemType::UInt(UIntKind::U32))
+                    * (u32::BITS as usize / value_bits).max(1)
             }
-            MoveFill::AsStored | MoveFill::Converted | MoveFill::Decoded { .. } => {
-                hw.vector_ceiling(self.element)
-            }
+            MoveFill::AsStored | MoveFill::Converted | MoveFill::Decoded { .. } => 0,
         };
+        let ceiling = plain.max(packed);
         (0..=ceiling.ilog2()).map(|power| 1 << power)
     }
 }

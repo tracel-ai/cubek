@@ -5,7 +5,7 @@ use super::{AdmittedQueries, AttentionTensors};
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding,
     AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspace, AttentionWorkspaceBytes,
-    CacheScales, OperandBindingKind, PreparedQueryRead, QueryLayout, ScoreTablesLaunch,
+    CacheScales, OperandBinding, PreparedQueryRead, QueryLayout, ScoreTablesLaunch,
     UnitConvertQueryAttentionBlueprint, UnitConvertQueryAttentionProblem,
     UnitConvertQueryAttentionRoutine,
 };
@@ -227,12 +227,11 @@ impl<'a> AttentionBinder<'a> {
                             dimensions: &'static [Dimension],
                             width: usize,
                             operand: AttentionOperand| {
-            match OperandBindingKind::of(operand, problem.elements.get(operand), read.get(operand))
-            {
-                OperandBindingKind::PackedWords(kind) => {
+            match OperandBinding::of(operand, problem.elements.get(operand), read.get(operand)) {
+                OperandBinding::PackedWords(kind) => {
                     arg(tensor, dimensions, width, ElemType::UInt(UIntKind::U32)).packed(kind)
                 }
-                OperandBindingKind::Plain(elem) | OperandBindingKind::ConvertedQuery(elem) => {
+                OperandBinding::Plain(elem) | OperandBinding::ConvertedQuery(elem) => {
                     arg(tensor, dimensions, width, elem)
                 }
             }

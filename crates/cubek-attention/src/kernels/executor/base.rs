@@ -9,7 +9,7 @@ use crate::kernels::{
     AttentionWorkspaceView, CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
     HypercubeFragmentPartialAttentionRoutine, HypercubeLastArrivalShuffleAttentionRoutine,
     HypercubeShufflePartialAttentionRoutine, HypercubeStreamFragmentAttentionRoutine,
-    OperandBindingKind, PartialAttentionRoutine, PlaneSplitKeysMergeAttentionRoutine,
+    OperandBinding, PartialAttentionRoutine, PlaneSplitKeysMergeAttentionRoutine,
     PreparedQueryRead, PreparedSplitKeys, UnitAttentionRoutine, UnitConvertQueryAttentionProblem,
     UnitConvertQueryAttentionRoutine,
 };
@@ -511,12 +511,12 @@ impl AttentionExecutor {
             problem.elements.query,
             served.elements.get(AttentionOperand::Query),
         );
-        match OperandBindingKind::of(AttentionOperand::Query, stored, served) {
-            OperandBindingKind::ConvertedQuery(target) => Self::converted(
+        match OperandBinding::of(AttentionOperand::Query, stored, served) {
+            OperandBinding::ConvertedQuery(target) => Self::converted(
                 hw,
                 UnitConvertQueryAttentionProblem::for_query(problem, target),
             ),
-            OperandBindingKind::Plain(_) | OperandBindingKind::PackedWords(_) => {
+            OperandBinding::Plain(_) | OperandBinding::PackedWords(_) => {
                 Ok(PreparedQueryRead::AsStored)
             }
         }

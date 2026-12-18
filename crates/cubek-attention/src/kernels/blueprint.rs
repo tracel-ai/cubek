@@ -14,7 +14,7 @@ use cubek_std::Hardware;
 /// words of packed float fields decoded on stage fill, or as a query converted ahead into the
 /// workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OperandBindingKind {
+pub enum OperandBinding {
     /// Bound directly at the element its microkernel reads.
     Plain(ElemType),
     /// Bound as `u32` words holding packed floats of `FloatKind`, decoded as its stage fills.
@@ -23,7 +23,7 @@ pub enum OperandBindingKind {
     ConvertedQuery(ElemType),
 }
 
-impl OperandBindingKind {
+impl OperandBinding {
     /// Classifies how `operand`, stored in `stored` and read by its microkernel in `served`, is
     /// bound for a launch.
     pub fn of(operand: AttentionOperand, stored: ElemType, served: ElemType) -> Self {
@@ -42,13 +42,18 @@ impl OperandBindingKind {
     }
 
     /// The number of stored float elements packed into each `u32` word when this operand binds as
-    /// [`PackedWords`](Self::PackedWords), or `None` otherwise (including floats wider than 32
-    /// bits, which cannot pack into a `u32`).
+    /// [`PackedWords`](Self::PackedWords), or `None` otherwise (including float kinds that
+    /// [`Field::of_float`] cannot pack into a `u32`).
     pub fn packed_word_element_count(self) -> Option<usize> {
         match self {
-            Self::PackedWords(kind) if ElemType::Float(kind).size_bits() <= u32::BITS as usize => {
-                Some(Field::of_float(kind).per_word())
-            }
+            Self::PackedWords(
+                kind @ (FloatKind::E4M3
+                | FloatKind::E5M2
+                | FloatKind::UE8M0
+                | FloatKind::F16
+                | FloatKind::BF16
+                | FloatKind::F32),
+            ) => Some(Field::of_float(kind).per_word()),
             _ => None,
         }
     }
@@ -131,9 +136,9 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
         let widths = problem.elements.map(|operand, _| {
             vectorization.width(operand, |member| {
                 let stored = problem.elements.get(member);
-                let element = match OperandBindingKind::of(member, stored, served.get(member)) {
-                    OperandBindingKind::ConvertedQuery(target) => target,
-                    OperandBindingKind::Plain(_) | OperandBindingKind::PackedWords(_) => stored,
+                let element = match OperandBinding::of(member, stored, served.get(member)) {
+                    OperandBinding::ConvertedQuery(target) => target,
+                    OperandBinding::Plain(_) | OperandBinding::PackedWords(_) => stored,
                 };
                 hw.vector_ceiling(element)
             })
@@ -153,15 +158,13 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
         let served = self.microkernel.served(&problem.work_item()).elements;
         AttentionOperand::ALL.into_iter().all(|operand| {
             let kind =
-                OperandBindingKind::of(operand, problem.elements.get(operand), served.get(operand));
+                OperandBinding::of(operand, problem.elements.get(operand), served.get(operand));
+            let width = self.widths.get(operand);
             match kind {
-                OperandBindingKind::PackedWords(_) => {
-                    kind.packed_word_element_count().is_some_and(|per_word| {
-                        let width = self.widths.get(operand);
-                        width >= per_word && width.is_multiple_of(per_word)
-                    })
-                }
-                OperandBindingKind::Plain(_) | OperandBindingKind::ConvertedQuery(_) => true,
+                OperandBinding::PackedWords(_) => kind
+                    .packed_word_element_count()
+                    .is_some_and(|per_word| width >= per_word && width.is_multiple_of(per_word)),
+                OperandBinding::Plain(_) | OperandBinding::ConvertedQuery(_) => true,
             }
         })
     }
@@ -206,11 +209,11 @@ mod tests {
         assert!(blueprint.widths.query <= hw.vector_ceiling(f32));
     }
 
-    /// `OperandBindingKind::of` separates direct bindings, `u32` word-packed cache sides and
+    /// `OperandBinding::of` separates direct bindings, `u32` word-packed cache sides and
     /// word-sized queries, and workspace-converted narrow queries.
     #[test]
     fn operand_binding_kind_classifies_plain_packed_and_converted() {
-        use super::OperandBindingKind;
+        use super::OperandBinding;
         use cubek_microkernel::attention::AttentionOperand;
 
         let f16 = ElemType::Float(FloatKind::F16);
@@ -220,35 +223,47 @@ mod tests {
         let tf32 = ElemType::Float(FloatKind::TF32);
 
         assert_eq!(
-            OperandBindingKind::of(AttentionOperand::Out, f16, bf16),
-            OperandBindingKind::Plain(f16)
+            OperandBinding::of(AttentionOperand::Out, f16, bf16),
+            OperandBinding::Plain(f16)
         );
         assert_eq!(
-            OperandBindingKind::of(AttentionOperand::Key, bf16, bf16),
-            OperandBindingKind::Plain(bf16)
+            OperandBinding::of(AttentionOperand::Key, bf16, bf16),
+            OperandBinding::Plain(bf16)
         );
         assert_eq!(
-            OperandBindingKind::of(AttentionOperand::Query, f16, e4m3),
-            OperandBindingKind::ConvertedQuery(e4m3)
+            OperandBinding::of(AttentionOperand::Query, f16, e4m3),
+            OperandBinding::ConvertedQuery(e4m3)
         );
         assert_eq!(
-            OperandBindingKind::of(AttentionOperand::Query, f32, tf32),
-            OperandBindingKind::PackedWords(FloatKind::F32)
+            OperandBinding::of(AttentionOperand::Query, f32, tf32),
+            OperandBinding::PackedWords(FloatKind::F32)
         );
         assert_eq!(
-            OperandBindingKind::of(AttentionOperand::Key, e4m3, bf16),
-            OperandBindingKind::PackedWords(FloatKind::E4M3)
+            OperandBinding::of(AttentionOperand::Key, e4m3, bf16),
+            OperandBinding::PackedWords(FloatKind::E4M3)
         );
         assert_eq!(
-            OperandBindingKind::of(AttentionOperand::Value, e4m3, bf16).packed_word_element_count(),
+            OperandBinding::of(AttentionOperand::Value, e4m3, bf16).packed_word_element_count(),
             Some(4)
         );
         assert_eq!(
-            OperandBindingKind::of(AttentionOperand::Key, f32, tf32).packed_word_element_count(),
+            OperandBinding::of(AttentionOperand::Key, f32, tf32).packed_word_element_count(),
             Some(1)
         );
         assert_eq!(
-            OperandBindingKind::Plain(bf16).packed_word_element_count(),
+            OperandBinding::Plain(bf16).packed_word_element_count(),
+            None
+        );
+        assert_eq!(
+            OperandBinding::PackedWords(FloatKind::F64).packed_word_element_count(),
+            None
+        );
+        assert_eq!(
+            OperandBinding::PackedWords(FloatKind::TF32).packed_word_element_count(),
+            None
+        );
+        assert_eq!(
+            OperandBinding::ConvertedQuery(e4m3).packed_word_element_count(),
             None
         );
     }

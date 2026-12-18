@@ -546,14 +546,10 @@ impl CubeStagedAttentionPlan<'_> {
         let served = self.cube.served(item);
         let [key, value] = served.stage(self.cube.seq_kv(), self.cube.cache_order());
         let side = |operand: StagedOperand, stored: ElemType, read: ElemType| {
-            let operand = if stored != read {
-                if stored.size() < 4 {
-                    operand.decoded_by_fill(stored.size_bits())
-                } else {
-                    operand.converted_by_fill()
-                }
-            } else {
-                operand
+            let operand = match (stored != read, stored.size() < size_of::<u32>()) {
+                (true, true) => operand.decoded_by_fill(stored.size_bits()),
+                (true, false) => operand.converted_by_fill(),
+                (false, _) => operand,
             };
             let operand = match item.cache {
                 AttentionCacheKind::Pages { .. } => operand.without_register_fetch(),
@@ -1049,12 +1045,34 @@ mod tests {
             mk_fp8.walk_then_shared_memory(&hw, &fp8, &storage, 0),
             mk_f16.walk_then_shared_memory(&hw, &f16, &storage, 0),
         );
+    }
 
+    /// On a padded stage layout, decoding an `e4m3` cache to `f16` budgets packed-source row
+    /// padding beyond plain `f16` padded stages.
+    #[test]
+    fn walk_then_shared_memory_counts_decoded_padded_row_slack() {
+        let hw = offering_f16(devices::strix_halo(), 16);
+        let f16 = f16_item();
+        let fp8 = AttentionWorkItem {
+            elements: AttentionOperands {
+                key: E4M3,
+                value: E4M3,
+                ..f16.elements
+            },
+            ..f16
+        };
         let padded = CubeStagedAttentionMicrokernelSettings::DEFAULT;
         let mk_f16_padded = CubeStagedAttentionMicrokernel::best(&hw, &f16, &padded)
             .expect("the device runs f16 padded fragment attention");
         let mk_fp8_padded = CubeStagedAttentionMicrokernel::best(&hw, &fp8, &padded)
             .expect("the device widens e4m3 padded stages to f16");
+        let stage = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (S, mk_fp8_padded.seq_kv()),
+            (D, fp8.head_dim),
+            (DV, fp8.val_dim),
+        ]);
         let padded_storage = mk_fp8_padded.stage_storage(&stage);
         assert!(
             mk_fp8_padded.walk_then_shared_memory(&hw, &fp8, &padded_storage, 0)

@@ -10,7 +10,7 @@ use crate::matmul::plane::{
 };
 use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulWorkItem};
 use cubecl::cmma::MatrixLayout;
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::stage::Pipelining;
@@ -564,8 +564,8 @@ impl PlaneFragmentAttentionReading {
         }
     }
 
-    /// Whether `hw`'s maximum vector width holds one packed `u32` word of every cache side that
-    /// is decoded from words.
+    /// Whether every cache side decoded from `u32` words is a word-packable float kind and fits
+    /// within `hw`'s maximum vector width.
     fn decodes_within_vector_limit(
         hw: &Hardware,
         item: &AttentionWorkItem,
@@ -573,9 +573,15 @@ impl PlaneFragmentAttentionReading {
     ) -> bool {
         let max_vector = hw.properties.hardware.max_vector_size.max(1);
         let fits = |stored: ElemType, target: ElemType| match stored {
-            ElemType::Float(kind) if stored != target => {
-                Field::of_float(kind).per_word() <= max_vector
-            }
+            ElemType::Float(
+                kind @ (FloatKind::E4M3
+                | FloatKind::E5M2
+                | FloatKind::UE8M0
+                | FloatKind::F16
+                | FloatKind::BF16
+                | FloatKind::F32),
+            ) if stored != target => Field::of_float(kind).per_word() <= max_vector,
+            ElemType::Float(_) if stored != target => false,
             _ => true,
         };
         fits(item.elements.key, read.score) && fits(item.elements.value, read.value)
@@ -957,5 +963,45 @@ mod tests {
         )
         .expect("tf32 holds one value per u32 word and fits max_vector_size=2");
         assert_eq!(resolved.read(), AttentionRead::all(tf32));
+    }
+
+    /// A float wider than a `u32` word (`f64`) cannot be decoded from packed `u32` words into a
+    /// narrower matrix element.
+    #[test]
+    fn decodes_refuse_float_wider_than_a_u32_word() {
+        let f64_elem = ElemType::Float(FloatKind::F64);
+        let hw = devices::offering_cmma(
+            devices::h100(),
+            [MmaConfig {
+                a_type: F32,
+                b_type: F32,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let f64_cache = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F32,
+                key: f64_elem,
+                value: f64_elem,
+                out: F32,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Pages { page_size: 64 },
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        };
+        assert!(
+            PlaneFragmentAttentionMicrokernel::best(
+                &hw,
+                &f64_cache,
+                &PlaneFragmentAttentionMicrokernelSettings::DEFAULT,
+            )
+            .is_err()
+        );
     }
 }

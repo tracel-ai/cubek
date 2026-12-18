@@ -1156,7 +1156,7 @@ impl ScopeChecker for Forward {
         match (case.case.query, case.case.values) {
             (_, FloatKind::E4M3) => 2e-2 * scale,
             (FloatKind::BF16, _) => 2e-2 * scale,
-            _ => 1e-2 * scale,
+            _ => 1e-2,
         }
     }
 }

@@ -982,8 +982,14 @@ mod tests {
                     CubeStagedAttentionRoutine::prepare(&no_fp8_mma, &paged, &Settings::DEFAULT)
                         .expect("paged e4m3 widens to query element without FP8 MMA");
                 let served = widened.microkernel.served(&paged.work_item()).elements;
-                let expected_key = if key == E4M3 { query } else { key };
-                let expected_value = if value == E4M3 { query } else { value };
+                let expected_key = match key == E4M3 {
+                    true => query,
+                    false => key,
+                };
+                let expected_value = match value == E4M3 {
+                    true => query,
+                    false => value,
+                };
                 assert_eq!((served.key, served.value), (expected_key, expected_value));
                 assert!(widened.widths.key >= 4 && widened.widths.value >= 4);
 
@@ -994,10 +1000,9 @@ mod tests {
                     &unaligned,
                     &Settings::DEFAULT,
                 );
-                if key == E4M3 {
-                    assert_eq!(declined.err(), Some(ATTENTION_WORD_ALIGNMENT_UNMET));
-                } else {
-                    assert!(declined.is_ok());
+                match key == E4M3 {
+                    true => assert_eq!(declined.err(), Some(ATTENTION_WORD_ALIGNMENT_UNMET)),
+                    false => assert!(declined.is_ok()),
                 }
             }
         }
