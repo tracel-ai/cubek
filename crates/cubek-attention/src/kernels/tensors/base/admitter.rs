@@ -1,6 +1,9 @@
 //! How the operands of an attention are admitted into its tensors ([`AttentionAdmitter`]).
 
-use super::{AdmittedKeys, AdmittedQueries, AttentionTensors};
+use super::{
+    ATTENTION_CACHE_UNPAGED, ATTENTION_PAGES_OVER_LISTED_KEYS, ATTENTION_PAGES_UNREAD,
+    AdmittedKeys, AdmittedQueries, AttentionTensors,
+};
 use crate::kernels::{
     ATTENTION_ELEMENT_UNVERIFIED, ATTENTION_GROUP_UNEVEN, ATTENTION_LENGTHS_UNREAD,
     ATTENTION_OUTPUT_OVERLAPS, ATTENTION_OUTPUT_UNWRITTEN, ATTENTION_QUERIES_UNCOUNTED,
@@ -88,6 +91,34 @@ impl AttentionAdmitter {
         let kv = BlockPageReader::new(&self.client).read(kv, scoring.visibility)?;
         let query = (query, distinct_query_count);
         Ok(self.assemble(query, group, (kv, keys), lengths, scoring, admitted, out))
+    }
+
+    /// Validates a replacement page table `pages` for an admitted attention with `keys` and
+    /// current table `current`.
+    ///
+    /// # Assumptions
+    ///
+    /// `current`, when `Some`, is an already-admitted rank-2 `u32` page table.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_PAGES_OVER_LISTED_KEYS`], [`ATTENTION_CACHE_UNPAGED`], and
+    /// [`ATTENTION_PAGES_UNREAD`].
+    pub fn admit_replacement_pages(
+        keys: AdmittedKeys,
+        current: Option<&PlainTensor>,
+        pages: &PlainTensor,
+    ) -> Result<(), Decline> {
+        if matches!(keys, AdmittedKeys::Listed) {
+            return Err(ATTENTION_PAGES_OVER_LISTED_KEYS);
+        }
+        let Some(admitted) = current else {
+            return Err(ATTENTION_CACHE_UNPAGED);
+        };
+        if pages.elem() != AttentionTensors::COUNTER || pages.shape() != admitted.shape() {
+            return Err(ATTENTION_PAGES_UNREAD);
+        }
+        Ok(())
     }
 
     /// `lengths` as one `u32` value per sequence, `(sequences,)`, read by stride: a `(1,)`

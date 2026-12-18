@@ -307,6 +307,13 @@ impl CubeShuffleMatmulRoutine {
         };
         let blueprint = MatmulBlueprint::packed(hw, problem, packing, microkernel, partitioning);
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
+        blueprint.partitioning.check_storage_tiles(
+            problem,
+            item.blocks.as_ref(),
+            blueprint.widths,
+            blueprint.block_scales,
+            &grid.launch.cube_count,
+        )?;
         Ok((blueprint, grid))
     }
 }

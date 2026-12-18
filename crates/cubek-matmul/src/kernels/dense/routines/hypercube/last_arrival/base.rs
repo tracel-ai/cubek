@@ -474,6 +474,13 @@ impl HypercubeLastArrivalMatmulRoutine {
             },
             workspace.partials_start_bytes,
         );
+        blueprint.partitioning.check_storage_tiles(
+            problem,
+            item.blocks.as_ref(),
+            blueprint.widths,
+            blueprint.block_scales,
+            &grid.launch.cube_count,
+        )?;
         Ok((blueprint, grid, required))
     }
 }

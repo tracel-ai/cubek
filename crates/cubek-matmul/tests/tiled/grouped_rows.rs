@@ -208,7 +208,7 @@ fn plane_shuffle_settings_write_only_the_rows_of_each_row_group() {
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
-        |why| *why == microkernel_declines::<PlaneShuffleMatmulMicrokernel>(),
+        plane_shuffle_declines,
         |why| *why == PlaneShuffleMatmulRoutine::PERSISTENT_BATCHED,
     );
 }
@@ -246,7 +246,7 @@ fn plane_shuffle_row_groups_read_their_slabs_row_scales() {
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
-        |why| *why == microkernel_declines::<PlaneShuffleMatmulMicrokernel>(),
+        plane_shuffle_declines,
         capped_launch_declines,
     );
 }
@@ -389,7 +389,7 @@ fn plane_shuffle_routed_batches_read_their_slabs_scales() {
         attempt_and_settle(
             &shuffle,
             shuffle.at(settings, &routed_products(format)),
-            |why| *why == microkernel_declines::<PlaneShuffleMatmulMicrokernel>(),
+            plane_shuffle_declines,
             capped_launch_declines,
         );
     }
@@ -847,7 +847,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
         attempt_and_settle(
             &shuffle,
             shuffle.at(settings, &products),
-            |why| *why == microkernel_declines::<PlaneShuffleMatmulMicrokernel>(),
+            plane_shuffle_declines,
             capped_launch_declines,
         );
     }
@@ -921,6 +921,17 @@ fn skip_refused_by_device(refused: &[Decline], lacking: fn(&Decline) -> bool) {
 /// What a routine declines where the device runs none of its microkernel's planes.
 fn microkernel_declines<M: Microkernel>() -> Decline {
     Decline::Unserved { why: M::DECLINE }
+}
+
+/// Whether `why` is a microkernel decline for the plane shuffle, for plain or packed settings.
+fn plane_shuffle_declines(why: &Decline) -> bool {
+    *why == microkernel_declines::<PlaneShuffleMatmulMicrokernel>()
+        || *why
+            == Decline::Unserved {
+                why: PlaneShuffleMatmulMicrokernel::decline(
+                    &PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK.microkernel,
+                ),
+            }
 }
 
 /// Whether `why` names something the device lacks rather than something the product breaks.

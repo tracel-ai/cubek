@@ -8,7 +8,7 @@ use cubecl::tile::{BaseRegion, Dimension, Space, VectorRegion};
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperands};
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
-use cubek_std::matmul_dimensions::{K, M, N, blocked};
+use cubek_std::matmul_dimensions::{K, KI, M, N, blocked};
 use cubek_std::{Hardware, devices};
 
 const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -268,13 +268,13 @@ mod cube_staged {
         assert!(tile_order_prepared > 0, "no setting prepared tile order");
     }
 
-    /// A swizzled stage is read a chunk a unit, so the rhs decoding into one binds a line no
-    /// wider than a chunk; a padded one takes a whole instruction step of `K` a line, so one unit
-    /// decodes a whole scale block. Every packed box under each transport: on a device offering
-    /// `f16` to `cmma` and to `mma`, where the tile layer picks `cmma`, and on one offering it to
-    /// `mma` alone.
+    /// A packed rhs decoded into a swizzled stage binds at a multiple of a swizzle chunk that
+    /// divides its scale block, widening past a single chunk up to the scale block where the
+    /// stage keeps every filling unit busy; a padded stage binds a whole instruction step of `K`
+    /// a line. Every packed box under each transport: on a device offering `f16` to `cmma` and to
+    /// `mma`, where the tile layer picks `cmma`, and on one offering it to `mma` alone.
     #[test]
-    fn a_packed_rhs_decoding_into_a_swizzled_stage_binds_a_chunk_a_line() {
+    fn a_packed_rhs_decoding_into_a_swizzled_stage_widens_within_its_scale_block() {
         let f16_into_f32 = |m, n, k| MmaConfig {
             a_type: F16,
             b_type: F16,
@@ -290,6 +290,7 @@ mod cube_staged {
             .find(|(name, _)| *name == "nvfp4 tile order")
             .expect("the problems hold tile order");
         let mut laid = Vec::new();
+        let mut widened_swizzled = false;
         for hw in [both, mma_alone] {
             for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
                 let Ok((blueprint, _)) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
@@ -304,21 +305,26 @@ mod cube_staged {
                     panic!("{settings}: a matrix instruction's stage is tiled");
                 };
                 let step = blueprint.microkernel.plane().leaf_extent(MatmulDim::K);
+                let block = blueprint.partitioning.cube_space().extent(KI);
+                let chunk = step.min(RowChunks::CHUNK_BYTES / F16.size());
                 let rhs = blueprint.widths.rhs;
                 match chunks {
-                    RowChunks::Swizzled => {
-                        assert!(
-                            rhs * F16.size() <= RowChunks::CHUNK_BYTES,
-                            "{settings}: {rhs}"
-                        )
-                    }
+                    RowChunks::Swizzled => assert!(
+                        rhs.is_multiple_of(chunk) && block.is_multiple_of(rhs),
+                        "{settings}: rhs={rhs}, chunk={chunk}, block={block}"
+                    ),
                     RowChunks::Padded | RowChunks::InOrder => assert_eq!(rhs, step, "{settings}"),
                 }
+                widened_swizzled |= matches!(chunks, RowChunks::Swizzled) && rhs > chunk;
                 laid.push(chunks);
             }
         }
         assert!(laid.contains(&RowChunks::Swizzled), "no setting swizzled");
         assert!(laid.contains(&RowChunks::Padded), "no setting padded");
+        assert!(
+            widened_swizzled,
+            "no swizzled setting widened past a swizzle chunk"
+        );
     }
 }
 
@@ -645,5 +651,470 @@ mod hypercube_last_arrival {
             }
         }
         assert!(checked > 0, "some packed setting prepares");
+    }
+}
+
+/// Every storage-tiled packed plan a routine admits binds without hitting
+/// `Decline::CheckedInsideStorageTile` (wrapped in `Decline::Broken`).
+mod storage_tiled_binds {
+    use super::*;
+    use crate::kernels::dense::routines::composition::machines;
+    use crate::kernels::tensor::{PlainTensor, StoredTensor, StoredTiles};
+    use crate::kernels::{
+        CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
+        CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
+        HypercubeLastArrivalMatmulRoutine, MatmulDequantizeBinding, MatmulRoutine, MatmulTensors,
+        MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
+    };
+    use crate::tiled::storage::{StoredValues, stored_tile, tile_order_on};
+    use cubecl::std::tensor::TensorHandle;
+    use cubecl::tile::launch::Decline;
+    use cubecl::zspace::metadata::Metadata;
+    use cubek_microkernel::matmul::{MatmulOperand, MatmulRowsKind};
+    use cubek_std::routine::{Grid, Routine};
+    use cubek_test_utils::client;
+
+    const U32: ElemType = ElemType::UInt(UIntKind::U32);
+    const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+
+    fn meta_span(meta: &Metadata) -> usize {
+        meta.shape
+            .iter()
+            .zip(meta.strides.iter())
+            .map(|(&s, &st)| s.saturating_sub(1) * st)
+            .sum::<usize>()
+            + 1
+    }
+
+    fn zeros(c: &cubecl::client::Client, shape: &[usize], elem: ElemType) -> PlainTensor {
+        PlainTensor::from_handle(TensorHandle::zeros(c, shape.to_vec(), elem))
+    }
+
+    fn is_broken_storage_tile(decline: &Decline) -> bool {
+        match decline {
+            Decline::CheckedInsideStorageTile { .. } => true,
+            Decline::Broken {
+                cause: Some(inner), ..
+            } => is_broken_storage_tile(inner),
+            _ => false,
+        }
+    }
+
+    fn rdna4_with_bf16() -> Hardware {
+        let bf16_shapes = [16, 32].map(|k| cubecl::features::MmaConfig {
+            a_type: BF16,
+            b_type: BF16,
+            cd_type: ElemType::Float(FloatKind::F32),
+            m: 16,
+            n: 16,
+            k,
+        });
+        devices::offering_mma(
+            devices::offering_cmma(devices::rdna4(), bf16_shapes),
+            bf16_shapes,
+        )
+    }
+
+    #[test]
+    fn every_prepared_tiled_plan_binds_without_storage_tile_error() {
+        let c = client();
+        let all_machines = machines();
+        let mut target_machines: Vec<(&'static str, Hardware)> = all_machines
+            .into_iter()
+            .filter(|(name, _)| matches!(*name, "rtx-pro-6000"))
+            .collect();
+        target_machines.push(("rdna4", rdna4_with_bf16()));
+        let schemes = [
+            ("nvfp4", QuantValue::E2M1, 16u8, ScaleDtype::UE4M3, true),
+            ("mxfp4", QuantValue::E2M1, 32u8, ScaleDtype::UE8M0, false),
+            ("mxfp8", QuantValue::E4M3, 32u8, ScaleDtype::UE8M0, false),
+        ];
+        // Non-power-of-two column extents (including 4224 = 33 * 128, 2112 = 33 * 64, 704 = 11 * 64)
+        // alongside a 256-aligned control (4096).
+        let shapes: [(usize, usize); 6] = [
+            (192, 256),
+            (704, 2816),
+            (2112, 2816),
+            (4096, 2304),
+            (4224, 2304),
+            (4224, 2816),
+        ];
+        let mut checked = 0usize;
+        let mut declined_storage_tile = 0usize;
+        let mut other_declines = std::collections::BTreeMap::<String, usize>::new();
+        let mut broken = Vec::new();
+        for (mname, hw) in &target_machines {
+            let load_words = hw.load_values(U32);
+            for &(sname, value, block, scale, has_global) in &schemes {
+                let col_scheme = scheme(value, K, block, scale);
+                let row_block = BlockScale::per_block([block], scale);
+                let row_scheme = QuantScheme::default()
+                    .with_value(value)
+                    .with_store(QuantStore::PackedU32(0));
+                let row_scheme = match has_global {
+                    true => {
+                        row_scheme.with_levels([row_block, BlockScale::per_tensor(ScaleDtype::F32)])
+                    }
+                    false => row_scheme.with_levels([row_block]),
+                };
+                let mut orders_spec: Vec<(&'static str, TileWords, (usize, usize))> = vec![
+                    ("rbr-64x8", TileWords::RowByRow, (64, 8)),
+                    ("rbr-128x8", TileWords::RowByRow, (128, 8)),
+                    ("rbr-128x16", TileWords::RowByRow, (128, 16)),
+                    ("rbr-256x16", TileWords::RowByRow, (256, 16)),
+                    ("bbb-64x8", TileWords::BlockByBlock, (64, 8)),
+                    ("bbb-128x8", TileWords::BlockByBlock, (128, 8)),
+                    ("bbb-128x16", TileWords::BlockByBlock, (128, 16)),
+                ];
+                if let Some(tile) = stored_tile(
+                    hw,
+                    MatmulOperand::Rhs,
+                    StoredValues::Packed(col_scheme),
+                    BF16,
+                ) {
+                    let (tk, tn) = (tile.extent(K), tile.extent(N));
+                    eprintln!("device tile {mname} {sname}: {tk}x{tn}");
+                    orders_spec.push(("dev-rbr", TileWords::RowByRow, (tk, tn)));
+                    orders_spec.push(("dev-bbb", TileWords::BlockByBlock, (tk, tn)));
+                }
+                for &(olabel, tw, (tile_k, tile_n)) in &orders_spec {
+                    let Some(base_order) = TileOrder::laid(&col_scheme, tw, (tile_k, tile_n))
+                    else {
+                        continue;
+                    };
+                    for &(n, k) in &shapes {
+                        if !k.is_multiple_of(tile_k) || !n.is_multiple_of(tile_n) {
+                            continue;
+                        }
+                        let order = if olabel.starts_with("dev-") {
+                            tile_order_on(hw, &col_scheme, (tile_k, tile_n), (k, n))
+                                .unwrap_or_else(|| base_order.for_matrix(k, n))
+                        } else {
+                            base_order.for_matrix(k, n)
+                        };
+                        let val_meta = order.kernel_values_read(k, (N, n), load_words);
+                        let words_len = meta_span(&val_meta).max(n * k / row_scheme.num_quants());
+                        let scale_block = block as usize;
+                        let scale_len = order
+                            .kernel_scales_read(k, (N, n), 1)
+                            .map(|m| meta_span(&m))
+                            .unwrap_or(0)
+                            .max(n * (k / scale_block) / 4);
+                        let rhs = StoredTensor::new(
+                            zeros(&c, &[words_len], U32),
+                            zeros(&c, &[scale_len], U32),
+                            has_global.then(|| zeros(&c, &[1, 1], U32)),
+                            row_scheme,
+                            K,
+                            Some(StoredTiles {
+                                order,
+                                across: N,
+                                words: load_words,
+                            }),
+                            [(N, n), (K, k)],
+                        );
+                        // Also check PlaneDequantizeMatmulRoutine on this rhs.
+                        let deq_lhs = StoredTensor::plain(zeros(&c, &[1, k], BF16));
+                        if let Ok(deq_tensors) =
+                            MatmulTensors::new(&c, deq_lhs, rhs.clone(), MatmulRowsKind::Whole)
+                        {
+                            let deq_prob = deq_tensors.problem();
+                            for settings in PlaneDequantizeMatmulRoutine::settings(hw) {
+                                if let Ok((bp, mut grid)) =
+                                    PlaneDequantizeMatmulRoutine::prepare(hw, &deq_prob, &settings)
+                                {
+                                    grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+                                    grid.shared_memory = 0;
+                                    checked += 1;
+                                    let out = zeros(&c, &[n, k], BF16);
+                                    let res = grid
+                                        .launcher(&c, || {
+                                            (
+                                                bp.partitioning.kernel(),
+                                                bp.partitioning.space().clone(),
+                                            )
+                                        })
+                                        .and_then(|l| {
+                                            MatmulDequantizeBinding::new(
+                                                &rhs,
+                                                &out,
+                                                l,
+                                                bp.widths.rhs,
+                                            )
+                                            .map(|_| ())
+                                        });
+                                    if let Err(decline) = res
+                                        && is_broken_storage_tile(&decline)
+                                    {
+                                        broken.push(format!(
+                                            "{mname} {sname} {olabel} ({tile_k}x{tile_n}) n={n} k={k} plane-dequantize {settings}: {decline}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        for m in [1usize, 16, 2048] {
+                            let lhs = StoredTensor::plain(zeros(&c, &[m, k], BF16));
+                            macro_rules! check_routine {
+                                ($rname:expr, $routine:ty, $settings:expr) => {
+                                    if let Ok(tensors) =
+                                        MatmulTensors::new(&c, lhs.clone(), rhs.clone(), <$routine as MatmulRoutine<_, _>>::ROWS_KIND)
+                                    {
+                                        let problem = tensors
+                                            .problem()
+                                            .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+                                        for settings in $settings {
+                                            let (blueprint, mut grid) =
+                                                match <$routine as Routine>::prepare(hw, &problem, &settings) {
+                                                    Ok(pair) => pair,
+                                                    Err(decline) if decline == crate::kernels::MATMUL_STORAGE_TILE_OVERHANGS => {
+                                                        declined_storage_tile += 1;
+                                                        continue;
+                                                    }
+                                                    Err(_) => continue,
+                                                };
+                                            grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+                                            grid.shared_memory = 0;
+                                            checked += 1;
+                                            if let Err(decline) = tensors.bind(&blueprint, &grid) {
+                                                if is_broken_storage_tile(&decline) {
+                                                    broken.push(format!(
+                                                        "{mname} {sname} {olabel} ({tile_k}x{tile_n} {:?}) m={m} n={n} k={k} {} {settings}: {decline}",
+                                                        order.words(),
+                                                        $rname
+                                                    ));
+                                                } else {
+                                                    *other_declines.entry(format!("{decline}")).or_default() += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
+                            }
+                            check_routine!(
+                                "cube-staged",
+                                CubeStagedMatmulRoutine,
+                                CubeStagedMatmulRoutine::packed_settings(hw)
+                                    .into_iter()
+                                    .chain(CubeStagedMatmulRoutine::packed_one_step_settings())
+                                    .chain(CubeStagedMatmulRoutine::block_scaled_settings(hw))
+                            );
+                            check_routine!(
+                                "cube-staged-filler",
+                                CubeStagedFillerMatmulRoutine,
+                                CubeStagedFillerMatmulRoutine::packed_settings(hw)
+                            );
+                            check_routine!(
+                                "cube-staged-tma-stored",
+                                CubeStagedTmaStoredMatmulRoutine,
+                                CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(hw)
+                            );
+                            check_routine!(
+                                "cube-shuffle",
+                                CubeShuffleMatmulRoutine,
+                                CubeShuffleMatmulRoutine::packed_settings(hw)
+                            );
+                            check_routine!(
+                                "plane-shuffle",
+                                PlaneShuffleMatmulRoutine,
+                                PlaneShuffleMatmulRoutine::packed_settings(hw)
+                            );
+                            check_routine!(
+                                "hypercube-last-arrival",
+                                HypercubeLastArrivalMatmulRoutine,
+                                HypercubeLastArrivalMatmulRoutine::packed_settings(hw)
+                                    .into_iter()
+                                    .chain(
+                                        HypercubeLastArrivalMatmulRoutine::block_scaled_settings(
+                                            hw
+                                        )
+                                    )
+                            );
+                            let _ = (
+                                CubeStagedWgmmaMatmulRoutine,
+                                core::marker::PhantomData::<Grid>,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "storage_tiled_binds: checked={checked}, declined_storage_tile={declined_storage_tile}, broken={}",
+            broken.len()
+        );
+        for (k, v) in other_declines.iter().take(10) {
+            eprintln!("  other ({v}x): {k}");
+        }
+        assert!(checked > 0, "expected at least one prepared tiled plan");
+        assert!(
+            declined_storage_tile > 0,
+            "expected at least one plan cleanly declined for overhanging storage tile"
+        );
+        let mut hist = std::collections::BTreeMap::<String, usize>::new();
+        for b in &broken {
+            let key: Vec<&str> = b.split_whitespace().take(6).collect();
+            let lvl = b
+                .split("level ")
+                .nth(1)
+                .and_then(|s| s.split(',').next())
+                .unwrap_or("?");
+            *hist
+                .entry(format!("{} level={lvl}", key.join(" ")))
+                .or_default() += 1;
+        }
+        let summary: Vec<String> = hist
+            .into_iter()
+            .map(|(k, v)| format!("{v:4}x {k}"))
+            .collect();
+        assert!(
+            broken.is_empty(),
+            "{} broken:\n{}",
+            broken.len(),
+            summary.join("\n")
+        );
+    }
+
+    /// On RDNA4, an NVFP4 `[64, 16]` `RowByRow` staggered weight at `n = 4224, k = 2304` (which is
+    /// not a multiple of 256-column cube boxes) cleanly declines overhanging `CubeStaged` and
+    /// `HypercubeLastArrival` plans with `MATMUL_STORAGE_TILE_OVERHANGS` instead of admitting them
+    /// and failing at bind time with `Decline::CheckedInsideStorageTile`; `n = 4096` (a multiple
+    /// of 256) suffers zero such declines and keeps binding cleanly.
+    #[test]
+    fn rdna4_overhanging_storage_tile_declines_cleanly() {
+        let c = client();
+        let hw = rdna4_with_bf16();
+        assert_overhanging_nvfp4_declines(&c, &hw, "rdna4-model", 64, 16);
+        let live = Hardware::from_client(&c);
+        let col_scheme = scheme(QuantValue::E2M1, K, 16, ScaleDtype::UE4M3);
+        if let Some(tile) = stored_tile(
+            &live,
+            MatmulOperand::Rhs,
+            StoredValues::Packed(col_scheme),
+            BF16,
+        ) {
+            let (tk, tn) = (tile.extent(K), tile.extent(N));
+            if 2304usize.is_multiple_of(tk)
+                && 4224usize.is_multiple_of(tn)
+                && 4096usize.is_multiple_of(tn)
+            {
+                assert_overhanging_nvfp4_declines(&c, &live, "live-device", tk, tn);
+            }
+        }
+    }
+
+    fn assert_overhanging_nvfp4_declines(
+        c: &cubecl::client::Client,
+        hw: &Hardware,
+        label: &str,
+        tile_k: usize,
+        tile_n: usize,
+    ) {
+        let load_words = hw.load_values(U32);
+        let col_scheme = scheme(QuantValue::E2M1, K, 16, ScaleDtype::UE4M3);
+        let row_scheme = tile_order::nvfp4_row_scheme();
+        let k = 2304usize;
+        let m = 64usize;
+        let run_shape = |n: usize| -> (usize, usize, usize, usize) {
+            let order =
+                tile_order_on(hw, &col_scheme, (tile_k, tile_n), (k, n)).expect("NVFP4 tile order");
+            let val_meta = order.kernel_values_read(k, (N, n), load_words);
+            let words_len = meta_span(&val_meta).max(n * k / row_scheme.num_quants());
+            let scale_len = order
+                .kernel_scales_read(k, (N, n), 1)
+                .map(|m| meta_span(&m))
+                .unwrap_or(0)
+                .max(n * (k / 16) / 4);
+            let rhs = StoredTensor::new(
+                zeros(c, &[words_len], U32),
+                zeros(c, &[scale_len], U32),
+                Some(zeros(c, &[1, 1], U32)),
+                row_scheme,
+                K,
+                Some(StoredTiles {
+                    order,
+                    across: N,
+                    words: load_words,
+                }),
+                [(N, n), (K, k)],
+            );
+            let lhs = StoredTensor::plain(zeros(c, &[m, k], BF16));
+            let tensors = MatmulTensors::new(c, lhs, rhs, MatmulRowsKind::Tiled)
+                .expect("admitted tiled matmul");
+            let problem = tensors
+                .problem()
+                .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+            let (mut staged_ok, mut staged_declined, mut hc_declined, mut broken_count) =
+                (0usize, 0usize, 0usize, 0usize);
+            for settings in CubeStagedMatmulRoutine::packed_settings(hw) {
+                match CubeStagedMatmulRoutine::prepare(hw, &problem, &settings) {
+                    Ok((bp, mut grid)) => {
+                        staged_ok += 1;
+                        grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+                        grid.shared_memory = 0;
+                        if let Err(d) = tensors.bind(&bp, &grid)
+                            && is_broken_storage_tile(&d)
+                        {
+                            broken_count += 1;
+                        }
+                    }
+                    Err(d) if d == crate::kernels::MATMUL_STORAGE_TILE_OVERHANGS => {
+                        staged_declined += 1;
+                    }
+                    Err(_) => {}
+                }
+            }
+            for settings in HypercubeLastArrivalMatmulRoutine::packed_settings(hw) {
+                match HypercubeLastArrivalMatmulRoutine::prepare(hw, &problem, &settings) {
+                    Ok((bp, mut grid)) => {
+                        grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+                        grid.shared_memory = 0;
+                        if let Err(d) = tensors.bind(&bp, &grid)
+                            && is_broken_storage_tile(&d)
+                        {
+                            broken_count += 1;
+                        }
+                    }
+                    Err(d) if d == crate::kernels::MATMUL_STORAGE_TILE_OVERHANGS => {
+                        hc_declined += 1;
+                    }
+                    Err(_) => {}
+                }
+            }
+            (staged_ok, staged_declined, hc_declined, broken_count)
+        };
+        let (ov_ok, ov_staged_dec, ov_hc_dec, ov_broken) = run_shape(4224);
+        eprintln!(
+            "{label} ({tile_k}x{tile_n}) n=4224: staged_ok={ov_ok} staged_dec={ov_staged_dec} hc_dec={ov_hc_dec} broken={ov_broken}"
+        );
+        assert!(
+            ov_ok > 0,
+            "{label}: non-overhanging candidates still serve n=4224"
+        );
+        if label == "rdna4-model" {
+            assert!(
+                ov_staged_dec > 0 && ov_hc_dec > 0,
+                "{label}: expected MATMUL_STORAGE_TILE_OVERHANGS declines on n=4224, got staged={ov_staged_dec} hc={ov_hc_dec}"
+            );
+        }
+        assert_eq!(
+            ov_broken, 0,
+            "{label}: no admitted n=4224 plan may fail at bind"
+        );
+
+        let (ex_ok, ex_staged_dec, ex_hc_dec, ex_broken) = run_shape(4096);
+        eprintln!(
+            "{label} ({tile_k}x{tile_n}) n=4096: staged_ok={ex_ok} staged_dec={ex_staged_dec} hc_dec={ex_hc_dec} broken={ex_broken}"
+        );
+        assert!(ex_ok > 0, "{label}: n=4096 is served");
+        assert_eq!(
+            (ex_staged_dec, ex_hc_dec),
+            (0, 0),
+            "{label}: non-overhanging n=4096 must not decline for storage-tile overhang"
+        );
+        assert_eq!(
+            ex_broken, 0,
+            "{label}: no admitted n=4096 plan may fail at bind"
+        );
     }
 }

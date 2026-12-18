@@ -980,9 +980,15 @@ impl CubeStagedMatmulPlan {
     /// As [`CubeStagedMatmulMicrokernel::tiling_in`].
     fn tiling_in(&self, roles: usize) -> Levels {
         let walked = self.walked();
-        let tiling = match self.depth {
-            CubeStagedDepth::Steps => self.plane.statement().tiling,
-            CubeStagedDepth::ScaleBlocks(blocks) => self.plane.tiling_over((KB, blocks.get())),
+        let tiling = match (self.depth, roles > 1) {
+            (CubeStagedDepth::Steps, false) => self.plane.statement().tiling,
+            (CubeStagedDepth::ScaleBlocks(blocks), false) => {
+                self.plane.tiling_over((KB, blocks.get()))
+            }
+            (CubeStagedDepth::Steps, true) => self.plane.tiling_in_cells(&[]),
+            (CubeStagedDepth::ScaleBlocks(blocks), true) => {
+                self.plane.tiling_in_cells(&[(KB, blocks.get())])
+            }
         };
         let mut planes = self.planes.counts_in(roles, self.plane.dimensions());
         if self.planes_along_k.get() > 1 {

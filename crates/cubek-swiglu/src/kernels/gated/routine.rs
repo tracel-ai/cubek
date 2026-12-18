@@ -537,6 +537,35 @@ mod tests {
         }
     }
 
+    /// On a non-TMA device offering matrix instructions (RDNA4), the routine lists settings and
+    /// prepares a float-by-packed gated product laid in pairs using unit fill.
+    #[test]
+    fn rdna4_lists_and_prepares_paired_packed_gated_product() {
+        let hw = devices::rdna4();
+        let settings = CubeStagedGatedProductRoutine::settings(&hw);
+        assert!(!settings.is_empty(), "RDNA4 should list gated settings");
+
+        let problem = gated_problem_with_lhs(&hw, 256, 128, GatedSink::Swiglu, false);
+        let mut prepared = 0usize;
+        for setting in &settings {
+            match CubeStagedGatedProductRoutine::prepare(&hw, &problem, setting) {
+                Ok((bp, _)) => {
+                    assert_eq!(
+                        bp.product.blueprint().microkernel.fill().engine,
+                        cubecl::tile::launch::CopyEngine::Units
+                    );
+                    prepared += 1;
+                }
+                Err(decline) if !decline.is_broken() => {}
+                Err(decline) => panic!("{setting} is broken on RDNA4: {decline:?}"),
+            }
+        }
+        assert!(
+            prepared > 0,
+            "at least one non-TMA setting should prepare F16 x NVFP4 on RDNA4"
+        );
+    }
+
     fn gated_problem(hw: &Hardware, sink: GatedSink) -> GatedProductProblem {
         gated_problem_with_cols(hw, 37, 96, sink)
     }
@@ -546,6 +575,16 @@ mod tests {
         rows: usize,
         n_half: usize,
         sink: GatedSink,
+    ) -> GatedProductProblem {
+        gated_problem_with_lhs(hw, rows, n_half, sink, true)
+    }
+
+    fn gated_problem_with_lhs(
+        hw: &Hardware,
+        rows: usize,
+        n_half: usize,
+        sink: GatedSink,
+        packed_lhs: bool,
     ) -> GatedProductProblem {
         use cubecl::tile::Dimension;
         use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
@@ -577,7 +616,7 @@ mod tests {
         });
         let product = MatmulRoutineProblem {
             stored_tiles: MatmulOperands {
-                lhs: tile,
+                lhs: tile.filter(|_| packed_lhs),
                 rhs: tile,
                 out: None,
             },
@@ -587,7 +626,8 @@ mod tests {
                 512,
                 f16,
                 MatmulOperands {
-                    lhs: Some(packing(tile_order::nvfp4_row_scheme(), [M, K], order, M)),
+                    lhs: packed_lhs
+                        .then(|| packing(tile_order::nvfp4_row_scheme(), [M, K], order, M)),
                     rhs: Some(packing(
                         tile_order::nvfp4_scheme(),
                         [K, N],

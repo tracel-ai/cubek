@@ -30,6 +30,7 @@ impl HypercubeStagedAttentionMicrokernelSettings {
             heads: NonZeroUsize::MIN,
             planes_along_queries: NonZeroUsize::MIN,
             planes_along_keys: NonZeroUsize::MIN,
+            planes_along_values: NonZeroUsize::MIN,
             pipelining: Pipelining::SINGLE,
             layout: StageLayout::Strided,
         },

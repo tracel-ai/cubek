@@ -470,6 +470,14 @@ impl PlaneShuffleMatmulRoutine {
         };
         let blueprint = MatmulBlueprint::packed(hw, problem, packing, microkernel, partitioning);
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
+        let blocks = view.blocks();
+        blueprint.partitioning.check_storage_tiles(
+            problem,
+            blocks.as_ref(),
+            blueprint.widths,
+            blueprint.block_scales,
+            &grid.launch.cube_count,
+        )?;
         Ok((blueprint, grid))
     }
 }

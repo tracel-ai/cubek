@@ -229,7 +229,7 @@ fn open_fragment_planes<EA: Float, EV: Float>(
         key,
         value,
         plane,
-        microkernel.layout.counts().to_vec(),
+        microkernel.layout.active_counts(),
         microkernel.pipelining.fragments,
     )
 }
