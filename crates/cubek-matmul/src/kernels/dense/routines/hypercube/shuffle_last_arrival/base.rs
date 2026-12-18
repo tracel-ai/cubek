@@ -150,10 +150,11 @@ impl HypercubeShuffleLastArrivalMatmulRoutine {
         max
     }
 
-    /// Packed few-rows Stream-K settings worth racing on `hw`: compact `32` tensor-core fragment
-    /// configurations covering `M = 1..=32`, `box_n ∈ {16, 32}`, `planes_along_k ∈ {2, 4, 8}`,
-    /// `cubes_per_worker ∈ {1, 2, 3}`, and both `Rows::M` and `Rows::N`. Empty on devices lacking
-    /// cross-cube last-arrival support or single-decode manual MMA.
+    /// Packed few-rows Stream-K settings worth racing on `hw`: compact `48` tensor-core fragment
+    /// configurations covering `M = 1..=32`, `box_n ∈ {16, 32}`, `depth ∈ {4, 8}`,
+    /// `planes_along_k ∈ {2, 4, 8}`, `cubes_per_worker ∈ {1, 2, 3}`, and both `Rows::M` and
+    /// `Rows::N`. Empty on devices lacking cross-cube last-arrival support or single-decode manual
+    /// MMA.
     pub fn packed_settings(hw: &Hardware) -> Vec<HypercubeShuffleLastArrivalMatmulRoutineSettings> {
         if !Self::runs_on(hw)
             || PlaneFragmentMatmulMicrokernel::decoding_on(hw)
@@ -164,20 +165,28 @@ impl HypercubeShuffleLastArrivalMatmulRoutine {
         use PlaneFragmentRowsAlong as Rows;
         type Spec = (usize, usize, usize, usize, Rows, &'static [usize]);
         let specs: &[Spec] = &[
-            // Rows::M, M = 1..=16 (box_n = 16 and box_n = 32).
+            // Rows::M, M = 1..=16 (box_n = 16 and box_n = 32, full & half K-window).
             (1, 2, 8, 2, Rows::M, &[1, 2, 3]),
             (1, 2, 8, 4, Rows::M, &[1, 2]),
             (1, 2, 8, 8, Rows::M, &[1, 2]),
+            (1, 2, 4, 4, Rows::M, &[1, 2]),
+            (1, 2, 4, 8, Rows::M, &[1, 2]),
             (1, 4, 8, 2, Rows::M, &[1, 2, 3]),
             (1, 4, 8, 4, Rows::M, &[1, 2]),
             (1, 4, 8, 8, Rows::M, &[1, 2]),
-            // Rows::M, M = 17..=32 (box_n = 16 and box_n = 32).
+            (1, 4, 4, 4, Rows::M, &[1, 2]),
+            (1, 4, 4, 8, Rows::M, &[1, 2]),
+            // Rows::M, M = 17..=32 (box_n = 16 and box_n = 32, full & half K-window).
             (2, 2, 8, 2, Rows::M, &[1, 2, 3]),
             (2, 2, 8, 4, Rows::M, &[1, 2]),
             (2, 2, 8, 8, Rows::M, &[1, 2]),
+            (2, 2, 4, 4, Rows::M, &[1, 2]),
+            (2, 2, 4, 8, Rows::M, &[1, 2]),
             (2, 4, 8, 2, Rows::M, &[1, 2]),
             (2, 4, 8, 4, Rows::M, &[1, 2]),
             (2, 4, 8, 8, Rows::M, &[1, 2]),
+            (2, 4, 4, 4, Rows::M, &[1, 2]),
+            (2, 4, 4, 8, Rows::M, &[1, 2]),
             // Rows::N, M = 1..=8 / 9..=16 / 17..=32 (box_n = 16).
             (1, 1, 8, 2, Rows::N, &[1, 2]),
             (2, 1, 8, 2, Rows::N, &[1, 2]),
@@ -416,15 +425,20 @@ impl Routine for HypercubeShuffleLastArrivalMatmulRoutine {
         let line = boxes * k_steps;
         let cubes = grid.cubes().expect("a static grid").max(1);
         let run_steps = line.div_ceil(cubes);
-        let run_k = run_steps * step_k;
+        let avg_k = (boxes * k).div_ceil(cubes);
+        let totals = problem.operand_bytes();
 
-        let lhs_bytes = rows * problem.inputs.lhs.bytes(run_k as usize) as u64;
-        let lhs_run = problem.inputs.lhs.bytes(k.min(run_k) as usize);
-        let rhs_bytes = packing.bytes(run_k as usize * box_columns as usize) as u64;
+        let lhs_bytes = rows * problem.inputs.lhs.bytes(avg_k as usize) as u64;
+        let lhs_run = problem.inputs.lhs.bytes(k.min(avg_k) as usize);
+        // Every `(box, k_step)` of `rhs` is read once across the launch (never re-read across
+        // cubes); floor-dividing `totals.rhs` keeps `cubes * rhs_bytes <= totals.rhs` so cache
+        // working-set predictors classify `rhs` as streamed-once even when `cubes` does not divide
+        // `line`.
+        let rhs_bytes = totals.rhs / cubes;
+        let rhs_run = packing.bytes(k.min(avg_k) as usize);
         let out_size = item.elements.out.size() as u64;
-        let out_columns = (problem.n as u64).div_ceil(cubes);
+        let out_bytes = totals.out / cubes;
         let sum_size = item.sum.size() as u64;
-        let carry_bytes = (blueprint.partitioning.cells() as u64) * sum_size;
         let output: Vec<Dimension> = item
             .blocks
             .expect("prepared packed launch has blocks")
@@ -435,12 +449,13 @@ impl Routine for HypercubeShuffleLastArrivalMatmulRoutine {
         let partials_bytes =
             Self::required_workspace_bytes(problem, &output, &blueprint.partitioning)
                 .partials_bytes;
-        let totals = problem.operand_bytes();
+        let carry_bytes =
+            (partials_bytes / cubes).min((blueprint.partitioning.cells() as u64) * sum_size);
 
         estimate.staging = Some(CubeStaging {
             shared_reads: 0,
             shared_writes: 0,
-            operations: 2.0 * (rows * box_columns * run_k) as f64,
+            operations: 2.0 * (rows * box_columns * avg_k) as f64,
             reads: vec![
                 GlobalStream {
                     bytes: lhs_bytes,
@@ -449,7 +464,7 @@ impl Routine for HypercubeShuffleLastArrivalMatmulRoutine {
                 },
                 GlobalStream {
                     bytes: rhs_bytes,
-                    run_bytes: (rhs_bytes / box_columns.max(1)) as usize,
+                    run_bytes: rhs_run,
                     operand_bytes: Some(totals.rhs),
                 },
                 GlobalStream {
@@ -460,7 +475,7 @@ impl Routine for HypercubeShuffleLastArrivalMatmulRoutine {
             ],
             writes: vec![
                 GlobalStream {
-                    bytes: rows * out_columns * out_size,
+                    bytes: out_bytes,
                     run_bytes: (box_columns * out_size) as usize,
                     operand_bytes: Some(totals.out),
                 },
@@ -744,7 +759,31 @@ mod tests {
     fn packed_settings_count_and_workspace_sizing() {
         let hw = rtx_pro_6000_decoding();
         let settings = HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(&hw);
-        assert_eq!(settings.len(), 32);
+        assert_eq!(settings.len(), 48);
+
+        // On non-dividing grids (`boxes = 192`, `workers = 188`), streamed-once `rhs` and carry
+        // reads never exceed their `operand_bytes` across the launch (preventing false re-read
+        // classification in cache working-set predictors).
+        let qkv = nvfp4_problem(32, 6144, 5120, BF16);
+        let qkv_setting = HypercubeShuffleLastArrivalMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                2,
+                4,
+                4,
+                4,
+                PlaneFragmentRowsAlong::M,
+            ),
+            cubes_per_worker: NonZeroUsize::new(1).unwrap(),
+        };
+        let (bp, grid) = HypercubeShuffleLastArrivalMatmulRoutine::prepare(&hw, &qkv, &qkv_setting)
+            .expect("2x4x4 Stream-K prepares on 32x6144x5120");
+        let mut est = KernelEstimate::from(&grid);
+        HypercubeShuffleLastArrivalMatmulRoutine::estimate(&qkv, &bp, &grid, &mut est);
+        let cubes = grid.cubes().expect("static grid");
+        let reads = &est.staging.as_ref().expect("staging").reads;
+        assert!(cubes * reads[0].bytes > reads[0].operand_bytes.unwrap());
+        assert!(cubes * reads[1].bytes <= reads[1].operand_bytes.unwrap());
+        assert!(cubes * reads[2].bytes <= reads[2].operand_bytes.unwrap());
 
         let problem = nvfp4_problem(16, 5120, 5120, BF16);
         let max_bytes =

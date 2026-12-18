@@ -17,9 +17,9 @@ use cubek_matmul::kernels::{
     CubeShuffleRegionMatmulRoutineSettings, CubeStagedMatmulRoutine,
     CubeStagedTmaStoredMatmulRoutine, CubeStagedTmaStoredMatmulRoutineSettings, MatmulRoutine,
 };
+use cubek_matmul::tiled::storage;
 use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
-use cubek_matmul::tiled::storage;
 use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::Operand;

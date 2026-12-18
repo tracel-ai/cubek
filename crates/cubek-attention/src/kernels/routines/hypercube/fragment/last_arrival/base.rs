@@ -68,13 +68,13 @@ impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
 
     /// Decode-targeted plane-fragment settings
     /// ([`HypercubeStagedAttentionMicrokernelSettings::last_arrival_listed`]) crossed with eight,
-    /// four, two, three, six, twelve, sixteen, twenty-four, and thirty-two cubes a box, lead
-    /// first. Empty where the device cannot merge across cubes within one launch.
+    /// four, two, three, six, seven, ten, twelve, sixteen, twenty-four, and thirty-two cubes a
+    /// box, lead first. Empty where the device cannot merge across cubes within one launch.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         if HypercubeMerge::LastArrival.admits(hw).is_err() {
             return Vec::new();
         }
-        [8, 4, 2, 3, 6, 12, 16, 24, 32]
+        [8, 4, 2, 3, 6, 7, 10, 12, 16, 24, 32]
             .into_iter()
             .flat_map(|cubes| {
                 HypercubeStagedAttentionMicrokernelSettings::DEFAULT
@@ -324,7 +324,7 @@ mod tests {
     fn settings_cover_multiwarp_decode_and_decline_without_device_memory_scope() {
         let hw = offering_fp8();
         let listed = HypercubeLastArrivalFragmentAttentionRoutine::settings(&hw);
-        assert_eq!(listed.len(), 17 * 9);
+        assert_eq!(listed.len(), 21 * 11);
         assert_eq!(
             listed[0],
             HypercubeLastArrivalFragmentAttentionRoutineSettings::DEFAULT

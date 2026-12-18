@@ -374,6 +374,14 @@ impl CubeShuffleMatmulMicrokernelSettings {
             (2, 4, full_window, 4, Rows::M),
             (1, 4, full_window, 2, Rows::M),
             (2, 4, full_window, 2, Rows::M),
+            // Low-K-plane and half-window grids for high-occupancy dual-role / wide-N projections.
+            (1, 2, full_window, 2, Rows::M),
+            (1, 2, half_window, 2, Rows::M),
+            (1, 4, half_window, 2, Rows::M),
+            (2, 2, full_window, 2, Rows::M),
+            (2, 2, half_window, 2, Rows::M),
+            (2, 4, half_window, 4, Rows::M),
+            (2, 4, half_window, 2, Rows::M),
             // Wide Rows::N (along_n = 2 -> 32 columns per cube) at M = 9..=32 with low K-plane
             // counts for reduced LHS rereads and smaller SmemSlots footprints.
             (2, 2, full_window, 4, Rows::N),

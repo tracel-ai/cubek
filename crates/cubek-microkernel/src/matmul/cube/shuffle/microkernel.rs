@@ -302,8 +302,8 @@ fn meet_dual_roles_in_slots<EA: Numeric, D: ServedDestination>(
     let b_1 = b.at(&role_1);
     let (b_1, b_1_scale) = b_1.factor();
 
-    let accumulator = staged_0
-        .smem_slots_accumulation_reused::<EA>(microkernel.planes_along_k.get(), reused);
+    let accumulator =
+        staged_0.smem_slots_accumulation_reused::<EA>(microkernel.planes_along_k.get(), reused);
     let staged_0_ref = staged_0.clone();
     let staged_1_ref = staged_1.clone();
     let mut sum_0 = open_sum::<EA>(

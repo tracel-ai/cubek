@@ -527,9 +527,7 @@ mod tests {
             &atomic_grid,
             &mut atomic_single,
         );
-        let atomic_single_staging = atomic_single
-            .staging
-            .expect("atomic single-role estimate");
+        let atomic_single_staging = atomic_single.staging.expect("atomic single-role estimate");
         assert_eq!(
             atomic_staging.operations,
             atomic_single_staging.operations * 2.0
@@ -618,9 +616,8 @@ mod tests {
         ] {
             let lhs = StoredTensor::plain(zeros(&[rows, k], F16));
             let half = zeros(&[rows, n_half], F16);
-            let tensors =
-                MatmulTensors::for_region(&c, lhs, rhs.clone(), ColumnRoles::Pairs, half)
-                    .expect("paired region tensors");
+            let tensors = MatmulTensors::for_region(&c, lhs, rhs.clone(), ColumnRoles::Pairs, half)
+                .expect("paired region tensors");
             let problem = CubeShuffleRegionProblem {
                 product: tensors.problem(),
                 spec: MatmulRegionSpec {

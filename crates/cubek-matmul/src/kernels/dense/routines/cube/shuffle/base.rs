@@ -288,8 +288,13 @@ impl CubeShuffleMatmulRoutine {
         let groups = columns.div_ceil(microkernel.columns() as u64);
         let size = |operand: MatmulOperand| item.elements.get(operand).size() as u64;
         let lhs_row_bytes = problem.inputs.lhs.bytes(k as usize) as u64;
-        let rhs = packing.bytes(k as usize * columns as usize) as u64;
         let totals = problem.operand_bytes();
+        // Every column of `rhs` and `out` is owned by one cube across the launch; floor-dividing
+        // `totals` keeps `cubes * bytes <= distinct` on capped worker grids where `cubes` does not
+        // divide `N`, preventing false re-read classification in cache working-set predictors.
+        let rhs = totals.rhs / cubes;
+        let rhs_run = packing.bytes(k as usize);
+        let out = totals.out / cubes;
         estimate.staging = Some(CubeStaging {
             shared_reads: 0,
             shared_writes: 0,
@@ -302,12 +307,12 @@ impl CubeShuffleMatmulRoutine {
                 },
                 GlobalStream {
                     bytes: rhs,
-                    run_bytes: (rhs / columns.max(1)) as usize,
+                    run_bytes: rhs_run,
                     operand_bytes: Some(totals.rhs),
                 },
             ],
             writes: vec![GlobalStream {
-                bytes: rows * columns * size(MatmulOperand::Out),
+                bytes: out,
                 run_bytes: (box_columns * size(MatmulOperand::Out)) as usize,
                 operand_bytes: Some(totals.out),
             }],

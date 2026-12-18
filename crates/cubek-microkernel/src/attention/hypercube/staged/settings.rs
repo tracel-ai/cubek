@@ -96,8 +96,12 @@ impl HypercubeStagedAttentionMicrokernelSettings {
             (4, 4, 1, Pipelining::DOUBLE),
             (4, 4, 2, Pipelining::SINGLE),
             (4, 4, 2, Pipelining::DOUBLE),
+            (4, 8, 1, Pipelining::SINGLE),
+            (4, 8, 1, Pipelining::DOUBLE),
             (4, 1, 1, Pipelining::DOUBLE),
             (4, 1, 2, Pipelining::DOUBLE),
+            (4, 1, 4, Pipelining::SINGLE),
+            (4, 1, 4, Pipelining::DOUBLE),
         ]
         .map(|(seq_kv, heads, planes_along_values, pipelining)| Self {
             cube: CubeStagedAttentionMicrokernelSettings {
@@ -504,13 +508,13 @@ mod tests {
     }
 
     /// On manual-MMA hardware, `last_arrival_listed` lists the lead followed by all ten `(1, 8)`
-    /// and six `(1, 4)` register-held-query swizzled settings without duplicates, and deduplicates
+    /// and ten `(1, 4)` register-held-query swizzled settings without duplicates, and deduplicates
     /// when `lead` matches one of those entries.
     #[test]
     fn last_arrival_listed_includes_one_by_eight_and_one_by_four_decode_settings_on_manual_mma() {
         let hw = manual_mma_hardware();
         let listed = HypercubeStagedAttentionMicrokernelSettings::DEFAULT.last_arrival_listed(&hw);
-        assert_eq!(listed.len(), 17);
+        assert_eq!(listed.len(), 21);
         assert_eq!(
             listed[0],
             HypercubeStagedAttentionMicrokernelSettings::DEFAULT
@@ -550,13 +554,17 @@ mod tests {
                 (4, 4, 1, Pipelining::DOUBLE),
                 (4, 4, 2, Pipelining::SINGLE),
                 (4, 4, 2, Pipelining::DOUBLE),
+                (4, 8, 1, Pipelining::SINGLE),
+                (4, 8, 1, Pipelining::DOUBLE),
                 (4, 1, 1, Pipelining::DOUBLE),
                 (4, 1, 2, Pipelining::DOUBLE),
+                (4, 1, 4, Pipelining::SINGLE),
+                (4, 1, 4, Pipelining::DOUBLE),
             ]
         );
 
         let deduped = listed[11].last_arrival_listed(&hw);
-        assert_eq!(deduped.len(), 16);
+        assert_eq!(deduped.len(), 20);
         assert_eq!(deduped[0], listed[11]);
     }
 
