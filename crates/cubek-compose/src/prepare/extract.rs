@@ -3,7 +3,7 @@
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::space::{CubeOrder, UnitCube};
+use cubecl::tile::space::CubeOrder;
 use cubecl::tile::{Dimension, Partitioning};
 use cubek_std::Hardware;
 use cubek_std::operand::{OperandBindingSpec, OperandSpec, TensorId};
@@ -98,20 +98,6 @@ impl<'a> StageExtractor<'a> {
         Partitioning::new(
             partitioning.space().clone().with_dynamic(dynamic),
             partitioning.levels().to_vec(),
-        )
-    }
-
-    /// Splits `target_units` into `(plane_width, unit_cube)` bounded by `hw`'s dispatch plane size.
-    pub fn unit_cube(hw: &Hardware, target_units: u32) -> (u32, UnitCube) {
-        let dispatch_plane = hw.dispatch_plane_size().max(1);
-        let plane_width = target_units.min(dispatch_plane).max(1);
-        let plane_count = (target_units / plane_width).max(1) as usize;
-        (
-            plane_width,
-            UnitCube {
-                plane_unit_count: plane_width as usize,
-                plane_count,
-            },
         )
     }
 }

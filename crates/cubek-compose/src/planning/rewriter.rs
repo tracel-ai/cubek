@@ -147,11 +147,6 @@ fn rewrite_problem_aux_tensors(
     replacements: &IdMap<TensorId>,
 ) -> ElementaryProblem {
     match problem {
-        ElementaryProblem::Map(MapOp::Rotary { device_pos_input }) => {
-            ElementaryProblem::Map(MapOp::Rotary {
-                device_pos_input: device_pos_input.map(|id| resolve_tensor(id, replacements)),
-            })
-        }
         ElementaryProblem::Map(MapOp::AttentionMask {
             causal,
             window_input,
@@ -208,10 +203,7 @@ fn prune_unused_operands(mut composition: ProblemCompositionParts) -> ProblemCom
 
 fn collect_aux_tensors(problem: &ElementaryProblem, used: &mut IdSet) {
     match problem {
-        ElementaryProblem::Map(MapOp::Rotary {
-            device_pos_input: Some(id),
-        })
-        | ElementaryProblem::Map(MapOp::AttentionMask {
+        ElementaryProblem::Map(MapOp::AttentionMask {
             window_input: Some(id),
             ..
         })

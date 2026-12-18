@@ -102,7 +102,7 @@ mod tests {
     use crate::blueprint::CompositionBlueprint;
     use crate::launch::operands::KernelOperandsLaunch;
     use crate::launch::sink_binding::SinkBinding;
-    use crate::planning::{MicrokernelComposition, MicrokernelNode};
+    use crate::planning::{MapMicrokernel, MicrokernelComposition, MicrokernelNode};
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::space::CubeOrder;
     use cubecl::tile::{Dimension, Geometry, Launcher, Levels, Partitioning, Space, StageStorage};
@@ -182,7 +182,7 @@ mod tests {
             partitioning,
             composition: MicrokernelComposition {
                 scope: Scope::Cube,
-                steps: vec![MicrokernelNode::Load],
+                steps: vec![MicrokernelNode::Map(MapMicrokernel::UnitConvertQuery)],
                 tile_slot_count: 1,
                 max_unroll_count: 1,
             },

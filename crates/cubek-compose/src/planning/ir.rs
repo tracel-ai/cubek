@@ -76,8 +76,6 @@ pub enum ContractMicrokernel {
     reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
 )]
 pub enum ReduceMicrokernel {
-    /// Unbound placeholder reduction step.
-    Unbound,
     /// Unit-scope direct reduction where each unit reduces its assigned rows alone.
     UnitDirect(UnitDirectReduceMicrokernel),
     /// Plane-scope shuffle reduction combining lanes across a plane.
@@ -116,8 +114,6 @@ pub enum ReduceMicrokernel {
     reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
 )]
 pub enum MapMicrokernel {
-    /// Unbound placeholder pointwise step.
-    Unbound,
     /// Unit-scope zero fill over each unit's assigned cells.
     UnitZero(UnitDirectZeroMicrokernel),
     /// Cube-scope generic pointwise map over row-wise runs.
@@ -302,34 +298,16 @@ pub enum AttentionBackwardMicrokernel {
     reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
 )]
 pub enum MicrokernelNode {
-    /// Loads a tile from an input operand.
-    Load,
-    /// Stores a tile to an output operand.
-    Store,
     /// Applies a pointwise map microkernel.
     Map(MapMicrokernel),
     /// Runs a resolved reduction microkernel.
     Reduce(ReduceMicrokernel),
     /// Runs a resolved contraction microkernel.
     Contract(ContractMicrokernel),
-    /// Runs one fused online-softmax attention step.
-    OnlineSoftmaxStep,
     /// Runs a resolved forward attention or split-keys merge microkernel.
     Attention(AttentionMicrokernel),
     /// Runs a resolved attention backward-pass microkernel.
     AttentionBackward(AttentionBackwardMicrokernel),
-    /// Runs a prefix-scan microkernel.
-    Scan,
-    /// Runs a scatter microkernel.
-    Scatter,
-    /// Hands a computed region across scopes or to a sink boundary.
-    RegionHandoff,
-    /// Coordinates cross-cube arrival before merging partial results.
-    ArrivalGate,
-    /// Encodes output rows (for example, packed quantized rows).
-    EncodeRows,
-    /// Runs a domain-transform FFT microkernel.
-    Fft,
 }
 
 /// Compile-time sequence of [`MicrokernelNode`]s executed at one [`Scope`].

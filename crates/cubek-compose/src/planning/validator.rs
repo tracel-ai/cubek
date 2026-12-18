@@ -219,10 +219,7 @@ fn check_problem_dims(problem: &ElementaryProblem, space: &Space) -> Result<(), 
 
 fn check_problem_aux_tensors(problem: &ElementaryProblem, declared: &IdSet) -> Result<(), Decline> {
     match problem {
-        ElementaryProblem::Map(MapOp::Rotary {
-            device_pos_input: Some(tensor),
-        })
-        | ElementaryProblem::Map(MapOp::AttentionMask {
+        ElementaryProblem::Map(MapOp::AttentionMask {
             window_input: Some(tensor),
             ..
         })

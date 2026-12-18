@@ -12,8 +12,8 @@ use crate::kernels::{
 use cubecl::tile::launch::{Decline, DestinationLaunch, SinkLaunch, Unbound};
 use cubecl::tile::space::ComputeScope;
 use cubek_compose::{
-    CompositionBlueprint, ContractMicrokernel, ExecutionPlan, HypercubeExchange,
-    KernelOperandsLaunch, MicrokernelNode, PartitioningArg, PreparedSink, SinkBinding,
+    CompositionBlueprint, ContractMicrokernel, HypercubeExchange, KernelOperandsLaunch,
+    MicrokernelNode, PartitioningArg, PreparedSink, SinkBinding,
 };
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel};
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
@@ -213,7 +213,6 @@ where
     R: MatmulRoutine<UnitRegistersMatmulMicrokernel, (), Extras = ()>,
 {
     let problem = tensors.problem();
-    let _plan = ExecutionPlan::plan_composable(hw, &problem)?;
     let (bp, grid) = R::prepare(hw, &problem, settings)?;
     let binding = tensors.bind(&bp, &grid)?;
     let elements = tensors.work_item().kernel_elements();
@@ -257,7 +256,6 @@ fn prepare_composed_plane_sink(
     settings: &PlaneShuffleMatmulRoutineSettings,
 ) -> Result<PreparedSink, Decline> {
     let problem = tensors.problem();
-    let _plan = ExecutionPlan::plan_composable(hw, &problem)?;
     let (bp, grid) = PlaneShuffleMatmulRoutine::prepare(hw, &problem, settings)?;
     let binding = tensors.bind(&bp, &grid)?;
     let item = tensors.work_item();
@@ -299,7 +297,6 @@ fn prepare_composed_cube_shuffle_sink(
     settings: &CubeShuffleMatmulRoutineSettings,
 ) -> Result<PreparedSink, Decline> {
     let problem = tensors.problem();
-    let _plan = ExecutionPlan::plan_composable(hw, &problem)?;
     let (bp, grid) = CubeShuffleMatmulRoutine::prepare(hw, &problem, settings)?;
     let binding = tensors.bind(&bp, &grid)?;
     let item = tensors.work_item();
@@ -339,7 +336,6 @@ where
         >,
 {
     let problem = tensors.problem();
-    let _plan = ExecutionPlan::plan_composable(hw, &problem)?;
     let (bp, grid) = R::prepare(hw, &problem, settings)?;
     let binding = tensors.bind(&bp, &grid)?;
     let tma = R::bind_extras(&tensors, &binding.launcher, &bp)?;
@@ -378,7 +374,6 @@ fn prepare_composed_hypercube_sink(
     settings: &HypercubeLastArrivalMatmulRoutineSettings,
 ) -> Result<PreparedSink, Decline> {
     let problem = tensors.problem();
-    let _plan = ExecutionPlan::plan_composable(hw, &problem)?;
     let (bp, grid) = HypercubeLastArrivalMatmulRoutine::prepare(hw, &problem, settings)?;
     let binding = tensors.bind(&bp, &grid)?;
     let extras = HypercubeLastArrivalMatmulRoutine::bind_extras(&tensors, &binding.launcher, &bp)?;

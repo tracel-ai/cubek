@@ -72,11 +72,7 @@ mod tests {
         let p2 = Partitioning::new(Space::new(&[(M, 64)]).with_dynamic(&[M]), levels);
         let comp = MicrokernelComposition {
             scope: Scope::Unit,
-            steps: vec![
-                MicrokernelNode::Load,
-                MicrokernelNode::Map(MapMicrokernel::Unbound),
-                MicrokernelNode::Store,
-            ],
+            steps: vec![MicrokernelNode::Map(MapMicrokernel::UnitConvertQuery)],
             tile_slot_count: 1,
             max_unroll_count: 4,
         };
