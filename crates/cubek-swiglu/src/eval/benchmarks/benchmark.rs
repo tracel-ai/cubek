@@ -105,7 +105,7 @@ enum SwigluInputs {
     },
     Gated {
         call: Box<GatedProductCall>,
-        blueprint: <CubeStagedGatedProductRoutine as Routine>::Blueprint,
+        blueprint: Box<<CubeStagedGatedProductRoutine as Routine>::Blueprint>,
         grid: Grid,
     },
 }
@@ -264,7 +264,7 @@ fn prepare_gated_call(
         .map_err(|e| format!("{e}"))?;
     Ok(SwigluInputs::Gated {
         call,
-        blueprint,
+        blueprint: Box::new(blueprint),
         grid,
     })
 }
@@ -359,7 +359,7 @@ impl Benchmark for SwigluBench {
                 blueprint,
                 grid,
             } => CubeStagedGatedProductRoutine
-                .launch(&call, blueprint, grid)
+                .launch(&call, *blueprint, grid)
                 .map_err(|e| format!("{e}")),
         }
     }
