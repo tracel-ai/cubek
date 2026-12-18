@@ -388,14 +388,19 @@ impl PackedSlabsSpec {
     /// quantizer rounds nothing and the host's values are the dequantized ones.
     fn exact_values(&self, scheme: &QuantScheme) -> Vec<f32> {
         let block = block_of(scheme);
-        let peak = scheme.value.range().1;
+        let (range_min, peak) = scheme.value.range();
+        let anchor = if range_min.abs() > peak {
+            range_min
+        } else {
+            peak
+        };
         let codes: Vec<f32> = match scheme.value {
             QuantValue::E2M1 => vec![0., 0.5, 1., 1.5, 2., 3., 4., 6.],
             QuantValue::E4M3 => e4m3_codes(),
             QuantValue::E5M2 => e5m2_codes(),
             _ => (0..=peak as usize).map(|code| code as f32).collect(),
         };
-        let headroom = peak.log2().ceil() as i32 + 2;
+        let headroom = anchor.abs().log2().ceil() as i32 + 2;
         (0..self.slabs * self.rows * self.k)
             .map(|i| {
                 let (block_at, within) = (i / block, i % block);
@@ -407,7 +412,7 @@ impl PackedSlabsSpec {
                 let scale = mantissa * 2f32.powi(-headroom - ((h / 4) % 3) as i32);
                 let pick = hashed(i, self.seed) % (2 * codes.len());
                 let code = match within {
-                    0 => peak,
+                    0 => anchor,
                     _ if pick < codes.len() => codes[pick],
                     _ => -codes[pick - codes.len()],
                 };

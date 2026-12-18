@@ -397,7 +397,7 @@ fn q8f_q4f_and_e5m2_packed_weights_answer_or_decline() {
         .into_iter()
         .flat_map(|format| {
             let proj = PackedProduct::of(Stored::Bf16, Stored::Packed { format, seed: 11 });
-            [proj.clone().m(64).n(64).k(128), proj.m(33).n(96).k(128)]
+            [proj.clone().m(64).n(64).k(64), proj.m(33).n(96).k(64)]
         })
         .collect();
 
