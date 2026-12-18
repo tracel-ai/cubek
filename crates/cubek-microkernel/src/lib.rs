@@ -38,16 +38,14 @@
 //!   `ReduceCarrierFamily` (`ValuesReduceCarrierFamily`, `IndexedReduceCarrierFamily`,
 //!   `TopKReduceCarrierFamily`, `TopValuesReduceCarrierFamily`).
 //! - `zero`: `UnitDirectZeroMicrokernel`.
-//! - `rms_norm`: `PlaneRmsNormMicrokernel`, `CubeRmsNormMicrokernel`, and
-//!   `CubeGroupsRmsNormMicrokernel`.
-//! - `swiglu`: `CubeSwigluMicrokernel`, `CubeRegionSwigluMicrokernel`, and
+//! - `rms_norm`: `CubeGroupsRmsNormMicrokernel`.
+//! - `swiglu`: `CubeRegionSwigluMicrokernel` and
 //!   `CubeRegionNvfp4SwigluMicrokernel` (quantizing to `Nvfp4Packing`).
 //! - `map`: `CubeMapMicrokernel`.
 //! - `row_reduce`: `PlaneRowReduceMicrokernel`, `CubeRowReduceMicrokernel`, and
 //!   `CubeGroupsRowReduceMicrokernel`.
 //! - `row_store`: `CubeStore` and `OwnerLines`.
 //! - `interpolate`: `CubeInterpolateMicrokernel`.
-//! - `pool`: `CubeMaxPoolMicrokernel`.
 //! - `window_reduce`: `CubeWindowReduceMicrokernel`.
 //! - `random`: `Distribution`, `PrngState`, `UnitRandomMicrokernel`, and `PlaneRandomMicrokernel`.
 //!
@@ -68,8 +66,6 @@ pub mod interpolate;
 pub mod map;
 #[cfg(feature = "matmul")]
 pub mod matmul;
-#[cfg(feature = "pool")]
-pub mod pool;
 #[cfg(feature = "random")]
 pub mod random;
 #[cfg(feature = "reduce")]
