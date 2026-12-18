@@ -36,7 +36,6 @@ use crate::planning::{MapMicrokernel, MicrokernelNode, ReduceMicrokernel};
 #[allow(
     clippy::extra_unused_type_parameters,
     clippy::needless_range_loop,
-    clippy::too_many_arguments,
     reason = "each element is defined from its operand at launch, and the cube macro unrolls indexed node loops"
 )]
 #[cube(launch_unchecked)]
@@ -59,7 +58,7 @@ pub fn unit_composition_kernel<
 ) {
     let served = O::serve::<E, VO>(dest, &partitioning);
     let aux0: ComptimeOption<Tile> = aux_out.map(|tensor| tensor.tile_mut(&partitioning));
-    let node_count = comptime!(blueprint.composition.steps.len());
+    let node_count = blueprint.composition.steps.len();
 
     #[unroll]
     for node_index in 0..node_count {
@@ -101,9 +100,9 @@ fn run_unit_reduce<
     partitioning: &Partitioning,
     #[comptime] microkernel: UnitDirectReduceMicrokernel,
 ) {
-    let item = comptime!(microkernel.item());
-    let size!(K) = comptime!(item.operation.written_per_row());
-    let carrier = comptime!(item.operation.carrier());
+    let item = microkernel.item();
+    let size!(K) = item.operation.written_per_row();
+    let carrier = item.operation.carrier();
     let x = serve_reduce_input::<In, I>(operands, unbound_in, partitioning);
     let o = served.tile();
 
