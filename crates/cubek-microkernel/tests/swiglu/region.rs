@@ -3,13 +3,46 @@
 
 use crate::launch::RowBatch;
 use crate::launch::swiglu::{RegionSwigluInput, RegionSwigluLaunch};
-use crate::swiglu::{F16, F32, HostSwiglu};
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::shape;
 use cubek_test_utils::{
-    HostData, HostDataType, ScopeChecker, TestInput, TestOutcome, ValidationResult, Written,
+    HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, TestOutcome, ValidationResult,
+    Written,
 };
+
+const F16: ElemType = ElemType::Float(FloatKind::F16);
+const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+/// A SwiGLU on the host: its fused rows `[rows, 2, dim]`, eighths between `-4` and `4`, exact in
+/// `f16`, and what it writes.
+struct HostSwiglu {
+    input: Vec<f32>,
+    batch: RowBatch,
+}
+
+impl HostSwiglu {
+    fn new(batch: RowBatch) -> Self {
+        let RowBatch { rows, dim } = batch;
+        let input = RowBatch::eighths(rows * 2 * dim);
+        Self { input, batch }
+    }
+
+    /// `silu(gate) · up`, `[rows, dim]`.
+    fn out(&self) -> HostData {
+        let RowBatch { rows, dim } = self.batch;
+        let out = (0..rows * dim)
+            .map(|idx| {
+                let (r, d) = (idx / dim, idx % dim);
+                let gate = self.input[r * 2 * dim + d];
+                let up = self.input[r * 2 * dim + dim + d];
+                gate / (1.0 + (-gate).exp()) * up
+            })
+            .collect();
+        HostData::row_major(HostDataVec::F32(out), shape![rows, dim])
+    }
+}
 
 struct RegionSwiglu;
 

@@ -35,7 +35,6 @@ swiglu = ["row-store", "dep:half"]
 map = ["row-store"]
 row-reduce = ["map", "row-store"]
 interpolate = []
-pool = []
 window-reduce = []
 # Where a producer of rows writes them, as computed or packed for a product's lhs.
 row-store = []
