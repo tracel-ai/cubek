@@ -13,9 +13,10 @@ use cubek_microkernel::matmul::cube::MatmulCubeSpace;
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDimensionsKind, MatmulOperand, MatmulOperands, MatmulRowsKind, MatmulStage,
 };
+use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::BlockScales;
 use cubek_std::layout::tile_order::{self, TileOrder};
-use cubek_std::matmul_dimensions::{EXPERT, K, KB, KI, M, MB, MI, N, NB, NI, blocked};
+use cubek_std::matmul_dimensions::{EXPERT, K, KB, KI, M, MB, MI, N, NB, NI, S, blocked};
 use cubek_std::routine::Breakable;
 
 /// What should hold of a tiled launch's output.
@@ -512,16 +513,31 @@ impl MatmulPartitioning {
         let total_rows = slabs.unwrap_or(1) * rows;
         let kernel = self.kernel_compiling(scaled_dimensions);
         let words_per_load = width / packing.scheme.num_quants();
+        let by_role = which == MatmulOperand::Rhs
+            && problem.roles == ColumnRoles::Pairs
+            && concrete.contains(S)
+            && order.roles() == ColumnRoles::Pairs;
+        let values_dims = match by_role {
+            true => order.values_dimensions(across),
+            false => tile_order::values_dimensions(across).to_vec(),
+        };
         if words_per_load > 0
             && let Some(meta) = tiled_metadata(
-                order.kernel_values_read(problem.k, (across, total_rows), words_per_load),
+                values_read_meta(
+                    order,
+                    by_role,
+                    problem.k,
+                    across,
+                    total_rows,
+                    words_per_load,
+                ),
                 slabs,
             )
             && level_matches_storage_tile(
                 concrete,
                 kernel.space(),
                 kernel.levels(),
-                &operand_dimensions(slabs.is_some(), &tile_order::values_dimensions(across)),
+                &operand_dimensions(slabs.is_some(), &values_dims),
                 &meta,
             )
         {
@@ -534,19 +550,54 @@ impl MatmulPartitioning {
             true => 1,
             false => packing.operand.scale_read(across),
         };
-        let Some(raw) = order.kernel_scales_read(problem.k, (across, total_rows), rows_a_read)
+        let Some(raw) =
+            scales_read_meta(order, by_role, problem.k, across, total_rows, rows_a_read)
         else {
             return false;
+        };
+        let scales_dims = match by_role {
+            true => order.scales_dimensions(across),
+            false => tile_order::scales_dimensions(across).to_vec(),
         };
         tiled_metadata(raw, slabs).is_some_and(|meta| {
             level_matches_storage_tile(
                 concrete,
                 kernel.space(),
                 kernel.levels(),
-                &operand_dimensions(slabs.is_some(), &tile_order::scales_dimensions(across)),
+                &operand_dimensions(slabs.is_some(), &scales_dims),
                 &meta,
             )
         })
+    }
+}
+
+/// Values tile-order read metadata, keeping the `S` role axis when `by_role` is true.
+fn values_read_meta(
+    order: TileOrder,
+    by_role: bool,
+    k: usize,
+    across: Dimension,
+    total_rows: usize,
+    words_per_load: usize,
+) -> Metadata {
+    match by_role {
+        true => order.kernel_values_read_by_role(k, (across, total_rows), words_per_load),
+        false => order.kernel_values_read(k, (across, total_rows), words_per_load),
+    }
+}
+
+/// Scales tile-order read metadata, keeping the `S` role axis when `by_role` is true.
+fn scales_read_meta(
+    order: TileOrder,
+    by_role: bool,
+    k: usize,
+    across: Dimension,
+    total_rows: usize,
+    rows_a_read: usize,
+) -> Option<Metadata> {
+    match by_role {
+        true => order.kernel_scales_read_by_role(k, (across, total_rows), rows_a_read),
+        false => order.kernel_scales_read(k, (across, total_rows), rows_a_read),
     }
 }
 

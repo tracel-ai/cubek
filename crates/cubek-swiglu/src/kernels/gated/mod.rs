@@ -15,6 +15,8 @@ mod key;
 mod nvfp4;
 mod problem;
 mod routine;
+mod shuffle;
+mod sink;
 
 pub use call::*;
 pub(crate) use destination::{GatedSwigluDestination, GatedSwigluOperand, GatedSwigluSinkOperand};
@@ -22,3 +24,5 @@ pub use key::*;
 pub use nvfp4::*;
 pub use problem::*;
 pub use routine::*;
+pub use shuffle::*;
+pub use sink::*;

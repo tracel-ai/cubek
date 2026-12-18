@@ -112,7 +112,9 @@ impl CubeShuffleMatmulRoutine {
         why: "a cube shuffle's launch is capped at cubes a compute unit, and the device does \
               not say how many compute units it has",
     };
+}
 
+impl CubeShuffleMatmulRoutine {
     /// Persistent tensor-core fragment settings on devices that decode each code once.
     fn persistent_fragment_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSettings> {
         if PlaneFragmentMatmulMicrokernel::decoding_on(hw) != PlaneFragmentDecoding::EachCodeOnce {
@@ -225,7 +227,7 @@ impl CubeShuffleMatmulRoutine {
     /// columns it owns, straight from global memory, once; a turn's planes read neighbouring scale
     /// blocks. Its drain, every plane adding its partial run into the accumulator. Then its
     /// microkernel, for the work.
-    fn packed_estimate(
+    pub(crate) fn packed_estimate(
         problem: &MatmulRoutineProblem,
         packing: &Packing,
         blueprint: &CubeShuffleMatmulRoutineBlueprint,

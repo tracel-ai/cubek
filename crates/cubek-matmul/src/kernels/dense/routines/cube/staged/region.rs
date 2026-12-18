@@ -286,13 +286,14 @@ impl CubeStagedRegionMatmulRoutine {
             .packings()
             .rhs
             .and_then(|packing| packing.operand.tile_order());
-        check_non_tma_roles(
-            fill,
-            problem.product.roles,
-            rhs_order,
-            problem.product.stored_tiles.rhs,
-            problem.product.inputs.rhs.outer_spread,
-        )?;
+        if fill.engine != CopyEngine::Tma {
+            Self::check_non_tma_roles(
+                problem.product.roles,
+                rhs_order,
+                problem.product.stored_tiles.rhs,
+                problem.product.inputs.rhs.outer_spread,
+            )?;
+        }
         let store = CubeStagedStore::Tma;
         let (read, picked) =
             CubeStagedPlacement::planned(hw, &problem.product, &settings.microkernel, fill, store)?;
@@ -311,19 +312,23 @@ impl CubeStagedRegionMatmulRoutine {
         }
         let (mut blueprint, grid) =
             placement.prepare_with_extra_smem(hw, problem.spec.extra_shared_memory_bytes)?;
-        blueprint.widths.out =
-            Self::region_output_width(hw, &problem.product, problem.spec, &blueprint);
+        blueprint.widths.out = Self::region_output_width(
+            hw,
+            &problem.product,
+            problem.spec,
+            blueprint.partitioning.columns() as usize,
+        );
         Ok((blueprint, grid))
     }
 
     /// Computes the output vector width for the region consumer's destination buffer: the widest
     /// device load admitted by `spec.output_alignment`, `spec.output_start_bytes`, one role's
-    /// columns per cube box, and the total per-role column count `product.n`.
-    fn region_output_width(
+    /// columns per cube box (`box_cols`), and the total per-role column count `product.n`.
+    pub(crate) fn region_output_width(
         hw: &Hardware,
         product: &MatmulRoutineProblem,
         spec: MatmulRegionSpec,
-        blueprint: &CubeStagedRegionMatmulRoutineBlueprint,
+        box_cols: usize,
     ) -> usize {
         let out = MatmulOperand::Out;
         let element = product.elements.out;
@@ -337,13 +342,40 @@ impl CubeStagedRegionMatmulRoutine {
         }
         vectorization.require(VectorRequirement::Access {
             operand: out,
-            elements: blueprint.partitioning.columns() as usize,
+            elements: box_cols,
         });
         vectorization.require(VectorRequirement::Access {
             operand: out,
             elements: product.n,
         });
         vectorization.width(out, |_| hw.load_values(element))
+    }
+
+    /// Checks that a non-TMA paired-role region launch has tiled block scales and no per-column
+    /// outer scales so `S` can be addressed directly at bind time.
+    pub(crate) fn check_non_tma_roles(
+        roles: ColumnRoles,
+        rhs_order: Option<TileOrder>,
+        rhs_stored_tile: Option<MatmulStoredTile>,
+        rhs_outer: OuterScaleSpread,
+    ) -> Result<(), Decline> {
+        if roles == ColumnRoles::Single {
+            return Ok(());
+        }
+        if matches!(
+            rhs_outer,
+            OuterScaleSpread::PerRow | OuterScaleSpread::PerSlabRow
+        ) {
+            return Err(Self::OUTER_SCALES_BY_COLUMN);
+        }
+        if rhs_stored_tile.is_none() {
+            return Err(CubeStagedTmaDecline::RolesApart.into());
+        }
+        match rhs_order {
+            Some(order) if order.roles() == roles && order.scales_in_tiles() => Ok(()),
+            Some(order) if order.roles() == roles => Err(Self::SCALES_NOT_IN_TILES),
+            _ => Err(CubeStagedTmaDecline::RolesApart.into()),
+        }
     }
 }
 
@@ -495,34 +527,6 @@ fn push_unique(
 ) {
     if !listed.contains(&setting) {
         listed.push(setting);
-    }
-}
-
-fn check_non_tma_roles(
-    fill: CubeStagedFill,
-    roles: ColumnRoles,
-    rhs_order: Option<TileOrder>,
-    rhs_stored_tile: Option<MatmulStoredTile>,
-    rhs_outer: OuterScaleSpread,
-) -> Result<(), Decline> {
-    if fill.engine == CopyEngine::Tma || roles == ColumnRoles::Single {
-        return Ok(());
-    }
-    if matches!(
-        rhs_outer,
-        OuterScaleSpread::PerRow | OuterScaleSpread::PerSlabRow
-    ) {
-        return Err(CubeStagedRegionMatmulRoutine::OUTER_SCALES_BY_COLUMN);
-    }
-    if rhs_stored_tile.is_none() {
-        return Err(CubeStagedTmaDecline::RolesApart.into());
-    }
-    match rhs_order {
-        Some(order) if order.roles() == roles && order.scales_in_tiles() => Ok(()),
-        Some(order) if order.roles() == roles => {
-            Err(CubeStagedRegionMatmulRoutine::SCALES_NOT_IN_TILES)
-        }
-        _ => Err(CubeStagedTmaDecline::RolesApart.into()),
     }
 }
 

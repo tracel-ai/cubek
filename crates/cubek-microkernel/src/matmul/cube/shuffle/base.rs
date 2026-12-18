@@ -11,11 +11,11 @@ use crate::matmul::{
 use core::num::NonZeroUsize;
 use cubecl::features::AtomicUsage;
 use cubecl::ir::{ElemType, Type};
-use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::{Dimension, LaneMap, Levels, SoftwareMatmul, Space};
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
-use cubek_std::matmul_dimensions::{K, blocked};
+use cubek_std::matmul_dimensions::{K, S, blocked};
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 use cubek_std::selector::divisor_at_most;
 
@@ -493,10 +493,44 @@ impl CubeShuffleMatmulMicrokernel {
             .shared_memory(self.planes_along_k.get(), cells, item.sum)
     }
 
-    /// It as its kernel runs it: only what its device body reads, so its kernel compiles once for
-    /// every product it serves alike, whatever the rows.
+    /// Bytes of shared memory one cube holds over a box of `cells` per role across `roles` column
+    /// roles: identical to [`shared_memory`](Self::shared_memory) for a single role, and adding
+    /// the whole-box output staging buffer (`roles * cells` output elements plus
+    /// [`CopyEngine::TMA_STAGE_ALIGNMENT`]) when multiple roles are staged for a region consumer.
+    pub fn shared_memory_for_roles(
+        &self,
+        item: &MatmulWorkItem,
+        cells: usize,
+        roles: usize,
+    ) -> usize {
+        let accumulator = self.shared_memory(item, cells);
+        match roles {
+            1 => accumulator,
+            roles => {
+                accumulator
+                    + roles * cells * item.elements.out.size()
+                    + CopyEngine::TMA_STAGE_ALIGNMENT
+            }
+        }
+    }
+
+    /// Its tiling and operand statement over `roles` column roles: identical to
+    /// [`MatmulMicrokernel::statement`] when `roles == 1`, and wrapping its plane level in a walk
+    /// of `roles` along [`S`] when `roles > 1` so one cube computes each role in turn into a
+    /// shared-memory box.
+    pub fn statement_for_roles(&self, roles: usize) -> MatmulStatement {
+        self.plane.statement(self.planes_along_k.get(), roles)
+    }
+
+    /// It as its kernel runs it for a single role: only what its device body reads, so its kernel
+    /// compiles once for every product it serves alike, whatever the rows.
     pub fn resolved(&self) -> CubeShuffleMatmulResolved {
-        CubeShuffleMatmulResolved::new(self)
+        self.resolved_for_roles(1)
+    }
+
+    /// It as its kernel runs it over `roles` column roles: only what its device body reads.
+    pub fn resolved_for_roles(&self, roles: usize) -> CubeShuffleMatmulResolved {
+        CubeShuffleMatmulResolved::new(self, roles)
     }
 }
 
@@ -696,13 +730,18 @@ impl CubeShufflePlaneDispatch {
 
     /// The statement of a cube whose `planes` planes run this plane, split along
     /// [`split`](Self::split): planes take the steps in turns
-    /// ([`MatmulMicrokernel::statement`]).
-    fn statement(&self, planes: usize) -> MatmulStatement {
+    /// ([`MatmulMicrokernel::statement`]), wrapped in a walk over `roles` along [`S`] when
+    /// `roles > 1`.
+    fn statement(&self, planes: usize, roles: usize) -> MatmulStatement {
         let split = self.split();
         let levels = self
             .step_levels()
             .planes_across(split, planes)
             .interleaved(split);
+        let levels = match roles {
+            1 => levels,
+            roles => levels.walk(&[(S, roles)]),
+        };
         match self {
             CubeShufflePlaneDispatch::Shuffle(plane) => shuffle_statement(plane, levels),
             CubeShufflePlaneDispatch::Fragment(plane) => MatmulStatement {
@@ -917,7 +956,7 @@ impl MatmulMicrokernel for CubeShuffleMatmulMicrokernel {
     /// words over the dimensions the product names. Its outer scale and planned space are its
     /// planes'.
     fn statement(&self) -> MatmulStatement {
-        self.plane.statement(self.planes_along_k.get())
+        self.statement_for_roles(1)
     }
 }
 
@@ -1272,5 +1311,107 @@ mod tests {
         assert!(cube_n4.row_dimension().is_some());
         assert_eq!(cube_n4.meet(), CubeMeet::InSlots);
         assert!(!cube_n4.statement().tiling.build().is_empty());
+    }
+
+    /// `statement_for_roles(2)` wraps both tensor-core fragment planes (`Rows::M` and `Rows::N`,
+    /// `along_m` in `{1, 2, 4}`) and software shuffle planes in a walk along `S`, and
+    /// `shared_memory_for_roles` matches single-role accounting at `roles == 1` while adding the
+    /// staged output box for `roles == 2`.
+    #[test]
+    fn statement_and_shared_memory_for_paired_roles_build_for_fragment_and_shuffle() {
+        let hw = with_nvidia_decoding_mma(devices::rtx_pro_6000());
+        let fragment_cases = [
+            (
+                8usize,
+                CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                    1,
+                    1,
+                    8,
+                    8,
+                    PlaneFragmentRowsAlong::M,
+                ),
+            ),
+            (
+                32usize,
+                CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                    2,
+                    2,
+                    8,
+                    8,
+                    PlaneFragmentRowsAlong::M,
+                ),
+            ),
+            (
+                8usize,
+                CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                    1,
+                    2,
+                    8,
+                    8,
+                    PlaneFragmentRowsAlong::N,
+                ),
+            ),
+            (
+                16usize,
+                CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                    2,
+                    1,
+                    8,
+                    8,
+                    PlaneFragmentRowsAlong::N,
+                ),
+            ),
+            (
+                32usize,
+                CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                    4,
+                    1,
+                    4,
+                    8,
+                    PlaneFragmentRowsAlong::N,
+                ),
+            ),
+        ];
+        for (rows, settings) in fragment_cases {
+            let item = nvfp4_tiled_item(&hw, rows, 256, 4096);
+            let cube = CubeShuffleMatmulMicrokernel::candidates(&hw, &item, &settings)
+                .next()
+                .unwrap_or_else(|| panic!("fragment {settings} should prepare at M={rows}"));
+            let single = cube.statement_for_roles(1).tiling.build();
+            let paired = cube.statement_for_roles(2).tiling.build();
+            assert_eq!(paired.len(), single.len() + 1, "{settings}");
+            assert_eq!(
+                cube.shared_memory_for_roles(&item, 128, 1),
+                cube.shared_memory(&item, 128)
+            );
+            assert_eq!(
+                cube.shared_memory_for_roles(&item, 128, 2),
+                cube.shared_memory(&item, 128)
+                    + 2 * 128 * item.elements.out.size()
+                    + CopyEngine::TMA_STAGE_ALIGNMENT
+            );
+        }
+
+        let shuffle_settings = CubeShuffleMatmulMicrokernelSettings::new(
+            CubeShufflePlaneSettings::Shuffle(
+                PlaneShuffleMatmulMicrokernelSettings::stepping(1, None)
+                    .by_block()
+                    .one_tile(),
+            ),
+            8,
+        );
+        let item = nvfp4_tiled_item(&hw, 4, 256, 4096);
+        let shuffle = CubeShuffleMatmulMicrokernel::candidates(&hw, &item, &shuffle_settings)
+            .next()
+            .expect("software shuffle should prepare at M=4");
+        let single = shuffle.statement_for_roles(1).tiling.build();
+        let paired = shuffle.statement_for_roles(2).tiling.build();
+        assert_eq!(paired.len(), single.len() + 1);
+        assert_eq!(
+            shuffle.shared_memory_for_roles(&item, 64, 2),
+            shuffle.shared_memory(&item, 64)
+                + 2 * 64 * item.elements.out.size()
+                + CopyEngine::TMA_STAGE_ALIGNMENT
+        );
     }
 }

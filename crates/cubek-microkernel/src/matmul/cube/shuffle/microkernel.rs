@@ -27,6 +27,10 @@ pub struct CubeShuffleMatmulResolved {
     /// The dimension a fragment plane's instruction lays its rows along.
     #[cube(comptime)]
     rows_along: PlaneFragmentRowsAlong,
+    /// Column roles a cube computes in turn (`1` for a plain product, `2` for paired roles staged
+    /// into a shared-memory box for a region consumer).
+    #[cube(comptime)]
+    roles: usize,
 }
 
 #[cube]
@@ -41,14 +45,16 @@ impl CubeShuffleMatmulResolved {
     /// # Assumptions
     ///
     /// - Every unit of the cube calls it with the same `cube`, and `cube` is a region of its
-    ///   microkernel's [`statement`](crate::matmul::MatmulMicrokernel::statement)'s tiling.
+    ///   microkernel's [`statement_for_roles`](CubeShuffleMatmulMicrokernel::statement_for_roles)'s
+    ///   tiling.
     /// - Where its planes meet atomically, the device adds an `EA` atomically in shared memory.
     /// - A cube barrier comes between this call's last read of its accumulator and the next
     ///   write into that shared memory.
     ///
     /// # Guarantees
     ///
-    /// - `dest` receives the cube's run at `cube` once, after a cube barrier.
+    /// - `dest` receives the cube's run at `cube` once (after a cube barrier for a single role, or
+    ///   staged whole in shared memory for `dest`'s consumer when `roles > 1`).
     pub fn matmul<EA: Numeric, D: ServedDestination>(
         &self,
         cube: &Region,
@@ -71,27 +77,28 @@ impl CubeShuffleMatmulResolved {
             split: self.split,
             planes_along_k: self.planes_along_k,
             rows_along: self.rows_along,
+            roles: self.roles,
         })
     }
 }
 
 impl CubeShuffleMatmulResolved {
-    /// What `microkernel`'s body reads of it.
-    pub(crate) fn new(microkernel: &CubeShuffleMatmulMicrokernel) -> Self {
+    /// What `microkernel`'s body reads of it over `roles` column roles.
+    pub(crate) fn new(microkernel: &CubeShuffleMatmulMicrokernel, roles: usize) -> Self {
         Self {
             software_matmul: microkernel.software_matmul(),
             meet: microkernel.meet(),
             split: microkernel.split(),
             planes_along_k: microkernel.planes_along_k(),
             rows_along: microkernel.rows_along(),
+            roles,
         }
     }
 }
 
-/// The body of [`CubeShuffleMatmulResolved::matmul`]: its planes meet as `microkernel` says. Two
-/// levels under the cube: its planes, each walking its run of the steps along the split, then
-/// their units. Each plane's drain merges its units' partials across the plane, then adds into
-/// the accumulator.
+/// The body of [`CubeShuffleMatmulResolved::matmul`]: for a single role its planes meet as
+/// `microkernel` says directly into `dest`; for multiple roles each role reuses one shared
+/// accumulator and drains into a whole-box shared-memory buffer handed to `dest`.
 #[cube]
 fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
     cube: &Region,
@@ -101,10 +108,133 @@ fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
     #[comptime] microkernel: CubeShuffleMatmulResolved,
     #[comptime] reads: MatmulOperands<MatmulRead>,
 ) {
-    match microkernel.meet {
-        CubeMeet::Atomic => meet_atomically::<EA, D>(cube, dest, a, b, microkernel, reads),
-        CubeMeet::InSlots => meet_in_slots::<EA, D>(cube, dest, a, b, microkernel, reads),
+    if comptime!(microkernel.roles > 1) {
+        meet_roles::<EA, D>(cube, dest, a, b, microkernel, reads);
+    } else {
+        match microkernel.meet {
+            CubeMeet::Atomic => meet_atomically::<EA, D>(cube, dest, a, b, microkernel, reads),
+            CubeMeet::InSlots => meet_in_slots::<EA, D>(cube, dest, a, b, microkernel, reads),
+        }
     }
+}
+
+/// The cube's run over multiple column roles: allocates one whole-box shared-memory buffer over
+/// `cube`, loops rolled over each role reusing one shared accumulator per role, drains each role
+/// into its slice of the box, and hands the completed box to `dest`.
+#[cube]
+fn meet_roles<EA: Numeric, D: ServedDestination>(
+    cube: &Region,
+    dest: &D,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] microkernel: CubeShuffleMatmulResolved,
+    #[comptime] reads: MatmulOperands<MatmulRead>,
+) {
+    let staged = dest.tile().at(cube).smem_box();
+    for role in cube.walk() {
+        let mut staged_role = staged.at(&role);
+        let a_role = a.at(&role);
+        let (a_role, a_scale) = a_role.factor();
+        let b_role = b.at(&role);
+        let (b_role, b_scale) = b_role.factor();
+        match microkernel.meet {
+            CubeMeet::Atomic => meet_role_atomically::<EA>(
+                &role,
+                &mut staged_role,
+                &a_role,
+                &a_scale,
+                &b_role,
+                &b_scale,
+                microkernel,
+                reads,
+            ),
+            CubeMeet::InSlots => meet_role_in_slots::<EA>(
+                &role,
+                &mut staged_role,
+                &a_role,
+                &a_scale,
+                &b_role,
+                &b_scale,
+                microkernel,
+                reads,
+            ),
+        }
+    }
+    staged.consumed_by::<D>(dest, cube);
+}
+
+/// One role of a multi-role cube, its planes adding their partials atomically into one shared
+/// accumulator and copying the reduced role into `staged_role`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn meet_role_atomically<EA: Numeric>(
+    role: &Region,
+    staged_role: &mut Tile,
+    a: &Tile,
+    a_scale: &Tile,
+    b: &Tile,
+    b_scale: &Tile,
+    #[comptime] microkernel: CubeShuffleMatmulResolved,
+    #[comptime] reads: MatmulOperands<MatmulRead>,
+) {
+    let mut accumulator = staged_role.smem_accumulation::<EA>();
+    let mut sum = open_sum::<EA>(
+        accumulator.sink(),
+        a,
+        b,
+        microkernel.software_matmul,
+        microkernel.rows_along,
+    );
+    sum.zero();
+
+    for step in role {
+        plane_shuffle_microkernel(&step, &sum, a, b, reads, microkernel.rows_along);
+    }
+
+    accumulator
+        .sink_mut()
+        .dequantize_from(&sum.mul(a_scale).mul(b_scale));
+
+    sync_cube();
+
+    staged_role.copy_from(accumulator.source());
+}
+
+/// One role of a multi-role cube, each plane landing its partial in its own slot and copying the
+/// summed role into `staged_role`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn meet_role_in_slots<EA: Numeric>(
+    role: &Region,
+    staged_role: &mut Tile,
+    a: &Tile,
+    a_scale: &Tile,
+    b: &Tile,
+    b_scale: &Tile,
+    #[comptime] microkernel: CubeShuffleMatmulResolved,
+    #[comptime] reads: MatmulOperands<MatmulRead>,
+) {
+    let accumulator = staged_role.smem_slots_accumulation::<EA>(microkernel.planes_along_k.get());
+    let staged_ref = staged_role.clone();
+    let mut sum = open_sum::<EA>(
+        &staged_ref,
+        a,
+        b,
+        microkernel.software_matmul,
+        microkernel.rows_along,
+    );
+    sum.zero();
+
+    let steps = role.walk();
+
+    // A plane's place along the split, which is its slot among the writers.
+    let writer = steps.position(microkernel.split);
+    for step in steps {
+        plane_shuffle_microkernel(&step, &sum, a, b, reads, microkernel.rows_along);
+    }
+
+    accumulator.drain(&sum.mul(a_scale).mul(b_scale), writer);
+    staged_role.copy_from(accumulator.source());
 }
 
 /// The cube's run, its planes adding their partials atomically into one accumulator, which the
