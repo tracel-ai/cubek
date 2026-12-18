@@ -316,15 +316,19 @@ name = "benchmarks"
 version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
+ "cubek-attention",
  "cubek-attention-backward",
  "cubek-convolution",
  "cubek-fft",
  "cubek-interpolate",
  "cubek-matmul",
  "cubek-pool",
+ "cubek-quant",
  "cubek-random",
  "cubek-reduce",
+ "cubek-rms-norm",
  "cubek-std",
+ "cubek-swiglu",
  "cubek-test-utils",
  "half",
 ]

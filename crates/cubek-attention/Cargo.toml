@@ -17,7 +17,8 @@ workspace = true
 default = ["std", "tiled", "cubecl/default"]
 std = ["cubecl/std"]
 
-# The tiled attention's kernels, on the attention microkernels: without it the crate holds none.
+# Enables `eval::benchmarks`, the catalogue of forward attention problems and strategies.
+benchmarks = ["std", "tiled", "dep:cubek-test-utils", "cubecl/test-runtime"]
 tiled = [
     "cubecl/tile",
     "dep:cubek-microkernel",
@@ -31,6 +32,7 @@ tiled = [
 [dependencies]
 cubek-microkernel = { workspace = true, optional = true, features = ["attention"] }
 cubek-std = { workspace = true, optional = true }
+cubek-test-utils = { workspace = true, optional = true }
 
 cubecl = { workspace = true, features = ["stdlib"] }
 cubecl-common = { workspace = true, optional = true }

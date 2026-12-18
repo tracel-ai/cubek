@@ -146,6 +146,14 @@ impl PackedProduct {
             .collect()
     }
 
+    /// The stored `lhs` and `rhs` operands of this product on `client`'s device.
+    pub(crate) fn operands(&self, client: &Client) -> (StoredTensor, StoredTensor) {
+        (
+            self.stored(client, MatmulOperand::Lhs, self.lhs),
+            self.stored(client, MatmulOperand::Rhs, self.rhs),
+        )
+    }
+
     /// The tensors a routine reading rows as `rows_kind` says binds this product from on
     /// `client`'s device, the output left to the routine.
     ///

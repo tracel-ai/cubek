@@ -45,7 +45,7 @@ fn c32_matmul_is_finite_and_preserves_descriptor_for_reuse() {
         for rhs_conj in [false, true] {
             let out = TensorHandle::empty(&client, [2, 2], C32);
             launch_c32_ref(
-                &Strategy::MultiLevel(cubek_matmul::multi_level::Strategy::Naive),
+                &complex_strategy(),
                 &client,
                 InputBinding::new(lhs.clone().binding(), C32),
                 InputBinding::new(rhs.clone().binding(), C32),
@@ -115,7 +115,7 @@ fn c32_matmul_respects_column_major_strides() {
         out: C32,
     });
     launch_c32_ref(
-        &Strategy::MultiLevel(cubek_matmul::multi_level::Strategy::Naive),
+        &complex_strategy(),
         &client,
         InputBinding::new(lhs.binding(), C32),
         InputBinding::new(rhs.binding(), C32),
@@ -157,7 +157,7 @@ fn c32_matmul_handles_batched_inputs() {
         out: C32,
     });
     launch_c32_ref(
-        &Strategy::MultiLevel(cubek_matmul::multi_level::Strategy::Naive),
+        &complex_strategy(),
         &client,
         InputBinding::new(lhs.binding(), C32),
         InputBinding::new(rhs.binding(), C32),
@@ -219,7 +219,7 @@ fn c32_matmul_keeps_noncontiguous_padding() {
         out: C32,
     });
     launch_c32_ref(
-        &Strategy::MultiLevel(cubek_matmul::multi_level::Strategy::Naive),
+        &complex_strategy(),
         &client,
         InputBinding::new(lhs.binding(), C32),
         InputBinding::new(rhs.binding(), C32),
@@ -273,7 +273,7 @@ fn c32_matmul_broadcasts_unbatched_operand_over_batches() {
             out: C32,
         });
         launch_c32_ref(
-            &Strategy::MultiLevel(cubek_matmul::multi_level::Strategy::Naive),
+            &complex_strategy(),
             &client,
             InputBinding::new(lhs.binding(), C32),
             InputBinding::new(rhs.binding(), C32),
@@ -315,7 +315,7 @@ fn c32_matmul_broadcasts_batched_inputs() {
         out: C32,
     });
     launch_c32_ref(
-        &Strategy::MultiLevel(cubek_matmul::multi_level::Strategy::Naive),
+        &complex_strategy(),
         &client,
         InputBinding::new(lhs.binding(), C32),
         InputBinding::new(rhs.binding(), C32),
@@ -378,7 +378,7 @@ fn c32_matmul_honors_trimmed_bindings() {
         out: C32,
     });
     launch_c32_ref(
-        &Strategy::MultiLevel(cubek_matmul::multi_level::Strategy::Naive),
+        &complex_strategy(),
         &client,
         InputBinding::new(lhs.binding(), C32),
         InputBinding::new(rhs.binding(), C32),
@@ -400,7 +400,7 @@ fn c32_matmul_honors_trimmed_bindings() {
 #[test]
 fn c32_matmul_rejects_mismatched_shapes_and_storage() {
     let client = cubecl::test_device().client();
-    let strategy = Strategy::MultiLevel(cubek_matmul::multi_level::Strategy::Naive);
+    let strategy = complex_strategy();
     let mut dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
         lhs: C32,
         rhs: C32,
@@ -439,6 +439,17 @@ fn c32_matmul_rejects_mismatched_shapes_and_storage() {
         )
         .is_err()
     );
+}
+
+fn complex_strategy() -> Strategy {
+    #[cfg(feature = "multi-level")]
+    {
+        Strategy::MultiLevel(cubek_matmul::multi_level::Strategy::Naive)
+    }
+    #[cfg(not(feature = "multi-level"))]
+    {
+        Strategy::Specific(cubek_matmul::MatmulKernel::UnitRegisters)
+    }
 }
 
 fn tensor(
