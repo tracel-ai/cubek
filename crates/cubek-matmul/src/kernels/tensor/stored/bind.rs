@@ -577,11 +577,27 @@ mod tests {
             product: tensors.problem(),
             spec: MatmulRegionSpec::default(),
         };
-        let (blueprint, grid) = CubeStagedRegionMatmulRoutine::prepare_first_served(&hw, &problem)
+        let (blueprint, _) = CubeStagedRegionMatmulRoutine::prepare_first_served(&hw, &problem)
             .expect("RDNA4 prepares paired region");
-        let (launcher, _) = tensors
-            .bind_region(&blueprint, &grid)
-            .expect("region binds");
+        let blocks = crate::kernels::dense::MatmulView::new(
+            &problem.product,
+            cubek_microkernel::matmul::MatmulRowsKind::Tiled,
+        )
+        .expect("paired region problem holds tiled rows")
+        .blocks()
+        .expect("packed region puts the product in a block-split space");
+        let launcher = Launcher::new(
+            &client,
+            blueprint
+                .partitioning
+                .kernel_compiling(&blocks.scaled_dimensions()),
+            blueprint.partitioning.as_tile().space(),
+            cubecl::tile::launch::Grid::Stated {
+                cube_count: cubecl::prelude::CubeCount::Static(1, 1, 1),
+                cube_dim: cubecl::prelude::CubeDim::new_1d(1),
+            },
+        )
+        .expect("1-unit region launcher builds on any test device");
         assert!(launcher.space().contains(S));
         let tiled_operand = tiled_rhs.operand();
         assert!(
