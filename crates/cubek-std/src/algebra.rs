@@ -50,6 +50,12 @@ impl Algebra {
     }
 }
 
+impl From<Monoid> for Algebra {
+    fn from(monoid: Monoid) -> Self {
+        Self::Monoid(monoid)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Algebra, RecurrenceRule};

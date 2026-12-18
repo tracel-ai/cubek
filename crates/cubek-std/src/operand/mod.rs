@@ -10,9 +10,9 @@ mod spec;
 mod stored;
 mod tensor_id;
 
-pub use binding::OperandBindingSpec;
+pub use binding::{CodebookSpec, OperandBindingSpec};
 pub use node_id::NodeId;
 pub use projection::{NearestResampleMode, ProjectionKind, ResampleMode};
-pub use spec::{CodebookSpec, OperandSpec};
+pub use spec::OperandSpec;
 pub use stored::StoredOperand;
 pub use tensor_id::TensorId;

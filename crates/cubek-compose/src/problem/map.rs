@@ -33,11 +33,8 @@ pub enum MapOp {
     Div,
     /// Affine scale-and-bias transform.
     ScaleBias,
-    /// Reciprocal square root with additive epsilon read from a scalar operand.
-    RsqrtEps {
-        /// Scalar tensor providing epsilon.
-        eps_input: TensorId,
-    },
+    /// Reciprocal square root with additive epsilon read from its second input operand.
+    RsqrtEps,
     /// Sigmoid-weighted linear unit (`x * sigmoid(x)`).
     Silu,
     /// Gated SiLU (`silu(gate) * up`) reading gate and up along `role_dim`.

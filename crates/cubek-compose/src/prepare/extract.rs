@@ -12,8 +12,7 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::{SinkContract, SinkError, SinkOutputShape};
 
 use crate::launch::sink_validator::{SinkValidationInput, SinkValidator};
-use crate::planning::StagePlan;
-use crate::problem::ProblemNode;
+use crate::planning::{ProblemNode, StagePlan};
 
 /// Read-only view over a [`StagePlan`] providing shared structural extraction and alignment queries.
 #[derive(Clone, Copy)]
@@ -29,7 +28,7 @@ impl<'a> StageExtractor<'a> {
 
     /// Returns the sole node of `stage`, or [`Decline::Unserved`] with `why`.
     pub fn single_node(&self, why: &'static str) -> Result<&'a ProblemNode, Decline> {
-        match self.stage.problem.nodes.as_slice() {
+        match self.stage.problem.nodes() {
             [node] => Ok(node),
             _ => Err(Decline::Unserved { why }),
         }
@@ -39,7 +38,7 @@ impl<'a> StageExtractor<'a> {
     pub fn operand(&self, id: TensorId, why: &'static str) -> Result<&'a OperandSpec, Decline> {
         self.stage
             .problem
-            .operands
+            .operands()
             .iter()
             .find(|spec| spec.id == id)
             .ok_or(Decline::Unserved { why })
@@ -63,7 +62,8 @@ impl<'a> StageExtractor<'a> {
             })
     }
 
-    /// Applies dense-row alignment requirements from every non-zero stage binding to `operand`.
+    /// Applies dense-row alignment requirements from every non-scalar stage boundary binding to
+    /// `operand`.
     pub fn apply_binding_alignment<O: Copy + Eq>(
         &self,
         vectorization: &mut Vectorization<O>,
@@ -72,6 +72,9 @@ impl<'a> StageExtractor<'a> {
     ) {
         let elem_bytes = element.size().max(1);
         for binding in &self.stage.bindings {
+            if !self.is_non_scalar_boundary(binding.id) {
+                continue;
+            }
             if binding.alignment_bytes > 0 {
                 let elems = (binding.alignment_bytes as usize) / elem_bytes;
                 let alignment = ElemAlignment::dense_rows(elems.max(1));
@@ -96,6 +99,18 @@ impl<'a> StageExtractor<'a> {
             partitioning.space().clone().with_dynamic(dynamic),
             partitioning.levels().to_vec(),
         )
+    }
+}
+
+impl<'a> StageExtractor<'a> {
+    fn is_non_scalar_boundary(&self, id: TensorId) -> bool {
+        let problem = &self.stage.problem;
+        let is_boundary = problem.inputs().contains(&id) || problem.outputs().contains(&id);
+        let is_scalar = problem
+            .operands()
+            .iter()
+            .any(|spec| spec.id == id && spec.is_scalar);
+        is_boundary && !is_scalar
     }
 }
 

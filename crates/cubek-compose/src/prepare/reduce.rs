@@ -35,10 +35,10 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use crate::blueprint::CompositionBlueprint;
-use crate::planning::{MapMicrokernel, MicrokernelNode, ReduceMicrokernel, StagePlan};
+use crate::planning::{MapMicrokernel, MicrokernelNode, ProblemNode, ReduceMicrokernel, StagePlan};
 use crate::prepare::extract::{StageExtractor, StageSinkCheck};
 use crate::prepare::preparer::PreparedStage;
-use crate::problem::{ElementaryProblem, MapOp, ProblemNode};
+use crate::problem::{ElementaryProblem, MapOp};
 use crate::settings::{
     CubeCompositionSettings, HypercubeCompositionSettings, HypercubeReduceMode,
     PlaneCompositionSettings, UnitCompositionSettings,
@@ -162,7 +162,7 @@ impl ReduceSpecs {
     /// `Map(Div)` mean pair.
     pub fn is_standalone(stage: &StagePlan) -> bool {
         let is_single = matches!(
-            stage.problem.nodes.as_slice(),
+            stage.problem.nodes(),
             [node] if matches!(node.problem, ElementaryProblem::Reduce { .. })
         );
         is_single || match_mean_nodes(stage, StageExtractor::new(stage)).is_some()
@@ -171,7 +171,7 @@ impl ReduceSpecs {
     /// Returns whether `stage` is a standalone single-output [`MapOp::Zero`] fill node.
     pub fn is_zero(stage: &StagePlan) -> bool {
         matches!(
-            stage.problem.nodes.as_slice(),
+            stage.problem.nodes(),
             [node]
                 if node.problem == ElementaryProblem::Map(MapOp::Zero)
                     && node.inputs.is_empty()
@@ -188,7 +188,7 @@ struct MeanNodes {
 }
 
 fn match_mean_nodes(stage: &StagePlan, extractor: StageExtractor<'_>) -> Option<MeanNodes> {
-    let [reduce, div] = stage.problem.nodes.as_slice() else {
+    let [reduce, div] = stage.problem.nodes() else {
         return None;
     };
     let ElementaryProblem::Reduce {
@@ -239,9 +239,19 @@ fn extract_mean(
     mean: MeanNodes,
 ) -> Result<ReduceSpecs, Decline> {
     let input = extractor.operand(mean.input_id, UNSUPPORTED_REDUCE)?;
-    let mid = extractor.operand(mean.mid_id, UNSUPPORTED_REDUCE)?;
-    let out = extractor.operand(mean.out_id, UNSUPPORTED_REDUCE)?;
-    let space = &stage.problem.space;
+    let _mid = extractor.operand(mean.mid_id, UNSUPPORTED_REDUCE)?;
+    let _out = extractor.operand(mean.out_id, UNSUPPORTED_REDUCE)?;
+    let input_binding = extractor.binding(mean.input_id).ok_or(Decline::Unserved {
+        why: UNSUPPORTED_REDUCE,
+    })?;
+    let out_binding = extractor.binding(mean.out_id).ok_or(Decline::Unserved {
+        why: UNSUPPORTED_REDUCE,
+    })?;
+    let accum_elem = extractor.binding(mean.mid_id).map_or_else(
+        || accumulator_for(ReduceOperation::Mean, input_binding.storage_elem),
+        |binding| binding.storage_elem,
+    );
+    let space = stage.problem.space();
     let reduced_count = space.extent(mean.reduce_dim);
     if reduced_count == 0 {
         return Err(Decline::Unserved {
@@ -258,9 +268,9 @@ fn extract_mean(
         input_id: mean.input_id,
         out_id: mean.out_id,
         indices_id: None,
-        input_elem: input.storage_elem,
-        accum_elem: mid.storage_elem,
-        out_elem: out.storage_elem,
+        input_elem: input_binding.storage_elem,
+        accum_elem,
+        out_elem: out_binding.storage_elem,
         indices_elem: None,
         reduced_is_innermost: input.dims.last().copied() == Some(mean.reduce_dim),
         has_runtime_k: false,
@@ -293,26 +303,20 @@ fn extract_single_reduce(
         });
     };
     let input = extractor.operand(input_id, UNSUPPORTED_REDUCE)?;
+    let input_binding = extractor.binding(input_id).ok_or(Decline::Unserved {
+        why: UNSUPPORTED_REDUCE,
+    })?;
     let has_runtime_k = validate_runtime_k(extractor, *runtime_k_input)?;
-    let (out_id, out, indices_id, indices_elem) = match node.outputs.as_slice() {
-        [out_id] => (
-            *out_id,
-            extractor.operand(*out_id, UNSUPPORTED_REDUCE)?,
-            None,
-            None,
-        ),
-        [val_id, idx_id] => {
-            let val = extractor.operand(*val_id, UNSUPPORTED_REDUCE)?;
-            let idx = extractor.operand(*idx_id, UNSUPPORTED_REDUCE)?;
-            (*val_id, val, Some(*idx_id), Some(idx.storage_elem))
-        }
+    let (out_id, out, out_elem, indices_id, indices_elem) = match node.outputs.as_slice() {
+        [out_id] => extract_single_output(extractor, *out_id)?,
+        [val_id, idx_id] => extract_indexed_outputs(extractor, *val_id, *idx_id)?,
         _ => {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_REDUCE,
             });
         }
     };
-    let space = &stage.problem.space;
+    let space = stage.problem.space();
     let reduced_count = space.extent(*reduce_dim);
     if reduced_count == 0 {
         return Err(Decline::Unserved {
@@ -337,13 +341,54 @@ fn extract_single_reduce(
         input_id,
         out_id,
         indices_id,
-        input_elem: input.storage_elem,
-        accum_elem: accumulator_for(operation, input.storage_elem),
-        out_elem: out.storage_elem,
+        input_elem: input_binding.storage_elem,
+        accum_elem: accumulator_for(operation, input_binding.storage_elem),
+        out_elem,
         indices_elem,
         reduced_is_innermost: input.dims.last().copied() == Some(*reduce_dim),
         has_runtime_k,
     })
+}
+
+type ExtractedOutputs<'a> = (
+    TensorId,
+    &'a cubek_std::operand::OperandSpec,
+    ElemType,
+    Option<TensorId>,
+    Option<ElemType>,
+);
+
+fn extract_single_output<'a>(
+    extractor: StageExtractor<'a>,
+    out_id: TensorId,
+) -> Result<ExtractedOutputs<'a>, Decline> {
+    let out = extractor.operand(out_id, UNSUPPORTED_REDUCE)?;
+    let out_binding = extractor.binding(out_id).ok_or(Decline::Unserved {
+        why: UNSUPPORTED_REDUCE,
+    })?;
+    Ok((out_id, out, out_binding.storage_elem, None, None))
+}
+
+fn extract_indexed_outputs<'a>(
+    extractor: StageExtractor<'a>,
+    val_id: TensorId,
+    idx_id: TensorId,
+) -> Result<ExtractedOutputs<'a>, Decline> {
+    let val = extractor.operand(val_id, UNSUPPORTED_REDUCE)?;
+    let _idx = extractor.operand(idx_id, UNSUPPORTED_REDUCE)?;
+    let val_binding = extractor.binding(val_id).ok_or(Decline::Unserved {
+        why: UNSUPPORTED_REDUCE,
+    })?;
+    let idx_binding = extractor.binding(idx_id).ok_or(Decline::Unserved {
+        why: UNSUPPORTED_REDUCE,
+    })?;
+    Ok((
+        val_id,
+        val,
+        val_binding.storage_elem,
+        Some(idx_id),
+        Some(idx_binding.storage_elem),
+    ))
 }
 
 fn validate_runtime_k(
@@ -354,8 +399,11 @@ fn validate_runtime_k(
         return Ok(false);
     };
     let k_spec = extractor.operand(k_id, UNSUPPORTED_REDUCE)?;
+    let k_binding = extractor.binding(k_id).ok_or(Decline::Unserved {
+        why: INVALID_RUNTIME_K,
+    })?;
     let is_int = matches!(
-        k_spec.storage_elem,
+        k_binding.storage_elem,
         ElemType::UInt(_) | ElemType::Int(_) | ElemType::Index
     );
     if !k_spec.is_scalar || !is_int {
@@ -705,7 +753,10 @@ impl ZeroSpecs {
             });
         };
         let out = extractor.operand(*out_id, UNSUPPORTED_ZERO)?;
-        let space = &stage.problem.space;
+        let out_binding = extractor.binding(*out_id).ok_or(Decline::Unserved {
+            why: UNSUPPORTED_ZERO,
+        })?;
+        let space = stage.problem.space();
         let written_per_row_count = match out.dims.contains(&SLOTS) {
             true => space.extent(SLOTS),
             false => 1,
@@ -722,7 +773,7 @@ impl ZeroSpecs {
         };
         Ok(Self {
             out_id: *out_id,
-            out_elem: out.storage_elem,
+            out_elem: out_binding.storage_elem,
             row_count,
             reduced_count,
             written_per_row_count,
@@ -1352,24 +1403,25 @@ fn accumulator_for(operation: ReduceOperation, input: ElemType) -> ElemType {
 #[cfg(test)]
 mod tests {
     use cubecl::ir::{ElemType, FloatKind, UIntKind};
-    use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
     use cubecl::tile::{Dimension, Monoid, Space};
     use cubek_microkernel::arrival::HypercubeArrivalGate;
     use cubek_microkernel::reduce::{ReduceOperation, ReduceWrites};
     use cubek_std::algebra::Algebra;
     use cubek_std::devices;
     use cubek_std::layout::ColumnRoles;
-    use cubek_std::operand::{NodeId, OperandSpec, ProjectionKind, TensorId};
+    use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
     use cubek_std::sink::SinkContract;
 
     use crate::plan::ExecutionPlan;
-    use crate::planning::{MicrokernelNode, ReduceMicrokernel};
+    use crate::planning::{
+        MicrokernelNode, ProblemCompositionParts, ProblemNode, ReduceMicrokernel,
+    };
     use crate::prepare::cube::CubeLaunchPreparer;
     use crate::prepare::hypercube::HypercubeLaunchPreparer;
     use crate::prepare::plane::PlaneLaunchPreparer;
     use crate::prepare::preparer::LaunchPreparer;
     use crate::prepare::unit::UnitLaunchPreparer;
-    use crate::problem::{ElementaryProblem, ProblemComposition, ProblemNode};
+    use crate::problem::{ElementaryProblem, ProblemComposition};
     use crate::settings::{
         CubeCompositionSettings, HypercubeCompositionSettings, PlaneCompositionSettings,
         ScopeSettings, UnitCompositionSettings,
@@ -1383,36 +1435,37 @@ mod tests {
     const K: Dimension = Dimension(1);
     const S: Dimension = Dimension(2);
 
-    fn tensor(id: u16, dims: &[Dimension], elem: ElemType) -> OperandSpec {
+    fn tensor(id: u16, dims: &[Dimension]) -> OperandSpec {
         OperandSpec {
             id: TensorId::new(id),
-            scheme: QuantScheme::new(QuantValue::F32, QuantStore::Native),
-            storage_elem: elem,
             dims: dims.to_vec(),
-            codebook: None,
             projection: ProjectionKind::Direct,
             roles: ColumnRoles::Single,
             is_scalar: false,
         }
     }
 
-    fn scalar(id: u16, elem: ElemType) -> OperandSpec {
+    fn scalar(id: u16) -> OperandSpec {
         OperandSpec {
             id: TensorId::new(id),
-            scheme: QuantScheme::new(QuantValue::F32, QuantStore::Native),
-            storage_elem: elem,
             dims: Vec::new(),
-            codebook: None,
             projection: ProjectionKind::Direct,
             roles: ColumnRoles::Single,
             is_scalar: true,
         }
     }
 
+    fn f32_pair_bindings() -> [OperandBindingSpec; 2] {
+        [
+            OperandBindingSpec::plain(TensorId::new(0), F32),
+            OperandBindingSpec::plain(TensorId::new(1), F32),
+        ]
+    }
+
     fn sum_composition(rows: usize, cols: usize) -> ProblemComposition {
-        ProblemComposition {
+        ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(R, rows), (K, cols)]),
-            operands: vec![tensor(0, &[R, K], F32), tensor(1, &[R], F32)],
+            operands: vec![tensor(0, &[R, K]), tensor(1, &[R])],
             nodes: vec![ProblemNode {
                 id: NodeId::new(0),
                 problem: ElementaryProblem::Reduce {
@@ -1427,7 +1480,7 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(1)],
             dynamic_dims: vec![R, K],
-        }
+        })
     }
 
     fn topk_composition(
@@ -1436,48 +1489,58 @@ mod tests {
         k: usize,
         runtime_k: Option<ElemType>,
         with_indices: bool,
-    ) -> ProblemComposition {
-        let mut operands = vec![tensor(0, &[R, K], F32), tensor(1, &[R, S], F32)];
+    ) -> (ProblemComposition, Vec<OperandBindingSpec>) {
+        let mut operands = vec![tensor(0, &[R, K]), tensor(1, &[R, S])];
+        let mut bindings = vec![
+            OperandBindingSpec::plain(TensorId::new(0), F32),
+            OperandBindingSpec::plain(TensorId::new(1), F32),
+        ];
         let mut inputs = vec![TensorId::new(0)];
         let mut outputs = vec![TensorId::new(1)];
         let mut runtime_k_input = None;
         if let Some(elem) = runtime_k {
-            operands.push(scalar(2, elem));
+            operands.push(scalar(2));
+            bindings.push(OperandBindingSpec::plain(TensorId::new(2), elem));
             inputs.push(TensorId::new(2));
             runtime_k_input = Some(TensorId::new(2));
         }
         if with_indices {
-            operands.push(tensor(3, &[R, S], U32));
+            operands.push(tensor(3, &[R, S]));
+            bindings.push(OperandBindingSpec::plain(TensorId::new(3), U32));
             outputs.push(TensorId::new(3));
         }
-        ProblemComposition {
-            space: Space::new(&[(R, rows), (K, cols), (S, k)]),
-            operands,
-            nodes: vec![ProblemNode {
-                id: NodeId::new(0),
-                problem: ElementaryProblem::Reduce {
-                    algebra: Algebra::TopK,
-                    dims: vec![K],
-                    runtime_k_input,
-                },
-                inputs: inputs.clone(),
-                outputs: outputs.clone(),
-                subspace_dims: vec![R, K, S],
-            }],
-            inputs,
-            outputs,
-            dynamic_dims: vec![R, K],
-        }
+        (
+            ProblemComposition::from_parts(ProblemCompositionParts {
+                space: Space::new(&[(R, rows), (K, cols), (S, k)]),
+                operands,
+                nodes: vec![ProblemNode {
+                    id: NodeId::new(0),
+                    problem: ElementaryProblem::Reduce {
+                        algebra: Algebra::TopK,
+                        dims: vec![K],
+                        runtime_k_input,
+                    },
+                    inputs: inputs.clone(),
+                    outputs: outputs.clone(),
+                    subspace_dims: vec![R, K, S],
+                }],
+                inputs,
+                outputs,
+                dynamic_dims: vec![R, K],
+            }),
+            bindings,
+        )
     }
 
     #[test]
     fn sum_prepares_across_all_four_scopes_and_ignores_dynamic_extents() {
         let hw = devices::h100();
-        let stage_a = ExecutionPlan::plan(&hw, sum_composition(4, 256), &[])
+        let bindings = f32_pair_bindings();
+        let stage_a = ExecutionPlan::plan(&hw, sum_composition(4, 256), &bindings)
             .expect("compiles")
             .stages()[0]
             .clone();
-        let stage_b = ExecutionPlan::plan(&hw, sum_composition(32, 1024), &[])
+        let stage_b = ExecutionPlan::plan(&hw, sum_composition(32, 1024), &bindings)
             .expect("compiles")
             .stages()[0]
             .clone();
@@ -1528,7 +1591,7 @@ mod tests {
     #[test]
     fn unit_prepares_without_features_while_plane_cube_and_hypercube_decline() {
         let hw = devices::wgpu_no_subgroups();
-        let stage = ExecutionPlan::plan(&hw, sum_composition(4, 128), &[])
+        let stage = ExecutionPlan::plan(&hw, sum_composition(4, 128), &f32_pair_bindings())
             .expect("compiles")
             .stages()[0]
             .clone();
@@ -1569,9 +1632,9 @@ mod tests {
     fn hypercube_checks_cube_meeting_support() {
         let mut hw = devices::h100();
         devices::features(&mut hw).device_memory_scope = false;
-        let max_comp = ProblemComposition {
+        let max_comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(R, 4), (K, 512)]),
-            operands: vec![tensor(0, &[R, K], F32), tensor(1, &[R], F32)],
+            operands: vec![tensor(0, &[R, K]), tensor(1, &[R])],
             nodes: vec![ProblemNode {
                 id: NodeId::new(0),
                 problem: ElementaryProblem::Reduce {
@@ -1586,8 +1649,8 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(1)],
             dynamic_dims: vec![R, K],
-        };
-        let stage = ExecutionPlan::plan(&hw, max_comp, &[])
+        });
+        let stage = ExecutionPlan::plan(&hw, max_comp, &f32_pair_bindings())
             .expect("compiles")
             .stages()[0]
             .clone();
@@ -1605,7 +1668,8 @@ mod tests {
     #[test]
     fn topk_with_runtime_k_and_indices_extracts_and_prepares() {
         let hw = devices::h100();
-        let stage = ExecutionPlan::plan(&hw, topk_composition(4, 64, 4, Some(U32), true), &[])
+        let (topk_comp, topk_bindings) = topk_composition(4, 64, 4, Some(U32), true);
+        let stage = ExecutionPlan::plan(&hw, topk_comp, &topk_bindings)
             .expect("compiles")
             .stages()[0]
             .clone();
@@ -1626,7 +1690,8 @@ mod tests {
                 .is_ok()
         );
 
-        let bad_k = ExecutionPlan::plan(&hw, topk_composition(4, 64, 4, Some(F32), false), &[])
+        let (bad_comp, bad_bindings) = topk_composition(4, 64, 4, Some(F32), false);
+        let bad_k = ExecutionPlan::plan(&hw, bad_comp, &bad_bindings)
             .expect("compiles")
             .stages()[0]
             .clone();
@@ -1641,13 +1706,9 @@ mod tests {
     #[test]
     fn sum_with_two_outputs_declines_indices_and_sink_contract_enforced() {
         let hw = devices::h100();
-        let bad = ProblemComposition {
+        let bad = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(R, 4), (K, 32)]),
-            operands: vec![
-                tensor(0, &[R, K], F32),
-                tensor(1, &[R], F32),
-                tensor(2, &[R], U32),
-            ],
+            operands: vec![tensor(0, &[R, K]), tensor(1, &[R]), tensor(2, &[R])],
             nodes: vec![ProblemNode {
                 id: NodeId::new(0),
                 problem: ElementaryProblem::Reduce {
@@ -1662,8 +1723,13 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(1), TensorId::new(2)],
             dynamic_dims: vec![R, K],
-        };
-        let bad_stage = ExecutionPlan::plan(&hw, bad, &[])
+        });
+        let bad_bindings = [
+            OperandBindingSpec::plain(TensorId::new(0), F32),
+            OperandBindingSpec::plain(TensorId::new(1), F32),
+            OperandBindingSpec::plain(TensorId::new(2), U32),
+        ];
+        let bad_stage = ExecutionPlan::plan(&hw, bad, &bad_bindings)
             .expect("compiles")
             .stages()[0]
             .clone();
@@ -1674,7 +1740,7 @@ mod tests {
             })
         );
 
-        let stage = ExecutionPlan::plan(&hw, sum_composition(4, 64), &[])
+        let stage = ExecutionPlan::plan(&hw, sum_composition(4, 64), &f32_pair_bindings())
             .expect("compiles")
             .stages()[0]
             .clone();

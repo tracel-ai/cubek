@@ -3,7 +3,7 @@
 
 use cubek_std::operand::NodeId;
 
-use crate::problem::ProblemNode;
+use super::ProblemNode;
 
 use super::id_map::IdMap;
 use super::id_set::IdSet;
