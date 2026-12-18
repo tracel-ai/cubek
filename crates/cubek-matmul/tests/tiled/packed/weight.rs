@@ -77,6 +77,57 @@ fn a_weight_one_scale_block_deep_answers_read_by_block() {
     plane.check(plane.at(settings, &products));
 }
 
+/// Weights whose scale blocks along `K` are not a multiple of the plane width (e.g. `K = 2880` =
+/// 90 blocks of 32 for MXFP4/Q4, or `K = 1536` = 12 scale words for MXFP8) spread across wide
+/// unit groups with a partial final turn whose overhanging lanes read zero.
+#[test]
+fn non_power_of_two_scale_blocks_answer_with_partial_final_turn() {
+    let mxfp4 = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Mxfp4,
+            seed: 11,
+        },
+    );
+    let mxfp4_products = [mxfp4.clone().m(1).n(64).k(2880), mxfp4.m(4).n(64).k(2880)];
+    let by_block = [
+        PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK,
+        PlaneShuffleMatmulRoutineSettings::BY_BLOCK_TWO_COLUMNS,
+    ];
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    plane.check_some(plane.at(by_block, &mxfp4_products));
+
+    let q4 = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Q4,
+            seed: 13,
+        },
+    )
+    .m(1)
+    .n(64)
+    .k(2880);
+    let mxfp8 = PackedProduct::of(
+        Stored::Bf16,
+        Stored::Packed {
+            format: PackedFormat::Mxfp8,
+            seed: 17,
+        },
+    )
+    .m(1)
+    .n(64)
+    .k(1536);
+    plane.check_some(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
+        &[q4.clone(), mxfp8.clone()],
+    ));
+    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    cube.check(cube.at(
+        CubeShuffleMatmulRoutine::packed_settings(cube.hw()),
+        &[q4, mxfp8],
+    ));
+}
+
 /// The cube shuffle's split of `K` against an NVFP4 weight, as a decode step runs a projection:
 /// the weight read a scale block at a time, its scales a byte each, every plane of a cube one turn
 /// of `K`, the cubes walking runs of the boxes of columns. One, three and eight rows against

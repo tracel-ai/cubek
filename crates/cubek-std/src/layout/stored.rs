@@ -445,12 +445,13 @@ impl Operand {
     /// that tiles the `units` it came from.
     ///
     /// A grouped dimension is distributed a word of scales a unit per turn
-    /// ([`spread_across`](Self::spread_across)), so a group distributes it evenly
-    /// where its width divides the dimension's words of scales. An ungrouped one is a run
-    /// of whole reads each, so a group distributes it evenly where its width divides the
-    /// dimension's reads: a read of a whole scale block over a `K` of one block is one
-    /// unit's. `units` as they are where they already do, and where no group does: where
-    /// its blocks are not whole words, or the dimension is not positive whole reads.
+    /// ([`spread_across`](Self::spread_across)): any group dividing `units` that fits within the
+    /// dimension's words of scales distributes it with full turns and at most one partial final
+    /// turn whose overhanging lanes read zero. An ungrouped one is a run of whole reads each, so a
+    /// group distributes it evenly where its width divides the dimension's reads: a read of a whole
+    /// scale block over a `K` of one block is one unit's. `units` as they are where they already
+    /// do, and where no group does: where its blocks are not whole words, or the dimension is not
+    /// positive whole reads.
     ///
     /// # Assumptions
     ///
@@ -459,10 +460,10 @@ impl Operand {
     ///
     /// # Guarantees
     ///
-    /// The returned group is in `1..=units` and divides `units`. When `dimension` is
-    /// distributable (whole words of scales when grouped; positive whole reads when
-    /// ungrouped), the returned group is the widest divisor of `units` that also divides
-    /// those words or reads.
+    /// The returned group is in `1..=units` and divides `units`. When `dimension` is grouped with
+    /// positive whole words of scales, the returned group is the widest divisor of `units` that is
+    /// at most those words. When ungrouped with positive whole reads, it is the widest divisor of
+    /// `units` that also divides those reads.
     ///
     /// # Panics
     ///
@@ -473,7 +474,10 @@ impl Operand {
             return widest_distributing_group(extent, self.read(dimension), units);
         }
         let [(_, blocks), _] = self.dimensions(dimension, extent);
-        widest_distributing_group(blocks, self.scales_per_word(), units)
+        match self.tile_order() {
+            None => widest_grouped_units(blocks, self.scales_per_word(), units),
+            Some(_) => widest_distributing_group(blocks, self.scales_per_word(), units),
+        }
     }
 
     /// The run of values the TMA engine moves at full speed into a stage of this operand's, its
@@ -597,16 +601,21 @@ impl Operand {
         };
         let [(_, blocks), _] = self.dimensions(dimension, extent);
         let word = self.scales_per_word();
-        // Each unit takes a word of scales a turn, so a turn is `units` words: the floor a
-        // contraction has to reach for this many units, and the unit a longer one is distributed
-        // in.
-        if word
-            .checked_mul(units)
-            .is_none_or(|turn| !blocks.is_multiple_of(turn))
-        {
+        // Each unit takes a word of scales a turn. Storage-tiled operands bind tiles unmasked, so
+        // their blocks must divide into whole turns; row-laid operands check the `groups` boundary
+        // and only need whole scale words with at least one word per unit.
+        let valid_spread = match self.tile_order() {
+            Some(_) => word
+                .checked_mul(units)
+                .is_some_and(|turn| turn > 0 && blocks.is_multiple_of(turn)),
+            None => {
+                units > 0 && blocks > 0 && blocks.is_multiple_of(word) && blocks / word >= units
+            }
+        };
+        if !valid_spread {
             return Err(Decline::Unserved {
-                why: "the units do not distribute the scales' words evenly: a turn is a word of \
-                          scales a unit, and the blocks are not whole turns",
+                why: "the units do not distribute the scales' words: a turn is a word of scales a \
+                      unit, and the blocks do not hold whole words for every unit",
             });
         }
         Ok(Spread {
@@ -707,6 +716,21 @@ fn widest_distributing_group(total: usize, piece: usize, units: usize) -> usize 
     (1..=units)
         .rev()
         .find(|&group| units.is_multiple_of(group) && pieces.is_multiple_of(group))
+        .unwrap_or(units)
+}
+
+/// Widest divisor of `units` that fits within the whole `word`-block scale words of `blocks`, or
+/// `units` unchanged when `blocks` is zero or not a multiple of `word`.
+///
+/// Assumes `word` is non-zero.
+fn widest_grouped_units(blocks: usize, word: usize, units: usize) -> usize {
+    if blocks == 0 || !blocks.is_multiple_of(word) {
+        return units;
+    }
+    let words = blocks / word;
+    (1..=units)
+        .rev()
+        .find(|&group| units.is_multiple_of(group) && group <= words)
         .unwrap_or(units)
 }
 
@@ -1179,13 +1203,28 @@ mod tests {
         );
     }
 
-    /// A grouped dimension whose scale words do not form whole turns is declined.
+    /// A grouped dimension whose blocks hold fewer scale words than units is declined.
     #[test]
-    fn a_grouped_dimension_with_uneven_scale_turns_is_declined() {
+    fn a_grouped_dimension_with_fewer_scale_words_than_units_is_declined() {
         assert!(matches!(
             nvfp4().spread_across(K, 128, 4),
             Err(Decline::Unserved { .. })
         ));
+    }
+
+    /// A grouped dimension whose scale words are not a multiple of `units` still uses the widest
+    /// divisor of `units` that fits within those words, leaving a partial final turn along `KB`.
+    #[test]
+    fn a_grouped_dimension_spreads_partial_final_turns_across_full_plane() {
+        let by_block_mxfp4 = Operand::packed(K, 8, K, 32, 1);
+        // 2880 = 90 blocks of 32: gcd(90, 32) = 2, yet all 32 units stay active across 3 turns.
+        assert_eq!(by_block_mxfp4.units_distributing(K, 2880, 32), 32);
+        assert!(by_block_mxfp4.spread_across(K, 2880, 32).is_ok());
+
+        let mxfp8 = Operand::packed(K, 4, K, 32, 4);
+        // 1536 = 48 blocks = 12 scale words: widest divisor of 32 <= 12 is 8 (2 turns).
+        assert_eq!(mxfp8.units_distributing(K, 1536, 32), 8);
+        assert!(mxfp8.spread_across(K, 1536, 8).is_ok());
     }
 
     /// NVFP4 laid out in `tile` as `words` asks.
