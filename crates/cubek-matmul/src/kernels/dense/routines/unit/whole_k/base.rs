@@ -1,4 +1,3 @@
-use super::kernel::unit_whole_k_matmul_kernel;
 use crate::kernels::{
     MatmulBinding, MatmulBlueprint, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors, MatmulView,
@@ -7,6 +6,10 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{Launcher, TileTensorLaunch};
+use cubek_compose::{
+    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, MicrokernelNode,
+    unit_composition_kernel,
+};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::unit::{
     UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings,
@@ -19,6 +22,7 @@ use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// `out = lhs · rhs` with every unit owning every row of a run of the output's columns, walking all
 /// of `K` alone: the unit registers microkernel, its block holding every row. The routine that does
@@ -275,22 +279,29 @@ impl MatmulRoutine<UnitRegistersMatmulMicrokernel> for UnitWholeKMatmulRoutine {
         blueprint: UnitWholeKMatmulRoutineBlueprint,
         grid: Grid,
     ) {
-        let [sum, _, _, out] = tensors.work_item().kernel_elements();
+        let elements = tensors.work_item().kernel_elements();
+        let composed = CompositionBlueprint::single(
+            Scope::Unit,
+            blueprint.partitioning.kernel(),
+            MicrokernelNode::Contract(ContractMicrokernel::UnitWholeK(blueprint.microkernel)),
+        );
+        let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles; it holds no shared memory.
         unsafe {
-            unit_whole_k_matmul_kernel::launch_unchecked::<O>(
+            unit_composition_kernel::launch_unchecked::<O, cubecl::tile::launch::StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.widths.out,
-                binding.lhs,
-                binding.rhs,
+                operands,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 O::arg(binding.out),
+                cubecl::prelude::ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                [sum, out],
+                composed,
+                elements,
             );
         }
     }

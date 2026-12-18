@@ -1,8 +1,9 @@
 //! Hypercube-scope composition launch function ([`hypercube_composition_kernel`]).
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
-use cubecl::tile::{Partitioning, Tile, TileTensor};
+use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
 use cubek_microkernel::reduce::hypercube::{
     HypercubeAtomicReduceMicrokernel, HypercubeLastArrivalReduceMicrokernel,
 };
@@ -12,7 +13,7 @@ use cubek_microkernel::reduce::{
 };
 
 use crate::blueprint::CompositionBlueprint;
-use crate::compile::{MicrokernelNode, ReduceMicrokernel};
+use crate::compile::{ContractMicrokernel, MicrokernelNode, ReduceMicrokernel};
 use crate::launch::kernels::reduce_input::{serve_reduce_input, split_place};
 use crate::launch::operands::KernelOperands;
 
@@ -76,6 +77,19 @@ pub fn hypercube_composition_kernel<
     #[unroll]
     for node_index in 0..node_count {
         match comptime!(blueprint.composition.nodes[node_index]) {
+            MicrokernelNode::Contract(ContractMicrokernel::HypercubeStaged(walk)) => {
+                let slot_tensor = slots.as_mut().unwrap();
+                let arrival_slice = arrivals.unwrap();
+                run_hypercube_staged::<EA, VO, O::Served<E>>(
+                    operands,
+                    &served,
+                    slot_tensor,
+                    arrival_slice,
+                    &partitioning,
+                    walk,
+                    comptime!(blueprint.storage.clone()),
+                );
+            }
             MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(microkernel)) => {
                 let slot_tensor = slots.as_mut().unwrap();
                 let arrival_slice = arrivals.unwrap();
@@ -105,6 +119,38 @@ pub fn hypercube_composition_kernel<
     }
 
     served.finish();
+}
+
+#[cube]
+fn run_hypercube_staged<EA: Numeric, VO: Size, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    slots: &mut TileTensor<'_>,
+    arrivals: &[Atomic<u32>],
+    partitioning: &Partitioning,
+    #[comptime] walk: HypercubeStagedMatmulResolved,
+    #[comptime] storage: StageStorage,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+
+    let stages = comptime!(partitioning.levels()[1].clone());
+    let portion = partitioning.walk().portion(stages.clone());
+
+    for i in 0..portion.touched() {
+        let tile = portion.region(i);
+        let (from, steps) = portion.nth_steps(i);
+
+        let merge = slots.last_arrival::<VO>(partitioning, &portion, i, arrivals);
+        walk.runtime().matmul::<EA, D>(
+            tile.over(&stages).range(from, steps),
+            &a.at(&tile),
+            &b.at(&tile),
+            merge,
+            served,
+            storage.clone(),
+        );
+    }
 }
 
 #[cube]

@@ -1,8 +1,10 @@
 //! Plane-scope composition launch function ([`plane_composition_kernel`]).
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
-use cubecl::tile::{Partitioning, Tile, TileTensor};
+use cubecl::tile::{Partitioning, Semiring, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::matmul::MatmulOperands;
+use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::reduce::plane::PlaneShuffleReduceMicrokernel;
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
@@ -13,7 +15,7 @@ use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
 use cubek_microkernel::row_store::OwnerLines;
 
 use crate::blueprint::CompositionBlueprint;
-use crate::compile::{MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel};
+use crate::compile::{ContractMicrokernel, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel};
 use crate::launch::kernels::reduce_input::serve_reduce_input;
 use crate::launch::operands::KernelOperands;
 
@@ -67,6 +69,14 @@ pub fn plane_composition_kernel<
     #[unroll]
     for node_index in 0..node_count {
         match comptime!(blueprint.composition.nodes[node_index]) {
+            MicrokernelNode::Contract(ContractMicrokernel::PlaneShuffle(microkernel)) => {
+                run_plane_shuffle::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    microkernel,
+                );
+            }
             MicrokernelNode::RowNorm(RowNormMicrokernel::PlaneRmsNorm(microkernel)) => {
                 run_plane_rms_norm::<O::Served<E>>(operands, &served, &partitioning, microkernel);
             }
@@ -85,6 +95,37 @@ pub fn plane_composition_kernel<
     }
 
     served.finish();
+}
+
+#[cube]
+fn run_plane_shuffle<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: PlaneShuffleMatmulMicrokernel,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+    let c = served.tile();
+
+    for plane in partitioning {
+        let (c, a, b) = (c.at(&plane), a.at(&plane), b.at(&plane));
+        let (a, a_scale) = a.factor();
+        let (b, b_scale) = b.factor();
+        let mut sum =
+            c.register_accumulator::<EA>(&a, &b, microkernel.software_matmul(), Semiring::SumProd);
+
+        sum.zero();
+        for k_step in plane.walk_within(&b) {
+            microkernel
+                .runtime()
+                .matmul(&k_step, &sum, &a, &b, MatmulOperands::AS_BOUND);
+        }
+
+        sum.mul(&a_scale)
+            .mul(&b_scale)
+            .consumed_by::<D>(served, &plane);
+    }
 }
 
 #[cube]

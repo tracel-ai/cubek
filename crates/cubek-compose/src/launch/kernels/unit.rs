@@ -1,8 +1,9 @@
 //! Unit-scope composition launch function ([`unit_composition_kernel`]).
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
-use cubecl::tile::{Partitioning, Tile, TileTensor};
+use cubecl::tile::{Partitioning, Semiring, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
@@ -11,7 +12,7 @@ use cubek_microkernel::reduce::{
 use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
-use crate::compile::{MapMicrokernel, MicrokernelNode, ReduceMicrokernel};
+use crate::compile::{ContractMicrokernel, MapMicrokernel, MicrokernelNode, ReduceMicrokernel};
 use crate::launch::kernels::reduce_input::serve_reduce_input;
 use crate::launch::operands::KernelOperands;
 
@@ -64,6 +65,17 @@ pub fn unit_composition_kernel<
     #[unroll]
     for node_index in 0..node_count {
         match comptime!(blueprint.composition.nodes[node_index]) {
+            MicrokernelNode::Contract(ContractMicrokernel::UnitRegisters(microkernel)) => {
+                run_unit_registers::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    microkernel,
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::UnitWholeK(microkernel)) => {
+                run_unit_whole_k::<EA, O::Served<E>>(operands, &served, &partitioning, microkernel);
+            }
             MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(microkernel)) => {
                 run_unit_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
                     operands,
@@ -82,6 +94,68 @@ pub fn unit_composition_kernel<
     }
 
     served.finish();
+}
+
+#[cube]
+fn run_unit_registers<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: UnitRegistersMatmulMicrokernel,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+    let c = served.tile();
+
+    for plane in partitioning {
+        for unit in plane {
+            let (c, a, b) = (c.at(&unit), a.at(&unit), b.at(&unit));
+            let mut sum = c.register_accumulator::<EA>(
+                &a,
+                &b,
+                microkernel.drained_software_matmul(),
+                Semiring::SumProd,
+            );
+
+            sum.zero();
+            for step in unit.walk_within(&b) {
+                microkernel.runtime().matmul(&step, &sum, &a, &b);
+            }
+
+            sum.consumed_by::<D>(served, &unit);
+        }
+    }
+}
+
+#[cube]
+fn run_unit_whole_k<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: UnitRegistersMatmulMicrokernel,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+    let c = served.tile();
+
+    for plane in partitioning {
+        for unit in plane {
+            let (c, a, b) = (c.at(&unit), a.at(&unit), b.at(&unit));
+            let mut sum = c.register_accumulator::<EA>(
+                &a,
+                &b,
+                microkernel.software_matmul(),
+                Semiring::SumProd,
+            );
+
+            sum.zero();
+            for step in &unit {
+                microkernel.runtime().matmul(&step, &sum, &a, &b);
+            }
+
+            sum.consumed_by::<D>(served, &unit);
+        }
+    }
 }
 
 #[cube]

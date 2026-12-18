@@ -2,8 +2,10 @@
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
 use cubecl::tile::space::ComputeScope;
-use cubecl::tile::{Partitioning, Tile, TileTensor};
+use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
+use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
 use cubek_microkernel::pool::cube::CubeMaxPoolMicrokernel;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
 use cubek_microkernel::reduce::{
@@ -16,7 +18,9 @@ use cubek_microkernel::row_store::CubeStage;
 use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
-use crate::compile::{MapMicrokernel, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel};
+use crate::compile::{
+    ContractMicrokernel, MapMicrokernel, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel,
+};
 use crate::launch::kernels::reduce_input::serve_reduce_input;
 use crate::launch::operands::KernelOperands;
 
@@ -69,6 +73,29 @@ pub fn cube_composition_kernel<
     #[unroll]
     for node_index in 0..node_count {
         match comptime!(blueprint.composition.nodes[node_index]) {
+            MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(walk)) => {
+                run_cube_staged::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    walk,
+                    comptime!(blueprint.storage.clone()),
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeShuffle {
+                microkernel,
+                reads,
+                persistent,
+            }) => {
+                run_cube_shuffle::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    microkernel,
+                    reads,
+                    persistent,
+                );
+            }
             MicrokernelNode::RowNorm(RowNormMicrokernel::CubeRmsNorm { microkernel, store }) => {
                 let stage =
                     comptime!(store.cube_stage(&blueprint.partitioning.box_of(ComputeScope::Cube)));
@@ -126,6 +153,54 @@ pub fn cube_composition_kernel<
     }
 
     served.finish();
+}
+
+#[cube]
+fn run_cube_staged<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] walk: CubeStagedMatmulResolved,
+    #[comptime] storage: StageStorage,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+
+    for cube in partitioning {
+        let b_cube = b.at(&cube);
+        walk.runtime().matmul::<EA, D>(
+            cube.walk_within(&b_cube),
+            &a.at(&cube),
+            &b_cube,
+            served,
+            &cube,
+            storage.clone(),
+        );
+    }
+}
+
+#[cube]
+fn run_cube_shuffle<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: CubeShuffleMatmulResolved,
+    #[comptime] reads: MatmulOperands<MatmulRead>,
+    #[comptime] persistent: bool,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+
+    let cubes = if comptime!(persistent) {
+        partitioning.walk().portion_of(1usize).regions()
+    } else {
+        partitioning.walk()
+    };
+    for cube in cubes {
+        microkernel
+            .runtime()
+            .matmul::<EA, D>(&cube, served, &a.at(&cube), &b.at(&cube), reads);
+    }
 }
 
 #[cube]
