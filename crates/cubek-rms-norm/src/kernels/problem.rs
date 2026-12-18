@@ -9,7 +9,9 @@ use cubecl::tune::Work;
 use cubek_compose::problem::{MapOp, ProblemComposition};
 use cubek_compose::settings::ScopeSettings;
 use cubek_compose::{Candidate, Composable, ExecutionPlan, MicrokernelNode};
-use cubek_microkernel::rms_norm::{B, D, R, RmsNormOperand, RmsNormOperands, RmsNormWorkItem};
+use cubek_microkernel::row_reduce::{
+    B, D, R, RowReduceOperand, RowReduceProgram, RowReduceWorkItem,
+};
 use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream};
@@ -21,6 +23,28 @@ const UNEXPECTED_COMPOSITION_SHAPE: &str =
     "RMS normalization composition did not match expected operand arity";
 const UNEXPECTED_STAGE_COUNT: &str = "RMS normalization compiled to an unexpected stage count";
 const UNEXPECTED_MICROKERNEL: &str = "RMS normalization prepared an unexpected microkernel node";
+
+/// One value per RMS-norm operand (`input`, `weight`, `out`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RmsNormOperands<T> {
+    /// Value for the input rows operand.
+    pub input: T,
+    /// Value for the per-element weight operand.
+    pub weight: T,
+    /// Value for the output rows operand.
+    pub out: T,
+}
+
+impl<T: Copy> RmsNormOperands<T> {
+    /// Value associated with `operand`.
+    pub fn get(&self, operand: RowReduceOperand) -> T {
+        match operand {
+            RowReduceOperand::Input => self.input,
+            RowReduceOperand::Aux => self.weight,
+            RowReduceOperand::Out => self.out,
+        }
+    }
+}
 
 /// `out[b, r] = input[b, r] / sqrt(mean(input[b, r]²) + epsilon) · weight` over `batch` entries
 /// of `rows` rows of `dim` elements, as the host describes it.
@@ -48,9 +72,10 @@ impl RmsNormRoutineProblem {
     ///
     /// # Guarantees
     ///
-    /// - The problem's element, dim and store, at `width`.
-    pub fn work_item_at_width(&self, width: usize) -> RmsNormWorkItem {
-        RmsNormWorkItem {
+    /// - The problem's element, dim, store, and `program`, at `width`.
+    pub fn work_item_at_width(&self, program: RowReduceProgram, width: usize) -> RowReduceWorkItem {
+        RowReduceWorkItem {
+            program,
             element: self.element,
             dim: self.dim,
             store: self.store,
@@ -67,10 +92,12 @@ impl RmsNormRoutineProblem {
     /// - At least one, at most the device's widest read of the element, and dividing the dim.
     pub fn widest_width(&self, hw: &Hardware) -> usize {
         let mut vectorization = Vectorization::new();
-        for requirement in RmsNormOperand::along_run(self.dim).chain(self.binding_requirements()) {
+        for requirement in
+            RowReduceOperand::along_run(self.dim, true).chain(self.binding_requirements())
+        {
             vectorization.require(requirement);
         }
-        vectorization.width(RmsNormOperand::Input, |_| hw.vector_ceiling(self.element))
+        vectorization.width(RowReduceOperand::Input, |_| hw.vector_ceiling(self.element))
     }
 
     /// What binding the operands requires of their width: each buffer's alignment and where its
@@ -81,8 +108,8 @@ impl RmsNormRoutineProblem {
     /// - Two alignments for each operand: its buffer's, and its view's start.
     pub fn binding_requirements(
         &self,
-    ) -> impl Iterator<Item = VectorRequirement<RmsNormOperand>> + '_ {
-        RmsNormOperand::ALL.into_iter().flat_map(move |operand| {
+    ) -> impl Iterator<Item = VectorRequirement<RowReduceOperand>> + '_ {
+        RowReduceOperand::ALL.into_iter().flat_map(move |operand| {
             let start = ElemAlignment::at_start(self.start_bytes.get(operand), self.element.size());
             [self.elem_alignments.get(operand), start]
                 .map(|alignment| VectorRequirement::Aligned { operand, alignment })
@@ -167,7 +194,7 @@ impl RmsNormRoutineProblem {
         hw: &Hardware,
         settings: ScopeSettings,
         extract: impl FnOnce(&MicrokernelNode) -> Option<M>,
-        vectorize: impl FnOnce(&M, &RmsNormPartitioning, &mut Vectorization<RmsNormOperand>),
+        vectorize: impl FnOnce(&M, &RmsNormPartitioning, &mut Vectorization<RowReduceOperand>),
     ) -> Result<(RmsNormBlueprint<M>, Grid), Decline> {
         let plan = ExecutionPlan::plan_composable(hw, self)?;
         let [stage] = plan.stages() else {
@@ -210,7 +237,8 @@ impl Composable for RmsNormRoutineProblem {
         let eps = pc.scalar();
         let sq = pc.map(MapOp::Mul, &[input, input]);
         let sum = pc.reduce(sq, Monoid::Sum, &[D]);
-        let rsqrt = pc.map(MapOp::RsqrtEps, &[sum, eps]);
+        let mean = pc.map(MapOp::DivExtent { dim: D }, &[sum]);
+        let rsqrt = pc.map(MapOp::RsqrtEps, &[mean, eps]);
         let norm = pc.map(MapOp::Mul, &[input, rsqrt]);
         let out = pc.map(MapOp::Mul, &[norm, weight]);
         pc.output(out).dynamic(&[B, R]);

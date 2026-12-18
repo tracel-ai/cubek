@@ -12,8 +12,10 @@ use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
     TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
 };
-use cubek_microkernel::rms_norm::R;
-use cubek_microkernel::rms_norm::cube::{CubeGroupsRmsNormMicrokernel, CubeRmsNormMicrokernel};
+use cubek_microkernel::row_reduce::R;
+use cubek_microkernel::row_reduce::cube::{
+    CubeGroupsRowReduceMicrokernel, CubeRowReduceMicrokernel,
+};
 use cubek_microkernel::row_store::CubeStage;
 use cubek_microkernel::window_reduce::cube::CubeWindowReduceMicrokernel;
 
@@ -22,12 +24,13 @@ use crate::launch::kernels::attention::{
     elem_of, run_cube_shuffle_attention, run_cube_staged_attention,
 };
 use crate::launch::kernels::attention_backward::run_cube_attention_backward;
-use crate::launch::kernels::reduce_input::serve_reduce_input;
+use crate::launch::kernels::reduce_input::{
+    optional_aux_tile, optional_f32_scalar, serve_reduce_input, window_optional_tile,
+};
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
     AttentionMicrokernel, ContractMicrokernel, MapMicrokernel, MicrokernelNode, ReduceMicrokernel,
-    RowNormMicrokernel,
 };
 
 /// Runs a cube-scope [`CompositionBlueprint`] over `operands`, delivering its output through
@@ -102,10 +105,10 @@ pub fn cube_composition_kernel<
                     persistent,
                 );
             }
-            MicrokernelNode::RowNorm(RowNormMicrokernel::CubeRmsNorm { microkernel, store }) => {
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, store }) => {
                 let stage =
                     comptime!(store.cube_stage(&blueprint.partitioning.box_of(ComputeScope::Cube)));
-                run_cube_rms_norm::<O::Served<E>>(
+                run_cube_row_reduce::<O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
@@ -113,15 +116,12 @@ pub fn cube_composition_kernel<
                     stage,
                 );
             }
-            MicrokernelNode::RowNorm(RowNormMicrokernel::CubeGroupsRmsNorm {
-                microkernel,
-                store,
-            }) => {
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, store }) => {
                 let (groups, stage) = comptime!({
                     let cube_box = blueprint.partitioning.box_of(ComputeScope::Cube);
                     (cube_box.extent(R), store.cube_stage(&cube_box))
                 });
-                run_cube_groups_rms_norm::<O::Served<E>>(
+                run_cube_groups_row_reduce::<O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
@@ -263,53 +263,57 @@ fn run_cube_shuffle<E: Numeric, EA: Numeric, D: ServedDestination>(
 }
 
 #[cube]
-fn run_cube_rms_norm<D: ServedDestination>(
+fn run_cube_row_reduce<D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
     partitioning: &Partitioning,
-    #[comptime] microkernel: CubeRmsNormMicrokernel,
+    #[comptime] microkernel: CubeRowReduceMicrokernel,
     #[comptime] stage: CubeStage,
 ) {
+    let program = comptime!(microkernel.program());
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
-    let w = operands.input1_tile(partitioning);
+    let aux = optional_aux_tile(operands, partitioning, comptime!(program.has_aux_input));
     let o = served.tile();
-    let epsilon = operands.f32_scalar(0usize);
+    let scalar0 = optional_f32_scalar(operands, comptime!(program.has_scalar_input));
 
     for cube in partitioning {
-        microkernel.runtime().rms_norm::<EF>(
+        let aux_cube = window_optional_tile(&aux, &cube);
+        microkernel.runtime().run::<EF>(
             &cube,
             &x.at(&cube),
-            &w.at(&cube),
+            &aux_cube,
             &o.at(&cube),
-            epsilon,
+            scalar0,
             stage.clone(),
         );
     }
 }
 
 #[cube]
-fn run_cube_groups_rms_norm<D: ServedDestination>(
+fn run_cube_groups_row_reduce<D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
     partitioning: &Partitioning,
-    #[comptime] microkernel: CubeGroupsRmsNormMicrokernel,
+    #[comptime] microkernel: CubeGroupsRowReduceMicrokernel,
     #[comptime] groups: usize,
     #[comptime] stage: CubeStage,
 ) {
+    let program = comptime!(microkernel.program());
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
-    let w = operands.input1_tile(partitioning);
+    let aux = optional_aux_tile(operands, partitioning, comptime!(program.has_aux_input));
     let o = served.tile();
-    let epsilon = operands.f32_scalar(0usize);
+    let scalar0 = optional_f32_scalar(operands, comptime!(program.has_scalar_input));
 
     for cube in partitioning {
-        microkernel.runtime().rms_norm::<EF>(
+        let aux_cube = window_optional_tile(&aux, &cube);
+        microkernel.runtime().run::<EF>(
             &cube,
             &x.at(&cube),
-            &w.at(&cube),
+            &aux_cube,
             &o.at(&cube),
-            epsilon,
+            scalar0,
             groups,
             stage.clone(),
         );

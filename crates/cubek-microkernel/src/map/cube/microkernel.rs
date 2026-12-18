@@ -1,12 +1,9 @@
-use crate::map::{MapOperand, MapProgram, MapStep, MapStepOp};
+use crate::map::{MapProgram, cast_to_f32, eval_program};
 use crate::row_store::{CubeStage, CubeStore, OwnerLines, RunShare, run_holds_line};
 use cubecl::std::tensor::layout::Coords1d;
 use cubecl::tile::kind::Masked;
 use cubecl::tile::{Dimension, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-
-/// Input threshold below which `(-x).exp()` overflows `f32` to `+Inf`, so `silu(x) = 0.0`.
-const SILU_UNDERFLOW_GATE: f32 = -88.7f32;
 
 /// One cube's runs, a unit group each laid out as `share` says: executes `program` elementwise in
 /// `f32` SSA registers over hoisted flat input views and writes the output step through
@@ -14,8 +11,9 @@ const SILU_UNDERFLOW_GATE: f32 = -88.7f32;
 ///
 /// All input tile restrictions and flat views are hoisted outside `for i in 0..per_unit`.
 /// Intermediate step values live in `Sequence<Vector<f32, N>>` (pure SSA virtual registers, no
-/// local-memory arrays). Transcendentals (`Silu`, `Exp2`) walk lanes explicitly in `f32`, casting
-/// inputs to `f32` once and rounding the final `output_step` once into `Vector<E, N>`.
+/// local-memory arrays). Transcendentals (`Silu`, `Exp2`, `RsqrtEps`) walk lanes explicitly in
+/// `f32`, casting inputs to `f32` once and rounding the final `output_step` once into
+/// `Vector<E, N>`.
 #[cube]
 pub fn cube_map_microkernel<E: Float, N: Size>(
     cube: &Region,
@@ -102,132 +100,12 @@ fn restrict_if_present(tile: &Tile, #[comptime] restricted: Option<(Dimension, u
     }
 }
 
-/// Evaluates `program` over `loaded` `f32` vectors using `Sequence<Vector<f32, N>>` SSA slots and
-/// rounds the output step once into `Vector<E, N>`.
-#[cube]
-pub fn eval_program<E: Float, N: Size>(
-    loaded: &Sequence<Vector<f32, N>>,
-    #[comptime] program: MapProgram,
-) -> Vector<E, N> {
-    let mut results = Sequence::<Vector<f32, N>>::new();
-    #[allow(
-        clippy::needless_range_loop,
-        reason = "CubeCL #[unroll] loops require an integer range"
-    )]
-    #[unroll]
-    for step_idx in 0..comptime!(program.step_count) {
-        let step = comptime!(program.steps[step_idx]);
-        results.push(eval_step::<N>(loaded, &results, step));
-    }
-    let out_f32 = *results.index(comptime!(program.output_step as usize));
-    cast_from_f32::<E, N>(out_f32)
-}
-
-#[cube]
-fn eval_step<N: Size>(
-    loaded: &Sequence<Vector<f32, N>>,
-    results: &Sequence<Vector<f32, N>>,
-    #[comptime] step: MapStep,
-) -> Vector<f32, N> {
-    match step.op {
-        MapStepOp::Identity => read_operand::<N>(loaded, results, step.lhs),
-        MapStepOp::Add => {
-            read_operand::<N>(loaded, results, step.lhs)
-                + read_operand::<N>(loaded, results, step.rhs)
-        }
-        MapStepOp::Sub => {
-            read_operand::<N>(loaded, results, step.lhs)
-                - read_operand::<N>(loaded, results, step.rhs)
-        }
-        MapStepOp::Mul => {
-            read_operand::<N>(loaded, results, step.lhs)
-                * read_operand::<N>(loaded, results, step.rhs)
-        }
-        MapStepOp::Div => {
-            read_operand::<N>(loaded, results, step.lhs)
-                / read_operand::<N>(loaded, results, step.rhs)
-        }
-        MapStepOp::Silu => silu_vec::<N>(read_operand::<N>(loaded, results, step.lhs)),
-        MapStepOp::Exp2 => exp2_vec::<N>(read_operand::<N>(loaded, results, step.lhs)),
-        MapStepOp::ReluMul => relu_mul_vec::<N>(
-            read_operand::<N>(loaded, results, step.lhs),
-            read_operand::<N>(loaded, results, step.rhs),
-        ),
-        MapStepOp::Zero => Vector::<f32, N>::new(0.0f32),
-    }
-}
-
-#[cube]
-fn read_operand<N: Size>(
-    loaded: &Sequence<Vector<f32, N>>,
-    results: &Sequence<Vector<f32, N>>,
-    #[comptime] operand: MapOperand,
-) -> Vector<f32, N> {
-    match operand {
-        MapOperand::Input(idx) => *loaded.index(comptime!(idx as usize)),
-        MapOperand::Step(idx) => *results.index(comptime!(idx as usize)),
-        MapOperand::Unused => Vector::<f32, N>::new(0.0f32),
-    }
-}
-
-#[cube]
-fn cast_to_f32<E: Float, N: Size>(input: Vector<E, N>) -> Vector<f32, N> {
-    let mut out = Vector::<f32, N>::empty();
-    #[unroll]
-    for element in 0..N::value() {
-        out.insert(element, f32::cast_from(input.extract(element)));
-    }
-    out
-}
-
-#[cube]
-fn cast_from_f32<E: Float, N: Size>(input: Vector<f32, N>) -> Vector<E, N> {
-    let mut out = Vector::<E, N>::empty();
-    #[unroll]
-    for element in 0..N::value() {
-        out.insert(element, E::cast_from(input.extract(element)));
-    }
-    out
-}
-
-#[cube]
-fn silu_vec<N: Size>(x: Vector<f32, N>) -> Vector<f32, N> {
-    let mut out = Vector::<f32, N>::empty();
-    #[unroll]
-    for element in 0..N::value() {
-        let g = x.extract(element);
-        let value = select(g < SILU_UNDERFLOW_GATE, 0.0f32, g / (1.0f32 + (-g).exp()));
-        out.insert(element, value);
-    }
-    out
-}
-
-#[cube]
-fn exp2_vec<N: Size>(x: Vector<f32, N>) -> Vector<f32, N> {
-    let mut out = Vector::<f32, N>::empty();
-    #[unroll]
-    for element in 0..N::value() {
-        out.insert(element, x.extract(element).exp2());
-    }
-    out
-}
-
-#[cube]
-fn relu_mul_vec<N: Size>(lhs: Vector<f32, N>, rhs: Vector<f32, N>) -> Vector<f32, N> {
-    let mut out = Vector::<f32, N>::empty();
-    #[unroll]
-    for element in 0..N::value() {
-        let x = lhs.extract(element);
-        let y = rhs.extract(element);
-        out.insert(element, select(x > 0.0f32, x, 0.0f32) * y);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::{MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView};
+    use crate::map::{
+        MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapStep, MapStepOp,
+    };
     use cubecl::TestRuntime;
     use half::f16;
 

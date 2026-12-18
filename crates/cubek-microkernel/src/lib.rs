@@ -43,6 +43,8 @@
 //! - `swiglu`: `CubeSwigluMicrokernel`, `CubeRegionSwigluMicrokernel`, and
 //!   `CubeRegionNvfp4SwigluMicrokernel` (quantizing to `Nvfp4Packing`).
 //! - `map`: `CubeMapMicrokernel`.
+//! - `row_reduce`: `PlaneRowReduceMicrokernel`, `CubeRowReduceMicrokernel`, and
+//!   `CubeGroupsRowReduceMicrokernel`.
 //! - `row_store`: `CubeStore` and `OwnerLines`.
 //! - `interpolate`: `CubeInterpolateMicrokernel`.
 //! - `pool`: `CubeMaxPoolMicrokernel`.
@@ -74,6 +76,8 @@ pub mod random;
 pub mod reduce;
 #[cfg(feature = "rms-norm")]
 pub mod rms_norm;
+#[cfg(feature = "row-reduce")]
+pub mod row_reduce;
 #[cfg(feature = "row-store")]
 pub mod row_store;
 #[cfg(feature = "split-keys-merge")]

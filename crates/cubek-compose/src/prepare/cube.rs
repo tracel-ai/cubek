@@ -7,7 +7,7 @@ use cubecl::quant::scheme::QuantStore;
 use cubecl::tile::launch::{CopyEngine, Decline};
 use cubecl::tile::space::{ComputeScope, CubeOrder};
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Levels, Partitioning, Scratch, StageStorage};
+use cubecl::tile::{Partitioning, Scratch, StageStorage};
 use cubek_microkernel::matmul::cube::{
     CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings, CubeStagedBoxDecline,
     CubeStagedFill, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
@@ -21,13 +21,6 @@ use cubek_microkernel::matmul::{
     MatmulBuffers, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRows,
     MatmulWorkItem,
 };
-use cubek_microkernel::rms_norm::cube::{
-    CubeGroupsRmsNormMicrokernel, CubeGroupsRmsNormMicrokernelSettings, CubeRmsNormMicrokernel,
-    CubeRmsNormMicrokernelSettings,
-};
-use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernelSettings;
-use cubek_microkernel::rms_norm::{B as RMS_B, R as RMS_R, RmsNormWorkItem};
-use cubek_microkernel::row_store::OwnerMemory;
 use cubek_std::launch::tma::swizzle_span_bytes;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::Packing;
@@ -39,16 +32,16 @@ use cubek_std::sink::SinkContract;
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
 use crate::blueprint::CompositionBlueprint;
-use crate::planning::{ContractMicrokernel, MicrokernelNode, RowNormMicrokernel, StagePlan};
+use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
 use crate::prepare::attention::{AttentionPreparer, AttentionSpecs};
 use crate::prepare::contraction::{ContractionSpecs, MAX_REDUCTION_UNROLL_COUNT};
 use crate::prepare::extract::{StageExtractor, StageSinkCheck};
 use crate::prepare::map::{MapPreparer, MapSpecs};
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
-use crate::prepare::row_ops::{RmsNormSpecs, RowOpLaunch, RowOpPreparer};
+use crate::prepare::row_reduce::{RowReducePreparer, RowReduceSpecs};
 use crate::prepare::window_reduce::{WindowReducePreparer, WindowReduceSpecs};
-use crate::settings::{CubeCompositionSettings, CubeRowNormMode, ScopeSettings};
+use crate::settings::{CubeCompositionSettings, ScopeSettings};
 
 const BITS_PER_BYTE_COUNT: usize = 8;
 const WGMMA_PLANE_GROUP_COUNT: core::num::NonZeroU32 = core::num::NonZeroU32::new(4).unwrap();
@@ -59,7 +52,7 @@ const WGMMA_PLANES_M_COUNT: usize = 2;
 const WGMMA_PLANES_N_COUNT: usize = 1;
 
 const UNSUPPORTED_SCOPE_SETTINGS: &str = "cube launch preparer accepts only cube scope settings";
-const UNSUPPORTED_STAGE: &str = "cube launch preparer currently serves contraction, reduction, windowed reduction, RMS normalization, and pointwise map stages";
+const UNSUPPORTED_STAGE: &str = "cube launch preparer currently serves contraction, reduction, windowed reduction, fused row-reduction, and pointwise map stages";
 const UNSUPPORTED_UNROLL_COUNT: &str =
     "cube composition reduction_unroll_count must be between 1 and 16";
 const ZERO_PLANES: &str =
@@ -87,8 +80,8 @@ const TMA_SCALES_READ_ALONE: &str =
 const SHUFFLE_PACKED_UNSUPPORTED: &str =
     "cube shuffle launch preparer requires plain unquantized inputs with a single column role";
 
-/// Prepares and estimates cube-scope contraction, reduction, windowed reduction, RMS
-/// normalization, and pointwise map stages.
+/// Prepares and estimates cube-scope contraction, reduction, windowed reduction, fused
+/// row-reduction, and pointwise map stages.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CubeLaunchPreparer {}
 
@@ -202,7 +195,7 @@ impl LaunchPreparer for CubeLaunchPreparer {
             };
         }
         if problem.has_reduction() {
-            return match RmsNormSpecs::extract(stage).is_ok() {
+            return match RowReduceSpecs::extract(stage).is_ok() {
                 true => cube_settings_for(&[4, 1, 2, 8]),
                 false => Vec::new(),
             };
@@ -255,7 +248,8 @@ impl LaunchPreparer for CubeLaunchPreparer {
             return ReducePreparer::prepare_cube(hw, stage, &cube, effective_contract);
         }
         if problem.has_reduction() {
-            return prepare_cube_rms_norm(hw, stage, &cube, effective_contract);
+            CubeLaunchPreparer::check_unroll_and_planes(&cube)?;
+            return RowReducePreparer::prepare_cube(hw, stage, &cube, effective_contract);
         }
         if problem.is_pointwise() {
             CubeLaunchPreparer::check_unroll_and_planes(&cube)?;
@@ -610,163 +604,6 @@ fn prepare_cube_shuffle(
         workspace_bytes: extractor.workspace_bytes(),
         estimate: Some(estimate),
     })
-}
-
-fn prepare_cube_rms_norm(
-    hw: &Hardware,
-    stage: &StagePlan,
-    settings: &CubeCompositionSettings,
-    contract: Option<&SinkContract>,
-) -> Result<PreparedStage, Decline> {
-    CubeLaunchPreparer::check_unroll_and_planes(settings)?;
-    let specs = RmsNormSpecs::extract(stage)?;
-    let item = specs.widest_width(hw, stage);
-    let target_planes =
-        NonZeroUsize::new(settings.planes_per_cube_count as usize).unwrap_or(NonZeroUsize::MIN);
-    let plane_mk_settings = CubeRmsNormMicrokernelSettings {
-        plane: PlaneRmsNormMicrokernelSettings,
-        planes: target_planes,
-    };
-
-    match settings.row_norm {
-        CubeRowNormMode::Auto => {
-            if let Ok(microkernel) = CubeRmsNormMicrokernel::best(hw, &item, &plane_mk_settings) {
-                return finalize_cube_rms_norm(hw, stage, contract, &specs, item, microkernel);
-            }
-            finalize_cube_groups_rms_norm(hw, stage, contract, &specs, item, settings)
-        }
-        CubeRowNormMode::Plane => {
-            let microkernel = CubeRmsNormMicrokernel::best(hw, &item, &plane_mk_settings)?;
-            finalize_cube_rms_norm(hw, stage, contract, &specs, item, microkernel)
-        }
-        CubeRowNormMode::Groups => {
-            finalize_cube_groups_rms_norm(hw, stage, contract, &specs, item, settings)
-        }
-    }
-}
-
-fn finalize_cube_rms_norm(
-    hw: &Hardware,
-    stage: &StagePlan,
-    contract: Option<&SinkContract>,
-    specs: &RmsNormSpecs,
-    item: RmsNormWorkItem,
-    microkernel: CubeRmsNormMicrokernel,
-) -> Result<PreparedStage, Decline> {
-    let store = specs.store;
-    store.runs_on(hw)?;
-    let plane_box = [vec![(RMS_R, 1)], store.width_dimensions(microkernel.run())].concat();
-    let levels = Levels::leaf(&plane_box)
-        .planes(&[(store.cut(), microkernel.planes())])
-        .cubes(&[RMS_R])
-        .batches(&[RMS_B])
-        .build();
-    let partitioning = Partitioning::new(specs.work_space(), levels);
-    let width = specs.settled_width(hw, stage, &partitioning, |v| {
-        microkernel.vectorize(&(), v);
-    });
-    let settled_item = RmsNormWorkItem {
-        lane_count: width,
-        ..item
-    };
-    let stage_bytes = store.stage_bytes(specs.dim_count, specs.element);
-    let staging = specs.cube_staging(1, microkernel.run());
-    RowOpPreparer::finalize(
-        hw,
-        stage,
-        contract,
-        RowOpLaunch {
-            scope: Scope::Cube,
-            partitioning,
-            resources: CubeResources {
-                plane_width: microkernel.lanes() as u32,
-                shared_memory: microkernel.shared_memory() + stage_bytes,
-            },
-            lane_count: width,
-            element_count: specs.element_count(),
-            out_elem_size_bytes: specs.out_elem_size_bytes,
-            include_batch: true,
-            store,
-        },
-        MicrokernelNode::RowNorm(RowNormMicrokernel::CubeRmsNorm { microkernel, store }),
-        |grid, estimate| {
-            estimate.staging = Some(staging);
-            microkernel.estimate(&settled_item, &(), grid.planes(), estimate);
-        },
-    )
-}
-
-fn finalize_cube_groups_rms_norm(
-    hw: &Hardware,
-    stage: &StagePlan,
-    contract: Option<&SinkContract>,
-    specs: &RmsNormSpecs,
-    item: RmsNormWorkItem,
-    settings: &CubeCompositionSettings,
-) -> Result<PreparedStage, Decline> {
-    let mk_settings = CubeGroupsRmsNormMicrokernelSettings {
-        units: settings
-            .units_per_group_count
-            .unwrap_or(CubeGroupsRmsNormMicrokernelSettings::DEFAULT.units),
-    };
-    let microkernel = CubeGroupsRmsNormMicrokernel::best(hw, &item, &mk_settings)?;
-    let store = specs.store;
-    store.runs_on(hw)?;
-    let staged = store.owners_staged(
-        hw,
-        OwnerMemory {
-            staged_elements: specs.dim_count,
-            element: specs.element,
-            scratch_bytes: microkernel.shared_memory(),
-        },
-    );
-    let max_by_units =
-        (hw.properties.hardware.max_units_per_cube as usize / microkernel.units().max(1)).max(1);
-    let target_groups =
-        NonZeroUsize::new(settings.planes_per_cube_count as usize).unwrap_or(NonZeroUsize::MIN);
-    let groups = target_groups.get().min(max_by_units).min(staged).max(1);
-    let row_box = [vec![(RMS_R, 1)], store.width_dimensions(specs.dim_count)].concat();
-    let levels = Levels::leaf(&row_box)
-        .planes(&[(RMS_R, groups)])
-        .cubes(&[RMS_R])
-        .batches(&[RMS_B])
-        .build();
-    let partitioning = Partitioning::new(specs.work_space(), levels);
-    let width = specs.settled_width(hw, stage, &partitioning, |v| {
-        microkernel.vectorize(&(), v);
-    });
-    let settled_item = RmsNormWorkItem {
-        lane_count: width,
-        ..item
-    };
-    let rows = partitioning.box_of(ComputeScope::Cube).extent(RMS_R);
-    let staging = specs.cube_staging(rows, specs.dim_count);
-    let stage_bytes = store.stage_bytes(groups.saturating_mul(specs.dim_count), specs.element);
-    RowOpPreparer::finalize(
-        hw,
-        stage,
-        contract,
-        RowOpLaunch {
-            scope: Scope::Cube,
-            partitioning,
-            resources: CubeResources {
-                plane_width: microkernel.units() as u32,
-                shared_memory: groups
-                    .saturating_mul(microkernel.shared_memory())
-                    .saturating_add(stage_bytes),
-            },
-            lane_count: width,
-            element_count: specs.element_count(),
-            out_elem_size_bytes: specs.out_elem_size_bytes,
-            include_batch: true,
-            store,
-        },
-        MicrokernelNode::RowNorm(RowNormMicrokernel::CubeGroupsRmsNorm { microkernel, store }),
-        |grid, estimate| {
-            estimate.staging = Some(staging);
-            microkernel.estimate(&settled_item, &(), grid.planes(), estimate);
-        },
-    )
 }
 
 fn check_filler_guards(hw: &Hardware, settings: &CubeCompositionSettings) -> Result<(), Decline> {

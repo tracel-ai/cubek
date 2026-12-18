@@ -9,7 +9,7 @@
 //! ([`RmsNormRoutineCandidate`], [`RmsNormCandidate`]), and `routines`, one routine per scope of
 //! microkernel, with the partitioning that places its rows ([`RmsNormPartitioning`]). The
 //! microkernels, one per scope, and what they read (the axes, operands, work item and the row an
-//! owner holds) are [`cubek_microkernel::rms_norm`]'s. The work item is one row. A group of units
+//! owner holds) are [`cubek_microkernel::row_reduce`]'s. The work item is one row. A group of units
 //! owns it, summing through shared memory, which asks nothing of the hardware and is the floor of
 //! a caller that measures the routines; a plane owns it, summing across its lanes; or a cube owns
 //! it, its planes each summing a run and meeting once in shared memory, which is what a single row

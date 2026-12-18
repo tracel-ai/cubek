@@ -1,0 +1,52 @@
+use crate::row_reduce::RowReduceProgram;
+use crate::row_store::{RowStore, RunShare};
+use cubecl::ir::ElemType;
+use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
+
+/// Row-wise `Map -> Reduce -> Map` work item described to row-reduce microkernels: the compile-
+/// time program, storage element, reduced row extent, output storage layout, and widest vector
+/// lane count admitted by operand bindings.
+///
+/// # Assumptions
+///
+/// - `lane_count` is at least one and divides `dim`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RowReduceWorkItem {
+    /// Compile-time `Map -> Reduce -> Map` program executed on each row.
+    pub program: RowReduceProgram,
+    /// Floating-point element type shared by the input and optional auxiliary tile.
+    pub element: ElemType,
+    /// Number of elements along the reduced row dimension.
+    pub dim: usize,
+    /// Output row storage layout governing cube run granularity.
+    pub store: RowStore,
+    /// Widest vector lane count admitted by the operands' bindings.
+    pub lane_count: usize,
+}
+
+impl RowReduceWorkItem {
+    /// Whole lines of the row at [`lane_count`](Self::lane_count) elements per line.
+    ///
+    /// # Guarantees
+    ///
+    /// - Whole lines of the row, and at least one: an empty row is planned as one line.
+    pub fn lines(&self) -> usize {
+        RunShare::lines_of(self.dim, self.lane_count).max(1)
+    }
+
+    /// Lower-bound register footprint of one unit holding its share of `share` in registers beside
+    /// its reduction partial.
+    ///
+    /// # Guarantees
+    ///
+    /// - Counts the live held-row lines and one `f32` partial register running on vector
+    ///   arithmetic.
+    pub fn held_work(&self, share: RunShare) -> UnitWork {
+        let bytes =
+            share.per_unit_at_width(self.lane_count) * self.lane_count * self.element.size();
+        UnitWork {
+            instruction: ArithmeticInstruction::Vector,
+            registers: bytes.div_ceil(size_of::<u32>()) as u32 + 1,
+        }
+    }
+}

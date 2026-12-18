@@ -8,15 +8,15 @@ use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::matmul::cube::CubeStagedStore;
 use cubek_std::microkernel::StageLayout;
 
-/// Cube-scope RMS-normalization variant selected by [`CubeCompositionSettings`].
+/// Cube-scope row-reduction variant selected by [`CubeCompositionSettings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CubeRowNormMode {
-    /// Selects plane-based cube normalization when supported, falling back to unit groups.
+    /// Selects plane-based cube row reduction when supported, falling back to unit groups.
     #[default]
     Auto,
-    /// Requires plane-based cube normalization, declining when the device cannot run it.
+    /// Requires plane-based cube row reduction, declining when the device cannot run it.
     Plane,
-    /// Selects unit-group cube normalization.
+    /// Selects unit-group cube row reduction.
     Groups,
 }
 
@@ -48,7 +48,7 @@ pub struct CubeCompositionSettings {
     /// instead of
     /// [`CubeStagedMatmulMicrokernel`](cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel).
     pub use_shuffle: bool,
-    /// Variant used when preparing a cube-scope RMS-normalization stage.
+    /// Variant used when preparing a cube-scope fused row-reduction stage.
     pub row_norm: CubeRowNormMode,
     /// Target units per group for unit-group row microkernels; uses the microkernel default when
     /// `None`.
