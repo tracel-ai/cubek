@@ -437,7 +437,6 @@ fn meet_in_slots<E: Numeric, EA: Numeric, D: ServedDestination>(
 /// Scalar-width `meet_in_slots` path: drains directly into `c`'s slots accumulator and hands it
 /// to `dest`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn meet_in_slots_direct<EA: Numeric, D: ServedDestination>(
     cube: &Region,
     c: &Tile,
@@ -460,7 +459,6 @@ fn meet_in_slots_direct<EA: Numeric, D: ServedDestination>(
 /// Vectorized `meet_in_slots` path: drains into a scalar shared-memory box and hands it to `dest`
 /// at `dest`'s vector width.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn meet_in_slots_staged<E: Numeric, EA: Numeric, D: ServedDestination>(
     cube: &Region,
     c: &Tile,
@@ -560,7 +558,6 @@ fn meet_portion_in_slots<'a, EA: Numeric, D: ServedDestination>(
 /// Scalar-width `meet_portion_in_slots` path: drains directly into `slot`'s accumulator and hands
 /// it on through `merge`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn meet_portion_in_slots_direct<'a, EA: Numeric, D: ServedDestination>(
     run: Walk,
     slot: &Tile,
@@ -584,7 +581,6 @@ fn meet_portion_in_slots_direct<'a, EA: Numeric, D: ServedDestination>(
 /// Vectorized `meet_portion_in_slots` path: drains into a scalar shared-memory box and hands it on
 /// through `merge` at `merge`'s vector width.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn meet_portion_in_slots_staged<'a, EA: Numeric, D: ServedDestination>(
     run: Walk,
     slot: &Tile,
