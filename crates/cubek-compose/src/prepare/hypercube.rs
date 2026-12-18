@@ -23,6 +23,7 @@ use cubek_std::sink::SinkContract;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
+use crate::prepare::attention::{AttentionPreparer, AttentionSpecs};
 use crate::prepare::contraction::ContractionSpecs;
 use crate::prepare::cube::CubeLaunchPreparer;
 use crate::prepare::extract::{StageExtractor, StageSinkCheck};
@@ -63,7 +64,15 @@ impl LaunchPreparer for HypercubeLaunchPreparer {
     fn prepare_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<ScopeSettings> {
         let problem = &stage.problem;
         if problem.has_dual_contraction() {
-            return Vec::new();
+            if hw.plane_dim().is_err()
+                || HypercubeArrivalGate::runs_on(hw).is_err()
+                || AttentionSpecs::extract(stage).is_err()
+            {
+                return Vec::new();
+            }
+            return vec![ScopeSettings::Hypercube(
+                HypercubeCompositionSettings::DEFAULT,
+            )];
         }
         if !problem.has_contraction() {
             if problem.has_reduction() || problem.has_selection() {
@@ -121,9 +130,7 @@ impl LaunchPreparer for HypercubeLaunchPreparer {
         let effective_contract = contract.or(stage.sink_contract.as_ref());
         let problem = &stage.problem;
         if problem.has_dual_contraction() {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_STAGE,
-            });
+            return AttentionPreparer::prepare_hypercube(hw, stage, &hc, effective_contract);
         }
         if problem.has_contraction() {
             return prepare_hypercube_contraction(hw, stage, &hc, effective_contract);

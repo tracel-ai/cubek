@@ -158,6 +158,7 @@ impl UnitDirectZeroReduceRoutine {
                 ComptimeOptionArgs::None,
                 Buffered::arg((out, Write::Replace)),
                 ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
                 launcher.partitioning_arg(),
                 composed,
                 [out_elem, out_elem, out_elem, out_elem],

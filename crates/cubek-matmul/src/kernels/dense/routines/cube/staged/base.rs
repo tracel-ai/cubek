@@ -754,6 +754,7 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
             cubecl::prelude::ComptimeOptionArgs::None,
             D::arg(binding.out),
             cubecl::prelude::ComptimeOptionArgs::None,
+            cubecl::prelude::ComptimeOptionArgs::None,
             binding.launcher.partitioning_arg(),
             composed,
             elements,

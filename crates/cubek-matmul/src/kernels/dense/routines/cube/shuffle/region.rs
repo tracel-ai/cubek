@@ -133,6 +133,7 @@ impl CubeShuffleRegionMatmulRoutine {
                 cubecl::prelude::ComptimeOptionArgs::None,
                 O::arg(binding.out),
                 cubecl::prelude::ComptimeOptionArgs::None,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,
                 elements,
@@ -698,6 +699,7 @@ mod tests {
             >::expand(&unbound_c, &mut builder);
             let mut out_e = <Buffered as Destination>::Arg::<f16>::expand(&out_c, &mut builder);
             let aux_e = cubecl::prelude::ComptimeOptionExpand::None;
+            let mut raw_out_e = cubecl::prelude::ComptimeOptionExpand::None;
             let part_e = Partitioning::expand(&part_c, &mut builder);
             let item = tensors.work_item();
             let elements = item.kernel_elements();
@@ -717,6 +719,7 @@ mod tests {
                 &unbound_e,
                 &mut out_e,
                 aux_e,
+                &mut raw_out_e,
                 part_e,
                 composed,
                 elements,

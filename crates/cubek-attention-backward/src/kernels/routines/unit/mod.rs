@@ -2,7 +2,6 @@
 //! operands where they lie. They ask nothing of the hardware, so they run everywhere.
 
 mod base;
-mod kernel;
 mod key_gradient;
 mod query_gradient;
 

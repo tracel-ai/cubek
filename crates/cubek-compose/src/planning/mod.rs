@@ -13,8 +13,8 @@ mod topological;
 mod validator;
 
 pub use ir::{
-    ContractMicrokernel, MapMicrokernel, MicrokernelComposition, MicrokernelNode,
-    ReduceMicrokernel, RowNormMicrokernel,
+    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel,
 };
 pub use node::{ProblemCompositionParts, ProblemNode};
 pub use stage::StageProblem;
