@@ -5,9 +5,10 @@ use cubek_attention::{AttentionKernel, AttentionRoutineSettings};
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE_WINDOWED_LONG, Forward, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG,
-    PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
-    PROMPTS_WINDOWED_LONG_DISTANCE, VERIFY_DISTANCE, VERIFY_HEAD_DIM_256, VERIFY_HEAD_DIM_256_FP8,
+    DECODE_WINDOWED_LONG, Forward, PROMPT_PAGED_F32, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG,
+    PROMPT_WINDOWED_LONG, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED_FP8,
+    PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE, VERIFY_DISTANCE, VERIFY_HEAD_DIM_256,
+    VERIFY_HEAD_DIM_256_FP8,
 };
 
 /// The routine's lead on every prompt case.
@@ -102,4 +103,12 @@ fn multi_head_hypercube_stream_adds_a_distance_bias() {
         )
     });
     forward.check(forward.at(multi_head, &[VERIFY_DISTANCE]));
+}
+
+/// Every stream-fragment setting over paged FP8 caches and the lead over a paged `f32` cache.
+#[test]
+fn every_hypercube_stream_setting_reads_every_paged_fp8_cache() {
+    let forward = Forward::new(AttentionKernel::HypercubeStreamFragment);
+    forward.check(forward.at_every_setting(&PROMPTS_WIDE_PAGED_FP8));
+    forward.check(forward.at_its_lead(&[PROMPT_PAGED_F32]));
 }

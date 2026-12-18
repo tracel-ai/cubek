@@ -13,10 +13,11 @@ use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
     AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward, PROMPT,
-    PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512, PROMPT_MASKED, PROMPT_SUNK_FP8, PROMPT_WIDE,
-    PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS,
-    PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED,
-    PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
+    PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512, PROMPT_MASKED, PROMPT_PAGED_F32, PROMPT_SUNK_FP8,
+    PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED,
+    PROMPTS, PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED,
+    PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR,
+    PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 
@@ -138,6 +139,22 @@ fn a_query_held_in_registers_reads_a_paged_cache() {
 fn the_cube_staged_routine_reads_a_paged_cache() {
     let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_PAGED));
+}
+
+/// Every setting the routine lists over paged FP8 caches (`f16` and `bf16` queries, full and mixed
+/// `e4m3` KV, per-tensor scales, non-power-of-two lengths and page sizes).
+#[test]
+fn every_cube_staged_setting_reads_every_paged_fp8_cache() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_every_setting(&PROMPTS_WIDE_PAGED_FP8));
+}
+
+/// The cube staged routine's lead over a paged `f32` cache (exercising `f32 -> tf32` where no
+/// exact `f32` matrix instruction is offered).
+#[test]
+fn the_cube_staged_routine_reads_a_paged_f32_cache() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&[PROMPT_PAGED_F32]));
 }
 
 /// Every setting the routine lists at a head dim of 256, where the output's rows a correction

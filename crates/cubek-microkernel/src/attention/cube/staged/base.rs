@@ -1,12 +1,14 @@
 use crate::attention::cube::{CubePlaneLayout, CubeStagedAttentionMicrokernelSettings};
 use crate::attention::plane::{PlaneFragmentAttentionMicrokernel, QueryHolder, ScoreHolder};
 use crate::attention::{
-    AttentionMicrokernel, AttentionOperand, AttentionOperands, AttentionStagingCount,
-    AttentionWorkItem, B, CacheOrder, D, DV, InterleavedStepTurn, KV, S, StepBias, StepRange,
+    AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands,
+    AttentionStagingCount, AttentionWorkItem, B, CacheOrder, D, DV, InterleavedStepTurn, KV, S,
+    StepBias, StepRange,
 };
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
+use cubecl::ir::ElemType;
 use cubecl::tile::launch::{CopyEngine, Vectorization};
 use cubecl::tile::stage::{Pipelining, RingRoom, RingShape};
 use cubecl::tile::{Levels, Partitioning, Region, Space, StageStorage, Tile};
@@ -518,8 +520,8 @@ impl CubeStagedAttentionMicrokernel {
         ]);
         let storage = self.stage_storage(&stage);
         Self {
-            ring: self.ring(hw, &served, &storage).shape,
-            engine: StagedOperand::stage_engine(&self.staged_cache(hw, &served)),
+            ring: self.ring(hw, item, &storage).shape,
+            engine: StagedOperand::stage_engine(&self.staged_cache(hw, item)),
             ..self
         }
     }
@@ -541,8 +543,28 @@ impl CubeStagedAttentionPlan<'_> {
 
     /// [`CubeStagedAttentionMicrokernel::staged_cache`].
     fn staged_cache(&self, hw: &Hardware, item: &AttentionWorkItem) -> [StagedOperand; 2] {
-        item.stage(self.cube.seq_kv(), self.cube.cache_order())
-            .map(|operand| operand.moved_on(hw))
+        let served = self.cube.served(item);
+        let [key, value] = served.stage(self.cube.seq_kv(), self.cube.cache_order());
+        let side = |operand: StagedOperand, stored: ElemType, read: ElemType| {
+            let operand = if stored != read {
+                if stored.size() < 4 {
+                    operand.decoded_by_fill(stored.size_bits())
+                } else {
+                    operand.converted_by_fill()
+                }
+            } else {
+                operand
+            };
+            let operand = match item.cache {
+                AttentionCacheKind::Pages { .. } => operand.without_register_fetch(),
+                AttentionCacheKind::Sequences | AttentionCacheKind::Packed => operand,
+            };
+            operand.moved_on(hw)
+        };
+        [
+            side(key, item.elements.key, served.elements.key),
+            side(value, item.elements.value, served.elements.value),
+        ]
     }
 
     /// [`CubeStagedAttentionMicrokernel::ring`].
@@ -581,7 +603,7 @@ impl CubeStagedAttentionPlan<'_> {
         let planes =
             cube.layout.planes() * cube.plane.window_bytes(&cube.layout.plane_item(served));
         let query = self.staged_query_bytes(hw, &served);
-        planes + query + self.ring(hw, &served, storage).bytes().max(after)
+        planes + query + self.ring(hw, item, storage).bytes().max(after)
     }
 
     /// Bytes of shared memory the cube holds for its staged query on `hw`, or none where its
@@ -1007,7 +1029,10 @@ mod tests {
             },
             ..f16
         };
-        let settings = CubeStagedAttentionMicrokernelSettings::DEFAULT;
+        let settings = CubeStagedAttentionMicrokernelSettings {
+            layout: StageLayout::Blocks,
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
         let mk_f16 = CubeStagedAttentionMicrokernel::best(&hw, &f16, &settings)
             .expect("the device runs f16 fragment attention");
         let mk_fp8 = CubeStagedAttentionMicrokernel::best(&hw, &fp8, &settings)
@@ -1023,6 +1048,51 @@ mod tests {
         assert_eq!(
             mk_fp8.walk_then_shared_memory(&hw, &fp8, &storage, 0),
             mk_f16.walk_then_shared_memory(&hw, &f16, &storage, 0),
+        );
+
+        let padded = CubeStagedAttentionMicrokernelSettings::DEFAULT;
+        let mk_f16_padded = CubeStagedAttentionMicrokernel::best(&hw, &f16, &padded)
+            .expect("the device runs f16 padded fragment attention");
+        let mk_fp8_padded = CubeStagedAttentionMicrokernel::best(&hw, &fp8, &padded)
+            .expect("the device widens e4m3 padded stages to f16");
+        let padded_storage = mk_fp8_padded.stage_storage(&stage);
+        assert!(
+            mk_fp8_padded.walk_then_shared_memory(&hw, &fp8, &padded_storage, 0)
+                > mk_f16_padded.walk_then_shared_memory(&hw, &f16, &padded_storage, 0),
+        );
+    }
+
+    /// A double-buffered paged cache cannot hold waiting stages in unit registers across a
+    /// non-direct page table, so its shared-memory budget counts both slots of the ring.
+    #[test]
+    fn paged_double_buffered_cache_budgets_both_ring_slots() {
+        let mut hw = offering_f16(devices::strix_halo(), 16);
+        devices::topology(&mut hw).max_shared_memory_size = 101_376;
+        let mut paged = f16_item();
+        paged.elements.key = E4M3;
+        paged.cache = AttentionCacheKind::Pages { page_size: 64 };
+        let settings = CubeStagedAttentionMicrokernelSettings {
+            plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 8),
+            heads: NonZeroUsize::new(4).unwrap(),
+            planes_along_queries: NonZeroUsize::new(2).unwrap(),
+            pipelining: Pipelining::DOUBLE,
+            layout: StageLayout::Blocks,
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
+        let mk = CubeStagedAttentionMicrokernel::best(&hw, &paged, &settings)
+            .expect("paged double-buffered e4m3/f16 resolves");
+        let stage = Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (S, mk.seq_kv()),
+            (D, paged.head_dim),
+            (DV, paged.val_dim),
+        ]);
+        let storage = mk.stage_storage(&stage);
+        let smem = mk.walk_then_shared_memory(&hw, &paged, &storage, 0);
+        assert!(
+            smem > hw.properties.hardware.max_shared_memory_size,
+            "expected both ring slots to exceed 101376 B, got {smem}"
         );
     }
 

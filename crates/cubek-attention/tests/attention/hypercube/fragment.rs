@@ -5,8 +5,9 @@ use cubek_attention::{AttentionKernel, AttentionRoutineSettings};
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE_WINDOWED_LONG, Forward, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG,
-    PROMPT_WINDOWED_LONG, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
+    DECODE_WINDOWED_LONG, DECODES_WIDE_PAGED, Forward, PROMPT_PAGED_F32, PROMPT_SUNK_FP8,
+    PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPTS, PROMPTS_DISTANCE,
+    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR,
     PROMPTS_WINDOWED_LONG_DISTANCE, VERIFY_DISTANCE, VERIFY_HEAD_DIM_256, VERIFY_HEAD_DIM_256_FP8,
 };
 
@@ -143,4 +144,18 @@ fn multi_head_hypercube_fragment_adds_a_distance_bias() {
         )
     });
     forward.check(forward.at(multi_head, &[VERIFY_DISTANCE]));
+}
+
+/// Every microkernel setting on eight cubes a box over paged FP8 caches (prefill and single-query
+/// decode, `f16` and `bf16` queries, per-tensor scales) and a paged `f32` cache.
+#[test]
+fn every_hypercube_fragment_microkernel_reads_every_paged_fp8_cache() {
+    let forward = Forward::new(AttentionKernel::HypercubeFragmentPartial);
+    let eight_cubes = forward.settings().into_iter().filter(|settings| {
+        matches!(settings, AttentionRoutineSettings::HypercubeFragmentPartial(settings)
+                if settings.cubes_along_keys.get() == 8)
+    });
+    forward.check(forward.at(eight_cubes, &PROMPTS_WIDE_PAGED_FP8));
+    forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED));
+    forward.check(forward.at_its_lead(&[PROMPT_PAGED_F32]));
 }

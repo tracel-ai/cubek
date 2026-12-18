@@ -166,6 +166,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
             vectorization,
             storage,
         );
+        problem.admit_word_bindings(&blueprint)?;
         problem.admit_workspace(PartialSlotsAttentionWorkspaceView::bytes(
             problem,
             Self::kept_shape(problem, &blueprint),
@@ -472,5 +473,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A paged FP8 cache widens on a device without native FP8 MMA (both decode and prefill) and
+    /// preserves native FP8 MMA where the device offers it.
+    #[test]
+    fn a_paged_fp8_cache_widens_without_fp8_mma_and_uses_native_fp8_with_it() {
+        use crate::kernels::ATTENTION_WORD_ALIGNMENT_UNMET;
+
+        let no_fp8_mma = storing_fp8(offering(devices::rtx_pro_6000(), 16));
+        let with_fp8_mma = offering_fp8();
+        for seq_q in [1, 512] {
+            for (key, value) in FP8_CACHES {
+                let mut paged = cached(seq_q, 4096, key, value).unbounded();
+                paged.cache = AttentionCacheLayout::Pages { page_size: 64 };
+
+                let widened = fragment_reads(&no_fp8_mma, &paged);
+                assert!(
+                    !widened.is_empty() && widened.iter().all(|&read| read == (F16, F16)),
+                    "seq_q={seq_q} ({key:?}, {value:?}): got {widened:?}"
+                );
+
+                let native = fragment_reads(&with_fp8_mma, &paged);
+                assert_eq!(
+                    native.iter().any(|&(score, _)| score == E4M3),
+                    key == E4M3,
+                    "seq_q={seq_q} ({key:?}, {value:?}): native reads {native:?}"
+                );
+                assert_eq!(
+                    native.iter().any(|&(_, val)| val == E4M3),
+                    value == E4M3,
+                    "seq_q={seq_q} ({key:?}, {value:?}): native reads {native:?}"
+                );
+            }
+        }
+
+        let mut unaligned = cached(1, 4096, E4M3, E4M3).unbounded();
+        unaligned.cache = AttentionCacheLayout::Pages { page_size: 64 };
+        unaligned.start_bytes.key = 2;
+        let declined = HypercubeFragmentPartialAttentionRoutine::prepare(
+            &no_fp8_mma,
+            &unaligned,
+            &HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT,
+        );
+        assert_eq!(declined.err(), Some(ATTENTION_WORD_ALIGNMENT_UNMET));
     }
 }

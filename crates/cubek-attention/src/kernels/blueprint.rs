@@ -2,11 +2,57 @@
 
 use crate::kernels::AttentionPartitioning;
 use crate::kernels::AttentionRoutineProblem;
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{MaskedExtent, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubek_microkernel::attention::AttentionMicrokernel;
 use cubek_microkernel::attention::{AttentionOperand, AttentionOperands, CacheLines, S};
 use cubek_std::Hardware;
+
+/// How an attention operand's buffer is bound for a launch: at the element it is read in, as `u32`
+/// words of packed float fields decoded on stage fill, or as a query converted ahead into the
+/// workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperandBindingKind {
+    /// Bound directly at the element its microkernel reads.
+    Plain(ElemType),
+    /// Bound as `u32` words holding packed floats of `FloatKind`, decoded as its stage fills.
+    PackedWords(FloatKind),
+    /// A narrower query converted ahead into the workspace at the served element.
+    ConvertedQuery(ElemType),
+}
+
+impl OperandBindingKind {
+    /// Classifies how `operand`, stored in `stored` and read by its microkernel in `served`, is
+    /// bound for a launch.
+    pub fn of(operand: AttentionOperand, stored: ElemType, served: ElemType) -> Self {
+        match (operand, stored) {
+            (AttentionOperand::Out, _) => Self::Plain(stored),
+            (_, elem) if elem == served => Self::Plain(served),
+            (AttentionOperand::Query, ElemType::Float(kind))
+                if stored.size() == size_of::<u32>() =>
+            {
+                Self::PackedWords(kind)
+            }
+            (AttentionOperand::Query, _) => Self::ConvertedQuery(served),
+            (_, ElemType::Float(kind)) => Self::PackedWords(kind),
+            _ => Self::Plain(served),
+        }
+    }
+
+    /// The number of stored float elements packed into each `u32` word when this operand binds as
+    /// [`PackedWords`](Self::PackedWords), or `None` otherwise (including floats wider than 32
+    /// bits, which cannot pack into a `u32`).
+    pub fn packed_word_element_count(self) -> Option<usize> {
+        match self {
+            Self::PackedWords(kind) if ElemType::Float(kind).size_bits() <= u32::BITS as usize => {
+                Some(Field::of_float(kind).per_word())
+            }
+            _ => None,
+        }
+    }
+}
 
 /// What a launch of this kind compiles: the microkernel, the partitioning that places its work
 /// items, the width each operand binds at, and how the routine lays out shared memory.
@@ -79,20 +125,15 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
         }
         // An operand lined with others takes the narrowest width any of them reads at, each at
         // its own element: `e4m3` keys lined with `f16` values bind at the values' width. When a
-        // query is converted ahead into the workspace (any element change not reading 32-bit words
-        // as-is), its buffer holds the served element, so that element's ceiling bounds its width.
-        let served_query = microkernel.served(&problem.work_item()).elements.query;
-        let query_bound = match served_query != problem.elements.query
-            && problem.elements.query.size() != size_of::<u32>()
-        {
-            true => served_query,
-            false => problem.elements.query,
-        };
+        // query is converted ahead into the workspace, its buffer holds the served element, so
+        // that element's ceiling bounds its width.
+        let served = microkernel.served(&problem.work_item()).elements;
         let widths = problem.elements.map(|operand, _| {
             vectorization.width(operand, |member| {
-                let element = match member {
-                    AttentionOperand::Query => query_bound,
-                    _ => problem.elements.get(member),
+                let stored = problem.elements.get(member);
+                let element = match OperandBindingKind::of(member, stored, served.get(member)) {
+                    OperandBindingKind::ConvertedQuery(target) => target,
+                    OperandBindingKind::Plain(_) | OperandBindingKind::PackedWords(_) => stored,
                 };
                 hw.vector_ceiling(element)
             })
@@ -104,6 +145,25 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
             shared_memory,
             compact_packed_queries: false,
         }
+    }
+
+    /// Whether every word-packed float operand of `problem` settled on a positive vector width
+    /// covering a whole number of 32-bit words.
+    pub fn admits_word_bindings(&self, problem: &AttentionRoutineProblem) -> bool {
+        let served = self.microkernel.served(&problem.work_item()).elements;
+        AttentionOperand::ALL.into_iter().all(|operand| {
+            let kind =
+                OperandBindingKind::of(operand, problem.elements.get(operand), served.get(operand));
+            match kind {
+                OperandBindingKind::PackedWords(_) => {
+                    kind.packed_word_element_count().is_some_and(|per_word| {
+                        let width = self.widths.get(operand);
+                        width >= per_word && width.is_multiple_of(per_word)
+                    })
+                }
+                OperandBindingKind::Plain(_) | OperandBindingKind::ConvertedQuery(_) => true,
+            }
+        })
     }
 }
 
@@ -144,5 +204,52 @@ mod tests {
         )
         .expect("f32 cmma should serve an f16 query converted to f32");
         assert!(blueprint.widths.query <= hw.vector_ceiling(f32));
+    }
+
+    /// `OperandBindingKind::of` separates direct bindings, `u32` word-packed cache sides and
+    /// word-sized queries, and workspace-converted narrow queries.
+    #[test]
+    fn operand_binding_kind_classifies_plain_packed_and_converted() {
+        use super::OperandBindingKind;
+        use cubek_microkernel::attention::AttentionOperand;
+
+        let f16 = ElemType::Float(FloatKind::F16);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let tf32 = ElemType::Float(FloatKind::TF32);
+
+        assert_eq!(
+            OperandBindingKind::of(AttentionOperand::Out, f16, bf16),
+            OperandBindingKind::Plain(f16)
+        );
+        assert_eq!(
+            OperandBindingKind::of(AttentionOperand::Key, bf16, bf16),
+            OperandBindingKind::Plain(bf16)
+        );
+        assert_eq!(
+            OperandBindingKind::of(AttentionOperand::Query, f16, e4m3),
+            OperandBindingKind::ConvertedQuery(e4m3)
+        );
+        assert_eq!(
+            OperandBindingKind::of(AttentionOperand::Query, f32, tf32),
+            OperandBindingKind::PackedWords(FloatKind::F32)
+        );
+        assert_eq!(
+            OperandBindingKind::of(AttentionOperand::Key, e4m3, bf16),
+            OperandBindingKind::PackedWords(FloatKind::E4M3)
+        );
+        assert_eq!(
+            OperandBindingKind::of(AttentionOperand::Value, e4m3, bf16).packed_word_element_count(),
+            Some(4)
+        );
+        assert_eq!(
+            OperandBindingKind::of(AttentionOperand::Key, f32, tf32).packed_word_element_count(),
+            Some(1)
+        );
+        assert_eq!(
+            OperandBindingKind::Plain(bf16).packed_word_element_count(),
+            None
+        );
     }
 }
