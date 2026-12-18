@@ -3,11 +3,12 @@
 use super::base::{
     MATMUL_BATCHES_DO_NOT_BROADCAST, MATMUL_COLUMN_FIRST_TILES, MATMUL_CONTRACTIONS_DISAGREE,
     MATMUL_ELEMENT_UNVERIFIED, MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP, MATMUL_OUTPUT_UNREAD,
-    MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED, MATMUL_REGION_OUTPUT_MISSHAPEN,
-    MATMUL_REGION_ROLES_UNLAID, MATMUL_SCALED_BESIDE_FLOAT, MATMUL_STACK_NOT_THE_TABLES,
-    MATMUL_TABLE_NOT_U32, MATMUL_TILED_ROWS_RANKS_DIFFER, MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED,
-    MatmulTensors, StatedProblem,
+    MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED, MATMUL_PACKED_ROWS_BESIDE_FLOAT,
+    MATMUL_REGION_OUTPUT_MISSHAPEN, MATMUL_REGION_ROLES_UNLAID, MATMUL_SCALED_BESIDE_FLOAT,
+    MATMUL_STACK_NOT_THE_TABLES, MATMUL_TABLE_NOT_U32, MATMUL_TILED_ROWS_RANKS_DIFFER,
+    MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED, MatmulTensors, StatedProblem,
 };
+use crate::kernels::dense::problem::TablePlacement;
 use crate::kernels::dense::workspace::MatmulReading;
 use crate::kernels::tensor::{
     ELEMENT_NOT_ON_DEVICE, PACKED_STACK_UNREAD, PlainTensor, PlainTensorMatmulExt, StoredRead,
@@ -77,7 +78,7 @@ impl MatmulAdmitter {
 
     pub fn admit_indexed(
         client: &Client,
-        lhs: PlainTensor,
+        lhs: StoredTensor,
         rhs: StoredTensor,
         table: MatmulIndexTable,
         out: PlainTensor,
@@ -86,13 +87,24 @@ impl MatmulAdmitter {
         if table.entries().elem() != ElemType::UInt(UIntKind::U32) || table.entries().is_tiled() {
             return Err(MATMUL_TABLE_NOT_U32);
         }
-        admit_grouped_rows(&lhs, &table)?;
-        match rhs.read() {
-            StoredRead::Float => {
-                indexed_float(client, lhs, rhs.into_values(), table, out, rows_kind)
+        admit_grouped_rows(lhs.values(), &table)?;
+        match (lhs.read(), rhs.read()) {
+            (StoredRead::Float, StoredRead::Float) => indexed_float(
+                client,
+                lhs.into_values(),
+                rhs.into_values(),
+                table,
+                out,
+                rows_kind,
+            ),
+            (StoredRead::Float, StoredRead::Blocks(_)) => {
+                indexed_packed(client, lhs.into_values(), rhs, table, out)
             }
-            StoredRead::ScalesAlong(_) => Err(MATMUL_SCALED_BESIDE_FLOAT),
-            StoredRead::Blocks(_) => indexed_packed(client, lhs, rhs, table, out),
+            (StoredRead::Blocks(_), StoredRead::Blocks(_)) => {
+                indexed_both_packed(client, lhs, rhs, table, out)
+            }
+            (StoredRead::Blocks(_), StoredRead::Float) => Err(MATMUL_PACKED_ROWS_BESIDE_FLOAT),
+            _ => Err(MATMUL_SCALED_BESIDE_FLOAT),
         }
     }
 
@@ -487,7 +499,15 @@ fn indexed_float(
         return Err(MATMUL_COLUMN_FIRST_TILES);
     }
     let matrix_shape = MatmulAdmitter::matrix_of(&rhs, table.index()).shape();
-    let out = indexed_output(client, &lhs, matrix_shape[0], matrix_shape[1], &table, out)?;
+    let out = indexed_output(
+        client,
+        lhs.shape().as_slice(),
+        lhs.elem(),
+        matrix_shape[0],
+        matrix_shape[1],
+        &table,
+        out,
+    )?;
     let (lhs, rhs) = MatmulInputs::new(client, lhs, rhs)?
         .addressable(client)
         .into_parts();
@@ -511,15 +531,17 @@ fn indexed_packed(
     table: MatmulIndexTable,
     out: PlainTensor,
 ) -> Result<MatmulTensors, Decline> {
-    let MatmulIndex::Slab { slabs, .. } = table.index() else {
-        return Err(PACKED_STACK_UNREAD);
-    };
-    if rhs.slabs() != Some(slabs) {
-        return Err(MATMUL_STACK_NOT_THE_TABLES);
-    }
-    let k = rhs.matrix_extent(K);
+    let k = stacked_k(&rhs, &table)?;
     let lhs = MatmulAdmitter::admit_beside_packed(client, lhs, [M, K], k)?;
-    let out = indexed_output(client, &lhs, k, rhs.matrix_extent(N), &table, out)?;
+    let out = indexed_output(
+        client,
+        lhs.shape().as_slice(),
+        lhs.elem(),
+        k,
+        rhs.matrix_extent(N),
+        &table,
+        out,
+    )?;
     Ok(MatmulTensors {
         client: client.clone(),
         lhs: StoredTensor::plain(lhs),
@@ -533,28 +555,77 @@ fn indexed_packed(
     })
 }
 
+fn stacked_k(rhs: &StoredTensor, table: &MatmulIndexTable) -> Result<usize, Decline> {
+    let MatmulIndex::Slab { slabs, .. } = table.index() else {
+        return Err(PACKED_STACK_UNREAD);
+    };
+    if rhs.slabs() != Some(slabs) {
+        return Err(MATMUL_STACK_NOT_THE_TABLES);
+    }
+    Ok(rhs.matrix_extent(K))
+}
+
+fn indexed_both_packed(
+    client: &Client,
+    lhs: StoredTensor,
+    rhs: StoredTensor,
+    table: MatmulIndexTable,
+    out: PlainTensor,
+) -> Result<MatmulTensors, Decline> {
+    let k = stacked_k(&rhs, &table)?;
+    let rows = lhs.matrix_extent(M);
+    let elem = out.elem();
+    if !MatmulInputs::PACKED_FLOAT_ELEMENTS.contains(&elem) {
+        return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
+    }
+    // Gathered rows are read as a pool, a row a page.
+    if table.source_rows().is_some() {
+        lhs.clone().batched(rows, TablePlacement::page_group())?;
+    }
+    let out = indexed_output(
+        client,
+        &[rows, lhs.matrix_extent(K)],
+        elem,
+        k,
+        rhs.matrix_extent(N),
+        &table,
+        out,
+    )?;
+    Ok(MatmulTensors {
+        client: client.clone(),
+        lhs,
+        rhs,
+        out,
+        rows_kind: MatmulRowsKind::Whole,
+        table: Some(table),
+        reading: MatmulReading::AsStored,
+        workspace: None,
+        stated: StatedProblem::default(),
+    })
+}
+
 fn indexed_output(
     client: &Client,
-    lhs: &PlainTensor,
+    shape: &[usize],
+    elem: ElemType,
     k: usize,
     n: usize,
     table: &MatmulIndexTable,
     out: PlainTensor,
 ) -> Result<MatmulOutputBuffer, Decline> {
-    let shape = lhs.shape();
-    let rank = shape.rank();
+    let rank = shape.len();
     if rank < 2 || shape[rank - 1] != k {
         return Err(MATMUL_CONTRACTIONS_DISAGREE);
     }
     let out_shape = match table.index().grouped_lhs() {
-        Some(GroupedLhs::Gathered) => gathered_output_shape(shape.as_slice(), &out, n)?,
-        Some(GroupedLhs::Runs) => flat_output_shape(shape.as_slice(), n)?,
-        None => broadcast_indexed_shape(shape.as_slice(), table, n)?,
+        Some(GroupedLhs::Gathered) => gathered_output_shape(shape, &out, n)?,
+        Some(GroupedLhs::Runs) => flat_output_shape(shape, n)?,
+        None => broadcast_indexed_shape(shape, table, n)?,
     };
     if out.is_tiled()
         || !out.is_nonoverlapping()
         || out.shape().as_slice() != out_shape.as_slice()
-        || out.elem() != lhs.elem()
+        || out.elem() != elem
     {
         return Err(MATMUL_OUTPUT_UNREAD);
     }

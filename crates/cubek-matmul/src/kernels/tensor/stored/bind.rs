@@ -296,7 +296,7 @@ pub fn outer_scales(
     let (binding, projection) = match along {
         None => (
             scales.bound_as(Metadata::new(ONE_SCALE, ONE_SCALE)),
-            over_whole_matrix(words_dimensions, tiled_along),
+            over_whole_matrix(&spanned(tensor, words_dimensions), tiled_along),
         ),
         Some(_) => outer_scales_of_rows(tensor, scales),
     };
@@ -306,6 +306,21 @@ pub fn outer_scales(
         .build()
         .or_broken(ADMITTED_PLAN_RUNS)?;
     Ok(Some(outer.arg()))
+}
+
+/// `words_dimensions` less rows no scale groups: one scale over them all does not span them, so a
+/// table of row runs has nothing of it to move.
+fn spanned(tensor: &StoredTensor, words_dimensions: &[Dimension]) -> Vec<Dimension> {
+    let rows_along = view::rows_dimension(tensor);
+    let grouped = tensor
+        .operand()
+        .grouping(rows_along, tensor.matrix_extent(rows_along));
+    let rows = grouped.is_none().then(|| blocked(rows_along).1);
+    words_dimensions
+        .iter()
+        .copied()
+        .filter(|&dimension| Some(dimension) != rows)
+        .collect()
 }
 
 fn outer_scales_of_rows(

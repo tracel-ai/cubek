@@ -48,11 +48,11 @@ pub const PACKED_STACK_UNREAD: Decline = Decline::Unserved {
 };
 
 /// What reading a packed tensor as a batch of matrices, or a window of its rows, declines: words
-/// stored in tiles, a two-level scheme, whose per-tensor scale is the whole tensor's, a read
+/// stored in tiles, outer scales a batch cannot share (any but the whole tensor's), a read
 /// already stacked or windowed, rows a batch does not divide, or rows past the matrix's.
 pub const PACKED_BATCH_UNREAD: Decline = Decline::Unserved {
-    why: "a packed batch or window is read from words in rows under a one-level scheme, once, \
-          over rows the matrix holds",
+    why: "a packed batch or window is read from words in rows with no outer scale but the whole \
+          tensor's, once, over rows the matrix holds",
 };
 
 /// What a read of a packed tensor declines: values stored in tiles it reads no whole load of.

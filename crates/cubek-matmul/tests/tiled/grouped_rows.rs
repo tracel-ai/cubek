@@ -149,6 +149,7 @@ impl RoutineProduct for GroupedRowsProduct {
         let table = slab_table(client, &self.groups(), self.max_rows, None);
         let (out, bound) = Self::poisoned(client, Shape::from(vec![rows, N]), lhs.elem());
         let _ = routine;
+        let lhs = StoredTensor::plain(lhs);
         R::launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
         Ok(out)
     }
@@ -326,6 +327,7 @@ impl RoutineProduct for RoutedProduct {
         };
         let shape = Shape::from(vec![batches, self.rows, N]);
         let (out, bound) = Self::poisoned(client, shape, lhs.elem());
+        let lhs = StoredTensor::plain(lhs);
         R::launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
         Ok(out)
     }
@@ -494,6 +496,11 @@ enum GatheredStack {
     Float(GatheredElement),
     /// A packed stack beside an f16 activation.
     Packed(PackedFormat),
+    /// A packed stack beside an activation packed in its format, the product written in f16.
+    PackedRows(PackedFormat),
+    /// [`PackedRows`](Self::PackedRows), the rows where their source left them, each read through
+    /// the table of source rows.
+    PackedPool(PackedFormat),
 }
 
 /// What the table of source rows holds where a group ends before its tile does.
@@ -521,7 +528,9 @@ impl GatheredRowsProduct {
     fn element(&self) -> GatheredElement {
         match self.stack {
             GatheredStack::Float(element) => element,
-            GatheredStack::Packed(_) => GatheredElement::F16,
+            GatheredStack::Packed(_)
+            | GatheredStack::PackedRows(_)
+            | GatheredStack::PackedPool(_) => GatheredElement::F16,
         }
     }
 
@@ -563,12 +572,18 @@ impl GatheredRowsProduct {
 
     /// Fewer source rows than output rows, so some are read twice, and some may be read by none.
     fn sources(&self) -> usize {
-        self.rows() - UNCOVERED_ROWS - 3
+        match self.stack {
+            GatheredStack::PackedRows(_) => self.rows(),
+            _ => self.rows() - UNCOVERED_ROWS - 3,
+        }
     }
 
     /// The source row the sorted row `row` reads.
     fn source_of(&self, row: usize) -> usize {
-        (row * 5 + 2) % self.sources()
+        match self.stack {
+            GatheredStack::PackedRows(_) => row,
+            _ => (row * 5 + 2) % self.sources(),
+        }
     }
 
     /// The table of source rows: each group's rows as `source_of` says, and `padding` where the
@@ -602,8 +617,48 @@ impl GatheredRowsProduct {
             .collect()
     }
 
+    /// The activation the product reads, as the device holds it.
     fn activation(&self) -> Vec<f32> {
-        self.values(self.sources() * self.k, 1)
+        match self.stack {
+            GatheredStack::PackedRows(format) | GatheredStack::PackedPool(format) => {
+                self.held_activation(format)
+            }
+            _ => self.values(self.sources() * self.k, 1),
+        }
+    }
+
+    /// What the packed activation holds, row-major.
+    fn held_activation(&self, format: PackedFormat) -> Vec<f32> {
+        let held = self.packed_rows(format).dequantized();
+        (0..self.sources())
+            .flat_map(|row| (0..self.k).map(move |k| (row, k)))
+            .map(|(row, k)| held.cell(0, k, row))
+            .collect()
+    }
+
+    fn packed_rows(&self, format: PackedFormat) -> PackedSlabsSpec {
+        PackedSlabsSpec {
+            format,
+            operand: MatmulOperand::Lhs,
+            slabs: 1,
+            rows: self.sources(),
+            k: self.k,
+            seed: 1,
+        }
+    }
+
+    /// The activation on the device.
+    fn lhs(&self, client: &Client) -> StoredTensor {
+        match self.stack {
+            GatheredStack::PackedRows(format) | GatheredStack::PackedPool(format) => {
+                PackedSlabs::new(client, self.packed_rows(format)).matrix()
+            }
+            _ => StoredTensor::plain(self.element().upload(
+                client,
+                &[self.sources(), self.k],
+                &self.activation(),
+            )),
+        }
     }
 
     /// The stack on the device.
@@ -614,7 +669,9 @@ impl GatheredRowsProduct {
                 &[SLABS, self.k, N],
                 &self.values(SLABS * self.k * N, 2),
             )),
-            GatheredStack::Packed(format) => {
+            GatheredStack::Packed(format)
+            | GatheredStack::PackedRows(format)
+            | GatheredStack::PackedPool(format) => {
                 PackedSlabs::new(client, self.packed_slabs(format)).stack()
             }
         }
@@ -624,7 +681,9 @@ impl GatheredRowsProduct {
     fn stack_cells(&self) -> Vec<f32> {
         match self.stack {
             GatheredStack::Float(_) => self.values(SLABS * self.k * N, 2),
-            GatheredStack::Packed(format) => self.dequantized_cells(format),
+            GatheredStack::Packed(format)
+            | GatheredStack::PackedRows(format)
+            | GatheredStack::PackedPool(format) => self.dequantized_cells(format),
         }
     }
 
@@ -650,14 +709,21 @@ impl RoutineProduct for GatheredRowsProduct {
         R: MatmulRoutine<M, SM>,
         M: MatmulMicrokernel,
     {
-        let lhs = self
-            .element()
-            .upload(client, &[self.sources(), self.k], &self.activation());
+        let lhs = self.lhs(client);
         let rhs = self.stack(client);
         let groups = self.groups();
         let source_rows = upload(client, &[groups.len(), self.max_rows], &self.source_rows());
-        let table = slab_table(client, &groups, self.max_rows, Some(source_rows));
-        let element = lhs.elem();
+        let gathered = !matches!(self.stack, GatheredStack::PackedRows(_));
+        let table = slab_table(
+            client,
+            &groups,
+            self.max_rows,
+            gathered.then_some(source_rows),
+        );
+        let element = match self.element() {
+            GatheredElement::F32 => ElemType::Float(FloatKind::F32),
+            GatheredElement::F16 => ElemType::Float(FloatKind::F16),
+        };
         let (out, bound) = Self::poisoned(client, Shape::from(vec![self.rows(), N]), element);
         let _ = routine;
         R::launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
@@ -882,4 +948,75 @@ fn refused_by_device(why: &Decline) -> bool {
             | Decline::PlanesUnavailable
             | Decline::ImprecisePlaneDim { .. }
     )
+}
+
+/// The formats whose rows are packed beside a stack packed alike.
+const PACKED_ROWS_FORMATS: [PackedFormat; 3] = [
+    PackedFormat::Mxfp4,
+    PackedFormat::Mxfp8,
+    PackedFormat::Nvfp4,
+];
+
+/// Packed rows beside a packed stack, at a row tile of a few rows and at one a box holds.
+fn packed_rows_products(stack: GatheredStack) -> [GatheredRowsProduct; 3] {
+    [(128, 4), (160, 4), (256, 64)].map(|(k, max_rows)| GatheredRowsProduct {
+        stack,
+        k,
+        max_rows,
+        padding: SourcePadding::PastSources,
+    })
+}
+
+/// Every packed product the plane shuffle holds the rows of launches some setting: one refused of
+/// all of them reads nothing.
+fn every_packed_product_launches(stack: impl Fn(PackedFormat) -> GatheredStack) {
+    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    for format in PACKED_ROWS_FORMATS {
+        let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
+        let held = packed_rows_products(stack(format))
+            .into_iter()
+            .filter(|product| product.max_rows <= PlaneShuffleMatmulMicrokernel::MAX_ROWS);
+        for product in held {
+            let (launched, refused) = shuffle.attempt_all(shuffle.at(settings.clone(), &[product]));
+            assert!(launched > 0, "{format:?}: no setting launched: {refused:?}");
+        }
+    }
+}
+
+#[test]
+fn plane_shuffle_reads_packed_rows_in_group_order() {
+    every_packed_product_launches(GatheredStack::PackedRows);
+}
+
+#[test]
+fn plane_shuffle_reads_packed_rows_through_the_table() {
+    every_packed_product_launches(GatheredStack::PackedPool);
+}
+
+fn cube_staged_reads_packed_rows(stack: impl Fn(PackedFormat) -> GatheredStack) {
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    for format in PACKED_ROWS_FORMATS {
+        let hw = Hardware::from_client(&cubecl::test_device().client());
+        let settings = [
+            cube_staged_packed_settings(),
+            CubeStagedMatmulRoutine::block_scaled_settings(&hw),
+        ]
+        .concat();
+        attempt_and_settle(
+            &staged,
+            staged.at(settings, &packed_rows_products(stack(format))),
+            |why| *why == microkernel_declines::<CubeStagedMatmulMicrokernel>(),
+            over_stack_of(format, staged_row_group_declines),
+        );
+    }
+}
+
+#[test]
+fn cube_staged_reads_packed_rows_in_group_order() {
+    cube_staged_reads_packed_rows(GatheredStack::PackedRows);
+}
+
+#[test]
+fn cube_staged_reads_packed_rows_through_the_table() {
+    cube_staged_reads_packed_rows(GatheredStack::PackedPool);
 }
