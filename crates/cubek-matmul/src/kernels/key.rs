@@ -1437,13 +1437,13 @@ mod tests {
     }
 
     /// The races route a float product of at most eight streamed rows and a packed one of at most
-    /// sixteen to the few-rows candidates, and the key keeps every streamed product up to sixteen
-    /// exact.
+    /// thirty-two to the few-rows candidates, and the key keeps every streamed product up to
+    /// thirty-two exact.
     #[test]
     fn few_rows_boundaries_keep_their_values() {
         assert_eq!(FLOAT_FEW_ROWS, 8);
-        assert_eq!(QUANTIZED_FEW_ROWS, 16);
-        assert_eq!(MatmulKey::MAX_EXACT_STREAMED_ROW_COUNT, 16);
+        assert_eq!(QUANTIZED_FEW_ROWS, 32);
+        assert_eq!(MatmulKey::MAX_EXACT_STREAMED_ROW_COUNT, 32);
     }
 
     #[test]
@@ -1471,8 +1471,10 @@ mod tests {
         };
         for (m, batches, col_major) in [
             (1, 17, false),
+            (1, 33, false),
             (9, 1, false),
             (9, 1, true),
+            (17, 1, false),
             (1, 65, false),
             (8193, 1, false),
         ] {

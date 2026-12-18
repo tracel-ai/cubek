@@ -75,7 +75,7 @@ pub enum CubeMeet {
 
 impl CubeMeet {
     /// Maximum shared-memory bytes per-plane slots may claim before defaulting to shared atomics.
-    pub const MAX_SMALL_BOX_SLOT_BYTES: usize = 4096;
+    pub const MAX_SMALL_BOX_SLOT_BYTES: usize = 16384;
 
     /// How `hw`'s cubes meet summing in `sum`: atomically where it adds a `sum` atomically in
     /// shared memory.
@@ -89,12 +89,12 @@ impl CubeMeet {
 
     /// How `hw`'s cubes meet summing in `sum` over a box of `cells` across `planes` planes:
     /// in per-plane slots when the slots fit within [`MAX_SMALL_BOX_SLOT_BYTES`](Self::MAX_SMALL_BOX_SLOT_BYTES)
-    /// and one eighth of `hw`'s shared memory budget, avoiding atomic contention and preserving
+    /// and one quarter of `hw`'s shared memory budget, avoiding atomic contention and preserving
     /// deterministic reduction order; otherwise as [`of`](Self::of) decides.
     pub fn for_box(hw: &Hardware, sum: ElemType, planes: usize, cells: usize) -> Self {
         let slot_bytes = Self::InSlots.shared_memory(planes, cells, sum);
         if slot_bytes <= Self::MAX_SMALL_BOX_SLOT_BYTES
-            && slot_bytes <= hw.shared_memory_budget() / 8
+            && slot_bytes <= hw.shared_memory_budget() / 4
         {
             CubeMeet::InSlots
         } else {
@@ -220,8 +220,30 @@ impl CubeShuffleMatmulMicrokernelSettings {
         }
     }
 
-    /// `planes_along_k` tensor-core planes of `along_n` fragments each, with the instruction's
-    /// rows laid along `rows_along`.
+    /// `planes_along_k` tensor-core planes of `along_m` by `along_n` fragments each, `depth`
+    /// steps of `K` deep, with the instruction's rows laid along `rows_along`.
+    ///
+    /// # Panics
+    ///
+    /// On a count of zero.
+    pub const fn fragments_grid(
+        along_m: usize,
+        along_n: usize,
+        depth: usize,
+        planes_along_k: usize,
+        rows_along: PlaneFragmentRowsAlong,
+    ) -> Self {
+        Self::new(
+            CubeShufflePlaneSettings::Fragment(
+                PlaneFragmentMatmulMicrokernelSettings::windowed_grid(along_m, along_n, depth)
+                    .rows_along(rows_along),
+            ),
+            planes_along_k,
+        )
+    }
+
+    /// `planes_along_k` tensor-core planes of `along_n` fragments each and one along `m`, at
+    /// `WINDOW_STEPS` deep, with the instruction's rows laid along `rows_along`.
     ///
     /// # Panics
     ///
@@ -231,15 +253,12 @@ impl CubeShuffleMatmulMicrokernelSettings {
         planes_along_k: usize,
         rows_along: PlaneFragmentRowsAlong,
     ) -> Self {
-        Self::new(
-            CubeShufflePlaneSettings::Fragment(
-                PlaneFragmentMatmulMicrokernelSettings::windowed(
-                    along_n,
-                    CubeShuffleMatmulMicrokernel::WINDOW_STEPS,
-                )
-                .rows_along(rows_along),
-            ),
+        Self::fragments_grid(
+            1,
+            along_n,
+            CubeShuffleMatmulMicrokernel::WINDOW_STEPS,
             planes_along_k,
+            rows_along,
         )
     }
 
@@ -263,12 +282,11 @@ impl CubeShuffleMatmulMicrokernelSettings {
     /// cube's planes split `K` for the few long columns a plane alone would leave the device idle
     /// on, and its units take more columns and fewer rows as the rows grow.
     ///
-    /// Then the tensor-core planes, one or two fragments a plane on four, eight and sixteen
+    /// Then the tensor-core planes, single- and multi-row fragment grids on four, eight and sixteen
     /// planes, with instruction rows laid along `m` and along `n`. None on a device that does not
     /// offer the plane's decoding instruction: there they would only be tried and declined.
     pub fn packed(hw: &Hardware) -> Vec<Self> {
         use CubeShufflePlaneSettings::Shuffle;
-        use PlaneFragmentRowsAlong as Rows;
         use PlaneShuffleMatmulMicrokernelSettings as Plane;
         let cube = Self::new;
         let mut settings = vec![
@@ -282,19 +300,7 @@ impl CubeShuffleMatmulMicrokernelSettings {
             cube(Shuffle(Plane::stepping(1, None)), 16),
         ];
         match PlaneFragmentMatmulMicrokernel::decoding_on(hw) {
-            PlaneFragmentDecoding::EachCodeOnce => settings.extend([
-                Self::fragments(1, 8, Rows::M),
-                Self::fragments(2, 8, Rows::M),
-                Self::fragments(1, 4, Rows::M),
-                Self::fragments(2, 4, Rows::M),
-                Self::fragments(1, 16, Rows::M),
-                Self::fragments(1, 8, Rows::N),
-                Self::fragments(2, 8, Rows::N),
-                Self::fragments(1, 4, Rows::N),
-                Self::fragments(2, 4, Rows::N),
-                Self::fragments(1, 16, Rows::N),
-                Self::fragments(2, 16, Rows::N),
-            ]),
+            PlaneFragmentDecoding::EachCodeOnce => settings.extend(Self::packed_fragments()),
             // A device decoding each code repeated stores its packed weights block by block,
             // which a fragment plane declines: its cubes would race only declines.
             PlaneFragmentDecoding::EachCodeRepeated | PlaneFragmentDecoding::Unoffered => {}
@@ -304,6 +310,54 @@ impl CubeShuffleMatmulMicrokernelSettings {
 }
 
 impl CubeShuffleMatmulMicrokernelSettings {
+    /// The tensor-core fragment settings raced on devices that decode each code once: single-row
+    /// grids first, then multi-row grids along `m` and `n` at full and half window depths.
+    fn packed_fragments() -> impl Iterator<Item = Self> {
+        use PlaneFragmentRowsAlong as Rows;
+        let full_window = CubeShuffleMatmulMicrokernel::WINDOW_STEPS;
+        let half_window = full_window / 2;
+        [
+            // Single-fragment along M (exact existing order).
+            (1, 1, full_window, 8, Rows::M),
+            (1, 2, full_window, 8, Rows::M),
+            (1, 1, full_window, 4, Rows::M),
+            (1, 2, full_window, 4, Rows::M),
+            (1, 1, full_window, 16, Rows::M),
+            (1, 1, full_window, 8, Rows::N),
+            (1, 2, full_window, 8, Rows::N),
+            (1, 1, full_window, 4, Rows::N),
+            (1, 2, full_window, 4, Rows::N),
+            (1, 1, full_window, 16, Rows::N),
+            (1, 2, full_window, 16, Rows::N),
+            // Multi-row Rows::M (along_m = 2, M = 17..=32), full window.
+            (2, 1, full_window, 8, Rows::M),
+            (2, 2, full_window, 8, Rows::M),
+            (2, 1, full_window, 4, Rows::M),
+            (2, 2, full_window, 4, Rows::M),
+            (2, 1, full_window, 16, Rows::M),
+            (2, 2, full_window, 16, Rows::M),
+            // Multi-row Rows::M (along_m = 2, M = 17..=32), half window for occupancy.
+            (2, 1, half_window, 8, Rows::M),
+            (2, 2, half_window, 8, Rows::M),
+            (2, 1, half_window, 4, Rows::M),
+            (2, 2, half_window, 4, Rows::M),
+            // Multi-row Rows::N (along_m = 2, M = 9..=16).
+            (2, 1, full_window, 8, Rows::N),
+            (2, 2, full_window, 8, Rows::N),
+            (2, 1, full_window, 4, Rows::N),
+            (2, 1, full_window, 16, Rows::N),
+            // Multi-row Rows::N (along_m = 4, M = 17..=32).
+            (4, 1, full_window, 8, Rows::N),
+            (4, 1, full_window, 4, Rows::N),
+            (4, 1, half_window, 8, Rows::N),
+            (4, 1, half_window, 4, Rows::N),
+        ]
+        .into_iter()
+        .map(|(along_m, along_n, depth, planes, rows_along)| {
+            Self::fragments_grid(along_m, along_n, depth, planes, rows_along)
+        })
+    }
+
     /// The settings [`CubeShuffleMatmulMicrokernel`] lists
     /// ([`Microkernel::settings`](cubek_std::microkernel::Microkernel::settings)).
     fn listed() -> Vec<Self> {
@@ -395,6 +449,13 @@ impl CubeShuffleMatmulMicrokernel {
     /// The one of the dimensions `N` is split into that its planes' columns land on.
     pub fn column_dimension(&self) -> Dimension {
         self.plane.column_dimension()
+    }
+
+    /// The row dimension a cube's box cuts when tensor-core planes hold multiple fragments along
+    /// `m`, so the cube's box spans the full fragment grid's rows; `None` when one fragment or a
+    /// software plane holds every row whole.
+    pub fn row_dimension(&self) -> Option<Dimension> {
+        self.plane.row_dimension()
     }
 
     /// Columns one of its planes covers.
@@ -550,6 +611,17 @@ impl CubeShufflePlaneDispatch {
         match self {
             CubeShufflePlaneDispatch::Shuffle(plane) => plane.column_cut().0,
             CubeShufflePlaneDispatch::Fragment(plane) => plane.dimensions().n,
+        }
+    }
+
+    /// The row dimension a cube's box cuts when a fragment plane holds multiple fragments along
+    /// `m`, or `None` otherwise.
+    fn row_dimension(&self) -> Option<Dimension> {
+        match self {
+            CubeShufflePlaneDispatch::Shuffle(_) => None,
+            CubeShufflePlaneDispatch::Fragment(plane) => {
+                (plane.grid().along_m.get() > 1).then_some(plane.dimensions().m)
+            }
         }
     }
 
@@ -1119,30 +1191,86 @@ mod tests {
         }
     }
 
-    /// Small boxes default to [`CubeMeet::InSlots`] within 4 KiB and one eighth of device shared
-    /// memory; larger boxes or tighter shared-memory budgets fall back to [`CubeMeet::Atomic`]
-    /// where supported.
+    /// Small boxes default to [`CubeMeet::InSlots`] within 16 KiB and one quarter of device
+    /// shared memory; larger boxes or tighter shared-memory budgets fall back to
+    /// [`CubeMeet::Atomic`] where supported.
     #[test]
     fn cube_meet_for_box_prefers_in_slots_for_small_boxes_and_atomics_for_large() {
         let f32 = ElemType::Float(FloatKind::F32);
         let h100 = devices::h100();
-        assert_eq!(CubeMeet::for_box(&h100, f32, 8, 128), CubeMeet::InSlots);
-        assert_eq!(CubeMeet::for_box(&h100, f32, 16, 128), CubeMeet::Atomic);
+        // 8 planes × 512 cells × 4 B = 16 KiB == MAX_SMALL_BOX_SLOT_BYTES -> InSlots.
+        assert_eq!(CubeMeet::for_box(&h100, f32, 8, 512), CubeMeet::InSlots);
+        // 16 planes × 512 cells × 4 B = 32 KiB > MAX_SMALL_BOX_SLOT_BYTES -> Atomic.
+        assert_eq!(CubeMeet::for_box(&h100, f32, 16, 512), CubeMeet::Atomic);
 
-        // Tight shared-memory device (16 KiB -> budget/8 = 2048 B) with shared f32 atomics.
+        // Tight shared-memory device (16 KiB -> budget/4 = 4096 B) with shared f32 atomics.
         let mut small_smem = devices::h100();
         devices::topology(&mut small_smem).max_shared_memory_size = 16 * 1024;
         assert_eq!(
-            CubeMeet::for_box(&small_smem, f32, 4, 128),
+            CubeMeet::for_box(&small_smem, f32, 8, 128),
             CubeMeet::InSlots
         );
         assert_eq!(
-            CubeMeet::for_box(&small_smem, f32, 8, 128),
+            CubeMeet::for_box(&small_smem, f32, 16, 128),
             CubeMeet::Atomic
         );
 
         // Device lacking shared f32 atomics always meets in slots, even on large boxes.
         let m2 = devices::m2_pro();
-        assert_eq!(CubeMeet::for_box(&m2, f32, 16, 256), CubeMeet::InSlots);
+        assert_eq!(CubeMeet::for_box(&m2, f32, 16, 512), CubeMeet::InSlots);
+    }
+
+    /// Multi-row fragment cubes admit up to 32 rows across `RowsAlong::M` (`along_m = 2`) and
+    /// `RowsAlong::N` (`along_m = 2` for `9..=16`, `along_m = 4` for `17..=32`), expose their row
+    /// dimension for cube boxing, and meet in per-plane slots up to 16 KiB.
+    #[test]
+    fn multi_row_fragment_cubes_admit_up_to_thirty_two_rows() {
+        let hw = with_nvidia_decoding_mma(devices::rtx_pro_6000());
+        let m_two = CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+            2,
+            2,
+            8,
+            8,
+            PlaneFragmentRowsAlong::M,
+        );
+        let n_two = CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+            2,
+            2,
+            8,
+            8,
+            PlaneFragmentRowsAlong::N,
+        );
+        let n_four = CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+            4,
+            1,
+            4,
+            8,
+            PlaneFragmentRowsAlong::N,
+        );
+
+        let item_32 = nvfp4_tiled_item(&hw, 32, 256, 4096);
+        let cube_m2 = CubeShuffleMatmulMicrokernel::candidates(&hw, &item_32, &m_two)
+            .next()
+            .expect("along_m=2 Rows::M prepares at M=32");
+        assert_eq!(cube_m2.columns(), 16);
+        assert!(cube_m2.row_dimension().is_some());
+        assert_eq!(cube_m2.meet(), CubeMeet::InSlots);
+        assert!(!cube_m2.statement().tiling.build().is_empty());
+
+        let item_16 = nvfp4_tiled_item(&hw, 16, 256, 4096);
+        let cube_n2 = CubeShuffleMatmulMicrokernel::candidates(&hw, &item_16, &n_two)
+            .next()
+            .expect("along_m=2 Rows::N prepares at M=16");
+        assert_eq!(cube_n2.columns(), 32);
+        assert!(cube_n2.row_dimension().is_some());
+        assert_eq!(cube_n2.meet(), CubeMeet::InSlots);
+
+        let cube_n4 = CubeShuffleMatmulMicrokernel::candidates(&hw, &item_32, &n_four)
+            .next()
+            .expect("along_m=4 Rows::N prepares at M=32");
+        assert_eq!(cube_n4.columns(), 16);
+        assert!(cube_n4.row_dimension().is_some());
+        assert_eq!(cube_n4.meet(), CubeMeet::InSlots);
+        assert!(!cube_n4.statement().tiling.build().is_empty());
     }
 }

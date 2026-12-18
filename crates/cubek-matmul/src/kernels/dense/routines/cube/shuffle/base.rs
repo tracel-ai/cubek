@@ -27,8 +27,9 @@ use std::borrow::Cow;
 /// `out = lhs · rhs` with every cube owning every row of a run of the output's columns, and its
 /// planes splitting the contraction between them: in software sums
 /// ([`PlaneShuffleMatmulMicrokernel`](cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel)), or,
-/// against a packed rhs, on the tensor cores, where an NVFP4 rhs against a 16-bit lhs holds up to a
-/// fragment's sixteen rows at the cost of reading the rhs
+/// against a packed rhs, on the tensor cores, where an NVFP4 rhs against a 16-bit lhs holds up to
+/// [`PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT`](cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT)
+/// rows across its fragments at the cost of reading the rhs
 /// ([`PlaneFragmentMatmulMicrokernel`](cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel)).
 ///
 /// What a product whose runs of columns are too few to fill the device with planes wants: a
@@ -117,8 +118,9 @@ impl CubeShuffleMatmulRoutine {
         if PlaneFragmentMatmulMicrokernel::decoding_on(hw) != PlaneFragmentDecoding::EachCodeOnce {
             return Vec::new();
         }
+        use PlaneFragmentRowsAlong as Rows;
         let mut settings = Vec::new();
-        for rows_along in [PlaneFragmentRowsAlong::M, PlaneFragmentRowsAlong::N] {
+        for rows_along in [Rows::M, Rows::N] {
             for along_n in [1, 2] {
                 for planes in [8, 16] {
                     for per_worker in [2, 4] {
@@ -133,6 +135,33 @@ impl CubeShuffleMatmulRoutine {
                         });
                     }
                 }
+            }
+        }
+        let multi_row_grids = [
+            // Rows::M, along_m = 2, depth = 8, along_n ∈ {1, 2}, planes ∈ {8, 16}.
+            (2, 1, 8, 8, Rows::M),
+            (2, 1, 8, 16, Rows::M),
+            (2, 2, 8, 8, Rows::M),
+            (2, 2, 8, 16, Rows::M),
+            // Rows::M, along_m = 2, depth = 4, along_n ∈ {1, 2}, planes = 8.
+            (2, 1, 4, 8, Rows::M),
+            (2, 2, 4, 8, Rows::M),
+            // Rows::N, along_m = 2, depth = 8, along_n = 1, planes = 8.
+            (2, 1, 8, 8, Rows::N),
+            // Rows::N, along_m = 4, depth ∈ {8, 4}, along_n = 1, planes = 8.
+            (4, 1, 8, 8, Rows::N),
+            (4, 1, 4, 8, Rows::N),
+        ];
+        for (along_m, along_n, depth, planes, rows_along) in multi_row_grids {
+            for per_worker in [2, 4] {
+                settings.push(CubeShuffleMatmulRoutineSettings {
+                    microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                        along_m, along_n, depth, planes, rows_along,
+                    ),
+                    cubes_per_worker: Some(
+                        NonZeroUsize::new(per_worker).expect("cubes per worker is non-zero"),
+                    ),
+                });
             }
         }
         settings
@@ -317,6 +346,11 @@ impl CubeShuffleMatmulRoutine {
             None => microkernel,
         };
         let columns = microkernel.column_dimension();
+        let (pair, single) = (
+            microkernel.row_dimension().map(|rows| [columns, rows]),
+            [columns],
+        );
+        let cube_dimensions = pair.as_ref().map_or(&single[..], |pair| &pair[..]);
         let partitioning = match (settings.cubes_per_worker, hw.workers()) {
             (Some(_), _) if !view.distributed_batch_dimensions().is_empty() => {
                 return Err(Self::CAPPED_BATCHED);
@@ -327,13 +361,13 @@ impl CubeShuffleMatmulRoutine {
                 let cubes = (per.get() * workers as usize).min(boxes);
                 view.persistent_partitioning(
                     microkernel.statement().tiling,
-                    &[columns],
+                    cube_dimensions,
                     NonZeroUsize::new(cubes).expect("at least one box"),
                 )
             }
             (None, _) => view.partitioning(
                 microkernel.statement().tiling,
-                &[columns],
+                cube_dimensions,
                 CubeOrder::RowMajor,
                 MatmulView::ONE_CUBE_A_BOX,
             ),
@@ -723,23 +757,30 @@ mod tests {
     }
 
     /// Every tensor-core setting prepares on a device offering the 16-bit `16 × 8 × 16`
-    /// instruction, from one row to sixteen for `RowsAlong::M` and from one to eight for
-    /// `RowsAlong::N`, on each of a decode's projections; and declines with its plane's reason
-    /// where the device offers no such instruction, the H100 fixture among them.
+    /// instruction whenever its `along_m` matches the row bucket's fragment count (up to 32 rows),
+    /// on each of a decode's projections; and declines with its plane's reason where the device
+    /// offers no such instruction, the H100 fixture among them.
     #[test]
     fn a_fragment_setting_runs_where_the_device_offers_the_instruction() {
         let shapes = [(6144, 2560), (2560, 4096), (9728, 2560), (2560, 9728)];
         let hw = tensor_cores();
         let fragment_settings = fragment_settings(&hw);
         assert!(!fragment_settings.is_empty());
-        for m in [1, 3, 8, 11, 16] {
+        for m in [1usize, 3, 8, 11, 16, 17, 25, 32] {
+            let bucket = m.next_power_of_two();
             for (n, k) in shapes {
                 for settings in &fragment_settings {
-                    let rows_along = match settings.microkernel.plane {
-                        CubeShufflePlaneSettings::Fragment(fragment) => fragment.rows_along,
-                        CubeShufflePlaneSettings::Shuffle(_) => PlaneFragmentRowsAlong::M,
+                    let (rows_along, along_m) = match settings.microkernel.plane {
+                        CubeShufflePlaneSettings::Fragment(fragment) => {
+                            (fragment.rows_along, fragment.along_m.get())
+                        }
+                        CubeShufflePlaneSettings::Shuffle(_) => (PlaneFragmentRowsAlong::M, 1),
                     };
-                    let expected_ok = rows_along == PlaneFragmentRowsAlong::M || m <= 8;
+                    let rows_edge = match rows_along {
+                        PlaneFragmentRowsAlong::M => 16,
+                        PlaneFragmentRowsAlong::N => 8,
+                    };
+                    let expected_ok = along_m == bucket.div_ceil(rows_edge);
                     let result =
                         CubeShuffleMatmulRoutine::prepare(&hw, &nvfp4(&hw, m, n, k), settings);
                     assert_eq!(
@@ -770,15 +811,42 @@ mod tests {
         }
     }
 
-    /// Past a fragment's sixteen rows a tensor-core setting declines before anything is sized to
-    /// it, and from nine rows on only the tensor-core planes serve a packed rhs.
+    /// Past `MAX_PACKED_ROW_COUNT` (32) rows a tensor-core setting declines before anything is
+    /// sized to it, multi-row settings serve 17..=32 rows, and from nine rows on only the
+    /// tensor-core planes serve a packed rhs.
     #[test]
     fn the_rows_of_a_fragment_bound_a_packed_product() {
         let hw = tensor_cores();
         let problem = |m| nvfp4(&hw, m, 2560, 4096);
-        let fragment = fragments(1, 8);
-        assert!(CubeShuffleMatmulRoutine::prepare(&hw, &problem(17), &fragment).is_err());
-        assert!(CubeShuffleMatmulRoutine::prepare(&hw, &problem(12), &fragment).is_ok());
+        let fragment_1 = fragments(1, 8);
+        let fragment_m2 = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                2,
+                1,
+                8,
+                8,
+                PlaneFragmentRowsAlong::M,
+            ),
+            cubes_per_worker: None,
+        };
+        let fragment_n4 = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                4,
+                1,
+                8,
+                8,
+                PlaneFragmentRowsAlong::N,
+            ),
+            cubes_per_worker: None,
+        };
+        assert!(CubeShuffleMatmulRoutine::prepare(&hw, &problem(17), &fragment_1).is_err());
+        assert!(CubeShuffleMatmulRoutine::prepare(&hw, &problem(12), &fragment_1).is_ok());
+        assert!(CubeShuffleMatmulRoutine::prepare(&hw, &problem(17), &fragment_m2).is_ok());
+        assert!(CubeShuffleMatmulRoutine::prepare(&hw, &problem(32), &fragment_m2).is_ok());
+        assert!(CubeShuffleMatmulRoutine::prepare(&hw, &problem(33), &fragment_m2).is_err());
+        assert!(CubeShuffleMatmulRoutine::prepare(&hw, &problem(17), &fragment_n4).is_ok());
+        assert!(CubeShuffleMatmulRoutine::prepare(&hw, &problem(32), &fragment_n4).is_ok());
+        assert!(CubeShuffleMatmulRoutine::prepare(&hw, &problem(33), &fragment_n4).is_err());
         assert!(
             CubeShuffleMatmulRoutine::prepare(
                 &hw,
@@ -790,10 +858,9 @@ mod tests {
     }
 
     /// Row counts in one bucket lay the launch out alike: the comptime values a cube shuffle launch
-    /// takes against an NVFP4 rhs are equal at 5 rows and at 8, its planes software or tensor-core:
-    /// the levels it compiles and every extent of its space but the rows, its resolved microkernel
-    /// and reads, whether its cubes share boxes, and every operand's width. The rows it compiles
-    /// are those its cube's box holds, every row of the product where its planes cut no `M`.
+    /// takes against an NVFP4 rhs are equal at 5 rows and at 8 (single-fragment), at 9 and 16 for
+    /// `RowsAlong::N` (`along_m = 2`), and at 17 and 32 for multi-row `RowsAlong::M` (`along_m = 2`)
+    /// and `RowsAlong::N` (`along_m = 4`).
     #[test]
     fn row_counts_in_one_bucket_launch_equal_comptime_values() {
         use cubek_std::matmul_dimensions::MI;
@@ -828,6 +895,44 @@ mod tests {
         };
         for settings in [CubeShuffleMatmulRoutineSettings::PACKED, fragments(1, 8)] {
             assert_eq!(launched(5, &settings), launched(8, &settings), "{settings}");
+        }
+        let n_two = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                2,
+                1,
+                8,
+                8,
+                PlaneFragmentRowsAlong::N,
+            ),
+            cubes_per_worker: None,
+        };
+        assert_eq!(launched(9, &n_two), launched(16, &n_two), "{n_two}");
+        let m_two = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                2,
+                2,
+                8,
+                8,
+                PlaneFragmentRowsAlong::M,
+            ),
+            cubes_per_worker: None,
+        };
+        let n_four = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                4,
+                1,
+                4,
+                8,
+                PlaneFragmentRowsAlong::N,
+            ),
+            cubes_per_worker: None,
+        };
+        for settings in [m_two, n_four] {
+            assert_eq!(
+                launched(17, &settings),
+                launched(32, &settings),
+                "{settings}"
+            );
         }
     }
 
@@ -923,12 +1028,13 @@ mod tests {
         assert_eq!(blueprint.microkernel.planes_along_k().get(), 4);
     }
 
-    /// Small boxes default to [`CubeMeet::InSlots`] while large uncapped boxes fall back to
-    /// [`CubeMeet::Atomic`], and persistent boxes always use [`CubeMeet::InSlots`].
+    /// Small boxes default to [`CubeMeet::InSlots`] (up to 16 KiB) while large uncapped boxes fall
+    /// back to [`CubeMeet::Atomic`], and persistent boxes always use [`CubeMeet::InSlots`].
     #[test]
     fn small_boxes_meet_in_slots_and_large_uncapped_boxes_meet_atomically() {
         let hw = rtx_pro_6000_tensor_cores();
-        let problem = nvfp4(&hw, 8, 256, 4096);
+        let problem_8 = nvfp4(&hw, 8, 256, 4096);
+        let problem_32 = nvfp4(&hw, 32, 256, 4096);
         let small = CubeShuffleMatmulRoutineSettings {
             microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(
                 1,
@@ -937,11 +1043,25 @@ mod tests {
             ),
             cubes_per_worker: None,
         };
-        let large_uncapped = CubeShuffleMatmulRoutineSettings {
-            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(
+        // 32 × 16 cells × 8 planes × 4 B = 16 KiB == MAX_SMALL_BOX_SLOT_BYTES -> InSlots.
+        let medium_multi_row = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
                 2,
+                2,
+                8,
+                8,
+                PlaneFragmentRowsAlong::M,
+            ),
+            cubes_per_worker: None,
+        };
+        // 32 × 16 cells × 16 planes × 4 B = 32 KiB > MAX_SMALL_BOX_SLOT_BYTES -> Atomic uncapped.
+        let large_uncapped = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                2,
+                2,
+                8,
                 16,
-                PlaneFragmentRowsAlong::N,
+                PlaneFragmentRowsAlong::M,
             ),
             cubes_per_worker: None,
         };
@@ -951,21 +1071,27 @@ mod tests {
         };
 
         let (bp_small, grid_small) =
-            CubeShuffleMatmulRoutine::prepare(&hw, &problem, &small).expect("small box prepares");
+            CubeShuffleMatmulRoutine::prepare(&hw, &problem_8, &small).expect("small box prepares");
         assert_eq!(bp_small.microkernel.meet(), CubeMeet::InSlots);
         assert_eq!(grid_small.shared_memory, 8 * 128 * 4);
 
+        let (bp_medium, grid_medium) =
+            CubeShuffleMatmulRoutine::prepare(&hw, &problem_32, &medium_multi_row)
+                .expect("16 KiB multi-row box prepares");
+        assert_eq!(bp_medium.microkernel.meet(), CubeMeet::InSlots);
+        assert_eq!(grid_medium.shared_memory, 8 * 512 * 4);
+
         let (bp_large, grid_large) =
-            CubeShuffleMatmulRoutine::prepare(&hw, &problem, &large_uncapped)
+            CubeShuffleMatmulRoutine::prepare(&hw, &problem_32, &large_uncapped)
                 .expect("large uncapped box prepares");
         assert_eq!(bp_large.microkernel.meet(), CubeMeet::Atomic);
-        assert_eq!(grid_large.shared_memory, 256 * 4);
+        assert_eq!(grid_large.shared_memory, 512 * 4);
 
         let (bp_pers, grid_pers) =
-            CubeShuffleMatmulRoutine::prepare(&hw, &problem, &large_persistent)
+            CubeShuffleMatmulRoutine::prepare(&hw, &problem_32, &large_persistent)
                 .expect("large persistent box prepares");
         assert_eq!(bp_pers.microkernel.meet(), CubeMeet::InSlots);
-        assert_eq!(grid_pers.shared_memory, 16 * 256 * 4);
+        assert_eq!(grid_pers.shared_memory, 16 * 512 * 4);
     }
 
     /// Every packed setting prepares or declines cleanly (never `Broken`) across devices ranging
@@ -991,17 +1117,27 @@ mod tests {
             }
         }
 
-        // Committed devices never produce Broken; rtx_pro_6000 serves every packed setting at M=4.
-        for (hw, all_serve) in [(&rtx, true), (&m2, false), (&cpu, false)] {
-            let problem = nvfp4(hw, 4, 256, 4096);
+        // Committed devices never produce Broken; on rtx_pro_6000 every packed setting serves at
+        // least one row bucket in {4, 16, 32}.
+        for (hw, every_setting_serves) in [(&rtx, true), (&m2, false), (&cpu, false)] {
+            let problems = [4, 16, 32].map(|m| nvfp4(hw, m, 256, 4096));
             let mut served = 0usize;
             for settings in CubeShuffleMatmulRoutine::packed_settings(hw) {
-                match CubeShuffleMatmulRoutine::prepare(hw, &problem, &settings) {
-                    Ok(_) => served += 1,
-                    Err(decline) if !decline.is_broken() => {
-                        assert!(!all_serve, "{settings} unexpectedly declined on rtx");
+                let mut setting_served = false;
+                for problem in &problems {
+                    match CubeShuffleMatmulRoutine::prepare(hw, problem, &settings) {
+                        Ok(_) => setting_served = true,
+                        Err(decline) if !decline.is_broken() => {}
+                        Err(broken) => panic!("{settings} returned broken decline: {broken:?}"),
                     }
-                    Err(broken) => panic!("{settings} returned broken decline: {broken:?}"),
+                }
+                if setting_served {
+                    served += 1;
+                } else {
+                    assert!(
+                        !every_setting_serves,
+                        "{settings} served no row bucket in [4, 16, 32] on rtx"
+                    );
                 }
             }
             assert!(served > 0, "expected at least one packed setting to serve");
