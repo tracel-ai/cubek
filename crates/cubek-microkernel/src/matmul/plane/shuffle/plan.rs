@@ -119,10 +119,9 @@ impl PlaneShufflePlan {
         let space = &self.blocks?.space;
         space.operand(MatmulOperand::Rhs).grouping(K, space.k)?;
         let [(_, blocks), _] = space.operand(MatmulOperand::Rhs).dimensions(K, space.k);
-        Some(
-            blocks
-                / (space.operand(MatmulOperand::Rhs).scales_per_word() * self.unit_count_along_k),
-        )
+        Some(blocks.div_ceil(
+            space.operand(MatmulOperand::Rhs).scales_per_word() * self.unit_count_along_k,
+        ))
     }
 
     /// What one step of the plane covers where its units take `K` in turns: one unit's step, and
