@@ -144,7 +144,7 @@ fn halving_sum(
 /// subsequent pass reuses the slots.
 #[cube]
 fn sync_after_group_reads(#[comptime] groups: usize) {
-    if comptime!(groups > 1) {
+    if groups > 1 {
         sync_cube();
     }
 }

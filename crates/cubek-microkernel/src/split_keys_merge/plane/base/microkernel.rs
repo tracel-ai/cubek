@@ -417,7 +417,6 @@ pub fn plane_merge_slot_rows_microkernel<EA: Float, E: Float, N: Size>(
 /// [`plane_merge_slot_rows_microkernel`] over a plane's `slots.val_dim`-wide slice starting at
 /// `dv_origin` inside each `total_val_dim`-wide slot row, writing `logsumexp` only when
 /// `write_logsumexp` holds.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 pub fn plane_merge_slot_slice_rows_microkernel<EA: Float, E: Float, N: Size>(
     // Read only, taken as the kernel holds them: cube code passes no `&mut` where a `&` is asked.
@@ -460,7 +459,6 @@ pub fn plane_merge_slot_slice_rows_microkernel<EA: Float, E: Float, N: Size>(
 /// `dv_origin` inside each `total_val_dim`-wide slot row (`MergedSlotRow::new_slice`), and written
 /// into row `r` of `out` normalized, and its logsumexp into `logsumexp` when `write_logsumexp`
 /// holds. A row whose every slot saw nothing writes zeros, and the minimum value as its logsumexp.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn merge_slot_row<EA: Float, E: Float, N: Size>(
     slot_out: &mut [Vector<EA, N>],

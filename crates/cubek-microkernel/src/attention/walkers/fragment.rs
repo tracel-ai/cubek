@@ -302,7 +302,6 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
 }
 
 /// Copy the first `rows.min(seq_q)` drained rows from `out`, `max`, and `sum` into their slots.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn copy_partial_rows<EA: Float, N: Size>(
     out: &Tile,
@@ -350,7 +349,6 @@ fn copy_partial_rows<EA: Float, N: Size>(
 /// - `row` is within the plane's drained rows, `slot` is in bounds of `slot_out`, `slot_max`,
 ///   and `slot_sum`, `out` holds `plane_value` elements per row, `dv_origin` is a multiple of
 ///   `N::value()`, and `plane_value` and `total_value` are multiples of `N::value()`.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn copy_partial_row<EA: Float, N: Size>(
     out: &Tile,

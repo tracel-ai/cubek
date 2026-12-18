@@ -147,7 +147,6 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float, N: Size>(
 /// run walked with planes that read its stage (`staged_walk`), then its rows written directly into
 /// `out` when `turn.active_cube_count == 1`, else stored into its slot for the box's last-arriving
 /// cube to merge and reset the box's arrival counter.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 pub fn cube_staged_attention_last_arrival_microkernel<EA: Float, EV: Float, E: Float, N: Size>(
     partitioning: &Partitioning,
@@ -433,7 +432,6 @@ fn store_box_rows<EA: Float, EV: Float>(
 
 /// Write this active cube's partial into `cube_slot`, count arrival on its box's counter, and
 /// merge slots `0..active_cubes` into `out` and `logsumexp` when last.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn record_last_arrival_partial<EA: Float, EV: Float, E: Float, N: Size>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
@@ -491,7 +489,6 @@ fn record_last_arrival_partial<EA: Float, EV: Float, E: Float, N: Size>(
 }
 
 /// Write this holder's partial, count arrival, and merge every holder's slots when last.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn record_shared_holder_partial<EA: Float, EV: Float, E: Float, N: Size>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
@@ -561,7 +558,6 @@ fn count_shared_arrival(arrivals: &[Atomic<u32>], counter: usize) -> u32 {
 /// Acquire every holder's partials, merge them into `out` and `logsumexp`, and reset the box's
 /// arrival counter. When `microkernel.layout.planes_along_values > 1`, each value plane merges its
 /// disjoint `DV` slice in parallel and only the `DV`-origin-zero plane writes `logsumexp`.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn merge_shared_holder_slots<EA: Float, E: Float, N: Size>(
     cube: &Region,
@@ -581,7 +577,7 @@ fn merge_shared_holder_slots<EA: Float, E: Float, N: Size>(
     sync_storage();
 
     let queries = microkernel.plane.seq_q();
-    let plane_val_dim = comptime!(value_dim / microkernel.layout.planes_along_values);
+    let plane_val_dim = value_dim / microkernel.layout.planes_along_values;
     // A slot for each holder, as many as the cubes along the box's keys.
     let merge = comptime!(PlaneSplitKeysMergeMicrokernel::counted(
         microkernel.units,
@@ -592,7 +588,7 @@ fn merge_shared_holder_slots<EA: Float, E: Float, N: Size>(
 
     for plane in cube.planes() {
         let plane_box = plane_slot_box::<EA>(slot_max, &plane, queries);
-        let (dv_origin, write_lse) = if comptime!(microkernel.layout.planes_along_values > 1) {
+        let (dv_origin, write_lse) = if microkernel.layout.planes_along_values > 1 {
             let origin = plane.origin(DV);
             (origin, origin == 0usize)
         } else {

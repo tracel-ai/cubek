@@ -54,7 +54,6 @@ pub fn plane_shuffle_microkernel(
 /// - `sum_0` accumulates `a · b_0` and `sum_1` accumulates `a · b_1` over `step`, with `a`'s
 ///   fragments loaded once per unit when the accumulator contracts through manual MMA.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 pub fn plane_shuffle_dual_role_microkernel(
     step: &Region,
     sum_0: &Tile,

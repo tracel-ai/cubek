@@ -172,7 +172,7 @@ pub fn row_group(plane: &Region, #[comptime] layout: CubePlaneLayout) -> usize {
 /// (`layout.planes_along_keys == 1`).
 #[cube]
 fn fragment_plane_turn(plane: &Region, #[comptime] layout: CubePlaneLayout) -> usize {
-    if comptime!(layout.planes_along_values > 1) {
+    if layout.planes_along_values > 1 {
         row_group(plane, layout) * layout.planes_along_values + plane.coord(DV)
     } else {
         row_group(plane, layout)
@@ -233,8 +233,8 @@ fn drain_fragment_plane_partial<EA: Float, EV: Float, N: Size>(
 ) {
     let plane_box = plane_slot_box::<EA>(slot_max, plane, queries);
     let plane_value = comptime!(scratch.out.space().extent(DV));
-    let total_value = comptime!(plane_value * layout.planes_along_values);
-    let (dv_origin, write_state) = if comptime!(layout.planes_along_values > 1) {
+    let total_value = plane_value * layout.planes_along_values;
+    let (dv_origin, write_state) = if layout.planes_along_values > 1 {
         let origin = plane.origin(DV);
         (origin, origin == 0usize)
     } else {

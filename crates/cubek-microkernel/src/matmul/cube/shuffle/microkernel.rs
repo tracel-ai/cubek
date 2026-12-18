@@ -205,7 +205,6 @@ fn meet_roles<EA: Numeric, D: ServedDestination>(
 /// One role of a multi-role cube, its planes adding their partials atomically into one shared
 /// accumulator and copying the reduced role into `staged_role`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn meet_role_atomically<EA: Numeric>(
     role: &Region,
     staged_role: &mut Tile,
@@ -242,7 +241,6 @@ fn meet_role_atomically<EA: Numeric>(
 /// One role of a multi-role cube, each plane landing its partial in its own slot and copying the
 /// summed role into `staged_role`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn meet_role_in_slots<EA: Numeric>(
     role: &Region,
     staged_role: &mut Tile,
