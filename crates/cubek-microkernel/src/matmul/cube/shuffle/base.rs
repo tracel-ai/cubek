@@ -371,6 +371,15 @@ impl CubeShuffleMatmulMicrokernelSettings {
             (1, 4, full_window, 8, Rows::M),
             (2, 4, full_window, 8, Rows::M),
             (1, 4, full_window, 4, Rows::M),
+            (2, 4, full_window, 4, Rows::M),
+            (1, 4, full_window, 2, Rows::M),
+            (2, 4, full_window, 2, Rows::M),
+            // Wide Rows::N (along_n = 2 -> 32 columns per cube) at M = 9..=32 with low K-plane
+            // counts for reduced LHS rereads and smaller SmemSlots footprints.
+            (2, 2, full_window, 4, Rows::N),
+            (2, 2, full_window, 2, Rows::N),
+            (4, 2, full_window, 4, Rows::N),
+            (4, 2, full_window, 2, Rows::N),
         ]
         .into_iter()
         .map(|(along_m, along_n, depth, planes, rows_along)| {
