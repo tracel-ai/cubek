@@ -124,6 +124,19 @@ impl MatmulBlocks {
         Some(Self { packings, ..*self })
     }
 
+    /// This space with every packed input read `words` words to a load in tile order, spanning
+    /// whole scale blocks along `K` on one row ([`Packing::by_load`]). `None` where an input
+    /// cannot be read that wide.
+    pub fn by_load(&self, words: usize) -> Option<Self> {
+        let mut packings = self.packings;
+        for input in MatmulOperand::INPUTS {
+            if let Some(packing) = self.packings.get(input) {
+                packings = packings.with(input, Some(packing.by_load(Self::across(input), words)?));
+            }
+        }
+        Some(Self { packings, ..*self })
+    }
+
     /// What one read of `operand` and of its scales brings: a float one's a value, no scales.
     pub fn operand(&self, operand: MatmulOperand) -> Operand {
         self.packings

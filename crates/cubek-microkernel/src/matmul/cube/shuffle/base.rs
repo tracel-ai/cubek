@@ -129,14 +129,19 @@ pub enum CubeShuffleRhsLoad {
     /// ([`Operand::by_block`](cubek_std::layout::stored::Operand::by_block)): the plane's units
     /// side by side then read one run of a column a load.
     ByBlock,
+    /// Explicit word vector count for a tile-ordered packed rhs
+    /// ([`Operand::by_load`](cubek_std::layout::stored::Operand::by_load)), e.g. `4` for 128-bit
+    /// two-block loads along `K`.
+    ByLoad(NonZeroUsize),
 }
 
 impl CubeShuffleRhsLoad {
     /// The load software planes sized by `settings` take.
     fn of(settings: &PlaneShuffleMatmulMicrokernelSettings) -> Self {
-        match settings.by_block {
-            true => Self::ByBlock,
-            false => Self::AsStored,
+        match (settings.by_block, settings.load_word_count) {
+            (true, _) => Self::ByBlock,
+            (false, Some(words)) => Self::ByLoad(words),
+            (false, None) => Self::AsStored,
         }
     }
 }
@@ -179,12 +184,13 @@ impl CubeShufflePlaneSettings {
         }
     }
 
-    /// These settings as a cube's label names its plane: without the load by block, which the
+    /// These settings as a cube's label names its plane: without the load override, which the
     /// cube's label writes after its own knobs, so labels stored before keep their order.
     fn labelled(self) -> Self {
         match self {
             Self::Shuffle(settings) => Self::Shuffle(PlaneShuffleMatmulMicrokernelSettings {
                 by_block: false,
+                load_word_count: None,
                 ..settings
             }),
             Self::Fragment(settings) => Self::Fragment(settings),
@@ -351,6 +357,20 @@ impl CubeShuffleMatmulMicrokernelSettings {
             (4, 1, full_window, 4, Rows::N),
             (4, 1, half_window, 8, Rows::N),
             (4, 1, half_window, 4, Rows::N),
+            // Single-fragment Rows::M half-window (depth = 4, K_step = 64).
+            (1, 1, half_window, 8, Rows::M),
+            (1, 2, half_window, 8, Rows::M),
+            (1, 1, half_window, 16, Rows::M),
+            (1, 2, half_window, 16, Rows::M),
+            (1, 1, half_window, 4, Rows::M),
+            // Five-plane K splits (exact divisor of 40 windows at K = 5120).
+            (1, 1, full_window, 5, Rows::M),
+            (1, 2, full_window, 5, Rows::M),
+            (2, 1, full_window, 5, Rows::M),
+            // Wide along_n = 4 (32 columns per cube) for wide N projections.
+            (1, 4, full_window, 8, Rows::M),
+            (2, 4, full_window, 8, Rows::M),
+            (1, 4, full_window, 4, Rows::M),
         ]
         .into_iter()
         .map(|(along_m, along_n, depth, planes, rows_along)| {
@@ -404,6 +424,7 @@ fn cube_label(
     match rhs_load {
         CubeShuffleRhsLoad::AsStored => Ok(()),
         CubeShuffleRhsLoad::ByBlock => write!(f, " by_block"),
+        CubeShuffleRhsLoad::ByLoad(words) => write!(f, " load_words={words}"),
     }
 }
 
@@ -458,9 +479,16 @@ impl CubeShuffleMatmulMicrokernel {
         self.plane.row_dimension()
     }
 
-    /// Columns one of its planes covers.
+    /// Columns one of its planes covers (per unit for software planes; the full fragment grid
+    /// width for tensor-core planes).
     pub fn columns(&self) -> usize {
         self.plane.columns()
+    }
+
+    /// Total output columns one cube's box covers: all groups side by side along `N` for software
+    /// planes, and the fragment grid width for tensor-core planes.
+    pub fn box_columns(&self) -> usize {
+        self.plane.box_columns()
     }
 
     /// Values of `K` one step of a plane covers, `leaf` its step's box: a unit's slice by the
@@ -663,6 +691,14 @@ impl CubeShufflePlaneDispatch {
     fn columns(&self) -> usize {
         match self {
             CubeShufflePlaneDispatch::Shuffle(plane) => plane.columns(),
+            CubeShufflePlaneDispatch::Fragment(plane) => plane.tile_extent(plane.dimensions().n),
+        }
+    }
+
+    /// Total output columns one cube's box covers.
+    fn box_columns(&self) -> usize {
+        match self {
+            CubeShufflePlaneDispatch::Shuffle(plane) => plane.columns() * plane.groups_along_n(),
             CubeShufflePlaneDispatch::Fragment(plane) => plane.tile_extent(plane.dimensions().n),
         }
     }

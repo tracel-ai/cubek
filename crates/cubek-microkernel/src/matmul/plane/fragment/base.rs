@@ -10,7 +10,7 @@ use crate::matmul::{
 };
 use core::num::NonZeroUsize;
 use cubecl::features::MmaConfig;
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::quant::scheme::QuantValue;
 use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::space::ComputeScope;
@@ -649,10 +649,18 @@ impl PlaneFragmentMatmulMicrokernel {
         let window = grid.depth.get() * shape.k as usize;
         // A unit's run of the window, its share of `k` of each of the window's instructions, is
         // whole reads of the rhs, and the window whole reads of its scales: each read as widely as
-        // they hold whole ([`MatmulBlocks::within`]). MXFP4 in tile order, bound for a 32-value
-        // load, is read two words at a time in a run of 16, its scales one at a time in a window
-        // of 64.
-        let planned = space.within(grid.depth.get() * run, window);
+        // the device's word load and the run hold whole ([`MatmulBlocks::within`]). Tile-ordered
+        // NVFP4 row-by-row widens to 4 words (32 values = 2 scale blocks) at `depth = 8` (`run =
+        // 32`) on 128-bit load hardware and stays at 2 words (16 values) at `depth = 4` (`run =
+        // 16`).
+        let run_values = grid.depth.get() * run;
+        let hw_word_cap = hw.register_values(ElemType::UInt(UIntKind::U32));
+        let capped_run = space.packings.rhs.map_or(run_values, |packing| {
+            run_values.min(hw_word_cap.saturating_mul(packing.scheme.num_quants()))
+        });
+        let planned = space.within(capped_run, window).filter(|planned| {
+            run_values.is_multiple_of(planned.operand(MatmulOperand::Rhs).read(K))
+        });
         let reads_whole = planned.is_some();
         let space = planned.unwrap_or(space);
         // A window states `K` as whole scale blocks and the position inside one.

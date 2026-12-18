@@ -44,6 +44,7 @@ pub fn cube_shuffle_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destinat
             &a.at(&cube),
             &b.at(&cube),
             reads,
+            persistent,
         );
     }
     dest.finish();

@@ -110,7 +110,9 @@ impl CubeShuffleRegionMatmulRoutine {
         }
         let (launcher, region) = tensors.bind_region(&blueprint, &grid)?;
         let out = sink(region);
-        let binding = tensors.bind_packed_inputs(launcher, &blueprint, out)?;
+        let binding = tensors
+            .bind_packed_inputs(launcher, &blueprint, out)?
+            .with_streaming_rhs(true);
         let microkernel = blueprint.microkernel;
         let item = tensors.work_item();
         let [sum, _, _, out_elem] = item.kernel_elements();
@@ -168,7 +170,7 @@ fn place_partitioning(
         }
         (Some(_), None) => Err(CubeShuffleMatmulRoutine::PERSISTENT_UNSIZED),
         (Some(per), Some(workers)) => {
-            let boxes = product.n.div_ceil(microkernel.columns()).max(1);
+            let boxes = product.n.div_ceil(microkernel.box_columns()).max(1);
             let cubes = (per.get() * workers as usize).min(boxes);
             Ok(view.persistent_partitioning(
                 tiling,

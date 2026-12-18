@@ -615,4 +615,81 @@ mod tests {
         .expect("by-role bind rejects scales not stored in tiles");
         assert!(matches!(err, Decline::Broken { .. }), "{err:?}");
     }
+
+    /// Binding tile-ordered NVFP4 row-by-row weights at `width = 32` (`words_per_load = 4`)
+    /// produces a valid 4-word `TileTensorLaunch` spanning two contiguous scale blocks along `K`.
+    #[test]
+    fn bind_tiled_words_handles_four_word_nvfp4_load() {
+        use super::super::base::StoredTiles;
+        use cubecl::ir::{AddressType, FloatKind, settings};
+        use cubecl::prelude::{KernelLauncher, KernelSettings, LaunchArg};
+        use cubecl::tile::launch::Grid as TileGrid;
+        use cubecl::tile::{Levels, Partitioning, Space, TileTensor};
+        use cubek_std::layout::tile_order::TileWords;
+        use cubek_std::matmul_dimensions::{KB, KI, NI};
+
+        let client = client();
+        let scheme = nvfp4_scheme();
+        let (n, k) = (64, 256);
+        let order = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile");
+        let rhs = StoredTensor::new(
+            PlainTensor::zeros(&client, &[n, k / 8], [k / 8, 1], WORD),
+            PlainTensor::zeros(
+                &client,
+                &[n, k / 16],
+                [k / 16, 1],
+                ElemType::UInt(UIntKind::U8),
+            ),
+            Some(PlainTensor::zeros(
+                &client,
+                &[1, 1],
+                [1, 1],
+                ElemType::Float(FloatKind::F32),
+            )),
+            scheme,
+            K,
+            Some(StoredTiles {
+                order,
+                across: N,
+                words: 4,
+            }),
+            [(K, k), (N, n)],
+        );
+        let wide_operand = rhs
+            .operand()
+            .by_load(N, 4)
+            .expect("NVFP4 row-by-row supports 4-word loads");
+        assert_eq!(wide_operand.read(K), 32);
+        assert_eq!(wide_operand.read_values(), 32);
+
+        let space = Space::new(&[(NI, n), (KB, k / 16), (KI, 16)]);
+        let levels = Levels::leaf(&[(NI, 1), (KB, 2), (KI, 16)])
+            .cubes(&[NI])
+            .build();
+        let partitioning = Partitioning::new(space.clone(), levels);
+        let launcher = Launcher::new(&client, partitioning, &space, TileGrid::FromLevels)
+            .expect("launcher builds for tiled space");
+        let bound = bind(
+            &rhs,
+            &launcher,
+            wide_operand,
+            32,
+            BlockScales::Fields,
+            OuterScale::Factored,
+        )
+        .expect("32-value (4-word) NVFP4 tile-order binding should succeed");
+
+        let mut kernel_launcher = KernelLauncher::new(KernelSettings::new(
+            settings::Dim3::new_single(),
+            settings::ExecutionMode::Checked,
+            AddressType::U32,
+        ));
+        let compiled = TileTensor::register(bound, &mut kernel_launcher);
+        let rendered = format!("{compiled:?}");
+        assert!(
+            rendered.contains("width: 4"),
+            "expected 4-word (128-bit) vector width, got: {rendered}"
+        );
+    }
 }

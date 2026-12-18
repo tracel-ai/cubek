@@ -50,6 +50,11 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
     /// How the routine's cubes reach the output.
     const WRITE: MatmulCubeWrite = MatmulCubeWrite::Replace;
 
+    /// Whether every byte of `rhs` is read strictly once per launch, so `rhs` (and any attached
+    /// non-scalar scale buffers) should use evict-first streaming global loads while `lhs` stays
+    /// cached across cubes.
+    const STREAMING_RHS: bool = false;
+
     /// What its kernel reads beside the three operands its tensors bind, bound with them before
     /// its kernel launches: `()` for a kernel that reads nothing more.
     type Extras;
@@ -92,6 +97,7 @@ pub trait MatmulRoutine<M: MatmulMicrokernel, SM = ()>:
         }
         let binding = tensors
             .bind(&blueprint, &grid)?
+            .with_streaming_rhs(Self::STREAMING_RHS)
             .map_out(|out| (out, Write::Replace));
         let extras = Self::bind_extras(tensors, &binding.launcher, &blueprint)?;
         Self::dispatch::<Buffered, _>(tensors, binding, extras, blueprint, grid);

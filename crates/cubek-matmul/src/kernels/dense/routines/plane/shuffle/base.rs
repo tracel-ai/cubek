@@ -659,6 +659,9 @@ impl MatmulRoutine<PlaneShuffleMatmulMicrokernel> for PlaneShuffleMatmulRoutine 
     /// It holds every row, compiled in, against each step of the rhs.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Whole;
 
+    /// Every byte of `rhs` is read strictly once per launch.
+    const STREAMING_RHS: bool = true;
+
     type Extras = ();
 
     fn bind_extras<Out: MatmulOutput>(

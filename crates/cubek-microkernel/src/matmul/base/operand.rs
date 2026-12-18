@@ -228,8 +228,9 @@ impl MatmulOperands<Operand> {
     }
 
     /// Whether a product of `n` columns and `k` deep, its inputs read so and loaded at `elements`,
-    /// is whole reads along both, each read of a packed input inside one scale tile, and two
-    /// packed inputs' reads along `K` whole words of each other.
+    /// is whole reads along both, each read of a packed input either inside one scale tile or
+    /// spanning whole scale tiles, and two packed inputs' reads along `K` whole words of each
+    /// other.
     ///
     /// # Assumptions
     ///
@@ -249,9 +250,10 @@ impl MatmulOperands<Operand> {
         let straddles = MatmulOperand::INPUTS.into_iter().any(|input| {
             let operand = self.get(input);
             let lined = operand.lined();
+            let read = operand.read(lined);
             operand
                 .scale(lined)
-                .is_some_and(|tile| !tile.is_multiple_of(operand.read(lined)))
+                .is_some_and(|tile| !(tile.is_multiple_of(read) || read.is_multiple_of(tile)))
         });
         let vectors = self.vector_region(hw, elements);
         let closes = n.is_multiple_of(vectors.along(N)) && k.is_multiple_of(vectors.along(K));
@@ -675,5 +677,26 @@ mod tests {
         assert_eq!(tile(&none, &nvfp4, e2m1), None);
         assert_eq!(tile(&simdgroup, &float, F16), Some((8, 8)));
         assert_eq!(tile(&none, &float, F16), None);
+    }
+
+    /// A whole-multi-block load (two 16-value NVFP4 blocks = 32 values) passes `check_reads`,
+    /// whereas a load straddling part of a second block (24 values) is declined.
+    #[test]
+    fn whole_multi_block_loads_pass_check_reads_and_partial_straddles_decline() {
+        let hw = devices::rtx_pro_6000();
+        let wide = tile_order()
+            .by_load(N, 4)
+            .expect("4-word NVFP4 row-by-row spans two whole blocks");
+        assert_eq!(wide.read(K), 32);
+        assert_eq!(
+            against(&wide).check_reads(&hw, &MatmulOperands::all(F16), 256, 512),
+            Ok(())
+        );
+
+        let partial = Operand::packed(K, 24, K, cubek_std::NVFP4_BLOCK, 4);
+        assert_eq!(
+            against(&partial).check_reads(&hw, &MatmulOperands::all(F16), 256, 384),
+            Err(MATMUL_READS_UNCLOSED)
+        );
     }
 }

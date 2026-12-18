@@ -166,6 +166,41 @@ impl CubeShuffleMatmulRoutine {
                 });
             }
         }
+        // Wave-quantized persistent schedules (`cpw` in {1, 3} plus `planes = 5` for 40-window K)
+        // reducing tail waves on wide-SM GPUs without inflating single-box shared memory.
+        let wave_quantized = [
+            (1, 1, 8, 5, 1),
+            (1, 1, 8, 5, 2),
+            (1, 1, 8, 5, 3),
+            (1, 2, 8, 5, 1),
+            (1, 2, 8, 5, 3),
+            (1, 1, 8, 8, 1),
+            (1, 1, 8, 8, 3),
+            (1, 2, 8, 8, 1),
+            (1, 2, 8, 8, 3),
+            (1, 1, 8, 16, 1),
+            (1, 1, 8, 16, 3),
+            (2, 1, 8, 5, 1),
+            (2, 1, 8, 5, 3),
+            (2, 1, 8, 8, 1),
+            (2, 1, 8, 8, 3),
+            (2, 2, 8, 8, 1),
+            (2, 2, 8, 8, 3),
+        ];
+        for (along_m, along_n, depth, planes, per_worker) in wave_quantized {
+            settings.push(CubeShuffleMatmulRoutineSettings {
+                microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                    along_m,
+                    along_n,
+                    depth,
+                    planes,
+                    Rows::M,
+                ),
+                cubes_per_worker: Some(
+                    NonZeroUsize::new(per_worker).expect("cubes per worker is non-zero"),
+                ),
+            });
+        }
         settings
     }
 
@@ -294,7 +329,7 @@ impl CubeShuffleMatmulRoutine {
     ) -> Result<(CubeShuffleMatmulRoutineBlueprint, Grid), Decline> {
         problem.check_plain()?;
         if settings.cubes_per_worker.is_some()
-            || settings.microkernel.rhs_load() == CubeShuffleRhsLoad::ByBlock
+            || settings.microkernel.rhs_load() != CubeShuffleRhsLoad::AsStored
         {
             return Err(Self::PACKED_ONLY);
         }
@@ -359,7 +394,7 @@ impl CubeShuffleMatmulRoutine {
             }
             (Some(_), None) => return Err(Self::PERSISTENT_UNSIZED),
             (Some(per), Some(workers)) => {
-                let boxes = problem.n.div_ceil(microkernel.columns()).max(1);
+                let boxes = problem.n.div_ceil(microkernel.box_columns()).max(1);
                 let cubes = (per.get() * workers as usize).min(boxes);
                 view.persistent_partitioning(
                     microkernel.statement().tiling,
@@ -475,6 +510,9 @@ impl Routine for CubeShuffleMatmulRoutine {
 impl MatmulRoutine<CubeShuffleMatmulMicrokernel> for CubeShuffleMatmulRoutine {
     /// Its planes each hold every row.
     const ROWS_KIND: MatmulRowsKind = MatmulRowsKind::Whole;
+
+    /// Every byte of `rhs` is read strictly once per launch.
+    const STREAMING_RHS: bool = true;
 
     type Extras = ();
 
@@ -1144,5 +1182,136 @@ mod tests {
             }
             assert!(served > 0, "expected at least one packed setting to serve");
         }
+    }
+
+    /// Tensor-core fragments at `depth = 8` widen tile-ordered NVFP4 row-by-row loads to 32
+    /// values (four `u32` words = 128 bits) while capping float `lhs` to `hw.vector_ceiling` (8 on
+    /// CUDA), whereas `depth = 4` stays at 16 values (two `u32` words = 64 bits).
+    #[test]
+    fn fragment_depth_eight_widens_nvfp4_rhs_to_thirty_two_and_caps_lhs() {
+        let mut hw = rtx_pro_6000_tensor_cores();
+        devices::topology(&mut hw).max_vector_size = usize::MAX;
+        assert_eq!(hw.vector_ceiling(F16), 8);
+        let problem = nvfp4(&hw, 8, 256, 5120);
+        let depth8 = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                1,
+                1,
+                8,
+                5,
+                PlaneFragmentRowsAlong::M,
+            ),
+            cubes_per_worker: None,
+        };
+        let depth4 = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                1,
+                1,
+                4,
+                8,
+                PlaneFragmentRowsAlong::M,
+            ),
+            cubes_per_worker: None,
+        };
+
+        let (bp8, _) = CubeShuffleMatmulRoutine::prepare(&hw, &problem, &depth8)
+            .expect("depth=8 prepares on NVFP4 tiles");
+        assert_eq!(bp8.widths.rhs, 32);
+        assert_eq!(bp8.widths.lhs, 8);
+        assert_eq!(bp8.microkernel.planes_along_k().get(), 5);
+
+        let (bp4, _) = CubeShuffleMatmulRoutine::prepare(&hw, &problem, &depth4)
+            .expect("depth=4 prepares on NVFP4 tiles");
+        assert_eq!(bp4.widths.rhs, 16);
+        assert_eq!(bp4.widths.lhs, 8);
+    }
+
+    /// Persistent software `CubeShuffle` caps launched cubes against `box_columns()`
+    /// (`columns * groups_along_n`) rather than per-unit `columns()`.
+    #[test]
+    fn persistent_software_shuffle_caps_cubes_by_box_columns() {
+        let hw = rtx_pro_6000_tensor_cores();
+        // `n = 256` with `ONE_TILE_COMPACT_PERSISTENT` (`columns = 1, groups_along_n = 4` -> 4
+        // columns per box -> 64 boxes total; `cpw * workers = 4 * 188 = 752` must cap at 64).
+        let problem = nvfp4(&hw, 4, 256, 4096);
+        let settings = LoadingSchedule::ONE_TILE_COMPACT_PERSISTENT.settings();
+        let (blueprint, grid) = CubeShuffleMatmulRoutine::prepare(&hw, &problem, &settings)
+            .expect("compact persistent prepares");
+        assert_eq!(blueprint.microkernel.box_columns(), 4);
+        assert_eq!(grid.cubes(), Some(64));
+    }
+
+    /// `CubeShuffleMatmulRoutine` and `PlaneShuffleMatmulRoutine` mark `rhs` (and its non-scalar
+    /// block scales) as streaming while keeping `lhs` cached, whereas `CubeStaged` /
+    /// `UnitRegisters` leave both inputs unstreamed.
+    #[test]
+    fn shuffle_routines_stream_rhs_and_keep_lhs_cached() {
+        use crate::kernels::tensor::{PlainTensor, StoredTensor};
+        use crate::kernels::{
+            MatmulRoutine, PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine,
+        };
+        use cubecl::ir::attributes::streaming_buffer_positions;
+        use cubecl::ir::{AddressType, settings};
+        use cubecl::prelude::{KernelBuilder, KernelLauncher, KernelSettings, LaunchArg};
+        use cubecl::tile::TileTensor;
+        use cubek_test_utils::client;
+
+        let kernel_settings = || {
+            KernelSettings::new(
+                settings::Dim3::new_single(),
+                settings::ExecutionMode::Checked,
+                AddressType::U32,
+            )
+        };
+        let streamed_buffers = |arg: TileTensorLaunch| {
+            let mut launcher = KernelLauncher::new(kernel_settings());
+            let compiled = TileTensor::register(arg, &mut launcher);
+            let mut builder = KernelBuilder::new(kernel_settings());
+            TileTensor::expand(&compiled, &mut builder);
+            let scope = &builder.scope;
+            streaming_buffer_positions(scope.ctx(), scope.state().entry_func)
+        };
+
+        let client = client();
+        let hw = Hardware::from_client(&client);
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let lhs = StoredTensor::plain(PlainTensor::zeros(&client, &[4, 128], [128, 1], f32_elem));
+        let rhs_col =
+            StoredTensor::plain(PlainTensor::zeros(&client, &[128, 64], [1, 128], f32_elem));
+
+        let tensors =
+            MatmulTensors::new(&client, lhs.clone(), rhs_col.clone(), MatmulRowsKind::Whole)
+                .expect("whole-row float tensors");
+        let (cube_bp, cube_grid) =
+            CubeShuffleMatmulRoutine::prepare_first_served(&hw, &tensors.problem())
+                .expect("cube shuffle prepares on cpu");
+        let cube_binding = tensors
+            .bind(&cube_bp, &cube_grid)
+            .expect("cube shuffle binds")
+            .with_streaming_rhs(CubeShuffleMatmulRoutine::STREAMING_RHS);
+        assert!(streamed_buffers(cube_binding.lhs).is_empty());
+        assert_eq!(streamed_buffers(cube_binding.rhs), vec![0]);
+
+        let (plane_bp, plane_grid) =
+            PlaneShuffleMatmulRoutine::prepare_first_served(&hw, &tensors.problem())
+                .expect("plane shuffle prepares on cpu");
+        let plane_binding = tensors
+            .bind(&plane_bp, &plane_grid)
+            .expect("plane shuffle binds")
+            .with_streaming_rhs(PlaneShuffleMatmulRoutine::STREAMING_RHS);
+        assert!(streamed_buffers(plane_binding.lhs).is_empty());
+        assert_eq!(streamed_buffers(plane_binding.rhs), vec![0]);
+
+        let tiled = MatmulTensors::new(&client, lhs, rhs_col, MatmulRowsKind::Tiled)
+            .expect("tiled float tensors");
+        let (unit_bp, unit_grid) =
+            UnitRegistersMatmulRoutine::prepare_first_served(&hw, &tiled.problem())
+                .expect("unit registers prepares");
+        let unit_binding = tiled
+            .bind(&unit_bp, &unit_grid)
+            .expect("unit registers binds")
+            .with_streaming_rhs(UnitRegistersMatmulRoutine::STREAMING_RHS);
+        assert!(streamed_buffers(unit_binding.lhs).is_empty());
+        assert!(streamed_buffers(unit_binding.rhs).is_empty());
     }
 }

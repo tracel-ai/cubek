@@ -50,6 +50,8 @@ impl CubeShuffleMatmulResolved {
     /// - Where its planes meet atomically, the device adds an `EA` atomically in shared memory.
     /// - A cube barrier comes between this call's last read of its accumulator and the next
     ///   write into that shared memory.
+    /// - When `reused` is `false`, this call runs at most once per cube and no shared memory was
+    ///   allocated and freed earlier in the same cube.
     ///
     /// # Guarantees
     ///
@@ -62,8 +64,9 @@ impl CubeShuffleMatmulResolved {
         a: &Tile,
         b: &Tile,
         #[comptime] reads: MatmulOperands<MatmulRead>,
+        #[comptime] reused: bool,
     ) {
-        cube_shuffle_microkernel::<EA, D>(cube, dest, a, b, self.decisions(), reads)
+        cube_shuffle_microkernel::<EA, D>(cube, dest, a, b, self.decisions(), reads, reused)
     }
 }
 
@@ -107,13 +110,16 @@ fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
     b: &Tile,
     #[comptime] microkernel: CubeShuffleMatmulResolved,
     #[comptime] reads: MatmulOperands<MatmulRead>,
+    #[comptime] reused: bool,
 ) {
     if comptime!(microkernel.roles > 1) {
         meet_roles::<EA, D>(cube, dest, a, b, microkernel, reads);
     } else {
         match microkernel.meet {
             CubeMeet::Atomic => meet_atomically::<EA, D>(cube, dest, a, b, microkernel, reads),
-            CubeMeet::InSlots => meet_in_slots::<EA, D>(cube, dest, a, b, microkernel, reads),
+            CubeMeet::InSlots => {
+                meet_in_slots::<EA, D>(cube, dest, a, b, microkernel, reads, reused)
+            }
         }
     }
 }
@@ -284,11 +290,13 @@ fn meet_in_slots<EA: Numeric, D: ServedDestination>(
     b: &Tile,
     #[comptime] microkernel: CubeShuffleMatmulResolved,
     #[comptime] reads: MatmulOperands<MatmulRead>,
+    #[comptime] reused: bool,
 ) {
     let c = dest.tile().at(cube);
     let (a, a_scale) = a.factor();
     let (b, b_scale) = b.factor();
-    let accumulator = c.smem_slots_accumulation::<EA>(microkernel.planes_along_k.get());
+    let accumulator =
+        c.smem_slots_accumulation_reused::<EA>(microkernel.planes_along_k.get(), reused);
     let mut sum = open_sum::<EA>(
         &c,
         &a,
