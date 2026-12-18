@@ -876,7 +876,7 @@ mod tests {
         use cubek_std::layout::tile_order::{TileOrder, TileWords};
         use cubek_std::matmul_dimensions::N;
         use cubek_test_utils::client;
-        use half::bf16;
+        use half::f16;
 
         let c = client();
         let mut hw = rtx_pro_6000_decoding();
@@ -954,7 +954,7 @@ mod tests {
         ] {
             let mut dev = hw.clone();
             devices::features(&mut dev).memory_reinterpret = reinterpret;
-            let lhs = StoredTensor::plain(zeros(&[m, k], BF16));
+            let lhs = StoredTensor::plain(zeros(&[m, k], F16));
             let tensors = MatmulTensors::new(&c, lhs, rhs.clone(), MatmulRowsKind::Whole)
                 .expect("whole-row tensors");
             let settings = CubeShuffleMatmulRoutineSettings {
@@ -976,18 +976,18 @@ mod tests {
             let (mut launcher, mut builder) = make_scope(grid.launch.cube_dim, &dev);
             let lhs_c = TileTensor::register(binding.lhs, &mut launcher);
             let rhs_c = TileTensor::register(binding.rhs, &mut launcher);
-            let out_c = <Buffered as Destination>::Arg::<bf16>::register(
+            let out_c = <Buffered as Destination>::Arg::<f16>::register(
                 Buffered::arg(binding.out),
                 &mut launcher,
             );
             let part_c = Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
             let lhs_e = TileTensor::expand(&lhs_c, &mut builder);
             let rhs_e = TileTensor::expand(&rhs_c, &mut builder);
-            let mut out_e = <Buffered as Destination>::Arg::<bf16>::expand(&out_c, &mut builder);
+            let mut out_e = <Buffered as Destination>::Arg::<f16>::expand(&out_c, &mut builder);
             let part_e = Partitioning::expand(&part_c, &mut builder);
             let item = tensors.work_item();
             let [sum, _, _, out_elem] = item.kernel_elements();
-            cube_shuffle_matmul_kernel::expand::<f32, bf16, Const<8>, Buffered>(
+            cube_shuffle_matmul_kernel::expand::<f32, f16, Const<8>, Buffered>(
                 &builder.scope,
                 bp.widths.out,
                 &lhs_e,
@@ -1020,7 +1020,7 @@ mod tests {
         ] {
             let mut dev = hw.clone();
             devices::features(&mut dev).memory_reinterpret = reinterpret;
-            let lhs = StoredTensor::plain(zeros(&[m, k], BF16));
+            let lhs = StoredTensor::plain(zeros(&[m, k], F16));
             let probe = MatmulTensors::new(&c, lhs.clone(), rhs.clone(), MatmulRowsKind::Whole)
                 .expect("whole-row tensors");
             let settings = HypercubeShuffleLastArrivalMatmulRoutineSettings {
@@ -1060,7 +1060,7 @@ mod tests {
             let (mut launcher, mut builder) = make_scope(grid.launch.cube_dim, &dev);
             let lhs_c = TileTensor::register(binding.lhs, &mut launcher);
             let rhs_c = TileTensor::register(binding.rhs, &mut launcher);
-            let out_c = <Buffered as Destination>::Arg::<bf16>::register(
+            let out_c = <Buffered as Destination>::Arg::<f16>::register(
                 Buffered::arg(binding.out),
                 &mut launcher,
             );
@@ -1069,13 +1069,13 @@ mod tests {
             let part_c = Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
             let lhs_e = TileTensor::expand(&lhs_c, &mut builder);
             let rhs_e = TileTensor::expand(&rhs_c, &mut builder);
-            let mut out_e = <Buffered as Destination>::Arg::<bf16>::expand(&out_c, &mut builder);
+            let mut out_e = <Buffered as Destination>::Arg::<f16>::expand(&out_c, &mut builder);
             let mut slots_e = TileTensor::expand(&slots_c, &mut builder);
             let arrivals_e = <[Atomic<u32>]>::expand(&arrivals_c, &mut builder);
             let part_e = Partitioning::expand(&part_c, &mut builder);
             let item = tensors.work_item();
             let [sum, _, _, out_elem] = item.kernel_elements();
-            hypercube_shuffle_last_arrival_matmul_kernel::expand::<f32, bf16, Const<4>, Buffered>(
+            hypercube_shuffle_last_arrival_matmul_kernel::expand::<f32, f16, Const<4>, Buffered>(
                 &builder.scope,
                 bp.widths.out,
                 &lhs_e,
