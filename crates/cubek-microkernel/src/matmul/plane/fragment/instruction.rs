@@ -222,12 +222,18 @@ impl PlaneFragmentInstruction {
         }
     }
 
-    /// Whether a stored word of `form`'s block scales is one step of this instruction: the scales
-    /// a step reads, one a block of its `k`, fill the word, which is then its scale register.
+    /// Values of `k` covered by one 32-bit word of `form`'s packed block scales.
+    pub fn scale_word_values(form: BlockScaledOperands) -> usize {
+        form.block_value_count * (u32::BITS as usize / ElemType::Float(form.scales).size_bits())
+    }
+
+    /// Whether a stored word of `form`'s block scales feeds one or more whole steps of this
+    /// instruction: each step reads `k / block_value_count` scales (1 for MXFP8, 2 for MXFP4,
+    /// 4 for NVFP4), dividing the scales packed into one 32-bit word.
     pub fn scale_word_is_a_step(self, form: BlockScaledOperands) -> bool {
         let [_, _, (_, k)] = self.shape();
-        let scales_per_word = u32::BITS as usize / ElemType::Float(form.scales).size_bits();
-        form.block_value_count * scales_per_word == k
+        let word_values = Self::scale_word_values(form);
+        word_values > 0 && k.is_multiple_of(form.block_value_count) && word_values.is_multiple_of(k)
     }
 
     /// The plain manual-mma instruction of `shape`.

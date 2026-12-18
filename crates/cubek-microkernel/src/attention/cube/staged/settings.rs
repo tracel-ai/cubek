@@ -59,6 +59,18 @@ impl CubeStagedAttentionMicrokernelSettings {
             })
             .collect()
     }
+
+    /// Whether these settings target single-query decode with a register-held query over swizzled
+    /// `(1, 4)` or `(1, 8)` stages (`planes_along_queries == 1`, `planes_along_keys == 1`).
+    pub fn is_decode_held_query(&self) -> bool {
+        self.plane.query == QueryHolder::Registers
+            && self.plane.seq_q.get() == 1
+            && matches!(self.plane.seq_kv.get(), 4 | 8)
+            && self.plane.value_lines == CacheLines::AsStored
+            && self.planes_along_queries.get() == 1
+            && self.planes_along_keys.get() == 1
+            && self.layout == StageLayout::SwizzledBlocks
+    }
 }
 
 impl CubeStagedAttentionMicrokernelSettings {
@@ -424,12 +436,12 @@ impl CubeStagedAttentionMicrokernelSettings {
                 ..fragments(1, seq_kv)
             },
         );
-        // Compact query-in-registers boxes (4 to 8 planes per cube) for tight shared-memory
+        // Compact query-in-registers boxes (4 to 16 planes per cube) for tight shared-memory
         // budgets at large head dims (e.g. `head_dim = 256` within `32 KiB`): holding Q in
         // registers eliminates Q staging so K/V stages hold 4 fragments along keys (`32` keys per
         // step on `8 × 8 × 8` units) in a single strided stage (`32 KiB`).
         let compact_held_query =
-            [(4, 2), (2, 4), (4, 1), (2, 2)].map(|(heads, planes_along_queries)| Self {
+            [(4, 2), (2, 4), (4, 4), (4, 1), (2, 2)].map(|(heads, planes_along_queries)| Self {
                 heads: count(heads),
                 planes_along_queries: count(planes_along_queries),
                 pipelining: Pipelining::SINGLE,
@@ -443,6 +455,41 @@ impl CubeStagedAttentionMicrokernelSettings {
                     .along(CacheLines::AsStored),
                 )
             });
+        // Register-held-query single-query decode boxes over swizzled `(1, 8)` and compact `(1, 4)`
+        // stages across one head (`planes_along_values ∈ {1, 2, 4}`) and four heads
+        // (`planes_along_values ∈ {1, 2}`): zero workspace, zero arrival atomics, and full-width
+        // output writes when batch * kv_heads already saturates the device without splitting keys
+        // across cubes.
+        let decode_held_query = [
+            (8, 1, 1, Pipelining::SINGLE),
+            (8, 1, 1, Pipelining::DOUBLE),
+            (8, 1, 2, Pipelining::SINGLE),
+            (8, 1, 2, Pipelining::DOUBLE),
+            (8, 1, 4, Pipelining::SINGLE),
+            (8, 1, 4, Pipelining::DOUBLE),
+            (8, 4, 1, Pipelining::SINGLE),
+            (8, 4, 1, Pipelining::DOUBLE),
+            (8, 4, 2, Pipelining::SINGLE),
+            (8, 4, 2, Pipelining::DOUBLE),
+            (4, 4, 1, Pipelining::SINGLE),
+            (4, 4, 1, Pipelining::DOUBLE),
+            (4, 4, 2, Pipelining::SINGLE),
+            (4, 4, 2, Pipelining::DOUBLE),
+            (4, 1, 1, Pipelining::DOUBLE),
+            (4, 1, 2, Pipelining::DOUBLE),
+        ]
+        .map(|(seq_kv, heads, planes_along_values, pipelining)| Self {
+            heads: count(heads),
+            planes_along_queries: count(1),
+            planes_along_values: count(planes_along_values),
+            pipelining,
+            layout: StageLayout::SwizzledBlocks,
+            ..with(
+                PlaneFragmentAttentionMicrokernelSettings::fragments(1, seq_kv)
+                    .querying(QueryHolder::Registers)
+                    .along(CacheLines::AsStored),
+            )
+        });
         // Each with its fragments loaded ahead ([`FRAGMENTS_AHEAD`]). On a Radeon 8060S
         // (Qwen3-0.6B's prompt of 2048, 16/8 heads, head dim 128), the lead two stages in flight
         // went from 35 spilled registers and 4.15 ms to none and 3.19 ms with no step ahead;
@@ -500,6 +547,7 @@ impl CubeStagedAttentionMicrokernelSettings {
             .chain(compact_split_values)
             .chain([held_query])
             .chain(compact_held_query)
+            .chain(decode_held_query)
             .chain(fragments_ahead)
             .chain(one_head_planes)
             .chain(windowed_small_planes)
@@ -550,5 +598,63 @@ mod tests {
             ..lead
         };
         assert!(split.to_string().contains("planes_along_values=2"));
+    }
+
+    /// `is_decode_held_query` matches exactly the sixteen single-query register-held-query swizzled
+    /// `(1, 8)` and `(1, 4)` boxes listed on manual-MMA hardware and rejects prefill settings.
+    #[test]
+    fn is_decode_held_query_matches_sixteen_decode_settings_on_manual_mma() {
+        use cubecl::features::MmaConfig;
+        use cubecl::ir::{ElemType, FloatKind};
+        use cubek_std::devices;
+
+        const F16: ElemType = ElemType::Float(FloatKind::F16);
+        const F32: ElemType = ElemType::Float(FloatKind::F32);
+        let hw = devices::offering_mma(
+            devices::strix_halo(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 8,
+                k: 16,
+            }],
+        );
+        let listed = CubeStagedAttentionMicrokernelSettings::DEFAULT.listed(&hw);
+        let matched: Vec<(usize, usize, usize, Pipelining)> = listed
+            .iter()
+            .filter(|s| s.is_decode_held_query())
+            .map(|s| {
+                (
+                    s.plane.seq_kv.get(),
+                    s.heads.get(),
+                    s.planes_along_values.get(),
+                    s.pipelining,
+                )
+            })
+            .collect();
+        assert_eq!(
+            matched,
+            vec![
+                (8, 1, 1, Pipelining::SINGLE),
+                (8, 1, 1, Pipelining::DOUBLE),
+                (8, 1, 2, Pipelining::SINGLE),
+                (8, 1, 2, Pipelining::DOUBLE),
+                (8, 1, 4, Pipelining::SINGLE),
+                (8, 1, 4, Pipelining::DOUBLE),
+                (8, 4, 1, Pipelining::SINGLE),
+                (8, 4, 1, Pipelining::DOUBLE),
+                (8, 4, 2, Pipelining::SINGLE),
+                (8, 4, 2, Pipelining::DOUBLE),
+                (4, 4, 1, Pipelining::SINGLE),
+                (4, 4, 1, Pipelining::DOUBLE),
+                (4, 4, 2, Pipelining::SINGLE),
+                (4, 4, 2, Pipelining::DOUBLE),
+                (4, 1, 1, Pipelining::DOUBLE),
+                (4, 1, 2, Pipelining::DOUBLE),
+            ]
+        );
+        assert!(!CubeStagedAttentionMicrokernelSettings::DEFAULT.is_decode_held_query());
     }
 }

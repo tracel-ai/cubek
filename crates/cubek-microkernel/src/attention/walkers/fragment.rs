@@ -196,73 +196,83 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     }
 
     /// `plane`'s own rows left undivided in slots through the cube-owned single-plane `scratch`,
-    /// the first `rows` of them: row `r`'s output, running max and running sum at slot
-    /// `first_slot + r · row_stride` of `slot_out`, `slot_max` and `slot_sum`.
+    /// the first `rows` of them: row `r`'s output slice starting at `dv_origin` (inside each
+    /// `total_value`-wide slot row) at slot `first_slot + r · row_stride` of `slot_out`, and its
+    /// running max and sum in `slot_max` and `slot_sum` when `write_state` holds.
     ///
     /// # Assumptions
     ///
     /// - `scratch` satisfies [`FragmentPartialScratch`]'s Assumptions for this plane's configured
-    ///   query rows (`seq_q`) and a static [`DV`] value dimension.
+    ///   query rows (`seq_q`) and a static [`DV`] value dimension whose extent divides `total_value`
+    ///   and is a multiple of `N::value()`.
+    /// - `dv_origin` is a multiple of `N::value()`, and `dv_origin + plane_value <= total_value`.
     /// - `plane` has exclusive access to `scratch` for the duration of this call.
     /// - All units of `plane` execute uniformly.
     /// - `plane` is a plane region of the walk this attention was opened over.
     /// - Invoked at most once per `plane` when values carry a scale, because draining applies
     ///   carried value scales to the plane's sum in place.
     /// - `slot_out`, `slot_max`, and `slot_sum` have length covering `first_slot + r * row_stride`
-    ///   for every `0 <= r < rows.min(seq_q)`, with `val_dim` elements per `slot_out` entry.
+    ///   for every `0 <= r < rows.min(seq_q)`, with `total_value / N::value()` vectors per
+    ///   `slot_out` entry.
     ///
     /// # Guarantees
     ///
-    /// - Drains `plane`'s unnormalized sum (with the values' scale applied) and softmax `(max, sum)`
-    ///   through `scratch` using only `sync_plane()`, and writes the first `rows.min(seq_q)` rows
-    ///   into `slot_out`, `slot_max`, and `slot_sum`.
+    /// - Drains `plane`'s unnormalized sum (with the values' scale applied) and, when
+    ///   `write_state` holds, softmax `(max, sum)` through `scratch` using only `sync_plane()`,
+    ///   and writes the first `rows.min(seq_q)` rows into `slot_out` (and `slot_max`/`slot_sum`
+    ///   when `write_state` holds).
     ///
     /// # Panics
     ///
     /// - Panics at expansion time when `scratch.out` violates the Assumption that it spans a
-    ///   static [`DV`] dimension, or when `scratch` violates [`FragmentPartialScratch`]'s
-    ///   shared-memory placement Assumptions required by `drained_into` and `store_rows`.
+    ///   static [`DV`] dimension, when `plane_value` or `total_value` is not a multiple of
+    ///   `N::value()`, or when `scratch` violates [`FragmentPartialScratch`]'s shared-memory
+    ///   placement Assumptions required by `drained_into` and `store_rows`.
     #[allow(clippy::too_many_arguments)]
-    pub fn store_partial(
+    pub fn store_partial<N: Size>(
         &mut self,
         plane: &Region,
         scratch: &FragmentPartialScratch,
-        slot_out: &mut [Vector<EA, Const<1>>],
+        slot_out: &mut [Vector<EA, N>],
         slot_max: &mut [EA],
         slot_sum: &mut [EA],
         first_slot: usize,
         row_stride: usize,
         rows: usize,
+        dv_origin: usize,
+        write_state: bool,
+        #[comptime] total_value: usize,
     ) {
         self.sum_at(plane).drained_into(&scratch.out);
 
         let mut max = scratch.max.clone();
         let mut sum = scratch.sum.clone();
 
-        self.softmax
-            .store_rows(&self.score.at(plane).scores(), &mut max, &mut sum);
+        if write_state {
+            self.softmax
+                .store_rows(&self.score.at(plane).scores(), &mut max, &mut sum);
+        }
 
         // The fragments' cells and the rows' state land in the windows before they are read.
         sync_plane();
 
-        let value = comptime!(scratch.out.space().extent(DV));
-
-        #[unroll]
-        for r in 0..comptime!(self.microkernel.seq_q()) {
-            if r < rows {
-                copy_partial_row::<EA>(
-                    &scratch.out,
-                    &max,
-                    &sum,
-                    slot_out,
-                    slot_max,
-                    slot_sum,
-                    r,
-                    first_slot + r * row_stride,
-                    value,
-                );
-            }
-        }
+        let plane_value = comptime!(scratch.out.space().extent(DV));
+        copy_partial_rows::<EA, N>(
+            &scratch.out,
+            &max,
+            &sum,
+            slot_out,
+            slot_max,
+            slot_sum,
+            first_slot,
+            row_stride,
+            rows,
+            dv_origin,
+            write_state,
+            comptime!(self.microkernel.seq_q()),
+            plane_value,
+            total_value,
+        );
     }
 
     /// The output's accumulator every stage's product adds into, at `EA`, opened at zero on `out`
@@ -291,33 +301,98 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     }
 }
 
-/// Copy row `row` of `out`, `max`, and `sum` into `slot` of `slot_out`, `slot_max`, and
-/// `slot_sum`.
+/// Copy the first `rows.min(seq_q)` drained rows from `out`, `max`, and `sum` into their slots.
+#[cube]
+fn copy_partial_rows<EA: Float, N: Size>(
+    out: &Tile,
+    max: &Tile,
+    sum: &Tile,
+    slot_out: &mut [Vector<EA, N>],
+    slot_max: &mut [EA],
+    slot_sum: &mut [EA],
+    first_slot: usize,
+    row_stride: usize,
+    rows: usize,
+    dv_origin: usize,
+    write_state: bool,
+    #[comptime] seq_q: usize,
+    #[comptime] plane_value: usize,
+    #[comptime] total_value: usize,
+) {
+    #[unroll]
+    for r in 0..seq_q {
+        if r < rows {
+            copy_partial_row::<EA, N>(
+                out,
+                max,
+                sum,
+                slot_out,
+                slot_max,
+                slot_sum,
+                r,
+                first_slot + r * row_stride,
+                dv_origin,
+                write_state,
+                plane_value,
+                total_value,
+            );
+        }
+    }
+}
+
+/// Copy row `row` of `out` (and `max`, `sum` when `write_state` holds) into `slot` of `slot_out`,
+/// `slot_max`, and `slot_sum`, storing `N`-wide vectors at offset `dv_origin` inside each
+/// `total_value`-wide slot row.
 ///
 /// # Assumptions
 ///
 /// - `row` is within the plane's drained rows, `slot` is in bounds of `slot_out`, `slot_max`,
-///   and `slot_sum`, and `out` holds `value` elements per row.
+///   and `slot_sum`, `out` holds `plane_value` elements per row, `dv_origin` is a multiple of
+///   `N::value()`, and `plane_value` and `total_value` are multiples of `N::value()`.
 #[cube]
-fn copy_partial_row<EA: Float>(
+fn copy_partial_row<EA: Float, N: Size>(
     out: &Tile,
     max: &Tile,
     sum: &Tile,
-    slot_out: &mut [Vector<EA, Const<1>>],
+    slot_out: &mut [Vector<EA, N>],
     slot_max: &mut [EA],
     slot_sum: &mut [EA],
     row: usize,
     slot: usize,
-    #[comptime] value: usize,
+    dv_origin: usize,
+    write_state: bool,
+    #[comptime] plane_value: usize,
+    #[comptime] total_value: usize,
 ) {
+    let width = N::value();
+    comptime! {
+        assert!(
+            plane_value.is_multiple_of(width),
+            "copy_partial_row: plane value dim ({plane_value}) must be a multiple of slot vector width ({width})"
+        );
+        assert!(
+            total_value.is_multiple_of(width),
+            "copy_partial_row: total value dim ({total_value}) must be a multiple of slot vector width ({width})"
+        );
+    }
     let read = out.flat::<EA, Const<1>>();
-    let mut d = UNIT_POS_PLANE as usize;
-    while d < value {
-        slot_out[slot * value + d] = read.read(row * value + d);
-        d += PLANE_DIM as usize;
+    let plane_vecs = comptime!(plane_value / width);
+    let total_vecs = comptime!(total_value / width);
+    let dv_vec_origin = dv_origin / width;
+    let row_base = row * plane_value;
+    let dst_base = slot * total_vecs + dv_vec_origin;
+    let mut v = UNIT_POS_PLANE as usize;
+    while v < plane_vecs {
+        let mut packed = Vector::<EA, N>::empty();
+        #[unroll]
+        for i in 0..width {
+            packed.insert(i, read.read(row_base + v * width + i).extract(0usize));
+        }
+        slot_out[dst_base + v] = packed;
+        v += PLANE_DIM as usize;
     }
 
-    if UNIT_POS_PLANE == 0 {
+    if write_state && UNIT_POS_PLANE == 0 {
         write_partial_row_state::<EA>(max, sum, slot_max, slot_sum, row, slot);
     }
 }

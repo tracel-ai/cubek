@@ -121,6 +121,30 @@ impl AttentionAdmitter {
         Ok(())
     }
 
+    /// Validates a replacement cumulative query-ends tensor `ends` for an admitted end-to-end
+    /// attention with `queries` and `batch_count` sequences, returning the updated
+    /// [`AdmittedQueries`] with its admitted `longest_count` preserved.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_QUERIES_UNREAD`].
+    pub fn admit_replacement_query_ends(
+        queries: &AdmittedQueries,
+        batch_count: usize,
+        ends: PlainTensor,
+    ) -> Result<AdmittedQueries, Decline> {
+        let &AdmittedQueries::EndToEnd { longest_count, .. } = queries else {
+            return Err(ATTENTION_QUERIES_UNREAD);
+        };
+        if ends.elem() != AttentionTensors::COUNTER || ends.shape().as_slice() != [batch_count] {
+            return Err(ATTENTION_QUERIES_UNREAD);
+        }
+        Ok(AdmittedQueries::EndToEnd {
+            ends,
+            longest_count,
+        })
+    }
+
     /// `lengths` as one `u32` value per sequence, `(sequences,)`, read by stride: a `(1,)`
     /// tensor serves every sequence as a stride-0 view of its one element rather than a copy, so
     /// the kernel still reads the buffer an advance moves in place.

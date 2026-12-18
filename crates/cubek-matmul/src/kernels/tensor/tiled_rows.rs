@@ -64,3 +64,43 @@ impl From<&TiledRows> for Placement {
         Self::from(&rows.tensor)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiled::storage::{StorageLevels, empty};
+    use cubecl::ir::FloatKind;
+    use cubecl::std::tensor::TensorHandle;
+    use cubecl::zspace::shape;
+    use cubek_std::matmul_dimensions::{K, M};
+    use cubek_test_utils::client;
+
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+
+    fn tiled_f32(rows: usize, width: usize) -> PlainTensor {
+        let storage = StorageLevels::new(&[(K, 16), (M, 8)]).grid(&[K, M]);
+        let handle = empty(&client(), &[rows, width], &[M, K], F32, None, storage)
+            .expect("empty tiled matrix");
+        PlainTensor::from_handle(handle)
+    }
+
+    #[test]
+    fn wrong_dtype_declines() {
+        let declined = TiledRows::new(tiled_f32(32, 64), 32, 64, F16).err();
+        assert_eq!(declined, Some(TILED_ROWS_UNSERVED));
+    }
+
+    #[test]
+    fn wrong_shape_declines() {
+        let declined = TiledRows::new(tiled_f32(32, 64), 32, 80, F32).err();
+        assert_eq!(declined, Some(TILED_ROWS_UNSERVED));
+    }
+
+    #[test]
+    fn untiled_tensor_declines() {
+        let plain = PlainTensor::from_handle(TensorHandle::zeros(&client(), shape![32, 64], F32));
+        let declined = TiledRows::new(plain, 32, 64, F32).err();
+        assert_eq!(declined, Some(TILED_ROWS_UNSERVED));
+    }
+}

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cubecl::cmma::MatrixLayout;
+use cubecl::cmma::{LdMatrixForm, MatrixLayout};
 use cubecl::features::{
     AtomicUsage, Features, MmaConfig, Plane, ScaledMmaConfig, Tma, TypeUsage, WgmmaConfig,
 };
@@ -147,6 +147,11 @@ pub fn rtx_pro_6000() -> Hardware {
     device.features.device_memory_scope = true;
     device.features.tma = Tma::Base | Tma::SwizzleAtomicity;
     device.features.copy_async = true;
+    device
+        .features
+        .matmul
+        .ldmatrix_forms
+        .extend([LdMatrixForm::M8N8B16, LdMatrixForm::M16N16B8]);
     device.features.types.opaque.insert(OpaqueType::Barrier);
     u32_atomic_counters(&mut device);
     f32_atomic_add(&mut device);

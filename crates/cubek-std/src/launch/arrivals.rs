@@ -219,4 +219,60 @@ mod tests {
         .join()
         .expect("the check should run to its end");
     }
+
+    /// **A cold cache miss while capturing returns `None` rather than issuing a host copy.**
+    #[test]
+    fn cold_miss_while_capturing_returns_none() {
+        const COUNTER_COUNT: usize = 12;
+
+        std::thread::spawn(|| {
+            let client = cubecl::test_device().client();
+            let stream = StreamId::current();
+
+            if client.graph_prepare().is_err() {
+                return;
+            }
+            let missed = ArrivalCounters::kept(&client, stream, COUNTER_COUNT);
+            let _ = client.stop_capture();
+            assert!(missed.is_none());
+        })
+        .join()
+        .expect("the check should run to its end");
+    }
+
+    /// **A warmed buffer is reused across graph planning and recording with the same handle.**
+    #[test]
+    fn warmed_counters_are_reused_during_capture() {
+        const WARM_COUNT: usize = 16;
+        const USED_COUNT: usize = 9;
+
+        std::thread::spawn(|| {
+            let client = cubecl::test_device().client();
+            let stream = StreamId::current();
+
+            let warmed_id = ArrivalCounters::kept(&client, stream, WARM_COUNT)
+                .expect("warms outside capture")
+                .binding()
+                .memory
+                .id();
+            let mut seen = Vec::new();
+            let captured = client.capture(|| {
+                let handle = ArrivalCounters::kept(&client, stream, USED_COUNT)
+                    .expect("warmed counters hit during planning and recording");
+                seen.push(handle.binding().memory.id());
+            });
+            if captured.is_ok() {
+                assert!(
+                    seen.len() >= 2,
+                    "capture should run both planning and recording"
+                );
+                assert!(
+                    seen.iter().all(|id| *id == warmed_id),
+                    "every capture stage should reuse the warmed handle"
+                );
+            }
+        })
+        .join()
+        .expect("the check should run to its end");
+    }
 }

@@ -399,6 +399,33 @@ impl AttentionTensors {
         Ok(self)
     }
 
+    /// The same end-to-end attention, each sequence ending at `ends[b]` in place of its own:
+    /// `u32`, one cumulative end a sequence, read where it lies.
+    ///
+    /// # Assumptions
+    ///
+    /// `ends` resides on [`client`](Self::client), is non-decreasing, ends at `total_count`, and
+    /// every sequence's run length `ends[b] - ends[b - 1]` (with `ends[-1] = 0`) is at most the
+    /// admitted `longest` count.
+    ///
+    /// # Guarantees
+    ///
+    /// Replaces only the cumulative query ends, leaving the problem, cache pools, scales, pages,
+    /// lengths, output, workspace, and any attached mask, distance bias, or logsumexp unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_QUERIES_UNREAD`] when the queries are not laid end to end, or when `ends` is
+    /// not a rank-1 `u32` tensor of length `batch_count`.
+    pub fn with_query_ends(mut self, ends: PlainTensor) -> Result<Self, Decline> {
+        self.queries = AttentionAdmitter::admit_replacement_query_ends(
+            &self.queries,
+            self.problem.batch_count,
+            ends,
+        )?;
+        Ok(self)
+    }
+
     /// The same attention, query `q` of head `h` of sequence `b` not seeing key `s` where
     /// `mask[b, h, q, s]` is not zero, on top of what its visibility hides. A dim the mask does
     /// not vary along is read at stride zero, so a mask broadcast over the batch or the heads is

@@ -2,7 +2,6 @@
 //! its stage once, for every query of the cube. Its output is the host's attention over the
 //! decoded rows.
 
-use super::reference::Case;
 use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
@@ -12,41 +11,16 @@ use cubek_attention::{
     AttentionTensors, AttentionWorkspace, KvBitWidths, PackedAttentionCache,
     PackedAttentionOperand, ScoreScale,
 };
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     HostAttention, HostData, HostDataType, PackedVectors, TestInput, TestOutcome, ValidationResult,
 };
 
+use crate::attention::{AttentionCase, PROMPT, PROMPT_WIDE};
+
 /// Bits per coordinate of the codes, keys and values alike.
 const BITS: u32 = 4;
-
-/// A causal prompt chunk of two groups of two query heads over a packed cache: no step of queries
-/// or keys divides it evenly.
-const PROMPT: Case = Case {
-    batch: 1,
-    heads: 4,
-    kv_heads: 2,
-    seq_q: 13,
-    seq_kv: 37,
-    head_dim: 32,
-    val_dim: 32,
-    visibility: AttentionVisibility::Causal {
-        queries: QueryPlacement::Last,
-    },
-    hidden: None,
-};
-
-/// The same chunk at the head dim a model's prefill runs.
-const PROMPT_WIDE: Case = Case {
-    heads: 8,
-    seq_q: 70,
-    seq_kv: 300,
-    head_dim: 128,
-    val_dim: 128,
-    ..PROMPT
-};
 
 /// One side of a packed cache: `rows` vectors of `width` codes, each a `BITS`-wide index into
 /// `codebook`, packed low first into `u32` words, and scaled by its row's norm.
@@ -98,7 +72,7 @@ impl PackedSide {
 
     /// The side on the device as `[b, kv, s, ·]` buffers: the words, the norms and the codebook in
     /// `f32`.
-    fn operand(&self, client: &Client, case: &Case) -> PackedAttentionOperand {
+    fn operand(&self, client: &Client, case: &AttentionCase) -> PackedAttentionOperand {
         let per_word = 32 / BITS as usize;
         let words = &self.words;
         let rows = [case.batch, case.kv_heads, case.seq_kv];
@@ -131,10 +105,10 @@ impl PackedSide {
 
 /// Every setting of the staged cube on `case` over a packed cache, against the host's attention
 /// over the decoded rows: a broken setting fails, and one this device declines reports a skip.
-fn check_packed(case: Case) {
+fn check_packed(case: AttentionCase) {
     let client: Client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
-    let Case {
+    let AttentionCase {
         batch,
         heads,
         kv_heads,

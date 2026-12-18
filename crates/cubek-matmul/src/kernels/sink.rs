@@ -3,9 +3,10 @@
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedMatmulRoutineWalk, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineWalk, MatmulRoutine,
-    MatmulRoutineSettings, MatmulSinkLaunch, MatmulSinkOutput, MatmulTensors,
-    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineWalk,
+    HypercubeShuffleLastArrivalMatmulRoutine, MatmulRoutine, MatmulRoutineSettings,
+    MatmulSinkLaunch, MatmulSinkOutput, MatmulTensors, PlaneShuffleMatmulRoutine,
+    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
 use cubecl::tile::launch::{Decline, DestinationLaunch, SinkLaunch, Unbound};
 use cubek_microkernel::matmul::MatmulMicrokernel;
@@ -72,6 +73,14 @@ enum SinkInner {
             >,
         >,
     ),
+    HypercubeShuffleLastArrival(
+        Box<
+            MatmulSinkLaunch<
+                HypercubeShuffleLastArrivalMatmulRoutine,
+                CubeShuffleMatmulMicrokernel,
+            >,
+        >,
+    ),
 }
 
 impl MatmulSink {
@@ -120,6 +129,10 @@ impl MatmulSink {
                 prepare_sink::<HypercubeLastArrivalMatmulRoutine, _, _>(hw, tensors, &s)
                     .map(|launch| SinkInner::HypercubeLastArrival(Box::new(launch)))?
             }
+            MatmulRoutineSettings::HypercubeShuffleLastArrival(s) => {
+                prepare_sink::<HypercubeShuffleLastArrivalMatmulRoutine, _, _>(hw, tensors, &s)
+                    .map(|launch| SinkInner::HypercubeShuffleLastArrival(Box::new(launch)))?
+            }
         };
         Ok(Self { inner })
     }
@@ -137,6 +150,7 @@ impl SinkLaunch for MatmulSink {
             SinkInner::CubeStagedTmaStored(s) => s.width(),
             SinkInner::CubeStagedWgmma(s) => s.width(),
             SinkInner::HypercubeLastArrival(s) => s.width(),
+            SinkInner::HypercubeShuffleLastArrival(s) => s.width(),
         }
     }
 
@@ -151,6 +165,7 @@ impl SinkLaunch for MatmulSink {
             SinkInner::CubeStagedTmaStored(s) => s.elements(),
             SinkInner::CubeStagedWgmma(s) => s.elements(),
             SinkInner::HypercubeLastArrival(s) => s.elements(),
+            SinkInner::HypercubeShuffleLastArrival(s) => s.elements(),
         }
     }
 
@@ -165,6 +180,7 @@ impl SinkLaunch for MatmulSink {
             SinkInner::CubeStagedTmaStored(s) => s.launch::<O>(sink),
             SinkInner::CubeStagedWgmma(s) => s.launch::<O>(sink),
             SinkInner::HypercubeLastArrival(s) => s.launch::<O>(sink),
+            SinkInner::HypercubeShuffleLastArrival(s) => s.launch::<O>(sink),
         }
     }
 }

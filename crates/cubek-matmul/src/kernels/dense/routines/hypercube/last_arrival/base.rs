@@ -29,7 +29,7 @@ use cubek_microkernel::matmul::{
 };
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{KB, KI, M, N};
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 use std::borrow::Cow;
 
@@ -201,11 +201,46 @@ impl HypercubeLastArrivalMatmulRoutine {
             })
             .collect()
     }
-    /// Low-M split-K TMA-staged block-scaled settings for `hw`: narrow projections at decode rows
-    /// have fewer output boxes than hardware workers, so sharing each box's `K` across a
-    /// worker-sized grid fills the device while keeping each stage one tile deep for TMA. None on
-    /// a device without a bulk tensor copy, whose cubes do not meet within a launch, or that
-    /// reports no workers.
+    /// Few-row split-K settings against a packed input on `hw`: each non-K-split compact box from
+    /// [`CubeStagedMatmulRoutine::packed_one_step_settings`] shared across `[2, 4]` cubes per
+    /// worker so narrow projections (`N = 2560`, `K = 9216`) at `M = 8` or `M = 16` saturate every
+    /// compute unit.
+    pub fn packed_one_step_settings(
+        hw: &Hardware,
+    ) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
+        if !Self::runs_on(hw) {
+            return Vec::new();
+        }
+        let supports_multi_stage = CubeStagedMatmulRoutine::supports_multi_stage(hw);
+        let mut cubes = Vec::new();
+        for cube in CubeStagedMatmulRoutine::packed_one_step_settings()
+            .into_iter()
+            .map(|settings| settings.microkernel)
+            .filter(|cube| {
+                cube.planes_along_k == NonZeroUsize::MIN
+                    && (supports_multi_stage || cube.pipelining == Pipelining::SINGLE)
+            })
+        {
+            if !cubes.contains(&cube) {
+                cubes.push(cube);
+            }
+        }
+        cubes
+            .into_iter()
+            .flat_map(|cube| {
+                [2usize, 4].map(|cubes| HypercubeLastArrivalMatmulRoutineSettings {
+                    microkernel: HypercubeStagedMatmulMicrokernelSettings { cube },
+                    cubes_per_worker: NonZeroUsize::new(cubes).expect("a count of cubes"),
+                })
+            })
+            .collect()
+    }
+
+    /// Low-M (`16×N` and `32×N`) split-K TMA-staged block-scaled settings for `hw`: narrow
+    /// projections at decode and small-batch rows have fewer output boxes than hardware workers,
+    /// so sharing each box's `K` across a worker-sized grid fills the device while keeping each
+    /// stage one tile deep for TMA. None on a device without a bulk tensor copy, whose cubes do
+    /// not meet within a launch, or that reports no workers.
     pub fn block_scaled_settings(hw: &Hardware) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
         if !hw.bulk_tensor_copy() || !Self::runs_on(hw) {
             return Vec::new();
@@ -219,7 +254,11 @@ impl HypercubeLastArrivalMatmulRoutine {
         let shapes = [
             shape((1, 2, 1), (1, 4), Pipelining::QUAD),
             shape((1, 1, 1), (1, 4), Pipelining::QUAD),
+            shape((1, 1, 1), (1, 2), Pipelining::QUAD),
             shape((1, 4, 1), (1, 4), Pipelining::TRIPLE),
+            shape((2, 2, 1), (1, 4), Pipelining::QUAD),
+            shape((2, 1, 1), (1, 4), Pipelining::QUAD),
+            shape((2, 4, 1), (1, 4), Pipelining::TRIPLE),
         ];
         block_scaled_hypercube_settings(hw, &shapes, &Self::BLOCK_SCALED_CUBES_PER_WORKER)
     }
@@ -406,6 +445,7 @@ impl HypercubeLastArrivalMatmulRoutine {
                 hw,
                 &item.packings(),
                 microkernel.cube().plane(),
+                by_tma,
             )?;
         }
         let target = Self::cubes(hw, settings)?;
@@ -563,8 +603,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
 
     /// Its cubes' microkernel's, over one cube's run as if it were one tile's contraction: a run
     /// reads as many steps of the operands as that, whichever tiles they lie in, and drains once
-    /// for each tile it touches, which is at most one more. The launch zeroing the arrival counters
-    /// is the launch's, outside the kernel's estimate.
+    /// for each tile it touches, which is at most one more.
     fn estimate(
         problem: &MatmulRoutineProblem,
         blueprint: &HypercubeLastArrivalMatmulRoutineBlueprint,
@@ -579,6 +618,12 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         blueprint
             .microkernel
             .estimate(&item, &run.cube_space(), grid.planes(), estimate);
+        let partials_bytes =
+            Self::required_workspace_bytes(problem, item.blocks.as_ref(), &blueprint.partitioning)
+                .partials_bytes;
+        if let Some(staging) = estimate.staging.as_mut() {
+            apply_operand_bytes(staging, problem.operand_bytes(), partials_bytes);
+        }
     }
 
     /// A plane is as many units as its instruction runs on. The grid is the device's workers times
@@ -634,7 +679,7 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
     ) {
         let (lhs, rhs) = extras.inputs.unwrap_or((binding.lhs, binding.rhs));
         let merge = extras.merge;
-        let arrivals = merge.arrivals.into_zeroed_arg(tensors.client());
+        let arrivals = merge.arrivals.into_arg();
         // The elements its cubes contract: packed inputs a fill decodes at the element they decode
         // into, ones read as stored at the element their values name.
         let elements = blueprint
@@ -666,6 +711,25 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
                 elements,
             );
         }
+    }
+}
+
+/// Stamps the launch-wide distinct operand byte sizes onto `[lhs, rhs, carry]` reads and
+/// `[out, carry]` writes of `staging`.
+fn apply_operand_bytes(
+    staging: &mut CubeStaging,
+    totals: MatmulOperands<u64>,
+    partials_bytes: u64,
+) {
+    for (stream, total) in staging
+        .reads
+        .iter_mut()
+        .zip([totals.lhs, totals.rhs, partials_bytes])
+    {
+        stream.operand_bytes = Some(total);
+    }
+    for (stream, total) in staging.writes.iter_mut().zip([totals.out, partials_bytes]) {
+        stream.operand_bytes = Some(total);
     }
 }
 
@@ -1070,8 +1134,15 @@ mod tests {
         let split_settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw);
         assert!(!split_settings.is_empty());
         let workers = hw.workers().expect("RTX PRO 6000 reports workers") as u64;
-        for (m, n, k) in [(2, 5120, 4096), (7, 5120, 32768), (16, 5120, 32768)] {
+        for (m, n, k) in [
+            (2, 5120, 4096),
+            (7, 5120, 32768),
+            (16, 5120, 32768),
+            (29, 5120, 4096),
+            (32, 5120, 4096),
+        ] {
             let problem = nvfp4_tiled_rhs_problem(&hw, m, n, k);
+            let mut box_shapes = Vec::new();
             for settings in &split_settings {
                 let (blueprint, grid) =
                     HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, settings)
@@ -1082,6 +1153,11 @@ mod tests {
                     grid.cubes(),
                     Some(workers * settings.cubes_per_worker.get() as u64)
                 );
+                let cube = blueprint.partitioning.cube_space().space;
+                box_shapes.push((
+                    cube.extent(cubek_std::matmul_dimensions::MI),
+                    cube.extent(cubek_std::matmul_dimensions::NI),
+                ));
                 let mut estimate = KernelEstimate::from(&grid);
                 HypercubeLastArrivalMatmulRoutine::estimate(
                     &problem,
@@ -1092,6 +1168,20 @@ mod tests {
                 let staging = estimate.staging.expect("staged estimate");
                 assert_eq!(staging.reads.len(), 3);
                 assert_eq!(staging.writes.len(), 2);
+            }
+            for expected in [
+                (16, 16),
+                (16, 32),
+                (16, 64),
+                (16, 128),
+                (32, 32),
+                (32, 64),
+                (32, 128),
+            ] {
+                assert!(
+                    box_shapes.contains(&expected),
+                    "expected {expected:?} box among last-arrival block-scaled settings at {m}x{n}x{k}: {box_shapes:?}"
+                );
             }
         }
     }

@@ -84,6 +84,10 @@ impl<M> MatmulBlueprint<M> {
             false => 1,
         };
         let lhs_width = match problem.inputs.lhs.packing() {
+            Some(lhs_packing) if lhs_packing.operand.tile_order().is_none() => {
+                let block_limit = lhs_packing.operand.scale(K).unwrap_or(along(K));
+                along(K).min(block_limit)
+            }
             Some(_) => along(K),
             None => {
                 let mut vec = Vectorization::new();
@@ -98,10 +102,14 @@ impl<M> MatmulBlueprint<M> {
                         problem.elements.lhs.size(),
                     ),
                 });
-                // Packed shuffle/dequantize microkernels require `lhs` to serve the full
-                // contracted step `along(K)` matching `rhs`, constrained by buffer alignment and
-                // start offset rather than `max_vector_size`.
-                let ceiling = along(K);
+                // Cap float `lhs` to the hardware's vector ceiling (e.g. 8 for `bf16`/`f16` on
+                // 128-bit load devices) and the rhs scale block size so untiled `lhs` never
+                // exceeds `KI` when `rhs` spans multiple scale blocks (e.g. 32-element NVFP4
+                // loads).
+                let block_limit = operand.scale(K).unwrap_or(along(K));
+                let ceiling = along(K)
+                    .min(block_limit)
+                    .min(hw.vector_ceiling(problem.elements.lhs));
                 vec.width(MatmulOperand::Lhs, |_| ceiling)
             }
         };

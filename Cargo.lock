@@ -316,15 +316,19 @@ name = "benchmarks"
 version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
+ "cubek-attention",
  "cubek-attention-backward",
  "cubek-convolution",
  "cubek-fft",
  "cubek-interpolate",
  "cubek-matmul",
  "cubek-pool",
+ "cubek-quant",
  "cubek-random",
  "cubek-reduce",
+ "cubek-rms-norm",
  "cubek-std",
+ "cubek-swiglu",
  "cubek-test-utils",
  "half",
 ]
@@ -860,7 +864,7 @@ dependencies = [
 [[package]]
 name = "cubecl"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "cubecl-core",
  "cubecl-cpu",
@@ -880,7 +884,7 @@ dependencies = [
 [[package]]
 name = "cubecl-common"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "async-channel",
  "bytemuck",
@@ -915,7 +919,7 @@ dependencies = [
 [[package]]
 name = "cubecl-core"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -945,7 +949,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpp"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -966,7 +970,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpu"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "bytemuck",
  "crossbeam-utils",
@@ -987,7 +991,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cuda"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1007,7 +1011,7 @@ dependencies = [
 [[package]]
 name = "cubecl-environment"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "branches",
  "buildid",
@@ -1033,7 +1037,7 @@ dependencies = [
 [[package]]
 name = "cubecl-hip"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1066,7 +1070,7 @@ dependencies = [
 [[package]]
 name = "cubecl-ir"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "bumpalo",
  "cubecl-common",
@@ -1096,7 +1100,7 @@ dependencies = [
 [[package]]
 name = "cubecl-llvm"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "cc",
  "cubecl-common",
@@ -1116,7 +1120,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "darling 0.24.1",
  "derive_more",
@@ -1132,7 +1136,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros-internal"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "darling 0.24.1",
  "inflections",
@@ -1144,7 +1148,7 @@ dependencies = [
 [[package]]
 name = "cubecl-metal"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "block2",
  "bytemuck",
@@ -1168,7 +1172,7 @@ dependencies = [
 [[package]]
 name = "cubecl-monitoring"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -1181,7 +1185,7 @@ dependencies = [
 [[package]]
 name = "cubecl-opt"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "cubecl-common",
  "cubecl-ir",
@@ -1201,7 +1205,7 @@ dependencies = [
 [[package]]
 name = "cubecl-runtime"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1231,7 +1235,7 @@ dependencies = [
 [[package]]
 name = "cubecl-server"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1259,7 +1263,7 @@ dependencies = [
 [[package]]
 name = "cubecl-spirv"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "bitflags 2.13.2",
  "cubecl-common",
@@ -1281,7 +1285,7 @@ dependencies = [
 [[package]]
 name = "cubecl-std"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "cubecl-common",
  "cubecl-core",
@@ -1297,7 +1301,7 @@ dependencies = [
 [[package]]
 name = "cubecl-tile"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "cubecl-core",
  "cubecl-ir",
@@ -1311,7 +1315,7 @@ dependencies = [
 [[package]]
 name = "cubecl-wgpu"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "ash",
  "bytemuck",
@@ -1342,7 +1346,7 @@ dependencies = [
 [[package]]
 name = "cubecl-zspace"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=21afefd4d77cf5073779c58445a4161b5ecbf334#21afefd4d77cf5073779c58445a4161b5ecbf334"
+source = "git+https://github.com/tracel-ai/cubecl?rev=eeaa9a3598dd4c11d4495f39367007b18273567d#eeaa9a3598dd4c11d4495f39367007b18273567d"
 dependencies = [
  "serde",
  "smallvec",

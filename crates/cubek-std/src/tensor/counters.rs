@@ -44,6 +44,21 @@ impl ArrivalCounters {
         (self.memory, self.count)
     }
 
+    /// The counters as a kernel's argument without clearing their contents.
+    ///
+    /// # Assumptions
+    ///
+    /// - The first `count` counters already hold `0u32`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Launches no kernel and performs no host or device copy.
+    pub fn into_arg(self) -> BufferArg {
+        // Safety: `new` verified `self.memory` is 4-byte aligned and holds `self.count` words of
+        // `u32`.
+        unsafe { BufferArg::from_raw_parts(self.memory, self.count) }
+    }
+
     /// The counters as a kernel's argument, zero whatever they held.
     pub fn into_zeroed_arg(self, client: &Client) -> BufferArg {
         let cube_dim = CubeDim::new(client, self.count);
@@ -85,6 +100,15 @@ mod tests {
         let words = u32::from_bytes(&words);
         assert!(words[..1001].iter().all(|word| *word == 0));
         assert_eq!(words[1001..], [7, 7]);
+    }
+
+    #[test]
+    fn into_arg_preserves_existing_counter_words() {
+        let client = cubecl::test_device().client();
+        let memory = client.create_from_slice(u32::as_bytes(&[7; 9]));
+        let _arg = ArrivalCounters::new(memory.clone(), 5).into_arg();
+        let words = client.read_one(memory).expect("the counters read back");
+        assert_eq!(u32::from_bytes(&words), &[7; 9]);
     }
 
     #[test]

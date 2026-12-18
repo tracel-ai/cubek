@@ -133,16 +133,13 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
             .collect()
     }
 
-    /// Its cubes' microkernel's, and the output an element at a time: the last arrival merges a
-    /// row's slots one element a unit, as the slots are written, and writes them as it holds them.
+    /// Its cubes' microkernel's; `prepare` adds the slot-width access cap on the output so the
+    /// last-arrival merge writes whole vectors dividing the slot width.
     fn vectorize(
         microkernel: &HypercubeStagedAttentionMicrokernel,
         partitioning: &AttentionPartitioning,
         vectorization: &mut Vectorization<AttentionOperand>,
     ) {
-        vectorization.require(VectorRequirement::Elementwise {
-            operand: AttentionOperand::Out,
-        });
         microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
 
@@ -208,8 +205,15 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
                 + HypercubeMerge::LastArrival.shared_memory(),
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
+        let plane_value_dim =
+            problem.value_dim_count / microkernel.cube().layout().planes_along_values;
+        let slot_width_scalars = HypercubeMerge::slot_width_for(hw, plane_value_dim);
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
+        vectorization.require(VectorRequirement::Access {
+            operand: AttentionOperand::Out,
+            elements: slot_width_scalars,
+        });
         let blueprint = AttentionBlueprint::new(
             hw,
             problem,
@@ -217,7 +221,8 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
             partitioning,
             vectorization,
             storage,
-        );
+        )
+        .with_slot_width(slot_width_scalars);
         problem.admit_workspace(ArrivingSlotsAttentionWorkspaceView::bytes(
             problem,
             Self::kept_shape(problem, &blueprint),
@@ -279,6 +284,7 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
+                blueprint.slot_width_scalars,
                 binding.query,
                 key,
                 value,

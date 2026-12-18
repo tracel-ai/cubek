@@ -51,7 +51,9 @@ const MANTISSAS: [f32; 4] = [1., 1.5, 2., 3.];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PackedFormat {
     Q8,
+    Q8F,
     Q4,
+    Q4F,
     Nvfp4,
     Mxfp4,
     /// MXFP4 under one more scale a row, its block scales at most one.
@@ -63,6 +65,7 @@ pub(crate) enum PackedFormat {
     /// [`Nvfp4RowFactored`](Self::Nvfp4RowFactored) under [`ODD_ROW_SCALES`].
     Nvfp4RowFactoredOdd,
     Mxfp8,
+    Mxfp8E5M2,
 }
 
 impl PackedFormat {
@@ -83,7 +86,9 @@ impl PackedFormat {
         };
         match self {
             Self::Q8 => blocks_of_32(QuantValue::Q8S),
+            Self::Q8F => blocks_of_32(QuantValue::Q8F),
             Self::Q4 => blocks_of_32(QuantValue::Q4S),
+            Self::Q4F => blocks_of_32(QuantValue::Q4F),
             Self::Nvfp4 => nvfp4_scheme(),
             Self::Mxfp4 => QuantScheme::default()
                 .with_value(QuantValue::E2M1)
@@ -98,6 +103,10 @@ impl PackedFormat {
             }
             Self::Mxfp8 => QuantScheme::default()
                 .with_value(QuantValue::E4M3)
+                .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+                .with_store(QuantStore::PackedU32(0)),
+            Self::Mxfp8E5M2 => QuantScheme::default()
+                .with_value(QuantValue::E5M2)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
                 .with_store(QuantStore::PackedU32(0)),
         }
@@ -383,6 +392,7 @@ impl PackedSlabsSpec {
         let codes: Vec<f32> = match scheme.value {
             QuantValue::E2M1 => vec![0., 0.5, 1., 1.5, 2., 3., 4., 6.],
             QuantValue::E4M3 => e4m3_codes(),
+            QuantValue::E5M2 => e5m2_codes(),
             _ => (0..=peak as usize).map(|code| code as f32).collect(),
         };
         let headroom = peak.log2().ceil() as i32 + 2;
@@ -416,6 +426,20 @@ fn e4m3_codes() -> Vec<f32> {
             match exponent {
                 0 => mantissa / 8. * 2f32.powi(-6),
                 _ => (1. + mantissa / 8.) * 2f32.powi(exponent - 7),
+            }
+        })
+        .collect()
+}
+
+/// Every finite non-negative value `e5m2` holds: its 124 codes below inf/NaN, so a block of them
+/// quantizes to itself.
+fn e5m2_codes() -> Vec<f32> {
+    (0..0x7c_u8)
+        .map(|code| {
+            let (exponent, mantissa) = (i32::from(code >> 2), f32::from(code & 0b11));
+            match exponent {
+                0 => mantissa / 4. * 2f32.powi(-14),
+                _ => (1. + mantissa / 4.) * 2f32.powi(exponent - 15),
             }
         })
         .collect()

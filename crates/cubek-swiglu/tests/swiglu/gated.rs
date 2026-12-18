@@ -14,10 +14,12 @@ use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, Strides, shape};
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
-    CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedTmaStoredMatmulRoutineSettings, MatmulRoutine,
+    CubeShuffleRegionMatmulRoutineSettings, CubeStagedMatmulRoutine,
+    CubeStagedTmaStoredMatmulRoutine, CubeStagedTmaStoredMatmulRoutineSettings, MatmulRoutine,
 };
 use cubek_matmul::tiled::storage;
+use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
 use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::Operand;
@@ -25,9 +27,10 @@ use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::routine::Routine;
 use cubek_swiglu::kernels::{
-    BoundElement, CubeStagedGatedProductRoutine, CubeSwigluRoutine, GateActivation, GatedEpilogue,
-    GatedOutput, GatedOutputFormat, GatedProductCall, GatedQuantizedLayout, GatedQuantizedOutput,
-    GatedSink, Nvfp4LayoutSpec, SwigluCall, SwigluRoutineCandidate,
+    BoundElement, CubeShuffleGatedProductRoutine, CubeShuffleGatedProductRoutineSettings,
+    CubeStagedGatedProductRoutine, CubeSwigluRoutine, GateActivation, GatedEpilogue, GatedOutput,
+    GatedOutputFormat, GatedProductCall, GatedQuantizedLayout, GatedQuantizedOutput, GatedSink,
+    Nvfp4LayoutSpec, SwigluCall, SwigluRoutineCandidate,
 };
 use cubek_test_utils::{HostData, HostDataType, InputDataType, TestInput};
 
@@ -271,6 +274,216 @@ fn the_gated_f16_packed_product_matches_the_product_then_swiglu() {
     if matched == 0 {
         println!("skipped: the device declined every non-TMA gated F16 x packed setting");
     }
+}
+
+/// `CubeShuffleGatedProductRoutine` over an `f16` activation and paired NVFP4 tile-order weight
+/// matches an exact `f32` CPU reference across `b ∈ {1, 5, 8, 16, 25, 32}`, both `Swiglu` and
+/// `SwigluAmax` sinks, and both uncapped and persistent (`cubes_per_worker = 2`) schedules.
+#[test]
+fn cube_shuffle_gated_product_matches_reference() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let k = 512usize;
+    let role = 64usize;
+    let weight = weight_in(&client, k, 2 * role, ColumnRoles::Pairs);
+    let settings: Vec<_> = CubeShuffleGatedProductRoutine::settings(&hw)
+        .into_iter()
+        .filter(|s| {
+            matches!(
+                s.product.cubes_per_worker.map(core::num::NonZeroUsize::get),
+                None | Some(2)
+            )
+        })
+        .collect();
+
+    let weight_f32: Vec<f32> = (0..(2 * role) * k)
+        .map(|i| GLOBAL_SCALE * exact_value(i, 16, 7))
+        .collect();
+    let mut matched = 0usize;
+
+    for rows in [1usize, 5, 8, 16, 25, 32] {
+        // Exact binary fractions in f16 so host reference and device activation agree bit-for-bit.
+        let act_values: Vec<f32> = (0..rows * k)
+            .map(|i| ((hashed(i, 29 + rows) % 16) as f32 - 8.0) / 16.0)
+            .collect();
+        let act_handle = TestInput::builder(client.clone(), shape![rows, k])
+            .dtype(F16)
+            .custom(act_values.clone())
+            .generate_without_host_data();
+        let activation = StoredTensor::plain(PlainTensor::from_handle(act_handle));
+        let expected = cpu_gated_reference(&act_values, &weight_f32, rows, role, k);
+
+        for with_amax in [false, true] {
+            for setting in &settings {
+                let amax = with_amax.then(|| {
+                    TestInput::builder(client.clone(), shape![1])
+                        .dtype(ElemType::Float(FloatKind::F32))
+                        .zeros()
+                        .generate_without_host_data()
+                });
+                let mut call = gated_call(&client, &activation, &weight, rows, role);
+                if let GatedOutput::Half {
+                    amax: ref mut slot, ..
+                } = call.output
+                {
+                    *slot = amax.clone();
+                }
+                let prepared = call.problem().and_then(|problem| {
+                    CubeShuffleGatedProductRoutine::prepare(&hw, &problem, setting)
+                });
+                let (blueprint, grid) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(decline) if !decline.is_broken() => continue,
+                    Err(decline) => {
+                        panic!("{setting} (b={rows}, amax={with_amax}) is broken: {decline:?}")
+                    }
+                };
+                CubeShuffleGatedProductRoutine
+                    .launch(&call, blueprint, grid)
+                    .unwrap_or_else(|decline| {
+                        panic!("{setting} (b={rows}, amax={with_amax}): {decline:?}")
+                    });
+                let GatedOutput::Half { half, .. } = call.output else {
+                    unreachable!("gated_call builds a Half output");
+                };
+                let gated = HostData::from_tensor_handle(&client, half, HostDataType::F32);
+                let mut expected_max = 0.0f32;
+                for row in 0..rows {
+                    for col in 0..role {
+                        let actual = gated.get_f32(&[row, col]);
+                        let ref_val = expected[row * role + col];
+                        expected_max = expected_max.max(actual.abs());
+                        assert!(
+                            (actual - ref_val).abs() <= 2e-2 * ref_val.abs().max(1.0),
+                            "{setting} (b={rows}, amax={with_amax}): [{row}, {col}] is {actual}, expected {ref_val}"
+                        );
+                    }
+                }
+                if let Some(amax) = amax {
+                    assert!(
+                        expected_max > 0.0,
+                        "{setting} (b={rows}): expected non-trivial gated output"
+                    );
+                    let got = HostData::from_tensor_handle(&client, amax, HostDataType::F32)
+                        .get_f32(&[0]);
+                    assert_eq!(
+                        got.to_bits(),
+                        expected_max.to_bits(),
+                        "{setting} (b={rows}): amax {got} != expected {expected_max}"
+                    );
+                }
+                matched += 1;
+            }
+        }
+    }
+
+    if matched == 0 {
+        println!("skipped: the device declined every cube-shuffle gated setting as Unsupported");
+    }
+}
+
+/// Targeted dual-role NVFP4 check covering `1×1` (`Descent::Here`), `2×2` (`Rows::N`), and `1×2`
+/// (`Rows::M`) fragment grids with distinct non-symmetric gate and up weights, across both
+/// non-persistent and persistent (`cubes_per_worker = 2`) launches.
+#[test]
+fn cube_shuffle_dual_role_nvfp4_fragment_grids_match_reference() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let k = 512usize;
+    let cases = [
+        (4usize, 16usize, 1usize, 1usize, PlaneFragmentRowsAlong::N),
+        (16usize, 32usize, 2usize, 2usize, PlaneFragmentRowsAlong::N),
+        (8usize, 16usize, 1usize, 2usize, PlaneFragmentRowsAlong::M),
+    ];
+    let mut matched = 0usize;
+
+    for (rows, role, along_m, along_n, rows_along) in cases {
+        let weight = weight_in(&client, k, 2 * role, ColumnRoles::Pairs);
+        let weight_f32: Vec<f32> = (0..(2 * role) * k)
+            .map(|i| GLOBAL_SCALE * exact_value(i, 16, 7))
+            .collect();
+        let act_values: Vec<f32> = (0..rows * k)
+            .map(|i| ((hashed(i, 41 + rows + role) % 16) as f32 - 8.0) / 16.0)
+            .collect();
+        let act_handle = TestInput::builder(client.clone(), shape![rows, k])
+            .dtype(F16)
+            .custom(act_values.clone())
+            .generate_without_host_data();
+        let activation = StoredTensor::plain(PlainTensor::from_handle(act_handle));
+        let expected = cpu_gated_reference(&act_values, &weight_f32, rows, role, k);
+
+        for cubes_per_worker in [None, core::num::NonZeroUsize::new(2)] {
+            let setting = CubeShuffleGatedProductRoutineSettings {
+                product: CubeShuffleRegionMatmulRoutineSettings {
+                    microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                        along_m, along_n, 8, 4, rows_along,
+                    ),
+                    cubes_per_worker,
+                },
+            };
+            let call = gated_call(&client, &activation, &weight, rows, role);
+            let prepared = call.problem().and_then(|problem| {
+                CubeShuffleGatedProductRoutine::prepare(&hw, &problem, &setting)
+            });
+            let (blueprint, grid) = match prepared {
+                Ok(prepared) => prepared,
+                Err(decline) if !decline.is_broken() => continue,
+                Err(decline) => panic!("{setting} (m={rows}, n={role}) is broken: {decline:?}"),
+            };
+            CubeShuffleGatedProductRoutine
+                .launch(&call, blueprint, grid)
+                .unwrap_or_else(|decline| {
+                    panic!("{setting} (m={rows}, n={role}) failed launch: {decline:?}")
+                });
+            let GatedOutput::Half { half, .. } = call.output else {
+                unreachable!("gated_call builds a Half output");
+            };
+            let gated = HostData::from_tensor_handle(&client, half, HostDataType::F32);
+            for row in 0..rows {
+                for col in 0..role {
+                    let actual = gated.get_f32(&[row, col]);
+                    let ref_val = expected[row * role + col];
+                    assert!(
+                        (actual - ref_val).abs() <= 2e-2 * ref_val.abs().max(1.0),
+                        "{setting} (m={rows}, n={role}): [{row}, {col}] is {actual}, expected {ref_val}"
+                    );
+                }
+            }
+            matched += 1;
+        }
+    }
+
+    if matched == 0 {
+        println!("skipped: the device declined every dual-role NVFP4 fragment grid as Unsupported");
+    }
+}
+
+/// CPU `f32` reference for `silu(act · gate) * (act · up)` where `weight` is stored as `[2 * role, k]`.
+fn cpu_gated_reference(
+    act: &[f32],
+    weight: &[f32],
+    rows: usize,
+    role: usize,
+    k: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * role];
+    for row in 0..rows {
+        let a_row = &act[row * k..(row + 1) * k];
+        for col in 0..role {
+            let gate_row = &weight[col * k..(col + 1) * k];
+            let up_row = &weight[(role + col) * k..(role + col + 1) * k];
+            let mut gate = 0.0f32;
+            let mut up = 0.0f32;
+            for kk in 0..k {
+                let a = a_row[kk];
+                gate += a * gate_row[kk];
+                up += a * up_row[kk];
+            }
+            let silu = gate / (1.0 + (-gate).exp());
+            out[row * role + col] = silu * up;
+        }
+    }
+    out
 }
 
 /// Each cell of `actual` within one `f16` ULP of `expected`'s.

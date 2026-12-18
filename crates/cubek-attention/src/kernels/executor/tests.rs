@@ -5,6 +5,7 @@ use crate::AttentionStrategy;
 use crate::kernels::{
     AttentionKernel, AttentionRace, AttentionRoutineSettings, CubeShuffleAttentionRoutineSettings,
     CubeStagedAttentionRoutineSettings, HypercubeFragmentPartialAttentionRoutineSettings,
+    HypercubeLastArrivalFragmentAttentionRoutineSettings,
     HypercubeLastArrivalShuffleAttentionRoutineSettings,
     HypercubeShufflePartialAttentionRoutineSettings,
     HypercubeStreamFragmentAttentionRoutineSettings, UnitAttentionRoutineSettings,
@@ -19,7 +20,7 @@ const CACHES: [(&str, CacheKind); 2] = [("float", CacheKind::Float), ("packed", 
 /// Every strategy: the heuristic, every kernel pinned, and every kernel at its default.
 fn strategies() -> Vec<AttentionStrategy> {
     let pins = AttentionKernel::ALL.map(AttentionStrategy::Specific);
-    let defaults: [AttentionRoutineSettings; 7] = [
+    let defaults: [AttentionRoutineSettings; 8] = [
         UnitAttentionRoutineSettings::DEFAULT.into(),
         CubeStagedAttentionRoutineSettings::DEFAULT.into(),
         CubeShuffleAttentionRoutineSettings::DEFAULT.into(),
@@ -29,6 +30,7 @@ fn strategies() -> Vec<AttentionStrategy> {
         AttentionRoutineSettings::HypercubeShufflePartial(
             HypercubeShufflePartialAttentionRoutineSettings::DEFAULT,
         ),
+        HypercubeLastArrivalFragmentAttentionRoutineSettings::DEFAULT.into(),
         HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT.into(),
         HypercubeStreamFragmentAttentionRoutineSettings::DEFAULT.into(),
     ];

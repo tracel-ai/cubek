@@ -48,10 +48,11 @@ impl HypercubeStagedAttentionMicrokernel {
     ///
     /// # Assumptions
     ///
-    /// - `out` spans a static `DV` dimension, `splits > 0`,
-    ///   `turn.walk_start + turn.step_count <= partitioning.walk().total()`,
+    /// - `out` spans a static `DV` dimension, `splits > 0`, `N::value()` divides each plane's
+    ///   `DV` extent, `turn.walk_start + turn.step_count <= partitioning.walk().total()`,
     ///   `turn.first_global_step` matches `partitioning.walk().region(turn.walk_start)`'s global
-    ///   key step, `turn.cube_slot < splits`, and every step wholly inside `bias.seen_by_all` is
+    ///   key step, `turn.cube_slot < splits`, every step of `turn` before its last lies wholly
+    ///   inside `key` and `value`'s `S` run, and every step wholly inside `bias.seen_by_all` is
     ///   visible to every in-bounds query of the box.
     ///
     /// # Guarantees
@@ -63,7 +64,7 @@ impl HypercubeStagedAttentionMicrokernel {
     /// - Writes each plane's unnormalized partial into `turn.cube_slot` of `slot_out`, `slot_max`
     ///   and `slot_sum`, and no other cell of them.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_partial<EA: Float, EV: Float>(
+    pub fn attention_partial<EA: Float, EV: Float, N: Size>(
         &self,
         partitioning: &Partitioning,
         out: &Tile,
@@ -73,13 +74,13 @@ impl HypercubeStagedAttentionMicrokernel {
         bias: &StepBias,
         turn: InterleavedStepTurn,
         scale: EA,
-        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
         slot_sum: &mut Tensor<EA>,
         #[comptime] splits: usize,
         #[comptime] storage: StageStorage,
     ) -> SlotBox {
-        self.cube.runtime().attention_partial::<EA, EV>(
+        self.cube.runtime().attention_partial::<EA, EV, N>(
             partitioning,
             out,
             query,
@@ -91,6 +92,67 @@ impl HypercubeStagedAttentionMicrokernel {
             slot_out,
             slot_max,
             slot_sum,
+            splits,
+            storage,
+        )
+    }
+
+    /// One cube's interleaved turn of its box, merged on the last arrival: when
+    /// `turn.active_cube_count == 1`, writes normalized rows directly into `out` (and `logsumexp`
+    /// where asked) without touching slots or atomics; otherwise leaves each plane's partial in
+    /// `turn.cube_slot` and counts itself in on the box's arrival counter, the last of the
+    /// `turn.active_cube_count` active cubes merging slots `0..turn.active_cube_count` into `out`
+    /// (and `logsumexp` where asked) and resetting the counter to zero. No cube waits on another.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every active cube's stores reach the last active cube to count in
+    ///   ([`HypercubeSplitKeysMergeMicrokernel::runs_on`]).
+    /// - `turn.cube_slot < turn.active_cube_count <= splits`, `arrivals` holds one zero-initialized
+    ///   counter per `(batch, kv, head, query_box)`, `out` spans a static `DV` dimension whose
+    ///   bound vector width divides `N::value()`, `N::value()` divides each plane's `DV` extent,
+    ///   `turn.walk_start + turn.step_count <= partitioning.walk().total()`, every step of `turn`
+    ///   before its last lies wholly inside `key` and `value`'s `S` run, and every step wholly
+    ///   inside `bias.seen_by_all` is visible to every in-bounds query of the box.
+    ///
+    /// # Guarantees
+    ///
+    /// - Once all `turn.active_cube_count` active cubes complete, `out` (and `logsumexp` where
+    ///   given) holds the box's merged normalized rows, and the box's arrival counter is back at
+    ///   zero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_last_arrival<EA: Float, EV: Float, E: Float, N: Size>(
+        &self,
+        partitioning: &Partitioning,
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+        query: &Tile,
+        key: &Tile,
+        value: &Tile,
+        bias: &StepBias,
+        turn: InterleavedStepTurn,
+        scale: EA,
+        slot_out: &mut Tensor<Vector<EA, N>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        arrivals: &[Atomic<u32>],
+        #[comptime] splits: usize,
+        #[comptime] storage: StageStorage,
+    ) {
+        self.cube.runtime().attention_last_arrival::<EA, EV, E, N>(
+            partitioning,
+            out,
+            logsumexp,
+            query,
+            key,
+            value,
+            bias,
+            turn,
+            scale,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
             splits,
             storage,
         )
@@ -125,7 +187,7 @@ impl HypercubeStagedAttentionMicrokernel {
     /// - Once all `holders` cubes complete, `out`, and `logsumexp` where it is given, hold the
     ///   box's merged normalized rows, and `arrivals[counter]` is back at zero.
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_shared<EA: Float, EV: Float, E: Float>(
+    pub fn attention_shared<EA: Float, EV: Float, E: Float, N: Size>(
         &self,
         cube: &Region,
         steps: StepRange,
@@ -136,7 +198,7 @@ impl HypercubeStagedAttentionMicrokernel {
         value: &Tile,
         bias: &StepBias,
         scale: EA,
-        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
         slot_sum: &mut Tensor<EA>,
         arrivals: &[Atomic<u32>],
@@ -146,7 +208,7 @@ impl HypercubeStagedAttentionMicrokernel {
         #[comptime] splits: usize,
         #[comptime] storage: StageStorage,
     ) {
-        self.cube.runtime().attention_shared::<EA, EV, E>(
+        self.cube.runtime().attention_shared::<EA, EV, E, N>(
             cube, steps, out, logsumexp, query, key, value, bias, scale, slot_out, slot_max,
             slot_sum, arrivals, counter, holder, holders, splits, storage,
         )
@@ -231,16 +293,16 @@ impl Microkernel for HypercubeStagedAttentionMicrokernel {
     }
 
     /// Its staged cube's candidates at its cube's settings, where they hold one plane along the
-    /// keys: a staging cube's planes drain their slots in turns through one single-plane window.
+    /// keys: a staging cube's planes drain their slots in turns through one single-plane window,
+    /// with multiple value planes draining disjoint `DV` slices.
     fn candidates(
         hw: &Hardware,
         item: &AttentionWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let one_along_keys_and_values = settings.cube.planes_along_keys.get() == 1
-            && settings.cube.planes_along_values.get() == 1;
+        let one_along_keys = settings.cube.planes_along_keys.get() == 1;
         CubeStagedAttentionMicrokernel::candidates(hw, item, &settings.cube)
-            .filter(move |_| one_along_keys_and_values)
+            .filter(move |_| one_along_keys)
             .map(|cube| Self { cube })
     }
 

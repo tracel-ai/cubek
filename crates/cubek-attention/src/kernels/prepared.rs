@@ -4,6 +4,7 @@ use crate::kernels::{
     AttentionEstimate, AttentionExecutor, AttentionRoutineProblem, AttentionTensors,
     AttentionWorkspaceBytes, CubeShuffleAttentionRoutineBlueprint,
     CubeStagedAttentionRoutineBlueprint, HypercubeFragmentPartialAttentionRoutineBlueprint,
+    HypercubeLastArrivalFragmentAttentionRoutineBlueprint,
     HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
     HypercubeShufflePartialAttentionRoutineBlueprint,
     HypercubeStreamFragmentAttentionRoutineBlueprint, PlaneSplitKeysMergeAttentionBlueprint,
@@ -147,6 +148,9 @@ pub enum AttentionPreparedBlueprint {
     HypercubeShufflePartial(
         Box<PreparedSplitKeys<HypercubeShufflePartialAttentionRoutineBlueprint>>,
     ),
+    HypercubeLastArrivalFragment(
+        Box<(HypercubeLastArrivalFragmentAttentionRoutineBlueprint, Grid)>,
+    ),
     HypercubeFragmentPartial(
         Box<PreparedSplitKeys<HypercubeFragmentPartialAttentionRoutineBlueprint>>,
     ),
@@ -176,6 +180,10 @@ impl PartialEq for AttentionPreparedBlueprint {
             (Self::HypercubeShufflePartial(this), Self::HypercubeShufflePartial(that)) => {
                 this == that
             }
+            (
+                Self::HypercubeLastArrivalFragment(this),
+                Self::HypercubeLastArrivalFragment(that),
+            ) => alike(this, that),
             (Self::HypercubeFragmentPartial(this), Self::HypercubeFragmentPartial(that)) => {
                 this == that
             }

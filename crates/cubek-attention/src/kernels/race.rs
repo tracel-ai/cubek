@@ -60,8 +60,10 @@ impl AttentionRace {
         match self {
             Self::OneQuery => &[
                 AttentionKernel::Unit,
+                AttentionKernel::CubeStaged,
                 AttentionKernel::HypercubeLastArrivalShuffle,
                 AttentionKernel::HypercubeShufflePartial,
+                AttentionKernel::HypercubeLastArrivalFragment,
                 AttentionKernel::HypercubeFragmentPartial,
             ],
             Self::ManyQueries => &[

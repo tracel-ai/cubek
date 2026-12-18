@@ -161,7 +161,10 @@ impl MatmulRace {
             && key.k_count.is_multiple_of(rhs_word)
             && block_scaled_for(hw, (&lhs, lhs_block), (&rhs, rhs_block)).any(|instruction| {
                 let step = instruction.shape.k as usize;
-                step.is_multiple_of(lhs_word) && step.is_multiple_of(rhs_word)
+                step.is_multiple_of(lhs_block)
+                    && step.is_multiple_of(rhs_block)
+                    && lhs_word.is_multiple_of(step)
+                    && rhs_word.is_multiple_of(step)
             })
     }
 }
@@ -250,6 +253,28 @@ mod tests {
             MatmulRace::from_key(
                 &blackwell,
                 &sample_key(
+                    32,
+                    OperandKind::Quantized(nvfp4_row_scheme()),
+                    OperandKind::Quantized(nvfp4_scheme())
+                )
+            ),
+            Some(MatmulRace::FewRowsBlockScaled)
+        );
+        assert_eq!(
+            MatmulRace::from_key(
+                &blackwell,
+                &sample_key(
+                    33,
+                    OperandKind::Quantized(nvfp4_row_scheme()),
+                    OperandKind::Quantized(nvfp4_scheme())
+                )
+            ),
+            Some(MatmulRace::BlockScaled)
+        );
+        assert_eq!(
+            MatmulRace::from_key(
+                &blackwell,
+                &sample_key(
                     64,
                     OperandKind::Quantized(nvfp4_row_scheme()),
                     OperandKind::Quantized(nvfp4_scheme())
@@ -257,5 +282,32 @@ mod tests {
             ),
             Some(MatmulRace::BlockScaled)
         );
+        let full_blackwell = devices::offering_block_scaled(devices::h100());
+        let mx_pair = |value: QuantValue| {
+            use cubecl::quant::scheme::{BlockScale, QuantStore, ScaleDtype};
+            let lhs = QuantScheme::new(value, QuantStore::PackedU32(0))
+                .with_levels([BlockScale::per_block([32u8], ScaleDtype::UE8M0)]);
+            let rhs = QuantScheme::new(value, QuantStore::PackedU32(1))
+                .with_levels([BlockScale::per_block([32u8, 1u8], ScaleDtype::UE8M0)]);
+            (OperandKind::Quantized(lhs), OperandKind::Quantized(rhs))
+        };
+        for value in [QuantValue::E2M1, QuantValue::E4M3] {
+            let (lhs, rhs) = mx_pair(value);
+            assert_eq!(
+                MatmulRace::from_key(&full_blackwell, &sample_key(64, lhs, rhs)),
+                Some(MatmulRace::BlockScaled),
+                "{value:?}"
+            );
+            assert_eq!(
+                MatmulRace::from_key(&full_blackwell, &sample_key(4, lhs, rhs)),
+                Some(MatmulRace::FewRowsBlockScaled),
+                "{value:?}"
+            );
+            assert_eq!(
+                MatmulRace::from_key(&h100, &sample_key(64, lhs, rhs)),
+                Some(MatmulRace::ManyRows),
+                "{value:?}"
+            );
+        }
     }
 }

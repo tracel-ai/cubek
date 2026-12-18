@@ -498,8 +498,9 @@ mod base {
     }
 
     /// Each setting the two routines whose planes drain their box whole list is one Tunable of a
-    /// race's set, in the order listed, so the lists' members, order and names are the sets'. Both
-    /// routines list the same boxes, the float ones and the block-scaled ones.
+    /// race's set, in the order listed, so the lists' members, order and names are the sets'.
+    /// `CubeStagedRegionMatmulRoutine` opens with `CubeStagedTmaStoredMatmulRoutine`'s prompt
+    /// boxes and appends compact `16×N` and `32×N` decode whole-box settings.
     #[test]
     fn the_whole_box_routines_list_the_same_settings_in_order() {
         fn names(settings: Vec<impl core::fmt::Display>) -> Vec<String> {
@@ -512,6 +513,16 @@ mod base {
         let float = [
             "units=2x8x4 planes=2x2 stages_in_flight=3 filling_planes=1",
             "units=2x4x4 planes=2x2 stages_in_flight=3 filling_planes=1",
+        ];
+        let region_float = [
+            "units=2x8x4 planes=2x2 stages_in_flight=3 filling_planes=1",
+            "units=2x4x4 planes=2x2 stages_in_flight=3 filling_planes=1",
+            "units=1x2x2 planes=1x2 stages_in_flight=3 filling_planes=0",
+            "units=1x2x2 planes=1x4 stages_in_flight=3 filling_planes=0",
+            "units=1x4x2 planes=1x4 stages_in_flight=3 filling_planes=0",
+            "units=2x2x2 planes=1x2 stages_in_flight=3 filling_planes=0",
+            "units=2x2x2 planes=1x4 stages_in_flight=3 filling_planes=0",
+            "units=2x4x2 planes=1x4 stages_in_flight=3 filling_planes=0",
         ];
         let block_scaled = [
             "units=4x4x2 planes=2x4 stages_in_flight=3 filling_planes=0",
@@ -539,11 +550,17 @@ mod base {
         );
         assert_eq!(
             names(CubeStagedRegionMatmulRoutine::settings(&hw)),
-            named(region, &float)
+            named(region, &region_float)
         );
+        let region_block_scaled = names(CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw));
+        let expected_prefix = named(region, &block_scaled);
         assert_eq!(
-            names(CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw)),
-            named(region, &block_scaled)
+            &region_block_scaled[..expected_prefix.len()],
+            expected_prefix.as_slice()
+        );
+        assert!(
+            region_block_scaled.len() > expected_prefix.len(),
+            "region block_scaled_settings should append TMA decode whole-box settings"
         );
     }
 
@@ -1229,12 +1246,365 @@ mod base {
     }
 
     #[test]
-    fn region_packed_settings_gate_on_tma_and_matrix_instructions() {
+    fn region_packed_settings_gate_on_matrix_instructions() {
         assert!(CubeStagedRegionMatmulRoutine::packed_settings(&devices::h100()).is_empty());
         let no_mma = devices::m2_pro();
         assert!(!no_mma.offers_matrix_instruction());
         assert!(CubeStagedRegionMatmulRoutine::packed_settings(&no_mma).is_empty());
+        assert!(
+            !CubeStagedRegionMatmulRoutine::packed_settings(&offering(devices::h100())).is_empty()
+        );
         assert!(!CubeStagedRegionMatmulRoutine::packed_settings(&devices::rdna4()).is_empty());
+    }
+
+    #[test]
+    fn cube_staged_block_scaled_lists_box_m_32_and_narrow_16x16() {
+        use cubek_std::layout::tile_order::nvfp4_row_scheme;
+        use cubek_std::matmul_dimensions::{MI, NI};
+
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let packing = |scheme: cubecl::quant::scheme::QuantScheme, dimensions| Packing {
+            operand: Operand::of_scheme(&scheme, K, dimensions)
+                .expect("NVFP4 is one block along k"),
+            scheme,
+        };
+        let make_problem = |m: usize, n: usize, k: usize| MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                rhs: Some(MatmulStoredTile {
+                    rows: 8,
+                    columns: 128,
+                }),
+                ..MatmulOperands::all(None)
+            },
+            ..MatmulRoutineProblem::packed(
+                m,
+                n,
+                k,
+                F16,
+                MatmulOperands {
+                    lhs: Some(packing(nvfp4_row_scheme(), [M, K])),
+                    rhs: Some(packing(tile_order::nvfp4_scheme(), [K, N])),
+                    out: None,
+                },
+            )
+        };
+
+        let tma_settings = CubeStagedMatmulRoutine::block_scaled_settings(&hw);
+        for (m, n) in [(17, 48), (29, 5120), (32, 5120)] {
+            let problem = make_problem(m, n, 4096);
+            let tma_boxes: Vec<(usize, usize)> = tma_settings
+                .iter()
+                .filter_map(|settings| {
+                    let (blueprint, _) =
+                        CubeStagedMatmulRoutine::prepare(&hw, &problem, settings).ok()?;
+                    if blueprint.microkernel.fill().engine != CopyEngine::Tma {
+                        return None;
+                    }
+                    let cube = blueprint.partitioning.cube_space().space;
+                    Some((cube.extent(MI), cube.extent(NI)))
+                })
+                .collect();
+            for expected in [(16, 16), (32, 32), (32, 64), (32, 128)] {
+                assert!(
+                    tma_boxes.contains(&expected),
+                    "expected {expected:?} TMA box at {m}x{n}: {tma_boxes:?}"
+                );
+            }
+        }
+
+        let mut copy_only = hw.clone();
+        std::sync::Arc::make_mut(&mut copy_only.properties)
+            .features
+            .tma
+            .clear();
+        assert!(!copy_only.bulk_tensor_copy() && copy_only.unit_async_copy());
+        let problem = make_problem(29, 5120, 4096);
+        let copy_boxes: Vec<(usize, usize)> =
+            CubeStagedMatmulRoutine::block_scaled_settings(&copy_only)
+                .iter()
+                .filter_map(|settings| {
+                    let (blueprint, _) =
+                        CubeStagedMatmulRoutine::prepare(&copy_only, &problem, settings).ok()?;
+                    assert_eq!(blueprint.microkernel.fill().engine, CopyEngine::AsyncCopy);
+                    let cube = blueprint.partitioning.cube_space().space;
+                    Some((cube.extent(MI), cube.extent(NI)))
+                })
+                .collect();
+        for expected in [(32, 32), (32, 64)] {
+            assert!(
+                copy_boxes.contains(&expected),
+                "expected {expected:?} AsyncCopy box: {copy_boxes:?}"
+            );
+        }
+
+        let lacking = devices::lacking_every_feature(hw);
+        assert!(CubeStagedMatmulRoutine::block_scaled_settings(&lacking).is_empty());
+    }
+
+    #[test]
+    fn region_block_scaled_settings_prepare_tma_and_non_tma_decode_boxes() {
+        use cubek_std::matmul_dimensions::{MI, NI};
+
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        for m in [7, 29, 32] {
+            let problem = CubeStagedRegionProblem {
+                product: paired_w4a4(&hw, m, 2 * 4 * 8 * 3, 5120, true),
+                spec: MatmulRegionSpec::default(),
+            };
+            let tma_boxes: Vec<(usize, usize)> =
+                CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw)
+                    .iter()
+                    .filter_map(|settings| {
+                        let (blueprint, _) =
+                            CubeStagedRegionMatmulRoutine::prepare(&hw, &problem, settings).ok()?;
+                        assert_eq!(blueprint.microkernel.fill().engine, CopyEngine::Tma);
+                        let cube = blueprint.partitioning.cube_space();
+                        Some((cube.extent(MI), cube.extent(NI) * cube.roles()))
+                    })
+                    .collect();
+            for expected in [(16, 32), (16, 64), (16, 128), (32, 64), (32, 128)] {
+                assert!(
+                    tma_boxes.contains(&expected),
+                    "expected {expected:?} TMA region box at m={m}: {tma_boxes:?}"
+                );
+            }
+        }
+
+        let mut copy_only = hw.clone();
+        std::sync::Arc::make_mut(&mut copy_only.properties)
+            .features
+            .tma
+            .clear();
+        let problem = CubeStagedRegionProblem {
+            product: paired_w4a4(&copy_only, 29, 2 * 4 * 8 * 3, 5120, true),
+            spec: MatmulRegionSpec::default(),
+        };
+        let copy_boxes: Vec<(usize, usize)> =
+            CubeStagedRegionMatmulRoutine::block_scaled_settings(&copy_only)
+                .iter()
+                .filter_map(|settings| {
+                    let (blueprint, _) =
+                        CubeStagedRegionMatmulRoutine::prepare(&copy_only, &problem, settings)
+                            .ok()?;
+                    assert_eq!(blueprint.microkernel.fill().engine, CopyEngine::AsyncCopy);
+                    let cube = blueprint.partitioning.cube_space();
+                    Some((cube.extent(MI), cube.extent(NI) * cube.roles()))
+                })
+                .collect();
+        for expected in [(16, 32), (16, 64), (16, 128), (32, 64), (32, 128)] {
+            assert!(
+                copy_boxes.contains(&expected),
+                "expected {expected:?} non-TMA AsyncCopy region box: {copy_boxes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn region_prepare_falls_back_from_tma_for_float_times_packed_paired() {
+        use cubek_std::layout::ColumnRoles;
+        use cubek_std::matmul_dimensions::{MI, NI};
+
+        let hw = devices::offering_mma(
+            offering(devices::rtx_pro_6000()),
+            [MmaConfig { n: 8, ..SHAPE }],
+        );
+        assert!(hw.bulk_tensor_copy() && hw.unit_async_copy());
+        let scheme = tile_order::nvfp4_scheme();
+        let words = hw.load_values(ElemType::UInt(cubecl::ir::UIntKind::U32));
+        let make_problem = |m: usize, order: Option<TileOrder>, outer: OuterScaleSpread| {
+            let mut operand = Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 operand");
+            let stored = order.map(|order| {
+                operand = operand
+                    .in_tile_order(order, N, words)
+                    .expect("tile order operand");
+                let (columns, rows) = order.tile();
+                MatmulStoredTile { rows, columns }
+            });
+            let mut product = MatmulRoutineProblem {
+                stored_tiles: MatmulOperands {
+                    lhs: None,
+                    rhs: stored,
+                    out: None,
+                },
+                ..MatmulRoutineProblem::packed(
+                    m,
+                    256,
+                    512,
+                    F16,
+                    MatmulOperands {
+                        lhs: None,
+                        rhs: Some(Packing { operand, scheme }),
+                        out: None,
+                    },
+                )
+            }
+            .in_roles(ColumnRoles::Pairs);
+            product.inputs.rhs.outer_spread = outer;
+            CubeStagedRegionProblem {
+                product,
+                spec: MatmulRegionSpec::default(),
+            }
+        };
+
+        let paired = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+            .expect("128 x 8 tile")
+            .in_roles(ColumnRoles::Pairs);
+        let listed = CubeStagedRegionMatmulRoutine::packed_settings(&hw);
+        for (steps, planes) in [
+            ((1, 2), (1, 4)),
+            ((1, 4), (1, 4)),
+            ((2, 2), (1, 4)),
+            ((2, 4), (1, 4)),
+        ] {
+            let expected = CubeStagedRegionMatmulRoutineSettings {
+                microkernel: CubeStagedMatmulMicrokernelSettings::in_steps(
+                    steps,
+                    planes,
+                    Pipelining::DOUBLE,
+                )
+                .stage_steps(2),
+                filling_planes: 0,
+                cube_order: CubeOrder::RowMajor,
+            };
+            assert!(listed.contains(&expected), "missing decode box {expected}");
+        }
+
+        for m in [7, 29] {
+            let problem = make_problem(m, Some(paired), OuterScaleSpread::Whole);
+            let (first_bp, _) = CubeStagedRegionMatmulRoutine::prepare_first_served(&hw, &problem)
+                .expect("TMA device serves Float x Packed paired region via fallback");
+            assert_eq!(first_bp.microkernel.store(), CubeStagedStore::Tma);
+
+            let fallback_boxes: Vec<(usize, usize)> = listed
+                .iter()
+                .filter_map(|settings| {
+                    let (bp, _) =
+                        CubeStagedRegionMatmulRoutine::prepare(&hw, &problem, settings).ok()?;
+                    bp.microkernel.decoded()?;
+                    assert_eq!(bp.microkernel.fill().engine, CopyEngine::AsyncCopy);
+                    let cube = bp.partitioning.cube_space();
+                    Some((cube.extent(MI), cube.extent(NI) * cube.roles()))
+                })
+                .collect();
+            for expected in [(16, 64), (16, 128), (32, 64), (32, 128)] {
+                assert!(
+                    fallback_boxes.contains(&expected),
+                    "expected {expected:?} Float x Packed decode box at m={m}: {fallback_boxes:?}"
+                );
+            }
+        }
+
+        let decode_setting = CubeStagedRegionMatmulRoutineSettings {
+            microkernel: CubeStagedMatmulMicrokernelSettings::in_steps(
+                (1, 2),
+                (1, 4),
+                Pipelining::DOUBLE,
+            )
+            .stage_steps(2),
+            filling_planes: 0,
+            cube_order: CubeOrder::RowMajor,
+        };
+        let untiled = TileOrder::laid(&scheme, TileWords::RowByRow, (32, 8))
+            .expect("32 x 8 tile")
+            .in_roles(ColumnRoles::Pairs);
+        assert_eq!(
+            CubeStagedRegionMatmulRoutine::prepare(
+                &hw,
+                &make_problem(7, Some(untiled), OuterScaleSpread::Whole),
+                &decode_setting,
+            )
+            .err(),
+            Some(CubeStagedRegionMatmulRoutine::SCALES_NOT_IN_TILES)
+        );
+        assert_eq!(
+            CubeStagedRegionMatmulRoutine::prepare(
+                &hw,
+                &make_problem(7, None, OuterScaleSpread::Whole),
+                &decode_setting,
+            )
+            .err(),
+            Some(CubeStagedTmaDecline::RolesApart.into())
+        );
+        assert_eq!(
+            CubeStagedRegionMatmulRoutine::prepare(
+                &hw,
+                &make_problem(7, Some(paired), OuterScaleSpread::PerRow),
+                &decode_setting,
+            )
+            .err(),
+            Some(CubeStagedRegionMatmulRoutine::OUTER_SCALES_BY_COLUMN)
+        );
+    }
+
+    #[test]
+    fn region_float_settings_prepare_compact_decode_boxes_on_tma_and_non_tma() {
+        let tma_mma_hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let tma_cmma_hw =
+            devices::offering_mma(offering(devices::h100()), [MmaConfig { n: 8, ..SHAPE }]);
+        let non_tma_hw = devices::rdna4();
+        for (hw, expected_engine, expected_boxes) in [
+            (
+                &tma_mma_hw,
+                CopyEngine::Tma,
+                vec![(16, 32), (16, 64), (16, 128), (32, 32), (32, 64), (32, 128)],
+            ),
+            (
+                &tma_cmma_hw,
+                CopyEngine::Tma,
+                vec![(16, 64), (16, 128), (32, 64), (32, 128)],
+            ),
+            (
+                &non_tma_hw,
+                CopyEngine::Units,
+                vec![(16, 64), (16, 128), (32, 64), (32, 128)],
+            ),
+        ] {
+            for m in [7, 29] {
+                let problem = CubeStagedRegionProblem {
+                    product: col_rhs_of(m, 256, 512),
+                    spec: MatmulRegionSpec::default(),
+                };
+                let boxes: Vec<(usize, usize)> = CubeStagedRegionMatmulRoutine::settings(hw)
+                    .iter()
+                    .filter_map(|settings| {
+                        let (bp, _) =
+                            CubeStagedRegionMatmulRoutine::prepare(hw, &problem, settings).ok()?;
+                        assert_eq!(bp.microkernel.fill().engine, expected_engine);
+                        let cube = bp.partitioning.cube_space().space;
+                        Some((cube.extent(M), cube.extent(N)))
+                    })
+                    .collect();
+                for expected in &expected_boxes {
+                    assert!(
+                        boxes.contains(expected),
+                        "expected {expected:?} float region decode box at m={m}: {boxes:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn region_all_settings_contains_no_duplicates() {
+        for hw in [
+            devices::offering_nvfp4(devices::offering_mma(
+                offering(devices::rtx_pro_6000()),
+                [MmaConfig { n: 8, ..SHAPE }],
+            )),
+            offering(devices::h100()),
+            devices::rdna4(),
+            offering(devices::strix_halo()),
+            devices::m2_pro(),
+            devices::cpu_12(),
+        ] {
+            let listed = CubeStagedRegionMatmulRoutine::all_settings(&hw);
+            let unique: std::collections::HashSet<_> = listed.iter().collect();
+            assert_eq!(
+                unique.len(),
+                listed.len(),
+                "CubeStagedRegionMatmulRoutine::all_settings contains duplicates"
+            );
+        }
     }
 
     #[test]
@@ -2158,11 +2528,8 @@ mod base {
     }
 
     /// On a GPU with every block-scaled instruction `sm_120` has, each format's product read as
-    /// stored prepares on that format's instruction, each input read as widely as a step holds
-    /// whole: NVFP4's scales a word a step, as the instruction takes them; MXFP4's (a step of 64)
-    /// and MXFP8's (a step of 32), whose word of four scales of thirty-two a step holds part of,
-    /// one at a time as fields. Read a word at a time, every MXFP4 launch once failed to expand
-    /// on an RTX PRO 6000 and left its output unwritten.
+    /// stored prepares on that format's instruction with `BlockScales::Words`, because one 32-bit
+    /// scale word covers one or more whole instruction steps (NVFP4: 64, MXFP4: 64, MXFP8: 32).
     #[test]
     fn each_format_read_as_stored_prepares_on_its_instruction() {
         use cubecl::tile::BlockScaledOperands;
@@ -2183,11 +2550,11 @@ mod base {
             )
         };
         let formats = [
-            ((NVFP4_FORM, 64), BlockScales::Words),
-            (ue8m0(FloatKind::E2M1x2, 64), BlockScales::Fields),
-            (ue8m0(FloatKind::E4M3, 32), BlockScales::Fields),
+            (NVFP4_FORM, 64),
+            ue8m0(FloatKind::E2M1x2, 64),
+            ue8m0(FloatKind::E4M3, 32),
         ];
-        for ((form, k), scales) in formats {
+        for (form, k) in formats {
             let inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&form)
                 .expect("every format here is a packed input");
             let problem = MatmulRoutineProblem::packed(
@@ -2208,10 +2575,76 @@ mod base {
                 assert_eq!(instruction.shape()[2].1, k, "{form:?}");
                 assert_eq!(
                     blueprint.microkernel.statement().block_scales,
-                    scales,
+                    BlockScales::Words,
                     "{form:?}"
                 );
             }
+        }
+    }
+
+    /// MXFP4 and MXFP8 read fewer scales per step than one 32-bit word holds, so inputs whose
+    /// scales live in tile order must decline off TMA (where direct `BlockScales::Fields` binding
+    /// vectorizes by a full word) and prepare only through TMA's rational scale-word descriptor.
+    #[test]
+    fn subword_tiled_scales_decline_off_tma_and_prepare_on_tma() {
+        use cubecl::ir::UIntKind;
+        use cubecl::tile::BlockScaledOperands;
+        use cubecl::tile::launch::CopyEngine;
+        use cubek_microkernel::matmul::MatmulStoredTile;
+        use cubek_std::layout::tile_order::{TileOrder, TileWords};
+
+        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        let read = hw.load_values(ElemType::UInt(UIntKind::U32));
+        for kind in [FloatKind::E2M1x2, FloatKind::E4M3] {
+            let form = BlockScaledOperands {
+                lhs: kind,
+                rhs: kind,
+                scales: FloatKind::UE8M0,
+                block_value_count: 32,
+            };
+            let mut inputs =
+                CubeStagedMatmulRoutine::block_scaled_inputs(&form).expect("packed input");
+            let mut lhs = inputs.lhs.expect("lhs packed");
+            let mut rhs = inputs.rhs.expect("rhs packed");
+            let rhs_order =
+                TileOrder::laid(&rhs.scheme, TileWords::RowByRow, (128, 8)).expect("rhs order");
+            let lhs_order =
+                TileOrder::laid(&rhs.scheme, TileWords::RowByRow, (128, 16)).expect("lhs order");
+            lhs.operand = lhs
+                .operand
+                .in_tile_order(lhs_order, M, read)
+                .expect("lhs tiled");
+            rhs.operand = rhs
+                .operand
+                .in_tile_order(rhs_order, N, read)
+                .expect("rhs tiled");
+            inputs.lhs = Some(lhs);
+            inputs.rhs = Some(rhs);
+            let mut problem = MatmulRoutineProblem::packed(
+                1024,
+                1536,
+                2560,
+                ElemType::Float(FloatKind::BF16),
+                inputs,
+            );
+            problem.stored_tiles.lhs = Some(MatmulStoredTile {
+                rows: 16,
+                columns: 128,
+            });
+            problem.stored_tiles.rhs = Some(MatmulStoredTile {
+                rows: 8,
+                columns: 128,
+            });
+            let ok: Vec<_> = block_scaled_prepared(&hw, &problem)
+                .into_iter()
+                .filter_map(|(_, res)| res.ok())
+                .collect();
+            assert!(!ok.is_empty(), "{kind:?}: expected TMA candidates");
+            assert!(
+                ok.iter()
+                    .all(|(bp, _)| bp.microkernel.fill().engine == CopyEngine::Tma),
+                "{kind:?}: non-TMA candidate prepared with sub-word tiled scales"
+            );
         }
     }
 

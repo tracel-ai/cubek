@@ -50,6 +50,7 @@ pub struct HypercubeShuffleLaunch<'a> {
     pub query: TileTensorLaunch,
     pub tables: ScoreTablesLaunch,
     pub lengths: TensorArg,
+    pub query_ends: Option<TensorArg>,
     pub slots: [TensorArg; 3],
     pub query_count: u32,
     pub key_count: u32,
@@ -85,8 +86,9 @@ impl<'a> HypercubeShuffleLaunch<'a> {
             query: binding.query,
             tables: binding.tables,
             lengths: binding.lengths,
+            query_ends: binding.query_ends,
             slots,
-            query_count: problem.query_count as u32,
+            query_count: binding.query_count,
             key_count: problem.key_count as u32,
             scale: binding.scale,
             microkernel: blueprint.microkernel,
@@ -246,6 +248,29 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
                     }
                 }
             }
+            // Multi-query full-plane teams (`seq_q = 2, 4, 8`, `units_per_key = 32`) amortize KV
+            // cache loads across GQA query heads (single-token decode) and few-row prefill boxes
+            // (`M = 8` warm TTFT) while keeping per-lane register pressure within tight budgets.
+            for seq_q in [2, 4, 8] {
+                for cubes in [4, 8] {
+                    for planes in [1, 2] {
+                        settings.push(Self::Settings {
+                            microkernel: HypercubeUnstagedAttentionMicrokernelSettings {
+                                cube: CubeUnstagedAttentionMicrokernelSettings {
+                                    plane: PlaneShuffleAttentionMicrokernelSettings {
+                                        seq_q: count(seq_q),
+                                        units_per_key: count(32),
+                                        keys_in_flight: count(2),
+                                    },
+                                    planes_along_keys: count(planes),
+                                    ..lead.microkernel.cube
+                                },
+                            },
+                            cubes_along_keys: count(cubes),
+                        });
+                    }
+                }
+            }
         } else {
             settings.push(with_plane(PlaneShuffleAttentionMicrokernelSettings {
                 units_per_key: count(32),
@@ -299,7 +324,9 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         problem.admit_extents()?;
         problem.admit_on(hw)?;
-        if let QueryLayout::EndToEnd { .. } = problem.queries {
+        if let QueryLayout::EndToEnd { .. } = problem.queries
+            && M::MERGE != HypercubeMerge::LastArrival
+        {
             return Err(PACKED_QUERIES_UNREAD);
         }
         if settings.cubes_along_keys.get() < 2 {
@@ -309,13 +336,22 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         let item = problem.work_item();
         let microkernel =
             HypercubeUnstagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
-        let partitioning = AttentionPartitioning::new(
-            problem.space(),
-            microkernel.cube().tiling(),
-            microkernel.cube().page_steps(),
-            settings.cubes_along_keys,
-            QueryOrder::InOrder,
-        );
+        let partitioning = match problem.queries {
+            QueryLayout::EndToEnd { .. } => AttentionPartitioning::split_keys_packed_queries(
+                problem.space(),
+                microkernel.cube().tiling(),
+                microkernel.cube().page_steps(),
+                settings.cubes_along_keys,
+                QueryOrder::InOrder,
+            ),
+            QueryLayout::Dense { .. } => AttentionPartitioning::new(
+                problem.space(),
+                microkernel.cube().tiling(),
+                microkernel.cube().page_steps(),
+                settings.cubes_along_keys,
+                QueryOrder::InOrder,
+            ),
+        };
         let cube = CubeResources {
             plane_width: hw.plane_dim()?,
             shared_memory: microkernel.shared_memory(&item) + M::MERGE.shared_memory(),

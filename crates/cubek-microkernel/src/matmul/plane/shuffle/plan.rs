@@ -92,10 +92,13 @@ impl PlaneShufflePlan {
                 rows * self.depth_element_count,
                 columns * self.depth_element_count * item.elements.rhs.size(),
             ),
-            Some(blocks) => (
-                rows * blocks.space.operand(MatmulOperand::Rhs).read(K),
-                columns * WORD_BYTES,
-            ),
+            Some(blocks) => {
+                let rhs_operand = blocks.space.operand(MatmulOperand::Rhs);
+                let words = blocks.space.packings.rhs.map_or(1, |packing| {
+                    (rhs_operand.read_values() / packing.scheme.num_quants()).max(1)
+                });
+                (rows * rhs_operand.read(K), columns * words * WORD_BYTES)
+            }
         };
         let bytes =
             self.accumulator_scalars() * item.sum.size() + lhs * item.elements.lhs.size() + rhs;
@@ -112,17 +115,22 @@ impl PlaneShufflePlan {
         self.row_count * self.column_element_count * self.cell_scalar_count
     }
 
-    /// The turns the plane's units take through a packed rhs's `K`, a word of scale blocks a
-    /// unit a turn, which a cube's planes divide between them. `None` for a float rhs, and
-    /// where the scales group no `K`.
+    /// The turns the plane's units take through a packed rhs's `K`, each unit stepping
+    /// [`depth_element_count`](Self::depth_element_count) elements a turn, which a cube's planes
+    /// divide between them. `None` for a float rhs, where the scales group no `K`, or where the
+    /// blocks do not divide evenly into positive whole turns.
     pub fn turns(&self) -> Option<usize> {
         let space = &self.blocks?.space;
-        space.operand(MatmulOperand::Rhs).grouping(K, space.k)?;
-        let [(_, blocks), _] = space.operand(MatmulOperand::Rhs).dimensions(K, space.k);
-        Some(
-            blocks
-                / (space.operand(MatmulOperand::Rhs).scales_per_word() * self.unit_count_along_k),
-        )
+        let operand = space.operand(MatmulOperand::Rhs);
+        let block = operand.grouping(K, space.k)?;
+        let [(_, blocks), _] = operand.dimensions(K, space.k);
+        let blocks_per_unit_turn = self.depth_element_count / block;
+        let blocks_per_turn = blocks_per_unit_turn.checked_mul(self.unit_count_along_k)?;
+        if blocks_per_turn == 0 {
+            return None;
+        }
+        let turns = blocks.div_ceil(blocks_per_turn);
+        (turns > 0).then_some(turns)
     }
 
     /// What one step of the plane covers where its units take `K` in turns: one unit's step, and

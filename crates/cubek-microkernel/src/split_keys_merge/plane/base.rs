@@ -95,17 +95,17 @@ impl PlaneSplitKeysMergeMicrokernel {
     /// - Reads only slots `0..active_splits`, and writes the box's first queries, as many as one
     ///   plane holds, and no other cell.
     #[allow(clippy::too_many_arguments)]
-    pub fn merge<EA: Float, E: Float, N: Size>(
+    pub fn merge<EA: Float, E: Float, N: Size, NO: Size>(
         &self,
         slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
         slot_sum: &mut Tensor<EA>,
-        out: &mut Tensor<E>,
+        out: &mut Tensor<Vector<E, NO>>,
         logsumexp: ComptimeOption<&mut Tensor<EA>>,
         slot_box: &SlotBox,
         active_splits: usize,
     ) {
-        microkernel::plane_split_keys_merge_microkernel::<EA, E, N>(
+        microkernel::plane_split_keys_merge_microkernel::<EA, E, N, NO>(
             slot_out,
             slot_max,
             slot_sum,
@@ -135,19 +135,19 @@ impl PlaneSplitKeysMergeMicrokernel {
     /// - Each query it writes holds what [`merge`](Self::merge) writes there.
     /// - Writes only the queries whose remainder by `plane_count` is `plane_index`.
     #[allow(clippy::too_many_arguments)]
-    pub fn merge_strided<EA: Float, E: Float, N: Size>(
+    pub fn merge_strided<EA: Float, E: Float, N: Size, NO: Size>(
         &self,
         slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
         slot_sum: &mut Tensor<EA>,
-        out: &mut Tensor<E>,
+        out: &mut Tensor<Vector<E, NO>>,
         logsumexp: ComptimeOption<&mut Tensor<EA>>,
         slot_box: &SlotBox,
         active_splits: usize,
         plane_index: usize,
         plane_count: usize,
     ) {
-        microkernel::plane_strided_split_keys_merge_microkernel::<EA, E, N>(
+        microkernel::plane_strided_split_keys_merge_microkernel::<EA, E, N, NO>(
             slot_out,
             slot_max,
             slot_sum,
@@ -246,6 +246,57 @@ impl PlaneSplitKeysMergeMicrokernel {
             first_row,
             rows,
             holders,
+            comptime!(PlaneSplitKeysMergeMicrokernel {
+                units: self.units,
+                val_dim: self.val_dim,
+                splits: self.splits,
+                queries: self.queries,
+            }),
+        )
+    }
+
+    /// [`merge_slot_rows`](Self::merge_slot_rows) for a plane owning a contiguous `self.val_dim`
+    /// slice starting at `dv_origin` of each `total_val_dim`-wide slot row, writing `logsumexp`
+    /// only when `write_logsumexp` holds.
+    ///
+    /// # Assumptions
+    ///
+    /// - Slots `0..holders` of each row in `first_row..first_row + rows.min(self.queries)` are
+    ///   written with `total_val_dim` elements per slot, `holders <= self.splits`.
+    /// - `dv_origin` is a multiple of `N::value()`, `dv_origin + self.val_dim <= total_val_dim`,
+    ///   and `out`'s vector width divides `N::value()`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Writes each row's merged normalized slice into `out` and, when `write_logsumexp` holds
+    ///   and `logsumexp` is `Some`, its row logsumexp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_slot_slice_rows<EA: Float, E: Float, N: Size>(
+        &self,
+        slot_out: &mut [Vector<EA, N>],
+        slot_max: &mut [EA],
+        slot_sum: &mut [EA],
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+        first_row: usize,
+        rows: usize,
+        holders: usize,
+        dv_origin: usize,
+        #[comptime] total_val_dim: usize,
+        write_logsumexp: bool,
+    ) {
+        microkernel::plane_merge_slot_slice_rows_microkernel::<EA, E, N>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            logsumexp,
+            first_row,
+            rows,
+            holders,
+            dv_origin,
+            total_val_dim,
+            write_logsumexp,
             comptime!(PlaneSplitKeysMergeMicrokernel {
                 units: self.units,
                 val_dim: self.val_dim,

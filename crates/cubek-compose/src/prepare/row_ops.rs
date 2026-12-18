@@ -220,10 +220,7 @@ impl RmsNormSpecs {
     /// contiguous per-owner run length `run`.
     pub fn cube_staging(&self, rows: usize, run: usize) -> CubeStaging {
         let size = self.element.size();
-        let stream = |elements: usize| GlobalStream {
-            bytes: (elements * size) as u64,
-            run_bytes: run * size,
-        };
+        let stream = |elements: usize| GlobalStream::new((elements * size) as u64, run * size);
         single_stage_cube_staging(
             (4 * rows * self.dim_count) as f64,
             vec![stream(rows * self.dim_count), stream(self.dim_count)],
@@ -339,10 +336,7 @@ impl SwigluSpecs {
         let rows = cube_box.extent(SWIGLU_R);
         let run = cube_box.cells() / rows / 2;
         let size = self.element.size();
-        let stream = || GlobalStream {
-            bytes: (rows * run * size) as u64,
-            run_bytes: run * size,
-        };
+        let stream = || GlobalStream::new((rows * run * size) as u64, run * size);
         single_stage_cube_staging(
             (5 * rows * run) as f64,
             vec![stream(), stream()],

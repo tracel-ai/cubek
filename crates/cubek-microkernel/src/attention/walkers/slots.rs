@@ -2,7 +2,7 @@ use crate::attention::cube::CubePlaneLayout;
 use crate::attention::walkers::{
     FragmentPartialScratch, PlaneFragmentAttention, PlaneShuffleAttention,
 };
-use crate::attention::{B, G, KV, Q, S};
+use crate::attention::{B, DV, G, KV, Q, S};
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use cubecl::tile::{Region, StageStorage, Tile, Walk};
@@ -10,7 +10,9 @@ use cubecl::{self as cubecl, cube, prelude::*};
 
 /// Every fragment plane of a cube laid out as `layout` leaving its queries' partial in the cube's
 /// slot, `cube_slot` of `splits`, draining in turns through one cube-owned single-plane scratch so
-/// shared memory stays independent of the cube's head and query plane counts.
+/// shared memory stays independent of the cube's head, query, and value plane counts. When
+/// `layout.planes_along_values > 1`, each value plane drains its disjoint `DV` slice and only the
+/// `DV`-origin-zero plane writes `slot_max` and `slot_sum`.
 ///
 /// # Assumptions
 ///
@@ -18,14 +20,15 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// - `run`'s immediate child level is
 ///   [`ComputeScope::Plane`](cubecl::tile::space::ComputeScope::Plane).
 /// - All units in the cube execute uniformly.
-/// - `cube_slot < splits`, and `slot_out`, `slot_max`, and `slot_sum` are sized for
-///   `[B, KV, G, Q, splits, DV]` and `[B, KV, G, Q, splits]`.
+/// - `cube_slot < splits`, `slot_out` is vectorized at `N` dividing each plane's `DV` slice, and
+///   `slot_out`, `slot_max`, and `slot_sum` are sized for `[B, KV, G, Q, splits, DV]` and
+///   `[B, KV, G, Q, splits]`.
 #[cube]
-pub fn store_fragment_plane_partials<EA: Float, EV: Float>(
+pub fn store_fragment_plane_partials<EA: Float, EV: Float, N: Size>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
     run: &Walk,
     cube_slot: usize,
-    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     #[comptime] layout: CubePlaneLayout,
@@ -40,19 +43,19 @@ pub fn store_fragment_plane_partials<EA: Float, EV: Float>(
     let first = run.region(0);
     let slot_box = plane_slot_box::<EA>(slot_max, &first, queries * layout.planes_along_queries);
 
-    let row_groups = layout.row_groups();
+    let turns = layout.planes();
     let out_scratch = planes.sum_at(&first.walk().region(0)).smem_box();
     let max_scratch = Tile::scratch::<EA>(run, comptime!(vec![G, Q]), StageStorage::STRIDED);
     let sum_scratch = Tile::scratch::<EA>(run, comptime!(vec![G, Q]), StageStorage::STRIDED);
 
-    for turn in 0..row_groups {
+    for turn in 0..turns {
         for plane in run.planes() {
             let scratch = FragmentPartialScratch {
                 out: out_scratch.clone(),
                 max: max_scratch.at(&plane),
                 sum: sum_scratch.at(&plane),
             };
-            store_fragment_plane_turn::<EA, EV>(
+            store_fragment_plane_turn::<EA, EV, N>(
                 planes, &plane, &scratch, slot_out, slot_max, slot_sum, cube_slot, turn, layout,
                 queries, splits,
             );
@@ -165,21 +168,53 @@ pub fn row_group(plane: &Region, #[comptime] layout: CubePlaneLayout) -> usize {
     plane.coord(G) * layout.planes_along_queries + plane.coord(Q)
 }
 
-/// Drain `plane`'s partial through `scratch` when `plane`'s row group matches `turn`.
+/// Returns `(dv_origin, is_first)` for `plane`: its `DV` origin and whether it owns the first
+/// `DV` slice (and therefore writes per-row softmax state or `logsumexp`), or `(0, true)` when
+/// values are not split across planes.
+#[cube]
+pub fn plane_dv_origin_and_is_first(
+    plane: &Region,
+    #[comptime] planes_along_values: usize,
+) -> (usize, bool) {
+    if planes_along_values > 1 {
+        plane_dv_split_origin_and_is_first(plane)
+    } else {
+        (0usize.runtime(), true.runtime())
+    }
+}
+
+#[cube]
+fn plane_dv_split_origin_and_is_first(plane: &Region) -> (usize, bool) {
+    let origin = plane.origin(DV);
+    (origin, origin == 0usize)
+}
+
+/// Unique partial-drain turn index for `plane` within a cube laid out as `layout`
+/// (`layout.planes_along_keys == 1`).
+#[cube]
+fn fragment_plane_turn(plane: &Region, #[comptime] layout: CubePlaneLayout) -> usize {
+    if layout.planes_along_values > 1 {
+        row_group(plane, layout) * layout.planes_along_values + plane.coord(DV)
+    } else {
+        row_group(plane, layout)
+    }
+}
+
+/// Drain `plane`'s partial through `scratch` when `plane`'s turn matches `turn`.
 ///
 /// # Assumptions
 ///
 /// - `plane` is a plane region of the walk `planes` was opened over.
-/// - The single plane whose row group equals `turn` has exclusive access to `scratch` during this
+/// - The single plane whose turn equals `turn` has exclusive access to `scratch` during this
 ///   call, and all units of `plane` execute uniformly.
 /// - `cube_slot < splits`, and `slot_out`, `slot_max`, and `slot_sum` are sized for
 ///   `[B, KV, G, Q, splits, DV]` and `[B, KV, G, Q, splits]`.
 #[cube]
-fn store_fragment_plane_turn<EA: Float, EV: Float>(
+fn store_fragment_plane_turn<EA: Float, EV: Float, N: Size>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
     plane: &Region,
     scratch: &FragmentPartialScratch,
-    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     cube_slot: usize,
@@ -188,10 +223,11 @@ fn store_fragment_plane_turn<EA: Float, EV: Float>(
     #[comptime] queries: usize,
     #[comptime] splits: usize,
 ) {
-    let group = row_group(plane, layout);
-    if group == turn {
-        drain_fragment_plane_partial::<EA, EV>(
-            planes, plane, scratch, slot_out, slot_max, slot_sum, cube_slot, queries, splits,
+    let own_turn = fragment_plane_turn(plane, layout);
+    if own_turn == turn {
+        drain_fragment_plane_partial::<EA, EV, N>(
+            planes, plane, scratch, slot_out, slot_max, slot_sum, cube_slot, layout, queries,
+            splits,
         );
     }
 }
@@ -204,20 +240,24 @@ fn store_fragment_plane_turn<EA: Float, EV: Float>(
 ///   `cube_slot < splits` with slot tensors sized for `[B, KV, G, Q, splits, DV]` and
 ///   `[B, KV, G, Q, splits]`.
 #[cube]
-fn drain_fragment_plane_partial<EA: Float, EV: Float>(
+fn drain_fragment_plane_partial<EA: Float, EV: Float, N: Size>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
     plane: &Region,
     scratch: &FragmentPartialScratch,
-    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     cube_slot: usize,
+    #[comptime] layout: CubePlaneLayout,
     #[comptime] queries: usize,
     #[comptime] splits: usize,
 ) {
     let plane_box = plane_slot_box::<EA>(slot_max, plane, queries);
+    let plane_value = comptime!(scratch.out.space().extent(DV));
+    let total_value = plane_value * layout.planes_along_values;
+    let (dv_origin, write_state) = plane_dv_origin_and_is_first(plane, layout.planes_along_values);
 
-    planes.store_partial(
+    planes.store_partial::<N>(
         plane,
         scratch,
         slot_out,
@@ -226,18 +266,21 @@ fn drain_fragment_plane_partial<EA: Float, EV: Float>(
         plane_box.first_row * splits + cube_slot,
         splits,
         plane_box.seq_q,
+        dv_origin,
+        write_state,
+        total_value,
     );
 }
 
-/// Synchronize the cube between partial-drain turns when `layout` has more than one row group
-/// sharing the single-plane scratch window.
+/// Synchronize the cube between partial-drain turns when `layout` has more than one plane sharing
+/// the single-plane scratch window.
 ///
 /// # Assumptions
 ///
 /// - Called uniformly by every unit in the cube outside any plane loop.
 #[cube]
 fn sync_partial_window(#[comptime] layout: CubePlaneLayout) {
-    if layout.row_groups() > 1 {
+    if layout.planes() > 1 {
         sync_cube();
     }
 }

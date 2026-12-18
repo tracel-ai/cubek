@@ -5,6 +5,7 @@ use cubek_test_utils::CatalogEntry;
 pub enum Precision {
     F32,
     F16,
+    Bf16,
 }
 
 pub struct GemmProblem {
@@ -297,6 +298,11 @@ const PRECISIONS: &[PrecisionSpec] = &[
         suffix: "f16",
         label: "f16",
         precision: Precision::F16,
+    },
+    PrecisionSpec {
+        suffix: "bf16",
+        label: "bf16",
+        precision: Precision::Bf16,
     },
 ];
 

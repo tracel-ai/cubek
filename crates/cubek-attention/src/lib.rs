@@ -29,6 +29,8 @@
 //! }
 //! ```
 
+#[cfg(feature = "benchmarks")]
+pub mod eval;
 #[cfg(feature = "tiled")]
 mod kernels;
 #[cfg(feature = "tiled")]

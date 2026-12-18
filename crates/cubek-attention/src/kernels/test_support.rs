@@ -80,20 +80,23 @@ pub fn manual_mma(element: ElemType, k: u32) -> MmaConfig {
 }
 
 /// An RTX PRO 6000 offering the manual `mma`'s 16-bit forms and its `e4m3` one, which serves the
-/// score and the value alike.
+/// score and the value alike, with CUDA's unbounded vector size (`load_width = 128` caps each
+/// element to its 128-bit load ceiling).
 pub fn offering_fp8() -> Hardware {
     let (f16, e4m3) = (
         ElemType::Float(FloatKind::F16),
         ElemType::Float(FloatKind::E4M3),
     );
-    storing_fp8(devices::offering_mma(
+    let mut hw = storing_fp8(devices::offering_mma(
         devices::rtx_pro_6000(),
         [
             manual_mma(f16, 8),
             manual_mma(f16, 16),
             manual_mma(e4m3, 32),
         ],
-    ))
+    ));
+    devices::topology(&mut hw).max_vector_size = usize::MAX;
+    hw
 }
 
 /// `hw` lacking every feature an attention routine reads: no planes, no stores reaching other
@@ -102,6 +105,7 @@ pub fn featureless(hw: Hardware) -> Hardware {
     let hw = devices::lacking_every_feature(hw);
     let mut hw = devices::offering_mma(devices::offering_cmma(hw, []), []);
     devices::features(&mut hw).copy_async = false;
+    devices::features(&mut hw).matmul.ldmatrix_forms.clear();
     hw
 }
 

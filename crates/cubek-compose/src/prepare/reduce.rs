@@ -1007,23 +1007,23 @@ fn whole_row_staging(
     let input_size = specs.input_elem.size();
     let out_size = specs.out_elem.size();
     let out_run = run_elements.min(out_cells).max(1);
-    let mut writes = vec![GlobalStream {
-        bytes: (out_cells * out_size) as u64,
-        run_bytes: out_run * out_size,
-    }];
+    let mut writes = vec![GlobalStream::new(
+        (out_cells * out_size) as u64,
+        out_run * out_size,
+    )];
     if let Some(indices_elem) = specs.indices_elem {
         let idx_size = indices_elem.size();
-        writes.push(GlobalStream {
-            bytes: (out_cells * idx_size) as u64,
-            run_bytes: out_run * idx_size,
-        });
+        writes.push(GlobalStream::new(
+            (out_cells * idx_size) as u64,
+            out_run * idx_size,
+        ));
     }
     reduce_staging(
         input_elems as f64,
-        vec![GlobalStream {
-            bytes: (input_elems * input_size) as u64,
-            run_bytes: run_elements.max(1) * input_size,
-        }],
+        vec![GlobalStream::new(
+            (input_elems * input_size) as u64,
+            run_elements.max(1) * input_size,
+        )],
         writes,
         shared_bytes,
         0,
@@ -1036,10 +1036,10 @@ fn zero_staging(specs: &ZeroSpecs, cube_rows: usize, lane_count: usize) -> CubeS
     reduce_staging(
         0.0,
         Vec::new(),
-        vec![GlobalStream {
-            bytes: (out_cells * out_size) as u64,
-            run_bytes: lane_count.max(1) * out_size,
-        }],
+        vec![GlobalStream::new(
+            (out_cells * out_size) as u64,
+            lane_count.max(1) * out_size,
+        )],
         0,
         0,
     )
@@ -1061,38 +1061,38 @@ fn last_arrival_staging(
     let partial_elems = box_rows * specs.written_per_row_count * row_lanes;
     let acc_size = specs.accum_elem.size();
     let mut reads = vec![
-        GlobalStream {
-            bytes: (input_elems * specs.input_elem.size()) as u64,
-            run_bytes: run_elements.max(1) * specs.input_elem.size(),
-        },
-        GlobalStream {
-            bytes: (partial_elems * acc_size) as u64,
-            run_bytes: lane_count.max(1) * acc_size,
-        },
+        GlobalStream::new(
+            (input_elems * specs.input_elem.size()) as u64,
+            run_elements.max(1) * specs.input_elem.size(),
+        ),
+        GlobalStream::new(
+            (partial_elems * acc_size) as u64,
+            lane_count.max(1) * acc_size,
+        ),
     ];
-    let mut writes = vec![GlobalStream {
-        bytes: (partial_elems * acc_size) as u64,
-        run_bytes: lane_count.max(1) * acc_size,
-    }];
+    let mut writes = vec![GlobalStream::new(
+        (partial_elems * acc_size) as u64,
+        lane_count.max(1) * acc_size,
+    )];
     if specs.operation.carrier().carries_indices() {
-        let idx_stream = GlobalStream {
-            bytes: (partial_elems * size_of::<u32>()) as u64,
-            run_bytes: lane_count.max(1) * size_of::<u32>(),
-        };
+        let idx_stream = GlobalStream::new(
+            (partial_elems * size_of::<u32>()) as u64,
+            lane_count.max(1) * size_of::<u32>(),
+        );
         reads.push(idx_stream);
         writes.push(idx_stream);
     }
     let out_cells = box_rows * specs.written_per_row_count;
-    writes.push(GlobalStream {
-        bytes: ((out_cells * specs.out_elem.size()) / part_count).max(1) as u64,
-        run_bytes: lane_count.max(1) * specs.out_elem.size(),
-    });
+    writes.push(GlobalStream::new(
+        ((out_cells * specs.out_elem.size()) / part_count).max(1) as u64,
+        lane_count.max(1) * specs.out_elem.size(),
+    ));
     if let Some(indices_elem) = specs.indices_elem {
         let idx_size = indices_elem.size();
-        writes.push(GlobalStream {
-            bytes: ((out_cells * idx_size) / part_count).max(1) as u64,
-            run_bytes: lane_count.max(1) * idx_size,
-        });
+        writes.push(GlobalStream::new(
+            ((out_cells * idx_size) / part_count).max(1) as u64,
+            lane_count.max(1) * idx_size,
+        ));
     }
     reduce_staging(
         (input_elems + partial_elems) as f64,
@@ -1117,14 +1117,14 @@ fn atomic_staging(
     let out_cells = box_rows * specs.written_per_row_count;
     reduce_staging(
         input_elems as f64,
-        vec![GlobalStream {
-            bytes: (input_elems * specs.input_elem.size()) as u64,
-            run_bytes: run_elements.max(1) * specs.input_elem.size(),
-        }],
-        vec![GlobalStream {
-            bytes: (out_cells * specs.out_elem.size()) as u64,
-            run_bytes: lane_count.max(1) * specs.out_elem.size(),
-        }],
+        vec![GlobalStream::new(
+            (input_elems * specs.input_elem.size()) as u64,
+            run_elements.max(1) * specs.input_elem.size(),
+        )],
+        vec![GlobalStream::new(
+            (out_cells * specs.out_elem.size()) as u64,
+            lane_count.max(1) * specs.out_elem.size(),
+        )],
         shared_bytes,
         out_cells as u64,
     )
