@@ -312,7 +312,10 @@ pub fn outer_scales(
 /// table of row runs has nothing of it to move.
 fn spanned(tensor: &StoredTensor, words_dimensions: &[Dimension]) -> Vec<Dimension> {
     let rows_along = view::rows_dimension(tensor);
-    let rows = (!view::rows_grouped(tensor, rows_along)).then(|| blocked(rows_along).1);
+    let grouped = tensor
+        .operand()
+        .grouping(rows_along, tensor.matrix_extent(rows_along));
+    let rows = grouped.is_none().then(|| blocked(rows_along).1);
     words_dimensions
         .iter()
         .copied()

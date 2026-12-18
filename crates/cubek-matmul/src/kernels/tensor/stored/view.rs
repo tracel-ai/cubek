@@ -321,19 +321,14 @@ pub fn stored_rows(tensor: &StoredTensor) -> usize {
         })
 }
 
-/// Whether a scale of `tensor` groups its rows.
-pub fn rows_grouped(tensor: &StoredTensor, rows_along: Dimension) -> bool {
-    tensor
-        .operand()
-        .grouping(rows_along, tensor.matrix_extent(rows_along))
-        .is_some()
-}
-
 /// Rows no scale groups are one axis alone, which a table of row runs can place a window along.
 pub fn rows_dim(tensor: &StoredTensor, rows_along: Dimension) -> PhysicalAxisMap {
-    let rows = match rows_grouped(tensor, rows_along) {
-        true => dim(tensor, rows_along),
-        false => PhysicalAxisMap::of(blocked(rows_along).1),
+    let grouped = tensor
+        .operand()
+        .grouping(rows_along, tensor.matrix_extent(rows_along));
+    let rows = match grouped {
+        Some(_) => dim(tensor, rows_along),
+        None => PhysicalAxisMap::of(blocked(rows_along).1),
     };
     match packed_ref(tensor).window {
         Some(_) => rows.shifted(Offset::Dynamic),
