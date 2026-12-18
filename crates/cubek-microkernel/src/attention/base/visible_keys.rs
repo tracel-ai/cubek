@@ -271,6 +271,11 @@ impl VisibleKeys {
         self.seq_q
     }
 
+    /// First row of the owner's sequence when queries lie end to end; zero for dense queries.
+    pub fn first_query(&self) -> u32 {
+        self.first_query
+    }
+
     /// What the queries of `owner`'s sequence and key head see: its sequence's attended length
     /// ([`attended_length`](VisibleKeys::attended_length)); `queries` of them, or, where every
     /// sequence's queries lie end to end, the count of its run of `query_ends`, their cumulative

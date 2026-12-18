@@ -27,10 +27,10 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 /// sum their slice in registers, or, against a packed rhs, the tensor-core plane fragment, which
 /// contracts fragments over windows of `K`, decoding the rhs as each fragment loads.
 ///
-/// It sums a float rhs in cols only: a float row rhs's step lies along `N`, so each of a
-/// unit's cells is a vector of the rhs, and the shared accumulator the planes add their partial
-/// sums into takes one element a cell, which the tile DSL does not drain a wider vector into. A
-/// plane shuffle reads a float row rhs whole.
+/// Against a float col rhs, each unit's cell is a scalar sum reduced down `K` and its planes meet
+/// atomically where the device adds the sum's element atomically in shared memory, or in slots
+/// otherwise. Against a float row rhs, a unit's step lies along `N` in vectors, so its planes
+/// always meet in slots ([`CubeMeet::InSlots`]) and drain the output in vectors along `N`.
 ///
 /// Against a packed rhs its planes split `K`'s scale blocks, each taking whole turns of its
 /// plane's units, or whole windows of its fragments, so no two planes share a block's scale. A
@@ -268,6 +268,7 @@ impl CubeShuffleMatmulMicrokernelSettings {
         use PlaneShuffleMatmulMicrokernelSettings as Plane;
         vec![
             Self::DEFAULT,
+            Self::new(Shuffle(Plane::ONE_READ), 8),
             Self::new(Shuffle(Plane::TWO_READS), 2),
             Self::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 4),
             Self::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 8),
@@ -320,15 +321,13 @@ impl core::fmt::Display for CubeShufflePlaneSettings {
 }
 
 impl CubeShuffleMatmulMicrokernel {
-    /// What a row rhs is declined with: its step lies along `N`, so each of a unit's cells is
-    /// a vector of the rhs, and the shared accumulator the planes add their partial sums into
-    /// takes one element a cell, which the tile DSL does not drain a wider vector into.
-    pub const ROW_RHS_UNSUPPORTED: Decline = Decline::Unserved {
-        why: "the cube shuffle sums a float rhs in cols only: a row rhs's vectors along `N` do not drain into the shared accumulator's one-element cells",
-    };
-
     /// This microkernel with its planes meeting as `meet` says: a routine whose cubes reuse their
     /// accumulator box after box meets in slots, which open afresh each box.
+    ///
+    /// # Assumptions
+    ///
+    /// [`CubeMeet::Atomic`] requires a non-row-major float rhs (or a packed rhs) and hardware
+    /// shared-memory atomic add support for the accumulator element.
     pub fn with_meet(self, meet: CubeMeet) -> Self {
         Self { meet, ..self }
     }
@@ -425,15 +424,17 @@ impl CubeShuffleMatmulMicrokernel {
         settings: &PlaneShuffleMatmulMicrokernelSettings,
         target: usize,
     ) -> impl Iterator<Item = Self> {
-        let col_weight = item.layouts.rhs == MatmulLayout::Col;
-        let meet = CubeMeet::of(hw, item.sum);
+        let meet = match (item.blocks, item.layouts.rhs) {
+            (None, MatmulLayout::Row) => CubeMeet::InSlots,
+            _ => CubeMeet::of(hw, item.sum),
+        };
         let rhs_load = CubeShuffleRhsLoad::of(settings);
         let planes = PlaneShuffleMatmulMicrokernel::admits(item)
             .is_ok()
             .then(|| PlaneShuffleMatmulMicrokernel::candidates(hw, item, settings));
         flatten_optional(planes).filter_map(move |plane| {
             let planes = match plane.blocks() {
-                None => col_weight.then_some(target)?,
+                None => target,
                 Some(_) => target.min(plane.turns()?),
             };
             NonZeroUsize::new(planes)
@@ -492,7 +493,7 @@ impl CubeShufflePlaneDispatch {
     /// Columns one plane covers.
     fn columns(&self) -> usize {
         match self {
-            CubeShufflePlaneDispatch::Shuffle(plane) => plane.columns(),
+            CubeShufflePlaneDispatch::Shuffle(plane) => plane.columns() * plane.groups_along_n(),
             CubeShufflePlaneDispatch::Fragment(plane) => plane.tile_extent(plane.dimensions().n),
         }
     }
@@ -611,9 +612,9 @@ fn shuffle_statement(plane: &PlaneShuffleMatmulMicrokernel, tiling: Levels) -> M
 }
 
 /// What a cube of software planes asks of the operands' widths: each input's step as the plane
-/// reads it, a col rhs's merged with the lhs's a vector of each at a time, and the output one
-/// element at a time, copied out of the accumulator's atomics. Nothing against a packed rhs,
-/// whose packing sets every width.
+/// reads it; a col rhs's paired with the lhs's a vector of each at a time and the output written
+/// one element at a time; a row rhs's paired with the output's a vector along `N` at a time.
+/// Nothing against a packed rhs, whose packing sets every width.
 fn shuffle_vectors(
     plane: &PlaneShuffleMatmulMicrokernel,
 ) -> impl Iterator<Item = VectorRequirement<MatmulOperand>> {
@@ -622,19 +623,27 @@ fn shuffle_vectors(
         operand,
         elements: plane.leaf_extent(orders.innermost(operand)),
     });
-    let merged = [
-        VectorRequirement::Together {
-            operand: MatmulOperand::Rhs,
-            with: MatmulOperand::Lhs,
+    let is_col = orders.rhs == BindingOrder::InBufferOrder;
+    let rhs_partner = VectorRequirement::Together {
+        operand: MatmulOperand::Rhs,
+        with: match is_col {
+            true => MatmulOperand::Lhs,
+            false => MatmulOperand::Out,
         },
-        VectorRequirement::Elementwise {
+    };
+    let out = match is_col {
+        true => VectorRequirement::Elementwise {
             operand: MatmulOperand::Out,
         },
-    ];
+        false => VectorRequirement::Access {
+            operand: MatmulOperand::Out,
+            elements: plane.leaf_extent(orders.innermost(MatmulOperand::Out)),
+        },
+    };
     let float = plane
         .blocks()
         .is_none()
-        .then_some(steps.into_iter().chain(merged));
+        .then_some(steps.into_iter().chain([rhs_partner, out]));
     float.into_iter().flatten()
 }
 
@@ -645,8 +654,8 @@ fn flatten_optional<I: Iterator>(mut iter: Option<I>) -> impl Iterator<Item = I:
 }
 
 /// Whether a cube shuffle admits `item` ([`Microkernel::admits`]): of a float rhs on matmul's own
-/// dimensions and in cols, or of a packed rhs on its block-split space, either way its words lie,
-/// which one of its planes admits.
+/// dimensions, in cols or in rows, or of a packed rhs on its block-split space, either way its
+/// words lie, which one of its planes admits.
 fn admits_item(item: &MatmulWorkItem) -> Result<(), Decline> {
     let None = item.blocks else {
         return PlaneFragmentMatmulMicrokernel::admits(item)
@@ -654,10 +663,7 @@ fn admits_item(item: &MatmulWorkItem) -> Result<(), Decline> {
     };
     MatmulCubeSpace::admits(item)?;
     PlaneShuffleMatmulMicrokernel::admits(item)?;
-    match item.layouts.rhs {
-        MatmulLayout::Row => Err(CubeShuffleMatmulMicrokernel::ROW_RHS_UNSUPPORTED),
-        MatmulLayout::Col | MatmulLayout::Strided => Ok(()),
-    }
+    Ok(())
 }
 
 impl core::fmt::Display for CubeShufflePlaneDispatch {
@@ -687,9 +693,9 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
         Self::Settings::listed()
     }
 
-    /// Its planes' items: of a float rhs on matmul's own dimensions and in cols
-    /// ([`ROW_RHS_UNSUPPORTED`](Self::ROW_RHS_UNSUPPORTED)), or of a packed rhs on its
-    /// block-split space, either way its words lie, which one of its planes admits.
+    /// Its planes' items: of a float rhs on matmul's own dimensions, in cols or in rows, or of a
+    /// packed rhs on its block-split space, either way its words lie, which one of its planes
+    /// admits.
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
         admits_item(item)
     }
@@ -718,9 +724,9 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
         flatten_optional(shuffle).chain(flatten_optional(fragment))
     }
 
-    /// Its planes read as the plane microkernel's: a col rhs's step down `K`, merged with the
-    /// lhs's a vector of each at a time. The cube copies the output out of the accumulator's
-    /// atomics one element at a time.
+    /// Its planes read as the plane microkernel's: a col rhs's step down `K` paired with the
+    /// lhs's a vector of each at a time and the output written one element at a time; a row rhs's
+    /// step along `N` paired with the output's a vector of each at a time.
     ///
     /// Nothing against a packed rhs under software planes: every width follows from its
     /// packing. A tensor-core plane states its own.

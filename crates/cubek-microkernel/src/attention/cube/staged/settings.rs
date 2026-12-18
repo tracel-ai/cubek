@@ -424,12 +424,12 @@ impl CubeStagedAttentionMicrokernelSettings {
                 ..fragments(1, seq_kv)
             },
         );
-        // Compact query-in-registers boxes (4 to 8 planes per cube) for tight shared-memory
+        // Compact query-in-registers boxes (4 to 16 planes per cube) for tight shared-memory
         // budgets at large head dims (e.g. `head_dim = 256` within `32 KiB`): holding Q in
         // registers eliminates Q staging so K/V stages hold 4 fragments along keys (`32` keys per
         // step on `8 × 8 × 8` units) in a single strided stage (`32 KiB`).
         let compact_held_query =
-            [(4, 2), (2, 4), (4, 1), (2, 2)].map(|(heads, planes_along_queries)| Self {
+            [(4, 2), (2, 4), (4, 4), (4, 1), (2, 2)].map(|(heads, planes_along_queries)| Self {
                 heads: count(heads),
                 planes_along_queries: count(planes_along_queries),
                 pipelining: Pipelining::SINGLE,

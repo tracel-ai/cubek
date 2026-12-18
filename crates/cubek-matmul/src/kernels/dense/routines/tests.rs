@@ -326,6 +326,51 @@ mod cube_staged {
             "no swizzled setting widened past a swizzle chunk"
         );
     }
+
+    /// On Apple Silicon (`8x8x8` MMA) with MXFP4 (`block = 32`, `8` values/word), a decoded stage
+    /// widens its global packed `rhs` load up to a full 32-weight (`4 x u32`) scale block whenever
+    /// the stage has enough loads to keep every filling unit busy, hoisting the block-scale load
+    /// and decode across all four `bf16` stage lines.
+    #[test]
+    fn an_mxfp4_rhs_decoding_into_a_stage_widens_to_a_full_block_when_stage_feeds_every_unit() {
+        let hw = devices::offering_cmma(
+            devices::m2_pro(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 8,
+                n: 8,
+                k: 8,
+            }],
+        );
+        let (_, mxfp4) = problems(512)
+            .into_iter()
+            .find(|(name, _)| *name == "mxfp4")
+            .expect("the problems hold mxfp4");
+        let mut saw_full_block = false;
+        for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
+            let Ok((blueprint, _)) = CubeStagedMatmulRoutine::prepare(&hw, &mxfp4, &settings)
+            else {
+                continue;
+            };
+            if blueprint.microkernel.statement().decoded_stage.is_none() {
+                continue;
+            }
+            let rhs = blueprint.widths.rhs;
+            assert!(
+                rhs.is_multiple_of(8) && 32usize.is_multiple_of(rhs),
+                "{settings}: rhs={rhs}"
+            );
+            if rhs == 32 {
+                saw_full_block = true;
+            }
+        }
+        assert!(
+            saw_full_block,
+            "expected at least one MXFP4 stage to bind a full 32-weight block load on M2 Pro"
+        );
+    }
 }
 
 mod packed_lhs {

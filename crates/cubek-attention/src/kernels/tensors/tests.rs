@@ -1019,3 +1019,71 @@ fn with_pages_replaces_page_table_and_preserves_attachments() {
         .collect();
     assert_eq!(values, [5.0; 4]);
 }
+
+/// An end-to-end attention of two sequences (total 3 queries, longest 2) over four keys of two
+/// heads, of head dim eight.
+fn packed_query_attention(client: &Client) -> AttentionTensors {
+    let f32 = f32::elem_type_native();
+    let queries = AttentionQueries::Packed {
+        query: zeros(&[3, 4, 8], f32),
+        ends: PlainTensor::from_u32s(client, &[2], &[1, 3]),
+        longest: 2,
+        lengths: PlainTensor::from_u32s(client, &[2], &[4, 4]),
+    };
+    let kv = KvSource::new(AttentionCache::float(
+        zeros(&[2, 2, 4, 8], f32),
+        zeros(&[2, 2, 4, 8], f32),
+    ));
+    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    AttentionTensors::attention(client, queries, kv, scoring, zeros(&[3, 4, 8], f32))
+        .expect("packed-query attention is admitted")
+}
+
+#[test]
+fn with_query_ends_declines_dense_queries() {
+    let tensors = attend(&QUERY, &VALUE, one_length()).expect("an attention");
+    let ends = zeros(&[1], u32::elem_type_native());
+
+    assert_eq!(
+        tensors.with_query_ends(ends).err(),
+        Some(ATTENTION_QUERIES_UNREAD)
+    );
+}
+
+#[test]
+fn with_query_ends_declines_non_u32_ends() {
+    let client: Client = cubecl::test_device().client();
+    let tensors = packed_query_attention(&client);
+    let ends = zeros(&[2], f32::elem_type_native());
+
+    assert_eq!(
+        tensors.with_query_ends(ends).err(),
+        Some(ATTENTION_QUERIES_UNREAD)
+    );
+}
+
+#[test]
+fn with_query_ends_declines_wrong_rank_or_shape() {
+    let client: Client = cubecl::test_device().client();
+    let u32 = u32::elem_type_native();
+    for bad in [zeros(&[1], u32), zeros(&[3], u32), zeros(&[2, 1], u32)] {
+        let tensors = packed_query_attention(&client);
+        assert_eq!(
+            tensors.with_query_ends(bad).err(),
+            Some(ATTENTION_QUERIES_UNREAD)
+        );
+    }
+}
+
+#[test]
+fn with_query_ends_replaces_ends_and_preserves_problem() {
+    let client: Client = cubecl::test_device().client();
+    let tensors = packed_query_attention(&client);
+    let expected_problem = tensors.problem().clone();
+    let replacement = PlainTensor::from_u32s(&client, &[2], &[2, 3]);
+
+    let updated = tensors
+        .with_query_ends(replacement)
+        .expect("replacement query ends are admitted");
+    assert_eq!(updated.problem(), &expected_problem);
+}

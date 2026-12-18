@@ -352,7 +352,8 @@ impl PlaneShuffleMatmulRoutine {
         let boxes = (problem.n as u64).div_ceil(box_columns.max(1));
         let walks = grid.cubes().map_or(1, |cubes| boxes.div_ceil(cubes.max(1)));
         let columns = box_columns * walks;
-        let groups = columns / microkernel.columns() as u64;
+        let plane_columns = (microkernel.columns() * microkernel.groups_along_n()) as u64;
+        let groups = columns / plane_columns;
         let size = |operand: MatmulOperand| item.elements.get(operand).size() as u64;
         let lhs_row_bytes = problem.inputs.lhs.bytes(k as usize) as u64;
         let rhs = packing.bytes(k as usize * columns as usize) as u64;

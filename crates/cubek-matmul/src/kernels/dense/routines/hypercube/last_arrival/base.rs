@@ -201,6 +201,41 @@ impl HypercubeLastArrivalMatmulRoutine {
             })
             .collect()
     }
+    /// Few-row split-K settings against a packed input on `hw`: each non-K-split compact box from
+    /// [`CubeStagedMatmulRoutine::packed_one_step_settings`] shared across `[2, 4]` cubes per
+    /// worker so narrow projections (`N = 2560`, `K = 9216`) at `M = 8` or `M = 16` saturate every
+    /// compute unit.
+    pub fn packed_one_step_settings(
+        hw: &Hardware,
+    ) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
+        if !Self::runs_on(hw) {
+            return Vec::new();
+        }
+        let supports_multi_stage = CubeStagedMatmulRoutine::supports_multi_stage(hw);
+        let mut cubes = Vec::new();
+        for cube in CubeStagedMatmulRoutine::packed_one_step_settings()
+            .into_iter()
+            .map(|settings| settings.microkernel)
+            .filter(|cube| {
+                cube.planes_along_k == NonZeroUsize::MIN
+                    && (supports_multi_stage || cube.pipelining == Pipelining::SINGLE)
+            })
+        {
+            if !cubes.contains(&cube) {
+                cubes.push(cube);
+            }
+        }
+        cubes
+            .into_iter()
+            .flat_map(|cube| {
+                [2usize, 4].map(|cubes| HypercubeLastArrivalMatmulRoutineSettings {
+                    microkernel: HypercubeStagedMatmulMicrokernelSettings { cube },
+                    cubes_per_worker: NonZeroUsize::new(cubes).expect("a count of cubes"),
+                })
+            })
+            .collect()
+    }
+
     /// Low-M split-K TMA-staged block-scaled settings for `hw`: narrow projections at decode rows
     /// have fewer output boxes than hardware workers, so sharing each box's `K` across a
     /// worker-sized grid fills the device while keeping each stage one tile deep for TMA. None on

@@ -301,6 +301,11 @@ impl MatmulCandidate {
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
         );
+        packed.extend(
+            HypercubeLastArrivalMatmulRoutine::packed_one_step_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
         Self::merge_groups(hw, float, packed)
     }
 

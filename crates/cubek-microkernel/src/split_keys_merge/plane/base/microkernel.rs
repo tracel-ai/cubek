@@ -201,8 +201,8 @@ fn merge_query_row<EA: Float, E: Float, N: Size>(
     lse
 }
 
-/// Element offset of `(slot_box.batch, slot_box.kv, slot_box.head, slot_box.first_query + r)` in
-/// a 4D+ tensor laid out with those leading axes.
+/// Element offset of `(slot_box.batch, slot_box.kv, slot_box.head, slot_box.out_first_query + r)`
+/// in a 4D+ tensor laid out with those leading axes.
 #[cube]
 fn slot_row_offset<T: CubePrimitive>(
     tensor: &mut Tensor<T>,
@@ -212,7 +212,7 @@ fn slot_row_offset<T: CubePrimitive>(
     slot_box.batch * tensor.stride(0)
         + slot_box.kv * tensor.stride(1)
         + slot_box.head * tensor.stride(2)
-        + (slot_box.first_query + r) * tensor.stride(3)
+        + (slot_box.out_first_query + r) * tensor.stride(3)
 }
 
 /// Store `value` at row `r` of `logsumexp` from lane 0.

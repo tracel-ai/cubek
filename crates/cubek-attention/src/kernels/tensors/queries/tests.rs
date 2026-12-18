@@ -123,6 +123,20 @@ fn failures_of(cases: &[Case]) -> Vec<String> {
         queries: QueryOrder::LastFirst,
         ..CubeStagedAttentionRoutineSettings::DEFAULT
     };
+    let hypercube_multi_query = HypercubeLastArrivalShuffleAttentionRoutineSettings {
+        microkernel: cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernelSettings {
+            cube: cubek_microkernel::attention::cube::CubeUnstagedAttentionMicrokernelSettings {
+                plane: cubek_microkernel::attention::plane::PlaneShuffleAttentionMicrokernelSettings {
+                    seq_q: NonZeroUsize::new(4).unwrap(),
+                    units_per_key: NonZeroUsize::new(32).unwrap(),
+                    keys_in_flight: NonZeroUsize::new(2).unwrap(),
+                },
+                planes_along_keys: NonZeroUsize::new(2).unwrap(),
+                ..cubek_microkernel::attention::cube::CubeUnstagedAttentionMicrokernelSettings::DEFAULT
+            },
+        },
+        cubes_along_keys: NonZeroUsize::new(4).unwrap(),
+    };
     let launches = [
         (
             "cube staged",
@@ -135,6 +149,16 @@ fn failures_of(cases: &[Case]) -> Vec<String> {
         (
             "cube shuffle",
             AttentionStrategy::Specific(AttentionKernel::CubeShuffle),
+        ),
+        (
+            "hypercube last arrival shuffle",
+            AttentionStrategy::Specific(AttentionKernel::HypercubeLastArrivalShuffle),
+        ),
+        (
+            "hypercube last arrival shuffle multi-query",
+            AttentionStrategy::Configured(AttentionRoutineSettings::HypercubeLastArrivalShuffle(
+                hypercube_multi_query,
+            )),
         ),
     ];
     cases
