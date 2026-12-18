@@ -42,9 +42,9 @@ const FEWEST_ROW_FRAGMENT_COUNT: usize = 1;
 /// planes; a plane's fragments grown to the register budget down the rows; planes across the
 /// output rows over the instruction of fewest rows; the batch and the output positions flattened
 /// into the rows, on the base's planes, on taller grids of them and in the shortest boxes, the
-/// rows of those boxes' stages in order too).
-/// Interactions between those moves are not listed. The device prunes the list; the problem only
-/// orders it.
+/// rows of those boxes' stages in order too, each flattened setting with and without the ring).
+/// Other interactions between those moves are not listed. The device prunes the list; the problem
+/// only orders it.
 #[derive(Debug)]
 pub struct CubeStagedConvSettingsLister<'a> {
     hw: &'a Hardware,
@@ -135,8 +135,9 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
     /// rows crossed with the ring up to the base's count, the planes cut, a plane grown to the
     /// register budget down the rows with its planes across the columns, the batch and the output
     /// positions flattened on the base's planes, on [`FLATTENED_PLANES`] and with the fewest row
-    /// fragments, the last one with the rows of its stages in order too, and, where `across`, one
-    /// instruction a plane with the planes spent across the output rows.
+    /// fragments, the last one with the rows of its stages in order too, each of these with one
+    /// stage in flight and with two, and, where `across`, one instruction a plane with the planes
+    /// spent across the output rows.
     fn around(
         &self,
         base: CubeStagedConvSettings,
@@ -174,12 +175,16 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
         for planes in [NARROW_PLANES, ONE_PLANE] {
             around.push(with(fragments, planes));
         }
-        for planes in [planes].into_iter().chain(FLATTENED_PLANES) {
-            around.push(with(fragments, planes).flattened());
-        }
         let shortest = with_rows(FEWEST_ROW_FRAGMENT_COUNT).flattened();
-        around.push(shortest);
-        around.push(shortest.rows_in_order());
+        let flattened = [planes]
+            .into_iter()
+            .chain(FLATTENED_PLANES)
+            .map(|planes| with(fragments, planes).flattened())
+            .chain([shortest, shortest.rows_in_order()]);
+        for settings in flattened {
+            around.push(settings);
+            around.push(settings.double_ring());
+        }
         let grown = PlaneFragmentMatmulMicrokernelSettings {
             along_m: count(self.fragments_in_budget(shape)),
             along_n: NonZeroUsize::MIN,
@@ -362,11 +367,18 @@ mod tests {
         assert!(across.contains(&7) && across.contains(&8));
     }
 
+    /// Flattened settings are listed with two stages in flight too.
+    #[test]
+    fn the_flattened_base_is_listed_with_two_stages_in_flight() {
+        let list = list(&nvidia());
+        assert!(list.contains(&list[0].flattened().double_ring()));
+    }
+
     /// Moving one setting at a time off the base keeps the list short.
     #[test]
     fn the_list_stays_short() {
         let len = list(&nvidia()).len();
-        assert!((15..=31).contains(&len), "{len} settings");
+        assert!((15..=46).contains(&len), "{len} settings");
     }
 
     /// Each instruction's base is also listed with the output positions flattened into its rows.

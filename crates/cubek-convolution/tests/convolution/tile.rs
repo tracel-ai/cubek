@@ -11,6 +11,7 @@ use cubek_convolution::components::ConvSetupError;
 use cubek_convolution::eval::benchmarks::settings;
 use cubek_convolution::kernels::tiled::{
     ConvDecline, ConvRoutineKind, CubeStagedConvCandidate, CubeStagedConvSettings,
+    CubeStagedConvTuneKey,
 };
 use cubek_convolution::{ConvolutionArgs, ConvolutionInputs, Strategy, launch_ref};
 use cubek_matmul::definition::{MatmulAvailabilityError, MatmulSetupError};
@@ -276,6 +277,24 @@ mod cube {
         channels_first_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::ChannelsFirst);
         gapped_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::Gapped);
         conv_3d_asymmetric: conv(2, (32, 32), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
+    }
+
+    cases! {
+        forward_flattened_ring, Forward;
+        many_stages: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        weight_grad_flattened_ring, BackwardWeight;
+        many_stages: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        data_grad_flattened_ring, BackwardData;
+        many_stages: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F2X2_P2X2_T16.flattened().double_ring()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
     }
 
     cases! {
@@ -735,4 +754,42 @@ fn an_empty_output_launches_nothing() {
     assert_eq!(launch(&first_served(), &client, operands, VALID), Ok(()));
     let after = HostData::from_tensor_handle(&client, sentinel, HostDataType::F32);
     assert_eq!(after.get_f32(&[0, 0, 0, 0]), UNTOUCHED);
+}
+
+/// A channels-first input and weight are read as widely as dense ones, each copied channels
+/// innermost before any routine sees it.
+#[test]
+fn a_channels_first_operand_is_read_as_wide_as_a_dense_one() {
+    let client = client();
+    let conv = Conv::<2>::of(F32);
+    let width = |storage: Storage| {
+        let tensor = |shape: &[usize]| {
+            let values = vec![0.0; shape.iter().product()];
+            InputBinding::new(conv.store(&client, shape, &values, storage).binding(), F32)
+        };
+        let out = conv.store(
+            &client,
+            &[2, 6, 7, 32],
+            &[0.0; 2 * 6 * 7 * 32],
+            Storage::Dense,
+        );
+        let operands = inputs(
+            Forward,
+            tensor(&[2, 6, 7, 64]),
+            tensor(&[32, 3, 3, 64]),
+            out.binding(),
+        );
+        let tensors = cubek_convolution::kernels::tiled::ConvTensors::of(
+            &client,
+            operands,
+            &SAME.windows(),
+            conv.matmul_elems(),
+        )
+        .expect("a dense forward");
+        let key = CubeStagedConvTuneKey::of(&tensors, &Hardware::from_client(&client));
+        (key.lhs_width_elems, key.rhs_width_elems)
+    };
+    let dense = width(Storage::Dense);
+    assert!(dense.0 > 1 && dense.1 > 1, "{dense:?}");
+    assert_eq!(width(Storage::ChannelsFirst), dense);
 }
