@@ -577,8 +577,11 @@ mod tests {
             product: tensors.problem(),
             spec: MatmulRegionSpec::default(),
         };
-        let (blueprint, grid) = CubeStagedRegionMatmulRoutine::prepare_first_served(&hw, &problem)
-            .expect("RDNA4 prepares paired region");
+        let (blueprint, mut grid) =
+            CubeStagedRegionMatmulRoutine::prepare_first_served(&hw, &problem)
+                .expect("RDNA4 prepares paired region");
+        grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+        grid.shared_memory = 0;
         let (launcher, _) = tensors
             .bind_region(&blueprint, &grid)
             .expect("region binds");
