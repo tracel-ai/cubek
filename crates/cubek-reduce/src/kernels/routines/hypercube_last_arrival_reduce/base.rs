@@ -275,19 +275,19 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
 
         // Amortize the last cube's partial reads and output writes across all `part_count` cubes.
         let mut reads = vec![
-            GlobalStream {
-                bytes: (input_elems * problem.elements.input.size()) as u64,
-                run_bytes: run_elements.max(1) * problem.elements.input.size(),
-            },
-            GlobalStream {
-                bytes: (partial_elems * acc_size) as u64,
-                run_bytes: blueprint.lane_count.max(1) * acc_size,
-            },
+            GlobalStream::new(
+                (input_elems * problem.elements.input.size()) as u64,
+                run_elements.max(1) * problem.elements.input.size(),
+            ),
+            GlobalStream::new(
+                (partial_elems * acc_size) as u64,
+                blueprint.lane_count.max(1) * acc_size,
+            ),
         ];
-        let mut writes = vec![GlobalStream {
-            bytes: (partial_elems * acc_size) as u64,
-            run_bytes: blueprint.lane_count.max(1) * acc_size,
-        }];
+        let mut writes = vec![GlobalStream::new(
+            (partial_elems * acc_size) as u64,
+            blueprint.lane_count.max(1) * acc_size,
+        )];
         push_partial_index_streams(
             problem.operation.carrier().carries_indices(),
             &mut reads,
@@ -296,10 +296,10 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
             blueprint.lane_count,
         );
         let out_cells = box_rows * problem.operation.written_per_row();
-        writes.push(GlobalStream {
-            bytes: ((out_cells * problem.elements.out.size()) / part_count).max(1) as u64,
-            run_bytes: blueprint.lane_count.max(1) * problem.elements.out.size(),
-        });
+        writes.push(GlobalStream::new(
+            ((out_cells * problem.elements.out.size()) / part_count).max(1) as u64,
+            blueprint.lane_count.max(1) * problem.elements.out.size(),
+        ));
         push_output_index_stream(
             problem.indices,
             &mut writes,
@@ -350,10 +350,10 @@ fn push_partial_index_streams(
     if !carries_indices {
         return;
     }
-    let idx_stream = GlobalStream {
-        bytes: (partial_elems * size_of::<u32>()) as u64,
-        run_bytes: lane_count.max(1) * size_of::<u32>(),
-    };
+    let idx_stream = GlobalStream::new(
+        (partial_elems * size_of::<u32>()) as u64,
+        lane_count.max(1) * size_of::<u32>(),
+    );
     reads.push(idx_stream);
     writes.push(idx_stream);
 }
@@ -368,10 +368,10 @@ fn push_output_index_stream(
     let Some(indices) = indices else {
         return;
     };
-    writes.push(GlobalStream {
-        bytes: ((out_cells * indices.element.size()) / part_count).max(1) as u64,
-        run_bytes: lane_count.max(1) * indices.element.size(),
-    });
+    writes.push(GlobalStream::new(
+        ((out_cells * indices.element.size()) / part_count).max(1) as u64,
+        lane_count.max(1) * indices.element.size(),
+    ));
 }
 
 impl ReduceRoutine for HypercubeLastArrivalReduceRoutine {

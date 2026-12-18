@@ -633,9 +633,15 @@ mod hypercube_last_arrival {
                             .work_item();
                     let sum = item.sum.size();
                     let plane = &blueprint.microkernel.cube().plane();
+                    let partials_bytes = HypercubeLastArrivalMatmulRoutine::workspace_bytes(
+                        &hw, &problem, &settings,
+                    )
+                    .expect("prepared setting reports workspace bytes")
+                    .partials_bytes;
                     let carry = GlobalStream {
                         bytes: (blueprint.partitioning.cells() * sum) as u64,
                         run_bytes: plane.tile_extent(item.dimensions.n) * sum,
+                        operand_bytes: Some(partials_bytes),
                     };
                     assert_eq!(
                         staging.reads.last(),

@@ -433,13 +433,29 @@ impl Routine for CubeStagedGatedProductRoutine {
         staging.operations *= roles as f64;
         // The matmul's reads are the lhs's, then the rhs's.
         if let [_, rhs] = staging.reads.as_mut_slice() {
-            rhs.bytes *= roles as u64;
+            scale_stream(rhs, roles as u64);
         }
+        let out_operand_bytes =
+            output_run_bytes(&problem.epilogue.output, problem.product.n, element).map(
+                |row_bytes| {
+                    (problem.product.batches_held.out as u64)
+                        .saturating_mul(problem.product.stated_rows as u64)
+                        .saturating_mul(row_bytes as u64)
+                },
+            );
         staging.writes = vec![GlobalStream {
             bytes: rows * run_bytes as u64,
             run_bytes,
+            operand_bytes: out_operand_bytes,
         }];
     }
+}
+
+fn scale_stream(stream: &mut GlobalStream, factor: u64) {
+    stream.bytes *= factor;
+    stream.operand_bytes = stream
+        .operand_bytes
+        .map(|total| total.saturating_mul(factor));
 }
 
 fn virtual_product_fits_u32(rows: usize, roles: usize, cols: usize) -> bool {
@@ -1030,11 +1046,14 @@ mod tests {
         let run_bytes = columns / 2 + columns / 16;
         let rows = blueprint.product.cube_box_row_count() as u64;
         let staging = estimate.staging.expect("the matmul stages its operands");
+        let total_rows = (problem.product.batches_held.out * problem.product.stated_rows) as u64;
+        let total_row_bytes = (problem.product.n / 2 + problem.product.n / 16) as u64;
         assert_eq!(
             staging.writes,
             vec![GlobalStream {
                 bytes: rows * run_bytes as u64,
                 run_bytes,
+                operand_bytes: Some(total_rows * total_row_bytes),
             }]
         );
     }

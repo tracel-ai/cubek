@@ -1570,15 +1570,32 @@ fn estimate_in_blocks(
         MatmulDim::K => k,
         MatmulDim::M | MatmulDim::N => stage.walk_run(cube, operand, orders),
     };
-    let input = |operand: MatmulOperand, extent: usize| match item.packings().get(operand) {
-        Some(packing) => GlobalStream {
-            bytes: packing.bytes(extent * k) as u64,
-            run_bytes: packing.bytes(run(operand)),
-        },
-        None => GlobalStream {
-            bytes: (extent * k * size(operand)) as u64,
-            run_bytes: run(operand) * size(operand),
-        },
+    let operand_total = |operand: MatmulOperand, elements: usize| match item.packings().get(operand)
+    {
+        Some(packing) => packing.bytes(elements) as u64,
+        None => (elements * size(operand)) as u64,
+    };
+    let totals = item.blocks.map(|blocks| MatmulOperands {
+        lhs: operand_total(MatmulOperand::Lhs, blocks.m * blocks.k),
+        rhs: operand_total(MatmulOperand::Rhs, blocks.k * blocks.n),
+        out: operand_total(MatmulOperand::Out, blocks.m * blocks.n),
+    });
+    let input = |operand: MatmulOperand, extent: usize| {
+        let (bytes, run_bytes) = match item.packings().get(operand) {
+            Some(packing) => (
+                packing.bytes(extent * k) as u64,
+                packing.bytes(run(operand)),
+            ),
+            None => (
+                (extent * k * size(operand)) as u64,
+                run(operand) * size(operand),
+            ),
+        };
+        GlobalStream {
+            bytes,
+            run_bytes,
+            operand_bytes: totals.map(|t| t.get(operand)),
+        }
     };
     estimate.staging = Some(CubeStaging {
         shared_reads: 0,
@@ -1591,6 +1608,7 @@ fn estimate_in_blocks(
         writes: vec![GlobalStream {
             bytes: (rows * columns * size(MatmulOperand::Out)) as u64,
             run_bytes: columns * size(MatmulOperand::Out),
+            operand_bytes: totals.map(|t| t.out),
         }],
         // The stage spans every plane along `K`'s blocks already.
         stages: k.div_ceil(stage_depth) as u64,

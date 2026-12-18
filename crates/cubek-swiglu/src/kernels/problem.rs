@@ -109,10 +109,7 @@ impl SwigluRoutineProblem {
         let rows = cube_box.extent(R);
         let run = cube_box.cells() / rows / 2;
         let size = self.element.size();
-        let stream = || GlobalStream {
-            bytes: (rows * run * size) as u64,
-            run_bytes: run * size,
-        };
+        let stream = || GlobalStream::new((rows * run * size) as u64, run * size);
         CubeStaging {
             shared_reads: 0,
             shared_writes: 0,

@@ -46,10 +46,10 @@ impl AttentionStagingCount {
         let (head, value) = (item.head_dim as u64, item.val_dim as u64);
         let stream = |operand: AttentionOperand, elements: u64| {
             let size = item.elements.get(operand).size();
-            GlobalStream {
-                bytes: self.readers.get(operand) * elements * size as u64,
-                run_bytes: self.runs.get(operand) * size,
-            }
+            GlobalStream::new(
+                self.readers.get(operand) * elements * size as u64,
+                self.runs.get(operand) * size,
+            )
         };
         CubeStaging {
             shared_reads: 0,

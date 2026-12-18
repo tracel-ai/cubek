@@ -210,14 +210,11 @@ impl Routine for PlaneSplitKeysMergeAttentionRoutine {
             shared_reads: 0,
             shared_writes: 0,
             operations: problem.one_query_work().compute_ops as f64,
-            reads: vec![GlobalStream {
-                bytes: read_bytes,
-                run_bytes: (value * sum.size() as u64) as usize,
-            }],
-            writes: vec![GlobalStream {
-                bytes: write_bytes,
-                run_bytes: write_bytes as usize,
-            }],
+            reads: vec![GlobalStream::new(
+                read_bytes,
+                (value * sum.size() as u64) as usize,
+            )],
+            writes: vec![GlobalStream::new(write_bytes, write_bytes as usize)],
             stages: splits.max(1),
             slot_count: 1,
             pipelining: Pipelining::SINGLE,

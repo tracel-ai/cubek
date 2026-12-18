@@ -29,7 +29,7 @@ use cubek_microkernel::matmul::{
 };
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{KB, KI, M, N};
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 use std::borrow::Cow;
 
@@ -582,6 +582,12 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         blueprint
             .microkernel
             .estimate(&item, &run.cube_space(), grid.planes(), estimate);
+        let partials_bytes =
+            Self::required_workspace_bytes(problem, item.blocks.as_ref(), &blueprint.partitioning)
+                .partials_bytes;
+        if let Some(staging) = estimate.staging.as_mut() {
+            apply_operand_bytes(staging, problem.operand_bytes(), partials_bytes);
+        }
     }
 
     /// A plane is as many units as its instruction runs on. The grid is the device's workers times
@@ -669,6 +675,25 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
                 elements,
             );
         }
+    }
+}
+
+/// Stamps the launch-wide distinct operand byte sizes onto `[lhs, rhs, carry]` reads and
+/// `[out, carry]` writes of `staging`.
+fn apply_operand_bytes(
+    staging: &mut CubeStaging,
+    totals: MatmulOperands<u64>,
+    partials_bytes: u64,
+) {
+    for (stream, total) in staging
+        .reads
+        .iter_mut()
+        .zip([totals.lhs, totals.rhs, partials_bytes])
+    {
+        stream.operand_bytes = Some(total);
+    }
+    for (stream, total) in staging.writes.iter_mut().zip([totals.out, partials_bytes]) {
+        stream.operand_bytes = Some(total);
     }
 }
 

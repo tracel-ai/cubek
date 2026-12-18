@@ -168,14 +168,14 @@ impl Routine for HypercubeAtomicReduceRoutine {
             as u64;
         estimate.staging = Some(CubeStaging::from(ReduceStagingShape {
             operation_count: input_elems as f64,
-            reads: vec![GlobalStream {
-                bytes: (input_elems * problem.elements.input.size()) as u64,
-                run_bytes: run_elements.max(1) * problem.elements.input.size(),
-            }],
-            writes: vec![GlobalStream {
-                bytes: (out_cells * problem.elements.out.size()) as u64,
-                run_bytes: blueprint.lane_count.max(1) * problem.elements.out.size(),
-            }],
+            reads: vec![GlobalStream::new(
+                (input_elems * problem.elements.input.size()) as u64,
+                run_elements.max(1) * problem.elements.input.size(),
+            )],
+            writes: vec![GlobalStream::new(
+                (out_cells * problem.elements.out.size()) as u64,
+                blueprint.lane_count.max(1) * problem.elements.out.size(),
+            )],
             shared_read_bytes: shared_bytes,
             shared_write_bytes: shared_bytes,
             drain_atomic_count: out_cells as u64,

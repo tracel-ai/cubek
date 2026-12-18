@@ -102,10 +102,7 @@ impl RmsNormRoutineProblem {
     /// - One stage, its reads and writes the global streams the cube moves, nothing shared.
     pub fn cube_staging(&self, rows: RmsNormCubeRows) -> CubeStaging {
         let size = self.element.size();
-        let stream = |elements: usize| GlobalStream {
-            bytes: (elements * size) as u64,
-            run_bytes: rows.run * size,
-        };
+        let stream = |elements: usize| GlobalStream::new((elements * size) as u64, rows.run * size);
         CubeStaging {
             shared_reads: 0,
             shared_writes: 0,

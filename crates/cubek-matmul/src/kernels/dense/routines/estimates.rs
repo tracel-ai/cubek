@@ -98,6 +98,14 @@ fn assert_estimates_whole<M: MatmulMicrokernel, SM, R: MatmulRoutine<M, SM>>(
                 staging.stages > 0 && !staging.reads.is_empty(),
                 "{settings}"
             );
+            assert!(
+                staging
+                    .reads
+                    .iter()
+                    .chain(staging.writes.iter())
+                    .all(|stream| stream.operand_bytes.is_some()),
+                "{settings}: every stream states its operand bytes"
+            );
             let performed = staging.operations * cubes.expect("a static grid") as f64;
             let useful = problem.demand().compute_ops as f64;
             assert!(performed >= useful, "{settings}: {performed} < {useful}");
@@ -265,6 +273,14 @@ fn packed_routines_estimate_every_setting_whole() {
         let staging = estimate.staging.as_ref().expect("dequantize staging");
         assert!(staging.stages > 0 && !staging.reads.is_empty());
         assert_eq!(staging.writes.len(), 1);
+        assert!(
+            staging
+                .reads
+                .iter()
+                .chain(staging.writes.iter())
+                .all(|stream| stream.operand_bytes.is_some()),
+            "{settings}: every stream states its operand bytes"
+        );
     }
     assert!(deq_prepared > 0);
 }

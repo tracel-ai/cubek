@@ -158,11 +158,13 @@ impl CubeShuffleMatmulRoutine {
         let groups = columns / leaf.extent(N) as u64;
         let planes_along_k = microkernel.planes_along_k().get() as u64;
         let k_per_stage = microkernel.step_depth(&leaf) as u64 * planes_along_k;
+        let totals = problem.operand_bytes();
         let stream = |operand: MatmulOperand, elements: u64, run: u64| {
             let size = item.elements.get(operand).size() as u64;
             GlobalStream {
                 bytes: elements * size,
                 run_bytes: (run * size) as usize,
+                operand_bytes: Some(totals.get(operand)),
             }
         };
         estimate.staging = Some(CubeStaging {
@@ -218,6 +220,7 @@ impl CubeShuffleMatmulRoutine {
         let size = |operand: MatmulOperand| item.elements.get(operand).size() as u64;
         let lhs_row_bytes = problem.inputs.lhs.bytes(k as usize) as u64;
         let rhs = packing.bytes(k as usize * columns as usize) as u64;
+        let totals = problem.operand_bytes();
         estimate.staging = Some(CubeStaging {
             shared_reads: 0,
             shared_writes: 0,
@@ -226,15 +229,18 @@ impl CubeShuffleMatmulRoutine {
                 GlobalStream {
                     bytes: groups * rows * lhs_row_bytes,
                     run_bytes: lhs_row_bytes as usize,
+                    operand_bytes: Some(totals.lhs),
                 },
                 GlobalStream {
                     bytes: rhs,
                     run_bytes: (rhs / columns.max(1)) as usize,
+                    operand_bytes: Some(totals.rhs),
                 },
             ],
             writes: vec![GlobalStream {
                 bytes: rows * columns * size(MatmulOperand::Out),
                 run_bytes: (box_columns * size(MatmulOperand::Out)) as usize,
+                operand_bytes: Some(totals.out),
             }],
             stages: k.div_ceil(step_k) * walks,
             slot_count: 1,

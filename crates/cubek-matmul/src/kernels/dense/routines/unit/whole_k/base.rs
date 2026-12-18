@@ -205,6 +205,7 @@ impl Routine for UnitWholeKMatmulRoutine {
                 out: 1,
             },
             drain_atomics: 0,
+            operand_bytes: problem.operand_bytes().map(|_, bytes| Some(bytes)),
         };
         estimate.staging = Some(staging.staging(&item, &cube));
         blueprint
