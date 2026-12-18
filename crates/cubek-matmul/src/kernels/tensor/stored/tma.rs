@@ -101,7 +101,11 @@ pub fn bind_by_tma(
     let (blocks_dimension, inside) = blocked(tiled_along);
     let blocks = tensor.matrix_extent(tiled_along) / launcher.space().extent(inside);
     let scale_rows = PhysicalAxisMap::of(blocked(rows_along).1);
-    let scales_dimensions = tile_order::scales_dimensions(across);
+    let by_role = roles != ColumnRoles::Single;
+    let scales_dimensions = order.map_or_else(
+        || tile_order::scales_dimensions(across).to_vec(),
+        |order| order.in_roles(roles).scales_dimensions(across),
+    );
     let outer_scales = bind::outer_scales(tensor, launcher, &words_dimensions, tiled_along)?;
     match scales {
         BlockScales::Fields if tensor.read_as(operand).reads_scales_alone() => {
@@ -112,7 +116,7 @@ pub fn bind_by_tma(
                 scale_rows,
                 blocks_dimension,
                 &scales_dimensions,
-                false,
+                by_role,
             )
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?
@@ -129,7 +133,7 @@ pub fn bind_by_tma(
                 scale_rows,
                 blocks_dimension,
                 &scales_dimensions,
-                false,
+                by_role,
             )
             .packed(field)
             .build()
