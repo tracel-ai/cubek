@@ -3,7 +3,7 @@
 
 use super::{AdmittedQueries, AttentionTensors};
 use crate::kernels::{
-    AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding,
+    AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding, AttentionRace,
     AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspace, AttentionWorkspaceBytes,
     CacheScales, PreparedQueryRead, QueryLayout, ScoreTablesLaunch,
     UnitConvertQueryAttentionBlueprint, UnitConvertQueryAttentionProblem,
@@ -493,6 +493,11 @@ impl AttentionBinder<'_> {
             )
         };
         let order = blueprint.microkernel.cache_order();
+        // Single-query decode scans each KV cache entry once per query group, so evict-first
+        // streaming loads avoid polluting L2 with KV pages while keeping queries, page tables,
+        // and partial slots hot. Multi-query prefill reuses KV tiles across query tiles in L2.
+        let streaming_cache =
+            AttentionRace::from_problem(&self.tensors.problem) == AttentionRace::OneQuery;
         // The side's scale is stated before its table, so the table places the values under it.
         let bind = |tensor: &PlainTensor,
                     stored: &'static [Dimension],
@@ -511,12 +516,13 @@ impl AttentionBinder<'_> {
                 Some(scale) => arg.scales(per_tensor(scale, head)),
                 None => arg,
             };
-            match self.tensors.kv.to_page_table() {
+            let arg = match self.tensors.kv.to_page_table() {
                 Some(table) => arg
                     .indexed_covering(table, Indexing::Coordinate(B))
-                    .or_broken(ADMITTED_PLAN_RUNS),
-                None => Ok(arg),
-            }
+                    .or_broken(ADMITTED_PLAN_RUNS)?,
+                None => arg,
+            };
+            Ok::<_, Decline>(arg.with_streaming(streaming_cache))
         };
         let widths = &blueprint.widths;
         let key = bind(

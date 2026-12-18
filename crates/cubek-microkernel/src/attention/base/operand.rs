@@ -45,6 +45,17 @@ impl AttentionOperand {
 }
 
 impl AttentionOperand {
+    /// What the score's own accesses require of the operands it binds (`Query` and `Key`),
+    /// restated in `vectorization`.
+    pub(crate) fn restate_score<Score>(score: &Score, vectorization: &mut Vectorization<Self>)
+    where
+        Score: Microkernel<Operand = MatmulOperand, CubeSpace = ()>,
+    {
+        let mut reads = Vectorization::new();
+        score.vectorize(&(), &mut reads);
+        vectorization.restate(reads, Self::of_score);
+    }
+
     /// What the score's and the value's own accesses require of the operands each binds,
     /// restated in `vectorization`: the score's of the query and the keys, the value's of the
     /// values and the output.
@@ -56,9 +67,7 @@ impl AttentionOperand {
         Score: Microkernel<Operand = MatmulOperand, CubeSpace = ()>,
         Value: Microkernel<Operand = MatmulOperand, CubeSpace = ()>,
     {
-        let mut reads = Vectorization::new();
-        score.vectorize(&(), &mut reads);
-        vectorization.restate(reads, Self::of_score);
+        Self::restate_score(score, vectorization);
         let mut reads = Vectorization::new();
         value.vectorize(&(), &mut reads);
         vectorization.restate(reads, Self::of_value);

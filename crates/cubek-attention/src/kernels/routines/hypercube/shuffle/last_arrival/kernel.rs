@@ -34,7 +34,7 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,
-    out: &mut Tensor<EO>,
+    out: &mut Tensor<Vector<EO, Const<1>>>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
@@ -92,7 +92,7 @@ pub fn hypercube_last_arrival_shuffle_attention_kernel<
         );
     let slot_box = output_slot_box(slot_box, &visible, packed_queries);
 
-    merge.runtime().merge::<EA, EO, N>(
+    merge.runtime().merge::<EA, EO, N, Const<1>>(
         &slot_box,
         slot_out,
         slot_max,
@@ -117,7 +117,7 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,
     key_fixup: ComptimeOption<&TileTensor<'static>>,
-    out: &mut Tensor<E>,
+    out: &mut Tensor<Vector<E, Const<1>>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
@@ -181,7 +181,7 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
     let slot_box = output_slot_box(slot_box, &visible, packed_queries);
 
     // A packed cache is read for inference: no backward pass reads its logsumexp.
-    merge.runtime().merge::<EA, E, N>(
+    merge.runtime().merge::<EA, E, N, Const<1>>(
         &slot_box,
         slot_out,
         slot_max,

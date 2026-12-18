@@ -1,47 +1,19 @@
 //! The gated product's routine ([`CubeStagedGatedProductRoutine`]).
 
 use crate::kernels::{
-    GATED_NVFP4_BOX_N_UNALIGNED, GATED_NVFP4_LAYOUT_UNSERVED, GATED_NVFP4_NEEDS_E2M1_CONVERSION,
-    GATED_NVFP4_NEEDS_E4M3_CONVERSION, GATED_NVFP4_OUT_ELEMENT_UNSERVED,
-    GATED_NVFP4_PLANE_WIDTH_UNALIGNED, GATED_SCHEME_UNSERVED, GatedOutput, GatedOutputFormat,
-    GatedProductCall, GatedProductProblem, GatedQuantizedLayout, GatedSink, GatedSwigluDestination,
-    GatedSwigluOperand, GatedSwigluSinkOperand, Nvfp4LayoutSpec,
+    GatedProductCall, GatedProductProblem, GatedSink, GatedSinkMicrokernel, GatedSwigluDestination,
 };
 use core::fmt::{Display, Formatter};
-use cubecl::features::{AtomicUsage, Plane, TypeUsage};
-use cubecl::ir::{ElemType, FloatKind, Type, UIntKind};
-use cubecl::quant::scheme::QuantScheme;
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubecl::tile::layout::ElemAlignment;
 use cubek_matmul::kernels::{
     CubeStagedRegionMatmulRoutine, CubeStagedRegionMatmulRoutineSettings, CubeStagedRegionProblem,
-    MatmulPartitioning, MatmulRegion, MatmulRegionPrepared, MatmulRegionSpec, MatmulRegionStrategy,
+    MatmulPartitioning, MatmulRegion, MatmulRegionPrepared, MatmulRegionStrategy,
 };
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
-use cubek_microkernel::swiglu::cube::{
-    CubeRegionNvfp4SwigluMicrokernel, CubeRegionSwigluMicrokernel, Nvfp4Packing,
-};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{GlobalStream, KernelEstimate};
-use cubek_std::routine::{Breakable, Grid, Routine};
-
-/// What should hold of the call a gated launch is handed, and it is
-/// [`Broken`](Decline::Broken) without.
-const GATED_CALL_PREPARED: &str =
-    "the call a gated launch is handed is the one whose problem its blueprint was prepared on";
-
-/// Declined when the product's rows, by its roles, by one role's columns, count past `u32`, which
-/// the gated launch indexes the product in, whatever its sink.
-pub const GATED_PRODUCT_PAST_32_BITS: Decline = Decline::Unserved {
-    why: "the gated product indexes its rows by every role's columns in u32, and this product holds more",
-};
-
-/// Declined when a float output records `amax` on a device without shared/global `Atomic<u32>`
-/// max.
-const GATED_AMAX_ATOMIC_UNSUPPORTED: Decline = Decline::Unserved {
-    why: "fused SwiGLU amax requires shared and global u32 atomic max",
-};
+use cubek_std::routine::{Grid, Routine};
 
 /// `silu(lhs · gate) ⊙ (lhs · up)` in one launch: the TMA-stored staged matmul over a weight in
 /// pairs, each cube's box, every role of its columns, drained whole into shared memory and gated
@@ -52,10 +24,10 @@ const GATED_AMAX_ATOMIC_UNSUPPORTED: Decline = Decline::Unserved {
 ///
 /// - The call's weight is laid in pairs (its tile order's roles are
 ///   [`Pairs`](cubek_std::layout::ColumnRoles::Pairs)).
-/// - Under [`GatedOutput::Half`], `half` is `[rows, n / 2]` of the product's element, and when
+/// - Under [`GatedOutput::Half`](crate::kernels::GatedOutput::Half), `half` is `[rows, n / 2]` of the product's element, and when
 ///   `amax` is `Some`, it holds at least one 4-byte aligned `f32`/`u32` word initialized to the
 ///   bit-pattern of a non-negative `f32` (typically `0`) and is disjoint from `half`.
-/// - Under [`GatedOutput::Quantized`], the output buffers match `layout`, `bound` holds one finite
+/// - Under [`GatedOutput::Quantized`](crate::kernels::GatedOutput::Quantized), the output buffers match `layout`, `bound` holds one finite
 ///   float element on the call's device, and `out_words`, `out_scales`, `out_global_scale`, and
 ///   `bound` are pairwise disjoint.
 ///
@@ -72,15 +44,6 @@ pub struct CubeStagedGatedProductRoutine;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedGatedProductRoutineSettings {
     pub product: CubeStagedRegionMatmulRoutineSettings,
-}
-
-/// Selected gating microkernel for [`CubeStagedGatedProductRoutineBlueprint`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GatedSinkMicrokernel {
-    /// Float-half gating (with optional `amax` reduction).
-    Half(CubeRegionSwigluMicrokernel),
-    /// Direct in-register SwiGLU + NVFP4 quantization.
-    Nvfp4(CubeRegionNvfp4SwigluMicrokernel),
 }
 
 /// Every decision of one launch: the prepared region matmul, the gating microkernel, and the sink
@@ -104,7 +67,7 @@ impl CubeStagedGatedProductRoutine {
     /// # Assumptions
     ///
     /// - `blueprint` and `grid` come from [`prepare`](Routine::prepare) on `call`'s problem.
-    /// - Under [`GatedOutput::Half`], when `amax` is `Some`, `amax[0]` is initialized to a
+    /// - Under [`GatedOutput::Half`](crate::kernels::GatedOutput::Half), when `amax` is `Some`, `amax[0]` is initialized to a
     ///   non-negative `f32` bit-pattern and disjoint from `half`.
     ///
     /// # Guarantees
@@ -129,210 +92,17 @@ impl CubeStagedGatedProductRoutine {
         blueprint: CubeStagedGatedProductRoutineBlueprint,
         _grid: Grid,
     ) -> Result<(), Decline> {
-        let sink = call.sink().or_broken(GATED_CALL_PREPARED)?;
-        let sink_matches = matches!(
-            (&call.output, blueprint.sink),
-            (GatedOutput::Half { .. }, GatedSinkMicrokernel::Half(_))
-                | (GatedOutput::Quantized(_), GatedSinkMicrokernel::Nvfp4(_))
-        );
-        if sink != blueprint.mode || !sink_matches {
-            return Result::broken(GATED_CALL_PREPARED);
-        }
-        let tensors = call.served_tensors().or_broken(GATED_CALL_PREPARED)?;
+        let (tensors, half_rows, half_cols) =
+            blueprint.sink.validate_launch(call, blueprint.mode)?;
         let sink_microkernel = blueprint.sink;
         let box_rows = blueprint.product.cube_box_row_count();
         let box_cols = blueprint.product.cube_box_col_count();
-        let [rows, cols] = call.output_shape();
-        let (Ok(half_rows), Ok(half_cols)) = (u32::try_from(rows), u32::try_from(cols)) else {
-            return Result::broken(GATED_CALL_PREPARED);
-        };
-        let roles = tensors.out().roles.count();
-        if !virtual_product_fits_u32(rows, roles, cols) {
-            return Result::broken(GATED_CALL_PREPARED);
-        }
         blueprint
             .product
             .dispatch::<GatedSwigluDestination>(&tensors, |region| {
-                let sink = match (&call.output, sink_microkernel) {
-                    (GatedOutput::Half { amax, .. }, GatedSinkMicrokernel::Half(microkernel)) => {
-                        half_sink_operand(
-                            region
-                                .half
-                                .expect("GatedOutput::Half binds the half tensor"),
-                            amax.as_ref(),
-                            microkernel,
-                        )
-                    }
-                    (
-                        GatedOutput::Quantized(quantized),
-                        GatedSinkMicrokernel::Nvfp4(microkernel),
-                    ) => GatedSwigluSinkOperand::Nvfp4 {
-                        output: quantized.clone(),
-                        microkernel,
-                    },
-                    _ => unreachable!("sink_matches was checked above"),
-                };
-                GatedSwigluOperand {
-                    sink,
-                    half_rows,
-                    half_cols,
-                    product: region.product,
-                    box_rows,
-                    box_cols,
-                }
+                sink_microkernel
+                    .build_operand(call, region, half_rows, half_cols, box_rows, box_cols)
             })
-    }
-}
-
-impl CubeStagedGatedProductRoutine {
-    /// Region specification passed into [`MatmulRegion::prepare`] so output alignment and any
-    /// extra shared memory for `amax` are validated during preparation with zero post-prepare
-    /// mutation. A quantized output binds no half, and states the narrowest width.
-    fn region_spec(problem: &GatedProductProblem) -> MatmulRegionSpec {
-        match problem.epilogue.output {
-            GatedOutputFormat::Float {
-                alignment,
-                start_bytes,
-            } => MatmulRegionSpec {
-                output_alignment: alignment,
-                output_start_bytes: start_bytes,
-                extra_shared_memory_bytes: match problem.epilogue.amax {
-                    false => 0,
-                    true => CubeRegionSwigluMicrokernel::AMAX_SHARED_BYTES,
-                },
-            },
-            GatedOutputFormat::Quantized { .. } => MatmulRegionSpec {
-                output_alignment: ElemAlignment::ONE,
-                output_start_bytes: 0,
-                extra_shared_memory_bytes: 0,
-            },
-        }
-    }
-
-    /// The sink `problem` drains into, where the device and the problem serve it before the
-    /// matmul is prepared: the product's size first, whatever the epilogue, then the epilogue's
-    /// own causes, then what its output asks of the device and of the product's layout.
-    fn check_sink_support(
-        hw: &Hardware,
-        problem: &GatedProductProblem,
-    ) -> Result<GatedSink, Decline> {
-        let rows = problem.product.stated_rows;
-        let cols = problem.product.n;
-        let roles = problem.product.roles.count();
-        if !virtual_product_fits_u32(rows, roles, cols) {
-            return Err(GATED_PRODUCT_PAST_32_BITS);
-        }
-        let sink = GatedSink::try_from(&problem.epilogue)?;
-        Self::check_output_support(hw, problem)?;
-        Ok(sink)
-    }
-
-    fn check_output_support(hw: &Hardware, problem: &GatedProductProblem) -> Result<(), Decline> {
-        match problem.epilogue.output {
-            GatedOutputFormat::Float { .. } => match problem.epilogue.amax {
-                false => Ok(()),
-                true => Self::check_amax_support(hw),
-            },
-            GatedOutputFormat::Quantized { scheme, layout } => {
-                Self::check_nvfp4_support(hw, problem, &scheme, layout)
-            }
-        }
-    }
-
-    fn check_amax_support(hw: &Hardware) -> Result<(), Decline> {
-        Self::check_plane_ops(hw)?;
-        Self::check_amax_atomics(hw)
-    }
-
-    fn check_nvfp4_support(
-        hw: &Hardware,
-        problem: &GatedProductProblem,
-        scheme: &QuantScheme,
-        layout: GatedQuantizedLayout,
-    ) -> Result<(), Decline> {
-        let valid_out = matches!(
-            problem.product.elements.out,
-            ElemType::Float(FloatKind::F32 | FloatKind::F16 | FloatKind::BF16)
-        );
-        if !valid_out {
-            return Err(GATED_NVFP4_OUT_ELEMENT_UNSERVED);
-        }
-        Self::check_plane_ops(hw)?;
-        let has_e2m1 = hw
-            .properties
-            .features
-            .type_usage(ElemType::Float(FloatKind::E2M1x2))
-            .contains(TypeUsage::Conversion);
-        let has_e4m3 = hw
-            .properties
-            .features
-            .type_usage(ElemType::Float(FloatKind::E4M3))
-            .contains(TypeUsage::Conversion);
-        if !has_e2m1 {
-            return Err(GATED_NVFP4_NEEDS_E2M1_CONVERSION);
-        }
-        if !has_e4m3 {
-            return Err(GATED_NVFP4_NEEDS_E4M3_CONVERSION);
-        }
-        let n_half = problem.product.n;
-        let packing = Nvfp4Packing::try_from_scheme(scheme).ok_or(GATED_SCHEME_UNSERVED)?;
-        if n_half == 0 || !n_half.is_multiple_of(packing.group_value_count()) {
-            return Err(GATED_NVFP4_LAYOUT_UNSERVED);
-        }
-        match layout {
-            GatedQuantizedLayout::Rows => Ok(()),
-            GatedQuantizedLayout::TileOrder { tile_k, tile_rows } => {
-                Nvfp4LayoutSpec::validate_tile_order_dims(
-                    problem.product.stated_rows,
-                    n_half,
-                    tile_k,
-                    tile_rows,
-                )
-            }
-        }
-    }
-
-    fn check_nvfp4_prepared(
-        output: &GatedOutputFormat,
-        box_n_role: usize,
-        grid: &Grid,
-    ) -> Result<(), Decline> {
-        let GatedOutputFormat::Quantized { scheme, .. } = output else {
-            return Ok(());
-        };
-        let packing = Nvfp4Packing::try_from_scheme(scheme).ok_or(GATED_SCHEME_UNSERVED)?;
-        if !box_n_role.is_multiple_of(packing.group_value_count()) {
-            return Err(GATED_NVFP4_BOX_N_UNALIGNED);
-        }
-        let plane_width = grid.planes().width;
-        let group_lanes = packing.group_lane_count();
-        if plane_width < group_lanes || !plane_width.is_multiple_of(group_lanes) {
-            return Err(GATED_NVFP4_PLANE_WIDTH_UNALIGNED);
-        }
-        Ok(())
-    }
-
-    fn check_plane_ops(hw: &Hardware) -> Result<(), Decline> {
-        if !hw.properties.features.plane.contains(Plane::Ops) {
-            return Err(Decline::PlanesUnavailable);
-        }
-        Ok(())
-    }
-
-    fn check_amax_atomics(hw: &Hardware) -> Result<(), Decline> {
-        let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
-        let has_global_max = hw
-            .properties
-            .atomic_type_usage(u32_atomic)
-            .contains(AtomicUsage::MinMax);
-        let has_shared_max = hw
-            .properties
-            .shared_atomic_type_usage(u32_atomic)
-            .is_superset(AtomicUsage::LoadStore | AtomicUsage::MinMax);
-        if !has_global_max || !has_shared_max {
-            return Err(GATED_AMAX_ATOMIC_UNSUPPORTED);
-        }
-        Ok(())
     }
 }
 
@@ -372,24 +142,23 @@ impl Routine for CubeStagedGatedProductRoutine {
         problem: &GatedProductProblem,
         settings: &CubeStagedGatedProductRoutineSettings,
     ) -> Result<(CubeStagedGatedProductRoutineBlueprint, Grid), Decline> {
-        let mode = Self::check_sink_support(hw, problem)?;
+        let mode = GatedSinkMicrokernel::check_support(hw, problem)?;
         let region = MatmulRegion::new(MatmulRegionStrategy::Specific(settings.product));
-        let prepared = region.prepare(hw, &problem.product, Self::region_spec(problem))?;
+        let prepared = region.prepare(
+            hw,
+            &problem.product,
+            GatedSinkMicrokernel::region_spec(problem),
+        )?;
         let grid = prepared.grid().clone();
-        Self::check_nvfp4_prepared(
+        GatedSinkMicrokernel::check_nvfp4_prepared(
             &problem.epilogue.output,
             prepared.cube_box_col_count(),
             &grid,
         )?;
-        let element = problem.product.elements.out;
-        let sink = match problem.epilogue.output {
-            GatedOutputFormat::Float { .. } => {
-                GatedSinkMicrokernel::Half(CubeRegionSwigluMicrokernel::new(element))
-            }
-            GatedOutputFormat::Quantized { .. } => {
-                GatedSinkMicrokernel::Nvfp4(CubeRegionNvfp4SwigluMicrokernel::new(element))
-            }
-        };
+        let sink = GatedSinkMicrokernel::for_output(
+            &problem.epilogue.output,
+            problem.product.elements.out,
+        );
         Ok((
             CubeStagedGatedProductRoutineBlueprint {
                 product: prepared,
@@ -412,7 +181,7 @@ impl Routine for CubeStagedGatedProductRoutine {
     ) {
         let region_problem = CubeStagedRegionProblem {
             product: problem.product.clone(),
-            spec: Self::region_spec(problem),
+            spec: GatedSinkMicrokernel::region_spec(problem),
         };
         <CubeStagedRegionMatmulRoutine as Routine>::estimate(
             &region_problem,
@@ -427,54 +196,31 @@ impl Routine for CubeStagedGatedProductRoutine {
         let rows = blueprint.product.cube_box_row_count() as u64;
         let columns = blueprint.product.cube_box_col_count();
         let element = problem.product.elements.out;
-        let Some(run_bytes) = output_run_bytes(&problem.epilogue.output, columns, element) else {
+        let Some(run_bytes) =
+            GatedSinkMicrokernel::output_run_bytes(&problem.epilogue.output, columns, element)
+        else {
             return;
         };
         staging.operations *= roles as f64;
         // The matmul's reads are the lhs's, then the rhs's.
         if let [_, rhs] = staging.reads.as_mut_slice() {
-            rhs.bytes *= roles as u64;
+            *rhs = GatedSinkMicrokernel::scaled_stream(*rhs, roles as u64);
         }
+        let out_operand_bytes = GatedSinkMicrokernel::output_run_bytes(
+            &problem.epilogue.output,
+            problem.product.n,
+            element,
+        )
+        .map(|row_bytes| {
+            (problem.product.batches_held.out as u64)
+                .saturating_mul(problem.product.stated_rows as u64)
+                .saturating_mul(row_bytes as u64)
+        });
         staging.writes = vec![GlobalStream {
             bytes: rows * run_bytes as u64,
             run_bytes,
+            operand_bytes: out_operand_bytes,
         }];
-    }
-}
-
-fn virtual_product_fits_u32(rows: usize, roles: usize, cols: usize) -> bool {
-    let elements = rows.checked_mul(roles).and_then(|v| v.checked_mul(cols));
-    elements.and_then(|v| u32::try_from(v).ok()).is_some()
-}
-
-fn half_sink_operand(
-    half: cubecl::tile::TileTensorLaunch,
-    amax: Option<&cubecl::std::tensor::TensorHandle>,
-    microkernel: CubeRegionSwigluMicrokernel,
-) -> GatedSwigluSinkOperand {
-    let amax = amax.map(|handle| {
-        // SAFETY: the launch's `call.served_tensors()` ran `validate_amax_handle()`, verifying
-        // `handle` is 4-byte aligned and holds at least one 32-bit word.
-        unsafe { cubecl::prelude::BufferArg::from_raw_parts(handle.handle.clone(), 1) }
-    });
-    GatedSwigluSinkOperand::Half {
-        half,
-        amax,
-        microkernel,
-    }
-}
-
-/// Bytes a run of `columns` output columns takes: the half's elements, or a quantized output's
-/// packed values with their block scales; `None` under a scheme no setting serves.
-fn output_run_bytes(
-    output: &GatedOutputFormat,
-    columns: usize,
-    out_elem: ElemType,
-) -> Option<usize> {
-    match output {
-        GatedOutputFormat::Float { .. } => Some(columns * out_elem.size()),
-        GatedOutputFormat::Quantized { scheme, .. } => Nvfp4Packing::try_from_scheme(scheme)
-            .map(|packing| packing.stored_bytes_of_value_count(columns)),
     }
 }
 
@@ -482,10 +228,18 @@ fn output_run_bytes(
 mod tests {
     use super::*;
     use crate::kernels::{
-        BoundElement, GATED_QUANTIZED_AMAX_UNSERVED, GateActivation, GatedEpilogue,
+        BoundElement, GATED_NVFP4_LAYOUT_UNSERVED, GATED_NVFP4_NEEDS_E2M1_CONVERSION,
+        GATED_NVFP4_NEEDS_E4M3_CONVERSION, GATED_NVFP4_OUT_ELEMENT_UNSERVED,
+        GATED_NVFP4_PLANE_WIDTH_UNALIGNED, GATED_PRODUCT_PAST_32_BITS,
+        GATED_QUANTIZED_AMAX_UNSERVED, GATED_SCHEME_UNSERVED, GateActivation, GatedEpilogue,
+        GatedOutput, GatedOutputFormat, GatedQuantizedLayout,
     };
-    use cubecl::ir::{ElemType, FloatKind};
-    use cubek_matmul::kernels::MatmulRoutineProblem;
+    use cubecl::features::{AtomicUsage, Plane, TypeUsage};
+    use cubecl::ir::{ElemType, FloatKind, Type, UIntKind};
+    use cubecl::quant::scheme::QuantScheme;
+    use cubecl::tile::layout::ElemAlignment;
+    use cubek_matmul::kernels::{MatmulRegionSpec, MatmulRoutineProblem};
+    use cubek_microkernel::swiglu::cube::CubeRegionSwigluMicrokernel;
     use cubek_std::devices;
     use cubek_std::layout::ColumnRoles;
     use cubek_std::layout::tile_order;
@@ -702,7 +456,11 @@ mod tests {
         for settings in settings {
             let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, &settings)
                 .expect_err("missing global u32 atomic max should decline SwigluAmax");
-            assert_eq!(decline, GATED_AMAX_ATOMIC_UNSUPPORTED, "{settings}");
+            assert_eq!(
+                decline,
+                GatedSinkMicrokernel::AMAX_ATOMIC_UNSUPPORTED,
+                "{settings}"
+            );
         }
     }
 
@@ -725,7 +483,11 @@ mod tests {
         for settings in settings {
             let decline = CubeStagedGatedProductRoutine::prepare(&hw, &problem, &settings)
                 .expect_err("missing shared u32 atomic max should decline SwigluAmax");
-            assert_eq!(decline, GATED_AMAX_ATOMIC_UNSUPPORTED, "{settings}");
+            assert_eq!(
+                decline,
+                GatedSinkMicrokernel::AMAX_ATOMIC_UNSUPPORTED,
+                "{settings}"
+            );
         }
     }
 
@@ -1030,11 +792,14 @@ mod tests {
         let run_bytes = columns / 2 + columns / 16;
         let rows = blueprint.product.cube_box_row_count() as u64;
         let staging = estimate.staging.expect("the matmul stages its operands");
+        let total_rows = (problem.product.batches_held.out * problem.product.stated_rows) as u64;
+        let total_row_bytes = (problem.product.n / 2 + problem.product.n / 16) as u64;
         assert_eq!(
             staging.writes,
             vec![GlobalStream {
                 bytes: rows * run_bytes as u64,
                 run_bytes,
+                operand_bytes: Some(total_rows * total_row_bytes),
             }]
         );
     }
@@ -1052,7 +817,7 @@ mod tests {
         CubeStagedGatedProductRoutine::estimate(&unserved, &blueprint, &grid, &mut estimate);
         let region_problem = CubeStagedRegionProblem {
             product: unserved.product.clone(),
-            spec: CubeStagedGatedProductRoutine::region_spec(&unserved),
+            spec: GatedSinkMicrokernel::region_spec(&unserved),
         };
         let mut matmul = KernelEstimate::from(&grid);
         <CubeStagedRegionMatmulRoutine as Routine>::estimate(
@@ -1072,7 +837,7 @@ mod tests {
         let problem = gated_problem_with_cols(&hw, 64, 256, GatedSink::SwigluNvfp4Rows);
         assert_eq!(ElemAlignment::dense_rows(1), ElemAlignment::ONE);
         assert_eq!(
-            CubeStagedGatedProductRoutine::region_spec(&problem),
+            GatedSinkMicrokernel::region_spec(&problem),
             MatmulRegionSpec {
                 output_alignment: ElemAlignment::dense_rows(1),
                 output_start_bytes: 0,
@@ -1194,7 +959,7 @@ mod tests {
         assert_eq!(
             decline,
             Decline::Broken {
-                condition: GATED_CALL_PREPARED,
+                condition: GatedSinkMicrokernel::CALL_PREPARED,
                 cause: Some(Box::new(GATED_SCHEME_UNSERVED)),
             }
         );

@@ -7,9 +7,9 @@ pub use fragment::{
     PlaneFragmentKStatement, PlaneFragmentMatmulMicrokernel,
     PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong, PlaneStep,
 };
-pub(crate) use shuffle::plane_shuffle_microkernel;
 pub use shuffle::{
     PlaneShuffleBlocks, PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernel,
     PlaneShuffleMatmulMicrokernelSettings,
 };
+pub(crate) use shuffle::{plane_shuffle_dual_role_microkernel, plane_shuffle_microkernel};
 pub use window::PlaneWindowMatmulMicrokernel;

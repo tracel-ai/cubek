@@ -142,6 +142,61 @@ impl Operand {
         })
     }
 
+    /// This operand, stored in tile order, read `words` words to a load without capping at one
+    /// scale block: a read spans whole scale blocks along its lined dimension and one row across
+    /// `across`. Scales stay packed in words unless this operand already reads them alone.
+    /// `None` in rows, without scales, where `words` is zero, where tile order's load spans
+    /// multiple rows along `across`, or where the read does not cover whole scale blocks.
+    pub fn by_load(self, across: Dimension, words: usize) -> Option<Self> {
+        let order = self.tiles?;
+        let lined = self.scaled_along().filter(|&dim| dim == self.lined())?;
+        let scale = self.reads.scale.as_ref()?;
+        let scale_block = scale.extent(lined);
+        if words == 0 {
+            return None;
+        }
+        let values = order.values_storage(across, words);
+        let values_dims = values_dimensions(across);
+        let unit = MicroTile::unit();
+        let word = MicroTile::along(lined, order.values_per_word());
+        let read = read_off(
+            word,
+            lined,
+            across,
+            words,
+            scale,
+            &unit,
+            Some((&values_dims, values.tiles())),
+        )?;
+        if read.extent(across) != 1 || !read.extent(lined).is_multiple_of(scale_block) {
+            return None;
+        }
+        let scales = order.scales_storage(across, 1);
+        let scales_dims = scales_dimensions(across);
+        let scale_read = match self.reads_scales_alone() {
+            true => MicroTile::along(lined, 1),
+            false => read_off(
+                MicroTile::along(lined, TileOrder::SCALES_PER_WORD),
+                lined,
+                across,
+                1,
+                &unit,
+                &unit,
+                scales
+                    .as_ref()
+                    .map(|scales| (scales_dims.as_slice(), scales.tiles())),
+            )?,
+        };
+        Some(Operand {
+            reads: OperandReads {
+                read,
+                scale_read,
+                ..self.reads
+            },
+            ..self
+        })
+    }
+
     /// This operand, stored in tile order, read `words` words to a load, as
     /// [`in_tile_order`](Self::in_tile_order) reads it from the word up, `across` the dimension its
     /// matrix lies across: a narrower load than the one it was bound for, for a reader whose run is
@@ -283,8 +338,16 @@ impl Operand {
     ) -> Option<Self> {
         // A read of the values stays inside one scale, and its scales' inside one unit.
         let unit = MicroTile::unit();
-        let inside = self.reads.scale.as_ref().unwrap_or(&unit);
-        let read = read_off(self.reads.read, self.lined(), across, words, inside, values)?;
+        let scale = self.reads.scale.as_ref().unwrap_or(&unit);
+        let read = read_off(
+            self.reads.read,
+            self.lined(),
+            across,
+            words,
+            scale,
+            scale,
+            values,
+        )?;
         // Scales in tiles a word a row: a read of them takes the rows a read of values does.
         let scale_words = match scales {
             Some(_) => read.extent(across).max(1),
@@ -296,6 +359,7 @@ impl Operand {
                 dimension,
                 across,
                 scale_words,
+                &unit,
                 &unit,
                 scales,
             )?,
@@ -648,8 +712,10 @@ impl Operand {
 
 /// This tile, a word along `along`, as a buffer `stored` so reads it `words` words a load: the
 /// word, along `along` or along `across`, and the tiles stored right above it, whole, while they
-/// fit one load and stay inside `inside` along each dimension it names. The tiles past the load are
-/// the buffer's to step, not the read's.
+/// fit one load and stay inside `inside` along each dimension it names. `scale` names the scale
+/// block along each dimension so tiles on the block dimension continue a contiguous run once
+/// whole scale blocks have been taken. The tiles past the load are the buffer's to step, not the
+/// read's.
 ///
 /// `None` where the buffer does not start with that word, or where a tile inside the load lies
 /// along neither dimension or comes back to one after the other.
@@ -658,6 +724,7 @@ fn read_off(
     along: Dimension,
     across: Dimension,
     words: usize,
+    scale: &MicroTile,
     inside: &MicroTile,
     stored: Option<Stored<'_>>,
 ) -> Option<MicroTile> {
@@ -667,17 +734,17 @@ fn read_off(
     let per_word = tile.extent(along);
     // The word starts at the finer of the dimensions a dimension is split into; a tile above it
     // continues the run along a dimension on that same split dimension, or on the blocks once
-    // `read` holds a whole one of `inside`: before then the next block's values are not the next
+    // `read` holds whole blocks of `scale`: before then the next block's values are not the next
     // ones along the dimension.
     let dimension_of = |tile_dimension: Dimension, read: &MicroTile| {
         [along, across].into_iter().find(|&dimension| {
             let (groups, within) = blocked(dimension);
-            let block = inside.extent(dimension);
+            let block = scale.extent(dimension);
             finest_dimension(dimensions, dimension) == Some(tile_dimension)
                 || (tile_dimension == groups
                     && dimensions.contains(&within)
                     && block > 1
-                    && read.extent(dimension) == block)
+                    && read.extent(dimension).is_multiple_of(block))
         })
     };
     let (&(tile_dimension, first), above) = tiles.split_first()?;
@@ -912,6 +979,10 @@ impl Packing {
         }
     }
 
+    /// Widest `u32` word vector load [`read_within`](Self::read_within) may widen a tile-ordered
+    /// operand to when a run holds multiple contiguous scale blocks along `K`.
+    const MAX_TILED_LOAD_WORD_COUNT: usize = 4;
+
     /// This packing read a scale block at a time: a unit loads one block of values and its one
     /// scale, which it loads alone (`scales_read_alone`), in rows or in
     /// tile order. `None` where the scheme or the operand reads no block whole.
@@ -921,6 +992,16 @@ impl Packing {
             scheme: self.scheme,
         })
         .filter(Packing::scales_read_alone)
+    }
+
+    /// This packing read `words` words to a load in tile order, spanning whole scale blocks along
+    /// `K` on one row across `across` ([`Operand::by_load`]). `None` in rows or where `words`
+    /// words do not cover whole scale blocks on one row.
+    pub fn by_load(&self, across: Dimension, words: usize) -> Option<Packing> {
+        Some(Packing {
+            operand: self.operand.by_load(across, words)?,
+            scheme: self.scheme,
+        })
     }
 
     /// The finest reads of this packing, as stored, `across` the dimension its matrix lies across:
@@ -948,13 +1029,14 @@ impl Packing {
     /// along `K`, its scales over a window of `window` along `K`, `across` the dimension its
     /// matrix lies across.
     ///
-    /// Values are read as they were bound, the widest load the device takes, narrowed a load at a
-    /// time where the matrix is stored in tile order; in rows a read is one word already. Scales are
-    /// read a word at a time where the window holds whole words of them, and one at a time
-    /// otherwise (`scales_read_alone`). `None` where no read fits: a run
-    /// shorter than one word, or a window holding part of one scale.
+    /// Values are read as they were bound, widened up to a four-word load when a tile-ordered
+    /// matrix stores contiguous whole scale blocks along `K` that divide `run`, or narrowed a load
+    /// at a time where the matrix is stored in tile order; in rows a read is one word already.
+    /// Scales are read a word at a time where the window holds whole words of them, and one at a
+    /// time otherwise (`scales_read_alone`). `None` where no read fits: a run shorter than one
+    /// word, or a window holding part of one scale.
     pub fn read_within(&self, across: Dimension, run: usize, window: usize) -> Option<Packing> {
-        let mut operand = self.operand;
+        let mut operand = widened_for_run(self.operand, across, run);
         while !run.is_multiple_of(operand.read(K)) {
             let words = operand.read_values() / self.scheme.num_quants();
             operand = operand.reloaded(across, (words / 2).max(1))?;
@@ -1041,6 +1123,15 @@ impl Packing {
         });
         self.values_bytes(values) + scales
     }
+}
+
+/// Widens a tile-ordered operand up to [`Packing::MAX_TILED_LOAD_WORD_COUNT`] words when
+/// consecutive whole scale blocks along `K` divide `run`.
+fn widened_for_run(operand: Operand, across: Dimension, run: usize) -> Operand {
+    operand
+        .by_load(across, Packing::MAX_TILED_LOAD_WORD_COUNT)
+        .filter(|wide| wide.read(K) > operand.read(K) && run.is_multiple_of(wide.read(K)))
+        .unwrap_or(operand)
 }
 
 /// One dimension of an operand, stated from the leaf up for the units that spread
@@ -1602,5 +1693,49 @@ mod tests {
         assert!(mxfp4.scales_fetchable_as_stored());
         assert!(!q4.scales_fetchable_as_stored());
         assert!(!mxfp4_row_factored.scales_fetchable_as_stored());
+    }
+
+    /// `by_load` widens tile-ordered NVFP4 row-by-row loads to four words (32 values = 2 scale
+    /// blocks) along `K` on one row, while rejecting zero words, partial-block loads, multi-row
+    /// block-by-block loads, and untiled row-major operands.
+    #[test]
+    fn by_load_widens_row_by_row_nvfp4_and_rejects_multi_row_or_untiled() {
+        let row_by_row = packing(Some((TileWords::RowByRow, (128, 8))));
+        let wide = row_by_row
+            .by_load(N, WORDS)
+            .expect("4-word row-by-row NVFP4 spans two whole scale blocks on one row");
+        assert_eq!((wide.operand.read(K), wide.operand.read(N)), (32, 1));
+        assert_eq!(wide.operand.read_values(), 32);
+        assert_eq!(
+            (wide.operand.scale_read(K), wide.operand.scale_read(N)),
+            (4, 1)
+        );
+        let two_words = row_by_row
+            .by_load(N, 2)
+            .expect("2-word row-by-row NVFP4 spans one scale block");
+        assert_eq!(
+            (two_words.operand.read(K), two_words.operand.read(N)),
+            (16, 1)
+        );
+        assert_eq!(row_by_row.by_load(N, 1), None);
+        assert_eq!(row_by_row.by_load(N, 0), None);
+
+        let block_by_block = packing(Some((TileWords::BlockByBlock, (128, 8))));
+        assert_eq!(block_by_block.by_load(N, WORDS), None);
+
+        let untiled = packing(None);
+        assert_eq!(untiled.by_load(N, WORDS), None);
+    }
+
+    /// `read_within` widens tile-ordered NVFP4 row-by-row to 32 values when `run` is a multiple of
+    /// 32, keeps 16 values at `run = 16`, and never widens untiled row-major NVFP4 past one word.
+    #[test]
+    fn read_within_widens_tiled_nvfp4_only_for_wide_runs() {
+        let tiled = packing(Some((TileWords::RowByRow, (128, 8))));
+        assert_eq!(reads(tiled.read_within(N, 32, 128)), Some((32, 64)));
+        assert_eq!(reads(tiled.read_within(N, 16, 64)), Some((16, 64)));
+
+        let untiled = packing(None);
+        assert_eq!(reads(untiled.read_within(N, 32, 128)), Some((8, 64)));
     }
 }

@@ -10,7 +10,7 @@ use crate::matmul::{
 };
 use core::num::NonZeroUsize;
 use cubecl::features::MmaConfig;
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::quant::scheme::QuantValue;
 use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::space::ComputeScope;
@@ -31,10 +31,10 @@ use cubek_std::{Hardware, Instructions, block_scaled_for, manual_mma};
 /// instruction is the device's matrix instruction the tile layer picks; a device that offers none
 /// for the elements runs no plane.
 ///
-/// Against a packed rhs the plane reads the rhs straight from memory and holds every row: one
-/// fragment of rows, its settings' fragments along `n`, each a window of `K` its steps deep, so
-/// each unit reads its run of `K` in whole loads and the rhs decodes into the lhs's element as each
-/// fragment loads (the tile DSL's lane runs); the fragments share the lhs the plane loads
+/// Against a packed rhs the plane reads the rhs straight from memory and holds every row: its
+/// settings' fragments along `m` and along `n`, each a window of `K` its steps deep, so each unit
+/// reads its run of `K` in whole loads and the rhs decodes into the lhs's element as each
+/// fragment loads (the tile DSL's lane runs); the fragments share each operand the plane loads
 /// (`step_levels`).
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneFragmentMatmulMicrokernel {
@@ -200,16 +200,16 @@ impl PlaneFragmentMatmulMicrokernel {
         .build()
     }
 
-    /// The most rows a plane holds against a packed rhs: one fragment's, the decoding
-    /// instruction's `m`, every row held whole.
-    pub const MAX_PACKED_ROW_COUNT: usize = 16;
+    /// The most rows a plane holds whole against a packed rhs, across one or more fragments along
+    /// `m`.
+    pub const MAX_PACKED_ROW_COUNT: usize = 32;
 
     /// What a packed item holding none or more than
     /// [`MAX_PACKED_ROW_COUNT`](Self::MAX_PACKED_ROW_COUNT) rows whole is declined with.
     pub const ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
         why: "the plane fragment holds from one to \
               `PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT` rows whole against a packed \
-              rhs, the rows of one fragment, or rows a stage tiles",
+              rhs across its fragments along m, or rows a stage tiles",
     };
 
     /// How `hw`'s planes decode a packed rhs for any lhs, one of the 16-bit floats summed in
@@ -614,16 +614,16 @@ impl PlaneFragmentMatmulMicrokernel {
                 .is_some_and(|block| block.is_multiple_of(Self::DECODED_BLOCK_VALUE_COUNT))
     }
 
-    /// The planes against the packed rhs of `space`: one fragment of the decoding instruction's
-    /// rows where the item holds its rows whole, the settings' fragments along `m` where a stage
-    /// tiles them; the settings' fragments along `n` and then every narrower count down to one,
-    /// each where its columns close `n`, each fragment a window of the settings' steps of `K`
-    /// through the tile DSL's transport. A window is whole windows of `K` and whole reads of the
-    /// rhs's scales, and a unit's run of it, one of the four quads of `k` its fragment's units
-    /// split, whole reads of the rhs. Only
-    /// settings stating such a grid size one
-    /// ([`windowed`](PlaneFragmentMatmulMicrokernelSettings::windowed)), on a device offering the
-    /// decoding instruction over the lhs's element.
+    /// The planes against the packed rhs of `space`: the fewest fragments along `m` covering the
+    /// rows where the item holds its rows whole (up to
+    /// [`MAX_PACKED_ROW_COUNT`](Self::MAX_PACKED_ROW_COUNT)), or the settings' fragments along
+    /// `m` where a stage tiles them; the settings' fragments along `n` and then every narrower
+    /// count down to one, each where its columns close `n`, each fragment a window of the
+    /// settings' steps of `K` through the tile DSL's transport. A window is whole windows of `K`
+    /// and whole reads of the rhs's scales, and a unit's run of it, one of the four quads of `k`
+    /// its fragment's units split, whole reads of the rhs. Only settings stating such a grid size
+    /// one ([`windowed_grid`](PlaneFragmentMatmulMicrokernelSettings::windowed_grid)), on a device
+    /// offering the decoding instruction over the lhs's element.
     fn packed_candidates(
         hw: &Hardware,
         item: &MatmulWorkItem,
@@ -649,10 +649,18 @@ impl PlaneFragmentMatmulMicrokernel {
         let window = grid.depth.get() * shape.k as usize;
         // A unit's run of the window, its share of `k` of each of the window's instructions, is
         // whole reads of the rhs, and the window whole reads of its scales: each read as widely as
-        // they hold whole ([`MatmulBlocks::within`]). MXFP4 in tile order, bound for a 32-value
-        // load, is read two words at a time in a run of 16, its scales one at a time in a window
-        // of 64.
-        let planned = space.within(grid.depth.get() * run, window);
+        // the device's word load and the run hold whole ([`MatmulBlocks::within`]). Tile-ordered
+        // NVFP4 row-by-row widens to 4 words (32 values = 2 scale blocks) at `depth = 8` (`run =
+        // 32`) on 128-bit load hardware and stays at 2 words (16 values) at `depth = 4` (`run =
+        // 16`).
+        let run_values = grid.depth.get() * run;
+        let hw_word_cap = hw.register_values(ElemType::UInt(UIntKind::U32));
+        let capped_run = space.packings.rhs.map_or(run_values, |packing| {
+            run_values.min(hw_word_cap.saturating_mul(packing.scheme.num_quants()))
+        });
+        let planned = space.within(capped_run, window).filter(|planned| {
+            run_values.is_multiple_of(planned.operand(MatmulOperand::Rhs).read(K))
+        });
         let reads_whole = planned.is_some();
         let space = planned.unwrap_or(space);
         // A window states `K` as whole scale blocks and the position inside one.
@@ -660,13 +668,15 @@ impl PlaneFragmentMatmulMicrokernel {
             .operand(MatmulOperand::Rhs)
             .grouping(K, space.k)
             .is_some_and(|block| window.is_multiple_of(block));
-        // A plane holding every row whole holds one fragment of them; one whose rows are tiled, a
-        // stage's, holds the grid's fragments along `M`, each against the rhs fragment decoded
-        // once a step.
+        let instruction = PlaneFragmentInstruction::mma(shape);
+        let [(_, rows_edge), (_, columns), _] = instruction.shape_along(grid.rows_along);
+        // A plane holding every row whole holds the fewest fragments along `m` covering those rows
+        // (up to `MAX_PACKED_ROW_COUNT`); one whose rows are tiled, a stage's, holds the grid's
+        // fragments along `m`, each against the rhs fragment decoded once a step.
         let rows_fit = match item.rows {
             MatmulRows::Whole(rows) => {
-                grid.along_m == NonZeroUsize::MIN
-                    && (1..=Self::MAX_PACKED_ROW_COUNT).contains(&rows)
+                (1..=Self::MAX_PACKED_ROW_COUNT).contains(&rows)
+                    && grid.along_m.get() == rows.div_ceil(rows_edge)
             }
             MatmulRows::Tiled => true,
         };
@@ -677,8 +687,6 @@ impl PlaneFragmentMatmulMicrokernel {
             && blocks_whole
             && space.k.is_multiple_of(window)
             && Self::decodes(hw, item.elements.lhs, item.sum);
-        let instruction = PlaneFragmentInstruction::mma(shape);
-        let [_, (_, columns), _] = instruction.shape_along(grid.rows_along);
         (1..=grid.along_n.get())
             .rev()
             .filter(move |&along_n| offered && space.n.is_multiple_of(along_n * columns))
@@ -1198,11 +1206,13 @@ impl PlaneFragmentMatmulMicrokernel {
     }
 
     /// What one step of the plane covers against a packed rhs: its fragments over a window of
-    /// `K`, split into the rhs's scale blocks, the instruction's rows walked over every row so
-    /// a decode's few overhang the fragment rather than shrink it, and a unit level that cuts
-    /// nothing, so the plane contracts its whole grid of fragments at once and loads the
-    /// lhs once for all of them. A cube whose planes share a step states them around this.
-    /// `None` for a float rhs.
+    /// `K`, split into the rhs's scale blocks, and a unit level that cuts nothing, so the plane
+    /// contracts its whole grid of fragments at once and shares each decoded rhs fragment across
+    /// all fragments along `m` and each lhs fragment across all fragments along `n`. With one
+    /// fragment along `m`, the rows walk over every row so a decode's few overhang the fragment
+    /// rather than shrink it; with several fragments along `m`, the grid walks `along_m`
+    /// fragments explicitly so each fragment covers its full instruction edge and cubes box `m`.
+    /// A cube whose planes share a step states them around this. `None` for a float rhs.
     pub(crate) fn step_levels(&self) -> Option<Levels> {
         let space = self.blocks?;
         let block = space.operand(MatmulOperand::Rhs).grouping(K, space.k)?;
@@ -1215,11 +1225,37 @@ impl PlaneFragmentMatmulMicrokernel {
             (n, columns),
             (blocks, window.count_along(K, &Space::new(&[(K, block)]))?),
             (inside, block),
-        ])
-        .walk_every(&[m]);
-        let fragments = match self.grid.along_n.get() {
-            1 => leaf,
-            along_n => leaf.walk(&[(n, along_n)]),
+        ]);
+        let fragments = match (self.grid.along_m.get(), self.grid.along_n.get()) {
+            (1, 1) => leaf.walk_every(&[m]),
+            (1, along_n) => leaf.walk_every(&[m]).walk(&[(n, along_n)]),
+            (along_m, 1) => leaf.walk(&[(m, along_m)]),
+            (along_m, along_n) => leaf.walk(&[(m, along_m), (n, along_n)]),
+        };
+        Some(fragments.units(&[]))
+    }
+
+    /// Like [`step_levels`](Self::step_levels), leaving `m` open even when `along_m == 1` so an
+    /// enclosing shared cube level can cut both `[m, n]` (required by `LastArrival`, whose slot
+    /// layout stacks boxes along the output's first dimension). `None` for a float rhs.
+    pub(crate) fn step_levels_open_rows(&self) -> Option<Levels> {
+        let space = self.blocks?;
+        let block = space.operand(MatmulOperand::Rhs).grouping(K, space.k)?;
+        let MatmulDimensions { m, n, .. } = self.dimensions;
+        let (blocks, inside) = blocked(K);
+        let [(_, rows), (_, columns), _] = self.shape();
+        let window = Space::new(&[(K, self.leaf_extent(MatmulDim::K))]);
+        let leaf = Levels::leaf(&[
+            (m, rows),
+            (n, columns),
+            (blocks, window.count_along(K, &Space::new(&[(K, block)]))?),
+            (inside, block),
+        ]);
+        let fragments = match (self.grid.along_m.get(), self.grid.along_n.get()) {
+            (1, 1) => leaf,
+            (1, along_n) => leaf.walk(&[(n, along_n)]),
+            (along_m, 1) => leaf.walk(&[(m, along_m)]),
+            (along_m, along_n) => leaf.walk(&[(m, along_m), (n, along_n)]),
         };
         Some(fragments.units(&[]))
     }
@@ -2164,8 +2200,9 @@ mod tests {
         );
     }
 
-    /// `admits` refuses a packed item holding no rows whole, or more than one fragment's, and
-    /// one whose rhs no lane run decodes; it lets any float item through.
+    /// `admits` refuses a packed item holding no rows whole, or more than
+    /// `MAX_PACKED_ROW_COUNT`, and one whose rhs no lane run decodes; it lets any float item
+    /// through.
     #[test]
     fn admits_refuses_rows_past_a_fragment_and_operands_no_fragment_contracts() {
         let (packed, _) = against_blocks_of(16);
@@ -2174,8 +2211,10 @@ mod tests {
         };
         let out_of_range = Err(PlaneFragmentMatmulMicrokernel::ROWS_OUT_OF_RANGE);
         assert_eq!(admits(MatmulRows::Whole(0), &packed), out_of_range);
-        assert_eq!(admits(MatmulRows::Whole(17), &packed), out_of_range);
         assert_eq!(admits(MatmulRows::Whole(16), &packed), Ok(()));
+        assert_eq!(admits(MatmulRows::Whole(17), &packed), Ok(()));
+        assert_eq!(admits(MatmulRows::Whole(32), &packed), Ok(()));
+        assert_eq!(admits(MatmulRows::Whole(33), &packed), out_of_range);
         let mxfp8 = QuantScheme::default()
             .with_value(QuantValue::E4M3)
             .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)])
@@ -2193,8 +2232,9 @@ mod tests {
     }
 
     /// Every packed item a plane's candidates serve is one `admits` lets through: rows a stage
-    /// tiles at a grid several fragments along `m`, and rows held whole in one fragment; rows past
-    /// one fragment are refused by both.
+    /// tiles at a grid several fragments along `m`, and rows held whole up to
+    /// `MAX_PACKED_ROW_COUNT` across the matching count of fragments along `m` for both
+    /// `RowsAlong::M` and `RowsAlong::N`; rows past `MAX_PACKED_ROW_COUNT` are refused by both.
     #[test]
     fn admits_every_item_candidates_serve() {
         let f16 = ElemType::Float(FloatKind::F16);
@@ -2215,10 +2255,15 @@ mod tests {
         );
         let (item, _) = against_blocks_of(16);
         let windowed = PlaneFragmentMatmulMicrokernelSettings::windowed(4, 2);
-        let tall = PlaneFragmentMatmulMicrokernelSettings {
-            along_m: NonZeroUsize::new(2).unwrap(),
-            ..windowed
-        };
+        let m_two = PlaneFragmentMatmulMicrokernelSettings::windowed_grid(2, 4, 2);
+        let n_one = PlaneFragmentMatmulMicrokernelSettings::windowed_grid(1, 2, 2)
+            .rows_along(PlaneFragmentRowsAlong::N);
+        let n_two = PlaneFragmentMatmulMicrokernelSettings::windowed_grid(2, 2, 2)
+            .rows_along(PlaneFragmentRowsAlong::N);
+        let n_three = PlaneFragmentMatmulMicrokernelSettings::windowed_grid(3, 2, 2)
+            .rows_along(PlaneFragmentRowsAlong::N);
+        let n_four = PlaneFragmentMatmulMicrokernelSettings::windowed_grid(4, 2, 2)
+            .rows_along(PlaneFragmentRowsAlong::N);
         let served = |rows, settings| {
             let item = MatmulWorkItem { rows, ..item };
             let served = PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &settings)
@@ -2228,10 +2273,63 @@ mod tests {
             assert!(!served || admitted, "{rows:?} at {settings}");
             served
         };
-        assert!(served(MatmulRows::Tiled, tall));
+        assert!(served(MatmulRows::Tiled, m_two));
+        // RowsAlong::M (rows_edge = 16): 1..=16 -> along_m = 1, 17..=32 -> along_m = 2.
         assert!(served(MatmulRows::Whole(16), windowed));
         assert!(!served(MatmulRows::Whole(17), windowed));
-        assert!(!served(MatmulRows::Whole(16), tall));
+        assert!(!served(MatmulRows::Whole(16), m_two));
+        assert!(served(MatmulRows::Whole(17), m_two));
+        assert!(served(MatmulRows::Whole(32), m_two));
+        assert!(!served(MatmulRows::Whole(33), m_two));
+        // RowsAlong::N (rows_edge = 8): 1..=8 -> 1, 9..=16 -> 2, 17..=24 -> 3, 25..=32 -> 4.
+        assert!(served(MatmulRows::Whole(8), n_one));
+        assert!(!served(MatmulRows::Whole(9), n_one));
+        assert!(!served(MatmulRows::Whole(8), n_two));
+        assert!(served(MatmulRows::Whole(16), n_two));
+        assert!(!served(MatmulRows::Whole(17), n_two));
+        assert!(served(MatmulRows::Whole(17), n_three));
+        assert!(!served(MatmulRows::Whole(25), n_three));
+        assert!(served(MatmulRows::Whole(25), n_four));
+        assert!(served(MatmulRows::Whole(32), n_four));
+        assert!(!served(MatmulRows::Whole(33), n_four));
+    }
+
+    /// Multi-row packed decoding planes compute consistent tile edges, blocks, step levels, and
+    /// register estimates across `along_m ∈ {1, 2, 3, 4}` for both `RowsAlong::M` and
+    /// `RowsAlong::N`.
+    #[test]
+    fn multi_row_decoding_planes_size_edges_blocks_levels_and_registers() {
+        let hw = decoding_and_block_scaled();
+        let (base_item, _) = against_blocks_of(16);
+        let cases = [
+            (PlaneFragmentRowsAlong::M, 1, 16, 16, 8),
+            (PlaneFragmentRowsAlong::M, 2, 32, 32, 8),
+            (PlaneFragmentRowsAlong::N, 1, 8, 8, 16),
+            (PlaneFragmentRowsAlong::N, 2, 16, 16, 16),
+            (PlaneFragmentRowsAlong::N, 3, 24, 24, 16),
+            (PlaneFragmentRowsAlong::N, 4, 32, 32, 16),
+        ];
+        for (rows_along, along_m, rows, expected_m, expected_n) in cases {
+            let item = MatmulWorkItem {
+                rows: MatmulRows::Whole(rows),
+                ..base_item
+            };
+            let settings = PlaneFragmentMatmulMicrokernelSettings::windowed_grid(along_m, 1, 4)
+                .rows_along(rows_along);
+            let plane = PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &settings)
+                .next()
+                .unwrap_or_else(|| panic!("{rows_along:?} along_m={along_m} rows={rows}"));
+            assert_eq!(plane.tile_edges(), [expected_m, expected_n]);
+            assert_eq!(plane.blocks().expect("packed").m, expected_m);
+            assert!(
+                !plane
+                    .step_levels()
+                    .expect("packed step levels")
+                    .build()
+                    .is_empty()
+            );
+            assert!(plane.registers_per_unit(&item, 32) > 0);
+        }
     }
 
     /// Widening a plane changes its grid's counts alone.
@@ -2474,5 +2572,46 @@ mod tests {
             format!("{:?}", single_cell.tiling_in_cells(&[])),
             format!("{:?}", single_cell.tiling_holding(&[]))
         );
+    }
+
+    /// With rows laid along `n`, a `16 × 8 × 16` decoding fragment holds up to eight rows and
+    /// covers sixteen columns per fragment, declining nine through sixteen rows.
+    #[test]
+    fn rows_along_n_admits_up_to_eight_rows_and_covers_sixteen_columns_per_fragment() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let hw = devices::offering_mma(
+            devices::rtx_pro_6000(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: f32,
+                m: 16,
+                n: 8,
+                k: 16,
+            }],
+        );
+        for along_n in [1, 2] {
+            let settings = PlaneFragmentMatmulMicrokernelSettings::windowed(along_n, 8)
+                .rows_along(PlaneFragmentRowsAlong::N);
+            for rows in 1..=8 {
+                let (mut item, _) = against_blocks_of(16);
+                item.rows = MatmulRows::Whole(rows);
+                let plane = PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &settings)
+                    .next()
+                    .unwrap_or_else(|| panic!("m={rows}, along_n={along_n} should prepare"));
+                assert_eq!(plane.tile_extent(M), 8);
+                assert_eq!(plane.tile_extent(N), 16 * along_n);
+            }
+            for rows in 9..=16 {
+                let (mut item, _) = against_blocks_of(16);
+                item.rows = MatmulRows::Whole(rows);
+                assert_eq!(
+                    PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &settings).count(),
+                    0,
+                    "m={rows}, along_n={along_n} should decline"
+                );
+            }
+        }
     }
 }

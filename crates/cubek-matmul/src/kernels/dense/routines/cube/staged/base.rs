@@ -34,7 +34,7 @@ use cubek_std::layout::stored::{BlockScales, Packing};
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{K, KB, KI, N};
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 use std::borrow::Cow;
@@ -582,6 +582,20 @@ pub(crate) fn estimate(
         grid.planes(),
         estimate,
     );
+    if let Some(staging) = estimate.staging.as_mut() {
+        apply_operand_bytes(staging, problem.operand_bytes());
+    }
+}
+
+/// Stamps the launch-wide distinct operand byte sizes onto the `[lhs, rhs]` read streams and
+/// `[out]` write stream of `staging`.
+fn apply_operand_bytes(staging: &mut CubeStaging, totals: MatmulOperands<u64>) {
+    for (stream, total) in staging.reads.iter_mut().zip([totals.lhs, totals.rhs]) {
+        stream.operand_bytes = Some(total);
+    }
+    for (stream, total) in staging.writes.iter_mut().zip([totals.out]) {
+        stream.operand_bytes = Some(total);
+    }
 }
 
 /// What the TMA engine moves for every cube staged routine, bound under `launcher`: the tensor

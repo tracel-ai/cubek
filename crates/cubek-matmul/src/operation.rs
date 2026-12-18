@@ -59,6 +59,7 @@ impl Matmul {
     #[cfg(feature = "tiled")]
     pub fn supports_workspace(hw: &Hardware) -> bool {
         crate::kernels::HypercubeLastArrivalMatmulRoutine::runs_on(hw)
+            || crate::kernels::HypercubeShuffleLastArrivalMatmulRoutine::runs_on(hw)
     }
 
     /// Bounds the scratch buffer byte sizes required across every last-arrival setting that admits

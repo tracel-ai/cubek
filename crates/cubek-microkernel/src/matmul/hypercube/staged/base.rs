@@ -369,10 +369,10 @@ fn count_carry(
         return;
     };
     let size = item.sum.size();
-    let carry = GlobalStream {
-        bytes: cells * size as u64,
-        run_bytes: cube.plane().tile_extent(cube.plane().dimensions().n) * size,
-    };
+    let carry = GlobalStream::new(
+        cells * size as u64,
+        cube.plane().tile_extent(cube.plane().dimensions().n) * size,
+    );
     staging.reads.push(carry);
     staging.writes.push(carry);
 }

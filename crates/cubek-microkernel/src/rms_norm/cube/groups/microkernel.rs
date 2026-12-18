@@ -76,7 +76,7 @@ fn shuffled_sum(partial: f32, #[comptime] units: usize) -> f32 {
 
 /// The partials of a group of whole planes of `lanes` lanes: each plane sums its lanes, its first
 /// lane leaves the sum in the plane's slot, and every unit adds the group's slots. The cube meets
-/// once the slots are written and again once every unit has read them.
+/// once the slots are written, and again once every unit has read them when `groups > 1`.
 #[cube]
 fn planes_sum(
     partial: f32,
@@ -103,12 +103,13 @@ fn planes_sum(
         total = Monoid::Sum.combine::<f32>(total, slots[first + p]);
     }
 
-    sync_cube();
+    sync_after_group_reads(groups);
     total
 }
 
 /// The partials of a group with no plane width to count on: one slot a unit, summed in halves,
-/// the cube meeting between every step and once every unit has read the sum.
+/// the cube meeting between every step, and once more after every unit has read the sum when
+/// `groups > 1`.
 #[cube]
 fn halving_sum(
     partial: f32,
@@ -134,6 +135,17 @@ fn halving_sum(
     }
 
     let total = slots[first];
-    sync_cube();
+    sync_after_group_reads(groups);
     total
+}
+
+/// Synchronizes the cube after reading the shared reduction slots when `groups > 1`, keeping
+/// multi-group cubes barrier-aligned before `store.finish()`. Elided when `groups == 1` because
+/// `cube` yields at most one group per unit and `rms_norm` is called once per cube, so the slots
+/// are never reused.
+#[cube]
+fn sync_after_group_reads(#[comptime] groups: usize) {
+    if groups > 1 {
+        sync_cube();
+    }
 }

@@ -19,13 +19,16 @@ struct PlaneMerge {
     hw: Hardware,
 }
 
-/// `queries` queries of `splits` slots `val_dim` wide, merged into an output of `out`.
+/// `queries` queries of `splits` slots `val_dim` wide, merged into an output of `out`, reading
+/// `slot_out` at `slot_width` scalars per vector and writing `out` at `out_width`.
 #[derive(Debug, Clone, Copy)]
 struct PlaneMergeCase {
     out: ElemType,
     queries: usize,
     splits: usize,
     val_dim: usize,
+    slot_width: usize,
+    out_width: usize,
 }
 
 impl ScopeChecker for PlaneMerge {
@@ -37,6 +40,8 @@ impl ScopeChecker for PlaneMerge {
             queries,
             splits,
             val_dim,
+            slot_width,
+            out_width,
         } = *case;
         let launch = PlaneMergeLaunch {
             merge: PlaneSplitKeysMergeMicrokernel::new(
@@ -63,7 +68,7 @@ impl ScopeChecker for PlaneMerge {
         let slot_out = tensor(slots.out, shape![1, 1, 1, queries, splits, val_dim], F32);
         let slot_max = tensor(slots.max, shape![1, 1, 1, queries, splits], F32);
         let slot_sum = tensor(slots.sum, shape![1, 1, 1, queries, splits], F32);
-        launch.launch(
+        launch.launch_with_widths(
             client,
             out.clone().binding().into_tensor_arg(),
             logsumexp.clone().binding().into_tensor_arg(),
@@ -71,6 +76,8 @@ impl ScopeChecker for PlaneMerge {
             slot_max.binding().into_tensor_arg(),
             slot_sum.binding().into_tensor_arg(),
             [F32, out_element],
+            slot_width,
+            out_width,
         );
         Ok(vec![
             Written {
@@ -107,15 +114,31 @@ impl ScopeChecker for PlaneMerge {
 #[test]
 fn a_plane_merges_every_query_like_the_host() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
+    let widths = [(1, 1), (4, 4), (4, 2), (4, 1)];
     let cases: Vec<_> = [F16, F32]
         .into_iter()
         .flat_map(|out| {
-            [(3, 4, 8), (2, 48, 128)].map(|(queries, splits, val_dim)| PlaneMergeCase {
-                out,
-                queries,
-                splits,
-                val_dim,
-            })
+            let max_slot = hw.vector_ceiling(F32);
+            let max_out = hw.vector_ceiling(out);
+            [(3, 4, 8), (2, 48, 128)]
+                .into_iter()
+                .flat_map(move |(queries, splits, val_dim)| {
+                    widths
+                        .into_iter()
+                        .filter(move |&(slot_width, out_width)| {
+                            slot_width <= max_slot
+                                && out_width <= max_out
+                                && val_dim % slot_width == 0
+                        })
+                        .map(move |(slot_width, out_width)| PlaneMergeCase {
+                            out,
+                            queries,
+                            splits,
+                            val_dim,
+                            slot_width,
+                            out_width,
+                        })
+                })
         })
         .collect();
     PlaneMerge { hw }.check(cases);

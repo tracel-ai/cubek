@@ -1,6 +1,7 @@
 use super::plan::PlaneShufflePlan;
 use crate::matmul::plane::{
-    PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernelSettings, plane_shuffle_microkernel,
+    PlaneFragmentRowsAlong, PlaneShuffleKSplit, PlaneShuffleMatmulMicrokernelSettings,
+    plane_shuffle_microkernel,
 };
 use crate::matmul::{
     MatmulBlocks, MatmulDim, MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand,
@@ -70,7 +71,7 @@ impl PlaneShuffleMatmulMicrokernel {
         b: &Tile,
         #[comptime] reads: MatmulOperands<MatmulRead>,
     ) {
-        plane_shuffle_microkernel(step, sum, a, b, reads)
+        plane_shuffle_microkernel(step, sum, a, b, reads, PlaneFragmentRowsAlong::M)
     }
 }
 
@@ -289,11 +290,14 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
                     let rhs_vectors = hw.vector_ceiling(item.elements.rhs);
                     sized(units_along_k, float_step(settings, rhs, rhs_vectors), None)
                 });
-                // Read by block, the units load one block of one row of each packed input and its
-                // scale: the space is planned so, and its routine binds it as planned.
-                let planned = item.blocks.and_then(|space| match settings.by_block {
-                    true => space.by_block(),
-                    false => Some(space),
+                // Read by block or by explicit tiled word width, the space is planned so and its
+                // routine binds it as planned.
+                let planned = item.blocks.and_then(|space| {
+                    match (settings.by_block, settings.load_word_count) {
+                        (true, _) => space.by_block(),
+                        (false, Some(words)) => space.by_load(words.get()),
+                        (false, None) => Some(space),
+                    }
                 });
                 let packed = planned.into_iter().flat_map(move |space| {
                     let planned = item.with_blocks(space);
@@ -384,18 +388,26 @@ fn lhs_read_within_rhs(item: &MatmulWorkItem) -> Result<(), Decline> {
 }
 
 /// `settings` where they read `item`'s rhs as a float one: none for a packed rhs, nor for
-/// settings reading one in stored tiles or by block, which a float rhs has none of.
+/// settings reading one in stored tiles, by block, or by explicit tiled word width, which a float
+/// rhs has none of.
 fn float_settings<'a>(
     item: &MatmulWorkItem,
     settings: &'a PlaneShuffleMatmulMicrokernelSettings,
 ) -> Option<&'a PlaneShuffleMatmulMicrokernelSettings> {
-    match (item.blocks, settings.by_block, settings.k_split) {
-        (Some(_), _, _)
-        | (None, true, _)
-        | (None, false, PlaneShuffleKSplit::Run(Run::StoredTile)) => None,
+    match (
+        item.blocks,
+        settings.by_block,
+        settings.load_word_count,
+        settings.k_split,
+    ) {
+        (Some(_), _, _, _)
+        | (None, true, _, _)
+        | (None, _, Some(_), _)
+        | (None, false, None, PlaneShuffleKSplit::Run(Run::StoredTile)) => None,
         (
             None,
             false,
+            None,
             PlaneShuffleKSplit::WholePlane | PlaneShuffleKSplit::Run(Run::Load | Run::Transaction),
         ) => Some(settings),
     }
@@ -452,7 +464,9 @@ fn packed_steps(
 ) -> impl Iterator<Item = (usize, usize, PlaneShuffleBlocks)> + use<> {
     let operand = space.operand(MatmulOperand::Rhs);
     let vectors = space.operands().vector_region(hw, &item.elements);
-    let (depth, columns_a_step) = (vectors.along(K), vectors.along(N));
+    let (step_k, columns_a_step) = (vectors.along(K), vectors.along(N));
+    let depth_steps = settings.depth.get();
+    let depth = step_k * depth_steps;
     let value_bits = space
         .packings
         .rhs
@@ -467,19 +481,27 @@ fn packed_steps(
             .filter(|&reads| run != Run::StoredTile || reads > 1)
             .map(|reads| reads.clamp(1, shared)),
     };
-    let units_along_k = operand.units_distributing(K, space.k, wanted.unwrap_or(1));
+    let units_along_k = units_distributing_depth(&operand, space.k, depth, wanted.unwrap_or(1));
     let groups_along_n = shared / units_along_k;
-    let one_step_a_turn = wanted.is_some()
-        && settings.depth == NonZeroUsize::MIN
+    let grouped = operand.grouping(K, space.k);
+    let depth_allowed = settings.depth == NonZeroUsize::MIN
+        || (grouped.is_some() && depth_steps.is_power_of_two() && depth_steps <= 2);
+    let step_aligned = grouped.is_none_or(|block| {
+        step_k == operand.read(K).max(block * operand.scales_per_word())
+            && step_k.is_multiple_of(block)
+    });
+    let fits_turns = wanted.is_some()
+        && depth_allowed
         // A whole plane walks `K` with every unit it can spread; the splits that put the rest
         // of the plane along `N` need groups that fill it.
         && (settings.k_split == PlaneShuffleKSplit::WholePlane
             || shared.is_multiple_of(units_along_k))
-        && operand
-            .grouping(K, space.k)
-            .is_none_or(|block| depth == block * operand.scales_per_word())
+        && step_aligned
+        && depth
+            .checked_mul(units_along_k)
+            .is_some_and(|turn| space.k.is_multiple_of(turn))
         && operand.spread_across(K, space.k, units_along_k).is_ok();
-    let steps = match one_step_a_turn {
+    let steps = match fits_turns {
         true => settings.columns.get(),
         false => 0,
     };
@@ -501,6 +523,26 @@ fn packed_steps(
             )),
             _ => None,
         })
+}
+
+/// The widest divisor of `wanted` units that evenly distributes `extent` in turns of `depth`
+/// elements along a grouped `K`, falling back to
+/// [`cubek_std::layout::stored::Operand::units_distributing`] when `K` is ungrouped or `depth`
+/// does not divide `extent`.
+fn units_distributing_depth(
+    operand: &cubek_std::layout::stored::Operand,
+    extent: usize,
+    depth: usize,
+    wanted: usize,
+) -> usize {
+    if operand.grouping(K, extent).is_none() || depth == 0 || !extent.is_multiple_of(depth) {
+        return operand.units_distributing(K, extent, wanted);
+    }
+    let unit_turns = extent / depth;
+    (1..=wanted)
+        .rev()
+        .find(|&group| wanted.is_multiple_of(group) && unit_turns.is_multiple_of(group))
+        .unwrap_or(wanted)
 }
 
 #[cfg(test)]
@@ -859,6 +901,53 @@ mod tests {
         assert_eq!(
             PlaneShuffleMatmulMicrokernel::candidates(&devices::m2_pro(), &item(1), &settings)
                 .count(),
+            0
+        );
+    }
+
+    /// `depth = 2` doubles each unit's K-step and halves the plane's turn count on grouped packed
+    /// weights, while `by_load(4)` widens tile-ordered NVFP4 row-by-row loads to 32 elements.
+    #[test]
+    fn packed_depth_two_and_wide_load_scale_depth_and_turns() {
+        let hw = devices::rtx_pro_6000();
+        let item = tile_order(1);
+
+        let depth1 = PlaneShuffleMatmulMicrokernelSettings::stepping(1, None)
+            .by_block()
+            .one_tile();
+        let depth2 = depth1.with_depth(2);
+        let p1 = PlaneShuffleMatmulMicrokernel::candidates(&hw, &item, &depth1)
+            .next()
+            .expect("depth=1 by_block one_tile should size");
+        let p2 = PlaneShuffleMatmulMicrokernel::candidates(&hw, &item, &depth2)
+            .next()
+            .expect("depth=2 by_block one_tile should size");
+        assert_eq!(p1.plan.depth_element_count, 16);
+        assert_eq!(p2.plan.depth_element_count, 32);
+        assert_eq!(p1.turns(), Some(32));
+        assert_eq!(p2.turns(), Some(16));
+
+        let wide = PlaneShuffleMatmulMicrokernelSettings::stepping(1, None)
+            .by_load(4)
+            .one_tile();
+        let p_wide = PlaneShuffleMatmulMicrokernel::candidates(&hw, &item, &wide)
+            .next()
+            .expect("4-word load one_tile should size");
+        let planned = p_wide.blocks().expect("packed plan");
+        assert_eq!(planned.space.operand(MatmulOperand::Rhs).read(K), 32);
+        assert_eq!(p_wide.plan.depth_element_count, 64);
+        assert_eq!(p_wide.units_along_k(), 4);
+        assert_eq!(p_wide.groups_along_n(), 8);
+        assert_eq!(p_wide.turns(), Some(16));
+
+        // `by_load(4)` declines float rhs and BlockByBlock rhs.
+        assert_eq!(
+            PlaneShuffleMatmulMicrokernel::candidates(&hw, &self::item(1), &wide).count(),
+            0
+        );
+        let block_by_block = tile_order_in(1, tile_order::TileWords::BlockByBlock, (128, 8));
+        assert_eq!(
+            PlaneShuffleMatmulMicrokernel::candidates(&hw, &block_by_block, &wide).count(),
             0
         );
     }

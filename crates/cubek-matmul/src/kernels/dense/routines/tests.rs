@@ -678,9 +678,15 @@ mod hypercube_last_arrival {
                             .work_item();
                     let sum = item.sum.size();
                     let plane = &blueprint.microkernel.cube().plane();
+                    let partials_bytes = HypercubeLastArrivalMatmulRoutine::workspace_bytes(
+                        &hw, &problem, &settings,
+                    )
+                    .expect("prepared setting reports workspace bytes")
+                    .partials_bytes;
                     let carry = GlobalStream {
                         bytes: (blueprint.partitioning.cells() * sum) as u64,
                         run_bytes: plane.tile_extent(item.dimensions.n) * sum,
+                        operand_bytes: Some(partials_bytes),
                     };
                     assert_eq!(
                         staging.reads.last(),
@@ -708,8 +714,9 @@ mod storage_tiled_binds {
     use crate::kernels::{
         CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
         CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-        HypercubeLastArrivalMatmulRoutine, MatmulDequantizeBinding, MatmulRoutine, MatmulTensors,
-        MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
+        HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine,
+        MatmulDequantizeBinding, MatmulRoutine, MatmulTensors, MatmulWorkspaceCapacity,
+        PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
     };
     use crate::tiled::storage::{StoredValues, stored_tile, tile_order_on};
     use cubecl::std::tensor::TensorHandle;
@@ -974,6 +981,11 @@ mod storage_tiled_binds {
                                             hw
                                         )
                                     )
+                            );
+                            check_routine!(
+                                "hypercube-shuffle-last-arrival",
+                                HypercubeShuffleLastArrivalMatmulRoutine,
+                                HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(hw)
                             );
                             let _ = (
                                 CubeStagedWgmmaMatmulRoutine,

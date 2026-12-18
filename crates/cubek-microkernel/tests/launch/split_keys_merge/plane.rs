@@ -31,7 +31,27 @@ impl PlaneMergeLaunch {
         slot_out: TensorArg,
         slot_max: TensorArg,
         slot_sum: TensorArg,
+        elements: [ElemType; 2],
+    ) {
+        self.launch_with_widths(
+            client, out, logsumexp, slot_out, slot_max, slot_sum, elements, 1, 1,
+        );
+    }
+
+    /// [`launch`](Self::launch) reading `slot_out` at `slot_width` scalars per vector and writing
+    /// `out` at `out_width` scalars per vector.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_with_widths(
+        &self,
+        client: &Client,
+        out: TensorArg,
+        logsumexp: TensorArg,
+        slot_out: TensorArg,
+        slot_max: TensorArg,
+        slot_sum: TensorArg,
         [sum, out_element]: [ElemType; 2],
+        slot_width: usize,
+        out_width: usize,
     ) {
         // SAFETY: a plane for every query reads that query's slots and writes that query of the
         // output and the logsumexp, at their own strides.
@@ -40,7 +60,8 @@ impl PlaneMergeLaunch {
                 client,
                 CubeCount::new_3d(self.queries as u32, 1, 1),
                 CubeDim::new_1d(self.merge.units() as u32),
-                1,
+                slot_width,
+                out_width,
                 out,
                 Some(logsumexp).into(),
                 slot_out,
@@ -55,8 +76,8 @@ impl PlaneMergeLaunch {
 
 /// A plane for every query merging the query's slots: the query is `q = x`.
 #[cube(launch_unchecked)]
-fn plane_merge_kernel<EA: Float, E: Float, N: Size>(
-    out: &mut Tensor<E>,
+fn plane_merge_kernel<EA: Float, E: Float, N: Size, NO: Size>(
+    out: &mut Tensor<Vector<E, NO>>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
@@ -65,7 +86,7 @@ fn plane_merge_kernel<EA: Float, E: Float, N: Size>(
     #[define(EA, E)] _elements: [ElemType; 2],
 ) {
     let slot_box = SlotBox::new::<EA>(slot_max, 0, 0, 0, CUBE_POS_X as usize, 1usize);
-    merge.runtime().merge::<EA, E, N>(
+    merge.runtime().merge::<EA, E, N, NO>(
         slot_out,
         slot_max,
         slot_sum,

@@ -217,7 +217,9 @@ impl Routine for PlaneDequantizeMatmulRoutine {
         let columns = blueprint.partitioning.columns();
         let k = problem.k as u64;
         let read = packing.bytes(problem.k * columns as usize) as u64;
+        let total_read = packing.bytes(problem.k * problem.n) as u64;
         let out_element = problem.elements.out.size() as u64;
+        let total_write = (problem.k * problem.n) as u64 * out_element;
         estimate.staging = Some(CubeStaging {
             shared_reads: 0,
             shared_writes: 0,
@@ -225,10 +227,12 @@ impl Routine for PlaneDequantizeMatmulRoutine {
             reads: vec![GlobalStream {
                 bytes: read,
                 run_bytes: (read / columns.max(1)) as usize,
+                operand_bytes: Some(total_read),
             }],
             writes: vec![GlobalStream {
                 bytes: columns * k * out_element,
                 run_bytes: (k * out_element) as usize,
+                operand_bytes: Some(total_write),
             }],
             stages: 1,
             slot_count: 1,

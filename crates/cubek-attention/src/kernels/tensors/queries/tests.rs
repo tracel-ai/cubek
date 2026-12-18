@@ -664,6 +664,6 @@ fn query_ends_past_the_queries_read_the_queries_there_are() {
 }
 
 /// Every kernel at its lead.
-fn every_launch() -> [(String, AttentionStrategy); 7] {
+fn every_launch() -> [(String, AttentionStrategy); AttentionKernel::ALL.len()] {
     AttentionKernel::ALL.map(|kernel| (kernel.to_string(), AttentionStrategy::Specific(kernel)))
 }

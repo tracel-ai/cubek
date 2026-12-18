@@ -35,6 +35,9 @@ pub enum MatmulKernel {
     CubeStagedWgmma,
     /// Hypercube last-arrival matmul sharing output boxes across cubes (requires `MatmulWorkspace`).
     HypercubeLastArrival,
+    /// Few-rows packed hypercube shuffle last-arrival matmul sharing K across cubes (requires
+    /// `MatmulWorkspace`).
+    HypercubeShuffleLastArrival,
     /// Hardware block-scaled tensor cores (NVFP4/MXFP4/MXFP8) on two packed inputs.
     #[serde(alias = "Nvfp4TensorCores")]
     BlockScaledTensorCores,
@@ -53,6 +56,7 @@ impl Display for MatmulKernel {
             Self::CubeStagedTmaStored => f.write_str("cube_staged_tma_stored"),
             Self::CubeStagedWgmma => f.write_str("cube_staged_wgmma"),
             Self::HypercubeLastArrival => f.write_str("hypercube_last_arrival"),
+            Self::HypercubeShuffleLastArrival => f.write_str("hypercube_shuffle_last_arrival"),
             Self::BlockScaledTensorCores => f.write_str("block_scaled_tensor_cores"),
         }
     }

@@ -10,6 +10,6 @@ pub use fragment::{
 };
 pub use shuffle::{PlaneShuffleAttention, walk_pages, walk_reading_ahead};
 pub use slots::{
-    plane_slot_box, row_group, split_planes_in_slots, store_fragment_plane_partials,
-    store_shuffle_plane_partials,
+    plane_dv_origin_and_is_first, plane_slot_box, row_group, split_planes_in_slots,
+    store_fragment_plane_partials, store_shuffle_plane_partials,
 };

@@ -19,8 +19,8 @@ use cubek_microkernel::attention::AttentionMicrokernel;
 ///
 /// - [`merge_problem`](Self::merge_problem) describes the exact split slots written by a launch of
 ///   `blueprint` for `problem`.
-/// - [`slot_width`](Self::slot_width) equals the vector width at which the launch writes
-///   `slot_out`.
+/// - [`slot_width`](Self::slot_width) equals the vector width at which the split-keys merge reads
+///   `slot_out`, dividing `value_dim_count`.
 pub trait PartialAttentionRoutine<M: AttentionMicrokernel, SM = ()>:
     AttentionRoutine<M, SM, Kept = PartialSlotsAttentionWorkspaceView>
 {

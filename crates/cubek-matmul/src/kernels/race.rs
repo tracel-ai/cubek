@@ -253,6 +253,28 @@ mod tests {
             MatmulRace::from_key(
                 &blackwell,
                 &sample_key(
+                    32,
+                    OperandKind::Quantized(nvfp4_row_scheme()),
+                    OperandKind::Quantized(nvfp4_scheme())
+                )
+            ),
+            Some(MatmulRace::FewRowsBlockScaled)
+        );
+        assert_eq!(
+            MatmulRace::from_key(
+                &blackwell,
+                &sample_key(
+                    33,
+                    OperandKind::Quantized(nvfp4_row_scheme()),
+                    OperandKind::Quantized(nvfp4_scheme())
+                )
+            ),
+            Some(MatmulRace::BlockScaled)
+        );
+        assert_eq!(
+            MatmulRace::from_key(
+                &blackwell,
+                &sample_key(
                     64,
                     OperandKind::Quantized(nvfp4_row_scheme()),
                     OperandKind::Quantized(nvfp4_scheme())

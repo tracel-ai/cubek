@@ -24,6 +24,8 @@ pub struct AttentionBlueprint<M, SM = ()> {
     /// Whether packed-query `(B, Q)` tiles are collapsed onto a compact tile axis with in-kernel
     /// routing.
     pub compact_packed_queries: bool,
+    /// Vector width (in sum scalars) at which split-keys partial slots are written and read.
+    pub slot_width_scalars: usize,
 }
 
 impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
@@ -103,6 +105,25 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
             widths,
             shared_memory,
             compact_packed_queries: false,
+            slot_width_scalars: 1,
+        }
+    }
+
+    /// This blueprint with its split-keys partial slots accessed at `slot_width_scalars` sum
+    /// scalars per vector.
+    ///
+    /// # Assumptions
+    ///
+    /// - `slot_width_scalars` is a power of two that divides the per-plane value dimension and
+    ///   does not exceed the device's vector ceiling for the sum element.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns this blueprint with `slot_width_scalars` updated and all other fields unchanged.
+    pub fn with_slot_width(self, slot_width_scalars: usize) -> Self {
+        Self {
+            slot_width_scalars,
+            ..self
         }
     }
 }

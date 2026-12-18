@@ -3,6 +3,7 @@
 use crate::kernels::{
     AttentionKernel, CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings,
     HypercubeFragmentPartialAttentionRoutineSettings,
+    HypercubeLastArrivalFragmentAttentionRoutineSettings,
     HypercubeLastArrivalShuffleAttentionRoutineSettings,
     HypercubeShufflePartialAttentionRoutineSettings,
     HypercubeStreamFragmentAttentionRoutineSettings, UnitAttentionRoutineSettings,
@@ -24,6 +25,7 @@ pub enum AttentionRoutineSettings {
     CubeShuffle(CubeShuffleAttentionRoutineSettings),
     HypercubeLastArrivalShuffle(HypercubeLastArrivalShuffleAttentionRoutineSettings),
     HypercubeShufflePartial(HypercubeShufflePartialAttentionRoutineSettings),
+    HypercubeLastArrivalFragment(HypercubeLastArrivalFragmentAttentionRoutineSettings),
     HypercubeFragmentPartial(HypercubeFragmentPartialAttentionRoutineSettings),
     HypercubeStreamFragment(HypercubeStreamFragmentAttentionRoutineSettings),
 }
@@ -37,6 +39,7 @@ impl AttentionRoutineSettings {
             Self::CubeShuffle(_) => AttentionKernel::CubeShuffle,
             Self::HypercubeLastArrivalShuffle(_) => AttentionKernel::HypercubeLastArrivalShuffle,
             Self::HypercubeShufflePartial(_) => AttentionKernel::HypercubeShufflePartial,
+            Self::HypercubeLastArrivalFragment(_) => AttentionKernel::HypercubeLastArrivalFragment,
             Self::HypercubeFragmentPartial(_) => AttentionKernel::HypercubeFragmentPartial,
             Self::HypercubeStreamFragment(_) => AttentionKernel::HypercubeStreamFragment,
         }
@@ -52,6 +55,7 @@ impl Display for AttentionRoutineSettings {
             Self::CubeShuffle(settings) => settings,
             Self::HypercubeLastArrivalShuffle(settings)
             | Self::HypercubeShufflePartial(settings) => settings,
+            Self::HypercubeLastArrivalFragment(settings) => settings,
             Self::HypercubeFragmentPartial(settings) => settings,
             Self::HypercubeStreamFragment(settings) => settings,
         };
@@ -74,6 +78,12 @@ impl From<CubeStagedAttentionRoutineSettings> for AttentionRoutineSettings {
 impl From<CubeShuffleAttentionRoutineSettings> for AttentionRoutineSettings {
     fn from(settings: CubeShuffleAttentionRoutineSettings) -> Self {
         Self::CubeShuffle(settings)
+    }
+}
+
+impl From<HypercubeLastArrivalFragmentAttentionRoutineSettings> for AttentionRoutineSettings {
+    fn from(settings: HypercubeLastArrivalFragmentAttentionRoutineSettings) -> Self {
+        Self::HypercubeLastArrivalFragment(settings)
     }
 }
 

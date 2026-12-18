@@ -21,7 +21,7 @@ use cubek_std::Hardware;
 use cubek_std::layout::{ColumnRoles, tile_order};
 use cubek_std::matmul_dimensions::{K, N};
 use cubek_test_utils::{HostData, HostDataVec, HostMatmul};
-use half::bf16;
+use half::{bf16, f16};
 
 use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
 use crate::tiled::packed::{HostSlabs, PackedFormat, PackedSlabs, PackedSlabsSpec};
@@ -35,6 +35,8 @@ const BF16_TOLERANCE: f32 = 1e-2;
 pub(crate) enum Stored {
     /// Dense `bf16` values in `[-1, 1)`, row-major.
     Bf16,
+    /// Dense `f16` values in `[-1, 1)`, row-major.
+    F16,
     /// Packed along `k` in `format`, seeded by `seed`.
     Packed { format: PackedFormat, seed: usize },
     /// A rhs `[n, k]` packed along `k` in `format`, seen through the transposed view `[k, n]` a
@@ -154,6 +156,13 @@ impl PackedProduct {
         )
     }
 
+    /// `count` `f16` values in `[-1, 1)`.
+    fn f16_halves(count: usize) -> Vec<f16> {
+        (0..count)
+            .map(|i| f16::from_f32(((i * 7919 % 2003) as f32 / 1001.5) - 1.))
+            .collect()
+    }
+
     /// The tensors a routine reading rows as `rows_kind` says binds this product from on
     /// `client`'s device, the output left to the routine.
     ///
@@ -194,6 +203,9 @@ impl PackedProduct {
         match stored {
             Stored::Bf16 => {
                 StoredTensor::plain(upload(client, &dims, &Self::halves(dims[0] * dims[1])))
+            }
+            Stored::F16 => {
+                StoredTensor::plain(upload(client, &dims, &Self::f16_halves(dims[0] * dims[1])))
             }
             Stored::Packed { format, seed } => {
                 PackedSlabs::new(client, self.spec(operand, format, seed)).matrix()
@@ -257,6 +269,11 @@ impl PackedProduct {
                 row_stride: self.k,
                 k_stride: 1,
             },
+            (Stored::F16, MatmulOperand::Lhs) => HostOperand::Dense {
+                values: Self::f16_floats(self.m * self.k),
+                row_stride: self.k,
+                k_stride: 1,
+            },
             (Stored::Fp8Rows { .. }, _) => HostOperand::Dense {
                 values: Fp8Rows::of([self.m, self.k]).dequantized(),
                 row_stride: self.k,
@@ -264,6 +281,11 @@ impl PackedProduct {
             },
             (Stored::Bf16, _) => HostOperand::Dense {
                 values: Self::floats(self.k * self.n),
+                row_stride: 1,
+                k_stride: self.n,
+            },
+            (Stored::F16, _) => HostOperand::Dense {
+                values: Self::f16_floats(self.k * self.n),
                 row_stride: 1,
                 k_stride: self.n,
             },
@@ -283,6 +305,14 @@ impl PackedProduct {
             .map(|half| half.to_f32())
             .collect()
     }
+
+    /// [`f16_halves`](Self::f16_halves) read back.
+    fn f16_floats(count: usize) -> Vec<f32> {
+        Self::f16_halves(count)
+            .iter()
+            .map(|half| half.to_f32())
+            .collect()
+    }
 }
 
 impl RoutineProduct for PackedProduct {
@@ -297,11 +327,11 @@ impl RoutineProduct for PackedProduct {
         R: MatmulRoutine<M, SM>,
         M: MatmulMicrokernel,
     {
-        let (out, bound) = Self::poisoned(
-            client,
-            Shape::from(vec![self.m, self.n]),
-            bf16::elem_type_native(),
-        );
+        let out_elem = match self.lhs {
+            Stored::F16 => f16::elem_type_native(),
+            _ => bf16::elem_type_native(),
+        };
+        let (out, bound) = Self::poisoned(client, Shape::from(vec![self.m, self.n]), out_elem);
         let _ = routine;
         let tensors = MatmulTensors::writing_into(
             client,

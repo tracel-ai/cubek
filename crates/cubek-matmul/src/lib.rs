@@ -70,9 +70,10 @@ pub use kernels::tensor::{
 #[cfg(feature = "tiled")]
 pub use kernels::{
     CandidateGroup, CubeBlock, CubeShuffleMatmulRoutineSettings,
-    CubeStagedFillerMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
-    CubeStagedRegionMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
-    CubeStagedWgmmaMatmulRoutineSettings, GridCoverage, HypercubeLastArrivalMatmulRoutineSettings,
+    CubeShuffleRegionMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
+    CubeStagedMatmulRoutineSettings, CubeStagedRegionMatmulRoutineSettings,
+    CubeStagedTmaStoredMatmulRoutineSettings, CubeStagedWgmmaMatmulRoutineSettings, GridCoverage,
+    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
     MatmulBatching, MatmulCandidate, MatmulIndexKey, MatmulIndexTable, MatmulKey,
     MatmulOutputBuffer, MatmulPrepared, MatmulRace, MatmulReading, MatmulRegion,
     MatmulRegionBinding, MatmulRegionOutput, MatmulRegionPrepared, MatmulRegionSpec,
