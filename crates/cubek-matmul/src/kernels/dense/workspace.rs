@@ -179,6 +179,24 @@ impl MatmulWorkspace {
         Self { partials, arrivals }
     }
 
+    /// Required workspace bytes for `settings` on `hw` for `problem`, or `None` when `settings`
+    /// does not use a workspace or declines `problem`.
+    pub(crate) fn bytes_for_setting(
+        hw: &Hardware,
+        problem: &MatmulRoutineProblem,
+        settings: MatmulRoutineSettings,
+    ) -> Option<MatmulWorkspaceBytes> {
+        match settings {
+            MatmulRoutineSettings::HypercubeLastArrival(s) => {
+                HypercubeLastArrivalMatmulRoutine::workspace_bytes(hw, problem, &s)
+            }
+            MatmulRoutineSettings::HypercubeShuffleLastArrival(s) => {
+                HypercubeShuffleLastArrivalMatmulRoutine::workspace_bytes(hw, problem, &s)
+            }
+            _ => None,
+        }
+    }
+
     /// Allocates a [`MatmulWorkspace`] on `client` for `problem` only when `settings` is a
     /// workspace-backed routine that admits `problem` on `hw`.
     ///
@@ -198,15 +216,7 @@ impl MatmulWorkspace {
         problem: &MatmulRoutineProblem,
         settings: MatmulRoutineSettings,
     ) -> Option<Self> {
-        let bytes = match settings {
-            MatmulRoutineSettings::HypercubeLastArrival(s) => {
-                HypercubeLastArrivalMatmulRoutine::workspace_bytes(hw, problem, &s)?
-            }
-            MatmulRoutineSettings::HypercubeShuffleLastArrival(s) => {
-                HypercubeShuffleLastArrivalMatmulRoutine::workspace_bytes(hw, problem, &s)?
-            }
-            _ => return None,
-        };
+        let bytes = Self::bytes_for_setting(hw, problem, settings)?;
         Some(Self::allocate(client, bytes))
     }
 

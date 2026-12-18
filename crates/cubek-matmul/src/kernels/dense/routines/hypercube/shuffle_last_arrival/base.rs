@@ -437,7 +437,7 @@ impl Routine for HypercubeShuffleLastArrivalMatmulRoutine {
         let rhs_bytes = totals.rhs / cubes;
         let rhs_run = packing.bytes(k.min(avg_k) as usize);
         let out_size = item.elements.out.size() as u64;
-        let out_bytes = totals.out / cubes;
+        let out_bytes = totals.out.div_ceil(cubes);
         let sum_size = item.sum.size() as u64;
         let output: Vec<Dimension> = item
             .blocks

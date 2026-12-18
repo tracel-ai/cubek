@@ -24,10 +24,10 @@ use cubek_std::routine::{Grid, Routine};
 ///
 /// - The call's weight is laid in pairs (its tile order's roles are
 ///   [`Pairs`](cubek_std::layout::ColumnRoles::Pairs)).
-/// - Under [`GatedOutput::Half`], `half` is `[rows, n / 2]` of the product's element, and when
+/// - Under [`GatedOutput::Half`](crate::kernels::GatedOutput::Half), `half` is `[rows, n / 2]` of the product's element, and when
 ///   `amax` is `Some`, it holds at least one 4-byte aligned `f32`/`u32` word initialized to the
 ///   bit-pattern of a non-negative `f32` (typically `0`) and is disjoint from `half`.
-/// - Under [`GatedOutput::Quantized`], the output buffers match `layout`, `bound` holds one finite
+/// - Under [`GatedOutput::Quantized`](crate::kernels::GatedOutput::Quantized), the output buffers match `layout`, `bound` holds one finite
 ///   float element on the call's device, and `out_words`, `out_scales`, `out_global_scale`, and
 ///   `bound` are pairwise disjoint.
 ///
@@ -67,7 +67,7 @@ impl CubeStagedGatedProductRoutine {
     /// # Assumptions
     ///
     /// - `blueprint` and `grid` come from [`prepare`](Routine::prepare) on `call`'s problem.
-    /// - Under [`GatedOutput::Half`], when `amax` is `Some`, `amax[0]` is initialized to a
+    /// - Under [`GatedOutput::Half`](crate::kernels::GatedOutput::Half), when `amax` is `Some`, `amax[0]` is initialized to a
     ///   non-negative `f32` bit-pattern and disjoint from `half`.
     ///
     /// # Guarantees

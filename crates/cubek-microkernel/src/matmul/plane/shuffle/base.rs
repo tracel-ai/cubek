@@ -526,8 +526,9 @@ fn packed_steps(
 }
 
 /// The widest divisor of `wanted` units that evenly distributes `extent` in turns of `depth`
-/// elements along a grouped `K`, falling back to [`Operand::units_distributing`] when `K` is
-/// ungrouped or `depth` does not divide `extent`.
+/// elements along a grouped `K`, falling back to
+/// [`cubek_std::layout::stored::Operand::units_distributing`] when `K` is ungrouped or `depth`
+/// does not divide `extent`.
 fn units_distributing_depth(
     operand: &cubek_std::layout::stored::Operand,
     extent: usize,

@@ -29,7 +29,7 @@ use cubek_std::routine::{CubeResources, Grid, Routine};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HypercubeLastArrivalFragmentAttentionRoutine;
 
-/// The settings of [`HypercubeLastArrivalFragmentAttentionRoutine`].
+/// The settings of `HypercubeLastArrivalFragmentAttentionRoutine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeLastArrivalFragmentAttentionRoutineSettings {
     pub microkernel: HypercubeStagedAttentionMicrokernelSettings,
@@ -317,9 +317,9 @@ mod tests {
 
     /// On Blackwell (`rtx_pro_6000`), `HypercubeLastArrivalFragment` lists its tight decode-targeted
     /// settings including `planes_along_values ∈ {1, 2, 4}` with `QueryHolder::Registers`,
-    /// `(1, 8)` and `(1, 4)` swizzled boxes over `(heads=4, planes_along_values=2)`, and
-    /// `cubes_along_keys ∈ {2, 3, 4, 6, 8, 12, 16, 24, 32}`; without `device_memory_scope`, it
-    /// lists nothing and declines.
+    /// `(1, 8)` and `(1, 4)` swizzled boxes over `(heads ∈ {1, 4, 8}, planes_along_values ∈ {1, 2, 4})`,
+    /// and `cubes_along_keys ∈ {2, 3, 4, 6, 7, 8, 10, 12, 16, 24, 32}`; without
+    /// `device_memory_scope`, it lists nothing and declines.
     #[test]
     fn settings_cover_multiwarp_decode_and_decline_without_device_memory_scope() {
         let hw = offering_fp8();

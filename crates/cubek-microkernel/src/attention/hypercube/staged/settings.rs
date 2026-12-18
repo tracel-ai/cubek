@@ -55,8 +55,8 @@ impl HypercubeStagedAttentionMicrokernelSettings {
     }
 
     /// Decode-targeted settings for last-arrival fragment attention on `hw`, `self` first: the
-    /// lead, then swizzled `(1, 8)` and compact `(1, 4)` register-held-query boxes across one and
-    /// four heads and `planes_along_values ∈ {1, 2, 4}` (single- and double-buffered).
+    /// lead, then swizzled `(1, 8)` and compact `(1, 4)` register-held-query boxes across one,
+    /// four, and eight heads and `planes_along_values ∈ {1, 2, 4}` (single- and double-buffered).
     ///
     /// # Assumptions
     ///
@@ -76,8 +76,8 @@ impl HypercubeStagedAttentionMicrokernelSettings {
 
 impl HypercubeStagedAttentionMicrokernelSettings {
     /// Decode-targeted settings for last-arrival fragment attention: `lead`, then single- and
-    /// double-buffered swizzled `(1, 8)` and compact `(1, 4)` register-held-query boxes over one
-    /// and four heads.
+    /// double-buffered swizzled `(1, 8)` and compact `(1, 4)` register-held-query boxes over one,
+    /// four, and eight heads.
     fn decode_listed(lead: Self) -> Vec<Self> {
         let count = |count: usize| NonZeroUsize::new(count).unwrap();
         let cube = CubeStagedAttentionMicrokernelSettings::DEFAULT;

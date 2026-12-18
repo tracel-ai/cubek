@@ -278,7 +278,7 @@ impl CubeShuffleMatmulRoutine {
         let [rows, k] = [view.rows(), problem.k].map(|extent| extent as u64);
         let leaf = blueprint.partitioning.leaf();
         let planes = microkernel.planes_along_k().get() as u64;
-        let step_k = microkernel.step_depth(&leaf) as u64 * planes;
+        let step_k = (microkernel.step_depth(&leaf) as u64 * planes).max(1);
         let cubes = grid.cubes().expect("a static grid").max(1);
         // A cube's columns, averaged over the launch: a capped launch's cube walks a run of boxes,
         // `walks` of them, one after the other, each down the whole of `K`.
@@ -294,7 +294,7 @@ impl CubeShuffleMatmulRoutine {
         // divide `N`, preventing false re-read classification in cache working-set predictors.
         let rhs = totals.rhs / cubes;
         let rhs_run = packing.bytes(k as usize);
-        let out = totals.out / cubes;
+        let out = totals.out.div_ceil(cubes);
         estimate.staging = Some(CubeStaging {
             shared_reads: 0,
             shared_writes: 0,
@@ -396,14 +396,17 @@ impl CubeShuffleMatmulRoutine {
             [columns],
         );
         let cube_dimensions = pair.as_ref().map_or(&single[..], |pair| &pair[..]);
-        let partitioning = match (settings.cubes_per_worker, hw.workers()) {
+        let partitioning = match (
+            settings.cubes_per_worker,
+            hw.workers().and_then(|w| NonZeroUsize::new(w as usize)),
+        ) {
             (Some(_), _) if !view.distributed_batch_dimensions().is_empty() => {
                 return Err(Self::CAPPED_BATCHED);
             }
             (Some(_), None) => return Err(Self::PERSISTENT_UNSIZED),
             (Some(per), Some(workers)) => {
                 let boxes = problem.n.div_ceil(microkernel.box_columns()).max(1);
-                let cubes = (per.get() * workers as usize).min(boxes);
+                let cubes = per.get().saturating_mul(workers.get()).min(boxes);
                 view.persistent_partitioning(
                     microkernel.statement().tiling,
                     cube_dimensions,

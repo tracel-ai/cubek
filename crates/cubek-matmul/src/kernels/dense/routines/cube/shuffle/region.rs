@@ -165,14 +165,17 @@ fn place_partitioning(
     );
     let cube_dimensions = pair.as_ref().map_or(&single[..], |pair| &pair[..]);
     let tiling = microkernel.statement_for_roles(roles).tiling;
-    match (cubes_per_worker, workers) {
+    match (
+        cubes_per_worker,
+        workers.and_then(|w| NonZeroUsize::new(w as usize)),
+    ) {
         (Some(_), _) if !view.distributed_batch_dimensions().is_empty() => {
             Err(CubeShuffleMatmulRoutine::CAPPED_BATCHED)
         }
         (Some(_), None) => Err(CubeShuffleMatmulRoutine::PERSISTENT_UNSIZED),
         (Some(per), Some(workers)) => {
             let boxes = product.n.div_ceil(microkernel.box_columns()).max(1);
-            let cubes = (per.get() * workers as usize).min(boxes);
+            let cubes = per.get().saturating_mul(workers.get()).min(boxes);
             Ok(view.persistent_partitioning(
                 tiling,
                 cube_dimensions,
@@ -228,7 +231,7 @@ impl Routine for CubeShuffleRegionMatmulRoutine {
         microkernel.vectorize(&(), vectorization);
     }
 
-    /// Delegates to [`CubeShuffleMatmulRoutine::packed_estimate`] and scales per-role compute,
+    /// Delegates to [`CubeShuffleMatmulRoutine`]'s packed estimate and scales per-role compute,
     /// drains, and RHS reads for multi-role launches, keeping LHS reads and stages single-pass
     /// when two paired roles meet in slots.
     fn estimate(

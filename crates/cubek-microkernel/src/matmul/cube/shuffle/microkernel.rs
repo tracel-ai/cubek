@@ -197,6 +197,8 @@ fn meet_roles<EA: Numeric, D: ServedDestination>(
             ),
         }
     }
+    // Synchronize all writers' staged role writes before handing `staged` to `dest`.
+    sync_cube();
     staged.consumed_by::<D>(dest, cube);
 }
 
@@ -344,6 +346,8 @@ fn meet_dual_roles_in_slots<EA: Numeric, D: ServedDestination>(
     sync_cube();
     accumulator.drain(&sum_1.mul(&a_scale).mul(&b_1_scale), writer);
     staged_1.copy_from(accumulator.source());
+    // Synchronize all writers' final role writes before handing `staged` to `dest`.
+    sync_cube();
 
     staged.consumed_by::<D>(dest, cube);
 }

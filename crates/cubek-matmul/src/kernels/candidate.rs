@@ -266,15 +266,17 @@ impl MatmulCandidate {
         )?;
         let rows_kind = MatmulSettingLauncher::rows_kind(self.settings);
         let mut decoded_tensors = tensors.with_lhs(StoredTensor::plain(decoded_lhs), rows_kind)?;
-        if decoded_tensors.workspace().is_none()
-            && let Some(workspace) = MatmulWorkspace::allocate_for_setting(
-                tensors.client(),
-                &self.hw,
-                &decoded_tensors.problem(),
-                self.settings,
-            )
+        let decoded_problem = decoded_tensors.problem();
+        if let Some(required) =
+            MatmulWorkspace::bytes_for_setting(&self.hw, &decoded_problem, self.settings)
         {
-            decoded_tensors = decoded_tensors.with_workspace(workspace);
+            let fits_existing = decoded_tensors
+                .workspace()
+                .is_some_and(|ws| ws.capacity().fits(required));
+            if !fits_existing {
+                let workspace = MatmulWorkspace::allocate(tensors.client(), required);
+                decoded_tensors = decoded_tensors.with_workspace(workspace);
+            }
         }
         MatmulSettingLauncher::launch(&self.hw, &decoded_tensors, self.settings)
     }
