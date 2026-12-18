@@ -1,21 +1,30 @@
 //! The problem a routine computes, and the dimension its queries are read along.
 
-use crate::kernels::{AttentionVisibility, AttentionWorkspaceBytes, PackedLayout, QueryPlacement};
+use crate::kernels::{
+    AttentionVisibility, AttentionWorkspaceBytes, KeyFixup, PackedLayout, QueryPlacement,
+};
 use cubecl::features::TypeUsage;
-use cubecl::ir::{ElemType, FloatKind};
-use cubecl::tile::Space;
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
+use cubecl::tile::{Semiring, Space};
 use cubecl::tune::Work;
 use cubecl::zspace::metadata::Metadata;
+use cubek_compose::Composable;
+use cubek_compose::problem::{MapOp, ProblemComposition};
 use cubek_microkernel::attention::{
     AttentionCacheKind, AttentionOperand, AttentionOperands, AttentionReading, AttentionWorkItem,
     B, D, DV, G, KV, Q, S,
 };
 use cubek_std::Hardware;
+use cubek_std::algebra::Algebra;
+use cubek_std::operand::{CodebookSpec, OperandBindingSpec, ProjectionKind, TensorId};
 use cubek_std::routine::EstimatedProblem;
 use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 use serde::{Deserialize, Serialize};
+
+const UNEXPECTED_COMPOSITION_SHAPE: &str =
+    "attention composition did not match expected operand arity";
 
 /// What every attention routine declines of an empty problem: no sequence, head, query or feature,
 /// whose output holds nothing to write.
@@ -325,6 +334,129 @@ impl AttentionRoutineProblem {
             .caller_extents(self.group_count, self.query_count);
         (self.batch_count, self.kv_head_count * group, queries)
     }
+}
+
+impl Composable for AttentionRoutineProblem {
+    fn to_composition(&self) -> ProblemComposition {
+        let mut pc = ProblemComposition::new(self.space());
+        let query = pc.input(&[B, KV, G, Q, D]);
+        let key = pc.input(&[B, KV, S, D]);
+        let value = pc.input(&[B, KV, S, DV]);
+
+        if let AttentionCacheLayout::Pages { page_size } = self.cache {
+            set_paged_projection(&mut pc, key, value, page_size);
+        }
+
+        let scores = pc.contract(query, key, Semiring::SumProd, &[D]);
+        let softmax_in = apply_visibility_mask(&mut pc, scores, self.visibility);
+        let probs = pc.reduce(softmax_in, Algebra::OnlineSoftmax, &[S]);
+        let out = pc.contract(probs, value, Semiring::SumProd, &[S]);
+        pc.output(out).dynamic(&[B, Q, S]);
+        pc
+    }
+
+    fn to_bindings(
+        &self,
+        composition: &ProblemComposition,
+    ) -> Result<Vec<OperandBindingSpec>, Decline> {
+        let has_page_table = matches!(self.cache, AttentionCacheLayout::Pages { .. });
+        let has_window = self.visibility.window().is_some();
+        let (query, key, value, table, window) =
+            match (has_page_table, has_window, composition.inputs()) {
+                (false, false, [q, k, v]) => (*q, *k, *v, None, None),
+                (true, false, [q, k, v, table]) => (*q, *k, *v, Some(*table), None),
+                (false, true, [q, k, v, window]) => (*q, *k, *v, None, Some(*window)),
+                (true, true, [q, k, v, table, window]) => (*q, *k, *v, Some(*table), Some(*window)),
+                _ => {
+                    return Err(Decline::Broken {
+                        condition: UNEXPECTED_COMPOSITION_SHAPE,
+                        cause: None,
+                    });
+                }
+            };
+        let [out] = *composition.outputs() else {
+            return Err(Decline::Broken {
+                condition: UNEXPECTED_COMPOSITION_SHAPE,
+                cause: None,
+            });
+        };
+
+        let mut k_binding = OperandBindingSpec::plain(key, self.elements.key);
+        let mut v_binding = OperandBindingSpec::plain(value, self.elements.value);
+        if let AttentionCacheLayout::Packed(layout) = self.cache {
+            bind_packed_cache(layout, &mut k_binding, &mut v_binding);
+        }
+
+        let mut bindings = vec![
+            OperandBindingSpec::plain(query, self.elements.query),
+            k_binding,
+            v_binding,
+            OperandBindingSpec::plain(out, self.elements.out),
+        ];
+        for extra_id in [table, window].into_iter().flatten() {
+            bindings.push(OperandBindingSpec::plain(
+                extra_id,
+                ElemType::UInt(UIntKind::U32),
+            ));
+        }
+        Ok(bindings)
+    }
+}
+
+fn set_paged_projection(
+    pc: &mut ProblemComposition,
+    key: TensorId,
+    value: TensorId,
+    page_size: usize,
+) {
+    let table = pc.input(&[B]);
+    let projection = ProjectionKind::Paged {
+        page_table_input: table,
+        page_size_count: page_size.min(u32::MAX as usize) as u32,
+    };
+    pc.set_projection(key, projection.clone())
+        .set_projection(value, projection);
+}
+
+fn bind_packed_cache(
+    layout: PackedLayout,
+    k_binding: &mut OperandBindingSpec,
+    v_binding: &mut OperandBindingSpec,
+) {
+    let key_bits = layout.bits.key_bits.min(u8::MAX as u32) as u8;
+    let value_bits = layout.bits.value_bits.min(u8::MAX as u32) as u8;
+    let has_qjl = layout.fixup == KeyFixup::Qjl;
+    *k_binding = k_binding.clone().with_codebook(CodebookSpec {
+        value_bits: key_bits,
+        codebook_entry_count: 1u32 << layout.bits.key_bits,
+        has_qjl_residual: has_qjl,
+        qjl_coord_dim: has_qjl.then_some(D),
+    });
+    *v_binding = v_binding.clone().with_codebook(CodebookSpec {
+        value_bits,
+        codebook_entry_count: 1u32 << layout.bits.value_bits,
+        has_qjl_residual: false,
+        qjl_coord_dim: None,
+    });
+}
+
+fn apply_visibility_mask(
+    pc: &mut ProblemComposition,
+    scores: TensorId,
+    visibility: AttentionVisibility,
+) -> TensorId {
+    if !visibility.is_causal() && visibility.window().is_none() {
+        return scores;
+    }
+    let window_input = visibility.window().map(|_| pc.scalar());
+    pc.map(
+        MapOp::AttentionMask {
+            causal: visibility.is_causal(),
+            window_input,
+            alibi: false,
+        },
+        &[scores],
+    )
 }
 
 #[cfg(test)]
@@ -784,5 +916,57 @@ mod tests {
             QueryDimension::new(7, windowed).read(4, 7, windowed),
             (4, 7, windowed)
         );
+    }
+
+    #[test]
+    fn dense_causal_paged_and_packed_compile_to_attention_diamond() {
+        use crate::kernels::KvBitWidths;
+        use cubek_compose::ExecutionPlan;
+        use cubek_std::devices;
+
+        const F16: ElemType = ElemType::Float(FloatKind::F16);
+        const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+
+        let hw = devices::h100();
+        let base = AttentionRoutineProblem::dense((1, 4, 2), (16, 128), (64, 64), F16);
+        let variants = [
+            base.clone(),
+            AttentionRoutineProblem {
+                visibility: AttentionVisibility::Windowed {
+                    window: core::num::NonZeroUsize::new(64).unwrap(),
+                    queries: QueryPlacement::Last,
+                },
+                ..base.clone()
+            },
+            AttentionRoutineProblem {
+                cache: AttentionCacheLayout::Pages { page_size: 64 },
+                ..base.clone()
+            },
+            AttentionRoutineProblem {
+                cache: AttentionCacheLayout::Packed(PackedLayout {
+                    bits: KvBitWidths {
+                        key_bits: 4,
+                        value_bits: 4,
+                    },
+                    fixup: KeyFixup::Qjl,
+                }),
+                ..base.clone()
+            },
+            AttentionRoutineProblem {
+                elements: super::AttentionOperands {
+                    query: F16,
+                    key: E4M3,
+                    value: E4M3,
+                    out: F16,
+                },
+                ..base
+            },
+        ];
+        for problem in variants {
+            let plan = ExecutionPlan::plan_composable(&hw, &problem)
+                .expect("attention problem composition compiles");
+            assert_eq!(plan.stages().len(), 1);
+            assert!(plan.stages()[0].problem.has_dual_contraction());
+        }
     }
 }

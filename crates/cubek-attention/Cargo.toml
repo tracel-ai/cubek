@@ -15,12 +15,13 @@ workspace = true
 
 [features]
 default = ["std", "tiled", "cubecl/default"]
-std = ["cubecl/std"]
+std = ["cubecl/std", "cubek-compose?/std"]
 
 # Enables `eval::benchmarks`, the catalogue of forward attention problems and strategies.
 benchmarks = ["std", "tiled", "dep:cubek-test-utils", "cubecl/test-runtime"]
 tiled = [
     "cubecl/tile",
+    "dep:cubek-compose",
     "dep:cubek-microkernel",
     "dep:cubek-std",
     "dep:cubecl-common",
@@ -30,6 +31,7 @@ tiled = [
 ]
 
 [dependencies]
+cubek-compose = { workspace = true, optional = true }
 cubek-microkernel = { workspace = true, optional = true, features = ["attention"] }
 cubek-std = { workspace = true, optional = true }
 cubek-test-utils = { workspace = true, optional = true }

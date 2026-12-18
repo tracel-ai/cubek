@@ -19,6 +19,7 @@ use cubek_std::sink::SinkContract;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
+use crate::prepare::attention::{AttentionPreparer, AttentionSpecs};
 use crate::prepare::contraction::{ContractionSpecs, MAX_REDUCTION_UNROLL_COUNT};
 use crate::prepare::extract::{StageExtractor, StageSinkCheck};
 use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
@@ -90,9 +91,7 @@ impl LaunchPreparer for UnitLaunchPreparer {
         let effective_contract = contract.or(stage.sink_contract.as_ref());
         let problem = &stage.problem;
         if problem.has_dual_contraction() {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_STAGE,
-            });
+            return AttentionPreparer::prepare_unit(hw, stage, &unit, effective_contract);
         }
         if problem.has_contraction() {
             return prepare_unit_contraction(hw, stage, &unit, effective_contract);
@@ -121,7 +120,12 @@ impl LaunchPreparer for UnitLaunchPreparer {
 fn unit_stage_supported(stage: &StagePlan) -> bool {
     let problem = &stage.problem;
     if problem.has_dual_contraction() {
-        return false;
+        return AttentionSpecs::extract(stage).is_ok_and(|specs| {
+            !matches!(
+                specs.cache_kind,
+                cubek_microkernel::attention::AttentionCacheKind::Packed
+            )
+        });
     }
     if problem.has_contraction() {
         return true;

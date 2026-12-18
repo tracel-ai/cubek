@@ -15,10 +15,14 @@ use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
 use cubek_microkernel::row_store::OwnerLines;
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::kernels::attention::run_plane_split_keys_merge;
+use crate::launch::kernels::attention_backward::run_plane_attention_backward;
 use crate::launch::kernels::reduce_input::serve_reduce_input;
 use crate::launch::operands::KernelOperands;
+use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    ContractMicrokernel, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel,
+    AttentionMicrokernel, ContractMicrokernel, MicrokernelNode, ReduceMicrokernel,
+    RowNormMicrokernel,
 };
 
 /// Runs a plane-scope [`CompositionBlueprint`] over `operands`, delivering its output through
@@ -29,16 +33,16 @@ use crate::planning::{
 ///
 /// # Operand Leaves
 ///
-/// - `operands.in0`: primary input tile tensor bound through `partitioning`.
-/// - `operands.in1`: secondary input tile tensor (such as normalization weight) bound through
-///   `partitioning`.
+/// - `operands.in0`: left-hand input tile tensor (float, scaled 8-bit, or packed block-scaled)
+///   bound through `partitioning`.
+/// - `operands.in1`: right-hand input tile tensor (float or packed block-scaled, plain or
+///   slab-stacked) bound through `partitioning`.
 /// - `operands.in2`..`operands.in7`, `operands.out0`..`operands.out3`, `operands.atomic_out`,
 ///   `operands.u32_scalars`, `operands.f32_scalars`: optional composition operand slots and runtime
 ///   scalar leaves.
-/// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, with overhanging writes masked by its spec.
-/// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices).
+/// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -59,6 +63,7 @@ pub fn plane_composition_kernel<
     unbound_in: &ComptimeOption<I::Arg>,
     dest: &mut O::Arg<E>,
     aux_out: ComptimeOption<&mut TileTensor<'static>>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[define(EA, EL, ER, E)] _elements: [ElemType; 4],
@@ -89,6 +94,18 @@ pub fn plane_composition_kernel<
                     &aux0,
                     &partitioning,
                     microkernel,
+                );
+            }
+            MicrokernelNode::Attention(AttentionMicrokernel::PlaneSplitKeysMerge(merge)) => {
+                run_plane_split_keys_merge::<EA, E, VO>(raw_outputs, &partitioning, merge);
+            }
+            MicrokernelNode::AttentionBackward(node) => {
+                run_plane_attention_backward::<EA, EL, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    node,
                 );
             }
             _ => {}

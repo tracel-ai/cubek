@@ -44,6 +44,7 @@ use crate::blueprint::CompositionBlueprint;
 use crate::planning::{
     ContractMicrokernel, MapMicrokernel, MicrokernelNode, RowNormMicrokernel, StagePlan,
 };
+use crate::prepare::attention::{AttentionPreparer, AttentionSpecs};
 use crate::prepare::contraction::{ContractionSpecs, MAX_REDUCTION_UNROLL_COUNT};
 use crate::prepare::extract::{StageExtractor, StageSinkCheck};
 use crate::prepare::pool::{PoolPreparer, PoolSpecs};
@@ -177,7 +178,12 @@ impl LaunchPreparer for CubeLaunchPreparer {
     fn prepare_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<ScopeSettings> {
         let problem = &stage.problem;
         if problem.has_dual_contraction() {
-            return Vec::new();
+            if hw.plane_dim().is_err()
+                || !AttentionSpecs::extract(stage).is_ok_and(|s| !s.has_qjl_residual)
+            {
+                return Vec::new();
+            }
+            return vec![ScopeSettings::Cube(CubeCompositionSettings::DEFAULT)];
         }
         if problem.has_contraction() {
             if hw.plane_dim().is_err() {
@@ -228,9 +234,7 @@ impl LaunchPreparer for CubeLaunchPreparer {
         let effective_contract = contract.or(stage.sink_contract.as_ref());
         let problem = &stage.problem;
         if problem.has_dual_contraction() {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_STAGE,
-            });
+            return AttentionPreparer::prepare_cube(hw, stage, &cube, effective_contract);
         }
         if problem.has_contraction() {
             return match cube.use_shuffle {

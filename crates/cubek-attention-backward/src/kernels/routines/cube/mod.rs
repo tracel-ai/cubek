@@ -8,7 +8,6 @@
 //! every plane along the keys reads in the walk owned by the keys.
 
 mod base;
-mod kernel;
 mod key_gradient;
 mod key_gradient_sum;
 mod query_gradient;

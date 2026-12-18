@@ -1,6 +1,8 @@
 use core::fmt::{self, Display};
+#[cfg(test)]
 use cubecl::prelude::*;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
+#[cfg(test)]
 use cubecl::{self as cubecl, cube};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -72,6 +74,7 @@ impl Microkernel for UnitConvertQueryMicrokernel {
     }
 }
 
+#[cfg(test)]
 #[cube]
 impl UnitConvertQueryMicrokernel {
     /// Writes `dst[element]`: `src` read at the coordinate of `dst`'s row-major `element` through
