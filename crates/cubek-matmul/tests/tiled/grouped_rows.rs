@@ -967,32 +967,33 @@ fn packed_rows_products(stack: GatheredStack) -> [GatheredRowsProduct; 3] {
     })
 }
 
-#[test]
-fn plane_shuffle_reads_packed_rows_in_group_order() {
+/// Every packed product the plane shuffle holds the rows of launches some setting: one refused of
+/// all of them reads nothing.
+fn every_packed_product_launches(stack: impl Fn(PackedFormat) -> GatheredStack) {
     let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
     for format in PACKED_ROWS_FORMATS {
         let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
-        let (launched, refused) = shuffle.attempt_all(shuffle.at(
-            settings,
-            &packed_rows_products(GatheredStack::PackedRows(format)),
-        ));
-        assert!(launched > 0, "no setting launched: {refused:?}");
+        let held = packed_rows_products(stack(format))
+            .into_iter()
+            .filter(|product| product.max_rows <= PlaneShuffleMatmulMicrokernel::MAX_ROWS);
+        for product in held {
+            let (launched, refused) = shuffle.attempt_all(shuffle.at(settings.clone(), &[product]));
+            assert!(launched > 0, "{format:?}: no setting launched: {refused:?}");
+        }
     }
+}
+
+#[test]
+fn plane_shuffle_reads_packed_rows_in_group_order() {
+    every_packed_product_launches(GatheredStack::PackedRows);
 }
 
 #[test]
 fn plane_shuffle_reads_packed_rows_through_the_table() {
-    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
-    for format in PACKED_ROWS_FORMATS {
-        let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
-        let products = packed_rows_products(GatheredStack::PackedPool(format));
-        let (launched, refused) = shuffle.attempt_all(shuffle.at(settings, &products));
-        assert!(launched > 0, "{format:?}: no setting launched: {refused:?}");
-    }
+    every_packed_product_launches(GatheredStack::PackedPool);
 }
 
-#[test]
-fn cube_staged_reads_packed_rows_in_group_order() {
+fn cube_staged_reads_packed_rows(stack: impl Fn(PackedFormat) -> GatheredStack) {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     for format in PACKED_ROWS_FORMATS {
         let hw = Hardware::from_client(&cubecl::test_device().client());
@@ -1003,12 +1004,19 @@ fn cube_staged_reads_packed_rows_in_group_order() {
         .concat();
         attempt_and_settle(
             &staged,
-            staged.at(
-                settings,
-                &packed_rows_products(GatheredStack::PackedRows(format)),
-            ),
+            staged.at(settings, &packed_rows_products(stack(format))),
             |why| *why == microkernel_declines::<CubeStagedMatmulMicrokernel>(),
             over_stack_of(format, staged_row_group_declines),
         );
     }
+}
+
+#[test]
+fn cube_staged_reads_packed_rows_in_group_order() {
+    cube_staged_reads_packed_rows(GatheredStack::PackedRows);
+}
+
+#[test]
+fn cube_staged_reads_packed_rows_through_the_table() {
+    cube_staged_reads_packed_rows(GatheredStack::PackedPool);
 }

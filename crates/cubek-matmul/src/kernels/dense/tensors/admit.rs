@@ -3,11 +3,12 @@
 use super::base::{
     MATMUL_BATCHES_DO_NOT_BROADCAST, MATMUL_COLUMN_FIRST_TILES, MATMUL_CONTRACTIONS_DISAGREE,
     MATMUL_ELEMENT_UNVERIFIED, MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP, MATMUL_OUTPUT_UNREAD,
-    MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED, MATMUL_REGION_OUTPUT_MISSHAPEN,
-    MATMUL_REGION_ROLES_UNLAID, MATMUL_SCALED_BESIDE_FLOAT, MATMUL_STACK_NOT_THE_TABLES,
-    MATMUL_TABLE_NOT_U32, MATMUL_TILED_ROWS_RANKS_DIFFER, MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED,
-    MatmulTensors, StatedProblem,
+    MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED, MATMUL_PACKED_ROWS_BESIDE_FLOAT,
+    MATMUL_REGION_OUTPUT_MISSHAPEN, MATMUL_REGION_ROLES_UNLAID, MATMUL_SCALED_BESIDE_FLOAT,
+    MATMUL_STACK_NOT_THE_TABLES, MATMUL_TABLE_NOT_U32, MATMUL_TILED_ROWS_RANKS_DIFFER,
+    MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED, MatmulTensors, StatedProblem,
 };
+use crate::kernels::dense::problem::TablePlacement;
 use crate::kernels::dense::workspace::MatmulReading;
 use crate::kernels::tensor::{
     ELEMENT_NOT_ON_DEVICE, PACKED_STACK_UNREAD, PlainTensor, PlainTensorMatmulExt, StoredRead,
@@ -102,6 +103,7 @@ impl MatmulAdmitter {
             (StoredRead::Blocks(_), StoredRead::Blocks(_)) => {
                 indexed_both_packed(client, lhs, rhs, table, out)
             }
+            (StoredRead::Blocks(_), StoredRead::Float) => Err(MATMUL_PACKED_ROWS_BESIDE_FLOAT),
             _ => Err(MATMUL_SCALED_BESIDE_FLOAT),
         }
     }
@@ -575,6 +577,10 @@ fn indexed_both_packed(
     let elem = out.elem();
     if !MatmulInputs::PACKED_FLOAT_ELEMENTS.contains(&elem) {
         return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
+    }
+    // Gathered rows are read as a pool, a row a page.
+    if table.source_rows().is_some() {
+        lhs.clone().batched(rows, TablePlacement::page_group())?;
     }
     let out = indexed_output(
         client,

@@ -9,7 +9,6 @@ use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::{TensorBinding, TensorMapSwizzle};
 use cubecl::quant::scheme::{BlockScale, QuantScheme};
 use cubecl::server::BufferBinding;
-use cubecl::tile::Indexing;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::Stagger;
 use cubecl::tile::{Dimension, Launcher, Space, TileTensorLaunch};
@@ -49,11 +48,11 @@ pub const PACKED_STACK_UNREAD: Decline = Decline::Unserved {
 };
 
 /// What reading a packed tensor as a batch of matrices, or a window of its rows, declines: words
-/// stored in tiles, a two-level scheme, whose per-tensor scale is the whole tensor's, a read
+/// stored in tiles, outer scales a batch cannot share (any but the whole tensor's), a read
 /// already stacked or windowed, rows a batch does not divide, or rows past the matrix's.
 pub const PACKED_BATCH_UNREAD: Decline = Decline::Unserved {
-    why: "a packed batch or window is read from words in rows under a one-level scheme, once, \
-          over rows the matrix holds",
+    why: "a packed batch or window is read from words in rows with no outer scale but the whole \
+          tensor's, once, over rows the matrix holds",
 };
 
 /// What a read of a packed tensor declines: values stored in tiles it reads no whole load of.
@@ -345,25 +344,7 @@ impl StoredTensor {
         scales: BlockScales,
         outer: OuterScale,
     ) -> Result<TileTensorLaunch, Decline> {
-        bind::bind(self, launcher, operand, width, scales, outer, None)
-    }
-
-    /// [`bind`](Self::bind) for a matrix read as a pool of pages, its words and block scales each
-    /// read through `table`.
-    ///
-    /// # Errors
-    ///
-    /// As [`bind`](Self::bind).
-    pub fn bind_through(
-        &self,
-        launcher: &Launcher,
-        operand: Operand,
-        width: usize,
-        scales: BlockScales,
-        outer: OuterScale,
-        table: &dyn Fn() -> (TileTensorLaunch, Indexing),
-    ) -> Result<TileTensorLaunch, Decline> {
-        bind::bind(self, launcher, operand, width, scales, outer, Some(table))
+        bind::bind(self, launcher, operand, width, scales, outer)
     }
 
     /// `values`, its values bound as a tile, under its scales: one operand the kernel factors them

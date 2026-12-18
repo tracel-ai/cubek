@@ -11,7 +11,7 @@ use cubecl::prelude::TensorBinding;
 use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{Arg, Decline, Labelled};
 use cubecl::tile::layout::PhysicalAxisMap;
-use cubecl::tile::{Dimension, Indexing, Launcher, Projection, TileTensorLaunch};
+use cubecl::tile::{Dimension, Launcher, Projection, TileTensorLaunch};
 use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::matmul::MatmulBlocks;
 use cubek_std::layout::ColumnRoles;
@@ -53,7 +53,6 @@ pub fn bind(
     width: usize,
     scales: BlockScales,
     outer: OuterScale,
-    through: Through<'_>,
 ) -> Result<TileTensorLaunch, Decline> {
     let packed = packed_ref(tensor);
     let lined = packed.lined;
@@ -140,8 +139,8 @@ pub fn bind(
             );
             shifted_words(tensor, words).and_then(|words| {
                 Ok(under_scales(
-                    placed(words, through)?,
-                    placed(shifted(tensor, block_scales.build()?.arg()), through)?,
+                    words,
+                    shifted(tensor, block_scales.build()?.arg()),
                     outer_scales,
                     outer,
                 ))
@@ -161,12 +160,7 @@ pub fn bind(
             shifted_words(tensor, words).and_then(|words| {
                 let field = block_scale_field(tensor);
                 let block_scales = shifted(tensor, block_scales.packed(field).build()?.arg());
-                Ok(under_scales(
-                    placed(words, through)?,
-                    placed(block_scales, through)?,
-                    outer_scales,
-                    outer,
-                ))
+                Ok(under_scales(words, block_scales, outer_scales, outer))
             })
         }
         BlockScales::Words
@@ -185,27 +179,10 @@ pub fn bind(
         )
         .and_then(|block_scales| {
             let words = words.packed(packed.scheme.value).build()?.arg();
-            Ok(under_scales(
-                placed(words, through)?,
-                placed(block_scales, through)?,
-                outer_scales,
-                outer,
-            ))
+            Ok(under_scales(words, block_scales, outer_scales, outer))
         }),
     }
     .or_broken(ADMITTED_PLAN_RUNS)
-}
-
-/// The table that places a pool's pages, stated afresh for each operand it is read through: the
-/// words and their block scales are pools of their own.
-pub type Through<'a> = Option<&'a dyn Fn() -> (TileTensorLaunch, Indexing)>;
-
-fn placed(arg: TileTensorLaunch, through: Through<'_>) -> Result<TileTensorLaunch, Decline> {
-    let Some(table) = through else {
-        return Ok(arg);
-    };
-    let (table, indexing) = table();
-    arg.indexed_covering(table, indexing)
 }
 
 fn bind_tiled_words<'l>(
@@ -335,10 +312,7 @@ pub fn outer_scales(
 /// table of row runs has nothing of it to move.
 fn spanned(tensor: &StoredTensor, words_dimensions: &[Dimension]) -> Vec<Dimension> {
     let rows_along = view::rows_dimension(tensor);
-    let grouped = tensor
-        .operand()
-        .grouping(rows_along, tensor.matrix_extent(rows_along));
-    let rows = grouped.is_none().then(|| blocked(rows_along).1);
+    let rows = (!view::rows_grouped(tensor, rows_along)).then(|| blocked(rows_along).1);
     words_dimensions
         .iter()
         .copied()
@@ -646,7 +620,6 @@ mod tests {
                 blueprint.widths.rhs,
                 BlockScales::Fields,
                 OuterScale::Factored,
-                None,
             )
             .is_ok()
         );
@@ -665,7 +638,6 @@ mod tests {
             blueprint.widths.rhs,
             BlockScales::Fields,
             OuterScale::Factored,
-            None,
         )
         .err()
         .expect("by-role bind rejects scales not stored in tiles");

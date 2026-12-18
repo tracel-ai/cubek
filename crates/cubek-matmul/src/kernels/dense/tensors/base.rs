@@ -44,8 +44,15 @@ pub const MATMUL_TENSORS_READ_FOR_OTHER_ROWS: Decline = Decline::Unserved {
     why: "the tensors were read for a launch holding its rows another way than this routine",
 };
 
+/// What a product of 8-bit floats under scales declines: another input that is not packed, or a
+/// stack read slab by slab.
 pub const MATMUL_SCALED_BESIDE_FLOAT: Decline = Decline::Unserved {
     why: "8-bit floats under scales are multiplied with a packed input, as one matrix",
+};
+
+/// What a product reading a table declines of packed rows beside a float stack.
+pub const MATMUL_PACKED_ROWS_BESIDE_FLOAT: Decline = Decline::Unserved {
+    why: "a product reading a table multiplies packed rows with a packed stack",
 };
 
 /// What a routine streaming the `[k, n]` input packed declines: a float one.
