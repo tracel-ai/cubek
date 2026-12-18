@@ -180,6 +180,7 @@ impl<'a> CubeStagedPlacement<'a> {
                 hw,
                 &item.packings(),
                 microkernel.plane(),
+                fill.engine == CopyEngine::Tma,
             )?;
         }
         let contracted = microkernel.contracted(&item);

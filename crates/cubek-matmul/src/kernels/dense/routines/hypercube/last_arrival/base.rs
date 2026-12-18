@@ -406,6 +406,7 @@ impl HypercubeLastArrivalMatmulRoutine {
                 hw,
                 &item.packings(),
                 microkernel.cube().plane(),
+                by_tma,
             )?;
         }
         let target = Self::cubes(hw, settings)?;

@@ -36,8 +36,8 @@
 use super::base::{CubeStagedBoxTaker, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
 use crate::kernels::{
     CubeStagedMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutineSettings, MatmulRoutine, MatmulRoutineProblem, MatmulView,
-    MatmulWorkspaceCapacity,
+    HypercubeLastArrivalMatmulRoutineSettings, MATMUL_SCALE_WORDS_IN_TILES, MatmulRoutine,
+    MatmulRoutineProblem, MatmulView, MatmulWorkspaceCapacity,
 };
 use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind};
@@ -50,10 +50,12 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedMatmulMicrokernelSettings, CubeStagedStore, MatmulPlaneLayout,
 };
 use cubek_microkernel::matmul::plane::{
-    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+    PlaneFragmentInstruction, PlaneFragmentMatmulMicrokernel,
+    PlaneFragmentMatmulMicrokernelSettings,
 };
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::layout::stored::{Operand, Packing};
+use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::routine::Grid;
 use cubek_std::{Hardware, UNIT_REGISTERS, block_scaled_for, block_scaled_mma};
@@ -268,14 +270,32 @@ impl CubeStagedMatmulRoutine {
     /// # Errors
     ///
     /// [`MATMUL_BLOCK_SCALED_STEP_UNWHOLE`] where it does not, or where the device offers no
-    /// block-scaled instruction over `inputs` to step in.
+    /// block-scaled instruction over `inputs` to step in; [`MATMUL_SCALE_WORDS_IN_TILES`] off TMA
+    /// when an instruction step reads fewer scales than one packed word and an input keeps its
+    /// scales in tiles (whose non-TMA direct binding vectorizes by a full scale word).
     pub(crate) fn check_block_scaled_step(
         hw: &Hardware,
         inputs: &MatmulOperands<Option<Packing>>,
         plane: &PlaneFragmentMatmulMicrokernel,
+        by_tma: bool,
     ) -> Result<(), Decline> {
         let region = Self::block_scaled_step(hw, inputs).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
-        let [(_, m), (_, n), (_, k)] = plane.instruction().shape();
+        let instruction = plane.instruction();
+        let [(_, m), (_, n), (_, k)] = instruction.shape();
+        if !by_tma
+            && instruction
+                .form()
+                .is_some_and(|form| k < PlaneFragmentInstruction::scale_word_values(form))
+            && MatmulOperand::INPUTS.into_iter().any(|which| {
+                inputs
+                    .get(which)
+                    .as_ref()
+                    .and_then(|packing| packing.operand.tile_order())
+                    .is_some_and(TileOrder::scales_in_tiles)
+            })
+        {
+            return Err(MATMUL_SCALE_WORDS_IN_TILES);
+        }
         let grid = plane.grid();
         let step = [
             (M, grid.along_m.get() * m),
