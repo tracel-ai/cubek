@@ -11,6 +11,7 @@ use cubek_convolution::components::ConvSetupError;
 use cubek_convolution::eval::benchmarks::settings;
 use cubek_convolution::kernels::tiled::{
     ConvDecline, ConvRoutineKind, CubeStagedConvCandidate, CubeStagedConvSettings,
+    CubeStagedConvTuneKey,
 };
 use cubek_convolution::{ConvolutionArgs, ConvolutionInputs, Strategy, launch_ref};
 use cubek_matmul::definition::{MatmulAvailabilityError, MatmulSetupError};
@@ -753,4 +754,42 @@ fn an_empty_output_launches_nothing() {
     assert_eq!(launch(&first_served(), &client, operands, VALID), Ok(()));
     let after = HostData::from_tensor_handle(&client, sentinel, HostDataType::F32);
     assert_eq!(after.get_f32(&[0, 0, 0, 0]), UNTOUCHED);
+}
+
+/// A channels-first input and weight are read as widely as dense ones, each copied channels
+/// innermost before any routine sees it.
+#[test]
+fn a_channels_first_operand_is_read_as_wide_as_a_dense_one() {
+    let client = client();
+    let conv = Conv::<2>::of(F32);
+    let width = |storage: Storage| {
+        let tensor = |shape: &[usize]| {
+            let values = vec![0.0; shape.iter().product()];
+            InputBinding::new(conv.store(&client, shape, &values, storage).binding(), F32)
+        };
+        let out = conv.store(
+            &client,
+            &[2, 6, 7, 32],
+            &[0.0; 2 * 6 * 7 * 32],
+            Storage::Dense,
+        );
+        let operands = inputs(
+            Forward,
+            tensor(&[2, 6, 7, 64]),
+            tensor(&[32, 3, 3, 64]),
+            out.binding(),
+        );
+        let tensors = cubek_convolution::kernels::tiled::ConvTensors::of(
+            &client,
+            operands,
+            &SAME.windows(),
+            conv.matmul_elems(),
+        )
+        .expect("a dense forward");
+        let key = CubeStagedConvTuneKey::of(&tensors, &Hardware::from_client(&client));
+        (key.lhs_width_elems, key.rhs_width_elems)
+    };
+    let dense = width(Storage::Dense);
+    assert!(dense.0 > 1 && dense.1 > 1, "{dense:?}");
+    assert_eq!(width(Storage::ChannelsFirst), dense);
 }

@@ -8,6 +8,7 @@ use crate::launch::{ConvolutionInputs, SpatialWindow};
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
+use cubecl::std::tensor::into_contiguous_pitched;
 use cubecl::tile::launch::Decline;
 use cubecl::tune::Work;
 use cubek_matmul::definition::MatmulElems;
@@ -82,11 +83,8 @@ impl ConvTensors {
         dtypes: MatmulElems,
     ) -> Result<Self, Decline> {
         let operation = ConvolutionOperation::Forward;
-        let tensors = Self::checked(operation, client, [input, weight], out, window, dtypes)?;
-        match bias {
-            Some(bias) => tensors.with_bias(bias),
-            None => Ok(tensors),
-        }
+        let operands = [input, weight];
+        Self::checked(operation, client, operands, bias, out, window, dtypes)
     }
 
     /// The weight gradient of `input` and `out_grad` into `weight_grad` over `window`, each
@@ -105,7 +103,15 @@ impl ConvTensors {
     ) -> Result<Self, Decline> {
         let operation = ConvolutionOperation::BackwardWeight;
         let operands = [input, out_grad];
-        Self::checked(operation, client, operands, weight_grad, window, dtypes)
+        Self::checked(
+            operation,
+            client,
+            operands,
+            None,
+            weight_grad,
+            window,
+            dtypes,
+        )
     }
 
     /// The data gradient of `out_grad` and `weights` into `in_grad` over `window`, each element
@@ -127,7 +133,7 @@ impl ConvTensors {
         }
         let operation = ConvolutionOperation::BackwardData;
         let operands = [out_grad, weights];
-        Self::checked(operation, client, operands, in_grad, window, dtypes)
+        Self::checked(operation, client, operands, None, in_grad, window, dtypes)
     }
 
     /// Whether the output holds no element, so a launch has nothing to compute.
@@ -164,20 +170,59 @@ impl ConvTensors {
         )
     }
 
-    /// The tensors of `operation`, `[input, rhs]` and `out`, once the roles agree on every extent
-    /// they share: the batch, the input channels and the output channels, and the spatial extents
-    /// the window states.
+    /// The tensors of `operation`, `[input, rhs]`, `bias` and `out`, stated once as given so that
+    /// a convolution any check refuses has launched nothing, then again over a copy of each input
+    /// whose innermost axis is strided, which the kernels would read one element at a time.
     fn checked(
         operation: ConvolutionOperation,
         client: &Client,
         [input, rhs]: [InputBinding; 2],
+        bias: Option<InputBinding>,
         out: TensorBinding,
         window: &[SpatialWindow],
         dtypes: MatmulElems,
     ) -> Result<Self, Decline> {
-        let (InputBinding::Normal(input, _), InputBinding::Normal(rhs, _)) = (input, rhs) else {
-            return Err(ConvDecline::Quantized.into());
+        let normal = |operand| match operand {
+            InputBinding::Normal(tensor, elem) => Ok((tensor, elem)),
+            InputBinding::Quantized { .. } => Err(Decline::from(ConvDecline::Quantized)),
         };
+        let (input, rhs, bias) = (normal(input)?, normal(rhs)?, bias.map(normal).transpose()?);
+        let stated = |input, rhs| {
+            let tensors = Self::stated(
+                operation,
+                client,
+                [input, rhs],
+                out.clone(),
+                window,
+                dtypes.clone(),
+            )?;
+            match bias.clone() {
+                Some((bias, elem)) => tensors.with_bias(bias, elem),
+                None => Ok(tensors),
+            }
+        };
+        let tensors = stated(input.0.clone(), rhs.0.clone())?;
+        let narrow = Self::reads_narrow(&input.0) || Self::reads_narrow(&rhs.0);
+        match tensors.is_empty() || !narrow {
+            true => Ok(tensors),
+            false => stated(
+                Self::innermost_contiguous(client, input),
+                Self::innermost_contiguous(client, rhs),
+            ),
+        }
+    }
+
+    /// The tensors of `operation`, `[input, rhs]` and `out`, once the roles agree on every extent
+    /// they share: the batch, the input channels and the output channels, and the spatial extents
+    /// the window states.
+    fn stated(
+        operation: ConvolutionOperation,
+        client: &Client,
+        [input, rhs]: [TensorBinding; 2],
+        out: TensorBinding,
+        window: &[SpatialWindow],
+        dtypes: MatmulElems,
+    ) -> Result<Self, Decline> {
         if !matches!(dtypes.acc_global, ElemType::Float(_)) {
             return Err(ConvDecline::OutputElement.into());
         }
@@ -243,11 +288,28 @@ impl ConvTensors {
         Ok(tensors)
     }
 
+    /// Whether `operand`'s innermost axis is strided: the kernels read vectors along it only.
+    fn reads_narrow(operand: &TensorBinding) -> bool {
+        match (operand.shape.last(), operand.strides.last()) {
+            (Some(&extent), Some(&stride)) => extent > 1 && stride != 1,
+            _ => false,
+        }
+    }
+
+    /// `operand`, or a copy of it with its innermost axis contiguous where it [reads
+    /// narrow](Self::reads_narrow).
+    fn innermost_contiguous(
+        client: &Client,
+        (operand, elem): (TensorBinding, ElemType),
+    ) -> TensorBinding {
+        match Self::reads_narrow(&operand) {
+            true => into_contiguous_pitched(client, operand, elem).binding(),
+            false => operand,
+        }
+    }
+
     /// These tensors with `bias` added to every output channel.
-    fn with_bias(self, bias: InputBinding) -> Result<Self, Decline> {
-        let InputBinding::Normal(bias, element) = bias else {
-            return Err(ConvDecline::Quantized.into());
-        };
+    fn with_bias(self, bias: TensorBinding, element: ElemType) -> Result<Self, Decline> {
         // The bias add reads its values along the output channels, which a depthwise forward
         // does not have: its channels are the groups.
         if self.grouping.is_depthwise() {
