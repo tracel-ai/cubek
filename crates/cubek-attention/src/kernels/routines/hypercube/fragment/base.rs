@@ -1,4 +1,5 @@
 use super::kernel::hypercube_fragment_partial_attention_kernel;
+use crate::kernels::routines::hypercube::slot_width_for;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartialSlots, AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem,
@@ -13,7 +14,7 @@ use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::attention::hypercube::{
     HypercubeStagedAttentionMicrokernel, HypercubeStagedAttentionMicrokernelSettings,
 };
-use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand, DV};
+use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand};
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -61,18 +62,6 @@ impl core::fmt::Display for HypercubeFragmentPartialAttentionRoutineSettings {
 pub type HypercubeFragmentPartialAttentionRoutineBlueprint =
     AttentionBlueprint<HypercubeStagedAttentionMicrokernel, StageStorage>;
 
-/// Widest preferred vector width (in `EA` scalars) at which the split-keys merge reads the
-/// contiguous row-major `slot_out` buffer (`4 × f32 = 128-bit` loads when `dv` divides it).
-const SLOT_WIDTH_SCALARS: usize = 4;
-
-/// Widest power-of-two width in `[SLOT_WIDTH_SCALARS, 2, 1]` dividing `value_dim`.
-fn slot_width_for_value_dim(value_dim: usize) -> usize {
-    [SLOT_WIDTH_SCALARS, 2, 1]
-        .into_iter()
-        .find(|&width| value_dim.is_multiple_of(width))
-        .unwrap_or(1)
-}
-
 impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Problem = AttentionRoutineProblem;
     type Microkernel = HypercubeStagedAttentionMicrokernel;
@@ -81,12 +70,13 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Partitioning = AttentionPartitioning;
 
     /// Its microkernel's settings over plane fragments
-    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight, four, sixteen,
-    /// thirty-two and sixty-four cubes a box, then seven, ten and thirteen: higher counts saturate
-    /// large devices when a multi-head box collapses a GQA group into one box, and
-    /// non-power-of-two counts fill the last wave where a power of two leaves workers idle.
+    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight, four, two, sixteen,
+    /// thirty-two and sixty-four cubes a box, then seven, ten and thirteen: two cubes a box fits
+    /// medium-to-large batches without collapsing on skewed lengths, higher counts saturate large
+    /// devices when a multi-head box collapses a GQA group into one box, and non-power-of-two
+    /// counts fill the last wave where a power of two leaves workers idle.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        [8, 4, 16, 32, 64, 7, 10, 13]
+        [8, 4, 2, 16, 32, 64, 7, 10, 13]
             .into_iter()
             .flat_map(|cubes| {
                 HypercubeStagedAttentionMicrokernelSettings::DEFAULT
@@ -164,6 +154,9 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
             shared_memory: microkernel.shared_memory(hw, &item, &storage),
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
+        let plane_value_dim =
+            problem.value_dim_count / microkernel.cube().layout().planes_along_values;
+        let slot_width_scalars = slot_width_for(hw, plane_value_dim);
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint = AttentionBlueprint::new(
@@ -173,7 +166,8 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
             partitioning,
             vectorization,
             storage,
-        );
+        )
+        .with_slot_width(slot_width_scalars);
         problem.admit_workspace(PartialSlotsAttentionWorkspaceView::bytes(
             problem,
             Self::kept_shape(problem, &blueprint),
@@ -197,7 +191,7 @@ impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
     }
 
     fn slot_width(blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint) -> usize {
-        slot_width_for_value_dim(blueprint.partitioning.space().extent(DV))
+        blueprint.slot_width_scalars
     }
 }
 
@@ -247,6 +241,7 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
+                blueprint.slot_width_scalars,
                 binding.query,
                 key,
                 value,
@@ -482,16 +477,17 @@ mod tests {
         );
     }
 
-    /// `slot_width` selects 4 when `dv` divides 4 and falls back to 2 or 1 otherwise.
+    /// `slot_width_for` selects 4 when the per-plane `dv` divides 4 and falls back to 2 or 1
+    /// otherwise.
     #[test]
     fn slot_width_vectorizes_when_value_dim_divides_four() {
-        assert_eq!(slot_width_for_value_dim(128), 4);
-        assert_eq!(slot_width_for_value_dim(96), 4);
-        assert_eq!(slot_width_for_value_dim(64), 4);
-        assert_eq!(slot_width_for_value_dim(6), 2);
-        assert_eq!(slot_width_for_value_dim(5), 1);
-
         let hw = offering(devices::h100(), 16);
+        assert_eq!(slot_width_for(&hw, 128), 4);
+        assert_eq!(slot_width_for(&hw, 96), 4);
+        assert_eq!(slot_width_for(&hw, 64), 4);
+        assert_eq!(slot_width_for(&hw, 6), 2);
+        assert_eq!(slot_width_for(&hw, 5), 1);
+
         let problem = qwen(1, 4096).unbounded();
         let (bp, _) = HypercubeFragmentPartialAttentionRoutine::prepare(
             &hw,
@@ -524,7 +520,7 @@ mod tests {
                     && cube.layout == StageLayout::SwizzledBlocks
             })
             .collect();
-        assert_eq!(matching.len(), 4);
+        assert_eq!(matching.len(), 8);
         for setting in matching {
             let (bp, _) = HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &decode, &setting)
                 .unwrap_or_else(|e| panic!("{setting} should prepare on FP8 cache: {e:?}"));
@@ -534,6 +530,15 @@ mod tests {
             assert_eq!(
                 served.value, E4M3,
                 "{setting} must read FP8 values natively"
+            );
+            assert_eq!(
+                bp.widths.value, 16,
+                "{setting} must stage E4M3 values at 128-bit width"
+            );
+            assert_eq!(
+                HypercubeFragmentPartialAttentionRoutine::slot_width(&bp),
+                4,
+                "{setting} must vectorize partial slots to 4 sum scalars"
             );
         }
     }

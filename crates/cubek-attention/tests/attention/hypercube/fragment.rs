@@ -1,13 +1,20 @@
 //! The hypercube of plane fragments: each box's keys cut across its cubes, the split-keys merge
 //! launched after it merging the partials they leave.
 
+use core::num::NonZeroUsize;
+use cubecl::ir::FloatKind;
 use cubek_attention::{AttentionKernel, AttentionRoutineSettings};
+use cubek_microkernel::attention::AttentionVisibility;
+use cubek_microkernel::attention::plane::QueryHolder;
+use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE_WINDOWED_LONG, Forward, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG,
-    PROMPT_WINDOWED_LONG, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
-    PROMPTS_WINDOWED_LONG_DISTANCE, VERIFY_DISTANCE, VERIFY_HEAD_DIM_256, VERIFY_HEAD_DIM_256_FP8,
+    AttentionCase, DECODE, DECODE_WIDE, DECODE_WINDOWED_LONG, DECODE_WINDOWED_LONG_PAGED,
+    DECODE_WINDOWED_TINY_LONG, DECODES, DECODES_WIDE_FP8, DECODES_WIDE_PAGED_DISTANCE, Forward,
+    PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPTS,
+    PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
+    VERIFY_DISTANCE, VERIFY_HEAD_DIM_256, VERIFY_HEAD_DIM_256_FP8,
 };
 
 /// The routine's lead, merged, on every prompt case.
@@ -143,4 +150,104 @@ fn multi_head_hypercube_fragment_adds_a_distance_bias() {
         )
     });
     forward.check(forward.at(multi_head, &[VERIFY_DISTANCE]));
+}
+
+/// The last-arrival fragment routine's lead on decode cases, including windowed, paged, FP8,
+/// distance-biased, and workspace-reusing launches.
+#[test]
+fn the_hypercube_last_arrival_fragment_routine_matches_the_host() {
+    let forward = Forward::new(AttentionKernel::HypercubeLastArrivalFragment);
+    forward.check(forward.at_its_lead(&DECODES));
+    forward.check(forward.at_its_lead(&DECODES_WIDE_FP8));
+    forward.check(forward.at_its_lead(&[
+        DECODE_WINDOWED_LONG,
+        DECODE_WINDOWED_LONG_PAGED,
+        DECODE_WINDOWED_TINY_LONG,
+    ]));
+    forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
+
+    let reused = Forward::on_one_workspace(AttentionKernel::HypercubeLastArrivalFragment, 2);
+    reused.check(reused.at_its_lead(&[DECODE]));
+}
+
+/// Paged FP8 KV decode (`seq_q = 1`, `32:8` GQA, `head_dim = 128`, `page_size = 64`) over both
+/// uniform and heavily skewed `attended` lengths (including non-multiple-of-64 tails and short
+/// single-cube boxes), across `planes_along_values ∈ {1, 2, 4}` with `QueryHolder::Registers`,
+/// `splits ∈ {2, 4, 8}`, both `HypercubeFragmentPartial` and `HypercubeLastArrivalFragment`, plus
+/// two consecutive `HypercubeLastArrivalFragment` launches reusing one workspace to verify zero
+/// arrival-counter drift.
+#[test]
+fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
+    const SKEWED_LENGTHS: [usize; 8] = [13, 64, 77, 192, 261, 512, 1037, 2048];
+    const UNIFORM_PAGED_FP8: AttentionCase = AttentionCase {
+        batch: 2,
+        heads: 32,
+        kv_heads: 8,
+        seq_q: 1,
+        seq_kv: 512,
+        head_dim: 128,
+        val_dim: 128,
+        visibility: AttentionVisibility::Attended,
+        keys: FloatKind::E4M3,
+        values: FloatKind::E4M3,
+        page_size: NonZeroUsize::new(64),
+        lengths: None,
+        ..DECODE_WIDE
+    };
+    const SKEWED_PAGED_FP8: AttentionCase = AttentionCase {
+        batch: 8,
+        seq_kv: 2048,
+        lengths: Some(&SKEWED_LENGTHS),
+        ..UNIFORM_PAGED_FP8
+    };
+    let cases = [UNIFORM_PAGED_FP8, SKEWED_PAGED_FP8];
+    let is_target_cube =
+        |cube: &cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings| {
+            cube.plane.query == QueryHolder::Registers
+                && cube.plane.seq_q.get() == 1
+                && cube.plane.seq_kv.get() == 8
+                && cube.heads.get() == 1
+                && cube.planes_along_queries.get() == 1
+                && matches!(cube.planes_along_values.get(), 1 | 2 | 4)
+                && cube.layout == StageLayout::SwizzledBlocks
+                && cube.pipelining.in_flight_stage_count.get() == 1
+        };
+
+    let partial = Forward::new(AttentionKernel::HypercubeFragmentPartial);
+    let partial_settings = partial.settings().into_iter().filter(|settings| {
+        matches!(
+            settings,
+            AttentionRoutineSettings::HypercubeFragmentPartial(settings)
+                if matches!(settings.cubes_along_keys.get(), 2 | 4 | 8)
+                    && is_target_cube(&settings.microkernel.cube)
+        )
+    });
+    partial.check(partial.at(partial_settings, &cases));
+
+    let last_arrival = Forward::new(AttentionKernel::HypercubeLastArrivalFragment);
+    let last_arrival_settings: Vec<_> = last_arrival
+        .settings()
+        .into_iter()
+        .filter(|settings| {
+            matches!(
+                settings,
+                AttentionRoutineSettings::HypercubeLastArrivalFragment(settings)
+                    if matches!(settings.cubes_along_keys.get(), 2 | 4 | 8)
+                        && is_target_cube(&settings.microkernel.cube)
+            )
+        })
+        .collect();
+    last_arrival.check(last_arrival.at(last_arrival_settings.iter().copied(), &cases));
+
+    // Two consecutive launches reusing one workspace confirm zero arrival-counter drift across
+    // uniform and skewed batches (both single-cube direct writes and multi-cube last arrivals).
+    let reused = Forward::on_one_workspace(AttentionKernel::HypercubeLastArrivalFragment, 2);
+    let reused_settings = last_arrival_settings.into_iter().filter(|settings| {
+        matches!(
+            settings,
+            AttentionRoutineSettings::HypercubeLastArrivalFragment(settings)
+                if settings.cubes_along_keys.get() == 4
+        )
+    });
+    reused.check(reused.at(reused_settings, &cases));
 }

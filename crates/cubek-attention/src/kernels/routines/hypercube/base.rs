@@ -1,7 +1,22 @@
+use crate::kernels::AttentionRoutineProblem;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use cubek_std::Hardware;
+
+/// Widest preferred vector width (in sum scalars) for contiguous partial-slot reads and writes
+/// (`4 × f32 = 128-bit` accesses).
+pub(crate) const SLOT_WIDTH_SCALARS: usize = 4;
+
+/// Widest power-of-two vector width in `1..=SLOT_WIDTH_SCALARS` admitted by `hw` for
+/// [`AttentionRoutineProblem::SUM`] that divides `plane_value_dim`.
+pub(crate) fn slot_width_for(hw: &Hardware, plane_value_dim: usize) -> usize {
+    let ceiling = SLOT_WIDTH_SCALARS.min(hw.vector_ceiling(AttentionRoutineProblem::SUM));
+    [SLOT_WIDTH_SCALARS, 2, 1]
+        .into_iter()
+        .find(|&width| width <= ceiling && plane_value_dim.is_multiple_of(width))
+        .unwrap_or(1)
+}
 
 /// How the slots of a box are merged into its queries of the output, by
 /// [`PlaneSplitKeysMergeMicrokernel`](cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel)

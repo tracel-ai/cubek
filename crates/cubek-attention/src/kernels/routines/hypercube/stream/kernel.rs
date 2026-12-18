@@ -27,13 +27,19 @@ use cubek_microkernel::attention::{AttentionVisibility, S, VisibleKeys};
               is compiled for"
 )]
 #[cube(launch_unchecked)]
-pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float, EV: Float>(
+pub fn hypercube_stream_fragment_attention_kernel<
+    EA: Float,
+    E: Float,
+    ES: Float,
+    EV: Float,
+    N: Size,
+>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
-    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
@@ -103,7 +109,7 @@ pub fn hypercube_stream_fragment_attention_kernel<EA: Float, E: Float, ES: Float
             .key_steps(&cube, microkernel.cube().seq_q(), keys_per_step)
             .slice(from, steps);
 
-        microkernel.runtime().attention_shared::<EA, EV, E>(
+        microkernel.runtime().attention_shared::<EA, EV, E, N>(
             &cube,
             taken,
             &o.at(&cube),

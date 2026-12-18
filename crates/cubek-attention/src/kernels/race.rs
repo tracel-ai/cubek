@@ -62,6 +62,7 @@ impl AttentionRace {
                 AttentionKernel::Unit,
                 AttentionKernel::HypercubeLastArrivalShuffle,
                 AttentionKernel::HypercubeShufflePartial,
+                AttentionKernel::HypercubeLastArrivalFragment,
                 AttentionKernel::HypercubeFragmentPartial,
             ],
             Self::ManyQueries => &[

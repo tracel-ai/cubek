@@ -93,7 +93,7 @@ pub fn cube_staged_attention_microkernel<EA: Float, EV: Float>(
 /// The body of [`CubeStagedAttentionMicrokernel::attention_partial`]: the cube's run walked with
 /// planes that read its stage (`staged_walk`), then each plane's partial left in its slot.
 #[cube]
-pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
+pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float, N: Size>(
     partitioning: &Partitioning,
     out: &Tile,
     query: &Tile,
@@ -102,7 +102,7 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
     bias: &StepBias,
     turn: InterleavedStepTurn,
     scale: EA,
-    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     #[comptime] microkernel: CubeStagedAttentionMicrokernel,
@@ -110,8 +110,9 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
     #[comptime] storage: StageStorage,
 ) -> SlotBox {
     let run = partitioning.walk();
+    // Every stage before the walk's last lies inside the attended keys, and fills unchecked.
     let mut planes = staged_walk::<EA, EV>(
-        || partitioning.walk(),
+        || partitioning.walk().over_run(S),
         StepRun::interleaved(
             turn.walk_start,
             turn.first_global_step,
@@ -129,7 +130,7 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
         storage,
     );
 
-    store_fragment_plane_partials::<EA, EV>(
+    store_fragment_plane_partials::<EA, EV, N>(
         &mut planes,
         &run,
         turn.cube_slot,
@@ -142,11 +143,81 @@ pub fn cube_staged_attention_partial_microkernel<EA: Float, EV: Float>(
     )
 }
 
+/// The body of [`CubeStagedAttentionMicrokernel::attention_last_arrival`]: the cube's interleaved
+/// run walked with planes that read its stage (`staged_walk`), then its rows written directly into
+/// `out` when `turn.active_cube_count == 1`, else stored into its slot for the box's last-arriving
+/// cube to merge and reset the box's arrival counter.
+#[allow(clippy::too_many_arguments)]
+#[cube]
+pub fn cube_staged_attention_last_arrival_microkernel<EA: Float, EV: Float, E: Float, N: Size>(
+    partitioning: &Partitioning,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+    query: &Tile,
+    key: &Tile,
+    value: &Tile,
+    bias: &StepBias,
+    turn: InterleavedStepTurn,
+    scale: EA,
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    arrivals: &[Atomic<u32>],
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] splits: usize,
+    #[comptime] storage: StageStorage,
+) {
+    let run = partitioning.walk();
+    let first_step = run.region(0);
+    let value_dim = comptime!(out.space().extent(DV));
+
+    // Every stage before the walk's last lies inside the attended keys, and fills unchecked.
+    let mut planes = staged_walk::<EA, EV>(
+        || partitioning.walk().over_run(S),
+        StepRun::interleaved(
+            turn.walk_start,
+            turn.first_global_step,
+            turn.step_count,
+            microkernel.seq_kv(),
+            splits,
+        ),
+        out,
+        query,
+        key,
+        value,
+        bias,
+        scale,
+        microkernel,
+        storage,
+    );
+
+    if turn.active_cube_count == 1usize {
+        store_box_rows(&mut planes, &first_step, out, logsumexp);
+    } else {
+        record_last_arrival_partial::<EA, EV, E, N>(
+            &mut planes,
+            &run,
+            &first_step,
+            out,
+            logsumexp,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
+            turn.cube_slot,
+            turn.active_cube_count,
+            microkernel,
+            splits,
+            value_dim,
+        );
+    }
+}
+
 /// The body of [`CubeStagedAttentionMicrokernel::attention_shared`]: the cube's run walked with
 /// planes that read its stage (`staged_walk`), then its rows normalized into the box's output where
 /// it is the box's only holder, else left in its slot for the last holder to merge.
 #[cube]
-pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
+pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float, N: Size>(
     cube: &Region,
     steps: StepRange,
     out: &Tile,
@@ -156,7 +227,7 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     value: &Tile,
     bias: &StepBias,
     scale: EA,
-    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
@@ -186,7 +257,7 @@ pub fn cube_staged_attention_shared_microkernel<EA: Float, EV: Float, E: Float>(
     if holders == 1 {
         store_box_rows(&mut planes, cube, out, logsumexp);
     } else {
-        record_shared_holder_partial::<EA, EV, E>(
+        record_shared_holder_partial::<EA, EV, E, N>(
             &mut planes,
             cube,
             out,
@@ -360,14 +431,74 @@ fn store_box_rows<EA: Float, EV: Float>(
     }
 }
 
-/// Write this holder's partial, count arrival, and merge every holder's slots when last.
+/// Write this active cube's partial into `cube_slot`, count arrival on its box's counter, and
+/// merge slots `0..active_cubes` into `out` and `logsumexp` when last.
+#[allow(clippy::too_many_arguments)]
 #[cube]
-fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
+fn record_last_arrival_partial<EA: Float, EV: Float, E: Float, N: Size>(
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    run: &Walk,
+    first_step: &Region,
+    out: &Tile,
+    logsumexp: &ComptimeOption<Tile>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    arrivals: &[Atomic<u32>],
+    cube_slot: usize,
+    active_cubes: usize,
+    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] splits: usize,
+    #[comptime] value_dim: usize,
+) {
+    let slot_box = store_fragment_plane_partials::<EA, EV, N>(
+        planes,
+        run,
+        cube_slot,
+        slot_out,
+        slot_max,
+        slot_sum,
+        microkernel.layout,
+        microkernel.plane.seq_q(),
+        splits,
+    );
+
+    // The partial lands at device scope before the cube counts itself in.
+    sync_storage();
+
+    let box_queries = microkernel.seq_q();
+    let counter = slot_box.head_index * slot_max.shape(3).div_ceil(box_queries)
+        + slot_box.first_query / box_queries;
+    let arrived = count_shared_arrival(arrivals, counter);
+
+    // Uniform across the cube: only the box's last active cube merges.
+    if arrived as usize + 1 == active_cubes {
+        merge_shared_holder_slots::<EA, E, N>(
+            first_step,
+            out,
+            logsumexp,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
+            counter,
+            active_cubes,
+            microkernel,
+            splits,
+            value_dim,
+        );
+    }
+}
+
+/// Write this holder's partial, count arrival, and merge every holder's slots when last.
+#[allow(clippy::too_many_arguments)]
+#[cube]
+fn record_shared_holder_partial<EA: Float, EV: Float, E: Float, N: Size>(
     planes: &mut PlaneFragmentAttention<EA, EV>,
     cube: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
-    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
@@ -378,7 +509,7 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
     #[comptime] splits: usize,
     #[comptime] value_dim: usize,
 ) {
-    store_fragment_plane_partials::<EA, EV>(
+    store_fragment_plane_partials::<EA, EV, N>(
         planes,
         &cube.walk(),
         holder,
@@ -397,7 +528,7 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float>(
 
     // Uniform across the cube: only the box's last cube merges.
     if arrived as usize + 1 == holders {
-        merge_shared_holder_slots::<EA, E>(
+        merge_shared_holder_slots::<EA, E, N>(
             cube,
             out,
             logsumexp,
@@ -428,13 +559,15 @@ fn count_shared_arrival(arrivals: &[Atomic<u32>], counter: usize) -> u32 {
 }
 
 /// Acquire every holder's partials, merge them into `out` and `logsumexp`, and reset the box's
-/// arrival counter.
+/// arrival counter. When `microkernel.layout.planes_along_values > 1`, each value plane merges its
+/// disjoint `DV` slice in parallel and only the `DV`-origin-zero plane writes `logsumexp`.
+#[allow(clippy::too_many_arguments)]
 #[cube]
-fn merge_shared_holder_slots<EA: Float, E: Float>(
+fn merge_shared_holder_slots<EA: Float, E: Float, N: Size>(
     cube: &Region,
     out: &Tile,
     logsumexp: &ComptimeOption<Tile>,
-    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
@@ -448,18 +581,25 @@ fn merge_shared_holder_slots<EA: Float, E: Float>(
     sync_storage();
 
     let queries = microkernel.plane.seq_q();
+    let plane_val_dim = comptime!(value_dim / microkernel.layout.planes_along_values);
     // A slot for each holder, as many as the cubes along the box's keys.
     let merge = comptime!(PlaneSplitKeysMergeMicrokernel::counted(
         microkernel.units,
-        value_dim,
+        plane_val_dim,
         splits,
         queries
     ));
 
     for plane in cube.planes() {
         let plane_box = plane_slot_box::<EA>(slot_max, &plane, queries);
+        let (dv_origin, write_lse) = if comptime!(microkernel.layout.planes_along_values > 1) {
+            let origin = plane.origin(DV);
+            (origin, origin == 0usize)
+        } else {
+            (0usize.runtime(), true.runtime())
+        };
 
-        merge.runtime().merge_slot_rows::<EA, E, Const<1>>(
+        merge.runtime().merge_slot_slice_rows::<EA, E, N>(
             slot_out,
             slot_max,
             slot_sum,
@@ -468,6 +608,9 @@ fn merge_shared_holder_slots<EA: Float, E: Float>(
             plane_box.first_row,
             plane_box.seq_q,
             holders,
+            dv_origin,
+            value_dim,
+            write_lse,
         );
     }
 

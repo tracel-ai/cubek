@@ -255,6 +255,57 @@ impl PlaneSplitKeysMergeMicrokernel {
         )
     }
 
+    /// [`merge_slot_rows`](Self::merge_slot_rows) for a plane owning a contiguous `self.val_dim`
+    /// slice starting at `dv_origin` of each `total_val_dim`-wide slot row, writing `logsumexp`
+    /// only when `write_logsumexp` holds.
+    ///
+    /// # Assumptions
+    ///
+    /// - Slots `0..holders` of each row in `first_row..first_row + rows.min(self.queries)` are
+    ///   written with `total_val_dim` elements per slot, `holders <= self.splits`.
+    /// - `dv_origin` is a multiple of `N::value()`, `dv_origin + self.val_dim <= total_val_dim`,
+    ///   and `out`'s vector width divides `N::value()`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Writes each row's merged normalized slice into `out` and, when `write_logsumexp` holds
+    ///   and `logsumexp` is `Some`, its row logsumexp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_slot_slice_rows<EA: Float, E: Float, N: Size>(
+        &self,
+        slot_out: &mut [Vector<EA, N>],
+        slot_max: &mut [EA],
+        slot_sum: &mut [EA],
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+        first_row: usize,
+        rows: usize,
+        holders: usize,
+        dv_origin: usize,
+        #[comptime] total_val_dim: usize,
+        write_logsumexp: bool,
+    ) {
+        microkernel::plane_merge_slot_slice_rows_microkernel::<EA, E, N>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            logsumexp,
+            first_row,
+            rows,
+            holders,
+            dv_origin,
+            total_val_dim,
+            write_logsumexp,
+            comptime!(PlaneSplitKeysMergeMicrokernel {
+                units: self.units,
+                val_dim: self.val_dim,
+                splits: self.splits,
+                queries: self.queries,
+            }),
+        )
+    }
+
     /// [`merge_rows`](Self::merge_rows), its merged rows left undivided in slots rather than
     /// written: of the first `rows`, row `r`'s output, merged max and sum at slot
     /// `first_slot + r · row_stride` of `out`, `max` and `sum`. Issues no barrier.

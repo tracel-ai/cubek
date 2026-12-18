@@ -17,6 +17,8 @@ pub enum AttentionKernel {
     HypercubeLastArrivalShuffle,
     /// Several cubes a box of queries leaving their partials for the split-keys merge after it.
     HypercubeShufflePartial,
+    /// Several cubes a box of queries, their plane fragments merging on the last arrival.
+    HypercubeLastArrivalFragment,
     /// Several cubes a box of queries, their plane fragments leaving partials for the split-keys
     /// merge after it.
     HypercubeFragmentPartial,
@@ -26,12 +28,13 @@ pub enum AttentionKernel {
 
 impl AttentionKernel {
     /// Every kernel, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Unit,
         Self::CubeStaged,
         Self::CubeShuffle,
         Self::HypercubeLastArrivalShuffle,
         Self::HypercubeShufflePartial,
+        Self::HypercubeLastArrivalFragment,
         Self::HypercubeFragmentPartial,
         Self::HypercubeStreamFragment,
     ];
@@ -53,6 +56,7 @@ impl AttentionKernel {
         match self {
             Self::CubeStaged => Some(Self::CubeShuffle),
             Self::HypercubeLastArrivalShuffle => Some(Self::HypercubeShufflePartial),
+            Self::HypercubeLastArrivalFragment => Some(Self::HypercubeFragmentPartial),
             Self::CubeShuffle | Self::HypercubeShufflePartial | Self::HypercubeFragmentPartial => {
                 Some(Self::Unit)
             }
@@ -69,6 +73,7 @@ impl Display for AttentionKernel {
             Self::CubeShuffle => "cube-shuffle-attention",
             Self::HypercubeLastArrivalShuffle => "hypercube-last-arrival-shuffle-attention",
             Self::HypercubeShufflePartial => "hypercube-shuffle-partial-attention",
+            Self::HypercubeLastArrivalFragment => "hypercube-last-arrival-fragment-attention",
             Self::HypercubeFragmentPartial => "hypercube-fragment-partial-attention",
             Self::HypercubeStreamFragment => "hypercube-stream-fragment-attention",
         })

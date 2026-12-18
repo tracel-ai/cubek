@@ -20,12 +20,12 @@ use cubek_microkernel::attention::{AttentionVisibility, S};
               is compiled for"
 )]
 #[cube(launch_unchecked)]
-pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Float>(
+pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Float, N: Size>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
-    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     tables: &ScoreTables,
@@ -79,7 +79,7 @@ pub fn hypercube_fragment_partial_attention_kernel<EA: Float, ES: Float, EV: Flo
     );
 
     // The query and the output span no key: their box is the first step's.
-    let _ = microkernel.runtime().attention_partial::<EA, EV>(
+    let _ = microkernel.runtime().attention_partial::<EA, EV, N>(
         &partitioning,
         &o.at(&first_step),
         &q.at(&first_step),
