@@ -1,6 +1,12 @@
-//! Closed compile-time microkernel composition IR ([`RowNormMicrokernel`],
-//! [`ReduceMicrokernel`], [`MapMicrokernel`], [`MicrokernelNode`], [`MicrokernelComposition`]).
+//! Closed compile-time microkernel composition IR ([`ContractMicrokernel`],
+//! [`RowNormMicrokernel`], [`ReduceMicrokernel`], [`MapMicrokernel`], [`MicrokernelNode`],
+//! [`MicrokernelComposition`]).
 
+use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
+use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
+use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
+use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
+use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
 use cubek_microkernel::pool::cube::CubeMaxPoolMicrokernel;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
 use cubek_microkernel::reduce::hypercube::{
@@ -14,6 +20,34 @@ use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
 use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 use cubek_std::scope::Scope;
+
+/// Resolved contraction microkernel selected during launch preparation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
+)]
+pub enum ContractMicrokernel {
+    /// Unit-scope tiled-row contraction with each unit owning a register block.
+    UnitRegisters(UnitRegistersMatmulMicrokernel),
+    /// Unit-scope whole-row contraction with each unit walking the full reduction axis alone.
+    UnitWholeK(UnitRegistersMatmulMicrokernel),
+    /// Plane-scope whole-row contraction reducing across the plane via shuffles.
+    PlaneShuffle(PlaneShuffleMatmulMicrokernel),
+    /// Cube-scope whole-row contraction splitting the reduction axis across a cube's planes.
+    CubeShuffle {
+        /// Resolved cube-shuffle microkernel.
+        microkernel: CubeShuffleMatmulResolved,
+        /// Per-operand read mode applied during the walk.
+        reads: MatmulOperands<MatmulRead>,
+        /// Whether cubes iterate over a persistent portion of output boxes.
+        persistent: bool,
+    },
+    /// Cube-scope staged contraction microkernel resolved against its cube box and ring room.
+    CubeStaged(CubeStagedMatmulResolved),
+    /// Hypercube-scope staged contraction merged across cubes via last arrival.
+    HypercubeStaged(HypercubeStagedMatmulResolved),
+}
 
 /// Resolved row-normalization microkernel selected during launch preparation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,6 +126,8 @@ pub enum MicrokernelNode {
     Reduce(ReduceMicrokernel),
     /// Runs a resolved row-normalization microkernel.
     RowNorm(RowNormMicrokernel),
+    /// Runs a resolved contraction microkernel.
+    Contract(ContractMicrokernel),
     /// Runs one fused online-softmax attention step.
     OnlineSoftmaxStep,
     /// Runs a prefix-scan microkernel.

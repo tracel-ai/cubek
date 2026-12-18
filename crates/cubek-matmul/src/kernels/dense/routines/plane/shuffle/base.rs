@@ -1,4 +1,3 @@
-use super::kernel::plane_shuffle_matmul_kernel;
 use crate::kernels::{
     MATMUL_STREAMED_INPUT_FLOAT, MatmulBinding, MatmulBlueprint, MatmulOutput, MatmulPartitioning,
     MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulView,
@@ -7,6 +6,11 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{Dimension, Launcher, TileTensorLaunch};
+use cubek_compose::{
+    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, MicrokernelNode,
+    plane_composition_kernel,
+};
+use cubek_microkernel::matmul::MatmulBlocks;
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
@@ -19,6 +23,7 @@ use cubek_std::layout::stored::Packing;
 use cubek_std::matmul_dimensions::{K, M, N, blocked};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
+use cubek_std::scope::Scope;
 use cubek_std::selector::divisor_at_most;
 
 /// `out = lhs · rhs` with every plane of the launch owning every row of a run of the output's
@@ -680,22 +685,35 @@ impl MatmulRoutine<PlaneShuffleMatmulMicrokernel> for PlaneShuffleMatmulRoutine 
         blueprint: PlaneShuffleMatmulRoutineBlueprint,
         grid: Grid,
     ) {
-        let [sum, _, _, out] = tensors.work_item().kernel_elements();
+        let item = tensors.work_item();
+        let elements = item.kernel_elements();
+        let compiled = item
+            .blocks
+            .as_ref()
+            .map(MatmulBlocks::scaled_dimensions)
+            .unwrap_or_default();
+        let composed = CompositionBlueprint::single(
+            Scope::Plane,
+            blueprint.partitioning.kernel_compiling(&compiled),
+            MicrokernelNode::Contract(ContractMicrokernel::PlaneShuffle(blueprint.microkernel)),
+        );
+        let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles; it holds no shared memory.
         unsafe {
-            plane_shuffle_matmul_kernel::launch_unchecked::<O>(
+            plane_composition_kernel::launch_unchecked::<O, cubecl::tile::launch::StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.widths.out,
-                binding.lhs,
-                binding.rhs,
+                operands,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 O::arg(binding.out),
+                cubecl::prelude::ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                [sum, out],
+                composed,
+                elements,
             );
         }
     }
