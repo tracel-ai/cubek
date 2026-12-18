@@ -2038,11 +2038,8 @@ mod base {
     }
 
     /// On a GPU with every block-scaled instruction `sm_120` has, each format's product read as
-    /// stored prepares on that format's instruction, each input read as widely as a step holds
-    /// whole: NVFP4's scales a word a step, as the instruction takes them; MXFP4's (a step of 64)
-    /// and MXFP8's (a step of 32), whose word of four scales of thirty-two a step holds part of,
-    /// one at a time as fields. Read a word at a time, every MXFP4 launch once failed to expand
-    /// on an RTX PRO 6000 and left its output unwritten.
+    /// stored prepares on that format's instruction with `BlockScales::Words`, because one 32-bit
+    /// scale word covers one or more whole instruction steps (NVFP4: 64, MXFP4: 64, MXFP8: 32).
     #[test]
     fn each_format_read_as_stored_prepares_on_its_instruction() {
         use cubecl::tile::BlockScaledOperands;
@@ -2063,11 +2060,11 @@ mod base {
             )
         };
         let formats = [
-            ((NVFP4_FORM, 64), BlockScales::Words),
-            (ue8m0(FloatKind::E2M1x2, 64), BlockScales::Fields),
-            (ue8m0(FloatKind::E4M3, 32), BlockScales::Fields),
+            (NVFP4_FORM, 64),
+            ue8m0(FloatKind::E2M1x2, 64),
+            ue8m0(FloatKind::E4M3, 32),
         ];
-        for ((form, k), scales) in formats {
+        for (form, k) in formats {
             let inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&form)
                 .expect("every format here is a packed input");
             let problem = MatmulRoutineProblem::packed(
@@ -2088,10 +2085,76 @@ mod base {
                 assert_eq!(instruction.shape()[2].1, k, "{form:?}");
                 assert_eq!(
                     blueprint.microkernel.statement().block_scales,
-                    scales,
+                    BlockScales::Words,
                     "{form:?}"
                 );
             }
+        }
+    }
+
+    /// MXFP4 and MXFP8 read fewer scales per step than one 32-bit word holds, so inputs whose
+    /// scales live in tile order must decline off TMA (where direct `BlockScales::Fields` binding
+    /// vectorizes by a full word) and prepare only through TMA's rational scale-word descriptor.
+    #[test]
+    fn subword_tiled_scales_decline_off_tma_and_prepare_on_tma() {
+        use cubecl::ir::UIntKind;
+        use cubecl::tile::BlockScaledOperands;
+        use cubecl::tile::launch::CopyEngine;
+        use cubek_microkernel::matmul::MatmulStoredTile;
+        use cubek_std::layout::tile_order::{TileOrder, TileWords};
+
+        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        let read = hw.load_values(ElemType::UInt(UIntKind::U32));
+        for kind in [FloatKind::E2M1x2, FloatKind::E4M3] {
+            let form = BlockScaledOperands {
+                lhs: kind,
+                rhs: kind,
+                scales: FloatKind::UE8M0,
+                block_value_count: 32,
+            };
+            let mut inputs =
+                CubeStagedMatmulRoutine::block_scaled_inputs(&form).expect("packed input");
+            let mut lhs = inputs.lhs.expect("lhs packed");
+            let mut rhs = inputs.rhs.expect("rhs packed");
+            let rhs_order =
+                TileOrder::laid(&rhs.scheme, TileWords::RowByRow, (128, 8)).expect("rhs order");
+            let lhs_order =
+                TileOrder::laid(&rhs.scheme, TileWords::RowByRow, (128, 16)).expect("lhs order");
+            lhs.operand = lhs
+                .operand
+                .in_tile_order(lhs_order, M, read)
+                .expect("lhs tiled");
+            rhs.operand = rhs
+                .operand
+                .in_tile_order(rhs_order, N, read)
+                .expect("rhs tiled");
+            inputs.lhs = Some(lhs);
+            inputs.rhs = Some(rhs);
+            let mut problem = MatmulRoutineProblem::packed(
+                1024,
+                1536,
+                2560,
+                ElemType::Float(FloatKind::BF16),
+                inputs,
+            );
+            problem.stored_tiles.lhs = Some(MatmulStoredTile {
+                rows: 16,
+                columns: 128,
+            });
+            problem.stored_tiles.rhs = Some(MatmulStoredTile {
+                rows: 8,
+                columns: 128,
+            });
+            let ok: Vec<_> = block_scaled_prepared(&hw, &problem)
+                .into_iter()
+                .filter_map(|(_, res)| res.ok())
+                .collect();
+            assert!(!ok.is_empty(), "{kind:?}: expected TMA candidates");
+            assert!(
+                ok.iter()
+                    .all(|(bp, _)| bp.microkernel.fill().engine == CopyEngine::Tma),
+                "{kind:?}: non-TMA candidate prepared with sub-word tiled scales"
+            );
         }
     }
 

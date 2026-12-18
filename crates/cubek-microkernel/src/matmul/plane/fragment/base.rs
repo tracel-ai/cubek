@@ -1016,7 +1016,7 @@ impl PlaneFragmentMatmulMicrokernel {
     /// instruction the device offers for their formats ([`block_scaled_for`]), the largest first,
     /// whose step of `K` is whole blocks. A fragment's window spans its steps' blocks along `KB`
     /// and the whole of each along `KI`, and the instruction reads the values as they lie, and
-    /// their scales as a word where a word of them is its step, one a block otherwise
+    /// their scales as a word where a word of them feeds one or more whole steps, one a block otherwise
     /// ([`scale_word_is_a_step`](PlaneFragmentInstruction::scale_word_is_a_step)).
     fn block_scaled_candidates(
         hw: &Hardware,
@@ -1050,12 +1050,15 @@ impl PlaneFragmentMatmulMicrokernel {
             // It contracts a fragment its own step deep, so a plane whose fragments span a
             // stage's steps of `K` is not one it serves.
             .filter(move |instruction| !deep || instruction.contracts_deeper_fragments())
-            // A step of the instruction holds whole reads of each input, values and scales, or its
-            // window of them would start or end inside a read: each input is read as widely as
-            // the step holds whole ([`MatmulBlocks::within`]). MXFP4's step of 64 holds half a
-            // word of four scales of thirty-two, so its scales are read one at a time.
+            // A step of the instruction holds whole reads of each input's values, and when a
+            // single packed scale word feeds one or more whole steps, scales stay packed at full
+            // word width rather than narrowing to one scale at a time (`MatmulBlocks::within`).
             .filter_map(move |instruction| {
                 let [_, _, (_, k)] = instruction.shape();
+                let scale_window = instruction
+                    .form()
+                    .filter(|&form| instruction.scale_word_is_a_step(form))
+                    .map_or(k, PlaneFragmentInstruction::scale_word_values);
                 let plane = Self {
                     instruction,
                     cost: instruction.cost(&hw.target),
@@ -1066,7 +1069,7 @@ impl PlaneFragmentMatmulMicrokernel {
                     k_stated: PlaneFragmentKStatement::Blocks,
                     unit: PlaneUnit::Instruction,
                 };
-                Some(plane.with_blocks(Some(space.within(k, k)?)))
+                Some(plane.with_blocks(Some(space.within(k, scale_window)?)))
             })
     }
 
