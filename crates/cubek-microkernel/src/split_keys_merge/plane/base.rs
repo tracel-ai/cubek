@@ -95,17 +95,17 @@ impl PlaneSplitKeysMergeMicrokernel {
     /// - Reads only slots `0..active_splits`, and writes the box's first queries, as many as one
     ///   plane holds, and no other cell.
     #[allow(clippy::too_many_arguments)]
-    pub fn merge<EA: Float, E: Float, N: Size>(
+    pub fn merge<EA: Float, E: Float, N: Size, NO: Size>(
         &self,
         slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
         slot_sum: &mut Tensor<EA>,
-        out: &mut Tensor<E>,
+        out: &mut Tensor<Vector<E, NO>>,
         logsumexp: ComptimeOption<&mut Tensor<EA>>,
         slot_box: &SlotBox,
         active_splits: usize,
     ) {
-        microkernel::plane_split_keys_merge_microkernel::<EA, E, N>(
+        microkernel::plane_split_keys_merge_microkernel::<EA, E, N, NO>(
             slot_out,
             slot_max,
             slot_sum,
@@ -135,19 +135,19 @@ impl PlaneSplitKeysMergeMicrokernel {
     /// - Each query it writes holds what [`merge`](Self::merge) writes there.
     /// - Writes only the queries whose remainder by `plane_count` is `plane_index`.
     #[allow(clippy::too_many_arguments)]
-    pub fn merge_strided<EA: Float, E: Float, N: Size>(
+    pub fn merge_strided<EA: Float, E: Float, N: Size, NO: Size>(
         &self,
         slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
         slot_sum: &mut Tensor<EA>,
-        out: &mut Tensor<E>,
+        out: &mut Tensor<Vector<E, NO>>,
         logsumexp: ComptimeOption<&mut Tensor<EA>>,
         slot_box: &SlotBox,
         active_splits: usize,
         plane_index: usize,
         plane_count: usize,
     ) {
-        microkernel::plane_strided_split_keys_merge_microkernel::<EA, E, N>(
+        microkernel::plane_strided_split_keys_merge_microkernel::<EA, E, N, NO>(
             slot_out,
             slot_max,
             slot_sum,

@@ -13,7 +13,7 @@ use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_microkernel::attention::hypercube::{
     HypercubeStagedAttentionMicrokernel, HypercubeStagedAttentionMicrokernelSettings,
 };
-use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand};
+use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand, DV};
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -61,9 +61,17 @@ impl core::fmt::Display for HypercubeFragmentPartialAttentionRoutineSettings {
 pub type HypercubeFragmentPartialAttentionRoutineBlueprint =
     AttentionBlueprint<HypercubeStagedAttentionMicrokernel, StageStorage>;
 
-/// The width its planes store their slots' lines at: one element, as the windows their sums
-/// drain through serve them.
-const SLOT_WIDTH_SCALARS: usize = 1;
+/// Widest preferred vector width (in `EA` scalars) at which the split-keys merge reads the
+/// contiguous row-major `slot_out` buffer (`4 × f32 = 128-bit` loads when `dv` divides it).
+const SLOT_WIDTH_SCALARS: usize = 4;
+
+/// Widest power-of-two width in `[SLOT_WIDTH_SCALARS, 2, 1]` dividing `value_dim`.
+fn slot_width_for_value_dim(value_dim: usize) -> usize {
+    [SLOT_WIDTH_SCALARS, 2, 1]
+        .into_iter()
+        .find(|&width| value_dim.is_multiple_of(width))
+        .unwrap_or(1)
+}
 
 impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Problem = AttentionRoutineProblem;
@@ -188,8 +196,8 @@ impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
         )
     }
 
-    fn slot_width(_blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint) -> usize {
-        SLOT_WIDTH_SCALARS
+    fn slot_width(blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint) -> usize {
+        slot_width_for_value_dim(blueprint.partitioning.space().extent(DV))
     }
 }
 
@@ -472,5 +480,61 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// `slot_width` selects 4 when `dv` divides 4 and falls back to 2 or 1 otherwise.
+    #[test]
+    fn slot_width_vectorizes_when_value_dim_divides_four() {
+        assert_eq!(slot_width_for_value_dim(128), 4);
+        assert_eq!(slot_width_for_value_dim(96), 4);
+        assert_eq!(slot_width_for_value_dim(64), 4);
+        assert_eq!(slot_width_for_value_dim(6), 2);
+        assert_eq!(slot_width_for_value_dim(5), 1);
+
+        let hw = offering(devices::h100(), 16);
+        let problem = qwen(1, 4096).unbounded();
+        let (bp, _) = HypercubeFragmentPartialAttentionRoutine::prepare(
+            &hw,
+            &problem,
+            &HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT,
+        )
+        .expect("default prepares on H100");
+        assert_eq!(HypercubeFragmentPartialAttentionRoutine::slot_width(&bp), 4);
+    }
+
+    /// The `(1, 8)` swizzled register-held-query settings prepare on FP8 manual-MMA hardware while
+    /// keeping `query` at its stored element (`f16`) so no separate query-conversion launch runs.
+    #[test]
+    fn register_held_query_one_by_eight_swizzled_keeps_query_as_stored_on_fp8_cache() {
+        use cubek_microkernel::attention::plane::QueryHolder;
+        use cubek_std::microkernel::StageLayout;
+
+        let hw = offering_fp8();
+        let decode = cached(1, 4096, E4M3, E4M3).unbounded();
+        let item = decode.work_item();
+        let matching: Vec<_> = HypercubeFragmentPartialAttentionRoutine::settings(&hw)
+            .into_iter()
+            .filter(|s| {
+                let cube = s.microkernel.cube;
+                s.cubes_along_keys.get() == 8
+                    && cube.plane.query == QueryHolder::Registers
+                    && cube.plane.seq_q.get() == 1
+                    && cube.plane.seq_kv.get() == 8
+                    && cube.planes_along_queries.get() == 1
+                    && cube.layout == StageLayout::SwizzledBlocks
+            })
+            .collect();
+        assert_eq!(matching.len(), 4);
+        for setting in matching {
+            let (bp, _) = HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &decode, &setting)
+                .unwrap_or_else(|e| panic!("{setting} should prepare on FP8 cache: {e:?}"));
+            let served = bp.microkernel.served(&item).elements;
+            assert_eq!(served.query, F16, "{setting} must read query as stored");
+            assert_eq!(served.key, E4M3, "{setting} must read FP8 keys natively");
+            assert_eq!(
+                served.value, E4M3,
+                "{setting} must read FP8 values natively"
+            );
+        }
     }
 }

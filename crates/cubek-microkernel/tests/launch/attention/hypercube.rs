@@ -312,7 +312,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,
-    out: &mut Tensor<E>,
+    out: &mut Tensor<Vector<E, Const<1>>>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
@@ -373,7 +373,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
             cubes,
             merge.plane().val_dim(),
         );
-    merge.runtime().merge::<EA, E, N>(
+    merge.runtime().merge::<EA, E, N, Const<1>>(
         &slot_box,
         slot_out,
         slot_max,
