@@ -40,9 +40,10 @@ impl EstimatedProblem for CubeShuffleRegionProblem {
 /// shared-memory region whole to a caller-supplied [`DestinationLaunch`] (such as fused gated
 /// SwiGLU).
 ///
-/// For paired column roles, each cube computes one role at a time reusing one shared accumulator,
-/// copies each reduced role into a shared-memory box over rows, roles, and a role's columns, and
-/// hands the box whole to the destination consumer.
+/// For paired column roles, cubes meeting in slots share one `K`-walk and one LHS pass across both
+/// roles before draining each role sequentially through one reused shared-memory slot accumulator;
+/// atomic-meet or higher-role launches compute each role in turn, handing the whole shared-memory
+/// box to the destination consumer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeShuffleRegionMatmulRoutine;
 
@@ -228,7 +229,8 @@ impl Routine for CubeShuffleRegionMatmulRoutine {
     }
 
     /// Delegates to [`CubeShuffleMatmulRoutine::packed_estimate`] and scales per-role compute,
-    /// stages, drains, and operand reads when a cube computes multiple column roles in turn.
+    /// drains, and RHS reads for multi-role launches, keeping LHS reads and stages single-pass
+    /// when two paired roles meet in slots.
     fn estimate(
         problem: &CubeShuffleRegionProblem,
         blueprint: &CubeShuffleRegionMatmulRoutineBlueprint,
@@ -252,12 +254,17 @@ impl Routine for CubeShuffleRegionMatmulRoutine {
         if roles <= 1 {
             return;
         }
+        let fused_lhs = roles == 2 && blueprint.microkernel.meet() == CubeMeet::InSlots;
         let roles = roles as u64;
+        let pass_scale = match fused_lhs {
+            true => 1,
+            false => roles,
+        };
         staging.operations *= roles as f64;
-        staging.stages *= roles;
+        staging.stages *= pass_scale;
         staging.drain_atomics *= roles;
         if let [lhs, rhs] = staging.reads.as_mut_slice() {
-            lhs.bytes *= roles;
+            lhs.bytes *= pass_scale;
             rhs.bytes *= roles;
             rhs.operand_bytes = rhs.operand_bytes.map(|total| total.saturating_mul(roles));
         }
@@ -439,11 +446,14 @@ mod tests {
 
     #[test]
     fn paired_nvfp4_prepares_and_scales_estimate_by_roles() {
+        use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
+
         let hw = rtx_pro_6000_decoding();
         let problem = paired_nvfp4_region(&hw, 8, 256, 2048);
         let (blueprint, grid) = CubeShuffleRegionMatmulRoutine::prepare_first_served(&hw, &problem)
             .expect("paired NVFP4 region prepares on RTX PRO 6000");
         assert_eq!(blueprint.partitioning.cube_space().roles(), 2);
+        assert_eq!(blueprint.microkernel.meet(), CubeMeet::InSlots);
         assert!(blueprint.widths.out >= 1);
 
         let mut estimate = KernelEstimate::from(&grid);
@@ -464,12 +474,247 @@ mod tests {
             &mut single,
         );
         let single_staging = single.staging.expect("single-role estimate");
+        // Paired roles meeting in slots share one K-walk and one LHS pass while doubling RHS.
         assert_eq!(staging.operations, single_staging.operations * 2.0);
-        assert_eq!(staging.reads[0].bytes, single_staging.reads[0].bytes * 2);
+        assert_eq!(staging.stages, single_staging.stages);
+        assert_eq!(staging.reads[0].bytes, single_staging.reads[0].bytes);
         assert_eq!(staging.reads[1].bytes, single_staging.reads[1].bytes * 2);
         assert_eq!(
             staging.reads[1].operand_bytes,
             single_staging.reads[1].operand_bytes.map(|b| b * 2)
         );
+
+        // Large atomic-meet boxes stay on the rolled two-pass loop, doubling LHS reads and stages.
+        let atomic_problem = paired_nvfp4_region(&hw, 32, 256, 2048);
+        let atomic_setting = CubeShuffleRegionMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                2,
+                4,
+                8,
+                8,
+                PlaneFragmentRowsAlong::M,
+            ),
+            cubes_per_worker: None,
+        };
+        let (atomic_bp, atomic_grid) =
+            CubeShuffleRegionMatmulRoutine::prepare(&hw, &atomic_problem, &atomic_setting)
+                .expect("atomic-meet paired NVFP4 region prepares on RTX PRO 6000");
+        assert_eq!(atomic_bp.microkernel.meet(), CubeMeet::Atomic);
+        let mut atomic_est = KernelEstimate::from(&atomic_grid);
+        CubeShuffleRegionMatmulRoutine::estimate(
+            &atomic_problem,
+            &atomic_bp,
+            &atomic_grid,
+            &mut atomic_est,
+        );
+        let atomic_staging = atomic_est
+            .staging
+            .expect("atomic paired estimate populates staging");
+        let atomic_single_problem = MatmulRoutineProblem {
+            roles: ColumnRoles::Single,
+            ..atomic_problem.product.clone()
+        };
+        let mut atomic_single = KernelEstimate::from(&atomic_grid);
+        let atomic_packing = atomic_single_problem
+            .inputs
+            .rhs
+            .packing()
+            .expect("packed rhs");
+        CubeShuffleMatmulRoutine::packed_estimate(
+            &atomic_single_problem,
+            &atomic_packing,
+            &atomic_bp,
+            &atomic_grid,
+            &mut atomic_single,
+        );
+        let atomic_single_staging = atomic_single
+            .staging
+            .expect("atomic single-role estimate");
+        assert_eq!(
+            atomic_staging.operations,
+            atomic_single_staging.operations * 2.0
+        );
+        assert_eq!(atomic_staging.stages, atomic_single_staging.stages * 2);
+        assert_eq!(
+            atomic_staging.reads[0].bytes,
+            atomic_single_staging.reads[0].bytes * 2
+        );
+        assert_eq!(
+            atomic_staging.reads[1].bytes,
+            atomic_single_staging.reads[1].bytes * 2
+        );
+    }
+
+    /// Expands `cube_shuffle_matmul_kernel` on Blackwell (`sm_120` manual MMA + paired NVFP4
+    /// tile-order weights) across `(1, 1, d=8, Rows::N)`, `(2, 2, d=8, Rows::N)`, and
+    /// `(1, 2, d=8, Rows::M)` to confirm dual-role single-LHS lowering, `CodeRuns` preservation,
+    /// and `Descent::Here` fragment preloading.
+    #[test]
+    fn blackwell_dual_role_in_slots_expands_cleanly_across_fragment_grids() {
+        use crate::kernels::tensor::{PlainTensor, StoredTensor, StoredTiles};
+        use cubecl::cmma::MatrixLayout;
+        use cubecl::ir::{AddressType, MmaLanes, MmaProperties, TargetProperties, settings};
+        use cubecl::prelude::{
+            Const, KernelBuilder, KernelLauncher, KernelSettings, LaunchArg, TensorBinding,
+        };
+        use cubecl::std::tensor::TensorHandle;
+        use cubecl::tile::kind::Write;
+        use cubecl::tile::launch::{Buffered, Destination, DestinationLaunch};
+        use cubecl::tile::{Partitioning, TileTensor};
+        use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
+        use cubek_test_utils::client;
+        use half::f16;
+
+        let c = client();
+        let mut hw = rtx_pro_6000_decoding();
+        devices::topology(&mut hw).max_vector_size = usize::MAX;
+        devices::features(&mut hw).memory_reinterpret = true;
+        devices::features(&mut hw).alignment = true;
+        let cuda_target = TargetProperties {
+            mma: MmaProperties {
+                register_size_bits: 32,
+                const_plane_lane_count: 32,
+                register_layout_a: MatrixLayout::RowMajor,
+                register_layout_b: MatrixLayout::ColMajor,
+                register_layout_acc: MatrixLayout::RowMajor,
+                lanes: MmaLanes::MmaSync,
+                ..MmaProperties::default()
+            },
+        };
+        let hw = Hardware::new(hw.properties.clone(), &cuda_target);
+
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        let load_words = hw.load_values(u32_elem);
+        let row_scheme = tile_order::nvfp4_row_scheme();
+        let col_scheme = tile_order::nvfp4_scheme();
+        let (n_half, k) = (64usize, 512usize);
+        let n = 2 * n_half;
+        let order = TileOrder::laid(&col_scheme, TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 tile order")
+            .in_roles(ColumnRoles::Pairs);
+        let zeros = |shape: &[usize], elem: ElemType| {
+            PlainTensor::from_handle(TensorHandle::zeros(&c, shape.to_vec(), elem))
+        };
+        let words_len = n * k / row_scheme.num_quants();
+        let scale_len = n * (k / 16) / 4;
+        let rhs = StoredTensor::new(
+            zeros(&[words_len], u32_elem),
+            zeros(&[scale_len], u32_elem),
+            Some(zeros(&[1, 1], u32_elem)),
+            row_scheme,
+            K,
+            Some(StoredTiles {
+                order,
+                across: N,
+                words: load_words,
+            }),
+            [(N, n), (K, k)],
+        );
+
+        for (rows, along_m, along_n, rows_along) in [
+            (4usize, 1usize, 1usize, PlaneFragmentRowsAlong::N),
+            (16, 2, 2, PlaneFragmentRowsAlong::N),
+            (8, 1, 2, PlaneFragmentRowsAlong::M),
+        ] {
+            let lhs = StoredTensor::plain(zeros(&[rows, k], F16));
+            let half = zeros(&[rows, n_half], F16);
+            let tensors =
+                MatmulTensors::for_region(&c, lhs, rhs.clone(), ColumnRoles::Pairs, half)
+                    .expect("paired region tensors");
+            let problem = CubeShuffleRegionProblem {
+                product: tensors.problem(),
+                spec: MatmulRegionSpec {
+                    output_alignment: ElemAlignment::dense_rows(n_half),
+                    output_start_bytes: 0,
+                    extra_shared_memory_bytes: 0,
+                },
+            };
+            let setting = CubeShuffleRegionMatmulRoutineSettings {
+                microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                    along_m, along_n, 8, 4, rows_along,
+                ),
+                cubes_per_worker: None,
+            };
+            let (bp, grid) = CubeShuffleRegionMatmulRoutine::prepare(&hw, &problem, &setting)
+                .unwrap_or_else(|e| panic!("{setting} (m={rows}) declined: {e:?}"));
+            assert_eq!(bp.microkernel.meet(), CubeMeet::InSlots);
+
+            let mut bind_grid = grid.clone();
+            bind_grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+            bind_grid.shared_memory = 0;
+            let (launcher_arg, region) = tensors
+                .bind_region(&bp, &bind_grid)
+                .expect("paired region binds");
+            let product = region.product;
+            let shape = cubecl::zspace::Shape::from(product.geometry.shape().to_vec());
+            let strides = cubecl::zspace::Strides::from(product.geometry.strides().to_vec());
+            let elems: usize = shape.iter().product();
+            let out_handle = c.empty(elems * F16.size());
+            let out_binding = unsafe { TensorBinding::from_raw_parts(out_handle, strides, shape) };
+            let out_dims: Vec<_> = product.spec.dimensions().to_vec();
+            let out_bound = launcher_arg
+                .arg(out_binding, F16)
+                .dimensions(&out_dims)
+                .vectorize(1)
+                .build()
+                .expect("paired output binds");
+            let binding = tensors
+                .bind_packed_inputs(launcher_arg, &bp, (out_bound, Write::Replace))
+                .expect("packed inputs bind")
+                .with_streaming_rhs(true);
+
+            let ks = KernelSettings::new(
+                settings::Dim3::new_3d(
+                    grid.launch.cube_dim.x,
+                    grid.launch.cube_dim.y,
+                    grid.launch.cube_dim.z,
+                ),
+                settings::ExecutionMode::Checked,
+                AddressType::U32,
+            );
+            let mut launcher = KernelLauncher::new(ks.clone());
+            let mut builder = KernelBuilder::new(ks);
+            builder.scope.device_properties(hw.properties.clone());
+            builder.scope.state_mut().target_properties = (*hw.target).clone();
+
+            let lhs_c = TileTensor::register(binding.lhs, &mut launcher);
+            let rhs_c = TileTensor::register(binding.rhs, &mut launcher);
+            let out_c = <Buffered as Destination>::Arg::<f16>::register(
+                Buffered::arg(binding.out),
+                &mut launcher,
+            );
+            let part_c = Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
+            let lhs_e = TileTensor::expand(&lhs_c, &mut builder);
+            let rhs_e = TileTensor::expand(&rhs_c, &mut builder);
+            let mut out_e = <Buffered as Destination>::Arg::<f16>::expand(&out_c, &mut builder);
+            let part_e = Partitioning::expand(&part_c, &mut builder);
+            let item = tensors.work_item();
+            let [sum, _, _, out_elem] = item.kernel_elements();
+            cube_shuffle_matmul_kernel::expand::<f32, f16, Const<8>, Buffered>(
+                &builder.scope,
+                bp.widths.out,
+                &lhs_e,
+                &rhs_e,
+                &mut out_e,
+                part_e,
+                bp.microkernel.resolved_for_roles(2),
+                bp.microkernel.reads(&item),
+                bp.partitioning.shares_boxes(),
+                [sum, out_elem],
+            );
+            let ir = builder.build().body.to_string();
+            assert!(
+                ir.contains("matrix.mma_manual"),
+                "{setting}: expected manual MMA in IR"
+            );
+            assert!(
+                ir.matches("tile.mma").count() >= 2,
+                "{setting}: expected paired tile.mma ops"
+            );
+            assert!(
+                ir.matches("sync.sync").count() >= 3,
+                "{setting}: expected sync_cube barriers for both role drains and reuse handoff"
+            );
+        }
     }
 }

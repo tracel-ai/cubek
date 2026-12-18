@@ -1,5 +1,7 @@
 use super::base::{CubeMeet, CubeShuffleMatmulMicrokernel};
-use crate::matmul::plane::{PlaneFragmentRowsAlong, plane_shuffle_microkernel};
+use crate::matmul::plane::{
+    PlaneFragmentRowsAlong, plane_shuffle_dual_role_microkernel, plane_shuffle_microkernel,
+};
 use crate::matmul::{MatmulOperands, MatmulRead};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{LastArrival, ServedDestination, ServedDestinationExpand};
@@ -141,15 +143,15 @@ fn cube_shuffle_microkernel<E: Numeric, EA: Numeric, D: ServedDestination>(
     #[comptime] reads: MatmulOperands<MatmulRead>,
     #[comptime] reused: bool,
 ) {
-    if comptime!(microkernel.roles > 1) {
-        meet_roles::<EA, D>(cube, dest, a, b, microkernel, reads);
-    } else {
-        match microkernel.meet {
-            CubeMeet::Atomic => meet_atomically::<EA, D>(cube, dest, a, b, microkernel, reads),
-            CubeMeet::InSlots => {
-                meet_in_slots::<E, EA, D>(cube, dest, a, b, microkernel, reads, reused)
-            }
+    match comptime!((microkernel.roles, microkernel.meet)) {
+        (1, CubeMeet::Atomic) => meet_atomically::<EA, D>(cube, dest, a, b, microkernel, reads),
+        (1, CubeMeet::InSlots) => {
+            meet_in_slots::<E, EA, D>(cube, dest, a, b, microkernel, reads, reused)
         }
+        (2, CubeMeet::InSlots) => {
+            meet_dual_roles_in_slots::<EA, D>(cube, dest, a, b, microkernel, reads, reused)
+        }
+        _ => meet_roles::<EA, D>(cube, dest, a, b, microkernel, reads),
     }
 }
 
@@ -270,6 +272,80 @@ fn meet_role_in_slots<EA: Numeric>(
 
     accumulator.drain(&sum.mul(a_scale).mul(b_scale), writer);
     staged_role.copy_from(accumulator.source());
+}
+
+/// Two paired column roles sharing one `K`-walk and one LHS load per step, draining sequentially
+/// through one reused shared-memory slot accumulator into the whole-box `staged` buffer before
+/// handing it to `dest`.
+#[cube]
+fn meet_dual_roles_in_slots<EA: Numeric, D: ServedDestination>(
+    cube: &Region,
+    dest: &D,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] microkernel: CubeShuffleMatmulResolved,
+    #[comptime] reads: MatmulOperands<MatmulRead>,
+    #[comptime] reused: bool,
+) {
+    let staged = dest.tile().at(cube).smem_box();
+    let roles = cube.walk();
+    let role_0 = roles.region(0usize);
+    let role_1 = roles.region(1usize);
+
+    let mut staged_0 = staged.at(&role_0).restricted(S, 0usize);
+    let mut staged_1 = staged.at(&role_1).restricted(S, 0usize);
+
+    let a_role = a.at(&role_0);
+    let (a_role, a_scale) = a_role.factor();
+    let b_0 = b.at(&role_0);
+    let (b_0, b_0_scale) = b_0.factor();
+    let b_1 = b.at(&role_1);
+    let (b_1, b_1_scale) = b_1.factor();
+
+    let accumulator = staged_0
+        .smem_slots_accumulation_reused::<EA>(microkernel.planes_along_k.get(), reused);
+    let staged_0_ref = staged_0.clone();
+    let staged_1_ref = staged_1.clone();
+    let mut sum_0 = open_sum::<EA>(
+        &staged_0_ref,
+        &a_role,
+        &b_0,
+        microkernel.software_matmul,
+        microkernel.rows_along,
+    );
+    let mut sum_1 = open_sum::<EA>(
+        &staged_1_ref,
+        &a_role,
+        &b_1,
+        microkernel.software_matmul,
+        microkernel.rows_along,
+    );
+    sum_0.zero();
+    sum_1.zero();
+
+    let steps = role_0.walk();
+    let writer = steps.position(microkernel.split);
+    for step in steps {
+        plane_shuffle_dual_role_microkernel(
+            &step,
+            &sum_0,
+            &sum_1,
+            &a_role,
+            &b_0,
+            &b_1,
+            reads,
+            microkernel.rows_along,
+        );
+    }
+
+    accumulator.drain(&sum_0.mul(&a_scale).mul(&b_0_scale), writer);
+    staged_0.copy_from(accumulator.source());
+    // Wait until every unit finishes reading `accumulator` for role 0 before role 1 overwrites it.
+    sync_cube();
+    accumulator.drain(&sum_1.mul(&a_scale).mul(&b_1_scale), writer);
+    staged_1.copy_from(accumulator.source());
+
+    staged.consumed_by::<D>(dest, cube);
 }
 
 /// The cube's run, its planes adding their partials atomically into one accumulator, which the

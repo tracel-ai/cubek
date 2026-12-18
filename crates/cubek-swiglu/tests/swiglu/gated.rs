@@ -14,9 +14,11 @@ use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, Strides, shape};
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
-    CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedTmaStoredMatmulRoutineSettings, MatmulRoutine,
+    CubeShuffleRegionMatmulRoutineSettings, CubeStagedMatmulRoutine,
+    CubeStagedTmaStoredMatmulRoutine, CubeStagedTmaStoredMatmulRoutineSettings, MatmulRoutine,
 };
+use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
 use cubek_matmul::tiled::storage;
 use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
@@ -25,10 +27,10 @@ use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::routine::Routine;
 use cubek_swiglu::kernels::{
-    BoundElement, CubeShuffleGatedProductRoutine, CubeStagedGatedProductRoutine, CubeSwigluRoutine,
-    GateActivation, GatedEpilogue, GatedOutput, GatedOutputFormat, GatedProductCall,
-    GatedQuantizedLayout, GatedQuantizedOutput, GatedSink, Nvfp4LayoutSpec, SwigluCall,
-    SwigluRoutineCandidate,
+    BoundElement, CubeShuffleGatedProductRoutine, CubeShuffleGatedProductRoutineSettings,
+    CubeStagedGatedProductRoutine, CubeSwigluRoutine, GateActivation, GatedEpilogue, GatedOutput,
+    GatedOutputFormat, GatedProductCall, GatedQuantizedLayout, GatedQuantizedOutput, GatedSink,
+    Nvfp4LayoutSpec, SwigluCall, SwigluRoutineCandidate,
 };
 use cubek_test_utils::{HostData, HostDataType, InputDataType, TestInput};
 
@@ -377,6 +379,82 @@ fn cube_shuffle_gated_product_matches_reference() {
 
     if matched == 0 {
         println!("skipped: the device declined every cube-shuffle gated setting as Unsupported");
+    }
+}
+
+/// Targeted dual-role NVFP4 check covering `1×1` (`Descent::Here`), `2×2` (`Rows::N`), and `1×2`
+/// (`Rows::M`) fragment grids with distinct non-symmetric gate and up weights, across both
+/// non-persistent and persistent (`cubes_per_worker = 2`) launches.
+#[test]
+fn cube_shuffle_dual_role_nvfp4_fragment_grids_match_reference() {
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let k = 512usize;
+    let cases = [
+        (4usize, 16usize, 1usize, 1usize, PlaneFragmentRowsAlong::N),
+        (16usize, 32usize, 2usize, 2usize, PlaneFragmentRowsAlong::N),
+        (8usize, 16usize, 1usize, 2usize, PlaneFragmentRowsAlong::M),
+    ];
+    let mut matched = 0usize;
+
+    for (rows, role, along_m, along_n, rows_along) in cases {
+        let weight = weight_in(&client, k, 2 * role, ColumnRoles::Pairs);
+        let weight_f32: Vec<f32> = (0..(2 * role) * k)
+            .map(|i| GLOBAL_SCALE * exact_value(i, 16, 7))
+            .collect();
+        let act_values: Vec<f32> = (0..rows * k)
+            .map(|i| ((hashed(i, 41 + rows + role) % 16) as f32 - 8.0) / 16.0)
+            .collect();
+        let act_handle = TestInput::builder(client.clone(), shape![rows, k])
+            .dtype(F16)
+            .custom(act_values.clone())
+            .generate_without_host_data();
+        let activation = StoredTensor::plain(PlainTensor::from_handle(act_handle));
+        let expected = cpu_gated_reference(&act_values, &weight_f32, rows, role, k);
+
+        for cubes_per_worker in [None, core::num::NonZeroUsize::new(2)] {
+            let setting = CubeShuffleGatedProductRoutineSettings {
+                product: CubeShuffleRegionMatmulRoutineSettings {
+                    microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                        along_m, along_n, 8, 4, rows_along,
+                    ),
+                    cubes_per_worker,
+                },
+            };
+            let call = gated_call(&client, &activation, &weight, rows, role);
+            let prepared = call.problem().and_then(|problem| {
+                CubeShuffleGatedProductRoutine::prepare(&hw, &problem, &setting)
+            });
+            let (blueprint, grid) = match prepared {
+                Ok(prepared) => prepared,
+                Err(decline) if !decline.is_broken() => continue,
+                Err(decline) => panic!("{setting} (m={rows}, n={role}) is broken: {decline:?}"),
+            };
+            CubeShuffleGatedProductRoutine
+                .launch(&call, blueprint, grid)
+                .unwrap_or_else(|decline| {
+                    panic!("{setting} (m={rows}, n={role}) failed launch: {decline:?}")
+                });
+            let GatedOutput::Half { half, .. } = call.output else {
+                unreachable!("gated_call builds a Half output");
+            };
+            let gated = HostData::from_tensor_handle(&client, half, HostDataType::F32);
+            for row in 0..rows {
+                for col in 0..role {
+                    let actual = gated.get_f32(&[row, col]);
+                    let ref_val = expected[row * role + col];
+                    assert!(
+                        (actual - ref_val).abs() <= 2e-2 * ref_val.abs().max(1.0),
+                        "{setting} (m={rows}, n={role}): [{row}, {col}] is {actual}, expected {ref_val}"
+                    );
+                }
+            }
+            matched += 1;
+        }
+    }
+
+    if matched == 0 {
+        println!("skipped: the device declined every dual-role NVFP4 fragment grid as Unsupported");
     }
 }
 

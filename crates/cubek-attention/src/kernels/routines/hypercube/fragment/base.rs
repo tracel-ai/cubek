@@ -70,13 +70,13 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Partitioning = AttentionPartitioning;
 
     /// Its microkernel's settings over plane fragments
-    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight, four, two, sixteen,
-    /// thirty-two and sixty-four cubes a box, then seven, ten and thirteen: two cubes a box fits
-    /// medium-to-large batches without collapsing on skewed lengths, higher counts saturate large
-    /// devices when a multi-head box collapses a GQA group into one box, and non-power-of-two
-    /// counts fill the last wave where a power of two leaves workers idle.
+    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight, four, two, three, six,
+    /// sixteen, thirty-two and sixty-four cubes a box, then seven, ten and thirteen: two cubes a
+    /// box fits medium-to-large batches without collapsing on skewed lengths, higher counts
+    /// saturate large devices when a multi-head box collapses a GQA group into one box, and
+    /// non-power-of-two counts fill the last wave where a power of two leaves workers idle.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        [8, 4, 2, 16, 32, 64, 7, 10, 13]
+        [8, 4, 2, 3, 6, 16, 32, 64, 7, 10, 13]
             .into_iter()
             .flat_map(|cubes| {
                 HypercubeStagedAttentionMicrokernelSettings::DEFAULT
@@ -520,7 +520,7 @@ mod tests {
                     && cube.layout == StageLayout::SwizzledBlocks
             })
             .collect();
-        assert_eq!(matching.len(), 8);
+        assert_eq!(matching.len(), 10);
         for setting in matching {
             let (bp, _) = HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &decode, &setting)
                 .unwrap_or_else(|e| panic!("{setting} should prepare on FP8 cache: {e:?}"));

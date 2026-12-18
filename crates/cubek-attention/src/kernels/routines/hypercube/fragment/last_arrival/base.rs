@@ -68,13 +68,13 @@ impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
 
     /// Decode-targeted plane-fragment settings
     /// ([`HypercubeStagedAttentionMicrokernelSettings::last_arrival_listed`]) crossed with eight,
-    /// four, two, sixteen, and thirty-two cubes a box, lead first. Empty where the device cannot
-    /// merge across cubes within one launch.
+    /// four, two, three, six, sixteen, and thirty-two cubes a box, lead first. Empty where the
+    /// device cannot merge across cubes within one launch.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         if HypercubeMerge::LastArrival.admits(hw).is_err() {
             return Vec::new();
         }
-        [8, 4, 2, 16, 32]
+        [8, 4, 2, 3, 6, 16, 32]
             .into_iter()
             .flat_map(|cubes| {
                 HypercubeStagedAttentionMicrokernelSettings::DEFAULT
@@ -316,13 +316,14 @@ mod tests {
     }
 
     /// On Blackwell (`rtx_pro_6000`), `HypercubeLastArrivalFragment` lists its tight decode-targeted
-    /// settings including `planes_along_values ∈ {1, 2, 4}` with `QueryHolder::Registers` and
-    /// `cubes_along_keys = 2`; without `device_memory_scope`, it lists nothing and declines.
+    /// settings including `planes_along_values ∈ {1, 2, 4}` with `QueryHolder::Registers`,
+    /// `(heads=4, planes_along_values=2)`, and `cubes_along_keys ∈ {2, 3, 6}`; without
+    /// `device_memory_scope`, it lists nothing and declines.
     #[test]
     fn settings_cover_multiwarp_decode_and_decline_without_device_memory_scope() {
         let hw = offering_fp8();
         let listed = HypercubeLastArrivalFragmentAttentionRoutine::settings(&hw);
-        assert_eq!(listed.len(), 9 * 5);
+        assert_eq!(listed.len(), 11 * 7);
         assert_eq!(
             listed[0],
             HypercubeLastArrivalFragmentAttentionRoutineSettings::DEFAULT
@@ -335,6 +336,19 @@ mod tests {
             assert!(
                 listed.contains(&decode_setting(pv, Pipelining::DOUBLE, 8)),
                 "missing double-buffered pv={pv} split=8"
+            );
+        }
+        for splits in [3, 6] {
+            let mut four_head = decode_setting(2, Pipelining::SINGLE, splits);
+            four_head.microkernel.cube.heads = NonZeroUsize::new(4).unwrap();
+            assert!(
+                listed.contains(&four_head),
+                "missing single-buffered heads=4 pv=2 split={splits}"
+            );
+            four_head.microkernel.cube.pipelining = Pipelining::DOUBLE;
+            assert!(
+                listed.contains(&four_head),
+                "missing double-buffered heads=4 pv=2 split={splits}"
             );
         }
 
@@ -859,14 +873,15 @@ mod tests {
         );
     }
 
-    /// `HypercubeLastArrivalFragment` is registered in `AttentionRace::OneQuery` and falls back to
-    /// `HypercubeFragmentPartial` in `instead_by_rule`, while `CubeStaged` stays out of `OneQuery`.
+    /// `HypercubeLastArrivalFragment` and `CubeStaged` are registered in `AttentionRace::OneQuery`,
+    /// and `HypercubeLastArrivalFragment` falls back to `HypercubeFragmentPartial` in
+    /// `instead_by_rule`.
     #[test]
-    fn registered_in_one_query_race_without_cube_staged() {
+    fn registered_in_one_query_race_with_cube_staged() {
         let one_query = crate::kernels::AttentionRace::OneQuery.kernels();
+        assert!(one_query.contains(&AttentionKernel::CubeStaged));
         assert!(one_query.contains(&AttentionKernel::HypercubeLastArrivalFragment));
         assert!(one_query.contains(&AttentionKernel::HypercubeFragmentPartial));
-        assert!(!one_query.contains(&AttentionKernel::CubeStaged));
         assert_eq!(
             AttentionKernel::HypercubeLastArrivalFragment.instead_by_rule(),
             Some(AttentionKernel::HypercubeFragmentPartial)

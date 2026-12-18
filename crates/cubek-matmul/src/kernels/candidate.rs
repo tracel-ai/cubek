@@ -8,7 +8,7 @@ use crate::kernels::{
     CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
     HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey,
     MatmulPrepared, MatmulRace, MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors,
-    PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutine,
+    MatmulWorkspace, PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutine,
     UnitWholeKMatmulRoutine,
 };
 use cubecl::tile::launch::Decline;
@@ -236,6 +236,9 @@ impl MatmulCandidate {
     /// - Checks both operands before decoding so a non-packed `lhs` or `rhs` (including float or
     ///   contraction-constant scaled FP8) declines immediately without launching a wasted GPU
     ///   decode kernel.
+    /// - When `tensors` carries no workspace and this candidate's setting is a workspace-backed
+    ///   routine that admits the decoded `float × packed` problem, sizes and attaches a
+    ///   [`MatmulWorkspace`] against the decoded problem before launching.
     ///
     /// # Errors
     ///
@@ -262,7 +265,17 @@ impl MatmulCandidate {
             dequantizer,
         )?;
         let rows_kind = MatmulSettingLauncher::rows_kind(self.settings);
-        let decoded_tensors = tensors.with_lhs(StoredTensor::plain(decoded_lhs), rows_kind)?;
+        let mut decoded_tensors = tensors.with_lhs(StoredTensor::plain(decoded_lhs), rows_kind)?;
+        if decoded_tensors.workspace().is_none()
+            && let Some(workspace) = MatmulWorkspace::allocate_for_setting(
+                tensors.client(),
+                &self.hw,
+                &decoded_tensors.problem(),
+                self.settings,
+            )
+        {
+            decoded_tensors = decoded_tensors.with_workspace(workspace);
+        }
         MatmulSettingLauncher::launch(&self.hw, &decoded_tensors, self.settings)
     }
 }
@@ -595,5 +608,64 @@ mod tests {
             .prepare_sink(sink)
             .expect("matching float candidate prepares sink");
         assert_eq!(prepared.elements(), 4 * 16);
+    }
+
+    #[test]
+    fn hypercube_shuffle_workspace_sizes_decoded_float_by_packed_not_packed_by_packed() {
+        use cubek_std::layout::tile_order::{nvfp4_row_scheme, nvfp4_scheme};
+
+        let hw = devices::offering_mma(
+            devices::rtx_pro_6000(),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 8,
+                k: 16,
+            }],
+        );
+        let setting = HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(&hw)
+            .into_iter()
+            .next()
+            .expect("packed settings on RTX PRO 6000");
+
+        let packed_pair = MatmulKey {
+            has_workspace: true,
+            ..MatmulKey::dense(
+                F16,
+                16,
+                1024,
+                4096,
+                1,
+                OperandKey {
+                    kind: OperandKind::Quantized(nvfp4_row_scheme()),
+                    ..OperandKey::float(Some(K), MatmulBatching::Shared)
+                },
+                OperandKey {
+                    kind: OperandKind::Quantized(nvfp4_scheme()),
+                    ..OperandKey::float(Some(K), MatmulBatching::Shared)
+                },
+            )
+        };
+        let raw_problem = packed_pair.to_problem(&hw).expect("packed pair problem");
+        assert!(
+            HypercubeShuffleLastArrivalMatmulRoutine::workspace_bytes(&hw, &raw_problem, &setting)
+                .is_none(),
+            "raw packed x packed should decline workspace sizing"
+        );
+
+        let decoded_key = MatmulKey {
+            lhs: OperandKey::float(Some(K), MatmulBatching::Shared),
+            ..packed_pair
+        };
+        let decoded_problem = decoded_key.to_problem(&hw).expect("decoded problem");
+        let bytes = HypercubeShuffleLastArrivalMatmulRoutine::workspace_bytes(
+            &hw,
+            &decoded_problem,
+            &setting,
+        )
+        .expect("decoded float x packed should size a workspace");
+        assert!(bytes.partials_bytes > 0 && bytes.arrivals_bytes > 0);
     }
 }

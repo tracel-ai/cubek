@@ -77,7 +77,7 @@ impl HypercubeStagedAttentionMicrokernelSettings {
 impl HypercubeStagedAttentionMicrokernelSettings {
     /// Decode-targeted settings for last-arrival fragment attention: `lead`, then single- and
     /// double-buffered swizzled `(1, 8)` register-held-query boxes over one head (`planes_along_values`
-    /// in `{1, 2, 4}`) and four heads (`planes_along_values = 1`).
+    /// in `{1, 2, 4}`) and four heads (`planes_along_values` in `{1, 2}`).
     fn decode_listed(lead: Self) -> Vec<Self> {
         let count = |count: usize| NonZeroUsize::new(count).unwrap();
         let cube = CubeStagedAttentionMicrokernelSettings::DEFAULT;
@@ -90,6 +90,8 @@ impl HypercubeStagedAttentionMicrokernelSettings {
             (1, 4, Pipelining::DOUBLE),
             (4, 1, Pipelining::SINGLE),
             (4, 1, Pipelining::DOUBLE),
+            (4, 2, Pipelining::SINGLE),
+            (4, 2, Pipelining::DOUBLE),
         ]
         .map(|(heads, planes_along_values, pipelining)| Self {
             cube: CubeStagedAttentionMicrokernelSettings {
@@ -298,6 +300,24 @@ impl HypercubeStagedAttentionMicrokernelSettings {
                 CacheLines::AsStored,
                 StageLayout::SwizzledBlocks,
             ),
+            (
+                8,
+                4,
+                1,
+                2,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                4,
+                1,
+                2,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
         ]
         .map(
             |(keys, heads, planes, planes_along_values, pipelining, values, layout)| Self {
@@ -471,6 +491,8 @@ mod tests {
                 (1, 4, Pipelining::DOUBLE),
                 (4, 1, Pipelining::SINGLE),
                 (4, 1, Pipelining::DOUBLE),
+                (4, 2, Pipelining::SINGLE),
+                (4, 2, Pipelining::DOUBLE),
             ]
         );
     }
