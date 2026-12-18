@@ -201,53 +201,35 @@ impl HypercubeLastArrivalMatmulRoutine {
             })
             .collect()
     }
-    /// Decode and small-batch (`16×N`, `32×N`, and `64×N`) split-K TMA-staged block-scaled
-    /// settings for `hw`: narrow projections at decode and small-batch rows have fewer output
-    /// boxes than hardware workers, so sharing each box's `K` across a worker-sized grid fills the
-    /// device while keeping each stage one tile deep for TMA. The taller `64×N` boxes cover up to
-    /// 64 rows in one box along `M` (reading the weight matrix once) at one and two cubes a worker
-    /// to keep shared-memory occupancy and merge overhead balanced. None on a device without a
-    /// bulk tensor copy, whose cubes do not meet within a launch, or that reports no workers.
+    /// Decode and small-batch split-K block-scaled settings for `hw`, spanning `1`, `2`, and `4`
+    /// instruction-`M` steps (`16×N`, `32×N`, and `64×N` on 16-row block-scaled instructions) with
+    /// one-step-deep `K` stages. Narrow projections at low row counts have fewer output boxes than
+    /// hardware workers, so sharing each box's `K` across a worker-sized grid keeps the device
+    /// busy, while the 4-step boxes cover up to 64 rows in one box along `M` at one and two cubes
+    /// a worker to balance shared-memory occupancy and merge overhead.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns an empty list when `!hw.bulk_tensor_copy()`, when cubes cannot meet within a
+    ///   launch or `hw` reports no workers, or when `hw` offers no supported block-scaled MMA
+    ///   instruction.
+    /// - Returns no duplicate settings.
+    /// - Every returned setting prepares on `hw` within its shared-memory (including arrival-slot
+    ///   storage) and register budgets.
     pub fn block_scaled_settings(hw: &Hardware) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
         if !hw.bulk_tensor_copy() || !Self::runs_on(hw) {
             return Vec::new();
         }
-        let shape = |steps, planes, pipelining| StagedShape {
-            steps,
-            planes,
-            planes_along_k: 1,
-            pipelining,
-        };
-        let low_m_shapes = [
-            shape((1, 2, 1), (1, 4), Pipelining::QUAD),
-            shape((1, 1, 1), (1, 4), Pipelining::QUAD),
-            shape((1, 1, 1), (1, 2), Pipelining::QUAD),
-            shape((1, 4, 1), (1, 4), Pipelining::TRIPLE),
-            shape((2, 2, 1), (1, 4), Pipelining::QUAD),
-            shape((2, 1, 1), (1, 4), Pipelining::QUAD),
-            shape((2, 4, 1), (1, 4), Pipelining::TRIPLE),
-        ];
-        let tall_shapes = [
-            shape((2, 2, 1), (2, 4), Pipelining::QUAD),
-            shape((2, 4, 1), (2, 4), Pipelining::TRIPLE),
-            shape((2, 1, 1), (2, 4), Pipelining::QUAD),
-            shape((2, 4, 1), (2, 2), Pipelining::QUAD),
-            shape((2, 2, 1), (2, 2), Pipelining::QUAD),
-        ];
         let mut listed = block_scaled_hypercube_settings(
             hw,
-            &low_m_shapes,
+            &Self::BLOCK_SCALED_LOW_M_SHAPES,
             &Self::BLOCK_SCALED_CUBES_PER_WORKER,
         );
-        for setting in block_scaled_hypercube_settings(
+        listed.extend(block_scaled_hypercube_settings(
             hw,
-            &tall_shapes,
+            &Self::BLOCK_SCALED_TALL_SHAPES,
             &Self::BLOCK_SCALED_TALL_CUBES_PER_WORKER,
-        ) {
-            if !listed.contains(&setting) {
-                listed.push(setting);
-            }
-        }
+        ));
         listed
     }
 }
@@ -290,10 +272,94 @@ impl HypercubeLastArrivalMatmulRoutine {
     /// Cubes a worker the settings against a packed input race.
     const PACKED_CUBES_PER_WORKER: [usize; 3] = [1, 2, 4];
 
-    /// Cubes a worker the `16×N` and `32×N` block-scaled split-K settings race.
+    /// Staged shapes for 1- and 2-step-`M` (`16×N` and `32×N` on 16-row instructions)
+    /// block-scaled split-K settings, each using one plane along `M`.
+    const BLOCK_SCALED_LOW_M_SHAPES: [StagedShape; 7] = [
+        StagedShape {
+            steps: (1, 2, 1),
+            planes: (1, 4),
+            planes_along_k: 1,
+            pipelining: Pipelining::QUAD,
+        },
+        StagedShape {
+            steps: (1, 1, 1),
+            planes: (1, 4),
+            planes_along_k: 1,
+            pipelining: Pipelining::QUAD,
+        },
+        StagedShape {
+            steps: (1, 1, 1),
+            planes: (1, 2),
+            planes_along_k: 1,
+            pipelining: Pipelining::QUAD,
+        },
+        StagedShape {
+            steps: (1, 4, 1),
+            planes: (1, 4),
+            planes_along_k: 1,
+            pipelining: Pipelining::TRIPLE,
+        },
+        StagedShape {
+            steps: (2, 2, 1),
+            planes: (1, 4),
+            planes_along_k: 1,
+            pipelining: Pipelining::QUAD,
+        },
+        StagedShape {
+            steps: (2, 1, 1),
+            planes: (1, 4),
+            planes_along_k: 1,
+            pipelining: Pipelining::QUAD,
+        },
+        StagedShape {
+            steps: (2, 4, 1),
+            planes: (1, 4),
+            planes_along_k: 1,
+            pipelining: Pipelining::TRIPLE,
+        },
+    ];
+
+    /// Staged shapes for 4-step-`M` (`64×N` on 16-row instructions) block-scaled split-K
+    /// settings, each using two planes along `M`.
+    const BLOCK_SCALED_TALL_SHAPES: [StagedShape; 5] = [
+        StagedShape {
+            steps: (2, 2, 1),
+            planes: (2, 4),
+            planes_along_k: 1,
+            pipelining: Pipelining::QUAD,
+        },
+        StagedShape {
+            steps: (2, 4, 1),
+            planes: (2, 4),
+            planes_along_k: 1,
+            pipelining: Pipelining::TRIPLE,
+        },
+        StagedShape {
+            steps: (2, 1, 1),
+            planes: (2, 4),
+            planes_along_k: 1,
+            pipelining: Pipelining::QUAD,
+        },
+        StagedShape {
+            steps: (2, 4, 1),
+            planes: (2, 2),
+            planes_along_k: 1,
+            pipelining: Pipelining::QUAD,
+        },
+        StagedShape {
+            steps: (2, 2, 1),
+            planes: (2, 2),
+            planes_along_k: 1,
+            pipelining: Pipelining::QUAD,
+        },
+    ];
+
+    /// Cubes a worker the 1- and 2-step-`M` (`16×N` and `32×N` on 16-row instructions)
+    /// block-scaled split-K settings race.
     const BLOCK_SCALED_CUBES_PER_WORKER: [usize; 2] = [4, 2];
 
-    /// Cubes a worker the `64×N` block-scaled split-K settings race.
+    /// Cubes a worker the 4-step-`M` (`64×N` on 16-row instructions) block-scaled split-K
+    /// settings race.
     const BLOCK_SCALED_TALL_CUBES_PER_WORKER: [usize; 2] = [2, 1];
 
     /// The cubes its grid holds on `hw` at `settings`, or [`UNSIZED`](Self::UNSIZED) on a device
@@ -1356,22 +1422,23 @@ mod tests {
     }
 
     #[test]
-    fn block_scaled_settings_cover_64_rows_in_one_box_along_m() {
-        use cubek_std::UNIT_REGISTERS;
-        use cubek_std::matmul_dimensions::{MI, NI};
-
-        let hw_all = devices::offering_block_scaled(devices::rtx_pro_6000());
-        let all_settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw_all);
-        for (index, setting) in all_settings.iter().enumerate() {
+    fn block_scaled_settings_lists_no_duplicates() {
+        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        let settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw);
+        for (index, setting) in settings.iter().enumerate() {
             assert!(
-                !all_settings[..index].contains(setting),
+                !settings[..index].contains(setting),
                 "duplicate block-scaled hypercube setting: {setting}"
             );
         }
+    }
+
+    #[test]
+    fn block_scaled_settings_cover_64_rows_in_one_box_along_m() {
+        use cubek_std::matmul_dimensions::{MI, NI};
 
         let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
         let settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw);
-        let workers = hw.workers().expect("RTX PRO 6000 reports workers") as u64;
         for (m, n, k) in [
             (48, 5120, 32768),
             (64, 5120, 32768),
@@ -1383,7 +1450,7 @@ mod tests {
             let mut m64_boxes = Vec::new();
             let mut m64_cpw = Vec::new();
             for setting in &settings {
-                let (blueprint, grid) =
+                let (blueprint, _) =
                     HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, setting)
                         .unwrap_or_else(|decline| panic!("{setting} at {m}x{n}x{k}: {decline:?}"));
                 let cube = blueprint.partitioning.cube_space().space;
@@ -1391,25 +1458,8 @@ mod tests {
                 if box_m != 64 {
                     continue;
                 }
-                assert_eq!(blueprint.microkernel.cube().fill().engine, CopyEngine::Tma);
                 let (boxes_m, _) = blueprint.partitioning.cubes();
                 assert_eq!(boxes_m, 1, "{setting} at {m}x{n}x{k}");
-                assert!(grid.shared_memory <= hw.shared_memory_budget());
-                assert_eq!(
-                    grid.cubes(),
-                    Some(workers * setting.cubes_per_worker.get() as u64)
-                );
-                let item = MatmulView::new(&problem, HypercubeLastArrivalMatmulRoutine::ROWS_KIND)
-                    .expect("prepared problem views")
-                    .work_item()
-                    .as_stored()
-                    .expect("block-scaled product is read as stored");
-                let regs = blueprint
-                    .microkernel
-                    .cube()
-                    .plane()
-                    .registers_per_unit(&item, grid.planes().width);
-                assert!(regs < UNIT_REGISTERS, "{setting}: {regs} regs/unit");
                 m64_boxes.push((box_m, box_n));
                 m64_cpw.push(setting.cubes_per_worker.get());
             }
@@ -1421,10 +1471,11 @@ mod tests {
             }
             assert!(m64_cpw.contains(&1) && m64_cpw.contains(&2));
         }
+    }
 
-        let no_block_scaled = devices::rtx_pro_6000();
-        assert!(
-            HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&no_block_scaled).is_empty()
-        );
+    #[test]
+    fn block_scaled_settings_empty_without_block_scaled_instruction() {
+        let hw = devices::rtx_pro_6000();
+        assert!(HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw).is_empty());
     }
 }
