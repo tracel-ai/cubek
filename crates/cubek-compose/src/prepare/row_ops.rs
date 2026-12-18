@@ -1,5 +1,4 @@
-//! Shared pure extraction and preparation helpers for row-normalization and gated pointwise
-//! composition stages.
+//! Shared pure extraction and preparation helpers for row-normalization and row-store stages.
 
 use cubecl::ir::ElemType;
 use cubecl::quant::scheme::{BlockExtent, QuantScheme, QuantStore, QuantValue};
@@ -8,7 +7,6 @@ use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Monoid, Partitioning, Space};
 use cubek_microkernel::rms_norm::{B, RmsNormOperand, RmsNormWorkItem};
 use cubek_microkernel::row_store::RowStore;
-use cubek_microkernel::swiglu::{H, R as SWIGLU_R, SwigluOperand, SwigluWorkItem};
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
@@ -25,14 +23,10 @@ use crate::problem::{ElementaryProblem, MapOp};
 
 const UNSUPPORTED_ROW_REDUCTION: &str =
     "row-reduction launch preparer currently serves RMS normalization stages";
-const UNSUPPORTED_POINTWISE: &str =
-    "pointwise launch preparer currently serves gated SiLU (SwiGLU) stages";
 const NON_FLOAT_ELEMENT: &str = "row microkernels require floating-point input elements";
 const WEIGHT_ELEMENT_MISMATCH: &str =
     "RMS normalization weight element must match the input element";
-const EMPTY_ROW_DIM: &str = "row microkernels require a non-empty innermost dimension";
 const MISSING_EPS_SCALAR: &str = "RMS normalization requires a scalar epsilon input operand";
-const INVALID_GATED_ROLE_DIM: &str = "gated SiLU requires a role dimension of extent two";
 const UNSUPPORTED_OUTPUT_SCHEME: &str = "row output quantization scheme is not served by RowStore";
 
 /// Extracted dimensions, element type, and row storage format of an RMS normalization stage.
@@ -45,21 +39,6 @@ pub struct RmsNormSpecs {
     /// Number of elements along the normalized dimension.
     pub dim_count: usize,
     /// Floating-point input and weight element type.
-    pub element: ElemType,
-    /// Size in bytes of one output storage element.
-    pub out_elem_size_bytes: usize,
-    /// Output row storage layout.
-    pub store: RowStore,
-}
-
-/// Extracted dimensions, element type, and row storage format of a SwiGLU stage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SwigluSpecs {
-    /// Number of fused `[gate | up]` rows.
-    pub row_count: usize,
-    /// Number of elements per half (and per output row).
-    pub dim_count: usize,
-    /// Floating-point input element type.
     pub element: ElemType,
     /// Size in bytes of one output storage element.
     pub out_elem_size_bytes: usize,
@@ -159,7 +138,7 @@ impl RmsNormSpecs {
         let dim_count = space.extent(reduce_dim);
         let (batch_count, row_count) =
             split_batch_and_rows(space, &input.dims[..input.dims.len() - 1]);
-        let store = row_store_of_scheme(&out_binding.scheme, dim_count)?;
+        let store = RowOpPreparer::row_store_of_scheme(&out_binding.scheme, dim_count)?;
 
         Ok(Self {
             batch_count,
@@ -184,7 +163,7 @@ impl RmsNormSpecs {
 
     /// Computes the widest vector width admitted by `hw` for RMS-norm rows.
     pub fn widest_width(&self, hw: &Hardware, stage: &StagePlan) -> RmsNormWorkItem {
-        let lane_count = widest_row_lane_count(
+        let lane_count = RowOpPreparer::widest_row_lane_count(
             hw,
             stage,
             self.element,
@@ -207,7 +186,7 @@ impl RmsNormSpecs {
         partitioning: &Partitioning,
         vectorize: impl FnOnce(&mut Vectorization<RmsNormOperand>),
     ) -> usize {
-        settle_row_width(
+        RowOpPreparer::settle_row_width(
             hw,
             stage,
             self.element,
@@ -230,132 +209,10 @@ impl RmsNormSpecs {
     pub fn cube_staging(&self, rows: usize, run: usize) -> CubeStaging {
         let size = self.element.size();
         let stream = |elements: usize| GlobalStream::new((elements * size) as u64, run * size);
-        single_stage_cube_staging(
+        RowOpPreparer::single_stage_cube_staging(
             (4 * rows * self.dim_count) as f64,
             vec![stream(rows * self.dim_count), stream(self.dim_count)],
             vec![stream(rows * self.dim_count)],
-        )
-    }
-}
-
-impl SwigluSpecs {
-    /// Extracts a gated SiLU (SwiGLU) specification structurally from `stage`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Decline::Unserved`] if `stage` is not a single `Map(GatedSilu { role_dim })` node
-    /// over a float fused tensor whose `role_dim` has extent 2 and whose output uses a supported
-    /// [`RowStore`].
-    pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
-        let extractor = StageExtractor::new(stage);
-        let node = extractor.single_node(UNSUPPORTED_POINTWISE)?;
-        let ElementaryProblem::Map(MapOp::GatedSilu { role_dim }) = node.problem else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_POINTWISE,
-            });
-        };
-        let ([input_id], [out_id]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_POINTWISE,
-            });
-        };
-        let input = extractor.operand(*input_id, UNSUPPORTED_ROW_REDUCTION)?;
-        let out = extractor.operand(*out_id, UNSUPPORTED_ROW_REDUCTION)?;
-        let space = stage.problem.space();
-        if space.extent(role_dim) != 2
-            || !input.dims.contains(&role_dim)
-            || out.dims.contains(&role_dim)
-        {
-            return Err(Decline::Unserved {
-                why: INVALID_GATED_ROLE_DIM,
-            });
-        }
-        let input_binding = extractor.binding(input.id).ok_or(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCTION,
-        })?;
-        let out_binding = extractor.binding(out.id).ok_or(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCTION,
-        })?;
-        if !matches!(input_binding.storage_elem, ElemType::Float(_)) {
-            return Err(Decline::Unserved {
-                why: NON_FLOAT_ELEMENT,
-            });
-        }
-        let Some(&dim) = out.dims.last() else {
-            return Err(Decline::Unserved { why: EMPTY_ROW_DIM });
-        };
-        let dim_count = space.extent(dim);
-        let row_count = out.dims[..out.dims.len() - 1]
-            .iter()
-            .fold(1usize, |acc, &d| acc.saturating_mul(space.extent(d)));
-        let store = row_store_of_scheme(&out_binding.scheme, dim_count)?;
-
-        Ok(Self {
-            row_count,
-            dim_count,
-            element: input_binding.storage_elem,
-            out_elem_size_bytes: out_binding.storage_elem.size().max(1),
-            store,
-        })
-    }
-
-    /// Builds the canonical SwiGLU space for these specs.
-    pub fn work_space(&self) -> Space {
-        let dims = [
-            self.store.rows_dimensions(self.row_count),
-            vec![(H, 2)],
-            self.store.width_dimensions(self.dim_count),
-        ]
-        .concat();
-        Space::new(&dims)
-    }
-
-    /// Computes the widest vector width admitted by `hw` for SwiGLU rows.
-    pub fn widest_width(&self, hw: &Hardware, stage: &StagePlan) -> SwigluWorkItem {
-        let lane_count = widest_row_lane_count(
-            hw,
-            stage,
-            self.element,
-            SwigluOperand::Input,
-            SwigluOperand::along_run(self.dim_count),
-        );
-        SwigluWorkItem {
-            element: self.element,
-            dim: self.dim_count,
-            store: self.store,
-            lane_count,
-        }
-    }
-
-    /// Settles the vector width against `vectorize`, stage binding alignments, and overhang masks.
-    pub fn settled_width(
-        &self,
-        hw: &Hardware,
-        stage: &StagePlan,
-        partitioning: &Partitioning,
-        vectorize: impl FnOnce(&mut Vectorization<SwigluOperand>),
-    ) -> usize {
-        settle_row_width(
-            hw,
-            stage,
-            self.element,
-            self.store,
-            partitioning,
-            &SwigluOperand::ALL,
-            vectorize,
-        )
-    }
-
-    /// Computes single-stage global memory traffic for one cube covering `cube_box`.
-    pub fn cube_staging(&self, cube_box: &Space) -> CubeStaging {
-        let rows = cube_box.extent(SWIGLU_R);
-        let run = cube_box.cells() / rows / 2;
-        let size = self.element.size();
-        let stream = || GlobalStream::new((rows * run * size) as u64, run * size);
-        single_stage_cube_staging(
-            (5 * rows * run) as f64,
-            vec![stream(), stream()],
-            vec![stream()],
         )
     }
 }
@@ -434,61 +291,91 @@ impl RowOpPreparer {
             estimate: Some(estimate),
         })
     }
-}
 
-fn widest_row_lane_count<O: Copy + Eq>(
-    hw: &Hardware,
-    stage: &StagePlan,
-    element: ElemType,
-    operand: O,
-    requirements: impl IntoIterator<Item = VectorRequirement<O>>,
-) -> usize {
-    let mut vectorization = Vectorization::new();
-    for requirement in requirements {
-        vectorization.require(requirement);
-    }
-    StageExtractor::new(stage).apply_binding_alignment(&mut vectorization, operand, element);
-    vectorization.width(operand, |_| hw.vector_ceiling(element))
-}
-
-fn settle_row_width<O: Copy + Eq>(
-    hw: &Hardware,
-    stage: &StagePlan,
-    element: ElemType,
-    store: RowStore,
-    partitioning: &Partitioning,
-    operands: &[O],
-    vectorize: impl FnOnce(&mut Vectorization<O>),
-) -> usize {
-    let primary = operands[0];
-    let mut vectorization = Vectorization::new();
-    vectorize(&mut vectorization);
-    StageExtractor::new(stage).apply_binding_alignment(&mut vectorization, primary, element);
-    for &operand in operands {
-        if let Some(mask) = store.mask(operand, partitioning) {
-            vectorization.require(mask);
+    /// Resolves `scheme` into the [`RowStore`] serving a row of `dim_count` elements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] when `scheme` is not supported by [`RowStore`].
+    pub fn row_store_of_scheme(
+        scheme: &QuantScheme,
+        dim_count: usize,
+    ) -> Result<RowStore, Decline> {
+        if scheme.levels().next().is_none() && scheme.store == QuantStore::Native {
+            return Ok(RowStore::Plain);
         }
+        if scheme.store == QuantStore::Native
+            && matches!(scheme.value, QuantValue::E4M3 | QuantValue::E5M2)
+            && scheme.levels().count() == 1
+            && matches!(
+                scheme.levels().next().map(|l| l.size.extents[0]),
+                Some(BlockExtent::WholeAxis)
+            )
+        {
+            return Ok(RowStore::Scaled);
+        }
+        RowStore::packed(scheme, dim_count).map_err(|_| Decline::Unserved {
+            why: UNSUPPORTED_OUTPUT_SCHEME,
+        })
     }
-    vectorization.width(primary, |_| hw.vector_ceiling(element))
-}
 
-fn single_stage_cube_staging(
-    operations: f64,
-    reads: Vec<GlobalStream>,
-    writes: Vec<GlobalStream>,
-) -> CubeStaging {
-    CubeStaging {
-        shared_reads: 0,
-        shared_writes: 0,
-        operations,
-        reads,
-        writes,
-        stages: 1,
-        slot_count: 1,
-        pipelining: Pipelining::SINGLE,
-        engine: CopyEngine::Units,
-        fill: MoveFill::AsStored,
-        drain_atomics: 0,
+    /// Computes the widest vector lane count admitted for a row operand on `hw`.
+    pub fn widest_row_lane_count<O: Copy + Eq>(
+        hw: &Hardware,
+        stage: &StagePlan,
+        element: ElemType,
+        operand: O,
+        requirements: impl IntoIterator<Item = VectorRequirement<O>>,
+    ) -> usize {
+        let mut vectorization = Vectorization::new();
+        for requirement in requirements {
+            vectorization.require(requirement);
+        }
+        StageExtractor::new(stage).apply_binding_alignment(&mut vectorization, operand, element);
+        vectorization.width(operand, |_| hw.vector_ceiling(element))
+    }
+
+    /// Settles the shared row vector width against `vectorize`, stage bindings, and overhang masks.
+    pub fn settle_row_width<O: Copy + Eq>(
+        hw: &Hardware,
+        stage: &StagePlan,
+        element: ElemType,
+        store: RowStore,
+        partitioning: &Partitioning,
+        operands: &[O],
+        vectorize: impl FnOnce(&mut Vectorization<O>),
+    ) -> usize {
+        let primary = operands[0];
+        let mut vectorization = Vectorization::new();
+        vectorize(&mut vectorization);
+        StageExtractor::new(stage).apply_binding_alignment(&mut vectorization, primary, element);
+        for &operand in operands {
+            if let Some(mask) = store.mask(operand, partitioning) {
+                vectorization.require(mask);
+            }
+        }
+        vectorization.width(primary, |_| hw.vector_ceiling(element))
+    }
+
+    /// Builds a single-stage direct-global-memory [`CubeStaging`] estimate.
+    pub fn single_stage_cube_staging(
+        operations: f64,
+        reads: Vec<GlobalStream>,
+        writes: Vec<GlobalStream>,
+    ) -> CubeStaging {
+        CubeStaging {
+            shared_reads: 0,
+            shared_writes: 0,
+            operations,
+            reads,
+            writes,
+            stages: 1,
+            slot_count: 1,
+            pipelining: Pipelining::SINGLE,
+            engine: CopyEngine::Units,
+            fill: MoveFill::AsStored,
+            drain_atomics: 0,
+        }
     }
 }
 
@@ -543,25 +430,6 @@ fn split_batch_and_rows(space: &Space, leading: &[Dimension]) -> (usize, usize) 
     }
 }
 
-fn row_store_of_scheme(scheme: &QuantScheme, dim_count: usize) -> Result<RowStore, Decline> {
-    if scheme.levels().next().is_none() && scheme.store == QuantStore::Native {
-        return Ok(RowStore::Plain);
-    }
-    if scheme.store == QuantStore::Native
-        && matches!(scheme.value, QuantValue::E4M3 | QuantValue::E5M2)
-        && scheme.levels().count() == 1
-        && matches!(
-            scheme.levels().next().map(|l| l.size.extents[0]),
-            Some(BlockExtent::WholeAxis)
-        )
-    {
-        return Ok(RowStore::Scaled);
-    }
-    RowStore::packed(scheme, dim_count).map_err(|_| Decline::Unserved {
-        why: UNSUPPORTED_OUTPUT_SCHEME,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use cubecl::ir::{ElemType, FloatKind};
@@ -586,7 +454,6 @@ mod tests {
     use crate::settings::{CubeCompositionSettings, PlaneCompositionSettings, ScopeSettings};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
-    const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     fn operand(id: u16, dims: &[Dimension]) -> OperandSpec {
         OperandSpec {
@@ -682,20 +549,14 @@ mod tests {
     }
 
     fn swiglu_composition(rows: usize, dim: usize) -> ProblemComposition {
-        ProblemComposition::from_parts(ProblemCompositionParts {
-            space: Space::new(&[(M, rows), (S, 2), (K, dim)]),
-            operands: vec![operand(0, &[M, S, K]), operand(1, &[M, K])],
-            nodes: vec![ProblemNode {
-                id: NodeId::new(0),
-                problem: ElementaryProblem::Map(MapOp::GatedSilu { role_dim: S }),
-                inputs: vec![TensorId::new(0)],
-                outputs: vec![TensorId::new(1)],
-                subspace_dims: vec![M, S, K],
-            }],
-            inputs: vec![TensorId::new(0)],
-            outputs: vec![TensorId::new(1)],
-            dynamic_dims: vec![M],
-        })
+        let mut pc = ProblemComposition::new(Space::new(&[(M, rows), (S, 2), (K, dim)]));
+        let input = pc.input(&[M, S, K]);
+        let gate = pc.restrict(input, S, 0);
+        let up = pc.restrict(input, S, 1);
+        let silu = pc.map(MapOp::Silu, &[gate]);
+        let out = pc.map(MapOp::Mul, &[silu, up]);
+        pc.output(out).dynamic(&[M]);
+        pc
     }
 
     fn swiglu_bindings(out_scheme: QuantScheme) -> [OperandBindingSpec; 2] {
@@ -706,7 +567,7 @@ mod tests {
         };
         [
             OperandBindingSpec::plain(TensorId::new(0), F16),
-            OperandBindingSpec::stored(TensorId::new(1), out_elem, out_scheme),
+            OperandBindingSpec::stored(TensorId::new(4), out_elem, out_scheme),
         ]
     }
 
@@ -820,7 +681,7 @@ mod tests {
             .expect("cube swiglu prepares");
         assert!(matches!(
             prepared.blueprint.node_at(0),
-            Some(MicrokernelNode::Map(MapMicrokernel::CubeSwiglu {
+            Some(MicrokernelNode::Map(MapMicrokernel::Cube {
                 store: RowStore::Plain,
                 ..
             }))
@@ -852,56 +713,21 @@ mod tests {
     fn gated_swiglu_compiles_with_and_without_amax_reduction() {
         let h100 = devices::h100();
         let build = |with_amax: bool| {
-            let mut operands = vec![
-                operand(0, &[M, K]),
-                operand(1, &[K, S, N]),
-                operand(2, &[M, S, N]),
-                operand(3, &[M, N]),
-            ];
-            let mut nodes = vec![
-                ProblemNode {
-                    id: NodeId::new(0),
-                    problem: ElementaryProblem::Contract {
-                        semiring: Semiring::SumProd,
-                        dims: vec![K],
-                        accum_elem: F32,
-                    },
-                    inputs: vec![TensorId::new(0), TensorId::new(1)],
-                    outputs: vec![TensorId::new(2)],
-                    subspace_dims: vec![M, S, N, K],
-                },
-                ProblemNode {
-                    id: NodeId::new(1),
-                    problem: ElementaryProblem::Map(MapOp::GatedSilu { role_dim: S }),
-                    inputs: vec![TensorId::new(2)],
-                    outputs: vec![TensorId::new(3)],
-                    subspace_dims: vec![M, S, N],
-                },
-            ];
-            let mut outputs = vec![TensorId::new(3)];
+            let mut pc = ProblemComposition::new(Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]));
+            let lhs = pc.input(&[M, K]);
+            let rhs = pc.input(&[K, S, N]);
+            let proj = pc.contract(lhs, rhs, Semiring::SumProd, &[K]);
+            let gate = pc.restrict(proj, S, 0);
+            let up = pc.restrict(proj, S, 1);
+            let silu = pc.map(MapOp::Silu, &[gate]);
+            let gated = pc.map(MapOp::Mul, &[silu, up]);
+            pc.output(gated);
             if with_amax {
-                operands.push(scalar(4));
-                nodes.push(ProblemNode {
-                    id: NodeId::new(2),
-                    problem: ElementaryProblem::Reduce {
-                        algebra: Algebra::MaxAbs,
-                        dims: vec![M, N],
-                        runtime_k_input: None,
-                    },
-                    inputs: vec![TensorId::new(3)],
-                    outputs: vec![TensorId::new(4)],
-                    subspace_dims: vec![M, N],
-                });
-                outputs.push(TensorId::new(4));
+                let amax = pc.reduce(gated, Algebra::MaxAbs, &[M, N]);
+                pc.output(amax);
             }
-            ProblemComposition::from_parts(ProblemCompositionParts {
-                space: Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]),
-                operands,
-                nodes,
-                inputs: vec![TensorId::new(0), TensorId::new(1)],
-                outputs,
-                dynamic_dims: vec![M],
-            })
+            pc.dynamic(&[M]);
+            pc
         };
 
         let plain = ExecutionPlan::plan(&h100, build(false), &[]).expect("gated swiglu compiles");

@@ -2,8 +2,8 @@
 
 use crate::kernels::{SwigluPartitioning, SwigluRoutineProblem};
 use cubecl::tile::launch::Vectorization;
+use cubek_microkernel::map::MapTileOperand;
 use cubek_microkernel::row_store::CubeStage;
-use cubek_microkernel::swiglu::SwigluOperand;
 use cubek_std::Hardware;
 
 /// What a launch of this kind compiles: the microkernel, the partitioning that places its runs,
@@ -42,18 +42,18 @@ impl<M> SwigluBlueprint<M> {
         problem: &SwigluRoutineProblem,
         microkernel: M,
         partitioning: SwigluPartitioning,
-        mut vectorization: Vectorization<SwigluOperand>,
+        mut vectorization: Vectorization<MapTileOperand>,
     ) -> Self {
         for requirement in problem.binding_requirements() {
             vectorization.require(requirement);
         }
-        for operand in SwigluOperand::ALL {
+        for operand in [MapTileOperand::Input(0), MapTileOperand::Out] {
             if let Some(mask) = problem.store.mask(operand, partitioning.as_tile()) {
                 vectorization.require(mask);
             }
         }
         let width =
-            vectorization.width(SwigluOperand::Input, |_| hw.vector_ceiling(problem.element));
+            vectorization.width(MapTileOperand::Out, |_| hw.vector_ceiling(problem.element));
         let stage = problem.store.cube_stage(&partitioning.cube_box());
         Self {
             microkernel,

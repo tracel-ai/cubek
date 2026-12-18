@@ -99,7 +99,10 @@ impl Composable for GatedProductProblem {
         pc.set_roles(rhs, product.roles);
         let proj = pc.contract(lhs, rhs, Semiring::SumProd, &[K]);
         pc.set_roles(proj, product.roles);
-        let gated = pc.map(MapOp::GatedSilu { role_dim: S }, &[proj]);
+        let gate = pc.restrict(proj, S, 0);
+        let up = pc.restrict(proj, S, 1);
+        let silu = pc.map(MapOp::Silu, &[gate]);
+        let gated = pc.map(MapOp::Mul, &[silu, up]);
 
         let primary_out = match self.epilogue.output {
             GatedOutputFormat::Float { .. } => gated,

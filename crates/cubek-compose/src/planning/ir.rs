@@ -18,12 +18,12 @@ use cubek_microkernel::attention_backward::key_gradient::unit::UnitKeyGradientMi
 use cubek_microkernel::attention_backward::query_gradient::cube::CubeQueryGradientMicrokernel;
 use cubek_microkernel::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
 use cubek_microkernel::attention_backward::query_gradient::unit::UnitQueryGradientMicrokernel;
+use cubek_microkernel::map::cube::CubeMapMicrokernel;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
-use cubek_microkernel::pool::cube::CubeMaxPoolMicrokernel;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
 use cubek_microkernel::reduce::hypercube::{
     HypercubeAtomicReduceMicrokernel, HypercubeLastArrivalReduceMicrokernel,
@@ -35,7 +35,7 @@ use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
 use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
-use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
+use cubek_microkernel::window_reduce::cube::CubeWindowReduceMicrokernel;
 use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 use cubek_std::scope::Scope;
 
@@ -107,21 +107,25 @@ pub enum ReduceMicrokernel {
     HypercubeLastArrival(HypercubeLastArrivalReduceMicrokernel),
     /// Hypercube-scope split sum reduction accumulated directly into the output via atomics.
     HypercubeAtomic(HypercubeAtomicReduceMicrokernel),
-    /// Cube-scope 2-D windowed max pooling reduction across gathered window taps.
-    CubeMaxPool(CubeMaxPoolMicrokernel),
+    /// Cube-scope 2-D windowed reduction across gathered window taps under a compile-time monoid.
+    CubeWindow(CubeWindowReduceMicrokernel),
 }
 
 /// Resolved pointwise map microkernel selected during launch preparation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
+)]
 pub enum MapMicrokernel {
     /// Unbound placeholder pointwise step.
     Unbound,
     /// Unit-scope zero fill over each unit's assigned cells.
     UnitZero(UnitDirectZeroMicrokernel),
-    /// Cube-scope SwiGLU activation over fused gate-and-up rows.
-    CubeSwiglu {
-        /// Resolved cube SwiGLU microkernel.
-        microkernel: CubeSwigluMicrokernel,
+    /// Cube-scope generic pointwise map over row-wise runs.
+    Cube {
+        /// Resolved cube map microkernel carrying its compile-time bytecode program.
+        microkernel: CubeMapMicrokernel,
         /// Row storage layout selecting direct writes or staged encoding.
         store: RowStore,
     },

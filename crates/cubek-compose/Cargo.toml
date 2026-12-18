@@ -17,7 +17,7 @@ default = ["std", "cubecl/default"]
 std = ["cubecl/std", "cubek-std/std", "cubek-microkernel/std"]
 
 [dependencies]
-cubek-microkernel = { workspace = true, features = ["matmul", "row-store", "arrival", "rms-norm", "swiglu", "reduce", "zero", "pool", "attention", "attention-backward", "split-keys-merge"] }
+cubek-microkernel = { workspace = true, features = ["matmul", "row-store", "arrival", "rms-norm", "map", "reduce", "zero", "window-reduce", "attention", "attention-backward", "split-keys-merge"] }
 cubek-std = { workspace = true }
 
 cubecl = { workspace = true, features = ["stdlib", "tile"] }

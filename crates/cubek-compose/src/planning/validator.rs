@@ -199,8 +199,8 @@ fn register_node_outputs(
 
 fn check_problem_dims(problem: &ElementaryProblem, space: &Space) -> Result<(), Decline> {
     match problem {
-        ElementaryProblem::Map(MapOp::GatedSilu { role_dim }) => {
-            check_dims_in_space(space, &[*role_dim], FOREIGN_NODE_DIM)
+        ElementaryProblem::Map(MapOp::Restrict { dim, .. }) => {
+            check_dims_in_space(space, &[*dim], FOREIGN_NODE_DIM)
         }
         ElementaryProblem::Map(_) => Ok(()),
         ElementaryProblem::Reduce { dims, .. }

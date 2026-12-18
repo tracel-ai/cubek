@@ -37,10 +37,13 @@ pub enum MapOp {
     RsqrtEps,
     /// Sigmoid-weighted linear unit (`x * sigmoid(x)`).
     Silu,
-    /// Gated SiLU (`silu(gate) * up`) reading gate and up along `role_dim`.
-    GatedSilu {
-        /// Dimension whose two indices distinguish the gate and up roles.
-        role_dim: Dimension,
+    /// Selects coordinate `index` along role dimension `dim`, dropping `dim` from the output
+    /// subspace.
+    Restrict {
+        /// Dimension whose indices distinguish distinct roles.
+        dim: Dimension,
+        /// Coordinate index selected along `dim`.
+        index: usize,
     },
     /// Base-2 exponential.
     Exp2,

@@ -7,11 +7,12 @@ mod contraction;
 pub mod cube;
 mod extract;
 pub mod hypercube;
+mod map;
 pub mod plane;
-mod pool;
 pub mod preparer;
 mod reduce;
 mod row_ops;
 pub mod unit;
+mod window_reduce;
 
 pub use preparer::PreparedStage;
