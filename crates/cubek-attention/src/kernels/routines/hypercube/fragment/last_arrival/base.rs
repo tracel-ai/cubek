@@ -68,13 +68,13 @@ impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
 
     /// Decode-targeted plane-fragment settings
     /// ([`HypercubeStagedAttentionMicrokernelSettings::last_arrival_listed`]) crossed with eight,
-    /// four, two, three, six, sixteen, and thirty-two cubes a box, lead first. Empty where the
-    /// device cannot merge across cubes within one launch.
+    /// four, two, three, six, twelve, sixteen, twenty-four, and thirty-two cubes a box, lead
+    /// first. Empty where the device cannot merge across cubes within one launch.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         if HypercubeMerge::LastArrival.admits(hw).is_err() {
             return Vec::new();
         }
-        [8, 4, 2, 3, 6, 16, 32]
+        [8, 4, 2, 3, 6, 12, 16, 24, 32]
             .into_iter()
             .flat_map(|cubes| {
                 HypercubeStagedAttentionMicrokernelSettings::DEFAULT
@@ -317,13 +317,14 @@ mod tests {
 
     /// On Blackwell (`rtx_pro_6000`), `HypercubeLastArrivalFragment` lists its tight decode-targeted
     /// settings including `planes_along_values ∈ {1, 2, 4}` with `QueryHolder::Registers`,
-    /// `(heads=4, planes_along_values=2)`, and `cubes_along_keys ∈ {2, 3, 6}`; without
-    /// `device_memory_scope`, it lists nothing and declines.
+    /// `(1, 8)` and `(1, 4)` swizzled boxes over `(heads=4, planes_along_values=2)`, and
+    /// `cubes_along_keys ∈ {2, 3, 4, 6, 8, 12, 16, 24, 32}`; without `device_memory_scope`, it
+    /// lists nothing and declines.
     #[test]
     fn settings_cover_multiwarp_decode_and_decline_without_device_memory_scope() {
         let hw = offering_fp8();
         let listed = HypercubeLastArrivalFragmentAttentionRoutine::settings(&hw);
-        assert_eq!(listed.len(), 11 * 7);
+        assert_eq!(listed.len(), 17 * 9);
         assert_eq!(
             listed[0],
             HypercubeLastArrivalFragmentAttentionRoutineSettings::DEFAULT
@@ -338,17 +339,22 @@ mod tests {
                 "missing double-buffered pv={pv} split=8"
             );
         }
-        for splits in [3, 6] {
+        for splits in [3, 6, 12, 24] {
             let mut four_head = decode_setting(2, Pipelining::SINGLE, splits);
             four_head.microkernel.cube.heads = NonZeroUsize::new(4).unwrap();
             assert!(
                 listed.contains(&four_head),
-                "missing single-buffered heads=4 pv=2 split={splits}"
+                "missing single-buffered (1, 8) heads=4 pv=2 split={splits}"
             );
             four_head.microkernel.cube.pipelining = Pipelining::DOUBLE;
             assert!(
                 listed.contains(&four_head),
-                "missing double-buffered heads=4 pv=2 split={splits}"
+                "missing double-buffered (1, 8) heads=4 pv=2 split={splits}"
+            );
+            four_head.microkernel.cube.plane.seq_kv = NonZeroUsize::new(4).unwrap();
+            assert!(
+                listed.contains(&four_head),
+                "missing double-buffered (1, 4) heads=4 pv=2 split={splits}"
             );
         }
 
@@ -365,6 +371,37 @@ mod tests {
             .err(),
             Some(HYPERCUBE_CUBES_UNMET)
         );
+    }
+
+    /// Compact `(1, 4)` register-held-query decode (`heads=4, pv=2, DOUBLE`) prepares cleanly at
+    /// `splits ∈ {12, 24}` and single-cube `CubeStaged` with 128-bit FP8 value reads and zero query
+    /// conversion.
+    #[test]
+    fn compact_one_by_four_decode_prepares_at_splits_12_and_24() {
+        let hw = offering_fp8();
+        let decode = cached(1, 4096, E4M3, E4M3).unbounded();
+        for splits in [12usize, 24] {
+            let mut setting = decode_setting(2, Pipelining::DOUBLE, splits);
+            setting.microkernel.cube.plane.seq_kv = NonZeroUsize::new(4).unwrap();
+            setting.microkernel.cube.heads = NonZeroUsize::new(4).unwrap();
+            let (bp, _) =
+                HypercubeLastArrivalFragmentAttentionRoutine::prepare(&hw, &decode, &setting)
+                    .unwrap_or_else(|e| panic!("(1, 4) last-arrival splits={splits}: {e:?}"));
+            assert_eq!(bp.widths.value, 16);
+            assert_eq!(bp.slot_width_scalars, 4);
+            let prepared = AttentionExecutor::prepare(&hw, &setting.into(), &decode)
+                .unwrap_or_else(|e| panic!("executor splits={splits}: {e:?}"));
+            assert_eq!(prepared.query(), &PreparedQueryRead::AsStored);
+            assert_eq!(prepared.workspace_bytes().query_bytes, 0);
+        }
+        let mut cube_setting = CubeStagedAttentionRoutineSettings::DEFAULT;
+        cube_setting.microkernel = decode_setting(2, Pipelining::DOUBLE, 12).microkernel.cube;
+        cube_setting.microkernel.plane.seq_kv = NonZeroUsize::new(4).unwrap();
+        cube_setting.microkernel.heads = NonZeroUsize::new(4).unwrap();
+        assert!(cube_setting.microkernel.is_decode_held_query());
+        let (cube_bp, _) = CubeStagedAttentionRoutine::prepare(&hw, &decode, &cube_setting)
+            .expect("(1, 4) CubeStaged prepares");
+        assert_eq!(cube_bp.widths.value, 16);
     }
 
     /// Every precondition declines cleanly without workspace, with a short workspace, on

@@ -173,9 +173,10 @@ fn the_hypercube_last_arrival_fragment_routine_matches_the_host() {
 /// Paged FP8 KV decode (`seq_q = 1`, `8:2` GQA, `head_dim = 128`, `page_size = 64`) over both
 /// uniform and heavily skewed `attended` lengths (`[13, 135, 384, 589]`, covering single-cube fast
 /// paths, partial splits, exact page boundaries, and multi-turn tails), across an orthogonal matrix
-/// of `(heads, planes_along_values)` including `(4, 2)`, non-power-of-two `splits ∈ {2, 3, 6, 8}`,
-/// single-cube `CubeStaged`, `HypercubeFragmentPartial`, and two consecutive
-/// `HypercubeLastArrivalFragment` launches reusing one workspace.
+/// of `(seq_kv, heads, planes_along_values)` including `(8, 4, 2)` and compact `(4, 4, 2)`
+/// double-buffered boxes, non-power-of-two `splits ∈ {2, 3, 6, 8, 12}`, single-cube `CubeStaged`,
+/// `HypercubeFragmentPartial`, and two consecutive `HypercubeLastArrivalFragment` launches reusing
+/// one workspace.
 #[test]
 fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
     const SKEWED_LENGTHS: [usize; 4] = [13, 135, 384, 589];
@@ -204,23 +205,24 @@ fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
         |cube: &cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings| {
             cube.plane.query == QueryHolder::Registers
                 && cube.plane.seq_q.get() == 1
-                && cube.plane.seq_kv.get() == 8
+                && matches!(cube.plane.seq_kv.get(), 4 | 8)
                 && cube.planes_along_queries.get() == 1
                 && cube.layout == StageLayout::SwizzledBlocks
         };
 
-    // Orthogonal `HypercubeLastArrivalFragment` matrix: `(heads, pv, stages, splits)`.
-    let last_arrival_matrix: [(usize, usize, usize, usize); 10] = [
-        (1, 1, 1, 4),
-        (1, 2, 1, 4),
-        (1, 4, 1, 4),
-        (1, 2, 2, 2),
-        (4, 1, 1, 4),
-        (4, 2, 1, 2),
-        (4, 2, 1, 3),
-        (4, 2, 1, 6),
-        (4, 2, 1, 8),
-        (4, 2, 2, 3),
+    // Orthogonal `HypercubeLastArrivalFragment` matrix: `(seq_kv, heads, pv, stages, splits)`.
+    let last_arrival_matrix: [(usize, usize, usize, usize, usize); 11] = [
+        (8, 1, 1, 1, 4),
+        (8, 1, 2, 1, 4),
+        (8, 1, 4, 1, 4),
+        (8, 1, 2, 2, 2),
+        (8, 4, 1, 1, 4),
+        (8, 4, 2, 1, 2),
+        (8, 4, 2, 1, 3),
+        (8, 4, 2, 1, 6),
+        (8, 4, 2, 1, 8),
+        (8, 4, 2, 2, 3),
+        (4, 4, 2, 2, 12),
     ];
     let last_arrival = Forward::new(AttentionKernel::HypercubeLastArrivalFragment);
     let last_arrival_settings: Vec<_> = last_arrival
@@ -232,6 +234,7 @@ fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
                 AttentionRoutineSettings::HypercubeLastArrivalFragment(settings)
                     if is_decode_cube(&settings.microkernel.cube)
                         && last_arrival_matrix.contains(&(
+                            settings.microkernel.cube.plane.seq_kv.get(),
                             settings.microkernel.cube.heads.get(),
                             settings.microkernel.cube.planes_along_values.get(),
                             settings.microkernel.cube.pipelining.in_flight_stage_count.get(),
@@ -245,7 +248,8 @@ fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
         matches!(
             settings,
             AttentionRoutineSettings::HypercubeLastArrivalFragment(settings)
-                if settings.microkernel.cube.heads.get() == 4
+                if settings.microkernel.cube.plane.seq_kv.get() == 8
+                    && settings.microkernel.cube.heads.get() == 4
                     && settings.microkernel.cube.planes_along_values.get() == 2
                     && settings.microkernel.cube.pipelining.in_flight_stage_count.get() == 1
                     && settings.cubes_along_keys.get() == 3
@@ -253,7 +257,8 @@ fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
     });
     last_arrival.check(last_arrival.at(uniform_last_arrival, &[UNIFORM_PAGED_FP8]));
 
-    // Single-cube direct decode path (`CubeStaged`, zero workspace / zero arrival atomics).
+    // Single-cube direct decode path (`CubeStaged`, zero workspace / zero arrival atomics),
+    // covering both `(1, 8)` single-buffered and `(1, 4)` double-buffered boxes.
     let staged = Forward::new(AttentionKernel::CubeStaged);
     let staged_settings = staged.settings().into_iter().filter(|settings| {
         matches!(
@@ -263,7 +268,13 @@ fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
                     && settings.microkernel.is_decode_held_query()
                     && settings.microkernel.heads.get() == 4
                     && settings.microkernel.planes_along_values.get() == 2
-                    && settings.microkernel.pipelining.in_flight_stage_count.get() == 1
+                    && matches!(
+                        (
+                            settings.microkernel.plane.seq_kv.get(),
+                            settings.microkernel.pipelining.in_flight_stage_count.get(),
+                        ),
+                        (8, 1) | (4, 2)
+                    )
         )
     });
     staged.check(staged.at(staged_settings, &[UNIFORM_PAGED_FP8, SKEWED_PAGED_FP8]));
@@ -275,6 +286,7 @@ fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
             settings,
             AttentionRoutineSettings::HypercubeFragmentPartial(settings)
                 if is_decode_cube(&settings.microkernel.cube)
+                    && settings.microkernel.cube.plane.seq_kv.get() == 8
                     && settings.microkernel.cube.heads.get() == 4
                     && settings.microkernel.cube.planes_along_values.get() == 2
                     && settings.microkernel.cube.pipelining.in_flight_stage_count.get() == 1
@@ -290,7 +302,8 @@ fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
         matches!(
             settings,
             AttentionRoutineSettings::HypercubeLastArrivalFragment(settings)
-                if settings.microkernel.cube.heads.get() == 4
+                if settings.microkernel.cube.plane.seq_kv.get() == 8
+                    && settings.microkernel.cube.heads.get() == 4
                     && settings.microkernel.cube.planes_along_values.get() == 2
                     && settings.microkernel.cube.pipelining.in_flight_stage_count.get() == 1
                     && settings.cubes_along_keys.get() == 6

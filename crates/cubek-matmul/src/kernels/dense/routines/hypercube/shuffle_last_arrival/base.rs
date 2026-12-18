@@ -150,8 +150,8 @@ impl HypercubeShuffleLastArrivalMatmulRoutine {
         max
     }
 
-    /// Packed few-rows Stream-K settings worth racing on `hw`: compact `~24` tensor-core fragment
-    /// configurations covering `M = 1..=32`, `box_n ∈ {16, 32}`, `planes_along_k ∈ {2, 4}`,
+    /// Packed few-rows Stream-K settings worth racing on `hw`: compact `32` tensor-core fragment
+    /// configurations covering `M = 1..=32`, `box_n ∈ {16, 32}`, `planes_along_k ∈ {2, 4, 8}`,
     /// `cubes_per_worker ∈ {1, 2, 3}`, and both `Rows::M` and `Rows::N`. Empty on devices lacking
     /// cross-cube last-arrival support or single-decode manual MMA.
     pub fn packed_settings(hw: &Hardware) -> Vec<HypercubeShuffleLastArrivalMatmulRoutineSettings> {
@@ -167,13 +167,17 @@ impl HypercubeShuffleLastArrivalMatmulRoutine {
             // Rows::M, M = 1..=16 (box_n = 16 and box_n = 32).
             (1, 2, 8, 2, Rows::M, &[1, 2, 3]),
             (1, 2, 8, 4, Rows::M, &[1, 2]),
+            (1, 2, 8, 8, Rows::M, &[1, 2]),
             (1, 4, 8, 2, Rows::M, &[1, 2, 3]),
             (1, 4, 8, 4, Rows::M, &[1, 2]),
+            (1, 4, 8, 8, Rows::M, &[1, 2]),
             // Rows::M, M = 17..=32 (box_n = 16 and box_n = 32).
             (2, 2, 8, 2, Rows::M, &[1, 2, 3]),
             (2, 2, 8, 4, Rows::M, &[1, 2]),
+            (2, 2, 8, 8, Rows::M, &[1, 2]),
             (2, 4, 8, 2, Rows::M, &[1, 2]),
             (2, 4, 8, 4, Rows::M, &[1, 2]),
+            (2, 4, 8, 8, Rows::M, &[1, 2]),
             // Rows::N, M = 1..=8 / 9..=16 / 17..=32 (box_n = 16).
             (1, 1, 8, 2, Rows::N, &[1, 2]),
             (2, 1, 8, 2, Rows::N, &[1, 2]),
@@ -740,7 +744,7 @@ mod tests {
     fn packed_settings_count_and_workspace_sizing() {
         let hw = rtx_pro_6000_decoding();
         let settings = HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(&hw);
-        assert_eq!(settings.len(), 24);
+        assert_eq!(settings.len(), 32);
 
         let problem = nvfp4_problem(16, 5120, 5120, BF16);
         let max_bytes =
@@ -765,6 +769,49 @@ mod tests {
         )
         .expect("required bytes");
         assert!(ws.capacity().fits(req));
+    }
+
+    /// Eight-plane Stream-K fragment settings (`planes_along_k = 8`, including `2x4x8` at 32 KiB
+    /// slot storage) prepare cleanly on `rtx_pro_6000` within its 99 KiB shared-memory budget.
+    #[test]
+    fn eight_plane_fragment_settings_prepare_on_rtx_pro_6000() {
+        let hw = rtx_pro_6000_decoding();
+        let workers = hw.workers().expect("rtx_pro_6000 reports workers") as usize;
+        for (along_m, along_n, m) in [
+            (1usize, 2usize, 16usize),
+            (1, 4, 16),
+            (2, 2, 32),
+            (2, 4, 32),
+        ] {
+            let problem = nvfp4_problem(m, 5120, 5120, BF16);
+            for cpw in [1usize, 2] {
+                let settings = HypercubeShuffleLastArrivalMatmulRoutineSettings {
+                    microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                        along_m,
+                        along_n,
+                        8,
+                        8,
+                        PlaneFragmentRowsAlong::M,
+                    ),
+                    cubes_per_worker: NonZeroUsize::new(cpw).unwrap(),
+                };
+                let (bp, grid, required) = HypercubeShuffleLastArrivalMatmulRoutine::prepare_core(
+                    &hw, &problem, &settings,
+                )
+                .unwrap_or_else(|e| panic!("along_m={along_m} along_n={along_n} cpw={cpw}: {e:?}"));
+                assert_eq!(bp.microkernel.planes_along_k().get(), 8);
+                assert_eq!(bp.microkernel.meet(), CubeMeet::InSlots);
+                assert_eq!(bp.widths.out, 4);
+                assert!(
+                    grid.shared_memory <= hw.shared_memory_budget(),
+                    "smem {} exceeds budget {}",
+                    grid.shared_memory,
+                    hw.shared_memory_budget()
+                );
+                assert_eq!(grid.cubes(), Some((cpw * workers) as u64));
+                assert!(required.partials_bytes > 0 && required.arrivals_bytes > 0);
+            }
+        }
     }
 
     /// Expands both `cube_shuffle_matmul_kernel` (`widths.out == 8` and `4` fallback) and
