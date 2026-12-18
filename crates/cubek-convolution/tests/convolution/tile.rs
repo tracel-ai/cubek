@@ -298,6 +298,24 @@ mod cube {
     }
 
     cases! {
+        forward_wide_short_stages, Forward;
+        many_stages: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        weight_grad_wide_short_stages, BackwardWeight;
+        many_stages: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        data_grad_wide_short_stages, BackwardData;
+        many_stages: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
+        odd_map_three_batches: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
         planes_across_grouped_forward_flattened, Forward;
         two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(2, (64, 64), [7, 7], [3, 3], SAME).groups(2);
     }
