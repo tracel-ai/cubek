@@ -1,22 +1,26 @@
-use super::kernel::plane_rms_norm_kernel;
 use crate::kernels::{
     RmsNormBinding, RmsNormBlueprint, RmsNormCubeRows, RmsNormPartitioning, RmsNormRoutine,
     RmsNormRoutineProblem, RmsNormTensors,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::Levels;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
-use cubecl::tile::space::{CubeOrder, PlaneOrder};
+use cubek_compose::settings::{PlaneCompositionSettings, ScopeSettings};
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, RowNormMicrokernel,
+    plane_composition_kernel,
+};
 use cubek_microkernel::rms_norm::plane::{
     PlaneRmsNormMicrokernel, PlaneRmsNormMicrokernelSettings,
 };
-use cubek_microkernel::rms_norm::{D, R, RmsNormOperand};
+use cubek_microkernel::rms_norm::{R, RmsNormOperand};
 use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::routine::{Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// What the plane routine declines a store that encodes its rows with: the cube is where a stage
 /// of the rows is encoded, and its owners meet in no cube.
@@ -117,23 +121,19 @@ impl Routine for PlaneRmsNormRoutine {
         if problem.store != RowStore::Plain {
             return Err(ENCODED_STORE_NEEDS_A_CUBE);
         }
-        let item = problem.work_item_at_width(problem.widest_width(hw));
-        let microkernel = PlaneRmsNormMicrokernel::best(hw, &item, &settings.microkernel)?;
-        let partitioning = RmsNormPartitioning::over_planes(
-            problem.space(),
-            Levels::leaf(&[(R, 1), (D, problem.dim)]),
-            PlaneOrder::new(&[(R, settings.planes.get())], CubeOrder::RowMajor),
-        );
-        let cube = CubeResources {
-            plane_width: microkernel.lanes() as u32,
-            shared_memory: 0,
-        };
-        let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
-        let mut vectorization = Vectorization::new();
-        Self::vectorize(&microkernel, &partitioning, &mut vectorization);
-        let blueprint =
-            RmsNormBlueprint::new(hw, problem, microkernel, partitioning, vectorization);
-        Ok((blueprint, grid))
+        let scope_settings = ScopeSettings::Plane(PlaneCompositionSettings {
+            planes_per_cube_count: u32::try_from(settings.planes.get()).unwrap_or(u32::MAX),
+            ..PlaneCompositionSettings::DEFAULT
+        });
+        problem.prepare_routine(
+            hw,
+            scope_settings,
+            |node| match node {
+                MicrokernelNode::RowNorm(RowNormMicrokernel::PlaneRmsNorm(mk)) => Some(*mk),
+                _ => None,
+            },
+            Self::vectorize,
+        )
     }
 }
 
@@ -147,22 +147,33 @@ impl RmsNormRoutine<PlaneRmsNormMicrokernel> for PlaneRmsNormRoutine {
         epsilon: f32,
     ) {
         let problem = tensors.problem();
+        let composed = CompositionBlueprint::single(
+            Scope::Plane,
+            blueprint.partitioning.to_kernel(),
+            MicrokernelNode::RowNorm(RowNormMicrokernel::PlaneRmsNorm(blueprint.microkernel)),
+        );
+        let operands = KernelOperandsLaunch::two_inputs_with_f32_scalar(
+            binding.input.arg(),
+            binding.weight.arg(),
+            epsilon,
+        );
+        let accum = ElemType::Float(FloatKind::F32);
         // SAFETY: every operand is bound through the launcher, and the output through `O`, which
         // mask the reads and writes of a tile the problem's edge cuts short, and the kernel
         // indexes no buffer but through its tiles; it holds no shared memory.
         unsafe {
-            plane_rms_norm_kernel::launch_unchecked::<O>(
+            plane_composition_kernel::launch_unchecked::<O, cubecl::tile::launch::StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.width,
-                binding.input.arg(),
-                binding.weight.arg(),
+                operands,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 O::arg(binding.out),
-                epsilon,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                problem.element,
+                composed,
+                [accum, problem.element, problem.element, problem.element],
             );
         }
     }

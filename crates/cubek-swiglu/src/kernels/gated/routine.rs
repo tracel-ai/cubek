@@ -5,15 +5,30 @@ use crate::kernels::{
 };
 use core::fmt::{Display, Formatter};
 use cubecl::tile::launch::{Decline, Vectorization};
+use cubek_compose::{ExecutionPlan, StageProblem};
 use cubek_matmul::kernels::{
     CubeStagedRegionMatmulRoutine, CubeStagedRegionMatmulRoutineSettings, CubeStagedRegionProblem,
     MatmulPartitioning, MatmulRegion, MatmulRegionPrepared, MatmulRegionStrategy,
 };
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
+use cubek_microkernel::swiglu::cube::{
+    CubeRegionNvfp4SwigluMicrokernel, CubeRegionSwigluMicrokernel,
+};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{GlobalStream, KernelEstimate};
 use cubek_std::routine::{Grid, Routine};
+
+/// Declined when a compiled gated-product execution plan does not match the expected contraction
+/// and optional amax reduction stages.
+const GATED_PLAN_UNSERVED: Decline = Decline::Unserved {
+    why: "gated product requires a fused contraction stage with an optional amax reduction stage",
+};
+
+/// Whether `stage` represents a single (non-dual) contraction.
+fn is_single_contraction(stage: &StageProblem) -> bool {
+    stage.has_contraction() && !stage.has_dual_contraction()
+}
 
 /// `silu(lhs · gate) ⊙ (lhs · up)` in one launch: the TMA-stored staged matmul over a weight in
 /// pairs, each cube's box, every role of its columns, drained whole into shared memory and gated
@@ -143,6 +158,21 @@ impl Routine for CubeStagedGatedProductRoutine {
         settings: &CubeStagedGatedProductRoutineSettings,
     ) -> Result<(CubeStagedGatedProductRoutineBlueprint, Grid), Decline> {
         let mode = GatedSinkMicrokernel::check_support(hw, problem)?;
+        let plan = ExecutionPlan::plan_composable(hw, problem)?;
+        let (contraction, has_amax_stage) = match plan.stages() {
+            [contraction] if is_single_contraction(&contraction.problem) => (contraction, false),
+            [contraction, reduction]
+                if is_single_contraction(&contraction.problem)
+                    && reduction.problem.has_reduction() =>
+            {
+                (contraction, true)
+            }
+            _ => return Err(GATED_PLAN_UNSERVED),
+        };
+        if has_amax_stage != problem.epilogue.amax {
+            return Err(GATED_PLAN_UNSERVED);
+        }
+        let has_quantize = contraction.problem.has_quantize();
         let region = MatmulRegion::new(MatmulRegionStrategy::Specific(settings.product));
         let prepared = region.prepare(
             hw,
@@ -155,10 +185,11 @@ impl Routine for CubeStagedGatedProductRoutine {
             prepared.cube_box_col_count(),
             &grid,
         )?;
-        let sink = GatedSinkMicrokernel::for_output(
-            &problem.epilogue.output,
-            problem.product.elements.out,
-        );
+        let element = problem.product.elements.out;
+        let sink = match has_quantize {
+            false => GatedSinkMicrokernel::Half(CubeRegionSwigluMicrokernel::new(element)),
+            true => GatedSinkMicrokernel::Nvfp4(CubeRegionNvfp4SwigluMicrokernel::new(element)),
+        };
         Ok((
             CubeStagedGatedProductRoutineBlueprint {
                 product: prepared,

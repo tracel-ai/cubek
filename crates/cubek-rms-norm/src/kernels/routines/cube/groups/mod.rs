@@ -2,6 +2,5 @@
 //! shared memory. This kind's floor.
 
 mod base;
-mod kernel;
 
 pub use base::*;
