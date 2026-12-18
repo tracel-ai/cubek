@@ -9,6 +9,7 @@ const ROW_COUNT_16: usize = 16;
 const ROW_COUNT_8: usize = 8;
 const FRAGMENT_COUNT_7: usize = 7;
 const FRAGMENT_COUNT_2: usize = 2;
+const FRAGMENT_COUNT_4: usize = 4;
 const PLANE_COUNT_2: usize = 2;
 const PLANE_COUNT_4: usize = 4;
 
@@ -31,6 +32,13 @@ pub const F2X2_P4X4_T16: CubeStagedConvSettings = CubeStagedConvSettings::new(
     ROW_COUNT_16,
     Fragments::grid(FRAGMENT_COUNT_2, FRAGMENT_COUNT_2, 1),
     MatmulPlaneLayout::new(PLANE_COUNT_4, PLANE_COUNT_4),
+);
+
+/// 4x4 fragments of 16 rows on each of 2x2 planes: a cube of 128 rows by 128 columns.
+pub const F4X4_P2X2_T16: CubeStagedConvSettings = CubeStagedConvSettings::new(
+    ROW_COUNT_16,
+    Fragments::grid(FRAGMENT_COUNT_4, FRAGMENT_COUNT_4, 1),
+    MatmulPlaneLayout::new(PLANE_COUNT_2, PLANE_COUNT_2),
 );
 
 /// 1x2 fragments of 16 rows on each of 1x2 planes: one tile of rows.

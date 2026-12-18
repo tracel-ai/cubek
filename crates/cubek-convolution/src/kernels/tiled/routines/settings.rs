@@ -86,6 +86,12 @@ impl CubeStagedConvSettings {
         self
     }
 
+    /// These settings with stages of one instruction step, the shortest.
+    pub const fn short_stages(mut self) -> Self {
+        self.stage_steps = NonZeroUsize::MIN;
+        self
+    }
+
     /// These settings with `planes` planes along the across dimension, a cube then covering that
     /// many of its positions with each weight stage.
     ///
