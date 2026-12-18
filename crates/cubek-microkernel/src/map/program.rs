@@ -48,6 +48,8 @@ pub enum MapStepOp {
     Mul,
     /// Elementwise `lhs / rhs`.
     Div,
+    /// Elementwise reciprocal square root with additive epsilon (`1 / sqrt(lhs + rhs)`).
+    RsqrtEps,
     /// Elementwise `lhs * sigmoid(lhs)` with underflow guard.
     Silu,
     /// Elementwise base-2 exponential (`2^lhs`).
@@ -64,7 +66,7 @@ impl MapStepOp {
         match self {
             Self::Identity | Self::Zero => 0,
             Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Exp2 => 1,
-            Self::ReluMul => 2,
+            Self::RsqrtEps | Self::ReluMul => 2,
             Self::Silu => 4,
         }
     }

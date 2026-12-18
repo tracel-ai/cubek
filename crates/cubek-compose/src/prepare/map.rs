@@ -22,7 +22,7 @@ use cubek_std::sink::SinkContract;
 use crate::planning::{MapMicrokernel, MicrokernelNode, ProblemNode, StagePlan};
 use crate::prepare::extract::StageExtractor;
 use crate::prepare::preparer::PreparedStage;
-use crate::prepare::row_ops::{RowOpLaunch, RowOpPreparer};
+use crate::prepare::row_store::{RowStoreLaunch, RowStorePreparer};
 use crate::problem::{ElementaryProblem, MapOp};
 use crate::settings::CubeCompositionSettings;
 
@@ -95,7 +95,7 @@ impl MapSpecs {
         let out_binding = extractor.binding(out_id).ok_or(Decline::Unserved {
             why: UNSUPPORTED_POINTWISE,
         })?;
-        let store = RowOpPreparer::row_store_of_scheme(&out_binding.scheme, dim_count)?;
+        let store = RowStorePreparer::row_store_of_scheme(&out_binding.scheme, dim_count)?;
         let element = extract_float_element(stage, &extractor, out_binding.storage_elem)?;
         let (program, restricted_dims) = compile_program(stage, &extractor, &out.dims, out_id)?;
 
@@ -124,7 +124,7 @@ impl MapSpecs {
     /// Computes the widest vector width admitted by `hw` for this pointwise map.
     pub fn widest_width(&self, hw: &Hardware, stage: &StagePlan) -> MapWorkItem {
         let operand_count = self.program.distinct_operand_count();
-        let lane_count = RowOpPreparer::widest_row_lane_count(
+        let lane_count = RowStorePreparer::widest_row_lane_count(
             hw,
             stage,
             self.element,
@@ -153,7 +153,7 @@ impl MapSpecs {
         for idx in 0..self.program.distinct_operand_count() {
             operands.push(MapTileOperand::Input(idx as u8));
         }
-        RowOpPreparer::settle_row_width(
+        RowStorePreparer::settle_row_width(
             hw,
             stage,
             self.element,
@@ -176,7 +176,11 @@ impl MapSpecs {
         let ops = self.program.operation_count();
         let stream = || GlobalStream::new((rows * run * size) as u64, run * size);
         let reads = (0..self.program.input_count).map(|_| stream()).collect();
-        RowOpPreparer::single_stage_cube_staging((ops * rows * run) as f64, reads, vec![stream()])
+        RowStorePreparer::single_stage_cube_staging(
+            (ops * rows * run) as f64,
+            reads,
+            vec![stream()],
+        )
     }
 }
 
@@ -251,11 +255,11 @@ impl MapPreparer {
         let staging = specs.cube_staging(&cube_box);
         let stage_bytes = store.stage_bytes(groups.saturating_mul(run_elements), specs.element);
         let element_count = specs.row_count.saturating_mul(specs.dim_count);
-        RowOpPreparer::finalize(
+        RowStorePreparer::finalize(
             hw,
             stage,
             contract,
-            RowOpLaunch {
+            RowStoreLaunch {
                 scope: Scope::Cube,
                 partitioning,
                 resources: CubeResources {
@@ -430,6 +434,7 @@ impl<'a> ProgramCompiler<'a> {
                 | MapStepOp::Sub
                 | MapStepOp::Mul
                 | MapStepOp::Div
+                | MapStepOp::RsqrtEps
                 | MapStepOp::ReluMul,
                 [a, b],
             ) => (self.resolve_operand(*a)?, self.resolve_operand(*b)?),
@@ -567,6 +572,7 @@ fn map_step_op(op: MapOp) -> Result<MapStepOp, Decline> {
         MapOp::Sub => Ok(MapStepOp::Sub),
         MapOp::Mul => Ok(MapStepOp::Mul),
         MapOp::Div => Ok(MapStepOp::Div),
+        MapOp::RsqrtEps => Ok(MapStepOp::RsqrtEps),
         MapOp::Silu => Ok(MapStepOp::Silu),
         MapOp::Exp2 => Ok(MapStepOp::Exp2),
         MapOp::ReluMul => Ok(MapStepOp::ReluMul),
@@ -684,5 +690,108 @@ mod tests {
         };
         assert_eq!(microkernel.program().step_count, 1);
         assert_eq!(microkernel.program().steps[0].op, MapStepOp::ReluMul);
+    }
+
+    #[test]
+    fn restricted_gated_pointwise_prepares_on_cube_and_declines_encoded_without_planes() {
+        use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
+        use cubek_std::matmul_dimensions::S;
+        use cubek_std::operand::TensorId;
+
+        let build = |rows: usize, dim: usize| {
+            let mut pc = ProblemComposition::new(Space::new(&[(M, rows), (S, 2), (K, dim)]));
+            let input = pc.input(&[M, S, K]);
+            let gate = pc.restrict(input, S, 0);
+            let up = pc.restrict(input, S, 1);
+            let silu = pc.map(MapOp::Silu, &[gate]);
+            let out = pc.map(MapOp::Mul, &[silu, up]);
+            pc.output(out).dynamic(&[M]);
+            pc
+        };
+        let bindings = |out_scheme: QuantScheme| {
+            let out_elem = match out_scheme.store == QuantStore::Native {
+                true => F16,
+                false => ElemType::UInt(cubecl::ir::UIntKind::U32),
+            };
+            [
+                OperandBindingSpec::plain(TensorId::new(0), F16),
+                OperandBindingSpec::stored(TensorId::new(4), out_elem, out_scheme),
+            ]
+        };
+
+        let plain = QuantScheme::new(QuantValue::F16, QuantStore::Native);
+        let h100 = devices::h100();
+        let plan = ExecutionPlan::plan(&h100, build(8, 512), &bindings(plain))
+            .expect("restricted gated map compiles");
+        assert_eq!(plan.stages().len(), 1);
+        let stage = &plan.stages()[0];
+        assert!(stage.problem.is_pointwise());
+
+        let cube_prep = CubeLaunchPreparer::new();
+        let cube_settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+        assert!(!cube_prep.prepare_settings(&h100, stage).is_empty());
+        let prepared = cube_prep
+            .prepare(&h100, stage, &cube_settings, None)
+            .expect("cube restricted map prepares");
+        assert!(matches!(
+            prepared.blueprint.node_at(0),
+            Some(MicrokernelNode::Map(MapMicrokernel::Cube {
+                store: RowStore::Plain,
+                ..
+            }))
+        ));
+        assert!(
+            prepared
+                .estimate
+                .as_ref()
+                .is_some_and(|e| e.staging.is_some())
+        );
+
+        let no_sub = devices::wgpu_no_subgroups();
+        let scaled = QuantScheme::fp8_per_row();
+        let stage_scaled = ExecutionPlan::plan(&no_sub, build(8, 512), &bindings(scaled))
+            .expect("compiles")
+            .stages()[0]
+            .clone();
+        let err = cube_prep
+            .prepare(&no_sub, &stage_scaled, &cube_settings, None)
+            .expect_err("encoded map declines without plane ops");
+        assert!(!err.is_broken());
+    }
+
+    #[test]
+    fn gated_contraction_compiles_with_and_without_amax_reduction() {
+        use cubecl::tile::Semiring;
+        use cubek_std::algebra::Algebra;
+        use cubek_std::matmul_dimensions::{N, S};
+
+        let h100 = devices::h100();
+        let build = |with_amax: bool| {
+            let mut pc = ProblemComposition::new(Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]));
+            let lhs = pc.input(&[M, K]);
+            let rhs = pc.input(&[K, S, N]);
+            let proj = pc.contract(lhs, rhs, Semiring::SumProd, &[K]);
+            let gate = pc.restrict(proj, S, 0);
+            let up = pc.restrict(proj, S, 1);
+            let silu = pc.map(MapOp::Silu, &[gate]);
+            let gated = pc.map(MapOp::Mul, &[silu, up]);
+            pc.output(gated);
+            if with_amax {
+                let amax = pc.reduce(gated, Algebra::MaxAbs, &[M, N]);
+                pc.output(amax);
+            }
+            pc.dynamic(&[M]);
+            pc
+        };
+
+        let plain = ExecutionPlan::plan(&h100, build(false), &[]).expect("gated map compiles");
+        assert_eq!(plain.stages().len(), 1);
+        assert!(plain.stages()[0].problem.has_contraction());
+
+        let with_amax =
+            ExecutionPlan::plan(&h100, build(true), &[]).expect("gated map + amax compiles");
+        assert_eq!(with_amax.stages().len(), 2);
+        assert!(with_amax.stages()[0].problem.has_contraction());
+        assert!(with_amax.stages()[1].problem.has_reduction());
     }
 }

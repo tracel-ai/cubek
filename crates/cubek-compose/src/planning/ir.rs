@@ -1,5 +1,5 @@
 //! Closed compile-time microkernel composition IR ([`ContractMicrokernel`],
-//! [`RowNormMicrokernel`], [`MapMicrokernel`], [`AttentionMicrokernel`],
+//! [`ReduceMicrokernel`], [`MapMicrokernel`], [`AttentionMicrokernel`],
 //! [`AttentionBackwardMicrokernel`], [`MicrokernelNode`], [`MicrokernelComposition`]).
 
 use cubecl::tile::stage::Pipelining;
@@ -30,8 +30,10 @@ use cubek_microkernel::reduce::hypercube::{
 };
 use cubek_microkernel::reduce::plane::PlaneShuffleReduceMicrokernel;
 use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
-use cubek_microkernel::rms_norm::cube::{CubeGroupsRmsNormMicrokernel, CubeRmsNormMicrokernel};
-use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
+use cubek_microkernel::row_reduce::cube::{
+    CubeGroupsRowReduceMicrokernel, CubeRowReduceMicrokernel,
+};
+use cubek_microkernel::row_reduce::plane::PlaneRowReduceMicrokernel;
 use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
@@ -67,27 +69,6 @@ pub enum ContractMicrokernel {
     HypercubeStaged(HypercubeStagedMatmulResolved),
 }
 
-/// Resolved row-normalization microkernel selected during launch preparation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RowNormMicrokernel {
-    /// Plane-scope RMS normalization where each plane owns one whole row.
-    PlaneRmsNorm(PlaneRmsNormMicrokernel),
-    /// Cube-scope RMS normalization where each cube splits one row across its planes.
-    CubeRmsNorm {
-        /// Resolved cube RMS-norm microkernel.
-        microkernel: CubeRmsNormMicrokernel,
-        /// Row storage layout selecting direct writes or staged encoding.
-        store: RowStore,
-    },
-    /// Cube-scope RMS normalization where each unit group owns one row.
-    CubeGroupsRmsNorm {
-        /// Resolved cube-groups RMS-norm microkernel.
-        microkernel: CubeGroupsRmsNormMicrokernel,
-        /// Row storage layout selecting direct writes or staged encoding.
-        store: RowStore,
-    },
-}
-
 /// Resolved reduction microkernel selected during launch preparation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(
@@ -101,8 +82,25 @@ pub enum ReduceMicrokernel {
     UnitDirect(UnitDirectReduceMicrokernel),
     /// Plane-scope shuffle reduction combining lanes across a plane.
     PlaneShuffle(PlaneShuffleReduceMicrokernel),
+    /// Plane-scope fused `Map -> Reduce -> Map` row reduction where each plane owns one whole row.
+    PlaneRow(PlaneRowReduceMicrokernel),
     /// Cube-scope staged reduction combining planes through shared memory.
     CubeStaged(CubeStagedReduceMicrokernel),
+    /// Cube-scope fused `Map -> Reduce -> Map` row reduction where each cube splits one row across
+    /// its planes.
+    CubeRow {
+        /// Resolved cube row-reduce microkernel carrying its compile-time program.
+        microkernel: CubeRowReduceMicrokernel,
+        /// Row storage layout selecting direct writes or staged encoding.
+        store: RowStore,
+    },
+    /// Cube-scope fused `Map -> Reduce -> Map` row reduction where each unit group owns one row.
+    CubeGroupsRow {
+        /// Resolved cube-groups row-reduce microkernel carrying its compile-time program.
+        microkernel: CubeGroupsRowReduceMicrokernel,
+        /// Row storage layout selecting direct writes or staged encoding.
+        store: RowStore,
+    },
     /// Hypercube-scope split reduction merged across cubes by the last-arriving cube.
     HypercubeLastArrival(HypercubeLastArrivalReduceMicrokernel),
     /// Hypercube-scope split sum reduction accumulated directly into the output via atomics.
@@ -312,8 +310,6 @@ pub enum MicrokernelNode {
     Map(MapMicrokernel),
     /// Runs a resolved reduction microkernel.
     Reduce(ReduceMicrokernel),
-    /// Runs a resolved row-normalization microkernel.
-    RowNorm(RowNormMicrokernel),
     /// Runs a resolved contraction microkernel.
     Contract(ContractMicrokernel),
     /// Runs one fused online-softmax attention step.

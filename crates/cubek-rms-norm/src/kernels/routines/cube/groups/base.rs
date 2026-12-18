@@ -10,13 +10,13 @@ use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
 use cubek_compose::settings::{CubeCompositionSettings, CubeRowNormMode, ScopeSettings};
 use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, RowNormMicrokernel,
+    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel,
     cube_composition_kernel,
 };
-use cubek_microkernel::rms_norm::cube::{
-    CubeGroupsRmsNormMicrokernel, CubeGroupsRmsNormMicrokernelSettings,
+use cubek_microkernel::row_reduce::cube::{
+    CubeGroupsRowReduceMicrokernel, CubeGroupsRowReduceMicrokernelSettings,
 };
-use cubek_microkernel::rms_norm::{R, RmsNormOperand};
+use cubek_microkernel::row_reduce::{R, RowReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
@@ -34,7 +34,7 @@ pub struct CubeGroupsRmsNormRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeGroupsRmsNormRoutineSettings {
-    pub microkernel: CubeGroupsRmsNormMicrokernelSettings,
+    pub microkernel: CubeGroupsRowReduceMicrokernelSettings,
     /// Groups a cube holds, a row each: a target, fewer where the cube's units run out.
     pub groups: NonZeroUsize,
 }
@@ -43,7 +43,7 @@ impl CubeGroupsRmsNormRoutineSettings {
     /// One group of up to 256 units a cube: a decode step's single row read by as many units as it
     /// has lines, up to a quarter of a cube on every GPU profile.
     pub const DEFAULT: Self = Self {
-        microkernel: CubeGroupsRmsNormMicrokernelSettings::DEFAULT,
+        microkernel: CubeGroupsRowReduceMicrokernelSettings::DEFAULT,
         groups: NonZeroUsize::MIN,
     };
 }
@@ -58,21 +58,21 @@ impl core::fmt::Display for CubeGroupsRmsNormRoutineSettings {
     }
 }
 
-pub type CubeGroupsRmsNormRoutineBlueprint = RmsNormBlueprint<CubeGroupsRmsNormMicrokernel>;
+pub type CubeGroupsRmsNormRoutineBlueprint = RmsNormBlueprint<CubeGroupsRowReduceMicrokernel>;
 
 impl Routine for CubeGroupsRmsNormRoutine {
     type Problem = RmsNormRoutineProblem;
-    type Microkernel = CubeGroupsRmsNormMicrokernel;
+    type Microkernel = CubeGroupsRowReduceMicrokernel;
     type Settings = CubeGroupsRmsNormRoutineSettings;
     type Blueprint = CubeGroupsRmsNormRoutineBlueprint;
     type Partitioning = RmsNormPartitioning;
 
     /// The default, then each of its microkernel's smaller groups
-    /// ([`CubeGroupsRmsNormMicrokernel::settings`]), more of them a cube, and last one unit owning
+    /// ([`CubeGroupsRowReduceMicrokernel::settings`]), more of them a cube, and last one unit owning
     /// one row in a cube of its own: the fewest units a launch spawns, for a row too short to
     /// repay waking more, as a CPU's threads are woken a launch.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        use CubeGroupsRmsNormMicrokernelSettings as Group;
+        use CubeGroupsRowReduceMicrokernelSettings as Group;
         let on = |microkernel, groups| Self::Settings {
             microkernel,
             groups: NonZeroUsize::new(groups).unwrap(),
@@ -88,9 +88,9 @@ impl Routine for CubeGroupsRmsNormRoutine {
 
     /// Nothing of its own: it walks cubes and groups, and its microkernel makes every access.
     fn vectorize(
-        microkernel: &CubeGroupsRmsNormMicrokernel,
+        microkernel: &CubeGroupsRowReduceMicrokernel,
         _: &RmsNormPartitioning,
-        vectorization: &mut Vectorization<RmsNormOperand>,
+        vectorization: &mut Vectorization<RowReduceOperand>,
     ) {
         microkernel.vectorize(&(), vectorization);
     }
@@ -108,7 +108,7 @@ impl Routine for CubeGroupsRmsNormRoutine {
             rows,
             run: problem.dim,
         }));
-        let item = problem.work_item_at_width(blueprint.width);
+        let item = problem.work_item_at_width(blueprint.microkernel.program(), blueprint.width);
         blueprint
             .microkernel
             .estimate(&item, &(), grid.planes(), estimate);
@@ -132,9 +132,8 @@ impl Routine for CubeGroupsRmsNormRoutine {
             hw,
             scope_settings,
             |node| match node {
-                MicrokernelNode::RowNorm(RowNormMicrokernel::CubeGroupsRmsNorm {
-                    microkernel,
-                    ..
+                MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow {
+                    microkernel, ..
                 }) => Some(*microkernel),
                 _ => None,
             },
@@ -143,7 +142,7 @@ impl Routine for CubeGroupsRmsNormRoutine {
     }
 }
 
-impl RmsNormRoutine<CubeGroupsRmsNormMicrokernel> for CubeGroupsRmsNormRoutine {
+impl RmsNormRoutine<CubeGroupsRowReduceMicrokernel> for CubeGroupsRmsNormRoutine {
     fn dispatch<O: DestinationLaunch, Out>(
         &self,
         tensors: &RmsNormTensors<Out>,
@@ -156,7 +155,7 @@ impl RmsNormRoutine<CubeGroupsRmsNormMicrokernel> for CubeGroupsRmsNormRoutine {
         let composed = CompositionBlueprint::single(
             Scope::Cube,
             blueprint.partitioning.to_kernel(),
-            MicrokernelNode::RowNorm(RowNormMicrokernel::CubeGroupsRmsNorm {
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow {
                 microkernel: blueprint.microkernel,
                 store: problem.store,
             }),
@@ -285,7 +284,7 @@ mod tests {
         };
         let problem = RmsNormRoutineProblem::dense(512, 4096, F16).stored(store);
         let settings = CubeGroupsRmsNormRoutineSettings {
-            microkernel: CubeGroupsRmsNormMicrokernelSettings::with_units(16),
+            microkernel: CubeGroupsRowReduceMicrokernelSettings::with_units(16),
             groups: NonZeroUsize::new(64).unwrap(),
         };
         let hw = devices::rdna_range();

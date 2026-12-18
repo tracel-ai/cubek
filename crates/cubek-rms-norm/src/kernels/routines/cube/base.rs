@@ -9,11 +9,13 @@ use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
 use cubek_compose::settings::{CubeCompositionSettings, CubeRowNormMode, ScopeSettings};
 use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, RowNormMicrokernel,
+    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel,
     cube_composition_kernel,
 };
-use cubek_microkernel::rms_norm::RmsNormOperand;
-use cubek_microkernel::rms_norm::cube::{CubeRmsNormMicrokernel, CubeRmsNormMicrokernelSettings};
+use cubek_microkernel::row_reduce::RowReduceOperand;
+use cubek_microkernel::row_reduce::cube::{
+    CubeRowReduceMicrokernel, CubeRowReduceMicrokernelSettings,
+};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
@@ -29,12 +31,12 @@ pub struct CubeRmsNormRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeRmsNormRoutineSettings {
-    pub microkernel: CubeRmsNormMicrokernelSettings,
+    pub microkernel: CubeRowReduceMicrokernelSettings,
 }
 
 impl CubeRmsNormRoutineSettings {
     pub const DEFAULT: Self = Self {
-        microkernel: CubeRmsNormMicrokernelSettings::DEFAULT,
+        microkernel: CubeRowReduceMicrokernelSettings::DEFAULT,
     };
 }
 
@@ -44,19 +46,19 @@ impl core::fmt::Display for CubeRmsNormRoutineSettings {
     }
 }
 
-pub type CubeRmsNormRoutineBlueprint = RmsNormBlueprint<CubeRmsNormMicrokernel>;
+pub type CubeRmsNormRoutineBlueprint = RmsNormBlueprint<CubeRowReduceMicrokernel>;
 
 impl Routine for CubeRmsNormRoutine {
     type Problem = RmsNormRoutineProblem;
-    type Microkernel = CubeRmsNormMicrokernel;
+    type Microkernel = CubeRowReduceMicrokernel;
     type Settings = CubeRmsNormRoutineSettings;
     type Blueprint = CubeRmsNormRoutineBlueprint;
     type Partitioning = RmsNormPartitioning;
 
-    /// Its microkernel's settings ([`CubeRmsNormMicrokernel::settings`]): it has no knob of its
+    /// Its microkernel's settings ([`CubeRowReduceMicrokernel::settings`]): it has no knob of its
     /// own.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        CubeRmsNormMicrokernel::settings(hw)
+        CubeRowReduceMicrokernel::settings(hw)
             .into_iter()
             .map(|microkernel| Self::Settings { microkernel })
             .collect()
@@ -65,9 +67,9 @@ impl Routine for CubeRmsNormRoutine {
     /// Nothing of its own: it walks cubes, and its microkernel walks their planes and makes every
     /// access.
     fn vectorize(
-        microkernel: &CubeRmsNormMicrokernel,
+        microkernel: &CubeRowReduceMicrokernel,
         _: &RmsNormPartitioning,
-        vectorization: &mut Vectorization<RmsNormOperand>,
+        vectorization: &mut Vectorization<RowReduceOperand>,
     ) {
         microkernel.vectorize(&(), vectorization);
     }
@@ -82,9 +84,9 @@ impl Routine for CubeRmsNormRoutine {
     ) {
         estimate.staging = Some(problem.cube_staging(RmsNormCubeRows {
             rows: 1,
-            run: blueprint.microkernel.run(),
+            run: blueprint.microkernel.run_element_count(),
         }));
-        let item = problem.work_item_at_width(blueprint.width);
+        let item = problem.work_item_at_width(blueprint.microkernel.program(), blueprint.width);
         blueprint
             .microkernel
             .estimate(&item, &(), grid.planes(), estimate);
@@ -107,9 +109,9 @@ impl Routine for CubeRmsNormRoutine {
             hw,
             scope_settings,
             |node| match node {
-                MicrokernelNode::RowNorm(RowNormMicrokernel::CubeRmsNorm {
-                    microkernel, ..
-                }) => Some(*microkernel),
+                MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, .. }) => {
+                    Some(*microkernel)
+                }
                 _ => None,
             },
             Self::vectorize,
@@ -117,7 +119,7 @@ impl Routine for CubeRmsNormRoutine {
     }
 }
 
-impl RmsNormRoutine<CubeRmsNormMicrokernel> for CubeRmsNormRoutine {
+impl RmsNormRoutine<CubeRowReduceMicrokernel> for CubeRmsNormRoutine {
     fn dispatch<O: DestinationLaunch, Out>(
         &self,
         tensors: &RmsNormTensors<Out>,
@@ -130,7 +132,7 @@ impl RmsNormRoutine<CubeRmsNormMicrokernel> for CubeRmsNormRoutine {
         let composed = CompositionBlueprint::single(
             Scope::Cube,
             blueprint.partitioning.to_kernel(),
-            MicrokernelNode::RowNorm(RowNormMicrokernel::CubeRmsNorm {
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow {
                 microkernel: blueprint.microkernel,
                 store: problem.store,
             }),
@@ -193,7 +195,7 @@ mod tests {
             let prepared =
                 CubeRmsNormRoutine::prepare(&hw, &problem, &CubeRmsNormRoutineSettings::DEFAULT);
             assert!(
-                matches!(prepared, Err(Decline::Unserved { why: details }) if details == CubeRmsNormMicrokernel::DECLINE),
+                matches!(prepared, Err(Decline::Unserved { why: details }) if details == CubeRowReduceMicrokernel::DECLINE),
                 "{hw:?}"
             );
         }

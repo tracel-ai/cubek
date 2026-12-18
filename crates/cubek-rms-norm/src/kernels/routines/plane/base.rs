@@ -9,13 +9,13 @@ use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
 use cubek_compose::settings::{PlaneCompositionSettings, ScopeSettings};
 use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, RowNormMicrokernel,
+    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel,
     plane_composition_kernel,
 };
-use cubek_microkernel::rms_norm::plane::{
-    PlaneRmsNormMicrokernel, PlaneRmsNormMicrokernelSettings,
+use cubek_microkernel::row_reduce::plane::{
+    PlaneRowReduceMicrokernel, PlaneRowReduceMicrokernelSettings,
 };
-use cubek_microkernel::rms_norm::{R, RmsNormOperand};
+use cubek_microkernel::row_reduce::{R, RowReduceOperand};
 use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -40,14 +40,14 @@ pub struct PlaneRmsNormRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneRmsNormRoutineSettings {
-    pub microkernel: PlaneRmsNormMicrokernelSettings,
+    pub microkernel: PlaneRowReduceMicrokernelSettings,
     /// Planes a cube holds, a row each.
     pub planes: NonZeroUsize,
 }
 
 impl PlaneRmsNormRoutineSettings {
     pub const DEFAULT: Self = Self {
-        microkernel: PlaneRmsNormMicrokernelSettings,
+        microkernel: PlaneRowReduceMicrokernelSettings,
         planes: NonZeroUsize::new(4).unwrap(),
     };
 }
@@ -62,11 +62,11 @@ impl core::fmt::Display for PlaneRmsNormRoutineSettings {
     }
 }
 
-pub type PlaneRmsNormRoutineBlueprint = RmsNormBlueprint<PlaneRmsNormMicrokernel>;
+pub type PlaneRmsNormRoutineBlueprint = RmsNormBlueprint<PlaneRowReduceMicrokernel>;
 
 impl Routine for PlaneRmsNormRoutine {
     type Problem = RmsNormRoutineProblem;
-    type Microkernel = PlaneRmsNormMicrokernel;
+    type Microkernel = PlaneRowReduceMicrokernel;
     type Settings = PlaneRmsNormRoutineSettings;
     type Blueprint = PlaneRmsNormRoutineBlueprint;
     type Partitioning = RmsNormPartitioning;
@@ -85,9 +85,9 @@ impl Routine for PlaneRmsNormRoutine {
 
     /// Nothing of its own: it walks the launch's planes, and its microkernel makes every access.
     fn vectorize(
-        microkernel: &PlaneRmsNormMicrokernel,
+        microkernel: &PlaneRowReduceMicrokernel,
         _: &RmsNormPartitioning,
-        vectorization: &mut Vectorization<RmsNormOperand>,
+        vectorization: &mut Vectorization<RowReduceOperand>,
     ) {
         microkernel.vectorize(&(), vectorization);
     }
@@ -105,7 +105,7 @@ impl Routine for PlaneRmsNormRoutine {
             rows,
             run: problem.dim,
         }));
-        let item = problem.work_item_at_width(blueprint.width);
+        let item = problem.work_item_at_width(blueprint.microkernel.program(), blueprint.width);
         blueprint
             .microkernel
             .estimate(&item, &(), grid.planes(), estimate);
@@ -129,7 +129,7 @@ impl Routine for PlaneRmsNormRoutine {
             hw,
             scope_settings,
             |node| match node {
-                MicrokernelNode::RowNorm(RowNormMicrokernel::PlaneRmsNorm(mk)) => Some(*mk),
+                MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(mk)) => Some(*mk),
                 _ => None,
             },
             Self::vectorize,
@@ -137,7 +137,7 @@ impl Routine for PlaneRmsNormRoutine {
     }
 }
 
-impl RmsNormRoutine<PlaneRmsNormMicrokernel> for PlaneRmsNormRoutine {
+impl RmsNormRoutine<PlaneRowReduceMicrokernel> for PlaneRmsNormRoutine {
     fn dispatch<O: DestinationLaunch, Out>(
         &self,
         tensors: &RmsNormTensors<Out>,
@@ -150,7 +150,7 @@ impl RmsNormRoutine<PlaneRmsNormMicrokernel> for PlaneRmsNormRoutine {
         let composed = CompositionBlueprint::single(
             Scope::Plane,
             blueprint.partitioning.to_kernel(),
-            MicrokernelNode::RowNorm(RowNormMicrokernel::PlaneRmsNorm(blueprint.microkernel)),
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(blueprint.microkernel)),
         );
         let operands = KernelOperandsLaunch::two_inputs_with_f32_scalar(
             binding.input.arg(),
@@ -207,7 +207,7 @@ mod tests {
                 ) {
                     (Ok(_), true) => {}
                     (Err(Decline::Unserved { why: details }), false) => {
-                        assert_eq!(details, PlaneRmsNormMicrokernel::DECLINE, "{settings}")
+                        assert_eq!(details, PlaneRowReduceMicrokernel::DECLINE, "{settings}")
                     }
                     (prepared, _) => panic!("{settings} on {hw:?}: {prepared:?}"),
                 }

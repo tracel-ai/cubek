@@ -11,7 +11,8 @@ mod map;
 pub mod plane;
 pub mod preparer;
 mod reduce;
-mod row_ops;
+mod row_reduce;
+mod row_store;
 pub mod unit;
 mod window_reduce;
 

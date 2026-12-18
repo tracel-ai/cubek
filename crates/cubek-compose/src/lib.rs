@@ -36,8 +36,7 @@ pub use launch::{
 pub use plan::ExecutionPlan;
 pub use planning::{
     AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MapMicrokernel,
-    MicrokernelComposition, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel, StagePlan,
-    StageProblem,
+    MicrokernelComposition, MicrokernelNode, ReduceMicrokernel, StagePlan, StageProblem,
 };
 pub use problem::Composable;
 pub use select::{CostModelCoefficients, HardwareRates};

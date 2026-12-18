@@ -10,19 +10,20 @@ use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
     TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
 };
-use cubek_microkernel::rms_norm::D;
-use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
+use cubek_microkernel::row_reduce::D;
+use cubek_microkernel::row_reduce::plane::PlaneRowReduceMicrokernel;
 use cubek_microkernel::row_store::OwnerLines;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::kernels::attention::run_plane_split_keys_merge;
 use crate::launch::kernels::attention_backward::run_plane_attention_backward;
-use crate::launch::kernels::reduce_input::serve_reduce_input;
+use crate::launch::kernels::reduce_input::{
+    optional_aux_tile, optional_f32_scalar, serve_reduce_input, window_optional_tile,
+};
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
     AttentionMicrokernel, ContractMicrokernel, MicrokernelNode, ReduceMicrokernel,
-    RowNormMicrokernel,
 };
 
 /// Runs a plane-scope [`CompositionBlueprint`] over `operands`, delivering its output through
@@ -83,8 +84,8 @@ pub fn plane_composition_kernel<
                     microkernel,
                 );
             }
-            MicrokernelNode::RowNorm(RowNormMicrokernel::PlaneRmsNorm(microkernel)) => {
-                run_plane_rms_norm::<O::Served<E>>(operands, &served, &partitioning, microkernel);
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)) => {
+                run_plane_row_reduce::<O::Served<E>>(operands, &served, &partitioning, microkernel);
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneShuffle(microkernel)) => {
                 run_plane_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
@@ -147,28 +148,26 @@ fn run_plane_shuffle<EA: Numeric, D: ServedDestination>(
 }
 
 #[cube]
-fn run_plane_rms_norm<S: ServedDestination>(
+fn run_plane_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
     partitioning: &Partitioning,
-    #[comptime] microkernel: PlaneRmsNormMicrokernel,
+    #[comptime] microkernel: PlaneRowReduceMicrokernel,
 ) {
+    let program = comptime!(microkernel.program());
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
-    let w = operands.input1_tile(partitioning);
+    let aux = optional_aux_tile(operands, partitioning, comptime!(program.has_aux_input));
     let o = served.tile();
-    let epsilon = operands.f32_scalar(0usize);
+    let scalar0 = optional_f32_scalar(operands, comptime!(program.has_scalar_input));
     let dim = comptime!(x.space().extent(D));
 
     for plane in partitioning {
         let mut row_out = OwnerLines::from_window(o.at(&plane));
-        microkernel.runtime().rms_norm::<EF>(
-            &x.at(&plane),
-            &w.at(&plane),
-            &mut row_out,
-            epsilon,
-            dim,
-        );
+        let aux_plane = window_optional_tile(&aux, &plane);
+        microkernel
+            .runtime()
+            .run::<EF>(&x.at(&plane), &aux_plane, &mut row_out, scalar0, dim);
     }
 }
 

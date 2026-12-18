@@ -31,9 +31,15 @@ pub enum MapOp {
     Mul,
     /// Elementwise division.
     Div,
+    /// Elementwise division by the extent of `dim` in the composition's space, cast to float.
+    DivExtent {
+        /// Dimension whose extent divides each element of the input operand.
+        dim: Dimension,
+    },
     /// Affine scale-and-bias transform.
     ScaleBias,
-    /// Reciprocal square root with additive epsilon read from its second input operand.
+    /// Reciprocal square root with additive epsilon (`1 / sqrt(x + eps)`), reading `x` from its
+    /// first input operand and `eps` from its second input operand.
     RsqrtEps,
     /// Sigmoid-weighted linear unit (`x * sigmoid(x)`).
     Silu,
