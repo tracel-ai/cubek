@@ -90,13 +90,11 @@ pub fn batched(
     let rows_dimension = other_dimension_of(packed.matrix, packed.lined);
     let rows = extent_of(packed.matrix, rows_dimension);
     let unread = packed.tiles.is_some()
-        || (packed.outer_scales.is_some()
-            && batches != 1
-            && !packed
-                .scheme
-                .levels()
-                .skip(1)
-                .all(|level| level.size == BlockSize::TENSOR))
+        || packed
+            .scheme
+            .levels()
+            .skip(1)
+            .any(|level| level.size != BlockSize::TENSOR)
         || packed.stack.is_some()
         || packed.window.is_some()
         || batches == 0
@@ -323,10 +321,7 @@ pub fn stored_rows(tensor: &StoredTensor) -> usize {
 
 /// Rows no scale groups are one axis alone, which a table of row runs can place a window along.
 pub fn rows_dim(tensor: &StoredTensor, rows_along: Dimension) -> PhysicalAxisMap {
-    let grouped = tensor
-        .operand()
-        .grouping(rows_along, tensor.matrix_extent(rows_along));
-    let rows = match grouped {
+    let rows = match tensor.row_grouping() {
         Some(_) => dim(tensor, rows_along),
         None => PhysicalAxisMap::of(blocked(rows_along).1),
     };

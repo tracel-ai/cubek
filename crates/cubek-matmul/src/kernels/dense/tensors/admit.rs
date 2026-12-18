@@ -572,6 +572,11 @@ fn indexed_both_packed(
     table: MatmulIndexTable,
     out: PlainTensor,
 ) -> Result<MatmulTensors, Decline> {
+    let grouped = table.index().grouped_lhs();
+    // A row group is placed along rows, which tiles do not lay alone.
+    if grouped.is_some() && lhs.operand().tile_order().is_some() {
+        return Err(MATMUL_GROUPED_ROWS_OVER_TILED_LHS);
+    }
     let k = stacked_k(&rhs, &table)?;
     let rows = lhs.matrix_extent(M);
     let elem = out.elem();
@@ -579,7 +584,7 @@ fn indexed_both_packed(
         return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
     }
     // Gathered rows are read as a pool, a row a page.
-    if table.source_rows().is_some() {
+    if grouped == Some(GroupedLhs::Gathered) {
         lhs.clone().batched(rows, TablePlacement::page_group())?;
     }
     let out = indexed_output(

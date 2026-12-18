@@ -183,7 +183,7 @@ impl MatmulIndexTable {
 
 impl MatmulIndexTable {
     /// The table of source rows each row of each group reads, where the lhs is gathered.
-    pub(crate) fn source_rows(&self) -> Option<&PlainTensor> {
+    fn source_rows(&self) -> Option<&PlainTensor> {
         self.groups()?.source_rows.as_ref()
     }
 }

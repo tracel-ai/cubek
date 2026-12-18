@@ -234,6 +234,51 @@ fn gathered_rows_of_an_lhs_laid_along_m_decline() {
     );
 }
 
+#[test]
+fn grouped_rows_over_a_packed_lhs_stored_in_tiles_decline() {
+    let scheme = nvfp4_scheme();
+    let (rows, k) = (8, 128);
+    let words = cubek_std::Hardware::from_client(&client()).load_values(U32);
+    let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+        .expect("NVFP4 lays a 128 x 8 tile")
+        .for_matrix(k, rows);
+    let lhs = StoredTensor::new(
+        zeros(&[rows, k / scheme.num_quants()], U32),
+        zeros(&[rows, k / 16 / 4], U32),
+        Some(zeros(&[1, 1], U32)),
+        scheme,
+        K,
+        Some(StoredTiles {
+            order,
+            across: M,
+            words,
+        }),
+        [(M, rows), (K, k)],
+    );
+    let table = MatmulIndexTable::Slab {
+        slabs: 4,
+        entries: zeros(&[2], U32),
+        groups: Some(RowGroups {
+            ends: zeros(&[2], U32),
+            max_rows: core::num::NonZeroUsize::new(4).expect("groups hold rows"),
+            source_rows: None,
+        }),
+    };
+    let declined = MatmulTensors::indexed(
+        &client(),
+        lhs,
+        packed_stack_of_two(),
+        table,
+        zeros(&[rows, 16], F32),
+        MatmulRowsKind::Whole,
+    )
+    .err();
+    assert_eq!(
+        declined,
+        Some(crate::kernels::MATMUL_GROUPED_ROWS_OVER_TILED_LHS)
+    );
+}
+
 fn nvfp4_rhs_in_rows() -> StoredTensor {
     let scheme = nvfp4_scheme();
     let (n, k) = (16, 64);
