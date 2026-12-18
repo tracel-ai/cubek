@@ -4,7 +4,6 @@
 //! engines refuse, which each routine checks between [`CubeStagedPlacement::new`] and
 //! [`CubeStagedPlacement::prepare`].
 
-use super::kernel::cube_staged_matmul_kernel;
 use crate::kernels::{
     CubeStagedMatmulRoutine, MATMUL_INDEX_UNREAD_BY_TMA, MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA,
     MATMUL_PACKED_WALK_PAST_K, MATMUL_TILE_LANDS_NO_TMA_BOX, MatmulBinding, MatmulBlueprint,
@@ -21,6 +20,7 @@ use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
+use cubek_compose::{KernelOperandsLaunch, cube_composition_kernel};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBoxDecline, CubeStagedFill, CubeStagedMatmulMicrokernel,
     CubeStagedMatmulMicrokernelSettings, CubeStagedMatmulResolution, CubeStagedMatmulResolved,
@@ -732,12 +732,12 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     blueprint: CubeStagedMatmulRoutineBlueprint,
     grid: Grid,
 ) {
+    let item = tensors.work_item();
     // The elements of the item its planes contract: packed inputs it decodes at the element
     // they decode into, ones it reads as stored at the element their values name.
-    let elements = blueprint
-        .microkernel
-        .contracted(&tensors.work_item())
-        .kernel_elements();
+    let elements = blueprint.microkernel.contracted(&item).kernel_elements();
+    let composed = blueprint.to_composition_blueprint(&item);
+    let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
     // SAFETY: every operand is bound through the launcher, which masks the reads and writes
     // of a tile the problem's edge cuts short, or by a descriptor, whose copies fill what lies
     // past the operand with zeros and whose stores leave what lies past it unwritten; the
@@ -745,17 +745,17 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     // of the grid it launches on: the stage fill counts `grid.launch.cube_dim`'s units, the
     // scratch windows `grid.planes()`.
     unsafe {
-        cube_staged_matmul_kernel::launch_unchecked::<D>(
+        cube_composition_kernel::launch_unchecked::<D, cubecl::tile::launch::StoredTileOperand>(
             tensors.client(),
             grid.launch.cube_count.clone(),
             grid.launch.cube_dim,
             blueprint.widths.out,
-            binding.lhs,
-            binding.rhs,
+            operands,
+            cubecl::prelude::ComptimeOptionArgs::None,
             D::arg(binding.out),
+            cubecl::prelude::ComptimeOptionArgs::None,
             binding.launcher.partitioning_arg(),
-            blueprint.shared_memory.walk,
-            blueprint.shared_memory.storage,
+            composed,
             elements,
         );
     }

@@ -8,7 +8,6 @@
 mod base;
 mod block_scaled;
 mod filler;
-mod kernel;
 mod region;
 #[cfg(test)]
 mod tests;

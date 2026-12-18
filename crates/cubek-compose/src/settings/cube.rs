@@ -2,8 +2,10 @@
 
 use core::num::NonZeroUsize;
 
-use cubecl::tile::space::CubeOrder;
+use cubecl::tile::Scratch;
+use cubecl::tile::space::{ComputeScope, CubeOrder};
 use cubecl::tile::stage::Pipelining;
+use cubek_microkernel::matmul::cube::CubeStagedStore;
 use cubek_std::microkernel::StageLayout;
 
 /// Cube-scope RMS-normalization variant selected by [`CubeCompositionSettings`].
@@ -29,8 +31,23 @@ pub struct CubeCompositionSettings {
     pub planes_per_cube_count: u32,
     /// Loop unroll factor along the reduction dimension.
     pub reduction_unroll_count: u8,
+    /// Planes set aside exclusively to fill shared-memory stages.
+    pub filling_planes_count: u32,
+    /// Planes cooperating along the reduction dimension within one output tile.
+    pub planes_along_k_count: u32,
+    /// Scratch window used when fragments bounce through shared memory on drain.
+    pub scratch: Scratch,
+    /// Execution scope holding each plane-level matrix tile.
+    pub holder: ComputeScope,
+    /// Mechanism storing each cube's finished output box.
+    pub store: CubeStagedStore,
     /// Dispatch order of cubes across the output grid.
     pub cube_order: CubeOrder,
+    /// When `true`, lowers a whole-row contraction to
+    /// [`CubeShuffleMatmulMicrokernel`](cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernel)
+    /// instead of
+    /// [`CubeStagedMatmulMicrokernel`](cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel).
+    pub use_shuffle: bool,
     /// Variant used when preparing a cube-scope RMS-normalization stage.
     pub row_norm: CubeRowNormMode,
     /// Target units per group for unit-group row microkernels; uses the microkernel default when
@@ -46,13 +63,20 @@ pub struct CubeCompositionSettings {
 }
 
 impl CubeCompositionSettings {
-    /// Baseline cube-scope configuration with eight compute planes and single-stage swizzled tiles.
+    /// Baseline cube-scope configuration with eight compute planes, single-stage swizzled tiles,
+    /// and direct fragment stores.
     pub const DEFAULT: Self = Self {
         stage_layout: StageLayout::SwizzledBlocks,
         pipelining: Pipelining::SINGLE,
         planes_per_cube_count: 8,
         reduction_unroll_count: 1,
+        filling_planes_count: 0,
+        planes_along_k_count: 1,
+        scratch: Scratch::OneTile,
+        holder: ComputeScope::Plane,
+        store: CubeStagedStore::Fragments,
         cube_order: CubeOrder::RowMajor,
+        use_shuffle: false,
         row_norm: CubeRowNormMode::Auto,
         units_per_group_count: None,
         lines_per_unit_count: None,
