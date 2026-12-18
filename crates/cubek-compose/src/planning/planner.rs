@@ -35,7 +35,7 @@ impl CompositionPlanner {
         bindings: &[OperandBindingSpec],
     ) -> Result<Vec<StagePlan>, Decline> {
         CompositionValidator::new().validate(&composition)?;
-        let rewritten = CompositionRewriter::new().rewrite(composition);
+        let rewritten = CompositionRewriter::new().rewrite(composition, bindings);
         Ok(CompositionFuser::new().fuse(rewritten, bindings))
     }
 }

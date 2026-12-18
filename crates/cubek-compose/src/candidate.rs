@@ -200,15 +200,15 @@ fn compare_predicted_ns(left: Option<f64>, right: Option<f64>) -> core::cmp::Ord
 mod tests {
     use super::Candidate;
     use crate::plan::ExecutionPlan;
-    use crate::problem::{ElementaryProblem, ProblemComposition, ProblemNode};
+    use crate::planning::{ProblemCompositionParts, ProblemNode};
+    use crate::problem::{ElementaryProblem, ProblemComposition};
     use crate::select::CostModelCoefficients;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
     use cubecl::tile::{Dimension, Monoid, Space};
     use cubek_std::algebra::Algebra;
     use cubek_std::devices;
     use cubek_std::layout::ColumnRoles;
-    use cubek_std::operand::{NodeId, OperandSpec, ProjectionKind, TensorId};
+    use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 
     const F32: ElemType = ElemType::Float(FloatKind::F32);
     const R: Dimension = Dimension(0);
@@ -226,15 +226,12 @@ mod tests {
     fn reduction_stage(hw: &cubek_std::Hardware) -> crate::planning::StagePlan {
         let operand = |id, dims: &[Dimension]| OperandSpec {
             id: TensorId::new(id),
-            scheme: QuantScheme::new(QuantValue::F32, QuantStore::Native),
-            storage_elem: F32,
             dims: dims.to_vec(),
-            codebook: None,
             projection: ProjectionKind::Direct,
             roles: ColumnRoles::Single,
             is_scalar: false,
         };
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(R, 64), (K, 1024)]),
             operands: vec![operand(0, &[R, K]), operand(1, &[R])],
             nodes: vec![ProblemNode {
@@ -251,8 +248,12 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(1)],
             dynamic_dims: vec![R, K],
-        };
-        ExecutionPlan::plan(hw, comp, &[])
+        });
+        let bindings = [
+            OperandBindingSpec::plain(TensorId::new(0), F32),
+            OperandBindingSpec::plain(TensorId::new(1), F32),
+        ];
+        ExecutionPlan::plan(hw, comp, &bindings)
             .expect("valid stage")
             .stages()[0]
             .clone()

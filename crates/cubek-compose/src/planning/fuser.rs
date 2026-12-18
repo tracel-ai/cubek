@@ -1,17 +1,18 @@
 //! Structural fusion pass ([`CompositionFuser`]) partitioning a validated [`ProblemComposition`]
 //! into one or more [`StagePlan`]s strictly from DAG structure.
 
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Space;
 use cubek_std::algebra::Algebra;
 use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 use cubek_std::routine::ScratchSpec;
 
-use crate::problem::{DomainTransformKind, ElementaryProblem, ProblemComposition, ProblemNode};
+use crate::problem::{DomainTransformKind, ElementaryProblem, ProblemComposition};
 
 use super::id_map::IdMap;
 use super::id_set::IdSet;
 use super::topological::TopologicalOrderer;
-use super::{StagePlan, StageProblem};
+use super::{ProblemNode, StagePlan, StageProblem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StageShape {
@@ -42,29 +43,30 @@ impl CompositionFuser {
         composition: ProblemComposition,
         bindings: &[OperandBindingSpec],
     ) -> Vec<StagePlan> {
-        if composition.nodes.len() == 1 {
+        let parts = composition.into_parts();
+        if parts.nodes.len() == 1 {
             let group = StageGroup {
-                shape: classify_node(&composition.nodes[0].problem),
-                nodes: composition.nodes,
+                shape: classify_node(&parts.nodes[0].problem),
+                nodes: parts.nodes,
                 has_streaming_bridge: false,
             };
-            let external_set = id_set_from_tensors(&composition.outputs);
+            let external_set = id_set_from_tensors(&parts.outputs);
             return vec![build_one_stage(
-                composition.space,
+                parts.space,
                 group,
                 0,
                 &external_set,
                 &[],
-                &composition.operands,
+                &parts.operands,
                 bindings,
             )];
         }
-        let ordered = topological_nodes(composition.nodes);
+        let ordered = topological_nodes(parts.nodes);
         let groups = group_by_structure(ordered);
         build_stage_plans(
-            composition.space,
-            &composition.operands,
-            &composition.outputs,
+            parts.space,
+            &parts.operands,
+            &parts.outputs,
             groups,
             bindings,
         )
@@ -247,20 +249,21 @@ fn build_one_stage(
     let reads_after = later_reads.get(stage_index + 1);
     let outputs = collect_stage_outputs(&group.nodes, external_outputs, reads_after);
     let scratch = if reads_after.is_some() {
-        collect_inter_stage_scratch(&space, &outputs, external_outputs, operands)
+        collect_inter_stage_scratch(
+            &space,
+            &inputs,
+            &outputs,
+            external_outputs,
+            operands,
+            bindings,
+        )
     } else {
         Vec::new()
     };
     let stage_operands = collect_stage_operands(&group.nodes, &inputs, &outputs, operands);
-    let stage_bindings = collect_stage_bindings(&inputs, &outputs, bindings);
+    let stage_bindings = collect_stage_bindings(&stage_operands, bindings);
     StagePlan {
-        problem: StageProblem {
-            space,
-            operands: stage_operands,
-            nodes: group.nodes,
-            inputs,
-            outputs,
-        },
+        problem: StageProblem::new(space, stage_operands, group.nodes, inputs, outputs),
         scratch,
         bindings: stage_bindings,
         sink_contract: None,
@@ -286,6 +289,11 @@ fn collect_stage_operands(
                 queue.push(id);
             }
         }
+        if let Some(aux) = problem_auxiliary_id(&node.problem)
+            && seen.insert(aux.index())
+        {
+            queue.push(aux);
+        }
     }
     let mut collected = Vec::with_capacity(queue.len());
     let mut index = 0usize;
@@ -303,6 +311,26 @@ fn collect_stage_operands(
         collected.push(spec.clone());
     }
     collected
+}
+
+fn problem_auxiliary_id(problem: &ElementaryProblem) -> Option<TensorId> {
+    match problem {
+        ElementaryProblem::Reduce {
+            runtime_k_input: Some(id),
+            ..
+        }
+        | ElementaryProblem::Scatter {
+            index_input: id, ..
+        } => Some(*id),
+        ElementaryProblem::Map(crate::problem::MapOp::Rotary {
+            device_pos_input: Some(id),
+        })
+        | ElementaryProblem::Map(crate::problem::MapOp::AttentionMask {
+            window_input: Some(id),
+            ..
+        }) => Some(*id),
+        _ => None,
+    }
 }
 
 fn projection_auxiliary_id(projection: &ProjectionKind) -> Option<TensorId> {
@@ -356,10 +384,16 @@ fn collect_stage_outputs(
 
 fn collect_inter_stage_scratch(
     space: &Space,
+    inputs: &[TensorId],
     outputs: &[TensorId],
     external_outputs: &IdSet,
     operands: &[OperandSpec],
+    bindings: &[OperandBindingSpec],
 ) -> Vec<ScratchSpec> {
+    let fallback_elem = inputs
+        .iter()
+        .find_map(|&id| find_spec(bindings, id, |spec| spec.id).map(|spec| spec.storage_elem))
+        .unwrap_or(ElemType::Float(FloatKind::F32));
     let mut scratch = Vec::new();
     for &output in outputs {
         if external_outputs.contains(output.index()) {
@@ -369,10 +403,12 @@ fn collect_inter_stage_scratch(
             continue;
         };
         if let Some(element_count) = static_element_count(space, &spec.dims) {
+            let elem = find_spec(bindings, output, |spec| spec.id)
+                .map_or(fallback_elem, |spec| spec.storage_elem);
             scratch.push(ScratchSpec {
-                elem: spec.storage_elem,
+                elem,
                 element_count,
-                alignment_bytes: spec.storage_elem.size().max(1),
+                alignment_bytes: elem.size().max(1),
                 zero_initialized: false,
                 is_arrival_counter: false,
             });
@@ -396,15 +432,14 @@ fn static_element_count(
 }
 
 fn collect_stage_bindings(
-    inputs: &[TensorId],
-    outputs: &[TensorId],
+    stage_operands: &[OperandSpec],
     bindings: &[OperandBindingSpec],
 ) -> Vec<OperandBindingSpec> {
     let mut seen = IdSet::new();
-    let mut stage_bindings = Vec::with_capacity(bindings.len().min(inputs.len() + outputs.len()));
-    for &id in inputs.iter().chain(outputs.iter()) {
-        if seen.insert(id.index())
-            && let Some(spec) = find_spec(bindings, id, |spec| spec.id)
+    let mut stage_bindings = Vec::with_capacity(bindings.len().min(stage_operands.len()));
+    for operand in stage_operands {
+        if seen.insert(operand.id.index())
+            && let Some(spec) = find_spec(bindings, operand.id, |spec| spec.id)
         {
             stage_bindings.push(spec.clone());
         }
@@ -416,11 +451,11 @@ fn collect_stage_bindings(
 mod tests {
     use super::*;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
     use cubecl::tile::{Dimension, Monoid, Semiring, Space};
     use cubek_std::layout::ColumnRoles;
     use cubek_std::operand::ProjectionKind;
 
+    use crate::planning::ProblemCompositionParts;
     use crate::problem::MapOp;
 
     const M: Dimension = Dimension(0);
@@ -430,10 +465,7 @@ mod tests {
     fn f32_operand(id: u16, dims: &[Dimension]) -> OperandSpec {
         OperandSpec {
             id: TensorId::new(id),
-            scheme: QuantScheme::new(QuantValue::F32, QuantStore::Native),
-            storage_elem: ElemType::Float(FloatKind::F32),
             dims: dims.to_vec(),
-            codebook: None,
             projection: ProjectionKind::Direct,
             roles: ColumnRoles::Single,
             is_scalar: false,
@@ -442,7 +474,7 @@ mod tests {
 
     #[test]
     fn fuses_map_reduce_map_into_single_reduction_stage() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4), (K, 8)]),
             operands: vec![
                 f32_operand(0, &[M, K]),
@@ -480,7 +512,7 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(3)],
             dynamic_dims: vec![],
-        };
+        });
         let stages = CompositionFuser::new().fuse(comp, &[]);
         assert_eq!(stages.len(), 1);
         assert!(stages[0].problem.has_reduction());
@@ -490,7 +522,7 @@ mod tests {
     #[test]
     fn splits_two_contractions_into_two_stages() {
         let f32_elem = ElemType::Float(FloatKind::F32);
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4), (N, 4), (K, 4)]),
             operands: vec![
                 f32_operand(0, &[M, K]),
@@ -526,7 +558,7 @@ mod tests {
             inputs: vec![TensorId::new(0), TensorId::new(1), TensorId::new(3)],
             outputs: vec![TensorId::new(4)],
             dynamic_dims: vec![],
-        };
+        });
         let stages = CompositionFuser::new().fuse(comp, &[]);
         assert_eq!(stages.len(), 2);
         assert!(stages[0].problem.has_contraction());
@@ -536,7 +568,7 @@ mod tests {
     #[test]
     fn splits_reduce_contract_reduce_into_three_stages() {
         let f32_elem = ElemType::Float(FloatKind::F32);
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4), (N, 4), (K, 4)]),
             operands: vec![
                 f32_operand(0, &[M, K]),
@@ -583,7 +615,7 @@ mod tests {
             inputs: vec![TensorId::new(0), TensorId::new(2)],
             outputs: vec![TensorId::new(4)],
             dynamic_dims: vec![],
-        };
+        });
         let stages = CompositionFuser::new().fuse(comp, &[]);
         assert_eq!(stages.len(), 3);
         assert!(stages[0].problem.has_reduction());
@@ -594,7 +626,7 @@ mod tests {
     #[test]
     fn fuses_dual_contraction_with_streaming_bridge() {
         let f32_elem = ElemType::Float(FloatKind::F32);
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4), (N, 4), (K, 4)]),
             operands: vec![
                 f32_operand(0, &[M, K]),
@@ -642,7 +674,7 @@ mod tests {
             inputs: vec![TensorId::new(0), TensorId::new(1), TensorId::new(4)],
             outputs: vec![TensorId::new(5)],
             dynamic_dims: vec![],
-        };
+        });
         let stages = CompositionFuser::new().fuse(comp, &[]);
         assert_eq!(stages.len(), 1);
         assert!(stages[0].problem.has_dual_contraction());
@@ -650,7 +682,7 @@ mod tests {
 
     #[test]
     fn single_node_fast_path_filters_unused_operands_and_deduplicates_inputs() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4)]),
             operands: vec![
                 f32_operand(70, &[M]),
@@ -667,12 +699,13 @@ mod tests {
             inputs: vec![TensorId::new(70)],
             outputs: vec![TensorId::new(80)],
             dynamic_dims: vec![],
-        };
+        });
         let stages = CompositionFuser::new().fuse(comp, &[]);
         assert_eq!(stages.len(), 1);
-        assert_eq!(stages[0].problem.inputs, vec![TensorId::new(70)]);
-        assert_eq!(stages[0].problem.outputs, vec![TensorId::new(80)]);
-        let operand_ids: Vec<TensorId> = stages[0].problem.operands.iter().map(|o| o.id).collect();
+        assert_eq!(stages[0].problem.inputs(), &[TensorId::new(70)]);
+        assert_eq!(stages[0].problem.outputs(), &[TensorId::new(80)]);
+        let operand_ids: Vec<TensorId> =
+            stages[0].problem.operands().iter().map(|o| o.id).collect();
         assert_eq!(operand_ids, vec![TensorId::new(70), TensorId::new(80)]);
         assert!(stages[0].scratch.is_empty());
     }
@@ -680,7 +713,7 @@ mod tests {
     #[test]
     fn preserves_kahn_order_for_out_of_order_and_large_graphs() {
         // Out-of-order: [0, 1(dep 0), 2] -> Kahn order [0, 2, 1].
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4)]),
             operands: vec![
                 f32_operand(0, &[M]),
@@ -714,9 +747,9 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(2), TensorId::new(3)],
             dynamic_dims: vec![],
-        };
+        });
         let stages = CompositionFuser::new().fuse(comp, &[]);
-        let ids: Vec<NodeId> = stages[0].problem.nodes.iter().map(|n| n.id).collect();
+        let ids: Vec<NodeId> = stages[0].problem.nodes().iter().map(|n| n.id).collect();
         assert_eq!(ids, vec![NodeId::new(10), NodeId::new(30), NodeId::new(20)]);
 
         // Reverse chain of 40 nodes (> 32 inline limit) exercises heap path.
@@ -732,18 +765,18 @@ mod tests {
                 subspace_dims: vec![M],
             })
             .collect();
-        let large = ProblemComposition {
+        let large = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4)]),
             operands,
             nodes,
             inputs: vec![TensorId::new(50)],
             outputs: vec![TensorId::new(count + 50)],
             dynamic_dims: vec![],
-        };
+        });
         let stages = CompositionFuser::new().fuse(large, &[]);
         let ids: Vec<u16> = stages[0]
             .problem
-            .nodes
+            .nodes()
             .iter()
             .map(|n| n.id.index() as u16)
             .collect();

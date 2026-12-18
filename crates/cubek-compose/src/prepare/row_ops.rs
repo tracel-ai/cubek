@@ -87,7 +87,7 @@ impl RmsNormSpecs {
         }
         let has_mul = stage
             .problem
-            .nodes
+            .nodes()
             .iter()
             .any(|node| matches!(node.problem, ElementaryProblem::Map(MapOp::Mul)));
         if !has_mul {
@@ -96,7 +96,7 @@ impl RmsNormSpecs {
             });
         }
 
-        let [out_id] = stage.problem.outputs.as_slice() else {
+        let [out_id] = stage.problem.outputs() else {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_ROW_REDUCTION,
             });
@@ -110,7 +110,7 @@ impl RmsNormSpecs {
 
         let mut input: Option<&OperandSpec> = None;
         let mut weight: Option<&OperandSpec> = None;
-        for &id in &stage.problem.inputs {
+        for &id in stage.problem.inputs() {
             if id == eps_id {
                 continue;
             }
@@ -135,29 +135,38 @@ impl RmsNormSpecs {
                 why: UNSUPPORTED_ROW_REDUCTION,
             });
         };
-        if !matches!(input.storage_elem, ElemType::Float(_)) {
+        let input_binding = extractor.binding(input.id).ok_or(Decline::Unserved {
+            why: UNSUPPORTED_ROW_REDUCTION,
+        })?;
+        let weight_binding = extractor.binding(weight.id).ok_or(Decline::Unserved {
+            why: UNSUPPORTED_ROW_REDUCTION,
+        })?;
+        let out_binding = extractor.binding(out.id).ok_or(Decline::Unserved {
+            why: UNSUPPORTED_ROW_REDUCTION,
+        })?;
+        if !matches!(input_binding.storage_elem, ElemType::Float(_)) {
             return Err(Decline::Unserved {
                 why: NON_FLOAT_ELEMENT,
             });
         }
-        if weight.storage_elem != input.storage_elem {
+        if weight_binding.storage_elem != input_binding.storage_elem {
             return Err(Decline::Unserved {
                 why: WEIGHT_ELEMENT_MISMATCH,
             });
         }
 
-        let space = &stage.problem.space;
+        let space = stage.problem.space();
         let dim_count = space.extent(reduce_dim);
         let (batch_count, row_count) =
             split_batch_and_rows(space, &input.dims[..input.dims.len() - 1]);
-        let store = row_store_of_scheme(&out.scheme, dim_count)?;
+        let store = row_store_of_scheme(&out_binding.scheme, dim_count)?;
 
         Ok(Self {
             batch_count,
             row_count,
             dim_count,
-            element: input.storage_elem,
-            out_elem_size_bytes: out.storage_elem.size().max(1),
+            element: input_binding.storage_elem,
+            out_elem_size_bytes: out_binding.storage_elem.size().max(1),
             store,
         })
     }
@@ -255,7 +264,7 @@ impl SwigluSpecs {
         };
         let input = extractor.operand(*input_id, UNSUPPORTED_ROW_REDUCTION)?;
         let out = extractor.operand(*out_id, UNSUPPORTED_ROW_REDUCTION)?;
-        let space = &stage.problem.space;
+        let space = stage.problem.space();
         if space.extent(role_dim) != 2
             || !input.dims.contains(&role_dim)
             || out.dims.contains(&role_dim)
@@ -264,7 +273,13 @@ impl SwigluSpecs {
                 why: INVALID_GATED_ROLE_DIM,
             });
         }
-        if !matches!(input.storage_elem, ElemType::Float(_)) {
+        let input_binding = extractor.binding(input.id).ok_or(Decline::Unserved {
+            why: UNSUPPORTED_ROW_REDUCTION,
+        })?;
+        let out_binding = extractor.binding(out.id).ok_or(Decline::Unserved {
+            why: UNSUPPORTED_ROW_REDUCTION,
+        })?;
+        if !matches!(input_binding.storage_elem, ElemType::Float(_)) {
             return Err(Decline::Unserved {
                 why: NON_FLOAT_ELEMENT,
             });
@@ -276,13 +291,13 @@ impl SwigluSpecs {
         let row_count = out.dims[..out.dims.len() - 1]
             .iter()
             .fold(1usize, |acc, &d| acc.saturating_mul(space.extent(d)));
-        let store = row_store_of_scheme(&out.scheme, dim_count)?;
+        let store = row_store_of_scheme(&out_binding.scheme, dim_count)?;
 
         Ok(Self {
             row_count,
             dim_count,
-            element: input.storage_elem,
-            out_elem_size_bytes: out.storage_elem.size().max(1),
+            element: input_binding.storage_elem,
+            out_elem_size_bytes: out_binding.storage_elem.size().max(1),
             store,
         })
     }
@@ -485,7 +500,7 @@ fn single_stage_cube_staging(
 
 fn find_single_add_reduce_dim(stage: &StagePlan) -> Result<Dimension, Decline> {
     let mut found = None;
-    for node in &stage.problem.nodes {
+    for node in stage.problem.nodes() {
         if let ElementaryProblem::Reduce {
             algebra: Algebra::Monoid(Monoid::Sum),
             dims,
@@ -510,8 +525,10 @@ fn find_single_add_reduce_dim(stage: &StagePlan) -> Result<Dimension, Decline> {
 }
 
 fn find_rsqrt_eps_input(stage: &StagePlan) -> Result<TensorId, Decline> {
-    for node in &stage.problem.nodes {
-        if let ElementaryProblem::Map(MapOp::RsqrtEps { eps_input }) = node.problem {
+    for node in stage.problem.nodes() {
+        if node.problem == ElementaryProblem::Map(MapOp::RsqrtEps)
+            && let Some(&eps_input) = node.inputs.get(1)
+        {
             return Ok(eps_input);
         }
     }
@@ -561,91 +578,54 @@ mod tests {
     use cubek_std::devices;
     use cubek_std::layout::ColumnRoles;
     use cubek_std::matmul_dimensions::{K, M, N, S};
-    use cubek_std::operand::{NodeId, OperandSpec, ProjectionKind, TensorId};
+    use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
     use cubek_std::sink::SinkContract;
 
     use crate::plan::ExecutionPlan;
-    use crate::planning::{MapMicrokernel, MicrokernelNode, RowNormMicrokernel};
+    use crate::planning::{
+        MapMicrokernel, MicrokernelNode, ProblemCompositionParts, ProblemNode, RowNormMicrokernel,
+    };
     use crate::prepare::cube::CubeLaunchPreparer;
     use crate::prepare::plane::PlaneLaunchPreparer;
     use crate::prepare::preparer::LaunchPreparer;
-    use crate::problem::{ElementaryProblem, MapOp, ProblemComposition, ProblemNode};
+    use crate::problem::{ElementaryProblem, MapOp, ProblemComposition};
     use crate::settings::{CubeCompositionSettings, PlaneCompositionSettings, ScopeSettings};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-    fn operand(id: u16, dims: &[Dimension], elem: ElemType, scheme: QuantScheme) -> OperandSpec {
+    fn operand(id: u16, dims: &[Dimension]) -> OperandSpec {
         OperandSpec {
             id: TensorId::new(id),
-            scheme,
-            storage_elem: elem,
             dims: dims.to_vec(),
-            codebook: None,
             projection: ProjectionKind::Direct,
             roles: ColumnRoles::Single,
             is_scalar: false,
         }
     }
 
-    fn f16_operand(id: u16, dims: &[Dimension]) -> OperandSpec {
-        operand(
-            id,
-            dims,
-            F16,
-            QuantScheme::new(QuantValue::F16, QuantStore::Native),
-        )
-    }
-
-    fn scalar_f32(id: u16) -> OperandSpec {
+    fn scalar(id: u16) -> OperandSpec {
         OperandSpec {
             id: TensorId::new(id),
-            scheme: QuantScheme::new(QuantValue::F32, QuantStore::Native),
-            storage_elem: F32,
             dims: Vec::new(),
-            codebook: None,
             projection: ProjectionKind::Direct,
             roles: ColumnRoles::Single,
             is_scalar: true,
         }
     }
 
-    fn rms_norm_composition(
-        rows: usize,
-        dim: usize,
-        out_scheme: QuantScheme,
-    ) -> ProblemComposition {
-        let out_elem = if out_scheme.store == QuantStore::Native {
-            F16
-        } else {
-            ElemType::UInt(cubecl::ir::UIntKind::U32)
-        };
-        ProblemComposition {
+    fn rms_norm_composition(rows: usize, dim: usize) -> ProblemComposition {
+        ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, rows), (K, dim)]),
             operands: vec![
-                f16_operand(0, &[M, K]),
-                f16_operand(1, &[K]),
-                scalar_f32(2),
-                operand(
-                    3,
-                    &[M, K],
-                    F32,
-                    QuantScheme::new(QuantValue::F32, QuantStore::Native),
-                ),
-                operand(
-                    4,
-                    &[M],
-                    F32,
-                    QuantScheme::new(QuantValue::F32, QuantStore::Native),
-                ),
-                operand(
-                    5,
-                    &[M],
-                    F32,
-                    QuantScheme::new(QuantValue::F32, QuantStore::Native),
-                ),
-                f16_operand(6, &[M, K]),
-                operand(7, &[M, K], out_elem, out_scheme),
+                operand(0, &[M, K]),
+                operand(1, &[K]),
+                scalar(2),
+                operand(3, &[M, K]),
+                operand(4, &[M]),
+                operand(5, &[M]),
+                operand(6, &[M, K]),
+                operand(7, &[M, K]),
             ],
             nodes: vec![
                 ProblemNode {
@@ -668,9 +648,7 @@ mod tests {
                 },
                 ProblemNode {
                     id: NodeId::new(2),
-                    problem: ElementaryProblem::Map(MapOp::RsqrtEps {
-                        eps_input: TensorId::new(2),
-                    }),
+                    problem: ElementaryProblem::Map(MapOp::RsqrtEps),
                     inputs: vec![TensorId::new(4), TensorId::new(2)],
                     outputs: vec![TensorId::new(5)],
                     subspace_dims: vec![M],
@@ -693,21 +671,26 @@ mod tests {
             inputs: vec![TensorId::new(0), TensorId::new(1), TensorId::new(2)],
             outputs: vec![TensorId::new(7)],
             dynamic_dims: vec![M],
-        }
+        })
     }
 
-    fn swiglu_composition(rows: usize, dim: usize, out_scheme: QuantScheme) -> ProblemComposition {
+    fn rms_norm_bindings(out_scheme: QuantScheme) -> [OperandBindingSpec; 3] {
         let out_elem = if out_scheme.store == QuantStore::Native {
             F16
         } else {
             ElemType::UInt(cubecl::ir::UIntKind::U32)
         };
-        ProblemComposition {
+        [
+            OperandBindingSpec::plain(TensorId::new(0), F16),
+            OperandBindingSpec::plain(TensorId::new(1), F16),
+            OperandBindingSpec::stored(TensorId::new(7), out_elem, out_scheme),
+        ]
+    }
+
+    fn swiglu_composition(rows: usize, dim: usize) -> ProblemComposition {
+        ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, rows), (S, 2), (K, dim)]),
-            operands: vec![
-                f16_operand(0, &[M, S, K]),
-                operand(1, &[M, K], out_elem, out_scheme),
-            ],
+            operands: vec![operand(0, &[M, S, K]), operand(1, &[M, K])],
             nodes: vec![ProblemNode {
                 id: NodeId::new(0),
                 problem: ElementaryProblem::Map(MapOp::GatedSilu { role_dim: S }),
@@ -718,20 +701,33 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(1)],
             dynamic_dims: vec![M],
-        }
+        })
+    }
+
+    fn swiglu_bindings(out_scheme: QuantScheme) -> [OperandBindingSpec; 2] {
+        let out_elem = if out_scheme.store == QuantStore::Native {
+            F16
+        } else {
+            ElemType::UInt(cubecl::ir::UIntKind::U32)
+        };
+        [
+            OperandBindingSpec::plain(TensorId::new(0), F16),
+            OperandBindingSpec::stored(TensorId::new(1), out_elem, out_scheme),
+        ]
     }
 
     #[test]
     fn rms_norm_compiles_to_row_reduction_and_prepares_across_scopes() {
         let plain = QuantScheme::new(QuantValue::F16, QuantStore::Native);
+        let bindings = rms_norm_bindings(plain);
         let h100 = devices::h100();
-        let plan_a = ExecutionPlan::plan(&h100, rms_norm_composition(4, 256, plain), &[])
+        let plan_a = ExecutionPlan::plan(&h100, rms_norm_composition(4, 256), &bindings)
             .expect("rms norm compiles");
         assert_eq!(plan_a.stages().len(), 1);
         let stage_a = &plan_a.stages()[0];
         assert!(stage_a.problem.has_reduction());
 
-        let plan_b = ExecutionPlan::plan(&h100, rms_norm_composition(32, 256, plain), &[])
+        let plan_b = ExecutionPlan::plan(&h100, rms_norm_composition(32, 256), &bindings)
             .expect("rms norm compiles");
         let stage_b = &plan_b.stages()[0];
 
@@ -783,7 +779,7 @@ mod tests {
         );
 
         let no_sub = devices::wgpu_no_subgroups();
-        let stage_no_sub = ExecutionPlan::plan(&no_sub, rms_norm_composition(4, 256, plain), &[])
+        let stage_no_sub = ExecutionPlan::plan(&no_sub, rms_norm_composition(4, 256), &bindings)
             .expect("compiles")
             .stages()[0]
             .clone();
@@ -816,7 +812,7 @@ mod tests {
     fn swiglu_compiles_to_pointwise_and_prepares_on_cube() {
         let plain = QuantScheme::new(QuantValue::F16, QuantStore::Native);
         let h100 = devices::h100();
-        let plan = ExecutionPlan::plan(&h100, swiglu_composition(8, 512, plain), &[])
+        let plan = ExecutionPlan::plan(&h100, swiglu_composition(8, 512), &swiglu_bindings(plain))
             .expect("swiglu compiles");
         assert_eq!(plan.stages().len(), 1);
         let stage = &plan.stages()[0];
@@ -844,9 +840,13 @@ mod tests {
 
         let no_sub = devices::wgpu_no_subgroups();
         let scaled = QuantScheme::fp8_per_row();
-        let stage_scaled = ExecutionPlan::plan(&no_sub, swiglu_composition(8, 512, scaled), &[])
-            .expect("compiles")
-            .stages()[0]
+        let stage_scaled = ExecutionPlan::plan(
+            &no_sub,
+            swiglu_composition(8, 512),
+            &swiglu_bindings(scaled),
+        )
+        .expect("compiles")
+        .stages()[0]
             .clone();
         let err = cube_prep
             .prepare(&no_sub, &stage_scaled, &cube_settings, None)
@@ -859,10 +859,10 @@ mod tests {
         let h100 = devices::h100();
         let build = |with_amax: bool| {
             let mut operands = vec![
-                f16_operand(0, &[M, K]),
-                f16_operand(1, &[K, S, N]),
-                f16_operand(2, &[M, S, N]),
-                f16_operand(3, &[M, N]),
+                operand(0, &[M, K]),
+                operand(1, &[K, S, N]),
+                operand(2, &[M, S, N]),
+                operand(3, &[M, N]),
             ];
             let mut nodes = vec![
                 ProblemNode {
@@ -886,7 +886,7 @@ mod tests {
             ];
             let mut outputs = vec![TensorId::new(3)];
             if with_amax {
-                operands.push(scalar_f32(4));
+                operands.push(scalar(4));
                 nodes.push(ProblemNode {
                     id: NodeId::new(2),
                     problem: ElementaryProblem::Reduce {
@@ -900,14 +900,14 @@ mod tests {
                 });
                 outputs.push(TensorId::new(4));
             }
-            ProblemComposition {
+            ProblemComposition::from_parts(ProblemCompositionParts {
                 space: Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]),
                 operands,
                 nodes,
                 inputs: vec![TensorId::new(0), TensorId::new(1)],
                 outputs,
                 dynamic_dims: vec![M],
-            }
+            })
         };
 
         let plain = ExecutionPlan::plan(&h100, build(false), &[]).expect("gated swiglu compiles");
