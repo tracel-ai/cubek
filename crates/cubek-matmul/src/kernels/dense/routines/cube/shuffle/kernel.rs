@@ -38,7 +38,7 @@ pub fn cube_shuffle_matmul_kernel<EA: Numeric, E: Numeric, VO: Size, O: Destinat
         partitioning.walk()
     };
     for cube in cubes {
-        microkernel.runtime().matmul::<EA, O::Served<E>>(
+        microkernel.runtime().matmul::<E, EA, O::Served<E>>(
             &cube,
             &dest,
             &a.at(&cube),

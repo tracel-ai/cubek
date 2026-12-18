@@ -521,6 +521,44 @@ impl CubeShuffleMatmulMicrokernel {
             .shared_memory(self.planes_along_k.get(), cells, item.sum)
     }
 
+    /// Bytes of shared memory one cube holds over a box of `cells` when its reduced output is
+    /// handed on at `out_elem` in lines `out_width` wide: identical to
+    /// [`shared_memory`](Self::shared_memory) for atomic meets or scalar widths, and adding the
+    /// aligned staging box (plus a packed copy when the device cannot re-view the box directly at
+    /// `out_width`) when planes meet in slots and hand on vectorized lines.
+    pub fn shared_memory_for_output(
+        &self,
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        cells: usize,
+        out_elem: ElemType,
+        out_width: usize,
+    ) -> usize {
+        let base = self.shared_memory(item, cells);
+        if self.meet != CubeMeet::InSlots || out_width <= 1 {
+            return base;
+        }
+        let elem_bytes = out_elem.size();
+        let staged = cells * elem_bytes + CopyEngine::TMA_STAGE_ALIGNMENT;
+        let box_columns = self.box_columns();
+        let can_reinterpret = hw.properties.features.memory_reinterpret
+            && (hw.properties.features.alignment || hw.properties.features.unaligned_io);
+        let widened_width = if can_reinterpret {
+            hw.properties
+                .io_optimized_vector_sizes(elem_bytes)
+                .find(|&width| width > 1 && box_columns.is_multiple_of(width))
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        let packed = if widened_width == out_width {
+            0
+        } else {
+            cells * elem_bytes
+        };
+        base + staged + packed
+    }
+
     /// Bytes of shared memory one cube holds over a box of `cells` per role across `roles` column
     /// roles: identical to [`shared_memory`](Self::shared_memory) for a single role, and adding
     /// the whole-box output staging buffer (`roles * cells` output elements plus
@@ -548,6 +586,36 @@ impl CubeShuffleMatmulMicrokernel {
     /// shared-memory box.
     pub fn statement_for_roles(&self, roles: usize) -> MatmulStatement {
         self.plane.statement(self.planes_along_k.get(), roles)
+    }
+
+    /// Its tiling and operand statement for cross-cube K-sharing (`Walk::portion` / `LastArrival`):
+    /// tensor-core fragment planes laid side by side along each cube K-step under a `Coverage::Walk`
+    /// over `KB`, leaving `m` open so the enclosing shared cube level cuts both `[m, n]`. `None`
+    /// for software planes or float rhs.
+    pub fn statement_for_shared_k(&self) -> Option<MatmulStatement> {
+        let CubeShufflePlaneDispatch::Fragment(plane) = &self.plane else {
+            return None;
+        };
+        let split = self.split();
+        let levels = plane
+            .step_levels_open_rows()?
+            .planes(&[(split, self.planes_along_k.get())])
+            .walk_every(&[split]);
+        Some(MatmulStatement {
+            outer_scale: plane.statement().outer_scale,
+            planned_space: plane.blocks(),
+            ..MatmulStatement::new(levels, MatmulOperands::all(BindingOrder::Stated))
+        })
+    }
+
+    /// Scale blocks along `K` covered by one shared cube K-step (`window_blocks * planes_along_k`),
+    /// or `None` when the microkernel is not a packed tensor-core fragment plane.
+    pub fn cube_k_step_blocks(&self) -> Option<usize> {
+        let CubeShufflePlaneDispatch::Fragment(plane) = &self.plane else {
+            return None;
+        };
+        let _ = plane.blocks()?;
+        Some(plane.tile_extent(plane.dimensions().k) * self.planes_along_k.get())
     }
 
     /// It as its kernel runs it for a single role: only what its device body reads, so its kernel

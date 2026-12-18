@@ -305,12 +305,6 @@ impl Routine for CubeShuffleRegionMatmulRoutine {
             settings.cubes_per_worker,
             hw.workers(),
         )?;
-        let shared_memory = microkernel.shared_memory_for_roles(&item, partitioning.cells(), roles)
-            + problem.spec.extra_shared_memory_bytes;
-        let cube = CubeResources {
-            plane_width: microkernel.plane_width() as u32,
-            shared_memory,
-        };
         let mut blueprint =
             MatmulBlueprint::packed(hw, product, packing, microkernel, partitioning);
         blueprint.widths.out = CubeStagedRegionMatmulRoutine::region_output_width(
@@ -319,6 +313,25 @@ impl Routine for CubeShuffleRegionMatmulRoutine {
             problem.spec,
             blueprint.partitioning.columns() as usize,
         );
+        let base_shared = match roles {
+            1 => blueprint.microkernel.shared_memory_for_output(
+                hw,
+                &item,
+                blueprint.partitioning.cells(),
+                product.elements.out,
+                blueprint.widths.out,
+            ),
+            roles => blueprint.microkernel.shared_memory_for_roles(
+                &item,
+                blueprint.partitioning.cells(),
+                roles,
+            ),
+        };
+        let shared_memory = base_shared + problem.spec.extra_shared_memory_bytes;
+        let cube = CubeResources {
+            plane_width: blueprint.microkernel.plane_width() as u32,
+            shared_memory,
+        };
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         blueprint.partitioning.check_storage_tiles(
             product,

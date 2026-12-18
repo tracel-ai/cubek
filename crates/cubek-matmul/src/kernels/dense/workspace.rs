@@ -1,7 +1,8 @@
 //! Caller-owned scratch workspace and lossy reading descriptors for dense matmul launches.
 
 use crate::kernels::{
-    HypercubeLastArrivalMatmulRoutine, MatmulRoutineProblem, MatmulRoutineSettings, OperandKind,
+    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine,
+    MatmulRoutineProblem, MatmulRoutineSettings, OperandKind,
 };
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
@@ -59,6 +60,24 @@ pub struct MatmulWorkspaceBytes {
     pub partials_bytes: u64,
     /// Minimum bytes required in [`MatmulWorkspace::arrivals`].
     pub arrivals_bytes: u64,
+}
+
+impl MatmulWorkspaceBytes {
+    /// Component-wise upper bound over `self` and `other`.
+    pub const fn max(self, other: Self) -> Self {
+        Self {
+            partials_bytes: if self.partials_bytes >= other.partials_bytes {
+                self.partials_bytes
+            } else {
+                other.partials_bytes
+            },
+            arrivals_bytes: if self.arrivals_bytes >= other.arrivals_bytes {
+                self.arrivals_bytes
+            } else {
+                other.arrivals_bytes
+            },
+        }
+    }
 }
 
 /// Capacity facts of a caller-owned [`MatmulWorkspace`] inspected during `prepare` without
@@ -179,8 +198,15 @@ impl MatmulWorkspace {
         problem: &MatmulRoutineProblem,
         settings: MatmulRoutineSettings,
     ) -> Option<Self> {
-        let last_arrival = settings.last_arrival()?;
-        let bytes = HypercubeLastArrivalMatmulRoutine::workspace_bytes(hw, problem, &last_arrival)?;
+        let bytes = match settings {
+            MatmulRoutineSettings::HypercubeLastArrival(s) => {
+                HypercubeLastArrivalMatmulRoutine::workspace_bytes(hw, problem, &s)?
+            }
+            MatmulRoutineSettings::HypercubeShuffleLastArrival(s) => {
+                HypercubeShuffleLastArrivalMatmulRoutine::workspace_bytes(hw, problem, &s)?
+            }
+            _ => return None,
+        };
         Some(Self::allocate(client, bytes))
     }
 

@@ -1232,6 +1232,31 @@ impl PlaneFragmentMatmulMicrokernel {
         Some(fragments.units(&[]))
     }
 
+    /// Like [`step_levels`](Self::step_levels), leaving `m` open even when `along_m == 1` so an
+    /// enclosing shared cube level can cut both `[m, n]` (required by `LastArrival`, whose slot
+    /// layout stacks boxes along the output's first dimension). `None` for a float rhs.
+    pub(crate) fn step_levels_open_rows(&self) -> Option<Levels> {
+        let space = self.blocks?;
+        let block = space.operand(MatmulOperand::Rhs).grouping(K, space.k)?;
+        let MatmulDimensions { m, n, .. } = self.dimensions;
+        let (blocks, inside) = blocked(K);
+        let [(_, rows), (_, columns), _] = self.shape();
+        let window = Space::new(&[(K, self.leaf_extent(MatmulDim::K))]);
+        let leaf = Levels::leaf(&[
+            (m, rows),
+            (n, columns),
+            (blocks, window.count_along(K, &Space::new(&[(K, block)]))?),
+            (inside, block),
+        ]);
+        let fragments = match (self.grid.along_m.get(), self.grid.along_n.get()) {
+            (1, 1) => leaf,
+            (1, along_n) => leaf.walk(&[(n, along_n)]),
+            (along_m, 1) => leaf.walk(&[(m, along_m)]),
+            (along_m, along_n) => leaf.walk(&[(m, along_m), (n, along_n)]),
+        };
+        Some(fragments.units(&[]))
+    }
+
     /// The statement's [`tiling`](MatmulStatement::tiling) through a stage `blocks` deep: its
     /// steps of `K` walk every block along `blocks.0` too, each step one grid of instructions
     /// inside one block. What a stage of several scale blocks of `K` is contracted in, the

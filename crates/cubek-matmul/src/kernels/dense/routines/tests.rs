@@ -669,8 +669,9 @@ mod storage_tiled_binds {
     use crate::kernels::{
         CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
         CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-        HypercubeLastArrivalMatmulRoutine, MatmulDequantizeBinding, MatmulRoutine, MatmulTensors,
-        MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
+        HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine,
+        MatmulDequantizeBinding, MatmulRoutine, MatmulTensors, MatmulWorkspaceCapacity,
+        PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
     };
     use crate::tiled::storage::{StoredValues, stored_tile, tile_order_on};
     use cubecl::std::tensor::TensorHandle;
@@ -935,6 +936,11 @@ mod storage_tiled_binds {
                                             hw
                                         )
                                     )
+                            );
+                            check_routine!(
+                                "hypercube-shuffle-last-arrival",
+                                HypercubeShuffleLastArrivalMatmulRoutine,
+                                HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(hw)
                             );
                             let _ = (
                                 CubeStagedWgmmaMatmulRoutine,

@@ -7,7 +7,8 @@ use crate::kernels::{
     CubeStagedMatmulRoutineBlueprint, CubeStagedTmaStoredMatmulRoutine,
     CubeStagedTmaStoredMatmulRoutineBlueprint, CubeStagedWgmmaMatmulRoutine,
     CubeStagedWgmmaMatmulRoutineBlueprint, HypercubeLastArrivalMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutineBlueprint, MatmulBlueprint, MatmulRoutine,
+    HypercubeLastArrivalMatmulRoutineBlueprint, HypercubeShuffleLastArrivalMatmulRoutine,
+    HypercubeShuffleLastArrivalMatmulRoutineBlueprint, MatmulBlueprint, MatmulRoutine,
     MatmulRoutineProblem, MatmulRoutineSettings, MatmulTensors, PlaneShuffleMatmulRoutine,
     PlaneShuffleMatmulRoutineBlueprint, UnitRegistersMatmulRoutine,
     UnitRegistersMatmulRoutineBlueprint, UnitWholeKMatmulRoutine, UnitWholeKMatmulRoutineBlueprint,
@@ -40,6 +41,7 @@ enum PreparedInner {
     CubeStagedTmaStored(Box<CubeStagedTmaStoredMatmulRoutineBlueprint>),
     CubeStagedWgmma(Box<CubeStagedWgmmaMatmulRoutineBlueprint>),
     HypercubeLastArrival(Box<HypercubeLastArrivalMatmulRoutineBlueprint>),
+    HypercubeShuffleLastArrival(Box<HypercubeShuffleLastArrivalMatmulRoutineBlueprint>),
 }
 
 impl PartialEq for MatmulPrepared {
@@ -63,6 +65,7 @@ impl MatmulPrepared {
             | PreparedInner::CubeStagedTmaStored(bp)
             | PreparedInner::CubeStagedWgmma(bp) => bp.partitioning.cube_block(),
             PreparedInner::HypercubeLastArrival(bp) => bp.partitioning.cube_block(),
+            PreparedInner::HypercubeShuffleLastArrival(bp) => bp.partitioning.cube_block(),
         }
     }
 
@@ -101,6 +104,14 @@ impl MatmulPrepared {
             }
             PreparedInner::HypercubeLastArrival(bp) => {
                 HypercubeLastArrivalMatmulRoutine::estimate(problem, bp, &self.grid, &mut estimate)
+            }
+            PreparedInner::HypercubeShuffleLastArrival(bp) => {
+                HypercubeShuffleLastArrivalMatmulRoutine::estimate(
+                    problem,
+                    bp,
+                    &self.grid,
+                    &mut estimate,
+                )
             }
         }
         estimate
@@ -149,6 +160,11 @@ impl MatmulPrepared {
             }
             PreparedInner::HypercubeLastArrival(bp) => {
                 dispatch_prepared::<HypercubeLastArrivalMatmulRoutine, _, _>(tensors, *bp, grid)
+            }
+            PreparedInner::HypercubeShuffleLastArrival(bp) => {
+                dispatch_prepared::<HypercubeShuffleLastArrivalMatmulRoutine, _, _>(
+                    tensors, *bp, grid,
+                )
             }
         }
     }
@@ -231,6 +247,14 @@ impl MatmulSettingLauncher {
                     PreparedInner::HypercubeLastArrival,
                 )?
             }
+            MatmulRoutineSettings::HypercubeShuffleLastArrival(s) => {
+                prepare_box::<HypercubeShuffleLastArrivalMatmulRoutine, _, _>(
+                    hw,
+                    problem,
+                    &s,
+                    PreparedInner::HypercubeShuffleLastArrival,
+                )?
+            }
         };
         Ok(MatmulPrepared { inner, grid })
     }
@@ -261,6 +285,9 @@ impl MatmulSettingLauncher {
             MatmulRoutineSettings::CubeStagedWgmma(_) => CubeStagedWgmmaMatmulRoutine::ROWS_KIND,
             MatmulRoutineSettings::HypercubeLastArrival(_) => {
                 HypercubeLastArrivalMatmulRoutine::ROWS_KIND
+            }
+            MatmulRoutineSettings::HypercubeShuffleLastArrival(_) => {
+                HypercubeShuffleLastArrivalMatmulRoutine::ROWS_KIND
             }
         }
     }

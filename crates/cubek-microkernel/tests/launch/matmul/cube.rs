@@ -141,7 +141,7 @@ fn cube_shuffle_kernel<EA: Numeric, E: Numeric>(
     let b = rhs.tile(&partitioning);
     let c = out.tile_mut(&partitioning);
     for cube in &partitioning {
-        microkernel.runtime().matmul::<EA, Tile>(
+        microkernel.runtime().matmul::<E, EA, Tile>(
             &cube,
             &c,
             &a.at(&cube),

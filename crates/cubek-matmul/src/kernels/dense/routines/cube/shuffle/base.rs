@@ -4,7 +4,9 @@ use crate::kernels::{
     MatmulRoutineProblem, MatmulTensors, MatmulView,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
+use cubecl::ir::ElemType;
+use cubecl::tile::launch::{Decline, DestinationLaunch, VectorRequirement, Vectorization};
+use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::{Launcher, TileTensorLaunch};
 use cubek_microkernel::matmul::MatmulMicrokernel;
@@ -18,8 +20,9 @@ use cubek_microkernel::matmul::plane::{
     PlaneFragmentDecoding, PlaneFragmentMatmulMicrokernel, PlaneFragmentRowsAlong,
 };
 use cubek_std::Hardware;
+use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::Packing;
-use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_std::matmul_dimensions::{K, M, N, NI};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 use std::borrow::Cow;
@@ -409,11 +412,27 @@ impl CubeShuffleMatmulRoutine {
                 MatmulView::ONE_CUBE_A_BOX,
             ),
         };
+        let mut blueprint =
+            MatmulBlueprint::packed(hw, problem, packing, microkernel, partitioning);
+        if blueprint.microkernel.meet() == CubeMeet::InSlots {
+            blueprint.widths.out = packed_in_slots_output_width(
+                hw,
+                problem,
+                &blueprint.partitioning,
+                blueprint.microkernel.box_columns(),
+                None,
+            );
+        }
         let cube = CubeResources {
-            plane_width: microkernel.plane_width() as u32,
-            shared_memory: microkernel.shared_memory(&item, partitioning.cells()),
+            plane_width: blueprint.microkernel.plane_width() as u32,
+            shared_memory: blueprint.microkernel.shared_memory_for_output(
+                hw,
+                &item,
+                blueprint.partitioning.cells(),
+                problem.elements.out,
+                blueprint.widths.out,
+            ),
         };
-        let blueprint = MatmulBlueprint::packed(hw, problem, packing, microkernel, partitioning);
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         blueprint.partitioning.check_storage_tiles(
             problem,
@@ -555,6 +574,56 @@ impl MatmulRoutine<CubeShuffleMatmulMicrokernel> for CubeShuffleMatmulRoutine {
             );
         }
     }
+}
+
+/// Output vector width for a packed cube-shuffle launch whose planes meet in slots: up to the
+/// device's output vector ceiling (capped by `box_columns`), respecting the output buffer's row
+/// alignment, slice start alignment, `problem.n` divisibility, and any masked overhang along `NI`.
+///
+/// When `last_arrival` is `Some((sum, partials_start_bytes))`, the width is additionally bounded
+/// by the sum element's vector ceiling and the partials workspace's start alignment so the
+/// last-arrival slots and the output share one width line for line.
+pub(crate) fn packed_in_slots_output_width(
+    hw: &Hardware,
+    problem: &MatmulRoutineProblem,
+    partitioning: &MatmulPartitioning,
+    box_columns: usize,
+    last_arrival: Option<(ElemType, u64)>,
+) -> usize {
+    let out = MatmulOperand::Out;
+    let mut vec = Vectorization::new();
+    vec.require(VectorRequirement::Aligned {
+        operand: out,
+        alignment: problem.alignment(out, BindingOrder::Stated),
+    });
+    vec.require(VectorRequirement::Aligned {
+        operand: out,
+        alignment: ElemAlignment::at_start(problem.start_bytes.out, problem.elements.out.size()),
+    });
+    vec.require(VectorRequirement::Access {
+        operand: out,
+        elements: box_columns,
+    });
+    vec.require(VectorRequirement::Access {
+        operand: out,
+        elements: problem.n,
+    });
+    if partitioning.overhangs(NI) {
+        vec.require(VectorRequirement::masked(out, partitioning.space(), NI));
+    }
+    let mut ceiling = hw.vector_ceiling(problem.elements.out).min(box_columns);
+    if let Some((sum, partials_start_bytes)) = last_arrival {
+        vec.require(VectorRequirement::Access {
+            operand: out,
+            elements: hw.vector_ceiling(sum),
+        });
+        vec.require(VectorRequirement::Aligned {
+            operand: out,
+            alignment: ElemAlignment::at_start(partials_start_bytes, sum.size()),
+        });
+        ceiling = ceiling.min(hw.vector_ceiling(sum));
+    }
+    vec.width(out, |_| ceiling)
 }
 
 #[cfg(test)]
@@ -1110,28 +1179,42 @@ mod tests {
             ..large_uncapped
         };
 
+        use cubecl::tile::launch::CopyEngine;
         let (bp_small, grid_small) =
             CubeShuffleMatmulRoutine::prepare(&hw, &problem_8, &small).expect("small box prepares");
         assert_eq!(bp_small.microkernel.meet(), CubeMeet::InSlots);
-        assert_eq!(grid_small.shared_memory, 8 * 128 * 4);
+        assert_eq!(bp_small.widths.out, 4);
+        assert_eq!(
+            grid_small.shared_memory,
+            8 * 128 * 4 + 128 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT + 128 * 2
+        );
 
         let (bp_medium, grid_medium) =
             CubeShuffleMatmulRoutine::prepare(&hw, &problem_32, &medium_multi_row)
                 .expect("16 KiB multi-row box prepares");
         assert_eq!(bp_medium.microkernel.meet(), CubeMeet::InSlots);
-        assert_eq!(grid_medium.shared_memory, 8 * 512 * 4);
+        assert_eq!(bp_medium.widths.out, 4);
+        assert_eq!(
+            grid_medium.shared_memory,
+            8 * 512 * 4 + 512 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT + 512 * 2
+        );
 
         let (bp_large, grid_large) =
             CubeShuffleMatmulRoutine::prepare(&hw, &problem_32, &large_uncapped)
                 .expect("large uncapped box prepares");
         assert_eq!(bp_large.microkernel.meet(), CubeMeet::Atomic);
+        assert_eq!(bp_large.widths.out, 1);
         assert_eq!(grid_large.shared_memory, 512 * 4);
 
         let (bp_pers, grid_pers) =
             CubeShuffleMatmulRoutine::prepare(&hw, &problem_32, &large_persistent)
                 .expect("large persistent box prepares");
         assert_eq!(bp_pers.microkernel.meet(), CubeMeet::InSlots);
-        assert_eq!(grid_pers.shared_memory, 16 * 512 * 4);
+        assert_eq!(bp_pers.widths.out, 4);
+        assert_eq!(
+            grid_pers.shared_memory,
+            16 * 512 * 4 + 512 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT + 512 * 2
+        );
     }
 
     /// Every packed setting prepares or declines cleanly (never `Broken`) across devices ranging
@@ -1313,5 +1396,148 @@ mod tests {
             .with_streaming_rhs(UnitRegistersMatmulRoutine::STREAMING_RHS);
         assert!(streamed_buffers(unit_binding.lhs).is_empty());
         assert!(streamed_buffers(unit_binding.rhs).is_empty());
+    }
+
+    /// `BF16 × NVFP4` `CubeShuffleMatmulRoutine::prepare` with `InSlots` vectorizes `widths.out`
+    /// to `8` for `box_n ∈ {8, 16, 32}` on `rtx_pro_6000` (with CUDA's unbounded `max_vector_size`,
+    /// `memory_reinterpret`, and `alignment`), and narrows cleanly on unaligned `n`, unaligned
+    /// output slice starts, col-major outputs, and `CubeMeet::Atomic`.
+    #[test]
+    fn packed_in_slots_vectorizes_output_width_and_respects_alignment() {
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let mut hw = devices::offering_mma(
+            devices::rtx_pro_6000(),
+            [MmaConfig {
+                a_type: bf16,
+                b_type: bf16,
+                cd_type: f32_elem,
+                m: 16,
+                n: 8,
+                k: 16,
+            }],
+        );
+        // CUDA reports `max_vector_size = usize::MAX`, `memory_reinterpret = true`, and
+        // `alignment = true`, giving `hw.vector_ceiling(BF16) == 8` and zero-copy widening.
+        devices::topology(&mut hw).max_vector_size = usize::MAX;
+        devices::features(&mut hw).memory_reinterpret = true;
+        devices::features(&mut hw).alignment = true;
+        assert_eq!(hw.vector_ceiling(bf16), 8);
+
+        let nvfp4_bf16 = |n: usize| {
+            let scheme = tile_order::nvfp4_scheme();
+            let packing = Packing {
+                operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 groups K"),
+                scheme,
+            };
+            MatmulRoutineProblem::packed(
+                8,
+                n,
+                5120,
+                bf16,
+                MatmulOperands {
+                    rhs: Some(packing),
+                    ..MatmulOperands::all(None)
+                },
+            )
+        };
+
+        // `box_n ∈ {8, 16, 32}` (`along_n ∈ {1, 2, 4}` for `Rows::M`): all reach `widths.out == 8`
+        // with zero extra packed staging buffer (`memory_reinterpret + alignment`).
+        let aligned = nvfp4_bf16(5120);
+        for along_n in [1usize, 2, 4] {
+            let settings = CubeShuffleMatmulRoutineSettings {
+                microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                    1,
+                    along_n,
+                    8,
+                    4,
+                    PlaneFragmentRowsAlong::M,
+                ),
+                cubes_per_worker: Some(NonZeroUsize::new(2).unwrap()),
+            };
+            let (bp, grid) =
+                CubeShuffleMatmulRoutine::prepare(&hw, &aligned, &settings).expect("prepares");
+            assert_eq!(bp.microkernel.meet(), CubeMeet::InSlots);
+            assert_eq!(bp.microkernel.box_columns(), 8 * along_n);
+            assert_eq!(bp.widths.out, 8, "along_n={along_n}");
+            let cells = bp.partitioning.cells();
+            assert_eq!(
+                grid.shared_memory,
+                4 * cells * 4 + cells * 2 + cubecl::tile::launch::CopyEngine::TMA_STAGE_ALIGNMENT
+            );
+        }
+
+        // Unaligned `start_bytes.out` narrows `widths.out` safely.
+        let settings_box16 = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                1,
+                2,
+                8,
+                4,
+                PlaneFragmentRowsAlong::M,
+            ),
+            cubes_per_worker: Some(NonZeroUsize::new(2).unwrap()),
+        };
+        for (start_bytes, expected) in [(0u64, 8), (8, 4), (4, 2), (2, 1)] {
+            let mut problem = nvfp4_bf16(5120);
+            problem.start_bytes.out = start_bytes;
+            let (bp, _) = CubeShuffleMatmulRoutine::prepare(&hw, &problem, &settings_box16)
+                .expect("prepares");
+            assert_eq!(bp.widths.out, expected, "start_bytes={start_bytes}");
+        }
+
+        // Unaligned `n` narrows `widths.out` safely without exceeding `n`'s alignment or
+        // `box_columns`: when `box_columns` divides `n`, `widths.out` matches `n`'s alignment;
+        // when `n` overhangs a wider dynamic box (`5124` on `box_columns = 8`), `Masked` clamps
+        // `widths.out` to `1`.
+        for (n, cols, expected) in [
+            (5120usize, 8usize, 8usize),
+            (5124, 4, 4),
+            (5124, 8, 1),
+            (5122, 2, 2),
+            (5121, 1, 1),
+        ] {
+            let software = LoadingSchedule {
+                columns: NonZeroUsize::new(cols).unwrap(),
+                planes: NonZeroUsize::new(4).unwrap(),
+                cubes_per_worker: Some(NonZeroUsize::new(2).unwrap()),
+                ..LoadingSchedule::SPLIT_K
+            }
+            .settings();
+            let problem = nvfp4_bf16(n);
+            let (bp, _) =
+                CubeShuffleMatmulRoutine::prepare(&hw, &problem, &software).expect("prepares");
+            assert_eq!(bp.microkernel.meet(), CubeMeet::InSlots);
+            assert_eq!(bp.widths.out, expected, "n={n} cols={cols}");
+        }
+
+        // Uncapped large boxes meeting atomically (`CubeMeet::Atomic`) keep scalar `widths.out == 1`.
+        let atomic_problem = {
+            let mut problem = nvfp4_bf16(5120);
+            problem.k = 4096;
+            problem
+        };
+        let atomic_settings = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                1,
+                4,
+                8,
+                32,
+                PlaneFragmentRowsAlong::M,
+            ),
+            cubes_per_worker: None,
+        };
+        let (bp_atomic, _) =
+            CubeShuffleMatmulRoutine::prepare(&hw, &atomic_problem, &atomic_settings)
+                .expect("prepares");
+        assert_eq!(bp_atomic.microkernel.meet(), CubeMeet::Atomic);
+        assert_eq!(bp_atomic.widths.out, 1);
+
+        // Col-major `out` keeps `widths.out == 1` (row-stride alignment along N is elementwise).
+        let col_out = nvfp4_bf16(5120).laid(MatmulOperand::Out, MatmulLayout::Col);
+        let (bp_col, _) =
+            CubeShuffleMatmulRoutine::prepare(&hw, &col_out, &settings_box16).expect("prepares");
+        assert_eq!(bp_col.widths.out, 1);
     }
 }

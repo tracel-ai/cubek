@@ -4,9 +4,9 @@
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulRoutineProblem,
-    MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
-    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulRoutine,
+    MatmulRoutineProblem, MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine,
+    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
 use cubecl::features::{MmaConfig, WgmmaConfig, WgmmaElems};
 use cubecl::ir::{ElemType, FloatKind};
@@ -245,6 +245,49 @@ fn packed_routines_estimate_every_setting_whole() {
         &hw,
         &HypercubeLastArrivalMatmulRoutine::packed_settings(&hw),
         &many_rows,
+    );
+
+    let rtx = devices::offering_mma(
+        devices::rtx_pro_6000(),
+        [MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: F32,
+            m: 16,
+            n: 8,
+            k: 16,
+        }],
+    );
+    let few_rows_ws = [
+        MatmulRoutineProblem::packed(
+            8,
+            5120,
+            5120,
+            F16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(rhs),
+                out: None,
+            },
+        )
+        .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED),
+        MatmulRoutineProblem::packed(
+            25,
+            5120,
+            5120,
+            F16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(rhs),
+                out: None,
+            },
+        )
+        .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED),
+    ];
+    assert_estimates_whole::<_, _, HypercubeShuffleLastArrivalMatmulRoutine>(
+        &rtx,
+        &HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(&rtx),
+        &few_rows_ws,
     );
 
     // Plane dequantize estimates copy traffic & non-empty staging without matmul FMAs.

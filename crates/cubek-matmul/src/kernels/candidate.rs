@@ -6,9 +6,10 @@ use crate::kernels::tensor::{StoredRead, StoredTensor};
 use crate::kernels::{
     CandidateGroup, CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine,
     CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, MatmulKey, MatmulPrepared, MatmulRace,
-    MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors, PlaneShuffleMatmulRoutine,
-    TensorDequantizer, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey,
+    MatmulPrepared, MatmulRace, MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors,
+    PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutine,
+    UnitWholeKMatmulRoutine,
 };
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::MatmulOperand;
@@ -135,6 +136,11 @@ impl MatmulCandidate {
         );
         packed.extend(
             HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(hw)
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
         );
@@ -293,6 +299,11 @@ impl MatmulCandidate {
         );
         packed.extend(
             CubeShuffleMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(hw)
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
         );

@@ -2,9 +2,10 @@ use super::base::{CubeMeet, CubeShuffleMatmulMicrokernel};
 use crate::matmul::plane::{PlaneFragmentRowsAlong, plane_shuffle_microkernel};
 use crate::matmul::{MatmulOperands, MatmulRead};
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
-use cubecl::tile::{Dimension, Region, Semiring, SoftwareMatmul, Tile};
+use cubecl::tile::launch::{LastArrival, ServedDestination, ServedDestinationExpand};
+use cubecl::tile::{Dimension, Region, Semiring, SoftwareMatmul, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
+use cubek_std::matmul_dimensions::S;
 
 /// A cube shuffle microkernel as its kernel runs it: only what its device body reads of the
 /// [`CubeShuffleMatmulMicrokernel`] it comes from ([`resolved`](CubeShuffleMatmulMicrokernel::resolved)),
@@ -37,10 +38,10 @@ pub struct CubeShuffleMatmulResolved {
 impl CubeShuffleMatmulResolved {
     /// One cube's run of the output: `c = a · b` over `cube`, its planes each summing their slice
     /// of every step in `EA`, adding their partials into one accumulator in shared memory as
-    /// they meet, and the total handed to `dest` at `cube` once the cube has synchronized, so a
-    /// half-precision cell rounds once. What `factor` takes out of the operands, nothing for
-    /// operands decoded as they are read, is applied as each plane adds its partial. The units
-    /// read each operand as `reads` says.
+    /// they meet, and the total handed to `dest` (serving `E`) at `cube` once the cube has
+    /// synchronized, so a half-precision cell rounds once. What `factor` takes out of the
+    /// operands, nothing for operands decoded as they are read, is applied as each plane adds its
+    /// partial. The units read each operand as `reads` says.
     ///
     /// # Assumptions
     ///
@@ -57,7 +58,7 @@ impl CubeShuffleMatmulResolved {
     ///
     /// - `dest` receives the cube's run at `cube` once (after a cube barrier for a single role, or
     ///   staged whole in shared memory for `dest`'s consumer when `roles > 1`).
-    pub fn matmul<EA: Numeric, D: ServedDestination>(
+    pub fn matmul<E: Numeric, EA: Numeric, D: ServedDestination>(
         &self,
         cube: &Region,
         dest: &D,
@@ -66,7 +67,35 @@ impl CubeShuffleMatmulResolved {
         #[comptime] reads: MatmulOperands<MatmulRead>,
         #[comptime] reused: bool,
     ) {
-        cube_shuffle_microkernel::<EA, D>(cube, dest, a, b, self.decisions(), reads, reused)
+        cube_shuffle_microkernel::<E, EA, D>(cube, dest, a, b, self.decisions(), reads, reused)
+    }
+
+    /// One cube's portion of an output box shared across cubes along `K` ([`LastArrival`]): its
+    /// planes split each step of `run` along `K`, sum in `EA`, reduce across planes in
+    /// shared-memory slots, and hand the box's partial on through `merge` to `dest`.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every unit of the cube calls it with the same `run` and `merge`, under a partitioning
+    ///   built from
+    ///   [`statement_for_shared_k`](CubeShuffleMatmulMicrokernel::statement_for_shared_k).
+    /// - `run` holds at least one cube K-step.
+    ///
+    /// # Guarantees
+    ///
+    /// - Synchronizes the cube (`sync_cube`) after handing on so shared-memory slots and arrival
+    ///   barriers are safe to reuse on the next box of the cube's portion.
+    pub fn matmul_portion<'a, EA: Numeric, D: ServedDestination>(
+        &self,
+        run: Walk,
+        a: &Tile,
+        b: &Tile,
+        merge: LastArrival<'a>,
+        dest: &D,
+        #[comptime] reads: MatmulOperands<MatmulRead>,
+    ) {
+        meet_portion_in_slots::<EA, D>(run, a, b, merge, dest, self.decisions(), reads);
+        sync_cube();
     }
 }
 
@@ -103,7 +132,7 @@ impl CubeShuffleMatmulResolved {
 /// `microkernel` says directly into `dest`; for multiple roles each role reuses one shared
 /// accumulator and drains into a whole-box shared-memory buffer handed to `dest`.
 #[cube]
-fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
+fn cube_shuffle_microkernel<E: Numeric, EA: Numeric, D: ServedDestination>(
     cube: &Region,
     dest: &D,
     a: &Tile,
@@ -118,7 +147,7 @@ fn cube_shuffle_microkernel<EA: Numeric, D: ServedDestination>(
         match microkernel.meet {
             CubeMeet::Atomic => meet_atomically::<EA, D>(cube, dest, a, b, microkernel, reads),
             CubeMeet::InSlots => {
-                meet_in_slots::<EA, D>(cube, dest, a, b, microkernel, reads, reused)
+                meet_in_slots::<E, EA, D>(cube, dest, a, b, microkernel, reads, reused)
             }
         }
     }
@@ -138,7 +167,7 @@ fn meet_roles<EA: Numeric, D: ServedDestination>(
 ) {
     let staged = dest.tile().at(cube).smem_box();
     for role in cube.walk() {
-        let mut staged_role = staged.at(&role);
+        let mut staged_role = staged.at(&role).restricted(S, 0usize);
         let a_role = a.at(&role);
         let (a_role, a_scale) = a_role.factor();
         let b_role = b.at(&role);
@@ -283,7 +312,7 @@ fn meet_atomically<EA: Numeric, D: ServedDestination>(
 /// The cube's run, each of its planes along `microkernel.split` landing its partial in a slot of
 /// its own, which the output adds in plane order as the cube hands it to `dest` at `cube`.
 #[cube]
-fn meet_in_slots<EA: Numeric, D: ServedDestination>(
+fn meet_in_slots<E: Numeric, EA: Numeric, D: ServedDestination>(
     cube: &Region,
     dest: &D,
     a: &Tile,
@@ -295,27 +324,168 @@ fn meet_in_slots<EA: Numeric, D: ServedDestination>(
     let c = dest.tile().at(cube);
     let (a, a_scale) = a.factor();
     let (b, b_scale) = b.factor();
-    let accumulator =
-        c.smem_slots_accumulation_reused::<EA>(microkernel.planes_along_k.get(), reused);
-    let mut sum = open_sum::<EA>(
-        &c,
-        &a,
-        &b,
-        microkernel.software_matmul,
-        microkernel.rows_along,
-    );
-    sum.zero();
+    let width = c.vector_size();
+    if comptime!(width == 1) {
+        let accumulator =
+            c.smem_slots_accumulation_reused::<EA>(microkernel.planes_along_k.get(), reused);
+        let mut sum = open_sum::<EA>(
+            &c,
+            &a,
+            &b,
+            microkernel.software_matmul,
+            microkernel.rows_along,
+        );
+        sum.zero();
 
-    let steps = cube.walk();
+        let steps = cube.walk();
+        let writer = steps.position(microkernel.split);
+        for step in steps {
+            plane_shuffle_microkernel(&step, &sum, &a, &b, reads, microkernel.rows_along);
+        }
 
-    // A plane's place along the split, which is its slot among the writers.
-    let writer = steps.position(microkernel.split);
-    for step in steps {
-        plane_shuffle_microkernel(&step, &sum, &a, &b, reads, microkernel.rows_along);
+        accumulator.drain(&sum.mul(&a_scale).mul(&b_scale), writer);
+        accumulator.source().consumed_by::<D>(dest, cube);
+    } else {
+        let mut staged = c.smem_box();
+        let accumulator =
+            staged.smem_slots_accumulation_reused::<EA>(microkernel.planes_along_k.get(), reused);
+        let mut sum = open_sum::<EA>(
+            &staged,
+            &a,
+            &b,
+            microkernel.software_matmul,
+            microkernel.rows_along,
+        );
+        sum.zero();
+
+        let steps = cube.walk();
+        let writer = steps.position(microkernel.split);
+        for step in steps {
+            plane_shuffle_microkernel(&step, &sum, &a, &b, reads, microkernel.rows_along);
+        }
+
+        accumulator.drain(&sum.mul(&a_scale).mul(&b_scale), writer);
+        staged.copy_from(accumulator.source());
+        sync_cube();
+        hand_staged_to_dest::<E, D>(&staged, dest, cube, width);
     }
+}
 
-    accumulator.drain(&sum.mul(&a_scale).mul(&b_scale), writer);
-    accumulator.source().consumed_by::<D>(dest, cube);
+/// One cube's portion of a box shared along `K`, each plane summing its slice of every K-step in
+/// `run`, meeting in shared-memory slots, and handing the box's partial on through `merge`.
+#[cube]
+fn meet_portion_in_slots<'a, EA: Numeric, D: ServedDestination>(
+    run: Walk,
+    a: &Tile,
+    b: &Tile,
+    merge: LastArrival<'a>,
+    dest: &D,
+    #[comptime] microkernel: CubeShuffleMatmulResolved,
+    #[comptime] reads: MatmulOperands<MatmulRead>,
+) {
+    let slot = merge.tile();
+    let (a, a_scale) = a.factor();
+    let (b, b_scale) = b.factor();
+    let width = slot.vector_size();
+    let writer = run.region(0usize).walk().position(microkernel.split);
+    if comptime!(width == 1) {
+        let accumulator =
+            slot.smem_slots_accumulation_reused::<EA>(microkernel.planes_along_k.get(), true);
+        let mut sum = open_sum::<EA>(
+            &slot,
+            &a,
+            &b,
+            microkernel.software_matmul,
+            microkernel.rows_along,
+        );
+        sum.zero();
+
+        for step in run {
+            for plane_step in step.walk() {
+                plane_shuffle_microkernel(&plane_step, &sum, &a, &b, reads, microkernel.rows_along);
+            }
+        }
+
+        accumulator.drain(&sum.mul(&a_scale).mul(&b_scale), writer);
+        merge.hand_on::<D>(accumulator.source(), dest);
+    } else {
+        let mut staged = slot.smem_box();
+        let accumulator =
+            staged.smem_slots_accumulation_reused::<EA>(microkernel.planes_along_k.get(), true);
+        let mut sum = open_sum::<EA>(
+            &staged,
+            &a,
+            &b,
+            microkernel.software_matmul,
+            microkernel.rows_along,
+        );
+        sum.zero();
+
+        for step in run {
+            for plane_step in step.walk() {
+                plane_shuffle_microkernel(&plane_step, &sum, &a, &b, reads, microkernel.rows_along);
+            }
+        }
+
+        accumulator.drain(&sum.mul(&a_scale).mul(&b_scale), writer);
+        staged.copy_from(accumulator.source());
+        sync_cube();
+        hand_staged_to_last_arrival::<EA, D>(&staged, &merge, dest, width);
+    }
+}
+
+/// Hands a dense scalar shared-memory box `staged` (holding `E`) to `dest` at `cube` in lines
+/// `width` wide, re-viewing it in place when [`Tile::widened`] matches `width` and re-packing into
+/// a `width`-wide shared tile otherwise.
+#[cube]
+fn hand_staged_to_dest<E: Numeric, D: ServedDestination>(
+    staged: &Tile,
+    dest: &D,
+    cube: &Region,
+    #[comptime] width: usize,
+) {
+    let widened = staged.widened();
+    let widened_width = widened.vector_size();
+    if comptime!(widened_width == width) {
+        widened.consumed_by::<D>(dest, cube);
+    } else {
+        let mut packed = Tile::smem::<E>(
+            comptime!(staged.space()),
+            width,
+            comptime!(StageStorage::STRIDED),
+            0usize,
+        );
+        packed.copy_from(staged);
+        sync_cube();
+        packed.consumed_by::<D>(dest, cube);
+    }
+}
+
+/// Hands a dense scalar shared-memory box `staged` (holding `EA`) to `merge` in lines `width` wide,
+/// re-viewing it in place when [`Tile::widened`] matches `width` and re-packing into a `width`-wide
+/// shared tile otherwise.
+#[cube]
+fn hand_staged_to_last_arrival<'a, EA: Numeric, D: ServedDestination>(
+    staged: &Tile,
+    merge: &LastArrival<'a>,
+    dest: &D,
+    #[comptime] width: usize,
+) {
+    let widened = staged.widened();
+    let widened_width = widened.vector_size();
+    if comptime!(widened_width == width) {
+        merge.hand_on::<D>(&widened, dest);
+    } else {
+        let mut packed = Tile::smem::<EA>(
+            comptime!(staged.space()),
+            width,
+            comptime!(StageStorage::STRIDED),
+            0usize,
+        );
+        packed.copy_from(staged);
+        sync_cube();
+        merge.hand_on::<D>(&packed, dest);
+    }
 }
 
 /// The sum `over` opens for `a · b`: the register block `block` names, or the plane's fragments
