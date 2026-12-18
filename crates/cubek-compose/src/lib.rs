@@ -5,8 +5,9 @@
 //! - [`problem::ProblemComposition`]: pure, mechanism-free DAG of elementary problem nodes over
 //!   one shared [`cubecl::tile::Space`].
 //! - [`StageProblem`]: single-launch subgraph extracted from a [`problem::ProblemComposition`].
-//! - [`ExecutionPlan`]: plans a [`problem::ProblemComposition`] and
-//!   [`cubek_std::operand::OperandBindingSpec`] slice into one or more [`StagePlan`]s.
+//! - [`ExecutionPlan`]: plans a [`Composable`] problem, or an explicit
+//!   [`problem::ProblemComposition`] and [`cubek_std::operand::OperandBindingSpec`] slice, into
+//!   one or more [`StagePlan`]s.
 //! - [`Candidate`]: enumerates, prepares, estimates, and ranks hardware-admitted scope settings
 //!   for a [`StagePlan`].
 //! - [`PreparedLaunch`]: holds a validated, client-independent launch ready for execution.
@@ -36,4 +37,5 @@ pub use planning::{
     MapMicrokernel, MicrokernelComposition, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel,
     StagePlan, StageProblem,
 };
+pub use problem::Composable;
 pub use select::{CostModelCoefficients, HardwareRates};
