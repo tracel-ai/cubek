@@ -121,10 +121,7 @@ mod tests {
             demand: None,
             staging: Some(CubeStaging {
                 operations: ops,
-                reads: vec![GlobalStream {
-                    bytes,
-                    run_bytes: 128,
-                }],
+                reads: vec![GlobalStream::new(bytes, 128)],
                 writes: vec![],
                 stages: 1,
                 slot_count: 1,
