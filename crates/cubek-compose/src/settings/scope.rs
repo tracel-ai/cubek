@@ -25,15 +25,10 @@ mod tests {
         CubeCompositionSettings, HypercubeCompositionSettings, PlaneCompositionSettings,
         UnitCompositionSettings,
     };
-    use cubecl::tile::space::CubeOrder;
-    use cubecl::tile::stage::Pipelining;
-    use cubek_std::microkernel::StageLayout;
 
     #[test]
     fn scope_settings_wrap_each_scope_struct() {
         let cube = CubeCompositionSettings {
-            stage_layout: StageLayout::Strided,
-            pipelining: Pipelining::SINGLE,
             planes_per_cube_count: 4,
             reduction_unroll_count: 2,
             ..CubeCompositionSettings::DEFAULT
@@ -50,7 +45,6 @@ mod tests {
             ScopeSettings::Cube(cube),
             ScopeSettings::Hypercube(HypercubeCompositionSettings {
                 split_count: 4,
-                cube_order: CubeOrder::RowMajor,
                 cube,
                 ..HypercubeCompositionSettings::DEFAULT
             }),

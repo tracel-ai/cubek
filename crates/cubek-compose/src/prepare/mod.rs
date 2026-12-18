@@ -2,8 +2,6 @@
 //! [`PlaneLaunchPreparer`], [`CubeLaunchPreparer`], [`HypercubeLaunchPreparer`],
 //! [`PreparedStage`]).
 
-mod attention;
-mod contraction;
 pub mod cube;
 mod extract;
 pub mod hypercube;
