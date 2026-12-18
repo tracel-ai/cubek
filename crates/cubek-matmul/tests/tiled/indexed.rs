@@ -37,7 +37,7 @@ fn run_of_k_indexed_matmul_matches_host_or_declines() {
         .map(|i| ((i * 13 + 5) % 17) as f32 * 0.125 - 1.0)
         .collect();
 
-    let lhs = upload(&client, &[m, total_k], &lhs_vals);
+    let lhs = StoredTensor::plain(upload(&client, &[m, total_k], &lhs_vals));
     let rhs = StoredTensor::plain(upload(&client, &[total_k, n], &rhs_vals));
     let (out_handle, out) = PlainTensor::empty_contiguous(&client, [batches, m, n].into(), F32);
     let table = MatmulIndexTable::RunOfK {
@@ -95,7 +95,7 @@ fn execute_indexed_slab_routed_matches_host_or_declines() {
         .map(|i| ((i * 29 + 11) % 23) as f32 * 0.125 - 1.0)
         .collect();
 
-    let lhs = upload(&client, &[batches, m, k], &lhs_vals);
+    let lhs = StoredTensor::plain(upload(&client, &[batches, m, k], &lhs_vals));
     let rhs = StoredTensor::plain(upload(&client, &[slabs, k, n], &rhs_vals));
     let (out_handle, out) = PlainTensor::empty_contiguous(&client, [batches, m, n].into(), F32);
     let table = MatmulIndexTable::Slab {
@@ -164,7 +164,7 @@ fn execute_indexed_grouped_rows_matches_host_or_declines() {
         .map(|i| ((i * 37 + 3) % 19) as f32 * 0.125 - 1.0)
         .collect();
 
-    let lhs = upload(&client, &[rows, k], &lhs_vals);
+    let lhs = StoredTensor::plain(upload(&client, &[rows, k], &lhs_vals));
     let rhs = StoredTensor::plain(upload(&client, &[slabs, k, n], &rhs_vals));
     let out_handle = cubecl::std::tensor::TensorHandle::new_contiguous(
         Shape::new([rows, n]),
