@@ -630,6 +630,7 @@ mod tests {
                 blueprint.widths.rhs,
                 BlockScales::Fields,
                 OuterScale::Factored,
+                None,
             )
             .is_ok()
         );
@@ -648,6 +649,7 @@ mod tests {
             blueprint.widths.rhs,
             BlockScales::Fields,
             OuterScale::Factored,
+            None,
         )
         .err()
         .expect("by-role bind rejects scales not stored in tiles");
