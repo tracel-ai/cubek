@@ -5,8 +5,8 @@ use super::base::{
     PACKED_BATCH_UNREAD, PACKED_STACK_UNREAD, PackedStack, RowWindow, StoredRead, StoredRepr,
     StoredTensor, StoredTiles, matrix_of, packed_ref,
 };
-use cubecl::quant::scheme::BlockSize;
 use cubecl::prelude::TensorBinding;
+use cubecl::quant::scheme::BlockSize;
 use cubecl::tile::Dimension;
 use cubecl::tile::Projection;
 use cubecl::tile::launch::Decline;

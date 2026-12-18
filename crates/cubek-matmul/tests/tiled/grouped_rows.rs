@@ -683,9 +683,7 @@ impl GatheredRowsProduct {
             GatheredStack::Float(_) => self.values(SLABS * self.k * N, 2),
             GatheredStack::Packed(format)
             | GatheredStack::PackedRows(format)
-            | GatheredStack::PackedPool(format) => {
-                self.dequantized_cells(format)
-            }
+            | GatheredStack::PackedPool(format) => self.dequantized_cells(format),
         }
     }
 
@@ -716,7 +714,12 @@ impl RoutineProduct for GatheredRowsProduct {
         let groups = self.groups();
         let source_rows = upload(client, &[groups.len(), self.max_rows], &self.source_rows());
         let gathered = !matches!(self.stack, GatheredStack::PackedRows(_));
-        let table = slab_table(client, &groups, self.max_rows, gathered.then_some(source_rows));
+        let table = slab_table(
+            client,
+            &groups,
+            self.max_rows,
+            gathered.then_some(source_rows),
+        );
         let element = match self.element() {
             GatheredElement::F32 => ElemType::Float(FloatKind::F32),
             GatheredElement::F16 => ElemType::Float(FloatKind::F16),
@@ -969,8 +972,10 @@ fn plane_shuffle_reads_packed_rows_in_group_order() {
     let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
     for format in PACKED_ROWS_FORMATS {
         let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
-        let (launched, refused) =
-            shuffle.attempt_all(shuffle.at(settings, &packed_rows_products(GatheredStack::PackedRows(format))));
+        let (launched, refused) = shuffle.attempt_all(shuffle.at(
+            settings,
+            &packed_rows_products(GatheredStack::PackedRows(format)),
+        ));
         assert!(launched > 0, "no setting launched: {refused:?}");
     }
 }
@@ -998,7 +1003,10 @@ fn cube_staged_reads_packed_rows_in_group_order() {
         .concat();
         attempt_and_settle(
             &staged,
-            staged.at(settings, &packed_rows_products(GatheredStack::PackedRows(format))),
+            staged.at(
+                settings,
+                &packed_rows_products(GatheredStack::PackedRows(format)),
+            ),
             |why| *why == microkernel_declines::<CubeStagedMatmulMicrokernel>(),
             over_stack_of(format, staged_row_group_declines),
         );
