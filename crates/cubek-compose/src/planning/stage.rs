@@ -4,81 +4,159 @@ use cubecl::tile::Space;
 use cubek_std::algebra::Algebra;
 use cubek_std::operand::{OperandSpec, TensorId};
 
-use crate::problem::{ElementaryProblem, ProblemNode};
+use crate::problem::{ElementaryProblem, MapOp};
+
+use super::ProblemNode;
 
 /// Single-launch subgraph extracted from a [`ProblemComposition`](crate::problem::ProblemComposition).
 ///
 /// Holds no hardware capabilities, scratch allocations, bindings, or sink contracts.
+///
+/// # Guarantees
+///
+/// - Every stage input and output belongs to the stage's coordinate space and references an
+///   operand produced or consumed by the single-launch subgraph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageProblem {
     /// Shared coordinate space of the stage.
-    pub space: Space,
+    space: Space,
     /// Pure metadata for every operand referenced by this stage. Keyed Usage (by id) and Arrival
     /// Usage.
-    pub operands: Vec<OperandSpec>,
+    operands: Vec<OperandSpec>,
     /// Nodes executed within this stage, in topological order. Arrival Usage.
-    pub nodes: Vec<ProblemNode>,
+    nodes: Vec<ProblemNode>,
     /// Operands read by this stage from outside the stage. Membership Usage and Arrival Usage.
-    pub inputs: Vec<TensorId>,
+    inputs: Vec<TensorId>,
     /// Operands produced by this stage and consumed outside it. Membership Usage and Arrival Usage.
-    pub outputs: Vec<TensorId>,
+    outputs: Vec<TensorId>,
 }
 
 impl StageProblem {
+    /// Shared coordinate space of the stage.
+    pub fn space(&self) -> &Space {
+        &self.space
+    }
+
+    /// Operands read by this stage from outside the stage.
+    pub fn inputs(&self) -> &[TensorId] {
+        &self.inputs
+    }
+
+    /// Operands produced by this stage and consumed outside it.
+    pub fn outputs(&self) -> &[TensorId] {
+        &self.outputs
+    }
+
+    /// Returns `true` when the stage contains a quantization map node.
+    pub fn has_quantize(&self) -> bool {
+        any_node(&self.nodes, is_quantize)
+    }
+
     /// Returns `true` when the stage is non-empty and consists solely of pointwise map nodes.
     pub fn is_pointwise(&self) -> bool {
-        !self.nodes.is_empty()
-            && self
-                .nodes
-                .iter()
-                .all(|node| matches!(node.problem, ElementaryProblem::Map(_)))
+        all_pointwise(&self.nodes)
     }
 
     /// Returns `true` when the stage contains a top-`k` selection reduction.
     pub fn has_selection(&self) -> bool {
-        self.nodes.iter().any(|node| {
-            matches!(
-                node.problem,
-                ElementaryProblem::Reduce {
-                    algebra: Algebra::TopK | Algebra::ArgTopK,
-                    ..
-                }
-            )
-        })
+        any_node(&self.nodes, is_selection)
     }
 
     /// Returns `true` when the stage contains a non-selection reduction node.
     pub fn has_reduction(&self) -> bool {
-        self.nodes.iter().any(|node| {
-            matches!(
-                node.problem,
-                ElementaryProblem::Reduce { algebra, .. }
-                    if !matches!(algebra, Algebra::TopK | Algebra::ArgTopK)
-            )
-        })
+        any_node(&self.nodes, is_reduction)
     }
 
     /// Returns `true` when the stage contains at least one contraction node.
     pub fn has_contraction(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|node| matches!(node.problem, ElementaryProblem::Contract { .. }))
+        any_node(&self.nodes, is_contraction)
     }
 
     /// Returns `true` when the stage contains two contractions connected with a streaming-bridge
     /// reduction.
     pub fn has_dual_contraction(&self) -> bool {
-        let mut contractions = 0usize;
-        let mut has_bridge = false;
-        for node in &self.nodes {
-            match node.problem {
-                ElementaryProblem::Contract { .. } => contractions += 1,
-                ElementaryProblem::Reduce { algebra, .. } if algebra.is_streaming_bridge() => {
-                    has_bridge = true;
-                }
-                _ => {}
-            }
-        }
-        contractions == 2 && has_bridge
+        nodes_have_dual_contraction(&self.nodes)
     }
+}
+
+impl StageProblem {
+    /// Constructs a stage problem from its coordinate space, operands, topologically ordered
+    /// nodes, and stage boundary tensor identifiers.
+    pub(crate) fn new(
+        space: Space,
+        operands: Vec<OperandSpec>,
+        nodes: Vec<ProblemNode>,
+        inputs: Vec<TensorId>,
+        outputs: Vec<TensorId>,
+    ) -> Self {
+        Self {
+            space,
+            operands,
+            nodes,
+            inputs,
+            outputs,
+        }
+    }
+
+    /// Pure metadata for every operand referenced by this stage.
+    pub(crate) fn operands(&self) -> &[OperandSpec] {
+        &self.operands
+    }
+
+    /// Nodes executed within this stage, in topological order.
+    pub(crate) fn nodes(&self) -> &[ProblemNode] {
+        &self.nodes
+    }
+}
+
+fn any_node(nodes: &[ProblemNode], predicate: fn(&ElementaryProblem) -> bool) -> bool {
+    nodes.iter().any(|node| predicate(&node.problem))
+}
+
+fn is_quantize(problem: &ElementaryProblem) -> bool {
+    matches!(problem, ElementaryProblem::Map(MapOp::QuantizeTo { .. }))
+}
+
+fn all_pointwise(nodes: &[ProblemNode]) -> bool {
+    !nodes.is_empty()
+        && nodes
+            .iter()
+            .all(|node| matches!(node.problem, ElementaryProblem::Map(_)))
+}
+
+fn is_selection(problem: &ElementaryProblem) -> bool {
+    matches!(
+        problem,
+        ElementaryProblem::Reduce {
+            algebra: Algebra::TopK | Algebra::ArgTopK,
+            ..
+        }
+    )
+}
+
+fn is_reduction(problem: &ElementaryProblem) -> bool {
+    matches!(
+        problem,
+        ElementaryProblem::Reduce { algebra, .. }
+            if !matches!(algebra, Algebra::TopK | Algebra::ArgTopK)
+    )
+}
+
+fn is_contraction(problem: &ElementaryProblem) -> bool {
+    matches!(problem, ElementaryProblem::Contract { .. })
+}
+
+fn nodes_have_dual_contraction(nodes: &[ProblemNode]) -> bool {
+    let mut contractions = 0usize;
+    let mut has_bridge = false;
+    for node in nodes {
+        match node.problem {
+            ElementaryProblem::Contract { .. } => contractions += 1,
+            ElementaryProblem::Reduce { algebra, .. } if algebra.is_streaming_bridge() => {
+                has_bridge = true;
+            }
+            _ => {}
+        }
+    }
+    contractions == 2 && has_bridge
 }

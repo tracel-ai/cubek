@@ -2,6 +2,9 @@
 //! cost-model prediction, launch preparation, and output-sink validation.
 //!
 //! Public facades:
+//! - [`problem::ProblemComposition`]: pure, mechanism-free DAG of elementary problem nodes over
+//!   one shared [`cubecl::tile::Space`].
+//! - [`StageProblem`]: single-launch subgraph extracted from a [`problem::ProblemComposition`].
 //! - [`ExecutionPlan`]: plans a [`problem::ProblemComposition`] and
 //!   [`cubek_std::operand::OperandBindingSpec`] slice into one or more [`StagePlan`]s.
 //! - [`Candidate`]: enumerates, prepares, estimates, and ranks hardware-admitted scope settings

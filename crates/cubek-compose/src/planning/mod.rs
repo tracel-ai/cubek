@@ -4,6 +4,7 @@ mod fuser;
 mod id_map;
 mod id_set;
 mod ir;
+mod node;
 pub mod planner;
 mod rewriter;
 mod stage;
@@ -14,5 +15,6 @@ mod validator;
 pub use ir::{
     MapMicrokernel, MicrokernelComposition, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel,
 };
+pub use node::{ProblemCompositionParts, ProblemNode};
 pub use stage::StageProblem;
 pub use stage_plan::StagePlan;

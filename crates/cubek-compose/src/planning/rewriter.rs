@@ -2,14 +2,13 @@
 //! into an equivalent, cheaper composition before fusion.
 
 use cubecl::tile::{Dimension, Space};
-use cubek_std::operand::{OperandSpec, ProjectionKind, TensorId};
+use cubek_std::operand::{OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 
 use super::id_map::IdMap;
 use super::id_set::IdSet;
+use super::{ProblemCompositionParts, ProblemNode};
 
-use crate::problem::{
-    DomainTransformKind, ElementaryProblem, MapOp, ProblemComposition, ProblemNode,
-};
+use crate::problem::{DomainTransformKind, ElementaryProblem, MapOp, ProblemComposition};
 
 /// Rewrites a [`ProblemComposition`] by eliminating intermediate no-op casts/identities and
 /// folding eligible adjacent static batch dimensions.
@@ -22,10 +21,14 @@ impl CompositionRewriter {
         Self {}
     }
 
-    /// Returns a rewritten copy of `composition`.
-    pub fn rewrite(&self, composition: ProblemComposition) -> ProblemComposition {
-        let without_noop = drop_noop_intermediates(composition);
-        fold_adjacent_batch_dims(without_noop)
+    /// Returns a rewritten copy of `composition` using physical format details from `bindings`.
+    pub fn rewrite(
+        &self,
+        composition: ProblemComposition,
+        bindings: &[OperandBindingSpec],
+    ) -> ProblemComposition {
+        let without_noop = drop_noop_intermediates(composition.into_parts(), bindings);
+        ProblemComposition::from_parts(fold_adjacent_batch_dims(without_noop, bindings))
     }
 }
 
@@ -36,7 +39,10 @@ fn is_noop_map(problem: &ElementaryProblem) -> bool {
     )
 }
 
-fn drop_noop_intermediates(mut composition: ProblemComposition) -> ProblemComposition {
+fn drop_noop_intermediates(
+    mut composition: ProblemCompositionParts,
+    bindings: &[OperandBindingSpec],
+) -> ProblemCompositionParts {
     if !composition
         .nodes
         .iter()
@@ -48,7 +54,7 @@ fn drop_noop_intermediates(mut composition: ProblemComposition) -> ProblemCompos
     let mut replacements: IdMap<TensorId> = IdMap::new();
     let mut kept_nodes = Vec::with_capacity(composition.nodes.len());
     for node in composition.nodes {
-        if is_droppable_noop(&node, &composition.operands, &external_outputs) {
+        if is_droppable_noop(&node, &composition.operands, bindings, &external_outputs) {
             replacements.insert(node.outputs[0].index(), node.inputs[0]);
             continue;
         }
@@ -72,9 +78,14 @@ fn find_operand(operands: &[OperandSpec], id: TensorId) -> Option<&OperandSpec> 
         .or_else(|| operands.iter().find(|spec| spec.id == id))
 }
 
+fn find_binding(bindings: &[OperandBindingSpec], id: TensorId) -> Option<&OperandBindingSpec> {
+    bindings.iter().find(|binding| binding.id == id)
+}
+
 fn is_droppable_noop(
     node: &ProblemNode,
     operands: &[OperandSpec],
+    bindings: &[OperandBindingSpec],
     external_outputs: &IdSet,
 ) -> bool {
     if !is_noop_map(&node.problem) {
@@ -93,8 +104,17 @@ fn is_droppable_noop(
     ) else {
         return false;
     };
-    input.storage_elem == output.storage_elem
-        && input.scheme == output.scheme
+    let same_format = match (
+        find_binding(bindings, node.inputs[0]),
+        find_binding(bindings, output_id),
+    ) {
+        (Some(in_binding), Some(out_binding)) => {
+            in_binding.storage_elem == out_binding.storage_elem
+                && in_binding.scheme == out_binding.scheme
+        }
+        _ => matches!(node.problem, ElementaryProblem::Map(MapOp::Identity)),
+    };
+    same_format
         && input.dims == output.dims
         && input.projection == ProjectionKind::Direct
         && output.projection == ProjectionKind::Direct
@@ -127,11 +147,6 @@ fn rewrite_problem_aux_tensors(
     replacements: &IdMap<TensorId>,
 ) -> ElementaryProblem {
     match problem {
-        ElementaryProblem::Map(MapOp::RsqrtEps { eps_input }) => {
-            ElementaryProblem::Map(MapOp::RsqrtEps {
-                eps_input: resolve_tensor(eps_input, replacements),
-            })
-        }
         ElementaryProblem::Map(MapOp::Rotary { device_pos_input }) => {
             ElementaryProblem::Map(MapOp::Rotary {
                 device_pos_input: device_pos_input.map(|id| resolve_tensor(id, replacements)),
@@ -168,7 +183,7 @@ fn rewrite_problem_aux_tensors(
     }
 }
 
-fn prune_unused_operands(mut composition: ProblemComposition) -> ProblemComposition {
+fn prune_unused_operands(mut composition: ProblemCompositionParts) -> ProblemCompositionParts {
     let mut used: IdSet = composition
         .inputs
         .iter()
@@ -193,9 +208,6 @@ fn prune_unused_operands(mut composition: ProblemComposition) -> ProblemComposit
 
 fn collect_aux_tensors(problem: &ElementaryProblem, used: &mut IdSet) {
     match problem {
-        ElementaryProblem::Map(MapOp::RsqrtEps { eps_input }) => {
-            used.insert(eps_input.index());
-        }
         ElementaryProblem::Map(MapOp::Rotary {
             device_pos_input: Some(id),
         })
@@ -237,7 +249,10 @@ fn collect_projection_tensor(projection: &ProjectionKind, used: &mut IdSet) {
 
 /// Folds adjacent pairs of static, non-special, directly projected, unquantized batch dimensions
 /// when every operand referencing either dimension lists them adjacently in the same order.
-fn fold_adjacent_batch_dims(mut composition: ProblemComposition) -> ProblemComposition {
+fn fold_adjacent_batch_dims(
+    mut composition: ProblemCompositionParts,
+    bindings: &[OperandBindingSpec],
+) -> ProblemCompositionParts {
     let static_count = composition
         .space
         .dimensions()
@@ -248,7 +263,7 @@ fn fold_adjacent_batch_dims(mut composition: ProblemComposition) -> ProblemCompo
     if static_count < 2 {
         return composition;
     }
-    let protected = collect_protected_dims(&composition);
+    let protected = collect_protected_dims(&composition, bindings);
     if !has_foldable_pair(&composition, &protected) {
         return composition;
     }
@@ -274,7 +289,7 @@ fn fold_adjacent_batch_dims(mut composition: ProblemComposition) -> ProblemCompo
     composition
 }
 
-fn has_foldable_pair(composition: &ProblemComposition, protected: &IdSet) -> bool {
+fn has_foldable_pair(composition: &ProblemCompositionParts, protected: &IdSet) -> bool {
     (0..composition.space.rank().saturating_sub(1)).any(|index| {
         let outer = composition.space.dimension_at(index);
         let inner = composition.space.dimension_at(index + 1);
@@ -310,7 +325,10 @@ fn rebuild_space(dims: &[(Dimension, usize, bool)]) -> Space {
     Space::new(&extents).with_dynamic(&dynamic)
 }
 
-fn collect_protected_dims(composition: &ProblemComposition) -> IdSet {
+fn collect_protected_dims(
+    composition: &ProblemCompositionParts,
+    bindings: &[OperandBindingSpec],
+) -> IdSet {
     let mut protected: IdSet = composition
         .dynamic_dims
         .iter()
@@ -320,7 +338,9 @@ fn collect_protected_dims(composition: &ProblemComposition) -> IdSet {
         collect_node_special_dims(&node.problem, &mut protected);
     }
     for operand in &composition.operands {
-        if operand.projection != ProjectionKind::Direct || operand.scheme.levels().count() > 0 {
+        let is_quantized = find_binding(bindings, operand.id)
+            .is_some_and(|binding| binding.scheme.levels().count() > 0);
+        if operand.projection != ProjectionKind::Direct || is_quantized {
             protected.extend(operand.dims.iter().map(|dim| usize::from(dim.0)));
         }
     }
@@ -374,7 +394,6 @@ fn remove_folded_dim(inner: Dimension, operands: &mut [OperandSpec], nodes: &mut
 mod tests {
     use super::*;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
     use cubecl::tile::Monoid;
     use cubek_std::algebra::Algebra;
     use cubek_std::layout::ColumnRoles;
@@ -387,10 +406,7 @@ mod tests {
     fn f32_operand(id: u16, dims: &[Dimension]) -> OperandSpec {
         OperandSpec {
             id: TensorId::new(id),
-            scheme: QuantScheme::new(QuantValue::F32, QuantStore::Native),
-            storage_elem: ElemType::Float(FloatKind::F32),
             dims: dims.to_vec(),
-            codebook: None,
             projection: ProjectionKind::Direct,
             roles: ColumnRoles::Single,
             is_scalar: false,
@@ -399,7 +415,7 @@ mod tests {
 
     #[test]
     fn drops_intermediate_noop_cast() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(B0, 4)]),
             operands: vec![
                 f32_operand(0, &[B0]),
@@ -425,16 +441,21 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(2)],
             dynamic_dims: vec![],
-        };
-        let rewritten = CompositionRewriter::new().rewrite(comp);
-        assert_eq!(rewritten.nodes.len(), 1);
-        assert_eq!(rewritten.nodes[0].inputs, vec![TensorId::new(0)]);
-        assert_eq!(rewritten.operands.len(), 2);
+        });
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let bindings = [
+            OperandBindingSpec::plain(TensorId::new(0), f32_elem),
+            OperandBindingSpec::plain(TensorId::new(1), f32_elem),
+        ];
+        let rewritten = CompositionRewriter::new().rewrite(comp, &bindings);
+        assert_eq!(rewritten.nodes().len(), 1);
+        assert_eq!(rewritten.nodes()[0].inputs, vec![TensorId::new(0)]);
+        assert_eq!(rewritten.operands().len(), 2);
     }
 
     #[test]
     fn folds_adjacent_static_batch_dims_but_keeps_reduced_dim() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(B0, 2), (B1, 3), (K, 8)]),
             operands: vec![f32_operand(0, &[B0, B1, K]), f32_operand(1, &[B0, B1])],
             nodes: vec![ProblemNode {
@@ -451,18 +472,23 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(1)],
             dynamic_dims: vec![],
-        };
-        let rewritten = CompositionRewriter::new().rewrite(comp);
-        assert_eq!(rewritten.space.rank(), 2);
-        assert_eq!(rewritten.space.extent(B0), 6);
-        assert_eq!(rewritten.space.extent(K), 8);
-        assert_eq!(rewritten.operands[0].dims, vec![B0, K]);
-        assert_eq!(rewritten.operands[1].dims, vec![B0]);
+        });
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let bindings = [
+            OperandBindingSpec::plain(TensorId::new(0), f32_elem),
+            OperandBindingSpec::plain(TensorId::new(1), f32_elem),
+        ];
+        let rewritten = CompositionRewriter::new().rewrite(comp, &bindings);
+        assert_eq!(rewritten.space().rank(), 2);
+        assert_eq!(rewritten.space().extent(B0), 6);
+        assert_eq!(rewritten.space().extent(K), 8);
+        assert_eq!(rewritten.operands()[0].dims, vec![B0, K]);
+        assert_eq!(rewritten.operands()[1].dims, vec![B0]);
     }
 
     #[test]
     fn drops_noop_listed_after_consumer() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(K, 4)]),
             operands: vec![
                 f32_operand(0, &[K]),
@@ -488,10 +514,15 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(2)],
             dynamic_dims: vec![],
-        };
-        let rewritten = CompositionRewriter::new().rewrite(comp);
-        assert_eq!(rewritten.nodes.len(), 1);
-        assert_eq!(rewritten.nodes[0].inputs, vec![TensorId::new(0)]);
-        assert_eq!(rewritten.operands.len(), 2);
+        });
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let bindings = [
+            OperandBindingSpec::plain(TensorId::new(0), f32_elem),
+            OperandBindingSpec::plain(TensorId::new(1), f32_elem),
+        ];
+        let rewritten = CompositionRewriter::new().rewrite(comp, &bindings);
+        assert_eq!(rewritten.nodes().len(), 1);
+        assert_eq!(rewritten.nodes()[0].inputs, vec![TensorId::new(0)]);
+        assert_eq!(rewritten.operands().len(), 2);
     }
 }

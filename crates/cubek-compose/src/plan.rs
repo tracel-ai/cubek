@@ -48,9 +48,8 @@ impl ExecutionPlan {
 #[cfg(test)]
 mod tests {
     use super::ExecutionPlan;
-    use crate::problem::{ElementaryProblem, MapOp, ProblemComposition, ProblemNode};
-    use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
+    use crate::planning::{ProblemCompositionParts, ProblemNode};
+    use crate::problem::{ElementaryProblem, MapOp, ProblemComposition};
     use cubecl::tile::{Dimension, Space};
     use cubek_std::devices;
     use cubek_std::layout::ColumnRoles;
@@ -61,15 +60,12 @@ mod tests {
         const M: Dimension = Dimension(0);
         let operand = |id| OperandSpec {
             id: TensorId::new(id),
-            scheme: QuantScheme::new(QuantValue::F32, QuantStore::Native),
-            storage_elem: ElemType::Float(FloatKind::F32),
             dims: vec![M],
-            codebook: None,
             projection: ProjectionKind::Direct,
             roles: ColumnRoles::Single,
             is_scalar: false,
         };
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 8)]),
             operands: vec![operand(0), operand(1)],
             nodes: vec![ProblemNode {
@@ -82,7 +78,7 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(1)],
             dynamic_dims: vec![],
-        };
+        });
         let hw = devices::h100();
         let first = ExecutionPlan::plan(&hw, comp.clone(), &[]).expect("valid plan");
         let second = ExecutionPlan::plan(&hw, comp, &[]).expect("valid plan");

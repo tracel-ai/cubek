@@ -197,7 +197,7 @@ pub fn hypercube_last_arrival_shuffle_attention_packed_kernel<EA: Float, E: Floa
 /// own outer cube level above `[Q, S]`.
 #[cube]
 fn query_run_walk(partitioning: &Partitioning, #[comptime] packed_queries: bool) -> Walk {
-    if comptime!(packed_queries) {
+    if packed_queries {
         partitioning.walk().region(0).walk()
     } else {
         partitioning.walk()
@@ -214,7 +214,7 @@ fn cube_is_idle(
     #[comptime] packed_queries: bool,
 ) -> bool {
     let turn_idle = turn.cube_slot >= turn.active_cube_count;
-    if comptime!(packed_queries) {
+    if packed_queries {
         first_step.origin(Q) >= visible.seq_q() as usize || turn_idle
     } else {
         turn_idle
@@ -228,7 +228,7 @@ fn output_slot_box(
     visible: &VisibleKeys,
     #[comptime] packed_queries: bool,
 ) -> SlotBox {
-    if comptime!(packed_queries) {
+    if packed_queries {
         slot_box.in_output_run(visible.first_query() as usize, visible.seq_q() as usize)
     } else {
         slot_box

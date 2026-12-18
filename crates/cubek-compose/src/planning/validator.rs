@@ -5,12 +5,11 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Space};
 use cubek_std::operand::{NodeId, OperandSpec, ProjectionKind, TensorId};
 
+use super::ProblemNode;
 use super::id_map::IdMap;
 use super::id_set::IdSet;
 use super::topological::TopologicalOrderer;
-use crate::problem::{
-    DomainTransformKind, ElementaryProblem, MapOp, ProblemComposition, ProblemNode,
-};
+use crate::problem::{DomainTransformKind, ElementaryProblem, MapOp, ProblemComposition};
 
 const EMPTY_COMPOSITION: &str = "problem composition must contain at least one node";
 const EMPTY_COMPOSITION_OUTPUTS: &str = "problem composition must declare at least one output";
@@ -44,25 +43,25 @@ impl CompositionValidator {
     ///
     /// Returns [`Decline::Unserved`] on any structural violation.
     pub fn validate(&self, composition: &ProblemComposition) -> Result<(), Decline> {
-        if composition.nodes.is_empty() {
+        if composition.nodes().is_empty() {
             return unserved(EMPTY_COMPOSITION);
         }
-        if composition.outputs.is_empty() {
+        if composition.outputs().is_empty() {
             return unserved(EMPTY_COMPOSITION_OUTPUTS);
         }
         check_dims_in_space(
-            &composition.space,
-            &composition.dynamic_dims,
+            composition.space(),
+            composition.dynamic_dims(),
             FOREIGN_DYNAMIC_DIM,
         )?;
-        let declared = collect_declared_tensors(&composition.space, &composition.operands)?;
-        check_projection_refs(&composition.operands, &declared)?;
-        check_tensors_declared(&composition.inputs, &declared)?;
-        check_tensors_declared(&composition.outputs, &declared)?;
-        let inputs: IdSet = composition.inputs.iter().map(TensorId::index).collect();
+        let declared = collect_declared_tensors(composition.space(), composition.operands())?;
+        check_projection_refs(composition.operands(), &declared)?;
+        check_tensors_declared(composition.inputs(), &declared)?;
+        check_tensors_declared(composition.outputs(), &declared)?;
+        let inputs: IdSet = composition.inputs().iter().map(TensorId::index).collect();
         let producers = collect_producers(composition, &declared, &inputs)?;
-        check_outputs_available(&composition.outputs, &inputs, &producers)?;
-        check_acyclic(&composition.nodes, &producers)
+        check_outputs_available(composition.outputs(), &inputs, &producers)?;
+        check_acyclic(composition.nodes(), &producers)
     }
 }
 
@@ -146,10 +145,10 @@ fn collect_producers(
 ) -> Result<IdMap<NodeId>, Decline> {
     let mut node_ids = IdSet::new();
     let mut producers = IdMap::new();
-    for node in &composition.nodes {
+    for node in composition.nodes() {
         validate_node(
             node,
-            &composition.space,
+            composition.space(),
             declared,
             inputs,
             &mut node_ids,
@@ -220,9 +219,6 @@ fn check_problem_dims(problem: &ElementaryProblem, space: &Space) -> Result<(), 
 
 fn check_problem_aux_tensors(problem: &ElementaryProblem, declared: &IdSet) -> Result<(), Decline> {
     match problem {
-        ElementaryProblem::Map(MapOp::RsqrtEps { eps_input }) => {
-            check_tensor_declared(*eps_input, declared)
-        }
         ElementaryProblem::Map(MapOp::Rotary {
             device_pos_input: Some(tensor),
         })
@@ -279,8 +275,7 @@ fn check_acyclic(nodes: &[ProblemNode], producers: &IdMap<NodeId>) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
+    use crate::planning::ProblemCompositionParts;
     use cubek_std::layout::ColumnRoles;
 
     const M: Dimension = Dimension(0);
@@ -290,10 +285,7 @@ mod tests {
     fn f32_operand(id: u16, dims: &[Dimension]) -> OperandSpec {
         OperandSpec {
             id: TensorId::new(id),
-            scheme: QuantScheme::new(QuantValue::F32, QuantStore::Native),
-            storage_elem: ElemType::Float(FloatKind::F32),
             dims: dims.to_vec(),
-            codebook: None,
             projection: ProjectionKind::Direct,
             roles: ColumnRoles::Single,
             is_scalar: false,
@@ -302,20 +294,20 @@ mod tests {
 
     #[test]
     fn rejects_empty_composition() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4), (N, 4)]),
             operands: vec![],
             nodes: vec![],
             inputs: vec![],
             outputs: vec![],
             dynamic_dims: vec![],
-        };
+        });
         assert!(CompositionValidator::new().validate(&comp).is_err());
     }
 
     #[test]
     fn rejects_cycle() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4)]),
             operands: vec![f32_operand(0, &[M]), f32_operand(1, &[M])],
             nodes: vec![
@@ -337,7 +329,7 @@ mod tests {
             inputs: vec![],
             outputs: vec![TensorId::new(1)],
             dynamic_dims: vec![],
-        };
+        });
         assert_eq!(
             CompositionValidator::new().validate(&comp),
             Err(Decline::Unserved {
@@ -348,7 +340,7 @@ mod tests {
 
     #[test]
     fn rejects_foreign_dimension() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4)]),
             operands: vec![f32_operand(0, &[M]), f32_operand(1, &[FOREIGN])],
             nodes: vec![ProblemNode {
@@ -361,7 +353,7 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(1)],
             dynamic_dims: vec![],
-        };
+        });
         assert_eq!(
             CompositionValidator::new().validate(&comp),
             Err(Decline::Unserved {
@@ -372,7 +364,7 @@ mod tests {
 
     #[test]
     fn rejects_multiple_producers() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4)]),
             operands: vec![f32_operand(0, &[M]), f32_operand(1, &[M])],
             nodes: vec![
@@ -394,7 +386,7 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(1)],
             dynamic_dims: vec![],
-        };
+        });
         assert_eq!(
             CompositionValidator::new().validate(&comp),
             Err(Decline::Unserved {
@@ -405,7 +397,7 @@ mod tests {
 
     #[test]
     fn accepts_multi_output_composition() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4)]),
             operands: vec![
                 f32_operand(0, &[M]),
@@ -422,13 +414,13 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![TensorId::new(1), TensorId::new(2)],
             dynamic_dims: vec![],
-        };
+        });
         assert_eq!(CompositionValidator::new().validate(&comp), Ok(()));
     }
 
     #[test]
     fn rejects_empty_and_input_only_outputs() {
-        let mut comp = ProblemComposition {
+        let mut comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4)]),
             operands: vec![f32_operand(0, &[M]), f32_operand(1, &[M])],
             nodes: vec![ProblemNode {
@@ -441,14 +433,14 @@ mod tests {
             inputs: vec![TensorId::new(0)],
             outputs: vec![],
             dynamic_dims: vec![],
-        };
+        });
         assert_eq!(
             CompositionValidator::new().validate(&comp),
             Err(Decline::Unserved {
                 why: EMPTY_COMPOSITION_OUTPUTS
             })
         );
-        comp.outputs = vec![TensorId::new(0)];
+        comp.output(TensorId::new(0));
         assert_eq!(
             CompositionValidator::new().validate(&comp),
             Err(Decline::Unserved {
@@ -459,7 +451,7 @@ mod tests {
 
     #[test]
     fn rejects_single_node_self_loop() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4)]),
             operands: vec![f32_operand(70, &[M])],
             nodes: vec![ProblemNode {
@@ -472,7 +464,7 @@ mod tests {
             inputs: vec![],
             outputs: vec![TensorId::new(70)],
             dynamic_dims: vec![],
-        };
+        });
         assert_eq!(
             CompositionValidator::new().validate(&comp),
             Err(Decline::Unserved {
@@ -483,7 +475,7 @@ mod tests {
 
     #[test]
     fn accepts_sparse_high_ids() {
-        let comp = ProblemComposition {
+        let comp = ProblemComposition::from_parts(ProblemCompositionParts {
             space: Space::new(&[(M, 4)]),
             operands: vec![
                 f32_operand(64, &[M]),
@@ -509,7 +501,7 @@ mod tests {
             inputs: vec![TensorId::new(64)],
             outputs: vec![TensorId::new(65_000)],
             dynamic_dims: vec![],
-        };
+        });
         assert_eq!(CompositionValidator::new().validate(&comp), Ok(()));
     }
 }

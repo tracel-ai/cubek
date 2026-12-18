@@ -44,7 +44,6 @@ use crate::planning::{MicrokernelNode, ReduceMicrokernel};
 #[allow(
     clippy::extra_unused_type_parameters,
     clippy::needless_range_loop,
-    clippy::too_many_arguments,
     reason = "each element is defined from its operand at launch, and unsized atomic arrivals are passed directly"
 )]
 #[cube(launch_unchecked)]
@@ -71,7 +70,7 @@ pub fn hypercube_composition_kernel<
     let served = O::serve::<E, VO>(dest, &partitioning);
     let aux0: ComptimeOption<Tile> = aux_out0.map(|tensor| tensor.tile_mut(&partitioning));
     let aux1: ComptimeOption<Tile> = aux_out1.map(|tensor| tensor.tile_mut(&partitioning));
-    let node_count = comptime!(blueprint.composition.steps.len());
+    let node_count = blueprint.composition.steps.len();
 
     #[unroll]
     for node_index in 0..node_count {
@@ -108,10 +107,6 @@ pub fn hypercube_composition_kernel<
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards split reduction operands, scratch partials, indices, and arrival counters"
-)]
 fn run_hypercube_last_arrival_reduce<
     In: Numeric,
     Acc: Numeric,
@@ -131,9 +126,9 @@ fn run_hypercube_last_arrival_reduce<
     partitioning: &Partitioning,
     #[comptime] microkernel: HypercubeLastArrivalReduceMicrokernel,
 ) {
-    let item = comptime!(microkernel.item());
-    let size!(K) = comptime!(item.operation.written_per_row());
-    let carrier = comptime!(item.operation.carrier());
+    let item = microkernel.item();
+    let size!(K) = item.operation.written_per_row();
+    let carrier = item.operation.carrier();
     let x = serve_reduce_input::<In, I>(operands, unbound_in, partitioning);
     let o = served.tile();
     let p = partials.tile_mut(partitioning);
@@ -199,10 +194,6 @@ fn run_hypercube_last_arrival_reduce<
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards split reduction tiles, arrival slice, and runtime split extents to the microkernel"
-)]
 fn run_hypercube_last_arrival_carrier<
     In: Numeric,
     Acc: Numeric,
@@ -223,7 +214,7 @@ fn run_hypercube_last_arrival_carrier<
     value_count: u32,
     partitioning: &Partitioning,
 ) {
-    let item = comptime!(microkernel.item());
+    let item = microkernel.item();
     for cube in partitioning {
         let place = split_place::<N>(&cube, item);
         microkernel
