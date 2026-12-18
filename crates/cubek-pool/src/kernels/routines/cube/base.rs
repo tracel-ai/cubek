@@ -191,6 +191,7 @@ impl PoolRoutine for CubeMaxPoolRoutine {
                 ComptimeOptionArgs::None,
                 Buffered::arg((binding.output, Write::Replace)),
                 ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,
                 [element, element, element, element],

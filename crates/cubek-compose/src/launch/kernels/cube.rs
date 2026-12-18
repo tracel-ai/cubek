@@ -19,10 +19,14 @@ use cubek_microkernel::swiglu::cube::CubeSwigluMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::compile::{
-    ContractMicrokernel, MapMicrokernel, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel,
+    AttentionMicrokernel, ContractMicrokernel, MapMicrokernel, MicrokernelNode, ReduceMicrokernel,
+    RowNormMicrokernel,
 };
+use crate::launch::kernels::attention::{run_cube_shuffle_attention, run_cube_staged_attention};
+use crate::launch::kernels::attention_backward::run_cube_attention_backward;
 use crate::launch::kernels::reduce_input::serve_reduce_input;
 use crate::launch::operands::KernelOperands;
+use crate::launch::raw_outputs::RawOutputs;
 
 /// Runs a cube-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -32,16 +36,16 @@ use crate::launch::operands::KernelOperands;
 ///
 /// # Operand Leaves
 ///
-/// - `operands.in0`: primary input tile tensor bound through `partitioning`.
-/// - `operands.in1`: secondary input tile tensor (such as normalization weight) bound through
-///   `partitioning`.
+/// - `operands.in0`: left-hand input tile tensor (plain buffer, packed block-scaled tensor, or TMA
+///   descriptor) bound through `partitioning`.
+/// - `operands.in1`: right-hand input tile tensor (plain buffer, slab stack, packed block-scaled
+///   tensor, or TMA descriptor) bound through `partitioning`.
 /// - `operands.in2`..`operands.in7`, `operands.out0`..`operands.out3`, `operands.atomic_out`,
 ///   `operands.u32_scalars`, `operands.f32_scalars`: optional composition operand slots and runtime
 ///   scalar leaves.
-/// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
-/// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
-///   operand.
-/// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices).
+/// - `dest`: destination operand `O::Arg<E>` (buffer, TMA store descriptor, external sink, or
+///   region handoff) served at vector width `VO`; must not alias any input operand.
+/// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -62,6 +66,7 @@ pub fn cube_composition_kernel<
     unbound_in: &ComptimeOption<I::Arg>,
     dest: &mut O::Arg<E>,
     aux_out: ComptimeOption<&mut TileTensor<'static>>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[define(EA, EL, ER, E)] _elements: [ElemType; 4],
@@ -147,6 +152,49 @@ pub fn cube_composition_kernel<
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeMaxPool(microkernel)) => {
                 run_cube_max_pool::<O::Served<E>>(operands, &served, &partitioning, microkernel);
+            }
+            MicrokernelNode::Attention(AttentionMicrokernel::CubeStaged {
+                microkernel,
+                visibility,
+                compact,
+            }) => {
+                run_cube_staged_attention::<EA, ER, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    microkernel,
+                    visibility,
+                    compact,
+                    comptime!(blueprint.storage.clone()),
+                );
+            }
+            MicrokernelNode::Attention(AttentionMicrokernel::CubeShuffle {
+                microkernel,
+                value_dim_count,
+                visibility,
+                compact,
+            }) => {
+                run_cube_shuffle_attention::<EA, EL, ER, E, VO, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    microkernel,
+                    value_dim_count,
+                    visibility,
+                    compact,
+                );
+            }
+            MicrokernelNode::AttentionBackward(node) => {
+                run_cube_attention_backward::<EA, EL, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    raw_outputs,
+                    &partitioning,
+                    node,
+                );
             }
             _ => {}
         }

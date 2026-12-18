@@ -1,7 +1,10 @@
 use core::fmt::{self, Display};
+#[cfg(test)]
 use cubecl::prelude::*;
+#[cfg(test)]
 use cubecl::std::FastDivmod;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
+#[cfg(test)]
 use cubecl::{self as cubecl, cube};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -75,6 +78,7 @@ impl Microkernel for UnitBlockPagesMicrokernel {
     }
 }
 
+#[cfg(test)]
 #[cube]
 impl UnitBlockPagesMicrokernel {
     /// Writes `block_pages[sequence, slot]`: sequence `sequence`'s `slot`-th listed block,

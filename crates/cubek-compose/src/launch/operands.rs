@@ -5,6 +5,8 @@ use cubecl::tile::launch::Output;
 use cubecl::tile::{Partitioning, Tile, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, CubeLaunch, CubeType, cube};
 
+use crate::launch::raw_tensor::{RawTensor, RawTensorLaunch};
+
 /// Runtime argument type produced by [`cubecl::tile::Launcher::partitioning_arg`].
 pub type PartitioningArg = <Partitioning as LaunchArg>::RuntimeArg;
 
@@ -44,6 +46,10 @@ pub struct KernelOperands {
     pub out3: ComptimeOption<TileTensor<'static>>,
     /// Optional atomic `f32` accumulation output.
     pub atomic_out: ComptimeOption<Output<'static, f32>>,
+    /// Optional read-only raw tensor slot 0 (such as sequence lengths, listed blocks, or strided query).
+    pub raw_in0: ComptimeOption<RawTensor>,
+    /// Optional read-only raw tensor slot 1 (such as cumulative query ends or cache page table).
+    pub raw_in1: ComptimeOption<RawTensor>,
     /// Runtime `u32` scalar leaves (such as dynamic lengths or runtime `k`).
     pub u32_scalars: Sequence<u32>,
     /// Runtime `f32` scalar leaves (such as normalization epsilon).
@@ -54,6 +60,8 @@ impl KernelOperandsLaunch {
     /// Builds launch operands with every tensor slot absent and empty scalar sequences.
     pub fn empty() -> Self {
         Self::new(
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
             ComptimeOptionArgs::None,
             ComptimeOptionArgs::None,
             ComptimeOptionArgs::None,
@@ -114,6 +122,93 @@ impl KernelOperandsLaunch {
         Self {
             in0: ComptimeOptionArgs::Some(in0),
             in1: ComptimeOptionArgs::Some(in1),
+            f32_scalars,
+            ..Self::empty()
+        }
+    }
+
+    /// Builds launch operands carrying six input tensors (`in0..in5`), two `u32` scalars, and one
+    /// `f32` scalar (for attention backward passes).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "packs six tile-tensor inputs and three runtime scalars directly into KernelOperands"
+    )]
+    pub fn six_inputs_with_scalars(
+        inputs: [TileTensorLaunch; 6],
+        u32_0: u32,
+        u32_1: u32,
+        f32_0: f32,
+    ) -> Self {
+        let [in0, in1, in2, in3, in4, in5] = inputs;
+        let mut u32_scalars = SequenceArg::new();
+        u32_scalars.push(u32_0);
+        u32_scalars.push(u32_1);
+        let mut f32_scalars = SequenceArg::new();
+        f32_scalars.push(f32_0);
+        Self {
+            in0: ComptimeOptionArgs::Some(in0),
+            in1: ComptimeOptionArgs::Some(in1),
+            in2: ComptimeOptionArgs::Some(in2),
+            in3: ComptimeOptionArgs::Some(in3),
+            in4: ComptimeOptionArgs::Some(in4),
+            in5: ComptimeOptionArgs::Some(in5),
+            u32_scalars,
+            f32_scalars,
+            ..Self::empty()
+        }
+    }
+
+    /// Builds launch operands carrying read-only raw tensors and runtime `u32` scalars.
+    pub fn raw_inputs(
+        raw_in0: RawTensorLaunch,
+        raw_in1: Option<RawTensorLaunch>,
+        scalars: &[u32],
+    ) -> Self {
+        let mut u32_scalars = SequenceArg::new();
+        for &value in scalars {
+            u32_scalars.push(value);
+        }
+        Self {
+            raw_in0: ComptimeOptionArgs::Some(raw_in0),
+            raw_in1: raw_in1.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
+            u32_scalars,
+            ..Self::empty()
+        }
+    }
+
+    /// Builds launch operands for forward attention kernels.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "packs Q/K/V, optional fixup, mask, distance bias, lengths, query_ends, and scalars"
+    )]
+    pub fn attention(
+        query: TileTensorLaunch,
+        key: TileTensorLaunch,
+        value: TileTensorLaunch,
+        key_fixup: Option<TileTensorLaunch>,
+        mask: ComptimeOptionArgs<TileTensor<'static>>,
+        distance_bias: ComptimeOptionArgs<TileTensor<'static>>,
+        lengths: RawTensorLaunch,
+        query_ends: Option<RawTensorLaunch>,
+        u32_values: &[u32],
+        scale: f32,
+    ) -> Self {
+        let mut u32_scalars = SequenceArg::new();
+        for &v in u32_values {
+            u32_scalars.push(v);
+        }
+        let mut f32_scalars = SequenceArg::new();
+        f32_scalars.push(scale);
+        Self {
+            in0: ComptimeOptionArgs::Some(query),
+            in1: ComptimeOptionArgs::Some(key),
+            in2: ComptimeOptionArgs::Some(value),
+            in3: key_fixup.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
+            in4: mask,
+            in5: distance_bias,
+            raw_in0: ComptimeOptionArgs::Some(lengths),
+            raw_in1: query_ends.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
+            u32_scalars,
             f32_scalars,
             ..Self::empty()
         }

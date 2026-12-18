@@ -5,6 +5,7 @@
 
 mod binding;
 mod candidate;
+mod composition;
 mod estimate;
 mod gradients;
 mod key;

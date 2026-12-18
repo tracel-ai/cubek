@@ -13,9 +13,18 @@ use cubek_microkernel::reduce::{
 };
 
 use crate::blueprint::CompositionBlueprint;
-use crate::compile::{ContractMicrokernel, MicrokernelNode, ReduceMicrokernel};
+use crate::compile::{
+    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MicrokernelNode,
+    ReduceMicrokernel,
+};
+use crate::launch::kernels::attention::{
+    run_hypercube_fragment_partial_attention, run_hypercube_last_arrival_shuffle_attention,
+    run_hypercube_shuffle_partial_attention, run_hypercube_stream_fragment_attention,
+};
+use crate::launch::kernels::attention_backward::run_hypercube_attention_backward;
 use crate::launch::kernels::reduce_input::{serve_reduce_input, split_place};
 use crate::launch::operands::KernelOperands;
+use crate::launch::raw_outputs::RawOutputs;
 
 /// Runs a hypercube-scope [`CompositionBlueprint`] over `operands`, coordinating split reduction
 /// partials through optional `slots` and `arrivals` and delivering each completed output tile
@@ -27,8 +36,11 @@ use crate::launch::operands::KernelOperands;
 ///
 /// # Operand Leaves
 ///
-/// - `operands.in0`: primary input tile tensor bound through `partitioning`.
-/// - `operands.in1`..`operands.in7`, `operands.out0`..`operands.out3`, `operands.atomic_out`,
+/// - `operands.in0`: left-hand input tile tensor (buffer or TMA descriptor) bound through
+///   `partitioning`.
+/// - `operands.in1`: right-hand input tile tensor (buffer or TMA descriptor) bound through
+///   `partitioning`.
+/// - `operands.in2`..`operands.in7`, `operands.out0`..`operands.out3`, `operands.atomic_out`,
 ///   `operands.u32_scalars`, `operands.f32_scalars`: optional composition operand slots and runtime
 ///   scalar leaves.
 /// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
@@ -44,7 +56,6 @@ use crate::launch::operands::KernelOperands;
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
 #[allow(
     clippy::extra_unused_type_parameters,
-    clippy::needless_range_loop,
     clippy::too_many_arguments,
     reason = "each element is defined from its operand at launch, and unsized atomic arrivals are passed directly"
 )]
@@ -63,6 +74,7 @@ pub fn hypercube_composition_kernel<
     dest: &mut O::Arg<E>,
     aux_out0: ComptimeOption<&mut TileTensor<'static>>,
     aux_out1: ComptimeOption<&mut TileTensor<'static>>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     slots: &mut ComptimeOption<TileTensor<'static>>,
     arrivals: ComptimeOption<&[Atomic<u32>]>,
     partitioning: Partitioning,
@@ -112,6 +124,101 @@ pub fn hypercube_composition_kernel<
                     &served,
                     &partitioning,
                     microkernel,
+                );
+            }
+            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeLastArrivalShuffle {
+                microkernel,
+                merge,
+                visibility,
+                packed,
+            }) => {
+                let raw = raw_outputs.as_mut().unwrap();
+                let arrival_slice = arrivals.unwrap();
+                run_hypercube_last_arrival_shuffle_attention::<EA, EL, ER, E, VO>(
+                    operands,
+                    raw,
+                    arrival_slice,
+                    &partitioning,
+                    microkernel,
+                    merge,
+                    visibility,
+                    packed,
+                );
+            }
+            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeShufflePartial {
+                microkernel,
+                cube_count,
+                value_dim_count,
+                visibility,
+                packed,
+            }) => {
+                let raw = raw_outputs.as_mut().unwrap();
+                run_hypercube_shuffle_partial_attention::<EA, EL, ER, VO>(
+                    operands,
+                    raw,
+                    &partitioning,
+                    microkernel,
+                    cube_count,
+                    value_dim_count,
+                    visibility,
+                    packed,
+                );
+            }
+            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeFragmentPartial {
+                microkernel,
+                cube_count,
+                visibility,
+            }) => {
+                let raw = raw_outputs.as_mut().unwrap();
+                run_hypercube_fragment_partial_attention::<EA, ER, O::Served<E>>(
+                    operands,
+                    &served,
+                    raw,
+                    &partitioning,
+                    microkernel,
+                    cube_count,
+                    visibility,
+                    comptime!(blueprint.storage.clone()),
+                );
+            }
+            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeStreamFragment {
+                microkernel,
+                split_count,
+                visibility,
+            }) => {
+                let raw = raw_outputs.as_mut().unwrap();
+                let arrival_slice = arrivals.unwrap();
+                run_hypercube_stream_fragment_attention::<EA, ER, E, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    raw,
+                    arrival_slice,
+                    &partitioning,
+                    microkernel,
+                    split_count,
+                    visibility,
+                    comptime!(blueprint.storage.clone()),
+                );
+            }
+            MicrokernelNode::AttentionBackward(
+                AttentionBackwardMicrokernel::HypercubeKeyGradient {
+                    microkernel,
+                    pipelining,
+                    visibility,
+                    atomic_kv,
+                },
+            ) => {
+                run_hypercube_attention_backward::<EA, EL, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    raw_outputs,
+                    &partitioning,
+                    microkernel,
+                    pipelining,
+                    visibility,
+                    atomic_kv,
                 );
             }
             _ => {}

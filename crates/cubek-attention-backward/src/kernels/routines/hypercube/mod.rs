@@ -10,7 +10,6 @@
 
 mod base;
 mod gradient_sum;
-mod kernel;
 mod key_gradient_query_sum;
 
 pub use base::*;

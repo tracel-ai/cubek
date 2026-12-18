@@ -57,7 +57,7 @@ std = [
 
 attention = ["cubek-attention"]
 # Attention's backward pass, for training: its own crate, off unless a caller asks for it.
-attention-backward = ["cubek-attention-backward"]
+attention-backward = ["cubek-attention-backward", "compose"]
 interpolate = ["cubek-interpolate"]
 pool = ["cubek-pool", "compose"]
 convolution = ["cubek-convolution"]
@@ -69,7 +69,7 @@ matmul-tiled = ["cubek-matmul?/tiled", "compose"]
 matmul-multi-level = ["cubek-matmul?/multi-level"]
 # The microkernels the kernels are built from, for a caller writing kernels of its own.
 microkernel = ["cubek-microkernel", "stdlib"]
-attention-tiled = ["cubek-attention?/tiled"]
+attention-tiled = ["cubek-attention?/tiled", "compose"]
 quantization = ["cubek-quant/kernels"]
 random = ["cubek-random"]
 reduce = ["cubek-reduce", "compose"]

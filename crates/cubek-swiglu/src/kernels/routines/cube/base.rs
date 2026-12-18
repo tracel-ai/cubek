@@ -174,6 +174,7 @@ impl SwigluRoutine<CubeSwigluMicrokernel> for CubeSwigluRoutine {
                 cubecl::prelude::ComptimeOptionArgs::None,
                 O::arg(binding.out),
                 cubecl::prelude::ComptimeOptionArgs::None,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,
                 [accum, problem.element, problem.element, problem.element],

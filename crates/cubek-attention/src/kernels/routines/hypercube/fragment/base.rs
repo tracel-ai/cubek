@@ -1,4 +1,3 @@
-use super::kernel::hypercube_fragment_partial_attention_kernel;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartialSlots, AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem,
@@ -8,8 +7,14 @@ use crate::kernels::{
     QueryOrder,
 };
 use core::num::NonZeroUsize;
+use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::StageStorage;
+use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::launch::{Decline, Vectorization};
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, RawOutputsLaunch, RawTensorLaunch,
+    hypercube_composition_kernel,
+};
 use cubek_microkernel::attention::hypercube::{
     HypercubeStagedAttentionMicrokernel, HypercubeStagedAttentionMicrokernelSettings,
 };
@@ -18,6 +23,7 @@ use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicro
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// Partial attention, with several cubes owning every box of queries, every cube walking its own
 /// run of the keys: each cube stages its run's keys and values once for its plane fragments, on a
@@ -229,34 +235,62 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
         let [sum, _, staged, probabilities] = microkernel
             .served(&problem.work_item())
             .served_kernel_elements();
+        let composed = CompositionBlueprint::single_with(
+            Scope::Hypercube,
+            blueprint.partitioning.kernel().clone(),
+            MicrokernelNode::Attention(
+                cubek_compose::AttentionMicrokernel::HypercubeFragmentPartial {
+                    microkernel: microkernel,
+                    cube_count: cubes,
+                    visibility: problem.visibility,
+                },
+            ),
+            blueprint.shared_memory.clone(),
+            1,
+            1,
+        );
+        let out_elem = problem.elements.out;
+        let operands = KernelOperandsLaunch::attention(
+            binding.query,
+            key,
+            value,
+            None,
+            binding.tables.mask,
+            binding.tables.distance_bias,
+            RawTensorLaunch::u32(binding.lengths),
+            None,
+            &[problem.query_count as u32, problem.key_count as u32],
+            binding.scale,
+        );
+        let raw_out = RawOutputsLaunch::attention_slots(
+            RawTensorLaunch::vectorized(slot_out, sum, 1),
+            RawTensorLaunch::scalar(slot_max, sum),
+            RawTensorLaunch::scalar(slot_sum, sum),
+            None,
+            None,
+        );
         // SAFETY: every operand is bound through the launcher, which masks the reads of a tile the
         // problem's edge cuts short, the keys and values are read no further than the attended
         // length, capped at the keys the launch is given, the problem's positions the buffers or
         // their table reach, and the output is read for its shape alone. A plane writes no slot but
         // its own, for the rows of its box the problem holds.
         Ok(move || unsafe {
-            hypercube_fragment_partial_attention_kernel::launch_unchecked(
+            hypercube_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
-                binding.query,
-                key,
-                value,
-                binding.out,
-                slot_out,
-                slot_max,
-                slot_sum,
-                binding.tables,
-                binding.lengths,
-                problem.query_count as u32,
-                problem.key_count as u32,
-                binding.scale,
+                1,
+                operands,
+                ComptimeOptionArgs::None,
+                OutputArgs::Tensor(binding.out),
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::Some(raw_out),
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                microkernel,
-                cubes,
-                problem.visibility,
-                blueprint.shared_memory.clone(),
-                [sum, staged, probabilities],
+                composed,
+                [sum, staged, probabilities, out_elem],
             );
         })
     }

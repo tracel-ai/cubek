@@ -468,6 +468,7 @@ impl ReduceRoutine for HypercubeLastArrivalReduceRoutine {
                 Buffered::arg((binding.out, Write::Replace)),
                 binding.indices.map(Bound::arg).into(),
                 partial_indices.map(Bound::arg).into(),
+                ComptimeOptionArgs::None,
                 ComptimeOptionArgs::Some(partials.arg()),
                 ComptimeOptionArgs::Some(arrivals),
                 launcher.partitioning_arg(),

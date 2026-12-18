@@ -45,6 +45,7 @@ use crate::blueprint::CompositionBlueprint;
 use crate::compile::{
     ContractMicrokernel, MapMicrokernel, MicrokernelNode, Pattern, RowNormMicrokernel, StagePlan,
 };
+use crate::prepare::attention::{AttentionPreparer, AttentionSpecs};
 use crate::prepare::contraction::{ContractionSpecs, MAX_REDUCTION_UNROLL_COUNT};
 use crate::prepare::extract::{StageExtractor, StageSinkCheck};
 use crate::prepare::pool::{PoolPreparer, PoolSpecs};
@@ -200,6 +201,14 @@ impl LaunchPreparer for CubeLaunchPreparer {
                 }
                 cube_settings_for(&[1, 4])
             }
+            Pattern::AttentionDiamond => {
+                if hw.plane_dim().is_err()
+                    || !AttentionSpecs::extract(stage).is_ok_and(|s| !s.has_qjl_residual)
+                {
+                    return Vec::new();
+                }
+                vec![ScopeSettings::Cube(CubeCompositionSettings::DEFAULT)]
+            }
             _ => Vec::new(),
         }
     }
@@ -235,6 +244,9 @@ impl LaunchPreparer for CubeLaunchPreparer {
                 ReducePreparer::prepare_cube(hw, stage, &cube, effective_contract)
             }
             Pattern::Pointwise => prepare_cube_swiglu(hw, stage, &cube, effective_contract),
+            Pattern::AttentionDiamond => {
+                AttentionPreparer::prepare_cube(hw, stage, &cube, effective_contract)
+            }
             _ => Err(Decline::Unserved {
                 why: UNSUPPORTED_PATTERN,
             }),
