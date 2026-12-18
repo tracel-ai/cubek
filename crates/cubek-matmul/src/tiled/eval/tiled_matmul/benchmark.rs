@@ -91,8 +91,8 @@ struct TiledMatmulBench {
 #[derive(Clone)]
 enum TiledInputs {
     Stored {
-        lhs: StoredTensor,
-        rhs: StoredTensor,
+        lhs: Box<StoredTensor>,
+        rhs: Box<StoredTensor>,
         out: TensorHandle,
         workspace: Option<MatmulWorkspace>,
     },
@@ -301,8 +301,8 @@ impl Benchmark for TiledMatmulBench {
         let out = TensorHandle::zeros(&self.client, Shape::new([s.m, s.n]), bf16);
         let workspace = allocate_workspace(&self.client, &lhs, &rhs, &out);
         TiledInputs::Stored {
-            lhs,
-            rhs,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
             out,
             workspace,
         }
@@ -318,7 +318,7 @@ impl Benchmark for TiledMatmulBench {
                 rhs,
                 out,
                 workspace,
-            } => execute_stored(&self.strategy, &self.client, lhs, rhs, out, workspace),
+            } => execute_stored(&self.strategy, &self.client, *lhs, *rhs, out, workspace),
         }
     }
 

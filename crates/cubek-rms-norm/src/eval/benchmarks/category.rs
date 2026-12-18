@@ -1,3 +1,4 @@
+use cubecl::benchmark::TimingMethod;
 use cubek_test_utils::{CatalogEntry, RunSamples};
 
 use super::{RmsNormSpec, RmsNormStrategy, bench, problems, strategies};
@@ -23,6 +24,10 @@ impl cubek_test_utils::Category for Category {
 
     fn strategies(&self) -> Vec<CatalogEntry<RmsNormStrategy>> {
         strategies()
+    }
+
+    fn timing_method(&self) -> TimingMethod {
+        cubek_test_utils::timing_method(TimingMethod::Device)
     }
 
     fn bench(

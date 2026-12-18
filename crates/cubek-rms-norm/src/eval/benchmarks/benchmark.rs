@@ -60,7 +60,7 @@ pub fn bench(
         samples: num_samples,
     };
     let durations = bench
-        .run(cubek_test_utils::timing_method(TimingMethod::System))
+        .run(cubek_test_utils::timing_method(TimingMethod::Device))
         .map_err(|e| format!("benchmark failed: {e}"))?
         .durations;
     Ok(RunSamples::new(durations))
@@ -80,12 +80,36 @@ enum RmsNormCandidate {
     Cube(RmsNormRoutineCandidate<CubeRmsNormRoutine>),
 }
 
+#[derive(Clone)]
+enum RmsNormOut {
+    Plain(TensorHandle),
+    Encoded(Box<StoredTensor>),
+}
+
 impl RmsNormCandidate {
-    fn launch_into(&self, call: &RmsNormCall, out: StoredTensor) -> Result<(), String> {
-        match self {
-            Self::CubeGroups(c) => c.launch_into(call, out).map_err(|e| format!("{e}")),
-            Self::Plane(c) => c.launch_into(call, out).map_err(|e| format!("{e}")),
-            Self::Cube(c) => c.launch_into(call, out).map_err(|e| format!("{e}")),
+    fn launch(&self, call: &RmsNormCall, out: RmsNormOut) -> Result<(), String> {
+        match (self, out) {
+            (Self::CubeGroups(c), RmsNormOut::Plain(h)) => c
+                .launch_contiguous(call, h)
+                .map(|_| ())
+                .map_err(|e| format!("{e}")),
+            (Self::Plane(c), RmsNormOut::Plain(h)) => c
+                .launch_contiguous(call, h)
+                .map(|_| ())
+                .map_err(|e| format!("{e}")),
+            (Self::Cube(c), RmsNormOut::Plain(h)) => c
+                .launch_contiguous(call, h)
+                .map(|_| ())
+                .map_err(|e| format!("{e}")),
+            (Self::CubeGroups(c), RmsNormOut::Encoded(s)) => {
+                c.launch_encoded(call, *s).map_err(|e| format!("{e}"))
+            }
+            (Self::Plane(c), RmsNormOut::Encoded(s)) => {
+                c.launch_encoded(call, *s).map_err(|e| format!("{e}"))
+            }
+            (Self::Cube(c), RmsNormOut::Encoded(s)) => {
+                c.launch_encoded(call, *s).map_err(|e| format!("{e}"))
+            }
         }
     }
 }
@@ -95,7 +119,7 @@ struct RmsNormInputs {
     candidate: RmsNormCandidate,
     input: TensorHandle,
     weight: TensorHandle,
-    out: StoredTensor,
+    out: RmsNormOut,
 }
 
 fn uniform(client: &Client, shape: Vec<usize>, elem: ElemType, seed: u64) -> TensorHandle {
@@ -154,10 +178,14 @@ impl Benchmark for RmsNormBench {
         let input = uniform(&self.client, vec![s.rows, s.dim], elem, 0);
         let weight = uniform(&self.client, vec![s.dim], elem, 1);
         let out = match s.output {
-            RmsNormOutput::Plain => StoredTensor::plain(PlainTensor::from_handle(
-                TensorHandle::zeros(&self.client, Shape::new([s.rows, s.dim]), elem),
+            RmsNormOutput::Plain => RmsNormOut::Plain(TensorHandle::zeros(
+                &self.client,
+                Shape::new([s.rows, s.dim]),
+                elem,
             )),
-            RmsNormOutput::EncodedNvfp4 => nvfp4_stored(&self.client, s.rows, s.dim),
+            RmsNormOutput::EncodedNvfp4 => {
+                RmsNormOut::Encoded(Box::new(nvfp4_stored(&self.client, s.rows, s.dim)))
+            }
         };
         Ok(RmsNormInputs {
             candidate,
@@ -175,7 +203,7 @@ impl Benchmark for RmsNormBench {
             weight: PlainTensor::from_handle(input.weight),
             epsilon: EPSILON,
         };
-        input.candidate.launch_into(&call, input.out)
+        input.candidate.launch(&call, input.out)
     }
 
     fn num_samples(&self) -> usize {

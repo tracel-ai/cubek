@@ -43,7 +43,16 @@ fn exact_quant_values(
     seed: usize,
 ) -> Vec<f32> {
     let peak = scheme.value.range().1 as usize;
-    let scale = 2.0f32.powi(-(peak.ilog2() as i32 + 2));
+    let is_per_tensor = scheme
+        .levels()
+        .next()
+        .is_some_and(|l| l.size == cubecl::quant::scheme::BlockSize::TENSOR);
+    let scale = if is_per_tensor {
+        // `TestInput` fixes per-tensor scale to `1.0 / max_abs_q`.
+        1.0 / peak as f32
+    } else {
+        2.0f32.powi(-(peak.ilog2() as i32 + 2))
+    };
     (0..rows * cols)
         .map(|i| {
             if i % block == 0 {

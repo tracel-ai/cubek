@@ -56,7 +56,7 @@ pub fn bench(
         samples: num_samples,
     };
     let durations = bench
-        .run(cubek_test_utils::timing_method(TimingMethod::System))
+        .run(cubek_test_utils::timing_method(TimingMethod::Device))
         .map_err(|e| format!("benchmark failed: {e}"))?
         .durations;
     Ok(RunSamples::new(durations))
@@ -97,15 +97,21 @@ struct SwigluBench {
 }
 
 #[derive(Clone)]
+enum SwigluOut {
+    Plain(TensorHandle),
+    Encoded(Box<StoredTensor>),
+}
+
+#[derive(Clone)]
 enum SwigluInputs {
     Standalone {
         candidate: SwigluRoutineCandidate<CubeSwigluRoutine>,
         both: TensorHandle,
-        out: Box<StoredTensor>,
+        out: SwigluOut,
     },
     Gated {
         call: Box<GatedProductCall>,
-        blueprint: <CubeStagedGatedProductRoutine as Routine>::Blueprint,
+        blueprint: Box<<CubeStagedGatedProductRoutine as Routine>::Blueprint>,
         grid: Grid,
     },
 }
@@ -223,7 +229,7 @@ fn prepare_standalone(
     client: &Client,
     hw: &Hardware,
     spec: SwigluSpec,
-    out: StoredTensor,
+    out: SwigluOut,
 ) -> Result<SwigluInputs, String> {
     let candidate = SwigluRoutineCandidate::list(CubeSwigluRoutine, hw)
         .into_iter()
@@ -238,7 +244,7 @@ fn prepare_standalone(
     Ok(SwigluInputs::Standalone {
         candidate,
         both,
-        out: Box::new(out),
+        out,
     })
 }
 
@@ -264,7 +270,7 @@ fn prepare_gated_call(
         .map_err(|e| format!("{e}"))?;
     Ok(SwigluInputs::Gated {
         call,
-        blueprint,
+        blueprint: Box::new(blueprint),
         grid,
     })
 }
@@ -306,15 +312,21 @@ fn execute_standalone(
     client: &Client,
     candidate: SwigluRoutineCandidate<CubeSwigluRoutine>,
     both: TensorHandle,
-    out: StoredTensor,
+    out: SwigluOut,
 ) -> Result<(), String> {
     let call = SwigluCall {
         client: client.clone(),
         both: PlainTensor::from_handle(both),
     };
-    candidate
-        .launch_into(&call, out)
-        .map_err(|e| format!("{e}"))
+    match out {
+        SwigluOut::Plain(handle) => candidate
+            .launch_contiguous(&call, handle)
+            .map(|_| ())
+            .map_err(|e| format!("{e}")),
+        SwigluOut::Encoded(stored) => candidate
+            .launch_encoded(&call, *stored)
+            .map_err(|e| format!("{e}")),
+    }
 }
 
 impl Benchmark for SwigluBench {
@@ -330,17 +342,17 @@ impl Benchmark for SwigluBench {
                 &self.client,
                 &hw,
                 s,
-                StoredTensor::plain(PlainTensor::from_handle(TensorHandle::zeros(
+                SwigluOut::Plain(TensorHandle::zeros(
                     &self.client,
                     Shape::new([s.rows, s.dim]),
                     elem,
-                ))),
+                )),
             ),
             SwigluKind::StandaloneNvfp4 => prepare_standalone(
                 &self.client,
                 &hw,
                 s,
-                nvfp4_stored(&self.client, s.rows, s.dim),
+                SwigluOut::Encoded(Box::new(nvfp4_stored(&self.client, s.rows, s.dim))),
             ),
             SwigluKind::GatedMatmulFloat { k } => prepare_gated_float(&self.client, &hw, s, k),
             SwigluKind::GatedMatmulNvfp4 { k } => prepare_gated_nvfp4(&self.client, &hw, s, k),
@@ -353,13 +365,13 @@ impl Benchmark for SwigluBench {
                 candidate,
                 both,
                 out,
-            } => execute_standalone(&self.client, candidate, both, *out),
+            } => execute_standalone(&self.client, candidate, both, out),
             SwigluInputs::Gated {
                 call,
                 blueprint,
                 grid,
             } => CubeStagedGatedProductRoutine
-                .launch(&call, blueprint, grid)
+                .launch(&call, *blueprint, grid)
                 .map_err(|e| format!("{e}")),
         }
     }
