@@ -1,8 +1,9 @@
 //! Unit-scope composition launch function ([`unit_composition_kernel`]).
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
-use cubecl::tile::{Partitioning, Tile, TileTensor};
+use cubecl::tile::{Partitioning, Semiring, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
@@ -11,9 +12,16 @@ use cubek_microkernel::reduce::{
 use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::kernels::attention::{
+    run_unit_attention, run_unit_block_pages, run_unit_convert_query,
+};
+use crate::launch::kernels::attention_backward::run_unit_attention_backward;
 use crate::launch::kernels::reduce_input::serve_reduce_input;
 use crate::launch::operands::KernelOperands;
-use crate::planning::{MapMicrokernel, MicrokernelNode, ReduceMicrokernel};
+use crate::launch::raw_outputs::RawOutputs;
+use crate::planning::{
+    AttentionMicrokernel, ContractMicrokernel, MapMicrokernel, MicrokernelNode, ReduceMicrokernel,
+};
 
 /// Runs a unit-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -23,15 +31,18 @@ use crate::planning::{MapMicrokernel, MicrokernelNode, ReduceMicrokernel};
 ///
 /// # Operand Leaves
 ///
-/// - `operands.in0`: input tile tensor bound through `partitioning`; overhanging coordinates are
-///   masked by its launcher spec.
-/// - `operands.in1`..`operands.in7`, `operands.out0`..`operands.out3`, `operands.atomic_out`,
+/// - `operands.in0`: left-hand input tile tensor bound through `partitioning`; overhanging
+///   coordinates are masked by its launcher spec.
+/// - `operands.in1`: right-hand input tile tensor (plain or slab-stacked) bound through
+///   `partitioning`; overhanging coordinates are masked by its launcher spec.
+/// - `operands.in2`..`operands.in7`, `operands.out0`..`operands.out3`, `operands.atomic_out`,
 ///   `operands.u32_scalars`, `operands.f32_scalars`: optional composition operand slots and runtime
 ///   scalar leaves.
 /// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, with overhanging writes masked by its spec.
 /// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices).
+/// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -52,6 +63,7 @@ pub fn unit_composition_kernel<
     unbound_in: &ComptimeOption<I::Arg>,
     dest: &mut O::Arg<E>,
     aux_out: ComptimeOption<&mut TileTensor<'static>>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[define(EA, EL, ER, E)] _elements: [ElemType; 4],
@@ -63,6 +75,17 @@ pub fn unit_composition_kernel<
     #[unroll]
     for node_index in 0..node_count {
         match comptime!(blueprint.composition.steps[node_index]) {
+            MicrokernelNode::Contract(ContractMicrokernel::UnitRegisters(microkernel)) => {
+                run_unit_registers::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    microkernel,
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::UnitWholeK(microkernel)) => {
+                run_unit_whole_k::<EA, O::Served<E>>(operands, &served, &partitioning, microkernel);
+            }
             MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(microkernel)) => {
                 run_unit_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
                     operands,
@@ -76,11 +99,101 @@ pub fn unit_composition_kernel<
             MicrokernelNode::Map(MapMicrokernel::UnitZero(microkernel)) => {
                 run_unit_zero::<O::Served<E>>(&served, &partitioning, microkernel);
             }
+            MicrokernelNode::Map(MapMicrokernel::UnitBlockPages) => {
+                run_unit_block_pages(operands, raw_outputs, &partitioning);
+            }
+            MicrokernelNode::Map(MapMicrokernel::UnitConvertQuery) => {
+                run_unit_convert_query::<EL, E>(operands, raw_outputs, &partitioning);
+            }
+            MicrokernelNode::Attention(AttentionMicrokernel::Unit {
+                microkernel,
+                visibility,
+            }) => {
+                run_unit_attention::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    microkernel,
+                    visibility,
+                );
+            }
+            MicrokernelNode::AttentionBackward(node) => {
+                run_unit_attention_backward::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    node,
+                );
+            }
             _ => {}
         }
     }
 
     served.finish();
+}
+
+#[cube]
+fn run_unit_registers<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: UnitRegistersMatmulMicrokernel,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+    let c = served.tile();
+
+    for plane in partitioning {
+        for unit in plane {
+            let (c, a, b) = (c.at(&unit), a.at(&unit), b.at(&unit));
+            let mut sum = c.register_accumulator::<EA>(
+                &a,
+                &b,
+                microkernel.drained_software_matmul(),
+                Semiring::SumProd,
+            );
+
+            sum.zero();
+            for step in unit.walk_within(&b) {
+                microkernel.runtime().matmul(&step, &sum, &a, &b);
+            }
+
+            sum.consumed_by::<D>(served, &unit);
+        }
+    }
+}
+
+#[cube]
+fn run_unit_whole_k<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: UnitRegistersMatmulMicrokernel,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+    let c = served.tile();
+
+    for plane in partitioning {
+        for unit in plane {
+            let (c, a, b) = (c.at(&unit), a.at(&unit), b.at(&unit));
+            let mut sum = c.register_accumulator::<EA>(
+                &a,
+                &b,
+                microkernel.software_matmul(),
+                Semiring::SumProd,
+            );
+
+            sum.zero();
+            for step in &unit {
+                microkernel.runtime().matmul(&step, &sum, &a, &b);
+            }
+
+            sum.consumed_by::<D>(served, &unit);
+        }
+    }
 }
 
 #[cube]

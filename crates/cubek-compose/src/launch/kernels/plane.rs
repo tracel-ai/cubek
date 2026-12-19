@@ -1,21 +1,30 @@
 //! Plane-scope composition launch function ([`plane_composition_kernel`]).
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
-use cubecl::tile::{Partitioning, Tile, TileTensor};
+use cubecl::tile::{Partitioning, Semiring, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::matmul::MatmulOperands;
+use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::reduce::plane::PlaneShuffleReduceMicrokernel;
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
     TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
 };
-use cubek_microkernel::rms_norm::D;
-use cubek_microkernel::rms_norm::plane::PlaneRmsNormMicrokernel;
+use cubek_microkernel::row_reduce::D;
+use cubek_microkernel::row_reduce::plane::PlaneRowReduceMicrokernel;
 use cubek_microkernel::row_store::OwnerLines;
 
 use crate::blueprint::CompositionBlueprint;
-use crate::launch::kernels::reduce_input::serve_reduce_input;
+use crate::launch::kernels::attention::run_plane_split_keys_merge;
+use crate::launch::kernels::attention_backward::run_plane_attention_backward;
+use crate::launch::kernels::reduce_input::{
+    optional_aux_tile, optional_f32_scalar, serve_reduce_input, window_optional_tile,
+};
 use crate::launch::operands::KernelOperands;
-use crate::planning::{MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel};
+use crate::launch::raw_outputs::RawOutputs;
+use crate::planning::{
+    AttentionMicrokernel, ContractMicrokernel, MicrokernelNode, ReduceMicrokernel,
+};
 
 /// Runs a plane-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -25,16 +34,16 @@ use crate::planning::{MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel};
 ///
 /// # Operand Leaves
 ///
-/// - `operands.in0`: primary input tile tensor bound through `partitioning`.
-/// - `operands.in1`: secondary input tile tensor (such as normalization weight) bound through
-///   `partitioning`.
+/// - `operands.in0`: left-hand input tile tensor (float, scaled 8-bit, or packed block-scaled)
+///   bound through `partitioning`.
+/// - `operands.in1`: right-hand input tile tensor (float or packed block-scaled, plain or
+///   slab-stacked) bound through `partitioning`.
 /// - `operands.in2`..`operands.in7`, `operands.out0`..`operands.out3`, `operands.atomic_out`,
 ///   `operands.u32_scalars`, `operands.f32_scalars`: optional composition operand slots and runtime
 ///   scalar leaves.
-/// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, with overhanging writes masked by its spec.
-/// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices).
+/// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
 #[allow(
     clippy::extra_unused_type_parameters,
@@ -55,6 +64,7 @@ pub fn plane_composition_kernel<
     unbound_in: &ComptimeOption<I::Arg>,
     dest: &mut O::Arg<E>,
     aux_out: ComptimeOption<&mut TileTensor<'static>>,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
     #[define(EA, EL, ER, E)] _elements: [ElemType; 4],
@@ -66,8 +76,16 @@ pub fn plane_composition_kernel<
     #[unroll]
     for node_index in 0..node_count {
         match comptime!(blueprint.composition.steps[node_index]) {
-            MicrokernelNode::RowNorm(RowNormMicrokernel::PlaneRmsNorm(microkernel)) => {
-                run_plane_rms_norm::<O::Served<E>>(operands, &served, &partitioning, microkernel);
+            MicrokernelNode::Contract(ContractMicrokernel::PlaneShuffle(microkernel)) => {
+                run_plane_shuffle::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    microkernel,
+                );
+            }
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)) => {
+                run_plane_row_reduce::<O::Served<E>>(operands, &served, &partitioning, microkernel);
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneShuffle(microkernel)) => {
                 run_plane_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
@@ -79,6 +97,18 @@ pub fn plane_composition_kernel<
                     microkernel,
                 );
             }
+            MicrokernelNode::Attention(AttentionMicrokernel::PlaneSplitKeysMerge(merge)) => {
+                run_plane_split_keys_merge::<EA, E, VO>(raw_outputs, &partitioning, merge);
+            }
+            MicrokernelNode::AttentionBackward(node) => {
+                run_plane_attention_backward::<EA, EL, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    node,
+                );
+            }
             _ => {}
         }
     }
@@ -87,28 +117,57 @@ pub fn plane_composition_kernel<
 }
 
 #[cube]
-fn run_plane_rms_norm<S: ServedDestination>(
+fn run_plane_shuffle<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: PlaneShuffleMatmulMicrokernel,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+    let c = served.tile();
+
+    for plane in partitioning {
+        let (c, a, b) = (c.at(&plane), a.at(&plane), b.at(&plane));
+        let (a, a_scale) = a.factor();
+        let (b, b_scale) = b.factor();
+        let mut sum =
+            c.register_accumulator::<EA>(&a, &b, microkernel.software_matmul(), Semiring::SumProd);
+
+        sum.zero();
+        for k_step in plane.walk_within(&b) {
+            microkernel
+                .runtime()
+                .matmul(&k_step, &sum, &a, &b, MatmulOperands::AS_BOUND);
+        }
+
+        sum.mul(&a_scale)
+            .mul(&b_scale)
+            .consumed_by::<D>(served, &plane);
+    }
+}
+
+#[cube]
+fn run_plane_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
     partitioning: &Partitioning,
-    #[comptime] microkernel: PlaneRmsNormMicrokernel,
+    #[comptime] microkernel: PlaneRowReduceMicrokernel,
 ) {
+    let program = comptime!(microkernel.program());
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
-    let w = operands.input1_tile(partitioning);
+    let aux = optional_aux_tile(operands, partitioning, comptime!(program.has_aux_input));
     let o = served.tile();
-    let epsilon = operands.f32_scalar(0usize);
+    let scalar0 = optional_f32_scalar(operands, comptime!(program.has_scalar_input));
     let dim = comptime!(x.space().extent(D));
 
     for plane in partitioning {
         let mut row_out = OwnerLines::from_window(o.at(&plane));
-        microkernel.runtime().rms_norm::<EF>(
-            &x.at(&plane),
-            &w.at(&plane),
-            &mut row_out,
-            epsilon,
-            dim,
-        );
+        let aux_plane = window_optional_tile(&aux, &plane);
+        microkernel
+            .runtime()
+            .run::<EF>(&x.at(&plane), &aux_plane, &mut row_out, scalar0, dim);
     }
 }
 

@@ -1,19 +1,23 @@
-use super::kernel::cube_staged_reduce_kernel;
+use crate::kernels::composition::ReducePreparer;
 use crate::kernels::{
-    BATCH, ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine, ReduceRoutineProblem,
+    ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine, ReduceRoutineProblem,
 };
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
-use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
+use cubek_compose::settings::{CubeCompositionSettings, ScopeSettings};
+use cubek_compose::{
+    CompositionBlueprint, MicrokernelNode, ReduceMicrokernel, cube_composition_kernel,
+};
 use cubek_microkernel::reduce::cube::{
     CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings,
 };
 use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::routine::{Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// Every owner a cube, whose units reduce its rows together: few long rows, a cube each. Where its
 /// units all read one line of rows, they are the cube's `x`, as many as its microkernel's planes
@@ -65,26 +69,21 @@ impl Routine for CubeStagedReduceRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         ReducePlanner::plan_admission(hw, problem)?;
-        let (microkernel, lane_count) =
-            best_microkernel!(CubeStagedReduceMicrokernel, hw, problem, settings);
-        let microkernel = microkernel.across_rows(hw, lane_count, problem.row_count());
-        let levels = microkernel
-            .levels(&problem.owner_box_at_lane_count(lane_count))
-            .cubes(&[BATCH])
-            .build();
-        let cube = CubeResources {
-            plane_width: microkernel.launch_plane_width() as u32,
-            shared_memory: microkernel.shared_memory_bytes_at_lane_count(lane_count),
-        };
-        let (partitioning, grid) = ReducePlanner::place(hw, problem.space(), levels, cube)?;
-        Ok((
-            ReduceBlueprint {
-                microkernel,
-                partitioning,
-                lane_count,
+        let scope_settings = ScopeSettings::Cube(CubeCompositionSettings {
+            planes_per_cube_count: u32::try_from(settings.microkernel.plane_count)
+                .unwrap_or(u32::MAX),
+            ..CubeCompositionSettings::DEFAULT
+        });
+        ReducePreparer::prepare_routine(
+            problem,
+            hw,
+            scope_settings,
+            [None, None],
+            |node| match node {
+                MicrokernelNode::Reduce(ReduceMicrokernel::CubeStaged(mk)) => Some(*mk),
+                _ => None,
             },
-            grid,
-        ))
+        )
     }
 
     fn estimate(
@@ -121,28 +120,35 @@ impl Routine for CubeStagedReduceRoutine {
 impl ReduceRoutine for CubeStagedReduceRoutine {
     const NAME: &'static str = "cube-staged-reduce";
 
-    type Out = TileTensorLaunch;
+    type Out = Bound;
 
-    fn out_arg(out: Bound) -> TileTensorLaunch {
-        out.arg()
+    fn out_arg(out: Bound) -> Bound {
+        out
     }
 
     fn dispatch<F: ReduceCarrierFamily, I: TileOperand>(
         problem: &ReduceRoutineProblem,
         client: &Client,
         launcher: &Launcher,
-        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, TileTensorLaunch>,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, Bound>,
         blueprint: CubeStagedReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
+        let composed = CompositionBlueprint::single(
+            Scope::Cube,
+            problem.kernel(&blueprint.partitioning),
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeStaged(blueprint.microkernel)),
+        );
         launch_reduce_kernel!(
-            cube_staged_reduce_kernel::<F, I>,
+            cube_composition_kernel,
+            composed,
+            I,
             problem,
             client,
             launcher,
             binding,
             blueprint,
-            grid,
+            grid
         );
         Ok(())
     }

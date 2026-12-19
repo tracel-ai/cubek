@@ -1,3 +1,4 @@
+use crate::arrival::HypercubeArrivalGate;
 use crate::reduce::cube::{
     CubePartialReduceMicrokernel, CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings,
     CubeStridedReduceMicrokernel,
@@ -251,56 +252,53 @@ fn hypercube_last_arrival_reduce_microkernel<
         .runtime()
         .reduce::<In, Acc, N, C>(input, partials, partial_indices, part, first_line, values);
 
-    // The partial lands at device scope before the cube counts itself in.
-    sync_storage();
-    let last = counts_in_last(arrivals, counter, parts);
-    sync_storage_where_last(last);
+    let gate = HypercubeArrivalGate {};
+    let mut scratch = Shared::<[u32]>::new_slice(1usize);
+    let last = gate.arrive(arrivals, counter, parts, &mut scratch);
 
-    let merges = last && UNIT_POS == 0;
-    if merges {
+    if last {
+        merge_and_reset_last::<Acc, Out, Idx, N, C>(
+            out,
+            indices,
+            &*partials,
+            partial_indices,
+            arrivals,
+            counter,
+            parts,
+            values,
+            cube,
+            gate,
+        );
+    }
+}
+
+/// Has unit 0 merge every cube's partial for the row and then resets the arrival counter.
+#[allow(clippy::too_many_arguments)]
+#[cube]
+fn merge_and_reset_last<
+    Acc: Numeric,
+    Out: Numeric,
+    Idx: Numeric,
+    N: Size,
+    C: Accumulable<Acc, N>,
+>(
+    out: &mut Tile,
+    indices: &ComptimeOption<Tile>,
+    partials: &Tile,
+    partial_indices: &ComptimeOption<Tile>,
+    arrivals: &[Atomic<u32>],
+    counter: usize,
+    parts: usize,
+    values: usize,
+    #[comptime] cube: CubeStridedReduceMicrokernel,
+    gate: HypercubeArrivalGate,
+) {
+    if UNIT_POS == 0 {
         comptime!(UnitPartialsReduceMicrokernel::from_item(cube.item()))
             .runtime()
-            .reduce::<Out, Idx, Acc, N, C>(
-                &*partials,
-                partial_indices,
-                parts,
-                out,
-                indices,
-                values,
-            );
+            .reduce::<Out, Idx, Acc, N, C>(partials, partial_indices, parts, out, indices, values);
     }
-    reset_count_where(arrivals, counter, merges);
-}
-
-/// Whether the cube is the last of its row's `parts` to count itself in at `counter` of `arrivals`:
-/// its first unit counts it in, and the cube meets so every unit answers the same.
-#[cube]
-fn counts_in_last(arrivals: &[Atomic<u32>], counter: usize, parts: usize) -> bool {
-    let mut arrived = Shared::<[u32]>::new_slice(1usize);
-    if UNIT_POS == 0 {
-        arrived[0] = arrivals[counter].fetch_add(1u32);
-    }
-
-    sync_cube();
-    arrived[0] as usize + 1 == parts
-}
-
-/// What every other cube of the row stored acquired before it is read, by the cube whose units all
-/// hold `last`.
-#[cube]
-fn sync_storage_where_last(last: bool) {
-    if last {
-        sync_storage();
-    }
-}
-
-/// The counter at `counter` of `arrivals` set back to zero by the unit that `merges` the row, which
-/// every other cube of the row counted in before: nothing counts there again in this launch.
-#[cube]
-fn reset_count_where(arrivals: &[Atomic<u32>], counter: usize, merges: bool) {
-    if merges {
-        arrivals[counter].store(0u32);
-    }
+    gate.reset(arrivals, counter, parts);
 }
 
 #[cfg(test)]

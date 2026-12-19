@@ -75,21 +75,21 @@ impl<'a> StageExtractor<'a> {
             if !self.is_non_scalar_boundary(binding.id) {
                 continue;
             }
-            if binding.alignment_bytes > 0 {
-                let elems = (binding.alignment_bytes as usize) / elem_bytes;
-                let alignment = ElemAlignment::dense_rows(elems.max(1));
-                vectorization.require(VectorRequirement::Aligned { operand, alignment });
-            } else {
-                let start = ElemAlignment::at_start(binding.placement.start_bytes, elem_bytes);
-                vectorization.require(VectorRequirement::Aligned {
-                    operand,
-                    alignment: binding.placement.elem_alignment,
-                });
-                vectorization.require(VectorRequirement::Aligned {
-                    operand,
-                    alignment: start,
-                });
-            }
+            Self::apply_single_binding_alignment(vectorization, operand, binding, elem_bytes);
+        }
+    }
+
+    /// Applies dense-row alignment requirements from a single `binding` to `operand`.
+    pub fn apply_single_binding_alignment<O: Copy + Eq>(
+        vectorization: &mut Vectorization<O>,
+        operand: O,
+        binding: &OperandBindingSpec,
+        elem_bytes: usize,
+    ) {
+        if binding.alignment_bytes > 0 {
+            require_byte_alignment(vectorization, operand, binding.alignment_bytes, elem_bytes);
+        } else {
+            require_placement_alignment(vectorization, operand, binding, elem_bytes);
         }
     }
 
@@ -112,6 +112,34 @@ impl<'a> StageExtractor<'a> {
             .any(|spec| spec.id == id && spec.is_scalar);
         is_boundary && !is_scalar
     }
+}
+
+fn require_byte_alignment<O: Copy + Eq>(
+    vectorization: &mut Vectorization<O>,
+    operand: O,
+    alignment_bytes: u32,
+    elem_bytes: usize,
+) {
+    let elems = (alignment_bytes as usize) / elem_bytes;
+    let alignment = ElemAlignment::dense_rows(elems.max(1));
+    vectorization.require(VectorRequirement::Aligned { operand, alignment });
+}
+
+fn require_placement_alignment<O: Copy + Eq>(
+    vectorization: &mut Vectorization<O>,
+    operand: O,
+    binding: &OperandBindingSpec,
+    elem_bytes: usize,
+) {
+    let start = ElemAlignment::at_start(binding.placement.start_bytes, elem_bytes);
+    vectorization.require(VectorRequirement::Aligned {
+        operand,
+        alignment: binding.placement.elem_alignment,
+    });
+    vectorization.require(VectorRequirement::Aligned {
+        operand,
+        alignment: start,
+    });
 }
 
 /// Output-shape and capability parameters used to validate an optional [`SinkContract`].

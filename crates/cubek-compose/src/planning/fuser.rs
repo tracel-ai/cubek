@@ -322,10 +322,7 @@ fn problem_auxiliary_id(problem: &ElementaryProblem) -> Option<TensorId> {
         | ElementaryProblem::Scatter {
             index_input: id, ..
         } => Some(*id),
-        ElementaryProblem::Map(crate::problem::MapOp::Rotary {
-            device_pos_input: Some(id),
-        })
-        | ElementaryProblem::Map(crate::problem::MapOp::AttentionMask {
+        ElementaryProblem::Map(crate::problem::MapOp::AttentionMask {
             window_input: Some(id),
             ..
         }) => Some(*id),

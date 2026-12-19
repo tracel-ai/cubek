@@ -1381,6 +1381,7 @@ dependencies = [
  "bytemuck",
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-microkernel",
  "cubek-std",
  "cubek-test-utils",
@@ -1394,6 +1395,7 @@ version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
  "cubek-attention",
+ "cubek-compose",
  "cubek-microkernel",
  "cubek-std",
  "cubek-test-utils",
@@ -1467,6 +1469,7 @@ dependencies = [
  "cubecl-common",
  "cubecl-environment",
  "cubecl-ir",
+ "cubek-compose",
  "cubek-microkernel",
  "cubek-quant",
  "cubek-std",
@@ -1494,6 +1497,7 @@ version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-microkernel",
  "cubek-pool",
  "cubek-std",
@@ -1535,6 +1539,7 @@ version = "0.4.0-pre.3"
 dependencies = [
  "cubecl",
  "cubecl-common",
+ "cubek-compose",
  "cubek-microkernel",
  "cubek-std",
  "cubek-test-utils",

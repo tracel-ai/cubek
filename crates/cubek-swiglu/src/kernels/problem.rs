@@ -8,6 +8,7 @@ use cubecl::tune::Work;
 use cubek_compose::problem::{MapOp, ProblemComposition};
 use cubek_compose::settings::ScopeSettings;
 use cubek_compose::{Candidate, Composable, ExecutionPlan, PreparedLaunch};
+use cubek_microkernel::map::{MapProgram, MapTileOperand, MapWorkItem};
 use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::swiglu::{D, H, R, SwigluOperand, SwigluOperands, SwigluWorkItem};
 use cubek_std::Hardware;
@@ -61,6 +62,25 @@ impl SwigluRoutineProblem {
         }
     }
 
+    /// What a map microkernel of this problem is handed, its operands bound at most `width` wide.
+    ///
+    /// # Assumptions
+    ///
+    /// - `width` is at least one and divides the dim.
+    ///
+    /// # Guarantees
+    ///
+    /// - The problem's element, dim, store, and `program`, at `width`.
+    pub fn map_work_item_at_width(&self, program: MapProgram, width: usize) -> MapWorkItem {
+        MapWorkItem {
+            program,
+            element: self.element,
+            dim_count: self.dim,
+            store: self.store,
+            lane_count: width,
+        }
+    }
+
     /// The widest width the operands bind at on `hw`: what their binding requires
     /// ([`binding_requirements`](Self::binding_requirements)), each read along the whole half, beside the
     /// other, settled at the device's widest read.
@@ -70,10 +90,11 @@ impl SwigluRoutineProblem {
     /// - At least one, at most the device's widest read of the element, and dividing the dim.
     pub fn widest_width(&self, hw: &Hardware) -> usize {
         let mut vectorization = Vectorization::new();
-        for requirement in SwigluOperand::along_run(self.dim).chain(self.binding_requirements()) {
+        for requirement in MapTileOperand::along_run(1, self.dim).chain(self.binding_requirements())
+        {
             vectorization.require(requirement);
         }
-        vectorization.width(SwigluOperand::Input, |_| hw.vector_ceiling(self.element))
+        vectorization.width(MapTileOperand::Out, |_| hw.vector_ceiling(self.element))
     }
 
     /// What binding the operands requires of their width: each buffer's alignment (the up half
@@ -84,10 +105,16 @@ impl SwigluRoutineProblem {
     /// - Two alignments for each operand: its buffer's, and its view's start.
     pub fn binding_requirements(
         &self,
-    ) -> impl Iterator<Item = VectorRequirement<SwigluOperand>> + '_ {
-        SwigluOperand::ALL.into_iter().flat_map(move |operand| {
-            let start = ElemAlignment::at_start(self.start_bytes.get(operand), self.element.size());
-            [self.elem_alignments.get(operand), start]
+    ) -> impl Iterator<Item = VectorRequirement<MapTileOperand>> + '_ {
+        [
+            (SwigluOperand::Input, MapTileOperand::Input(0)),
+            (SwigluOperand::Out, MapTileOperand::Out),
+        ]
+        .into_iter()
+        .flat_map(move |(swiglu_op, operand)| {
+            let start =
+                ElemAlignment::at_start(self.start_bytes.get(swiglu_op), self.element.size());
+            [self.elem_alignments.get(swiglu_op), start]
                 .map(|alignment| VectorRequirement::Aligned { operand, alignment })
         })
     }
@@ -182,7 +209,10 @@ impl Composable for SwigluRoutineProblem {
     fn to_composition(&self) -> ProblemComposition {
         let mut pc = ProblemComposition::new(Space::new(&[(R, self.rows), (H, 2), (D, self.dim)]));
         let input = pc.input(&[R, H, D]);
-        let out = pc.map(MapOp::GatedSilu { role_dim: H }, &[input]);
+        let gate = pc.restrict(input, H, 0);
+        let up = pc.restrict(input, H, 1);
+        let silu = pc.map(MapOp::Silu, &[gate]);
+        let out = pc.map(MapOp::Mul, &[silu, up]);
         pc.output(out).dynamic(&[R]);
         pc
     }
@@ -293,6 +323,21 @@ mod tests {
                     let composed = Candidate::estimate_with_settings(&hw, stage, &scope);
                     match CubeSwigluRoutine::prepare(&hw, problem, &s) {
                         Ok((blueprint, grid)) => {
+                            let mut vectorization = Vectorization::new();
+                            CubeSwigluRoutine::vectorize(
+                                &blueprint.microkernel,
+                                &blueprint.partitioning,
+                                &mut vectorization,
+                            );
+                            let recomputed = crate::kernels::SwigluBlueprint::new(
+                                &hw,
+                                problem,
+                                blueprint.microkernel,
+                                blueprint.partitioning.clone(),
+                                vectorization,
+                            );
+                            assert_eq!(blueprint, recomputed);
+
                             let mut expected = KernelEstimate::from(&grid);
                             CubeSwigluRoutine::estimate(problem, &blueprint, &grid, &mut expected);
                             assert!(expected.staging.is_some());

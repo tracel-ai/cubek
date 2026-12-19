@@ -1,20 +1,25 @@
 //! The trait every reduce routine implements: how it launches what it prepared.
 
+#[cfg(test)]
+use crate::kernels::{LaneCountLimits, ReducePlanner};
 use crate::kernels::{
-    LaneCountLimits, ReduceBinder, ReduceBinding, ReduceBlueprint, ReducePlanner,
-    ReduceRoutineProblem, ReduceTensors,
+    ReduceBinder, ReduceBinding, ReduceBlueprint, ReduceRoutineProblem, ReduceTensors,
 };
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
-use cubecl::tile::launch::{
-    Bound, Decline, StoredTileOperand, TileOperand, Unbound, Vectorization,
-};
+#[cfg(test)]
+use cubecl::tile::launch::Vectorization;
+use cubecl::tile::launch::{Bound, Decline, StoredTileOperand, TileOperand, Unbound};
 use cubecl::tile::{Geometry, Launcher};
+#[cfg(test)]
+use cubek_microkernel::reduce::ReduceOperand;
 use cubek_microkernel::reduce::{
-    IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, ReduceOperand,
-    TopKReduceCarrierFamily, TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
+    IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
+    TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
 };
+#[cfg(test)]
 use cubek_std::Hardware;
+#[cfg(test)]
 use cubek_std::microkernel::Microkernel;
 use cubek_std::routine::{Grid, Routine};
 
@@ -70,6 +75,7 @@ where
     /// # Errors
     ///
     /// As [`ReducePlanner::plan_lane_count`].
+    #[cfg(test)]
     fn lane_count(
         hw: &Hardware,
         problem: &ReduceRoutineProblem,

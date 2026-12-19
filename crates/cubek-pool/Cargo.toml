@@ -15,7 +15,7 @@ workspace = true
 
 [features]
 default = ["std", "cubecl/default"]
-std = ["cubecl/std", "thiserror/std"]
+std = ["cubecl/std", "thiserror/std", "cubek-compose/std"]
 
 extended = ["heavy"]
 full = ["extended"]
@@ -29,7 +29,8 @@ cubek-test-utils = { workspace = true, optional = true }
 
 cubecl = { workspace = true }
 cubecl-common = { workspace = true }
-cubek-microkernel = { workspace = true, features = ["pool"] }
+cubek-compose = { workspace = true }
+cubek-microkernel = { workspace = true, features = ["window-reduce"] }
 cubek-std = { workspace = true }
 
 thiserror = { workspace = true }

@@ -1,6 +1,5 @@
 use super::{
     CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineBlueprint, CubeShuffleMatmulRoutineSettings,
-    cube_shuffle_matmul_kernel,
 };
 use crate::kernels::{
     CubeStagedRegionMatmulRoutine, MatmulBlueprint, MatmulPartitioning, MatmulRegionBinding,
@@ -11,6 +10,7 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tune::Work;
+use cubek_compose::{KernelOperandsLaunch, cube_composition_kernel};
 use cubek_microkernel::matmul::cube::{
     CubeMeet, CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings,
 };
@@ -116,25 +116,27 @@ impl CubeShuffleRegionMatmulRoutine {
             .with_streaming_rhs(true);
         let microkernel = blueprint.microkernel;
         let item = tensors.work_item();
-        let [sum, _, _, out_elem] = item.kernel_elements();
-        let persistent = blueprint.partitioning.shares_boxes();
+        let elements = item.kernel_elements();
+        let composed =
+            blueprint.to_composition_blueprint(&item, microkernel.resolved_for_roles(roles));
+        let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
         // SAFETY: every operand is bound through the launcher, which masks overhanging reads and
         // writes, and the kernel indexes no buffer outside its tiles; shared memory is sized for
         // the accumulator, the multi-role staging box, and any consumer scratch bytes.
         unsafe {
-            cube_shuffle_matmul_kernel::launch_unchecked::<O>(
+            cube_composition_kernel::launch_unchecked::<O, cubecl::tile::launch::StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.widths.out,
-                binding.lhs,
-                binding.rhs,
+                operands,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 O::arg(binding.out),
+                cubecl::prelude::ComptimeOptionArgs::None,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                microkernel.resolved_for_roles(roles),
-                microkernel.reads(&item),
-                persistent,
-                [sum, out_elem],
+                composed,
+                elements,
             );
         }
         Ok(())
@@ -559,9 +561,9 @@ mod tests {
             Const, KernelBuilder, KernelLauncher, KernelSettings, LaunchArg, TensorBinding,
         };
         use cubecl::std::tensor::TensorHandle;
+        use cubecl::tile::Partitioning;
         use cubecl::tile::kind::Write;
         use cubecl::tile::launch::{Buffered, Destination, DestinationLaunch};
-        use cubecl::tile::{Partitioning, TileTensor};
         use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
         use cubek_test_utils::client;
         use half::f16;
@@ -677,30 +679,50 @@ mod tests {
             builder.scope.device_properties(hw.properties.clone());
             builder.scope.state_mut().target_properties = (*hw.target).clone();
 
-            let lhs_c = TileTensor::register(binding.lhs, &mut launcher);
-            let rhs_c = TileTensor::register(binding.rhs, &mut launcher);
+            let operands_c = cubek_compose::KernelOperands::register(
+                KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs),
+                &mut launcher,
+            );
+            let unbound_c = cubecl::prelude::ComptimeOption::<
+                <cubecl::tile::launch::StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+            >::register(
+                cubecl::prelude::ComptimeOptionArgs::None, &mut launcher
+            );
             let out_c = <Buffered as Destination>::Arg::<f16>::register(
                 Buffered::arg(binding.out),
                 &mut launcher,
             );
             let part_c = Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
-            let lhs_e = TileTensor::expand(&lhs_c, &mut builder);
-            let rhs_e = TileTensor::expand(&rhs_c, &mut builder);
+            let operands_e = cubek_compose::KernelOperands::expand(&operands_c, &mut builder);
+            let unbound_e = cubecl::prelude::ComptimeOption::<
+                <cubecl::tile::launch::StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+            >::expand(&unbound_c, &mut builder);
             let mut out_e = <Buffered as Destination>::Arg::<f16>::expand(&out_c, &mut builder);
+            let aux_e = cubecl::prelude::ComptimeOptionExpand::None;
+            let mut raw_out_e = cubecl::prelude::ComptimeOptionExpand::None;
             let part_e = Partitioning::expand(&part_c, &mut builder);
             let item = tensors.work_item();
-            let [sum, _, _, out_elem] = item.kernel_elements();
-            cube_shuffle_matmul_kernel::expand::<f32, f16, Const<8>, Buffered>(
+            let elements = item.kernel_elements();
+            let composed = bp.to_composition_blueprint(&item, bp.microkernel.resolved_for_roles(2));
+            cube_composition_kernel::expand::<
+                f32,
+                f16,
+                f16,
+                f16,
+                Const<8>,
+                Buffered,
+                cubecl::tile::launch::StoredTileOperand,
+            >(
                 &builder.scope,
                 bp.widths.out,
-                &lhs_e,
-                &rhs_e,
+                &operands_e,
+                &unbound_e,
                 &mut out_e,
+                aux_e,
+                &mut raw_out_e,
                 part_e,
-                bp.microkernel.resolved_for_roles(2),
-                bp.microkernel.reads(&item),
-                bp.partitioning.shares_boxes(),
-                [sum, out_elem],
+                composed,
+                elements,
             );
             let ir = builder.build().body.to_string();
             assert!(

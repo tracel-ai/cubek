@@ -1,6 +1,6 @@
 //! How an RMS-norm launch reads its operands and binds them.
 
-use crate::kernels::{RmsNormBlueprint, RmsNormRoutineProblem};
+use crate::kernels::{RmsNormBlueprint, RmsNormOperands, RmsNormRoutineProblem};
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
@@ -14,7 +14,7 @@ use cubecl::zspace::metadata::Metadata;
 use cubek_matmul::kernels::tensor::{
     ELEMENT_NOT_ON_DEVICE, EncodedRows, Placement, PlainTensor, StoredTensor, TiledRows,
 };
-use cubek_microkernel::rms_norm::{B, D, R, RmsNormOperands};
+use cubek_microkernel::row_reduce::{B, D, R};
 use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
 use cubek_std::layout::is_dense;
@@ -34,7 +34,7 @@ pub const RMS_NORM_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
 /// otherwise; the weight as `[d]`, whatever leading dims of one it carries, or as `[r, d]`, a row
 /// for each row of an entry; the output allocated dense in the input's shape and written through
 /// the same `[b, r, d]` view. So every operand
-/// binds at the one width a dense row does ([`RmsNormWorkItem::lane_count`]), which is the width a
+/// binds at the one width a dense row does ([`RowReduceWorkItem::lane_count`]), which is the width a
 /// tuning key prepares its candidates at.
 ///
 /// The output is `Out`: a [`RmsNormOutputBuffer`] the launch allocates, a [`Geometry`] the
@@ -42,7 +42,7 @@ pub const RMS_NORM_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
 /// [`EncodedRows`] or a [`TiledRows`] the caller allocates, which the launch encodes its rows into
 /// or writes them into the tiles of.
 ///
-/// [`RmsNormWorkItem::lane_count`]: cubek_microkernel::rms_norm::RmsNormWorkItem::lane_count
+/// [`RowReduceWorkItem::lane_count`]: cubek_microkernel::row_reduce::RowReduceWorkItem::lane_count
 #[derive(Clone)]
 pub struct RmsNormTensors<Out = RmsNormOutputBuffer> {
     client: Client,

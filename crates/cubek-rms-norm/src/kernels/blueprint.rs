@@ -2,7 +2,7 @@
 
 use crate::kernels::{RmsNormPartitioning, RmsNormRoutineProblem};
 use cubecl::tile::launch::Vectorization;
-use cubek_microkernel::rms_norm::RmsNormOperand;
+use cubek_microkernel::row_reduce::RowReduceOperand;
 use cubek_microkernel::row_store::CubeStage;
 use cubek_std::Hardware;
 
@@ -42,17 +42,17 @@ impl<M> RmsNormBlueprint<M> {
         problem: &RmsNormRoutineProblem,
         microkernel: M,
         partitioning: RmsNormPartitioning,
-        mut vectorization: Vectorization<RmsNormOperand>,
+        mut vectorization: Vectorization<RowReduceOperand>,
     ) -> Self {
         for requirement in problem.binding_requirements() {
             vectorization.require(requirement);
         }
-        for operand in RmsNormOperand::ALL {
+        for operand in RowReduceOperand::ALL {
             if let Some(mask) = problem.store.mask(operand, partitioning.as_tile()) {
                 vectorization.require(mask);
             }
         }
-        let width = vectorization.width(RmsNormOperand::Input, |_| {
+        let width = vectorization.width(RowReduceOperand::Input, |_| {
             hw.vector_ceiling(problem.element)
         });
         let stage = problem.store.cube_stage(&partitioning.cube_box());
