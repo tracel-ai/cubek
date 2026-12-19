@@ -10,6 +10,11 @@ const SILU_UNDERFLOW_GATE: f32 = -88.7f32;
 /// # Assumptions
 ///
 /// - `loaded` holds at least `program.input_count` vectors matching `program`'s input slots.
+///
+/// # Guarantees
+///
+/// - Evaluates every active step in order in `f32` with no intermediate rounding to narrower
+///   storage types.
 #[cube]
 pub fn eval_program_f32<N: Size>(
     loaded: &Sequence<Vector<f32, N>>,
@@ -34,6 +39,10 @@ pub fn eval_program_f32<N: Size>(
 /// # Assumptions
 ///
 /// - `loaded` holds at least `program.input_count` vectors matching `program`'s input slots.
+///
+/// # Guarantees
+///
+/// - Evaluates every active step in `f32` and rounds only the final output step into `Vector<E, N>`.
 #[cube]
 pub fn eval_program<E: Float, N: Size>(
     loaded: &Sequence<Vector<f32, N>>,
@@ -48,6 +57,11 @@ pub fn eval_program<E: Float, N: Size>(
 /// # Assumptions
 ///
 /// - Every `MapOperand::Input(i)` in `program` satisfies `i < 3`.
+///
+/// # Guarantees
+///
+/// - Evaluates every active step in order in `f32` and returns the scalar result of
+///   `program.output_step`.
 #[cube]
 pub fn eval_scalar_map(in0: f32, in1: f32, in2: f32, #[comptime] program: MapProgram) -> f32 {
     let mut loaded = Sequence::<f32>::new();
@@ -69,6 +83,10 @@ pub fn eval_scalar_map(in0: f32, in1: f32, in2: f32, #[comptime] program: MapPro
 }
 
 /// Casts every lane of `input` to `f32`.
+///
+/// # Guarantees
+///
+/// - Lane `i` of the returned vector equals `f32::cast_from(input[i])` for every lane `i < N`.
 #[cube]
 pub fn cast_to_f32<E: Float, N: Size>(input: Vector<E, N>) -> Vector<f32, N> {
     let mut out = Vector::<f32, N>::empty();
@@ -81,7 +99,7 @@ pub fn cast_to_f32<E: Float, N: Size>(input: Vector<E, N>) -> Vector<f32, N> {
 
 /// Rounds every lane of `input` once from `f32` to `E`.
 #[cube]
-pub fn cast_from_f32<E: Float, N: Size>(input: Vector<f32, N>) -> Vector<E, N> {
+fn cast_from_f32<E: Float, N: Size>(input: Vector<f32, N>) -> Vector<E, N> {
     let mut out = Vector::<E, N>::empty();
     #[unroll]
     for element in 0..N::value() {

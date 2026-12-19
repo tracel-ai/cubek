@@ -1,17 +1,14 @@
+use super::super::dispatch::{RmsNormDispatchTarget, RmsNormDispatcher};
 use crate::kernels::{
     RmsNormBinding, RmsNormBlueprint, RmsNormCubeRows, RmsNormPartitioning, RmsNormRoutine,
     RmsNormRoutineProblem, RmsNormTensors,
 };
 use core::num::NonZeroUsize;
-use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
 use cubek_compose::settings::{PlaneCompositionSettings, ScopeSettings};
-use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel,
-    plane_composition_kernel,
-};
+use cubek_compose::{MicrokernelNode, ReduceMicrokernel};
 use cubek_microkernel::row_reduce::plane::{
     PlaneRowReduceMicrokernel, PlaneRowReduceMicrokernelSettings,
 };
@@ -20,7 +17,6 @@ use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
-use cubek_std::scope::Scope;
 
 /// What the plane routine declines a store that encodes its rows with: the cube is where a stage
 /// of the rows is encoded, and its owners meet in no cube.
@@ -125,15 +121,10 @@ impl Routine for PlaneRmsNormRoutine {
             planes_per_cube_count: u32::try_from(settings.planes.get()).unwrap_or(u32::MAX),
             ..PlaneCompositionSettings::DEFAULT
         });
-        problem.prepare_routine(
-            hw,
-            scope_settings,
-            |node| match node {
-                MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(mk)) => Some(*mk),
-                _ => None,
-            },
-            Self::vectorize,
-        )
+        problem.prepare_routine(hw, scope_settings, |node| match node {
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(mk)) => Some(*mk),
+            _ => None,
+        })
     }
 }
 
@@ -146,37 +137,14 @@ impl RmsNormRoutine<PlaneRowReduceMicrokernel> for PlaneRmsNormRoutine {
         grid: Grid,
         epsilon: f32,
     ) {
-        let problem = tensors.problem();
-        let composed = CompositionBlueprint::single(
-            Scope::Plane,
-            blueprint.partitioning.to_kernel(),
-            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(blueprint.microkernel)),
-        );
-        let operands = KernelOperandsLaunch::two_inputs_with_f32_scalar(
-            binding.input.arg(),
-            binding.weight.arg(),
+        RmsNormDispatcher::dispatch::<O, _, _>(
+            tensors,
+            binding,
+            &blueprint,
+            grid,
             epsilon,
+            RmsNormDispatchTarget::Plane(blueprint.microkernel),
         );
-        let accum = ElemType::Float(FloatKind::F32);
-        // SAFETY: every operand is bound through the launcher, and the output through `O`, which
-        // mask the reads and writes of a tile the problem's edge cuts short, and the kernel
-        // indexes no buffer but through its tiles; it holds no shared memory.
-        unsafe {
-            plane_composition_kernel::launch_unchecked::<O, cubecl::tile::launch::StoredTileOperand>(
-                tensors.client(),
-                grid.launch.cube_count,
-                grid.launch.cube_dim,
-                blueprint.width,
-                operands,
-                cubecl::prelude::ComptimeOptionArgs::None,
-                O::arg(binding.out),
-                cubecl::prelude::ComptimeOptionArgs::None,
-                cubecl::prelude::ComptimeOptionArgs::None,
-                binding.launcher.partitioning_arg(),
-                composed,
-                [accum, problem.element, problem.element, problem.element],
-            );
-        }
     }
 }
 

@@ -84,7 +84,7 @@ impl Microkernel for CubeWindowReduceMicrokernel {
         cube_space: &WindowReduceCubeSpace,
         vectorization: &mut Vectorization<WindowReduceOperand>,
     ) {
-        for requirement in channel_requirements(cube_space.channel_count) {
+        for requirement in requirements_for_channel_count(cube_space.channel_count) {
             vectorization.require(requirement);
         }
     }
@@ -103,7 +103,9 @@ impl Microkernel for CubeWindowReduceMicrokernel {
     }
 }
 
-fn channel_requirements(channel_count: usize) -> [VectorRequirement<WindowReduceOperand>; 3] {
+fn requirements_for_channel_count(
+    channel_count: usize,
+) -> [VectorRequirement<WindowReduceOperand>; 3] {
     [
         VectorRequirement::Access {
             operand: WindowReduceOperand::Input,

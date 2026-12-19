@@ -7,7 +7,7 @@ mod operand;
 mod program;
 mod work_item;
 
-pub use eval::{cast_from_f32, cast_to_f32, eval_program, eval_program_f32, eval_scalar_map};
+pub use eval::{cast_to_f32, eval_program, eval_program_f32, eval_scalar_map};
 pub use operand::MapTileOperand;
 pub use program::{
     MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,

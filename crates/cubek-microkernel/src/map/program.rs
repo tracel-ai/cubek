@@ -122,6 +122,10 @@ pub struct MapProgram {
 impl MapProgram {
     /// Total elementary floating-point operations executed per output element across all active
     /// steps.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.step_count > MAX_MAP_STEP_COUNT`, violating [`MapProgram`]'s Assumption.
     pub fn operation_count(&self) -> usize {
         self.steps[..self.step_count]
             .iter()
@@ -129,6 +133,10 @@ impl MapProgram {
     }
 
     /// Number of distinct input tile slots addressed by active input views (`0..=MAX_MAP_INPUT_COUNT`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.input_count > MAX_MAP_INPUT_COUNT`, violating [`MapProgram`]'s Assumption.
     pub fn distinct_operand_count(&self) -> usize {
         self.inputs[..self.input_count]
             .iter()

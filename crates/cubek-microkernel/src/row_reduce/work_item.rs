@@ -9,7 +9,7 @@ use cubek_std::microkernel::{ArithmeticInstruction, UnitWork};
 ///
 /// # Assumptions
 ///
-/// - `lane_count` is at least one and divides `dim`.
+/// - `lane_count` is at least one and divides `dim_count`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RowReduceWorkItem {
     /// Compile-time `Map -> Reduce -> Map` program executed on each row.
@@ -17,7 +17,7 @@ pub struct RowReduceWorkItem {
     /// Floating-point element type shared by the input and optional auxiliary tile.
     pub element: ElemType,
     /// Number of elements along the reduced row dimension.
-    pub dim: usize,
+    pub dim_count: usize,
     /// Output row storage layout governing cube run granularity.
     pub store: RowStore,
     /// Widest vector lane count admitted by the operands' bindings.
@@ -30,8 +30,12 @@ impl RowReduceWorkItem {
     /// # Guarantees
     ///
     /// - Whole lines of the row, and at least one: an empty row is planned as one line.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.lane_count == 0`, violating [`RowReduceWorkItem`]'s Assumption.
     pub fn lines(&self) -> usize {
-        RunShare::lines_of(self.dim, self.lane_count).max(1)
+        RunShare::lines_of(self.dim_count, self.lane_count).max(1)
     }
 
     /// Lower-bound register footprint of one unit holding its share of `share` in registers beside
@@ -41,6 +45,11 @@ impl RowReduceWorkItem {
     ///
     /// - Counts the live held-row lines and one `f32` partial register running on vector
     ///   arithmetic.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.lane_count == 0` or `share.units == 0`, violating [`RowReduceWorkItem`]'s
+    /// or [`RunShare`]'s Assumption.
     pub fn held_work(&self, share: RunShare) -> UnitWork {
         let bytes =
             share.per_unit_at_width(self.lane_count) * self.lane_count * self.element.size();
