@@ -30,7 +30,7 @@ impl CubeStagedKeyGradientRoutine {
     }
 
     /// Its cubes' walk owned by the keys, writing the gradients
-    /// ([`key_walk_count`](super::key_walk_count)).
+    /// (`key_walk_count`).
     pub fn estimate(
         &self,
         problem: &AttentionBackwardProblem,
