@@ -25,7 +25,7 @@ use cubek_test_utils::{
     Distribution, HostAttention, HostData, HostDataType, HostDataVec, HostQueries,
     HostQueryPlacement, ScopeChecker, TestInput, TestOutcome, ValidationResult, Written,
 };
-use half::f16;
+use half::{bf16, f16};
 use std::collections::HashMap;
 
 /// The shape of one attention, and how its queries see its keys.
@@ -42,6 +42,8 @@ pub(crate) struct AttentionCase {
     /// A mask's pattern, where the case has one: query `i` of head `h` in sequence `b` does not
     /// see key `j` where `hidden([b, h, i, j])` holds.
     pub hidden: Option<fn([usize; 4]) -> bool>,
+    /// The element the query and output are stored in: `f16` by default, or `bf16` / `f32`.
+    pub query: FloatKind,
     /// The element the cache stores its keys in: `f16` as the query, or `e4m3`, an FP8 cache's.
     pub keys: FloatKind,
     /// The element the cache stores its values in, as [`keys`](Self::keys) its keys.
@@ -114,6 +116,7 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
         queries: QueryPlacement::Last,
     },
     hidden: None,
+    query: FloatKind::F16,
     keys: FloatKind::F16,
     values: FloatKind::F16,
     scales: None,
@@ -245,6 +248,81 @@ pub(crate) const fn paged_caches(case: AttentionCase) -> [AttentionCase; 2] {
 
 /// The wide prompt over a paged cache.
 pub(crate) const PROMPTS_WIDE_PAGED: [AttentionCase; 2] = paged_caches(PROMPT_WIDE);
+
+/// The wide prompt over every paged FP8 cache combination (`e4m3` keys, `e4m3` values, and both)
+/// in `f16`, plus `bf16` query over `e4m3` KV at `head_dim = 64` (multi-batch, per-tensor scaled,
+/// non-multiple sequence and page sizes).
+pub(crate) const PROMPTS_WIDE_PAGED_FP8: [AttentionCase; 5] = {
+    let page_size = NonZeroUsize::new(64);
+    let [k_fp8, v_fp8, both_fp8] = PROMPTS_WIDE_FP8;
+    [
+        AttentionCase { page_size, ..k_fp8 },
+        AttentionCase { page_size, ..v_fp8 },
+        AttentionCase {
+            page_size,
+            ..both_fp8
+        },
+        AttentionCase {
+            batch: 2,
+            heads: 8,
+            kv_heads: 2,
+            seq_q: 70,
+            seq_kv: 300,
+            head_dim: 64,
+            val_dim: 64,
+            query: FloatKind::BF16,
+            keys: FloatKind::E4M3,
+            values: FloatKind::E4M3,
+            scales: Some(PER_TENSOR),
+            page_size,
+            lengths: Some(&[275, 193]),
+            ..PROMPT
+        },
+        AttentionCase {
+            page_size: NonZeroUsize::new(24),
+            query: FloatKind::BF16,
+            ..both_fp8
+        },
+    ]
+};
+
+/// The wide decode step over a paged cache (`f16` and `e4m3`), plus `bf16` query over paged `e4m3`
+/// at `head_dim = 64` with multi-batch lengths.
+pub(crate) const DECODES_WIDE_PAGED: [AttentionCase; 3] = {
+    let [f16_paged, fp8_paged] = paged_caches(DECODE_WIDE);
+    [
+        f16_paged,
+        fp8_paged,
+        AttentionCase {
+            batch: 2,
+            heads: 8,
+            kv_heads: 2,
+            seq_q: 1,
+            seq_kv: 300,
+            head_dim: 64,
+            val_dim: 64,
+            query: FloatKind::BF16,
+            keys: FloatKind::E4M3,
+            values: FloatKind::E4M3,
+            scales: Some(PER_TENSOR),
+            page_size: NonZeroUsize::new(64),
+            lengths: Some(&[275, 193]),
+            ..DECODE_WIDE
+        },
+    ]
+};
+
+/// A causal prompt over a paged `f32` cache (exercising `f32 -> tf32` on NVIDIA and exact `f32`
+/// where offered).
+pub(crate) const PROMPT_PAGED_F32: AttentionCase = AttentionCase {
+    seq_q: 37,
+    seq_kv: 130,
+    query: FloatKind::F32,
+    keys: FloatKind::F32,
+    values: FloatKind::F32,
+    page_size: NonZeroUsize::new(24),
+    ..PROMPT_WIDE
+};
 
 /// The prompt of head dim 256 over a paged cache.
 pub(crate) const PROMPTS_HEAD_DIM_256_PAGED: [AttentionCase; 2] = paged_caches(PROMPT_HEAD_DIM_256);
@@ -638,6 +716,8 @@ impl AttentionCase {
                 .map(|(i, value)| sunk(i / dims % positions, i % dims, value))
                 .map(|value| match element {
                     FloatKind::E4M3 => cubecl::e4m3::from_f32(value).to_f32(),
+                    FloatKind::BF16 => bf16::from_f32(value).to_f32(),
+                    FloatKind::F32 => value,
                     _ => f16::from_f32(value).to_f32(),
                 })
                 .collect();
@@ -647,7 +727,7 @@ impl AttentionCase {
             input(
                 [self.batch, self.heads, self.seq_q, self.head_dim],
                 1,
-                FloatKind::F16,
+                self.query,
                 &|_, dim, value| match (sink, dim) {
                     (Some(_), 0) => 1.,
                     _ => value,
@@ -789,7 +869,7 @@ impl AttentionCase {
     /// the scores under its mask and its distance bias where it has them, the mask stored as `u32`
     /// cells and the table as `f32`; and the output and logsumexp they write into.
     fn tensors(&self, client: &Client) -> (AttentionTensors, TensorHandle, TensorHandle) {
-        let query = f16::elem_type_native();
+        let query = ElemType::Float(self.query);
         let (keys, values) = (ElemType::Float(self.keys), ElemType::Float(self.values));
         let upload = |values: Vec<f32>, shape: Shape, element| {
             PlainTensor::from_handle(
@@ -851,7 +931,7 @@ impl AttentionCase {
             client,
             [self.batch, self.seq_q, self.heads, self.val_dim],
             [0, 2, 1, 3],
-            f16::elem_type_native(),
+            ElemType::Float(self.query),
         );
         let (logsumexp_handle, logsumexp) = laid_out(
             client,
@@ -1072,11 +1152,10 @@ impl ScopeChecker for Forward {
     /// three bits of mantissa, a relative step of 2⁻⁴ on each weight, which the output carries
     /// times the values, so under the values' scale where they have one.
     fn tolerance(&self, case: &Self::Case) -> f32 {
-        match case.case.values {
-            FloatKind::E4M3 => {
-                let scale = case.case.scales.map_or(1.0, |scales| scales.value.max(1.0));
-                2e-2 * scale
-            }
+        let scale = case.case.scales.map_or(1.0, |scales| scales.value.max(1.0));
+        match (case.case.query, case.case.values) {
+            (_, FloatKind::E4M3) => 2e-2 * scale,
+            (FloatKind::BF16, _) => 2e-2 * scale,
             _ => 1e-2,
         }
     }
@@ -1086,7 +1165,7 @@ impl ScopeChecker for Forward {
 /// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
 #[test]
 fn no_case_repeats_a_row_of_its_inputs() {
-    let every_case: [(&str, &[AttentionCase]); 34] = [
+    let every_case: [(&str, &[AttentionCase]); 37] = [
         ("PROMPT", &[PROMPT]),
         ("PROMPT_WIDE", &[PROMPT_WIDE]),
         ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
@@ -1099,6 +1178,9 @@ fn no_case_repeats_a_row_of_its_inputs() {
         ("PROMPTS_WIDE_PER_TENSOR", &PROMPTS_WIDE_PER_TENSOR),
         ("DECODES_WIDE_PER_TENSOR", &DECODES_WIDE_PER_TENSOR),
         ("PROMPTS_WIDE_PAGED", &PROMPTS_WIDE_PAGED),
+        ("PROMPTS_WIDE_PAGED_FP8", &PROMPTS_WIDE_PAGED_FP8),
+        ("DECODES_WIDE_PAGED", &DECODES_WIDE_PAGED),
+        ("PROMPT_PAGED_F32", &[PROMPT_PAGED_F32]),
         ("PROMPTS_HEAD_DIM_256_PAGED", &PROMPTS_HEAD_DIM_256_PAGED),
         ("DECODE", &[DECODE]),
         ("DECODE_WINDOWED", &[DECODE_WINDOWED]),

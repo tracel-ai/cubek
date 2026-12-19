@@ -1,5 +1,5 @@
 use crate::Hardware;
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::tile::launch::{CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource};
 use cubecl::tile::stage::{RingFill, RingShape};
 use cubecl::tile::{Dimension, FactorStage, Space, StageSource, StageStorage};
@@ -361,8 +361,20 @@ impl StagedOperand {
     }
 
     /// Every width it could bind at on `hw`: the powers of two up to the widest line `hw` reads.
+    /// A stage decoded from packed `u32` words can hold up to one full vector load of packed
+    /// values per line (`u32` vector ceiling times values per word), which can exceed a plain
+    /// vector of the decoded element.
     fn widths(&self, hw: &Hardware) -> impl Iterator<Item = usize> {
-        (0..=hw.vector_ceiling(self.element).ilog2()).map(|power| 1 << power)
+        let plain = hw.vector_ceiling(self.element);
+        let packed = match self.fill {
+            MoveFill::Decoded { value_bits } if value_bits > 0 => {
+                hw.vector_ceiling(ElemType::UInt(UIntKind::U32))
+                    * (u32::BITS as usize / value_bits).max(1)
+            }
+            MoveFill::AsStored | MoveFill::Converted | MoveFill::Decoded { .. } => 0,
+        };
+        let ceiling = plain.max(packed);
+        (0..=ceiling.ilog2()).map(|power| 1 << power)
     }
 }
 
@@ -513,5 +525,27 @@ mod tests {
             held: true,
         };
         assert_eq!(fill.in_ring(ring), 2 * (8 + 4) + 6);
+    }
+
+    /// A padded stage decoded from 8-bit values packed into `u32` words can carry lines of 16
+    /// decoded 16-bit values (32 bytes), so row padding budgets 32 bytes per row rather than the
+    /// 16-byte plain `bf16` vector ceiling.
+    #[test]
+    fn decoded_padded_stage_counts_packed_source_line_padding() {
+        let hw = devices::h100();
+        let space = Space::new(&[(M, 256), (K, 64)]);
+        let storage =
+            crate::microkernel::StageLayout::PaddedRows.storage(&space, vec![(M, 256), (K, 64)]);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let plain = StagedOperand::new(bf16, space, K);
+        let decoded = plain.clone().decoded_by_fill(8);
+        assert_eq!(
+            plain.bytes(&hw, OperandSource::Direct, &storage),
+            256 * (128 + 16)
+        );
+        assert_eq!(
+            decoded.bytes(&hw, OperandSource::Direct, &storage),
+            256 * (128 + 32)
+        );
     }
 }

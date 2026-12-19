@@ -169,6 +169,7 @@ impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
             storage,
         )
         .with_slot_width(slot_width_scalars);
+        problem.admit_word_bindings(&blueprint)?;
         problem.admit_workspace(ArrivingSlotsAttentionWorkspaceView::bytes(
             problem,
             Self::kept_shape(problem, &blueprint),

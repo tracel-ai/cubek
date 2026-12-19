@@ -223,6 +223,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
             storage,
         )
         .with_slot_width(slot_width_scalars);
+        problem.admit_word_bindings(&blueprint)?;
         problem.admit_workspace(ArrivingSlotsAttentionWorkspaceView::bytes(
             problem,
             Self::kept_shape(problem, &blueprint),
@@ -491,5 +492,36 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A paged FP8 cache widens on a device without native FP8 MMA and declines unaligned word
+    /// bindings cleanly.
+    #[test]
+    fn a_paged_fp8_cache_widens_without_fp8_mma_and_declines_unaligned_words() {
+        use crate::kernels::ATTENTION_WORD_ALIGNMENT_UNMET;
+        use crate::kernels::test_support::{cached, storing_fp8};
+
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let no_fp8_mma = storing_fp8(offering(devices::rtx_pro_6000(), 16));
+        let mut paged = cached(512, 4096, e4m3, e4m3).unbounded();
+        paged.cache = AttentionCacheLayout::Pages { page_size: 64 };
+
+        let (blueprint, _) = HypercubeStreamFragmentAttentionRoutine::prepare(
+            &no_fp8_mma,
+            &paged,
+            &Settings::DEFAULT,
+        )
+        .expect("paged e4m3 widens in stream fragment routine");
+        let served = blueprint.microkernel.served(&paged.work_item()).elements;
+        assert_eq!((served.key, served.value), (F16, F16));
+
+        let mut unaligned = paged;
+        unaligned.start_bytes.value = 2;
+        let declined = HypercubeStreamFragmentAttentionRoutine::prepare(
+            &no_fp8_mma,
+            &unaligned,
+            &Settings::DEFAULT,
+        );
+        assert_eq!(declined.err(), Some(ATTENTION_WORD_ALIGNMENT_UNMET));
     }
 }

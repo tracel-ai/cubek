@@ -11,7 +11,8 @@ use crate::matmul::plane::{
 };
 use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulWorkItem};
 use cubecl::cmma::{LdMatrixForm, MatrixLayout};
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{
@@ -523,7 +524,8 @@ impl PlaneFragmentAttentionReading {
         // the values it decodes, and the kernel opens its sums on them as decoded. Both sides
         // decoded are decoded to one element alike.
         let holds = Self::holds_query(settings.query, item, read)
-            && Self::lays_values(settings.value_lines, item, read);
+            && Self::lays_values(settings.value_lines, item, read)
+            && Self::decodes_within_vector_limit(hw, item, read);
         let [keys, values] = item.stage_sources(read);
         let decodes_twice = keys == FragmentSource::Decoded
             && values == FragmentSource::Decoded
@@ -577,6 +579,29 @@ impl PlaneFragmentAttentionReading {
             CacheLines::AsStored => true,
             CacheLines::AlongKeys => stored == read.value || stored.size() >= 4,
         }
+    }
+
+    /// Whether every cache side decoded from `u32` words is a word-packable float kind and fits
+    /// within `hw`'s maximum vector width.
+    fn decodes_within_vector_limit(
+        hw: &Hardware,
+        item: &AttentionWorkItem,
+        read: AttentionRead,
+    ) -> bool {
+        let max_vector = hw.properties.hardware.max_vector_size.max(1);
+        let fits = |stored: ElemType, target: ElemType| match stored {
+            ElemType::Float(
+                kind @ (FloatKind::E4M3
+                | FloatKind::E5M2
+                | FloatKind::UE8M0
+                | FloatKind::F16
+                | FloatKind::BF16
+                | FloatKind::F32),
+            ) if stored != target => Field::of_float(kind).per_word() <= max_vector,
+            ElemType::Float(_) if stored != target => false,
+            _ => true,
+        };
+        fits(item.elements.key, read.score) && fits(item.elements.value, read.value)
     }
 
     /// The plane keeping its score in `holder`: the tile's picks for both products, or none where
@@ -925,5 +950,101 @@ mod tests {
         let window = held(ScoreHolder::Window);
         let cells = window.seq_q() * window.seq_kv();
         assert!(window.window_bytes(&item) >= cells * (F32.size() + F16.size()));
+    }
+
+    /// A device whose maximum vector width is narrower than one `u32` word of `e4m3` declines
+    /// widening `e4m3` to `f16`, while still accepting `f32` rounded to `tf32` (one value per word).
+    #[test]
+    fn decodes_refuse_device_narrower_than_a_packed_word() {
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let tf32 = ElemType::Float(FloatKind::TF32);
+        let cmma = |element, k| MmaConfig {
+            a_type: element,
+            b_type: element,
+            cd_type: F32,
+            m: 16,
+            n: 16,
+            k,
+        };
+        let mut hw = devices::offering_cmma(devices::h100(), [cmma(F16, 16), cmma(tf32, 8)]);
+        devices::topology(&mut hw).max_vector_size = 2;
+        let fp8_item = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F16,
+                key: e4m3,
+                value: e4m3,
+                out: F16,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Pages { page_size: 64 },
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        };
+        assert!(
+            PlaneFragmentAttentionMicrokernel::best(
+                &hw,
+                &fp8_item,
+                &PlaneFragmentAttentionMicrokernelSettings::DEFAULT,
+            )
+            .is_err()
+        );
+        let f32_item = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F32,
+                key: F32,
+                value: F32,
+                out: F32,
+            },
+            ..fp8_item
+        };
+        let resolved = PlaneFragmentAttentionMicrokernel::best(
+            &hw,
+            &f32_item,
+            &PlaneFragmentAttentionMicrokernelSettings::DEFAULT,
+        )
+        .expect("tf32 holds one value per u32 word and fits max_vector_size=2");
+        assert_eq!(resolved.read(), AttentionRead::all(tf32));
+    }
+
+    /// A float wider than a `u32` word (`f64`) cannot be decoded from packed `u32` words into a
+    /// narrower matrix element.
+    #[test]
+    fn decodes_refuse_float_wider_than_a_u32_word() {
+        let f64_elem = ElemType::Float(FloatKind::F64);
+        let hw = devices::offering_cmma(
+            devices::h100(),
+            [MmaConfig {
+                a_type: F32,
+                b_type: F32,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let f64_cache = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: F32,
+                key: f64_elem,
+                value: f64_elem,
+                out: F32,
+            },
+            sum: F32,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Pages { page_size: 64 },
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        };
+        assert!(
+            PlaneFragmentAttentionMicrokernel::best(
+                &hw,
+                &f64_cache,
+                &PlaneFragmentAttentionMicrokernelSettings::DEFAULT,
+            )
+            .is_err()
+        );
     }
 }

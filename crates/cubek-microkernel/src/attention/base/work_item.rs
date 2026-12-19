@@ -30,8 +30,8 @@ pub struct AttentionWorkItem {
 pub enum AttentionReading {
     /// As stored, or rounded to an element a matrix instruction takes.
     Rounded,
-    /// The keys and values as stored only: a pool read through a page table is bound as stored,
-    /// never as words. The query, which no table places, may still be converted.
+    /// The keys and values as stored only, never decoded from words. The query may still be
+    /// converted.
     AsStored,
 }
 

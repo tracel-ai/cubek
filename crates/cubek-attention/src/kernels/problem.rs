@@ -1,6 +1,8 @@
 //! The problem a routine computes, and the dimension its queries are read along.
 
-use crate::kernels::{AttentionVisibility, AttentionWorkspaceBytes, PackedLayout, QueryPlacement};
+use crate::kernels::{
+    AttentionBlueprint, AttentionVisibility, AttentionWorkspaceBytes, PackedLayout, QueryPlacement,
+};
 use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Space;
@@ -9,8 +11,8 @@ use cubecl::tile::layout::ElemAlignment;
 use cubecl::tune::Work;
 use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::attention::{
-    AttentionCacheKind, AttentionOperand, AttentionOperands, AttentionReading, AttentionWorkItem,
-    B, D, DV, G, KV, Q, S,
+    AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands,
+    AttentionReading, AttentionWorkItem, B, D, DV, G, KV, Q, S,
 };
 use cubek_std::Hardware;
 use cubek_std::routine::EstimatedProblem;
@@ -21,6 +23,14 @@ use serde::{Deserialize, Serialize};
 /// whose output holds nothing to write.
 pub const ATTENTION_EXTENT_EMPTY: Decline = Decline::Unserved {
     why: "an attention routine computes at least one sequence, head, query and feature",
+};
+
+/// What an attention routine declines when a float operand decoded from `u32` words settles on a
+/// vector width that does not cover a whole number of 32-bit words (for example due to unaligned
+/// strides, start offset, or a narrow device vector limit).
+pub const ATTENTION_WORD_ALIGNMENT_UNMET: Decline = Decline::Unserved {
+    why: "a float operand decoded from u32 words must bind at a positive multiple of the values \
+          packed per u32 word",
 };
 
 /// `out[b, q, h] = softmax(query[b, h, q] · key[b, h / g]ᵀ · scale) · value[b, h / g]`, `g` the
@@ -242,12 +252,7 @@ impl AttentionRoutineProblem {
         AttentionWorkItem {
             elements: self.elements,
             sum: Self::SUM,
-            reading: match self.cache {
-                AttentionCacheLayout::Pages { .. } => AttentionReading::AsStored,
-                AttentionCacheLayout::Sequences | AttentionCacheLayout::Packed(_) => {
-                    AttentionReading::Rounded
-                }
-            },
+            reading: AttentionReading::Rounded,
             cache: self.cache.kind(),
             group: self.group_count,
             head_dim: self.head_dim_count,
@@ -324,6 +329,23 @@ impl AttentionRoutineProblem {
             .dimension()
             .caller_extents(self.group_count, self.query_count);
         (self.batch_count, self.kv_head_count * group, queries)
+    }
+}
+
+impl AttentionRoutineProblem {
+    /// Nothing, where every word-packed float operand in `blueprint` binds whole `u32` words.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_WORD_ALIGNMENT_UNMET`].
+    pub(crate) fn admit_word_bindings<M: AttentionMicrokernel, SM>(
+        &self,
+        blueprint: &AttentionBlueprint<M, SM>,
+    ) -> Result<(), Decline> {
+        match blueprint.admits_word_bindings(self) {
+            true => Ok(()),
+            false => Err(ATTENTION_WORD_ALIGNMENT_UNMET),
+        }
     }
 }
 
@@ -592,20 +614,50 @@ mod tests {
         );
     }
 
-    /// A problem read from pools of pages reads its operands as stored: a table binds no
-    /// operand as words, so an `f32` cache is never read as tf32.
+    /// A problem read from pools of pages offers the same rounded and widened readings as one read
+    /// from sequences: `f32` may round to `tf32` and `e4m3` keys/values may widen to the query's
+    /// element while keeping the as-stored reading first.
     #[test]
-    fn a_paged_problem_reads_as_stored() {
-        const F32: cubecl::ir::ElemType = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F32);
+    fn a_paged_problem_offers_rounded_readings() {
+        const F32: ElemType = ElemType::Float(FloatKind::F32);
+        const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+        const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
         let f32 = AttentionRoutineProblem::dense((1, 32, 8), (1, 4096), (128, 128), F32);
-        let paged = AttentionRoutineProblem {
+        let paged_f32 = AttentionRoutineProblem {
             cache: AttentionCacheLayout::Pages { page_size: 16 },
-            ..f32
+            ..f32.clone()
         };
-        assert_eq!(f32.work_item().readings().count(), 2);
         assert_eq!(
-            paged.work_item().readings().collect::<Vec<_>>(),
-            [AttentionRead::all(F32)]
+            paged_f32.work_item().readings().collect::<Vec<_>>(),
+            f32.work_item().readings().collect::<Vec<_>>()
+        );
+        assert_eq!(paged_f32.work_item().readings().count(), 2);
+
+        let mut paged_fp8 = AttentionRoutineProblem::dense((1, 32, 8), (512, 4096), (64, 64), BF16);
+        paged_fp8.elements.key = E4M3;
+        paged_fp8.elements.value = E4M3;
+        paged_fp8.cache = AttentionCacheLayout::Pages { page_size: 64 };
+        let readings: Vec<_> = paged_fp8.work_item().readings().collect();
+        assert_eq!(
+            readings,
+            [
+                AttentionRead {
+                    score: E4M3,
+                    value: E4M3,
+                },
+                AttentionRead {
+                    score: E4M3,
+                    value: BF16,
+                },
+                AttentionRead {
+                    score: BF16,
+                    value: E4M3,
+                },
+                AttentionRead {
+                    score: BF16,
+                    value: BF16,
+                },
+            ]
         );
     }
 

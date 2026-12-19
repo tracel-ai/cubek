@@ -180,6 +180,7 @@ impl Routine for CubeStagedAttentionRoutine {
                 storage,
             )
         };
+        problem.admit_word_bindings(&blueprint)?;
         Ok((blueprint, grid))
     }
 }
@@ -946,5 +947,102 @@ mod tests {
             why: CubeStagedAttentionMicrokernel::decline(&Settings::DEFAULT.microkernel),
         };
         assert_eq!(declined.err(), Some(unserved));
+    }
+
+    /// On a device storing `e4m3` without native FP8 MMA, a paged `e4m3` cache widens to the
+    /// query's `bf16`/`f16`; on a device offering FP8 MMA, it stays on native `e4m3` MMA first.
+    #[test]
+    fn a_paged_fp8_cache_widens_without_fp8_mma_and_uses_native_fp8_with_it() {
+        use crate::kernels::ATTENTION_WORD_ALIGNMENT_UNMET;
+        use crate::kernels::test_support::{FP8_CACHES, offering_fp8};
+        const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+
+        let no_fp8_mma = storing_fp8(devices::offering_cmma(
+            devices::rtx_pro_6000(),
+            [F16, BF16].map(|element| MmaConfig {
+                a_type: element,
+                b_type: element,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }),
+        ));
+        let with_fp8_mma = offering_fp8();
+
+        for query in [F16, BF16] {
+            for (key, value) in FP8_CACHES {
+                let mut paged =
+                    AttentionRoutineProblem::dense((1, 32, 8), (512, 4096), (64, 64), query);
+                paged.elements.key = key;
+                paged.elements.value = value;
+                paged.cache = AttentionCacheLayout::Pages { page_size: 64 };
+
+                let (widened, _) =
+                    CubeStagedAttentionRoutine::prepare(&no_fp8_mma, &paged, &Settings::DEFAULT)
+                        .expect("paged e4m3 widens to query element without FP8 MMA");
+                let served = widened.microkernel.served(&paged.work_item()).elements;
+                let expected_key = match key == E4M3 {
+                    true => query,
+                    false => key,
+                };
+                let expected_value = match value == E4M3 {
+                    true => query,
+                    false => value,
+                };
+                assert_eq!((served.key, served.value), (expected_key, expected_value));
+                assert!(widened.widths.key >= 4 && widened.widths.value >= 4);
+
+                let mut unaligned = paged.clone();
+                unaligned.start_bytes.key = 2;
+                let declined = CubeStagedAttentionRoutine::prepare(
+                    &no_fp8_mma,
+                    &unaligned,
+                    &Settings::DEFAULT,
+                );
+                match key == E4M3 {
+                    true => assert_eq!(declined.err(), Some(ATTENTION_WORD_ALIGNMENT_UNMET)),
+                    false => assert!(declined.is_ok()),
+                }
+            }
+        }
+
+        let mut paged_f16_fp8 =
+            AttentionRoutineProblem::dense((1, 32, 8), (512, 4096), (128, 128), F16);
+        paged_f16_fp8.elements.key = E4M3;
+        paged_f16_fp8.elements.value = E4M3;
+        paged_f16_fp8.cache = AttentionCacheLayout::Pages { page_size: 64 };
+        let native_settings = Settings {
+            microkernel: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 4),
+                ..Settings::DEFAULT.microkernel
+            },
+            ..Settings::DEFAULT
+        };
+        let (native, _) =
+            CubeStagedAttentionRoutine::prepare(&with_fp8_mma, &paged_f16_fp8, &native_settings)
+                .expect("paged e4m3 prepares on native FP8 MMA");
+        let served = native
+            .microkernel
+            .served(&paged_f16_fp8.work_item())
+            .elements;
+        assert_eq!((served.key, served.value), (E4M3, E4M3));
+    }
+
+    /// On an NVIDIA GPU without exact `f32` CMMA, a paged `f32` cache rounds to `tf32`.
+    #[test]
+    fn a_paged_f32_cache_runs_on_tf32_where_the_device_offers_nothing_exact() {
+        let hw = offering_nvidia(devices::h100());
+        let [_, _, _, f32] = problems();
+        let paged = AttentionRoutineProblem {
+            cache: AttentionCacheLayout::Pages { page_size: 64 },
+            ..f32
+        };
+        let (blueprint, _) = CubeStagedAttentionRoutine::prepare(&hw, &paged, &Settings::DEFAULT)
+            .expect("paged f32 prepares on tf32");
+        assert_eq!(
+            blueprint.microkernel.plane().read(),
+            AttentionRead::all(ElemType::Float(FloatKind::TF32))
+        );
     }
 }

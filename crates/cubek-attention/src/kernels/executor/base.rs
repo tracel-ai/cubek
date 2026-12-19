@@ -9,13 +9,12 @@ use crate::kernels::{
     AttentionWorkspaceView, CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
     HypercubeFragmentPartialAttentionRoutine, HypercubeLastArrivalFragmentAttentionRoutine,
     HypercubeLastArrivalShuffleAttentionRoutine, HypercubeShufflePartialAttentionRoutine,
-    HypercubeStreamFragmentAttentionRoutine, PartialAttentionRoutine,
+    HypercubeStreamFragmentAttentionRoutine, OperandBinding, PartialAttentionRoutine,
     PlaneSplitKeysMergeAttentionRoutine, PreparedQueryRead, PreparedSplitKeys,
     UnitAttentionRoutine, UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
 };
 use crate::strategy::AttentionStrategy;
 use core::fmt::{Display, Formatter};
-use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand};
 use cubek_std::Hardware;
@@ -533,15 +532,14 @@ impl AttentionExecutor {
             problem.elements.query,
             served.elements.get(AttentionOperand::Query),
         );
-        match (stored, served == stored) {
-            (_, true) => Ok(PreparedQueryRead::AsStored),
-            (ElemType::Float(_), false) if stored.size() == size_of::<u32>() => {
+        match OperandBinding::of(AttentionOperand::Query, stored, served) {
+            OperandBinding::ConvertedQuery(target) => Self::converted(
+                hw,
+                UnitConvertQueryAttentionProblem::for_query(problem, target),
+            ),
+            OperandBinding::Plain(_) | OperandBinding::PackedWords(_) => {
                 Ok(PreparedQueryRead::AsStored)
             }
-            _ => Self::converted(
-                hw,
-                UnitConvertQueryAttentionProblem::for_query(problem, served),
-            ),
         }
     }
 
