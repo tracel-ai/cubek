@@ -1,6 +1,8 @@
 use crate::map::eval_program_f32;
 use crate::row_reduce::RowReduceProgram;
 use crate::row_store::{OwnerLines, RunShare, run_holds_line};
+use cubecl::std::tensor::layout::Coords1d;
+use cubecl::tile::kind::Masked;
 use cubecl::tile::{Monoid, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
@@ -133,14 +135,33 @@ fn write_lines_with_aux<E: Float, N: Size>(
     for i in 0..per_unit {
         let line = unit + i * shape.units;
         if run_holds_line::<N>(line, shape) {
-            let mut loaded = Sequence::<Vector<f32, N>>::new();
-            loaded.push(Vector::<f32, N>::cast_from(lines[i]));
-            loaded.push(post_vec);
-            loaded.push(Vector::<f32, N>::cast_from(aux_flat.read(line)));
-            let out_f32 = eval_program_f32::<N>(&loaded, program.epilogue);
-            out.write::<E, N>(line, Vector::<E, N>::cast_from(out_f32));
+            eval_and_write_with_aux::<E, N>(
+                lines[i],
+                &aux_flat,
+                out,
+                line,
+                post_vec,
+                program.epilogue,
+            );
         }
     }
+}
+
+#[cube]
+fn eval_and_write_with_aux<E: Float, N: Size>(
+    held: Vector<E, N>,
+    aux_flat: &Masked<'_, Vector<E, N>, Coords1d>,
+    out: &mut OwnerLines,
+    line: usize,
+    post_vec: Vector<f32, N>,
+    #[comptime] epilogue: crate::map::MapProgram,
+) {
+    let mut loaded = Sequence::<Vector<f32, N>>::new();
+    loaded.push(Vector::<f32, N>::cast_from(held));
+    loaded.push(post_vec);
+    loaded.push(Vector::<f32, N>::cast_from(aux_flat.read(line)));
+    let out_f32 = eval_program_f32::<N>(&loaded, epilogue);
+    out.write::<E, N>(line, Vector::<E, N>::cast_from(out_f32));
 }
 
 #[cube]
@@ -161,11 +182,22 @@ fn write_lines_without_aux<E: Float, N: Size>(
     for i in 0..per_unit {
         let line = unit + i * shape.units;
         if run_holds_line::<N>(line, shape) {
-            let mut loaded = Sequence::<Vector<f32, N>>::new();
-            loaded.push(Vector::<f32, N>::cast_from(lines[i]));
-            loaded.push(post_vec);
-            let out_f32 = eval_program_f32::<N>(&loaded, program.epilogue);
-            out.write::<E, N>(line, Vector::<E, N>::cast_from(out_f32));
+            eval_and_write_without_aux::<E, N>(lines[i], out, line, post_vec, program.epilogue);
         }
     }
+}
+
+#[cube]
+fn eval_and_write_without_aux<E: Float, N: Size>(
+    held: Vector<E, N>,
+    out: &mut OwnerLines,
+    line: usize,
+    post_vec: Vector<f32, N>,
+    #[comptime] epilogue: crate::map::MapProgram,
+) {
+    let mut loaded = Sequence::<Vector<f32, N>>::new();
+    loaded.push(Vector::<f32, N>::cast_from(held));
+    loaded.push(post_vec);
+    let out_f32 = eval_program_f32::<N>(&loaded, epilogue);
+    out.write::<E, N>(line, Vector::<E, N>::cast_from(out_f32));
 }

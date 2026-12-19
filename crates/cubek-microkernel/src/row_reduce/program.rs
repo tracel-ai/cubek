@@ -32,6 +32,11 @@ pub struct RowReduceProgram {
 impl RowReduceProgram {
     /// Elementary floating-point operations executed per row element across prologue, monoid
     /// reduction, and epilogue.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.prologue` or `self.epilogue` violates [`MapProgram`]'s step-count
+    /// Assumption.
     pub fn per_element_operation_count(&self) -> usize {
         self.prologue.operation_count() + 1 + self.epilogue.operation_count()
     }

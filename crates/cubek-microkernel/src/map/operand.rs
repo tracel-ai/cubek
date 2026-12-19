@@ -13,6 +13,10 @@ impl MapTileOperand {
     /// Vectorization requirements for `operand_count` input tiles and one output tile reading and
     /// writing runs of `elements` contiguous elements at one shared vector width.
     ///
+    /// # Assumptions
+    ///
+    /// - `operand_count <= MAX_MAP_INPUT_COUNT`.
+    ///
     /// # Guarantees
     ///
     /// - Emits an `Access` of `elements` for every active input and the output, and ties each

@@ -134,9 +134,13 @@ impl Routine for CubeSwigluRoutine {
             &prepared.blueprint().partitioning,
             problem.store,
         );
-        let mut vectorization = Vectorization::new();
-        Self::vectorize(&microkernel, &partitioning, &mut vectorization);
-        let blueprint = SwigluBlueprint::new(hw, problem, microkernel, partitioning, vectorization);
+        let stage = problem.store.cube_stage(&partitioning.cube_box());
+        let blueprint = SwigluBlueprint {
+            microkernel,
+            partitioning,
+            width: prepared.output_shape().width_count,
+            stage,
+        };
         Ok((blueprint, prepared.grid().clone()))
     }
 }

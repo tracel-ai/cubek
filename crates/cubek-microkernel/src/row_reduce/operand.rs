@@ -19,7 +19,7 @@ impl RowReduceOperand {
     pub const WITHOUT_AUX: [Self; 2] = [Self::Input, Self::Out];
 
     /// Active operand slots for a program whose auxiliary tile presence is `has_aux`.
-    pub const fn active(has_aux: bool) -> &'static [Self] {
+    pub const fn active_with_aux(has_aux: bool) -> &'static [Self] {
         match has_aux {
             true => &Self::ALL,
             false => &Self::WITHOUT_AUX,
@@ -37,7 +37,7 @@ impl RowReduceOperand {
         elements: usize,
         has_aux: bool,
     ) -> impl Iterator<Item = VectorRequirement<Self>> {
-        let active = Self::active(has_aux);
+        let active = Self::active_with_aux(has_aux);
         let accesses = active
             .iter()
             .copied()

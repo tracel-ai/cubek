@@ -1,17 +1,14 @@
+use super::super::dispatch::{RmsNormDispatchTarget, RmsNormDispatcher};
 use crate::kernels::RmsNormPartitioning;
 use crate::kernels::{
     RmsNormBinding, RmsNormBlueprint, RmsNormCubeRows, RmsNormRoutine, RmsNormRoutineProblem,
     RmsNormTensors,
 };
-use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
 use cubek_compose::settings::{CubeCompositionSettings, CubeRowNormMode, ScopeSettings};
-use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel,
-    cube_composition_kernel,
-};
+use cubek_compose::{MicrokernelNode, ReduceMicrokernel};
 use cubek_microkernel::row_reduce::RowReduceOperand;
 use cubek_microkernel::row_reduce::cube::{
     CubeRowReduceMicrokernel, CubeRowReduceMicrokernelSettings,
@@ -19,7 +16,6 @@ use cubek_microkernel::row_reduce::cube::{
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
-use cubek_std::scope::Scope;
 
 /// The norm with every row owned by a cube, its planes each summing a contiguous run of the row
 /// and meeting once in shared memory. What a single row of the model's width wants: more units
@@ -105,17 +101,12 @@ impl Routine for CubeRmsNormRoutine {
             row_norm: CubeRowNormMode::Plane,
             ..CubeCompositionSettings::DEFAULT
         });
-        problem.prepare_routine(
-            hw,
-            scope_settings,
-            |node| match node {
-                MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, .. }) => {
-                    Some(*microkernel)
-                }
-                _ => None,
-            },
-            Self::vectorize,
-        )
+        problem.prepare_routine(hw, scope_settings, |node| match node {
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, .. }) => {
+                Some(*microkernel)
+            }
+            _ => None,
+        })
     }
 }
 
@@ -128,42 +119,14 @@ impl RmsNormRoutine<CubeRowReduceMicrokernel> for CubeRmsNormRoutine {
         grid: Grid,
         epsilon: f32,
     ) {
-        let problem = tensors.problem();
-        let composed = CompositionBlueprint::single(
-            Scope::Cube,
-            blueprint.partitioning.to_kernel(),
-            MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow {
-                microkernel: blueprint.microkernel,
-                store: problem.store,
-            }),
-        );
-        let operands = KernelOperandsLaunch::two_inputs_with_f32_scalar(
-            binding.input.arg(),
-            binding.weight.arg(),
+        RmsNormDispatcher::dispatch::<O, _, _>(
+            tensors,
+            binding,
+            &blueprint,
+            grid,
             epsilon,
+            RmsNormDispatchTarget::Cube(blueprint.microkernel),
         );
-        let accum = ElemType::Float(FloatKind::F32);
-        // SAFETY: every operand is bound through the launcher, and the output through `O`, which
-        // mask the reads and writes of a tile the problem's edge cuts short, and the kernel
-        // indexes no buffer but through its tiles; its shared memory is a slot a plane, indexed
-        // by plane, and a packed store's stage, each plane writing its own run, encoded only once
-        // the cube has synced.
-        unsafe {
-            cube_composition_kernel::launch_unchecked::<O, cubecl::tile::launch::StoredTileOperand>(
-                tensors.client(),
-                grid.launch.cube_count,
-                grid.launch.cube_dim,
-                blueprint.width,
-                operands,
-                cubecl::prelude::ComptimeOptionArgs::None,
-                O::arg(binding.out),
-                cubecl::prelude::ComptimeOptionArgs::None,
-                cubecl::prelude::ComptimeOptionArgs::None,
-                binding.launcher.partitioning_arg(),
-                composed,
-                [accum, problem.element, problem.element, problem.element],
-            );
-        }
     }
 }
 

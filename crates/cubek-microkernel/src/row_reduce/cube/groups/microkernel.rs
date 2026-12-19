@@ -106,7 +106,7 @@ fn planes_reduce(
         total = monoid.combine::<f32>(total, slots[first + p]);
     }
 
-    sync_after_group_reads(groups);
+    sync_for_group_count(groups);
     total
 }
 
@@ -136,16 +136,16 @@ fn halving_reduce(
     }
 
     let total = slots[first];
-    sync_after_group_reads(groups);
+    sync_for_group_count(groups);
     total
 }
 
-/// Synchronizes the cube after reading shared reduction slots when `groups > 1`, keeping
-/// multi-group cubes barrier-aligned before `store.finish()`. Elided when `groups == 1` because
-/// each unit visits at most one group per call and slots are never reused.
+/// Synchronizes the cube after reading shared reduction slots when `group_count > 1`, keeping
+/// multi-group cubes barrier-aligned before `store.finish()`. Elided when `group_count == 1`
+/// because each unit visits at most one group per call and slots are never reused.
 #[cube]
-fn sync_after_group_reads(#[comptime] groups: usize) {
-    if groups > 1 {
+fn sync_for_group_count(#[comptime] group_count: usize) {
+    if group_count > 1 {
         sync_cube();
     }
 }

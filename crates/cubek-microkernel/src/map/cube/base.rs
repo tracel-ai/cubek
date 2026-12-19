@@ -143,32 +143,11 @@ impl Microkernel for CubeMapMicrokernel {
         item: &MapWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let (width, row_lines) = (item.lane_count, item.lines());
-        let max_units = hw.properties.hardware.max_units_per_cube as usize;
-        let units = RunShare::units_within(settings.units.get().min(max_units));
-        let lines = settings.lines.get().min(RunShare::MAX_UNROLLED_LINES);
-        let cube_step = item.store.cube_run_step_of_row(item.dim_count);
-        let divisor = (1..=(units * lines).min(row_lines))
-            .rev()
-            .find(|&run| row_lines.is_multiple_of(run) && (run * width).is_multiple_of(cube_step))
-            .unwrap_or(row_lines);
-        let run_lines = match divisor < units.min(row_lines) {
-            true => row_lines,
-            false => divisor,
-        };
-        core::iter::once(Self {
-            run: run_lines * width,
-            units: units.min(RunShare::units_within(run_lines)),
-            program: item.program,
-        })
+        core::iter::once(pick_candidate(hw, item, settings))
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<MapTileOperand>) {
-        for requirement in
-            MapTileOperand::along_run(self.program.distinct_operand_count(), self.run)
-        {
-            vectorization.require(requirement);
-        }
+        require_vectorization(self.program, self.run, vectorization);
     }
 
     fn estimate(
@@ -180,6 +159,41 @@ impl Microkernel for CubeMapMicrokernel {
     ) {
         let live_line_count = self.program.input_count + 1;
         estimate.work = Some(unit_work(live_line_count, item.lane_count, item.element));
+    }
+}
+
+fn pick_candidate(
+    hw: &Hardware,
+    item: &MapWorkItem,
+    settings: &CubeMapMicrokernelSettings,
+) -> CubeMapMicrokernel {
+    let (width, row_lines) = (item.lane_count, item.lines());
+    let max_units = hw.properties.hardware.max_units_per_cube as usize;
+    let units = RunShare::units_within(settings.units.get().min(max_units));
+    let lines = settings.lines.get().min(RunShare::MAX_UNROLLED_LINES);
+    let cube_step = item.store.cube_run_step_of_row(item.dim_count);
+    let divisor = (1..=(units * lines).min(row_lines))
+        .rev()
+        .find(|&run| row_lines.is_multiple_of(run) && (run * width).is_multiple_of(cube_step))
+        .unwrap_or(row_lines);
+    let run_lines = match divisor < units.min(row_lines) {
+        true => row_lines,
+        false => divisor,
+    };
+    CubeMapMicrokernel {
+        run: run_lines * width,
+        units: units.min(RunShare::units_within(run_lines)),
+        program: item.program,
+    }
+}
+
+fn require_vectorization(
+    program: MapProgram,
+    run: usize,
+    vectorization: &mut Vectorization<MapTileOperand>,
+) {
+    for requirement in MapTileOperand::along_run(program.distinct_operand_count(), run) {
+        vectorization.require(requirement);
     }
 }
 

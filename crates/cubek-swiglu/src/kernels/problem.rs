@@ -323,6 +323,21 @@ mod tests {
                     let composed = Candidate::estimate_with_settings(&hw, stage, &scope);
                     match CubeSwigluRoutine::prepare(&hw, problem, &s) {
                         Ok((blueprint, grid)) => {
+                            let mut vectorization = Vectorization::new();
+                            CubeSwigluRoutine::vectorize(
+                                &blueprint.microkernel,
+                                &blueprint.partitioning,
+                                &mut vectorization,
+                            );
+                            let recomputed = crate::kernels::SwigluBlueprint::new(
+                                &hw,
+                                problem,
+                                blueprint.microkernel,
+                                blueprint.partitioning.clone(),
+                                vectorization,
+                            );
+                            assert_eq!(blueprint, recomputed);
+
                             let mut expected = KernelEstimate::from(&grid);
                             CubeSwigluRoutine::estimate(problem, &blueprint, &grid, &mut expected);
                             assert!(expected.staging.is_some());

@@ -29,6 +29,10 @@ impl MapWorkItem {
     /// # Guarantees
     ///
     /// - Whole lines of the row, and at least one: an empty row is planned as one line.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.lane_count == 0`, violating [`MapWorkItem`]'s Assumption.
     pub fn lines(&self) -> usize {
         RunShare::lines_of(self.dim_count, self.lane_count).max(1)
     }

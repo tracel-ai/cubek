@@ -174,10 +174,7 @@ impl Microkernel for PlaneRowReduceMicrokernel {
         item: &RowReduceWorkItem,
         _settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        hw.plane_dim()
-            .ok()
-            .map(|lanes| Self::over_run(lanes as usize, item.dim, item.program))
-            .into_iter()
+        pick_candidate(hw, item).into_iter()
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<RowReduceOperand>) {
@@ -195,6 +192,12 @@ impl Microkernel for PlaneRowReduceMicrokernel {
     ) {
         estimate.work = Some(item.held_work(self.share()));
     }
+}
+
+fn pick_candidate(hw: &Hardware, item: &RowReduceWorkItem) -> Option<PlaneRowReduceMicrokernel> {
+    hw.plane_dim().ok().map(|lanes| {
+        PlaneRowReduceMicrokernel::over_run(lanes as usize, item.dim_count, item.program)
+    })
 }
 
 #[cfg(test)]
@@ -256,7 +259,7 @@ mod tests {
         let item = RowReduceWorkItem {
             program: max_center_program(),
             element: F32,
-            dim: 1024,
+            dim_count: 1024,
             store: RowStore::Plain,
             lane_count: 4,
         };
@@ -276,7 +279,7 @@ mod tests {
         let item = RowReduceWorkItem {
             program: max_center_program(),
             element: F32,
-            dim: 262_144,
+            dim_count: 262_144,
             store: RowStore::Plain,
             lane_count: 1,
         };

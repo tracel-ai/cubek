@@ -13,29 +13,31 @@ pub struct CubeRowReduceMicrokernelSettings {
 
 impl CubeRowReduceMicrokernelSettings {
     /// Four planes per row.
-    pub const DEFAULT: Self = Self::with_planes(4);
+    pub const DEFAULT: Self = Self::with_plane_count(4);
 
     /// Target plane counts explored during tuning: four, two, eight, and sixteen.
     pub const TARGETS: [Self; 4] = [
         Self::DEFAULT,
-        Self::with_planes(2),
-        Self::with_planes(8),
-        Self::with_planes(16),
+        Self::with_plane_count(2),
+        Self::with_plane_count(8),
+        Self::with_plane_count(16),
     ];
+}
 
-    /// Builds settings targeting `planes` planes per row.
+impl CubeRowReduceMicrokernelSettings {
+    /// Builds settings targeting `plane_count` planes per row.
     ///
     /// # Assumptions
     ///
-    /// - `planes` is at least one.
+    /// - `plane_count` is at least one.
     ///
     /// # Panics
     ///
-    /// Panics if `planes` is zero.
-    const fn with_planes(planes: usize) -> Self {
+    /// Panics if `plane_count` is zero.
+    const fn with_plane_count(plane_count: usize) -> Self {
         Self {
             plane: PlaneRowReduceMicrokernelSettings,
-            planes: NonZeroUsize::new(planes).unwrap(),
+            planes: NonZeroUsize::new(plane_count).unwrap(),
         }
     }
 }

@@ -77,7 +77,7 @@ impl RmsNormRoutineProblem {
         RowReduceWorkItem {
             program,
             element: self.element,
-            dim: self.dim,
+            dim_count: self.dim,
             store: self.store,
             lane_count: width,
         }
@@ -188,13 +188,13 @@ impl RmsNormRoutineProblem {
 
 impl RmsNormRoutineProblem {
     /// Plans and prepares this problem through `cubek-compose` for `settings`, extracting the
-    /// single prepared microkernel node with `extract` and applying `vectorize`.
+    /// single prepared microkernel node with `extract` and reusing the prepared launch's settled
+    /// vector width and partitioning.
     pub(crate) fn prepare_routine<M>(
         &self,
         hw: &Hardware,
         settings: ScopeSettings,
         extract: impl FnOnce(&MicrokernelNode) -> Option<M>,
-        vectorize: impl FnOnce(&M, &RmsNormPartitioning, &mut Vectorization<RowReduceOperand>),
     ) -> Result<(RmsNormBlueprint<M>, Grid), Decline> {
         let plan = ExecutionPlan::plan_composable(hw, self)?;
         let [stage] = plan.stages() else {
@@ -218,9 +218,13 @@ impl RmsNormRoutineProblem {
             &prepared.blueprint().partitioning,
             self.store,
         );
-        let mut vectorization = Vectorization::new();
-        vectorize(&microkernel, &partitioning, &mut vectorization);
-        let blueprint = RmsNormBlueprint::new(hw, self, microkernel, partitioning, vectorization);
+        let stage = self.store.cube_stage(&partitioning.cube_box());
+        let blueprint = RmsNormBlueprint {
+            microkernel,
+            partitioning,
+            width: prepared.output_shape().width_count,
+            stage,
+        };
         Ok((blueprint, prepared.grid().clone()))
     }
 }
@@ -331,17 +335,41 @@ mod tests {
     use cubek_std::microkernel::KernelEstimate;
     use cubek_std::routine::Routine;
 
-    fn assert_estimate_parity<R: Routine<Problem = RmsNormRoutineProblem>>(
+    fn assert_estimate_parity<M, R>(
         hw: &Hardware,
         problem: &RmsNormRoutineProblem,
         settings: &R::Settings,
         scope_settings: ScopeSettings,
-    ) {
+    ) where
+        M: Clone + PartialEq + core::fmt::Debug,
+        R: Routine<
+                Problem = RmsNormRoutineProblem,
+                Microkernel = M,
+                Blueprint = RmsNormBlueprint<M>,
+                Partitioning = RmsNormPartitioning,
+            >,
+        R::Microkernel: cubek_std::microkernel::Microkernel<Operand = RowReduceOperand>,
+    {
         let plan = ExecutionPlan::plan_composable(hw, problem).expect("compiles");
         let stage = &plan.stages()[0];
         let composed = Candidate::estimate_with_settings(hw, stage, &scope_settings);
         match R::prepare(hw, problem, settings) {
             Ok((blueprint, grid)) => {
+                let mut vectorization = Vectorization::new();
+                R::vectorize(
+                    &blueprint.microkernel,
+                    &blueprint.partitioning,
+                    &mut vectorization,
+                );
+                let recomputed = RmsNormBlueprint::new(
+                    hw,
+                    problem,
+                    blueprint.microkernel.clone(),
+                    blueprint.partitioning.clone(),
+                    vectorization,
+                );
+                assert_eq!(blueprint, recomputed);
+
                 let mut expected = KernelEstimate::from(&grid);
                 R::estimate(problem, &blueprint, &grid, &mut expected);
                 assert!(expected.staging.is_some());
@@ -381,7 +409,7 @@ mod tests {
                         planes_per_cube_count: s.planes.get() as u32,
                         ..PlaneCompositionSettings::DEFAULT
                     });
-                    assert_estimate_parity::<PlaneRmsNormRoutine>(&hw, problem, &s, scope);
+                    assert_estimate_parity::<_, PlaneRmsNormRoutine>(&hw, problem, &s, scope);
                 }
                 for s in CubeRmsNormRoutine::settings(&hw) {
                     let scope = ScopeSettings::Cube(CubeCompositionSettings {
@@ -389,7 +417,7 @@ mod tests {
                         row_norm: CubeRowNormMode::Plane,
                         ..CubeCompositionSettings::DEFAULT
                     });
-                    assert_estimate_parity::<CubeRmsNormRoutine>(&hw, problem, &s, scope);
+                    assert_estimate_parity::<_, CubeRmsNormRoutine>(&hw, problem, &s, scope);
                 }
                 for s in CubeGroupsRmsNormRoutine::settings(&hw) {
                     let scope = ScopeSettings::Cube(CubeCompositionSettings {
@@ -398,7 +426,7 @@ mod tests {
                         units_per_group_count: Some(s.microkernel.units),
                         ..CubeCompositionSettings::DEFAULT
                     });
-                    assert_estimate_parity::<CubeGroupsRmsNormRoutine>(&hw, problem, &s, scope);
+                    assert_estimate_parity::<_, CubeGroupsRmsNormRoutine>(&hw, problem, &s, scope);
                 }
             }
         }

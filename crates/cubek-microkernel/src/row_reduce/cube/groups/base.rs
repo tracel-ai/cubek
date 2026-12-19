@@ -76,12 +76,21 @@ impl GroupReduce {
         }
     }
 
-    /// Bytes of shared memory required by one group of `units` units for partial reduction slots.
-    pub fn bytes_for_units(&self, units: usize) -> usize {
+    /// Bytes of shared memory required by one group of `unit_count` units for partial reduction
+    /// slots.
+    ///
+    /// # Assumptions
+    ///
+    /// - For [`Self::Planes`], `lanes` is at least one.
+    ///
+    /// # Panics
+    ///
+    /// Panics for [`Self::Planes`] if `lanes == 0`, violating its Assumption.
+    pub fn bytes_for_unit_count(&self, unit_count: usize) -> usize {
         let slots = match self {
             Self::Alone | Self::Shuffles => 0,
-            Self::Planes { lanes } => units / lanes,
-            Self::Halving => units,
+            Self::Planes { lanes } => unit_count / lanes,
+            Self::Halving => unit_count,
         };
         slots * size_of::<f32>()
     }
@@ -111,7 +120,7 @@ impl CubeGroupsRowReduceMicrokernel {
     /// Bytes of shared memory required per group for reduction slots, excluding any encoded-output
     /// stage.
     pub fn shared_memory(&self) -> usize {
-        self.reduce.bytes_for_units(self.units)
+        self.reduce.bytes_for_unit_count(self.units)
     }
 }
 
@@ -190,21 +199,7 @@ impl Microkernel for CubeGroupsRowReduceMicrokernel {
         item: &RowReduceWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let lines = item.lines();
-        let max_units = hw.properties.hardware.max_units_per_cube as usize;
-        let needed = lines
-            .div_ceil(RunShare::MAX_UNROLLED_LINES)
-            .next_power_of_two();
-        let ceiling = RunShare::units_within(lines.min(max_units));
-        let units = RunShare::units_within(settings.units.get())
-            .max(needed)
-            .min(ceiling);
-        core::iter::once(Self {
-            units,
-            dim: item.dim,
-            reduce: GroupReduce::of(hw, units),
-            program: item.program,
-        })
+        core::iter::once(pick_candidate(hw, item, settings))
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<RowReduceOperand>) {
@@ -221,6 +216,28 @@ impl Microkernel for CubeGroupsRowReduceMicrokernel {
         estimate: &mut KernelEstimate,
     ) {
         estimate.work = Some(item.held_work(self.share()));
+    }
+}
+
+fn pick_candidate(
+    hw: &Hardware,
+    item: &RowReduceWorkItem,
+    settings: &CubeGroupsRowReduceMicrokernelSettings,
+) -> CubeGroupsRowReduceMicrokernel {
+    let lines = item.lines();
+    let max_units = hw.properties.hardware.max_units_per_cube as usize;
+    let needed = lines
+        .div_ceil(RunShare::MAX_UNROLLED_LINES)
+        .next_power_of_two();
+    let ceiling = RunShare::units_within(lines.min(max_units));
+    let units = RunShare::units_within(settings.units.get())
+        .max(needed)
+        .min(ceiling);
+    CubeGroupsRowReduceMicrokernel {
+        units,
+        dim: item.dim_count,
+        reduce: GroupReduce::of(hw, units),
+        program: item.program,
     }
 }
 
@@ -282,16 +299,19 @@ mod tests {
         assert_eq!(GroupReduce::of(&m2, 1), GroupReduce::Alone);
         assert_eq!(GroupReduce::of(&m2, lanes / 2), GroupReduce::Shuffles);
         assert_eq!(GroupReduce::of(&m2, lanes), GroupReduce::Shuffles);
-        assert_eq!(GroupReduce::Shuffles.bytes_for_units(lanes), 0);
+        assert_eq!(GroupReduce::Shuffles.bytes_for_unit_count(lanes), 0);
         assert_eq!(
             GroupReduce::of(&m2, 8 * lanes),
             GroupReduce::Planes { lanes }
         );
-        assert_eq!(GroupReduce::Planes { lanes }.bytes_for_units(8 * lanes), 32);
+        assert_eq!(
+            GroupReduce::Planes { lanes }.bytes_for_unit_count(8 * lanes),
+            32
+        );
         for hw in [devices::wgpu_no_subgroups(), devices::rdna_range()] {
             assert_eq!(GroupReduce::of(&hw, 64), GroupReduce::Halving);
         }
-        assert_eq!(GroupReduce::Halving.bytes_for_units(64), 256);
+        assert_eq!(GroupReduce::Halving.bytes_for_unit_count(64), 256);
     }
 
     #[test]
@@ -300,7 +320,7 @@ mod tests {
         let item = RowReduceWorkItem {
             program: max_center_program(),
             element: ElemType::Float(FloatKind::F32),
-            dim: 16_384,
+            dim_count: 16_384,
             store: RowStore::Plain,
             lane_count: 4,
         };

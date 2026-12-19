@@ -124,28 +124,7 @@ impl Microkernel for CubeRowReduceMicrokernel {
         item: &RowReduceWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let (width, lines) = (item.lane_count, item.lines());
-        let max_units = hw.properties.hardware.max_units_per_cube as usize;
-        let lanes = hw.plane_dim().ok().map(|lanes| lanes as usize);
-        lanes
-            .and_then(|lanes| {
-                let ceiling = settings
-                    .planes
-                    .get()
-                    .min((lines / lanes).max(1))
-                    .min((max_units / lanes).max(1));
-                let planes = (1..=ceiling).rev().find(|&planes| {
-                    lines.is_multiple_of(planes)
-                        && (lines / planes * width).is_multiple_of(item.store.owner_run_step())
-                })?;
-                let plane = PlaneRowReduceMicrokernel::over_run(
-                    lanes,
-                    lines / planes * width,
-                    item.program,
-                );
-                Some(Self { plane, planes })
-            })
-            .into_iter()
+        pick_candidate(hw, item, settings).into_iter()
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<RowReduceOperand>) {
@@ -161,6 +140,27 @@ impl Microkernel for CubeRowReduceMicrokernel {
     ) {
         self.plane.estimate(item, &(), planes, estimate);
     }
+}
+
+fn pick_candidate(
+    hw: &Hardware,
+    item: &RowReduceWorkItem,
+    settings: &CubeRowReduceMicrokernelSettings,
+) -> Option<CubeRowReduceMicrokernel> {
+    let (width, lines) = (item.lane_count, item.lines());
+    let max_units = hw.properties.hardware.max_units_per_cube as usize;
+    let lanes = hw.plane_dim().ok()? as usize;
+    let ceiling = settings
+        .planes
+        .get()
+        .min((lines / lanes).max(1))
+        .min((max_units / lanes).max(1));
+    let planes = (1..=ceiling).rev().find(|&planes| {
+        lines.is_multiple_of(planes)
+            && (lines / planes * width).is_multiple_of(item.store.owner_run_step())
+    })?;
+    let plane = PlaneRowReduceMicrokernel::over_run(lanes, lines / planes * width, item.program);
+    Some(CubeRowReduceMicrokernel { plane, planes })
 }
 
 #[cfg(test)]
@@ -223,7 +223,7 @@ mod tests {
         let item = RowReduceWorkItem {
             program: max_center_program(),
             element: F32,
-            dim: 1024,
+            dim_count: 1024,
             store: RowStore::Plain,
             lane_count: 4,
         };
@@ -241,7 +241,7 @@ mod tests {
         let item = RowReduceWorkItem {
             program: max_center_program(),
             element: F32,
-            dim: 1000,
+            dim_count: 1000,
             store: RowStore::Plain,
             lane_count: 4,
         };
@@ -255,7 +255,7 @@ mod tests {
         let item = RowReduceWorkItem {
             program: max_center_program(),
             element: F32,
-            dim: 192,
+            dim_count: 192,
             store: RowStore::Packed {
                 block: NonZeroUsize::new(32).unwrap(),
                 scales_per_word: NonZeroUsize::new(1).unwrap(),

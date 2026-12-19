@@ -9,7 +9,7 @@ use cubecl::tile::{Dimension, Levels, Partitioning, Space};
 use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeMapMicrokernelSettings};
 use cubek_microkernel::map::{
     MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
-    MapStepOp, MapTileOperand, MapWorkItem,
+    MapTileOperand, MapWorkItem,
 };
 use cubek_microkernel::row_store::{OwnerMemory, ROWS, RowStore};
 use cubek_std::Hardware;
@@ -255,7 +255,7 @@ impl MapPreparer {
         let staging = specs.cube_staging(&cube_box);
         let stage_bytes = store.stage_bytes(groups.saturating_mul(run_elements), specs.element);
         let element_count = specs.row_count.saturating_mul(specs.dim_count);
-        RowStorePreparer::finalize(
+        RowStorePreparer::prepare_stage(
             hw,
             stage,
             contract,
@@ -336,7 +336,11 @@ struct ProgramCompiler<'a> {
     input_count: usize,
     steps: [MapStep; MAX_MAP_STEP_COUNT],
     step_count: usize,
+    /// Unique restricted role dimensions and their extents, preserved in first-seen order.
+    /// Arrival Usage and Membership Usage.
     restricted_dims: Vec<(Dimension, usize)>,
+    /// Mapping from graph tensor ids to compiled map operands.
+    /// Keyed Usage and Arrival Usage.
     values: Vec<(TensorId, MapOperand)>,
 }
 
@@ -379,7 +383,7 @@ impl<'a> ProgramCompiler<'a> {
         if let MapOp::Restrict { dim, index } = op {
             return self.compile_restrict(node, dim, index, dst_id);
         }
-        self.compile_compute(node, op, dst_id)
+        self.compile_compute(node, dst_id)
     }
 
     fn compile_restrict(
@@ -417,38 +421,16 @@ impl<'a> ProgramCompiler<'a> {
         Ok(())
     }
 
-    fn compile_compute(
-        &mut self,
-        node: &ProblemNode,
-        op: MapOp,
-        dst_id: TensorId,
-    ) -> Result<(), Decline> {
-        let step_op = map_step_op(op)?;
-        let (lhs, rhs) = match (step_op, node.inputs.as_slice()) {
-            (MapStepOp::Zero, []) => (MapOperand::Unused, MapOperand::Unused),
-            (MapStepOp::Identity | MapStepOp::Silu | MapStepOp::Exp2, [a]) => {
-                (self.resolve_operand(*a)?, MapOperand::Unused)
-            }
-            (
-                MapStepOp::Add
-                | MapStepOp::Sub
-                | MapStepOp::Mul
-                | MapStepOp::Div
-                | MapStepOp::RsqrtEps
-                | MapStepOp::ReluMul,
-                [a, b],
-            ) => (self.resolve_operand(*a)?, self.resolve_operand(*b)?),
-            _ => {
-                return Err(Decline::Unserved {
-                    why: UNSUPPORTED_POINTWISE,
-                });
-            }
-        };
-        let step_idx = self.push_step(MapStep {
-            op: step_op,
-            lhs,
-            rhs,
+    fn compile_compute(&mut self, node: &ProblemNode, dst_id: TensorId) -> Result<(), Decline> {
+        let step = RowStorePreparer::compile_map_step(node, UNSUPPORTED_POINTWISE, |id| {
+            self.resolve_operand(id)
         })?;
+        let step_idx = RowStorePreparer::push_map_step(
+            &mut self.steps,
+            &mut self.step_count,
+            step,
+            TOO_MANY_STEPS,
+        )?;
         self.values.push((dst_id, MapOperand::Step(step_idx)));
         Ok(())
     }
@@ -458,19 +440,13 @@ impl<'a> ProgramCompiler<'a> {
         out_id: TensorId,
     ) -> Result<(MapProgram, Vec<(Dimension, usize)>), Decline> {
         let out_operand = self.resolve_operand(out_id)?;
-        let output_step = match out_operand {
-            MapOperand::Step(idx) => idx,
-            MapOperand::Input(view_idx) => self.push_step(MapStep {
-                op: MapStepOp::Identity,
-                lhs: MapOperand::Input(view_idx),
-                rhs: MapOperand::Unused,
-            })?,
-            MapOperand::Unused => {
-                return Err(Decline::Unserved {
-                    why: UNSUPPORTED_POINTWISE,
-                });
-            }
-        };
+        let output_step = RowStorePreparer::ensure_map_output_step(
+            &mut self.steps,
+            &mut self.step_count,
+            out_operand,
+            TOO_MANY_STEPS,
+            UNSUPPORTED_POINTWISE,
+        )?;
         Ok((
             MapProgram {
                 input_count: self.input_count,
@@ -533,18 +509,6 @@ impl<'a> ProgramCompiler<'a> {
         Ok(idx)
     }
 
-    fn push_step(&mut self, step: MapStep) -> Result<u8, Decline> {
-        if self.step_count >= MAX_MAP_STEP_COUNT {
-            return Err(Decline::Unserved {
-                why: TOO_MANY_STEPS,
-            });
-        }
-        let idx = self.step_count as u8;
-        self.steps[self.step_count] = step;
-        self.step_count += 1;
-        Ok(idx)
-    }
-
     fn record_restricted_dim(&mut self, dim: Dimension, extent: usize) {
         if !self.restricted_dims.iter().any(|&(d, _)| d == dim) {
             self.restricted_dims.push((dim, extent));
@@ -563,24 +527,6 @@ fn compile_program(
         compiler.compile_node(node)?;
     }
     compiler.finish(out_id)
-}
-
-fn map_step_op(op: MapOp) -> Result<MapStepOp, Decline> {
-    match op {
-        MapOp::Identity => Ok(MapStepOp::Identity),
-        MapOp::Add => Ok(MapStepOp::Add),
-        MapOp::Sub => Ok(MapStepOp::Sub),
-        MapOp::Mul => Ok(MapStepOp::Mul),
-        MapOp::Div => Ok(MapStepOp::Div),
-        MapOp::RsqrtEps => Ok(MapStepOp::RsqrtEps),
-        MapOp::Silu => Ok(MapStepOp::Silu),
-        MapOp::Exp2 => Ok(MapStepOp::Exp2),
-        MapOp::ReluMul => Ok(MapStepOp::ReluMul),
-        MapOp::Zero => Ok(MapStepOp::Zero),
-        _ => Err(Decline::Unserved {
-            why: UNSUPPORTED_POINTWISE,
-        }),
-    }
 }
 
 #[cfg(test)]

@@ -6,22 +6,25 @@ use cubecl::quant::scheme::{BlockExtent, QuantScheme, QuantStore, QuantValue};
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::stage::Pipelining;
+use cubek_microkernel::map::{MAX_MAP_STEP_COUNT, MapOperand, MapStep, MapStepOp};
 use cubek_microkernel::row_reduce::B;
 use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
+use cubek_std::operand::TensorId;
 use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use crate::blueprint::CompositionBlueprint;
-use crate::planning::{MicrokernelNode, StagePlan};
+use crate::planning::{MicrokernelNode, ProblemNode, StagePlan};
 use crate::prepare::extract::{StageExtractor, StageSinkCheck};
 use crate::prepare::preparer::PreparedStage;
+use crate::problem::{ElementaryProblem, MapOp};
 
 const UNSUPPORTED_OUTPUT_SCHEME: &str = "row output quantization scheme is not served by RowStore";
 
-/// Dispatch geometry passed to [`RowStorePreparer::finalize`].
+/// Dispatch geometry passed to [`RowStorePreparer::prepare_stage`].
 pub struct RowStoreLaunch {
     /// Execution scope hosting the row kernel.
     pub scope: Scope,
@@ -65,7 +68,7 @@ impl RowStorePreparer {
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] when `Grid::new` or `contract` validation declines on `hw`.
-    pub fn finalize(
+    pub fn prepare_stage(
         hw: &Hardware,
         stage: &StagePlan,
         contract: Option<&SinkContract>,
@@ -140,6 +143,10 @@ impl RowStorePreparer {
     }
 
     /// Settles the shared row vector width against `vectorize`, stage bindings, and overhang masks.
+    ///
+    /// # Assumptions
+    ///
+    /// - `operands` is non-empty.
     pub fn settle_row_width<O: Copy + Eq>(
         hw: &Hardware,
         stage: &StagePlan,
@@ -180,5 +187,120 @@ impl RowStorePreparer {
             fill: MoveFill::AsStored,
             drain_atomics: 0,
         }
+    }
+
+    /// Compiles a pointwise [`ProblemNode`] into one [`MapStep`], resolving input tensor ids with
+    /// `resolve`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `unsupported_why` if `node` is not a supported pointwise
+    /// operation or its input arity mismatches the operation.
+    pub fn compile_map_step(
+        node: &ProblemNode,
+        unsupported_why: &'static str,
+        mut resolve: impl FnMut(TensorId) -> Result<MapOperand, Decline>,
+    ) -> Result<MapStep, Decline> {
+        let ElementaryProblem::Map(op) = node.problem else {
+            return Err(Decline::Unserved {
+                why: unsupported_why,
+            });
+        };
+        let step_op = map_step_op(op, unsupported_why)?;
+        let (lhs, rhs) = match (step_op, node.inputs.as_slice()) {
+            (MapStepOp::Zero, []) => (MapOperand::Unused, MapOperand::Unused),
+            (MapStepOp::Identity | MapStepOp::Silu | MapStepOp::Exp2, [a]) => {
+                (resolve(*a)?, MapOperand::Unused)
+            }
+            (
+                MapStepOp::Add
+                | MapStepOp::Sub
+                | MapStepOp::Mul
+                | MapStepOp::Div
+                | MapStepOp::RsqrtEps
+                | MapStepOp::ReluMul,
+                [a, b],
+            ) => (resolve(*a)?, resolve(*b)?),
+            _ => {
+                return Err(Decline::Unserved {
+                    why: unsupported_why,
+                });
+            }
+        };
+        Ok(MapStep {
+            op: step_op,
+            lhs,
+            rhs,
+        })
+    }
+
+    /// Appends `step` to `steps` at `*step_count`, returning its step index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `capacity_why` when `*step_count >= MAX_MAP_STEP_COUNT`.
+    pub fn push_map_step(
+        steps: &mut [MapStep; MAX_MAP_STEP_COUNT],
+        step_count: &mut usize,
+        step: MapStep,
+        capacity_why: &'static str,
+    ) -> Result<u8, Decline> {
+        if *step_count >= MAX_MAP_STEP_COUNT {
+            return Err(Decline::Unserved { why: capacity_why });
+        }
+        let idx = *step_count as u8;
+        steps[*step_count] = step;
+        *step_count += 1;
+        Ok(idx)
+    }
+
+    /// Returns the output step index for `operand`, emitting an identity step when `operand`
+    /// references an input view directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `capacity_why` when emitting an identity step exceeds
+    /// [`MAX_MAP_STEP_COUNT`], or with `unsupported_why` when `operand` is [`MapOperand::Unused`].
+    pub fn ensure_map_output_step(
+        steps: &mut [MapStep; MAX_MAP_STEP_COUNT],
+        step_count: &mut usize,
+        operand: MapOperand,
+        capacity_why: &'static str,
+        unsupported_why: &'static str,
+    ) -> Result<u8, Decline> {
+        match operand {
+            MapOperand::Step(idx) => Ok(idx),
+            MapOperand::Input(input_idx) => Self::push_map_step(
+                steps,
+                step_count,
+                MapStep {
+                    op: MapStepOp::Identity,
+                    lhs: MapOperand::Input(input_idx),
+                    rhs: MapOperand::Unused,
+                },
+                capacity_why,
+            ),
+            MapOperand::Unused => Err(Decline::Unserved {
+                why: unsupported_why,
+            }),
+        }
+    }
+}
+
+fn map_step_op(op: MapOp, unsupported_why: &'static str) -> Result<MapStepOp, Decline> {
+    match op {
+        MapOp::Identity => Ok(MapStepOp::Identity),
+        MapOp::Add => Ok(MapStepOp::Add),
+        MapOp::Sub => Ok(MapStepOp::Sub),
+        MapOp::Mul => Ok(MapStepOp::Mul),
+        MapOp::Div => Ok(MapStepOp::Div),
+        MapOp::RsqrtEps => Ok(MapStepOp::RsqrtEps),
+        MapOp::Silu => Ok(MapStepOp::Silu),
+        MapOp::Exp2 => Ok(MapStepOp::Exp2),
+        MapOp::ReluMul => Ok(MapStepOp::ReluMul),
+        MapOp::Zero => Ok(MapStepOp::Zero),
+        _ => Err(Decline::Unserved {
+            why: unsupported_why,
+        }),
     }
 }

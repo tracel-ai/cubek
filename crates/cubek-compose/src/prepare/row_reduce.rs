@@ -154,7 +154,7 @@ impl RowReduceSpecs {
         RowReduceWorkItem {
             program: self.program,
             element: self.element,
-            dim: self.dim_count,
+            dim_count: self.dim_count,
             store: self.store,
             lane_count,
         }
@@ -174,7 +174,7 @@ impl RowReduceSpecs {
             self.element,
             self.store,
             partitioning,
-            RowReduceOperand::active(self.program.has_aux_input),
+            RowReduceOperand::active_with_aux(self.program.has_aux_input),
             vectorize,
         )
     }
@@ -249,7 +249,7 @@ impl RowReducePreparer {
         };
         let rows = partitioning.box_of(ComputeScope::Plane).extent(R) * planes;
         let staging = specs.cube_staging(rows, specs.dim_count);
-        RowStorePreparer::finalize(
+        RowStorePreparer::prepare_stage(
             hw,
             stage,
             contract,
@@ -373,7 +373,7 @@ fn finalize_cube_row_reduce(
     };
     let stage_bytes = store.stage_bytes(specs.dim_count, specs.element);
     let staging = specs.cube_staging(1, microkernel.run_element_count());
-    RowStorePreparer::finalize(
+    RowStorePreparer::prepare_stage(
         hw,
         stage,
         contract,
@@ -444,7 +444,7 @@ fn finalize_cube_groups_row_reduce(
     let rows = partitioning.box_of(ComputeScope::Cube).extent(R);
     let staging = specs.cube_staging(rows, specs.dim_count);
     let stage_bytes = store.stage_bytes(groups.saturating_mul(specs.dim_count), specs.element);
-    RowStorePreparer::finalize(
+    RowStorePreparer::prepare_stage(
         hw,
         stage,
         contract,
@@ -472,17 +472,17 @@ fn finalize_cube_groups_row_reduce(
 }
 
 struct ReduceNodeInfo {
-    index: usize,
-    monoid: Monoid,
-    dim: Dimension,
-    in_id: TensorId,
-    out_id: TensorId,
+    pub index: usize,
+    pub monoid: Monoid,
+    pub dim: Dimension,
+    pub in_id: TensorId,
+    pub out_id: TensorId,
 }
 
 struct ExternalInputs<'a> {
-    primary: &'a OperandSpec,
-    aux: Option<&'a OperandSpec>,
-    scalar: Option<TensorId>,
+    pub primary: &'a OperandSpec,
+    pub aux: Option<&'a OperandSpec>,
+    pub scalar: Option<TensorId>,
 }
 
 fn single_output_id(stage: &StagePlan) -> Result<TensorId, Decline> {
@@ -638,15 +638,16 @@ fn validate_input_elements(
             why: NON_FLOAT_ELEMENT,
         });
     }
-    if let Some(aux_spec) = aux {
-        let aux_binding = extractor.binding(aux_spec.id).ok_or(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCE,
-        })?;
-        if aux_binding.storage_elem != primary_binding.storage_elem {
-            return Err(Decline::Unserved {
-                why: AUX_ELEMENT_MISMATCH,
-            });
-        }
+    let Some(aux_spec) = aux else {
+        return Ok(primary_binding.storage_elem);
+    };
+    let aux_binding = extractor.binding(aux_spec.id).ok_or(Decline::Unserved {
+        why: UNSUPPORTED_ROW_REDUCE,
+    })?;
+    if aux_binding.storage_elem != primary_binding.storage_elem {
+        return Err(Decline::Unserved {
+            why: AUX_ELEMENT_MISMATCH,
+        });
     }
     Ok(primary_binding.storage_elem)
 }
@@ -768,13 +769,22 @@ fn compile_prologue(
                 why: UNSUPPORTED_ROW_REDUCE,
             });
         }
-        let step = compile_map_step(node, |id| lookup_operand(&values, id))?;
-        let idx = push_step(&mut steps, &mut step_count, step)?;
+        let step = RowStorePreparer::compile_map_step(node, UNSUPPORTED_ROW_REDUCE, |id| {
+            lookup_operand(&values, id)
+        })?;
+        let idx =
+            RowStorePreparer::push_map_step(&mut steps, &mut step_count, step, TOO_MANY_STEPS)?;
         values.push((dst.id, MapOperand::Step(idx)));
     }
 
     let target = lookup_operand(&values, reduce_in_id)?;
-    let output_step = ensure_output_step(&mut steps, &mut step_count, target)?;
+    let output_step = RowStorePreparer::ensure_map_output_step(
+        &mut steps,
+        &mut step_count,
+        target,
+        TOO_MANY_STEPS,
+        UNSUPPORTED_ROW_REDUCE,
+    )?;
     Ok(build_program(
         PROLOGUE_INPUT_COUNT,
         steps,
@@ -789,6 +799,8 @@ struct ScalarPostCompiler {
     reduce_dim: Dimension,
     steps: [MapStep; MAX_MAP_STEP_COUNT],
     step_count: usize,
+    /// Mapping from reduced-rank tensor ids to compiled scalar-post operands.
+    /// Keyed Usage and Arrival Usage.
     values: Vec<(TensorId, MapOperand)>,
     used_scalar: bool,
 }
@@ -818,9 +830,16 @@ impl ScalarPostCompiler {
         };
         let step = match op {
             MapOp::DivExtent { dim } => self.compile_div_extent(dim, &node.inputs)?,
-            _ => compile_map_step(node, |id| self.resolve(id))?,
+            _ => RowStorePreparer::compile_map_step(node, UNSUPPORTED_ROW_REDUCE, |id| {
+                self.resolve(id)
+            })?,
         };
-        let idx = push_step(&mut self.steps, &mut self.step_count, step)?;
+        let idx = RowStorePreparer::push_map_step(
+            &mut self.steps,
+            &mut self.step_count,
+            step,
+            TOO_MANY_STEPS,
+        )?;
         self.values.push((dst_id, MapOperand::Step(idx)));
         Ok(())
     }
@@ -864,7 +883,13 @@ impl ScalarPostCompiler {
     fn finish(mut self, target_id: Option<TensorId>) -> Result<(MapProgram, bool), Decline> {
         let id = target_id.unwrap_or(self.reduce_out_id);
         let operand = lookup_operand(&self.values, id)?;
-        let output_step = ensure_output_step(&mut self.steps, &mut self.step_count, operand)?;
+        let output_step = RowStorePreparer::ensure_map_output_step(
+            &mut self.steps,
+            &mut self.step_count,
+            operand,
+            TOO_MANY_STEPS,
+            UNSUPPORTED_ROW_REDUCE,
+        )?;
         let program = build_program(
             SCALAR_POST_INPUT_COUNT,
             self.steps,
@@ -899,7 +924,7 @@ fn compile_epilogue(
                 why: UNSUPPORTED_ROW_REDUCE,
             });
         };
-        let step = compile_map_step(node, |id| {
+        let step = RowStorePreparer::compile_map_step(node, UNSUPPORTED_ROW_REDUCE, |id| {
             resolve_epilogue_operand(
                 id,
                 &values,
@@ -909,12 +934,19 @@ fn compile_epilogue(
                 &mut used_aux,
             )
         })?;
-        let idx = push_step(&mut steps, &mut step_count, step)?;
+        let idx =
+            RowStorePreparer::push_map_step(&mut steps, &mut step_count, step, TOO_MANY_STEPS)?;
         values.push((dst_id, MapOperand::Step(idx)));
     }
 
     let target = lookup_operand(&values, out_id)?;
-    let output_step = ensure_output_step(&mut steps, &mut step_count, target)?;
+    let output_step = RowStorePreparer::ensure_map_output_step(
+        &mut steps,
+        &mut step_count,
+        target,
+        TOO_MANY_STEPS,
+        UNSUPPORTED_ROW_REDUCE,
+    )?;
     let input_count = match used_aux {
         true => EPILOGUE_AUX_INPUT_COUNT,
         false => EPILOGUE_BASE_INPUT_COUNT,
@@ -962,61 +994,6 @@ fn bind_selected_scalar(
     Ok(MapOperand::Input(1))
 }
 
-fn compile_map_step(
-    node: &ProblemNode,
-    mut resolve: impl FnMut(TensorId) -> Result<MapOperand, Decline>,
-) -> Result<MapStep, Decline> {
-    let ElementaryProblem::Map(op) = node.problem else {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCE,
-        });
-    };
-    let step_op = map_step_op(op)?;
-    let (lhs, rhs) = match (step_op, node.inputs.as_slice()) {
-        (MapStepOp::Zero, []) => (MapOperand::Unused, MapOperand::Unused),
-        (MapStepOp::Identity | MapStepOp::Silu | MapStepOp::Exp2, [a]) => {
-            (resolve(*a)?, MapOperand::Unused)
-        }
-        (
-            MapStepOp::Add
-            | MapStepOp::Sub
-            | MapStepOp::Mul
-            | MapStepOp::Div
-            | MapStepOp::RsqrtEps
-            | MapStepOp::ReluMul,
-            [a, b],
-        ) => (resolve(*a)?, resolve(*b)?),
-        _ => {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ROW_REDUCE,
-            });
-        }
-    };
-    Ok(MapStep {
-        op: step_op,
-        lhs,
-        rhs,
-    })
-}
-
-fn map_step_op(op: MapOp) -> Result<MapStepOp, Decline> {
-    match op {
-        MapOp::Identity => Ok(MapStepOp::Identity),
-        MapOp::Add => Ok(MapStepOp::Add),
-        MapOp::Sub => Ok(MapStepOp::Sub),
-        MapOp::Mul => Ok(MapStepOp::Mul),
-        MapOp::Div => Ok(MapStepOp::Div),
-        MapOp::RsqrtEps => Ok(MapStepOp::RsqrtEps),
-        MapOp::Silu => Ok(MapStepOp::Silu),
-        MapOp::Exp2 => Ok(MapStepOp::Exp2),
-        MapOp::ReluMul => Ok(MapStepOp::ReluMul),
-        MapOp::Zero => Ok(MapStepOp::Zero),
-        _ => Err(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCE,
-        }),
-    }
-}
-
 fn lookup_operand(values: &[(TensorId, MapOperand)], id: TensorId) -> Result<MapOperand, Decline> {
     values
         .iter()
@@ -1025,44 +1002,6 @@ fn lookup_operand(values: &[(TensorId, MapOperand)], id: TensorId) -> Result<Map
         .ok_or(Decline::Unserved {
             why: UNSUPPORTED_ROW_REDUCE,
         })
-}
-
-fn push_step(
-    steps: &mut [MapStep; MAX_MAP_STEP_COUNT],
-    step_count: &mut usize,
-    step: MapStep,
-) -> Result<u8, Decline> {
-    if *step_count >= MAX_MAP_STEP_COUNT {
-        return Err(Decline::Unserved {
-            why: TOO_MANY_STEPS,
-        });
-    }
-    let idx = *step_count as u8;
-    steps[*step_count] = step;
-    *step_count += 1;
-    Ok(idx)
-}
-
-fn ensure_output_step(
-    steps: &mut [MapStep; MAX_MAP_STEP_COUNT],
-    step_count: &mut usize,
-    operand: MapOperand,
-) -> Result<u8, Decline> {
-    match operand {
-        MapOperand::Step(idx) => Ok(idx),
-        MapOperand::Input(input_idx) => push_step(
-            steps,
-            step_count,
-            MapStep {
-                op: MapStepOp::Identity,
-                lhs: MapOperand::Input(input_idx),
-                rhs: MapOperand::Unused,
-            },
-        ),
-        MapOperand::Unused => Err(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCE,
-        }),
-    }
 }
 
 fn build_program(
@@ -1083,12 +1022,12 @@ fn build_program(
 fn split_batch_and_rows(space: &Space, leading: &[Dimension]) -> (usize, usize) {
     match leading.split_last() {
         None => (1, 1),
-        Some((&row_dim, batch_dims)) => {
-            let batch_count = batch_dims
+        Some((&row_dim, batch_dims)) => (
+            batch_dims
                 .iter()
-                .fold(1usize, |acc, &d| acc.saturating_mul(space.extent(d)));
-            (batch_count, space.extent(row_dim))
-        }
+                .fold(1usize, |acc, &d| acc.saturating_mul(space.extent(d))),
+            space.extent(row_dim),
+        ),
     }
 }
 
