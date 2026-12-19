@@ -115,3 +115,50 @@ fn packed_inputs_of_two_widths_answer_or_are_declined_by_the_plane_shuffle() {
         &[product(PackedFormat::Q4, PackedFormat::Q8)],
     ));
 }
+
+/// Tiled MXFP8 activations (`16×128` row-by-row tiles) against tiled MXFP8 weights (`128×8`
+/// row-by-row tiles) across the block-scaled staged, TMA-stored, hypercube, and unit-registers
+/// routines: manual-MMA settings whose cell walk leaves one operand staged in shared memory with
+/// gathered block scales once panicked in `DimensionMap::get` when descending along an `[M, N]`
+/// accumulator step that omitted the scale-block dimension.
+#[test]
+fn a_tiled_mxfp8_activation_against_a_tiled_mxfp8_weight_answers_at_every_setting() {
+    use cubek_matmul::kernels::{UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings};
+    use cubek_std::layout::tile_order::TileWords;
+
+    let lhs = Stored::PackedInExplicitTiles {
+        format: PackedFormat::Mxfp8,
+        seed: 3,
+        words: TileWords::RowByRow,
+        tile: (128, 16),
+    };
+    let rhs = Stored::PackedInExplicitTiles {
+        format: PackedFormat::Mxfp8,
+        seed: 7,
+        words: TileWords::RowByRow,
+        tile: (128, 8),
+    };
+    let both = PackedProduct::of(lhs, rhs).k(512);
+    let products = [both.clone().m(64).n(128), both.m(128).n(256)];
+
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    staged.check(staged.at(
+        CubeStagedMatmulRoutine::block_scaled_settings(staged.hw()),
+        &products,
+    ));
+
+    let stored = ByRoutine::new(CubeStagedTmaStoredMatmulRoutine, Declines::AsItStates);
+    stored.check(stored.at(
+        CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(stored.hw()),
+        &products,
+    ));
+
+    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+    hypercube.check(hypercube.at(
+        HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hypercube.hw()),
+        &products,
+    ));
+
+    let unit = ByRoutine::new(UnitRegistersMatmulRoutine, Declines::AsItStates);
+    unit.check(unit.at([UnitRegistersMatmulRoutineSettings::DEFAULT], &products));
+}

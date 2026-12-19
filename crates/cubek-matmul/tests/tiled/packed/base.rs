@@ -245,21 +245,28 @@ impl PackedSlabs {
         tile: (usize, usize),
         roles: ColumnRoles,
     ) -> StoredTensor {
+        let mut down_k = self.spec.format.scheme();
+        down_k.swap_block_dims(2, 0, 1);
+        down_k.store = QuantStore::PackedU32(1);
         assert!(
-            matches!(self.spec.format, PackedFormat::Nvfp4)
-                && self.spec.operand == MatmulOperand::Rhs,
-            "tile order is laid for an NVFP4 rhs here"
+            TileOrder::stores(&down_k),
+            "tile order does not store {:?}",
+            self.spec.format
         );
-        let scheme = tile_order::nvfp4_scheme();
+        let across_dim = across(self.spec.operand);
+        let scheme = match self.spec.operand {
+            MatmulOperand::Lhs => self.spec.format.scheme(),
+            _ => down_k,
+        };
         let hw = Hardware::from_client(client);
-        let (k, n) = (self.spec.k, self.spec.slabs * self.spec.rows);
+        let (k, rows) = (self.spec.k, self.spec.slabs * self.spec.rows);
         let byte_bits = u8::BITS as usize;
         let transaction =
             Stagger::new(hw.transaction_bytes() * byte_bits, byte_bits).expect("bytes divide it");
-        let order = TileOrder::laid(&scheme, words, tile)
-            .expect("NVFP4 is tile order")
+        let order = TileOrder::laid(&down_k, words, tile)
+            .expect("format is tile order")
             .staggered(transaction)
-            .for_matrix(k, n)
+            .for_matrix(k, rows)
             .in_roles(roles);
         let word = ElemType::UInt(UIntKind::U32);
         let words_per_load = hw.load_values(word);
@@ -268,7 +275,7 @@ impl PackedSlabs {
             storage::tile(client, source, dimensions, word, Some(field), storage)
                 .unwrap_or_else(|err| panic!("the stack lays out in tile order: {err:?}"))
         };
-        // `[n, ...]` of `strides`, its rows split by role where the columns are read in pairs:
+        // `[rows, ...]` of `strides`, its rows split by role where the columns are read in pairs:
         // the first half of the rows role `0`, the second role `1`.
         let by_role = |shape: &[usize], strides: &[usize]| {
             let (rows, finer) = shape.split_first().expect("a matrix has rows");
@@ -281,40 +288,48 @@ impl PackedSlabs {
             };
             Metadata::new(Shape::from(shape), Strides::from(strides))
         };
-        // The values as the kernel names them, `[n, k/block, block]`, counted in values.
+        // The values as the kernel names them, `[rows, k/block, block]`, counted in values.
         let packed = self.tensor.values();
         let row_words = packed.binding().strides[0];
         let values = packed.bound_as(by_role(
-            &[n, blocks, order.block()],
+            &[rows, blocks, order.block()],
             &[row_words * scheme.num_quants(), order.block(), 1],
         ));
         let values = relayout(
             values,
-            &order.values_dimensions(N),
+            &order.values_dimensions(across_dim),
             Field::from(scheme.value),
-            order.values_storage(N, words_per_load),
+            order.values_storage(across_dim, words_per_load),
         );
-        // Row by row the scales stay the rows they are; block by block they are laid in tiles of
-        // their own beside the values.
+        // Row by row the scales stay the rows they are unless tiles hold whole scale words;
+        // otherwise laid in tiles of their own beside the values.
         let scales = self
             .tensor
             .scales()
             .next()
             .expect("a block-scaled matrix")
             .clone();
-        let scales = match order.scales_storage(N, order.rows_a_load(N, words_per_load)) {
-            None => scales,
-            Some(storage) => PlainTensor::from_handle(relayout(
-                scales.bound_as(by_role(&[n, blocks], &[blocks, 1])),
-                &order.scales_dimensions(N),
-                Field::of_scale(block_scales(&scheme).dtype),
-                storage,
-            )),
+        let scales =
+            match order.scales_storage(across_dim, order.rows_a_load(across_dim, words_per_load)) {
+                None => scales,
+                Some(storage) => PlainTensor::from_handle(relayout(
+                    scales.bound_as(by_role(&[rows, blocks], &[blocks, 1])),
+                    &order.scales_dimensions(across_dim),
+                    Field::of_scale(block_scales(&scheme).dtype),
+                    storage,
+                )),
+            };
+        let matrix_meta = tile_order::matrix_values(&values.metadata);
+        let (words_meta, sized, dims) = match self.spec.operand {
+            MatmulOperand::Lhs => (
+                tile_order::swapped(&matrix_meta),
+                [(across_dim, rows), (K, k)],
+                [across_dim, K],
+            ),
+            _ => (matrix_meta, [(K, k), (across_dim, rows)], [K, across_dim]),
         };
-        let words = PlainTensor::from_handle(values.clone())
-            .viewed(tile_order::matrix_values(&values.metadata));
-        let sized = [(K, k), (N, n)];
-        let operand = Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 blocks k");
+        let words = PlainTensor::from_handle(values.clone()).viewed(words_meta);
+        let operand = Operand::of_scheme(&scheme, K, dims).expect("format blocks k");
         let tiles = StoredTensor::read_in_tiles(&hw, sized, operand, &words.meta())
             .expect("a matrix laid in tile order reads in its tiles");
         StoredTensor::new(

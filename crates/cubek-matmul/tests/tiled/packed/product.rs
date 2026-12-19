@@ -52,6 +52,13 @@ pub(crate) enum Stored {
         seed: usize,
         roles: ColumnRoles,
     },
+    /// An operand packed along `k` in `format`, laid in an explicit tile order.
+    PackedInExplicitTiles {
+        format: PackedFormat,
+        seed: usize,
+        words: tile_order::TileWords,
+        tile: (usize, usize),
+    },
 }
 
 /// `m × n`, `k` deep, of two operands stored as stated, written in `bf16`.
@@ -236,6 +243,13 @@ impl PackedProduct {
                     roles,
                 )
             }
+            Stored::PackedInExplicitTiles {
+                format,
+                seed,
+                words,
+                tile,
+            } => PackedSlabs::new(client, self.spec(operand, format, seed))
+                .in_tile_order(client, words, tile),
         }
     }
 
@@ -292,7 +306,8 @@ impl PackedProduct {
             (
                 Stored::Packed { format, seed }
                 | Stored::PackedViewedTransposed { format, seed }
-                | Stored::PackedInTiles { format, seed, .. },
+                | Stored::PackedInTiles { format, seed, .. }
+                | Stored::PackedInExplicitTiles { format, seed, .. },
                 _,
             ) => HostOperand::Packed(self.spec(operand, format, seed).dequantized()),
         }

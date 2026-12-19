@@ -419,3 +419,54 @@ fn q8f_q4f_and_e5m2_packed_weights_answer_or_decline() {
         &prefill,
     ));
 }
+
+/// An MXFP8 weight stored in `128×8` row-by-row tiles against a `bf16` activation at decode
+/// shapes, across the shuffle and one-step staged routines: a 16-value load consumes the two
+/// innermost physical carriers (words per load and values per word), leaving them unit-extent with
+/// truncated stride `0`, so contiguous-tile addressing must step along the finest non-unit carrier
+/// rather than the innermost carrier.
+#[test]
+fn an_mxfp8_weight_in_tile_order_answers_decode_at_every_setting() {
+    use cubek_matmul::kernels::HypercubeShuffleLastArrivalMatmulRoutine;
+    use cubek_std::layout::tile_order::TileWords;
+
+    let rhs = Stored::PackedInExplicitTiles {
+        format: PackedFormat::Mxfp8,
+        seed: 7,
+        words: TileWords::RowByRow,
+        tile: (128, 8),
+    };
+    let decode = PackedProduct::of(Stored::Bf16, rhs);
+    let products = [
+        decode.clone().m(1).n(16).k(256),
+        decode.clone().m(1).n(128).k(1024),
+        decode.m(4).n(128).k(1024),
+    ];
+
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    plane.check_some(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
+        &products,
+    ));
+
+    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    cube.check(cube.at(
+        CubeShuffleMatmulRoutine::packed_settings(cube.hw()),
+        &products,
+    ));
+
+    let hypercube = ByRoutine::new(
+        HypercubeShuffleLastArrivalMatmulRoutine,
+        Declines::AsItStates,
+    );
+    hypercube.check(hypercube.at(
+        HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(hypercube.hw()),
+        &products,
+    ));
+
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    staged.check(staged.at(
+        CubeStagedMatmulRoutine::packed_one_step_settings(),
+        &products,
+    ));
+}
