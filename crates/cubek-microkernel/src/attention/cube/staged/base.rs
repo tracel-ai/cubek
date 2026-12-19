@@ -9,8 +9,8 @@ use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{CopyEngine, Vectorization};
-use cubecl::tile::stage::{Pipelining, RingRoom, RingShape};
+use cubecl::tile::launch::{CopyEngine, VectorRequirement, Vectorization};
+use cubecl::tile::stage::{FragmentLoads, Pipelining, RingRoom, RingShape};
 use cubecl::tile::{Levels, Partitioning, Region, Space, StageStorage, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
@@ -285,9 +285,16 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
         settings.decline()
     }
 
-    /// Its planes', whose reads its ring copies.
+    /// Its planes', whose reads its ring copies. Fragment-ahead pipelining loads single fragments
+    /// per cell, so staged values stay within a single fragment's edge along `DV`.
     fn vectorize(&self, cube_space: &Space, vectorization: &mut Vectorization<AttentionOperand>) {
         self.plane.vectorize(cube_space, vectorization);
+        if self.pipelining.fragments != FragmentLoads::Whole {
+            vectorization.require(VectorRequirement::Access {
+                operand: AttentionOperand::Value,
+                elements: self.plane.out_edge_len(),
+            });
+        }
     }
 
     /// Its planes' work, and the staging, which it places: its box of the query, and every key and
@@ -312,7 +319,7 @@ impl CubeStagedAttentionMicrokernel {
     /// [`HypercubeStagedAttentionMicrokernel::attention_partial`](crate::attention::hypercube::HypercubeStagedAttentionMicrokernel::attention_partial)
     /// on this cube, one plane along its keys.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attention_partial<EA: Float, EV: Float>(
+    pub(crate) fn attention_partial<EA: Float, EV: Float, N: Size>(
         &self,
         partitioning: &Partitioning,
         out: &Tile,
@@ -322,13 +329,13 @@ impl CubeStagedAttentionMicrokernel {
         bias: &StepBias,
         turn: InterleavedStepTurn,
         scale: EA,
-        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
         slot_sum: &mut Tensor<EA>,
         #[comptime] splits: usize,
         #[comptime] storage: StageStorage,
     ) -> SlotBox {
-        microkernel::cube_staged_attention_partial_microkernel::<EA, EV>(
+        microkernel::cube_staged_attention_partial_microkernel::<EA, EV, N>(
             partitioning,
             out,
             query,
@@ -354,10 +361,59 @@ impl CubeStagedAttentionMicrokernel {
         )
     }
 
+    /// [`HypercubeStagedAttentionMicrokernel::attention_last_arrival`](crate::attention::hypercube::HypercubeStagedAttentionMicrokernel::attention_last_arrival)
+    /// on this cube, one plane along its keys.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_last_arrival<EA: Float, EV: Float, E: Float, N: Size>(
+        &self,
+        partitioning: &Partitioning,
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+        query: &Tile,
+        key: &Tile,
+        value: &Tile,
+        bias: &StepBias,
+        turn: InterleavedStepTurn,
+        scale: EA,
+        slot_out: &mut Tensor<Vector<EA, N>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        arrivals: &[Atomic<u32>],
+        #[comptime] splits: usize,
+        #[comptime] storage: StageStorage,
+    ) {
+        microkernel::cube_staged_attention_last_arrival_microkernel::<EA, EV, E, N>(
+            partitioning,
+            out,
+            logsumexp,
+            query,
+            key,
+            value,
+            bias,
+            turn,
+            scale,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
+            comptime!(CubeStagedAttentionMicrokernel {
+                plane: self.plane,
+                layout: self.layout,
+                pipelining: self.pipelining,
+                stage_layout: self.stage_layout,
+                ring: self.ring,
+                engine: self.engine,
+                units: self.units,
+            }),
+            splits,
+            storage,
+        )
+    }
+
     /// [`HypercubeStagedAttentionMicrokernel::attention_shared`](crate::attention::hypercube::HypercubeStagedAttentionMicrokernel::attention_shared)
     /// on this cube, one plane along its keys.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attention_shared<EA: Float, EV: Float, E: Float>(
+    pub(crate) fn attention_shared<EA: Float, EV: Float, E: Float, N: Size>(
         &self,
         cube: &Region,
         steps: StepRange,
@@ -368,7 +424,7 @@ impl CubeStagedAttentionMicrokernel {
         value: &Tile,
         bias: &StepBias,
         scale: EA,
-        slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+        slot_out: &mut Tensor<Vector<EA, N>>,
         slot_max: &mut Tensor<EA>,
         slot_sum: &mut Tensor<EA>,
         arrivals: &[Atomic<u32>],
@@ -378,7 +434,7 @@ impl CubeStagedAttentionMicrokernel {
         #[comptime] splits: usize,
         #[comptime] storage: StageStorage,
     ) {
-        microkernel::cube_staged_attention_shared_microkernel::<EA, EV, E>(
+        microkernel::cube_staged_attention_shared_microkernel::<EA, EV, E, N>(
             cube,
             steps,
             out,
@@ -635,8 +691,9 @@ impl CubeStagedAttentionPlan<'_> {
     /// [`CubeStagedAttentionMicrokernel::partial_bytes`].
     fn partial_bytes(&self, item: &AttentionWorkItem) -> usize {
         let elem = item.sum.size();
+        let plane_val_dim = item.val_dim / self.cube.layout.planes_along_values;
         let out = CopyEngine::TMA_STAGE_ALIGNMENT
-            + (self.cube.plane.seq_q() * item.val_dim * elem)
+            + (self.cube.plane.seq_q() * plane_val_dim * elem)
                 .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
         let state = (self.cube.layout.row_groups() * self.cube.plane.seq_q() * elem)
             .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);

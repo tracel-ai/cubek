@@ -88,7 +88,7 @@ impl HypercubeMergeLaunch {
 /// `cube` over the box's cubes.
 #[cube(launch_unchecked)]
 fn hypercube_merge_kernel<EA: Float, E: Float, N: Size>(
-    out: &mut Tensor<E>,
+    out: &mut Tensor<Vector<E, Const<1>>>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
     source_out: &Tensor<Vector<EA, N>>,
     source_max: &Tensor<EA>,
@@ -127,7 +127,7 @@ fn hypercube_merge_kernel<EA: Float, E: Float, N: Size>(
         }
     }
     let slot_box = SlotBox::new::<EA>(slot_max, 0, 0, 0, first_query, box_queries);
-    merge.runtime().merge::<EA, E, N>(
+    merge.runtime().merge::<EA, E, N, Const<1>>(
         &slot_box, slot_out, slot_max, slot_sum, out, logsumexp, arrivals, cubes,
     );
 }

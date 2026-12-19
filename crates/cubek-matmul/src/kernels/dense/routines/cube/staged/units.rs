@@ -86,9 +86,13 @@ impl CubeStagedMatmulRoutine {
     /// (`128 × 256` on eight planes), reads a fragment of each input for every two instructions
     /// where the `128 × 128` box on as many planes reads three for every two. The last, one plane
     /// high and four wide, serves a few dozen rows to the columns of four planes.
-    const PACKED_BOXES: [((usize, usize), (usize, usize)); 11] = [
+    const PACKED_BOXES: [((usize, usize), (usize, usize)); 15] = [
         ((4, 2), (2, 4)),
         ((4, 4), (2, 2)),
+        ((4, 4), (4, 2)),
+        ((4, 4), (4, 1)),
+        ((4, 4), (1, 4)),
+        ((4, 4), (1, 2)),
         ((8, 1), (1, 2)),
         ((4, 2), (1, 2)),
         ((4, 2), (2, 2)),
@@ -216,6 +220,13 @@ impl CubeStagedMatmulRoutine {
         }
     }
 
+    /// Whether `hw` can profitably run multi-stage decoded rings: either it has an async copy
+    /// engine to overlap fills with MMA, or more than 32 KiB of shared memory to hold multiple
+    /// decoded slots / register prefetch without halving cube residency.
+    pub(crate) fn supports_multi_stage(hw: &Hardware) -> bool {
+        hw.unit_async_copy() || hw.bulk_tensor_copy() || hw.shared_memory_budget() > 32 * 1024
+    }
+
     /// The steps of `K` a stage decoding a packed input holds, each a step of the inputs' finest
     /// reads, which the stage then reads as widely as it holds whole: four, which over byte scales
     /// is a word of them, NVFP4's 64 of `K` and MXFP4's 128; and two, which on an RTX PRO 6000
@@ -225,13 +236,34 @@ impl CubeStagedMatmulRoutine {
     /// each is raced, the first a caller that measures nothing takes.
     pub const PACKED_STAGE_STEPS: [usize; 2] = [4, 2];
 
+    /// One-scale-block (`stage_steps = 1`) boxes against a packed input for shared-memory-bound
+    /// devices (32 KiB per cube) and short prompt tails (`M = 32` on 8×8×8 MMA): double-buffered
+    /// `64×64` / `64×128` tiles that fit within `16–24 KiB`, 32-row-tall wide-N tiles, and
+    /// high-register-reuse `4×8` / `8×4` boxes (`0.375` fragment loads per MMA instead of `0.50`)
+    /// at `64×128×32` (`12 KiB`, four planes, two cubes per 32 KiB worker) and `128×128×32`
+    /// (`16 KiB`, eight planes, halving both packed-weight decode and activation loads).
+    #[allow(clippy::type_complexity)]
+    const PACKED_ONE_STEP_STAGE: [((usize, usize), (usize, usize), Pipelining); 10] = [
+        ((4, 4), (2, 2), Pipelining::DOUBLE),
+        ((4, 4), (2, 4), Pipelining::DOUBLE),
+        ((4, 2), (2, 4), Pipelining::DOUBLE),
+        ((4, 4), (1, 2), Pipelining::DOUBLE),
+        ((4, 4), (1, 4), Pipelining::SINGLE),
+        ((4, 4), (1, 4), Pipelining::DOUBLE),
+        ((4, 2), (1, 4), Pipelining::DOUBLE),
+        ((4, 2), (1, 2), Pipelining::SINGLE),
+        ((4, 8), (2, 2), Pipelining::SINGLE),
+        ((8, 4), (2, 4), Pipelining::SINGLE),
+    ];
+
     /// The settings a product of a handful of rows against a packed input races: one step of `M`
     /// and `N` a plane, on one, two or four planes along `N`, split four or eight ways along `K`,
-    /// one stage at a time or three in flight, followed by compact two-step-tall wide boxes
-    /// (`(2, 4)` and `(2, 2)` at `1` or `2` scale blocks per stage, split `1..=8` ways along `K`)
-    /// so `9..=16` rows on `8 × 8 × 8` matrix units cover every row in one pass over the weight
-    /// within `32 KiB` of shared memory. The first, one plane split four ways one stage at a time,
-    /// is the lead a caller that measures nothing takes. Its cubes in the grid's order.
+    /// one stage at a time or three in flight, followed by compact one-step-tall (`1..=8` rows on
+    /// `8 × 8 × 8` matrix units) and two-step-tall (`9..=16` rows) wide boxes at `1..=4` scale
+    /// blocks per stage within `32 KiB` of shared memory so few-row products amortize activation
+    /// loads across wide `N` tiles without K-split overhead. The first, one plane split four ways
+    /// one stage at a time, is the lead a caller that measures nothing takes. Its cubes in the
+    /// grid's order.
     pub fn packed_one_step_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
         #[derive(Clone, Copy)]
         struct CompactFewRowsShape {
@@ -239,55 +271,209 @@ impl CubeStagedMatmulRoutine {
             pub planes: (usize, usize),
             pub along_k: usize,
             pub stage_steps: usize,
+            pub pipelining: Pipelining,
         }
-        const COMPACT_FEW_ROWS: [CompactFewRowsShape; 8] = [
+        const SINGLE: Pipelining = Pipelining::SINGLE;
+        const DOUBLE: Pipelining = Pipelining::DOUBLE;
+        const COMPACT_FEW_ROWS: [CompactFewRowsShape; 28] = [
+            // One-step-tall compact high-occupancy boxes (`M = 8` on 8×8×8 MMA, `M = 16` on
+            // 16×16×16 MMA) keeping stage shared memory at 6–20 KiB for multi-cube residency.
+            CompactFewRowsShape {
+                steps: (1, 2),
+                planes: (1, 2),
+                along_k: 4,
+                stage_steps: 1,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 2),
+                planes: (1, 1),
+                along_k: 8,
+                stage_steps: 1,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 2),
+                planes: (1, 1),
+                along_k: 8,
+                stage_steps: 1,
+                pipelining: DOUBLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 1),
+                along_k: 4,
+                stage_steps: 1,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 2),
+                along_k: 4,
+                stage_steps: 1,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 2),
+                planes: (1, 4),
+                along_k: 2,
+                stage_steps: 1,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 1),
+                along_k: 8,
+                stage_steps: 1,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 2),
+                along_k: 2,
+                stage_steps: 1,
+                pipelining: DOUBLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 4),
+                along_k: 1,
+                stage_steps: 1,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 4),
+                along_k: 1,
+                stage_steps: 1,
+                pipelining: DOUBLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 2),
+                along_k: 1,
+                stage_steps: 1,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 2),
+                along_k: 1,
+                stage_steps: 1,
+                pipelining: DOUBLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 2),
+                along_k: 2,
+                stage_steps: 1,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 2),
+                planes: (1, 4),
+                along_k: 1,
+                stage_steps: 1,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 2),
+                planes: (1, 4),
+                along_k: 1,
+                stage_steps: 4,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 4),
+                along_k: 1,
+                stage_steps: 2,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 2),
+                along_k: 1,
+                stage_steps: 4,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 2),
+                along_k: 2,
+                stage_steps: 2,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 2),
+                planes: (1, 2),
+                along_k: 2,
+                stage_steps: 4,
+                pipelining: SINGLE,
+            },
+            CompactFewRowsShape {
+                steps: (1, 4),
+                planes: (1, 1),
+                along_k: 4,
+                stage_steps: 2,
+                pipelining: SINGLE,
+            },
+            // Two-step-tall wide-N boxes (`M = 16` on 8×8×8 MMA)
             CompactFewRowsShape {
                 steps: (2, 4),
                 planes: (1, 1),
                 along_k: 4,
                 stage_steps: 1,
+                pipelining: SINGLE,
             },
             CompactFewRowsShape {
                 steps: (2, 4),
                 planes: (1, 1),
                 along_k: 2,
                 stage_steps: 2,
+                pipelining: SINGLE,
             },
             CompactFewRowsShape {
                 steps: (2, 4),
                 planes: (1, 1),
                 along_k: 4,
                 stage_steps: 2,
+                pipelining: SINGLE,
             },
             CompactFewRowsShape {
                 steps: (2, 4),
                 planes: (1, 4),
                 along_k: 1,
                 stage_steps: 1,
+                pipelining: SINGLE,
             },
             CompactFewRowsShape {
                 steps: (2, 2),
                 planes: (1, 2),
                 along_k: 2,
                 stage_steps: 2,
+                pipelining: SINGLE,
             },
             CompactFewRowsShape {
                 steps: (2, 2),
                 planes: (1, 4),
                 along_k: 2,
                 stage_steps: 2,
+                pipelining: SINGLE,
             },
             CompactFewRowsShape {
                 steps: (2, 4),
                 planes: (1, 1),
                 along_k: 8,
                 stage_steps: 1,
+                pipelining: SINGLE,
             },
             CompactFewRowsShape {
                 steps: (2, 4),
                 planes: (1, 2),
                 along_k: 2,
                 stage_steps: 2,
+                pipelining: SINGLE,
             },
         ];
 
@@ -308,7 +494,7 @@ impl CubeStagedMatmulRoutine {
                 CubeStagedMatmulMicrokernelSettings::in_steps(
                     shape.steps,
                     shape.planes,
-                    Pipelining::SINGLE,
+                    shape.pipelining,
                 )
                 .split_along_k(shape.along_k)
                 .stage_steps(shape.stage_steps),
@@ -342,29 +528,29 @@ impl CubeStagedMatmulRoutine {
     /// the `128 × 256` and `128 × 128` eight-plane boxes whose waves sweep the entire `M` axis per
     /// `N` column in row-major order and thrash last-level cache once the activation matrix outgrows
     /// it.
-    const PACKED_STRIP_BOXES: [((usize, usize), (usize, usize)); 2] =
-        [((4, 4), (2, 4)), ((4, 2), (2, 4))];
+    const PACKED_STRIP_BOXES: [((usize, usize), (usize, usize)); 3] =
+        [((4, 4), (2, 4)), ((4, 4), (4, 2)), ((4, 2), (2, 4))];
 
     /// The settings a product against a packed input races on `hw`: the lead, the boxes several
     /// steps tall the float routine races, one, two and three stages in flight, each at every
     /// count of steps of `K` a stage holds ([`PACKED_STAGE_STEPS`](Self::PACKED_STAGE_STEPS)),
     /// then the one-step boxes ([`packed_one_step_settings`](Self::packed_one_step_settings)),
-    /// then the boxes staged as stored ([`STORED`](Self::STORED)) and, on a device without a
+    /// then the boxes staged as stored (`STORED`) and, on a device without a
     /// copy engine whose planes offer to decode a packed rhs
     /// ([`PlaneFragmentMatmulMicrokernel::decoding_on`]), the widest and tall boxes
-    /// staged so ([`STORED_WIDEST`](Self::STORED_WIDEST), [`STORED_TALL`](Self::STORED_TALL)):
+    /// staged so (`STORED_WIDEST`, `STORED_TALL`):
     /// their planes decode a weight laid row by row as each fragment loads, and a box dequantizes
     /// a weight laid block by block in its fill (a device whose planes decode each code repeated
     /// lays it so)
     /// and the decoded widest box beside them
-    /// ([`DECODED_WIDEST_ONE_STEP`](Self::DECODED_WIDEST_ONE_STEP)), each listed once with its
+    /// (`DECODED_WIDEST_ONE_STEP`), each listed once with its
     /// cubes in the grid's order; then the wide prompt boxes
-    /// ([`PACKED_STRIP_BOXES`](Self::PACKED_STRIP_BOXES), two and three stages in flight, plus the
+    /// (`PACKED_STRIP_BOXES`, two and three stages in flight, plus the
     /// lead stored boxes) in strips along `M` and `N` ([`CUBE_STRIPS`]) so large-`M` waves stay
     /// cache-resident. Last, on a device whose units load the 8-bit
     /// values they contract themselves, the boxes that read the lhs where it lies
-    /// ([`PACKED_IN_PLACE_BOXES`](Self::PACKED_IN_PLACE_BOXES)), one and two stages in flight
-    /// ([`PACKED_IN_PLACE_PIPELININGS`](Self::PACKED_IN_PLACE_PIPELININGS)), at every count of
+    /// (`PACKED_IN_PLACE_BOXES`), one and two stages in flight
+    /// (`PACKED_IN_PLACE_PIPELININGS`), at every count of
     /// steps, in the grid's order and in strips along `M` ([`CUBE_STRIPS`]): cubes that run
     /// together then share the lhs's rows.
     ///
@@ -374,19 +560,37 @@ impl CubeStagedMatmulRoutine {
     /// drain into cell by cell.
     ///
     /// A step of `K` is planned on the inputs' finest reads, one scale block where scales are
-    /// bytes ([`CubeStagedMatmulMicrokernel::planned`](cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel::planned)).
+    /// bytes ([`CubeStagedDepth::ScaleBlocks`](cubek_microkernel::matmul::cube::CubeStagedDepth::ScaleBlocks)).
     pub fn packed_settings(hw: &Hardware) -> Vec<CubeStagedMatmulRoutineSettings> {
-        let boxed = [Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE]
-            .into_iter()
+        let supports_multi_stage = Self::supports_multi_stage(hw);
+        let (pipelinings, strip_pipelinings): (&[Pipelining], &[Pipelining]) =
+            match supports_multi_stage {
+                true => (
+                    &[Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE],
+                    &[Pipelining::DOUBLE, Pipelining::TRIPLE],
+                ),
+                false => (&[Pipelining::SINGLE], &[Pipelining::SINGLE]),
+            };
+        let boxed = pipelinings
+            .iter()
+            .copied()
             .flat_map(|pipelining| {
                 Self::PACKED_BOXES.map(|(steps, planes)| {
                     CubeStagedMatmulMicrokernelSettings::in_steps(steps, planes, pipelining)
                 })
             })
             .flat_map(|settings| Self::PACKED_STAGE_STEPS.map(|steps| settings.stage_steps(steps)));
+        let one_step_stage = Self::PACKED_ONE_STEP_STAGE
+            .into_iter()
+            .filter(|(_, _, pipelining)| supports_multi_stage || *pipelining == Pipelining::SINGLE)
+            .map(|(steps, planes, pipelining)| {
+                CubeStagedMatmulMicrokernelSettings::in_steps(steps, planes, pipelining)
+                    .stage_steps(1)
+            });
         let one_step = Self::packed_one_step_settings()
             .into_iter()
-            .map(|settings| settings.microkernel);
+            .map(|settings| settings.microkernel)
+            .filter(|settings| supports_multi_stage || settings.pipelining == Pipelining::SINGLE);
         let decodes = Self::decodes_in_registers(hw);
         let widest = Self::STORED_WIDEST
             .into_iter()
@@ -395,13 +599,14 @@ impl CubeStagedMatmulRoutine {
             .filter(|_| decodes);
         let stored = Self::STORED.into_iter().chain(widest);
         let mut staged = vec![CubeStagedMatmulMicrokernelSettings::PACKED];
-        for candidate in boxed.chain(one_step).chain(stored) {
+        for candidate in boxed.chain(one_step_stage).chain(one_step).chain(stored) {
             if !staged.contains(&candidate) {
                 staged.push(candidate);
             }
         }
-        let strip_boxed = [Pipelining::DOUBLE, Pipelining::TRIPLE]
-            .into_iter()
+        let strip_boxed = strip_pipelinings
+            .iter()
+            .copied()
             .flat_map(|pipelining| {
                 Self::PACKED_STRIP_BOXES.map(|(steps, planes)| {
                     CubeStagedMatmulMicrokernelSettings::in_steps(steps, planes, pipelining)
@@ -472,6 +677,8 @@ impl CubeStagedMatmulRoutine {
             shape((1, 1, 4), (1, 2), 4, double),
             shape((1, 1, 1), (1, 1), 4, double),
             shape((1, 2, 4), (1, 2), 2, double),
+            shape((2, 1, 1), (1, 4), 1, double),
+            shape((2, 2, 1), (1, 4), 1, double),
         ];
         // A box lands a stage row of at most a swizzle's 128 bytes, two steps of `K` sharing it
         // at most.
@@ -481,9 +688,14 @@ impl CubeStagedMatmulRoutine {
             shape((2, 4, 1), (2, 2), 1, double),
             shape((1, 1, 1), (1, 4), 1, quad),
             shape((1, 1, 1), (1, 4), 1, triple),
+            shape((1, 1, 1), (1, 2), 1, quad),
             shape((1, 2, 1), (1, 4), 1, triple),
             shape((1, 2, 1), (1, 2), 2, triple),
             shape((1, 1, 1), (1, 2), 2, quad),
+            shape((2, 1, 1), (1, 4), 1, quad),
+            shape((2, 2, 1), (1, 4), 1, quad),
+            shape((2, 2, 1), (1, 4), 1, triple),
+            shape((2, 4, 1), (1, 4), 1, triple),
             shape((4, 4, 1), (2, 4), 1, triple),
             shape((2, 8, 1), (4, 2), 1, triple),
         ];

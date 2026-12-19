@@ -4,9 +4,9 @@
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulRoutineProblem,
-    MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
-    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulRoutine,
+    MatmulRoutineProblem, MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine,
+    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
 use cubecl::features::{MmaConfig, WgmmaConfig, WgmmaElems};
 use cubecl::ir::{ElemType, FloatKind};
@@ -97,6 +97,14 @@ fn assert_estimates_whole<M: MatmulMicrokernel, SM, R: MatmulRoutine<M, SM>>(
             assert!(
                 staging.stages > 0 && !staging.reads.is_empty(),
                 "{settings}"
+            );
+            assert!(
+                staging
+                    .reads
+                    .iter()
+                    .chain(staging.writes.iter())
+                    .all(|stream| stream.operand_bytes.is_some()),
+                "{settings}: every stream states its operand bytes"
             );
             let performed = staging.operations * cubes.expect("a static grid") as f64;
             let useful = problem.demand().compute_ops as f64;
@@ -239,6 +247,49 @@ fn packed_routines_estimate_every_setting_whole() {
         &many_rows,
     );
 
+    let rtx = devices::offering_mma(
+        devices::rtx_pro_6000(),
+        [MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: F32,
+            m: 16,
+            n: 8,
+            k: 16,
+        }],
+    );
+    let few_rows_ws = [
+        MatmulRoutineProblem::packed(
+            8,
+            5120,
+            5120,
+            F16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(rhs),
+                out: None,
+            },
+        )
+        .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED),
+        MatmulRoutineProblem::packed(
+            25,
+            5120,
+            5120,
+            F16,
+            MatmulOperands {
+                lhs: None,
+                rhs: Some(rhs),
+                out: None,
+            },
+        )
+        .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED),
+    ];
+    assert_estimates_whole::<_, _, HypercubeShuffleLastArrivalMatmulRoutine>(
+        &rtx,
+        &HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(&rtx),
+        &few_rows_ws,
+    );
+
     // Plane dequantize estimates copy traffic & non-empty staging without matmul FMAs.
     let deq_problem = MatmulRoutineProblem::packed(
         1,
@@ -265,6 +316,14 @@ fn packed_routines_estimate_every_setting_whole() {
         let staging = estimate.staging.as_ref().expect("dequantize staging");
         assert!(staging.stages > 0 && !staging.reads.is_empty());
         assert_eq!(staging.writes.len(), 1);
+        assert!(
+            staging
+                .reads
+                .iter()
+                .chain(staging.writes.iter())
+                .all(|stream| stream.operand_bytes.is_some()),
+            "{settings}: every stream states its operand bytes"
+        );
     }
     assert!(deq_prepared > 0);
 }

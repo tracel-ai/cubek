@@ -78,8 +78,12 @@ impl AttentionSettings for HypercubeStagedCase {
         HypercubeStagedAttentionMicrokernel::settings(hw)
             .into_iter()
             .flat_map(|settings| {
-                [HypercubeStagedTask::Partial, HypercubeStagedTask::Shared]
-                    .map(|task| Self { settings, task })
+                [
+                    HypercubeStagedTask::Partial,
+                    HypercubeStagedTask::Shared,
+                    HypercubeStagedTask::LastArrival,
+                ]
+                .map(|task| Self { settings, task })
             })
             .collect()
     }
@@ -149,9 +153,13 @@ fn hypercube_staged_attention_adds_a_distance_bias() {
     let attention = Attention::<HypercubeStagedCase>::new(Hardware::from_client(
         &cubecl::test_device().client(),
     ));
-    let cases = [HypercubeStagedTask::Partial, HypercubeStagedTask::Shared]
-        .into_iter()
-        .flat_map(|task| attention.with_distance_bias(|case| case.task == task))
-        .collect::<Vec<_>>();
+    let cases = [
+        HypercubeStagedTask::Partial,
+        HypercubeStagedTask::Shared,
+        HypercubeStagedTask::LastArrival,
+    ]
+    .into_iter()
+    .flat_map(|task| attention.with_distance_bias(|case| case.task == task))
+    .collect::<Vec<_>>();
     attention.check(cases);
 }

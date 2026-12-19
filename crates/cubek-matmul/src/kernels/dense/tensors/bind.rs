@@ -128,7 +128,7 @@ impl MatmulBinder {
     /// # Assumptions
     ///
     /// - `workspace.arrivals` holds at least `counters * size_of::<u32>()` bytes for the grid's
-    ///   arrival counter count.
+    ///   arrival counter count, initialized to `0u32`.
     pub fn bind_last_arrival<Out: MatmulLanding + MatmulOutput, Mk: MatmulMicrokernel, SM>(
         tensors: &MatmulTensors<Out>,
         blueprint: &MatmulBlueprint<Mk, SM>,
@@ -393,6 +393,18 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
             .or_broken(ADMITTED_PLAN_RUNS)
             .map(Bound::arg)
     };
+    let blocks = |which: MatmulOperand, operand: &StoredTensor, planned, width: usize| {
+        let scales = blueprint.block_scales.get(which);
+        let outer = problem.outer_scale(which, statement.outer_scale);
+        match placement(tensors, which) {
+            // Each row its own page, so the table picks a row where it lies.
+            Some(TablePlacement::RowPages { .. }) => operand
+                .clone()
+                .batched(operand.matrix_extent(M), TablePlacement::page_group())?
+                .bind(&launcher, planned, width, scales, outer),
+            _ => operand.bind(&launcher, planned, width, scales, outer),
+        }
+    };
     let bind = |which: MatmulOperand,
                 operand: &StoredTensor,
                 read: StoredRead,
@@ -404,13 +416,7 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
             &blks,
             values(which, operand.values(), dimensions, width)?,
         ),
-        StoredRead::Blocks(planned) => operand.bind(
-            &launcher,
-            planned,
-            width,
-            blueprint.block_scales.get(which),
-            problem.outer_scale(which, statement.outer_scale),
-        ),
+        StoredRead::Blocks(planned) => blocks(which, operand, planned, width),
     };
     let [lhs_read, rhs_read] = MatmulBinder::planned_reads(tensors, statement.planned_space);
     let lhs = bind(

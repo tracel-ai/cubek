@@ -1,6 +1,6 @@
 mod activation;
 mod base;
-mod fp8;
+pub(crate) mod fp8;
 mod product;
 mod roles;
 mod weight;

@@ -107,19 +107,7 @@ impl AttentionPartitioning {
         .build();
         let keys = space.extent(S);
         let partitioning = Partitioning::new(space, levels);
-        // Where cubes share a box, the cube level's own tile is one step of `S`, or one page,
-        // distributed in runs: the box states the run, as long as the longest cube's.
-        let tile = partitioning.box_of(ComputeScope::Cube);
-        let run = match shared {
-            None => tile.extent(S),
-            Some(cubes) => keys.div_ceil(tile.extent(S)).max(1).div_ceil(cubes) * tile.extent(S),
-        };
-        let cube_space = Space::new(
-            &tile
-                .extents()
-                .map(|(dimension, extent)| (dimension, if dimension == S { run } else { extent }))
-                .collect::<Vec<_>>(),
-        );
+        let cube_space = Self::cube_space_for_run(&partitioning, keys, shared);
         let walks = match (shared, page_steps) {
             // The cube level steps `S` itself, a run each: its tile is one step.
             (Some(_), None) => Stage::CubeTile,
@@ -127,6 +115,39 @@ impl AttentionPartitioning {
             (None, Some(_)) => Stage::Walk(1),
             // The cube's own tile, a page where cubes take pages in turns, is walked in steps.
             (_, _) => Stage::Walk(0),
+        };
+        Self::computed(
+            partitioning,
+            cube_space,
+            walks,
+            KeyCubes::EveryBox(cubes_along_keys),
+        )
+    }
+
+    /// As [`new`](Self::new) with `cubes_along_keys > 1`, placing `[B, KV, G]` in its own outer
+    /// cube level above `[Q, S]` so end-to-end query runs indexed by `B` are placed whole before
+    /// the inner cube level cuts `Q` into boxes.
+    pub fn split_keys_packed_queries(
+        space: Space,
+        step: Levels,
+        page_steps: Option<NonZeroUsize>,
+        cubes_along_keys: NonZeroUsize,
+        queries: QueryOrder,
+    ) -> Self {
+        let walked = Self::paged(step, page_steps);
+        let cubes = cubes_along_keys.get();
+        let levels = Self::ordered(
+            walked.cubes(&[Q, S]).across(S, cubes).interleaved(S),
+            queries,
+        )
+        .cubes(&[B, KV, G])
+        .build();
+        let keys = space.extent(S);
+        let partitioning = Partitioning::new(space, levels);
+        let cube_space = Self::cube_space_for_run(&partitioning, keys, Some(cubes));
+        let walks = match page_steps {
+            None => Stage::CubeTile,
+            Some(_) => Stage::Walk(0),
         };
         Self::computed(
             partitioning,
@@ -343,6 +364,27 @@ impl AttentionPartitioning {
         }
     }
 
+    /// The box one cube covers when `shared` cubes share every box along `S`, or the cube's own
+    /// tile when `None`: where cubes share a box, the cube level's own tile is one step of `S`,
+    /// or one page, distributed in runs, so the box states the run as long as the longest cube's.
+    fn cube_space_for_run(
+        partitioning: &Partitioning,
+        keys: usize,
+        shared: Option<usize>,
+    ) -> Space {
+        let tile = partitioning.box_of(ComputeScope::Cube);
+        let run = match shared {
+            None => tile.extent(S),
+            Some(cubes) => keys.div_ceil(tile.extent(S)).max(1).div_ceil(cubes) * tile.extent(S),
+        };
+        Space::new(
+            &tile
+                .extents()
+                .map(|(dimension, extent)| (dimension, if dimension == S { run } else { extent }))
+                .collect::<Vec<_>>(),
+        )
+    }
+
     /// `step` walking pages of `page_steps` steps, where there are pages.
     fn paged(step: Levels, page_steps: Option<NonZeroUsize>) -> Levels {
         match page_steps {
@@ -416,5 +458,44 @@ mod tests {
     #[test]
     fn the_slots_of_more_boxes_than_cubes_are_two() {
         assert_eq!(shared(200).split_count(), 2);
+    }
+
+    #[test]
+    fn split_keys_packed_queries_unpaged_distributes_steps_across_cubes() {
+        let problem = AttentionRoutineProblem::dense((2, 4, 2), (16, 1024), (128, 128), F16);
+        let step = Levels::leaf(&[(S, 32), (Q, 8), (G, 1)]);
+        let cubes = NonZeroUsize::new(4).unwrap();
+        let partitioning = AttentionPartitioning::split_keys_packed_queries(
+            problem.space(),
+            step,
+            None,
+            cubes,
+            QueryOrder::InOrder,
+        );
+
+        assert_eq!(partitioning.stage().extent(S), 32);
+        assert_eq!(partitioning.cube_space().extent(S), 256);
+        assert_eq!(partitioning.cubes_along_keys(), cubes);
+        assert_eq!(partitioning.split_count(), 4);
+    }
+
+    #[test]
+    fn split_keys_packed_queries_paged_walks_steps_inside_pages() {
+        let problem = AttentionRoutineProblem::dense((2, 4, 2), (16, 1024), (128, 128), F16);
+        let step = Levels::leaf(&[(S, 32), (Q, 8), (G, 1)]);
+        let page_steps = NonZeroUsize::new(4).unwrap();
+        let cubes = NonZeroUsize::new(4).unwrap();
+        let partitioning = AttentionPartitioning::split_keys_packed_queries(
+            problem.space(),
+            step,
+            Some(page_steps),
+            cubes,
+            QueryOrder::LastFirst,
+        );
+
+        assert_eq!(partitioning.stage().extent(S), 32);
+        assert_eq!(partitioning.cube_space().extent(S), 256);
+        assert_eq!(partitioning.cubes_along_keys(), cubes);
+        assert_eq!(partitioning.split_count(), 4);
     }
 }

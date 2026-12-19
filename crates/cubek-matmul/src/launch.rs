@@ -1,4 +1,4 @@
-//! Launch entry points delegating to [`Matmul`](crate::Matmul) and complex matmul execution.
+//! Launch entry points delegating to [`Matmul`] and complex matmul execution.
 
 use cubecl::{client::Client, prelude::TensorBinding};
 use cubek_std::InputBinding;

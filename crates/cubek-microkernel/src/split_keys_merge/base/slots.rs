@@ -15,6 +15,10 @@ pub struct SlotBox {
     pub kv: usize,
     pub head: usize,
     pub first_query: usize,
+    /// First query index along the output's query axis: equals [`first_query`](Self::first_query)
+    /// for dense outputs, or the sequence's packed run start plus `first_query` when sequences lie
+    /// end to end.
+    pub out_first_query: usize,
     /// The head's index in the slots' order, `(b · kv_heads + kv) · group + g`.
     pub head_index: usize,
     /// The first query's row of the slots.
@@ -51,9 +55,30 @@ impl SlotBox {
             kv,
             head,
             first_query,
+            out_first_query: first_query,
             head_index,
             first_row: head_index * held_queries + first_query,
             seq_q: held.min(queries),
+        }
+    }
+
+    /// Relocates this box's output rows into a packed sequence run starting at `run_start` with
+    /// `run_queries` queries, clamping [`seq_q`](Self::seq_q) to the sequence's remaining rows so
+    /// padding queries past the sequence's end are never written.
+    pub fn in_output_run(&self, run_start: usize, run_queries: usize) -> SlotBox {
+        let mut remaining = 0usize;
+        if run_queries > self.first_query {
+            remaining = run_queries - self.first_query;
+        }
+        SlotBox {
+            batch: self.batch,
+            kv: self.kv,
+            head: self.head,
+            first_query: self.first_query,
+            out_first_query: run_start + self.first_query,
+            head_index: self.head_index,
+            first_row: self.first_row,
+            seq_q: self.seq_q.min(remaining),
         }
     }
 }

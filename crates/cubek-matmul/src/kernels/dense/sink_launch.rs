@@ -45,7 +45,9 @@ impl<R: MatmulRoutine<M, SM>, M: MatmulMicrokernel, SM> MatmulSinkLaunch<R, M, S
         if !tensors.is_read_for(R::ROWS_KIND) {
             return Err(MATMUL_TENSORS_READ_FOR_OTHER_ROWS);
         }
-        let binding = tensors.bind(&blueprint, &grid)?;
+        let binding = tensors
+            .bind(&blueprint, &grid)?
+            .with_streaming_rhs(R::STREAMING_RHS);
         let extras = R::bind_extras(&tensors, &binding.launcher, &blueprint)?;
         Ok(Self {
             tensors,

@@ -53,9 +53,75 @@ impl HypercubeStagedAttentionMicrokernelSettings {
             .filter(|settings| settings.cube.laid_as_named(hw) && settings.cube.held_as_named(hw))
             .collect()
     }
+
+    /// Decode-targeted settings for last-arrival fragment attention on `hw`, `self` first: the
+    /// lead, then swizzled `(1, 8)` and compact `(1, 4)` register-held-query boxes across one,
+    /// four, and eight heads and `planes_along_values ∈ {1, 2, 4}` (single- and double-buffered).
+    ///
+    /// # Assumptions
+    ///
+    /// - `hw` reports the target device's matrix-instruction capabilities accurately.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every returned setting appears at most once and satisfies `laid_as_named` and
+    ///   `held_as_named` on `hw`.
+    pub fn last_arrival_listed(self, hw: &Hardware) -> Vec<Self> {
+        Self::decode_listed(self)
+            .into_iter()
+            .filter(|settings| settings.cube.laid_as_named(hw) && settings.cube.held_as_named(hw))
+            .collect()
+    }
 }
 
 impl HypercubeStagedAttentionMicrokernelSettings {
+    /// Decode-targeted settings for last-arrival fragment attention: `lead`, then single- and
+    /// double-buffered swizzled `(1, 8)` and compact `(1, 4)` register-held-query boxes over one,
+    /// four, and eight heads.
+    fn decode_listed(lead: Self) -> Vec<Self> {
+        let count = |count: usize| NonZeroUsize::new(count).unwrap();
+        let cube = CubeStagedAttentionMicrokernelSettings::DEFAULT;
+        let held_query = [
+            (8, 1, 1, Pipelining::SINGLE),
+            (8, 1, 1, Pipelining::DOUBLE),
+            (8, 1, 2, Pipelining::SINGLE),
+            (8, 1, 2, Pipelining::DOUBLE),
+            (8, 1, 4, Pipelining::SINGLE),
+            (8, 1, 4, Pipelining::DOUBLE),
+            (8, 4, 1, Pipelining::SINGLE),
+            (8, 4, 1, Pipelining::DOUBLE),
+            (8, 4, 2, Pipelining::SINGLE),
+            (8, 4, 2, Pipelining::DOUBLE),
+            (4, 4, 1, Pipelining::SINGLE),
+            (4, 4, 1, Pipelining::DOUBLE),
+            (4, 4, 2, Pipelining::SINGLE),
+            (4, 4, 2, Pipelining::DOUBLE),
+            (4, 8, 1, Pipelining::SINGLE),
+            (4, 8, 1, Pipelining::DOUBLE),
+            (4, 1, 1, Pipelining::DOUBLE),
+            (4, 1, 2, Pipelining::DOUBLE),
+            (4, 1, 4, Pipelining::SINGLE),
+            (4, 1, 4, Pipelining::DOUBLE),
+        ]
+        .map(|(seq_kv, heads, planes_along_values, pipelining)| Self {
+            cube: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, seq_kv)
+                    .querying(QueryHolder::Registers)
+                    .along(CacheLines::AsStored),
+                heads: count(heads),
+                planes_along_queries: count(1),
+                planes_along_values: count(planes_along_values),
+                pipelining,
+                layout: StageLayout::SwizzledBlocks,
+                ..cube
+            },
+        });
+        [lead].into_iter().chain(held_query).fold(
+            Vec::new(),
+            CubeStagedAttentionMicrokernelSettings::push_unique,
+        )
+    }
+
     /// Its default, then:
     /// - swizzled fragment boxes `(1, 8)`, `(2, 4)`, and `(2, 8)` over one plane along queries;
     /// - the `(1, 8)` swizzled box split across two planes along queries;
@@ -63,7 +129,8 @@ impl HypercubeStagedAttentionMicrokernelSettings {
     /// - a double-buffered swizzled `(1, 8)` box over four heads and two query planes;
     /// - single-buffered padded-row `(1, 1)` multi-head boxes over two and four heads;
     /// - register-held-query eight-head boxes over one, two, and four key fragments in padded rows
-    ///   and swizzled blocks.
+    ///   and swizzled blocks, plus single- and double-buffered swizzled `(1, 8)` boxes over one
+    ///   head (`planes_along_values ∈ {1, 2, 4}`) and four heads.
     ///
     /// Every entry holds one plane along its run of keys and is listed at most once.
     fn fragments_listed(lead: Self) -> Vec<Self> {
@@ -129,14 +196,16 @@ impl HypercubeStagedAttentionMicrokernelSettings {
                     ..cube
                 },
             });
-        // Multi-head boxes holding their query in registers: zero query shared memory so every
-        // head of a GQA group shares one staged KV read within 64 KiB shared memory even at a
-        // head dim of 256.
+        // Multi-head and multi-value-plane boxes holding their query in registers: zero query
+        // shared memory so every head of a GQA group shares one staged KV read within 64 KiB
+        // shared memory even at a head dim of 256, and splitting `DV` across 2 or 4 planes raises
+        // occupancy within the same KV stage budget while halving or quartering output registers.
         let held_query_rows = 1;
         let held_query = [
             (
                 1,
                 8,
+                1,
                 1,
                 Pipelining::DOUBLE,
                 CacheLines::AlongKeys,
@@ -146,6 +215,7 @@ impl HypercubeStagedAttentionMicrokernelSettings {
                 2,
                 8,
                 1,
+                1,
                 Pipelining::DOUBLE,
                 CacheLines::AlongKeys,
                 StageLayout::PaddedRows,
@@ -153,6 +223,7 @@ impl HypercubeStagedAttentionMicrokernelSettings {
             (
                 4,
                 8,
+                1,
                 1,
                 Pipelining::SINGLE,
                 CacheLines::AlongKeys,
@@ -162,23 +233,120 @@ impl HypercubeStagedAttentionMicrokernelSettings {
                 4,
                 8,
                 1,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                1,
+                1,
+                1,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                1,
+                1,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                1,
+                1,
+                2,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                1,
+                1,
+                2,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                1,
+                1,
+                4,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                1,
+                1,
+                4,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                4,
+                1,
+                1,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                4,
+                1,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                4,
+                1,
+                2,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                4,
+                1,
+                2,
                 Pipelining::DOUBLE,
                 CacheLines::AsStored,
                 StageLayout::SwizzledBlocks,
             ),
         ]
-        .map(|(keys, heads, planes, pipelining, values, layout)| Self {
-            cube: CubeStagedAttentionMicrokernelSettings {
-                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(held_query_rows, keys)
+        .map(
+            |(keys, heads, planes, planes_along_values, pipelining, values, layout)| Self {
+                cube: CubeStagedAttentionMicrokernelSettings {
+                    plane: PlaneFragmentAttentionMicrokernelSettings::fragments(
+                        held_query_rows,
+                        keys,
+                    )
                     .querying(QueryHolder::Registers)
                     .along(values),
-                heads: count(heads),
-                planes_along_queries: count(planes),
-                pipelining,
-                layout,
-                ..cube
+                    heads: count(heads),
+                    planes_along_queries: count(planes),
+                    planes_along_values: count(planes_along_values),
+                    pipelining,
+                    layout,
+                    ..cube
+                },
             },
-        });
+        );
         [lead]
             .into_iter()
             .chain(swizzled)
@@ -297,5 +465,118 @@ mod tests {
                 "{settings} is listed twice"
             );
         }
+    }
+
+    /// On manual-MMA hardware, `listed` includes single- and double-buffered swizzled `(1, 8)`
+    /// register-held-query settings over one and four heads.
+    #[test]
+    fn fragment_listed_includes_register_held_query_one_by_eight_swizzled_settings() {
+        let hw = manual_mma_hardware();
+        let listed = HypercubeStagedAttentionMicrokernelSettings::DEFAULT.listed(&hw);
+        let one_by_eight: Vec<(usize, usize, Pipelining)> = listed
+            .iter()
+            .filter(|s| {
+                s.cube.plane.query == QueryHolder::Registers
+                    && s.cube.plane.seq_q.get() == 1
+                    && s.cube.plane.seq_kv.get() == 8
+                    && s.cube.planes_along_queries.get() == 1
+                    && s.cube.layout == StageLayout::SwizzledBlocks
+            })
+            .map(|s| {
+                (
+                    s.cube.heads.get(),
+                    s.cube.planes_along_values.get(),
+                    s.cube.pipelining,
+                )
+            })
+            .collect();
+        assert_eq!(
+            one_by_eight,
+            vec![
+                (1, 1, Pipelining::SINGLE),
+                (1, 1, Pipelining::DOUBLE),
+                (1, 2, Pipelining::SINGLE),
+                (1, 2, Pipelining::DOUBLE),
+                (1, 4, Pipelining::SINGLE),
+                (1, 4, Pipelining::DOUBLE),
+                (4, 1, Pipelining::SINGLE),
+                (4, 1, Pipelining::DOUBLE),
+                (4, 2, Pipelining::SINGLE),
+                (4, 2, Pipelining::DOUBLE),
+            ]
+        );
+    }
+
+    /// On manual-MMA hardware, `last_arrival_listed` lists the lead followed by all ten `(1, 8)`
+    /// and ten `(1, 4)` register-held-query swizzled settings without duplicates, and deduplicates
+    /// when `lead` matches one of those entries.
+    #[test]
+    fn last_arrival_listed_includes_one_by_eight_and_one_by_four_decode_settings_on_manual_mma() {
+        let hw = manual_mma_hardware();
+        let listed = HypercubeStagedAttentionMicrokernelSettings::DEFAULT.last_arrival_listed(&hw);
+        assert_eq!(listed.len(), 21);
+        assert_eq!(
+            listed[0],
+            HypercubeStagedAttentionMicrokernelSettings::DEFAULT
+        );
+        for (index, settings) in listed.iter().enumerate() {
+            assert!(
+                !listed[..index].contains(settings),
+                "{settings} is listed twice"
+            );
+        }
+        let decode_entries: Vec<(usize, usize, usize, Pipelining)> = listed[1..]
+            .iter()
+            .map(|s| {
+                assert!(s.cube.is_decode_held_query());
+                (
+                    s.cube.plane.seq_kv.get(),
+                    s.cube.heads.get(),
+                    s.cube.planes_along_values.get(),
+                    s.cube.pipelining,
+                )
+            })
+            .collect();
+        assert_eq!(
+            decode_entries,
+            vec![
+                (8, 1, 1, Pipelining::SINGLE),
+                (8, 1, 1, Pipelining::DOUBLE),
+                (8, 1, 2, Pipelining::SINGLE),
+                (8, 1, 2, Pipelining::DOUBLE),
+                (8, 1, 4, Pipelining::SINGLE),
+                (8, 1, 4, Pipelining::DOUBLE),
+                (8, 4, 1, Pipelining::SINGLE),
+                (8, 4, 1, Pipelining::DOUBLE),
+                (8, 4, 2, Pipelining::SINGLE),
+                (8, 4, 2, Pipelining::DOUBLE),
+                (4, 4, 1, Pipelining::SINGLE),
+                (4, 4, 1, Pipelining::DOUBLE),
+                (4, 4, 2, Pipelining::SINGLE),
+                (4, 4, 2, Pipelining::DOUBLE),
+                (4, 8, 1, Pipelining::SINGLE),
+                (4, 8, 1, Pipelining::DOUBLE),
+                (4, 1, 1, Pipelining::DOUBLE),
+                (4, 1, 2, Pipelining::DOUBLE),
+                (4, 1, 4, Pipelining::SINGLE),
+                (4, 1, 4, Pipelining::DOUBLE),
+            ]
+        );
+
+        let deduped = listed[11].last_arrival_listed(&hw);
+        assert_eq!(deduped.len(), 20);
+        assert_eq!(deduped[0], listed[11]);
+    }
+
+    /// On CMMA-only hardware, `last_arrival_listed` filters out swizzled register-held-query
+    /// decode entries and retains only the lead.
+    #[test]
+    fn last_arrival_listed_retains_only_lead_on_cmma_only_hardware() {
+        let hw = cmma_only_hardware();
+        let listed = HypercubeStagedAttentionMicrokernelSettings::DEFAULT.last_arrival_listed(&hw);
+        assert_eq!(
+            listed,
+            vec![HypercubeStagedAttentionMicrokernelSettings::DEFAULT]
+        );
     }
 }

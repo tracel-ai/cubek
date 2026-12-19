@@ -296,7 +296,7 @@ pub fn outer_scales(
     let (binding, projection) = match along {
         None => (
             scales.bound_as(Metadata::new(ONE_SCALE, ONE_SCALE)),
-            over_whole_matrix(words_dimensions, tiled_along),
+            over_whole_matrix(&spanned(tensor, words_dimensions), tiled_along),
         ),
         Some(_) => outer_scales_of_rows(tensor, scales),
     };
@@ -306,6 +306,20 @@ pub fn outer_scales(
         .build()
         .or_broken(ADMITTED_PLAN_RUNS)?;
     Ok(Some(outer.arg()))
+}
+
+/// `words_dimensions` less rows no scale groups: one scale over them all does not span them, so a
+/// table of row runs has nothing of it to move.
+fn spanned(tensor: &StoredTensor, words_dimensions: &[Dimension]) -> Vec<Dimension> {
+    let rows = tensor
+        .row_grouping()
+        .is_none()
+        .then(|| blocked(view::rows_dimension(tensor)).1);
+    words_dimensions
+        .iter()
+        .copied()
+        .filter(|&dimension| Some(dimension) != rows)
+        .collect()
 }
 
 fn outer_scales_of_rows(
@@ -577,11 +591,27 @@ mod tests {
             product: tensors.problem(),
             spec: MatmulRegionSpec::default(),
         };
-        let (blueprint, grid) = CubeStagedRegionMatmulRoutine::prepare_first_served(&hw, &problem)
+        let (blueprint, _) = CubeStagedRegionMatmulRoutine::prepare_first_served(&hw, &problem)
             .expect("RDNA4 prepares paired region");
-        let (launcher, _) = tensors
-            .bind_region(&blueprint, &grid)
-            .expect("region binds");
+        let blocks = crate::kernels::dense::MatmulView::new(
+            &problem.product,
+            cubek_microkernel::matmul::MatmulRowsKind::Tiled,
+        )
+        .expect("paired region problem holds tiled rows")
+        .blocks()
+        .expect("packed region puts the product in a block-split space");
+        let launcher = Launcher::new(
+            &client,
+            blueprint
+                .partitioning
+                .kernel_compiling(&blocks.scaled_dimensions()),
+            blueprint.partitioning.as_tile().space(),
+            cubecl::tile::launch::Grid::Stated {
+                cube_count: cubecl::prelude::CubeCount::Static(1, 1, 1),
+                cube_dim: cubecl::prelude::CubeDim::new_1d(1),
+            },
+        )
+        .expect("1-unit region launcher builds on any test device");
         assert!(launcher.space().contains(S));
         let tiled_operand = tiled_rhs.operand();
         assert!(
@@ -614,5 +644,82 @@ mod tests {
         .err()
         .expect("by-role bind rejects scales not stored in tiles");
         assert!(matches!(err, Decline::Broken { .. }), "{err:?}");
+    }
+
+    /// Binding tile-ordered NVFP4 row-by-row weights at `width = 32` (`words_per_load = 4`)
+    /// produces a valid 4-word `TileTensorLaunch` spanning two contiguous scale blocks along `K`.
+    #[test]
+    fn bind_tiled_words_handles_four_word_nvfp4_load() {
+        use super::super::base::StoredTiles;
+        use cubecl::ir::{AddressType, FloatKind, settings};
+        use cubecl::prelude::{KernelLauncher, KernelSettings, LaunchArg};
+        use cubecl::tile::launch::Grid as TileGrid;
+        use cubecl::tile::{Levels, Partitioning, Space, TileTensor};
+        use cubek_std::layout::tile_order::TileWords;
+        use cubek_std::matmul_dimensions::{KB, KI, NI};
+
+        let client = client();
+        let scheme = nvfp4_scheme();
+        let (n, k) = (64, 256);
+        let order = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile");
+        let rhs = StoredTensor::new(
+            PlainTensor::zeros(&client, &[n, k / 8], [k / 8, 1], WORD),
+            PlainTensor::zeros(
+                &client,
+                &[n, k / 16],
+                [k / 16, 1],
+                ElemType::UInt(UIntKind::U8),
+            ),
+            Some(PlainTensor::zeros(
+                &client,
+                &[1, 1],
+                [1, 1],
+                ElemType::Float(FloatKind::F32),
+            )),
+            scheme,
+            K,
+            Some(StoredTiles {
+                order,
+                across: N,
+                words: 4,
+            }),
+            [(K, k), (N, n)],
+        );
+        let wide_operand = rhs
+            .operand()
+            .by_load(N, 4)
+            .expect("NVFP4 row-by-row supports 4-word loads");
+        assert_eq!(wide_operand.read(K), 32);
+        assert_eq!(wide_operand.read_values(), 32);
+
+        let space = Space::new(&[(NI, n), (KB, k / 16), (KI, 16)]);
+        let levels = Levels::leaf(&[(NI, 1), (KB, 2), (KI, 16)])
+            .cubes(&[NI])
+            .build();
+        let partitioning = Partitioning::new(space.clone(), levels);
+        let launcher = Launcher::new(&client, partitioning, &space, TileGrid::FromLevels)
+            .expect("launcher builds for tiled space");
+        let bound = bind(
+            &rhs,
+            &launcher,
+            wide_operand,
+            32,
+            BlockScales::Fields,
+            OuterScale::Factored,
+        )
+        .expect("32-value (4-word) NVFP4 tile-order binding should succeed");
+
+        let mut kernel_launcher = KernelLauncher::new(KernelSettings::new(
+            settings::Dim3::new_single(),
+            settings::ExecutionMode::Checked,
+            AddressType::U32,
+        ));
+        let compiled = TileTensor::register(bound, &mut kernel_launcher);
+        let rendered = format!("{compiled:?}");
+        assert!(
+            rendered.contains("width: 4"),
+            "expected 4-word (128-bit) vector width, got: {rendered}"
+        );
     }
 }

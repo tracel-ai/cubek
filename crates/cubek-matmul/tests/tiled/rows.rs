@@ -1,0 +1,61 @@
+//! Integration tests for `EncodedRows` and `TiledRows`: admission of packed, scaled, and tiled
+//! row outputs and placement conversion.
+
+use cubecl::ir::{ElemType, FloatKind};
+use cubek_matmul::{
+    EncodedRows, Placement, PlainTensor, TiledRows,
+    tiled::storage::{StorageLevels, empty},
+};
+use cubek_microkernel::{matmul::MatmulOperand, row_store::RowStore};
+use cubek_std::matmul_dimensions::{K, M};
+
+use crate::tiled::packed::{
+    PackedFormat, PackedSlabs, PackedSlabsSpec,
+    fp8::{Fp8Layout, Fp8Rows},
+};
+
+const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+#[test]
+fn encoded_rows_accepts_packed_nvfp4_lhs() {
+    let client = cubecl::test_device().client();
+    let (rows, width) = (17, 128);
+
+    let nvfp4 = PackedSlabs::new(
+        &client,
+        PackedSlabsSpec {
+            format: PackedFormat::Nvfp4,
+            operand: MatmulOperand::Lhs,
+            slabs: 1,
+            rows,
+            k: width,
+            seed: 3,
+        },
+    )
+    .matrix();
+    let encoded_nvfp4 = EncodedRows::new(nvfp4, rows, width).expect("NVFP4 [M, K] is accepted");
+    assert!(matches!(encoded_nvfp4.store(), RowStore::Packed { .. }));
+}
+
+#[test]
+fn encoded_rows_accepts_scaled_fp8_lhs() {
+    let client = cubecl::test_device().client();
+    let (rows, width) = (17, 128);
+
+    let fp8 = Fp8Rows::of([rows, width]).stored(&client, Fp8Layout::Rows);
+    let encoded_fp8 = EncodedRows::new(fp8, rows, width).expect("FP8 per-row [M, K] is accepted");
+    assert_eq!(encoded_fp8.store(), RowStore::Scaled);
+}
+
+#[test]
+fn tiled_rows_accepts_tiled_float_matrix_and_reports_placement() {
+    let client = cubecl::test_device().client();
+    let (rows, width) = (32, 64);
+    let storage = StorageLevels::new(&[(K, 16), (M, 8)]).grid(&[K, M]);
+    let handle =
+        empty(&client, &[rows, width], &[M, K], F32, None, storage).expect("empty tiled matrix");
+    let tiled = PlainTensor::from_handle(handle);
+
+    let tiled_rows = TiledRows::new(tiled, rows, width, F32).expect("tiled float accepted");
+    let _placement = Placement::from(&tiled_rows);
+}

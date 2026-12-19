@@ -12,9 +12,9 @@
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, MatmulRoutineProblem, MatmulWorkspaceCapacity,
-    PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine,
-    UnitWholeKMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine,
+    MatmulRoutineProblem, MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine,
+    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
 use crate::tiled::storage::{StoredValues, stored_tile, tile_order_on};
 use cubecl::features::MmaConfig;
@@ -417,6 +417,19 @@ pub fn every_routine(
                     packed(
                         any_packed,
                         HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hw),
+                    ),
+                ],
+            ),
+        ),
+        (
+            "hypercube-shuffle-last-arrival",
+            settings_of::<HypercubeShuffleLastArrivalMatmulRoutine>(
+                hw,
+                [
+                    HypercubeShuffleLastArrivalMatmulRoutine::settings(hw),
+                    packed(
+                        any_packed,
+                        HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(hw),
                     ),
                 ],
             ),

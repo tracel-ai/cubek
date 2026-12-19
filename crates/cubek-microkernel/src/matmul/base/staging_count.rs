@@ -39,6 +39,8 @@ pub struct MatmulStagingCount {
     /// What the units compute on what they read before contracting it, as the staging states it
     /// ([`CubeStaging::fill`]): a copy unless the cube's operands say otherwise.
     pub fill: MoveFill,
+    /// Distinct bytes of each backing operand across the launch, when known.
+    pub operand_bytes: MatmulOperands<Option<u64>>,
 }
 
 impl MatmulStagingCount {
@@ -83,6 +85,7 @@ impl MatmulStagingCount {
             drain_atomics: 0,
             engine: CopyEngine::Units,
             fill: MoveFill::AsStored,
+            operand_bytes: MatmulOperands::all(None),
         }
     }
 
@@ -98,6 +101,7 @@ impl MatmulStagingCount {
             GlobalStream {
                 bytes: self.readers.get(operand) * boxes.get(operand) * size as u64,
                 run_bytes: self.runs.get(operand) * size,
+                operand_bytes: self.operand_bytes.get(operand),
             }
         };
         let reads = vec![stream(MatmulOperand::Lhs), stream(MatmulOperand::Rhs)];

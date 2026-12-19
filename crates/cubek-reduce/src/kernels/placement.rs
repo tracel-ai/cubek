@@ -366,22 +366,22 @@ impl ReducePlanner {
         let out_cells = cube_rows * problem.operation.written_per_row();
         let input_bytes = (input_elems * problem.elements.input.size()) as u64;
         let out_run = run_elements.min(out_cells).max(1);
-        let mut writes = vec![GlobalStream {
-            bytes: (out_cells * problem.elements.out.size()) as u64,
-            run_bytes: out_run * problem.elements.out.size(),
-        }];
+        let mut writes = vec![GlobalStream::new(
+            (out_cells * problem.elements.out.size()) as u64,
+            out_run * problem.elements.out.size(),
+        )];
         if let Some(indices) = problem.indices {
-            writes.push(GlobalStream {
-                bytes: (out_cells * indices.element.size()) as u64,
-                run_bytes: out_run * indices.element.size(),
-            });
+            writes.push(GlobalStream::new(
+                (out_cells * indices.element.size()) as u64,
+                out_run * indices.element.size(),
+            ));
         }
         CubeStaging::from(ReduceStagingShape {
             operation_count: input_elems as f64,
-            reads: vec![GlobalStream {
-                bytes: input_bytes,
-                run_bytes: run_elements.max(1) * problem.elements.input.size(),
-            }],
+            reads: vec![GlobalStream::new(
+                input_bytes,
+                run_elements.max(1) * problem.elements.input.size(),
+            )],
             writes,
             shared_read_bytes: shared_bytes,
             shared_write_bytes: shared_bytes,

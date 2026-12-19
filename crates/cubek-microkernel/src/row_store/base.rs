@@ -1,7 +1,9 @@
 use core::num::NonZeroUsize;
 use cubecl::features::Plane;
-use cubecl::ir::ElemType;
-use cubecl::quant::scheme::{BlockExtent, BlockSize, QuantScheme};
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
+use cubecl::quant::scheme::{
+    BlockExtent, BlockScale, BlockSize, QuantScheme, QuantStore, QuantValue, ScaleDtype,
+};
 use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{Decline, MaskedExtent, VectorRequirement};
 use cubecl::tile::{Dimension, Partitioning, Space};
@@ -377,6 +379,53 @@ impl RowStore {
             }
         }
     }
+
+    /// The storage element and quantization scheme representing this store when binding an output
+    /// operand, or `None` for [`RowStore::Plain`].
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns `Ok(None)` for `Plain`, `Ok(Some((E4M3, fp8_per_row)))` for `Scaled`, and a
+    ///   packed `U32` per-block `E4M3` scheme for `Packed` stores whose block size fits in `u8`
+    ///   and whose `scales_per_word` is `1` (`F32`), `2` (`F16`), or `4` (`UE8M0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PACKED_STORE_UNSERVED`] when a packed store's block size exceeds `u8::MAX` or its
+    /// `scales_per_word` matches no supported scale dtype.
+    pub fn try_into_quant_scheme(self) -> Result<Option<(ElemType, QuantScheme)>, Decline> {
+        match self {
+            Self::Plain => Ok(None),
+            Self::Scaled => Ok(Some((
+                ElemType::Float(FloatKind::E4M3),
+                QuantScheme::fp8_per_row(),
+            ))),
+            Self::Packed {
+                block,
+                scales_per_word,
+            } => packed_store_scheme(block, scales_per_word).map(Some),
+        }
+    }
+}
+
+/// Converts a packed [`RowStore`]'s block size and scales-per-word count into its storage element
+/// and quantization scheme.
+fn packed_store_scheme(
+    block: NonZeroUsize,
+    scales_per_word: NonZeroUsize,
+) -> Result<(ElemType, QuantScheme), Decline> {
+    let block = u8::try_from(block.get()).map_err(|_| PACKED_STORE_UNSERVED)?;
+    let scale = match scales_per_word.get() {
+        4 => ScaleDtype::UE8M0,
+        2 => ScaleDtype::F16,
+        1 => ScaleDtype::F32,
+        _ => return Err(PACKED_STORE_UNSERVED),
+    };
+    Ok((
+        ElemType::UInt(UIntKind::U32),
+        QuantScheme::new(QuantValue::E4M3, QuantStore::PackedU32(0))
+            .with_levels([BlockScale::per_block([block], scale)]),
+    ))
 }
 
 /// The stage a cube's owners write their rows into before they reach the output: none, or one of

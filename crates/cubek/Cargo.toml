@@ -21,6 +21,7 @@ default = [
     "std",
     "stdlib",
     "cubek-std?/default",
+    "cubek-compose?/default",
     "cubek-quant?/default",
     "cubek-random?/default",
     "cubek-reduce?/default",
@@ -38,6 +39,7 @@ default = [
 
 std = [
     "cubek-std?/std",
+    "cubek-compose?/std",
     "cubek-quant?/std",
     "cubek-random?/std",
     "cubek-reduce?/std",
@@ -59,6 +61,7 @@ attention-backward = ["cubek-attention-backward"]
 interpolate = ["cubek-interpolate"]
 pool = ["cubek-pool"]
 convolution = ["cubek-convolution"]
+compose = ["cubek-compose", "stdlib"]
 matmul = ["cubek-matmul", "stdlib"]
 # The two matmul kernel architectures, each usable without the other. Both ride
 # `cubek-matmul`'s own default; these are for builds that want only one.
@@ -70,8 +73,8 @@ attention-tiled = ["cubek-attention?/tiled"]
 quantization = ["cubek-quant/kernels"]
 random = ["cubek-random"]
 reduce = ["cubek-reduce"]
-rms-norm = ["cubek-rms-norm"]
-swiglu = ["cubek-swiglu"]
+rms-norm = ["cubek-rms-norm", "compose"]
+swiglu = ["cubek-swiglu", "compose"]
 stdlib = ["cubek-std"]
 fft = ["cubek-fft"]
 
@@ -80,6 +83,7 @@ fft = ["cubek-fft"]
 cubecl = { workspace = true }
 cubek-attention = { workspace = true, optional = true }
 cubek-attention-backward = { workspace = true, optional = true }
+cubek-compose = { workspace = true, optional = true }
 cubek-convolution = { workspace = true, optional = true }
 cubek-fft = { workspace = true, optional = true }
 cubek-interpolate = { workspace = true, optional = true }

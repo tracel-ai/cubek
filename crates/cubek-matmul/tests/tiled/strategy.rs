@@ -51,3 +51,117 @@ fn cpu_gemm_matches_the_host() {
             .batched(shape![4], shape![1]),
     ]);
 }
+
+/// Caller-explicit `MatmulReading::RoundedTf32` on a non-power-of-two `f32` product: skips
+/// cleanly when the device lacks TF32 matrix instructions, fails on `Decline::Broken`, and matches
+/// the host within TF32 rounding error.
+#[test]
+fn rounded_tf32_reading_matches_host_or_skips() {
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_matmul::{
+        Matmul, MatmulError, MatmulKernel, MatmulReading, MatmulStrategy, PlainTensor, StoredTensor,
+    };
+    use cubek_test_utils::{
+        HostData, HostDataType, TestOutcome, ValidationResult, assert_equals_approx,
+    };
+
+    let client = cubecl::test_device().client();
+    let tf32 = ElemType::Float(FloatKind::TF32);
+    let features = &client.properties().features.matmul;
+    let has_tf32 = features
+        .cmma
+        .iter()
+        .chain(&features.mma)
+        .any(|cfg| cfg.a_type == tf32 && cfg.b_type == tf32 && cfg.cd_type == F32);
+    if !has_tf32 {
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "device does not advertise TF32 matrix instructions".into(),
+        ))
+        .enforce();
+        return;
+    }
+
+    let product = Product::of(F32).m(37).n(41).k(53);
+    let (lhs, rhs, out) = product.tensors(&client);
+    let result = Matmul::new(MatmulStrategy::Specific(MatmulKernel::CubeStaged))
+        .with_reading(MatmulReading::RoundedTf32)
+        .execute(
+            &client,
+            StoredTensor::plain(PlainTensor::from_handle(lhs)),
+            StoredTensor::plain(PlainTensor::from_handle(rhs)),
+            PlainTensor::from_handle(out.clone()),
+        );
+    match result {
+        Ok(()) => {
+            let actual = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+            assert_equals_approx(&actual, &product.reference(), 1e-1)
+                .as_test_outcome()
+                .enforce();
+        }
+        Err(MatmulError::Declined(decline)) if decline.is_broken() => {
+            panic!("RoundedTf32 broken on {product:?}: {decline}");
+        }
+        Err(err) => {
+            TestOutcome::Validated(ValidationResult::Skipped(format!(
+                "RoundedTf32 declined on {product:?}: {err}"
+            )))
+            .enforce();
+        }
+    }
+}
+
+/// `MatmulKernel::BlockScaledTensorCores` dispatch on two packed NVFP4 inputs: skips cleanly on
+/// devices without block-scaled MMA, fails on `Decline::Broken`, and matches the host on hardware
+/// that serves it.
+#[test]
+fn block_scaled_tensor_cores_matches_host_or_skips() {
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_matmul::{Matmul, MatmulError, MatmulKernel, MatmulStrategy, PlainTensor};
+    use cubek_test_utils::{
+        HostData, HostDataType, TestOutcome, ValidationResult, assert_equals_approx,
+    };
+
+    use crate::tiled::RoutineProduct;
+    use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+
+    let client = cubecl::test_device().client();
+    let bf16 = ElemType::Float(FloatKind::BF16);
+    let (m, n, k) = (33, 96, 512);
+    let product = PackedProduct::of(
+        Stored::Packed {
+            format: PackedFormat::Nvfp4,
+            seed: 1,
+        },
+        Stored::Packed {
+            format: PackedFormat::Nvfp4,
+            seed: 2,
+        },
+    )
+    .m(m)
+    .n(n)
+    .k(k);
+    let (lhs, rhs) = product.operands(&client);
+    let (out_handle, out) = PlainTensor::empty_contiguous(&client, shape![m, n], bf16);
+
+    let result = Matmul::new(MatmulStrategy::Specific(
+        MatmulKernel::BlockScaledTensorCores,
+    ))
+    .execute(&client, lhs, rhs, out);
+    match result {
+        Ok(()) => {
+            let actual = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
+            assert_equals_approx(&actual, &product.reference(), product.tolerance())
+                .as_test_outcome()
+                .enforce();
+        }
+        Err(MatmulError::Declined(decline)) if decline.is_broken() => {
+            panic!("BlockScaledTensorCores broken for {product:?}: {decline}");
+        }
+        Err(err) => {
+            TestOutcome::Validated(ValidationResult::Skipped(format!(
+                "BlockScaledTensorCores declined for {product:?}: {err}"
+            )))
+            .enforce();
+        }
+    }
+}

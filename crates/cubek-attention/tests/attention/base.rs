@@ -621,7 +621,7 @@ pub(crate) const PROMPTS: [AttentionCase; 4] = [
 pub(crate) const DECODES: [AttentionCase; 2] = [DECODE, DECODE_MASKED];
 
 impl AttentionCase {
-    fn scale(&self) -> f64 {
+    pub(crate) fn scale(&self) -> f64 {
         1. / (self.head_dim as f64).sqrt()
     }
 
@@ -674,7 +674,7 @@ impl AttentionCase {
     /// Whether query `i` of head `h` in sequence `b` sees key `j`: the queries sit among the keys
     /// as the visibility places them, the last positions or the first, and the mask hides what it
     /// hides.
-    fn sees(&self, b: usize, h: usize, i: usize, j: usize) -> bool {
+    pub(crate) fn sees(&self, b: usize, h: usize, i: usize, j: usize) -> bool {
         let (queries, keys) = (self.seq_q, self.attended(b));
         let queries_end = self.queries(b).end_position();
         let mut seen = j < keys;

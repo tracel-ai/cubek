@@ -50,6 +50,7 @@ impl cubek_test_utils::Category for GemmCategory {
         let dtype = match problem.precision {
             Precision::F32 => f32::elem_type_native(),
             Precision::F16 => half::f16::elem_type_native(),
+            Precision::Bf16 => half::bf16::elem_type_native(),
         };
 
         let cost = MatmulCost {

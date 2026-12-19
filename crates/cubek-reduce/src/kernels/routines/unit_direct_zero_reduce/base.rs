@@ -106,10 +106,10 @@ impl Routine for UnitDirectZeroReduceRoutine {
         estimate.staging = Some(CubeStaging::from(ReduceStagingShape {
             operation_count: 0.0,
             reads: Vec::new(),
-            writes: vec![GlobalStream {
-                bytes: (out_cells * elem_size) as u64,
-                run_bytes: blueprint.lane_count.max(1) * elem_size,
-            }],
+            writes: vec![GlobalStream::new(
+                (out_cells * elem_size) as u64,
+                blueprint.lane_count.max(1) * elem_size,
+            )],
             shared_read_bytes: 0,
             shared_write_bytes: 0,
             drain_atomic_count: 0,

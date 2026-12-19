@@ -3,6 +3,7 @@
 
 mod basic;
 mod bias;
+mod quantized;
 
 #[cfg(feature = "benchmarks")]
 mod bench_catalog;

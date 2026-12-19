@@ -58,6 +58,10 @@ fn build_matmul_problem(p: &GemmProblem) -> MatmulProblem {
             <half::f16 as cubecl::frontend::Scalar>::elem_type_native(),
         )
         .as_global_elems(),
+        Precision::Bf16 => MatmulElems::from_single_dtype(
+            <half::bf16 as cubecl::frontend::Scalar>::elem_type_native(),
+        )
+        .as_global_elems(),
     };
     MatmulProblem::from_parameters(
         p.m,

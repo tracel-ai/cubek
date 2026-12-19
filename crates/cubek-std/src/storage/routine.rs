@@ -270,8 +270,8 @@ impl Routine for CubeRelayoutRoutine {
         let run_bytes = blueprint.vector_size.max(1) * problem.dtype.size();
         estimate.staging = Some(CubeStaging {
             operations: 0.0,
-            reads: vec![GlobalStream { bytes, run_bytes }],
-            writes: vec![GlobalStream { bytes, run_bytes }],
+            reads: vec![GlobalStream::new(bytes, run_bytes)],
+            writes: vec![GlobalStream::new(bytes, run_bytes)],
             stages: 1,
             slot_count: 1,
             drain_atomics: 0,

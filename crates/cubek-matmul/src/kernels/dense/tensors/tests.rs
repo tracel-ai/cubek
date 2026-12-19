@@ -93,7 +93,7 @@ fn declined_indexed(
     let table = table(zeros(&[2], entries));
     MatmulTensors::indexed(
         &client(),
-        zeros(lhs, F32),
+        StoredTensor::plain(zeros(lhs, F32)),
         StoredTensor::plain(zeros(rhs, F32)),
         table,
         zeros(&[2, 1, 16], F32),
@@ -121,7 +121,7 @@ fn a_stack_storing_its_slab_dim_in_two_dims_declines() {
     );
     let declined = MatmulTensors::indexed(
         &client(),
-        zeros(&[2, 1, 8], F32),
+        StoredTensor::plain(zeros(&[2, 1, 8], F32)),
         StoredTensor::plain(stack),
         four_slabs(zeros(&[2], U32)),
         zeros(&[2, 1, 16], F32),
@@ -206,7 +206,7 @@ fn declined_gathered(source_rows: PlainTensor, lhs: PlainTensor) -> Option<Decli
     };
     MatmulTensors::indexed(
         &client(),
-        lhs,
+        StoredTensor::plain(lhs),
         StoredTensor::plain(zeros(&[4, 8, 16], F32)),
         table,
         zeros(&[8, 16], F32),
@@ -231,6 +231,51 @@ fn gathered_rows_of_an_lhs_laid_along_m_decline() {
     assert_eq!(
         declined,
         Some(crate::kernels::MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS)
+    );
+}
+
+#[test]
+fn grouped_rows_over_a_packed_lhs_stored_in_tiles_decline() {
+    let scheme = nvfp4_scheme();
+    let (rows, k) = (8, 128);
+    let words = cubek_std::Hardware::from_client(&client()).load_values(U32);
+    let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+        .expect("NVFP4 lays a 128 x 8 tile")
+        .for_matrix(k, rows);
+    let lhs = StoredTensor::new(
+        zeros(&[rows, k / scheme.num_quants()], U32),
+        zeros(&[rows, k / 16 / 4], U32),
+        Some(zeros(&[1, 1], U32)),
+        scheme,
+        K,
+        Some(StoredTiles {
+            order,
+            across: M,
+            words,
+        }),
+        [(M, rows), (K, k)],
+    );
+    let table = MatmulIndexTable::Slab {
+        slabs: 4,
+        entries: zeros(&[2], U32),
+        groups: Some(RowGroups {
+            ends: zeros(&[2], U32),
+            max_rows: core::num::NonZeroUsize::new(4).expect("groups hold rows"),
+            source_rows: None,
+        }),
+    };
+    let declined = MatmulTensors::indexed(
+        &client(),
+        lhs,
+        packed_stack_of_two(),
+        table,
+        zeros(&[rows, 16], F32),
+        MatmulRowsKind::Whole,
+    )
+    .err();
+    assert_eq!(
+        declined,
+        Some(crate::kernels::MATMUL_GROUPED_ROWS_OVER_TILED_LHS)
     );
 }
 
@@ -387,7 +432,7 @@ fn a_packed_stack_of_other_slabs_than_its_table_declines() {
     let table = four_slabs(zeros(&[2], U32));
     let declined = MatmulTensors::indexed(
         &client(),
-        zeros(&[2, 1, 64], F32),
+        StoredTensor::plain(zeros(&[2, 1, 64], F32)),
         packed_stack_of_two(),
         table,
         zeros(&[2, 1, 8], F32),

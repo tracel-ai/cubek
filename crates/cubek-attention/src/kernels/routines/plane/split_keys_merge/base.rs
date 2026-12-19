@@ -7,6 +7,7 @@ use crate::kernels::{
 use core::fmt::{self, Display};
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, Vectorization};
+use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning, Space};
 use cubecl::tune::Work;
@@ -34,8 +35,12 @@ pub struct PlaneSplitKeysMergeAttentionProblem {
     pub value_dim_count: usize,
     /// The sum's element, the slots' and the logsumexp's, then the output's.
     pub elements: [ElemType; 2],
-    /// The width of the lines the partial routine wrote the slots' outputs at.
+    /// The preferred vector width (in scalars) at which the merge reads `slot_out`.
     pub slot_width_scalars: usize,
+    /// Element-stride alignment of the destination `out` buffer.
+    pub out_alignment: ElemAlignment,
+    /// Byte offset where the destination `out` buffer view starts past its allocation's start.
+    pub out_start_bytes: u64,
 }
 
 impl PlaneSplitKeysMergeAttentionProblem {
@@ -55,6 +60,8 @@ impl PlaneSplitKeysMergeAttentionProblem {
             value_dim_count: problem.value_dim_count,
             elements: problem.work_item().written_elements(),
             slot_width_scalars,
+            out_alignment: problem.elem_alignments.out,
+            out_start_bytes: problem.start_bytes.out,
         }
     }
 
@@ -109,11 +116,14 @@ impl Display for PlaneSplitKeysMergeAttentionRoutineSettings {
     }
 }
 
-/// What the merge compiles: a cube for every query, and how the slots lie.
+/// What the merge compiles: a cube for every query, how the slots lie, and the resolved vector
+/// widths for reading `slot_out` and writing `out`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaneSplitKeysMergeAttentionBlueprint {
     pub partitioning: Partitioning,
     pub merge: MergeMicrokernel,
+    pub slot_width_scalars: usize,
+    pub out_width_scalars: usize,
 }
 
 /// The split-keys merge: a cube of one plane for every query, of every head of the group, key head
@@ -184,10 +194,22 @@ impl Routine for PlaneSplitKeysMergeAttentionRoutine {
             shared_memory: 0,
         };
         let grid = Grid::new(hw, &partitioning, resources)?;
+        let slot_ceiling = problem
+            .slot_width_scalars
+            .min(hw.vector_ceiling(problem.elements[0]));
+        let slot_width_scalars =
+            widest_power_of_two_dividing(slot_ceiling, problem.value_dim_count);
+        let out_start =
+            ElemAlignment::at_start(problem.out_start_bytes, problem.elements[1].size());
+        let out_ceiling = slot_width_scalars.min(hw.vector_ceiling(problem.elements[1]));
+        let out_width_scalars =
+            widest_power_of_two_admitted(out_ceiling, problem.out_alignment, out_start);
         Ok((
             PlaneSplitKeysMergeAttentionBlueprint {
                 partitioning,
                 merge,
+                slot_width_scalars,
+                out_width_scalars,
             },
             grid,
         ))
@@ -210,14 +232,11 @@ impl Routine for PlaneSplitKeysMergeAttentionRoutine {
             shared_reads: 0,
             shared_writes: 0,
             operations: problem.one_query_work().compute_ops as f64,
-            reads: vec![GlobalStream {
-                bytes: read_bytes,
-                run_bytes: (value * sum.size() as u64) as usize,
-            }],
-            writes: vec![GlobalStream {
-                bytes: write_bytes,
-                run_bytes: write_bytes as usize,
-            }],
+            reads: vec![GlobalStream::new(
+                read_bytes,
+                (value * sum.size() as u64) as usize,
+            )],
+            writes: vec![GlobalStream::new(write_bytes, write_bytes as usize)],
             stages: splits.max(1),
             slot_count: 1,
             pipelining: Pipelining::SINGLE,
@@ -264,7 +283,11 @@ impl PlaneSplitKeysMergeAttentionRoutine {
             logsumexp,
             slots: [slot_out, slot_max, slot_sum],
         } = binder.merge_args(slots);
-        let (slot_width, elements) = (problem.slot_width_scalars, problem.elements);
+        let (slot_width, out_width, elements) = (
+            blueprint.slot_width_scalars,
+            blueprint.out_width_scalars,
+            problem.elements,
+        );
         // SAFETY: a plane for every query, of its cube's region, reads that query's slots, all
         // written by the launch before, and writes that query of the output at its own strides.
         Ok(move || unsafe {
@@ -273,6 +296,7 @@ impl PlaneSplitKeysMergeAttentionRoutine {
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 slot_width,
+                out_width,
                 out,
                 logsumexp.into(),
                 slot_out,
@@ -284,6 +308,36 @@ impl PlaneSplitKeysMergeAttentionRoutine {
             );
         })
     }
+}
+
+/// Largest power of two not exceeding `n` (clamped at `1`).
+fn highest_power_of_two_at_most(n: usize) -> usize {
+    match n {
+        0 | 1 => 1,
+        n => 1usize << n.ilog2(),
+    }
+}
+
+/// Largest power of two `<= ceiling` dividing `extent`.
+fn widest_power_of_two_dividing(ceiling: usize, extent: usize) -> usize {
+    let mut width = highest_power_of_two_at_most(ceiling);
+    while width > 1 && !extent.is_multiple_of(width) {
+        width /= 2;
+    }
+    width
+}
+
+/// Largest power of two `<= ceiling` admitted by both `alignment` and `start`.
+fn widest_power_of_two_admitted(
+    ceiling: usize,
+    alignment: ElemAlignment,
+    start: ElemAlignment,
+) -> usize {
+    let mut width = highest_power_of_two_at_most(ceiling);
+    while width > 1 && !(alignment.admits(width) && start.admits(width)) {
+        width /= 2;
+    }
+    width
 }
 
 #[cfg(test)]
@@ -307,6 +361,8 @@ mod tests {
             ElemType::Float(FloatKind::F16),
         ],
         slot_width_scalars: 4,
+        out_alignment: ElemAlignment::ONE,
+        out_start_bytes: 0,
     };
 
     /// A cube for every query, at `(q, g, b · kv)`, each of one plane.
@@ -359,5 +415,60 @@ mod tests {
 
             assert_eq!(declined.err(), Some(ATTENTION_EXTENT_EMPTY), "{problem:?}");
         }
+    }
+
+    /// Vectorization resolves `slot_width_scalars` and `out_width_scalars` against `dv`, output
+    /// stride alignment, start byte offset, and the device's vector ceiling.
+    #[test]
+    fn resolves_slot_and_output_vector_widths_from_alignment_and_device() {
+        let hw = devices::h100();
+        let settings = PlaneSplitKeysMergeAttentionRoutineSettings::DEFAULT;
+
+        let aligned = PlaneSplitKeysMergeAttentionProblem {
+            out_alignment: ElemAlignment::dense_rows(96),
+            ..PROBLEM
+        };
+        let (bp, _) = PlaneSplitKeysMergeAttentionRoutine::prepare(&hw, &aligned, &settings)
+            .expect("aligned dense output prepares");
+        assert_eq!((bp.slot_width_scalars, bp.out_width_scalars), (4, 4));
+
+        let half_aligned_start = PlaneSplitKeysMergeAttentionProblem {
+            out_start_bytes: 4,
+            ..aligned
+        };
+        let (bp, _) =
+            PlaneSplitKeysMergeAttentionRoutine::prepare(&hw, &half_aligned_start, &settings)
+                .expect("4-byte start prepares for f16");
+        assert_eq!((bp.slot_width_scalars, bp.out_width_scalars), (4, 2));
+
+        let unaligned_start = PlaneSplitKeysMergeAttentionProblem {
+            out_start_bytes: 2,
+            ..aligned
+        };
+        let (bp, _) =
+            PlaneSplitKeysMergeAttentionRoutine::prepare(&hw, &unaligned_start, &settings)
+                .expect("2-byte start prepares for f16");
+        assert_eq!((bp.slot_width_scalars, bp.out_width_scalars), (4, 1));
+
+        let (bp, _) = PlaneSplitKeysMergeAttentionRoutine::prepare(&hw, &PROBLEM, &settings)
+            .expect("non-contiguous output prepares with scalar fallback");
+        assert_eq!((bp.slot_width_scalars, bp.out_width_scalars), (4, 1));
+
+        let odd_dv = PlaneSplitKeysMergeAttentionProblem {
+            value_dim_count: 5,
+            out_alignment: ElemAlignment::dense_rows(5),
+            ..PROBLEM
+        };
+        let (bp, _) = PlaneSplitKeysMergeAttentionRoutine::prepare(&hw, &odd_dv, &settings)
+            .expect("odd dv falls back to scalar widths");
+        assert_eq!((bp.slot_width_scalars, bp.out_width_scalars), (1, 1));
+
+        let mut narrow_hw = hw.clone();
+        std::sync::Arc::make_mut(&mut narrow_hw.properties)
+            .hardware
+            .max_vector_size = 2;
+        let (bp, _) = PlaneSplitKeysMergeAttentionRoutine::prepare(&narrow_hw, &aligned, &settings)
+            .expect("narrow vector ceiling clamps widths");
+        assert_eq!((bp.slot_width_scalars, bp.out_width_scalars), (2, 2));
     }
 }

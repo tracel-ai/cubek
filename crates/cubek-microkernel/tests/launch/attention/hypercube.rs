@@ -312,7 +312,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,
-    out: &mut Tensor<E>,
+    out: &mut Tensor<Vector<E, Const<1>>>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
@@ -373,7 +373,7 @@ fn hypercube_attention_kernel<EA: Float, E: Float, N: Size>(
             cubes,
             merge.plane().val_dim(),
         );
-    merge.runtime().merge::<EA, E, N>(
+    merge.runtime().merge::<EA, E, N, Const<1>>(
         &slot_box,
         slot_out,
         slot_max,
@@ -397,6 +397,10 @@ pub enum HypercubeStagedTask {
     /// so its last run merges the slots: what cubes sharing a box run, in one cube, whose stores
     /// reach itself on any device.
     Shared,
+    /// [`HypercubeStagedAttentionMicrokernel::attention_last_arrival`]: [`CUBES`] cubes take the
+    /// box's steps in interleaved turns, single-cube boxes write directly to `out`, and multi-cube
+    /// boxes merge on the last arriving cube and reset their arrival counter to zero.
+    LastArrival,
 }
 
 /// One staged hypercube attention microkernel ready to launch on one box of queries, `steps` of
@@ -432,6 +436,9 @@ impl HypercubeStagedAttentionLaunch {
         lines: Lines,
         steps: usize,
     ) -> Result<Self, Decline> {
+        if task == HypercubeStagedTask::LastArrival {
+            HypercubeSplitKeysMergeMicrokernel::runs_on(hw)?;
+        }
         let item = elements.work_item(dims);
         let microkernel = HypercubeStagedAttentionMicrokernel::best(hw, &item, settings)?;
         let cube = microkernel.cube();
@@ -501,7 +508,7 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
         ]);
         let tiling = microkernel.cube().tiling();
         let levels = match self.task {
-            HypercubeStagedTask::Partial => tiling
+            HypercubeStagedTask::Partial | HypercubeStagedTask::LastArrival => tiling
                 .cubes(&[Q, G, S])
                 .across(S, CUBES.get())
                 .interleaved(S)
@@ -515,7 +522,9 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
         };
         let partitioning = Partitioning::new(space.clone(), levels);
         let cube_space = match self.task {
-            HypercubeStagedTask::Partial => HypercubeAttentionLaunch::cube_space(&partitioning),
+            HypercubeStagedTask::Partial | HypercubeStagedTask::LastArrival => {
+                HypercubeAttentionLaunch::cube_space(&partitioning)
+            }
             HypercubeStagedTask::Shared => partitioning.box_of(ComputeScope::Cube),
         };
         let widths = self.lines.widths(&microkernel, &cube_space);
@@ -611,7 +620,12 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
                 );
             }
             HypercubeStagedTask::Shared => {
-                let out = bound(out, item.elements.out, widths.out, &[B, KV, G, Q, DV]).build()?;
+                let plane_val_dim = item.val_dim / microkernel.cube().layout().planes_along_values;
+                let slot_width = [4usize, 2, 1]
+                    .into_iter()
+                    .find(|&w| w <= widths.out && plane_val_dim.is_multiple_of(w))
+                    .unwrap_or(1);
+                let out = bound(out, item.elements.out, slot_width, &[B, KV, G, Q, DV]).build()?;
                 // A value a query, written by whoever merges its row.
                 let logsumexp = logsumexp
                     .map(|logsumexp| bound(logsumexp, item.sum, 1, &[B, KV, G, Q]).build())
@@ -627,6 +641,50 @@ impl AttentionLaunch for HypercubeStagedAttentionLaunch {
                         client,
                         launcher.cube_count(),
                         launcher.cube_dim(),
+                        slot_width,
+                        query.arg(),
+                        key.arg(),
+                        value.arg(),
+                        out.arg(),
+                        logsumexp.map(|logsumexp| logsumexp.arg()).into(),
+                        distance_bias.map(|table| table.arg()).into(),
+                        slot_out.into_arg(),
+                        slot_max.into_arg(),
+                        slot_sum.into_arg(),
+                        arrivals.into_arg().into_buffer_arg(),
+                        lengths,
+                        queries as u32,
+                        keys as u32,
+                        scale,
+                        launcher.partitioning_arg(),
+                        microkernel,
+                        self.storage.clone(),
+                        visibility,
+                        served.kernel_elements(),
+                    );
+                }
+            }
+            HypercubeStagedTask::LastArrival => {
+                let plane_val_dim = item.val_dim / microkernel.cube().layout().planes_along_values;
+                let slot_width = [4usize, 2, 1]
+                    .into_iter()
+                    .find(|&w| w <= widths.out && plane_val_dim.is_multiple_of(w))
+                    .unwrap_or(1);
+                let out = bound(out, item.elements.out, slot_width, &[B, KV, G, Q, DV]).build()?;
+                let logsumexp = logsumexp
+                    .map(|logsumexp| bound(logsumexp, item.sum, 1, &[B, KV, G, Q]).build())
+                    .transpose()?;
+                let arrivals = TensorHandle::zeros(client, [1], u32::elem_type_native());
+                // SAFETY: every operand the cubes read is bound through the launcher at the
+                // problem's own extents, the keys and values read no further than the attended
+                // length; inactive cubes terminate, single-cube boxes write directly to `out`, and
+                // multi-cube boxes merge on the last arrival and reset the counter to zero.
+                unsafe {
+                    hypercube_staged_attention_last_arrival_kernel::launch_unchecked(
+                        client,
+                        launcher.cube_count(),
+                        launcher.cube_dim(),
+                        slot_width,
                         query.arg(),
                         key.arg(),
                         value.arg(),
@@ -713,7 +771,7 @@ fn hypercube_staged_attention_partial_kernel<EA: Float, ES: Float>(
         cubes,
     );
     // The query and the output span no key: their box is the first step's.
-    let _ = microkernel.runtime().attention_partial::<EA, ES>(
+    let _ = microkernel.runtime().attention_partial::<EA, ES, Const<1>>(
         &partitioning,
         &o.at(&first_step),
         &q.at(&first_step),
@@ -733,14 +791,14 @@ fn hypercube_staged_attention_partial_kernel<EA: Float, ES: Float>(
 /// The one cube of each box walking it in [`CUBES`] runs that follow each other, each run a holder
 /// of the box ([`HypercubeStagedAttentionMicrokernel::attention_shared`]), the last merging them.
 #[cube(launch_unchecked)]
-fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
+fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float, N: Size>(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
     value: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
     logsumexp: ComptimeOption<&mut TileTensor<'static>>,
     distance_bias: ComptimeOption<&TileTensor<'static>>,
-    slot_out: &mut Tensor<Vector<EA, Const<1>>>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
@@ -791,7 +849,7 @@ fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
             for holder in 0..holders {
                 // A run past the steps the box's rows see walks none of them.
                 let taken = seen.slice(holder * per, per);
-                microkernel.runtime().attention_shared::<EA, ES, ES>(
+                microkernel.runtime().attention_shared::<EA, ES, ES, N>(
                     &cube,
                     taken,
                     &o.at(&cube),
@@ -814,4 +872,89 @@ fn hypercube_staged_attention_shared_kernel<EA: Float, ES: Float>(
             }
         }
     }
+}
+
+/// Every cube walking its interleaved turns of the box's stages with plane fragments, writing
+/// directly when one cube is active and merging on the last arrival otherwise
+/// ([`HypercubeStagedAttentionMicrokernel::attention_last_arrival`]).
+#[cube(launch_unchecked)]
+fn hypercube_staged_attention_last_arrival_kernel<EA: Float, ES: Float, N: Size>(
+    query: &TileTensor<'_>,
+    key: &TileTensor<'_>,
+    value: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
+    logsumexp: ComptimeOption<&mut TileTensor<'static>>,
+    distance_bias: ComptimeOption<&TileTensor<'static>>,
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    arrivals: &[Atomic<u32>],
+    len: &Tensor<u32>,
+    queries: u32,
+    keys: u32,
+    scale: f32,
+    partitioning: Partitioning,
+    #[comptime] microkernel: HypercubeStagedAttentionMicrokernel,
+    #[comptime] storage: StageStorage,
+    #[comptime] visibility: AttentionVisibility,
+    #[define(EA, ES)] _elements: [ElemType; 2],
+) {
+    let distance_bias = distance_bias.map(|table| table.tile(&partitioning));
+    let run = partitioning.walk();
+    let first_step = run.region(0);
+    let visible = VisibleKeys::new(
+        len,
+        &ComptimeOption::new_None(),
+        &first_step,
+        queries,
+        keys,
+        &ComptimeOption::new_None(),
+        visibility,
+    )
+    .with_distance_bias(&distance_bias);
+    let cubes = comptime!(CUBES.get());
+    let turn = visible.interleaved_key_turn(
+        &first_step,
+        &run,
+        microkernel.cube().seq_q(),
+        microkernel.cube().seq_kv(),
+        cubes,
+    );
+    if turn.cube_slot >= turn.active_cube_count {
+        terminate!();
+    }
+    let q = query.tile(&partitioning);
+    let k = key
+        .tile(&partitioning)
+        .within(S, 0, visible.attended() as usize);
+    let v = value
+        .tile(&partitioning)
+        .within(S, 0, visible.attended() as usize);
+    let o = out.tile_mut(&partitioning);
+    let lse: ComptimeOption<Tile> = logsumexp.map(|logsumexp| logsumexp.tile_mut(&partitioning));
+    let bias = visible.step_bias::<EA>(
+        &partitioning,
+        &first_step,
+        microkernel.cube().seq_q(),
+        microkernel.cube().seq_kv(),
+    );
+    microkernel
+        .runtime()
+        .attention_last_arrival::<EA, ES, ES, N>(
+            &partitioning,
+            &o.at(&first_step),
+            &lse.map(|lse| lse.at(&first_step)),
+            &q.at(&first_step),
+            &k,
+            &v,
+            &bias,
+            turn,
+            EA::cast_from(scale),
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
+            cubes,
+            storage,
+        );
 }

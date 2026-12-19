@@ -793,6 +793,20 @@ impl MatmulRoutineProblem {
     pub fn batch_dimensions_of(dims: usize) -> Vec<Dimension> {
         (0..dims).map(batch_dimension).collect()
     }
+
+    /// Distinct bytes each operand holds across the launch, counting broadcast operands once and
+    /// packed operands as their words and block scales.
+    pub fn operand_bytes(&self) -> MatmulOperands<u64> {
+        let values = MatmulOperands {
+            lhs: self.stated_rows.saturating_mul(self.k),
+            rhs: self.k.saturating_mul(self.n),
+            out: self.stated_rows.saturating_mul(self.n),
+        };
+        values.map(|operand, values| {
+            let held = self.inputs.get(operand).bytes(values);
+            self.batches_held.get(operand).saturating_mul(held) as u64
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1022,15 +1036,7 @@ impl EstimatedProblem for MatmulRoutineProblem {
             .iter()
             .copied()
             .fold(1usize, usize::saturating_mul);
-        let values = MatmulOperands {
-            lhs: self.stated_rows.saturating_mul(self.k),
-            rhs: self.k.saturating_mul(self.n),
-            out: self.stated_rows.saturating_mul(self.n),
-        };
-        let bytes = values.map(|operand, values| {
-            let held = self.inputs.get(operand).bytes(values);
-            self.batches_held.get(operand).saturating_mul(held)
-        });
+        let bytes = self.operand_bytes();
         let compute_ops = 2usize
             .saturating_mul(batches)
             .saturating_mul(self.stated_rows)
@@ -1038,10 +1044,9 @@ impl EstimatedProblem for MatmulRoutineProblem {
             .saturating_mul(self.k);
         Work {
             compute_ops,
-            bytes: bytes
-                .lhs
-                .saturating_add(bytes.rhs)
-                .saturating_add(bytes.out),
+            bytes: (bytes.lhs as usize)
+                .saturating_add(bytes.rhs as usize)
+                .saturating_add(bytes.out as usize),
         }
     }
 }

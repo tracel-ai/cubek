@@ -1,3 +1,6 @@
+#[cfg(feature = "compose")]
+pub use cubek_compose as compose;
+
 #[cfg(feature = "quantization")]
 pub use cubek_quant as quantization;
 

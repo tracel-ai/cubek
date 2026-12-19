@@ -1,19 +1,25 @@
-use super::kernel::cube_swiglu_kernel;
 use crate::kernels::SwigluPartitioning;
 use crate::kernels::{
     SwigluBinding, SwigluBlueprint, SwigluRoutine, SwigluRoutineProblem, SwigluTensors,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::Levels;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
-use cubek_microkernel::row_store::OwnerMemory;
+use cubek_compose::settings::{CubeCompositionSettings, ScopeSettings};
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, MapMicrokernel, MicrokernelNode,
+    cube_composition_kernel,
+};
+use cubek_microkernel::swiglu::SwigluOperand;
 use cubek_microkernel::swiglu::cube::{CubeSwigluMicrokernel, CubeSwigluMicrokernelSettings};
-use cubek_microkernel::swiglu::{H, R, SwigluOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::routine::{Grid, Routine};
+use cubek_std::scope::Scope;
+
+const UNEXPECTED_MICROKERNEL: &str = "SwiGLU prepared an unexpected microkernel node";
 
 /// The gate with every run of a row taken by a group of units, a cube holding several groups side
 /// by side, each on a row of its own. Into a plain output it asks nothing of the hardware, so it
@@ -42,50 +48,6 @@ impl CubeSwigluRoutineSettings {
         microkernel: CubeSwigluMicrokernelSettings::DEFAULT,
         groups: NonZeroUsize::MIN,
     };
-
-    /// The microkernel's settings on `hw` for `problem`'s rows: the settings' own, its group
-    /// narrowed where groups of its width would leave a cube too few of them for the rows' cubes
-    /// to fit the grid's `x`, so the floor's grid fits any rows a grid of one-unit groups holds.
-    fn microkernel_for(
-        &self,
-        hw: &Hardware,
-        problem: &SwigluRoutineProblem,
-    ) -> CubeSwigluMicrokernelSettings {
-        let hardware = &hw.properties.hardware;
-        let units = (hardware.max_units_per_cube as usize / Self::groups_to_fit(hw, problem))
-            .max(1)
-            .min(self.microkernel.units.get());
-        CubeSwigluMicrokernelSettings {
-            units: NonZeroUsize::new(units).unwrap(),
-            ..self.microkernel
-        }
-    }
-
-    /// Groups a cube of `microkernel`'s groups holds on `hw` for `problem`: the target, at least
-    /// as many as keep the rows' cubes within the grid's `x`, and as many as the cube's units allow
-    /// and no more than `staged`, the owners its store's stage fits. A problem whose rows outgrow
-    /// a grid of full cubes is past any launch of this kind.
-    fn groups_of(
-        &self,
-        hw: &Hardware,
-        microkernel: &CubeSwigluMicrokernel,
-        problem: &SwigluRoutineProblem,
-        staged: usize,
-    ) -> usize {
-        let hardware = &hw.properties.hardware;
-        self.groups
-            .get()
-            .max(Self::groups_to_fit(hw, problem))
-            .min((hardware.max_units_per_cube as usize / microkernel.units()).max(1))
-            .min(staged)
-    }
-
-    /// The fewest groups a cube holds for `problem`'s rows to take no more cubes than `hw`'s grid
-    /// spawns along its `x`.
-    fn groups_to_fit(hw: &Hardware, problem: &SwigluRoutineProblem) -> usize {
-        let cubes = hw.properties.hardware.max_cube_count.0.max(1) as usize;
-        problem.rows.div_ceil(cubes)
-    }
 }
 
 impl core::fmt::Display for CubeSwigluRoutineSettings {
@@ -151,39 +113,31 @@ impl Routine for CubeSwigluRoutine {
         problem: &SwigluRoutineProblem,
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        let item = problem.work_item_at_width(problem.widest_width(hw));
-        let microkernel =
-            CubeSwigluMicrokernel::best(hw, &item, &settings.microkernel_for(hw, problem))?;
-        let store = problem.store;
-        store.runs_on(hw)?;
-        let staged = store.owners_staged(
-            hw,
-            OwnerMemory {
-                staged_elements: microkernel.run(),
-                element: problem.element,
-                scratch_bytes: 0,
-            },
-        );
-        let groups = settings.groups_of(hw, &microkernel, problem, staged);
-        let run_box = [
-            vec![(R, 1), (H, 2)],
-            store.width_dimensions(microkernel.run()),
-        ]
-        .concat();
-        let partitioning = SwigluPartitioning::new(
-            problem.space(),
-            Levels::leaf(&run_box).planes(&[(R, groups)]),
-            store,
-        );
-        let cube = CubeResources {
-            plane_width: microkernel.units() as u32,
-            shared_memory: store.stage_bytes(groups * microkernel.run(), problem.element),
+        let scope_settings = ScopeSettings::Cube(CubeCompositionSettings {
+            planes_per_cube_count: u32::try_from(settings.groups.get()).unwrap_or(u32::MAX),
+            units_per_group_count: Some(settings.microkernel.units),
+            lines_per_unit_count: Some(settings.microkernel.lines),
+            ..CubeCompositionSettings::DEFAULT
+        });
+        let prepared = problem.prepare_composed(hw, scope_settings)?;
+        let Some(MicrokernelNode::Map(MapMicrokernel::CubeSwiglu { microkernel, .. })) =
+            prepared.blueprint().node_at(0)
+        else {
+            return Err(Decline::Broken {
+                condition: UNEXPECTED_MICROKERNEL,
+                cause: None,
+            });
         };
-        let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
+        let microkernel = *microkernel;
+        let partitioning = SwigluPartitioning::from_prepared(
+            problem.space(),
+            &prepared.blueprint().partitioning,
+            problem.store,
+        );
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint = SwigluBlueprint::new(hw, problem, microkernel, partitioning, vectorization);
-        Ok((blueprint, grid))
+        Ok((blueprint, prepared.grid().clone()))
     }
 }
 
@@ -195,22 +149,34 @@ impl SwigluRoutine<CubeSwigluMicrokernel> for CubeSwigluRoutine {
         blueprint: CubeSwigluRoutineBlueprint,
         grid: Grid,
     ) {
+        let problem = tensors.problem();
+        let composed = CompositionBlueprint::single(
+            Scope::Cube,
+            blueprint.partitioning.to_kernel(),
+            MicrokernelNode::Map(MapMicrokernel::CubeSwiglu {
+                microkernel: blueprint.microkernel,
+                store: problem.store,
+            }),
+        );
+        let operands = KernelOperandsLaunch::one_input(binding.input.arg());
+        let accum = ElemType::Float(FloatKind::F32);
         // SAFETY: every operand is bound through the launcher, and the output through `O`, which
         // mask the reads and writes of a tile the problem's edge cuts short, and the kernel
         // indexes no buffer but through its tiles; its shared memory is a packed store's stage,
         // each group writing its own run, encoded only once the cube has synced.
         unsafe {
-            cube_swiglu_kernel::launch_unchecked::<O>(
+            cube_composition_kernel::launch_unchecked::<O, cubecl::tile::launch::StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.width,
-                binding.input.arg(),
+                operands,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 O::arg(binding.out),
+                cubecl::prelude::ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                blueprint.stage,
-                tensors.problem().element,
+                composed,
+                [accum, problem.element, problem.element, problem.element],
             );
         }
     }

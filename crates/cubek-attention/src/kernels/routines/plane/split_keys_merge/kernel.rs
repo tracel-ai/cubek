@@ -14,8 +14,8 @@ use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 /// - `slot_max`: every slot's running max `[b, kv, g, q, splits]`, read.
 /// - `slot_sum`: every slot's running sum, beside the max, read.
 #[cube(launch_unchecked)]
-pub fn plane_split_keys_merge_attention_kernel<EA: Float, E: Float, N: Size>(
-    out: &mut Tensor<E>,
+pub fn plane_split_keys_merge_attention_kernel<EA: Float, E: Float, N: Size, NO: Size>(
+    out: &mut Tensor<Vector<E, NO>>,
     logsumexp: ComptimeOption<&mut Tensor<EA>>,
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,
@@ -35,7 +35,7 @@ pub fn plane_split_keys_merge_attention_kernel<EA: Float, E: Float, N: Size>(
         merge.queries(),
     );
 
-    merge.runtime().merge::<EA, E, N>(
+    merge.runtime().merge::<EA, E, N, NO>(
         slot_out,
         slot_max,
         slot_sum,

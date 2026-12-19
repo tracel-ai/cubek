@@ -9,9 +9,10 @@ use crate::kernels::workspace_sizer::WorkspaceSizer;
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
     CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine, MatmulKey, MatmulRace,
-    MatmulReading, MatmulRoutine, MatmulRoutineProblem, MatmulRoutineSettings, MatmulTensors,
-    MatmulWorkspace, MatmulWorkspaceBytes, NO_FRAMEWORK_DEQUANTIZE, PlaneDequantizeMatmulRoutine,
+    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
+    HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey, MatmulRace, MatmulReading, MatmulRoutine,
+    MatmulRoutineProblem, MatmulRoutineSettings, MatmulTensors, MatmulWorkspace,
+    MatmulWorkspaceBytes, NO_FRAMEWORK_DEQUANTIZE, PlaneDequantizeMatmulRoutine,
     PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutineSettings,
     UnitWholeKMatmulRoutine,
 };
@@ -92,13 +93,18 @@ impl MatmulExecutor {
         SIZER.size(hw, key)
     }
 
-    /// Bounds scratch buffer byte sizes required across every
-    /// [`HypercubeLastArrivalMatmulRoutine`] setting that admits `problem` on `hw`.
+    /// Bounds scratch buffer byte sizes required across every last-arrival setting that admits
+    /// `problem` on `hw`.
     pub fn workspace_bytes_for_problem(
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
     ) -> Option<MatmulWorkspaceBytes> {
-        HypercubeLastArrivalMatmulRoutine::max_workspace_bytes(hw, problem)
+        let staged = HypercubeLastArrivalMatmulRoutine::max_workspace_bytes(hw, problem);
+        let shuffle = HypercubeShuffleLastArrivalMatmulRoutine::max_workspace_bytes(hw, problem);
+        match (staged, shuffle) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Executes `tensors` under `strategy`, using `dequantizer` if an unsupported packed scheme
@@ -260,6 +266,11 @@ impl MatmulExecutor {
             }
             MatmulKernel::HypercubeLastArrival => {
                 Self::launch_first_served::<HypercubeLastArrivalMatmulRoutine, _, _>(hw, tensors)
+            }
+            MatmulKernel::HypercubeShuffleLastArrival => {
+                Self::launch_first_served::<HypercubeShuffleLastArrivalMatmulRoutine, _, _>(
+                    hw, tensors,
+                )
             }
             MatmulKernel::BlockScaledTensorCores => Self::execute_block_scaled(hw, tensors),
         }

@@ -31,6 +31,11 @@ pub struct PlaneShuffleMatmulMicrokernelSettings {
     /// is one block rather than a word of scales, so a `K` that is no whole number of words
     /// closes. Declined against an rhs that reads none so.
     pub by_block: bool,
+    /// Optional explicit word vector count for reading a tile-ordered packed rhs
+    /// ([`Operand::by_load`](cubek_std::layout::stored::Operand::by_load)), e.g. `4` for 128-bit
+    /// two-block NVFP4 loads. Ignored when [`by_block`](Self::by_block) is `true`; declined
+    /// against a float rhs or an rhs that does not read that many contiguous words on one row.
+    pub load_word_count: Option<NonZeroUsize>,
 }
 
 impl PlaneShuffleMatmulMicrokernelSettings {
@@ -58,6 +63,7 @@ impl PlaneShuffleMatmulMicrokernelSettings {
         k_split: PlaneShuffleKSplit::WholePlane,
         rows_per_unit: None,
         by_block: false,
+        load_word_count: None,
     };
 
     /// One read deep.
@@ -139,6 +145,28 @@ impl PlaneShuffleMatmulMicrokernelSettings {
                 None => None,
             },
             by_block: false,
+            load_word_count: None,
+        }
+    }
+
+    /// These settings stepping `depth` K-steps per unit per turn.
+    ///
+    /// # Assumptions
+    ///
+    /// - `depth > 0`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns these settings with `depth` set to the given non-zero step count and all other
+    ///   fields unchanged.
+    ///
+    /// # Panics
+    ///
+    /// On a depth of zero.
+    pub const fn with_depth(self, depth: usize) -> Self {
+        Self {
+            depth: NonZeroUsize::new(depth).unwrap(),
+            ..self
         }
     }
 
@@ -147,6 +175,30 @@ impl PlaneShuffleMatmulMicrokernelSettings {
     pub const fn by_block(self) -> Self {
         Self {
             by_block: true,
+            load_word_count: None,
+            ..self
+        }
+    }
+
+    /// These settings reading a tile-ordered packed rhs `words` `u32` words to a load
+    /// ([`load_word_count`](Self::load_word_count)).
+    ///
+    /// # Assumptions
+    ///
+    /// - `words > 0`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns these settings with `by_block` cleared, `load_word_count` set to `Some(words)`,
+    ///   and all other fields unchanged.
+    ///
+    /// # Panics
+    ///
+    /// On a word count of zero.
+    pub const fn by_load(self, words: usize) -> Self {
+        Self {
+            by_block: false,
+            load_word_count: Some(NonZeroUsize::new(words).unwrap()),
             ..self
         }
     }
@@ -186,12 +238,13 @@ impl PlaneShuffleMatmulMicrokernelSettings {
     /// Why these settings serve nothing on a device: settings reading in stored tiles or by block
     /// read a packed rhs alone, and every setting needs what the shuffle's `DECLINE` names.
     pub(crate) fn decline(&self) -> &'static str {
-        match (self.by_block, self.k_split) {
-            (true, _) | (false, PlaneShuffleKSplit::Run(Run::StoredTile)) => {
-                PACKED_SETTINGS_DECLINE
-            }
+        match (self.by_block, self.load_word_count, self.k_split) {
+            (true, _, _)
+            | (_, Some(_), _)
+            | (false, None, PlaneShuffleKSplit::Run(Run::StoredTile)) => PACKED_SETTINGS_DECLINE,
             (
                 false,
+                None,
                 PlaneShuffleKSplit::WholePlane
                 | PlaneShuffleKSplit::Run(Run::Load | Run::Transaction),
             ) => PlaneShuffleMatmulMicrokernel::DECLINE,
@@ -216,9 +269,10 @@ impl core::fmt::Display for PlaneShuffleMatmulMicrokernelSettings {
         if let Some(rows) = self.rows_per_unit {
             write!(f, " rows_per_unit={rows}")?;
         }
-        match self.by_block {
-            true => write!(f, " by_block"),
-            false => Ok(()),
+        match (self.by_block, self.load_word_count) {
+            (true, _) => write!(f, " by_block"),
+            (false, Some(words)) => write!(f, " load_words={words}"),
+            (false, None) => Ok(()),
         }
     }
 }

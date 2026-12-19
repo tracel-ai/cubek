@@ -94,19 +94,29 @@ impl PlaneFragmentMatmulMicrokernelSettings {
         }
     }
 
+    /// `along_m` by `along_n` fragments a plane, each a window `depth` steps of `K` deep: the
+    /// grid a plane holds against a packed rhs it reads straight from memory, decoding it as each
+    /// fragment loads, which only the instruction contracting fragments a stage deep does
+    /// ([`PlaneFragmentDepth::Stage`]).
+    ///
+    /// # Panics
+    ///
+    /// On a count of zero.
+    pub const fn windowed_grid(along_m: usize, along_n: usize, depth: usize) -> Self {
+        Self {
+            fragment_depth: PlaneFragmentDepth::Stage,
+            ..Self::grid(along_m, along_n, depth)
+        }
+    }
+
     /// `along_n` fragments a plane along `n` and one along `m`, each a window `depth` steps of `K`
-    /// deep: the grid a plane holds against a packed rhs it reads straight from memory, decoding
-    /// it as each fragment loads, which only the instruction contracting fragments a stage deep
-    /// does ([`PlaneFragmentDepth::Stage`]).
+    /// deep ([`windowed_grid`](Self::windowed_grid)).
     ///
     /// # Panics
     ///
     /// On a count of zero.
     pub const fn windowed(along_n: usize, depth: usize) -> Self {
-        Self {
-            fragment_depth: PlaneFragmentDepth::Stage,
-            ..Self::grid(1, along_n, depth)
-        }
+        Self::windowed_grid(1, along_n, depth)
     }
 
     /// This grid with its tiles held by `holder`.

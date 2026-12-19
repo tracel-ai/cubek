@@ -61,10 +61,6 @@ impl core::fmt::Display for HypercubeFragmentPartialAttentionRoutineSettings {
 pub type HypercubeFragmentPartialAttentionRoutineBlueprint =
     AttentionBlueprint<HypercubeStagedAttentionMicrokernel, StageStorage>;
 
-/// The width its planes store their slots' lines at: one element, as the windows their sums
-/// drain through serve them.
-const SLOT_WIDTH_SCALARS: usize = 1;
-
 impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Problem = AttentionRoutineProblem;
     type Microkernel = HypercubeStagedAttentionMicrokernel;
@@ -73,12 +69,13 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Partitioning = AttentionPartitioning;
 
     /// Its microkernel's settings over plane fragments
-    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight, four, sixteen,
-    /// thirty-two and sixty-four cubes a box, then seven, ten and thirteen: higher counts saturate
-    /// large devices when a multi-head box collapses a GQA group into one box, and
+    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight, four, two, three, six,
+    /// sixteen, thirty-two and sixty-four cubes a box, then seven, ten and thirteen: two cubes a
+    /// box fits medium-to-large batches without collapsing on skewed lengths, higher counts
+    /// saturate large devices when a multi-head box collapses a GQA group into one box, and
     /// non-power-of-two counts fill the last wave where a power of two leaves workers idle.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        [8, 4, 16, 32, 64, 7, 10, 13]
+        [8, 4, 2, 3, 6, 16, 32, 64, 7, 10, 13]
             .into_iter()
             .flat_map(|cubes| {
                 HypercubeStagedAttentionMicrokernelSettings::DEFAULT
@@ -156,6 +153,9 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
             shared_memory: microkernel.shared_memory(hw, &item, &storage),
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
+        let plane_value_dim =
+            problem.value_dim_count / microkernel.cube().layout().planes_along_values;
+        let slot_width_scalars = HypercubeMerge::slot_width_for(hw, plane_value_dim);
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint = AttentionBlueprint::new(
@@ -165,7 +165,8 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
             partitioning,
             vectorization,
             storage,
-        );
+        )
+        .with_slot_width(slot_width_scalars);
         problem.admit_word_bindings(&blueprint)?;
         problem.admit_workspace(PartialSlotsAttentionWorkspaceView::bytes(
             problem,
@@ -189,8 +190,8 @@ impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
         )
     }
 
-    fn slot_width(_blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint) -> usize {
-        SLOT_WIDTH_SCALARS
+    fn slot_width(blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint) -> usize {
+        blueprint.slot_width_scalars
     }
 }
 
@@ -240,6 +241,7 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
+                blueprint.slot_width_scalars,
                 binding.query,
                 key,
                 value,
@@ -517,5 +519,71 @@ mod tests {
             &HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT,
         );
         assert_eq!(declined.err(), Some(ATTENTION_WORD_ALIGNMENT_UNMET));
+    }
+
+    /// `HypercubeMerge::slot_width_for` selects 4 when the per-plane `dv` divides 4 and falls back
+    /// to 2 or 1 otherwise.
+    #[test]
+    fn slot_width_vectorizes_when_value_dim_divides_four() {
+        let hw = offering(devices::h100(), 16);
+        assert_eq!(HypercubeMerge::slot_width_for(&hw, 128), 4);
+        assert_eq!(HypercubeMerge::slot_width_for(&hw, 96), 4);
+        assert_eq!(HypercubeMerge::slot_width_for(&hw, 64), 4);
+        assert_eq!(HypercubeMerge::slot_width_for(&hw, 6), 2);
+        assert_eq!(HypercubeMerge::slot_width_for(&hw, 5), 1);
+
+        let problem = qwen(1, 4096).unbounded();
+        let (bp, _) = HypercubeFragmentPartialAttentionRoutine::prepare(
+            &hw,
+            &problem,
+            &HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT,
+        )
+        .expect("default prepares on H100");
+        assert_eq!(HypercubeFragmentPartialAttentionRoutine::slot_width(&bp), 4);
+    }
+
+    /// The `(1, 8)` swizzled register-held-query settings prepare on FP8 manual-MMA hardware while
+    /// keeping `query` at its stored element (`f16`) so no separate query-conversion launch runs.
+    #[test]
+    fn register_held_query_one_by_eight_swizzled_keeps_query_as_stored_on_fp8_cache() {
+        use cubek_microkernel::attention::plane::QueryHolder;
+        use cubek_std::microkernel::StageLayout;
+
+        let hw = offering_fp8();
+        let decode = cached(1, 4096, E4M3, E4M3).unbounded();
+        let item = decode.work_item();
+        let matching: Vec<_> = HypercubeFragmentPartialAttentionRoutine::settings(&hw)
+            .into_iter()
+            .filter(|s| {
+                let cube = s.microkernel.cube;
+                s.cubes_along_keys.get() == 8
+                    && cube.plane.query == QueryHolder::Registers
+                    && cube.plane.seq_q.get() == 1
+                    && cube.plane.seq_kv.get() == 8
+                    && cube.planes_along_queries.get() == 1
+                    && cube.layout == StageLayout::SwizzledBlocks
+            })
+            .collect();
+        assert_eq!(matching.len(), 10);
+        for setting in matching {
+            let (bp, _) = HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &decode, &setting)
+                .unwrap_or_else(|e| panic!("{setting} should prepare on FP8 cache: {e:?}"));
+            let served = bp.microkernel.served(&item).elements;
+            assert_eq!(served.query, F16, "{setting} must read query as stored");
+            assert_eq!(served.key, E4M3, "{setting} must read FP8 keys natively");
+            assert_eq!(
+                served.value, E4M3,
+                "{setting} must read FP8 values natively"
+            );
+            assert_eq!(
+                bp.widths.value, 16,
+                "{setting} must stage E4M3 values at 128-bit width"
+            );
+            assert_eq!(
+                HypercubeFragmentPartialAttentionRoutine::slot_width(&bp),
+                4,
+                "{setting} must vectorize partial slots to 4 sum scalars"
+            );
+        }
     }
 }

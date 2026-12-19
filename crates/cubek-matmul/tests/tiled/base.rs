@@ -24,10 +24,13 @@ use cubek_test_utils::{HostData, ScopeChecker, TestInput, Written};
 
 use crate::matmul::{Declines, F16, F32, I32, Product};
 
-/// A workspace of `bytes` on `client` that an earlier launch left its counters away from zero in.
+/// A workspace of `bytes` on `client` whose partials carry non-zero bytes from an earlier launch
+/// while its arrival counters start zeroed.
 pub(crate) fn used_workspace(client: &Client, bytes: MatmulWorkspaceBytes) -> MatmulWorkspace {
+    let partials_len = usize::try_from(bytes.partials_bytes.max(size_of::<u32>() as u64))
+        .expect("workspace partials bytes fit in usize");
     MatmulWorkspace {
-        arrivals: client.create_from_slice(&vec![7; bytes.arrivals_bytes as usize]),
+        partials: client.create_from_slice(&vec![7; partials_len]),
         ..MatmulWorkspace::allocate(client, bytes)
     }
 }

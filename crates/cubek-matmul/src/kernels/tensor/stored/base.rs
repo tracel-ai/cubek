@@ -48,11 +48,12 @@ pub const PACKED_STACK_UNREAD: Decline = Decline::Unserved {
 };
 
 /// What reading a packed tensor as a batch of matrices, or a window of its rows, declines: words
-/// stored in tiles, a two-level scheme, whose per-tensor scale is the whole tensor's, a read
-/// already stacked or windowed, rows a batch does not divide, or rows past the matrix's.
+/// stored in tiles, outer scales a batch cannot share (any but the whole tensor's) or any under a
+/// window, a read already stacked or windowed, rows a batch does not divide, or rows past the
+/// matrix's.
 pub const PACKED_BATCH_UNREAD: Decline = Decline::Unserved {
-    why: "a packed batch or window is read from words in rows under a one-level scheme, once, \
-          over rows the matrix holds",
+    why: "a packed batch or window is read from words in rows, a batch with no outer scale but \
+          the whole tensor's and a window with none, once, over rows the matrix holds",
 };
 
 /// What a read of a packed tensor declines: values stored in tiles it reads no whole load of.
@@ -583,7 +584,7 @@ impl StoredTensor {
         self.tensors().map(PlainTensor::meta)
     }
 
-    /// Logical element type of this operand as stated in a [`MatmulRoutineProblem`] and
+    /// Logical element type of this operand as stated in a [`MatmulRoutineProblem`](crate::kernels::MatmulRoutineProblem) and
     /// [`MatmulKey`](crate::kernels::MatmulKey): the stored value element for float and 8-bit
     /// scaled operands, or [`MatmulRoutineProblem::PACKED`](crate::kernels::MatmulRoutineProblem::PACKED)
     /// for packed word operands.
@@ -780,6 +781,12 @@ impl StoredTensor {
             }
         };
         Self { repr }
+    }
+
+    /// The length a scale groups its rows into, none where no scale groups them.
+    pub(crate) fn row_grouping(&self) -> Option<usize> {
+        let rows = view::rows_dimension(self);
+        self.operand().grouping(rows, self.matrix_extent(rows))
     }
 }
 
@@ -1040,6 +1047,13 @@ mod tests {
     #[test]
     fn one_matrix_scaled_by_row_has_outer_scales_per_row() {
         assert_eq!(scaled_by_row().outer_spread(), OuterScaleSpread::PerRow);
+    }
+
+    #[test]
+    fn rows_scaled_apiece_are_read_as_no_batch_of_one() {
+        use cubek_std::matmul_dimensions::EXPERT;
+        let declined = scaled_by_row().batched(1, EXPERT).err();
+        assert_eq!(declined, Some(PACKED_BATCH_UNREAD));
     }
 
     #[test]

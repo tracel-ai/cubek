@@ -6,16 +6,18 @@ use crate::attention::{
     CacheLines, CacheOrder, D, DV, G, KV, Q, S, StepRange,
 };
 use crate::matmul::plane::{
-    PlaneFragmentGrid, PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+    PlaneFragmentGrid, PlaneFragmentInstruction, PlaneFragmentMatmulMicrokernel,
+    PlaneFragmentMatmulMicrokernelSettings,
 };
 use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulWorkItem};
-use cubecl::cmma::MatrixLayout;
+use cubecl::cmma::{LdMatrixForm, MatrixLayout};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{
-    Dimension, FragmentSource, Level, Levels, Region, Scratch, Space, StageStorage, Tile,
+    Dimension, FragmentSource, Level, Levels, MmaOperands, Region, Scratch, Space, StageStorage,
+    Tile,
 };
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
@@ -68,6 +70,10 @@ pub struct PlaneFragmentAttentionMicrokernel {
     /// The value's fragments: its rows by the whole value dim, walking a stage's keys.
     #[cube(comptime)]
     value: PlaneFragmentMatmulMicrokernel,
+    /// Whether the staged row-major 8-bit value fragments always load in column pairs via
+    /// transposing `ldmatrix` (`m16n16.trans.b8`), reading 16-byte rows rather than 8-byte ones.
+    #[cube(comptime)]
+    value_pairs_b8: bool,
 }
 
 /// What a routine whose planes' rows merge with another holder's declines where a plane keeps its
@@ -139,6 +145,7 @@ impl PlaneFragmentAttentionMicrokernel {
                 probability_scale_exponent: self.probability_scale_exponent,
                 score: self.score,
                 value: self.value,
+                value_pairs_b8: self.value_pairs_b8,
             }),
             pipelining,
             planes,
@@ -337,6 +344,16 @@ impl PlaneFragmentAttentionMicrokernel {
     /// The edge a fragment of the output spans along the value dim, for internal plans.
     pub(crate) fn out_edge_len(&self) -> usize {
         self.value.leaf_extent(MatmulDim::N)
+    }
+
+    /// The stretch along `DV` that one fragment load of staged values reads: two column-paired
+    /// fragments (`16` bytes) when `m16n16.trans.b8` pairs 8-bit values, else one fragment's edge.
+    pub(crate) fn value_access_len(&self) -> usize {
+        if self.value_pairs_b8 {
+            2 * self.out_edge_len()
+        } else {
+            self.out_edge_len()
+        }
     }
 
     /// The elements its query, keys and values reach their instructions in, for internal walkers.
@@ -609,6 +626,23 @@ impl PlaneFragmentAttentionReading {
             grid,
             self.value_tile,
         )?;
+        let value_pairs_b8 = self.settings.value_lines == CacheLines::AsStored
+            && hw
+                .properties
+                .features
+                .matmul
+                .ldmatrix_forms
+                .contains(&LdMatrixForm::M16N16B8)
+            && matches!(
+                value.instruction(),
+                PlaneFragmentInstruction::Mma {
+                    shape,
+                    operands: MmaOperands::Plain,
+                } if shape.b_type.size() == 1 && shape.k == 32 && shape.n == 8
+            )
+            && value
+                .tile_extent(DV)
+                .is_multiple_of(2 * value.leaf_extent(MatmulDim::N));
         Some(PlaneFragmentAttentionMicrokernel {
             score_holder: holder,
             query_holder: self.settings.query,
@@ -619,6 +653,7 @@ impl PlaneFragmentAttentionReading {
             probability_scale_exponent: self.probability_scale_exponent,
             score,
             value,
+            value_pairs_b8,
         })
     }
 }
@@ -631,7 +666,15 @@ struct PlaneFragmentAttentionPlan<'a> {
 impl PlaneFragmentAttentionPlan<'_> {
     /// [`PlaneFragmentAttentionMicrokernel`]'s [`vectorize`](Microkernel::vectorize).
     fn vectorize(&self, vectorization: &mut Vectorization<AttentionOperand>) {
-        AttentionOperand::restate_products(&self.plane.score, &self.plane.value, vectorization);
+        if self.plane.value_pairs_b8 {
+            AttentionOperand::restate_score(&self.plane.score, vectorization);
+            vectorization.require(VectorRequirement::Access {
+                operand: AttentionOperand::Value,
+                elements: self.plane.value_access_len(),
+            });
+        } else {
+            AttentionOperand::restate_products(&self.plane.score, &self.plane.value, vectorization);
+        }
 
         vectorization.require(VectorRequirement::Access {
             operand: AttentionOperand::Out,
@@ -762,7 +805,7 @@ impl PlaneFragmentAttentionPlan<'_> {
             (
                 DV,
                 block_edge(
-                    self.plane.out_edge_len(),
+                    self.plane.value_access_len(),
                     self.plane.value.tile_extent(DV),
                     self.plane.read.value,
                 ),

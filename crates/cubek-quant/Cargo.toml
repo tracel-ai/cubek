@@ -19,6 +19,7 @@ default = ["kernels"]
 # already requires `std`, so `--no-default-features` can build the scheme API.
 kernels = ["std", "dep:cubek-std", "dep:cubecl"]
 std = []
+benchmarks = ["kernels", "dep:cubek-test-utils", "cubecl/test-runtime"]
 
 heavy = []
 extended = ["heavy"]
@@ -26,6 +27,7 @@ full = ["extended"]
 
 [dependencies]
 cubek-std = { workspace = true, optional = true }
+cubek-test-utils = { workspace = true, optional = true, features = ["std"] }
 
 cubecl = { workspace = true, optional = true, features = ["tile"] }
 cubecl-common = { workspace = true, features = ["fp8"] }

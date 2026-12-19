@@ -1,11 +1,11 @@
-//! Pure data enum identifying any of the 9 matmul routines and its settings.
+//! Pure data enum identifying any of the 10 matmul routines and its settings.
 
 use crate::kernels::{
     CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
     CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
     CubeStagedWgmmaMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
-    PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings,
-    UnitWholeKMatmulRoutineSettings,
+    HypercubeShuffleLastArrivalMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings,
+    UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
 };
 
 /// A matmul routine paired with its configuration settings.
@@ -23,6 +23,7 @@ pub enum MatmulRoutineSettings {
     CubeStagedTmaStored(CubeStagedTmaStoredMatmulRoutineSettings),
     CubeStagedWgmma(CubeStagedWgmmaMatmulRoutineSettings),
     HypercubeLastArrival(HypercubeLastArrivalMatmulRoutineSettings),
+    HypercubeShuffleLastArrival(HypercubeShuffleLastArrivalMatmulRoutineSettings),
 }
 
 impl MatmulRoutineSettings {
@@ -33,13 +34,21 @@ impl MatmulRoutineSettings {
         Self::UnitRegisters(UnitRegistersMatmulRoutineSettings::DEFAULT),
     ];
 
-    /// Returns the last-arrival settings when this configuration uses a
-    /// [`MatmulWorkspace`](crate::kernels::MatmulWorkspace).
+    /// Returns the staged last-arrival settings when this configuration is
+    /// [`HypercubeLastArrival`](Self::HypercubeLastArrival).
     pub const fn last_arrival(&self) -> Option<HypercubeLastArrivalMatmulRoutineSettings> {
         match self {
             Self::HypercubeLastArrival(settings) => Some(*settings),
             _ => None,
         }
+    }
+
+    /// Whether this configuration requires a [`MatmulWorkspace`](crate::kernels::MatmulWorkspace).
+    pub const fn uses_workspace(&self) -> bool {
+        matches!(
+            self,
+            Self::HypercubeLastArrival(_) | Self::HypercubeShuffleLastArrival(_)
+        )
     }
 }
 
@@ -55,6 +64,7 @@ impl core::fmt::Display for MatmulRoutineSettings {
             Self::CubeStagedTmaStored(settings) => settings.fmt(f),
             Self::CubeStagedWgmma(settings) => settings.fmt(f),
             Self::HypercubeLastArrival(settings) => settings.fmt(f),
+            Self::HypercubeShuffleLastArrival(settings) => settings.fmt(f),
         }
     }
 }
@@ -110,5 +120,11 @@ impl From<CubeStagedWgmmaMatmulRoutineSettings> for MatmulRoutineSettings {
 impl From<HypercubeLastArrivalMatmulRoutineSettings> for MatmulRoutineSettings {
     fn from(settings: HypercubeLastArrivalMatmulRoutineSettings) -> Self {
         Self::HypercubeLastArrival(settings)
+    }
+}
+
+impl From<HypercubeShuffleLastArrivalMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: HypercubeShuffleLastArrivalMatmulRoutineSettings) -> Self {
+        Self::HypercubeShuffleLastArrival(settings)
     }
 }

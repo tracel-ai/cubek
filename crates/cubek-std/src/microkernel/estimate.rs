@@ -129,13 +129,43 @@ impl CubeStaging {
     }
 }
 
-/// Bytes one cube moves through one operand, and the stretch of them a plane touches contiguously.
+/// Bytes one cube moves through one operand, the stretch of them a plane touches contiguously,
+/// and the distinct bytes of the backing operand across the launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlobalStream {
     pub bytes: u64,
     /// Consecutive bytes a plane touches over the cube's walk: what a memory transaction is filled
     /// from, a line a later stage finishes reading counted as filled.
     pub run_bytes: usize,
+    /// Distinct bytes of the backing operand this stream addresses across the whole launch; `None`
+    /// when unknown, so predictors fall back to aggregate `demand.bytes`.
+    pub operand_bytes: Option<u64>,
+}
+
+impl GlobalStream {
+    /// A stream moving `bytes` per cube in contiguous runs of `run_bytes`, with no backing operand
+    /// size stated.
+    ///
+    /// # Guarantees
+    ///
+    /// - Sets `operand_bytes` to `None`, so predictors fall back to aggregate demand until
+    ///   [`with_operand_bytes`](Self::with_operand_bytes) supplies the backing operand size.
+    pub const fn new(bytes: u64, run_bytes: usize) -> Self {
+        Self {
+            bytes,
+            run_bytes,
+            operand_bytes: None,
+        }
+    }
+
+    /// This stream with `operand_bytes` as the distinct size of its backing operand across the
+    /// launch.
+    pub const fn with_operand_bytes(self, operand_bytes: u64) -> Self {
+        Self {
+            operand_bytes: Some(operand_bytes),
+            ..self
+        }
+    }
 }
 
 /// What one unit holds of the work and how it computes it.
@@ -179,6 +209,22 @@ pub enum ArithmeticInstruction {
     Vector,
     /// A matrix instruction a plane issues together.
     Matrix,
+}
+
+/// Predicted execution time for a single kernel launch, decomposed by hardware resource, in
+/// nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub struct PredictedTime {
+    /// Combined predicted wall time of the launch after accounting for stream overlap, in
+    /// nanoseconds.
+    pub total_ns: f64,
+    /// Predicted arithmetic time at the device's compute rate, in nanoseconds.
+    pub compute_ns: f64,
+    /// Predicted global memory transfer time at the device's memory bandwidth, in nanoseconds.
+    pub memory_ns: f64,
+    /// Predicted shared memory transfer time at the device's shared memory bandwidth, in
+    /// nanoseconds.
+    pub shared_memory_ns: f64,
 }
 
 #[cfg(test)]
@@ -260,6 +306,27 @@ mod tests {
         assert_eq!(
             staging(CopyEngine::AsyncCopy, Pipelining::DOUBLE).overlap(),
             1.0
+        );
+    }
+
+    #[test]
+    fn global_stream_builders_set_operand_bytes() {
+        let plain = GlobalStream::new(512, 128);
+        assert_eq!(
+            plain,
+            GlobalStream {
+                bytes: 512,
+                run_bytes: 128,
+                operand_bytes: None,
+            }
+        );
+        assert_eq!(
+            plain.with_operand_bytes(4096),
+            GlobalStream {
+                bytes: 512,
+                run_bytes: 128,
+                operand_bytes: Some(4096),
+            }
         );
     }
 }

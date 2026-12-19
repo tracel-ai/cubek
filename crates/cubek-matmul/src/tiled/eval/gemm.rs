@@ -4,7 +4,7 @@
 use cubek_test_utils::CatalogEntry;
 
 use crate::{
-    MatmulRoutineSettings, MatmulStrategy,
+    MatmulKernel, MatmulRoutineSettings, MatmulStrategy,
     kernels::{CubeStagedMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings},
 };
 
@@ -20,6 +20,41 @@ pub fn strategies() -> Vec<CatalogEntry<MatmulStrategy>> {
             "cmma",
             "Cmma (tile-DSL)",
             MatmulRoutineSettings::CubeStaged(CubeStagedMatmulRoutineSettings::DEFAULT).into(),
+        ),
+        CatalogEntry::new(
+            "plane_shuffle",
+            "PlaneShuffle (tile-DSL)",
+            MatmulKernel::PlaneShuffle.into(),
+        ),
+        CatalogEntry::new(
+            "cube_shuffle",
+            "CubeShuffle (tile-DSL)",
+            MatmulKernel::CubeShuffle.into(),
+        ),
+        CatalogEntry::new(
+            "cube_staged_filler",
+            "CubeStagedFiller (tile-DSL)",
+            MatmulKernel::CubeStagedFiller.into(),
+        ),
+        CatalogEntry::new(
+            "cube_staged_tma_stored",
+            "CubeStagedTmaStored (tile-DSL)",
+            MatmulKernel::CubeStagedTmaStored.into(),
+        ),
+        CatalogEntry::new(
+            "cube_staged_wgmma",
+            "CubeStagedWgmma (tile-DSL)",
+            MatmulKernel::CubeStagedWgmma.into(),
+        ),
+        CatalogEntry::new(
+            "hypercube_last_arrival",
+            "HypercubeLastArrival (tile-DSL)",
+            MatmulKernel::HypercubeLastArrival.into(),
+        ),
+        CatalogEntry::new(
+            "block_scaled_tensor_cores",
+            "BlockScaledTensorCores (tile-DSL)",
+            MatmulKernel::BlockScaledTensorCores.into(),
         ),
     ]
 }

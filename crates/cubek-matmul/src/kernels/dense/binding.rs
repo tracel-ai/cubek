@@ -28,6 +28,17 @@ impl<Out, Lhs, Rhs> MatmulBinding<Out, Lhs, Rhs> {
     }
 }
 
+impl<Out, Lhs> MatmulBinding<Out, Lhs, TileTensorLaunch> {
+    /// Marks the bound `rhs` operand (and any attached non-scalar scale buffers) for evict-first
+    /// streaming global loads when `streaming` is `true`, leaving `lhs` cached.
+    pub fn with_streaming_rhs(self, streaming: bool) -> Self {
+        Self {
+            rhs: self.rhs.with_streaming(streaming),
+            ..self
+        }
+    }
+}
+
 /// A packed matrix and the float one it decodes into, bound under one launcher. Not `Debug`:
 /// the tile DSL's `Launcher` is not.
 pub struct MatmulDequantizeBinding {
