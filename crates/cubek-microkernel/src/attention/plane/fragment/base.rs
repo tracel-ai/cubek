@@ -220,7 +220,7 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     }
 
     /// Its planes at each element the operands may be read in, the exact one first
-    /// ([`readings`](AttentionWorkItem::readings)). Within one reading, a score kept in its
+    /// (`AttentionWorkItem::readings`). Within one reading, a score kept in its
     /// fragments comes first where the settings ask for it, and through the windows where the
     /// tile picks nothing to keep it in; a score the settings read through the windows is read
     /// nowhere else.

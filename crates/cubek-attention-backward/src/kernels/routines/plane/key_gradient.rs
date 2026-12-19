@@ -86,7 +86,7 @@ impl PlaneFragmentKeyGradientRoutine {
         ))
     }
 
-    /// Its planes' walk owned by the keys ([`WalkCount::key_walk`]), each plane staging its own
+    /// Its planes' walk owned by the keys (`WalkCount::key_walk`), each plane staging its own
     /// queries and output's gradient on its ring and reading them alone, beside its windows; its
     /// microkernel holds the work.
     pub fn estimate(
