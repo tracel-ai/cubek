@@ -204,7 +204,7 @@ impl Routine for CubeShuffleRegionMatmulRoutine {
         if hw.plane_size().is_err() {
             return Vec::new();
         }
-        CubeShuffleMatmulRoutine::packed_settings(hw)
+        CubeShuffleMatmulRoutine::region_packed_settings(hw)
             .into_iter()
             .map(Self::Settings::from)
             .collect()

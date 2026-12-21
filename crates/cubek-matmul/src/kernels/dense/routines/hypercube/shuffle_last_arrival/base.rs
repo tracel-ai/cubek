@@ -149,9 +149,9 @@ impl HypercubeShuffleLastArrivalMatmulRoutine {
         max
     }
 
-    /// Packed few-rows Stream-K settings worth racing on `hw`: compact `48` tensor-core fragment
-    /// configurations covering `M = 1..=32`, `box_n ∈ {16, 32}`, `depth ∈ {4, 8}`,
-    /// `planes_along_k ∈ {2, 4, 8}`, `cubes_per_worker ∈ {1, 2, 3}`, and both `Rows::M` and
+    /// Packed few-rows Stream-K settings worth racing on `hw`: tensor-core fragment configurations
+    /// covering `M = 1..=32`, `box_n ∈ {8, 16, 32}`, `depth ∈ {4, 8}`,
+    /// `planes_along_k ∈ {2, 4, 5, 8}`, `cubes_per_worker ∈ {1, 2, 3}`, and both `Rows::M` and
     /// `Rows::N`. Empty on devices lacking cross-cube last-arrival support or single-decode manual
     /// MMA.
     pub fn packed_settings(hw: &Hardware) -> Vec<HypercubeShuffleLastArrivalMatmulRoutineSettings> {
@@ -164,32 +164,46 @@ impl HypercubeShuffleLastArrivalMatmulRoutine {
         use PlaneFragmentRowsAlong as Rows;
         type Spec = (usize, usize, usize, usize, Rows, &'static [usize]);
         let specs: &[Spec] = &[
-            // Rows::M, M = 1..=16 (box_n = 16 and box_n = 32, full & half K-window).
+            // Rows::M, M = 1..=16 (box_n = 8, 16, 32; full & half K-window; exact-divisor 5-plane).
+            (1, 1, 8, 2, Rows::M, &[2, 3]),
+            (1, 1, 8, 4, Rows::M, &[2, 3]),
+            (1, 1, 8, 5, Rows::M, &[2, 3]),
+            (1, 1, 8, 8, Rows::M, &[2, 3]),
             (1, 2, 8, 2, Rows::M, &[1, 2, 3]),
-            (1, 2, 8, 4, Rows::M, &[1, 2]),
+            (1, 2, 8, 4, Rows::M, &[1, 2, 3]),
+            (1, 2, 8, 5, Rows::M, &[1, 2, 3]),
             (1, 2, 8, 8, Rows::M, &[1, 2]),
             (1, 2, 4, 4, Rows::M, &[1, 2]),
             (1, 2, 4, 8, Rows::M, &[1, 2]),
             (1, 4, 8, 2, Rows::M, &[1, 2, 3]),
             (1, 4, 8, 4, Rows::M, &[1, 2]),
+            (1, 4, 8, 5, Rows::M, &[1, 2]),
             (1, 4, 8, 8, Rows::M, &[1, 2]),
             (1, 4, 4, 4, Rows::M, &[1, 2]),
             (1, 4, 4, 8, Rows::M, &[1, 2]),
-            // Rows::M, M = 17..=32 (box_n = 16 and box_n = 32, full & half K-window).
+            // Rows::M, M = 17..=32 (box_n = 8, 16, 32; full & half K-window; exact-divisor 5-plane).
+            (2, 1, 8, 4, Rows::M, &[2, 3]),
+            (2, 1, 8, 5, Rows::M, &[2, 3]),
+            (2, 1, 8, 8, Rows::M, &[2, 3]),
             (2, 2, 8, 2, Rows::M, &[1, 2, 3]),
-            (2, 2, 8, 4, Rows::M, &[1, 2]),
+            (2, 2, 8, 4, Rows::M, &[1, 2, 3]),
+            (2, 2, 8, 5, Rows::M, &[1, 2, 3]),
             (2, 2, 8, 8, Rows::M, &[1, 2]),
             (2, 2, 4, 4, Rows::M, &[1, 2]),
             (2, 2, 4, 8, Rows::M, &[1, 2]),
-            (2, 4, 8, 2, Rows::M, &[1, 2]),
-            (2, 4, 8, 4, Rows::M, &[1, 2]),
-            (2, 4, 8, 8, Rows::M, &[1, 2]),
+            (2, 4, 8, 2, Rows::M, &[1, 2, 3]),
+            (2, 4, 8, 4, Rows::M, &[1, 2, 3]),
+            (2, 4, 8, 5, Rows::M, &[1, 2, 3]),
+            (2, 4, 8, 8, Rows::M, &[1, 2, 3]),
             (2, 4, 4, 4, Rows::M, &[1, 2]),
             (2, 4, 4, 8, Rows::M, &[1, 2]),
-            // Rows::N, M = 1..=8 / 9..=16 / 17..=32 (box_n = 16).
+            // Rows::N, M = 1..=8 / 9..=16 / 17..=32 (box_n = 16 and 32).
             (1, 1, 8, 2, Rows::N, &[1, 2]),
             (2, 1, 8, 2, Rows::N, &[1, 2]),
             (4, 1, 8, 2, Rows::N, &[2]),
+            (4, 1, 8, 4, Rows::N, &[1, 2, 3]),
+            (4, 2, 8, 2, Rows::N, &[1, 2, 3]),
+            (4, 2, 8, 4, Rows::N, &[1, 2]),
         ];
         let mut settings = Vec::new();
         for &(along_m, along_n, depth, planes, rows_along, cpws) in specs {
@@ -758,7 +772,7 @@ mod tests {
     fn packed_settings_count_and_workspace_sizing() {
         let hw = rtx_pro_6000_decoding();
         let settings = HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(&hw);
-        assert_eq!(settings.len(), 48);
+        assert_eq!(settings.len(), 86);
 
         // On non-dividing grids (`boxes = 192`, `workers = 188`), streamed-once `rhs` and carry
         // reads never exceed their `operand_bytes` across the launch (preventing false re-read

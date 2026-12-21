@@ -48,6 +48,12 @@ impl MatmulRegion {
         CubeStagedRegionMatmulRoutine::all_settings(hw)
     }
 
+    /// Lists every block-scaled region-handoff setting worth racing on `hw`, including the
+    /// extended `M >= 32` and large-`M` whole-box shapes.
+    pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
+        CubeStagedRegionMatmulRoutine::block_scaled_extended_settings(hw)
+    }
+
     /// Prepares a region-handoff matmul for `product` and `spec` on `hw`.
     ///
     /// # Errors
