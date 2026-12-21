@@ -80,12 +80,12 @@ pub(crate) struct StagedShape {
     pub(crate) planes: (usize, usize),
     pub(crate) planes_along_k: usize,
     pub(crate) pipelining: Pipelining,
-    pub(super) k_unit: KUnit,
+    pub k_unit: KUnit,
 }
 
 /// What a step of `K` is in a [`StagedShape`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum KUnit {
+pub enum KUnit {
     /// A box of the TMA engine's row wide: a word of scales and a load of each input.
     Row,
     /// One call of the instruction, which a row of scales that is not whole 32-bit words (a `k` of
@@ -95,7 +95,7 @@ pub(super) enum KUnit {
 
 impl StagedShape {
     /// A shape stepping `K` in rows of the TMA engine's box.
-    pub(crate) const fn rows(
+    pub const fn rows(
         steps: (usize, usize, usize),
         planes: (usize, usize),
         planes_along_k: usize,
@@ -111,7 +111,7 @@ impl StagedShape {
     }
 
     /// This shape stepping `K` one instruction call at a time.
-    pub(super) const fn by_instruction(self) -> Self {
+    pub const fn by_instruction(self) -> Self {
         Self {
             k_unit: KUnit::Instruction,
             ..self
@@ -120,7 +120,7 @@ impl StagedShape {
 
     /// Whether it is one step of `K` deep with one plane along `K`: a step of one call that a
     /// deeper stage would not list, as it is no whole stage of a probe.
-    pub(super) fn is_one_step_deep(&self) -> bool {
+    pub fn is_one_step_deep(&self) -> bool {
         self.steps.2 == 1 && self.planes_along_k == 1
     }
 
