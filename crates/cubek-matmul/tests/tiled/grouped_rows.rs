@@ -522,6 +522,8 @@ struct GatheredRowsProduct {
     k: usize,
     max_rows: usize,
     padding: SourcePadding,
+    /// The bytes a row of the activation's block scales is stored in, where an allocator pads it.
+    scale_pitch_bytes: Option<usize>,
 }
 
 impl GatheredRowsProduct {
@@ -652,7 +654,8 @@ impl GatheredRowsProduct {
     fn lhs(&self, client: &Client) -> StoredTensor {
         match self.stack {
             GatheredStack::PackedRows(format) | GatheredStack::PackedPool(format) => {
-                PackedSlabs::new(client, self.packed_rows(format)).matrix()
+                PackedSlabs::pitched(client, self.packed_rows(format), self.scale_pitch_bytes)
+                    .matrix()
             }
             _ => StoredTensor::plain(self.element().upload(
                 client,
@@ -789,6 +792,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group() {
                 k,
                 max_rows: 4,
                 padding,
+                scale_pitch_bytes: None,
             })
         })
         .collect::<Vec<_>>();
@@ -815,6 +819,8 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds() {
                 k: 128,
                 max_rows,
                 padding: SourcePadding::InRange,
+                scale_pitch_bytes: None,
+                scale_pitch_bytes: None,
             })
         })
         .collect::<Vec<_>>();
@@ -846,6 +852,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
             k,
             max_rows: 4,
             padding: SourcePadding::InRange,
+            scale_pitch_bytes: None,
         });
         let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
         attempt_and_settle(
@@ -869,6 +876,7 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds_over_a_packed_stac
             k: 128,
             max_rows,
             padding: SourcePadding::InRange,
+            scale_pitch_bytes: None,
         });
         attempt_and_settle(
             &staged,
@@ -993,6 +1001,7 @@ fn packed_rows_products(stack: GatheredStack) -> [GatheredRowsProduct; 3] {
         k,
         max_rows,
         padding: SourcePadding::PastSources,
+        scale_pitch_bytes: None,
     })
 }
 
@@ -1048,4 +1057,33 @@ fn cube_staged_reads_packed_rows_in_group_order() {
 #[test]
 fn cube_staged_reads_packed_rows_through_the_table() {
     cube_staged_reads_packed_rows(GatheredStack::PackedPool);
+}
+
+/// NVFP4 rows read through the table at gpt-oss's prompt width, their 192 bytes of block scales a
+/// row stored in 256 as an allocator that rounds row pitches lays them, agree with the decoded
+/// product: a device with a block-scaled instruction launches some block-scaled setting.
+#[test]
+fn cube_staged_reads_nvfp4_rows_through_the_table_over_scales_padded_to_256_bytes() {
+    const K_OF_A_PROMPT: usize = 3072;
+    const PADDED_ROW_BYTES: usize = 256;
+
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
+    if settings.is_empty() {
+        return;
+    }
+    let product = GatheredRowsProduct {
+        stack: GatheredStack::PackedPool(PackedFormat::Nvfp4),
+        k: K_OF_A_PROMPT,
+        max_rows: 32,
+        padding: SourcePadding::PastSources,
+        scale_pitch_bytes: Some(PADDED_ROW_BYTES),
+    };
+    let (launched, refused) = staged.attempt_all(staged.at(settings, &[product]));
+    assert!(
+        launched > 0,
+        "no block-scaled setting launched of {}: {:?}",
+        refused.len(),
+        refused.first()
+    );
 }
