@@ -11,7 +11,7 @@ use cubek_convolution::{DirectTensors, launch_direct};
 use cubek_test_utils::ScopeChecker;
 
 use crate::convolution::{
-    Conv, ConvRoutine, ConvTensors, Convolves, Declines, F16, F32, Pass, Values,
+    BF16, Conv, ConvRoutine, ConvTensors, Convolves, Declines, F16, F32, Pass, Values,
 };
 
 /// The direct routine, which serves every layer here.
@@ -114,4 +114,39 @@ fn direct_f32_matches_the_reference() {
 fn direct_f16_matches_the_reference() {
     let direct = Convolves::new(Direct, Declines::Never);
     direct.check(direct.at(&[Pass::Forward], &Conv::direct_grid(F16)));
+}
+
+/// Two thousand and more products into one output, past the point where an `f16` or `bf16`
+/// accumulator stops growing by one.
+fn long_reduction_layers(element: ElemType) -> [Conv<2>; 2] {
+    [
+        // The weight gradient of a depthwise convolution as a grouped one: the batch folded into
+        // the channels of each group, the output gradient as the kernel.
+        Conv::of(element)
+            .spatial([50, 50])
+            .channels(8)
+            .out_channels(4)
+            .groups(4)
+            .kernel([48, 48])
+            .values(Values::Ones),
+        // A forward layer whose reduction is its channels times its taps.
+        Conv::of(element)
+            .spatial([4, 4])
+            .channels(1024)
+            .out_channels(8)
+            .kernel([3, 3])
+            .values(Values::Ones),
+    ]
+}
+
+#[test]
+fn direct_f16_sums_a_long_reduction_in_f32() {
+    let direct = Convolves::new(Direct, Declines::Never);
+    direct.check(direct.at(&[Pass::Forward], &long_reduction_layers(F16)));
+}
+
+#[test]
+fn direct_bf16_sums_a_long_reduction_in_f32() {
+    let direct = Convolves::new(Direct, Declines::Never);
+    direct.check(direct.at(&[Pass::Forward], &long_reduction_layers(BF16)));
 }

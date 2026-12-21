@@ -76,6 +76,9 @@ pub(crate) enum Values {
     /// values; every partial sum stays under 2048, so even an `f16` accumulator sums them
     /// exactly, and the routine must match the host exactly.
     Ramp,
+    /// Every element is one, so an output is the count of products it sums: any accumulator that
+    /// stops growing before the reduction ends falls short of it.
+    Ones,
 }
 
 /// One convolution of `N` spatial axes: its geometry, the element it reads and writes, how its
@@ -286,6 +289,7 @@ impl<const N: usize> Conv<N> {
             .map(|i| match self.values {
                 Values::SixtyFourths => ((i * 17 + seed) % 67) as f32 / 64. - 33. / 64.,
                 Values::Ramp => ((i % period) % 3) as f32 - 1.,
+                Values::Ones => 1.,
             })
             .map(|value| match self.element {
                 F16 => f16::from_f32(value).to_f32(),
