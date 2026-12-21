@@ -521,6 +521,11 @@ impl HypercubeLastArrivalMatmulRoutine {
                 microkernel.cube().plane(),
                 fill.engine,
             )?;
+            CubeStagedMatmulRoutine::check_spread_step(
+                &item.packings(),
+                microkernel.cube().plane(),
+                false,
+            )?;
         }
         let target = Self::cubes(hw, settings)?;
         let dimensions = [item.dimensions.m, item.dimensions.n];

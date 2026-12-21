@@ -182,6 +182,11 @@ impl<'a> CubeStagedPlacement<'a> {
                 microkernel.plane(),
                 fill.engine,
             )?;
+            CubeStagedMatmulRoutine::check_spread_step(
+                &item.packings(),
+                microkernel.plane(),
+                fill.engine != CopyEngine::Tma && store == CubeStagedStore::Fragments,
+            )?;
         }
         let contracted = microkernel.contracted(&item);
         // The planes cut the roles before the cubes are placed in them.

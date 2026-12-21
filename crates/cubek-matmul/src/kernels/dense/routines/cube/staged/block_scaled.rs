@@ -40,7 +40,6 @@ use crate::kernels::{
     MatmulRoutineProblem, MatmulView, MatmulWorkspaceCapacity,
 };
 use core::num::NonZeroUsize;
-use cubecl::cmma::MatrixIdent;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 use cubecl::tile::launch::{CopyEngine, Decline};
@@ -348,15 +347,6 @@ impl CubeStagedMatmulRoutine {
         let region =
             block_scaled_step_in(hw, inputs, unit).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
         let instruction = plane.instruction();
-        let spreads = instruction.form().is_some_and(|form| {
-            form.spreads(
-                MatrixIdent::B,
-                inputs.rhs.map(|packing| packing.scheme.value),
-            )
-        });
-        if spreads && !by_units {
-            return Err(MATMUL_SPREAD_RHS_UNSERVED);
-        }
         let [(_, m), (_, n), (_, k)] = instruction.shape();
         if !by_tma
             && instruction

@@ -1,11 +1,12 @@
 use super::base::{
     self, CubeStagedMatmulRoutineBlueprint, CubeStagedMatmulRoutineWalk, CubeStagedTmaBinding,
 };
-use super::block_scaled::{self, StagedShape};
+use super::block_scaled::{self, MATMUL_SPREAD_RHS_UNSERVED, StagedShape};
 use crate::kernels::{
     CUBE_STRIPS, CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors,
 };
+use cubecl::cmma::MatrixIdent;
 use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
@@ -20,6 +21,7 @@ use cubek_microkernel::matmul::plane::{
 };
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulRowsKind};
 use cubek_std::Hardware;
+use cubek_std::layout::stored::Packing;
 use cubek_std::microkernel::{KernelEstimate, Microkernel, StageLayout};
 use cubek_std::routine::{Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 
@@ -884,6 +886,29 @@ impl MatmulRoutine<CubeStagedMatmulMicrokernel, CubeStagedMatmulRoutineWalk>
 }
 
 impl CubeStagedMatmulRoutine {
+    /// Whether `plane` reads `inputs` where its weight spreads one code a byte: only where the
+    /// units fill the stages and the fragments store the box (`by_units`).
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_SPREAD_RHS_UNSERVED`] where the weight spreads and `by_units` does not hold.
+    pub(crate) fn check_spread_step(
+        inputs: &MatmulOperands<Option<Packing>>,
+        plane: &PlaneFragmentMatmulMicrokernel,
+        by_units: bool,
+    ) -> Result<(), Decline> {
+        let spreads = plane.instruction().form().is_some_and(|form| {
+            form.spreads(
+                MatrixIdent::B,
+                inputs.rhs.map(|packing| packing.scheme.value),
+            )
+        });
+        match spreads && !by_units {
+            true => Err(MATMUL_SPREAD_RHS_UNSERVED),
+            false => Ok(()),
+        }
+    }
+
     /// A launch of a routine whose cubes stage `settings`, prepared by `prepare` at the TMA
     /// engine's fill first, where the device has a bulk tensor copy and the engine lands every
     /// stage as `settings` asks; then, unless that attempt is [`Broken`](Decline::Broken), at the

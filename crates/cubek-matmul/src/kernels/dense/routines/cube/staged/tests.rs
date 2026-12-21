@@ -2628,10 +2628,9 @@ mod base {
     /// The spread pair's `m`, `n` and `k`: whole boxes of every block-scaled setting.
     const SPREAD_PAIR_EXTENTS: [usize; 3] = [128, 256, 512];
 
-    /// What the block-scaled step check answers the spread pair, MXFP8 rows against packed
-    /// MXFP4 weights, for each plane that prepares, under a fill by the TMA engine (`by_tma`) and
-    /// a fill and store by the units (`by_units`).
-    fn spread_pair_checked(by_tma: bool, by_units: bool) -> Vec<Result<(), Decline>> {
+    /// What the spread check answers the spread pair, MXFP8 rows against packed MXFP4 weights, for
+    /// each plane that prepares, with the units filling and storing the box or not (`by_units`).
+    fn spread_pair_checked(by_units: bool) -> Vec<Result<(), Decline>> {
         use cubecl::tile::BlockScaledOperands;
 
         let hw = devices::offering_block_scaled(devices::h100());
@@ -2650,11 +2649,9 @@ mod base {
             .into_iter()
             .filter_map(|(_, prepared)| prepared.ok())
             .map(|(blueprint, _)| {
-                CubeStagedMatmulRoutine::check_block_scaled_step(
-                    &hw,
+                CubeStagedMatmulRoutine::check_spread_step(
                     &inputs,
                     blueprint.microkernel.plane(),
-                    by_tma,
                     by_units,
                 )
             })
@@ -2663,19 +2660,11 @@ mod base {
         checked
     }
 
-    /// Stages the TMA engine fills decline the spread pair.
+    /// A launch the units do not both fill and store, by the TMA engine's fill or its store as the
+    /// region and the hypercube store, declines the spread pair.
     #[test]
-    fn the_spread_pair_is_declined_under_a_tma_fill() {
-        for checked in spread_pair_checked(true, false) {
-            assert_eq!(checked, Err(MATMUL_SPREAD_RHS_UNSERVED));
-        }
-    }
-
-    /// A box the TMA engine stores, as the region and the hypercube store it, declines the spread
-    /// pair though the units fill its stages.
-    #[test]
-    fn the_spread_pair_is_declined_under_a_tma_store() {
-        for checked in spread_pair_checked(false, false) {
+    fn the_spread_pair_is_declined_off_the_units() {
+        for checked in spread_pair_checked(false) {
             assert_eq!(checked, Err(MATMUL_SPREAD_RHS_UNSERVED));
         }
     }
@@ -2683,7 +2672,7 @@ mod base {
     /// Stages the units fill, into fragments that store the box, serve the spread pair.
     #[test]
     fn the_spread_pair_is_served_by_units() {
-        for checked in spread_pair_checked(false, true) {
+        for checked in spread_pair_checked(true) {
             assert_eq!(checked, Ok(()));
         }
     }
