@@ -103,6 +103,49 @@ fn an_mxfp8_activation_against_a_wide_mxfp4_weight_answers_on_the_8_bit_instruct
     read_by_a_block_scaled_setting(product.n(4096).k(4096));
 }
 
+/// The weight's rows of `ue8m0` scales each at a power-of-two pitch, as a framework's allocator
+/// lays them, at depths whose rows of scales are no power of two: every block-scaled setting that
+/// reads the weight steps its scale rows at their pitch.
+#[test]
+fn an_mxfp4_weight_with_pitched_scale_rows_answers_on_the_8_bit_instruction() {
+    if skip_unless_spread_instruction() {
+        return;
+    }
+    let product = PackedProduct::of(
+        Stored::Packed {
+            format: PackedFormat::Mxfp8,
+            seed: 1,
+        },
+        Stored::PackedPitchedScales {
+            format: PackedFormat::Mxfp4,
+            seed: 2,
+        },
+    );
+    read_by_a_block_scaled_setting(product.clone().m(64).n(3072).k(3072));
+    read_by_a_block_scaled_setting(product.m(33).n(128).k(2880));
+}
+
+/// The activation's rows of `ue8m0` scales each at a power-of-two pitch, as a framework's
+/// allocator lays a quantized activation's, at depths whose rows of scales are no power of two.
+#[test]
+fn an_mxfp8_activation_with_pitched_scale_rows_answers_on_the_8_bit_instruction() {
+    if skip_unless_spread_instruction() {
+        return;
+    }
+    let product = PackedProduct::of(
+        Stored::PackedPitchedScales {
+            format: PackedFormat::Mxfp8,
+            seed: 1,
+        },
+        Stored::Packed {
+            format: PackedFormat::Mxfp4,
+            seed: 2,
+        },
+    );
+    read_by_a_block_scaled_setting(product.clone().m(64).n(3072).k(3072));
+    read_by_a_block_scaled_setting(product.m(33).n(128).k(2880));
+}
+
 /// `e5m2` rows against the packed MXFP4 weight take the mixed `e5m2` by `e2m1` instruction.
 #[test]
 fn an_e5m2_activation_against_an_mxfp4_weight_answers_on_the_8_bit_instruction() {

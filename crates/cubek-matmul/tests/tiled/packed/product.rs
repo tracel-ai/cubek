@@ -24,7 +24,7 @@ use cubek_test_utils::{HostData, HostDataVec, HostMatmul};
 use half::{bf16, f16};
 
 use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
-use crate::tiled::packed::{HostSlabs, PackedFormat, PackedSlabs, PackedSlabsSpec};
+use crate::tiled::packed::{HostSlabs, PackedFormat, PackedSlabs, PackedSlabsSpec, ScaleRows};
 use crate::tiled::{RoutineProduct, upload, used_workspace};
 
 /// Loose enough for a `bf16` output.
@@ -52,6 +52,9 @@ pub(crate) enum Stored {
         seed: usize,
         roles: ColumnRoles,
     },
+    /// Packed along `k` in `format`, its rows of block scales each at a power-of-two pitch, as a
+    /// framework's allocator lays them ([`ScaleRows::Pitched`]).
+    PackedPitchedScales { format: PackedFormat, seed: usize },
     /// An operand packed along `k` in `format`, laid in an explicit tile order.
     PackedInExplicitTiles {
         format: PackedFormat,
@@ -217,6 +220,12 @@ impl PackedProduct {
             Stored::Packed { format, seed } => {
                 PackedSlabs::new(client, self.spec(operand, format, seed)).matrix()
             }
+            Stored::PackedPitchedScales { format, seed } => PackedSlabs::with_scale_rows(
+                client,
+                self.spec(operand, format, seed),
+                ScaleRows::Pitched,
+            )
+            .matrix(),
             Stored::PackedViewedTransposed { format, seed } => {
                 let matrix = PackedSlabs::new(client, self.spec(operand, format, seed)).matrix();
                 Self::viewed_transposed(client, matrix, self.k)
@@ -306,6 +315,7 @@ impl PackedProduct {
             (
                 Stored::Packed { format, seed }
                 | Stored::PackedViewedTransposed { format, seed }
+                | Stored::PackedPitchedScales { format, seed }
                 | Stored::PackedInTiles { format, seed, .. }
                 | Stored::PackedInExplicitTiles { format, seed, .. },
                 _,
