@@ -863,8 +863,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6e1b8cce69693ade3b3d22e23d5417e2c6b4c008dbb9cb642507b4623901945"
 dependencies = [
  "cubecl-core",
  "cubecl-cpu",
@@ -883,8 +884,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-common"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbb527743307916b4021070d3daede1df7e8ed8b7107bd71602f287c4aa118a2"
 dependencies = [
  "async-channel",
  "bytemuck",
@@ -918,8 +920,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-core"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c584f0a0325e0bc82340810759236b33e3a1203e3c91418c2c690df80278549"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -948,8 +951,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cpp"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43c6daaa846d0af5dc51abe5da290c8d4760f2bb670eddb74e654963b835f750"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -969,8 +973,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cpu"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c041bd1568b930851d0f99569c2a4a8a4cd121587de729e40954ccb03e49a25f"
 dependencies = [
  "bytemuck",
  "crossbeam-utils",
@@ -990,8 +995,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cuda"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29f6bbfb1f1a7535510b45d81145d40611e472be3f59d269b34116048da3e670"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1010,8 +1016,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-environment"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "558ec341b6097f328f5b960e8b11d805e51dd97980c644ce9f9b8dbccde730fe"
 dependencies = [
  "branches",
  "buildid",
@@ -1036,8 +1043,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-hip"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c014003b8e3dafd4d97806393bf31bf1ae12652f429863817c0bde7858cac737"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1069,8 +1077,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-ir"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12a37e7b9bd14698579cfef5b55a2a23192c4f9ffd4a6f93b248cebe4c6fb244"
 dependencies = [
  "bumpalo",
  "cubecl-common",
@@ -1099,8 +1108,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-llvm"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f12596af38f981c3dc8fd642954f4d6c5ea41bac86c8e5a410c195ce4118fbb"
 dependencies = [
  "cc",
  "cubecl-common",
@@ -1119,8 +1129,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-macros"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1768bff76bb5526eda6296cf512cb9e0c25427fa58fdba773f35c4cbf21af332"
 dependencies = [
  "darling 0.24.1",
  "derive_more",
@@ -1135,8 +1146,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-macros-internal"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "852553ffe681596de5f21e05859c9904535b0c1e4520a746dd3d56794c5f7876"
 dependencies = [
  "darling 0.24.1",
  "inflections",
@@ -1147,8 +1159,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-metal"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07b5e086b1025050bcad493176d61d9243c8fa9fa68bb2667909e2afce72d569"
 dependencies = [
  "block2",
  "bytemuck",
@@ -1171,8 +1184,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-monitoring"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75a3588bc4ec0f9992c6e58a5195b8dbcc45cb0332e17a1cc88b834b9da1cc68"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -1184,8 +1198,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-opt"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3daeea18e032d3c1c7893b32c38cc62f355f9528c8b4a5f565beaf656e2a4158"
 dependencies = [
  "cubecl-common",
  "cubecl-ir",
@@ -1204,8 +1219,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-runtime"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dfe48b2909d5e16a52f8722cf796f43fa61b3cbe629d2c051e27755e99a85ccd"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1234,8 +1250,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-server"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa6c83d5873e439039bfa5aac5de6591c9f098c90bd9d134746e30e4568adf6e"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1262,8 +1279,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-spirv"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1d8b15a5cee47e4de533c201b9ec3793d432e9b58b9a262be99a7522e5594ef"
 dependencies = [
  "bitflags 2.13.2",
  "cubecl-common",
@@ -1284,8 +1302,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-std"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a04e17286e12990fc4c076a7c67f5758d97a98eb56db24a8f8682291a7f4fff4"
 dependencies = [
  "cubecl-common",
  "cubecl-core",
@@ -1300,8 +1319,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-tile"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1630d0b63a4e35d64868829c0a78ea53da4986b5b3be56bc775e58b0bbe76d4e"
 dependencies = [
  "cubecl-core",
  "cubecl-ir",
@@ -1314,8 +1334,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-wgpu"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "152ad7f6dec8efa8425e14f53605fcf3b79226ce60ec7da2506eaf6d5e6651c9"
 dependencies = [
  "ash",
  "bytemuck",
@@ -1345,8 +1366,9 @@ dependencies = [
 
 [[package]]
 name = "cubecl-zspace"
-version = "0.12.0-pre.3"
-source = "git+https://github.com/tracel-ai/cubecl?rev=4ee581eb1b93051daa308e9fd53da44585cfd245#4ee581eb1b93051daa308e9fd53da44585cfd245"
+version = "0.12.0-pre.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57ac8fe162f170081a4ab17e91302b30e5beda7d40174cff7aabd993046b3ba8"
 dependencies = [
  "serde",
  "smallvec",
@@ -4499,8 +4521,9 @@ checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 
 [[package]]
 name = "tracel-llvm-bundler"
-version = "23.1.0-4"
-source = "git+https://github.com/tracel-ai/tracel-llvm.git?rev=6071e49d1582f9eb1d05d3c56dfcd41d419639b0#6071e49d1582f9eb1d05d3c56dfcd41d419639b0"
+version = "23.1.0-5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a328ce70c259faa8cba2600bd6e0836d1aa3b1e49f6ac773b37557eb620ded57"
 dependencies = [
  "anyhow",
  "cc",
