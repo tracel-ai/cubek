@@ -59,6 +59,9 @@ pub struct OperandBindingSpec {
     pub id: TensorId,
     /// Storage element type held by the primary values buffer.
     pub storage_elem: ElemType,
+    /// Optional accumulation element type overriding the default widened accumulator for an output
+    /// produced by a reduction or contraction.
+    pub accumulator_elem: Option<ElemType>,
     /// Quantization scheme under which the operand is stored (zero levels when unquantized).
     pub scheme: QuantScheme,
     /// Codebook descriptor for index-quantized operands, when applicable.
@@ -89,6 +92,7 @@ impl OperandBindingSpec {
         Self {
             id,
             storage_elem,
+            accumulator_elem: None,
             scheme,
             codebook: None,
             alignment_bytes: 0,
@@ -143,6 +147,14 @@ impl OperandBindingSpec {
     pub fn with_codebook(self, codebook: CodebookSpec) -> Self {
         Self {
             codebook: Some(codebook),
+            ..self
+        }
+    }
+
+    /// Sets an explicit accumulation element type overriding the default accumulator for an output.
+    pub fn with_accumulator_elem(self, accumulator_elem: ElemType) -> Self {
+        Self {
+            accumulator_elem: Some(accumulator_elem),
             ..self
         }
     }

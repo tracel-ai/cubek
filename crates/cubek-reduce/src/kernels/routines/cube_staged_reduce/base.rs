@@ -7,9 +7,7 @@ use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
 use cubek_compose::settings::{CubeCompositionSettings, ScopeSettings};
-use cubek_compose::{
-    CompositionBlueprint, MicrokernelNode, ReduceMicrokernel, cube_composition_kernel,
-};
+use cubek_compose::{MicrokernelNode, ReduceMicrokernel, cube_composition_kernel};
 use cubek_microkernel::reduce::cube::{
     CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings,
 };
@@ -17,7 +15,6 @@ use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
-use cubek_std::scope::Scope;
 
 /// Every owner a cube, whose units reduce its rows together: few long rows, a cube each. Where its
 /// units all read one line of rows, they are the cube's `x`, as many as its microkernel's planes
@@ -134,11 +131,7 @@ impl ReduceRoutine for CubeStagedReduceRoutine {
         blueprint: CubeStagedReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let composed = CompositionBlueprint::single(
-            Scope::Cube,
-            problem.kernel(&blueprint.partitioning),
-            MicrokernelNode::Reduce(ReduceMicrokernel::CubeStaged(blueprint.microkernel)),
-        );
+        let composed = blueprint.composed.clone();
         launch_reduce_kernel!(
             cube_composition_kernel,
             composed,

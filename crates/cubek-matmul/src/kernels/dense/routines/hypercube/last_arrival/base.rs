@@ -551,6 +551,7 @@ impl HypercubeLastArrivalMatmulRoutine {
         }
     }
 
+    #[inline(never)]
     fn pick_filled(
         hw: &Hardware,
         item: &cubek_microkernel::matmul::MatmulWorkItem,
@@ -769,13 +770,16 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        let mut settings = match problem.packings() != MatmulOperands::all(None) {
-            true => Self::packed_settings(hw),
-            false => Self::settings(hw),
+        let packings = problem.packings();
+        let settings = if packings.lhs.is_some() && packings.rhs.is_some() {
+            let mut list = Self::block_scaled_settings(hw);
+            list.extend(Self::packed_settings(hw));
+            list
+        } else if packings != MatmulOperands::all(None) {
+            Self::packed_settings(hw)
+        } else {
+            Self::settings(hw)
         };
-        if problem.packings().lhs.is_some() && problem.packings().rhs.is_some() {
-            settings.extend(Self::block_scaled_settings(hw));
-        }
         first_served(
             settings
                 .iter()

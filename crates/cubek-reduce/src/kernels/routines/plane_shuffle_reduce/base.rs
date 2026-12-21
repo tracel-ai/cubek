@@ -7,9 +7,7 @@ use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
 use cubek_compose::settings::{PlaneCompositionSettings, ScopeSettings};
-use cubek_compose::{
-    CompositionBlueprint, MicrokernelNode, ReduceMicrokernel, plane_composition_kernel,
-};
+use cubek_compose::{MicrokernelNode, ReduceMicrokernel, plane_composition_kernel};
 use cubek_microkernel::reduce::plane::{
     PlaneShuffleReduceMicrokernel, PlaneShuffleReduceMicrokernelSettings,
 };
@@ -17,7 +15,6 @@ use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
-use cubek_std::scope::Scope;
 
 /// Every owner a plane of the launch, which reduces its rows with the plane microkernel; the
 /// launch groups `plane_count` of them in a cube along the innermost row dimension.
@@ -135,11 +132,7 @@ impl ReduceRoutine for PlaneShuffleReduceRoutine {
         blueprint: PlaneShuffleReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let composed = CompositionBlueprint::single(
-            Scope::Plane,
-            problem.kernel(&blueprint.partitioning),
-            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneShuffle(blueprint.microkernel)),
-        );
+        let composed = blueprint.composed.clone();
         launch_reduce_kernel!(
             plane_composition_kernel,
             composed,

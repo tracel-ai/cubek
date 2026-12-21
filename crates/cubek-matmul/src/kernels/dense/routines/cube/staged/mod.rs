@@ -20,7 +20,8 @@ pub use base::{
     MATMUL_DECODED_LINE_NARROWER_THAN_WORD,
 };
 pub(crate) use base::{
-    bind_tma_inputs_for, check_decoded_widths, check_tma_fill, widths_in_blocks,
+    bind_tma_inputs_for, build_composed_blueprint, check_decoded_widths, check_tma_fill,
+    widths_in_blocks,
 };
 pub use block_scaled::MATMUL_BLOCK_SCALED_STEP_UNWHOLE;
 pub(crate) use block_scaled::{StagedShape, block_scaled_hypercube_settings};

@@ -249,13 +249,15 @@ fn extract_mean(
     let out_binding = extractor.binding(mean.out_id).ok_or(Decline::Unserved {
         why: UNSUPPORTED_REDUCE,
     })?;
-    let accum_elem = extractor
-        .binding(mean.mid_id)
-        .or_else(|| extractor.binding(mean.count_id))
-        .map_or_else(
-            || accumulator_for(ReduceOperation::Mean, input_binding.storage_elem),
-            |binding| binding.storage_elem,
-        );
+    let accum_elem = out_binding
+        .accumulator_elem
+        .or_else(|| {
+            extractor
+                .binding(mean.mid_id)
+                .or_else(|| extractor.binding(mean.count_id))
+                .map(|binding| binding.storage_elem)
+        })
+        .unwrap_or_else(|| accumulator_for(ReduceOperation::Mean, input_binding.storage_elem));
     let space = stage.problem.space();
     let reduced_count = space.extent(mean.reduce_dim);
     if reduced_count == 0 {
@@ -312,15 +314,16 @@ fn extract_single_reduce(
         why: UNSUPPORTED_REDUCE,
     })?;
     let has_runtime_k = validate_runtime_k(extractor, *runtime_k_input)?;
-    let (out_id, out, out_elem, indices_id, indices_elem) = match node.outputs.as_slice() {
-        [out_id] => extract_single_output(extractor, *out_id)?,
-        [val_id, idx_id] => extract_indexed_outputs(extractor, *val_id, *idx_id)?,
-        _ => {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_REDUCE,
-            });
-        }
-    };
+    let (out_id, out, out_elem, accum_override, indices_id, indices_elem) =
+        match node.outputs.as_slice() {
+            [out_id] => extract_single_output(extractor, *out_id)?,
+            [val_id, idx_id] => extract_indexed_outputs(extractor, *val_id, *idx_id)?,
+            _ => {
+                return Err(Decline::Unserved {
+                    why: UNSUPPORTED_REDUCE,
+                });
+            }
+        };
     let space = stage.problem.space();
     let reduced_count = space.extent(*reduce_dim);
     if reduced_count == 0 {
@@ -347,7 +350,8 @@ fn extract_single_reduce(
         out_id,
         indices_id,
         input_elem: input_binding.storage_elem,
-        accum_elem: accumulator_for(operation, input_binding.storage_elem),
+        accum_elem: accum_override
+            .unwrap_or_else(|| accumulator_for(operation, input_binding.storage_elem)),
         out_elem,
         indices_elem,
         reduced_is_innermost: input.dims.last().copied() == Some(*reduce_dim),
@@ -359,6 +363,7 @@ type ExtractedOutputs<'a> = (
     TensorId,
     &'a cubek_std::operand::OperandSpec,
     ElemType,
+    Option<ElemType>,
     Option<TensorId>,
     Option<ElemType>,
 );
@@ -371,7 +376,14 @@ fn extract_single_output<'a>(
     let out_binding = extractor.binding(out_id).ok_or(Decline::Unserved {
         why: UNSUPPORTED_REDUCE,
     })?;
-    Ok((out_id, out, out_binding.storage_elem, None, None))
+    Ok((
+        out_id,
+        out,
+        out_binding.storage_elem,
+        out_binding.accumulator_elem,
+        None,
+        None,
+    ))
 }
 
 fn extract_indexed_outputs<'a>(
@@ -391,6 +403,7 @@ fn extract_indexed_outputs<'a>(
         val_id,
         val,
         val_binding.storage_elem,
+        val_binding.accumulator_elem,
         Some(idx_id),
         Some(idx_binding.storage_elem),
     ))

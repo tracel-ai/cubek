@@ -18,8 +18,7 @@ use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Launcher, Partitioning};
 use cubek_compose::settings::HypercubeReduceMode;
 use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel,
-    hypercube_composition_kernel,
+    KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel, hypercube_composition_kernel,
 };
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
@@ -27,7 +26,6 @@ use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{Breakable, Grid, Routine};
-use cubek_std::scope::Scope;
 
 /// The extents a hypercube launch is handed at run time, which its kernel does not compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,13 +444,7 @@ impl ReduceRoutine for HypercubeLastArrivalReduceRoutine {
             })
             .transpose()?;
         let arrivals = arrivals.binding().into_tensor_arg().into_buffer_arg();
-        let composed = CompositionBlueprint::single(
-            Scope::Hypercube,
-            problem.kernel(&blueprint.partitioning),
-            MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(
-                blueprint.microkernel,
-            )),
-        );
+        let composed = blueprint.composed;
         let operands =
             KernelOperandsLaunch::two_u32_scalars(extents.part_count, extents.value_count);
         let elements = ReducePreparer::compose_elements(problem);
@@ -586,6 +578,29 @@ mod tests {
         let (blueprint, _) = HypercubeLastArrivalReduceRoutine::prepare(&hw, &problem, &settings)
             .expect("strix halo serves f16 sum");
         assert!(blueprint.lane_count <= hw.vector_ceiling(ElemType::Float(FloatKind::F32)));
+    }
+
+    #[test]
+    fn respects_explicit_f32_accumulator_for_f16_top_k() {
+        let hw = devices::h100();
+        let mut problem = given_scratch(ReduceRoutineProblem::dense(
+            &[1, 151_936],
+            1,
+            ReduceOperation::ArgTopK { k: 20 },
+        ));
+        problem.elements = ReduceElements {
+            input: ElemType::Float(FloatKind::F16),
+            accumulator: ElemType::Float(FloatKind::F32),
+            out: ElemType::Float(FloatKind::F16),
+        };
+        let settings = HypercubeLastArrivalReduceRoutine::settings(&hw)[0];
+        let (blueprint, _) = HypercubeLastArrivalReduceRoutine::prepare(&hw, &problem, &settings)
+            .expect("h100 serves f16 top-k with f32 accumulator");
+        assert_eq!(
+            blueprint.microkernel.item().accumulator,
+            ElemType::Float(FloatKind::F32)
+        );
+        assert_eq!(blueprint.lane_count, 1);
     }
 
     #[test]

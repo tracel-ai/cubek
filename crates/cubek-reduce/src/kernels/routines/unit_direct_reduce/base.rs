@@ -7,9 +7,7 @@ use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
 use cubek_compose::settings::ScopeSettings;
-use cubek_compose::{
-    CompositionBlueprint, MicrokernelNode, ReduceMicrokernel, unit_composition_kernel,
-};
+use cubek_compose::{MicrokernelNode, ReduceMicrokernel, unit_composition_kernel};
 use cubek_microkernel::reduce::unit::{
     UnitDirectReduceMicrokernel, UnitDirectReduceMicrokernelSettings,
 };
@@ -17,7 +15,6 @@ use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
-use cubek_std::scope::Scope;
 
 /// Every owner a unit of the launch, which reduces its rows alone: many short rows, a unit each.
 /// The launch groups its units in cubes of `plane_count` planes as wide as the device dispatches
@@ -134,11 +131,7 @@ impl ReduceRoutine for UnitDirectReduceRoutine {
         blueprint: UnitDirectReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let composed = CompositionBlueprint::single(
-            Scope::Unit,
-            problem.kernel(&blueprint.partitioning),
-            MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(blueprint.microkernel)),
-        );
+        let composed = blueprint.composed.clone();
         launch_reduce_kernel!(
             unit_composition_kernel,
             composed,

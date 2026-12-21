@@ -100,10 +100,12 @@ impl Composable for ReduceRoutineProblem {
                 elem_alignment: self.input_layout.elem_alignment,
                 start_bytes: input_start,
             }),
-            OperandBindingSpec::plain(out, self.elements.out).with_placement(Placement {
-                elem_alignment: self.out_layout.elem_alignment,
-                start_bytes: self.out_layout.start_bytes,
-            }),
+            OperandBindingSpec::plain(out, self.elements.out)
+                .with_accumulator_elem(self.elements.accumulator)
+                .with_placement(Placement {
+                    elem_alignment: self.out_layout.elem_alignment,
+                    start_bytes: self.out_layout.start_bytes,
+                }),
         ];
         push_count_binding(&mut specs, count, self.elements.accumulator);
         push_indices_binding(&mut specs, self.indices, indices_id);
@@ -260,6 +262,7 @@ impl ReducePreparer {
                 microkernel,
                 partitioning: Partitioning::new(space, prepared_part.levels().to_vec()),
                 lane_count,
+                composed: prepared.blueprint().clone(),
             },
             prepared.grid().clone(),
         ))

@@ -348,7 +348,13 @@ where
         ComputeScope::MMA_PLANE_GROUP => Scope::PlaneGroup(WGMMA_PLANE_GROUP_COUNT),
         _ => Scope::Cube,
     };
-    let composed = bp.shared_memory.composed.clone();
+    let composed = super::build_composed_blueprint(
+        &bp.microkernel,
+        &bp.partitioning,
+        &item,
+        bp.shared_memory.walk,
+        &bp.shared_memory.storage,
+    );
     prepare_composed_sink(
         hw,
         &tensors,

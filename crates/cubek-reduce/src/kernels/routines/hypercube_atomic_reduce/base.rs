@@ -13,8 +13,7 @@ use cubecl::tile::launch::{
 use cubecl::tile::space::ComputeScope;
 use cubek_compose::settings::HypercubeReduceMode;
 use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel,
-    hypercube_composition_kernel,
+    KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel, hypercube_composition_kernel,
 };
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeAtomicReduceMicrokernel;
@@ -22,7 +21,6 @@ use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
-use cubek_std::scope::Scope;
 
 /// Every row split into parts along the reduced dim, a cube a part, which reduces it as the cube
 /// routine reduces a row and adds its total into the output: a sum of few rows, too long for one
@@ -175,11 +173,7 @@ impl ReduceRoutine for HypercubeAtomicReduceRoutine {
         grid: Grid,
     ) -> Result<(), Decline> {
         let elements = problem.elements;
-        let composed = CompositionBlueprint::single(
-            Scope::Hypercube,
-            problem.kernel(&blueprint.partitioning),
-            MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeAtomic(blueprint.microkernel)),
-        );
+        let composed = blueprint.composed;
         // SAFETY: both operands are bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles; the output only receives atomic adds. Its shared memory is the slots its

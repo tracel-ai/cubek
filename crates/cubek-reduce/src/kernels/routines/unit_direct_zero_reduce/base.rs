@@ -9,16 +9,12 @@ use cubecl::tile::launch::{
     Buffered, Decline, DestinationLaunch, StoredTileOperand, Vectorization,
 };
 use cubek_compose::settings::ScopeSettings;
-use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MapMicrokernel, MicrokernelNode,
-    unit_composition_kernel,
-};
+use cubek_compose::{KernelOperandsLaunch, unit_composition_kernel};
 use cubek_microkernel::zero::ZeroOperand;
 use cubek_microkernel::zero::unit::{UnitDirectZeroMicrokernel, UnitDirectZeroMicrokernelSettings};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
-use cubek_std::scope::Scope;
 
 /// A reduction's output zeroed, a unit per box of rows' cells: what a reduction that adds its
 /// parts into the output starts from ([`HypercubeAtomicReduceRoutine`](crate::kernels::HypercubeAtomicReduceRoutine)).
@@ -140,11 +136,7 @@ impl UnitDirectZeroReduceRoutine {
         let (launcher, out) = ReduceBinder::bind_out(tensors, &blueprint, &grid)?;
         let problem = tensors.problem();
         let out_elem = problem.elements.out;
-        let composed = CompositionBlueprint::single(
-            Scope::Unit,
-            problem.kernel(&blueprint.partitioning),
-            MicrokernelNode::Map(MapMicrokernel::UnitZero(blueprint.microkernel)),
-        );
+        let composed = blueprint.composed;
         // SAFETY: the output is bound through the launcher, which masks the writes of a tile the
         // problem's edge cuts short, and the kernel indexes no buffer but through its tile; it
         // holds no shared memory.

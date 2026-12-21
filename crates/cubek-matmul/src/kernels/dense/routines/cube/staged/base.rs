@@ -56,23 +56,13 @@ pub type CubeStagedMatmulRoutineBlueprint =
 
 /// What a cube staged kernel walks, as its microkernel's resolution settled it
 /// ([`CubeStagedMatmulResolution`](cubek_microkernel::matmul::cube::CubeStagedMatmulResolution)).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CubeStagedMatmulRoutineWalk {
     /// The walk each cube runs.
     pub walk: CubeStagedMatmulResolved,
     /// How a stage the walk holds lays its cells out.
     pub storage: StageStorage,
-    /// Prebuilt compile-time composition blueprint cached by `prepare`.
-    pub composed: CompositionBlueprint,
 }
-
-impl PartialEq for CubeStagedMatmulRoutineWalk {
-    fn eq(&self, other: &Self) -> bool {
-        self.walk == other.walk && self.storage == other.storage
-    }
-}
-
-impl Eq for CubeStagedMatmulRoutineWalk {}
 
 /// What the TMA engine moves for a cube staged kernel, bound beside its operands: nothing where
 /// its units or the copy engine fill the stages and its fragments store the box.
@@ -373,12 +363,9 @@ impl<'a> CubeStagedPlacement<'a> {
         if problem.has_slab_row_scales() && microkernel.pipelining().stage_count() > 1 {
             return Err(CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING);
         }
-        let composed =
-            build_composed_blueprint(&microkernel, &partitioning, &item, resolved.walk, &storage);
         let walk = CubeStagedMatmulRoutineWalk {
             walk: resolved.walk,
             storage,
-            composed,
         };
         let blueprint = match item.blocks {
             None => float_blueprint(hw, problem, microkernel, partitioning, walk),
@@ -747,7 +734,13 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     // The elements of the item its planes contract: packed inputs it decodes at the element
     // they decode into, ones it reads as stored at the element their values name.
     let elements = blueprint.microkernel.contracted(&item).kernel_elements();
-    let composed = blueprint.shared_memory.composed;
+    let composed = build_composed_blueprint(
+        &blueprint.microkernel,
+        &blueprint.partitioning,
+        &item,
+        blueprint.shared_memory.walk,
+        &blueprint.shared_memory.storage,
+    );
     let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
     // SAFETY: every operand is bound through the launcher, which masks the reads and writes
     // of a tile the problem's edge cuts short, or by a descriptor, whose copies fill what lies
@@ -773,9 +766,9 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     }
 }
 
-/// Builds the compile-time [`CompositionBlueprint`] once during `prepare` for a cube-staged
-/// matmul, preserving dynamic extents and block-scaled compiled dimensions.
-fn build_composed_blueprint(
+/// Builds the compile-time [`CompositionBlueprint`] for a cube-staged matmul launch, preserving
+/// dynamic extents and block-scaled compiled dimensions.
+pub(crate) fn build_composed_blueprint(
     microkernel: &CubeStagedMatmulMicrokernel,
     partitioning: &MatmulPartitioning,
     item: &MatmulWorkItem,
