@@ -10,6 +10,7 @@
 use core::fmt::Debug;
 
 use cubecl::client::Client;
+use cubecl::features::TypeUsage;
 use cubecl::ir::{AddressType, ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
@@ -76,6 +77,11 @@ pub(crate) enum Values {
     /// values; every partial sum stays under 2048, so even an `f16` accumulator sums them
     /// exactly, and the routine must match the host exactly.
     Ramp,
+    /// Every element is one, so an output is the count of products it sums.
+    Ones,
+    /// Sixty-fourths in `[0, 1.03]`: sums grow with the reduction, so an accumulator that is too
+    /// narrow drops the products that no longer change it.
+    Positive,
 }
 
 /// One convolution of `N` spatial axes: its geometry, the element it reads and writes, how its
@@ -296,6 +302,8 @@ impl<const N: usize> Conv<N> {
             .map(|i| match self.values {
                 Values::SixtyFourths => ((i * 17 + seed) % 67) as f32 / 64. - 33. / 64.,
                 Values::Ramp => ((i % period) % 3) as f32 - 1.,
+                Values::Ones => 1.,
+                Values::Positive => ((i * 17 + seed) % 67) as f32 / 64.,
             })
             .map(|value| match self.element {
                 F16 => f16::from_f32(value).to_f32(),
@@ -393,10 +401,11 @@ impl<const N: usize> Conv<N> {
         )
     }
 
-    /// Exact where every accumulator sums the values exactly; else the output element's rounding.
+    /// Exact where every accumulator sums the values exactly and the element holds the result; else
+    /// the output element's rounding.
     pub(crate) fn tolerance(&self) -> f32 {
         match (self.values, self.element) {
-            (Values::Ramp, _) => 0.,
+            (Values::Ramp | Values::Ones, _) => 0.,
             (_, F16) => 2e-3,
             (_, BF16) => 1.6e-2,
             _ => 2e-4,
@@ -662,6 +671,12 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
     ///
     /// Where a routine that declines nothing refuses a case.
     fn launch(&self, client: &Client, case: &ConvCase<N>) -> Result<Vec<Written>, Decline> {
+        let usage = client.properties().features.type_usage(case.conv.element);
+        if !usage.contains(TypeUsage::Arithmetic) {
+            return Err(Decline::Unserved {
+                why: "the device does no arithmetic in the element",
+            });
+        }
         let tensors = case.conv.tensors(client, case.pass);
         match (
             self.routine.launch(client, &case.conv, case.pass, &tensors),

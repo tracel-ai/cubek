@@ -11,7 +11,7 @@ use cubek_convolution::{DirectTensors, launch_direct};
 use cubek_test_utils::ScopeChecker;
 
 use crate::convolution::{
-    Conv, ConvRoutine, ConvTensors, Convolves, Declines, F16, F32, Pass, Values,
+    BF16, Conv, ConvRoutine, ConvTensors, Convolves, Declines, F16, F32, Pass, Values,
 };
 
 /// The direct routine, which serves every layer here.
@@ -114,4 +114,64 @@ fn direct_f32_matches_the_reference() {
 fn direct_f16_matches_the_reference() {
     let direct = Convolves::new(Direct, Declines::Never);
     direct.check(direct.at(&[Pass::Forward], &Conv::direct_grid(F16)));
+}
+
+/// The reductions are far past the 2048 where an `f16` sum of ones stops growing, and the 256
+/// where a `bf16` one does.
+fn long_reductions(element: ElemType, values: Values) -> [Conv<2>; 2] {
+    let layers = [
+        // A depthwise weight gradient run as a grouped convolution: the batch folded into the
+        // channels of each group, the output gradient as the kernel. 4608 products per output.
+        Conv::of(element)
+            .spatial([50, 50])
+            .channels(8)
+            .out_channels(4)
+            .groups(4)
+            .kernel([48, 48]),
+        // A dense forward whose reduction is its channels times its taps: 9216 products.
+        Conv::of(element)
+            .spatial([4, 4])
+            .channels(1024)
+            .out_channels(8)
+            .kernel([3, 3]),
+    ];
+    layers.map(|layer| layer.values(values))
+}
+
+/// Padded and biased, so the products are not all alike and a wrong index, group or bias fails.
+fn long_reductions_padded_with_bias(element: ElemType) -> Vec<Conv<2>> {
+    long_reductions(element, Values::Positive)
+        .into_iter()
+        .map(|layer| layer.padded([1, 1]).with_bias())
+        .collect()
+}
+
+#[test]
+fn direct_f16_counts_a_long_reduction_exactly() {
+    let direct = Convolves::new(Direct, Declines::Never);
+    direct.check(direct.at(&[Pass::Forward], &long_reductions(F16, Values::Ones)));
+}
+
+#[test]
+fn direct_bf16_counts_a_long_reduction_exactly() {
+    let direct = Convolves::new(Direct, Declines::Never);
+    direct.check(direct.at(&[Pass::Forward], &long_reductions(BF16, Values::Ones)));
+}
+
+#[test]
+fn direct_f16_matches_the_f32_reference_on_long_padded_biased_reductions() {
+    let direct = Convolves::new(Direct, Declines::Never);
+    direct.check(direct.at(&[Pass::Forward], &long_reductions_padded_with_bias(F16)));
+}
+
+#[test]
+fn direct_bf16_matches_the_f32_reference_on_long_padded_biased_reductions() {
+    let direct = Convolves::new(Direct, Declines::Never);
+    direct.check(direct.at(&[Pass::Forward], &long_reductions_padded_with_bias(BF16)));
+}
+
+#[test]
+fn direct_bf16_matches_the_reference() {
+    let direct = Convolves::new(Direct, Declines::Never);
+    direct.check(direct.at(&[Pass::Forward], &Conv::direct_grid(BF16)));
 }
