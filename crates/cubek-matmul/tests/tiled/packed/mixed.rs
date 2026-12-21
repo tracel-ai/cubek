@@ -81,6 +81,28 @@ fn an_mxfp8_activation_against_an_mxfp4_weight_answers_on_the_8_bit_instruction(
     }
 }
 
+/// Prompt rows against weights as wide and as deep as a model's projections, where a reader that
+/// loses a stage or a scale word only far along `n` or `k` shows.
+#[test]
+fn an_mxfp8_activation_against_a_wide_mxfp4_weight_answers_on_the_8_bit_instruction() {
+    if skip_unless_spread_instruction() {
+        return;
+    }
+    let product = PackedProduct::of(
+        Stored::Packed {
+            format: PackedFormat::Mxfp8,
+            seed: 1,
+        },
+        Stored::Packed {
+            format: PackedFormat::Mxfp4,
+            seed: 2,
+        },
+    )
+    .m(2048);
+    read_by_a_block_scaled_setting(product.clone().n(3072).k(3072));
+    read_by_a_block_scaled_setting(product.n(4096).k(4096));
+}
+
 /// `e5m2` rows against the packed MXFP4 weight take the mixed `e5m2` by `e2m1` instruction.
 #[test]
 fn an_e5m2_activation_against_an_mxfp4_weight_answers_on_the_8_bit_instruction() {
