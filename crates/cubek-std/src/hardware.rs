@@ -524,20 +524,6 @@ impl BlockScaledMma {
         })
     }
 
-    fn over(form: BlockScaledOperands, config: &ScaledMmaConfig) -> Self {
-        Self {
-            shape: MmaConfig {
-                a_type: ElemType::Float(stored_code(form.lhs)),
-                b_type: ElemType::Float(stored_code(form.rhs)),
-                cd_type: config.cd_type,
-                m: config.m,
-                n: config.n,
-                k: config.k,
-            },
-            form,
-        }
-    }
-
     /// Whether the instruction reads, as the `lhs` input or the other, codes stored as `values`
     /// under a scale every `block` of `k`. A code narrower than a byte held one a byte
     /// (`REGISTER_BYTES`) is no word a packed input stores.
@@ -562,7 +548,7 @@ impl BlockScaledMma {
         };
         let ident = if lhs { MatrixIdent::A } else { MatrixIdent::B };
         // A widened operand is stored two codes to each register byte.
-        let widened = if self.form.unpacks(ident) { 2 } else { 1 };
+        let widened = 1 + usize::from(self.form.unpacks(ident));
         let register_codes =
             Self::REGISTER_BYTES * BlockScaledOperands::values_per_element(kind) * widened;
         let block_scales = scheme
@@ -573,6 +559,22 @@ impl BlockScaledMma {
             && !scheme.value.is_index()
             && scheme.num_quants() == register_codes
             && block_scales == Some(ElemType::Float(self.form.scales))
+    }
+}
+
+impl BlockScaledMma {
+    fn over(form: BlockScaledOperands, config: &ScaledMmaConfig) -> Self {
+        Self {
+            shape: MmaConfig {
+                a_type: ElemType::Float(stored_code(form.lhs)),
+                b_type: ElemType::Float(stored_code(form.rhs)),
+                cd_type: config.cd_type,
+                m: config.m,
+                n: config.n,
+                k: config.k,
+            },
+            form,
+        }
     }
 }
 
