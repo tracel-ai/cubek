@@ -254,6 +254,16 @@ fn a_tiled_mxfp8_activation_against_a_tiled_mxfp8_weight_answers_at_every_settin
 /// these rows.
 #[test]
 fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
+    a_full_layer_matches_the_decoded_float_product(false);
+}
+
+/// The same, the block scales pitched as an allocator that rounds row pitches lays them.
+#[test]
+fn a_packed_product_over_pitched_scales_at_a_full_layer_matches_the_decoded_float_product() {
+    a_full_layer_matches_the_decoded_float_product(true);
+}
+
+fn a_full_layer_matches_the_decoded_float_product(pitched: bool) {
     let client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     let settings = CubeStagedMatmulRoutine::block_scaled_settings(&hw);
@@ -265,7 +275,7 @@ fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
     for (k, n) in [(2944, 2880), (2880, 2880), (2944, 5760), (2880, 5760)] {
         for format in [PackedFormat::Mxfp4, PackedFormat::Mxfp8] {
             let slabs = |operand, rows, seed| {
-                PackedSlabs::new(
+                PackedSlabs::build(
                     &client,
                     PackedSlabsSpec {
                         format,
@@ -275,6 +285,7 @@ fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
                         k,
                         seed,
                     },
+                    pitched,
                 )
             };
             let (lhs, rhs) = (

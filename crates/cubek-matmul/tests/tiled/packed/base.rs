@@ -159,6 +159,13 @@ impl HostSlabs {
 
 impl PackedSlabs {
     pub(crate) fn new(client: &Client, spec: PackedSlabsSpec) -> Self {
+        Self::build(client, spec, false)
+    }
+
+    /// As [`new`](Self::new), `pitched`: each row of block scales stepped by the next power of two
+    /// of its bytes, as an allocator that rounds row pitches lays them, the bytes past a row
+    /// holding an invalid scale.
+    pub(crate) fn build(client: &Client, spec: PackedSlabsSpec, pitched: bool) -> Self {
         let scheme = spec.format.scheme();
         let rows = spec.slabs * spec.rows;
         let exact = spec.exact_values(&scheme);
@@ -171,6 +178,7 @@ impl PackedSlabs {
             &scheme,
             quantized.quantization.expect("a quantized tensor").scale,
             (rows, spec.k / block_of(&scheme)),
+            pitched,
         );
         let outer_scales = outer_scales(spec.format, rows)
             .map(|scales| upload(client, &[scales.len(), 1], &scales));
@@ -540,6 +548,7 @@ fn stored_scales(
     scheme: &QuantScheme,
     scales: TensorHandle,
     (rows, blocks): (usize, usize),
+    pitched: bool,
 ) -> TensorHandle {
     let stored = block_scales(scheme).dtype;
     if stored == ScaleDtype::F32 {
@@ -554,9 +563,25 @@ fn stored_scales(
     let bytes: Vec<u8> = (0..rows * blocks)
         .map(|i| byte(host.get_f32(&[i / blocks, i % blocks])))
         .collect();
-    TensorHandle::new_contiguous(
+    let elem = ElemType::from_scale_dtype(stored);
+    if !pitched {
+        return TensorHandle::new_contiguous(
+            Shape::from(vec![rows, blocks]),
+            client.create_from_slice(&bytes),
+            elem,
+        );
+    }
+    let pitch = blocks.next_power_of_two().clamp(16, 512).max(blocks);
+    let laid: Vec<u8> = (0..rows * pitch)
+        .map(|i| match i % pitch < blocks {
+            true => bytes[(i / pitch) * blocks + i % pitch],
+            false => u8::MAX,
+        })
+        .collect();
+    TensorHandle::new(
+        client.create_from_slice(&laid),
         Shape::from(vec![rows, blocks]),
-        client.create_from_slice(&bytes),
-        ElemType::from_scale_dtype(stored),
+        Strides::new(&[pitch, 1]),
+        elem,
     )
 }
