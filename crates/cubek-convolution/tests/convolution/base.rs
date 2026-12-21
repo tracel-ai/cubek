@@ -704,8 +704,22 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
         vec![case.conv.reference(case.pass)]
     }
 
+    /// # Panics
+    ///
+    /// Where a Ramp case's tolerance, scaled by its largest expected value as the comparison
+    /// does, reaches half a term: a wrong index or mask could then pass.
     fn tolerance(&self, case: &ConvCase<N>) -> f32 {
-        case.conv.tolerance(case.pass)
+        let tolerance = case.conv.tolerance(case.pass);
+        if case.conv.values == Values::Ramp {
+            let peak = (case.conv.reference(case.pass).iter_indexed_f32())
+                .fold(0f32, |peak, (_, value)| peak.max(value.abs()));
+            let allowance = tolerance * peak.max(1.);
+            assert!(
+                allowance < 0.5,
+                "{case:?} allows {allowance} on values up to {peak}"
+            );
+        }
+        tolerance
     }
 }
 
