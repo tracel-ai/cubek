@@ -159,15 +159,13 @@ impl HostSlabs {
 
 impl PackedSlabs {
     pub(crate) fn new(client: &Client, spec: PackedSlabsSpec) -> Self {
-        Self::with_scale_rows(client, spec, ScaleRows::Dense)
+        Self::build(client, spec, false)
     }
 
-    /// [`new`](Self::new), its block scales' rows laid as `scale_rows` says.
-    pub(crate) fn with_scale_rows(
-        client: &Client,
-        spec: PackedSlabsSpec,
-        scale_rows: ScaleRows,
-    ) -> Self {
+    /// As [`new`](Self::new), `pitched`: each row of block scales stepped by the next power of two
+    /// of its bytes, as an allocator that rounds row pitches lays them, the bytes past a row
+    /// holding an invalid scale.
+    pub(crate) fn build(client: &Client, spec: PackedSlabsSpec, pitched: bool) -> Self {
         let scheme = spec.format.scheme();
         let rows = spec.slabs * spec.rows;
         let exact = spec.exact_values(&scheme);
@@ -180,7 +178,7 @@ impl PackedSlabs {
             &scheme,
             quantized.quantization.expect("a quantized tensor").scale,
             (rows, spec.k / block_of(&scheme)),
-            scale_rows,
+            pitched,
         );
         let outer_scales = outer_scales(spec.format, rows)
             .map(|scales| upload(client, &[scales.len(), 1], &scales));
@@ -544,20 +542,20 @@ fn block_level(scheme: &QuantScheme) -> QuantScheme {
         .with_store(scheme.store)
 }
 
+/// The least and the most bytes an allocator that rounds row pitches steps a row by.
+const MIN_ROW_PITCH: usize = 16;
+const MAX_ROW_PITCH: usize = 512;
+
 /// `scales`, `f32` block scales of `[rows, blocks]`, stored in the type `scheme` states.
 fn stored_scales(
     client: &Client,
     scheme: &QuantScheme,
     scales: TensorHandle,
     (rows, blocks): (usize, usize),
-    scale_rows: ScaleRows,
+    pitched: bool,
 ) -> TensorHandle {
     let stored = block_scales(scheme).dtype;
     if stored == ScaleDtype::F32 {
-        assert!(
-            scale_rows == ScaleRows::Dense,
-            "only byte scales are laid at a pitch here"
-        );
         return scales;
     }
     let host = HostData::from_tensor_handle(client, scales, HostDataType::F32);
@@ -566,48 +564,31 @@ fn stored_scales(
         ScaleDtype::UE8M0 => ue8m0::from_f32(scale).to_bits(),
         other => panic!("only `f32`, `ue4m3` and `ue8m0` scales are built here, not {other:?}"),
     };
-    let pitch = scale_rows.pitch(blocks);
-    let bytes: Vec<u8> = (0..rows * pitch)
+    let bytes: Vec<u8> = (0..rows * blocks)
+        .map(|i| byte(host.get_f32(&[i / blocks, i % blocks])))
+        .collect();
+    let elem = ElemType::from_scale_dtype(stored);
+    if !pitched {
+        return TensorHandle::new_contiguous(
+            Shape::from(vec![rows, blocks]),
+            client.create_from_slice(&bytes),
+            elem,
+        );
+    }
+    let pitch = blocks
+        .next_power_of_two()
+        .clamp(MIN_ROW_PITCH, MAX_ROW_PITCH)
+        .max(blocks);
+    let laid: Vec<u8> = (0..rows * pitch)
         .map(|i| match i % pitch < blocks {
-            true => byte(host.get_f32(&[i / pitch, i % pitch])),
-            false => PITCH_PADDING,
+            true => bytes[(i / pitch) * blocks + i % pitch],
+            false => u8::MAX,
         })
         .collect();
     TensorHandle::new(
-        client.create_from_slice(&bytes),
+        client.create_from_slice(&laid),
         Shape::from(vec![rows, blocks]),
-        Strides::from(vec![pitch, 1]),
-        ElemType::from_scale_dtype(stored),
+        Strides::new(&[pitch, 1]),
+        elem,
     )
-}
-
-/// What a row's padding past its last scale holds: a `ue8m0` NaN, so a read at the dense pitch
-/// shows.
-const PITCH_PADDING: u8 = 0xFF;
-
-/// How a matrix's rows of byte block scales lie.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScaleRows {
-    /// One after the other, a row's scales then the next row's.
-    Dense,
-    /// Each row at the pitch a framework's allocator gives a row of that many bytes: rounded up to
-    /// a power of two, at least [`MIN_PITCH`](Self::MIN_PITCH) and at most
-    /// [`MAX_PITCH`](Self::MAX_PITCH) bytes.
-    Pitched,
-}
-
-impl ScaleRows {
-    const MIN_PITCH: usize = 16;
-    const MAX_PITCH: usize = 512;
-
-    /// The bytes from a row's first scale to the next row's, for rows of `blocks` byte scales.
-    fn pitch(self, blocks: usize) -> usize {
-        match self {
-            ScaleRows::Dense => blocks,
-            ScaleRows::Pitched => blocks
-                .next_power_of_two()
-                .clamp(Self::MIN_PITCH, Self::MAX_PITCH)
-                .max(blocks),
-        }
-    }
 }

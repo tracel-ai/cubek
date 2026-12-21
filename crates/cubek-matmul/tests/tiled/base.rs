@@ -278,14 +278,3 @@ pub(crate) fn upload<E: CubeElement + Scalar>(
     );
     PlainTensor::from_handle(handle)
 }
-
-/// Each distinct refusal of `refused` once, for a failure to name them.
-pub(crate) fn distinct(refused: &[Decline]) -> Vec<&Decline> {
-    let mut seen: Vec<&Decline> = Vec::new();
-    for why in refused {
-        if !seen.contains(&why) {
-            seen.push(why);
-        }
-    }
-    seen
-}

@@ -47,7 +47,7 @@ impl HypercubeGradientSumRoutine {
     }
 
     /// Its cubes' walk owned by the keys, one head a cube, adding every gradient into its sum
-    /// ([`key_walk_estimate`]).
+    /// (`key_walk_estimate`).
     pub fn estimate(
         &self,
         problem: &AttentionBackwardProblem,

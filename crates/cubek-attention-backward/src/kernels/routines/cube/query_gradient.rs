@@ -74,7 +74,7 @@ impl CubeStagedQueryGradientRoutine {
         ))
     }
 
-    /// Its cubes' walk owned by the queries ([`WalkCount::query_walk`]), each cube staging every
+    /// Its cubes' walk owned by the queries (`WalkCount::query_walk`), each cube staging every
     /// stage of keys and values once on its ring for all its planes, which each read it, beside
     /// their windows; its microkernel holds the work.
     pub fn estimate(

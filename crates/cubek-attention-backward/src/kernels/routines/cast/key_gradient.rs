@@ -56,7 +56,7 @@ impl CastKeyGradientRoutine {
         summed.placement()
     }
 
-    /// The cast of the keys' and values' gradients out of their sums ([`WalkCount::cast`]) by the
+    /// The cast of the keys' and values' gradients out of their sums (`WalkCount::cast`) by the
     /// cubes on a group's first head; the summing walk's other cubes cast nothing.
     pub fn estimate(
         &self,

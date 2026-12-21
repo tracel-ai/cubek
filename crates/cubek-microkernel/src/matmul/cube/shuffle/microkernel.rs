@@ -7,7 +7,7 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::{LastArrival, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Dimension, Region, Semiring, SoftwareMatmul, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
-use cubek_std::matmul_dimensions::S;
+use cubek_std::matmul_dimensions::{K, S};
 
 /// A cube shuffle microkernel as its kernel runs it: only what its device body reads of the
 /// [`CubeShuffleMatmulMicrokernel`] it comes from ([`resolved`](CubeShuffleMatmulMicrokernel::resolved)),
@@ -405,7 +405,9 @@ fn meet_in_slots<E: Numeric, EA: Numeric, D: ServedDestination>(
     let (a, a_scale) = a.factor();
     let (b, b_scale) = b.factor();
     let width = c.vector_size();
-    if comptime!(width == 1) {
+    // Float rhs (`split == K`) sums directly at `c`'s vector width (1 for col rhs, `rhs`'s
+    // vector width for row rhs), so its accumulator matches `c` without scalar staging.
+    if comptime!(width == 1 || (microkernel.software_matmul.is_some() && microkernel.split == K)) {
         meet_in_slots_direct::<EA, D>(
             cube,
             &c,
@@ -434,8 +436,8 @@ fn meet_in_slots<E: Numeric, EA: Numeric, D: ServedDestination>(
     }
 }
 
-/// Scalar-width `meet_in_slots` path: drains directly into `c`'s slots accumulator and hands it
-/// to `dest`.
+/// Direct `meet_in_slots` path: drains directly into `c`'s slots accumulator at `c`'s vector
+/// width and hands it to `dest`.
 #[cube]
 fn meet_in_slots_direct<EA: Numeric, D: ServedDestination>(
     cube: &Region,

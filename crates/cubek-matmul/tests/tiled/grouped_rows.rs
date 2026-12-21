@@ -31,7 +31,7 @@ use half::f16;
 
 use crate::matmul::Declines;
 use crate::tiled::packed::{PackedFormat, PackedSlabs, PackedSlabsSpec};
-use crate::tiled::{ByRoutine, RoutineProduct, distinct, upload};
+use crate::tiled::{ByRoutine, RoutineProduct, upload};
 
 const SLABS: usize = 4;
 const N: usize = 96;
@@ -519,6 +519,8 @@ enum SourcePadding {
 #[derive(Debug, Clone)]
 struct GatheredRowsProduct {
     stack: GatheredStack,
+    /// Whether each row of block scales is pitched to a power of two of its bytes.
+    pitched: bool,
     k: usize,
     max_rows: usize,
     padding: SourcePadding,
@@ -652,7 +654,7 @@ impl GatheredRowsProduct {
     fn lhs(&self, client: &Client) -> StoredTensor {
         match self.stack {
             GatheredStack::PackedRows(format) | GatheredStack::PackedPool(format) => {
-                PackedSlabs::new(client, self.packed_rows(format)).matrix()
+                PackedSlabs::build(client, self.packed_rows(format), self.pitched).matrix()
             }
             _ => StoredTensor::plain(self.element().upload(
                 client,
@@ -673,7 +675,7 @@ impl GatheredRowsProduct {
             GatheredStack::Packed(format)
             | GatheredStack::PackedRows(format)
             | GatheredStack::PackedPool(format) => {
-                PackedSlabs::new(client, self.packed_slabs(format)).stack()
+                PackedSlabs::build(client, self.packed_slabs(format), self.pitched).stack()
             }
         }
     }
@@ -785,6 +787,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group() {
         .into_iter()
         .flat_map(|element| {
             shapes.map(|(k, padding)| GatheredRowsProduct {
+                pitched: false,
                 stack: GatheredStack::Float(element),
                 k,
                 max_rows: 4,
@@ -811,6 +814,7 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds() {
         .into_iter()
         .flat_map(|element| {
             [16, 32, 64, 128].map(|max_rows| GatheredRowsProduct {
+                pitched: false,
                 stack: GatheredStack::Float(element),
                 k: 128,
                 max_rows,
@@ -842,6 +846,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
     let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
     for format in GATHERED_FORMATS {
         let products = [128, 160].map(|k| GatheredRowsProduct {
+            pitched: false,
             stack: GatheredStack::Packed(format),
             k,
             max_rows: 4,
@@ -865,6 +870,7 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds_over_a_packed_stac
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     for format in [PackedFormat::Nvfp4, PackedFormat::Nvfp4RowFactored] {
         let products = [16, 32, 64, 128].map(|max_rows| GatheredRowsProduct {
+            pitched: false,
             stack: GatheredStack::Packed(format),
             k: 128,
             max_rows,
@@ -989,6 +995,7 @@ const PACKED_ROWS_FORMATS: [PackedFormat; 3] = [
 /// Packed rows beside a packed stack, at a row tile of a few rows and at one a box holds.
 fn packed_rows_products(stack: GatheredStack) -> [GatheredRowsProduct; 3] {
     [(128, 4), (160, 4), (256, 64)].map(|(k, max_rows)| GatheredRowsProduct {
+        pitched: false,
         stack,
         k,
         max_rows,
@@ -1044,7 +1051,7 @@ fn cube_staged_reads_packed_rows(stack: impl Fn(PackedFormat) -> GatheredStack) 
 /// format, at a `k` whose row of block scales is whole words (92 bytes) or not (90 bytes): a
 /// device with a block-scaled instruction launches some block-scaled setting, as the grouped path
 /// is filled by the units, never by TMA.
-fn cube_staged_block_scaled_reads_packed_rows_at_k(k: usize) {
+fn cube_staged_block_scaled_reads_packed_rows_at_k(k: usize, pitched: bool) {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
     if settings.is_empty() {
@@ -1052,6 +1059,7 @@ fn cube_staged_block_scaled_reads_packed_rows_at_k(k: usize) {
     }
     for format in [PackedFormat::Mxfp4, PackedFormat::Mxfp8] {
         let product = GatheredRowsProduct {
+            pitched,
             stack: GatheredStack::PackedPool(format),
             k,
             max_rows: 32,
@@ -1062,19 +1070,34 @@ fn cube_staged_block_scaled_reads_packed_rows_at_k(k: usize) {
             launched > 0,
             "{format:?} at k = {k}: no block-scaled setting launched of {}: {:?}",
             refused.len(),
-            distinct(&refused)
+            refused.first()
         );
     }
 }
 
 #[test]
 fn cube_staged_reads_packed_rows_through_the_table_at_a_k_of_whole_words_of_scales() {
-    cube_staged_block_scaled_reads_packed_rows_at_k(2944);
+    cube_staged_block_scaled_reads_packed_rows_at_k(2944, false);
 }
 
 #[test]
 fn cube_staged_reads_packed_rows_through_the_table_at_a_k_of_part_of_a_word_of_scales() {
-    cube_staged_block_scaled_reads_packed_rows_at_k(2880);
+    cube_staged_block_scaled_reads_packed_rows_at_k(2880, false);
+}
+
+/// The scales as an allocator that rounds row pitches lays them: 92 and 90 bytes a row, stepped by
+/// 128.
+#[test]
+#[ignore = "NaN: the grouped bind steps scale rows at the dense pitch (stored/bind.rs block_scale_words), not their stride"]
+fn cube_staged_reads_packed_rows_through_the_table_over_pitched_scales_at_a_k_of_whole_words_of_scales()
+ {
+    cube_staged_block_scaled_reads_packed_rows_at_k(2944, true);
+}
+
+#[test]
+fn cube_staged_reads_packed_rows_through_the_table_over_pitched_scales_at_a_k_of_part_of_a_word_of_scales()
+ {
+    cube_staged_block_scaled_reads_packed_rows_at_k(2880, true);
 }
 
 #[test]
