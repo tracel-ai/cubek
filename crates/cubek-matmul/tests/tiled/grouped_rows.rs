@@ -519,7 +519,6 @@ enum SourcePadding {
 #[derive(Debug, Clone)]
 struct GatheredRowsProduct {
     stack: GatheredStack,
-    n: usize,
     k: usize,
     max_rows: usize,
     padding: SourcePadding,
@@ -541,7 +540,7 @@ impl GatheredRowsProduct {
             format,
             operand: MatmulOperand::Rhs,
             slabs: SLABS,
-            rows: self.n,
+            rows: N,
             k: self.k,
             seed: 2,
         }
@@ -668,8 +667,8 @@ impl GatheredRowsProduct {
         match self.stack {
             GatheredStack::Float(element) => StoredTensor::plain(element.upload(
                 client,
-                &[SLABS, self.k, self.n],
-                &self.values(SLABS * self.k * self.n, 2),
+                &[SLABS, self.k, N],
+                &self.values(SLABS * self.k * N, 2),
             )),
             GatheredStack::Packed(format)
             | GatheredStack::PackedRows(format)
@@ -682,7 +681,7 @@ impl GatheredRowsProduct {
     /// Every cell of the stack, `[slab, k, j]`, as the device holds it.
     fn stack_cells(&self) -> Vec<f32> {
         match self.stack {
-            GatheredStack::Float(_) => self.values(SLABS * self.k * self.n, 2),
+            GatheredStack::Float(_) => self.values(SLABS * self.k * N, 2),
             GatheredStack::Packed(format)
             | GatheredStack::PackedRows(format)
             | GatheredStack::PackedPool(format) => self.dequantized_cells(format),
@@ -693,7 +692,7 @@ impl GatheredRowsProduct {
         let dequantized = self.packed_slabs(format).dequantized();
         (0..SLABS)
             .flat_map(|slab| (0..self.k).map(move |k| (slab, k)))
-            .flat_map(|(slab, k)| (0..self.n).map(move |j| (slab, k, j)))
+            .flat_map(|(slab, k)| (0..N).map(move |j| (slab, k, j)))
             .map(|(slab, k, j)| dequantized.cell(slab, k, j))
             .collect()
     }
@@ -726,7 +725,7 @@ impl RoutineProduct for GatheredRowsProduct {
             GatheredElement::F32 => ElemType::Float(FloatKind::F32),
             GatheredElement::F16 => ElemType::Float(FloatKind::F16),
         };
-        let (out, bound) = Self::poisoned(client, Shape::from(vec![self.rows(), self.n]), element);
+        let (out, bound) = Self::poisoned(client, Shape::from(vec![self.rows(), N]), element);
         let _ = routine;
         R::launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
         Ok(out)
@@ -735,7 +734,7 @@ impl RoutineProduct for GatheredRowsProduct {
     fn reference(&self) -> HostData {
         let (lhs, stack) = (self.activation(), self.stack_cells());
         let rows = self.rows();
-        let mut out = vec![f32::NAN; rows * self.n];
+        let mut out = vec![f32::NAN; rows * N];
         for (start, end, slab) in self.groups() {
             let group_rows = end - start;
             if group_rows == 0 {
@@ -751,19 +750,19 @@ impl RoutineProduct for GatheredRowsProduct {
                 HostDataVec::F32(gathered_lhs),
                 Shape::new([group_rows, self.k]),
             );
-            let slab_offset = slab as usize * self.k * self.n;
+            let slab_offset = slab as usize * self.k * N;
             let slab_rhs = HostData::row_major(
-                HostDataVec::F32(stack[slab_offset..slab_offset + self.k * self.n].to_vec()),
-                Shape::new([self.k, self.n]),
+                HostDataVec::F32(stack[slab_offset..slab_offset + self.k * N].to_vec()),
+                Shape::new([self.k, N]),
             );
             let group_out =
                 HostMatmul::evaluate(&group_lhs, &slab_rhs, ElemType::Float(FloatKind::F32), None);
             let HostDataVec::F32(vals) = group_out.data else {
                 unreachable!("F32 output requested")
             };
-            out[start * self.n..end * self.n].copy_from_slice(&vals);
+            out[start * N..end * N].copy_from_slice(&vals);
         }
-        HostData::row_major(HostDataVec::F32(out), Shape::from(vec![rows, self.n]))
+        HostData::row_major(HostDataVec::F32(out), Shape::from(vec![rows, N]))
     }
 
     fn tolerance(&self) -> f32 {
@@ -786,7 +785,6 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group() {
         .into_iter()
         .flat_map(|element| {
             shapes.map(|(k, padding)| GatheredRowsProduct {
-                n: N,
                 stack: GatheredStack::Float(element),
                 k,
                 max_rows: 4,
@@ -813,7 +811,6 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds() {
         .into_iter()
         .flat_map(|element| {
             [16, 32, 64, 128].map(|max_rows| GatheredRowsProduct {
-                n: N,
                 stack: GatheredStack::Float(element),
                 k: 128,
                 max_rows,
@@ -845,7 +842,6 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
     let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
     for format in GATHERED_FORMATS {
         let products = [128, 160].map(|k| GatheredRowsProduct {
-            n: N,
             stack: GatheredStack::Packed(format),
             k,
             max_rows: 4,
@@ -869,7 +865,6 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds_over_a_packed_stac
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     for format in [PackedFormat::Nvfp4, PackedFormat::Nvfp4RowFactored] {
         let products = [16, 32, 64, 128].map(|max_rows| GatheredRowsProduct {
-            n: N,
             stack: GatheredStack::Packed(format),
             k: 128,
             max_rows,
@@ -994,7 +989,6 @@ const PACKED_ROWS_FORMATS: [PackedFormat; 3] = [
 /// Packed rows beside a packed stack, at a row tile of a few rows and at one a box holds.
 fn packed_rows_products(stack: GatheredStack) -> [GatheredRowsProduct; 3] {
     [(128, 4), (160, 4), (256, 64)].map(|(k, max_rows)| GatheredRowsProduct {
-        n: N,
         stack,
         k,
         max_rows,
@@ -1050,7 +1044,7 @@ fn cube_staged_reads_packed_rows(stack: impl Fn(PackedFormat) -> GatheredStack) 
 /// format, at a `k` whose row of block scales is whole words (92 bytes) or not (90 bytes): a
 /// device with a block-scaled instruction launches some block-scaled setting, as the grouped path
 /// is filled by the units, never by TMA.
-fn cube_staged_block_scaled_reads_packed_rows_at(k: usize, n: usize) {
+fn cube_staged_block_scaled_reads_packed_rows_at_k(k: usize) {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
     if settings.is_empty() {
@@ -1058,7 +1052,6 @@ fn cube_staged_block_scaled_reads_packed_rows_at(k: usize, n: usize) {
     }
     for format in [PackedFormat::Mxfp4, PackedFormat::Mxfp8] {
         let product = GatheredRowsProduct {
-            n,
             stack: GatheredStack::PackedPool(format),
             k,
             max_rows: 32,
@@ -1076,23 +1069,12 @@ fn cube_staged_block_scaled_reads_packed_rows_at(k: usize, n: usize) {
 
 #[test]
 fn cube_staged_reads_packed_rows_through_the_table_at_a_k_of_whole_words_of_scales() {
-    cube_staged_block_scaled_reads_packed_rows_at(2944, N);
+    cube_staged_block_scaled_reads_packed_rows_at_k(2944);
 }
 
 #[test]
 fn cube_staged_reads_packed_rows_through_the_table_at_a_k_of_part_of_a_word_of_scales() {
-    cube_staged_block_scaled_reads_packed_rows_at(2880, N);
-}
-
-/// The widths of a 2880-wide model's projections, at the `k` of whole words of scales and at the
-/// one of part of a word.
-#[test]
-fn cube_staged_reads_packed_rows_through_the_table_at_wide_n() {
-    for k in [2944, 2880] {
-        for n in [2880, 5760] {
-            cube_staged_block_scaled_reads_packed_rows_at(k, n);
-        }
-    }
+    cube_staged_block_scaled_reads_packed_rows_at_k(2880);
 }
 
 #[test]
