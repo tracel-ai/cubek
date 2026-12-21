@@ -430,6 +430,14 @@ impl<const N: usize> Conv<N> {
         }
     }
 
+    /// The largest error the comparison lets pass at `tolerance`, which it scales by the expected
+    /// value where that exceeds one.
+    fn allowance(&self, pass: Pass, tolerance: f32) -> f32 {
+        let peak = (self.reference(pass).iter_indexed_f32())
+            .fold(1f32, |peak, (_, value)| peak.max(value.abs()));
+        tolerance * peak
+    }
+
     /// `values`, logically row-major in `shape`, uploaded as `storage` lays them, its gaps poisoned.
     pub(crate) fn store(
         &self,
@@ -725,15 +733,10 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
     /// does, reaches half a term: a wrong index or mask could then pass.
     fn tolerance(&self, case: &ConvCase<N>) -> f32 {
         let tolerance = case.conv.tolerance(case.pass);
-        if case.conv.values == Values::Ramp {
-            let peak = (case.conv.reference(case.pass).iter_indexed_f32())
-                .fold(0f32, |peak, (_, value)| peak.max(value.abs()));
-            let allowance = tolerance * peak.max(1.);
-            assert!(
-                allowance < 0.5,
-                "{case:?} allows {allowance} on values up to {peak}"
-            );
-        }
+        assert!(
+            case.conv.values != Values::Ramp || case.conv.allowance(case.pass, tolerance) < 0.5,
+            "{case:?} allows an error of half a term"
+        );
         tolerance
     }
 }
