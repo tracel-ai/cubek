@@ -36,7 +36,7 @@ impl HypercubeKeyGradientQuerySumRoutine {
     }
 
     /// Its cubes' walk owned by the keys, writing the keys' and values' gradients and adding
-    /// into the queries' sum ([`key_walk_estimate`]).
+    /// into the queries' sum (`key_walk_estimate`).
     pub fn estimate(
         &self,
         problem: &AttentionBackwardProblem,

@@ -6,7 +6,6 @@ use cubecl::std::tensor::{
     launch::{ScaleBindings, ViewArg},
     layout::{Coords1d, VirtualLayout, VirtualLayoutLaunch},
 };
-use cubecl::unexpanded;
 use cubek_std::{InputBinding, MatrixLayout, launch::tma::tma_operand_typed};
 
 pub use crate::routine::RuntimeConfig;
@@ -108,54 +107,36 @@ pub trait MatmulArgs: Send + Sync + 'static + Clone {
 
     fn view_lhs<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive>(
         _state: &Self::State<Lhs, Rhs, EO>,
-    ) -> View<'_, Lhs, BatchedCoords> {
-        unexpanded!()
-    }
+    ) -> View<'_, Lhs, BatchedCoords>;
     fn batch_lhs<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive>(
         _state: &Self::State<Lhs, Rhs, EO>,
         _batch: usize,
-    ) -> usize {
-        unexpanded!()
-    }
+    ) -> usize;
     fn view_rhs<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive>(
         _state: &Self::State<Lhs, Rhs, EO>,
-    ) -> View<'_, Rhs, BatchedCoords> {
-        unexpanded!()
-    }
+    ) -> View<'_, Rhs, BatchedCoords>;
     fn batch_rhs<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive>(
         _state: &Self::State<Lhs, Rhs, EO>,
         _batch: usize,
-    ) -> usize {
-        unexpanded!()
-    }
+    ) -> usize;
     fn view_acc<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive>(
         _state: &Self::State<Lhs, Rhs, EO>,
-    ) -> ComptimeOption<View<'_, EO, BatchedCoords>> {
-        unexpanded!()
-    }
+    ) -> ComptimeOption<View<'_, EO, BatchedCoords>>;
     fn batch_acc<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive>(
         _state: &Self::State<Lhs, Rhs, EO>,
         _batch: usize,
-    ) -> usize {
-        unexpanded!()
-    }
+    ) -> usize;
     fn view_out<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive>(
         _state: &Self::State<Lhs, Rhs, EO>,
-    ) -> ViewMut<'_, EO, BatchedCoords> {
-        unexpanded!()
-    }
+    ) -> ViewMut<'_, EO, BatchedCoords>;
     fn batch_out<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive>(
         _state: &Self::State<Lhs, Rhs, EO>,
         _batch: usize,
-    ) -> usize {
-        unexpanded!()
-    }
+    ) -> usize;
 
     fn runtime_config<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive>(
         _state: &Self::State<Lhs, Rhs, EO>,
-    ) -> Self::Config {
-        unexpanded!()
-    }
+    ) -> Self::Config;
 }
 
 #[derive(Clone)]

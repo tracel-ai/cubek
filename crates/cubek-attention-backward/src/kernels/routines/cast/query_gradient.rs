@@ -59,7 +59,7 @@ impl CastQueryGradientRoutine {
         walk
     }
 
-    /// Every plane's cast of its queries' gradient out of the sum ([`WalkCount::cast`]).
+    /// Every plane's cast of its queries' gradient out of the sum (`WalkCount::cast`).
     pub fn estimate(
         &self,
         problem: &AttentionBackwardProblem,
