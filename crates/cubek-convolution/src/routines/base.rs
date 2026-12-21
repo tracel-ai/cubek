@@ -1,19 +1,25 @@
-use crate::components::{ConvolutionOperation, global::args::RuntimeArgs};
-use cubecl::{
-    prelude::*,
-    std::tensor::{into_contiguous_pitched, is_contiguous_pitched},
+use crate::{
+    components::{ConvolutionOperation, global::args::RuntimeArgs},
+    kernels::tiled::ConvDecline,
 };
+use cubecl::{prelude::*, tile::launch::Decline};
 use cubek_matmul::{
     definition::AvailableVectorSizes,
-    multi_level::{BatchMatmulRoutine as MatmulRoutine, args::MatmulArgs, definition::Blueprint},
+    multi_level::{
+        BatchMatmulRoutine as MatmulRoutine,
+        args::MatmulArgs,
+        components::global::read::{async_barrier::AsyncCopy, sync::Synchronous},
+        definition::Blueprint,
+    },
 };
+use cubek_microkernel::matmul::MatmulOperand;
 use std::fmt::Display;
 
 /// Specifications for a convolution routine.
 ///
 /// A `Routine` is the convolution-side counterpart of `cubek_matmul::routine::Routine`:
 /// it pairs a per-operation matmul routine with the metadata needed to wire the
-/// kernel up (input args, optional layout fixups, vector-size filtering).
+/// kernel up (input args, layout checks, vector-size filtering).
 ///
 /// `Blueprint` and `Strategy` are surfaced as direct associated types so callers
 /// don't have to reach through `MatmulRoutine` to bound them.
@@ -24,73 +30,45 @@ pub trait Routine {
     type MatmulRoutine: MatmulRoutine<RuntimeArgs, Blueprint = Self::Blueprint, Strategy = Self::Strategy>;
     type Args: MatmulArgs<Config = RuntimeArgs>;
 
-    fn correct_layout(
-        client: &Client,
-        handle: TensorBinding,
-        dtype: ElemType,
-        operation: ConvolutionOperation,
-    ) -> Result<TensorBinding, LaunchError>;
+    /// Whether this routine reads `operand` as laid out in `binding`, a `dtype` operand of
+    /// `operation`. A routine never copies an operand: it reads it through its strides or declines.
+    ///
+    /// # Errors
+    ///
+    /// A [`Decline`] naming the layout the routine cannot read. The default reads every layout.
+    fn check_layout(
+        _operand: MatmulOperand,
+        _binding: &TensorBinding,
+        _dtype: ElemType,
+        _operation: ConvolutionOperation,
+    ) -> Result<(), Decline> {
+        Ok(())
+    }
 
     fn filter_vector_sizes(vector_sizes: AvailableVectorSizes) -> AvailableVectorSizes {
         vector_sizes
     }
 }
 
-pub(crate) fn contiguous_pitched_layout(
-    client: &Client,
-    binding: TensorBinding,
-    dtype: ElemType,
-) -> Result<TensorBinding, LaunchError> {
-    let binding = if has_valid_layout(&binding) {
-        binding
-    } else {
-        into_contiguous_pitched(client, binding, dtype).binding()
-    };
-    Ok(binding)
+/// A sync strategy that says whether it reads a strided channel axis.
+pub trait ChannelStrideReader {
+    /// # Errors
+    ///
+    /// [`ConvDecline::ChannelStrided`] when the strategy cannot read a channel axis of `binding`.
+    fn check_channel_stride(binding: &TensorBinding) -> Result<(), Decline>;
 }
 
-fn has_valid_layout(binding: &TensorBinding) -> bool {
-    let rank = binding.shape.len();
-    let dim_c = rank - 1;
-    binding.strides[dim_c] == 1
+impl ChannelStrideReader for Synchronous {
+    fn check_channel_stride(_binding: &TensorBinding) -> Result<(), Decline> {
+        Ok(())
+    }
 }
 
-const TMA_STRIDE_ALIGN: usize = 16;
-
-pub(crate) fn into_tensor_handle_tma(
-    client: &Client,
-    handle: TensorBinding,
-    dtype: ElemType,
-    operation: ConvolutionOperation,
-) -> Result<TensorBinding, LaunchError> {
-    let binding = if has_valid_layout_tma(&handle, dtype, operation) {
-        handle
-    } else {
-        into_contiguous_pitched(client, handle, dtype).binding()
-    };
-    Ok(binding)
-}
-
-pub(crate) fn has_valid_layout_tma(
-    binding: &TensorBinding,
-    dtype: ElemType,
-    operation: ConvolutionOperation,
-) -> bool {
-    let stride_align = TMA_STRIDE_ALIGN / dtype.size();
-    let rank = binding.shape.len();
-    let dim_c = rank - 1;
-
-    let aligned = binding.strides[..dim_c]
-        .iter()
-        .all(|stride| stride % stride_align == 0);
-
-    let valid_layout = binding.strides[dim_c] == 1;
-
-    let is_valid_wgrad = if operation == ConvolutionOperation::BackwardWeight {
-        is_contiguous_pitched(&binding.shape, &binding.strides)
-    } else {
-        true
-    };
-
-    valid_layout && aligned && is_valid_wgrad
+impl ChannelStrideReader for AsyncCopy {
+    fn check_channel_stride(binding: &TensorBinding) -> Result<(), Decline> {
+        match binding.strides.last() {
+            Some(1) | None => Ok(()),
+            Some(_) => Err(ConvDecline::ChannelStrided.into()),
+        }
+    }
 }

@@ -9,9 +9,10 @@ use cubecl::{
     tensor_vector_size_parallel,
 };
 
+use cubecl::tile::launch::Decline;
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
 
-use crate::{components::ConvSetupError, launch::ConvolutionArgs};
+use crate::{components::ConvSetupError, kernels::tiled::ConvDecline, launch::ConvolutionArgs};
 
 #[cube]
 fn decompose_linear<I: FastDivmodInt>(pos: I, shape: &Sequence<FastDivmod<I>>) -> (I, Sequence<I>) {
@@ -377,6 +378,14 @@ pub fn launch_direct<const N: usize>(
     let rank = input.shape.len();
     let dim_c = rank - 1;
 
+    let channel_strided = [Some(&input), Some(&weight), bias.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|tensor| tensor.strides.last() != Some(&1));
+    if channel_strided {
+        return Err(Decline::from(ConvDecline::DirectChannelStrided).into());
+    }
+
     let in_shape = &input.shape[1..dim_c];
     let out_channels = weight.shape[0];
     let kernel_shape = &weight.shape[1..dim_c];
@@ -396,12 +405,16 @@ pub fn launch_direct<const N: usize>(
         dim_c,
     );
     // Use channels_per_group instead of in_channels to avoid issues here
-    let vector_size_in = tensor_vector_size_parallel(
-        client.io_optimized_vector_sizes(dtype.size()),
-        &weight.shape,
-        &weight.strides,
-        weight.shape.len() - 1,
-    );
+    let vector_size_of = |tensor: &TensorBinding| {
+        tensor_vector_size_parallel(
+            client.io_optimized_vector_sizes(dtype.size()),
+            &tensor.shape,
+            &tensor.strides,
+            tensor.shape.len() - 1,
+        )
+    };
+    // The input and the weight share one vector, so it must divide the strides of both.
+    let vector_size_in = vector_size_of(&weight).min(vector_size_of(&input));
 
     // Only a single-unit plane pays the dependency chain in full; a wide plane hides it and is
     // left with the extra input read per output channel. One component is exactly as serial as `sum`.

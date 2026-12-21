@@ -4,7 +4,7 @@ use super::base::{
 };
 use super::block_scaled::{self, StagedShape};
 use crate::kernels::{
-    CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
+    CUBE_STRIPS, CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors,
 };
 use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization};
@@ -49,14 +49,25 @@ pub struct CubeStagedTmaStoredMatmulRoutineSettings {
 
 impl CubeStagedTmaStoredMatmulRoutine {
     /// The settings a block-scaled product read as stored races on `hw`: the boxes
-    /// `block_scaled_whole_box_settings` lists, each kept where this routine serves it on a product
-    /// of its own box. None without a bulk tensor copy.
+    /// `block_scaled_whole_box_settings` and `block_scaled_extended_whole_box_settings` list, each
+    /// kept where this routine serves it on a product of its own box. None without a bulk tensor
+    /// copy.
     pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedTmaStoredMatmulRoutineSettings> {
-        Self::block_scaled_whole_box_settings(
+        let mut listed = Self::block_scaled_whole_box_settings(
             hw,
             CubeStagedTmaStoredMatmulRoutineSettings::new,
             |problem, setting| Self::prepare(hw, problem, setting),
-        )
+        );
+        for setting in Self::block_scaled_extended_whole_box_settings(
+            hw,
+            CubeStagedTmaStoredMatmulRoutineSettings::new,
+            |problem, setting| Self::prepare(hw, problem, setting),
+        ) {
+            if !listed.contains(&setting) {
+                listed.push(setting);
+            }
+        }
+        listed
     }
 }
 
@@ -159,6 +170,122 @@ impl CubeStagedTmaStoredMatmulRoutine {
             filled_by(beside_two_planes),
             &prepare,
         ));
+        listed
+    }
+
+    /// Additional curated `M >= 32` and large-`M` block-scaled whole-box settings raced by plain
+    /// block-scaled matmuls on `hw`: `32×32`, `32×64`, `32×128`, `64×32`, `64×64`, `64×128`,
+    /// `128×64`, and alternate-layout `128×128` boxes across zero and two filling planes, plus
+    /// [`CUBE_STRIPS`] orders on the wide two-filler shapes. None without a bulk tensor copy.
+    fn block_scaled_extended_whole_box_settings<S: PartialEq>(
+        hw: &Hardware,
+        setting: impl Fn(CubeStagedMatmulMicrokernelSettings, usize, CubeOrder) -> S,
+        prepare: impl Fn(
+            &MatmulRoutineProblem,
+            &S,
+        ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>,
+    ) -> Vec<S> {
+        if !hw.bulk_tensor_copy() {
+            return Vec::new();
+        }
+        let shape = |steps, planes, pipelining| StagedShape {
+            steps,
+            planes,
+            planes_along_k: 1,
+            pipelining,
+        };
+        let (double, triple, quad) = (Pipelining::DOUBLE, Pipelining::TRIPLE, Pipelining::QUAD);
+        let no_filler_shapes = [
+            // 32×N compact decode boxes.
+            shape((2, 1, 1), (1, 4), quad),
+            shape((2, 2, 1), (1, 4), quad),
+            shape((1, 2, 1), (2, 4), quad),
+            shape((2, 4, 1), (1, 4), triple),
+            shape((2, 4, 1), (1, 4), quad),
+            shape((1, 4, 1), (2, 4), triple),
+            shape((1, 4, 1), (2, 4), quad),
+            // 64×N decode boxes (32, 64, 128 cols).
+            shape((2, 1, 1), (2, 4), quad),
+            shape((2, 2, 1), (2, 2), quad),
+            shape((2, 2, 1), (2, 4), triple),
+            shape((2, 2, 1), (2, 4), quad),
+            shape((2, 4, 1), (2, 2), quad),
+            shape((2, 8, 1), (2, 2), double),
+        ];
+        let two_filler_shapes = [
+            // 32×N two-filler boxes.
+            shape((2, 1, 1), (1, 4), quad),
+            shape((2, 2, 1), (1, 4), quad),
+            shape((1, 2, 1), (2, 4), quad),
+            shape((2, 4, 1), (1, 4), triple),
+            shape((2, 4, 1), (1, 4), quad),
+            shape((1, 4, 1), (2, 4), triple),
+            shape((1, 4, 1), (2, 4), quad),
+            // 64×N two-filler boxes.
+            shape((2, 1, 1), (2, 4), quad),
+            shape((2, 2, 1), (2, 2), quad),
+            shape((2, 2, 1), (2, 4), triple),
+            shape((2, 2, 1), (2, 4), quad),
+            shape((2, 4, 1), (2, 2), quad),
+            shape((2, 4, 1), (2, 4), triple),
+            shape((2, 4, 1), (2, 4), quad),
+            shape((2, 8, 1), (2, 2), triple),
+            shape((2, 8, 1), (2, 2), quad),
+            // 128×N prefill boxes.
+            shape((2, 4, 1), (4, 2), triple),
+            shape((2, 4, 1), (4, 2), quad),
+            shape((4, 2, 1), (2, 4), triple),
+            shape((4, 2, 1), (2, 4), quad),
+            shape((2, 8, 1), (4, 2), quad),
+        ];
+        let strip_shapes = [
+            shape((4, 4, 1), (2, 4), quad),
+            shape((2, 4, 1), (4, 2), triple),
+            shape((2, 4, 1), (4, 2), quad),
+            shape((2, 4, 1), (2, 4), quad),
+        ];
+        let beside_two_planes = CubeStagedFill {
+            engine: CopyEngine::Tma,
+            filling_planes: 2,
+        };
+        let setting = &setting;
+        let ordered = |fill: CubeStagedFill, cube_order: CubeOrder| {
+            move |microkernel| setting(microkernel, fill.filling_planes, cube_order)
+        };
+        let mut listed = Vec::new();
+        let mut append_unique = |candidates: Vec<S>| {
+            for candidate in candidates {
+                if !listed.contains(&candidate) {
+                    listed.push(candidate);
+                }
+            }
+        };
+        append_unique(block_scaled::block_scaled_settings(
+            hw,
+            &no_filler_shapes,
+            CubeStagedFill::BY_TMA,
+            CubeStagedStore::Tma,
+            ordered(CubeStagedFill::BY_TMA, CubeOrder::RowMajor),
+            &prepare,
+        ));
+        append_unique(block_scaled::block_scaled_settings(
+            hw,
+            &two_filler_shapes,
+            beside_two_planes,
+            CubeStagedStore::Tma,
+            ordered(beside_two_planes, CubeOrder::RowMajor),
+            &prepare,
+        ));
+        for cube_order in CUBE_STRIPS {
+            append_unique(block_scaled::block_scaled_settings(
+                hw,
+                &strip_shapes,
+                beside_two_planes,
+                CubeStagedStore::Tma,
+                ordered(beside_two_planes, cube_order),
+                &prepare,
+            ));
+        }
         listed
     }
 }

@@ -7,7 +7,7 @@ use cubek_matmul::multi_level::PartitionSize;
 use cubek_test_utils::ScopeChecker;
 
 use crate::convolution::multi_level::Forced;
-use crate::convolution::{Conv, Convolves, Declines, F16, Pass};
+use crate::convolution::{Conv, Convolves, Declines, F16, Pass, Storage};
 
 impl Conv<2> {
     /// Two batches of a `side × side` map under a `4 × 3` kernel dilated `3 × 2`, in `f16`.
@@ -82,6 +82,20 @@ fn simple_async_tma_matches_the_host() {
         Declines::AsItStates,
     );
     tma.check(tma.at(&[Pass::Forward], &Conv::small_layers()));
+}
+
+/// The async loaders copy runs of contiguous elements, so a channel axis two elements apart must
+/// never be read as one.
+#[test]
+fn the_async_algorithms_match_the_host_on_a_strided_channel_axis() {
+    for algorithm in [
+        ConvAlgorithm::SimpleAsyncCyclic,
+        ConvAlgorithm::SimpleAsyncStrided,
+    ] {
+        let forced = Convolves::new(Forced::smallest(algorithm), Declines::AsItStates);
+        let gapped = Conv::small_layers()[0].stored(Storage::Gapped);
+        forced.check(forced.at(&[Pass::Forward], &[gapped]));
+    }
 }
 
 /// A wider layer, `32 × 32` of 32 channels to 16.
