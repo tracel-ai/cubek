@@ -2,7 +2,7 @@ use super::base::{
     self, CubeStagedMatmulRoutineBlueprint, CubeStagedMatmulRoutineWalk, CubeStagedPlacement,
     CubeStagedTmaBinding,
 };
-use super::block_scaled::{self, KUnit, StagedShape};
+use super::block_scaled::{self, StagedShape};
 use crate::kernels::{
     CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors,
@@ -114,13 +114,7 @@ impl CubeStagedTmaStoredMatmulRoutine {
         if !hw.bulk_tensor_copy() {
             return Vec::new();
         }
-        let shape = |steps, planes| StagedShape {
-            steps,
-            planes,
-            planes_along_k: 1,
-            pipelining: Pipelining::TRIPLE,
-            k_unit: KUnit::Row,
-        };
+        let shape = |steps, planes| StagedShape::rows(steps, planes, 1, Pipelining::TRIPLE);
         let shapes = [
             shape((4, 4, 1), (2, 4)),
             shape((2, 4, 1), (4, 2)),

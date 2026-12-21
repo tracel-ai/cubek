@@ -1,7 +1,7 @@
 use super::base::{
     self, CubeStagedBoxTaker, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement,
 };
-use super::block_scaled::{self, KUnit, StagedShape};
+use super::block_scaled::{self, StagedShape};
 use super::tma_stored::CubeStagedTmaStoredMatmulRoutine;
 use super::units::CubeStagedMatmulRoutine;
 use crate::kernels::{
@@ -130,13 +130,7 @@ impl CubeStagedRegionMatmulRoutine {
             };
             Self::prepare(hw, &problem, setting)
         };
-        let shape = |steps, planes, pipelining| StagedShape {
-            steps,
-            planes,
-            planes_along_k: 1,
-            pipelining,
-            k_unit: KUnit::Row,
-        };
+        let shape = |steps, planes, pipelining| StagedShape::rows(steps, planes, 1, pipelining);
         if hw.bulk_tensor_copy() {
             let mut listed = CubeStagedTmaStoredMatmulRoutine::block_scaled_whole_box_settings(
                 hw,

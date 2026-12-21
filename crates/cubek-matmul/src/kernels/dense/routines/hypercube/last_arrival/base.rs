@@ -1,7 +1,7 @@
 use super::super::blueprint::hypercube_blueprint;
 use super::kernel::hypercube_last_arrival_matmul_kernel;
 use crate::kernels::dense::routines::cube::{
-    KUnit, StagedShape, bind_tma_inputs_for, block_scaled_hypercube_settings, check_decoded_widths,
+    StagedShape, bind_tma_inputs_for, block_scaled_hypercube_settings, check_decoded_widths,
     check_tma_fill,
 };
 use crate::kernels::{
@@ -310,95 +310,23 @@ impl HypercubeLastArrivalMatmulRoutine {
     /// Staged shapes for 1- and 2-step-`M` (`16×N` and `32×N` on 16-row instructions)
     /// block-scaled split-K settings, each using one plane along `M`.
     const BLOCK_SCALED_LOW_M_SHAPES: [StagedShape; 7] = [
-        StagedShape {
-            steps: (1, 2, 1),
-            planes: (1, 4),
-            planes_along_k: 1,
-            pipelining: Pipelining::QUAD,
-            k_unit: KUnit::Row,
-        },
-        StagedShape {
-            steps: (1, 1, 1),
-            planes: (1, 4),
-            planes_along_k: 1,
-            pipelining: Pipelining::QUAD,
-            k_unit: KUnit::Row,
-        },
-        StagedShape {
-            steps: (1, 1, 1),
-            planes: (1, 2),
-            planes_along_k: 1,
-            pipelining: Pipelining::QUAD,
-            k_unit: KUnit::Row,
-        },
-        StagedShape {
-            steps: (1, 4, 1),
-            planes: (1, 4),
-            planes_along_k: 1,
-            pipelining: Pipelining::TRIPLE,
-            k_unit: KUnit::Row,
-        },
-        StagedShape {
-            steps: (2, 2, 1),
-            planes: (1, 4),
-            planes_along_k: 1,
-            pipelining: Pipelining::QUAD,
-            k_unit: KUnit::Row,
-        },
-        StagedShape {
-            steps: (2, 1, 1),
-            planes: (1, 4),
-            planes_along_k: 1,
-            pipelining: Pipelining::QUAD,
-            k_unit: KUnit::Row,
-        },
-        StagedShape {
-            steps: (2, 4, 1),
-            planes: (1, 4),
-            planes_along_k: 1,
-            pipelining: Pipelining::TRIPLE,
-            k_unit: KUnit::Row,
-        },
+        StagedShape::rows((1, 2, 1), (1, 4), 1, Pipelining::QUAD),
+        StagedShape::rows((1, 1, 1), (1, 4), 1, Pipelining::QUAD),
+        StagedShape::rows((1, 1, 1), (1, 2), 1, Pipelining::QUAD),
+        StagedShape::rows((1, 4, 1), (1, 4), 1, Pipelining::TRIPLE),
+        StagedShape::rows((2, 2, 1), (1, 4), 1, Pipelining::QUAD),
+        StagedShape::rows((2, 1, 1), (1, 4), 1, Pipelining::QUAD),
+        StagedShape::rows((2, 4, 1), (1, 4), 1, Pipelining::TRIPLE),
     ];
 
     /// Staged shapes for 4-step-`M` (`64×N` on 16-row instructions) block-scaled split-K
     /// settings, each using two planes along `M`.
     const BLOCK_SCALED_TALL_SHAPES: [StagedShape; 5] = [
-        StagedShape {
-            steps: (2, 2, 1),
-            planes: (2, 4),
-            planes_along_k: 1,
-            pipelining: Pipelining::QUAD,
-            k_unit: KUnit::Row,
-        },
-        StagedShape {
-            steps: (2, 4, 1),
-            planes: (2, 4),
-            planes_along_k: 1,
-            pipelining: Pipelining::TRIPLE,
-            k_unit: KUnit::Row,
-        },
-        StagedShape {
-            steps: (2, 1, 1),
-            planes: (2, 4),
-            planes_along_k: 1,
-            pipelining: Pipelining::QUAD,
-            k_unit: KUnit::Row,
-        },
-        StagedShape {
-            steps: (2, 4, 1),
-            planes: (2, 2),
-            planes_along_k: 1,
-            pipelining: Pipelining::QUAD,
-            k_unit: KUnit::Row,
-        },
-        StagedShape {
-            steps: (2, 2, 1),
-            planes: (2, 2),
-            planes_along_k: 1,
-            pipelining: Pipelining::QUAD,
-            k_unit: KUnit::Row,
-        },
+        StagedShape::rows((2, 2, 1), (2, 4), 1, Pipelining::QUAD),
+        StagedShape::rows((2, 4, 1), (2, 4), 1, Pipelining::TRIPLE),
+        StagedShape::rows((2, 1, 1), (2, 4), 1, Pipelining::QUAD),
+        StagedShape::rows((2, 4, 1), (2, 2), 1, Pipelining::QUAD),
+        StagedShape::rows((2, 2, 1), (2, 2), 1, Pipelining::QUAD),
     ];
 
     /// Cubes a worker the 1- and 2-step-`M` (`16×N` and `32×N` on 16-row instructions)

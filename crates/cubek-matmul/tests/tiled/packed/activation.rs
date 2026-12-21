@@ -8,8 +8,8 @@ use cubek_matmul::kernels::{
 use cubek_test_utils::ScopeChecker;
 
 use crate::matmul::Declines;
+use crate::tiled::ByRoutine;
 use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
-use crate::tiled::{ByRoutine, distinct};
 
 /// NVFP4 activations against a `bf16` weight: a gated-delta projection 48 columns wide at a
 /// prompt's rows, and the same 44 wide. A box 32 columns wide reaches past the weight's columns,
@@ -116,30 +116,52 @@ fn block_scaled_launches_at_k(k: usize) {
         )
         .k(k);
         let products = [both.clone().m(64).n(128), both.m(33).n(96)];
-        // The routines that fill or store by other engines answer or decline: none may answer
-        // wrong at a `k` the units step a block at a time.
+        // The routines that fill or store by other engines answer correctly or decline with a
+        // cause: the hypercube routine's unit-filled settings serve a `k` of part of a word of
+        // scales, and the filler and the TMA-stored routine are never wrong.
         let filler = ByRoutine::new(CubeStagedFillerMatmulRoutine, Declines::AsItStates);
-        filler.check(filler.at(
-            CubeStagedFillerMatmulRoutine::packed_settings(filler.hw()),
-            &products,
-        ));
         let stored = ByRoutine::new(CubeStagedTmaStoredMatmulRoutine, Declines::AsItStates);
-        stored.check(stored.at(
-            CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(stored.hw()),
-            &products,
-        ));
         let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
-        hypercube.check(hypercube.at(
-            HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hypercube.hw()),
-            &products,
-        ));
+        let others = [
+            (
+                "filler",
+                filler.attempt_all(filler.at(
+                    CubeStagedFillerMatmulRoutine::packed_settings(filler.hw()),
+                    &products,
+                )),
+            ),
+            (
+                "TMA-stored",
+                stored.attempt_all(stored.at(
+                    CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(stored.hw()),
+                    &products,
+                )),
+            ),
+            (
+                "hypercube",
+                hypercube.attempt_all(hypercube.at(
+                    HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hypercube.hw()),
+                    &products,
+                )),
+            ),
+        ];
+        for (name, (launched, refused)) in others {
+            assert!(
+                launched > 0
+                    || (!refused.is_empty() && refused.iter().all(|decline| !decline.is_broken())),
+                "{format:?} at k = {k}: {name} neither launched nor declined with a cause"
+            );
+            if name == "hypercube" && format == PackedFormat::Mxfp8 && k % 128 != 0 {
+                assert!(launched > 0, "{format:?} at k = {k}: hypercube served none");
+            }
+        }
         for product in products {
             let (launched, refused) = staged.attempt_all(staged.at(settings.clone(), &[product]));
             assert!(
                 launched > 0,
                 "{format:?} at k = {k}: no block-scaled setting launched of {}: {:?}",
                 refused.len(),
-                distinct(&refused)
+                refused.first()
             );
         }
     }

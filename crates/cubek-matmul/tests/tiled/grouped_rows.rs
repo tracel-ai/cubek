@@ -31,7 +31,7 @@ use half::f16;
 
 use crate::matmul::Declines;
 use crate::tiled::packed::{PackedFormat, PackedSlabs, PackedSlabsSpec};
-use crate::tiled::{ByRoutine, RoutineProduct, distinct, upload};
+use crate::tiled::{ByRoutine, RoutineProduct, upload};
 
 const SLABS: usize = 4;
 const N: usize = 96;
@@ -1062,7 +1062,7 @@ fn cube_staged_block_scaled_reads_packed_rows_at_k(k: usize) {
             launched > 0,
             "{format:?} at k = {k}: no block-scaled setting launched of {}: {:?}",
             refused.len(),
-            distinct(&refused)
+            refused.first()
         );
     }
 }

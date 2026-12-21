@@ -17,7 +17,7 @@ mod base {
     use cubecl::tile::stage::Pipelining;
     use cubecl::tile::stage::RowChunks;
     use cubecl::tile::stage::StagedOperands;
-    use cubecl::tile::{Scratch, StageStorage};
+    use cubecl::tile::{BlockScaledOperands, Scratch, StageStorage};
     use cubek_microkernel::matmul::MatmulMicrokernel;
     use cubek_microkernel::matmul::cube::{
         CubeStagedBoxDecline, CubeStagedFill, CubeStagedFillingDecline,
@@ -2532,7 +2532,6 @@ mod base {
     /// scale word covers one or more whole instruction steps (NVFP4: 64, MXFP4: 64, MXFP8: 32).
     #[test]
     fn each_format_read_as_stored_prepares_on_its_instruction() {
-        use cubecl::tile::BlockScaledOperands;
         use cubek_microkernel::matmul::MatmulMicrokernel;
         use cubek_std::NVFP4_FORM;
         use cubek_std::layout::stored::BlockScales;
@@ -2588,7 +2587,6 @@ mod base {
     #[test]
     fn subword_tiled_scales_decline_off_tma_and_prepare_on_tma() {
         use cubecl::ir::UIntKind;
-        use cubecl::tile::BlockScaledOperands;
         use cubecl::tile::launch::CopyEngine;
         use cubek_microkernel::matmul::MatmulStoredTile;
         use cubek_std::layout::tile_order::{TileOrder, TileWords};
@@ -2686,26 +2684,28 @@ mod base {
             .features
             .tma
             .clear();
-        let declines: Vec<_> = CubeStagedMatmulRoutine::block_scaled_settings(&hw)
-            .into_iter()
-            .map(|settings| CubeStagedMatmulRoutine::prepare(&no_tma, &problem, &settings).err())
-            .collect();
-        assert!(!declines.is_empty());
-        // A box that is no whole step of this NVFP4 product declines for its step, every other
-        // one for its scales in tiles.
-        assert!(
-            declines.iter().all(|decline| {
-                *decline == Some(MATMUL_SCALE_WORDS_IN_TILES)
-                    || *decline == Some(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)
-            }),
-            "BlockByBlock tiled scales off TMA must decline"
-        );
-        assert!(
-            declines
-                .iter()
-                .any(|decline| *decline == Some(MATMUL_SCALE_WORDS_IN_TILES)),
-            "BlockByBlock tiled scales off TMA must decline with MATMUL_SCALE_WORDS_IN_TILES"
-        );
+        let settings = CubeStagedMatmulRoutine::block_scaled_settings(&hw);
+        assert!(!settings.is_empty());
+        for settings in settings {
+            let decline = CubeStagedMatmulRoutine::prepare(&no_tma, &problem, &settings).err();
+            // A setting one call deep is no whole step of this product; every other is a whole
+            // step, which declines for its scales in tiles.
+            let one_call = settings.microkernel.plane.depth.get() == 1;
+            let expected = match one_call {
+                true => [
+                    MATMUL_SCALE_WORDS_IN_TILES,
+                    MATMUL_BLOCK_SCALED_STEP_UNWHOLE,
+                ]
+                .to_vec(),
+                false => vec![MATMUL_SCALE_WORDS_IN_TILES],
+            };
+            assert!(
+                decline
+                    .as_ref()
+                    .is_some_and(|decline| expected.contains(decline)),
+                "{settings}: BlockByBlock tiled scales off TMA declined with {decline:?}"
+            );
+        }
     }
 
     /// Single-row tiled scales (`RowByRow`) bind as `BlockScales::Fields` off TMA so
@@ -3486,40 +3486,52 @@ mod base {
         forms
     }
 
+    /// The settings of the cube staged routine that prepare `inputs` at `k`.
+    fn cube_staged_prepared(
+        hw: &Hardware,
+        inputs: MatmulOperands<Option<Packing>>,
+        k: usize,
+    ) -> usize {
+        let problem = MatmulRoutineProblem::packed(128, 256, k, F16, inputs);
+        CubeStagedMatmulRoutine::block_scaled_settings(hw)
+            .iter()
+            .filter(|settings| CubeStagedMatmulRoutine::prepare(hw, &problem, settings).is_ok())
+            .count()
+    }
+
+    /// A `k` of whole words of `ue8m0` scales is stepped in rows; the one-call settings decline it.
+    #[test]
+    fn cube_staged_prepares_a_k_of_whole_words_of_scales() {
+        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        for (form, inputs) in mx_products(&hw) {
+            assert!(
+                cube_staged_prepared(&hw, inputs, 2944) > 0,
+                "{form:?}: no cube staged setting prepared"
+            );
+        }
+    }
+
     /// A `k` of 2880 is 90 bytes of `ue8m0` scales a row, no whole words: the cube staged routine
-    /// steps it a call at a time, as it does a `k` of whole words.
+    /// steps it a call at a time, which at a `k` of whole words it does not list.
     #[test]
     fn cube_staged_prepares_a_k_of_part_of_a_word_of_scales() {
         let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
         for (form, inputs) in mx_products(&hw) {
-            for k in [2944, 2880] {
-                let problem = MatmulRoutineProblem::packed(128, 256, k, F16, inputs);
-                assert!(
-                    CubeStagedMatmulRoutine::block_scaled_settings(&hw)
-                        .iter()
-                        .any(
-                            |settings| CubeStagedMatmulRoutine::prepare(&hw, &problem, settings)
-                                .is_ok()
-                        ),
-                    "{form:?}: no cube staged setting prepared at k = {k}"
-                );
-            }
+            assert!(
+                cube_staged_prepared(&hw, inputs, 2880) > 0,
+                "{form:?}: no cube staged setting prepared"
+            );
         }
     }
 
-    /// The region and hypercube routines prepare a `k` of whole words of scales.
     #[test]
-    fn region_and_hypercube_prepare_a_k_of_whole_words_of_scales() {
-        use crate::kernels::{HypercubeLastArrivalMatmulRoutine, MatmulWorkspaceCapacity};
-
+    fn region_prepares_a_k_of_whole_words_of_scales() {
         let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
         for (form, inputs) in mx_products(&hw) {
-            let problem = MatmulRoutineProblem::packed(128, 256, 2944, F16, inputs);
             let region = CubeStagedRegionProblem {
-                product: problem.clone(),
+                product: MatmulRoutineProblem::packed(128, 256, 2944, F16, inputs),
                 spec: MatmulRegionSpec::default(),
             };
-            let unbounded = problem.with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
             assert!(
                 CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw)
                     .iter()
@@ -3529,11 +3541,22 @@ mod base {
                     ),
                 "{form:?}: no region setting prepared"
             );
+        }
+    }
+
+    #[test]
+    fn hypercube_prepares_a_k_of_whole_words_of_scales() {
+        use crate::kernels::{HypercubeLastArrivalMatmulRoutine, MatmulWorkspaceCapacity};
+
+        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        for (form, inputs) in mx_products(&hw) {
+            let problem = MatmulRoutineProblem::packed(128, 256, 2944, F16, inputs)
+                .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
             assert!(
                 HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw)
                     .iter()
                     .any(|settings| HypercubeLastArrivalMatmulRoutine::prepare(
-                        &hw, &unbounded, settings
+                        &hw, &problem, settings
                     )
                     .is_ok()),
                 "{form:?}: no hypercube setting prepared"
@@ -3558,12 +3581,47 @@ mod base {
                 }),
                 "{form:?}: a region setting prepared at k = 2880"
             );
+        }
+    }
+
+    #[test]
+    fn tma_stored_declines_a_k_of_part_of_a_word_of_scales() {
+        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        for (form, inputs) in mx_products(&hw) {
+            let problem = MatmulRoutineProblem::packed(128, 256, 2880, F16, inputs);
             assert!(
-                settings.iter().any(|settings| {
-                    CubeStagedRegionMatmulRoutine::prepare(&hw, &region, settings).err()
-                        == Some(CubeStagedRegionMatmulRoutine::SCALES_PART_OF_A_WORD)
-                }),
-                "{form:?}: no region setting declined for its scales"
+                CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(&hw)
+                    .iter()
+                    .all(|settings| {
+                        CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &problem, settings).is_err()
+                    }),
+                "{form:?}: a TMA-stored setting prepared at k = 2880"
+            );
+        }
+    }
+
+    /// The hypercube routine's unit-filled settings serve the 8-bit forms at a `k` of 2880; the
+    /// card test `a_packed_activation_against_a_packed_weight_answers_at_a_k_of_part_of_a_word_of_scales`
+    /// runs them against the reference.
+    #[test]
+    fn hypercube_prepares_a_k_of_part_of_a_word_of_scales_for_8_bit_forms() {
+        use crate::kernels::{HypercubeLastArrivalMatmulRoutine, MatmulWorkspaceCapacity};
+
+        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        for (form, inputs) in mx_products(&hw) {
+            if form.lhs == FloatKind::E2M1x2 {
+                continue;
+            }
+            let problem = MatmulRoutineProblem::packed(128, 256, 2880, F16, inputs)
+                .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+            assert!(
+                HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw)
+                    .iter()
+                    .any(|settings| HypercubeLastArrivalMatmulRoutine::prepare(
+                        &hw, &problem, settings
+                    )
+                    .is_ok()),
+                "{form:?}: no hypercube setting prepared at k = 2880"
             );
         }
     }

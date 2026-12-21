@@ -1,7 +1,7 @@
 use super::base::{
     self, CubeStagedMatmulRoutineBlueprint, CubeStagedMatmulRoutineWalk, CubeStagedTmaBinding,
 };
-use super::block_scaled::{self, KUnit, StagedShape};
+use super::block_scaled::{self, StagedShape};
 use crate::kernels::{
     CUBE_STRIPS, CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors,
@@ -660,16 +660,11 @@ impl CubeStagedMatmulRoutine {
     /// engine: for a prompt's rows, four by eight and two by eight steps on four by two planes
     /// and two by four on two by two, two stages in flight, and four by four on two by four
     /// planes and two by eight on four by two, three; for a decode's, a stage one step deep, the
-    /// most one box lands, three or four in flight. Where the copy engine, each box again
-    /// stepping `K` one call of the instruction at a time, for the formats whose scale word spans
-    /// more than a call.
+    /// most one box lands, three or four in flight. Each box the copy engine fills is also listed
+    /// stepping `K` one instruction at a time, for the forms whose scale word spans several.
     pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedMatmulRoutineSettings> {
-        let shape = |steps, planes, planes_along_k, pipelining| StagedShape {
-            steps,
-            planes,
-            planes_along_k,
-            pipelining,
-            k_unit: KUnit::Row,
+        let shape = |steps, planes, planes_along_k, pipelining| {
+            StagedShape::rows(steps, planes, planes_along_k, pipelining)
         };
         let (double, triple, quad) = (Pipelining::DOUBLE, Pipelining::TRIPLE, Pipelining::QUAD);
         let copied = [
@@ -711,7 +706,7 @@ impl CubeStagedMatmulRoutine {
             .chain(
                 copied
                     .into_iter()
-                    .filter(|_| hw.unit_async_copy())
+                    .filter(|shape| hw.unit_async_copy() && shape.is_one_step_deep())
                     .map(StagedShape::by_instruction),
             )
             .collect();
