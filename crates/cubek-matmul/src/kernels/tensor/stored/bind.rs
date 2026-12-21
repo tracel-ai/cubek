@@ -499,8 +499,8 @@ pub fn block_scale_words(
 fn steps_by_row(tensor: &StoredTensor) -> bool {
     let packed = packed_ref(tensor);
     match packed.stack {
-        Some(PackedStack::Batch { .. }) => true,
-        Some(PackedStack::Slabs { along, .. }) => along != packed.lined,
+        Some(PackedStack::Batch { batches, .. }) => batches > 1,
+        Some(PackedStack::Slabs { slabs, along }) => slabs > 1 && along != packed.lined,
         None => false,
     }
 }
