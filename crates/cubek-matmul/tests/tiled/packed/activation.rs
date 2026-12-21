@@ -13,6 +13,7 @@ use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::Hardware;
 use cubek_std::routine::Routine;
 use cubek_test_utils::{HostData, HostDataType, ScopeChecker};
+use half::bf16;
 
 use crate::matmul::Declines;
 use crate::tiled::ByRoutine;
@@ -260,7 +261,6 @@ fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
         return;
     }
     let m = 2048;
-    let f32_elem = ElemType::Float(FloatKind::F32);
     let bf16_elem = ElemType::Float(FloatKind::BF16);
     for (k, n) in [(2944, 2880), (2880, 2880), (2944, 5760), (2880, 5760)] {
         for format in [PackedFormat::Mxfp4, PackedFormat::Mxfp8] {
@@ -289,28 +289,43 @@ fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
                 .flat_map(|kk| (0..n).map(move |col| (kk, col)))
                 .map(|(kk, col)| rhs.cell(0, kk, col))
                 .collect();
-            let float_lhs = StoredTensor::plain(upload(&client, &[m, k], &lhs_floats));
-            let float_rhs = StoredTensor::plain(upload(&client, &[k, n], &rhs_floats));
+            let halves = |floats: &[f32]| {
+                floats
+                    .iter()
+                    .map(|&v| bf16::from_f32(v))
+                    .collect::<Vec<_>>()
+            };
+            let float_lhs = StoredTensor::plain(upload(&client, &[m, k], &halves(&lhs_floats)));
+            let float_rhs = StoredTensor::plain(upload(&client, &[k, n], &halves(&rhs_floats)));
             let (reference_handle, reference_out) =
-                PlainTensor::empty_contiguous(&client, shape![m, n], f32_elem);
+                PlainTensor::empty_contiguous(&client, shape![m, n], bf16_elem);
             let float_settings = CubeStagedMatmulRoutine::settings(&hw);
+            let mut declined = None;
             let launched = float_settings.iter().any(|setting| {
-                CubeStagedMatmulRoutine::launch_into(
+                match CubeStagedMatmulRoutine::launch_into(
                     &hw,
                     &client,
                     float_lhs.clone(),
                     float_rhs.clone(),
                     reference_out.clone(),
                     setting,
-                )
-                .is_ok()
+                ) {
+                    Ok(()) => true,
+                    Err(decline) => {
+                        declined = Some(decline);
+                        false
+                    }
+                }
             });
-            assert!(launched, "{format:?}: no setting ran the float product");
+            assert!(
+                launched,
+                "{format:?}: no setting ran the float product: {declined:?}"
+            );
             let expected =
                 HostData::from_tensor_handle(&client, reference_handle, HostDataType::F32);
             let mut served = 0;
             for setting in &settings {
-                let (handle, out) = PlainTensor::empty_contiguous(&client, shape![m, n], f32_elem);
+                let (handle, out) = PlainTensor::empty_contiguous(&client, shape![m, n], bf16_elem);
                 match CubeStagedMatmulRoutine::launch_into(
                     &hw,
                     &client,
