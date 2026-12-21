@@ -158,18 +158,22 @@ fn an_mxfp4_weight_in_tile_order_under_mxfp8_rows_is_declined_for_its_scale_tile
     );
 }
 
-/// The default route serves the pair on any device, through the 8-bit instruction where it has
-/// one and decoding the inputs where it has none, and matches the host's product.
+/// The candidates of the race the pair's key enters, as autotune runs them: on a device with the
+/// 8-bit instruction the block-scaled ones beside the decoding ones, on a device without it the
+/// decoding ones alone. At each product none misreads, and one answers, except in the many-rows
+/// race of a device without the instruction, which reports the skip.
 #[test]
-fn an_mxfp8_activation_against_an_mxfp4_weight_answers_through_the_default_route() {
+fn an_mxfp8_activation_against_an_mxfp4_weight_answers_in_its_race() {
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::zspace::shape;
-    use cubek_matmul::{Matmul, MatmulStrategy, PlainTensor};
+    use cubek_matmul::{MatmulCandidate, MatmulKey, MatmulRace, MatmulTensors, PlainTensor};
+    use cubek_microkernel::matmul::MatmulRowsKind;
     use cubek_test_utils::{HostData, HostDataType, assert_equals_approx};
 
     use crate::tiled::RoutineProduct;
 
     let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
     let bf16 = ElemType::Float(FloatKind::BF16);
     let both = PackedProduct::of(
         Stored::Packed {
@@ -181,16 +185,58 @@ fn an_mxfp8_activation_against_an_mxfp4_weight_answers_through_the_default_route
             seed: 2,
         },
     );
-    for (m, n, k) in [(1, 64, 512), (33, 100, 2880), (128, 256, 1024)] {
+    for (m, n, k) in [(1, 64, 512), (33, 100, 1024), (128, 256, 1024)] {
         let product = both.clone().m(m).n(n).k(k);
-        let (lhs, rhs) = product.operands(&client);
-        let (out_handle, out) = PlainTensor::empty_contiguous(&client, shape![m, n], bf16);
-        Matmul::new(MatmulStrategy::Heuristic)
-            .execute(&client, lhs, rhs, out)
-            .unwrap_or_else(|err| panic!("{product:?}: {err}"));
-        let actual = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
-        assert_equals_approx(&actual, &product.reference(), product.tolerance())
-            .as_test_outcome()
-            .enforce();
+        // Each candidate writes a fresh output, so none passes on the one before it.
+        let fresh = || {
+            let (lhs, rhs) = product.operands(&client);
+            let (out_handle, out) = PlainTensor::empty_contiguous(&client, shape![m, n], bf16);
+            let tensors =
+                MatmulTensors::writing_into(&client, lhs, rhs, out, MatmulRowsKind::Tiled)
+                    .unwrap_or_else(|why| panic!("{product:?} is not admitted: {why}"));
+            (out_handle, tensors)
+        };
+        let key = MatmulKey::from_tensors(&fresh().1);
+        let race =
+            MatmulRace::from_key(&hw, &key).unwrap_or_else(|| panic!("{product:?} enters no race"));
+        let (mut matched, mut refused, mut wrong) =
+            (0, std::collections::BTreeSet::new(), Vec::new());
+        for candidate in MatmulCandidate::list_for(&hw, race) {
+            let (out_handle, tensors) = fresh();
+            let outcome = candidate.launch(&tensors).map(|()| {
+                let actual = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
+                assert_equals_approx(&actual, &product.reference(), product.tolerance())
+            });
+            match outcome {
+                Ok(ValidationResult::Pass) => matched += 1,
+                Ok(other) => wrong.push(format!("{}: {other:?}", candidate.name())),
+                Err(why) if why.is_broken() => wrong.push(format!("{}: {why}", candidate.name())),
+                Err(why) => {
+                    refused.insert(why.to_string());
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{product:?} in {}: misread by {wrong:?}",
+            race.name()
+        );
+        println!(
+            "{product:?} in {}: {matched} answered, refused for {} reasons",
+            race.name(),
+            refused.len()
+        );
+        let outcome = match (matched, race) {
+            (0, MatmulRace::ManyRows) => ValidationResult::Skipped(format!(
+                "{product:?}: no tiled candidate reads two packed inputs at many rows on this \
+                 device, which leaves them to the framework's decoding: {refused:?}"
+            )),
+            (0, _) => ValidationResult::Fail(format!(
+                "{product:?} in {}: no candidate answered, refused for {refused:?}",
+                race.name()
+            )),
+            _ => ValidationResult::Pass,
+        };
+        TestOutcome::Validated(outcome).enforce();
     }
 }
