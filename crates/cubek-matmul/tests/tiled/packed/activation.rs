@@ -300,27 +300,18 @@ fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
             let (reference_handle, reference_out) =
                 PlainTensor::empty_contiguous(&client, shape![m, n], bf16_elem);
             let float_settings = CubeStagedMatmulRoutine::settings(&hw);
-            let mut declined = None;
             let launched = float_settings.iter().any(|setting| {
-                match CubeStagedMatmulRoutine::launch_into(
+                CubeStagedMatmulRoutine::launch_into(
                     &hw,
                     &client,
                     float_lhs.clone(),
                     float_rhs.clone(),
                     reference_out.clone(),
                     setting,
-                ) {
-                    Ok(()) => true,
-                    Err(decline) => {
-                        declined = Some(decline);
-                        false
-                    }
-                }
+                )
+                .is_ok()
             });
-            assert!(
-                launched,
-                "{format:?}: no setting ran the float product: {declined:?}"
-            );
+            assert!(launched, "{format:?}: no setting ran the float product");
             let expected =
                 HostData::from_tensor_handle(&client, reference_handle, HostDataType::F32);
             let mut served = 0;
@@ -342,20 +333,25 @@ fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
                 }
                 served += 1;
                 let got = HostData::from_tensor_handle(&client, handle, HostDataType::F32);
-                let mut bad = 0;
-                let mut first = None;
-                for row in 0..m {
-                    for col in 0..n {
-                        let (g, e) = (got.get_f32(&[row, col]), expected.get_f32(&[row, col]));
-                        if !g.is_finite() || (g - e).abs() > 3e-2 * e.abs().max(1.0) {
-                            bad += 1;
-                            first.get_or_insert((row, col, g, e));
-                        }
-                    }
-                }
-                assert_eq!(
-                    bad, 0,
-                    "{format:?} k={k} n={n} {setting}: {bad} cells wrong, the first (row, col, got, expected) {first:?}"
+                let wrong: Vec<_> = (0..m)
+                    .flat_map(|row| (0..n).map(move |col| (row, col)))
+                    .map(|(row, col)| {
+                        (
+                            row,
+                            col,
+                            got.get_f32(&[row, col]),
+                            expected.get_f32(&[row, col]),
+                        )
+                    })
+                    .filter(|&(_, _, g, e)| {
+                        !g.is_finite() || (g - e).abs() > 3e-2 * e.abs().max(1.0)
+                    })
+                    .collect();
+                assert!(
+                    wrong.is_empty(),
+                    "{format:?} k={k} n={n} {setting}: {} cells wrong, the first (row, col, got, expected) {:?}",
+                    wrong.len(),
+                    wrong.first()
                 );
             }
             assert!(served > 0, "{format:?} k={k} n={n}: no setting launched");
