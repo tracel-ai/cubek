@@ -3492,7 +3492,8 @@ mod base {
         inputs: MatmulOperands<Option<Packing>>,
         k: usize,
     ) -> usize {
-        let problem = MatmulRoutineProblem::packed(128, 256, k, F16, inputs);
+        let (rows, columns) = (128, 256);
+        let problem = MatmulRoutineProblem::packed(rows, columns, k, F16, inputs);
         CubeStagedMatmulRoutine::block_scaled_settings(hw)
             .iter()
             .filter(|settings| CubeStagedMatmulRoutine::prepare(hw, &problem, settings).is_ok())
