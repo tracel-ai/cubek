@@ -372,8 +372,7 @@ pub enum DepthwiseStrategy {
 ///
 /// [`ConvSetupError::NotDepthwise`] when the convolution is not one filter per channel — the
 /// tuner reads that as "this candidate does not apply here", which is exactly what it is — and
-/// [`ConvSetupError::InvalidConfig`] when a fixed tiling is degenerate. Returns
-/// [`ConvSetupError::Unknown`] when re-laying the filter cannot be launched.
+/// [`ConvSetupError::InvalidConfig`] when a fixed tiling is degenerate.
 pub fn launch_depthwise(
     client: &Client,
     tensors: DepthwiseTensors,

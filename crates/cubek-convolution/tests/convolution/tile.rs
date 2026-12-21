@@ -774,10 +774,9 @@ fn an_empty_output_launches_nothing() {
     assert_eq!(after.get_f32(&[0, 0, 0, 0]), UNTOUCHED);
 }
 
-/// A channels-first input and weight are read as they are given, one element at a time along their
-/// strided channels, where dense ones are read in vectors.
+/// A channels-first input and weight are read one element at a time along their strided channels.
 #[test]
-fn a_channels_first_operand_is_read_narrow_not_copied() {
+fn a_channels_first_operand_is_read_narrow() {
     let client = client();
     let conv = Conv::<2>::of(F32);
     let width = |storage: Storage| {

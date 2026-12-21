@@ -184,8 +184,8 @@ impl ConvTensors {
             InputBinding::Normal(tensor, elem) => Ok((tensor, elem)),
             InputBinding::Quantized { .. } => Err(Decline::from(ConvDecline::Quantized)),
         };
-        let ((input, _), (rhs, _), bias) =
-            (normal(input)?, normal(rhs)?, bias.map(normal).transpose()?);
+        let ((input, _), (rhs, _)) = (normal(input)?, normal(rhs)?);
+        let bias = bias.map(normal).transpose()?;
         let tensors = Self::stated(operation, client, [input, rhs], out, window, dtypes)?;
         match bias {
             Some((bias, elem)) => tensors.with_bias(bias, elem),

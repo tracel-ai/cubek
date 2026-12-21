@@ -30,6 +30,7 @@ use cubek_matmul::{
         routines::batch::simple::SimpleArgs,
     },
 };
+use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::{InputBinding, MatrixLayout};
 
 use crate::{
@@ -246,8 +247,8 @@ where
     dtypes.acc_register = dtype;
     let op = ConvolutionOperation::BackwardWeight;
     let spatial_last = column_order == PartialColumnOrder::SpatialLast;
-    Rt::check_layout(input.data(), dtypes.rhs_global, op)?;
-    Rt::check_layout(out_grad.data(), dtypes.lhs_global, op)?;
+    Rt::check_layout(MatmulOperand::Rhs, input.data(), dtypes.rhs_global, op)?;
+    Rt::check_layout(MatmulOperand::Lhs, out_grad.data(), dtypes.lhs_global, op)?;
     let (input, out_grad) = (input.into_data(), out_grad.into_data());
     let channels = input.shape[N + 1];
     let out_channels = out_grad.shape[N + 1];

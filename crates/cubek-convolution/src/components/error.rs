@@ -19,8 +19,6 @@ pub enum ConvSetupError {
     },
     /// A caller-provided convolution strategy cannot form valid launch geometry.
     InvalidConfig(InvalidConfigError),
-    /// An operand's strides that the routine cannot read; the routine never copies an operand.
-    Layout(&'static str),
     Unknown,
     Launch(LaunchError),
 }
@@ -59,7 +57,6 @@ impl Debug for ConvSetupError {
             ConvSetupError::InvalidConfig(err) => {
                 write!(f, "Invalid convolution config: {err}")
             }
-            ConvSetupError::Layout(reason) => write!(f, "Unreadable operand layout: {reason}"),
             ConvSetupError::Unknown => write!(f, "Unknown"),
             ConvSetupError::Launch(err) => write!(f, "Launch error {err:?}"),
         }

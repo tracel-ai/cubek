@@ -10,6 +10,7 @@ use cubek_matmul::{
     definition::{AvailableVectorSizes, MatmulElems},
     routine::BlueprintStrategy,
 };
+use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::{InputBinding, MatrixLayout};
 
 /// Forward-convolution dispatch helper.
@@ -85,8 +86,8 @@ where
 
     let op = ConvolutionOperation::Forward;
 
-    Rt::check_layout(input.data(), dtypes.lhs_global, op)?;
-    Rt::check_layout(weight.data(), dtypes.rhs_global, op)?;
+    Rt::check_layout(MatmulOperand::Lhs, input.data(), dtypes.lhs_global, op)?;
+    Rt::check_layout(MatmulOperand::Rhs, weight.data(), dtypes.rhs_global, op)?;
 
     let address_type = input
         .required_address_type()
@@ -151,9 +152,9 @@ pub fn launch_kernel<Rt: Routine>(
 where
     Rt::Args: ConcreteArgs<Rt::MatmulRoutine>,
 {
-    // Shape/strides are treated as k-major, with the last dim always being the contiguous one.
-    // So for the sake of selecting a vector size, the shape/strides are always row-major.
-    let mut available = Rt::filter_vector_sizes(AvailableVectorSizes::from_type_sizes(
+    // The channel axis is the last dim of every operand, and the vectors run along it where its
+    // stride is 1, so the sizes are picked as for row-major strides.
+    let available = Rt::filter_vector_sizes(AvailableVectorSizes::from_type_sizes(
         client,
         input.data_elem_size(),
         weight.data_elem_size(),
@@ -170,14 +171,15 @@ where
         MatrixLayout::RowMajor,
     )
     .filter_out_with_tensor(&out.strides, &out.shape);
-    // The bias shares the output's vector, so a strided bias reads one element at a time.
-    if bias
+    let mut vector_sizes = available.pick_max()?;
+    // The bias shares the output's vector, which it can only be read in along a unit stride.
+    vector_sizes.out = match bias
         .as_ref()
         .is_some_and(|bias| bias.data().strides[0] != 1)
     {
-        available.out.retain(|size| *size == 1);
-    }
-    let mut vector_sizes = available.pick_max()?;
+        true => 1,
+        false => vector_sizes.out,
+    };
 
     // The large vector size resulting from dequantizing ends up slower due to restrictions on
     // algorithms. Use this as a quick and dirty fix.

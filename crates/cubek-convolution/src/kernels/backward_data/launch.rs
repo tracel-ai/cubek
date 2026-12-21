@@ -10,6 +10,7 @@ use cubek_matmul::{
     definition::{AvailableVectorSizes, MatmulElems, MatmulSetupError},
     routine::BlueprintStrategy,
 };
+use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::{InputBinding, MatrixLayout};
 
 /// Backward-data dispatch helper.
@@ -83,8 +84,8 @@ where
 
     let op = ConvolutionOperation::BackwardData;
 
-    Rt::check_layout(out_grad.data(), dtypes.lhs_global, op)?;
-    Rt::check_layout(weights.data(), dtypes.rhs_global, op)?;
+    Rt::check_layout(MatmulOperand::Lhs, out_grad.data(), dtypes.lhs_global, op)?;
+    Rt::check_layout(MatmulOperand::Rhs, weights.data(), dtypes.rhs_global, op)?;
 
     let address_type = out_grad
         .required_address_type()
@@ -143,8 +144,8 @@ pub fn launch_kernel<Rt: Routine>(
 where
     Rt::Args: ConcreteArgs<Rt::MatmulRoutine>,
 {
-    // Shape/strides are treated as k-major, with the last dim always being the contiguous one.
-    // So for the sake of selecting a vector size, the shape/strides are always row-major.
+    // The channel axis is the last dim of every operand, and the vectors run along it where its
+    // stride is 1, so the sizes are picked as for row-major strides.
     let vector_sizes = Rt::filter_vector_sizes(AvailableVectorSizes::from_type_sizes(
         client,
         out_grad.data_elem_size(),

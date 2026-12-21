@@ -7,6 +7,12 @@ use cubecl::{
 };
 use cubek_matmul::multi_level::args::BatchedCoords;
 
+/// Maps an output channel to its bias element.
+///
+/// # Assumptions
+///
+/// The vector size is 1 unless the stride is 1: the bias shares the output's vector, which the
+/// launch narrows to 1 for a strided bias.
 #[derive(CubeType)]
 pub struct BiasLayout {
     shape: u32,

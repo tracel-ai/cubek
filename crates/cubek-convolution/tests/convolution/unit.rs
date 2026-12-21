@@ -78,6 +78,23 @@ fn unit_convolution_small_matches_reference() {
         .check_every_pass_either_way(&INFERRED);
 }
 
+/// A bias two elements apart beside a dense output, whose vector the bias must not share.
+#[test]
+fn unit_forward_reads_a_gapped_bias_beside_a_padded_output() {
+    let conv = Conv::of(F32)
+        .batches(2)
+        .spatial([7, 9])
+        .channels(4)
+        .out_channels(8)
+        .kernel([3, 3])
+        .padded([1, 1])
+        .stored(Storage::Padded)
+        .bias_stored(Storage::Gapped)
+        .with_bias();
+    let unit = Convolves::new(ByStrategy(Strategy::Unit(INFERRED[0])), Declines::Never);
+    unit.check(unit.at(&[Pass::Forward], &[conv]));
+}
+
 #[cfg(feature = "heavy")]
 #[test]
 fn unit_convolution_matches_reference() {
