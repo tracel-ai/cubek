@@ -5,21 +5,30 @@ use crate::kernels::tiled::{
     B, CO, ChannelAxis, ConvChannelOperands, ConvDecline, ConvGrouping, ConvProblem, ConvRoles,
 };
 use crate::launch::{ConvolutionInputs, SpatialWindow};
+use crate::routines::copy::CopyLayout;
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
 use cubecl::std::tensor::into_contiguous_pitched;
 use cubecl::tile::launch::Decline;
 use cubecl::tune::Work;
+use cubecl::zspace::Strides;
 use cubek_matmul::definition::MatmulElems;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::InputBinding;
 use cubek_std::routine::EstimatedProblem;
+use std::sync::{Arc, OnceLock};
 
 /// The tensors of one convolution on one client, held by the role they play in the contraction:
 /// the gathered input, the rhs (the weight, or the output gradient) and the output (the
 /// activation, or the weight gradient), and a forward's bias. A grouped convolution's tensors have
 /// their channels split by group.
+///
+/// # Guarantees
+///
+/// An input or rhs whose innermost axis is strided is copied only when the problem, the operands
+/// or the bound tensors are first asked of it, never before a device refusal that
+/// [`refused_before_copy`](Self::refused_before_copy) can settle.
 #[derive(Clone)]
 pub struct ConvTensors {
     operation: ConvolutionOperation,
@@ -27,6 +36,18 @@ pub struct ConvTensors {
     operands: ConvOperands,
     window: Vec<SpatialWindow>,
     dtypes: MatmulElems,
+    copies: Option<Arc<PendingCopies>>,
+}
+
+/// The tensors as given, whose strided input or rhs a copy replaces, and what the copy gave once
+/// made.
+struct PendingCopies {
+    input: (TensorBinding, ElemType),
+    rhs: (TensorBinding, ElemType),
+    bias: Option<(TensorBinding, ElemType)>,
+    out: TensorBinding,
+    window: Vec<SpatialWindow>,
+    copied: OnceLock<ConvTensors>,
 }
 
 impl core::fmt::Debug for ConvTensors {
@@ -155,19 +176,74 @@ impl ConvTensors {
 impl ConvTensors {
     /// These tensors as the buffers they bind.
     pub(crate) fn into_operands(self) -> ConvOperands {
-        self.operands
+        self.copied().operands.clone()
+    }
+
+    /// Whether a copy of the input or the rhs is still to be made.
+    pub(crate) fn copy_pending(&self) -> bool {
+        self.copies
+            .as_ref()
+            .is_some_and(|copies| copies.copied.get().is_none())
+    }
+
+    /// Declines when `serves` declines the problem under every layout the pending copies may
+    /// give, without making them. Always `Ok` where no copy is pending.
+    ///
+    /// The runtime picks the pitch of a copy, so the layouts tried are those of
+    /// [`CopyLayout::ALL`].
+    ///
+    /// # Errors
+    ///
+    /// The decline of the first layout, where every layout is declined.
+    pub(crate) fn refused_before_copy(
+        &self,
+        serves: impl Fn(&ConvProblem) -> Result<(), Decline>,
+    ) -> Result<(), Decline> {
+        let Some(copies) = self.copies.as_ref().filter(|_| self.copy_pending()) else {
+            return Ok(());
+        };
+        let mut first = None;
+        let mut tried: Vec<ConvProblem> = Vec::new();
+        for layout in CopyLayout::ALL {
+            let problem = self.problem_with_layout(copies, layout);
+            if tried.contains(&problem) {
+                continue;
+            }
+            match serves(&problem) {
+                Ok(()) => return Ok(()),
+                Err(declined) => {
+                    first.get_or_insert(declined);
+                }
+            }
+            tried.push(problem);
+        }
+        first.map_or(Ok(()), Err)
     }
 
     /// The problem these tensors state. Their shapes are already the roles' views, as the checks
     /// that built them read each dim through those views.
     pub(crate) fn problem(&self) -> ConvProblem {
+        let copied = self.copied();
         ConvProblem::stated_by(
-            &self.operands,
-            self.operation,
-            self.grouping,
-            &self.window,
-            &self.dtypes,
+            &copied.operands,
+            copied.operation,
+            copied.grouping,
+            &copied.window,
+            &copied.dtypes,
         )
+    }
+
+    /// These tensors with their pending copies made, once.
+    fn copied(&self) -> &Self {
+        let Some(copies) = &self.copies else {
+            return self;
+        };
+        copies.copied.get_or_init(|| {
+            let [input, rhs] = [&copies.input, &copies.rhs]
+                .map(|operand| Self::innermost_contiguous(&self.operands.client, operand.clone()));
+            self.restated(copies, input, rhs)
+                .expect("a copy keeps the shapes the tensors were checked on")
+        })
     }
 
     /// The tensors of `operation`, `[input, rhs]`, `bias` and `out`, stated once as given so that
@@ -187,28 +263,65 @@ impl ConvTensors {
             InputBinding::Quantized { .. } => Err(Decline::from(ConvDecline::Quantized)),
         };
         let (input, rhs, bias) = (normal(input)?, normal(rhs)?, bias.map(normal).transpose()?);
-        let stated = |input, rhs| {
-            let tensors = Self::stated(
-                operation,
-                client,
-                [input, rhs],
-                out.clone(),
-                window,
-                dtypes.clone(),
-            )?;
-            match bias.clone() {
-                Some((bias, elem)) => tensors.with_bias(bias, elem),
-                None => Ok(tensors),
-            }
+        let copies = PendingCopies {
+            input,
+            rhs,
+            bias,
+            out,
+            window: window.to_vec(),
+            copied: OnceLock::new(),
         };
-        let tensors = stated(input.0.clone(), rhs.0.clone())?;
-        let narrow = Self::reads_narrow(&input.0) || Self::reads_narrow(&rhs.0);
+        let tensors = Self::stated_with_bias(
+            operation,
+            client,
+            [copies.input.0.clone(), copies.rhs.0.clone()],
+            &copies,
+            dtypes,
+        )?;
+        let narrow = Self::reads_narrow(&copies.input.0) || Self::reads_narrow(&copies.rhs.0);
         match tensors.is_empty() || !narrow {
             true => Ok(tensors),
-            false => stated(
-                Self::innermost_contiguous(client, input),
-                Self::innermost_contiguous(client, rhs),
-            ),
+            false => Ok(Self {
+                copies: Some(Arc::new(copies)),
+                ..tensors
+            }),
+        }
+    }
+
+    /// The tensors `copies` state with `input` and `rhs` in place of its own.
+    fn restated(
+        &self,
+        copies: &PendingCopies,
+        input: TensorBinding,
+        rhs: TensorBinding,
+    ) -> Result<Self, Decline> {
+        Self::stated_with_bias(
+            self.operation,
+            &self.operands.client,
+            [input, rhs],
+            copies,
+            self.dtypes.clone(),
+        )
+    }
+
+    fn stated_with_bias(
+        operation: ConvolutionOperation,
+        client: &Client,
+        operands: [TensorBinding; 2],
+        copies: &PendingCopies,
+        dtypes: MatmulElems,
+    ) -> Result<Self, Decline> {
+        let tensors = Self::stated(
+            operation,
+            client,
+            operands,
+            copies.out.clone(),
+            &copies.window,
+            dtypes,
+        )?;
+        match copies.bias.clone() {
+            Some((bias, elem)) => tensors.with_bias(bias, elem),
+            None => Ok(tensors),
         }
     }
 
@@ -278,6 +391,7 @@ impl ConvTensors {
             },
             window: window.iter().map(|window| window.canonical()).collect(),
             dtypes,
+            copies: None,
         };
         if let Some(declined) = tensors.problem().window_mismatch() {
             return Err(declined.into());
@@ -306,6 +420,32 @@ impl ConvTensors {
             true => into_contiguous_pitched(client, operand, elem).binding(),
             false => operand,
         }
+    }
+
+    /// The problem as the copies would state it, laid out as `layout`.
+    fn problem_with_layout(&self, copies: &PendingCopies, layout: CopyLayout) -> ConvProblem {
+        let [input, rhs] =
+            [&copies.input, &copies.rhs].map(|operand| Self::as_copied(operand.clone(), layout));
+        self.restated(copies, input, rhs)
+            .expect("a layout keeps the shapes the tensors were checked on")
+            .problem()
+    }
+
+    /// `operand` as a copy of it that [reads narrow](Self::reads_narrow) would lie in `layout`;
+    /// `operand` itself where it does not.
+    fn as_copied((operand, elem): (TensorBinding, ElemType), layout: CopyLayout) -> TensorBinding {
+        let strides = layout.strides(&operand.shape, elem.size());
+        match Self::reads_narrow(&operand) {
+            true => Self::at_buffer_start(operand, strides),
+            false => operand,
+        }
+    }
+
+    /// `operand` over a fresh buffer's `strides`: a copy starts at its buffer's start.
+    fn at_buffer_start(mut operand: TensorBinding, strides: Strides) -> TensorBinding {
+        operand.strides = strides;
+        operand.handle.offset_start = None;
+        operand
     }
 
     /// These tensors with `bias` added to every output channel.

@@ -16,7 +16,8 @@ use cubek_std::routine::{Grid, Routine};
 /// # Guarantees
 ///
 /// Every `Unsupported` decline of a launch is returned by `prepare_launch`,
-/// `prepare_first_served_launch` or `bind_prepared`, before any kernel launches. `dispatch` reads
+/// `prepare_first_served_launch` or `bind_prepared`, before any kernel launches. A decline that
+/// every layout a copy of a strided operand may give shares is returned before the copy is made. `dispatch` reads
 /// only its launch.
 pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartitioning> {
     /// Whether `settings` flatten the batch and the output positions into one dimension.
@@ -44,6 +45,10 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
         tensors: ConvTensors,
         settings: &Self::Settings,
     ) -> Result<ConvLaunch<Self::Blueprint>, Decline> {
+        tensors.refused_before_copy(|problem| {
+            let problem = Self::flatten_problem(problem.clone(), settings);
+            Self::prepare(hw, &problem, settings).map(drop)
+        })?;
         let problem = Self::flatten_problem(tensors.problem(), settings);
         let (blueprint, grid) = Self::prepare(hw, &problem, settings)?;
         Self::bind_prepared(&problem, tensors, (blueprint, &grid))
@@ -59,6 +64,7 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
         hw: &Hardware,
         tensors: ConvTensors,
     ) -> Result<ConvLaunch<Self::Blueprint>, Decline> {
+        tensors.refused_before_copy(|problem| Self::prepare_first_served(hw, problem).map(drop))?;
         let problem = tensors.problem();
         let (blueprint, grid) = Self::prepare_first_served(hw, &problem)?;
         Self::bind_prepared(&problem, tensors, (blueprint, &grid))

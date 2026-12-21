@@ -1,4 +1,3 @@
-use cubecl::{client::Client, ir::ElemType, prelude::TensorBinding, server::LaunchError};
 use cubek_matmul::definition::AvailableVectorSizes;
 use cubek_matmul::multi_level::{
     args::TensorArgs,
@@ -9,11 +8,8 @@ use cubek_matmul::multi_level::{
 };
 
 use crate::{
-    components::{
-        ConvolutionOperation,
-        global::{args::RuntimeArgs, read::strategy::sync_bias::SyncBiasLoading},
-    },
-    routines::{Routine, contiguous_pitched_layout},
+    components::global::{args::RuntimeArgs, read::strategy::sync_bias::SyncBiasLoading},
+    routines::Routine,
 };
 
 /// Register-tiled implicit convolution using ordinary SIMT arithmetic.
@@ -33,15 +29,6 @@ impl Routine for UnitConv {
     type Strategy = SimpleUnitSelectionArgs;
     type MatmulRoutine = UnitMatmul;
     type Args = TensorArgs<RuntimeArgs>;
-
-    fn correct_layout(
-        client: &Client,
-        handle: TensorBinding,
-        dtype: ElemType,
-        _operation: ConvolutionOperation,
-    ) -> Result<TensorBinding, LaunchError> {
-        contiguous_pitched_layout(client, handle, dtype)
-    }
 
     fn filter_vector_sizes(mut sizes: AvailableVectorSizes) -> AvailableVectorSizes {
         // The fixed F32 tiles are four elements wide. Keep the same contract

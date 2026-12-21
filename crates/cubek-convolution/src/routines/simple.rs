@@ -1,4 +1,4 @@
-use cubecl::{client::Client, ir::ElemType, prelude::TensorBinding, server::LaunchError};
+use cubecl::{ir::ElemType, prelude::TensorBinding};
 use cubek_matmul::multi_level::tile::{ColMajorTilingOrder, RowMajorTilingOrder};
 use cubek_matmul::{
     definition::AvailableVectorSizes,
@@ -26,7 +26,7 @@ use crate::{
             },
         },
     },
-    routines::{Routine, contiguous_pitched_layout, into_tensor_handle_tma},
+    routines::{Routine, has_valid_layout_tma},
 };
 
 /// Cmma convolution
@@ -60,15 +60,6 @@ impl<
     type Strategy = SimpleArgs;
     type MatmulRoutine = SimpleAlgorithm<LL, LR, SyncBiasLoading>;
     type Args = TensorArgs<RuntimeArgs>;
-
-    fn correct_layout(
-        client: &Client,
-        handle: TensorBinding,
-        dtype: ElemType,
-        _operation: ConvolutionOperation,
-    ) -> Result<TensorBinding, LaunchError> {
-        contiguous_pitched_layout(client, handle, dtype)
-    }
 }
 
 impl Routine for SimpleAsyncTmaConv {
@@ -77,13 +68,12 @@ impl Routine for SimpleAsyncTmaConv {
     type MatmulRoutine = SimpleAlgorithm<AsyncFullTmaLoading, AsyncFullTmaLoading, SyncBiasLoading>;
     type Args = TensorMapArgs<RuntimeArgs>;
 
-    fn correct_layout(
-        client: &Client,
-        handle: TensorBinding,
+    fn needs_copy(
+        handle: &TensorBinding,
         dtype: ElemType,
         operation: ConvolutionOperation,
-    ) -> Result<TensorBinding, LaunchError> {
-        into_tensor_handle_tma(client, handle, dtype, operation)
+    ) -> bool {
+        !has_valid_layout_tma(handle, dtype, operation)
     }
 
     fn filter_vector_sizes(vector_sizes: AvailableVectorSizes) -> AvailableVectorSizes {

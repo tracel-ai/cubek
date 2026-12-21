@@ -4,16 +4,15 @@ use crate::{
 };
 use cubecl::{client::Client, prelude::TensorBinding};
 use cubek_matmul::{
-    definition::{AccumulatorOperand, MatmulElems, MatmulVectorSizes},
+    definition::MatmulElems,
     multi_level::{
-        BatchMatmulRoutine,
+        BatchMatmulRoutine, LaunchInfo,
         args::{InputArg, OutputArg},
     },
-    routine::BlueprintStrategy,
 };
 use cubek_std::InputBinding;
 
-/// Select which kernel to launch for the given Algorithm.
+/// Launch the kernel of the launch info `select_kernel` returned.
 ///
 /// Only works for concrete tensor inputs and output.
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
@@ -22,34 +21,9 @@ pub fn launch_kernel_concrete<Args: ConcreteArgs<A>, A: BatchMatmulRoutine<Runti
     input: InputBinding,
     out_grad: InputBinding,
     weight_grad: TensorBinding,
-    problem: ConvolutionProblem,
-    vector_sizes: MatmulVectorSizes,
-    blueprint_strategy: &BlueprintStrategy<A>,
+    (problem, launch_info): (ConvolutionProblem, LaunchInfo<A::Blueprint>),
     dtypes: &MatmulElems,
 ) -> Result<(), ConvSetupError> {
-    let mut view_vector_sizes = vector_sizes;
-
-    if let InputBinding::Quantized { scheme, .. } = input {
-        view_vector_sizes.lhs *= scheme.num_quants();
-    }
-    if let InputBinding::Quantized { scheme, .. } = out_grad {
-        view_vector_sizes.rhs *= scheme.num_quants();
-    }
-
-    let device_settings = A::device_settings(client, view_vector_sizes);
-    let expand_info = A::expand_blueprint(
-        &problem.as_matmul_problem(AccumulatorOperand::Absent),
-        &device_settings,
-        blueprint_strategy,
-    )?;
-
-    let problem = Args::adjust_problem(client, problem, &expand_info.blueprint, dtypes);
-    let launch_info = A::prepare(
-        &problem.as_matmul_problem(AccumulatorOperand::Absent),
-        &device_settings,
-        expand_info,
-    )?;
-
     let (input, runtime_args) = <InputArg<Args> as ConcreteInputsFactory<A>>::create(
         input,
         out_grad,

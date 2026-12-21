@@ -1,13 +1,17 @@
 use crate::{
     backward_weight::args::ConcreteArgs,
-    components::{ConvSetupError, ConvolutionOperation, ConvolutionProblem, Dimensionality},
+    components::{
+        ConvSetupError, ConvolutionOperation, ConvolutionProblem, Dimensionality,
+        global::args::RuntimeArgs,
+    },
     kernels::backward_weight::selector::launch_kernel_concrete,
     launch::ConvolutionArgs,
-    routines::Routine,
+    routines::{Routine, copy::Refusal},
 };
 use cubecl::{client::Client, prelude::*};
 use cubek_matmul::{
-    definition::{AvailableVectorSizes, MatmulElems},
+    definition::{AccumulatorOperand, AvailableVectorSizes, MatmulElems},
+    multi_level::{BatchMatmulRoutine, LaunchInfo},
     routine::BlueprintStrategy,
 };
 use cubek_std::{InputBinding, MatrixLayout};
@@ -82,6 +86,58 @@ where
 
     let op = ConvolutionOperation::BackwardWeight;
 
+    let problem_of = |input: &InputBinding, out_grad: &InputBinding| {
+        let address_type = input
+            .required_address_type()
+            .max(out_grad.required_address_type())
+            .max(weight_grad.required_address_type(dtypes.acc_global.size()));
+
+        ConvolutionProblem {
+            m: out_c,
+            n: c * kernel_shape.iter().product::<usize>(),
+            k: n * out_shape.iter().product::<usize>(),
+            lhs_strides: input.data().strides.clone(),
+            rhs_strides: out_grad.data().strides.clone(),
+            lhs_layout: MatrixLayout::ColMajor,
+            rhs_layout: MatrixLayout::RowMajor,
+            kernel_size: kernel_shape.iter().map(|it| *it as u32).collect(),
+            stride: stride.iter().map(|it| *it as u32).collect(),
+            padding: padding.iter().map(|it| *it as i32).collect(),
+            dilation: dilation.iter().map(|it| *it as u32).collect(),
+
+            batches: n,
+            in_shape: in_shape.into(),
+            out_shape: out_shape.into(),
+            channels: c,
+            out_channels: out_c,
+
+            padded_channels: c,
+            operation: op,
+
+            dimensionality,
+            global_dtypes: dtypes.as_global_elems(),
+            address_type,
+        }
+    };
+
+    Rt::refused_before_copy(
+        [(&input, dtypes.lhs_global), (&out_grad, dtypes.rhs_global)],
+        op,
+        |[input, out_grad]| {
+            let problem = problem_of(&input, &out_grad);
+            select_kernel::<Rt>(
+                client,
+                [&input, &out_grad],
+                &weight_grad,
+                problem,
+                blueprint_strategy,
+                &dtypes,
+            )
+            .map(drop)
+        },
+    )
+    .map_err(Refusal::into_error)?;
+
     let input_data = Rt::correct_layout(client, input.clone().into_data(), dtypes.lhs_global, op)?;
     let out_grad_data =
         Rt::correct_layout(client, out_grad.clone().into_data(), dtypes.rhs_global, op)?;
@@ -92,37 +148,7 @@ where
     *input.data_mut() = input_data;
     *out_grad.data_mut() = out_grad_data;
 
-    let address_type = input
-        .required_address_type()
-        .max(out_grad.required_address_type())
-        .max(weight_grad.required_address_type(dtypes.acc_global.size()));
-
-    let problem = ConvolutionProblem {
-        m: out_c,
-        n: c * kernel_shape.iter().product::<usize>(),
-        k: n * out_shape.iter().product::<usize>(),
-        lhs_strides: input.data().strides.clone(),
-        rhs_strides: out_grad.data().strides.clone(),
-        lhs_layout: MatrixLayout::ColMajor,
-        rhs_layout: MatrixLayout::RowMajor,
-        kernel_size: kernel_shape.iter().map(|it| *it as u32).collect(),
-        stride: stride.iter().map(|it| *it as u32).collect(),
-        padding: padding.iter().map(|it| *it as i32).collect(),
-        dilation: dilation.iter().map(|it| *it as u32).collect(),
-
-        batches: n,
-        in_shape: in_shape.into(),
-        out_shape: out_shape.into(),
-        channels: c,
-        out_channels: out_c,
-
-        padded_channels: c,
-        operation: op,
-
-        dimensionality,
-        global_dtypes: dtypes.as_global_elems(),
-        address_type,
-    };
+    let problem = problem_of(&input, &out_grad);
 
     launch_kernel::<Rt>(
         client,
@@ -148,6 +174,38 @@ pub fn launch_kernel<Rt: Routine>(
 where
     Rt::Args: ConcreteArgs<Rt::MatmulRoutine>,
 {
+    let selected = select_kernel::<Rt>(
+        client,
+        [&input, &out_grad],
+        &weight_grad,
+        problem,
+        blueprint_strategy,
+        &dtypes,
+    )
+    .map_err(Refusal::into_error)?;
+
+    launch_kernel_concrete::<Rt::Args, Rt::MatmulRoutine>(
+        client,
+        input,
+        out_grad,
+        weight_grad,
+        selected,
+        &dtypes,
+    )
+}
+
+/// The launch the routine prepares for the operands as they lie, nothing allocated or copied.
+fn select_kernel<Rt: Routine>(
+    client: &Client,
+    [input, out_grad]: [&InputBinding; 2],
+    weight_grad: &TensorBinding,
+    problem: ConvolutionProblem,
+    blueprint_strategy: &BlueprintStrategy<Rt::MatmulRoutine>,
+    dtypes: &MatmulElems,
+) -> Result<(ConvolutionProblem, LaunchInfo<Rt::Blueprint>), Refusal>
+where
+    Rt::Args: ConcreteArgs<Rt::MatmulRoutine>,
+{
     // Shape/strides are treated as k-major, with the last dim always being the contiguous one.
     // So for the sake of selecting a vector size, the shape/strides are always row-major.
     let vector_sizes = Rt::filter_vector_sizes(AvailableVectorSizes::from_type_sizes(
@@ -169,14 +227,34 @@ where
     .filter_out_with_tensor(&weight_grad.strides, &weight_grad.shape)
     .pick_max()?;
 
-    launch_kernel_concrete::<Rt::Args, Rt::MatmulRoutine>(
+    let packed = |operand: &InputBinding| match operand {
+        InputBinding::Quantized { scheme, .. } => scheme.num_quants(),
+        InputBinding::Normal(..) => 1,
+    };
+    let mut view_vector_sizes = vector_sizes;
+    view_vector_sizes.lhs *= packed(input);
+    view_vector_sizes.rhs *= packed(out_grad);
+
+    let device_settings = <Rt::MatmulRoutine as BatchMatmulRoutine<RuntimeArgs>>::device_settings(
         client,
-        input,
-        out_grad,
-        weight_grad,
-        problem,
-        vector_sizes,
+        view_vector_sizes,
+    );
+    let expand_info = <Rt::MatmulRoutine as BatchMatmulRoutine<RuntimeArgs>>::expand_blueprint(
+        &problem.as_matmul_problem(AccumulatorOperand::Absent),
+        &device_settings,
         blueprint_strategy,
-        &dtypes,
-    )
+    )?;
+
+    let problem = <Rt::Args as ConcreteArgs<Rt::MatmulRoutine>>::adjust_problem(
+        client,
+        problem,
+        &expand_info.blueprint,
+        dtypes,
+    );
+    let launch_info = <Rt::MatmulRoutine as BatchMatmulRoutine<RuntimeArgs>>::prepare(
+        &problem.as_matmul_problem(AccumulatorOperand::Absent),
+        &device_settings,
+        expand_info,
+    )?;
+    Ok((problem, launch_info))
 }

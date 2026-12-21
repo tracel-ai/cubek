@@ -49,6 +49,10 @@ impl CubeStagedConvPreparer {
         &self,
         tensors: ConvTensors,
     ) -> Result<ConvLaunch<CubeStagedConvBlueprint>, Decline> {
+        tensors.refused_before_copy(|problem| {
+            let problem = CubeStagedConvRoutine::flatten_problem(problem.clone(), self.settings());
+            self.candidate.prepare(&problem).map(drop)
+        })?;
         let problem = CubeStagedConvRoutine::flatten_problem(tensors.problem(), self.settings());
         let (blueprint, grid) = self.candidate.prepare(&problem)?;
         CubeStagedConvRoutine::bind_prepared(&problem, tensors, (blueprint, &grid))

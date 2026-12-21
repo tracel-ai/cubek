@@ -3,6 +3,8 @@
 
 use super::ConvTensors;
 use crate::components::ConvolutionOperation;
+use crate::kernels::tiled::CubeStagedConvPreparer;
+use crate::kernels::tiled::routines::test_support::nvidia;
 use crate::kernels::tiled::{ChannelAxis, ConvDecline, ConvGrouping, SpatialDim};
 use crate::launch::{EndPadding, SpatialWindow};
 use cubecl::ir::{ElemType, FloatKind, IntKind};
@@ -327,4 +329,53 @@ fn the_channel_axis_splits_by_shape_and_strides() {
     let split = super::axes::split_channels(ChannelAxis::First, weight, grouping).expect("untiled");
     assert_eq!(split.shape.to_vec(), [4, 8, 3, 3, 16]);
     assert_eq!(split.strides.to_vec(), [f * 8, f, kh, kw, c]);
+}
+
+/// A forward whose input reads every other element of a buffer twice as wide.
+fn strided_forward(element: ElemType) -> ConvTensors {
+    let client = cubecl::test_device().client();
+    let empty = |shape: &[usize]| TensorHandle::empty(&client, shape.to_vec(), element).binding();
+    let mut input = empty(&[1, 6, 6, 128]);
+    input.shape = Shape::from(vec![1, 6, 6, 64]);
+    let strides = input.strides.to_vec();
+    input.strides = [strides[0], strides[1], strides[2], 2].as_slice().into();
+    let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
+        lhs: element,
+        rhs: element,
+        out: element,
+    });
+    ConvTensors::forward(
+        &client,
+        InputBinding::new(input, element),
+        InputBinding::new(empty(&[32, 3, 3, 64]), element),
+        None,
+        empty(&[1, 6, 6, 32]),
+        &SAME,
+        dtypes,
+    )
+    .expect("a forward the tiled kernels state")
+}
+
+/// A device that refuses the problem under every layout a copy gives is answered before the copy.
+#[test]
+fn a_strided_input_the_device_refuses_is_refused_before_it_is_copied() {
+    let tensors = strided_forward(F32);
+    assert!(tensors.copy_pending());
+    let preparer = CubeStagedConvPreparer::list(&nvidia())
+        .pop()
+        .expect("the device lists settings");
+    assert!(preparer.prepare_launch(tensors.clone()).is_err());
+    assert!(tensors.copy_pending());
+}
+
+/// A strided input the device serves is copied once the launch is prepared.
+#[test]
+fn a_strided_input_the_device_serves_is_copied_to_prepare_it() {
+    let tensors = strided_forward(F16);
+    assert!(tensors.copy_pending());
+    let preparer = CubeStagedConvPreparer::list(&nvidia())
+        .pop()
+        .expect("the device lists settings");
+    assert!(preparer.prepare_launch(tensors.clone()).is_ok());
+    assert!(!tensors.copy_pending());
 }

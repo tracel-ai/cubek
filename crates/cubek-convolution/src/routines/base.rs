@@ -7,7 +7,10 @@ use cubek_matmul::{
     definition::AvailableVectorSizes,
     multi_level::{BatchMatmulRoutine as MatmulRoutine, args::MatmulArgs, definition::Blueprint},
 };
+use cubek_std::InputBinding;
 use std::fmt::Display;
+
+use super::copy::{CopyLayout, Refusal};
 
 /// Specifications for a convolution routine.
 ///
@@ -24,29 +27,72 @@ pub trait Routine {
     type MatmulRoutine: MatmulRoutine<RuntimeArgs, Blueprint = Self::Blueprint, Strategy = Self::Strategy>;
     type Args: MatmulArgs<Config = RuntimeArgs>;
 
+    /// Whether `handle` has to be copied into a pitched contiguous layout before the kernel reads
+    /// it: by default, when its innermost axis is strided.
+    fn needs_copy(
+        handle: &TensorBinding,
+        _dtype: ElemType,
+        _operation: ConvolutionOperation,
+    ) -> bool {
+        !has_valid_layout(handle)
+    }
+
     fn correct_layout(
         client: &Client,
         handle: TensorBinding,
         dtype: ElemType,
         operation: ConvolutionOperation,
-    ) -> Result<TensorBinding, LaunchError>;
+    ) -> Result<TensorBinding, LaunchError> {
+        Ok(match Self::needs_copy(&handle, dtype, operation) {
+            true => into_contiguous_pitched(client, handle, dtype).binding(),
+            false => handle,
+        })
+    }
 
     fn filter_vector_sizes(vector_sizes: AvailableVectorSizes) -> AvailableVectorSizes {
         vector_sizes
     }
-}
 
-pub(crate) fn contiguous_pitched_layout(
-    client: &Client,
-    binding: TensorBinding,
-    dtype: ElemType,
-) -> Result<TensorBinding, LaunchError> {
-    let binding = if has_valid_layout(&binding) {
-        binding
-    } else {
-        into_contiguous_pitched(client, binding, dtype).binding()
-    };
-    Ok(binding)
+    /// `operand` as a copy of it would lie in `layout`, or as it is where it is not copied.
+    fn copied_as(
+        mut operand: InputBinding,
+        dtype: ElemType,
+        operation: ConvolutionOperation,
+        layout: CopyLayout,
+    ) -> InputBinding {
+        let copied = Self::needs_copy(operand.data(), dtype, operation);
+        let strides = layout.strides(&operand.data().shape, dtype.size());
+        match copied {
+            true => operand.data_mut().strides = strides,
+            false => {}
+        }
+        operand
+    }
+
+    /// Declines with the first decline of `select` unless it serves the operands under some layout
+    /// their copies may take ([`CopyLayout::ALL`]), the copy not being made. Always `Ok` where no
+    /// operand is copied.
+    fn refused_before_copy(
+        operands: [(&InputBinding, ElemType); 2],
+        operation: ConvolutionOperation,
+        select: impl Fn([InputBinding; 2]) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let copied = operands
+            .iter()
+            .any(|(operand, dtype)| Self::needs_copy(operand.data(), *dtype, operation));
+        let mut first = None;
+        for layout in CopyLayout::ALL.into_iter().filter(|_| copied) {
+            let laid = operands
+                .map(|(operand, dtype)| Self::copied_as(operand.clone(), dtype, operation, layout));
+            match select(laid) {
+                Ok(()) => return Ok(()),
+                Err(declined) => {
+                    first.get_or_insert(declined);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
 }
 
 fn has_valid_layout(binding: &TensorBinding) -> bool {
@@ -56,20 +102,6 @@ fn has_valid_layout(binding: &TensorBinding) -> bool {
 }
 
 const TMA_STRIDE_ALIGN: usize = 16;
-
-pub(crate) fn into_tensor_handle_tma(
-    client: &Client,
-    handle: TensorBinding,
-    dtype: ElemType,
-    operation: ConvolutionOperation,
-) -> Result<TensorBinding, LaunchError> {
-    let binding = if has_valid_layout_tma(&handle, dtype, operation) {
-        handle
-    } else {
-        into_contiguous_pitched(client, handle, dtype).binding()
-    };
-    Ok(binding)
-}
 
 pub(crate) fn has_valid_layout_tma(
     binding: &TensorBinding,
