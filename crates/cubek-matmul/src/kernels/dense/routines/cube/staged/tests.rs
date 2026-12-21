@@ -2620,6 +2620,9 @@ mod base {
         }
     }
 
+    /// The spread pair's `m`, `n` and `k`: whole boxes of every block-scaled setting.
+    const SPREAD_PAIR_EXTENTS: [usize; 3] = [128, 256, 512];
+
     /// What the block-scaled step check answers the spread pair, MXFP8 rows against packed
     /// MXFP4 weights, for each plane that prepares, under a fill by the TMA engine (`by_tma`) and
     /// a fill and store by the units (`by_units`).
@@ -2635,8 +2638,9 @@ mod base {
         };
         let inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&form)
             .expect("both inputs are packed codes");
+        let [m, n, k] = SPREAD_PAIR_EXTENTS;
         let problem =
-            MatmulRoutineProblem::packed(128, 256, 512, ElemType::Float(FloatKind::F16), inputs);
+            MatmulRoutineProblem::packed(m, n, k, ElemType::Float(FloatKind::F16), inputs);
         let checked: Vec<_> = block_scaled_prepared(&hw, &problem)
             .into_iter()
             .filter_map(|(_, prepared)| prepared.ok())

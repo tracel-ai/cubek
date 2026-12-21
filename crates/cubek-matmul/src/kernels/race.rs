@@ -147,9 +147,11 @@ impl MatmulRace {
     pub fn block_scaled_supported(hw: &Hardware, key: &MatmulKey) -> bool {
         Self::block_scaled_instruction(hw, key).is_some()
     }
+}
 
-    /// The block-scaled instruction that contracts both inputs of `key` as stored on `hw`, the
-    /// largest first ([`block_scaled_supported`](Self::block_scaled_supported)).
+impl MatmulRace {
+    /// The first block-scaled instruction that contracts both inputs of `key` as stored on `hw`
+    /// ([`block_scaled_supported`](Self::block_scaled_supported)).
     fn block_scaled_instruction(hw: &Hardware, key: &MatmulKey) -> Option<BlockScaledMma> {
         let input = |operand: MatmulOperand, kind: OperandKind| match kind {
             OperandKind::Quantized(scheme)
