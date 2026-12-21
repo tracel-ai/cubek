@@ -102,7 +102,7 @@ impl CubeStagedKeyGradientRoutine {
                 kb_operands,
                 ComptimeOptionArgs::None,
                 OutputArgs::Tensor(operands.key_gradient.arg()),
-                ComptimeOptionArgs::Some(operands.value_gradient.arg()),
+                ComptimeOptionArgs::Some(Box::new(operands.value_gradient.arg())),
                 ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,

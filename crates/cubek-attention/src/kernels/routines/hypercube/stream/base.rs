@@ -331,7 +331,7 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
                 operands,
                 ComptimeOptionArgs::None,
                 OutputArgs::Tensor(binding.out),
-                binding.logsumexp.into(),
+                binding.logsumexp.map(Box::new).into(),
                 ComptimeOptionArgs::None,
                 ComptimeOptionArgs::Some(raw_out),
                 ComptimeOptionArgs::None,

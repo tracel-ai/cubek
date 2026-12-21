@@ -16,7 +16,7 @@ macro_rules! launch_reduce_kernel {
     ) => {{
         use cubecl::prelude::ComptimeOptionArgs;
         use cubecl::tile::kind::Write;
-        use cubecl::tile::launch::{Bound, Buffered, DestinationLaunch};
+        use cubecl::tile::launch::{Buffered, DestinationLaunch};
         use cubek_compose::KernelOperandsLaunch;
 
         let elements = $crate::kernels::composition::ReducePreparer::compose_elements($problem);
@@ -33,7 +33,7 @@ macro_rules! launch_reduce_kernel {
                 KernelOperandsLaunch::empty(),
                 ComptimeOptionArgs::Some($binding.input),
                 Buffered::arg(($binding.out, Write::Replace)),
-                $binding.indices.map(Bound::arg).into(),
+                $binding.indices.map(|i| Box::new(i.arg())).into(),
                 ComptimeOptionArgs::None,
                 $launcher.partitioning_arg(),
                 $composed,

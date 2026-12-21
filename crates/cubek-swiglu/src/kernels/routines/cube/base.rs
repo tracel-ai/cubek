@@ -131,7 +131,7 @@ impl Routine for CubeSwigluRoutine {
         let microkernel = *microkernel;
         let partitioning = SwigluPartitioning::from_prepared(
             problem.space(),
-            &prepared.blueprint().partitioning,
+            prepared.blueprint().partitioning(),
             problem.store,
         );
         let stage = problem.store.cube_stage(&partitioning.cube_box());
@@ -140,6 +140,7 @@ impl Routine for CubeSwigluRoutine {
             partitioning,
             width: prepared.output_shape().width_count,
             stage,
+            composed: Some(prepared.blueprint().clone()),
         };
         Ok((blueprint, prepared.grid().clone()))
     }
@@ -154,14 +155,16 @@ impl SwigluRoutine<CubeMapMicrokernel> for CubeSwigluRoutine {
         grid: Grid,
     ) {
         let problem = tensors.problem();
-        let composed = CompositionBlueprint::single(
-            Scope::Cube,
-            blueprint.partitioning.to_kernel(),
-            MicrokernelNode::Map(MapMicrokernel::Cube {
-                microkernel: blueprint.microkernel,
-                store: problem.store,
-            }),
-        );
+        let composed = blueprint.composed.unwrap_or_else(|| {
+            CompositionBlueprint::single(
+                Scope::Cube,
+                blueprint.partitioning.to_kernel(),
+                MicrokernelNode::Map(MapMicrokernel::Cube {
+                    microkernel: blueprint.microkernel,
+                    store: problem.store,
+                }),
+            )
+        });
         let operands = KernelOperandsLaunch::one_input(binding.input.arg());
         let accum = ElemType::Float(FloatKind::F32);
         // SAFETY: every operand is bound through the launcher, and the output through `O`, which

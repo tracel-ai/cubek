@@ -13,6 +13,7 @@ use cubek_microkernel::reduce::{
 };
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::kernels::attention::{
     run_hypercube_fragment_partial_attention, run_hypercube_last_arrival_shuffle_attention,
     run_hypercube_shuffle_partial_attention, run_hypercube_stream_fragment_attention,
@@ -40,9 +41,8 @@ use crate::planning::{
 ///   `partitioning`.
 /// - `operands.in1`: right-hand input tile tensor (buffer or TMA descriptor) bound through
 ///   `partitioning`.
-/// - `operands.in2`..`operands.in7`, `operands.out0`..`operands.out3`, `operands.atomic_out`,
-///   `operands.u32_scalars`, `operands.f32_scalars`: optional composition operand slots and runtime
-///   scalar leaves.
+/// - `operands.f32_scalar`, `operands.extra`: optional runtime `f32` scalar leaf and boxed
+///   extended operand bundle (`in2`..`in5`, `raw_in0`..`raw_in1`, `u32_scalars`).
 /// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, `slots`, or `arrivals`.
@@ -72,8 +72,8 @@ pub fn hypercube_composition_kernel<
     operands: &KernelOperands,
     unbound_in: &ComptimeOption<I::Arg>,
     dest: &mut O::Arg<E>,
-    aux_out0: ComptimeOption<&mut TileTensor<'static>>,
-    aux_out1: ComptimeOption<&mut TileTensor<'static>>,
+    aux_out0: ComptimeOption<&mut BoxedTileTensor>,
+    aux_out1: ComptimeOption<&mut BoxedTileTensor>,
     raw_outputs: &mut ComptimeOption<RawOutputs>,
     slots: &mut ComptimeOption<TileTensor<'static>>,
     arrivals: ComptimeOption<&[Atomic<u32>]>,
@@ -84,11 +84,11 @@ pub fn hypercube_composition_kernel<
     let served = O::serve::<E, VO>(dest, &partitioning);
     let aux0: ComptimeOption<Tile> = aux_out0.map(|tensor| tensor.tile_mut(&partitioning));
     let aux1: ComptimeOption<Tile> = aux_out1.map(|tensor| tensor.tile_mut(&partitioning));
-    let node_count = blueprint.composition.steps.len();
+    let node_count = blueprint.composition().steps.len();
 
     #[unroll]
     for node_index in 0..node_count {
-        match comptime!(blueprint.composition.steps[node_index]) {
+        match comptime!(blueprint.composition().steps[node_index]) {
             MicrokernelNode::Contract(ContractMicrokernel::HypercubeStaged(walk)) => {
                 let slot_tensor = slots.as_mut().unwrap();
                 let arrival_slice = arrivals.unwrap();
@@ -99,7 +99,7 @@ pub fn hypercube_composition_kernel<
                     arrival_slice,
                     &partitioning,
                     walk,
-                    comptime!(blueprint.storage.clone()),
+                    comptime!(blueprint.storage().clone()),
                 );
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(microkernel)) => {
@@ -178,7 +178,7 @@ pub fn hypercube_composition_kernel<
                     microkernel,
                     cube_count,
                     visibility,
-                    comptime!(blueprint.storage.clone()),
+                    comptime!(blueprint.storage().clone()),
                 );
             }
             MicrokernelNode::Attention(AttentionMicrokernel::HypercubeStreamFragment {
@@ -198,7 +198,7 @@ pub fn hypercube_composition_kernel<
                     microkernel,
                     split_count,
                     visibility,
-                    comptime!(blueprint.storage.clone()),
+                    comptime!(blueprint.storage().clone()),
                 );
             }
             MicrokernelNode::AttentionBackward(

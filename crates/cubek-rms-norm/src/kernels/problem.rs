@@ -215,7 +215,7 @@ impl RmsNormRoutineProblem {
                 })?;
         let partitioning = RmsNormPartitioning::from_prepared(
             self.space(),
-            &prepared.blueprint().partitioning,
+            prepared.blueprint().partitioning(),
             self.store,
         );
         let stage = self.store.cube_stage(&partitioning.cube_box());
@@ -224,6 +224,7 @@ impl RmsNormRoutineProblem {
             partitioning,
             width: prepared.output_shape().width_count,
             stage,
+            composed: Some(prepared.blueprint().clone()),
         };
         Ok((blueprint, prepared.grid().clone()))
     }

@@ -37,12 +37,12 @@ pub fn optional_aux_tile(
     }
 }
 
-/// Reads the optional runtime `f32` scalar (`operands.f32_scalars[0]`) when `has_scalar` is true,
+/// Reads the optional runtime `f32` scalar (`operands.f32_scalar`) when `has_scalar` is true,
 /// or yields `0.0f32` otherwise.
 #[cube]
 pub fn optional_f32_scalar(operands: &KernelOperands, #[comptime] has_scalar: bool) -> f32 {
     if has_scalar {
-        operands.f32_scalar(0usize)
+        operands.f32_scalar()
     } else {
         0.0f32.runtime()
     }

@@ -249,7 +249,7 @@ impl ReducePreparer {
                     condition: UNEXPECTED_MICROKERNEL,
                     cause: None,
                 })?;
-        let prepared_part = &prepared.blueprint().partitioning;
+        let prepared_part = prepared.blueprint().partitioning();
         let lane_count = prepared.output_shape().width_count;
         let space = match prepared_part.space().contains(PARTIALS) {
             true => split_space_for_prepared(problem, prepared_part, lane_count),

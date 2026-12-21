@@ -28,10 +28,12 @@ mod select;
 pub use blueprint::CompositionBlueprint;
 pub use candidate::Candidate;
 pub use launch::{
+    BoxedTileTensor, ExtraOperands, ExtraOperandsInnerCompilationArg, ExtraOperandsInnerLaunch,
     HypercubeExchange, KernelOperands, KernelOperandsLaunch, LaunchOperands, PackedTileRoute,
-    PartitioningArg, PreparedLaunch, PreparedSink, RawOutputs, RawOutputsLaunch, RawTensor,
-    RawTensorLaunch, SinkBinding, SinkValidationInput, VoidDestination, cube_composition_kernel,
-    hypercube_composition_kernel, plane_composition_kernel, unit_composition_kernel,
+    PartitioningArg, PreparedLaunch, PreparedSink, RawOutputs, RawOutputsInnerCompilationArg,
+    RawOutputsLaunch, RawTensor, RawTensorLaunch, SinkBinding, SinkValidationInput,
+    VoidDestination, cube_composition_kernel, hypercube_composition_kernel,
+    plane_composition_kernel, unit_composition_kernel,
 };
 pub use plan::ExecutionPlan;
 pub use planning::{

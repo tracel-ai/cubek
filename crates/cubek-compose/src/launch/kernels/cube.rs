@@ -2,7 +2,7 @@
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
 use cubecl::tile::space::ComputeScope;
-use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
+use cubecl::tile::{Partitioning, StageStorage, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::map::cube::CubeMapMicrokernel;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
@@ -20,6 +20,7 @@ use cubek_microkernel::row_store::CubeStage;
 use cubek_microkernel::window_reduce::cube::CubeWindowReduceMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::kernels::attention::{
     elem_of, run_cube_shuffle_attention, run_cube_staged_attention,
 };
@@ -45,9 +46,8 @@ use crate::planning::{
 ///   descriptor) bound through `partitioning`.
 /// - `operands.in1`: right-hand input tile tensor (plain buffer, slab stack, packed block-scaled
 ///   tensor, or TMA descriptor) bound through `partitioning`.
-/// - `operands.in2`..`operands.in7`, `operands.out0`..`operands.out3`, `operands.atomic_out`,
-///   `operands.u32_scalars`, `operands.f32_scalars`: optional composition operand slots and runtime
-///   scalar leaves.
+/// - `operands.f32_scalar`, `operands.extra`: optional runtime `f32` scalar leaf and boxed
+///   extended operand bundle (`in2`..`in5`, `raw_in0`..`raw_in1`, `u32_scalars`).
 /// - `dest`: destination operand `O::Arg<E>` (buffer, TMA store descriptor, external sink, or
 ///   region handoff) served at vector width `VO`; must not alias any input operand.
 /// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
@@ -69,7 +69,7 @@ pub fn cube_composition_kernel<
     operands: &KernelOperands,
     unbound_in: &ComptimeOption<I::Arg>,
     dest: &mut O::Arg<E>,
-    aux_out: ComptimeOption<&mut TileTensor<'static>>,
+    aux_out: ComptimeOption<&mut BoxedTileTensor>,
     raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
@@ -77,18 +77,18 @@ pub fn cube_composition_kernel<
 ) {
     let served = O::serve::<E, VO>(dest, &partitioning);
     let aux0: ComptimeOption<Tile> = aux_out.map(|tensor| tensor.tile_mut(&partitioning));
-    let node_count = blueprint.composition.steps.len();
+    let node_count = blueprint.composition().steps.len();
 
     #[unroll]
     for node_index in 0..node_count {
-        match comptime!(blueprint.composition.steps[node_index]) {
+        match comptime!(blueprint.composition().steps[node_index]) {
             MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(walk)) => {
                 run_cube_staged::<EA, O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
                     walk,
-                    comptime!(blueprint.storage.clone()),
+                    comptime!(blueprint.storage().clone()),
                 );
             }
             MicrokernelNode::Contract(ContractMicrokernel::CubeShuffle {
@@ -106,8 +106,9 @@ pub fn cube_composition_kernel<
                 );
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, store }) => {
-                let stage =
-                    comptime!(store.cube_stage(&blueprint.partitioning.box_of(ComputeScope::Cube)));
+                let stage = comptime!(
+                    store.cube_stage(&blueprint.partitioning().box_of(ComputeScope::Cube))
+                );
                 run_cube_row_reduce::<O::Served<E>>(
                     operands,
                     &served,
@@ -118,7 +119,7 @@ pub fn cube_composition_kernel<
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, store }) => {
                 let (groups, stage) = comptime!({
-                    let cube_box = blueprint.partitioning.box_of(ComputeScope::Cube);
+                    let cube_box = blueprint.partitioning().box_of(ComputeScope::Cube);
                     (cube_box.extent(R), store.cube_stage(&cube_box))
                 });
                 run_cube_groups_row_reduce::<O::Served<E>>(
@@ -131,8 +132,9 @@ pub fn cube_composition_kernel<
                 );
             }
             MicrokernelNode::Map(MapMicrokernel::Cube { microkernel, store }) => {
-                let stage =
-                    comptime!(store.cube_stage(&blueprint.partitioning.box_of(ComputeScope::Cube)));
+                let stage = comptime!(
+                    store.cube_stage(&blueprint.partitioning().box_of(ComputeScope::Cube))
+                );
                 run_cube_map::<E, O::Served<E>>(
                     operands,
                     &served,
@@ -172,7 +174,7 @@ pub fn cube_composition_kernel<
                     microkernel,
                     visibility,
                     compact,
-                    comptime!(blueprint.storage.clone()),
+                    comptime!(blueprint.storage().clone()),
                 );
             }
             MicrokernelNode::Attention(AttentionMicrokernel::CubeShuffle {

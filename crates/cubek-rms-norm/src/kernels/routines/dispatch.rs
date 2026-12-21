@@ -82,39 +82,41 @@ impl RmsNormDispatcher {
                 problem.element,
             ],
         };
-        let partitioning = blueprint.partitioning.to_kernel();
+        let composed = match blueprint.composed.as_ref() {
+            Some(composed) => composed.clone(),
+            None => build_composed(blueprint, problem.store, target),
+        };
         match target {
-            RmsNormDispatchTarget::Plane(microkernel) => launch_plane(
-                args,
-                CompositionBlueprint::single(
-                    Scope::Plane,
-                    partitioning,
-                    MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)),
-                ),
-            ),
-            RmsNormDispatchTarget::Cube(microkernel) => launch_cube(
-                args,
-                CompositionBlueprint::single(
-                    Scope::Cube,
-                    partitioning,
-                    MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow {
-                        microkernel,
-                        store: problem.store,
-                    }),
-                ),
-            ),
-            RmsNormDispatchTarget::CubeGroups(microkernel) => launch_cube(
-                args,
-                CompositionBlueprint::single(
-                    Scope::Cube,
-                    partitioning,
-                    MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow {
-                        microkernel,
-                        store: problem.store,
-                    }),
-                ),
-            ),
+            RmsNormDispatchTarget::Plane(_) => launch_plane(args, composed),
+            RmsNormDispatchTarget::Cube(_) | RmsNormDispatchTarget::CubeGroups(_) => {
+                launch_cube(args, composed)
+            }
         }
+    }
+}
+
+fn build_composed<M>(
+    blueprint: &RmsNormBlueprint<M>,
+    store: cubek_microkernel::row_store::RowStore,
+    target: RmsNormDispatchTarget,
+) -> CompositionBlueprint {
+    let partitioning = blueprint.partitioning.to_kernel();
+    match target {
+        RmsNormDispatchTarget::Plane(microkernel) => CompositionBlueprint::single(
+            Scope::Plane,
+            partitioning,
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)),
+        ),
+        RmsNormDispatchTarget::Cube(microkernel) => CompositionBlueprint::single(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, store }),
+        ),
+        RmsNormDispatchTarget::CubeGroups(microkernel) => CompositionBlueprint::single(
+            Scope::Cube,
+            partitioning,
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, store }),
+        ),
     }
 }
 

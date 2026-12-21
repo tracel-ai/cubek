@@ -1,7 +1,7 @@
 //! Plane-scope composition launch function ([`plane_composition_kernel`]).
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
-use cubecl::tile::{Partitioning, Semiring, Tile, TileTensor};
+use cubecl::tile::{Partitioning, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::MatmulOperands;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
@@ -15,6 +15,7 @@ use cubek_microkernel::row_reduce::plane::PlaneRowReduceMicrokernel;
 use cubek_microkernel::row_store::OwnerLines;
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::kernels::attention::run_plane_split_keys_merge;
 use crate::launch::kernels::attention_backward::run_plane_attention_backward;
 use crate::launch::kernels::reduce_input::{
@@ -38,9 +39,8 @@ use crate::planning::{
 ///   bound through `partitioning`.
 /// - `operands.in1`: right-hand input tile tensor (float or packed block-scaled, plain or
 ///   slab-stacked) bound through `partitioning`.
-/// - `operands.in2`..`operands.in7`, `operands.out0`..`operands.out3`, `operands.atomic_out`,
-///   `operands.u32_scalars`, `operands.f32_scalars`: optional composition operand slots and runtime
-///   scalar leaves.
+/// - `operands.f32_scalar`, `operands.extra`: optional runtime `f32` scalar leaf and boxed
+///   extended operand bundle (`in2`..`in5`, `raw_in0`..`raw_in1`, `u32_scalars`).
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, with overhanging writes masked by its spec.
 /// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
@@ -63,7 +63,7 @@ pub fn plane_composition_kernel<
     operands: &KernelOperands,
     unbound_in: &ComptimeOption<I::Arg>,
     dest: &mut O::Arg<E>,
-    aux_out: ComptimeOption<&mut TileTensor<'static>>,
+    aux_out: ComptimeOption<&mut BoxedTileTensor>,
     raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: Partitioning,
     #[comptime] blueprint: CompositionBlueprint,
@@ -71,11 +71,11 @@ pub fn plane_composition_kernel<
 ) {
     let served = O::serve::<E, VO>(dest, &partitioning);
     let aux0: ComptimeOption<Tile> = aux_out.map(|tensor| tensor.tile_mut(&partitioning));
-    let node_count = blueprint.composition.steps.len();
+    let node_count = blueprint.composition().steps.len();
 
     #[unroll]
     for node_index in 0..node_count {
-        match comptime!(blueprint.composition.steps[node_index]) {
+        match comptime!(blueprint.composition().steps[node_index]) {
             MicrokernelNode::Contract(ContractMicrokernel::PlaneShuffle(microkernel)) => {
                 run_plane_shuffle::<EA, O::Served<E>>(
                     operands,

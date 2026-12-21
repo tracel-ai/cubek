@@ -160,7 +160,7 @@ impl CubeStagedQueryGradientRoutine {
                 kb_operands,
                 ComptimeOptionArgs::None,
                 OutputArgs::Tensor(operands.query_gradient.arg()),
-                ComptimeOptionArgs::Some(operands.delta.arg()),
+                ComptimeOptionArgs::Some(Box::new(operands.delta.arg())),
                 ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,

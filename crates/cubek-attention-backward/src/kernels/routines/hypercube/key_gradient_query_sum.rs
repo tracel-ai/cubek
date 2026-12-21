@@ -117,7 +117,7 @@ impl HypercubeKeyGradientQuerySumRoutine {
                 kb_operands,
                 ComptimeOptionArgs::None,
                 OutputArgs::Tensor(operands.key_gradient.arg()),
-                ComptimeOptionArgs::Some(operands.value_gradient.arg()),
+                ComptimeOptionArgs::Some(Box::new(operands.value_gradient.arg())),
                 ComptimeOptionArgs::None,
                 ComptimeOptionArgs::Some(raw_out),
                 ComptimeOptionArgs::None,

@@ -2,6 +2,7 @@
 
 use crate::kernels::{SwigluPartitioning, SwigluRoutineProblem};
 use cubecl::tile::launch::Vectorization;
+use cubek_compose::CompositionBlueprint;
 use cubek_microkernel::map::MapTileOperand;
 use cubek_microkernel::row_store::CubeStage;
 use cubek_std::Hardware;
@@ -12,13 +13,27 @@ use cubek_std::Hardware;
 ///
 /// One type for every routine of this kind, named per routine by an alias: what differs between
 /// them is the microkernel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SwigluBlueprint<M> {
     pub microkernel: M,
     pub partitioning: SwigluPartitioning,
     pub width: usize,
     pub stage: CubeStage,
+    /// Prebuilt compile-time composition blueprint cached by `prepare` to avoid rebuilding on
+    /// dispatch.
+    pub composed: Option<CompositionBlueprint>,
 }
+
+impl<M: PartialEq> PartialEq for SwigluBlueprint<M> {
+    fn eq(&self, other: &Self) -> bool {
+        self.microkernel == other.microkernel
+            && self.partitioning == other.partitioning
+            && self.width == other.width
+            && self.stage == other.stage
+    }
+}
+
+impl<M: Eq> Eq for SwigluBlueprint<M> {}
 
 impl<M> SwigluBlueprint<M> {
     /// `microkernel` placed by `partitioning`: the blueprint once its width is settled.
@@ -60,6 +75,7 @@ impl<M> SwigluBlueprint<M> {
             partitioning,
             width,
             stage,
+            composed: None,
         }
     }
 }

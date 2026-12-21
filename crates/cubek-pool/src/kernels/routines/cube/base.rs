@@ -18,7 +18,6 @@ use cubek_microkernel::window_reduce::{WindowReduceCubeSpace, WindowReduceOperan
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
-use cubek_std::scope::Scope;
 
 const UNEXPECTED_MICROKERNEL: &str = "max pool prepared an unexpected microkernel node";
 
@@ -70,6 +69,8 @@ pub struct CubeMaxPoolRoutineBlueprint {
     pub width: usize,
     /// Whether some tap reads past the input, so the gather masks its reads.
     pub checked: bool,
+    /// Prebuilt compile-time composition blueprint cached by `prepare`.
+    pub composed: CompositionBlueprint,
 }
 
 impl Routine for CubeMaxPoolRoutine {
@@ -126,9 +127,10 @@ impl Routine for CubeMaxPoolRoutine {
         };
         let blueprint = CubeMaxPoolRoutineBlueprint {
             microkernel: *microkernel,
-            partitioning: prepared.blueprint().partitioning.clone(),
+            partitioning: prepared.blueprint().partitioning().clone(),
             width: prepared.output_shape().width_count,
             checked: !problem.taps_in_bounds(),
+            composed: prepared.blueprint().clone(),
         };
         Ok((blueprint, prepared.grid().clone()))
     }
@@ -174,11 +176,7 @@ impl PoolRoutine for CubeMaxPoolRoutine {
         grid: Grid,
     ) {
         let element = tensors.problem().element;
-        let composed = CompositionBlueprint::single(
-            Scope::Cube,
-            blueprint.partitioning,
-            MicrokernelNode::Reduce(ReduceMicrokernel::CubeWindow(blueprint.microkernel)),
-        );
+        let composed = blueprint.composed;
         let operands = KernelOperandsLaunch::one_input(binding.input.arg());
         // SAFETY: both tensors are bound through `binding.launcher`, masking out-of-bounds reads
         // when `blueprint.checked` and overhanging writes on the output; the kernel indexes no

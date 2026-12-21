@@ -178,17 +178,17 @@ mod tests {
             cube_count: grid.launch.cube_count.clone(),
             cube_order: CubeOrder::RowMajor,
         };
-        let blueprint = CompositionBlueprint {
+        let blueprint = CompositionBlueprint::new(
             partitioning,
-            composition: MicrokernelComposition {
+            MicrokernelComposition {
                 scope: Scope::Cube,
                 steps: vec![MicrokernelNode::Map(MapMicrokernel::UnitConvertQuery)],
                 tile_slot_count: 1,
                 max_unroll_count: 1,
             },
-            storage: StageStorage::STRIDED,
-            reduction_unroll_count: 1,
-        };
+            StageStorage::STRIDED,
+            1,
+        );
         let binding = SinkBinding {
             scope: Scope::Cube,
             client,

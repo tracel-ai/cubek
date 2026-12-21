@@ -1,11 +1,9 @@
-use crate::kernels::{CubeStagedMatmulRoutineWalk, MatmulPartitioning, MatmulRoutineProblem};
+use crate::kernels::{MatmulPartitioning, MatmulRoutineProblem};
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubek_compose::{CompositionBlueprint, ContractMicrokernel, MicrokernelNode};
-use cubek_microkernel::matmul::cube::{
-    CubeShuffleMatmulMicrokernel, CubeShuffleMatmulResolved, CubeStagedMatmulMicrokernel,
-};
+use cubek_microkernel::matmul::cube::{CubeShuffleMatmulMicrokernel, CubeShuffleMatmulResolved};
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDimensions, MatmulMicrokernel, MatmulOperand, MatmulOperands,
     MatmulWorkItem,
@@ -15,8 +13,6 @@ use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{BlockScales, Packing};
 use cubek_std::matmul_dimensions::{K, N, NI};
 use cubek_std::scope::Scope;
-
-const SINGLE_UNROLL_COUNT: u8 = 1;
 
 /// What a routine's launch compiles: the microkernel, the partitioning that places its
 /// work items, the width each operand binds at, and what its cubes walk beside the microkernel.
@@ -155,22 +151,6 @@ impl<M> MatmulBlueprint<M> {
             block_scales: MatmulOperands::all(BlockScales::Fields),
             shared_memory: (),
         }
-    }
-}
-
-impl MatmulBlueprint<CubeStagedMatmulMicrokernel, CubeStagedMatmulRoutineWalk> {
-    /// Builds the compile-time [`CompositionBlueprint`] for a prepared cube-staged matmul,
-    /// preserving dynamic extents and block-scaled compiled dimensions.
-    pub(crate) fn to_composition_blueprint(&self, item: &MatmulWorkItem) -> CompositionBlueprint {
-        let compiled = compiled_block_dimensions(item);
-        CompositionBlueprint::single_with(
-            Scope::Cube,
-            self.partitioning.kernel_compiling(&compiled),
-            MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(self.shared_memory.walk)),
-            self.shared_memory.storage.clone(),
-            self.microkernel.pipelining().stage_count() as u16,
-            SINGLE_UNROLL_COUNT,
-        )
     }
 }
 

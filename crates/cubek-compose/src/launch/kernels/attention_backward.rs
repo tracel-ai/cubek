@@ -79,7 +79,7 @@ fn run_unit_query_gradient<Sum: Float, D: ServedDestination>(
     let d_q = served.tile();
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
 
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.bias::<Sum>(partitioning);
@@ -120,7 +120,7 @@ fn run_unit_key_gradient<Sum: Float, D: ServedDestination>(
     let d_k = served.tile();
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
 
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);
@@ -244,7 +244,7 @@ fn run_plane_query_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     let d_q = served.tile();
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
 
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.bias::<Sum>(partitioning);
@@ -293,7 +293,7 @@ fn run_plane_key_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     let d_k = served.tile();
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
 
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);
@@ -429,7 +429,7 @@ fn run_cube_query_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     let d_q = served.tile();
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
 
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.bias::<Sum>(partitioning);
@@ -475,7 +475,7 @@ fn run_cube_key_gradient<Sum: Float, Stage: Float>(
     let delta = operands.input5_tile(partitioning);
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
 
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);
@@ -571,7 +571,7 @@ fn run_hypercube_key_gradient<Sum: Float, Stage: Float>(
     let delta = operands.input5_tile(partitioning);
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
 
     let visible = VisibleKeys::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);

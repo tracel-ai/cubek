@@ -89,23 +89,13 @@ pub fn eval_scalar_map(in0: f32, in1: f32, in2: f32, #[comptime] program: MapPro
 /// - Lane `i` of the returned vector equals `f32::cast_from(input[i])` for every lane `i < N`.
 #[cube]
 pub fn cast_to_f32<E: Float, N: Size>(input: Vector<E, N>) -> Vector<f32, N> {
-    let mut out = Vector::<f32, N>::empty();
-    #[unroll]
-    for element in 0..N::value() {
-        out.insert(element, f32::cast_from(input.extract(element)));
-    }
-    out
+    Vector::<f32, N>::cast_from(input)
 }
 
 /// Rounds every lane of `input` once from `f32` to `E`.
 #[cube]
 fn cast_from_f32<E: Float, N: Size>(input: Vector<f32, N>) -> Vector<E, N> {
-    let mut out = Vector::<E, N>::empty();
-    #[unroll]
-    for element in 0..N::value() {
-        out.insert(element, E::cast_from(input.extract(element)));
-    }
-    out
+    Vector::<E, N>::cast_from(input)
 }
 
 #[cube]

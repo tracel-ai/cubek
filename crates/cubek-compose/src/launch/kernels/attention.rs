@@ -49,10 +49,9 @@ fn visible_keys_from_operands(
     #[comptime] visibility: AttentionVisibility,
     #[comptime] with_query_ends: bool,
 ) -> VisibleKeys {
-    let len = operands.raw_in0.as_ref().unwrap().as_tensor::<u32>();
+    let len = operands.raw_input0().as_tensor::<u32>();
     if comptime!(with_query_ends) {
-        let query_ends: ComptimeOption<&Tensor<u32>> =
-            operands.raw_in1.as_ref().map(|raw| raw.as_tensor::<u32>());
+        let query_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
         VisibleKeys::new(len, &query_ends, owner, queries, keys, mask, visibility)
             .with_distance_bias(distance_bias)
     } else {
@@ -76,8 +75,8 @@ pub fn run_unit_block_pages(
     raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
 ) {
-    let blocks = operands.raw_in0.as_ref().unwrap().as_tensor::<u32>();
-    let pages = operands.raw_in1.as_ref().unwrap().as_tensor::<u32>();
+    let blocks = operands.raw_input0().as_tensor::<u32>();
+    let pages = operands.raw_input1().as_tensor::<u32>();
     let mut block_pages = raw_outputs
         .as_mut()
         .unwrap()
@@ -116,7 +115,7 @@ pub fn run_unit_convert_query<ES: Numeric, ED: Numeric>(
 ) {
     let define!(Src) = elem_of::<ES>();
     let define!(Dst) = elem_of::<ED>();
-    let src = operands.raw_in0.as_ref().unwrap().as_tensor::<Src>();
+    let src = operands.raw_input0().as_tensor::<Src>();
     let mut dst = raw_outputs
         .as_mut()
         .unwrap()
@@ -185,12 +184,12 @@ fn run_unit_attention_typed<Sum: Float, D: ServedDestination>(
     let q = operands.input0_tile(partitioning);
     let key = operands.input1_tile(partitioning);
     let value = operands.input2_tile(partitioning);
-    let mask = operands.in4.as_ref().map(|t| t.tile(partitioning));
-    let distance_bias = operands.in5.as_ref().map(|t| t.tile(partitioning));
+    let mask = operands.optional_input4_tile(partitioning);
+    let distance_bias = operands.optional_input5_tile(partitioning);
     let o = served.tile();
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
 
     for unit in partitioning {
         let visible = visible_keys_from_operands(
@@ -341,18 +340,17 @@ fn run_cube_staged_entry<Sum: Float, Prob: Float, D: ServedDestination>(
     let q = operands.input0_tile(partitioning);
     let key = operands.input1_tile(partitioning);
     let value = operands.input2_tile(partitioning);
-    let mask = operands.in4.as_ref().map(|t| t.tile(partitioning));
-    let distance_bias = operands.in5.as_ref().map(|t| t.tile(partitioning));
+    let mask = operands.optional_input4_tile(partitioning);
+    let distance_bias = operands.optional_input5_tile(partitioning);
     let o = served.tile();
     let queries = operands.u32_scalar(0usize);
     let max_q_blocks = operands.u32_scalar(1usize);
     let keys = operands.u32_scalar(2usize);
-    let scale = operands.f32_scalar(0usize);
-    let has_query_ends = comptime!(operands.raw_in1.is_some());
+    let scale = operands.f32_scalar();
+    let has_query_ends = operands.has_raw_input1();
 
     if comptime!(compact) {
-        let query_ends: ComptimeOption<&Tensor<u32>> =
-            operands.raw_in1.as_ref().map(|raw| raw.as_tensor::<u32>());
+        let query_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
         let route = PackedTileRoute::from_partitioning(
             partitioning,
             &query_ends,
@@ -588,18 +586,17 @@ fn run_cube_shuffle_entry<
     let q = operands.input0_tile(partitioning);
     let k = TileStepReads::<Ek>::from_tile(&operands.input1_tile(partitioning));
     let v = TileStepReads::<Ev>::from_tile(&operands.input2_tile(partitioning));
-    let mask = operands.in4.as_ref().map(|t| t.tile(partitioning));
-    let distance_bias = operands.in5.as_ref().map(|t| t.tile(partitioning));
+    let mask = operands.optional_input4_tile(partitioning);
+    let distance_bias = operands.optional_input5_tile(partitioning);
     let o = served.tile();
     let queries = operands.u32_scalar(0usize);
     let max_q_blocks = operands.u32_scalar(1usize);
     let keys = operands.u32_scalar(2usize);
-    let scale = operands.f32_scalar(0usize);
-    let has_query_ends = comptime!(operands.raw_in1.is_some());
+    let scale = operands.f32_scalar();
+    let has_query_ends = operands.has_raw_input1();
 
     if comptime!(compact) {
-        let query_ends: ComptimeOption<&Tensor<u32>> =
-            operands.raw_in1.as_ref().map(|raw| raw.as_tensor::<u32>());
+        let query_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
         let route = PackedTileRoute::from_partitioning(
             partitioning,
             &query_ends,
@@ -769,7 +766,7 @@ pub fn run_hypercube_last_arrival_shuffle_attention<
     if comptime!(packed) {
         let key = PackedStepReads {
             tile: operands.input1_tile(partitioning),
-            fixup: operands.in3.as_ref().map(|t| t.tile(partitioning)),
+            fixup: operands.optional_input3_tile(partitioning),
         };
         let value = PackedStepReads {
             tile: operands.input2_tile(partitioning),
@@ -860,15 +857,15 @@ fn run_hypercube_last_arrival_reads<
     #[comptime] merge: HypercubeSplitKeysMergeMicrokernel,
     #[comptime] visibility: AttentionVisibility,
 ) {
-    let mask = operands.in4.as_ref().map(|t| t.tile(partitioning));
-    let distance_bias = operands.in5.as_ref().map(|t| t.tile(partitioning));
-    let packed_queries = comptime!(operands.raw_in1.is_some());
+    let mask = operands.optional_input4_tile(partitioning);
+    let distance_bias = operands.optional_input5_tile(partitioning);
+    let packed_queries = operands.has_raw_input1();
     let run = query_run_walk(partitioning, packed_queries);
     let first_step = run.region(0);
     let q = operands.input0_tile(partitioning);
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
 
     let visible = visible_keys_from_operands(
         operands,
@@ -978,7 +975,7 @@ pub fn run_hypercube_shuffle_partial_attention<EA: Numeric, EL: Numeric, ER: Num
     if comptime!(packed) {
         let key = PackedStepReads {
             tile: operands.input1_tile(partitioning),
-            fixup: operands.in3.as_ref().map(|t| t.tile(partitioning)),
+            fixup: operands.optional_input3_tile(partitioning),
         };
         let value = PackedStepReads {
             tile: operands.input2_tile(partitioning),
@@ -1042,14 +1039,14 @@ fn run_hypercube_partial_reads<
     #[comptime] val_dim: usize,
     #[comptime] visibility: AttentionVisibility,
 ) {
-    let mask = operands.in4.as_ref().map(|t| t.tile(partitioning));
-    let distance_bias = operands.in5.as_ref().map(|t| t.tile(partitioning));
+    let mask = operands.optional_input4_tile(partitioning);
+    let distance_bias = operands.optional_input5_tile(partitioning);
     let run = partitioning.walk();
     let first_step = run.region(0);
     let q = operands.input0_tile(partitioning);
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
 
     let visible = visible_keys_from_operands(
         operands,
@@ -1137,13 +1134,13 @@ fn run_hypercube_fragment_partial_typed<Sum: Float, Prob: Float, N: Size, D: Ser
     #[comptime] visibility: AttentionVisibility,
     #[comptime] storage: StageStorage,
 ) {
-    let mask = operands.in4.as_ref().map(|t| t.tile(partitioning));
-    let distance_bias = operands.in5.as_ref().map(|t| t.tile(partitioning));
+    let mask = operands.optional_input4_tile(partitioning);
+    let distance_bias = operands.optional_input5_tile(partitioning);
     let run = partitioning.walk();
     let first_step = run.region(0);
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
     let visible = visible_keys_from_operands(
         operands,
         &mask,
@@ -1263,16 +1260,16 @@ fn run_hypercube_stream_fragment_typed<
     #[comptime] visibility: AttentionVisibility,
     #[comptime] storage: StageStorage,
 ) {
-    let mask = operands.in4.as_ref().map(|t| t.tile(partitioning));
-    let distance_bias = operands.in5.as_ref().map(|t| t.tile(partitioning));
+    let mask = operands.optional_input4_tile(partitioning);
+    let distance_bias = operands.optional_input5_tile(partitioning);
     let q = operands.input0_tile(partitioning);
     let key = operands.input1_tile(partitioning);
     let value = operands.input2_tile(partitioning);
     let o = served.tile();
-    let len = operands.raw_in0.as_ref().unwrap().as_tensor::<u32>();
+    let len = operands.raw_input0().as_tensor::<u32>();
     let queries = operands.u32_scalar(0usize);
     let keys = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar(0usize);
+    let scale = operands.f32_scalar();
     let keys_per_step = microkernel.cube().seq_kv();
 
     let mut longest = 1usize;

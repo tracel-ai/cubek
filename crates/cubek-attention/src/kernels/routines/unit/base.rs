@@ -223,7 +223,7 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
                 operands,
                 ComptimeOptionArgs::None,
                 OutputArgs::Tensor(binding.out),
-                binding.logsumexp.into(),
+                binding.logsumexp.map(Box::new).into(),
                 ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,
