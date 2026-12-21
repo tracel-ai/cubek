@@ -123,7 +123,9 @@ impl StagedShape {
     pub fn is_one_step_deep(&self) -> bool {
         self.steps.2 == 1 && self.planes_along_k == 1
     }
+}
 
+impl StagedShape {
     /// Whether `instruction` has a scale word wider than its step, which a step of one call
     /// reads part of; every other shape applies to each instruction.
     fn applies_to(&self, instruction: &BlockScaledMma) -> bool {
