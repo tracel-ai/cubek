@@ -92,6 +92,13 @@ pub(crate) enum ScaleReads {
 }
 
 impl ScaleReads {
+    fn stages_probed(self) -> usize {
+        match self {
+            Self::Words => 2,
+            Self::Each => 3,
+        }
+    }
+
     fn of(self, inputs: MatmulOperands<Option<Packing>>) -> MatmulOperands<Option<Packing>> {
         match self {
             Self::Words => inputs,
@@ -248,7 +255,7 @@ where
             let microkernel = in_steps(&region, shape);
             for setting in expand(microkernel) {
                 if !listed.contains(&setting)
-                    && fits(&region, &inputs, &microkernel, |problem| {
+                    && fits(&region, &inputs, &microkernel, scales, |problem| {
                         prepare(&microkernel, &setting, problem)
                     })
                 {
@@ -308,24 +315,32 @@ impl CubeStagedMatmulRoutine {
     /// Whether `plane`, reading `inputs` as stored on `hw`, steps whole numbers of the product's
     /// step ([`block_scaled_step`](Self::block_scaled_step)) along `M`, `N` and `K`.
     ///
+    /// The step is a box of the TMA engine's row wide, except where `by_units` (a cube whose units
+    /// fill its stages and whose fragments store its box) holds every input in rows with its
+    /// scales read one apiece: the units move no such row, and the step is then one instruction's.
+    /// Routines that store or hand off the box by other engines keep the row.
+    ///
     /// # Errors
     ///
     /// [`MATMUL_BLOCK_SCALED_STEP_UNWHOLE`] where it does not, or where the device offers no
     /// block-scaled instruction over `inputs` to step in; [`MATMUL_SCALE_WORDS_IN_TILES`] off TMA
     /// when an instruction step reads fewer scales than one packed word and an input keeps its
-    /// scales in tiles (whose non-TMA direct binding vectorizes by a full scale word).
+    /// scales in tiles (whose non-TMA direct binding vectorizes by a full scale word). It is kept
+    /// where the plane reads scales apiece too: units that stage multi-row tiled scales as they
+    /// lie corrupt them.
     pub(crate) fn check_block_scaled_step(
         hw: &Hardware,
         inputs: &MatmulOperands<Option<Packing>>,
         plane: &PlaneFragmentMatmulMicrokernel,
         by_tma: bool,
+        by_units: bool,
     ) -> Result<(), Decline> {
         let each = inputs.map(|_, packing| {
             packing.is_none_or(|packing| {
                 packing.operand.tile_order().is_none() && packing.reads_scales_alone()
             })
         });
-        let tma_row = by_tma || !(each.lhs && each.rhs);
+        let tma_row = !by_units || !(each.lhs && each.rhs);
         let region = Self::block_scaled_step_in(hw, inputs, tma_row)
             .ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
         let instruction = plane.instruction();
@@ -443,11 +458,14 @@ fn in_steps(region: &BaseRegion, shape: StagedShape) -> CubeStagedMatmulMicroker
 }
 
 /// Whether `microkernel`'s settings, prepared by `prepare`, prepare a product of their own box,
-/// two stages deep, and a unit's share of their planes fits its registers.
+/// two stages deep, and a unit's share of their planes fits its registers. Where scales are read
+/// one apiece the product is three stages deep, so its `k` is not whole words of scales and the
+/// plane plans on the reads a real run takes.
 fn fits(
     region: &BaseRegion,
     inputs: &MatmulOperands<Option<Packing>>,
     microkernel: &CubeStagedMatmulMicrokernelSettings,
+    scales: ScaleReads,
     prepare: impl FnOnce(&MatmulRoutineProblem) -> Option<(PlaneFragmentMatmulMicrokernel, Grid)>,
 ) -> bool {
     let (plane, planes) = (&microkernel.plane, &microkernel.planes);
@@ -458,7 +476,7 @@ fn fits(
         inputs,
         extent(M, plane.along_m, planes.along_m),
         extent(N, plane.along_n, planes.along_n),
-        2 * plane.depth.get() * region.instruction().along(K),
+        scales.stages_probed() * plane.depth.get() * region.instruction().along(K),
     );
     let Some((plane_mk, grid)) = prepare(&problem) else {
         return false;

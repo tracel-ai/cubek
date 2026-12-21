@@ -116,6 +116,23 @@ fn block_scaled_launches_at_k(k: usize) {
         )
         .k(k);
         let products = [both.clone().m(64).n(128), both.m(33).n(96)];
+        // The routines that fill or store by other engines answer or decline: none may answer
+        // wrong at a `k` the units step a block at a time.
+        let filler = ByRoutine::new(CubeStagedFillerMatmulRoutine, Declines::AsItStates);
+        filler.check(filler.at(
+            CubeStagedFillerMatmulRoutine::packed_settings(filler.hw()),
+            &products,
+        ));
+        let stored = ByRoutine::new(CubeStagedTmaStoredMatmulRoutine, Declines::AsItStates);
+        stored.check(stored.at(
+            CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(stored.hw()),
+            &products,
+        ));
+        let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+        hypercube.check(hypercube.at(
+            HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hypercube.hw()),
+            &products,
+        ));
         for product in products {
             let (launched, refused) = staged.attempt_all(staged.at(settings.clone(), &[product]));
             assert!(

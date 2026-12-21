@@ -1063,10 +1063,6 @@ impl PlaneFragmentMatmulMicrokernel {
             // word width rather than narrowing to one scale at a time (`MatmulBlocks::within`).
             .filter_map(move |instruction| {
                 let [_, _, (_, k)] = instruction.shape();
-                let scale_window = instruction
-                    .form()
-                    .filter(|&form| instruction.reads_scale_words_over(form, space.k))
-                    .map_or(k, PlaneFragmentInstruction::scale_word_values);
                 let plane = Self {
                     instruction,
                     cost: instruction.cost(&hw.target),
@@ -1077,6 +1073,11 @@ impl PlaneFragmentMatmulMicrokernel {
                     k_stated: PlaneFragmentKStatement::Blocks,
                     unit: PlaneUnit::Instruction,
                 };
+                let plane = plane.with_blocks(Some(space));
+                let scale_window = instruction
+                    .form()
+                    .filter(|_| plane.reads_scale_words())
+                    .map_or(k, PlaneFragmentInstruction::scale_word_values);
                 Some(plane.with_blocks(Some(space.within(k, scale_window)?)))
             })
     }

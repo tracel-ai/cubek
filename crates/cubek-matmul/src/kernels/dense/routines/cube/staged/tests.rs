@@ -2652,6 +2652,7 @@ mod base {
     /// off TMA so copy-engine / unit staging never corrupts scales.
     #[test]
     fn scale_words_are_declined_over_block_by_block_scales_in_tiles() {
+        use super::super::block_scaled::ScaleReads;
         use crate::kernels::{MATMUL_BLOCK_SCALED_STEP_UNWHOLE, MATMUL_SCALE_WORDS_IN_TILES};
         use cubek_std::NVFP4_FORM;
         use cubek_std::layout::stored::BlockScales;
@@ -2686,25 +2687,28 @@ mod base {
             .features
             .tma
             .clear();
-        // A setting stepping a block at a time, listed for the formats whose scale words span more
-        // than a step, is no whole step of this NVFP4 product and declines on that first.
-        let declines: Vec<_> = CubeStagedMatmulRoutine::block_scaled_settings(&hw)
-            .into_iter()
-            .map(|settings| CubeStagedMatmulRoutine::prepare(&no_tma, &problem, &settings).err())
-            .collect();
+        let declines = |scales| {
+            CubeStagedMatmulRoutine::block_scaled_settings_reading(&hw, scales)
+                .into_iter()
+                .map(|settings| {
+                    CubeStagedMatmulRoutine::prepare(&no_tma, &problem, &settings).err()
+                })
+                .collect::<Vec<_>>()
+        };
+        let words = declines(ScaleReads::Words);
+        assert!(!words.is_empty());
         assert!(
-            declines.iter().all(|decline| {
-                *decline == Some(MATMUL_SCALE_WORDS_IN_TILES)
-                    || *decline == Some(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)
-            }),
+            words
+                .iter()
+                .all(|decline| *decline == Some(MATMUL_SCALE_WORDS_IN_TILES)),
             "BlockByBlock tiled scales off TMA must decline with MATMUL_SCALE_WORDS_IN_TILES"
         );
-        assert!(
-            declines
-                .iter()
-                .any(|decline| *decline == Some(MATMUL_SCALE_WORDS_IN_TILES)),
-            "no setting declined over the scale words"
-        );
+        // The settings stepping a block at a time are listed for the formats whose scale words
+        // span more than a step, and are no whole step of this NVFP4 product.
+        assert!(declines(ScaleReads::Each).iter().all(|decline| {
+            *decline == Some(MATMUL_SCALE_WORDS_IN_TILES)
+                || *decline == Some(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)
+        }));
     }
 
     /// Single-row tiled scales (`RowByRow`) bind as `BlockScales::Fields` off TMA so
@@ -3470,6 +3474,84 @@ mod base {
                 unique_hypercube.len(),
                 hypercube.len(),
                 "HypercubeLastArrivalMatmulRoutine::packed_settings contains duplicate entries"
+            );
+        }
+    }
+
+    /// MXFP4 and MXFP8 products at a `k` of 2880, 90 bytes of scales a row: the cube staged
+    /// routine prepares some setting and the TMA-stored routine, whose box the TMA engine stores,
+    /// prepares none. At a whole-word `k` the cube staged, region and hypercube routines each
+    /// prepare some setting.
+    #[test]
+    fn a_k_whose_row_of_scales_is_not_whole_words_is_stepped_a_block_at_a_time() {
+        use crate::kernels::{HypercubeLastArrivalMatmulRoutine, MatmulWorkspaceCapacity};
+        use cubek_std::block_scaled_mma;
+
+        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        let forms: Vec<_> = block_scaled_mma(&hw)
+            .map(|instruction| instruction.form)
+            .filter(|form| form.scales == FloatKind::UE8M0 && form.block_value_count == 32)
+            .filter_map(|form| Some((form, CubeStagedMatmulRoutine::block_scaled_inputs(&form)?)))
+            .collect();
+        assert!(!forms.is_empty(), "the device offers MX instructions");
+        for (form, inputs) in forms {
+            let at = |k| MatmulRoutineProblem::packed(128, 256, k, F16, inputs);
+            let prepares = |k: usize| {
+                let problem = at(k);
+                let region = CubeStagedRegionProblem {
+                    product: problem.clone(),
+                    spec: MatmulRegionSpec::default(),
+                };
+                let unbounded = problem
+                    .clone()
+                    .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+                (
+                    CubeStagedMatmulRoutine::block_scaled_settings(&hw)
+                        .into_iter()
+                        .filter(|settings| {
+                            CubeStagedMatmulRoutine::prepare(&hw, &problem, settings).is_ok()
+                        })
+                        .collect::<Vec<_>>(),
+                    CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw)
+                        .into_iter()
+                        .filter(|settings| {
+                            CubeStagedRegionMatmulRoutine::prepare(&hw, &region, settings).is_ok()
+                        })
+                        .count(),
+                    CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(&hw)
+                        .into_iter()
+                        .filter(|settings| {
+                            CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &problem, settings)
+                                .is_ok()
+                        })
+                        .count(),
+                    HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw)
+                        .into_iter()
+                        .filter(|settings| {
+                            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &unbounded, settings)
+                                .is_ok()
+                        })
+                        .count(),
+                )
+            };
+            let whole = prepares(2944);
+            assert!(
+                !whole.0.is_empty(),
+                "{form:?}: cube staged at a whole-word k"
+            );
+            assert!(
+                whole.1 > 0 && whole.3 > 0,
+                "{form:?}: region and hypercube prepare at a whole-word k: {:?}",
+                (whole.0.len(), whole.1, whole.2, whole.3)
+            );
+            let part = prepares(2880);
+            assert!(
+                !part.0.is_empty(),
+                "{form:?}: no setting prepared at k = 2880"
+            );
+            assert_eq!(
+                part.2, 0,
+                "{form:?}: the TMA-stored routine prepared at k = 2880"
             );
         }
     }

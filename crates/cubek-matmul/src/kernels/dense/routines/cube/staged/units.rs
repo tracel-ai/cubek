@@ -662,6 +662,23 @@ impl CubeStagedMatmulRoutine {
     /// planes and two by eight on four by two, three; for a decode's, a stage one step deep, the
     /// most one box lands, three or four in flight.
     pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedMatmulRoutineSettings> {
+        let mut listed = Self::block_scaled_settings_reading(hw, ScaleReads::Words);
+        // Where the units fill the stages, a `k` whose rows of scales are not whole words is
+        // stepped a block at a time.
+        for setting in Self::block_scaled_settings_reading(hw, ScaleReads::Each) {
+            if !listed.contains(&setting) {
+                listed.push(setting);
+            }
+        }
+        listed
+    }
+
+    /// [`block_scaled_settings`](Self::block_scaled_settings) of one way of reading scales: the
+    /// measured boxes for a word at a time, the boxes the units fill for one apiece.
+    pub(crate) fn block_scaled_settings_reading(
+        hw: &Hardware,
+        scales: ScaleReads,
+    ) -> Vec<CubeStagedMatmulRoutineSettings> {
         let shape = |steps, planes, planes_along_k, pipelining| StagedShape {
             steps,
             planes,
@@ -699,33 +716,26 @@ impl CubeStagedMatmulRoutine {
             shape((4, 4, 1), (2, 4), 1, triple),
             shape((2, 8, 1), (4, 2), 1, triple),
         ];
-        let shapes: Vec<StagedShape> = copied
-            .into_iter()
-            .filter(|_| hw.unit_async_copy())
-            .chain(landed.into_iter().filter(|_| hw.bulk_tensor_copy()))
-            .collect();
-        let list = |shapes: &[StagedShape], scales| {
-            block_scaled::block_scaled_settings(
-                hw,
-                shapes,
-                scales,
-                CubeStagedFill::on(hw),
-                CubeStagedStore::Fragments,
-                CubeStagedMatmulRoutineSettings::on_grid,
-                |problem, settings| Self::prepare(hw, problem, settings),
-            )
+        let shapes: Vec<StagedShape> = match scales {
+            ScaleReads::Words => copied
+                .into_iter()
+                .filter(|_| hw.unit_async_copy())
+                .chain(landed.into_iter().filter(|_| hw.bulk_tensor_copy()))
+                .collect(),
+            ScaleReads::Each => copied
+                .into_iter()
+                .filter(|_| hw.unit_async_copy())
+                .collect(),
         };
-        let mut listed = list(&shapes, ScaleReads::Words);
-        // Where the units fill the stages, a `k` whose rows of scales are not whole words is
-        // stepped a block at a time.
-        if hw.unit_async_copy() {
-            for setting in list(&copied, ScaleReads::Each) {
-                if !listed.contains(&setting) {
-                    listed.push(setting);
-                }
-            }
-        }
-        listed
+        block_scaled::block_scaled_settings(
+            hw,
+            &shapes,
+            scales,
+            CubeStagedFill::on(hw),
+            CubeStagedStore::Fragments,
+            CubeStagedMatmulRoutineSettings::on_grid,
+            |problem, settings| Self::prepare(hw, problem, settings),
+        )
     }
 }
 
