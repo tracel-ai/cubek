@@ -1,4 +1,3 @@
-use crate::kernels::composition::ReducePreparer;
 use crate::kernels::{
     ReduceBinder, ReduceBlueprint, ReducePlanner, ReduceRoutineProblem, ReduceStagingShape,
     ReduceTensors, TILED_OPERAND_UNSUPPORTED,
@@ -8,13 +7,15 @@ use cubecl::tile::kind::Write;
 use cubecl::tile::launch::{
     Buffered, Decline, DestinationLaunch, StoredTileOperand, Vectorization,
 };
-use cubek_compose::settings::ScopeSettings;
-use cubek_compose::{KernelOperandsLaunch, unit_composition_kernel};
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, MapMicrokernel, unit_composition_kernel,
+};
 use cubek_microkernel::zero::ZeroOperand;
 use cubek_microkernel::zero::unit::{UnitDirectZeroMicrokernel, UnitDirectZeroMicrokernelSettings};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// A reduction's output zeroed, a unit per box of rows' cells: what a reduction that adds its
 /// parts into the output starts from ([`HypercubeAtomicReduceRoutine`](crate::kernels::HypercubeAtomicReduceRoutine)).
@@ -76,11 +77,23 @@ impl Routine for UnitDirectZeroReduceRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         check_zero_admission(hw, problem)?;
-        let scope_settings = ScopeSettings::Unit(ReducePreparer::unit_settings_for_planes(
-            hw,
-            settings.plane_count,
-        ));
-        ReducePreparer::prepare_zero_routine(problem, hw, scope_settings)
+        let microkernel = UnitDirectZeroMicrokernel::best(hw, &(), &settings.microkernel)?;
+        let mut vectorization = Vectorization::new();
+        Self::vectorize(&microkernel, &(), &mut vectorization);
+        let lane_count = ReducePlanner::plan_zero_lane_count(hw, problem, vectorization);
+        let (partitioning, grid) =
+            ReducePlanner::plan_unit_launch(hw, problem, lane_count, settings.plane_count)?;
+        let composed =
+            CompositionBlueprint::for_map(Scope::Unit, MapMicrokernel::UnitZero(microkernel));
+        Ok((
+            ReduceBlueprint {
+                microkernel,
+                partitioning,
+                lane_count,
+                composed,
+            },
+            grid,
+        ))
     }
 
     fn estimate(

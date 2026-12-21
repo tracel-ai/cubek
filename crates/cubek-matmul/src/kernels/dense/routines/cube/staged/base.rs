@@ -265,7 +265,6 @@ impl<'a> CubeStagedPlacement<'a> {
     /// box stored by `store`, summed as `item` sums. An operand the TMA engine lands is read in the
     /// instruction the tile layer picks for landed operands: the planes take the first candidate
     /// whose sum it opens, as it opens it.
-    #[inline(never)]
     fn pick(
         hw: &Hardware,
         item: &MatmulWorkItem,

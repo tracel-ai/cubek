@@ -1,8 +1,8 @@
 use crate::kernels::composition::ReducePreparer;
 use crate::kernels::{
-    PARTIALS, REDUCED, ReduceBinder, ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine,
-    ReduceRoutineProblem, ReduceStagingShape, ReduceWorkspaceCapacity,
-    WORKSPACE_CHECKED_BY_PREPARE,
+    LaneCountLimits, PARTIALS, REDUCED, ReduceBinder, ReduceBinding, ReduceBlueprint,
+    ReducePlanner, ReduceRoutine, ReduceRoutineProblem, ReduceStagingShape,
+    ReduceWorkspaceCapacity, WORKSPACE_CHECKED_BY_PREPARE,
 };
 use cubecl::client::Client;
 use cubecl::ir::features::AtomicUsage;
@@ -16,17 +16,16 @@ use cubecl::tile::launch::{
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Launcher, Partitioning};
-use cubek_compose::settings::HypercubeReduceMode;
 use cubek_compose::{
-    KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel, StagePlan,
-    hypercube_composition_kernel,
+    CompositionBlueprint, KernelOperandsLaunch, ReduceMicrokernel, hypercube_composition_kernel,
 };
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
 use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
-use cubek_std::routine::{Breakable, Grid, Routine};
+use cubek_std::routine::{Breakable, CubeResources, Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// The extents a hypercube launch is handed at run time, which its kernel does not compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,55 +182,6 @@ const NO_U32_ATOMIC_COUNTER: Decline = Decline::Unserved {
     why: "the device does not support atomic add and load/store on u32 arrival counters",
 };
 
-impl HypercubeLastArrivalReduceRoutine {
-    pub(crate) fn prepare_from_stage(
-        hw: &Hardware,
-        problem: &ReduceRoutineProblem,
-        stage: &StagePlan,
-        settings: &HypercubeLastArrivalReduceSettings,
-    ) -> Result<(HypercubeLastArrivalReduceBlueprint, Grid), Decline> {
-        ReducePlanner::plan_admission(hw, problem)?;
-        if u32::try_from(problem.reduced_extent()).is_err() {
-            return Err(ROW_PAST_32_BITS);
-        }
-        let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
-        if !hw
-            .properties
-            .atomic_type_usage(u32_atomic)
-            .is_superset(AtomicUsage::Add | AtomicUsage::LoadStore)
-        {
-            return Err(NO_U32_ATOMIC_COUNTER);
-        }
-        let capacity = problem.workspace_capacity.ok_or(WRITES_NO_PARTIALS)?;
-        let carries_indices = problem.operation.carrier().carries_indices();
-        let extra_alignments = workspace_start_alignments(problem, carries_indices);
-        let scope_settings = ReducePreparer::hypercube_settings(
-            settings.microkernel.plane_count,
-            settings.unit_line_count,
-            HypercubeReduceMode::LastArrival,
-        );
-        let extract = |node: &MicrokernelNode| match node {
-            MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(mk)) => Some(*mk),
-            _ => None,
-        };
-        let (blueprint, grid) =
-            match ReducePreparer::extra_alignments_preserve_start(problem, extra_alignments) {
-                true => ReducePreparer::prepare_stage(problem, hw, stage, scope_settings, extract)?,
-                false => ReducePreparer::prepare_routine(
-                    problem,
-                    hw,
-                    scope_settings,
-                    extra_alignments,
-                    extract,
-                )?,
-            };
-        if !capacity.holds(&capacity_of(problem, &blueprint)) {
-            return Err(PARTIALS_TOO_SHORT);
-        }
-        Ok((blueprint, grid))
-    }
-}
-
 impl Routine for HypercubeLastArrivalReduceRoutine {
     type Problem = ReduceRoutineProblem;
     type Microkernel = HypercubeLastArrivalReduceMicrokernel;
@@ -278,23 +228,54 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
             return Err(NO_U32_ATOMIC_COUNTER);
         }
         let capacity = problem.workspace_capacity.ok_or(WRITES_NO_PARTIALS)?;
-        let carries_indices = problem.operation.carrier().carries_indices();
-        let extra_alignments = workspace_start_alignments(problem, carries_indices);
-        let scope_settings = ReducePreparer::hypercube_settings(
-            settings.microkernel.plane_count,
-            settings.unit_line_count,
-            HypercubeReduceMode::LastArrival,
-        );
-        let (blueprint, grid) = ReducePreparer::prepare_routine(
-            problem,
+        let microkernel = HypercubeLastArrivalReduceMicrokernel::best(
             hw,
-            scope_settings,
-            extra_alignments,
-            |node| match node {
-                MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(mk)) => Some(*mk),
-                _ => None,
+            &problem.work_item(),
+            &settings.microkernel,
+        )?;
+        let carries_indices = problem.operation.carrier().carries_indices();
+        let extra_elements = [
+            Some(problem.elements.accumulator),
+            carries_indices.then_some(ElemType::UInt(UIntKind::U32)),
+        ];
+        let extra_alignments = workspace_start_alignments(problem, carries_indices);
+        let lane_count = Self::lane_count(
+            hw,
+            problem,
+            &microkernel,
+            LaneCountLimits {
+                widest_line: problem.work_item().widest_line(hw),
+                extra_elements,
+                extra_alignments,
             },
         )?;
+        let cube = CubeResources {
+            plane_width: microkernel.part().units() as u32,
+            shared_memory: microkernel.shared_memory_bytes_at_lane_count(lane_count),
+        };
+        let (partitioning, grid) = ReducePlanner::plan_split_launch(
+            hw,
+            problem,
+            |part| {
+                ReducePlanner::split_space_with_partial_count(
+                    problem,
+                    partial_count(problem, part, lane_count),
+                )
+            },
+            cube,
+            settings.unit_line_count,
+            lane_count,
+        )?;
+        let composed = CompositionBlueprint::for_reduce(
+            Scope::Hypercube,
+            ReduceMicrokernel::HypercubeLastArrival(microkernel),
+        );
+        let blueprint = ReduceBlueprint {
+            microkernel,
+            partitioning,
+            lane_count,
+            composed,
+        };
         if !capacity.holds(&capacity_of(problem, &blueprint)) {
             return Err(PARTIALS_TOO_SHORT);
         }

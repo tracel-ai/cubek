@@ -1,39 +1,25 @@
 //! [`Composable`] implementation and `cubek-compose` preparation ([`ReducePreparer`]) for
 //! [`ReduceRoutineProblem`].
 
-use core::num::NonZeroUsize;
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
-use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::space::ComputeScope;
-use cubecl::tile::{Dimension, Monoid, Partitioning, Space};
+use cubecl::tile::launch::Decline;
+use cubecl::tile::{Dimension, Monoid, Space};
+use cubek_compose::Composable;
 use cubek_compose::problem::{MapOp, ProblemComposition};
-use cubek_compose::settings::{
-    CubeCompositionSettings, HypercubeCompositionSettings, HypercubeReduceMode, ScopeSettings,
-    UnitCompositionSettings,
-};
-use cubek_compose::{
-    Candidate, Composable, ExecutionPlan, MapMicrokernel, MicrokernelNode, StagePlan,
-};
-use cubek_microkernel::reduce::{BATCH, PARTIALS, REDUCED, ReduceOperation, SLOTS};
-use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
+#[cfg(test)]
+use cubek_compose::settings::UnitCompositionSettings;
+use cubek_microkernel::reduce::{BATCH, REDUCED, ReduceOperation, SLOTS};
+#[cfg(test)]
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
 use cubek_std::operand::{OperandBindingSpec, TensorId};
-use cubek_std::routine::Grid;
 use cubek_std::tensor::Placement;
-use cubek_std::tune_key::LineAlignment;
-use std::borrow::Cow;
 
-use crate::kernels::{
-    ReduceBlueprint, ReduceIndices, ReducePlanner, ReduceRoutineProblem, UNBOUND_LINES_NARROWER,
-};
+use crate::kernels::{ReduceIndices, ReduceRoutineProblem};
 
 const OUTER_BATCH: Dimension = Dimension(4);
 const UNEXPECTED_COMPOSITION_SHAPE: &str =
     "reduction composition did not match expected operand arity";
-const UNEXPECTED_STAGE_COUNT: &str = "reduction compiled to an unexpected stage count";
-const UNEXPECTED_MICROKERNEL: &str = "reduction prepared an unexpected microkernel node";
 
 impl Composable for ReduceRoutineProblem {
     fn to_composition(&self) -> ProblemComposition {
@@ -134,7 +120,7 @@ impl Composable for ReduceRoutineProblem {
     }
 }
 
-/// Prepares [`ReduceRoutineProblem`] launches and scope settings through `cubek-compose`.
+/// Prepares [`ReduceRoutineProblem`] launches and element mappings for `cubek-compose`.
 pub struct ReducePreparer;
 
 impl ReducePreparer {
@@ -146,6 +132,7 @@ impl ReducePreparer {
     }
 
     /// Builds [`UnitCompositionSettings`] covering `plane_count` dispatch planes on `hw`.
+    #[cfg(test)]
     pub fn unit_settings_for_planes(hw: &Hardware, plane_count: usize) -> UnitCompositionSettings {
         let limits = &hw.properties.hardware;
         let plane_width = hw
@@ -160,115 +147,7 @@ impl ReducePreparer {
         }
     }
 
-    /// Builds hypercube [`ScopeSettings`] for `plane_count`, `unit_line_count`, and `reduce_mode`.
-    pub fn hypercube_settings(
-        plane_count: usize,
-        unit_line_count: usize,
-        reduce_mode: HypercubeReduceMode,
-    ) -> ScopeSettings {
-        ScopeSettings::Hypercube(HypercubeCompositionSettings {
-            cube: CubeCompositionSettings {
-                planes_per_cube_count: u32::try_from(plane_count).unwrap_or(u32::MAX),
-                lines_per_unit_count: NonZeroUsize::new(unit_line_count),
-                ..CubeCompositionSettings::DEFAULT
-            },
-            reduce_mode,
-            ..HypercubeCompositionSettings::DEFAULT
-        })
-    }
-
-    /// Plans `problem` into its single `cubek-compose` [`StagePlan`] so multiple routines or
-    /// settings can prepare against the same stage without re-running composition planning.
-    ///
-    /// # Errors
-    ///
-    /// Returns any [`Decline`] raised by [`ExecutionPlan::plan_composable`], or
-    /// [`Decline::Broken`] if the reduction does not plan to exactly one stage.
-    pub fn plan_stage(hw: &Hardware, problem: &ReduceRoutineProblem) -> Result<StagePlan, Decline> {
-        let plan = ExecutionPlan::plan_composable(hw, problem)?;
-        let [stage] = plan.stages() else {
-            return Err(Decline::Broken {
-                condition: UNEXPECTED_STAGE_COUNT,
-                cause: None,
-            });
-        };
-        Ok(stage.clone())
-    }
-
-    /// Prepares a pre-planned reduction `stage` for `problem` and `settings`, checking unbound
-    /// line-width constraints without re-running [`ExecutionPlan::plan_composable`].
-    ///
-    /// Assumes `stage` was produced by [`plan_stage`](Self::plan_stage) for `problem` on `hw`.
-    pub fn prepare_stage<M>(
-        problem: &ReduceRoutineProblem,
-        hw: &Hardware,
-        stage: &StagePlan,
-        settings: ScopeSettings,
-        extract: impl FnOnce(&MicrokernelNode) -> Option<M>,
-    ) -> Result<(ReduceBlueprint<M>, Grid), Decline> {
-        let prepared = Self::finish_stage(problem, hw, stage, settings, extract)?;
-        check_unbound_non_contiguous(problem)?;
-        Ok(prepared)
-    }
-
-    /// Plans and prepares `problem` through `cubek-compose` for `settings` and
-    /// `extra_input_alignments`, extracting the single prepared microkernel node with `extract`.
-    ///
-    /// Assumes `problem` has passed routine admission on `hw`.
-    pub fn prepare_routine<M>(
-        problem: &ReduceRoutineProblem,
-        hw: &Hardware,
-        settings: ScopeSettings,
-        extra_input_alignments: [Option<ElemAlignment>; 2],
-        extract: impl FnOnce(&MicrokernelNode) -> Option<M>,
-    ) -> Result<(ReduceBlueprint<M>, Grid), Decline> {
-        let adjusted = with_extra_input_alignments(problem, extra_input_alignments);
-        let prepared = Self::prepare_composed(&adjusted, hw, settings, extract)?;
-        check_unbound_non_contiguous(problem)?;
-        Ok(prepared)
-    }
-
-    /// Returns whether `extra_input_alignments` leaves `problem`'s effective input start alignment
-    /// unchanged so a pre-planned [`StagePlan`] for `problem` can be reused directly.
-    pub(crate) fn extra_alignments_preserve_start(
-        problem: &ReduceRoutineProblem,
-        extra: [Option<ElemAlignment>; 2],
-    ) -> bool {
-        combined_start_bytes(
-            problem.input_layout.start_bytes,
-            problem.elements.input,
-            extra,
-        ) == problem.input_layout.start_bytes
-    }
-
-    /// Plans and prepares the output-zeroing stage for `problem` through `cubek-compose`.
-    ///
-    /// Assumes `problem` has passed zero-routine admission on `hw`.
-    pub fn prepare_zero_routine(
-        problem: &ReduceRoutineProblem,
-        hw: &Hardware,
-        settings: ScopeSettings,
-    ) -> Result<(ReduceBlueprint<UnitDirectZeroMicrokernel>, Grid), Decline> {
-        let out_start = match problem.contiguous.is_none() {
-            true => non_zero_elem_start_bytes(problem.elements.out),
-            false => problem.out_layout.start_bytes,
-        };
-        let (composition, out_id) = Self::zero_composition(problem);
-        let bindings = [
-            OperandBindingSpec::plain(out_id, problem.elements.out).with_placement(Placement {
-                elem_alignment: problem.out_layout.elem_alignment,
-                start_bytes: out_start,
-            }),
-        ];
-        let plan = ExecutionPlan::plan(hw, composition, &bindings)?;
-        Self::finish_prepared(problem, hw, &plan, settings, |node| match node {
-            MicrokernelNode::Map(MapMicrokernel::UnitZero(mk)) => Some(*mk),
-            _ => None,
-        })
-    }
-}
-
-impl ReducePreparer {
+    #[cfg(test)]
     fn zero_composition(problem: &ReduceRoutineProblem) -> (ProblemComposition, TensorId) {
         let CanonicalSpace {
             space,
@@ -295,93 +174,6 @@ impl ReducePreparer {
         pc.output(out).dynamic(&dynamic_dims[..dynamic_len]);
         (pc, out)
     }
-
-    fn prepare_composed<M>(
-        problem: &ReduceRoutineProblem,
-        hw: &Hardware,
-        settings: ScopeSettings,
-        extract: impl FnOnce(&MicrokernelNode) -> Option<M>,
-    ) -> Result<(ReduceBlueprint<M>, Grid), Decline> {
-        let plan = ExecutionPlan::plan_composable(hw, problem)?;
-        Self::finish_prepared(problem, hw, &plan, settings, extract)
-    }
-
-    fn finish_prepared<M>(
-        problem: &ReduceRoutineProblem,
-        hw: &Hardware,
-        plan: &ExecutionPlan,
-        settings: ScopeSettings,
-        extract: impl FnOnce(&MicrokernelNode) -> Option<M>,
-    ) -> Result<(ReduceBlueprint<M>, Grid), Decline> {
-        let [stage] = plan.stages() else {
-            return Err(Decline::Broken {
-                condition: UNEXPECTED_STAGE_COUNT,
-                cause: None,
-            });
-        };
-        Self::finish_stage(problem, hw, stage, settings, extract)
-    }
-
-    fn finish_stage<M>(
-        problem: &ReduceRoutineProblem,
-        hw: &Hardware,
-        stage: &StagePlan,
-        settings: ScopeSettings,
-        extract: impl FnOnce(&MicrokernelNode) -> Option<M>,
-    ) -> Result<(ReduceBlueprint<M>, Grid), Decline> {
-        let prepared = Candidate::prepare_with_settings(hw, stage, &settings)?;
-        let microkernel =
-            prepared
-                .blueprint()
-                .node_at(0)
-                .and_then(extract)
-                .ok_or(Decline::Broken {
-                    condition: UNEXPECTED_MICROKERNEL,
-                    cause: None,
-                })?;
-        let prepared_part = prepared.blueprint().partitioning();
-        let lane_count = prepared.output_shape().width_count;
-        let space = match prepared_part.space().contains(PARTIALS) {
-            true => split_space_for_prepared(problem, prepared_part, lane_count),
-            false => problem.space(),
-        };
-        Ok((
-            ReduceBlueprint {
-                microkernel,
-                partitioning: Partitioning::new(space, prepared_part.levels().to_vec()),
-                lane_count,
-                composed: prepared.blueprint().clone(),
-            },
-            prepared.grid().clone(),
-        ))
-    }
-}
-
-fn check_unbound_non_contiguous(problem: &ReduceRoutineProblem) -> Result<(), Decline> {
-    if problem.contiguous.is_none()
-        && problem.input_layout.elem_alignment.is_stored_piece()
-        && problem.input_layout.elem_alignment != ElemAlignment::stored_piece(1)
-    {
-        return Err(UNBOUND_LINES_NARROWER);
-    }
-    Ok(())
-}
-
-fn with_extra_input_alignments(
-    problem: &ReduceRoutineProblem,
-    extra: [Option<ElemAlignment>; 2],
-) -> Cow<'_, ReduceRoutineProblem> {
-    let start_bytes = combined_start_bytes(
-        problem.input_layout.start_bytes,
-        problem.elements.input,
-        extra,
-    );
-    if start_bytes == problem.input_layout.start_bytes {
-        return Cow::Borrowed(problem);
-    }
-    let mut adjusted = problem.clone();
-    adjusted.input_layout.start_bytes = start_bytes;
-    Cow::Owned(adjusted)
 }
 
 fn non_zero_elem_start_bytes(elem: ElemType) -> u64 {
@@ -505,18 +297,6 @@ fn canonical_space(problem: &ReduceRoutineProblem) -> CanonicalSpace {
     }
 }
 
-fn split_space_for_prepared(
-    problem: &ReduceRoutineProblem,
-    prepared_part: &Partitioning,
-    lane_count: usize,
-) -> Space {
-    let part = prepared_part.box_of(ComputeScope::Cube).extent(REDUCED);
-    let partial_count = problem.reduced_extent().div_ceil(part)
-        * problem.operation.written_per_row()
-        * problem.row_value_count_at_lane_count(lane_count);
-    ReducePlanner::split_space_with_partial_count(problem, partial_count)
-}
-
 fn algebra_of(operation: ReduceOperation) -> Algebra {
     match operation {
         ReduceOperation::Sum | ReduceOperation::Mean => Algebra::Monoid(Monoid::Sum),
@@ -530,33 +310,6 @@ fn algebra_of(operation: ReduceOperation) -> Algebra {
         ReduceOperation::ArgMin => Algebra::ArgMin,
         ReduceOperation::TopK { .. } => Algebra::TopK,
         ReduceOperation::ArgTopK { .. } => Algebra::ArgTopK,
-    }
-}
-
-fn combined_start_bytes(
-    input_start_bytes: u64,
-    input_elem: ElemType,
-    extra: [Option<ElemAlignment>; 2],
-) -> u64 {
-    if extra.iter().all(Option::is_none) {
-        return input_start_bytes;
-    }
-    let input_size = input_elem.size().max(1);
-    let mut vectorization = Vectorization::new();
-    vectorization.require(VectorRequirement::Aligned {
-        operand: (),
-        alignment: ElemAlignment::at_start(input_start_bytes, input_size),
-    });
-    for alignment in extra.into_iter().flatten() {
-        vectorization.require(VectorRequirement::Aligned {
-            operand: (),
-            alignment,
-        });
-    }
-    let width = vectorization.width((), |_| LineAlignment::MAX_LANE_COUNT);
-    match width == LineAlignment::MAX_LANE_COUNT && input_start_bytes == 0 {
-        true => 0,
-        false => (width as u64).saturating_mul(input_size as u64),
     }
 }
 

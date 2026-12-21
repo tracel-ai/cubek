@@ -24,7 +24,9 @@ pub(crate) use base::{
     widths_in_blocks,
 };
 pub use block_scaled::MATMUL_BLOCK_SCALED_STEP_UNWHOLE;
-pub(crate) use block_scaled::{StagedShape, block_scaled_hypercube_settings};
+pub(crate) use block_scaled::{
+    StagedShape, block_scaled_hypercube_settings, first_served_block_scaled_hypercube_settings,
+};
 pub use filler::*;
 pub use region::*;
 pub use tma_stored::*;

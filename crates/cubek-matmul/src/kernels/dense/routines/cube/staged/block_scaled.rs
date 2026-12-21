@@ -117,40 +117,91 @@ pub(crate) fn block_scaled_settings<S: PartialEq>(
         hw,
         shapes,
         |microkernel| [settings(microkernel)],
-        |microkernel, setting, problem| match prepare(problem, setting) {
-            Ok((blueprint, grid)) => Some((*blueprint.microkernel.plane(), grid)),
-            Err(decline) if decline.is_broken() => {
-                debug_assert!(
-                    !decline.is_broken(),
-                    "block_scaled_settings probe hit Broken decline: {decline:?}"
-                );
-                None
-            }
-            Err(
-                Decline::SharedMemoryPastDevice { .. }
-                | Decline::CubePastDevice { .. }
-                | Decline::PlanesUnavailable,
-            ) => None,
-            Err(Decline::Unserved { .. }) => {
-                let (read, picked) =
-                    CubeStagedPlacement::planned(hw, problem, microkernel, fill, store).ok()?;
-                let placement = CubeStagedPlacement::taken_by(
-                    hw,
-                    &read,
-                    microkernel,
-                    CubeOrder::RowMajor,
-                    fill,
-                    store,
-                    picked,
-                    CubeStagedBoxTaker::Destination,
-                )
-                .ok()?;
-                let (blueprint, grid) = placement.prepare(hw).ok()?;
-                Some((*blueprint.microkernel.plane(), grid))
-            }
-            Err(_) => None,
+        |microkernel, setting, problem| {
+            probe_cube_staged_setting(hw, fill, store, microkernel, setting, problem, &prepare)
         },
     )
+}
+
+/// Evaluates block-scaled settings in the exact same order as [`block_scaled_settings`],
+/// short-circuiting on the first setting accepted by `try_prepare` (or on any [`Decline::Broken`])
+/// so `prepare_first_served` avoids probing the remaining MMA instruction forms and shapes.
+pub(crate) fn first_served_block_scaled_settings<S: PartialEq, B>(
+    hw: &Hardware,
+    shapes: &[StagedShape],
+    fill: CubeStagedFill,
+    store: CubeStagedStore,
+    settings: impl Fn(CubeStagedMatmulMicrokernelSettings) -> S,
+    probe_prepare: impl Fn(
+        &MatmulRoutineProblem,
+        &S,
+    ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>,
+    try_prepare: impl Fn(&S) -> Result<(B, Grid), Decline>,
+) -> Result<Option<(B, Grid)>, Decline> {
+    first_served_in_block_scaled_settings(
+        hw,
+        shapes,
+        |microkernel| [settings(microkernel)],
+        |microkernel, setting, problem| {
+            probe_cube_staged_setting(
+                hw,
+                fill,
+                store,
+                microkernel,
+                setting,
+                problem,
+                &probe_prepare,
+            )
+        },
+        try_prepare,
+    )
+}
+
+fn probe_cube_staged_setting<S>(
+    hw: &Hardware,
+    fill: CubeStagedFill,
+    store: CubeStagedStore,
+    microkernel: &CubeStagedMatmulMicrokernelSettings,
+    setting: &S,
+    problem: &MatmulRoutineProblem,
+    prepare: &impl Fn(
+        &MatmulRoutineProblem,
+        &S,
+    ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>,
+) -> Option<(PlaneFragmentMatmulMicrokernel, Grid)> {
+    match prepare(problem, setting) {
+        Ok((blueprint, grid)) => Some((*blueprint.microkernel.plane(), grid)),
+        Err(decline) if decline.is_broken() => {
+            debug_assert!(
+                !decline.is_broken(),
+                "block_scaled_settings probe hit Broken decline: {decline:?}"
+            );
+            None
+        }
+        Err(
+            Decline::SharedMemoryPastDevice { .. }
+            | Decline::CubePastDevice { .. }
+            | Decline::PlanesUnavailable,
+        ) => None,
+        Err(Decline::Unserved { .. }) => {
+            let (read, picked) =
+                CubeStagedPlacement::planned(hw, problem, microkernel, fill, store).ok()?;
+            let placement = CubeStagedPlacement::taken_by(
+                hw,
+                &read,
+                microkernel,
+                CubeOrder::RowMajor,
+                fill,
+                store,
+                picked,
+                CubeStagedBoxTaker::Destination,
+            )
+            .ok()?;
+            let (blueprint, grid) = placement.prepare(hw).ok()?;
+            Some((*blueprint.microkernel.plane(), grid))
+        }
+        Err(_) => None,
+    }
 }
 
 /// The settings of `shapes` [`HypercubeLastArrivalMatmulRoutine`] races against a block-scaled
@@ -162,33 +213,61 @@ pub(crate) fn block_scaled_hypercube_settings(
     shapes: &[StagedShape],
     cubes_per_worker: &[usize],
 ) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
-    use cubek_std::routine::Routine;
     list_block_scaled_settings(
         hw,
         shapes,
-        |cube| {
-            cubes_per_worker
-                .iter()
-                .filter_map(move |&count| NonZeroUsize::new(count))
-                .map(
-                    move |cubes_per_worker| HypercubeLastArrivalMatmulRoutineSettings {
-                        microkernel:
-                            cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings {
-                                cube,
-                            },
-                        cubes_per_worker,
-                    },
-                )
-        },
-        |_, setting, problem| {
-            let probed = problem
-                .clone()
-                .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
-            HypercubeLastArrivalMatmulRoutine::prepare(hw, &probed, setting)
-                .ok()
-                .map(|(blueprint, grid)| (*blueprint.microkernel.cube().plane(), grid))
-        },
+        |cube| expand_hypercube_settings(cube, cubes_per_worker),
+        |_, setting, problem| probe_hypercube_setting(hw, setting, problem),
     )
+}
+
+/// Lazily evaluates block-scaled hypercube settings in the exact order of
+/// [`block_scaled_hypercube_settings`], stopping on the first setting accepted by `try_prepare`.
+pub(crate) fn first_served_block_scaled_hypercube_settings<B>(
+    hw: &Hardware,
+    shapes: &[StagedShape],
+    cubes_per_worker: &[usize],
+    try_prepare: impl Fn(&HypercubeLastArrivalMatmulRoutineSettings) -> Result<(B, Grid), Decline>,
+) -> Result<Option<(B, Grid)>, Decline> {
+    first_served_in_block_scaled_settings(
+        hw,
+        shapes,
+        |cube| expand_hypercube_settings(cube, cubes_per_worker),
+        |_, setting, problem| probe_hypercube_setting(hw, setting, problem),
+        try_prepare,
+    )
+}
+
+fn expand_hypercube_settings(
+    cube: CubeStagedMatmulMicrokernelSettings,
+    cubes_per_worker: &[usize],
+) -> impl Iterator<Item = HypercubeLastArrivalMatmulRoutineSettings> + '_ {
+    cubes_per_worker
+        .iter()
+        .filter_map(move |&count| NonZeroUsize::new(count))
+        .map(
+            move |cubes_per_worker| HypercubeLastArrivalMatmulRoutineSettings {
+                microkernel:
+                    cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings {
+                        cube,
+                    },
+                cubes_per_worker,
+            },
+        )
+}
+
+fn probe_hypercube_setting(
+    hw: &Hardware,
+    setting: &HypercubeLastArrivalMatmulRoutineSettings,
+    problem: &MatmulRoutineProblem,
+) -> Option<(PlaneFragmentMatmulMicrokernel, Grid)> {
+    use cubek_std::routine::Routine;
+    let probed = problem
+        .clone()
+        .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+    HypercubeLastArrivalMatmulRoutine::prepare(hw, &probed, setting)
+        .ok()
+        .map(|(blueprint, grid)| (*blueprint.microkernel.cube().plane(), grid))
 }
 
 /// Shared block-scaled settings enumeration and register/shared-memory fitting across cube-staged
@@ -228,6 +307,50 @@ where
         }
     }
     listed
+}
+
+fn first_served_in_block_scaled_settings<S, I, B>(
+    hw: &Hardware,
+    shapes: &[StagedShape],
+    expand: impl Fn(CubeStagedMatmulMicrokernelSettings) -> I,
+    prepare: impl Fn(
+        &CubeStagedMatmulMicrokernelSettings,
+        &S,
+        &MatmulRoutineProblem,
+    ) -> Option<(PlaneFragmentMatmulMicrokernel, Grid)>,
+    try_prepare: impl Fn(&S) -> Result<(B, Grid), Decline>,
+) -> Result<Option<(B, Grid)>, Decline>
+where
+    S: PartialEq,
+    I: IntoIterator<Item = S>,
+{
+    let mut seen: Vec<S> = Vec::new();
+    for inputs in block_scaled_mma(hw)
+        .filter_map(|instruction| CubeStagedMatmulRoutine::block_scaled_inputs(&instruction.form))
+    {
+        let Some(region) = CubeStagedMatmulRoutine::block_scaled_step(hw, &inputs) else {
+            continue;
+        };
+        for &shape in shapes {
+            let microkernel = in_steps(&region, shape);
+            for setting in expand(microkernel) {
+                if seen.contains(&setting) {
+                    continue;
+                }
+                if !fits(&region, &inputs, &microkernel, |problem| {
+                    prepare(&microkernel, &setting, problem)
+                }) {
+                    continue;
+                }
+                match try_prepare(&setting) {
+                    Ok(found) => return Ok(Some(found)),
+                    Err(broken) if broken.is_broken() => return Err(broken),
+                    Err(_) => seen.push(setting),
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 impl CubeStagedMatmulRoutine {

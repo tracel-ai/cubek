@@ -10,7 +10,7 @@ use cubek_std::scope::Scope;
 
 use crate::planning::{
     AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MapMicrokernel,
-    MicrokernelComposition, MicrokernelNode,
+    MicrokernelComposition, MicrokernelNode, ReduceMicrokernel,
 };
 
 const MIX_SEED_LO: u64 = 0x517c_c1b7_2722_0a95;
@@ -131,6 +131,11 @@ enum CompositionBlueprintData {
     },
     /// Lightweight pointwise map kernel dispatch without a duplicate `Partitioning` or `Vec`.
     Map { scope: Scope, map: MapMicrokernel },
+    /// Lightweight reduction kernel dispatch without a duplicate `Partitioning` or `Vec`.
+    Reduce {
+        scope: Scope,
+        reduce: ReduceMicrokernel,
+    },
     /// Lightweight forward-attention kernel dispatch with the large descriptor boxed.
     Attention {
         scope: Scope,
@@ -242,6 +247,11 @@ impl CompositionBlueprint {
         Self::from_data(CompositionBlueprintData::Map { scope, map })
     }
 
+    /// Constructs a reduction kernel dispatch blueprint omitting a duplicate `Partitioning`.
+    pub fn for_reduce(scope: Scope, reduce: ReduceMicrokernel) -> Self {
+        Self::from_data(CompositionBlueprintData::Reduce { scope, reduce })
+    }
+
     /// Constructs a forward-attention kernel dispatch blueprint with strided storage, omitting a
     /// duplicate `Partitioning` and boxing the attention descriptor.
     pub fn for_attention(scope: Scope, attention: AttentionMicrokernel) -> Self {
@@ -315,6 +325,7 @@ impl CompositionBlueprint {
             CompositionBlueprintData::Stage { composition, .. } => composition.scope,
             CompositionBlueprintData::Contract { scope, .. }
             | CompositionBlueprintData::Map { scope, .. }
+            | CompositionBlueprintData::Reduce { scope, .. }
             | CompositionBlueprintData::Attention { scope, .. }
             | CompositionBlueprintData::AttentionBackward { scope, .. } => *scope,
         }
@@ -326,6 +337,7 @@ impl CompositionBlueprint {
             CompositionBlueprintData::Stage { composition, .. } => composition.steps.len(),
             CompositionBlueprintData::Contract { .. }
             | CompositionBlueprintData::Map { .. }
+            | CompositionBlueprintData::Reduce { .. }
             | CompositionBlueprintData::Attention { .. }
             | CompositionBlueprintData::AttentionBackward { .. } => 1,
         }
@@ -347,6 +359,10 @@ impl CompositionBlueprint {
                 assert_eq!(index, 0, "node-only blueprint has exactly one step");
                 MicrokernelNode::Map(map.clone())
             }
+            CompositionBlueprintData::Reduce { reduce, .. } => {
+                assert_eq!(index, 0, "node-only blueprint has exactly one step");
+                MicrokernelNode::Reduce(reduce.clone())
+            }
             CompositionBlueprintData::Attention { attention, .. } => {
                 assert_eq!(index, 0, "node-only blueprint has exactly one step");
                 MicrokernelNode::Attention(attention.clone())
@@ -365,6 +381,7 @@ impl CompositionBlueprint {
             | CompositionBlueprintData::Contract { storage, .. }
             | CompositionBlueprintData::Attention { storage, .. } => storage,
             CompositionBlueprintData::Map { .. }
+            | CompositionBlueprintData::Reduce { .. }
             | CompositionBlueprintData::AttentionBackward { .. } => &StageStorage::STRIDED,
         }
     }
@@ -385,6 +402,7 @@ impl CompositionBlueprint {
                 ..
             } => *reduction_unroll_count,
             CompositionBlueprintData::Map { .. }
+            | CompositionBlueprintData::Reduce { .. }
             | CompositionBlueprintData::AttentionBackward { .. } => 1,
         }
     }
@@ -456,6 +474,11 @@ impl fmt::Debug for CompositionBlueprint {
                 .field("scope", scope)
                 .field("map", map)
                 .finish(),
+            CompositionBlueprintData::Reduce { scope, reduce } => f
+                .debug_struct("CompositionBlueprint")
+                .field("scope", scope)
+                .field("reduce", reduce)
+                .finish(),
             CompositionBlueprintData::Attention {
                 scope,
                 attention,
@@ -492,8 +515,16 @@ mod tests {
     use std::sync::Arc;
 
     use super::CompositionBlueprint;
-    use crate::planning::{MapMicrokernel, MicrokernelComposition, MicrokernelNode};
-    use cubecl::tile::{Dimension, Levels, Partitioning, Space, StageStorage};
+    use crate::planning::{
+        MapMicrokernel, MicrokernelComposition, MicrokernelNode, ReduceMicrokernel,
+    };
+    use cubecl::tile::{Dimension, Levels, Monoid, Partitioning, Space, StageStorage};
+    use cubek_microkernel::window_reduce::WindowReduceWorkItem;
+    use cubek_microkernel::window_reduce::cube::{
+        CubeWindowReduceMicrokernel, CubeWindowReduceMicrokernelSettings,
+    };
+    use cubek_std::devices;
+    use cubek_std::microkernel::Microkernel;
     use cubek_std::scope::Scope;
 
     fn hash_of(blueprint: &CompositionBlueprint) -> u64 {
@@ -564,5 +595,24 @@ mod tests {
         assert_eq!(a.step_at(0), MicrokernelNode::Map(map));
         assert_eq!(a, b);
         assert_eq!(hash_of(&a), hash_of(&b));
+
+        let window = CubeWindowReduceMicrokernel::best(
+            &devices::h100(),
+            &WindowReduceWorkItem {
+                monoid: Monoid::Sum,
+                output_count: 1,
+            },
+            &CubeWindowReduceMicrokernelSettings {},
+        )
+        .expect("default window reduce microkernel");
+        let reduce = ReduceMicrokernel::CubeWindow(window);
+        let ra = CompositionBlueprint::for_reduce(Scope::Cube, reduce.clone());
+        let rb = CompositionBlueprint::for_reduce(Scope::Cube, reduce.clone());
+        assert_eq!(ra.scope(), Scope::Cube);
+        assert_eq!(ra.step_count(), 1);
+        assert_eq!(ra.step_at(0), MicrokernelNode::Reduce(reduce));
+        assert_eq!(ra, rb);
+        assert_eq!(hash_of(&ra), hash_of(&rb));
+        assert_ne!(ra, a);
     }
 }

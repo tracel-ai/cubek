@@ -1,20 +1,19 @@
-use crate::kernels::composition::ReducePreparer;
 use crate::kernels::{
-    ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine, ReduceRoutineProblem,
+    BATCH, ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine, ReduceRoutineProblem,
 };
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
-use cubek_compose::settings::{CubeCompositionSettings, ScopeSettings};
-use cubek_compose::{MicrokernelNode, ReduceMicrokernel, StagePlan, cube_composition_kernel};
+use cubek_compose::{CompositionBlueprint, ReduceMicrokernel, cube_composition_kernel};
 use cubek_microkernel::reduce::cube::{
     CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings,
 };
 use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
-use cubek_std::routine::{Grid, Routine};
+use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// Every owner a cube, whose units reduce its rows together: few long rows, a cube each. Where its
 /// units all read one line of rows, they are the cube's `x`, as many as its microkernel's planes
@@ -36,26 +35,6 @@ impl core::fmt::Display for CubeStagedReduceSettings {
 }
 
 pub type CubeStagedReduceBlueprint = ReduceBlueprint<CubeStagedReduceMicrokernel>;
-
-impl CubeStagedReduceRoutine {
-    pub(crate) fn prepare_from_stage(
-        hw: &Hardware,
-        problem: &ReduceRoutineProblem,
-        stage: &StagePlan,
-        settings: &CubeStagedReduceSettings,
-    ) -> Result<(CubeStagedReduceBlueprint, Grid), Decline> {
-        ReducePlanner::plan_admission(hw, problem)?;
-        let scope_settings = ScopeSettings::Cube(CubeCompositionSettings {
-            planes_per_cube_count: u32::try_from(settings.microkernel.plane_count)
-                .unwrap_or(u32::MAX),
-            ..CubeCompositionSettings::DEFAULT
-        });
-        ReducePreparer::prepare_stage(problem, hw, stage, scope_settings, |node| match node {
-            MicrokernelNode::Reduce(ReduceMicrokernel::CubeStaged(mk)) => Some(*mk),
-            _ => None,
-        })
-    }
-}
 
 impl Routine for CubeStagedReduceRoutine {
     type Problem = ReduceRoutineProblem;
@@ -86,21 +65,31 @@ impl Routine for CubeStagedReduceRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         ReducePlanner::plan_admission(hw, problem)?;
-        let scope_settings = ScopeSettings::Cube(CubeCompositionSettings {
-            planes_per_cube_count: u32::try_from(settings.microkernel.plane_count)
-                .unwrap_or(u32::MAX),
-            ..CubeCompositionSettings::DEFAULT
-        });
-        ReducePreparer::prepare_routine(
-            problem,
-            hw,
-            scope_settings,
-            [None, None],
-            |node| match node {
-                MicrokernelNode::Reduce(ReduceMicrokernel::CubeStaged(mk)) => Some(*mk),
-                _ => None,
+        let (microkernel, lane_count) =
+            best_microkernel!(CubeStagedReduceMicrokernel, hw, problem, settings);
+        let microkernel = microkernel.across_rows(hw, lane_count, problem.row_count());
+        let levels = microkernel
+            .levels(&problem.owner_box_at_lane_count(lane_count))
+            .cubes(&[BATCH])
+            .build();
+        let cube = CubeResources {
+            plane_width: microkernel.launch_plane_width() as u32,
+            shared_memory: microkernel.shared_memory_bytes_at_lane_count(lane_count),
+        };
+        let (partitioning, grid) = ReducePlanner::place(hw, problem.space(), levels, cube)?;
+        let composed = CompositionBlueprint::for_reduce(
+            Scope::Cube,
+            ReduceMicrokernel::CubeStaged(microkernel),
+        );
+        Ok((
+            ReduceBlueprint {
+                microkernel,
+                partitioning,
+                lane_count,
+                composed,
             },
-        )
+            grid,
+        ))
     }
 
     fn estimate(
@@ -151,16 +140,16 @@ impl ReduceRoutine for CubeStagedReduceRoutine {
         blueprint: CubeStagedReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let composed = blueprint.composed.clone();
+        let lane_count = blueprint.lane_count;
         launch_reduce_kernel!(
             cube_composition_kernel,
-            composed,
+            blueprint.composed,
             I,
             problem,
             client,
             launcher,
             binding,
-            blueprint,
+            lane_count,
             grid
         );
         Ok(())

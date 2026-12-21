@@ -1,9 +1,10 @@
-use crate::kernels::composition::ReducePreparer;
 use crate::kernels::{
-    REDUCED, ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine, ReduceRoutineProblem,
-    ReduceStagingShape,
+    LaneCountLimits, REDUCED, ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine,
+    ReduceRoutineProblem, ReduceStagingShape,
 };
 use cubecl::client::Client;
+use cubecl::ir::Type;
+use cubecl::ir::features::AtomicUsage;
 use cubecl::prelude::{ComptimeOptionArgs, LaunchArg};
 use cubecl::tile::Launcher;
 use cubecl::tile::kind::Write;
@@ -11,16 +12,16 @@ use cubecl::tile::launch::{
     Bound, Buffered, Decline, DestinationLaunch, TileOperand, Vectorization,
 };
 use cubecl::tile::space::ComputeScope;
-use cubek_compose::settings::HypercubeReduceMode;
 use cubek_compose::{
-    KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel, hypercube_composition_kernel,
+    CompositionBlueprint, KernelOperandsLaunch, ReduceMicrokernel, hypercube_composition_kernel,
 };
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeAtomicReduceMicrokernel;
 use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
-use cubek_std::routine::{Grid, Routine};
+use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// Every row split into parts along the reduced dim, a cube a part, which reduces it as the cube
 /// routine reduces a row and adds its total into the output: a sum of few rows, too long for one
@@ -98,21 +99,55 @@ impl Routine for HypercubeAtomicReduceRoutine {
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         HypercubeAtomicReduceMicrokernel::admits(&problem.work_item())?;
         ReducePlanner::plan_admission(hw, problem)?;
-        let scope_settings = ReducePreparer::hypercube_settings(
-            settings.microkernel.plane_count,
-            settings.unit_line_count,
-            HypercubeReduceMode::Atomic,
-        );
-        ReducePreparer::prepare_routine(
-            problem,
+        if !hw
+            .properties
+            .atomic_type_usage(Type::atomic(problem.elements.out))
+            .contains(AtomicUsage::Add)
+        {
+            return Err(Decline::Unserved {
+                why: "the device has no atomic add for the output's element",
+            });
+        }
+        let microkernel = HypercubeAtomicReduceMicrokernel::best(
             hw,
-            scope_settings,
-            [None, None],
-            |node| match node {
-                MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeAtomic(mk)) => Some(*mk),
-                _ => None,
+            &problem.work_item(),
+            &settings.microkernel,
+        )?;
+        let part = microkernel.part();
+        let lane_count = Self::lane_count(
+            hw,
+            problem,
+            &microkernel,
+            LaneCountLimits {
+                widest_line: problem.work_item().widest_line(hw),
+                ..Default::default()
             },
-        )
+        )?;
+        let cube = CubeResources {
+            plane_width: part.units() as u32,
+            shared_memory: part.shared_memory_bytes_at_lane_count(lane_count),
+        };
+        let (partitioning, grid) = ReducePlanner::plan_split_launch(
+            hw,
+            problem,
+            |_| problem.space(),
+            cube,
+            settings.unit_line_count,
+            lane_count,
+        )?;
+        let composed = CompositionBlueprint::for_reduce(
+            Scope::Hypercube,
+            ReduceMicrokernel::HypercubeAtomic(microkernel),
+        );
+        Ok((
+            ReduceBlueprint {
+                microkernel,
+                partitioning,
+                lane_count,
+                composed,
+            },
+            grid,
+        ))
     }
 
     fn estimate(

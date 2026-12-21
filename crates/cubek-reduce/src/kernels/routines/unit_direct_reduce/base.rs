@@ -1,4 +1,3 @@
-use crate::kernels::composition::ReducePreparer;
 use crate::kernels::{
     ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine, ReduceRoutineProblem,
 };
@@ -6,8 +5,7 @@ use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
-use cubek_compose::settings::ScopeSettings;
-use cubek_compose::{MicrokernelNode, ReduceMicrokernel, StagePlan, unit_composition_kernel};
+use cubek_compose::{CompositionBlueprint, ReduceMicrokernel, unit_composition_kernel};
 use cubek_microkernel::reduce::unit::{
     UnitDirectReduceMicrokernel, UnitDirectReduceMicrokernelSettings,
 };
@@ -15,6 +13,7 @@ use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// Every owner a unit of the launch, which reduces its rows alone: many short rows, a unit each.
 /// The launch groups its units in cubes of `plane_count` planes as wide as the device dispatches
@@ -41,25 +40,6 @@ impl core::fmt::Display for UnitDirectReduceSettings {
 }
 
 pub type UnitDirectReduceBlueprint = ReduceBlueprint<UnitDirectReduceMicrokernel>;
-
-impl UnitDirectReduceRoutine {
-    pub(crate) fn prepare_from_stage(
-        hw: &Hardware,
-        problem: &ReduceRoutineProblem,
-        stage: &StagePlan,
-        settings: &UnitDirectReduceSettings,
-    ) -> Result<(UnitDirectReduceBlueprint, Grid), Decline> {
-        ReducePlanner::plan_admission(hw, problem)?;
-        let scope_settings = ScopeSettings::Unit(ReducePreparer::unit_settings_for_planes(
-            hw,
-            settings.plane_count,
-        ));
-        ReducePreparer::prepare_stage(problem, hw, stage, scope_settings, |node| match node {
-            MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(mk)) => Some(*mk),
-            _ => None,
-        })
-    }
-}
 
 impl Routine for UnitDirectReduceRoutine {
     type Problem = ReduceRoutineProblem;
@@ -94,20 +74,23 @@ impl Routine for UnitDirectReduceRoutine {
         settings: &Self::Settings,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         ReducePlanner::plan_admission(hw, problem)?;
-        let scope_settings = ScopeSettings::Unit(ReducePreparer::unit_settings_for_planes(
-            hw,
-            settings.plane_count,
-        ));
-        ReducePreparer::prepare_routine(
-            problem,
-            hw,
-            scope_settings,
-            [None, None],
-            |node| match node {
-                MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(mk)) => Some(*mk),
-                _ => None,
+        let (microkernel, lane_count) =
+            best_microkernel!(UnitDirectReduceMicrokernel, hw, problem, settings);
+        let (partitioning, grid) =
+            ReducePlanner::plan_unit_launch(hw, problem, lane_count, settings.plane_count)?;
+        let composed = CompositionBlueprint::for_reduce(
+            Scope::Unit,
+            ReduceMicrokernel::UnitDirect(microkernel),
+        );
+        Ok((
+            ReduceBlueprint {
+                microkernel,
+                partitioning,
+                lane_count,
+                composed,
             },
-        )
+            grid,
+        ))
     }
 
     fn estimate(
@@ -150,16 +133,16 @@ impl ReduceRoutine for UnitDirectReduceRoutine {
         blueprint: UnitDirectReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
-        let composed = blueprint.composed.clone();
+        let lane_count = blueprint.lane_count;
         launch_reduce_kernel!(
             unit_composition_kernel,
-            composed,
+            blueprint.composed,
             I,
             problem,
             client,
             launcher,
             binding,
-            blueprint,
+            lane_count,
             grid
         );
         Ok(())

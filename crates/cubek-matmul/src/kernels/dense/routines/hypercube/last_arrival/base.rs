@@ -1,7 +1,7 @@
 use super::super::blueprint::hypercube_blueprint;
 use crate::kernels::dense::routines::cube::{
     StagedShape, bind_tma_inputs_for, block_scaled_hypercube_settings, check_decoded_widths,
-    check_tma_fill,
+    check_tma_fill, first_served_block_scaled_hypercube_settings,
 };
 use crate::kernels::{
     CubeStagedMatmulRoutine, MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_PACKED_WALK_PAST_K,
@@ -771,16 +771,34 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let packings = problem.packings();
         if packings.lhs.is_some() && packings.rhs.is_some() {
-            let block_scaled = Self::block_scaled_settings(hw);
-            match first_served(
-                block_scaled
-                    .iter()
-                    .map(|settings| Self::prepare(hw, problem, settings)),
-                ROUTINE_LISTS_NO_SETTING,
-            ) {
-                Ok(found) => return Ok(found),
-                Err(broken) if broken.is_broken() => return Err(broken),
-                Err(_) => {}
+            if hw.bulk_tensor_copy() && Self::runs_on(hw) {
+                for (shapes, cubes_per_worker) in [
+                    (
+                        Self::BLOCK_SCALED_LOW_M_SHAPES.as_slice(),
+                        Self::BLOCK_SCALED_CUBES_PER_WORKER.as_slice(),
+                    ),
+                    (
+                        Self::BLOCK_SCALED_COMPACT_TALL_SHAPES.as_slice(),
+                        Self::BLOCK_SCALED_COMPACT_TALL_CUBES_PER_WORKER.as_slice(),
+                    ),
+                    (
+                        Self::BLOCK_SCALED_TALL_SHAPES.as_slice(),
+                        Self::BLOCK_SCALED_TALL_CUBES_PER_WORKER.as_slice(),
+                    ),
+                    (
+                        Self::BLOCK_SCALED_WIDE_SHAPES.as_slice(),
+                        Self::BLOCK_SCALED_WIDE_CUBES_PER_WORKER.as_slice(),
+                    ),
+                ] {
+                    if let Some(found) = first_served_block_scaled_hypercube_settings(
+                        hw,
+                        shapes,
+                        cubes_per_worker,
+                        |settings| Self::prepare(hw, problem, settings),
+                    )? {
+                        return Ok(found);
+                    }
+                }
             }
             let packed = Self::packed_settings(hw);
             return first_served(
