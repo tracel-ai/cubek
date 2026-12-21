@@ -1,4 +1,9 @@
-use cubecl::{ir::ElemType, prelude::TensorBinding, std::tensor::is_contiguous_pitched};
+use cubecl::{
+    ir::ElemType,
+    prelude::TensorBinding,
+    std::tensor::is_contiguous_pitched,
+    zspace::{Shape, Strides},
+};
 use cubek_matmul::multi_level::tile::{ColMajorTilingOrder, RowMajorTilingOrder};
 use cubek_matmul::{
     definition::AvailableVectorSizes,
@@ -73,7 +78,7 @@ impl Routine for SimpleAsyncTmaConv {
         dtype: ElemType,
         operation: ConvolutionOperation,
     ) -> Result<(), ConvSetupError> {
-        check_layout_tma(binding, dtype, operation)
+        check_layout_tma(&binding.shape, &binding.strides, dtype, operation)
     }
 
     fn filter_vector_sizes(vector_sizes: AvailableVectorSizes) -> AvailableVectorSizes {
@@ -88,19 +93,20 @@ impl Routine for SimpleAsyncTmaConv {
 const TMA_STRIDE_ALIGN: usize = 16;
 
 fn check_layout_tma(
-    binding: &TensorBinding,
+    shape: &Shape,
+    strides: &Strides,
     dtype: ElemType,
     operation: ConvolutionOperation,
 ) -> Result<(), ConvSetupError> {
     let stride_align = TMA_STRIDE_ALIGN / dtype.size();
-    let dim_c = binding.shape.len() - 1;
+    let dim_c = shape.len() - 1;
 
-    if binding.strides[dim_c] != 1 {
+    if strides[dim_c] != 1 {
         return Err(ConvSetupError::Layout(
             "a tensor map needs the channel axis contiguous",
         ));
     }
-    if !binding.strides[..dim_c]
+    if !strides[..dim_c]
         .iter()
         .all(|stride| stride % stride_align == 0)
     {
@@ -108,12 +114,66 @@ fn check_layout_tma(
             "a tensor map needs every stride a multiple of 16 bytes",
         ));
     }
-    if operation == ConvolutionOperation::BackwardWeight
-        && !is_contiguous_pitched(&binding.shape, &binding.strides)
-    {
+    if operation == ConvolutionOperation::BackwardWeight && !is_contiguous_pitched(shape, strides) {
         return Err(ConvSetupError::Layout(
             "the weight gradient's tensor map needs a contiguous, pitched operand",
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::{ElemType, FloatKind};
+
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn check(shape: &[usize], strides: &[usize], operation: ConvolutionOperation) -> bool {
+        matches!(
+            check_layout_tma(
+                &Shape::from(shape.to_vec()),
+                &Strides::new(strides),
+                F32,
+                operation
+            ),
+            Err(ConvSetupError::Layout(_))
+        )
+    }
+
+    #[test]
+    fn a_contiguous_nhwc_operand_is_readable() {
+        assert!(!check(
+            &[2, 4, 4, 8],
+            &[160, 40, 8, 1],
+            ConvolutionOperation::Forward
+        ));
+    }
+
+    #[test]
+    fn a_strided_channel_axis_is_declined() {
+        assert!(check(
+            &[2, 4, 4, 8],
+            &[128, 32, 8, 4],
+            ConvolutionOperation::Forward
+        ));
+    }
+
+    #[test]
+    fn a_stride_off_16_bytes_is_declined() {
+        assert!(check(
+            &[2, 4, 4, 8],
+            &[132, 33, 8, 1],
+            ConvolutionOperation::Forward
+        ));
+    }
+
+    #[test]
+    fn a_gapped_weight_gradient_operand_is_declined() {
+        assert!(check(
+            &[2, 4, 4, 8],
+            &[160, 40, 8, 1],
+            ConvolutionOperation::BackwardWeight
+        ));
+    }
 }
