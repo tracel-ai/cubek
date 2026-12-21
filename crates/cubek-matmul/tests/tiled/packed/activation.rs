@@ -10,6 +10,7 @@ use cubek_matmul::kernels::{
     CubeStagedTmaStoredMatmulRoutine, HypercubeLastArrivalMatmulRoutine, PlaneShuffleMatmulRoutine,
 };
 use cubek_microkernel::matmul::MatmulOperand;
+use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, ScopeChecker};
 
 use crate::matmul::Declines;
@@ -252,8 +253,7 @@ fn a_tiled_mxfp8_activation_against_a_tiled_mxfp8_weight_answers_at_every_settin
 #[test]
 fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
     let client = cubecl::test_device().client();
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    let hw = staged.hw().clone();
+    let hw = Hardware::from_client(&client);
     let settings = CubeStagedMatmulRoutine::block_scaled_settings(&hw);
     if settings.is_empty() {
         return;
