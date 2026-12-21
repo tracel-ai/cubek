@@ -13,11 +13,11 @@ use cubecl::tile::launch::{Decline, DestinationLaunch, SinkLaunch, Unbound};
 use cubecl::tile::space::ComputeScope;
 use cubek_compose::{
     CompositionBlueprint, ContractMicrokernel, HypercubeExchange, KernelOperandsLaunch,
-    MicrokernelNode, PartitioningArg, PreparedSink, SinkBinding,
+    PartitioningArg, PreparedSink, SinkBinding,
 };
+use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel};
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
-use cubek_microkernel::matmul::{MatmulBlocks, MatmulMicrokernel};
 use cubek_std::Hardware;
 use cubek_std::routine::{Grid, Routine};
 use cubek_std::scope::Scope;
@@ -218,17 +218,14 @@ where
     let elements = tensors.work_item().kernel_elements();
     let output_shape =
         sink_output_shape(&tensors, bp.widths.out, &grid, bp.partitioning.cube_order());
-    let partitioning = bp.partitioning.kernel();
     let composed = match whole_k {
-        true => CompositionBlueprint::single(
+        true => CompositionBlueprint::for_contract(
             Scope::Unit,
-            partitioning,
-            MicrokernelNode::Contract(ContractMicrokernel::UnitWholeK(bp.microkernel)),
+            ContractMicrokernel::UnitWholeK(bp.microkernel),
         ),
-        false => CompositionBlueprint::single(
+        false => CompositionBlueprint::for_contract(
             Scope::Unit,
-            partitioning,
-            MicrokernelNode::Contract(ContractMicrokernel::UnitRegisters(bp.microkernel)),
+            ContractMicrokernel::UnitRegisters(bp.microkernel),
         ),
     };
     prepare_composed_sink(
@@ -258,19 +255,12 @@ fn prepare_composed_plane_sink(
     let problem = tensors.problem();
     let (bp, grid) = PlaneShuffleMatmulRoutine::prepare(hw, &problem, settings)?;
     let binding = tensors.bind(&bp, &grid)?;
-    let item = tensors.work_item();
-    let elements = item.kernel_elements();
-    let compiled = item
-        .blocks
-        .as_ref()
-        .map(MatmulBlocks::scaled_dimensions)
-        .unwrap_or_default();
+    let elements = tensors.work_item().kernel_elements();
     let output_shape =
         sink_output_shape(&tensors, bp.widths.out, &grid, bp.partitioning.cube_order());
-    let composed = CompositionBlueprint::single(
+    let composed = CompositionBlueprint::for_contract(
         Scope::Plane,
-        bp.partitioning.kernel_compiling(&compiled),
-        MicrokernelNode::Contract(ContractMicrokernel::PlaneShuffle(bp.microkernel)),
+        ContractMicrokernel::PlaneShuffle(Box::new(bp.microkernel)),
     );
     prepare_composed_sink(
         hw,
@@ -350,8 +340,6 @@ where
     };
     let composed = super::build_composed_blueprint(
         &bp.microkernel,
-        &bp.partitioning,
-        &item,
         bp.shared_memory.walk,
         &bp.shared_memory.storage,
     );
@@ -386,17 +374,11 @@ fn prepare_composed_hypercube_sink(
     let (lhs, rhs) = extras.inputs.unwrap_or((binding.lhs, binding.rhs));
     let item = tensors.work_item();
     let elements = bp.microkernel.cube().contracted(&item).kernel_elements();
-    let compiled = item
-        .blocks
-        .as_ref()
-        .map(MatmulBlocks::scaled_dimensions)
-        .unwrap_or_default();
     let output_shape =
         sink_output_shape(&tensors, bp.widths.out, &grid, bp.partitioning.cube_order());
-    let composed = CompositionBlueprint::single_with(
+    let composed = CompositionBlueprint::for_contract_with(
         Scope::Hypercube,
-        bp.partitioning.kernel_compiling(&compiled),
-        MicrokernelNode::Contract(ContractMicrokernel::HypercubeStaged(bp.shared_memory.walk)),
+        ContractMicrokernel::HypercubeStaged(Box::new(bp.shared_memory.walk)),
         bp.shared_memory.storage,
         bp.microkernel.cube().pipelining().stage_count() as u16,
         1,

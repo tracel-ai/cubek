@@ -12,7 +12,7 @@ use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, RawOutputsLaunch, RawTensorLaunch,
+    CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch, RawTensorLaunch,
     hypercube_composition_kernel,
 };
 use cubek_microkernel::attention::hypercube::{
@@ -240,16 +240,13 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
         let [sum, _, staged, probabilities] = microkernel
             .served(&problem.work_item())
             .served_kernel_elements();
-        let composed = CompositionBlueprint::single_with(
+        let composed = CompositionBlueprint::for_attention_with(
             Scope::Hypercube,
-            blueprint.partitioning.kernel().clone(),
-            MicrokernelNode::Attention(
-                cubek_compose::AttentionMicrokernel::HypercubeFragmentPartial {
-                    microkernel,
-                    cube_count: cubes,
-                    visibility: problem.visibility,
-                },
-            ),
+            cubek_compose::AttentionMicrokernel::HypercubeFragmentPartial {
+                microkernel,
+                cube_count: cubes,
+                visibility: problem.visibility,
+            },
             blueprint.shared_memory.clone(),
             1,
             1,

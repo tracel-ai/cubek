@@ -11,8 +11,8 @@ use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::{Buffered, StoredTileOperand};
 use cubek_compose::{
-    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
-    RawOutputsLaunch, hypercube_composition_kernel,
+    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
+    hypercube_composition_kernel,
 };
 use cubek_microkernel::attention_backward::AttentionBackwardOperand;
 use cubek_std::Hardware;
@@ -87,17 +87,14 @@ impl HypercubeGradientSumRoutine {
         let query_summed = bind_sum(&query_sum.0, AttentionBackwardOperand::QueryGradient)?;
         let operands = binding.operands;
 
-        let composed = CompositionBlueprint::single(
+        let composed = CompositionBlueprint::for_attention_backward(
             Scope::Hypercube,
-            walk.partitioning.clone().all_dynamic(),
-            MicrokernelNode::AttentionBackward(
-                AttentionBackwardMicrokernel::HypercubeKeyGradient {
-                    microkernel: walk.microkernel,
-                    pipelining: walk.shared_memory,
-                    visibility: problem.visibility,
-                    atomic_kv: true,
-                },
-            ),
+            AttentionBackwardMicrokernel::HypercubeKeyGradient {
+                microkernel: walk.microkernel,
+                pipelining: walk.shared_memory,
+                visibility: problem.visibility,
+                atomic_kv: true,
+            },
         );
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(

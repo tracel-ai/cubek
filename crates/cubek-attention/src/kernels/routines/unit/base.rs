@@ -9,8 +9,8 @@ use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::space::UnitCube;
 use cubek_compose::{
-    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
-    RawTensorLaunch, unit_composition_kernel,
+    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawTensorLaunch,
+    unit_composition_kernel,
 };
 use cubek_microkernel::attention::unit::{
     UnitAttentionMicrokernel, UnitAttentionMicrokernelSettings,
@@ -187,13 +187,12 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
         let binding = binder.bind(&blueprint, &grid, &args.query)?;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
-        let composed = CompositionBlueprint::single(
+        let composed = CompositionBlueprint::for_attention(
             Scope::Unit,
-            blueprint.partitioning.kernel().clone(),
-            MicrokernelNode::Attention(AttentionMicrokernel::Unit {
+            AttentionMicrokernel::Unit {
                 microkernel: blueprint.microkernel,
                 visibility: problem.visibility,
-            }),
+            },
         );
         let sum = problem.work_item().sum;
         let out_elem = problem.elements.out;

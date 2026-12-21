@@ -13,8 +13,8 @@ use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning, Space};
 use cubecl::tune::Work;
 use cubek_compose::{
-    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
-    RawOutputsLaunch, RawTensorLaunch, VoidDestination, plane_composition_kernel,
+    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
+    RawTensorLaunch, VoidDestination, plane_composition_kernel,
 };
 use cubek_microkernel::attention::{B, G, KV, Q};
 use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel as MergeMicrokernel;
@@ -294,10 +294,9 @@ impl PlaneSplitKeysMergeAttentionRoutine {
             blueprint.out_width_scalars,
             problem.elements,
         );
-        let composed = CompositionBlueprint::single(
+        let composed = CompositionBlueprint::for_attention(
             Scope::Plane,
-            partitioning.clone().all_dynamic(),
-            MicrokernelNode::Attention(AttentionMicrokernel::PlaneSplitKeysMerge(blueprint.merge)),
+            AttentionMicrokernel::PlaneSplitKeysMerge(blueprint.merge),
         );
         let [sum_elem, out_elem] = elements;
         let raw_out = RawOutputsLaunch::attention_slots(

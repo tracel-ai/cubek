@@ -21,8 +21,7 @@ use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_compose::{
-    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, MicrokernelNode,
-    cube_composition_kernel,
+    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, cube_composition_kernel,
 };
 use cubek_microkernel::matmul::cube::{
     CubeStagedBoxDecline, CubeStagedFill, CubeStagedMatmulMicrokernel,
@@ -266,6 +265,7 @@ impl<'a> CubeStagedPlacement<'a> {
     /// box stored by `store`, summed as `item` sums. An operand the TMA engine lands is read in the
     /// instruction the tile layer picks for landed operands: the planes take the first candidate
     /// whose sum it opens, as it opens it.
+    #[inline(never)]
     fn pick(
         hw: &Hardware,
         item: &MatmulWorkItem,
@@ -736,8 +736,6 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     let elements = blueprint.microkernel.contracted(&item).kernel_elements();
     let composed = build_composed_blueprint(
         &blueprint.microkernel,
-        &blueprint.partitioning,
-        &item,
         blueprint.shared_memory.walk,
         &blueprint.shared_memory.storage,
     );
@@ -766,25 +764,16 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     }
 }
 
-/// Builds the compile-time [`CompositionBlueprint`] for a cube-staged matmul launch, preserving
-/// dynamic extents and block-scaled compiled dimensions.
+/// Builds the compile-time [`CompositionBlueprint`] for a cube-staged matmul launch.
 pub(crate) fn build_composed_blueprint(
     microkernel: &CubeStagedMatmulMicrokernel,
-    partitioning: &MatmulPartitioning,
-    item: &MatmulWorkItem,
     walk: CubeStagedMatmulResolved,
     storage: &StageStorage,
 ) -> CompositionBlueprint {
     const SINGLE_UNROLL_COUNT: u8 = 1;
-    let compiled = item
-        .blocks
-        .as_ref()
-        .map(MatmulBlocks::scaled_dimensions)
-        .unwrap_or_default();
-    CompositionBlueprint::single_with(
+    CompositionBlueprint::for_contract_with(
         Scope::Cube,
-        partitioning.kernel_compiling(&compiled),
-        MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(walk)),
+        ContractMicrokernel::CubeStaged(Box::new(walk)),
         storage.clone(),
         microkernel.pipelining().stage_count() as u16,
         SINGLE_UNROLL_COUNT,

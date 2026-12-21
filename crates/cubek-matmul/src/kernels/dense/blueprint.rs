@@ -1,12 +1,10 @@
 use crate::kernels::{MatmulPartitioning, MatmulRoutineProblem};
-use cubecl::tile::Dimension;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
-use cubek_compose::{CompositionBlueprint, ContractMicrokernel, MicrokernelNode};
+use cubek_compose::{CompositionBlueprint, ContractMicrokernel};
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulMicrokernel, CubeShuffleMatmulResolved};
 use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulDimensions, MatmulMicrokernel, MatmulOperand, MatmulOperands,
-    MatmulWorkItem,
+    MatmulDimensions, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
 };
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
@@ -162,22 +160,13 @@ impl MatmulBlueprint<CubeShuffleMatmulMicrokernel> {
         item: &MatmulWorkItem,
         resolved: CubeShuffleMatmulResolved,
     ) -> CompositionBlueprint {
-        let compiled = compiled_block_dimensions(item);
-        CompositionBlueprint::single(
+        CompositionBlueprint::for_contract(
             Scope::Cube,
-            self.partitioning.kernel_compiling(&compiled),
-            MicrokernelNode::Contract(ContractMicrokernel::CubeShuffle {
+            ContractMicrokernel::CubeShuffle {
                 microkernel: resolved,
                 reads: self.microkernel.reads(item),
                 persistent: self.partitioning.shares_boxes(),
-            }),
+            },
         )
     }
-}
-
-fn compiled_block_dimensions(item: &MatmulWorkItem) -> Vec<Dimension> {
-    item.blocks
-        .as_ref()
-        .map(MatmulBlocks::scaled_dimensions)
-        .unwrap_or_default()
 }

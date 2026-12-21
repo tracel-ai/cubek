@@ -7,10 +7,8 @@ use cubecl::tile::launch::{Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{Dimension, Launcher, TileTensorLaunch};
 use cubek_compose::{
-    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, MicrokernelNode,
-    plane_composition_kernel,
+    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, plane_composition_kernel,
 };
-use cubek_microkernel::matmul::MatmulBlocks;
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
@@ -685,17 +683,10 @@ impl MatmulRoutine<PlaneShuffleMatmulMicrokernel> for PlaneShuffleMatmulRoutine 
         blueprint: PlaneShuffleMatmulRoutineBlueprint,
         grid: Grid,
     ) {
-        let item = tensors.work_item();
-        let elements = item.kernel_elements();
-        let compiled = item
-            .blocks
-            .as_ref()
-            .map(MatmulBlocks::scaled_dimensions)
-            .unwrap_or_default();
-        let composed = CompositionBlueprint::single(
+        let elements = tensors.work_item().kernel_elements();
+        let composed = CompositionBlueprint::for_contract(
             Scope::Plane,
-            blueprint.partitioning.kernel_compiling(&compiled),
-            MicrokernelNode::Contract(ContractMicrokernel::PlaneShuffle(blueprint.microkernel)),
+            ContractMicrokernel::PlaneShuffle(Box::new(blueprint.microkernel)),
         );
         let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes

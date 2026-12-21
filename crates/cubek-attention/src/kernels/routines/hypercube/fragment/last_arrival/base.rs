@@ -689,8 +689,8 @@ mod tests {
                 use cubecl::tile::launch::{Buffered, Destination, OutputArgs, StoredTileOperand};
                 use cubek_compose::{
                     AttentionMicrokernel, CompositionBlueprint, KernelOperands,
-                    KernelOperandsLaunch, MicrokernelNode, RawOutputs, RawOutputsLaunch,
-                    RawTensorLaunch, hypercube_composition_kernel,
+                    KernelOperandsLaunch, RawOutputs, RawOutputsLaunch, RawTensorLaunch,
+                    hypercube_composition_kernel,
                 };
                 use cubek_std::scope::Scope;
 
@@ -699,14 +699,13 @@ mod tests {
                     .served(&decode_problem.work_item())
                     .served_kernel_elements();
                 let out_elem = decode_problem.elements.out;
-                let composed = CompositionBlueprint::single_with(
+                let composed = CompositionBlueprint::for_attention_with(
                     Scope::Hypercube,
-                    bp.partitioning.kernel().clone(),
-                    MicrokernelNode::Attention(AttentionMicrokernel::HypercubeFragmentPartial {
+                    AttentionMicrokernel::HypercubeFragmentPartial {
                         microkernel: bp.microkernel,
                         cube_count: la_setting.cubes_along_keys.get(),
                         visibility: decode_problem.visibility,
-                    }),
+                    },
                     bp.shared_memory.clone(),
                     1,
                     1,

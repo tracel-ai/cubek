@@ -11,8 +11,8 @@ use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::StoredTileOperand;
 use cubek_compose::{
-    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
-    RawOutputsLaunch, RawTensorLaunch, VoidDestination, hypercube_composition_kernel,
+    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
+    RawTensorLaunch, VoidDestination, hypercube_composition_kernel,
 };
 use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernel;
 use cubek_std::routine::Grid;
@@ -106,15 +106,14 @@ fn arrive_over_tiles(
     // strides, and reads no slot but its box's, acquired after every cube of the box stored its own
     // where the counters start at zero, as every launch leaves them. A box whose counter does not
     // is merged early or never, which costs its answer: no access leaves its buffer.
-    let composed = CompositionBlueprint::single(
+    let composed = CompositionBlueprint::for_attention(
         Scope::Hypercube,
-        launch.partitioning,
-        MicrokernelNode::Attention(AttentionMicrokernel::HypercubeLastArrivalShuffle {
+        AttentionMicrokernel::HypercubeLastArrivalShuffle {
             microkernel: launch.microkernel,
             merge: launch.shape,
             visibility: launch.visibility,
             packed: false,
-        }),
+        },
     );
     let [sum, eq, ek, _ev, eo] = launch.operand_elements;
     let operands = KernelOperandsLaunch::attention(
@@ -167,15 +166,14 @@ fn arrive_over_packed(
     arrivals: BufferArg,
 ) {
     let [slot_out, slot_max, slot_sum] = launch.slots;
-    let composed = CompositionBlueprint::single(
+    let composed = CompositionBlueprint::for_attention(
         Scope::Hypercube,
-        launch.partitioning,
-        MicrokernelNode::Attention(AttentionMicrokernel::HypercubeLastArrivalShuffle {
+        AttentionMicrokernel::HypercubeLastArrivalShuffle {
             microkernel: launch.microkernel,
             merge: launch.shape,
             visibility: launch.visibility,
             packed: true,
-        }),
+        },
     );
     let [sum, e] = launch.kernel_elements;
     let operands = KernelOperandsLaunch::attention(

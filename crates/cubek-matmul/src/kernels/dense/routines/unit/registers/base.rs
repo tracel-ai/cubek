@@ -8,8 +8,7 @@ use cubecl::tile::launch::{Decline, DestinationLaunch, VectorRequirement, Vector
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{BaseRegion, Launcher, Space, TileTensorLaunch, VectorRegion};
 use cubek_compose::{
-    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, MicrokernelNode,
-    unit_composition_kernel,
+    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, unit_composition_kernel,
 };
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::MatmulRowsKind;
@@ -336,10 +335,9 @@ impl MatmulRoutine<UnitRegistersMatmulMicrokernel> for UnitRegistersMatmulRoutin
         grid: Grid,
     ) {
         let elements = tensors.work_item().kernel_elements();
-        let composed = CompositionBlueprint::single(
+        let composed = CompositionBlueprint::for_contract(
             Scope::Unit,
-            blueprint.partitioning.kernel(),
-            MicrokernelNode::Contract(ContractMicrokernel::UnitRegisters(blueprint.microkernel)),
+            ContractMicrokernel::UnitRegisters(blueprint.microkernel),
         );
         let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes

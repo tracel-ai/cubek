@@ -8,8 +8,8 @@ use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_compose::{
-    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
-    RawTensorLaunch, cube_composition_kernel,
+    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawTensorLaunch,
+    cube_composition_kernel,
 };
 use cubek_microkernel::attention::AttentionOperand;
 use cubek_microkernel::attention::cube::{
@@ -183,15 +183,14 @@ impl AttentionRoutine<CubeUnstagedAttentionMicrokernel> for CubeShuffleAttention
             binding.query_count as usize,
             blueprint.microkernel.seq_q(),
         );
-        let composed = CompositionBlueprint::single(
+        let composed = CompositionBlueprint::for_attention(
             Scope::Cube,
-            blueprint.partitioning.kernel().clone(),
-            MicrokernelNode::Attention(AttentionMicrokernel::CubeShuffle {
+            AttentionMicrokernel::CubeShuffle {
                 microkernel: blueprint.microkernel,
                 value_dim_count: problem.value_dim_count,
                 visibility: problem.visibility,
                 compact: blueprint.compact_packed_queries,
-            }),
+            },
         );
         let [sum, eq, ek, _ev, eo] = problem.work_item().operand_elements();
         let operands = KernelOperandsLaunch::attention(

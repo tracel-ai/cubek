@@ -803,14 +803,29 @@ impl Routine for CubeStagedMatmulRoutine {
         problem: &MatmulRoutineProblem,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let packings = problem.packings();
-        let settings = if packings.lhs.is_some() && packings.rhs.is_some() {
-            let mut list = Self::block_scaled_settings(hw);
-            list.extend(Self::packed_settings(hw));
-            list
-        } else if packings != MatmulOperands::all(None) {
-            Self::packed_settings(hw)
-        } else {
-            Self::settings(hw)
+        if packings.lhs.is_some() && packings.rhs.is_some() {
+            let block_scaled = Self::block_scaled_settings(hw);
+            match first_served(
+                block_scaled
+                    .iter()
+                    .map(|settings| Self::prepare(hw, problem, settings)),
+                ROUTINE_LISTS_NO_SETTING,
+            ) {
+                Ok(found) => return Ok(found),
+                Err(broken) if broken.is_broken() => return Err(broken),
+                Err(_) => {}
+            }
+            let packed = Self::packed_settings(hw);
+            return first_served(
+                packed
+                    .iter()
+                    .map(|settings| Self::prepare(hw, problem, settings)),
+                ROUTINE_LISTS_NO_SETTING,
+            );
+        }
+        let settings = match packings != MatmulOperands::all(None) {
+            true => Self::packed_settings(hw),
+            false => Self::settings(hw),
         };
         first_served(
             settings

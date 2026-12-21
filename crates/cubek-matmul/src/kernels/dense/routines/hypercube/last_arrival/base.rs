@@ -17,8 +17,7 @@ use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
 use cubek_compose::{
-    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, MicrokernelNode,
-    hypercube_composition_kernel,
+    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, hypercube_composition_kernel,
 };
 use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedNeighbours, CubeStagedWindowPlacement, MatmulCubeWrite,
@@ -771,14 +770,29 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         problem: &MatmulRoutineProblem,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let packings = problem.packings();
-        let settings = if packings.lhs.is_some() && packings.rhs.is_some() {
-            let mut list = Self::block_scaled_settings(hw);
-            list.extend(Self::packed_settings(hw));
-            list
-        } else if packings != MatmulOperands::all(None) {
-            Self::packed_settings(hw)
-        } else {
-            Self::settings(hw)
+        if packings.lhs.is_some() && packings.rhs.is_some() {
+            let block_scaled = Self::block_scaled_settings(hw);
+            match first_served(
+                block_scaled
+                    .iter()
+                    .map(|settings| Self::prepare(hw, problem, settings)),
+                ROUTINE_LISTS_NO_SETTING,
+            ) {
+                Ok(found) => return Ok(found),
+                Err(broken) if broken.is_broken() => return Err(broken),
+                Err(_) => {}
+            }
+            let packed = Self::packed_settings(hw);
+            return first_served(
+                packed
+                    .iter()
+                    .map(|settings| Self::prepare(hw, problem, settings)),
+                ROUTINE_LISTS_NO_SETTING,
+            );
+        }
+        let settings = match packings != MatmulOperands::all(None) {
+            true => Self::packed_settings(hw),
+            false => Self::settings(hw),
         };
         first_served(
             settings
@@ -890,17 +904,9 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
             .cube()
             .contracted(&item)
             .kernel_elements();
-        let compiled = item
-            .blocks
-            .as_ref()
-            .map(MatmulBlocks::scaled_dimensions)
-            .unwrap_or_default();
-        let composed = CompositionBlueprint::single_with(
+        let composed = CompositionBlueprint::for_contract_with(
             Scope::Hypercube,
-            blueprint.partitioning.kernel_compiling(&compiled),
-            MicrokernelNode::Contract(ContractMicrokernel::HypercubeStaged(
-                blueprint.shared_memory.walk,
-            )),
+            ContractMicrokernel::HypercubeStaged(Box::new(blueprint.shared_memory.walk)),
             blueprint.shared_memory.storage,
             blueprint.microkernel.cube().pipelining().stage_count() as u16,
             1,

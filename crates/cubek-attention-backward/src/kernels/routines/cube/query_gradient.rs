@@ -11,7 +11,7 @@ use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::Pipelining;
 use cubek_compose::{
-    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
+    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     cube_composition_kernel,
 };
 use cubek_microkernel::attention::{B, G, KV, Q, S};
@@ -122,16 +122,13 @@ impl CubeStagedQueryGradientRoutine {
         let binding = tensors.bind(walk)?;
         let operands = binding.operands;
 
-        let composed = CompositionBlueprint::single(
+        let composed = CompositionBlueprint::for_attention_backward(
             Scope::Cube,
-            walk.partitioning.clone().all_dynamic(),
-            MicrokernelNode::AttentionBackward(
-                AttentionBackwardMicrokernel::CubeStagedQueryGradient {
-                    microkernel: walk.microkernel,
-                    pipelining: walk.shared_memory,
-                    visibility: problem.visibility,
-                },
-            ),
+            AttentionBackwardMicrokernel::CubeStagedQueryGradient {
+                microkernel: walk.microkernel,
+                pipelining: walk.shared_memory,
+                visibility: problem.visibility,
+            },
         );
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(

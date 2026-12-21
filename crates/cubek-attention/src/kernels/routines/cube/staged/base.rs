@@ -9,8 +9,7 @@ use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, RawTensorLaunch,
-    cube_composition_kernel,
+    CompositionBlueprint, KernelOperandsLaunch, RawTensorLaunch, cube_composition_kernel,
 };
 use cubek_microkernel::attention::cube::{
     CubeStagedAttentionMicrokernel, CubeStagedAttentionMicrokernelSettings,
@@ -227,14 +226,13 @@ impl AttentionRoutine<CubeStagedAttentionMicrokernel, StageStorage> for CubeStag
             binding.query_count as usize,
             blueprint.microkernel.seq_q(),
         );
-        let composed = CompositionBlueprint::single_with(
+        let composed = CompositionBlueprint::for_attention_with(
             Scope::Cube,
-            blueprint.partitioning.kernel().clone(),
-            MicrokernelNode::Attention(cubek_compose::AttentionMicrokernel::CubeStaged {
+            cubek_compose::AttentionMicrokernel::CubeStaged {
                 microkernel: blueprint.microkernel,
                 visibility: problem.visibility,
                 compact: blueprint.compact_packed_queries,
-            }),
+            },
             blueprint.shared_memory.clone(),
             1,
             1,

@@ -9,7 +9,7 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::space::ComputeScope;
 use cubek_compose::{
-    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
+    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     plane_composition_kernel,
 };
 use cubek_microkernel::attention::G;
@@ -115,10 +115,9 @@ impl CastKeyGradientRoutine {
         );
         let operands = binding.operands;
 
-        let composed = CompositionBlueprint::single(
+        let composed = CompositionBlueprint::for_attention_backward(
             Scope::Plane,
-            walk.partitioning.clone().all_dynamic(),
-            MicrokernelNode::AttentionBackward(AttentionBackwardMicrokernel::PlaneCastKeyGradient),
+            AttentionBackwardMicrokernel::PlaneCastKeyGradient,
         );
         let sum_elem = AttentionBackwardProblem::SUM;
         let out_elem = tensors.problem().element;

@@ -8,48 +8,142 @@ use std::sync::Arc;
 use cubecl::tile::{Partitioning, StageStorage};
 use cubek_std::scope::Scope;
 
-use crate::planning::{MicrokernelComposition, MicrokernelNode};
+use crate::planning::{
+    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode,
+};
 
-const FNV1A_128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+const MIX_SEED_LO: u64 = 0x517c_c1b7_2722_0a95;
+const MIX_SEED_HI: u64 = 0x9e37_79b9_7f4a_7c15;
+const MIX_MULT_LO: u64 = 0x9e37_79b9_7f4a_7c15;
+const MIX_MULT_HI: u64 = 0xbf58_476d_1ce4_e5b9;
 
-/// Deterministic 128-bit FNV-1a hasher used once at [`CompositionBlueprint`] construction so
-/// repeated cache lookups hash a precomputed digest in constant time.
-struct Fnv1a128 {
-    state: u128,
+/// Deterministic word-at-a-time 128-bit hasher used once at [`CompositionBlueprint`] construction
+/// so repeated cache lookups hash a precomputed digest in constant time without byte-wise overhead.
+struct FastDigest128 {
+    lo: u64,
+    hi: u64,
 }
 
-impl Fnv1a128 {
+impl FastDigest128 {
+    #[inline]
     fn new() -> Self {
         Self {
-            state: FNV1A_128_OFFSET_BASIS,
+            lo: MIX_SEED_LO,
+            hi: MIX_SEED_HI,
         }
     }
 
+    #[inline]
+    fn mix_word(&mut self, word: u64) {
+        self.lo = self.lo.rotate_left(5).bitxor_mul(word, MIX_MULT_LO);
+        self.hi = self
+            .hi
+            .rotate_left(7)
+            .bitxor_mul(word.wrapping_add(self.lo), MIX_MULT_HI);
+    }
+
+    #[inline]
     fn finish_u128(&self) -> u128 {
-        self.state
+        u128::from(self.lo) | (u128::from(self.hi) << 64)
     }
 }
 
-impl Hasher for Fnv1a128 {
+trait BitxorMul {
+    fn bitxor_mul(self, rhs: u64, mult: u64) -> u64;
+}
+
+impl BitxorMul for u64 {
+    #[inline]
+    fn bitxor_mul(self, rhs: u64, mult: u64) -> u64 {
+        (self ^ rhs).wrapping_mul(mult)
+    }
+}
+
+impl Hasher for FastDigest128 {
+    #[inline]
     fn finish(&self) -> u64 {
-        (self.state as u64) ^ ((self.state >> 64) as u64)
+        self.lo ^ self.hi
     }
 
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.state ^= u128::from(byte);
-            self.state = self.state.wrapping_mul(FNV1A_128_PRIME);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix_word(u64::from_ne_bytes(chunk));
         }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix_word(u64::from_ne_bytes(tail));
+            self.mix_word(rem.len() as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix_word(i);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.mix_word(i as u64);
+        self.mix_word((i >> 64) as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix_word(i as u64);
     }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct CompositionBlueprintData {
-    partitioning: Partitioning,
-    composition: MicrokernelComposition,
-    storage: StageStorage,
-    reduction_unroll_count: u8,
+enum CompositionBlueprintData {
+    /// Full prepared-stage blueprint carrying its partitioning and multi-step composition.
+    Stage {
+        partitioning: Partitioning,
+        composition: MicrokernelComposition,
+        storage: StageStorage,
+        reduction_unroll_count: u8,
+    },
+    /// Lightweight contraction kernel dispatch without a duplicate `Partitioning` or `Vec`.
+    Contract {
+        scope: Scope,
+        contract: ContractMicrokernel,
+        storage: StageStorage,
+        tile_slot_count: u16,
+        reduction_unroll_count: u8,
+    },
+    /// Lightweight pointwise map kernel dispatch without a duplicate `Partitioning` or `Vec`.
+    Map { scope: Scope, map: MapMicrokernel },
+    /// Lightweight forward-attention kernel dispatch with the large descriptor boxed.
+    Attention {
+        scope: Scope,
+        attention: Box<AttentionMicrokernel>,
+        storage: StageStorage,
+        tile_slot_count: u16,
+        reduction_unroll_count: u8,
+    },
+    /// Lightweight attention-backward kernel dispatch with the large descriptor boxed.
+    AttentionBackward {
+        scope: Scope,
+        backward: Box<AttentionBackwardMicrokernel>,
+    },
 }
 
 struct CompositionBlueprintInner {
@@ -59,8 +153,9 @@ struct CompositionBlueprintInner {
 
 /// Compile-time decisions crossed into a composition kernel launch.
 ///
-/// Holds exclusively the partitioning, microkernel composition, stage storage layout, and
-/// reduction unroll count — omitting runtime extents, vector widths, cube order, and raw settings.
+/// Holds exclusively the partitioning (when prepared from a stage), microkernel composition, stage
+/// storage layout, and reduction unroll count — omitting runtime extents, vector widths, cube
+/// order, and raw settings.
 ///
 /// # Guarantees
 ///
@@ -81,16 +176,13 @@ impl CompositionBlueprint {
         storage: StageStorage,
         reduction_unroll_count: u8,
     ) -> Self {
-        let data = CompositionBlueprintData {
+        let data = CompositionBlueprintData::Stage {
             partitioning,
             composition,
             storage,
             reduction_unroll_count,
         };
-        let stable_hash = hash_blueprint_data(&data);
-        Self {
-            inner: Arc::new(CompositionBlueprintInner { data, stable_hash }),
-        }
+        Self::from_data(data)
     }
 
     /// Constructs a single-node blueprint with strided storage, one tile slot, and unroll count 1.
@@ -121,29 +213,188 @@ impl CompositionBlueprint {
         )
     }
 
+    /// Constructs a contraction kernel dispatch blueprint with strided storage, one tile slot, and
+    /// unroll count 1, omitting a duplicate `Partitioning` when the launch already passes one.
+    pub fn for_contract(scope: Scope, contract: ContractMicrokernel) -> Self {
+        Self::for_contract_with(scope, contract, StageStorage::STRIDED, 1, 1)
+    }
+
+    /// Constructs a contraction kernel dispatch blueprint with explicit storage, tile-slot count,
+    /// and reduction unroll count, omitting a duplicate `Partitioning`.
+    pub fn for_contract_with(
+        scope: Scope,
+        contract: ContractMicrokernel,
+        storage: StageStorage,
+        tile_slot_count: u16,
+        reduction_unroll_count: u8,
+    ) -> Self {
+        Self::from_data(CompositionBlueprintData::Contract {
+            scope,
+            contract,
+            storage,
+            tile_slot_count,
+            reduction_unroll_count,
+        })
+    }
+
+    /// Constructs a pointwise map kernel dispatch blueprint omitting a duplicate `Partitioning`.
+    pub fn for_map(scope: Scope, map: MapMicrokernel) -> Self {
+        Self::from_data(CompositionBlueprintData::Map { scope, map })
+    }
+
+    /// Constructs a forward-attention kernel dispatch blueprint with strided storage, omitting a
+    /// duplicate `Partitioning` and boxing the attention descriptor.
+    pub fn for_attention(scope: Scope, attention: AttentionMicrokernel) -> Self {
+        Self::for_attention_with(scope, attention, StageStorage::STRIDED, 1, 1)
+    }
+
+    /// Constructs a forward-attention kernel dispatch blueprint with explicit storage, tile-slot
+    /// count, and reduction unroll count, omitting a duplicate `Partitioning`.
+    pub fn for_attention_with(
+        scope: Scope,
+        attention: AttentionMicrokernel,
+        storage: StageStorage,
+        tile_slot_count: u16,
+        reduction_unroll_count: u8,
+    ) -> Self {
+        Self::from_data(CompositionBlueprintData::Attention {
+            scope,
+            attention: Box::new(attention),
+            storage,
+            tile_slot_count,
+            reduction_unroll_count,
+        })
+    }
+
+    /// Constructs an attention-backward kernel dispatch blueprint omitting a duplicate
+    /// `Partitioning` and boxing the backward descriptor.
+    pub fn for_attention_backward(scope: Scope, backward: AttentionBackwardMicrokernel) -> Self {
+        Self::from_data(CompositionBlueprintData::AttentionBackward {
+            scope,
+            backward: Box::new(backward),
+        })
+    }
+
+    fn from_data(data: CompositionBlueprintData) -> Self {
+        let stable_hash = hash_blueprint_data(&data);
+        Self {
+            inner: Arc::new(CompositionBlueprintInner { data, stable_hash }),
+        }
+    }
+
     /// Borrows the partitioning of the stage space into nested scope levels.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a lightweight node-only dispatch blueprint constructed without a stage
+    /// partitioning.
     pub fn partitioning(&self) -> &Partitioning {
-        &self.inner.data.partitioning
+        match &self.inner.data {
+            CompositionBlueprintData::Stage { partitioning, .. } => partitioning,
+            _ => panic!("CompositionBlueprint::partitioning called on a node-only blueprint"),
+        }
     }
 
     /// Borrows the compile-time microkernel sequence executed within the owning scope.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a lightweight node-only dispatch blueprint; use
+    /// [`scope`](Self::scope), [`step_count`](Self::step_count), and [`step_at`](Self::step_at)
+    /// for scope-uniform access across all representations.
     pub fn composition(&self) -> &MicrokernelComposition {
-        &self.inner.data.composition
+        match &self.inner.data {
+            CompositionBlueprintData::Stage { composition, .. } => composition,
+            _ => panic!("CompositionBlueprint::composition called on a node-only blueprint"),
+        }
+    }
+
+    /// Returns the execution [`Scope`] owning this blueprint.
+    pub fn scope(&self) -> Scope {
+        match &self.inner.data {
+            CompositionBlueprintData::Stage { composition, .. } => composition.scope,
+            CompositionBlueprintData::Contract { scope, .. }
+            | CompositionBlueprintData::Map { scope, .. }
+            | CompositionBlueprintData::Attention { scope, .. }
+            | CompositionBlueprintData::AttentionBackward { scope, .. } => *scope,
+        }
+    }
+
+    /// Returns the number of microkernel steps in this blueprint.
+    pub fn step_count(&self) -> usize {
+        match &self.inner.data {
+            CompositionBlueprintData::Stage { composition, .. } => composition.steps.len(),
+            CompositionBlueprintData::Contract { .. }
+            | CompositionBlueprintData::Map { .. }
+            | CompositionBlueprintData::Attention { .. }
+            | CompositionBlueprintData::AttentionBackward { .. } => 1,
+        }
+    }
+
+    /// Returns the microkernel node at `index`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index >= self.step_count()`.
+    pub fn step_at(&self, index: usize) -> MicrokernelNode {
+        match &self.inner.data {
+            CompositionBlueprintData::Stage { composition, .. } => composition.steps[index].clone(),
+            CompositionBlueprintData::Contract { contract, .. } => {
+                assert_eq!(index, 0, "node-only blueprint has exactly one step");
+                MicrokernelNode::Contract(contract.clone())
+            }
+            CompositionBlueprintData::Map { map, .. } => {
+                assert_eq!(index, 0, "node-only blueprint has exactly one step");
+                MicrokernelNode::Map(*map)
+            }
+            CompositionBlueprintData::Attention { attention, .. } => {
+                assert_eq!(index, 0, "node-only blueprint has exactly one step");
+                MicrokernelNode::Attention(**attention)
+            }
+            CompositionBlueprintData::AttentionBackward { backward, .. } => {
+                assert_eq!(index, 0, "node-only blueprint has exactly one step");
+                MicrokernelNode::AttentionBackward(**backward)
+            }
+        }
     }
 
     /// Borrows the shared-memory or register stage layout used by the launch.
     pub fn storage(&self) -> &StageStorage {
-        &self.inner.data.storage
+        match &self.inner.data {
+            CompositionBlueprintData::Stage { storage, .. }
+            | CompositionBlueprintData::Contract { storage, .. }
+            | CompositionBlueprintData::Attention { storage, .. } => storage,
+            CompositionBlueprintData::Map { .. }
+            | CompositionBlueprintData::AttentionBackward { .. } => &StageStorage::STRIDED,
+        }
     }
 
     /// Returns the bounded loop unroll count along the reduction dimension.
     pub fn reduction_unroll_count(&self) -> u8 {
-        self.inner.data.reduction_unroll_count
+        match &self.inner.data {
+            CompositionBlueprintData::Stage {
+                reduction_unroll_count,
+                ..
+            }
+            | CompositionBlueprintData::Contract {
+                reduction_unroll_count,
+                ..
+            }
+            | CompositionBlueprintData::Attention {
+                reduction_unroll_count,
+                ..
+            } => *reduction_unroll_count,
+            CompositionBlueprintData::Map { .. }
+            | CompositionBlueprintData::AttentionBackward { .. } => 1,
+        }
     }
 
-    /// Returns the microkernel node at `index`, if present.
+    /// Returns the microkernel node at `index` for stage blueprints, if present.
     pub fn node_at(&self, index: usize) -> Option<&MicrokernelNode> {
-        self.inner.data.composition.steps.get(index)
+        match &self.inner.data {
+            CompositionBlueprintData::Stage { composition, .. } => composition.steps.get(index),
+            _ => None,
+        }
     }
 }
 
@@ -173,20 +424,63 @@ impl Hash for CompositionBlueprint {
 
 impl fmt::Debug for CompositionBlueprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CompositionBlueprint")
-            .field("partitioning", &self.inner.data.partitioning)
-            .field("composition", &self.inner.data.composition)
-            .field("storage", &self.inner.data.storage)
-            .field(
-                "reduction_unroll_count",
-                &self.inner.data.reduction_unroll_count,
-            )
-            .finish()
+        match &self.inner.data {
+            CompositionBlueprintData::Stage {
+                partitioning,
+                composition,
+                storage,
+                reduction_unroll_count,
+            } => f
+                .debug_struct("CompositionBlueprint")
+                .field("partitioning", partitioning)
+                .field("composition", composition)
+                .field("storage", storage)
+                .field("reduction_unroll_count", reduction_unroll_count)
+                .finish(),
+            CompositionBlueprintData::Contract {
+                scope,
+                contract,
+                storage,
+                tile_slot_count,
+                reduction_unroll_count,
+            } => f
+                .debug_struct("CompositionBlueprint")
+                .field("scope", scope)
+                .field("contract", contract)
+                .field("storage", storage)
+                .field("tile_slot_count", tile_slot_count)
+                .field("reduction_unroll_count", reduction_unroll_count)
+                .finish(),
+            CompositionBlueprintData::Map { scope, map } => f
+                .debug_struct("CompositionBlueprint")
+                .field("scope", scope)
+                .field("map", map)
+                .finish(),
+            CompositionBlueprintData::Attention {
+                scope,
+                attention,
+                storage,
+                tile_slot_count,
+                reduction_unroll_count,
+            } => f
+                .debug_struct("CompositionBlueprint")
+                .field("scope", scope)
+                .field("attention", attention)
+                .field("storage", storage)
+                .field("tile_slot_count", tile_slot_count)
+                .field("reduction_unroll_count", reduction_unroll_count)
+                .finish(),
+            CompositionBlueprintData::AttentionBackward { scope, backward } => f
+                .debug_struct("CompositionBlueprint")
+                .field("scope", scope)
+                .field("backward", backward)
+                .finish(),
+        }
     }
 }
 
 fn hash_blueprint_data(data: &CompositionBlueprintData) -> u128 {
-    let mut hasher = Fnv1a128::new();
+    let mut hasher = FastDigest128::new();
     data.hash(&mut hasher);
     hasher.finish_u128()
 }
@@ -248,5 +542,22 @@ mod tests {
         let b2 = sample_blueprint(16, 2);
         assert_ne!(b1, b2);
         assert_ne!(b1.inner.stable_hash, b2.inner.stable_hash);
+    }
+
+    #[test]
+    fn node_only_blueprint_hashes_and_exposes_step_without_partitioning() {
+        assert!(
+            size_of::<super::CompositionBlueprintData>() <= 384,
+            "CompositionBlueprintData grew too large: {} B",
+            size_of::<super::CompositionBlueprintData>()
+        );
+        let map = MapMicrokernel::UnitConvertQuery;
+        let a = CompositionBlueprint::for_map(Scope::Unit, map);
+        let b = CompositionBlueprint::for_map(Scope::Unit, map);
+        assert_eq!(a.scope(), Scope::Unit);
+        assert_eq!(a.step_count(), 1);
+        assert_eq!(a.step_at(0), MicrokernelNode::Map(map));
+        assert_eq!(a, b);
+        assert_eq!(hash_of(&a), hash_of(&b));
     }
 }

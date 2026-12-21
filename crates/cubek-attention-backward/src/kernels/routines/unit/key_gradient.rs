@@ -12,7 +12,7 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::space::ComputeScope;
 use cubek_compose::{
-    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
+    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     unit_composition_kernel,
 };
 use cubek_microkernel::attention::{B, KV, S};
@@ -106,13 +106,12 @@ impl UnitKeyGradientRoutine {
         let binding = tensors.bind(walk)?;
         let operands = binding.operands;
 
-        let composed = CompositionBlueprint::single(
+        let composed = CompositionBlueprint::for_attention_backward(
             Scope::Unit,
-            walk.partitioning.clone().all_dynamic(),
-            MicrokernelNode::AttentionBackward(AttentionBackwardMicrokernel::UnitKeyGradient {
+            AttentionBackwardMicrokernel::UnitKeyGradient {
                 microkernel: walk.microkernel,
                 visibility: problem.visibility,
-            }),
+            },
         );
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(

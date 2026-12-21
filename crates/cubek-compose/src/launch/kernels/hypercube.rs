@@ -84,11 +84,11 @@ pub fn hypercube_composition_kernel<
     let served = O::serve::<E, VO>(dest, &partitioning);
     let aux0: ComptimeOption<Tile> = aux_out0.map(|tensor| tensor.tile_mut(&partitioning));
     let aux1: ComptimeOption<Tile> = aux_out1.map(|tensor| tensor.tile_mut(&partitioning));
-    let node_count = blueprint.composition().steps.len();
+    let node_count = blueprint.step_count();
 
     #[unroll]
     for node_index in 0..node_count {
-        match comptime!(blueprint.composition().steps[node_index]) {
+        match comptime!(blueprint.step_at(node_index)) {
             MicrokernelNode::Contract(ContractMicrokernel::HypercubeStaged(walk)) => {
                 let slot_tensor = slots.as_mut().unwrap();
                 let arrival_slice = arrivals.unwrap();
@@ -98,7 +98,7 @@ pub fn hypercube_composition_kernel<
                     slot_tensor,
                     arrival_slice,
                     &partitioning,
-                    walk,
+                    *walk,
                     comptime!(blueprint.storage().clone()),
                 );
             }

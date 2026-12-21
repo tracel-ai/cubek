@@ -6,7 +6,7 @@ use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubek_compose::{
-    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
+    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     cube_composition_kernel,
 };
 use cubek_microkernel::attention::S;
@@ -63,17 +63,14 @@ impl CubeStagedKeyGradientRoutine {
         let binding = tensors.bind(walk)?;
         let operands = binding.operands;
 
-        let composed = CompositionBlueprint::single(
+        let composed = CompositionBlueprint::for_attention_backward(
             Scope::Cube,
-            walk.partitioning.clone().all_dynamic(),
-            MicrokernelNode::AttentionBackward(
-                AttentionBackwardMicrokernel::CubeStagedKeyGradient {
-                    microkernel: walk.microkernel,
-                    pipelining: walk.shared_memory,
-                    visibility: problem.visibility,
-                    atomic_sum: false,
-                },
-            ),
+            AttentionBackwardMicrokernel::CubeStagedKeyGradient {
+                microkernel: walk.microkernel,
+                pipelining: walk.shared_memory,
+                visibility: problem.visibility,
+                atomic_sum: false,
+            },
         );
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(

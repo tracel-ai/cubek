@@ -70,11 +70,11 @@ pub fn unit_composition_kernel<
 ) {
     let served = O::serve::<E, VO>(dest, &partitioning);
     let aux0: ComptimeOption<Tile> = aux_out.map(|tensor| tensor.tile_mut(&partitioning));
-    let node_count = blueprint.composition().steps.len();
+    let node_count = blueprint.step_count();
 
     #[unroll]
     for node_index in 0..node_count {
-        match comptime!(blueprint.composition().steps[node_index]) {
+        match comptime!(blueprint.step_at(node_index)) {
             MicrokernelNode::Contract(ContractMicrokernel::UnitRegisters(microkernel)) => {
                 run_unit_registers::<EA, O::Served<E>>(
                     operands,

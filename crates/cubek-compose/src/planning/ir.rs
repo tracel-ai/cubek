@@ -42,18 +42,14 @@ use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 use cubek_std::scope::Scope;
 
 /// Resolved contraction microkernel selected during launch preparation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ContractMicrokernel {
     /// Unit-scope tiled-row contraction with each unit owning a register block.
     UnitRegisters(UnitRegistersMatmulMicrokernel),
     /// Unit-scope whole-row contraction with each unit walking the full reduction axis alone.
     UnitWholeK(UnitRegistersMatmulMicrokernel),
     /// Plane-scope whole-row contraction reducing across the plane via shuffles.
-    PlaneShuffle(PlaneShuffleMatmulMicrokernel),
+    PlaneShuffle(Box<PlaneShuffleMatmulMicrokernel>),
     /// Cube-scope whole-row contraction splitting the reduction axis across a cube's planes.
     CubeShuffle {
         /// Resolved cube-shuffle microkernel.
@@ -64,9 +60,9 @@ pub enum ContractMicrokernel {
         persistent: bool,
     },
     /// Cube-scope staged contraction microkernel resolved against its cube box and ring room.
-    CubeStaged(CubeStagedMatmulResolved),
+    CubeStaged(Box<CubeStagedMatmulResolved>),
     /// Hypercube-scope staged contraction merged across cubes via last arrival.
-    HypercubeStaged(HypercubeStagedMatmulResolved),
+    HypercubeStaged(Box<HypercubeStagedMatmulResolved>),
 }
 
 /// Resolved reduction microkernel selected during launch preparation.
@@ -292,10 +288,10 @@ pub enum AttentionBackwardMicrokernel {
 }
 
 /// Closed compile-time step expanding directly into a microkernel invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[allow(
     clippy::large_enum_variant,
-    reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
+    reason = "Attention and AttentionBackward are boxed at CompositionBlueprint dispatch boundaries"
 )]
 pub enum MicrokernelNode {
     /// Applies a pointwise map microkernel.

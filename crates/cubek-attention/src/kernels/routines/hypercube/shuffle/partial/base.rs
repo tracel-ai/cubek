@@ -11,8 +11,8 @@ use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::StoredTileOperand;
 use cubek_compose::{
-    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
-    RawOutputsLaunch, RawTensorLaunch, VoidDestination, hypercube_composition_kernel,
+    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
+    RawTensorLaunch, VoidDestination, hypercube_composition_kernel,
 };
 use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernel;
 use cubek_std::routine::Grid;
@@ -102,16 +102,15 @@ fn leave_over_tiles(
     value: TileTensorLaunch,
 ) {
     let [slot_out, slot_max, slot_sum] = launch.slots;
-    let composed = CompositionBlueprint::single(
+    let composed = CompositionBlueprint::for_attention(
         Scope::Hypercube,
-        launch.partitioning,
-        MicrokernelNode::Attention(AttentionMicrokernel::HypercubeShufflePartial {
+        AttentionMicrokernel::HypercubeShufflePartial {
             microkernel: launch.microkernel,
             cube_count: launch.shape.plane().splits(),
             value_dim_count: launch.shape.plane().val_dim(),
             visibility: launch.visibility,
             packed: false,
-        }),
+        },
     );
     let [sum, eq, ek, _ev, eo] = launch.operand_elements;
     let operands = KernelOperandsLaunch::attention(
@@ -162,16 +161,15 @@ fn leave_over_tiles(
 /// `launch` over a packed cache, which the planes decode as they read it.
 fn leave_over_packed(launch: HypercubeShuffleLaunch, cache: PackedCacheBinding) {
     let [slot_out, slot_max, slot_sum] = launch.slots;
-    let composed = CompositionBlueprint::single(
+    let composed = CompositionBlueprint::for_attention(
         Scope::Hypercube,
-        launch.partitioning,
-        MicrokernelNode::Attention(AttentionMicrokernel::HypercubeShufflePartial {
+        AttentionMicrokernel::HypercubeShufflePartial {
             microkernel: launch.microkernel,
             cube_count: launch.shape.plane().splits(),
             value_dim_count: launch.shape.plane().val_dim(),
             visibility: launch.visibility,
             packed: true,
-        }),
+        },
     );
     let [sum, e] = launch.kernel_elements;
     let operands = KernelOperandsLaunch::attention(

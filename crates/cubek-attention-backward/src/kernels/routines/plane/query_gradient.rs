@@ -13,7 +13,7 @@ use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
 use cubecl::tile::stage::Pipelining;
 use cubek_compose::{
-    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
+    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     plane_composition_kernel,
 };
 use cubek_microkernel::attention::{B, G, KV, Q, S};
@@ -133,17 +133,14 @@ impl PlaneFragmentQueryGradientRoutine {
         let binding = tensors.bind(walk)?;
         let operands = binding.operands;
 
-        let composed = CompositionBlueprint::single(
+        let composed = CompositionBlueprint::for_attention_backward(
             Scope::Plane,
-            walk.partitioning.clone().all_dynamic(),
-            MicrokernelNode::AttentionBackward(
-                AttentionBackwardMicrokernel::PlaneFragmentQueryGradient {
-                    microkernel: walk.microkernel,
-                    pipelining: walk.shared_memory.pipelining,
-                    plane_count: walk.shared_memory.planes,
-                    visibility: problem.visibility,
-                },
-            ),
+            AttentionBackwardMicrokernel::PlaneFragmentQueryGradient {
+                microkernel: walk.microkernel,
+                pipelining: walk.shared_memory.pipelining,
+                plane_count: walk.shared_memory.planes,
+                visibility: problem.visibility,
+            },
         );
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(

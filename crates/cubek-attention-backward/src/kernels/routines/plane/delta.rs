@@ -9,7 +9,7 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubek_compose::{
-    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode,
+    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     plane_composition_kernel,
 };
 use cubek_microkernel::attention::{B, G, KV, Q};
@@ -104,10 +104,9 @@ impl PlaneDeltaRoutine {
         let binding = tensors.bind(walk)?;
         let operands = binding.operands;
 
-        let composed = CompositionBlueprint::single(
+        let composed = CompositionBlueprint::for_attention_backward(
             Scope::Plane,
-            walk.partitioning.clone().all_dynamic(),
-            MicrokernelNode::AttentionBackward(AttentionBackwardMicrokernel::PlaneDelta),
+            AttentionBackwardMicrokernel::PlaneDelta,
         );
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands =

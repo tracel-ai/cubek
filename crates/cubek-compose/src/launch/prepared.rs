@@ -111,9 +111,9 @@ impl PreparedLaunch {
             self.workspace_bytes,
             workspace,
             operands.output_width_count,
-            self.blueprint.composition().steps.is_empty(),
+            self.blueprint.step_count() == 0,
         )?;
-        match self.blueprint.composition().scope {
+        match self.blueprint.scope() {
             scope @ (Scope::Unit | Scope::Plane | Scope::Cube) => {
                 SinkLauncher::launch_direct::<O>(
                     scope,
@@ -167,9 +167,9 @@ impl PreparedLaunch {
             self.workspace_bytes,
             workspace,
             operands.output_width_count,
-            self.blueprint.composition().steps.is_empty(),
+            self.blueprint.step_count() == 0,
         )?;
-        if self.blueprint.composition().scope != Scope::Hypercube {
+        if self.blueprint.scope() != Scope::Hypercube {
             return Err(Decline::Broken {
                 condition: UNSUPPORTED_EXECUTE_SCOPE,
                 cause: None,
