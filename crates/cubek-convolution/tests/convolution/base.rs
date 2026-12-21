@@ -31,6 +31,9 @@ pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
 /// What a gap of a stored tensor holds: no convolution here reaches it.
 const POISON: f32 = 99.;
 
+/// The terms one matrix instruction sums: the `k` of the tile `Forced::instruction_tile` names.
+const INSTRUCTION_DEPTH: usize = if cfg!(target_os = "macos") { 8 } else { 16 };
+
 /// One pass of a convolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pass {
@@ -73,9 +76,8 @@ pub(crate) enum Values {
     SixtyFourths,
     /// `-1`, `0` and `1` on periods of 7, 5, 11 and 13 (input, weight, output gradient, bias),
     /// prime to every channel and tap count here, so no position or channel repeats another's
-    /// values; every partial sum stays under 2048, so even an `f16` accumulator sums them
-    /// exactly, and the routine must match the host to the ulp a matrix instruction may round a sum by
-    /// (see [`Conv::tolerance`]).
+    /// values; every partial sum stays under 2048, so every accumulator sums them exactly. The
+    /// routine matches the host to within [`Conv::tolerance`].
     Ramp,
 }
 
@@ -394,8 +396,8 @@ impl<const N: usize> Conv<N> {
         )
     }
 
-    /// The terms one element of `pass` sums.
-    fn reduction_length(&self, pass: Pass) -> usize {
+    /// The most terms one element of `pass` sums: masked taps are counted.
+    fn term_count(&self, pass: Pass) -> usize {
         let taps: usize = self.kernel.iter().product();
         let positions: usize = self.out_spatial().iter().product();
         match pass {
@@ -405,12 +407,14 @@ impl<const N: usize> Conv<N> {
         }
     }
 
-    /// Where every term is exact, a matrix multiply-accumulate may still round a sum whose partial
-    /// sums cancel, by about one `f32` ulp of its largest partial sum: at most `K` for `K` unit terms,
-    /// so `K` epsilons. Else the output element's rounding.
+    /// A matrix instruction may round a sum whose partial sums cancel, once per instruction.
+    /// Otherwise the output element's rounding.
     pub(crate) fn tolerance(&self, pass: Pass) -> f32 {
+        let terms = self.term_count(pass);
         match (self.values, self.element) {
-            (Values::Ramp, _) => f32::EPSILON * self.reduction_length(pass) as f32,
+            (Values::Ramp, _) => {
+                f32::EPSILON * terms as f32 * terms.div_ceil(INSTRUCTION_DEPTH) as f32
+            }
             (_, F16) => 2e-3,
             (_, BF16) => 1.6e-2,
             _ => 2e-4,
