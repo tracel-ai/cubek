@@ -2621,6 +2621,46 @@ mod base {
         }
     }
 
+    /// The tensor map's launches and the hypercube's decline the widened pair; the unit copies
+    /// do not.
+    #[test]
+    fn the_widened_pair_is_declined_by_launches_that_do_not_widen() {
+        use cubecl::tile::BlockScaledOperands;
+        use cubek_microkernel::matmul::MatmulMicrokernel;
+
+        let hw = devices::offering_block_scaled(devices::h100());
+        let form = BlockScaledOperands {
+            lhs: FloatKind::E4M3,
+            rhs: FloatKind::E2M1x2,
+            scales: FloatKind::UE8M0,
+            block_value_count: 32,
+        };
+        let inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&form)
+            .expect("both inputs are packed codes");
+        let problem =
+            MatmulRoutineProblem::packed(128, 256, 512, ElemType::Float(FloatKind::F16), inputs);
+        let prepared: Vec<_> = block_scaled_prepared(&hw, &problem)
+            .into_iter()
+            .filter_map(|(_, prepared)| prepared.ok())
+            .collect();
+        assert!(!prepared.is_empty());
+        for (blueprint, _) in prepared {
+            let plane = blueprint.microkernel.plane();
+            let refused = |by_tma, widening_served| {
+                CubeStagedMatmulRoutine::check_block_scaled_step(
+                    &hw,
+                    &inputs,
+                    plane,
+                    by_tma,
+                    widening_served,
+                )
+            };
+            assert_eq!(refused(true, false), Err(MATMUL_WIDENED_RHS_UNSERVED));
+            assert_eq!(refused(false, false), Err(MATMUL_WIDENED_RHS_UNSERVED));
+            assert_ne!(refused(false, true), Err(MATMUL_WIDENED_RHS_UNSERVED));
+        }
+    }
+
     /// MXFP4 and MXFP8 read fewer scales per step than one 32-bit word holds, so inputs whose
     /// scales live in tile order must decline off TMA (where direct `BlockScales::Fields` binding
     /// vectorizes by a full word) and prepare only through TMA's rational scale-word descriptor.
