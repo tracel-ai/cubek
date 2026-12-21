@@ -3479,8 +3479,8 @@ mod base {
     }
 
     /// MXFP4 and MXFP8 products at a `k` of 2880, 90 bytes of scales a row: the cube staged
-    /// routine prepares some setting and the TMA-stored routine, whose box the TMA engine stores,
-    /// prepares none. At a whole-word `k` the cube staged, region and hypercube routines each
+    /// routine prepares some setting and the region, TMA-stored and hypercube routines prepare
+    /// none. At a whole-word `k` the cube staged, region and hypercube routines each
     /// prepare some setting.
     #[test]
     fn a_k_whose_row_of_scales_is_not_whole_words_is_stepped_a_block_at_a_time() {
@@ -3550,8 +3550,9 @@ mod base {
                 "{form:?}: no setting prepared at k = 2880"
             );
             assert_eq!(
-                part.2, 0,
-                "{form:?}: the TMA-stored routine prepared at k = 2880"
+                (part.1, part.2, part.3),
+                (0, 0, 0),
+                "{form:?}: region, TMA-stored and hypercube prepared at k = 2880"
             );
         }
     }

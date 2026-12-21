@@ -284,7 +284,8 @@ impl CubeStagedMatmulRoutine {
     /// The step is a box of the TMA engine's row wide, except where `by_units` (a cube whose units
     /// fill its stages and whose fragments store its box) holds every input in rows with its
     /// scales read one apiece: the units move no such row, and the step is then one instruction's.
-    /// Routines that store or hand off the box by other engines keep the row.
+    /// Routines that store or hand off the box by other engines keep the row, and decline a `k`
+    /// whose scales a plane would read apiece, which only the units' fill has been shown to move.
     ///
     /// # Errors
     ///
@@ -311,6 +312,14 @@ impl CubeStagedMatmulRoutine {
             block_scaled_step_in(hw, inputs, tma_row).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
         let instruction = plane.instruction();
         let [(_, m), (_, n), (_, k)] = instruction.shape();
+        if !by_units
+            && instruction
+                .form()
+                .is_some_and(|form| instruction.scale_word_is_a_step(form))
+            && !plane.reads_scale_words()
+        {
+            return Err(MATMUL_BLOCK_SCALED_STEP_UNWHOLE);
+        }
         if !by_tma
             && instruction
                 .form()
