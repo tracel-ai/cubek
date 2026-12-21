@@ -454,18 +454,26 @@ pub fn scale_words(
     Ok(arg.words(block_scale_field(tensor)).build()?.arg())
 }
 
+/// The bytes in a `u32` word of block scales.
+const WORD_BYTES: usize = 4;
+
 /// The block scales as `u32` words, `rows` of `words` each. Rows step at the buffer's row pitch
-/// whenever more than one is read, a stack of one row a page included, since an allocator may pad
-/// that pitch past `words`.
+/// whenever more than one is read or the stack steps by row, since an allocator may pad that pitch
+/// past `words`.
 ///
 /// # Assumptions
 ///
 /// - The scales are not stored in tiles.
+/// - The innermost stride of the scales is 1 wherever a row step is read.
 ///
 /// # Guarantees
 ///
-/// - Declines with a Broken a pitch that is zero or not whole words, and a rank-1 buffer of
-///   several rows, instead of truncating it.
+/// - Returns a Broken when the pitch is zero or not a whole number of words, or when a rank-1
+///   buffer is read as several rows, instead of truncating it.
+///
+/// # Panics
+///
+/// When the scales are stored in tiles, are rank 0, or have an innermost stride other than 1.
 pub fn block_scale_words(
     tensor: &StoredTensor,
     rows: usize,
@@ -478,8 +486,8 @@ pub fn block_scale_words(
         scales
             .row_step()
             .map(|pitch| pitch.saturating_mul(scales.elem().size()))
-            .filter(|&pitch_bytes| pitch_bytes != 0 && pitch_bytes.is_multiple_of(4))
-            .map(|pitch_bytes| pitch_bytes / 4)
+            .filter(|&pitch_bytes| pitch_bytes != 0 && pitch_bytes.is_multiple_of(WORD_BYTES))
+            .map(|pitch_bytes| pitch_bytes / WORD_BYTES)
     };
     let Some(row_stride_words) = row_stride_words else {
         return Breakable::broken(SCALE_WORDS_PITCH_ALIGNED);

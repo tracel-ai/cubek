@@ -820,7 +820,6 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds() {
                 max_rows,
                 padding: SourcePadding::InRange,
                 scale_pitch_bytes: None,
-                scale_pitch_bytes: None,
             })
         })
         .collect::<Vec<_>>();
@@ -1061,7 +1060,8 @@ fn cube_staged_reads_packed_rows_through_the_table() {
 
 /// NVFP4 rows read through the table at gpt-oss's prompt width, their 192 bytes of block scales a
 /// row stored in 256 as an allocator that rounds row pitches lays them, agree with the decoded
-/// product: a device with a block-scaled instruction launches some block-scaled setting.
+/// product: a device with a block-scaled instruction launches some block-scaled setting, and what
+/// launches matches the host reference.
 #[test]
 fn cube_staged_reads_nvfp4_rows_through_the_table_over_scales_padded_to_256_bytes() {
     const K_OF_A_PROMPT: usize = 3072;
@@ -1070,6 +1070,10 @@ fn cube_staged_reads_nvfp4_rows_through_the_table_over_scales_padded_to_256_byte
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
     if settings.is_empty() {
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "the device holds no block-scaled matrix instruction".to_string(),
+        ))
+        .enforce();
         return;
     }
     let product = GatheredRowsProduct {
