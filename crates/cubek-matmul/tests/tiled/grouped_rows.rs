@@ -1052,12 +1052,20 @@ fn cube_staged_reads_packed_rows(stack: impl Fn(PackedFormat) -> GatheredStack) 
 /// device with a block-scaled instruction launches some block-scaled setting, as the grouped path
 /// is filled by the units, never by TMA.
 fn cube_staged_block_scaled_reads_packed_rows_at_k(k: usize, pitched: bool) {
+    cube_staged_block_scaled_reads_rows_at_k(
+        k,
+        pitched,
+        &[PackedFormat::Mxfp4, PackedFormat::Mxfp8],
+    );
+}
+
+fn cube_staged_block_scaled_reads_rows_at_k(k: usize, pitched: bool, formats: &[PackedFormat]) {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
     if settings.is_empty() {
         return;
     }
-    for format in [PackedFormat::Mxfp4, PackedFormat::Mxfp8] {
+    for &format in formats {
         let product = GatheredRowsProduct {
             pitched,
             stack: GatheredStack::PackedPool(format),
@@ -1088,7 +1096,6 @@ fn cube_staged_reads_packed_rows_through_the_table_at_a_k_of_part_of_a_word_of_s
 /// The scales as an allocator that rounds row pitches lays them: 92 and 90 bytes a row, stepped by
 /// 128.
 #[test]
-#[ignore = "NaN: the grouped bind steps scale rows at the dense pitch (stored/bind.rs block_scale_words), not their stride"]
 fn cube_staged_reads_packed_rows_through_the_table_over_pitched_scales_at_a_k_of_whole_words_of_scales()
  {
     cube_staged_block_scaled_reads_packed_rows_at_k(2944, true);
@@ -1098,6 +1105,12 @@ fn cube_staged_reads_packed_rows_through_the_table_over_pitched_scales_at_a_k_of
 fn cube_staged_reads_packed_rows_through_the_table_over_pitched_scales_at_a_k_of_part_of_a_word_of_scales()
  {
     cube_staged_block_scaled_reads_packed_rows_at_k(2880, true);
+}
+
+/// NVFP4 rows at gpt-oss's prompt width: 192 scale bytes a row, stepped by 256.
+#[test]
+fn cube_staged_reads_nvfp4_rows_through_the_table_over_pitched_scales() {
+    cube_staged_block_scaled_reads_rows_at_k(3072, true, &[PackedFormat::Nvfp4]);
 }
 
 #[test]

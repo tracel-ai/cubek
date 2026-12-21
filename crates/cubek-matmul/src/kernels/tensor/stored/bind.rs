@@ -454,28 +454,47 @@ pub fn scale_words(
     Ok(arg.words(block_scale_field(tensor)).build()?.arg())
 }
 
-/// The block scales as `u32` words, validating that multi-row buffers have a 4-byte-aligned
-/// row pitch (preventing silent truncation on unaligned pitches or rank-1 `u8` scale tensors).
+/// The block scales as `u32` words, `rows` of `words` each. Rows step at the buffer's row pitch
+/// whenever more than one is read, a stack of one row a page included, since an allocator may pad
+/// that pitch past `words`.
+///
+/// # Assumptions
+///
+/// - The scales are not stored in tiles.
+///
+/// # Guarantees
+///
+/// - Declines with a Broken a pitch that is zero or not whole words, and a rank-1 buffer of
+///   several rows, instead of truncating it.
 pub fn block_scale_words(
     tensor: &StoredTensor,
     rows: usize,
     words: usize,
 ) -> Result<TensorBinding, Decline> {
     let scales = block_scale_tensor(tensor);
-    let binding = scales.binding();
-    let row_stride_words = if rows <= 1 {
-        words
+    let row_stride_words = if rows <= 1 && !steps_by_row(tensor) {
+        Some(words)
     } else {
-        if binding.shape.rank() < 2 {
-            return Breakable::broken(SCALE_WORDS_PITCH_ALIGNED);
-        }
-        let pitch_bytes = binding.strides[0].saturating_mul(scales.elem().size());
-        if pitch_bytes == 0 || !pitch_bytes.is_multiple_of(4) {
-            return Breakable::broken(SCALE_WORDS_PITCH_ALIGNED);
-        }
-        pitch_bytes / 4
+        scales
+            .row_step()
+            .map(|pitch| pitch.saturating_mul(scales.elem().size()))
+            .filter(|&pitch_bytes| pitch_bytes != 0 && pitch_bytes.is_multiple_of(4))
+            .map(|pitch_bytes| pitch_bytes / 4)
+    };
+    let Some(row_stride_words) = row_stride_words else {
+        return Breakable::broken(SCALE_WORDS_PITCH_ALIGNED);
     };
     Ok(scales.bound_as(Metadata::new([rows, words], [row_stride_words, 1])))
+}
+
+/// Whether `tensor`'s stack steps its binding from row to row, as a batch or slabs of rows do.
+fn steps_by_row(tensor: &StoredTensor) -> bool {
+    let packed = packed_ref(tensor);
+    match packed.stack {
+        Some(PackedStack::Batch { .. }) => true,
+        Some(PackedStack::Slabs { along, .. }) => along != packed.lined,
+        None => false,
+    }
 }
 
 pub fn block_scale_field(tensor: &StoredTensor) -> Field {
@@ -500,7 +519,7 @@ mod tests {
     use super::*;
     use cubecl::ir::UIntKind;
     use cubek_std::layout::tile_order::nvfp4_scheme;
-    use cubek_std::matmul_dimensions::N;
+    use cubek_std::matmul_dimensions::{EXPERT, N};
     use cubek_test_utils::client;
 
     #[test]
@@ -538,6 +557,46 @@ mod tests {
             block_scale_words(&rank1, 4, 1),
             Err(Decline::Broken { .. })
         ));
+    }
+
+    /// Four rows of 8 scale bytes, pitched to 16 bytes as a rounding allocator lays them.
+    fn pitched_scales() -> StoredTensor {
+        let client = client();
+        StoredTensor::new(
+            PlainTensor::zeros(&client, &[4, 8], [8, 1], WORD),
+            PlainTensor::zeros(&client, &[4, 8], [16, 1], ElemType::UInt(UIntKind::U8)),
+            Some(PlainTensor::zeros(&client, &[1, 1], [1, 1], WORD)),
+            nvfp4_scheme(),
+            K,
+            None,
+            [(K, 128), (N, 4)],
+        )
+    }
+
+    #[test]
+    fn block_scale_words_steps_a_batch_of_one_row_pages_at_the_buffer_pitch() {
+        let batched = pitched_scales()
+            .batched(4, EXPERT)
+            .expect("four rows batch by one");
+        let binding =
+            block_scale_words(&batched, view::stored_rows(&batched), 2).expect("an aligned pitch");
+        assert_eq!(binding.strides[0], 4);
+    }
+
+    #[test]
+    fn block_scale_words_reads_one_unstacked_row_whatever_the_buffer_strides() {
+        let client = client();
+        let one_row = StoredTensor::new(
+            PlainTensor::zeros(&client, &[1, 8], [8, 1], WORD),
+            PlainTensor::zeros(&client, &[4, 1], [1, 1], ElemType::UInt(UIntKind::U8)),
+            Some(PlainTensor::zeros(&client, &[1, 1], [1, 1], WORD)),
+            nvfp4_scheme(),
+            K,
+            None,
+            [(K, 64), (N, 1)],
+        );
+        let binding = block_scale_words(&one_row, 1, 1).expect("one row needs no pitch");
+        assert_eq!(binding.strides[0], 1);
     }
 
     #[test]
