@@ -542,6 +542,10 @@ fn block_level(scheme: &QuantScheme) -> QuantScheme {
         .with_store(scheme.store)
 }
 
+/// The least and the most bytes an allocator that rounds row pitches steps a row by.
+const MIN_ROW_PITCH: usize = 16;
+const MAX_ROW_PITCH: usize = 512;
+
 /// `scales`, `f32` block scales of `[rows, blocks]`, stored in the type `scheme` states.
 fn stored_scales(
     client: &Client,
@@ -571,7 +575,10 @@ fn stored_scales(
             elem,
         );
     }
-    let pitch = blocks.next_power_of_two().clamp(16, 512).max(blocks);
+    let pitch = blocks
+        .next_power_of_two()
+        .clamp(MIN_ROW_PITCH, MAX_ROW_PITCH)
+        .max(blocks);
     let laid: Vec<u8> = (0..rows * pitch)
         .map(|i| match i % pitch < blocks {
             true => bytes[(i / pitch) * blocks + i % pitch],
