@@ -344,59 +344,7 @@ impl CubeStagedMatmulRoutine {
             FloatKind::E5M2 => Some(QuantValue::E5M2),
             _ => None,
         };
-        Self::packed_inputs(form, code(form.lhs)?, code(form.rhs)?)
-    }
-
-    /// [`block_scaled_inputs`](Self::block_scaled_inputs) of an instruction that holds its `B` as
-    /// `e4m3` bytes, the `B` packed `e2m1` words instead, widened as they load. `None` for an
-    /// instruction whose `B` is no `e4m3`.
-    pub fn block_scaled_inputs_widening_rhs(
-        form: &BlockScaledOperands,
-    ) -> Option<MatmulOperands<Option<Packing>>> {
-        let stored = QuantValue::E2M1;
-        form.widens(MatrixIdent::B, Some(stored))
-            .then_some(())
-            .and_then(|()| Self::packed_inputs(form, QuantValue::E4M3, stored))
-    }
-
-    fn packed_inputs(
-        form: &BlockScaledOperands,
-        lhs: QuantValue,
-        rhs: QuantValue,
-    ) -> Option<MatmulOperands<Option<Packing>>> {
-        let scales = match form.scales {
-            FloatKind::E4M3 => ScaleDtype::UE4M3,
-            FloatKind::UE8M0 => ScaleDtype::UE8M0,
-            _ => return None,
-        };
-        let block = u8::try_from(form.block_value_count).ok()?;
-        let scheme = |value: QuantValue, dims: &[u8], store: QuantStore| {
-            let scheme = QuantScheme::new(value, store);
-            let blocks = BlockScale::per_block(dims, scales);
-            match scales {
-                ScaleDtype::UE4M3 => {
-                    scheme.with_levels([blocks, BlockScale::per_tensor(ScaleDtype::F32)])
-                }
-                _ => scheme.with_levels([blocks]),
-            }
-        };
-        let packing = |input: MatmulOperand, scheme: QuantScheme| {
-            Some(Packing {
-                operand: Operand::of_scheme(&scheme, K, input.dimensions())?,
-                scheme,
-            })
-        };
-        Some(MatmulOperands {
-            lhs: packing(
-                MatmulOperand::Lhs,
-                scheme(lhs, &[block], QuantStore::PackedU32(0)),
-            ),
-            rhs: packing(
-                MatmulOperand::Rhs,
-                scheme(rhs, &[block, 1], QuantStore::PackedU32(1)),
-            ),
-            out: None,
-        })
+        packed_inputs(form, code(form.lhs)?, code(form.rhs)?)
     }
 }
 
@@ -461,4 +409,56 @@ fn fits(
         .expect("a block-scaled product is read as stored");
     let registers = plane_mk.registers_per_unit(&item, grid.planes().width);
     registers + ADDRESSING_REGISTERS <= UNIT_REGISTERS
+}
+
+/// [`CubeStagedMatmulRoutine::block_scaled_inputs`] of an instruction that holds its `B` as
+/// `e4m3` bytes, the `B` packed `e2m1` words instead, widened as they load. `None` for an
+/// instruction whose `B` is no `e4m3`.
+pub(crate) fn block_scaled_inputs_widening_rhs(
+    form: &BlockScaledOperands,
+) -> Option<MatmulOperands<Option<Packing>>> {
+    let stored = QuantValue::E2M1;
+    form.widens(MatrixIdent::B, Some(stored))
+        .then_some(())
+        .and_then(|()| packed_inputs(form, QuantValue::E4M3, stored))
+}
+
+fn packed_inputs(
+    form: &BlockScaledOperands,
+    lhs: QuantValue,
+    rhs: QuantValue,
+) -> Option<MatmulOperands<Option<Packing>>> {
+    let scales = match form.scales {
+        FloatKind::E4M3 => ScaleDtype::UE4M3,
+        FloatKind::UE8M0 => ScaleDtype::UE8M0,
+        _ => return None,
+    };
+    let block = u8::try_from(form.block_value_count).ok()?;
+    let scheme = |value: QuantValue, dims: &[u8], store: QuantStore| {
+        let scheme = QuantScheme::new(value, store);
+        let blocks = BlockScale::per_block(dims, scales);
+        match scales {
+            ScaleDtype::UE4M3 => {
+                scheme.with_levels([blocks, BlockScale::per_tensor(ScaleDtype::F32)])
+            }
+            _ => scheme.with_levels([blocks]),
+        }
+    };
+    let packing = |input: MatmulOperand, scheme: QuantScheme| {
+        Some(Packing {
+            operand: Operand::of_scheme(&scheme, K, input.dimensions())?,
+            scheme,
+        })
+    };
+    Some(MatmulOperands {
+        lhs: packing(
+            MatmulOperand::Lhs,
+            scheme(lhs, &[block], QuantStore::PackedU32(0)),
+        ),
+        rhs: packing(
+            MatmulOperand::Rhs,
+            scheme(rhs, &[block, 1], QuantStore::PackedU32(1)),
+        ),
+        out: None,
+    })
 }
