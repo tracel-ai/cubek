@@ -32,6 +32,9 @@ pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
 /// What a gap of a stored tensor holds: no convolution here reaches it.
 const POISON: f32 = 99.;
 
+/// The terms one matrix instruction sums: the `k` of the tile `Forced::instruction_tile` names.
+const INSTRUCTION_DEPTH: usize = if cfg!(target_os = "macos") { 8 } else { 16 };
+
 /// One pass of a convolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pass {
@@ -74,8 +77,8 @@ pub(crate) enum Values {
     SixtyFourths,
     /// `-1`, `0` and `1` on periods of 7, 5, 11 and 13 (input, weight, output gradient, bias),
     /// prime to every channel and tap count here, so no position or channel repeats another's
-    /// values; every partial sum stays under 2048, so even an `f16` accumulator sums them
-    /// exactly, and the routine must match the host exactly.
+    /// values; every partial sum stays under 2048, so every accumulator sums them exactly. The
+    /// routine matches the host to within [`Conv::tolerance`].
     Ramp,
     /// Every element is one, so an output is the count of products it sums.
     Ones,
@@ -401,15 +404,38 @@ impl<const N: usize> Conv<N> {
         )
     }
 
-    /// Exact where every accumulator sums the values exactly and the element holds the result; else
-    /// the output element's rounding.
-    pub(crate) fn tolerance(&self) -> f32 {
+    /// The most terms one element of `pass` sums: masked taps are counted.
+    fn term_count(&self, pass: Pass) -> usize {
+        let taps: usize = self.kernel.iter().product();
+        let positions: usize = self.out_spatial().iter().product();
+        match pass {
+            Pass::Forward => self.channels / self.groups * taps,
+            Pass::BackwardData => self.out_channels / self.groups * taps,
+            Pass::BackwardWeight => self.batches * positions,
+        }
+    }
+
+    /// A matrix instruction may round a sum whose partial sums cancel, once per instruction.
+    /// Otherwise exact where the element holds the result, else the output element's rounding.
+    pub(crate) fn tolerance(&self, pass: Pass) -> f32 {
+        let terms = self.term_count(pass);
         match (self.values, self.element) {
-            (Values::Ramp | Values::Ones, _) => 0.,
+            (Values::Ones, _) => 0.,
+            (Values::Ramp, _) => {
+                f32::EPSILON * terms as f32 * terms.div_ceil(INSTRUCTION_DEPTH) as f32
+            }
             (_, F16) => 2e-3,
             (_, BF16) => 1.6e-2,
             _ => 2e-4,
         }
+    }
+
+    /// The largest error the comparison lets pass at `tolerance`, which it scales by the expected
+    /// value where that exceeds one.
+    fn allowance(&self, pass: Pass, tolerance: f32) -> f32 {
+        let peak = (self.reference(pass).iter_indexed_f32())
+            .fold(1f32, |peak, (_, value)| peak.max(value.abs()));
+        tolerance * peak
     }
 
     /// `values`, logically row-major in `shape`, uploaded as `storage` lays them, its gaps poisoned.
@@ -701,8 +727,17 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
         vec![case.conv.reference(case.pass)]
     }
 
+    /// # Panics
+    ///
+    /// Where a Ramp case's tolerance, scaled by its largest expected value as the comparison
+    /// does, reaches half a term: a wrong index or mask could then pass.
     fn tolerance(&self, case: &ConvCase<N>) -> f32 {
-        case.conv.tolerance()
+        let tolerance = case.conv.tolerance(case.pass);
+        assert!(
+            case.conv.values != Values::Ramp || case.conv.allowance(case.pass, tolerance) < 0.5,
+            "{case:?} allows an error of half a term"
+        );
+        tolerance
     }
 }
 
