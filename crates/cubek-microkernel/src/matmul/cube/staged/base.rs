@@ -1347,10 +1347,9 @@ impl CubeStagedMatmulPlan {
 
     /// As [`MatmulMicrokernel::statement`] for [`CubeStagedMatmulMicrokernel`].
     fn statement(&self) -> MatmulStatement {
-        let instruction = self.plane.instruction();
-        let block_scales = match instruction.form() {
-            Some(form) if instruction.scale_word_is_a_step(form) => BlockScales::Words,
-            Some(_) | None => BlockScales::Fields,
+        let block_scales = match self.plane.reads_scale_words() {
+            true => BlockScales::Words,
+            false => BlockScales::Fields,
         };
         let plane = self.plane.statement();
         MatmulStatement {

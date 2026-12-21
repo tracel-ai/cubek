@@ -2,7 +2,7 @@ use super::base::{
     self, CubeStagedMatmulRoutineBlueprint, CubeStagedMatmulRoutineWalk, CubeStagedPlacement,
     CubeStagedTmaBinding,
 };
-use super::block_scaled::{self, StagedShape};
+use super::block_scaled::{self, ScaleReads, StagedShape};
 use crate::kernels::{
     CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors,
@@ -132,6 +132,7 @@ impl CubeStagedTmaStoredMatmulRoutine {
         let mut listed = block_scaled::block_scaled_settings(
             hw,
             &shapes,
+            ScaleReads::Words,
             CubeStagedFill::BY_TMA,
             CubeStagedStore::Tma,
             filled_by(CubeStagedFill::BY_TMA),
@@ -154,6 +155,7 @@ impl CubeStagedTmaStoredMatmulRoutine {
         listed.extend(block_scaled::block_scaled_settings(
             hw,
             &[deep],
+            ScaleReads::Words,
             beside_two_planes,
             CubeStagedStore::Tma,
             filled_by(beside_two_planes),

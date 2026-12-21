@@ -8,8 +8,8 @@ use cubek_matmul::kernels::{
 use cubek_test_utils::ScopeChecker;
 
 use crate::matmul::Declines;
-use crate::tiled::ByRoutine;
 use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+use crate::tiled::{ByRoutine, distinct};
 
 /// NVFP4 activations against a `bf16` weight: a gated-delta projection 48 columns wide at a
 /// prompt's rows, and the same 44 wide. A box 32 columns wide reaches past the weight's columns,
@@ -88,6 +88,61 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
         HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hypercube.hw()),
         products,
     ));
+}
+
+/// MXFP4 and MXFP8 activations against a weight in the same format at a `k` whose row of block
+/// scales is whole 32-bit words (92 bytes) or not (90 bytes, a `k` of 2880): the block-scaled
+/// instruction must run on a device that has one, never fall back to a refusal.
+#[test]
+fn a_packed_activation_against_a_packed_weight_answers_at_a_k_of_whole_words_of_scales() {
+    block_scaled_launches_at_k(2944);
+}
+
+#[test]
+fn a_packed_activation_against_a_packed_weight_answers_at_a_k_of_part_of_a_word_of_scales() {
+    block_scaled_launches_at_k(2880);
+}
+
+fn block_scaled_launches_at_k(k: usize) {
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
+    if settings.is_empty() {
+        return;
+    }
+    for format in [PackedFormat::Mxfp4, PackedFormat::Mxfp8] {
+        let both = PackedProduct::of(
+            Stored::Packed { format, seed: 1 },
+            Stored::Packed { format, seed: 2 },
+        )
+        .k(k);
+        let products = [both.clone().m(64).n(128), both.m(33).n(96)];
+        // The routines that fill or store by other engines answer or decline: none may answer
+        // wrong at a `k` the units step a block at a time.
+        let filler = ByRoutine::new(CubeStagedFillerMatmulRoutine, Declines::AsItStates);
+        filler.check(filler.at(
+            CubeStagedFillerMatmulRoutine::packed_settings(filler.hw()),
+            &products,
+        ));
+        let stored = ByRoutine::new(CubeStagedTmaStoredMatmulRoutine, Declines::AsItStates);
+        stored.check(stored.at(
+            CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(stored.hw()),
+            &products,
+        ));
+        let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+        hypercube.check(hypercube.at(
+            HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hypercube.hw()),
+            &products,
+        ));
+        for product in products {
+            let (launched, refused) = staged.attempt_all(staged.at(settings.clone(), &[product]));
+            assert!(
+                launched > 0,
+                "{format:?} at k = {k}: no block-scaled setting launched of {}: {:?}",
+                refused.len(),
+                distinct(&refused)
+            );
+        }
+    }
 }
 
 /// Packed activations against a packed weight of another width, as a decode step mixing formats

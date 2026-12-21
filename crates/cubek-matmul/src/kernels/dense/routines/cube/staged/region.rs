@@ -1,7 +1,7 @@
 use super::base::{
     self, CubeStagedBoxTaker, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement,
 };
-use super::block_scaled::{self, StagedShape};
+use super::block_scaled::{self, ScaleReads, StagedShape};
 use super::tma_stored::CubeStagedTmaStoredMatmulRoutine;
 use super::units::CubeStagedMatmulRoutine;
 use crate::kernels::{
@@ -155,6 +155,7 @@ impl CubeStagedRegionMatmulRoutine {
             for setting in block_scaled::block_scaled_settings(
                 hw,
                 &decode_shapes,
+                ScaleReads::Words,
                 CubeStagedFill::BY_TMA,
                 CubeStagedStore::Tma,
                 on_grid,
@@ -179,6 +180,7 @@ impl CubeStagedRegionMatmulRoutine {
         block_scaled::block_scaled_settings(
             hw,
             &shapes,
+            ScaleReads::Words,
             CubeStagedFill::on(hw),
             CubeStagedStore::Tma,
             on_grid,

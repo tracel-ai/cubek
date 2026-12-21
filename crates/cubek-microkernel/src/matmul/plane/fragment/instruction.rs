@@ -236,6 +236,13 @@ impl PlaneFragmentInstruction {
         word_values > 0 && k.is_multiple_of(form.block_value_count) && word_values.is_multiple_of(k)
     }
 
+    /// Whether a contraction `k` deep reads `form`'s scales a word at a time: a word of them feeds
+    /// whole steps ([`scale_word_is_a_step`](Self::scale_word_is_a_step)) and `k` is whole words
+    /// of them, so a row of scales is whole 32-bit words and the last read stays inside it.
+    pub fn reads_scale_words_over(self, form: BlockScaledOperands, k: usize) -> bool {
+        self.scale_word_is_a_step(form) && k.is_multiple_of(Self::scale_word_values(form))
+    }
+
     /// The plain manual-mma instruction of `shape`.
     pub fn mma(shape: MmaConfig) -> Self {
         Self::Mma {
