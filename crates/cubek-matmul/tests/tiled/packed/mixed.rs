@@ -2,7 +2,7 @@
 //! the weight stays packed and each fragment load spreads its codes one a byte, into the mixed
 //! `e4m3` by `e2m1` instruction.
 
-use cubek_matmul::kernels::CubeStagedMatmulRoutine;
+use cubek_matmul::kernels::{CubeStagedMatmulRoutine, MATMUL_SCALE_WORDS_IN_TILES};
 use cubek_std::{Hardware, block_scaled_mma};
 use cubek_test_utils::{TestOutcome, ValidationResult};
 
@@ -101,10 +101,11 @@ fn an_e5m2_activation_against_an_mxfp4_weight_answers_on_the_8_bit_instruction()
     read_by_a_block_scaled_setting(product.m(33).n(100).k(2880));
 }
 
-/// The weight laid in tile order, as a checkpoint may store it, is read by a block-scaled setting
-/// of the staged cube and misread by none.
+/// The weight laid in tile order, as a checkpoint may store it, keeps its scales in tiles that only
+/// the TMA engine lands, and a spread weight is read only from stages the units fill: every
+/// block-scaled setting declines it for that cause, and none misreads it.
 #[test]
-fn an_mxfp4_weight_in_tile_order_under_mxfp8_rows_answers_on_the_8_bit_instruction() {
+fn an_mxfp4_weight_in_tile_order_under_mxfp8_rows_is_declined_for_its_scale_tiles() {
     use cubek_std::layout::tile_order::TileWords;
 
     if skip_unless_spread_instruction() {
@@ -120,5 +121,17 @@ fn an_mxfp4_weight_in_tile_order_under_mxfp8_rows_answers_on_the_8_bit_instructi
         format: PackedFormat::Mxfp8,
         seed: 1,
     };
-    read_by_a_block_scaled_setting(PackedProduct::of(activation, weight).m(64).n(128).k(512));
+    let product = PackedProduct::of(activation, weight).m(64).n(128).k(512);
+    let answers = answered(
+        CubeStagedMatmulRoutine,
+        CubeStagedMatmulRoutine::block_scaled_settings,
+        &[product],
+    );
+    assert!(answers.wrong.is_empty(), "misread: {:?}", answers.wrong);
+    assert_eq!(answers.matched, 0);
+    assert!(answers.refused > 0);
+    assert_eq!(
+        answers.reasons.into_iter().collect::<Vec<_>>(),
+        vec![MATMUL_SCALE_WORDS_IN_TILES.to_string()]
+    );
 }

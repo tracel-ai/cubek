@@ -2588,7 +2588,6 @@ mod base {
     fn mxfp4_weights_under_mxfp8_rows_prepare_on_the_8_bit_instruction() {
         use cubecl::quant::scheme::QuantValue;
         use cubecl::tile::BlockScaledOperands;
-        use cubek_microkernel::matmul::MatmulMicrokernel;
 
         let hw = devices::offering_block_scaled(devices::h100());
         let form = BlockScaledOperands {
