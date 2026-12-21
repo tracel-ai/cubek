@@ -91,16 +91,7 @@ where
 /// `[k, n]`: a reader that took a stored strip for a logical one would read the other role's
 /// columns. A candidate may refuse the paired weight, never misread it.
 #[test]
-fn the_plain_product_reads_a_single_weight_as_its_logical_columns() {
-    plain_product_reads_logical_columns(&[ColumnRoles::Single]);
-}
-
-#[test]
 fn the_plain_product_reads_a_paired_weight_as_its_logical_columns() {
-    plain_product_reads_logical_columns(&[ColumnRoles::Pairs]);
-}
-
-fn plain_product_reads_logical_columns(laid: &[ColumnRoles]) {
     if skip_unless_matrix_instruction() {
         return;
     }
@@ -125,7 +116,7 @@ fn plain_product_reads_logical_columns(laid: &[ColumnRoles]) {
     };
     let mut wrong = Vec::new();
     let mut unread = Vec::new();
-    for &roles in laid {
+    for roles in [ColumnRoles::Single, ColumnRoles::Pairs] {
         let block_scaled = products(roles, &BLOCK_SCALED_ROWS);
         let few_rows = products(roles, &FEW_ROWS);
         let lists = [

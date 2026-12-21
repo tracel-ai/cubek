@@ -2620,12 +2620,11 @@ mod base {
         }
     }
 
-    /// The tensor map's launches and the hypercube's decline the spread pair; the unit copies
-    /// do not.
-    #[test]
-    fn the_spread_pair_is_declined_by_launches_that_do_not_spread() {
+    /// What the block-scaled step check answers the spread pair, MXFP8 rows against packed
+    /// MXFP4 weights, for each plane that prepares, under a fill by the TMA engine (`by_tma`) and
+    /// a fill and store by the units (`by_units`).
+    fn spread_pair_checked(by_tma: bool, by_units: bool) -> Vec<Result<(), Decline>> {
         use cubecl::tile::BlockScaledOperands;
-        use cubek_microkernel::matmul::MatmulMicrokernel;
 
         let hw = devices::offering_block_scaled(devices::h100());
         let form = BlockScaledOperands {
@@ -2638,25 +2637,45 @@ mod base {
             .expect("both inputs are packed codes");
         let problem =
             MatmulRoutineProblem::packed(128, 256, 512, ElemType::Float(FloatKind::F16), inputs);
-        let prepared: Vec<_> = block_scaled_prepared(&hw, &problem)
+        let checked: Vec<_> = block_scaled_prepared(&hw, &problem)
             .into_iter()
             .filter_map(|(_, prepared)| prepared.ok())
-            .collect();
-        assert!(!prepared.is_empty());
-        for (blueprint, _) in prepared {
-            let plane = blueprint.microkernel.plane();
-            let refused = |by_tma, spreading_served| {
+            .map(|(blueprint, _)| {
                 CubeStagedMatmulRoutine::check_block_scaled_step(
                     &hw,
                     &inputs,
-                    plane,
+                    blueprint.microkernel.plane(),
                     by_tma,
-                    spreading_served,
+                    by_units,
                 )
-            };
-            assert_eq!(refused(true, false), Err(MATMUL_SPREAD_RHS_UNSERVED));
-            assert_eq!(refused(false, false), Err(MATMUL_SPREAD_RHS_UNSERVED));
-            assert_ne!(refused(false, true), Err(MATMUL_SPREAD_RHS_UNSERVED));
+            })
+            .collect();
+        assert!(!checked.is_empty(), "no plane prepares the spread pair");
+        checked
+    }
+
+    /// Stages the TMA engine fills decline the spread pair.
+    #[test]
+    fn the_spread_pair_is_declined_under_a_tma_fill() {
+        for checked in spread_pair_checked(true, false) {
+            assert_eq!(checked, Err(MATMUL_SPREAD_RHS_UNSERVED));
+        }
+    }
+
+    /// A box the TMA engine stores, as the region and the hypercube store it, declines the spread
+    /// pair though the units fill its stages.
+    #[test]
+    fn the_spread_pair_is_declined_under_a_tma_store() {
+        for checked in spread_pair_checked(false, false) {
+            assert_eq!(checked, Err(MATMUL_SPREAD_RHS_UNSERVED));
+        }
+    }
+
+    /// Stages the units fill, into fragments that store the box, serve the spread pair.
+    #[test]
+    fn the_spread_pair_is_served_by_units() {
+        for checked in spread_pair_checked(false, true) {
+            assert_eq!(checked, Ok(()));
         }
     }
 

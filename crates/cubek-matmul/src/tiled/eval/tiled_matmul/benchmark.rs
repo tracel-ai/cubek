@@ -70,7 +70,7 @@ fn validate_spec(spec: &TiledMatmulSpec) -> Result<(), String> {
         | TiledMatmulFormat::Mxfp4Both
         | TiledMatmulFormat::Mxfp8WeightOnly
         | TiledMatmulFormat::Mxfp8Both
-        | TiledMatmulFormat::Mxfp8RowsMxfp4Weights => MX_BLOCK,
+        | TiledMatmulFormat::Mxfp4WeightsMxfp8Rows => MX_BLOCK,
     };
     if !spec.k.is_multiple_of(required_k) {
         return Err(format!(
@@ -297,7 +297,7 @@ impl Benchmark for TiledMatmulBench {
                 mx_matrix(&self.client, s.m, s.k, M, QuantValue::E4M3),
                 mx_matrix(&self.client, s.n, s.k, N, QuantValue::E4M3),
             ),
-            TiledMatmulFormat::Mxfp8RowsMxfp4Weights => (
+            TiledMatmulFormat::Mxfp4WeightsMxfp8Rows => (
                 mx_matrix(&self.client, s.m, s.k, M, QuantValue::E4M3),
                 mx_matrix(&self.client, s.n, s.k, N, QuantValue::E2M1),
             ),

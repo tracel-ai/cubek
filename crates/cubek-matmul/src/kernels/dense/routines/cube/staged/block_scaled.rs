@@ -71,12 +71,13 @@ pub const MATMUL_BLOCK_SCALED_STEP_UNWHOLE: Decline = Decline::Unserved {
           region, a word of scales and a load of each input, and this plane's step is not",
 };
 
-/// What a launch reading packed `e2m1` weights under an 8-bit instruction declines where its
-/// fragments load by the tensor map or the hypercube's last arrival: only the cube staged routine's
-/// unit copies spread them one code a byte as a fragment loads.
+/// What a launch reading packed `e2m1` weights under an 8-bit instruction declines unless its
+/// units fill the stages and its fragments store the box (`by_units`): the weights spread one
+/// code a byte in the plane's own reads of a stage, which no run has yet checked behind a stage
+/// or a box the TMA engine moves, or behind the hypercube's hand-off.
 pub const MATMUL_SPREAD_RHS_UNSERVED: Decline = Decline::Unserved {
-    why: "packed e2m1 weights spread one code a byte as a fragment loads are served by the \
-          unit-copy cube staged routine alone",
+    why: "packed e2m1 weights spread one code a byte are read only from stages the units fill, \
+          into fragments that store the box",
 };
 
 /// The shape of a setting a block-scaled list races, counted in steps of the product

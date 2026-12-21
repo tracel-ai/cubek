@@ -9,18 +9,54 @@ use cubek_test_utils::{TestOutcome, ValidationResult};
 use crate::tiled::packed::roles::answered;
 use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
 
-/// On a device with the 8-bit block-scaled instruction, every block-scaled setting of the staged
-/// cube answers the host's product, and at least one admits it: a device that offers the
-/// instruction and prepares none has lost the route, which must not pass as a skip. A device
-/// without the instruction skips.
-#[test]
-fn an_mxfp8_activation_against_an_mxfp4_weight_answers_on_the_8_bit_instruction() {
+/// Skips unless the device offers the 8-bit block-scaled instruction that spreads packed `e2m1`
+/// weights, reporting the skip.
+fn skip_unless_spread_instruction() -> bool {
     let hw = Hardware::from_client(&cubecl::test_device().client());
-    if !block_scaled_mma(&hw).any(|instruction| instruction.spreads_rhs()) {
+    let offered = block_scaled_mma(&hw).any(|instruction| instruction.spreads_rhs());
+    if !offered {
         TestOutcome::Validated(ValidationResult::Skipped(
             "needs the 8-bit block-scaled instruction; the device offers none".to_string(),
         ))
         .enforce();
+    }
+    !offered
+}
+
+/// The staged cube's block-scaled settings on `product`: none misreads it, and one reads it.
+fn read_by_a_block_scaled_setting(product: PackedProduct) {
+    let answers = answered(
+        CubeStagedMatmulRoutine,
+        CubeStagedMatmulRoutine::block_scaled_settings,
+        std::slice::from_ref(&product),
+    );
+    assert!(
+        answers.wrong.is_empty(),
+        "{product:?}: {} misread, the first:\n{}",
+        answers.wrong.len(),
+        answers
+            .wrong
+            .iter()
+            .take(6)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        answers.matched > 0,
+        "{product:?}: the device offers the instruction and no setting read the product: {} \
+         refused, {:?}",
+        answers.refused,
+        answers.reasons
+    );
+}
+
+/// On a device with the 8-bit block-scaled instruction, each product is read by a block-scaled
+/// setting of the staged cube and misread by none: a device that offers the instruction and
+/// prepares none for a product has lost the route, which must not pass as a skip.
+#[test]
+fn an_mxfp8_activation_against_an_mxfp4_weight_answers_on_the_8_bit_instruction() {
+    if skip_unless_spread_instruction() {
         return;
     }
     let packed = |format, seed| Stored::Packed { format, seed };
@@ -40,39 +76,38 @@ fn an_mxfp8_activation_against_an_mxfp4_weight_answers_on_the_8_bit_instruction(
         both.clone().m(2048).n(96),
         both.m(128).n(72).k(1024),
     ];
-    let answers = answered(
-        CubeStagedMatmulRoutine,
-        CubeStagedMatmulRoutine::block_scaled_settings,
-        &products,
-    );
-    assert!(
-        answers.wrong.is_empty(),
-        "{} misread, the first:\n{}",
-        answers.wrong.len(),
-        answers
-            .wrong
-            .iter()
-            .take(6)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    assert!(
-        answers.matched > 0,
-        "the device offers the instruction and no setting read the product: {} refused, {:?}",
-        answers.refused,
-        answers.reasons
-    );
+    for product in products {
+        read_by_a_block_scaled_setting(product);
+    }
 }
 
-/// The weight laid in tile order, as a checkpoint may store it: every setting that admits it
-/// answers the host's product, and none misreads it. A setting may refuse it.
+/// `e5m2` rows against the packed MXFP4 weight take the mixed `e5m2` by `e2m1` instruction.
 #[test]
-fn an_mxfp4_weight_in_tile_order_under_mxfp8_rows_is_read_or_refused() {
+fn an_e5m2_activation_against_an_mxfp4_weight_answers_on_the_8_bit_instruction() {
+    if skip_unless_spread_instruction() {
+        return;
+    }
+    let product = PackedProduct::of(
+        Stored::Packed {
+            format: PackedFormat::Mxfp8E5M2,
+            seed: 1,
+        },
+        Stored::Packed {
+            format: PackedFormat::Mxfp4,
+            seed: 2,
+        },
+    );
+    read_by_a_block_scaled_setting(product.clone().m(64).n(128).k(512));
+    read_by_a_block_scaled_setting(product.m(33).n(100).k(2880));
+}
+
+/// The weight laid in tile order, as a checkpoint may store it, is read by a block-scaled setting
+/// of the staged cube and misread by none.
+#[test]
+fn an_mxfp4_weight_in_tile_order_under_mxfp8_rows_answers_on_the_8_bit_instruction() {
     use cubek_std::layout::tile_order::TileWords;
 
-    let hw = Hardware::from_client(&cubecl::test_device().client());
-    if !block_scaled_mma(&hw).any(|instruction| instruction.spreads_rhs()) {
+    if skip_unless_spread_instruction() {
         return;
     }
     let weight = Stored::PackedInExplicitTiles {
@@ -85,26 +120,5 @@ fn an_mxfp4_weight_in_tile_order_under_mxfp8_rows_is_read_or_refused() {
         format: PackedFormat::Mxfp8,
         seed: 1,
     };
-    let product = PackedProduct::of(activation, weight).m(64).n(128).k(512);
-    let answers = answered(
-        CubeStagedMatmulRoutine,
-        CubeStagedMatmulRoutine::block_scaled_settings,
-        &[product],
-    );
-    assert!(
-        answers.wrong.is_empty(),
-        "{} misread, the first:\n{}",
-        answers.wrong.len(),
-        answers
-            .wrong
-            .iter()
-            .take(6)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    println!(
-        "tile order: {} matched, {} refused: {:?}",
-        answers.matched, answers.refused, answers.reasons
-    );
+    read_by_a_block_scaled_setting(PackedProduct::of(activation, weight).m(64).n(128).k(512));
 }

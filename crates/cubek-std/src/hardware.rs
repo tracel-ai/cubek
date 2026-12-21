@@ -552,8 +552,12 @@ impl BlockScaledMma {
             true => self.form.lhs,
             false => self.form.rhs,
         };
-        // A spread operand is stored two codes to each register byte.
-        let spread = 1 + usize::from(!lhs && self.spreads_rhs());
+        let spread = match lhs {
+            true => 1,
+            false => self
+                .form
+                .spread_factor(MatrixIdent::B, Some(QuantValue::E2M1)),
+        };
         let register_codes =
             Self::REGISTER_BYTES * BlockScaledOperands::values_per_element(kind) * spread;
         let block_scales = scheme
@@ -948,7 +952,7 @@ mod tests {
                     lhs: fp4,
                     rhs: fp4,
                     scales: FloatKind::E4M3,
-                    block_value_count: 16,
+                    block_value_count: 16
                 },
                 64
             ))
@@ -964,7 +968,7 @@ mod tests {
                     lhs: FloatKind::E4M3,
                     rhs: FloatKind::E4M3,
                     scales: FloatKind::UE8M0,
-                    block_value_count: 32,
+                    block_value_count: 32
                 },
                 32
             ))

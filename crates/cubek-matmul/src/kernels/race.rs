@@ -10,7 +10,7 @@ use cubek_microkernel::matmul::plane::{
 };
 use cubek_std::layout::stored::Operand;
 use cubek_std::matmul_dimensions::K;
-use cubek_std::{Hardware, block_scaled_for};
+use cubek_std::{BlockScaledMma, Hardware, block_scaled_for};
 
 /// Maximum streamed rows routed to [`MatmulRace::FewRows`] for float products: the most rows a
 /// plane holds ([`PlaneShuffleMatmulMicrokernel::MAX_ROWS`]).
@@ -64,6 +64,10 @@ pub enum MatmulRace {
     BlockScaled,
     /// Two packed inputs at few rows where both few-rows and block-scaled candidates compete.
     FewRowsBlockScaled,
+    /// Packed `e2m1` weights spread under an 8-bit block-scaled instruction (past few-rows),
+    /// beside the decoding candidates of [`ManyRows`](Self::ManyRows), which serve a key every
+    /// block-scaled setting declines.
+    BlockScaledOrDecoded,
 }
 
 impl MatmulRace {
@@ -94,12 +98,12 @@ impl MatmulRace {
         let few = key
             .streamed_rows()
             .is_some_and(|rows| (1..=QUANTIZED_FEW_ROWS).contains(&rows));
-        let block_scaled = Self::block_scaled_supported(hw, key);
-        Some(match (few, block_scaled) {
-            (true, true) => Self::FewRowsBlockScaled,
-            (false, true) => Self::BlockScaled,
-            (true, false) => Self::FewRows,
-            (false, false) => Self::ManyRows,
+        Some(match (few, Self::block_scaled_instruction(hw, key)) {
+            (true, Some(_)) => Self::FewRowsBlockScaled,
+            (false, Some(instruction)) if instruction.spreads_rhs() => Self::BlockScaledOrDecoded,
+            (false, Some(_)) => Self::BlockScaled,
+            (true, None) => Self::FewRows,
+            (false, None) => Self::ManyRows,
         })
     }
 
@@ -110,6 +114,7 @@ impl MatmulRace {
             Self::ManyRows => "many-rows",
             Self::BlockScaled => "block-scaled",
             Self::FewRowsBlockScaled => "few-rows-block-scaled",
+            Self::BlockScaledOrDecoded => "block-scaled-or-decoded",
         }
     }
 
@@ -140,6 +145,12 @@ impl MatmulRace {
     /// Whether hardware block-scaled tensor cores can contract both inputs of `key` directly as
     /// stored on `hw`.
     pub fn block_scaled_supported(hw: &Hardware, key: &MatmulKey) -> bool {
+        Self::block_scaled_instruction(hw, key).is_some()
+    }
+
+    /// The block-scaled instruction that contracts both inputs of `key` as stored on `hw`, the
+    /// largest first ([`block_scaled_supported`](Self::block_scaled_supported)).
+    fn block_scaled_instruction(hw: &Hardware, key: &MatmulKey) -> Option<BlockScaledMma> {
         let input = |operand: MatmulOperand, kind: OperandKind| match kind {
             OperandKind::Quantized(scheme)
                 if Operand::dimension_of(&scheme, operand.dimensions()) == Some(K) =>
@@ -154,18 +165,22 @@ impl MatmulRace {
             input(MatmulOperand::Lhs, key.lhs.kind),
             input(MatmulOperand::Rhs, key.rhs.kind),
         ) else {
-            return false;
+            return None;
         };
-        key.k_count > 0
+        let whole = key.k_count > 0
             && key.k_count.is_multiple_of(lhs_word)
-            && key.k_count.is_multiple_of(rhs_word)
-            && block_scaled_for(hw, (&lhs, lhs_block), (&rhs, rhs_block)).any(|instruction| {
-                let step = instruction.shape.k as usize;
-                step.is_multiple_of(lhs_block)
-                    && step.is_multiple_of(rhs_block)
-                    && lhs_word.is_multiple_of(step)
-                    && rhs_word.is_multiple_of(step)
+            && key.k_count.is_multiple_of(rhs_word);
+        whole
+            .then(|| {
+                block_scaled_for(hw, (&lhs, lhs_block), (&rhs, rhs_block)).find(|instruction| {
+                    let step = instruction.shape.k as usize;
+                    step.is_multiple_of(lhs_block)
+                        && step.is_multiple_of(rhs_block)
+                        && lhs_word.is_multiple_of(step)
+                        && rhs_word.is_multiple_of(step)
+                })
             })
+            .flatten()
     }
 }
 
@@ -309,5 +324,27 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    /// MXFP8 rows against MXFP4 weights past the few rows race the spread instruction beside the
+    /// decoding candidates, and at few rows the few-rows block-scaled race, which holds both.
+    #[test]
+    fn mxfp8_rows_against_mxfp4_weights_keep_their_decoding_candidates() {
+        use cubecl::quant::scheme::{BlockScale, QuantStore, ScaleDtype};
+
+        let hw = devices::offering_block_scaled(devices::h100());
+        let lhs = QuantScheme::new(QuantValue::E4M3, QuantStore::PackedU32(0))
+            .with_levels([BlockScale::per_block([32u8], ScaleDtype::UE8M0)]);
+        let rhs = QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(1))
+            .with_levels([BlockScale::per_block([32u8, 1u8], ScaleDtype::UE8M0)]);
+        let key = |m| sample_key(m, OperandKind::Quantized(lhs), OperandKind::Quantized(rhs));
+        assert_eq!(
+            MatmulRace::from_key(&hw, &key(64)),
+            Some(MatmulRace::BlockScaledOrDecoded)
+        );
+        assert_eq!(
+            MatmulRace::from_key(&hw, &key(4)),
+            Some(MatmulRace::FewRowsBlockScaled)
+        );
     }
 }

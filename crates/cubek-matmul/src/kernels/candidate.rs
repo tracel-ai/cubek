@@ -154,7 +154,12 @@ impl MatmulCandidate {
             MatmulRace::FewRows => Self::list_few_rows(hw),
             MatmulRace::ManyRows => Self::list_many_rows(hw),
             MatmulRace::BlockScaled => Self::list_block_scaled(hw),
-            MatmulRace::FewRowsBlockScaled => Self::list_few_rows_block_scaled(hw),
+            MatmulRace::FewRowsBlockScaled => {
+                Self::joined(Self::list_few_rows(hw), Self::list_block_scaled(hw))
+            }
+            MatmulRace::BlockScaledOrDecoded => {
+                Self::joined(Self::list_block_scaled(hw), Self::list_many_rows(hw))
+            }
         }
     }
 
@@ -407,14 +412,14 @@ impl MatmulCandidate {
         Self::merge_groups(hw, Vec::new(), packed)
     }
 
-    fn list_few_rows_block_scaled(hw: &Hardware) -> Vec<Self> {
-        let mut candidates = Self::list_few_rows(hw);
-        for candidate in Self::list_block_scaled(hw) {
-            if !candidates.iter().any(|c| c.settings == candidate.settings) {
-                candidates.push(candidate);
+    /// `first`, then each of `then` whose settings `first` does not hold.
+    fn joined(mut first: Vec<Self>, then: Vec<Self>) -> Vec<Self> {
+        for candidate in then {
+            if !first.iter().any(|c| c.settings == candidate.settings) {
+                first.push(candidate);
             }
         }
-        candidates
+        first
     }
 
     fn merge_groups(
