@@ -74,7 +74,7 @@ pub(crate) enum Values {
     /// `-1`, `0` and `1` on periods of 7, 5, 11 and 13 (input, weight, output gradient, bias),
     /// prime to every channel and tap count here, so no position or channel repeats another's
     /// values; every partial sum stays under 2048, so even an `f16` accumulator sums them
-    /// exactly, and the routine must match the host exactly.
+    /// exactly, and the routine must match the host to `f32`'s rounding of its terms.
     Ramp,
 }
 
@@ -383,10 +383,24 @@ impl<const N: usize> Conv<N> {
         )
     }
 
-    /// Exact where every accumulator sums the values exactly; else the output element's rounding.
-    pub(crate) fn tolerance(&self) -> f32 {
+    /// The terms one element of `pass` sums.
+    fn reduction_length(&self, pass: Pass) -> usize {
+        let taps: usize = self.kernel.iter().product();
+        let positions: usize = self.out_spatial().iter().product();
+        match pass {
+            Pass::Forward => self.channels / self.groups * taps,
+            Pass::BackwardData => self.out_channels / self.groups * taps,
+            Pass::BackwardWeight => self.batches * positions,
+        }
+    }
+
+    /// Where every accumulator sums the values exactly, the host matches to within `f32`'s
+    /// rounding of each term of the sum, one `f32` epsilon per term of the values' unit size: a
+    /// device whose multiply-accumulate rounds off the host's order, as AMD's does, stays inside.
+    /// Else the output element's rounding.
+    pub(crate) fn tolerance(&self, pass: Pass) -> f32 {
         match (self.values, self.element) {
-            (Values::Ramp, _) => 0.,
+            (Values::Ramp, _) => f32::EPSILON * self.reduction_length(pass) as f32,
             (_, F16) => 2e-3,
             (_, BF16) => 1.6e-2,
             _ => 2e-4,
@@ -677,7 +691,7 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
     }
 
     fn tolerance(&self, case: &ConvCase<N>) -> f32 {
-        case.conv.tolerance()
+        case.conv.tolerance(case.pass)
     }
 }
 
