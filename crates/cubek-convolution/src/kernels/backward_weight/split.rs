@@ -246,12 +246,9 @@ where
     dtypes.acc_register = dtype;
     let op = ConvolutionOperation::BackwardWeight;
     let spatial_last = column_order == PartialColumnOrder::SpatialLast;
-    let input = if spatial_last {
-        input.into_data()
-    } else {
-        Rt::correct_layout(client, input.into_data(), dtypes.rhs_global, op)?
-    };
-    let out_grad = Rt::correct_layout(client, out_grad.into_data(), dtypes.lhs_global, op)?;
+    Rt::check_layout(input.data(), dtypes.rhs_global, op)?;
+    Rt::check_layout(out_grad.data(), dtypes.lhs_global, op)?;
+    let (input, out_grad) = (input.into_data(), out_grad.into_data());
     let channels = input.shape[N + 1];
     let out_channels = out_grad.shape[N + 1];
     let rows = out_grad.shape[..N + 1].iter().product::<usize>();

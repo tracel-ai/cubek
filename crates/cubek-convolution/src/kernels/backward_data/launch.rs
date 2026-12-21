@@ -83,18 +83,8 @@ where
 
     let op = ConvolutionOperation::BackwardData;
 
-    let out_grad_tmp = out_grad.clone();
-    let weights_tmp = weights.clone();
-
-    let out_grad_data =
-        Rt::correct_layout(client, out_grad_tmp.into_data(), dtypes.lhs_global, op)?;
-    let weights_data = Rt::correct_layout(client, weights_tmp.into_data(), dtypes.rhs_global, op)?;
-
-    let mut out_grad = out_grad.clone();
-    let mut weights = weights.clone();
-
-    *out_grad.data_mut() = out_grad_data;
-    *weights.data_mut() = weights_data;
+    Rt::check_layout(out_grad.data(), dtypes.lhs_global, op)?;
+    Rt::check_layout(weights.data(), dtypes.rhs_global, op)?;
 
     let address_type = out_grad
         .required_address_type()
