@@ -1,7 +1,7 @@
 use cubecl::tile::launch::Decline;
 
-/// Why the tiled convolution declines a launch: operands, arguments or extents that do not state
-/// one convolution it computes, or a setting the device cannot serve.
+/// Why a convolution declines a launch: operands, arguments or extents that do not state one
+/// convolution it computes, a layout its loaders cannot read, or a setting the device cannot serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConvDecline {
     /// A bias that is not one value for each output channel, as a vector of that length.
@@ -74,6 +74,18 @@ pub enum ConvDecline {
     StageNotInTiles,
     /// A routine that sums in the output's own element, asked for a sum wider than the output.
     SumWiderThanOutput,
+    /// An operand whose channel axis is strided, under loaders that copy contiguous runs of it.
+    ChannelStrided,
+    /// An operand whose strides are not a whole number of 16 bytes apart, under a tensor map.
+    TensorMapStrideUnaligned,
+    /// An operand that starts at an address that is not a multiple of 16 bytes, under a tensor map.
+    TensorMapOffsetUnaligned,
+    /// A weight gradient's output gradient that is not contiguous with at most padded rows, which
+    /// its tensor map reads as one matrix.
+    TensorMapGradientGapped,
+    /// An input, weight or bias whose channel axis is strided, which the direct convolution
+    /// indexes as contiguous.
+    DirectChannelStrided,
 }
 
 impl ConvDecline {
@@ -150,6 +162,21 @@ impl ConvDecline {
             }
             Self::SumWiderThanOutput => {
                 "the plane window sums in the output's element, which is narrower than the sum the problem asks for"
+            }
+            Self::ChannelStrided => {
+                "the async copy loaders land the channel axis in contiguous runs, so it has a stride of 1"
+            }
+            Self::TensorMapStrideUnaligned => {
+                "a tensor map's strides are each a multiple of 16 bytes"
+            }
+            Self::TensorMapOffsetUnaligned => {
+                "a tensor map's operand starts at a multiple of 16 bytes"
+            }
+            Self::TensorMapGradientGapped => {
+                "the weight gradient's tensor map reads the output gradient as one matrix, whose rows are contiguous or padded alike"
+            }
+            Self::DirectChannelStrided => {
+                "the direct convolution indexes the channel axis of its input, weight and bias as contiguous"
             }
         }
     }
