@@ -1058,15 +1058,15 @@ fn cube_staged_reads_packed_rows_through_the_table() {
     cube_staged_reads_packed_rows(GatheredStack::PackedPool);
 }
 
-/// NVFP4 rows read through the table at gpt-oss's prompt width, their 192 bytes of block scales a
-/// row stored in 256 as an allocator that rounds row pitches lays them, agree with the decoded
+/// `format` rows of `k` values read through the table, their block scales a row stored in
+/// `padded_row_bytes` as an allocator that rounds row pitches lays them, agree with the decoded
 /// product: a device with a block-scaled instruction launches some block-scaled setting, and what
 /// launches matches the host reference.
-#[test]
-fn cube_staged_reads_nvfp4_rows_through_the_table_over_scales_padded_to_256_bytes() {
-    const K_OF_A_PROMPT: usize = 3072;
-    const PADDED_ROW_BYTES: usize = 256;
-
+fn cube_staged_reads_rows_through_the_table_over_padded_scales(
+    format: PackedFormat,
+    k: usize,
+    padded_row_bytes: usize,
+) {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
     if settings.is_empty() {
@@ -1077,11 +1077,11 @@ fn cube_staged_reads_nvfp4_rows_through_the_table_over_scales_padded_to_256_byte
         return;
     }
     let product = GatheredRowsProduct {
-        stack: GatheredStack::PackedPool(PackedFormat::Nvfp4),
-        k: K_OF_A_PROMPT,
+        stack: GatheredStack::PackedPool(format),
+        k,
         max_rows: 32,
         padding: SourcePadding::PastSources,
-        scale_pitch_bytes: Some(PADDED_ROW_BYTES),
+        scale_pitch_bytes: Some(padded_row_bytes),
     };
     let (launched, refused) = staged.attempt_all(staged.at(settings, &[product]));
     assert!(
@@ -1089,5 +1089,29 @@ fn cube_staged_reads_nvfp4_rows_through_the_table_over_scales_padded_to_256_byte
         "no block-scaled setting launched of {}: {:?}",
         refused.len(),
         refused.first()
+    );
+}
+
+/// NVFP4 at gpt-oss's prompt width: 192 bytes of block scales a row, stored in 256.
+#[test]
+fn cube_staged_reads_nvfp4_rows_through_the_table_over_scales_padded_to_256_bytes() {
+    const K_OF_A_PROMPT: usize = 3072;
+    const PADDED_ROW_BYTES: usize = 256;
+    cube_staged_reads_rows_through_the_table_over_padded_scales(
+        PackedFormat::Nvfp4,
+        K_OF_A_PROMPT,
+        PADDED_ROW_BYTES,
+    );
+}
+
+/// MXFP4 at a width whose 92 bytes of block scales a row are stored in 128.
+#[test]
+fn cube_staged_reads_mxfp4_rows_through_the_table_over_scales_padded_to_128_bytes() {
+    const K_OF_WHOLE_WORDS_OF_SCALES: usize = 2944;
+    const PADDED_ROW_BYTES: usize = 128;
+    cube_staged_reads_rows_through_the_table_over_padded_scales(
+        PackedFormat::Mxfp4,
+        K_OF_WHOLE_WORDS_OF_SCALES,
+        PADDED_ROW_BYTES,
     );
 }
