@@ -94,6 +94,7 @@ pub(crate) struct Conv<const N: usize> {
     /// the end is the larger output it is handed.
     padding: [(usize, usize); N],
     bias: bool,
+    bias_storage: Option<Storage>,
     storage: Storage,
     out_grad_storage: Storage,
     element: ElemType,
@@ -115,6 +116,7 @@ impl<const N: usize> Conv<N> {
             dilation: [1; N],
             padding: [(0, 0); N],
             bias: false,
+            bias_storage: None,
             storage: Storage::Dense,
             out_grad_storage: Storage::Dense,
             element,
@@ -175,6 +177,14 @@ impl<const N: usize> Conv<N> {
     /// The same convolution plus a bias, one value per output channel.
     pub(crate) fn with_bias(self) -> Self {
         Self { bias: true, ..self }
+    }
+
+    /// The bias stored as `storage`, whatever the other tensors are.
+    pub(crate) fn bias_stored(self, storage: Storage) -> Self {
+        Self {
+            bias_storage: Some(storage),
+            ..self
+        }
     }
 
     /// Every tensor of the convolution stored as `storage`.
@@ -465,10 +475,10 @@ impl<const N: usize> Conv<N> {
             weight: self.store(client, &self.weight_shape(), &self.weight(), self.storage),
             // A bias beside channels-first tensors is a strided view, its gaps poisoned.
             bias: self.bias.then(|| {
-                let storage = match self.storage {
+                let storage = self.bias_storage.unwrap_or(match self.storage {
                     Storage::Dense | Storage::Padded => Storage::Dense,
                     _ => Storage::Gapped,
-                };
+                });
                 self.store(client, &[self.out_channels], &self.bias_values(), storage)
             }),
             out_grad: self.store(

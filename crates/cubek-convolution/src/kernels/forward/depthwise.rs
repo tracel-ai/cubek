@@ -24,10 +24,8 @@ use cubecl::tile::layout::PhysicalAxisMap;
 use cubecl::tile::*;
 use cubecl::{
     prelude::*,
-    server::LaunchError,
     zspace::{Shape, Strides},
 };
-use cubek_std::InputBinding;
 
 use crate::{components::ConvSetupError, launch::ConvolutionArgs};
 
@@ -374,8 +372,7 @@ pub enum DepthwiseStrategy {
 ///
 /// [`ConvSetupError::NotDepthwise`] when the convolution is not one filter per channel — the
 /// tuner reads that as "this candidate does not apply here", which is exactly what it is — and
-/// [`ConvSetupError::InvalidConfig`] when a fixed tiling is degenerate. Returns
-/// [`ConvSetupError::Unknown`] when re-laying the filter cannot be launched.
+/// [`ConvSetupError::InvalidConfig`] when a fixed tiling is degenerate.
 pub fn launch_depthwise(
     client: &Client,
     tensors: DepthwiseTensors,
@@ -395,14 +392,7 @@ pub fn launch_depthwise(
     .validate()?;
     let DepthwiseTensors { input, weight, out } = tensors;
 
-    // The filter, re-laid so the channel is its innermost dim like every other operand's. It has
-    // to be: the leaf serves a cell in lines along the channel, and one filter value broadcast
-    // over a line would give every channel of it the first channel's filter. This is the one
-    // copy the routine makes, and it is the smallest tensor in the problem by three orders of
-    // magnitude — a 1632-channel 5x5 filter is 163 KB against 60 MB of map.
-    let weight = geometry
-        .channels_innermost(client, weight, dtype)
-        .map_err(|_| ConvSetupError::Unknown)?;
+    let weight = geometry.channels_innermost(weight);
 
     let width = line_width(
         client,
@@ -580,30 +570,16 @@ impl Geometry {
         )
     }
 
-    /// The filter as `[kh, kw, c]`, contiguous.
-    ///
-    /// Burn stores it `[c, kh, kw]`, which is the one layout this kernel cannot read: the channel
-    /// has to be the innermost dim for a line to cover a cell's worth of filter. Permuting the
-    /// binding's existing strides re-presents that logical tensor without assuming anything about
-    /// its storage; `into_contiguous` is what makes the new layout physical.
-    fn channels_innermost(
-        &self,
-        client: &Client,
-        weight: TensorBinding,
-        dtype: ElemType,
-    ) -> Result<TensorBinding, LaunchError> {
+    /// The filter as `[kh, kw, c]`, a view of its own storage: Burn stores it `[c, kh, kw]`, so its
+    /// channel is strided and `line_width` serves it one channel at a time.
+    fn channels_innermost(&self, weight: TensorBinding) -> TensorBinding {
         let mut permuted = weight;
         let channel_stride = permuted.strides[0];
         let row_stride = permuted.strides[1];
         let col_stride = permuted.strides[2];
         permuted.shape = Shape::from(vec![self.rh, self.rw, self.c]);
-        // `[C, kh, kw, 1] -> [kh, kw, C]`. The omitted axis is singleton, so it contributes no
-        // offset; every surviving axis must retain its actual stride for sliced/strided bindings.
         permuted.strides = Strides::new(&[row_stride, col_stride, channel_stride]);
-
-        Ok(InputBinding::new(permuted, dtype)
-            .into_contiguous(client)?
-            .into_data())
+        permuted
     }
 }
 

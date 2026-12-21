@@ -10,6 +10,7 @@ use cubek_matmul::{
     definition::{AvailableVectorSizes, MatmulElems},
     routine::BlueprintStrategy,
 };
+use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::{InputBinding, MatrixLayout};
 
 /// Forward-convolution dispatch helper.
@@ -85,15 +86,8 @@ where
 
     let op = ConvolutionOperation::Forward;
 
-    let input_data = Rt::correct_layout(client, input.clone().into_data(), dtypes.lhs_global, op)?;
-    let weight_data =
-        Rt::correct_layout(client, weight.clone().into_data(), dtypes.rhs_global, op)?;
-
-    let mut input = input.clone();
-    let mut weight = weight.clone();
-
-    *input.data_mut() = input_data;
-    *weight.data_mut() = weight_data;
+    Rt::check_layout(MatmulOperand::Lhs, input.data(), dtypes.lhs_global, op)?;
+    Rt::check_layout(MatmulOperand::Rhs, weight.data(), dtypes.rhs_global, op)?;
 
     let address_type = input
         .required_address_type()
@@ -158,9 +152,9 @@ pub fn launch_kernel<Rt: Routine>(
 where
     Rt::Args: ConcreteArgs<Rt::MatmulRoutine>,
 {
-    // Shape/strides are treated as k-major, with the last dim always being the contiguous one.
-    // So for the sake of selecting a vector size, the shape/strides are always row-major.
-    let mut vector_sizes = Rt::filter_vector_sizes(AvailableVectorSizes::from_type_sizes(
+    // The channel axis is the last dim of every operand, and the vectors run along it where its
+    // stride is 1, so the sizes are picked as for row-major strides.
+    let available = Rt::filter_vector_sizes(AvailableVectorSizes::from_type_sizes(
         client,
         input.data_elem_size(),
         weight.data_elem_size(),
@@ -176,17 +170,27 @@ where
         &weight.data().shape,
         MatrixLayout::RowMajor,
     )
-    .filter_out_with_tensor(&out.strides, &out.shape)
-    .pick_max()?;
+    .filter_out_with_tensor(&out.strides, &out.shape);
+    let mut vector_sizes = available.pick_max()?;
+    // The bias shares the output's vector, which it can only be read in along a unit stride.
+    vector_sizes.out = match bias
+        .as_ref()
+        .is_some_and(|bias| bias.data().strides[0] != 1)
+    {
+        true => 1,
+        false => vector_sizes.out,
+    };
 
     // The large vector size resulting from dequantizing ends up slower due to restrictions on
     // algorithms. Use this as a quick and dirty fix.
-    if input.scale().is_some() {
-        vector_sizes.lhs = 1;
-    }
-    if weight.scale().is_some() {
-        vector_sizes.rhs = 1;
-    }
+    vector_sizes.lhs = match input.scale() {
+        Some(_) => 1,
+        None => vector_sizes.lhs,
+    };
+    vector_sizes.rhs = match weight.scale() {
+        Some(_) => 1,
+        None => vector_sizes.rhs,
+    };
 
     launch_kernel_concrete::<Rt::Args, Rt::MatmulRoutine>(
         client,
