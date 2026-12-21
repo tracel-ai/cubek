@@ -7,9 +7,16 @@ use cubecl::{
 };
 use cubek_matmul::multi_level::args::BatchedCoords;
 
+/// Maps an output channel to its bias element.
+///
+/// # Assumptions
+///
+/// The vector size is 1 unless the stride is 1: the bias shares the output's vector, which the
+/// launch narrows to 1 for a strided bias.
 #[derive(CubeType)]
 pub struct BiasLayout {
     shape: u32,
+    stride: usize,
     #[cube(comptime)]
     vector_size: u32,
 }
@@ -21,7 +28,7 @@ impl Layout for BiasLayout {
 
     fn to_source_pos(&self, pos: Self::Coordinates) -> Self::SourceCoordinates {
         let (_, _, n) = pos;
-        (n / self.vector_size) as usize
+        (n as usize * self.stride) / self.vector_size as usize
     }
 
     fn is_in_bounds(&self, pos: Self::Coordinates) -> bool {
@@ -48,8 +55,8 @@ impl ViewLayoutLaunchArg for BiasLayout {
         _: Type,
         launcher: &mut KernelLauncher,
     ) {
-        let shape = buffer.len();
-        <u32 as LaunchArg>::register(shape as u32, launcher);
+        <u32 as LaunchArg>::register(buffer.shape()[0] as u32, launcher);
+        <usize as LaunchArg>::register(buffer.strides()[0], launcher);
     }
 
     fn expand(
@@ -59,6 +66,7 @@ impl ViewLayoutLaunchArg for BiasLayout {
     ) -> <Self as CubeType>::ExpandType {
         BiasLayoutExpand {
             shape: <u32 as LaunchArg>::expand(&(), builder),
+            stride: <usize as LaunchArg>::expand(&(), builder),
             vector_size: ty.vector_size() as u32,
         }
     }

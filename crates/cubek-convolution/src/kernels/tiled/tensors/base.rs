@@ -8,7 +8,6 @@ use crate::launch::{ConvolutionInputs, SpatialWindow};
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
-use cubecl::std::tensor::into_contiguous_pitched;
 use cubecl::tile::launch::Decline;
 use cubecl::tune::Work;
 use cubek_matmul::definition::MatmulElems;
@@ -170,9 +169,8 @@ impl ConvTensors {
         )
     }
 
-    /// The tensors of `operation`, `[input, rhs]`, `bias` and `out`, stated once as given so that
-    /// a convolution any check refuses has launched nothing, then again over a copy of each input
-    /// whose innermost axis is strided, which the kernels would read one element at a time.
+    /// The tensors of `operation`, `[input, rhs]`, `bias` and `out`, as given: a strided operand is
+    /// read through its strides, one element at a time along a strided innermost axis.
     fn checked(
         operation: ConvolutionOperation,
         client: &Client,
@@ -186,29 +184,12 @@ impl ConvTensors {
             InputBinding::Normal(tensor, elem) => Ok((tensor, elem)),
             InputBinding::Quantized { .. } => Err(Decline::from(ConvDecline::Quantized)),
         };
-        let (input, rhs, bias) = (normal(input)?, normal(rhs)?, bias.map(normal).transpose()?);
-        let stated = |input, rhs| {
-            let tensors = Self::stated(
-                operation,
-                client,
-                [input, rhs],
-                out.clone(),
-                window,
-                dtypes.clone(),
-            )?;
-            match bias.clone() {
-                Some((bias, elem)) => tensors.with_bias(bias, elem),
-                None => Ok(tensors),
-            }
-        };
-        let tensors = stated(input.0.clone(), rhs.0.clone())?;
-        let narrow = Self::reads_narrow(&input.0) || Self::reads_narrow(&rhs.0);
-        match tensors.is_empty() || !narrow {
-            true => Ok(tensors),
-            false => stated(
-                Self::innermost_contiguous(client, input),
-                Self::innermost_contiguous(client, rhs),
-            ),
+        let ((input, _), (rhs, _)) = (normal(input)?, normal(rhs)?);
+        let bias = bias.map(normal).transpose()?;
+        let tensors = Self::stated(operation, client, [input, rhs], out, window, dtypes)?;
+        match bias {
+            Some((bias, elem)) => tensors.with_bias(bias, elem),
+            None => Ok(tensors),
         }
     }
 
@@ -286,26 +267,6 @@ impl ConvTensors {
             return Err(ConvDecline::ContractionEmpty.into());
         }
         Ok(tensors)
-    }
-
-    /// Whether `operand`'s innermost axis is strided: the kernels read vectors along it only.
-    fn reads_narrow(operand: &TensorBinding) -> bool {
-        match (operand.shape.last(), operand.strides.last()) {
-            (Some(&extent), Some(&stride)) => extent > 1 && stride != 1,
-            _ => false,
-        }
-    }
-
-    /// `operand`, or a copy of it with its innermost axis contiguous where it [reads
-    /// narrow](Self::reads_narrow).
-    fn innermost_contiguous(
-        client: &Client,
-        (operand, elem): (TensorBinding, ElemType),
-    ) -> TensorBinding {
-        match Self::reads_narrow(&operand) {
-            true => into_contiguous_pitched(client, operand, elem).binding(),
-            false => operand,
-        }
     }
 
     /// These tensors with `bias` added to every output channel.

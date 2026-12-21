@@ -7,10 +7,10 @@ use cubek_std::{InputBinding, MatrixLayout, config::MatmulConfig};
 
 use crate::{
     ConvolutionArgs, ConvolutionInputs,
-    components::{ConvSetupError, ConvolutionOperation},
+    components::ConvSetupError,
     kernels::{backward_data, backward_weight, forward},
     launch::UnitStrategy,
-    routines::{Routine, unit::UnitConv},
+    routines::unit::UnitConv,
 };
 
 /// Launch F32 register-tiled implicit convolution without accelerated matrix instructions.
@@ -145,31 +145,16 @@ pub(crate) fn launch<const N: usize>(
             weight,
             bias,
             out,
-        } => {
-            // BiasLayout reads a contiguous vector. Preserve sliced biases by
-            // normalizing their storage before using the shared bias reader.
-            let bias = bias
-                .map(|bias| {
-                    UnitConv::correct_layout(
-                        client,
-                        bias.into_data(),
-                        f32::elem_type_native(),
-                        ConvolutionOperation::Forward,
-                    )
-                    .map(|bias| InputBinding::new(bias, f32::elem_type_native()))
-                })
-                .transpose()?;
-            forward::launch::launch_internal::<N, UnitConv>(
-                client,
-                input,
-                weight,
-                bias,
-                out,
-                args,
-                &blueprint_strategy,
-                dtypes,
-            )
-        }
+        } => forward::launch::launch_internal::<N, UnitConv>(
+            client,
+            input,
+            weight,
+            bias,
+            out,
+            args,
+            &blueprint_strategy,
+            dtypes,
+        ),
         ConvolutionInputs::BackwardData {
             out_grad,
             weights,

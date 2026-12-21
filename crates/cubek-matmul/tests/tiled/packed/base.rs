@@ -159,13 +159,16 @@ impl HostSlabs {
 
 impl PackedSlabs {
     pub(crate) fn new(client: &Client, spec: PackedSlabsSpec) -> Self {
-        Self::build(client, spec, false)
+        Self::pitched(client, spec, None)
     }
 
-    /// As [`new`](Self::new), `pitched`: each row of block scales stepped by the next power of two
-    /// of its bytes, as an allocator that rounds row pitches lays them, the bytes past a row
-    /// holding an invalid scale.
-    pub(crate) fn build(client: &Client, spec: PackedSlabsSpec, pitched: bool) -> Self {
+    /// [`new`](Self::new) with each row of block scales stored in `pitch_bytes` bytes, as an
+    /// allocator that rounds row pitches lays them.
+    pub(crate) fn pitched(
+        client: &Client,
+        spec: PackedSlabsSpec,
+        pitch_bytes: Option<usize>,
+    ) -> Self {
         let scheme = spec.format.scheme();
         let rows = spec.slabs * spec.rows;
         let exact = spec.exact_values(&scheme);
@@ -178,7 +181,7 @@ impl PackedSlabs {
             &scheme,
             quantized.quantization.expect("a quantized tensor").scale,
             (rows, spec.k / block_of(&scheme)),
-            pitched,
+            pitch_bytes,
         );
         let outer_scales = outer_scales(spec.format, rows)
             .map(|scales| upload(client, &[scales.len(), 1], &scales));
@@ -542,17 +545,13 @@ fn block_level(scheme: &QuantScheme) -> QuantScheme {
         .with_store(scheme.store)
 }
 
-/// The least and the most bytes an allocator that rounds row pitches steps a row by.
-const MIN_ROW_PITCH: usize = 16;
-const MAX_ROW_PITCH: usize = 512;
-
 /// `scales`, `f32` block scales of `[rows, blocks]`, stored in the type `scheme` states.
 fn stored_scales(
     client: &Client,
     scheme: &QuantScheme,
     scales: TensorHandle,
     (rows, blocks): (usize, usize),
-    pitched: bool,
+    pitch_bytes: Option<usize>,
 ) -> TensorHandle {
     let stored = block_scales(scheme).dtype;
     if stored == ScaleDtype::F32 {
@@ -567,28 +566,22 @@ fn stored_scales(
     let bytes: Vec<u8> = (0..rows * blocks)
         .map(|i| byte(host.get_f32(&[i / blocks, i % blocks])))
         .collect();
-    let elem = ElemType::from_scale_dtype(stored);
-    if !pitched {
+    let Some(pitch) = pitch_bytes else {
         return TensorHandle::new_contiguous(
             Shape::from(vec![rows, blocks]),
             client.create_from_slice(&bytes),
-            elem,
+            ElemType::from_scale_dtype(stored),
         );
+    };
+    assert!(pitch >= blocks, "a row pitch holds its row of scales");
+    let mut padded = vec![0u8; rows * pitch];
+    for (row, scales) in bytes.chunks(blocks).enumerate() {
+        padded[row * pitch..row * pitch + blocks].copy_from_slice(scales);
     }
-    let pitch = blocks
-        .next_power_of_two()
-        .clamp(MIN_ROW_PITCH, MAX_ROW_PITCH)
-        .max(blocks);
-    let laid: Vec<u8> = (0..rows * pitch)
-        .map(|i| match i % pitch < blocks {
-            true => bytes[(i / pitch) * blocks + i % pitch],
-            false => u8::MAX,
-        })
-        .collect();
     TensorHandle::new(
-        client.create_from_slice(&laid),
+        client.create_from_slice(&padded),
         Shape::from(vec![rows, blocks]),
-        Strides::new(&[pitch, 1]),
-        elem,
+        Strides::from(vec![pitch, 1]),
+        ElemType::from_scale_dtype(stored),
     )
 }

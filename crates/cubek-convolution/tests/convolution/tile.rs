@@ -774,10 +774,9 @@ fn an_empty_output_launches_nothing() {
     assert_eq!(after.get_f32(&[0, 0, 0, 0]), UNTOUCHED);
 }
 
-/// A channels-first input and weight are read as widely as dense ones, each copied channels
-/// innermost before any routine sees it.
+/// A channels-first input and weight are read one element at a time along their strided channels.
 #[test]
-fn a_channels_first_operand_is_read_as_wide_as_a_dense_one() {
+fn a_channels_first_operand_is_read_narrow() {
     let client = client();
     let conv = Conv::<2>::of(F32);
     let width = |storage: Storage| {
@@ -809,5 +808,5 @@ fn a_channels_first_operand_is_read_as_wide_as_a_dense_one() {
     };
     let dense = width(Storage::Dense);
     assert!(dense.0 > 1 && dense.1 > 1, "{dense:?}");
-    assert_eq!(width(Storage::ChannelsFirst), dense);
+    assert_eq!(width(Storage::ChannelsFirst), (1, 1));
 }
