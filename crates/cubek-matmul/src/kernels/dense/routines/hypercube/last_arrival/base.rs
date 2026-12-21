@@ -1,7 +1,7 @@
 use super::super::blueprint::hypercube_blueprint;
 use super::kernel::hypercube_last_arrival_matmul_kernel;
 use crate::kernels::dense::routines::cube::{
-    StagedShape, bind_tma_inputs_for, block_scaled_hypercube_settings, check_decoded_widths,
+    KUnit, StagedShape, bind_tma_inputs_for, block_scaled_hypercube_settings, check_decoded_widths,
     check_tma_fill,
 };
 use crate::kernels::{
@@ -315,42 +315,49 @@ impl HypercubeLastArrivalMatmulRoutine {
             planes: (1, 4),
             planes_along_k: 1,
             pipelining: Pipelining::QUAD,
+            k_unit: KUnit::Row,
         },
         StagedShape {
             steps: (1, 1, 1),
             planes: (1, 4),
             planes_along_k: 1,
             pipelining: Pipelining::QUAD,
+            k_unit: KUnit::Row,
         },
         StagedShape {
             steps: (1, 1, 1),
             planes: (1, 2),
             planes_along_k: 1,
             pipelining: Pipelining::QUAD,
+            k_unit: KUnit::Row,
         },
         StagedShape {
             steps: (1, 4, 1),
             planes: (1, 4),
             planes_along_k: 1,
             pipelining: Pipelining::TRIPLE,
+            k_unit: KUnit::Row,
         },
         StagedShape {
             steps: (2, 2, 1),
             planes: (1, 4),
             planes_along_k: 1,
             pipelining: Pipelining::QUAD,
+            k_unit: KUnit::Row,
         },
         StagedShape {
             steps: (2, 1, 1),
             planes: (1, 4),
             planes_along_k: 1,
             pipelining: Pipelining::QUAD,
+            k_unit: KUnit::Row,
         },
         StagedShape {
             steps: (2, 4, 1),
             planes: (1, 4),
             planes_along_k: 1,
             pipelining: Pipelining::TRIPLE,
+            k_unit: KUnit::Row,
         },
     ];
 
@@ -362,30 +369,35 @@ impl HypercubeLastArrivalMatmulRoutine {
             planes: (2, 4),
             planes_along_k: 1,
             pipelining: Pipelining::QUAD,
+            k_unit: KUnit::Row,
         },
         StagedShape {
             steps: (2, 4, 1),
             planes: (2, 4),
             planes_along_k: 1,
             pipelining: Pipelining::TRIPLE,
+            k_unit: KUnit::Row,
         },
         StagedShape {
             steps: (2, 1, 1),
             planes: (2, 4),
             planes_along_k: 1,
             pipelining: Pipelining::QUAD,
+            k_unit: KUnit::Row,
         },
         StagedShape {
             steps: (2, 4, 1),
             planes: (2, 2),
             planes_along_k: 1,
             pipelining: Pipelining::QUAD,
+            k_unit: KUnit::Row,
         },
         StagedShape {
             steps: (2, 2, 1),
             planes: (2, 2),
             planes_along_k: 1,
             pipelining: Pipelining::QUAD,
+            k_unit: KUnit::Row,
         },
     ];
 
@@ -537,8 +549,7 @@ impl HypercubeLastArrivalMatmulRoutine {
                 hw,
                 &item.packings(),
                 microkernel.cube().plane(),
-                by_tma,
-                false,
+                fill.engine,
             )?;
         }
         let target = Self::cubes(hw, settings)?;

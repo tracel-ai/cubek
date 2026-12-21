@@ -1,7 +1,7 @@
 use super::base::{
     self, CubeStagedBoxTaker, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement,
 };
-use super::block_scaled::{self, ScaleReads, StagedShape};
+use super::block_scaled::{self, KUnit, StagedShape};
 use super::tma_stored::CubeStagedTmaStoredMatmulRoutine;
 use super::units::CubeStagedMatmulRoutine;
 use crate::kernels::{
@@ -133,6 +133,7 @@ impl CubeStagedRegionMatmulRoutine {
             planes,
             planes_along_k: 1,
             pipelining,
+            k_unit: KUnit::Row,
         };
         if hw.bulk_tensor_copy() {
             let mut listed = CubeStagedTmaStoredMatmulRoutine::block_scaled_whole_box_settings(
@@ -155,7 +156,6 @@ impl CubeStagedRegionMatmulRoutine {
             for setting in block_scaled::block_scaled_settings(
                 hw,
                 &decode_shapes,
-                ScaleReads::Words,
                 CubeStagedFill::BY_TMA,
                 CubeStagedStore::Tma,
                 on_grid,
@@ -180,7 +180,6 @@ impl CubeStagedRegionMatmulRoutine {
         block_scaled::block_scaled_settings(
             hw,
             &shapes,
-            ScaleReads::Words,
             CubeStagedFill::on(hw),
             CubeStagedStore::Tma,
             on_grid,

@@ -994,20 +994,6 @@ impl Packing {
         .filter(Packing::scales_read_alone)
     }
 
-    /// This packing with each block scale read alone, as a window holding part of a word of
-    /// scales reads them ([`read_within`](Self::read_within)). Itself where its scales are not
-    /// whole bytes or it has none.
-    pub fn scales_apiece(&self) -> Packing {
-        let operand = match self.scales_read_alone() {
-            true => self.operand.scales_alone().unwrap_or(self.operand),
-            false => self.operand,
-        };
-        Packing {
-            operand,
-            scheme: self.scheme,
-        }
-    }
-
     /// This packing read `words` words to a load in tile order, spanning whole scale blocks along
     /// `K` on one row across `across` ([`Operand::by_load`]). `None` in rows or where `words`
     /// words do not cover whole scale blocks on one row.
