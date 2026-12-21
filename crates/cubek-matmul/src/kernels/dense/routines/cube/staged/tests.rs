@@ -2545,7 +2545,6 @@ mod base {
                     rhs: code,
                     scales: FloatKind::UE8M0,
                     block_value_count: 32,
-                    unpacks_rhs: false,
                 },
                 k,
             )
@@ -2597,9 +2596,8 @@ mod base {
             rhs: FloatKind::E4M3,
             scales: FloatKind::UE8M0,
             block_value_count: 32,
-            unpacks_rhs: true,
         };
-        let inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&form)
+        let inputs = CubeStagedMatmulRoutine::block_scaled_inputs_widening_rhs(&form)
             .expect("both inputs are packed codes");
         let weights = inputs.rhs.expect("the weight is packed");
         assert_eq!(weights.scheme.value, QuantValue::E2M1);
@@ -2636,7 +2634,6 @@ mod base {
                 rhs: kind,
                 scales: FloatKind::UE8M0,
                 block_value_count: 32,
-                unpacks_rhs: false,
             };
             let mut inputs =
                 CubeStagedMatmulRoutine::block_scaled_inputs(&form).expect("packed input");

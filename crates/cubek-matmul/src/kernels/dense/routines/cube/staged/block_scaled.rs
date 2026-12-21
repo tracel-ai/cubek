@@ -71,6 +71,14 @@ pub const MATMUL_BLOCK_SCALED_STEP_UNWHOLE: Decline = Decline::Unserved {
           region, a word of scales and a load of each input, and this plane's step is not",
 };
 
+/// What a launch reading packed `e2m1` weights under an 8-bit instruction declines where its
+/// fragments load by the tensor map or the hypercube's last arrival: only the cube staged routine's
+/// unit copies widen them as a fragment loads.
+pub const MATMUL_WIDENED_RHS_UNSERVED: Decline = Decline::Unserved {
+    why: "packed e2m1 weights widened to e4m3 as a fragment loads are served by the unit-copy \
+          cube staged routine alone",
+};
+
 /// The shape of a setting a block-scaled list races, counted in steps of the product
 /// ([`block_scaled_step`](CubeStagedMatmulRoutine::block_scaled_step)): a plane's steps of `M`, `N`
 /// and `K` (a stage's depth), the layout of its planes, the planes sharing each step of `K` and the
@@ -279,9 +287,19 @@ impl CubeStagedMatmulRoutine {
         inputs: &MatmulOperands<Option<Packing>>,
         plane: &PlaneFragmentMatmulMicrokernel,
         by_tma: bool,
+        widening_served: bool,
     ) -> Result<(), Decline> {
         let region = Self::block_scaled_step(hw, inputs).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
         let instruction = plane.instruction();
+        let widens = instruction.form().is_some_and(|form| {
+            form.widens(
+                MatrixIdent::B,
+                inputs.rhs.map(|packing| packing.scheme.value),
+            )
+        });
+        if widens && !widening_served {
+            return Err(MATMUL_WIDENED_RHS_UNSERVED);
+        }
         let [(_, m), (_, n), (_, k)] = instruction.shape();
         if !by_tma
             && instruction
@@ -320,6 +338,32 @@ impl CubeStagedMatmulRoutine {
     pub fn block_scaled_inputs(
         form: &BlockScaledOperands,
     ) -> Option<MatmulOperands<Option<Packing>>> {
+        let code = |kind: FloatKind| match kind {
+            FloatKind::E2M1x2 => Some(QuantValue::E2M1),
+            FloatKind::E4M3 => Some(QuantValue::E4M3),
+            FloatKind::E5M2 => Some(QuantValue::E5M2),
+            _ => None,
+        };
+        Self::packed_inputs(form, code(form.lhs)?, code(form.rhs)?)
+    }
+
+    /// [`block_scaled_inputs`](Self::block_scaled_inputs) of an instruction that holds its `B` as
+    /// `e4m3` bytes, the `B` packed `e2m1` words instead, widened as they load. `None` for an
+    /// instruction whose `B` is no `e4m3`.
+    pub fn block_scaled_inputs_widening_rhs(
+        form: &BlockScaledOperands,
+    ) -> Option<MatmulOperands<Option<Packing>>> {
+        let stored = QuantValue::E2M1;
+        form.widens(MatrixIdent::B, Some(stored))
+            .then_some(())
+            .and_then(|()| Self::packed_inputs(form, QuantValue::E4M3, stored))
+    }
+
+    fn packed_inputs(
+        form: &BlockScaledOperands,
+        lhs: QuantValue,
+        rhs: QuantValue,
+    ) -> Option<MatmulOperands<Option<Packing>>> {
         let scales = match form.scales {
             FloatKind::E4M3 => ScaleDtype::UE4M3,
             FloatKind::UE8M0 => ScaleDtype::UE8M0,
@@ -345,19 +389,11 @@ impl CubeStagedMatmulRoutine {
         Some(MatmulOperands {
             lhs: packing(
                 MatmulOperand::Lhs,
-                scheme(
-                    form.stored_code(MatrixIdent::A)?,
-                    &[block],
-                    QuantStore::PackedU32(0),
-                ),
+                scheme(lhs, &[block], QuantStore::PackedU32(0)),
             ),
             rhs: packing(
                 MatmulOperand::Rhs,
-                scheme(
-                    form.stored_code(MatrixIdent::B)?,
-                    &[block, 1],
-                    QuantStore::PackedU32(1),
-                ),
+                scheme(rhs, &[block, 1], QuantStore::PackedU32(1)),
             ),
             out: None,
         })

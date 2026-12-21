@@ -508,20 +508,40 @@ impl BlockScaledMma {
 
     /// The instruction `config` runs, where its operands are floats.
     pub fn of(config: &ScaledMmaConfig) -> Option<Self> {
-        BlockScaledOperands::of(config).map(|form| Self::over(form, config))
+        let form = BlockScaledOperands::of(config)?;
+        Some(Self {
+            shape: MmaConfig {
+                a_type: ElemType::Float(stored_code(form.lhs)),
+                b_type: ElemType::Float(stored_code(form.rhs)),
+                cd_type: config.cd_type,
+                m: config.m,
+                n: config.n,
+                k: config.k,
+            },
+            form,
+        })
     }
 
     /// `self` with its `B` stored as packed `e2m1` and widened to `e4m3` bytes as each fragment
     /// loads, where the instruction's `B` is `e4m3`: an MXFP4 weight under an 8-bit activation.
+    /// Its `shape` states the stored codes, a `k` of 32 over `e2m1`, which no device lists.
     pub fn widening_rhs(&self) -> Option<Self> {
-        let form = self.form.unpacking_rhs()?;
-        Some(Self {
+        let stored = Some(QuantValue::E2M1);
+        self.form.widens(MatrixIdent::B, stored).then_some(Self {
             shape: MmaConfig {
                 b_type: ElemType::Float(FloatKind::E2M1),
                 ..self.shape
             },
-            form,
+            form: self.form,
         })
+    }
+
+    /// Whether the `B` is stored as packed `e2m1` words and widened as it loads
+    /// ([`widening_rhs`](Self::widening_rhs)).
+    pub fn widens_rhs(&self) -> bool {
+        let stored =
+            (self.shape.b_type == ElemType::Float(FloatKind::E2M1)).then_some(QuantValue::E2M1);
+        self.form.widens(MatrixIdent::B, stored)
     }
 
     /// Whether the instruction reads, as the `lhs` input or the other, codes stored as `values`
@@ -546,9 +566,8 @@ impl BlockScaledMma {
             true => self.form.lhs,
             false => self.form.rhs,
         };
-        let ident = if lhs { MatrixIdent::A } else { MatrixIdent::B };
         // A widened operand is stored two codes to each register byte.
-        let widened = 1 + usize::from(self.form.unpacks(ident));
+        let widened = 1 + usize::from(!lhs && self.widens_rhs());
         let register_codes =
             Self::REGISTER_BYTES * BlockScaledOperands::values_per_element(kind) * widened;
         let block_scales = scheme
@@ -562,22 +581,6 @@ impl BlockScaledMma {
     }
 }
 
-impl BlockScaledMma {
-    fn over(form: BlockScaledOperands, config: &ScaledMmaConfig) -> Self {
-        Self {
-            shape: MmaConfig {
-                a_type: ElemType::Float(stored_code(form.lhs)),
-                b_type: ElemType::Float(stored_code(form.rhs)),
-                cd_type: config.cd_type,
-                m: config.m,
-                n: config.n,
-                k: config.k,
-            },
-            form,
-        }
-    }
-}
-
 /// The block-scaled instructions `hw` offers ([`BlockScaledMma`]).
 pub fn block_scaled_mma(hw: &Hardware) -> impl Iterator<Item = BlockScaledMma> + Clone + '_ {
     hw.properties
@@ -586,8 +589,6 @@ pub fn block_scaled_mma(hw: &Hardware) -> impl Iterator<Item = BlockScaledMma> +
         .scaled_mma
         .iter()
         .filter_map(BlockScaledMma::of)
-        .flat_map(|instruction| [Some(instruction), instruction.widening_rhs()])
-        .flatten()
 }
 
 /// The block-scaled instructions `hw` offers over inputs packed under `lhs` and `rhs`, each with
@@ -598,6 +599,8 @@ pub fn block_scaled_for<'a>(
     (rhs, rhs_block): (&'a QuantScheme, usize),
 ) -> impl Iterator<Item = BlockScaledMma> + 'a {
     let mut offered: Vec<_> = block_scaled_mma(hw)
+        .flat_map(|instruction| [Some(instruction), instruction.widening_rhs()])
+        .flatten()
         .filter(move |instruction| {
             instruction.shape.cd_type == ElemType::Float(FloatKind::F32)
                 && instruction.takes(true, lhs, lhs_block)
@@ -615,7 +618,6 @@ pub const NVFP4_FORM: BlockScaledOperands = BlockScaledOperands {
     rhs: FloatKind::E2M1x2,
     scales: FloatKind::E4M3,
     block_value_count: NVFP4_BLOCK,
-    unpacks_rhs: false,
 };
 
 /// Whether `hw` offers NVFP4's block-scaled instruction ([`NVFP4_FORM`]): a preset of
@@ -963,7 +965,6 @@ mod tests {
                     rhs: fp4,
                     scales: FloatKind::E4M3,
                     block_value_count: 16,
-                    unpacks_rhs: false,
                 },
                 64
             ))
@@ -980,7 +981,6 @@ mod tests {
                     rhs: FloatKind::E4M3,
                     scales: FloatKind::UE8M0,
                     block_value_count: 32,
-                    unpacks_rhs: false,
                 },
                 32
             ))
@@ -1008,7 +1008,6 @@ mod tests {
                     rhs: FloatKind::E4M3,
                     scales: FloatKind::UE8M0,
                     block_value_count: 32,
-                    unpacks_rhs: true,
                 },
                 32
             )),
@@ -1018,6 +1017,21 @@ mod tests {
             form((&mxfp4, 32), (&mxfp8, 32)),
             None,
             "only the right input widens"
+        );
+        let mxfp8_e5m2 = scheme(QuantValue::E5M2, 32, ScaleDtype::UE8M0);
+        assert_eq!(
+            form((&mxfp8_e5m2, 32), (&mxfp4, 32)),
+            None,
+            "only e4m3 rows widen the weights"
+        );
+        let widened = block_scaled_for(&hw, (&mxfp8, 32), (&mxfp4, 32))
+            .next()
+            .expect("e4m3 rows against packed e2m1 weights");
+        assert!(widened.widens_rhs());
+        assert_eq!(widened.shape.b_type, ElemType::Float(FloatKind::E2M1));
+        assert!(
+            block_scaled_mma(&hw).all(|instruction| !instruction.widens_rhs()),
+            "the device's own instructions are listed as it declares them"
         );
     }
 
