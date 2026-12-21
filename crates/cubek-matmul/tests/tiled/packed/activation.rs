@@ -1,15 +1,21 @@
 //! A packed activation, as W4A4 runs a projection: against a float weight, and against a packed
 //! one, through the cube staged routines that stage a packed input for a matrix instruction.
 
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::zspace::shape;
+use cubek_matmul::kernels::MatmulRoutine;
+use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
     CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
     CubeStagedTmaStoredMatmulRoutine, HypercubeLastArrivalMatmulRoutine, PlaneShuffleMatmulRoutine,
 };
-use cubek_test_utils::ScopeChecker;
+use cubek_microkernel::matmul::MatmulOperand;
+use cubek_test_utils::{HostData, HostDataType, ScopeChecker};
 
 use crate::matmul::Declines;
 use crate::tiled::ByRoutine;
-use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+use crate::tiled::packed::{PackedFormat, PackedProduct, PackedSlabs, PackedSlabsSpec, Stored};
+use crate::tiled::upload;
 
 /// NVFP4 activations against a `bf16` weight: a gated-delta projection 48 columns wide at a
 /// prompt's rows, and the same 44 wide. A box 32 columns wide reaches past the weight's columns,
@@ -254,4 +260,104 @@ fn a_tiled_mxfp8_activation_against_a_tiled_mxfp8_weight_answers_at_every_settin
 
     let unit = ByRoutine::new(UnitRegistersMatmulRoutine, Declines::AsItStates);
     unit.check(unit.at([UnitRegistersMatmulRoutineSettings::DEFAULT], &products));
+}
+
+/// A prompt's rows (2048) of a 2880-wide model against a packed weight, native, equal to the
+/// decoded operands through the float product on the same card: the host reference is too slow at
+/// these rows.
+#[test]
+fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
+    let client = cubecl::test_device().client();
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let hw = staged.hw().clone();
+    let settings = CubeStagedMatmulRoutine::block_scaled_settings(&hw);
+    if settings.is_empty() {
+        return;
+    }
+    let m = 2048;
+    let f32_elem = ElemType::Float(FloatKind::F32);
+    for (k, n) in [(2944, 2880), (2880, 2880), (2944, 5760), (2880, 5760)] {
+        for format in [PackedFormat::Mxfp4, PackedFormat::Mxfp8] {
+            let slabs = |operand, rows, seed| {
+                PackedSlabs::new(
+                    &client,
+                    PackedSlabsSpec {
+                        format,
+                        operand,
+                        slabs: 1,
+                        rows,
+                        k,
+                        seed,
+                    },
+                )
+            };
+            let (lhs, rhs) = (
+                slabs(MatmulOperand::Lhs, m, 1),
+                slabs(MatmulOperand::Rhs, n, 2),
+            );
+            let lhs_floats: Vec<f32> = (0..m)
+                .flat_map(|row| (0..k).map(move |kk| (row, kk)))
+                .map(|(row, kk)| lhs.cell(0, kk, row))
+                .collect();
+            let rhs_floats: Vec<f32> = (0..k)
+                .flat_map(|kk| (0..n).map(move |col| (kk, col)))
+                .map(|(kk, col)| rhs.cell(0, kk, col))
+                .collect();
+            let float_lhs = StoredTensor::plain(upload(&client, &[m, k], &lhs_floats));
+            let float_rhs = StoredTensor::plain(upload(&client, &[k, n], &rhs_floats));
+            let (reference_handle, reference_out) =
+                PlainTensor::empty_contiguous(&client, shape![m, n], f32_elem);
+            let float_settings = CubeStagedMatmulRoutine::packed_settings(&hw);
+            let launched = float_settings.iter().any(|setting| {
+                CubeStagedMatmulRoutine::launch_into(
+                    &hw,
+                    &client,
+                    float_lhs.clone(),
+                    float_rhs.clone(),
+                    reference_out.clone(),
+                    setting,
+                )
+                .is_ok()
+            });
+            assert!(launched, "{format:?}: no setting ran the float product");
+            let expected =
+                HostData::from_tensor_handle(&client, reference_handle, HostDataType::F32);
+            let mut served = 0;
+            for setting in &settings {
+                let (handle, out) = PlainTensor::empty_contiguous(&client, shape![m, n], f32_elem);
+                match CubeStagedMatmulRoutine::launch_into(
+                    &hw,
+                    &client,
+                    lhs.matrix(),
+                    rhs.matrix(),
+                    out,
+                    setting,
+                ) {
+                    Ok(()) => {}
+                    Err(decline) if decline.is_broken() => {
+                        panic!("{format:?} k={k} n={n} {setting}: {decline:?}")
+                    }
+                    Err(_) => continue,
+                }
+                served += 1;
+                let got = HostData::from_tensor_handle(&client, handle, HostDataType::F32);
+                let mut bad = 0;
+                let mut first = None;
+                for row in 0..m {
+                    for col in 0..n {
+                        let (g, e) = (got.get_f32(&[row, col]), expected.get_f32(&[row, col]));
+                        if !g.is_finite() || (g - e).abs() > 2e-2 * e.abs().max(1.0) {
+                            bad += 1;
+                            first.get_or_insert((row, col, g, e));
+                        }
+                    }
+                }
+                assert_eq!(
+                    bad, 0,
+                    "{format:?} k={k} n={n} {setting}: {bad} cells wrong, the first (row, col, got, expected) {first:?}"
+                );
+            }
+            assert!(served > 0, "{format:?} k={k} n={n}: no setting launched");
+        }
+    }
 }
