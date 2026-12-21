@@ -19,7 +19,9 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings,
     CubeStagedStore, CubeStagedTmaDecline, MatmulPlaneLayout,
 };
-use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::plane::{
+    PlaneFragmentInstruction, PlaneFragmentMatmulMicrokernelSettings,
+};
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulStoredTile};
 use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
@@ -245,6 +247,14 @@ impl CubeStagedRegionMatmulRoutine {
         why: "a non-TMA region launch over paired column roles does not support per-column outer scales",
     };
 
+    /// Declined when a region launch contracts a block-scaled product whose `k` is part of a word
+    /// of scales. Its only caller, the gated product, has no packed block-scaled activation path,
+    /// so no region kernel reading such a `k` has been run against a reference.
+    pub(crate) const SCALES_PART_OF_A_WORD: Decline = Decline::Unserved {
+        why: "a region launch contracts a block-scaled product only where its k is whole words of \
+              scales",
+    };
+
     /// Packed (decoded-weight) settings raced by region-handoff launches on devices with matrix
     /// instructions: curated whole-box configurations (`planes_along_k == 1`, even
     /// `planes.along_n` for paired column roles) covering FP8 in-place LHS, stored-as-packed
@@ -313,6 +323,17 @@ impl CubeStagedRegionMatmulRoutine {
         }
         let (mut blueprint, grid) =
             placement.prepare_with_extra_smem(hw, problem.spec.extra_shared_memory_bytes)?;
+        let instruction = blueprint.microkernel.plane().instruction();
+        if instruction.block_scaled()
+            && instruction.form().is_some_and(|form| {
+                !problem
+                    .product
+                    .k
+                    .is_multiple_of(PlaneFragmentInstruction::scale_word_values(form))
+            })
+        {
+            return Err(Self::SCALES_PART_OF_A_WORD);
+        }
         blueprint.widths.out = Self::region_output_width(
             hw,
             &problem.product,

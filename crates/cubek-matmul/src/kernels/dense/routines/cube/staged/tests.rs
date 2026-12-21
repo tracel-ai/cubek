@@ -3540,4 +3540,31 @@ mod base {
             );
         }
     }
+
+    /// The region routine declines a `k` of part of a word of scales for the stated cause.
+    #[test]
+    fn region_declines_a_k_of_part_of_a_word_of_scales() {
+        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        for (form, inputs) in mx_products(&hw) {
+            let region = CubeStagedRegionProblem {
+                product: MatmulRoutineProblem::packed(128, 256, 2880, F16, inputs),
+                spec: MatmulRegionSpec::default(),
+            };
+            let settings = CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw);
+            assert!(!settings.is_empty());
+            assert!(
+                settings.iter().all(|settings| {
+                    CubeStagedRegionMatmulRoutine::prepare(&hw, &region, settings).is_err()
+                }),
+                "{form:?}: a region setting prepared at k = 2880"
+            );
+            assert!(
+                settings.iter().any(|settings| {
+                    CubeStagedRegionMatmulRoutine::prepare(&hw, &region, settings).err()
+                        == Some(CubeStagedRegionMatmulRoutine::SCALES_PART_OF_A_WORD)
+                }),
+                "{form:?}: no region setting declined for its scales"
+            );
+        }
+    }
 }
