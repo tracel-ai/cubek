@@ -157,3 +157,40 @@ fn an_mxfp4_weight_in_tile_order_under_mxfp8_rows_is_declined_for_its_scale_tile
         vec![MATMUL_SCALE_WORDS_IN_TILES.to_string()]
     );
 }
+
+/// The default route serves the pair on any device, through the 8-bit instruction where it has
+/// one and decoding the inputs where it has none, and matches the host's product.
+#[test]
+fn an_mxfp8_activation_against_an_mxfp4_weight_answers_through_the_default_route() {
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::zspace::shape;
+    use cubek_matmul::{Matmul, MatmulStrategy, PlainTensor};
+    use cubek_test_utils::{HostData, HostDataType, assert_equals_approx};
+
+    use crate::tiled::RoutineProduct;
+
+    let client = cubecl::test_device().client();
+    let bf16 = ElemType::Float(FloatKind::BF16);
+    let both = PackedProduct::of(
+        Stored::Packed {
+            format: PackedFormat::Mxfp8,
+            seed: 1,
+        },
+        Stored::Packed {
+            format: PackedFormat::Mxfp4,
+            seed: 2,
+        },
+    );
+    for (m, n, k) in [(1, 64, 512), (33, 100, 2880), (128, 256, 1024)] {
+        let product = both.clone().m(m).n(n).k(k);
+        let (lhs, rhs) = product.operands(&client);
+        let (out_handle, out) = PlainTensor::empty_contiguous(&client, shape![m, n], bf16);
+        Matmul::new(MatmulStrategy::Heuristic)
+            .execute(&client, lhs, rhs, out)
+            .unwrap_or_else(|err| panic!("{product:?}: {err}"));
+        let actual = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
+        assert_equals_approx(&actual, &product.reference(), product.tolerance())
+            .as_test_outcome()
+            .enforce();
+    }
+}
