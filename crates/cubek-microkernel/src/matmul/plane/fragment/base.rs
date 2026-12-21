@@ -456,6 +456,17 @@ impl PlaneFragmentMatmulMicrokernel {
             .then(|| self.grid.depth.get() * run)
     }
 
+    /// Whether its block scales are read a packed word at a time: a word of them feeds whole steps
+    /// of the instruction ([`PlaneFragmentInstruction::reads_scale_words_over`]) over the `K` it
+    /// plans on. Otherwise they are read one a block, as a row of them that is not whole words
+    /// must be.
+    pub fn reads_scale_words(&self) -> bool {
+        self.instruction.form().is_some_and(|form| {
+            self.blocks
+                .is_none_or(|blocks| self.instruction.reads_scale_words_over(form, blocks.k))
+        })
+    }
+
     /// Whether its units decode a packed rhs as they load its fragments: a plane over a packed
     /// rhs on any instruction but the block-scaled one, which reads the codes as they lie.
     pub fn decodes_packed_rhs(&self) -> bool {
@@ -1080,17 +1091,6 @@ impl PlaneFragmentMatmulMicrokernel {
                     .map_or(k, PlaneFragmentInstruction::scale_word_values);
                 Some(plane.with_blocks(Some(space.within(k, scale_window)?)))
             })
-    }
-
-    /// Whether its block scales are read a packed word at a time: a word of them feeds whole steps
-    /// of the instruction ([`PlaneFragmentInstruction::reads_scale_words_over`]) over the `K` it
-    /// plans on. Otherwise they are read one a block, as a row of them that is not whole words
-    /// must be.
-    pub fn reads_scale_words(&self) -> bool {
-        self.instruction.form().is_some_and(|form| {
-            self.blocks
-                .is_none_or(|blocks| self.instruction.reads_scale_words_over(form, blocks.k))
-        })
     }
 
     /// Bytes one unit of a `plane_width`-wide plane keeps of its accumulator and of one step's

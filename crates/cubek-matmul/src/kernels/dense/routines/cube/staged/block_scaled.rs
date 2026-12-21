@@ -86,7 +86,7 @@ pub(crate) struct StagedShape {
 /// of scales that is not whole 32-bit words (a `k` of 2880 is 90 bytes of `ue8m0`) needs, its
 /// stage a step of the instruction deep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScaleReads {
+pub enum ScaleReads {
     Words,
     Each,
 }
@@ -246,9 +246,7 @@ where
         .filter_map(|instruction| CubeStagedMatmulRoutine::block_scaled_inputs(&instruction.form))
         .map(|inputs| scales.of(inputs))
     {
-        let Some(region) =
-            CubeStagedMatmulRoutine::block_scaled_step_in(hw, &inputs, scales == ScaleReads::Words)
-        else {
+        let Some(region) = block_scaled_step_in(hw, &inputs, scales == ScaleReads::Words) else {
             continue;
         };
         for &shape in shapes {
@@ -277,39 +275,7 @@ impl CubeStagedMatmulRoutine {
         hw: &Hardware,
         inputs: &MatmulOperands<Option<Packing>>,
     ) -> Option<BaseRegion> {
-        Self::block_scaled_step_in(hw, inputs, true)
-    }
-
-    /// As [`block_scaled_step`](Self::block_scaled_step), a box of the TMA engine's row wide only
-    /// where `tma_row`: the units that fill a stage of scales read one at a time move no row of it.
-    fn block_scaled_step_in(
-        hw: &Hardware,
-        inputs: &MatmulOperands<Option<Packing>>,
-        tma_row: bool,
-    ) -> Option<BaseRegion> {
-        let (lhs, rhs) = (inputs.lhs?, inputs.rhs?);
-        let instruction = block_scaled_for(
-            hw,
-            (&lhs.scheme, lhs.operand.scale(K)?),
-            (&rhs.scheme, rhs.operand.scale(K)?),
-        )
-        .next()?;
-        let operands = inputs.map(|_, packing| packing.map_or(Operand::plain(), |p| p.operand));
-        let elements = MatmulOperands {
-            lhs: instruction.shape.a_type,
-            rhs: instruction.shape.b_type,
-            out: instruction.shape.a_type,
-        };
-        let shape = Space::new(&[
-            (M, instruction.shape.m as usize),
-            (N, instruction.shape.n as usize),
-            (K, instruction.shape.k as usize),
-        ]);
-        let region = BaseRegion::new(&operands.vector_region(hw, &elements), shape);
-        Some(match tma_row {
-            true => region.divided_by(operands.rhs.tma_row(elements.rhs)),
-            false => region,
-        })
+        block_scaled_step_in(hw, inputs, true)
     }
 
     /// Whether `plane`, reading `inputs` as stored on `hw`, steps whole numbers of the product's
@@ -341,8 +307,8 @@ impl CubeStagedMatmulRoutine {
             })
         });
         let tma_row = !by_units || !(each.lhs && each.rhs);
-        let region = Self::block_scaled_step_in(hw, inputs, tma_row)
-            .ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
+        let region =
+            block_scaled_step_in(hw, inputs, tma_row).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
         let instruction = plane.instruction();
         let [(_, m), (_, n), (_, k)] = instruction.shape();
         if !by_tma
@@ -422,6 +388,38 @@ impl CubeStagedMatmulRoutine {
             out: None,
         })
     }
+}
+
+/// As [`CubeStagedMatmulRoutine::block_scaled_step`], a box of the TMA engine's row wide only
+/// where `tma_row`: the units that fill a stage of scales read one at a time move no row of it.
+fn block_scaled_step_in(
+    hw: &Hardware,
+    inputs: &MatmulOperands<Option<Packing>>,
+    tma_row: bool,
+) -> Option<BaseRegion> {
+    let (lhs, rhs) = (inputs.lhs?, inputs.rhs?);
+    let instruction = block_scaled_for(
+        hw,
+        (&lhs.scheme, lhs.operand.scale(K)?),
+        (&rhs.scheme, rhs.operand.scale(K)?),
+    )
+    .next()?;
+    let operands = inputs.map(|_, packing| packing.map_or(Operand::plain(), |p| p.operand));
+    let elements = MatmulOperands {
+        lhs: instruction.shape.a_type,
+        rhs: instruction.shape.b_type,
+        out: instruction.shape.a_type,
+    };
+    let shape = Space::new(&[
+        (M, instruction.shape.m as usize),
+        (N, instruction.shape.n as usize),
+        (K, instruction.shape.k as usize),
+    ]);
+    let region = BaseRegion::new(&operands.vector_region(hw, &elements), shape);
+    Some(match tma_row {
+        true => region.divided_by(operands.rhs.tma_row(elements.rhs)),
+        false => region,
+    })
 }
 
 /// `m` rows by `n` columns `k` deep of `inputs`, into an `f16` output: what
