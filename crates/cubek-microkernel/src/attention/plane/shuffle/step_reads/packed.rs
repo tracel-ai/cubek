@@ -24,6 +24,19 @@ pub struct PackedStepReads {
 }
 
 #[cube]
+impl PackedStepReads {
+    /// The fix-up's window at `step`. Without a fix-up, the operand's `window` stands in for it,
+    /// and is never read through it.
+    fn fixup_at(&self, step: &Region, window: &Tile) -> Tile {
+        if comptime!(self.fixup.is_some()) {
+            self.fixup.clone().unwrap().at(step)
+        } else {
+            window.clone()
+        }
+    }
+}
+
+#[cube]
 impl<N: Size> StepReads<N> for PackedStepReads {
     type Element = f32;
 
@@ -37,27 +50,31 @@ impl<N: Size> StepReads<N> for PackedStepReads {
         let qjl = self.fixup.is_some();
         let window = self.tile.at(step);
 
-        // Without a fix-up, the operand stands in for it, and is never read through it.
-        let fixup = if comptime!(qjl) {
-            self.fixup.clone().unwrap().at(step)
-        } else {
-            window.clone()
-        };
+        let fixup = self.fixup_at(step, &window);
 
         let (read, fixup) = (window.decoded::<f32, N>(), fixup.decoded::<f32, N>());
-        let half = comptime!(if qjl { lines / 2 } else { lines });
+        let half = comptime!(match qjl {
+            true => lines / 2,
+            false => lines,
+        });
 
-        // Where the units' lines tile the row exactly, every line a unit takes lies in it: only
-        // the key is tested, once, and a key's lines are read in one block, sharing its row.
+        // Where the units' lines tile the row exactly, every line a unit takes lies in it, and
+        // only keys need testing.
         let units_per_key = comptime!(walk.units_per_key);
         let whole_rows = lines.is_multiple_of(units_per_key);
 
-        if !checked && whole_rows {
-            // Hot path: caller's `!checked` assumption guarantees every key is `< walk.attended`
-            // and `whole_rows` guarantees every lane's `line < lines`, so bounds checks are skipped.
-            load_packed_unchecked::<N>(&read, &fixup, walk, lines, half, qjl)
+        let per_key = lines.div_ceil(units_per_key);
+        let keys_in_flight = comptime!(walk.keys_in_flight);
+        let mut loaded = Array::<Vector<f32, N>>::new(keys_in_flight * per_key);
+
+        // Attended keys need no test, and a branch per read would have each read wait on the
+        // one before. `!checked` is the caller's word that the keys are attended.
+        if comptime!(whole_rows) && (comptime!(!checked) || walk.attends_team_keys(step.origin(S)))
+        {
+            load_packed_unchecked::<N>(&mut loaded, &read, &fixup, walk, lines, half, qjl);
         } else {
-            load_packed_checked::<N>(
+            load_packed_keys::<N>(
+                &mut loaded,
                 &read,
                 &fixup,
                 step.origin(S),
@@ -67,8 +84,10 @@ impl<N: Size> StepReads<N> for PackedStepReads {
                 qjl,
                 whole_rows,
                 checked,
-            )
+            );
         }
+
+        loaded
     }
 
     /// A packed cache is read under the norms it stores, and no scale besides.
@@ -98,21 +117,21 @@ impl<N: Size> StepReads<N> for PackedStepReads {
     }
 }
 
-/// Unchecked straight-line load of all team lines when `!checked && whole_rows`.
+/// Unchecked straight-line load of all team lines, for whole rows of attended keys.
 #[cube]
 fn load_packed_unchecked<N: Size>(
+    loaded: &mut Array<Vector<f32, N>>,
     read: &Decoded<f32, N>,
     fixup: &Decoded<f32, N>,
     walk: &StepWalk,
     #[comptime] lines: usize,
     #[comptime] half: usize,
     #[comptime] qjl: bool,
-) -> Array<Vector<f32, N>> {
+) {
     let (teams, keys_in_flight) = comptime!((walk.teams, walk.keys_in_flight));
     let units_per_key = comptime!(walk.units_per_key);
     let per_key = lines.div_ceil(units_per_key);
 
-    let mut loaded = Array::<Vector<f32, N>>::new(keys_in_flight * per_key);
     #[unroll]
     for c in 0..keys_in_flight {
         let at = c * teams + walk.team;
@@ -122,13 +141,13 @@ fn load_packed_unchecked<N: Size>(
             loaded[c * per_key + p] = read_packed_line::<N>(read, fixup, at, line, half, qjl);
         }
     }
-    loaded
 }
 
-/// Checked load of team lines, zeroing lines past `lines` (and keys past `walk.attended` when
-/// `checked`).
+/// Load of team lines testing each key once, around all its lines: lines past `lines` read zero,
+/// and keys past `walk.attended` when `checked`.
 #[cube]
-fn load_packed_checked<N: Size>(
+fn load_packed_keys<N: Size>(
+    loaded: &mut Array<Vector<f32, N>>,
     read: &Decoded<f32, N>,
     fixup: &Decoded<f32, N>,
     first_key: usize,
@@ -138,12 +157,11 @@ fn load_packed_checked<N: Size>(
     #[comptime] qjl: bool,
     #[comptime] whole_rows: bool,
     #[comptime] checked: bool,
-) -> Array<Vector<f32, N>> {
+) {
     let (teams, keys_in_flight) = comptime!((walk.teams, walk.keys_in_flight));
     let units_per_key = comptime!(walk.units_per_key);
     let per_key = lines.div_ceil(units_per_key);
 
-    let mut loaded = Array::<Vector<f32, N>>::new(keys_in_flight * per_key);
     #[unroll]
     for c in 0..keys_in_flight {
         let at = c * teams + walk.team;
@@ -153,7 +171,7 @@ fn load_packed_checked<N: Size>(
         }
         if !comptime!(checked) || ((first_key + at) as u32) < walk.attended {
             load_packed_key::<N>(
-                &mut loaded,
+                loaded,
                 c * per_key,
                 read,
                 fixup,
@@ -166,7 +184,6 @@ fn load_packed_checked<N: Size>(
             );
         }
     }
-    loaded
 }
 
 /// Load every active line of key `at` into `loaded[base..]`.

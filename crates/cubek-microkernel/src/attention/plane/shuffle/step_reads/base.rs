@@ -18,6 +18,17 @@ pub struct StepWalk {
     pub units_per_key: usize,
 }
 
+#[cube]
+impl StepWalk {
+    /// Whether every key the team holds of the step from `first_key` is attended: its keys
+    /// ascend, so the last one stands for all.
+    pub(crate) fn attends_team_keys(&self, first_key: usize) -> bool {
+        let (teams, keys_in_flight) = comptime!((self.teams, self.keys_in_flight));
+        let last = first_key + (keys_in_flight - 1) * teams + self.team;
+        (last as u32) < self.attended
+    }
+}
+
 /// The lines a step's teams load from one operand, keys or values: the unit's lines of each of
 /// its team's keys of `step`, every load issued before any is used. Lines past `lines` always read
 /// zero; keys past `walk.attended` read zero when `checked`.

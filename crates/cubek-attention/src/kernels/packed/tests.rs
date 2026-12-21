@@ -1,9 +1,9 @@
 //! Packed caches read on a device: every reader against the host's decode, and the pages each
 //! reads.
 
-use crate::AttentionStrategy;
 use crate::kernels::test_support::{assert_past_reads_as_within, attention_into, execute};
 use crate::kernels::*;
+use crate::{AttentionCandidate, AttentionRoutineSettings, AttentionStrategy};
 use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
@@ -14,6 +14,7 @@ use cubek_test_utils::{
     HostAttention, HostData, HostDataType, HostDataVec, PackedVectors, TestInput, TestOutcome,
     ValidationResult,
 };
+use std::collections::HashSet;
 
 const SEQUENCES_COUNT: usize = 3;
 const KV_HEADS_COUNT: usize = 2;
@@ -361,6 +362,11 @@ fn attention_attending(
 /// vectors each query sees through the table. A kernel that declines on this device, and a
 /// device without the committed plane width every packed reader runs on, report a skip.
 fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel) {
+    check_paged_strategy(kind, kernel, AttentionStrategy::Specific(kernel));
+}
+
+/// [`check_paged_read`], run as `strategy`, one of `kernel`'s, says.
+fn check_paged_strategy(kind: PagedCaseKind, kernel: AttentionKernel, strategy: AttentionStrategy) {
     let client: Client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     if let Err(decline) = hw.plane_dim() {
@@ -369,7 +375,7 @@ fn check_paged_read(kind: PagedCaseKind, kernel: AttentionKernel) {
     }
     let pool = PagedPool::new();
     let (tensors, out) = paged_attention(&client, &pool, kind);
-    match execute(AttentionStrategy::Specific(kernel), tensors) {
+    match execute(strategy, tensors) {
         Ok(()) => cubek_test_utils::assert_equals_approx(
             &HostData::from_tensor_handle(&client, out, HostDataType::F32),
             &pool.reference(kind),
@@ -404,6 +410,37 @@ fn the_last_arrival_shuffle_reads_qjl_pages_at_a_decode_step() {
 #[test]
 fn the_second_launch_shuffle_reads_qjl_pages_at_a_decode_step() {
     check_paged_read(PagedCaseKind::QjlDecode, SECOND_LAUNCH_SHUFFLE);
+}
+
+/// [`check_paged_strategy`] of a decode step over each packed format.
+fn check_decode_reads(kernel: AttentionKernel, strategy: AttentionStrategy) {
+    for kind in [PagedCaseKind::RoundOnlyDecode, PagedCaseKind::QjlDecode] {
+        check_paged_strategy(kind, kernel, strategy);
+    }
+}
+
+/// Each way the shuffles' settings share a key's lines and hold keys in flight, on a last step
+/// some teams attend only partly. It checks the attended keys only.
+#[test]
+fn every_shuffle_setting_reads_a_partial_last_step_of_packed_pages() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    if let Err(decline) = hw.plane_dim() {
+        let why = format!("no packed reader runs on this device: {decline:?}");
+        return TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
+    }
+    let mut loads = HashSet::new();
+    for candidate in AttentionCandidate::list(&hw) {
+        let settings = *candidate.settings();
+        let (AttentionRoutineSettings::HypercubeLastArrivalShuffle(shuffle)
+        | AttentionRoutineSettings::HypercubeShufflePartial(shuffle)) = settings
+        else {
+            continue;
+        };
+        let (kernel, plane) = (settings.kernel(), shuffle.microkernel.cube.plane);
+        if loads.insert((kernel, plane.units_per_key, plane.keys_in_flight)) {
+            check_decode_reads(kernel, AttentionStrategy::Configured(settings));
+        }
+    }
 }
 
 #[test]
