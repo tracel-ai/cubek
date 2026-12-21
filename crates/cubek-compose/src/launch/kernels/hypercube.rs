@@ -126,100 +126,104 @@ pub fn hypercube_composition_kernel<
                     microkernel,
                 );
             }
-            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeLastArrivalShuffle {
-                microkernel,
-                merge,
-                visibility,
-                packed,
-            }) => {
-                let raw = raw_outputs.as_mut().unwrap();
-                let arrival_slice = arrivals.unwrap();
-                run_hypercube_last_arrival_shuffle_attention::<EA, EL, ER, E, VO>(
-                    operands,
-                    raw,
-                    arrival_slice,
-                    &partitioning,
+            MicrokernelNode::Attention(attention) => match *attention {
+                AttentionMicrokernel::HypercubeLastArrivalShuffle {
                     microkernel,
                     merge,
                     visibility,
                     packed,
-                );
-            }
-            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeShufflePartial {
-                microkernel,
-                cube_count,
-                value_dim_count,
-                visibility,
-                packed,
-            }) => {
-                let raw = raw_outputs.as_mut().unwrap();
-                run_hypercube_shuffle_partial_attention::<EA, EL, ER, VO>(
-                    operands,
-                    raw,
-                    &partitioning,
+                } => {
+                    let raw = raw_outputs.as_mut().unwrap();
+                    let arrival_slice = arrivals.unwrap();
+                    run_hypercube_last_arrival_shuffle_attention::<EA, EL, ER, E, VO>(
+                        operands,
+                        raw,
+                        arrival_slice,
+                        &partitioning,
+                        microkernel,
+                        merge,
+                        visibility,
+                        packed,
+                    );
+                }
+                AttentionMicrokernel::HypercubeShufflePartial {
                     microkernel,
                     cube_count,
                     value_dim_count,
                     visibility,
                     packed,
-                );
-            }
-            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeFragmentPartial {
-                microkernel,
-                cube_count,
-                visibility,
-            }) => {
-                let raw = raw_outputs.as_mut().unwrap();
-                run_hypercube_fragment_partial_attention::<EA, ER, O::Served<E>>(
-                    operands,
-                    &served,
-                    raw,
-                    &partitioning,
+                } => {
+                    let raw = raw_outputs.as_mut().unwrap();
+                    run_hypercube_shuffle_partial_attention::<EA, EL, ER, VO>(
+                        operands,
+                        raw,
+                        &partitioning,
+                        microkernel,
+                        cube_count,
+                        value_dim_count,
+                        visibility,
+                        packed,
+                    );
+                }
+                AttentionMicrokernel::HypercubeFragmentPartial {
                     microkernel,
                     cube_count,
                     visibility,
-                    comptime!(blueprint.storage().clone()),
-                );
-            }
-            MicrokernelNode::Attention(AttentionMicrokernel::HypercubeStreamFragment {
-                microkernel,
-                split_count,
-                visibility,
-            }) => {
-                let raw = raw_outputs.as_mut().unwrap();
-                let arrival_slice = arrivals.unwrap();
-                run_hypercube_stream_fragment_attention::<EA, ER, E, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    raw,
-                    arrival_slice,
-                    &partitioning,
+                } => {
+                    let raw = raw_outputs.as_mut().unwrap();
+                    run_hypercube_fragment_partial_attention::<EA, ER, O::Served<E>>(
+                        operands,
+                        &served,
+                        raw,
+                        &partitioning,
+                        microkernel,
+                        cube_count,
+                        visibility,
+                        comptime!(blueprint.storage().clone()),
+                    );
+                }
+                AttentionMicrokernel::HypercubeStreamFragment {
                     microkernel,
                     split_count,
                     visibility,
-                    comptime!(blueprint.storage().clone()),
-                );
-            }
-            MicrokernelNode::AttentionBackward(
-                AttentionBackwardMicrokernel::HypercubeKeyGradient {
+                } => {
+                    let raw = raw_outputs.as_mut().unwrap();
+                    let arrival_slice = arrivals.unwrap();
+                    run_hypercube_stream_fragment_attention::<EA, ER, E, O::Served<E>>(
+                        operands,
+                        &served,
+                        &aux0,
+                        raw,
+                        arrival_slice,
+                        &partitioning,
+                        microkernel,
+                        split_count,
+                        visibility,
+                        comptime!(blueprint.storage().clone()),
+                    );
+                }
+                _ => {}
+            },
+            MicrokernelNode::AttentionBackward(node) => {
+                if let AttentionBackwardMicrokernel::HypercubeKeyGradient {
                     microkernel,
                     pipelining,
                     visibility,
                     atomic_kv,
-                },
-            ) => {
-                run_hypercube_attention_backward::<EA, EL, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    raw_outputs,
-                    &partitioning,
-                    microkernel,
-                    pipelining,
-                    visibility,
-                    atomic_kv,
-                );
+                } = *node
+                {
+                    run_hypercube_attention_backward::<EA, EL, O::Served<E>>(
+                        operands,
+                        &served,
+                        &aux0,
+                        raw_outputs,
+                        &partitioning,
+                        microkernel,
+                        pipelining,
+                        visibility,
+                        atomic_kv,
+                    );
+                }
             }
             _ => {}
         }

@@ -54,16 +54,21 @@ impl RowStorePreparer {
         include_batch: bool,
         store: RowStore,
     ) -> Partitioning {
-        let mut dynamic = Vec::new();
+        let store_dims = store.dynamic_dimensions();
+        let mut buf = [B; 4];
+        let mut len = 0usize;
         if include_batch {
-            dynamic.push(B);
+            buf[len] = B;
+            len += 1;
         }
-        dynamic.extend_from_slice(store.dynamic_dimensions());
-        StageExtractor::with_dynamic_dims(partitioning, &dynamic)
+        let copy_len = store_dims.len().min(buf.len() - len);
+        buf[len..len + copy_len].copy_from_slice(&store_dims[..copy_len]);
+        len += copy_len;
+        StageExtractor::with_dynamic_dims(partitioning, &buf[..len])
     }
 
-    /// Builds the launch grid, checks `contract`, populates the estimate, and wraps `node` into a
-    /// [`PreparedStage`].
+    /// Builds the launch grid, checks `contract`, optionally populates the estimate, and wraps
+    /// `node` into a [`PreparedStage`].
     ///
     /// # Errors
     ///
@@ -72,6 +77,7 @@ impl RowStorePreparer {
         hw: &Hardware,
         stage: &StagePlan,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
         launch: RowStoreLaunch,
         node: MicrokernelNode,
         estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
@@ -85,8 +91,11 @@ impl RowStorePreparer {
             true,
         )
         .validate(hw, &grid, contract)?;
-        let mut estimate = KernelEstimate::from(&grid);
-        estimate_fn(&grid, &mut estimate);
+        let estimate = include_estimate.then(|| {
+            let mut est = KernelEstimate::from(&grid);
+            estimate_fn(&grid, &mut est);
+            est
+        });
         let kernel_partitioning =
             Self::with_dynamic_dims(&launch.partitioning, launch.include_batch, launch.store);
         let blueprint = CompositionBlueprint::single(launch.scope, kernel_partitioning, node);
@@ -95,7 +104,7 @@ impl RowStorePreparer {
             grid,
             output_shape,
             workspace_bytes: StageExtractor::new(stage).workspace_bytes(),
-            estimate: Some(estimate),
+            estimate,
         })
     }
 

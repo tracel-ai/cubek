@@ -85,7 +85,12 @@ pub fn plane_composition_kernel<
                 );
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)) => {
-                run_plane_row_reduce::<O::Served<E>>(operands, &served, &partitioning, microkernel);
+                run_plane_row_reduce::<O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    *microkernel,
+                );
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneShuffle(microkernel)) => {
                 run_plane_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
@@ -97,8 +102,10 @@ pub fn plane_composition_kernel<
                     microkernel,
                 );
             }
-            MicrokernelNode::Attention(AttentionMicrokernel::PlaneSplitKeysMerge(merge)) => {
-                run_plane_split_keys_merge::<EA, E, VO>(raw_outputs, &partitioning, merge);
+            MicrokernelNode::Attention(attention) => {
+                if let AttentionMicrokernel::PlaneSplitKeysMerge(merge) = *attention {
+                    run_plane_split_keys_merge::<EA, E, VO>(raw_outputs, &partitioning, merge);
+                }
             }
             MicrokernelNode::AttentionBackward(node) => {
                 run_plane_attention_backward::<EA, EL, O::Served<E>>(
@@ -106,7 +113,7 @@ pub fn plane_composition_kernel<
                     &served,
                     &aux0,
                     &partitioning,
-                    node,
+                    *node,
                 );
             }
             _ => {}

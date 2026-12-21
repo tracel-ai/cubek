@@ -199,6 +199,7 @@ impl MapPreparer {
         stage: &StagePlan,
         settings: &CubeCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         let specs = MapSpecs::extract(stage)?;
         let item = specs.widest_width(hw, stage);
@@ -252,13 +253,13 @@ impl MapPreparer {
             ..item
         };
         let cube_box = partitioning.box_of(ComputeScope::Cube);
-        let staging = specs.cube_staging(&cube_box);
         let stage_bytes = store.stage_bytes(groups.saturating_mul(run_elements), specs.element);
         let element_count = specs.row_count.saturating_mul(specs.dim_count);
         RowStorePreparer::prepare_stage(
             hw,
             stage,
             contract,
+            include_estimate,
             RowStoreLaunch {
                 scope: Scope::Cube,
                 partitioning,
@@ -272,9 +273,12 @@ impl MapPreparer {
                 include_batch: false,
                 store,
             },
-            MicrokernelNode::Map(MapMicrokernel::Cube { microkernel, store }),
+            MicrokernelNode::Map(MapMicrokernel::Cube {
+                microkernel: Box::new(microkernel),
+                store,
+            }),
             |grid, estimate| {
-                estimate.staging = Some(staging);
+                estimate.staging = Some(specs.cube_staging(&cube_box));
                 microkernel.estimate(&settled_item, &(), grid.planes(), estimate);
             },
         )

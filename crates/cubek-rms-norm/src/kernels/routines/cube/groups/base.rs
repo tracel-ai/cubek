@@ -126,7 +126,7 @@ impl Routine for CubeGroupsRmsNormRoutine {
         });
         problem.prepare_routine(hw, scope_settings, |node| match node {
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, .. }) => {
-                Some(*microkernel)
+                Some(**microkernel)
             }
             _ => None,
         })

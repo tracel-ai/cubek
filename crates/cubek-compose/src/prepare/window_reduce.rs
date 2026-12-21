@@ -171,6 +171,7 @@ impl WindowReducePreparer {
         specs: &WindowReduceSpecs,
         settings: &CubeCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         let planes_per_cube = settings.planes_per_cube_count as usize;
         let rows_per_plane = settings
@@ -242,8 +243,11 @@ impl WindowReducePreparer {
             false,
         )
         .validate(hw, &grid, contract)?;
-        let mut estimate = KernelEstimate::from(&grid);
-        microkernel.estimate(&item, &cube_space, grid.planes(), &mut estimate);
+        let estimate = include_estimate.then(|| {
+            let mut est = KernelEstimate::from(&grid);
+            microkernel.estimate(&item, &cube_space, grid.planes(), &mut est);
+            est
+        });
         let blueprint = CompositionBlueprint::single(
             Scope::Cube,
             partitioning,
@@ -254,7 +258,7 @@ impl WindowReducePreparer {
             grid,
             output_shape,
             workspace_bytes: extractor.workspace_bytes(),
-            estimate: Some(estimate),
+            estimate,
         })
     }
 }

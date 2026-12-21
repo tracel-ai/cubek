@@ -105,18 +105,21 @@ pub fn unit_composition_kernel<
             MicrokernelNode::Map(MapMicrokernel::UnitConvertQuery) => {
                 run_unit_convert_query::<EL, E>(operands, raw_outputs, &partitioning);
             }
-            MicrokernelNode::Attention(AttentionMicrokernel::Unit {
-                microkernel,
-                visibility,
-            }) => {
-                run_unit_attention::<EA, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    &partitioning,
+            MicrokernelNode::Attention(attention) => {
+                if let AttentionMicrokernel::Unit {
                     microkernel,
                     visibility,
-                );
+                } = *attention
+                {
+                    run_unit_attention::<EA, O::Served<E>>(
+                        operands,
+                        &served,
+                        &aux0,
+                        &partitioning,
+                        microkernel,
+                        visibility,
+                    );
+                }
             }
             MicrokernelNode::AttentionBackward(node) => {
                 run_unit_attention_backward::<EA, O::Served<E>>(
@@ -124,7 +127,7 @@ pub fn unit_composition_kernel<
                     &served,
                     &aux0,
                     &partitioning,
-                    node,
+                    *node,
                 );
             }
             _ => {}

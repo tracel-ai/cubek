@@ -345,15 +345,15 @@ impl CompositionBlueprint {
             }
             CompositionBlueprintData::Map { map, .. } => {
                 assert_eq!(index, 0, "node-only blueprint has exactly one step");
-                MicrokernelNode::Map(*map)
+                MicrokernelNode::Map(map.clone())
             }
             CompositionBlueprintData::Attention { attention, .. } => {
                 assert_eq!(index, 0, "node-only blueprint has exactly one step");
-                MicrokernelNode::Attention(**attention)
+                MicrokernelNode::Attention(attention.clone())
             }
             CompositionBlueprintData::AttentionBackward { backward, .. } => {
                 assert_eq!(index, 0, "node-only blueprint has exactly one step");
-                MicrokernelNode::AttentionBackward(**backward)
+                MicrokernelNode::AttentionBackward(backward.clone())
             }
         }
     }
@@ -551,9 +551,14 @@ mod tests {
             "CompositionBlueprintData grew too large: {} B",
             size_of::<super::CompositionBlueprintData>()
         );
+        assert!(
+            size_of::<MicrokernelNode>() <= 128,
+            "MicrokernelNode grew too large: {} B",
+            size_of::<MicrokernelNode>()
+        );
         let map = MapMicrokernel::UnitConvertQuery;
-        let a = CompositionBlueprint::for_map(Scope::Unit, map);
-        let b = CompositionBlueprint::for_map(Scope::Unit, map);
+        let a = CompositionBlueprint::for_map(Scope::Unit, map.clone());
+        let b = CompositionBlueprint::for_map(Scope::Unit, map.clone());
         assert_eq!(a.scope(), Scope::Unit);
         assert_eq!(a.step_count(), 1);
         assert_eq!(a.step_at(0), MicrokernelNode::Map(map));

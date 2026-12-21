@@ -66,32 +66,28 @@ pub enum ContractMicrokernel {
 }
 
 /// Resolved reduction microkernel selected during launch preparation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ReduceMicrokernel {
     /// Unit-scope direct reduction where each unit reduces its assigned rows alone.
     UnitDirect(UnitDirectReduceMicrokernel),
     /// Plane-scope shuffle reduction combining lanes across a plane.
     PlaneShuffle(PlaneShuffleReduceMicrokernel),
     /// Plane-scope fused `Map -> Reduce -> Map` row reduction where each plane owns one whole row.
-    PlaneRow(PlaneRowReduceMicrokernel),
+    PlaneRow(Box<PlaneRowReduceMicrokernel>),
     /// Cube-scope staged reduction combining planes through shared memory.
     CubeStaged(CubeStagedReduceMicrokernel),
     /// Cube-scope fused `Map -> Reduce -> Map` row reduction where each cube splits one row across
     /// its planes.
     CubeRow {
         /// Resolved cube row-reduce microkernel carrying its compile-time program.
-        microkernel: CubeRowReduceMicrokernel,
+        microkernel: Box<CubeRowReduceMicrokernel>,
         /// Row storage layout selecting direct writes or staged encoding.
         store: RowStore,
     },
     /// Cube-scope fused `Map -> Reduce -> Map` row reduction where each unit group owns one row.
     CubeGroupsRow {
         /// Resolved cube-groups row-reduce microkernel carrying its compile-time program.
-        microkernel: CubeGroupsRowReduceMicrokernel,
+        microkernel: Box<CubeGroupsRowReduceMicrokernel>,
         /// Row storage layout selecting direct writes or staged encoding.
         store: RowStore,
     },
@@ -104,18 +100,14 @@ pub enum ReduceMicrokernel {
 }
 
 /// Resolved pointwise map microkernel selected during launch preparation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MapMicrokernel {
     /// Unit-scope zero fill over each unit's assigned cells.
     UnitZero(UnitDirectZeroMicrokernel),
     /// Cube-scope generic pointwise map over row-wise runs.
     Cube {
         /// Resolved cube map microkernel carrying its compile-time bytecode program.
-        microkernel: CubeMapMicrokernel,
+        microkernel: Box<CubeMapMicrokernel>,
         /// Row storage layout selecting direct writes or staged encoding.
         store: RowStore,
     },
@@ -289,10 +281,6 @@ pub enum AttentionBackwardMicrokernel {
 
 /// Closed compile-time step expanding directly into a microkernel invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Attention and AttentionBackward are boxed at CompositionBlueprint dispatch boundaries"
-)]
 pub enum MicrokernelNode {
     /// Applies a pointwise map microkernel.
     Map(MapMicrokernel),
@@ -301,9 +289,9 @@ pub enum MicrokernelNode {
     /// Runs a resolved contraction microkernel.
     Contract(ContractMicrokernel),
     /// Runs a resolved forward attention or split-keys merge microkernel.
-    Attention(AttentionMicrokernel),
+    Attention(Box<AttentionMicrokernel>),
     /// Runs a resolved attention backward-pass microkernel.
-    AttentionBackward(AttentionBackwardMicrokernel),
+    AttentionBackward(Box<AttentionBackwardMicrokernel>),
 }
 
 /// Compile-time sequence of [`MicrokernelNode`]s executed at one [`Scope`].

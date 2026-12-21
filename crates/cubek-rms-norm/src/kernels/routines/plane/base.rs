@@ -122,7 +122,7 @@ impl Routine for PlaneRmsNormRoutine {
             ..PlaneCompositionSettings::DEFAULT
         });
         problem.prepare_routine(hw, scope_settings, |node| match node {
-            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(mk)) => Some(*mk),
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(mk)) => Some(**mk),
             _ => None,
         })
     }

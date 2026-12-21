@@ -7,7 +7,7 @@ use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
 use cubek_compose::settings::{PlaneCompositionSettings, ScopeSettings};
-use cubek_compose::{MicrokernelNode, ReduceMicrokernel, plane_composition_kernel};
+use cubek_compose::{MicrokernelNode, ReduceMicrokernel, StagePlan, plane_composition_kernel};
 use cubek_microkernel::reduce::plane::{
     PlaneShuffleReduceMicrokernel, PlaneShuffleReduceMicrokernelSettings,
 };
@@ -40,6 +40,25 @@ impl core::fmt::Display for PlaneShuffleReduceSettings {
 }
 
 pub type PlaneShuffleReduceBlueprint = ReduceBlueprint<PlaneShuffleReduceMicrokernel>;
+
+impl PlaneShuffleReduceRoutine {
+    pub(crate) fn prepare_from_stage(
+        hw: &Hardware,
+        problem: &ReduceRoutineProblem,
+        stage: &StagePlan,
+        settings: &PlaneShuffleReduceSettings,
+    ) -> Result<(PlaneShuffleReduceBlueprint, Grid), Decline> {
+        ReducePlanner::plan_admission(hw, problem)?;
+        let scope_settings = ScopeSettings::Plane(PlaneCompositionSettings {
+            planes_per_cube_count: u32::try_from(settings.plane_count).unwrap_or(u32::MAX),
+            ..PlaneCompositionSettings::DEFAULT
+        });
+        ReducePreparer::prepare_stage(problem, hw, stage, scope_settings, |node| match node {
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneShuffle(mk)) => Some(*mk),
+            _ => None,
+        })
+    }
+}
 
 impl Routine for PlaneShuffleReduceRoutine {
     type Problem = ReduceRoutineProblem;

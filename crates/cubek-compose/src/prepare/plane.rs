@@ -27,6 +27,45 @@ impl PlaneLaunchPreparer {
     pub const fn new() -> Self {
         Self {}
     }
+
+    pub(crate) fn prepare_with_estimate(
+        &self,
+        hw: &Hardware,
+        stage: &StagePlan,
+        settings: &ScopeSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        let ScopeSettings::Plane(plane) = *settings else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_SCOPE_SETTINGS,
+            });
+        };
+        let effective_contract = contract.or(stage.sink_contract.as_ref());
+        let problem = &stage.problem;
+        if problem.has_selection() || (problem.has_reduction() && ReduceSpecs::is_standalone(stage))
+        {
+            return ReducePreparer::prepare_plane(
+                hw,
+                stage,
+                &plane,
+                effective_contract,
+                include_estimate,
+            );
+        }
+        if problem.has_reduction() {
+            return RowReducePreparer::prepare_plane(
+                hw,
+                stage,
+                &plane,
+                effective_contract,
+                include_estimate,
+            );
+        }
+        Err(Decline::Unserved {
+            why: UNSUPPORTED_STAGE,
+        })
+    }
 }
 
 impl LaunchPreparer for PlaneLaunchPreparer {
@@ -57,23 +96,7 @@ impl LaunchPreparer for PlaneLaunchPreparer {
         settings: &ScopeSettings,
         contract: Option<&SinkContract>,
     ) -> Result<PreparedStage, Decline> {
-        let ScopeSettings::Plane(plane) = *settings else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_SCOPE_SETTINGS,
-            });
-        };
-        let effective_contract = contract.or(stage.sink_contract.as_ref());
-        let problem = &stage.problem;
-        if problem.has_selection() || (problem.has_reduction() && ReduceSpecs::is_standalone(stage))
-        {
-            return ReducePreparer::prepare_plane(hw, stage, &plane, effective_contract);
-        }
-        if problem.has_reduction() {
-            return RowReducePreparer::prepare_plane(hw, stage, &plane, effective_contract);
-        }
-        Err(Decline::Unserved {
-            why: UNSUPPORTED_STAGE,
-        })
+        self.prepare_with_estimate(hw, stage, settings, contract, true)
     }
 
     fn estimate(

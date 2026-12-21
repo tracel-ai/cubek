@@ -454,6 +454,7 @@ impl ReducePreparer {
         stage: &StagePlan,
         settings: &UnitCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if settings.units_per_cube_count == 0 {
             return Err(Decline::Unserved { why: ZERO_UNITS });
@@ -473,6 +474,7 @@ impl ReducePreparer {
             hw,
             stage,
             contract,
+            include_estimate,
             ReduceLaunch {
                 scope: Scope::Unit,
                 partitioning: Partitioning::new(specs.space(), levels),
@@ -508,6 +510,7 @@ impl ReducePreparer {
         stage: &StagePlan,
         settings: &UnitCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if settings.units_per_cube_count == 0 {
             return Err(Decline::Unserved { why: ZERO_UNITS });
@@ -534,6 +537,7 @@ impl ReducePreparer {
             hw,
             stage,
             contract,
+            include_estimate,
             ReduceLaunch {
                 scope: Scope::Unit,
                 partitioning: Partitioning::new(space, levels),
@@ -569,6 +573,7 @@ impl ReducePreparer {
         stage: &StagePlan,
         settings: &PlaneCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if settings.planes_per_cube_count == 0 {
             return Err(Decline::Unserved { why: ZERO_PLANES });
@@ -595,6 +600,7 @@ impl ReducePreparer {
             hw,
             stage,
             contract,
+            include_estimate,
             ReduceLaunch {
                 scope: Scope::Plane,
                 partitioning: Partitioning::new(specs.space(), levels),
@@ -632,6 +638,7 @@ impl ReducePreparer {
         stage: &StagePlan,
         settings: &CubeCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if settings.planes_per_cube_count == 0 {
             return Err(Decline::Unserved { why: ZERO_PLANES });
@@ -655,6 +662,7 @@ impl ReducePreparer {
             hw,
             stage,
             contract,
+            include_estimate,
             ReduceLaunch {
                 scope: Scope::Cube,
                 partitioning: Partitioning::new(specs.space(), levels),
@@ -696,6 +704,7 @@ impl ReducePreparer {
         stage: &StagePlan,
         settings: &HypercubeCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if settings.split_count == 0 {
             return Err(Decline::Unserved {
@@ -732,6 +741,7 @@ impl ReducePreparer {
                 &mk_settings,
                 unit_lines,
                 contract,
+                include_estimate,
             ),
             false => prepare_hypercube_last_arrival_reduce(
                 hw,
@@ -741,6 +751,7 @@ impl ReducePreparer {
                 &mk_settings,
                 unit_lines,
                 contract,
+                include_estimate,
             ),
         }
     }
@@ -868,6 +879,7 @@ fn finalize_reduce(
     hw: &Hardware,
     stage: &StagePlan,
     contract: Option<&SinkContract>,
+    include_estimate: bool,
     launch: ReduceLaunch,
     node: MicrokernelNode,
     estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
@@ -881,8 +893,11 @@ fn finalize_reduce(
         false,
     )
     .validate(hw, &grid, contract)?;
-    let mut estimate = KernelEstimate::from(&grid);
-    estimate_fn(&grid, &mut estimate);
+    let estimate = include_estimate.then(|| {
+        let mut est = KernelEstimate::from(&grid);
+        estimate_fn(&grid, &mut est);
+        est
+    });
     let blueprint = CompositionBlueprint::single(
         launch.scope,
         dynamic_reduce_partitioning(&launch.partitioning),
@@ -895,10 +910,11 @@ fn finalize_reduce(
         workspace_bytes: StageExtractor::new(stage)
             .workspace_bytes()
             .saturating_add(launch.extra_workspace_bytes),
-        estimate: Some(estimate),
+        estimate,
     })
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
 fn prepare_hypercube_last_arrival_reduce(
     hw: &Hardware,
     stage: &StagePlan,
@@ -907,6 +923,7 @@ fn prepare_hypercube_last_arrival_reduce(
     mk_settings: &CubeStagedReduceMicrokernelSettings,
     unit_lines: usize,
     contract: Option<&SinkContract>,
+    include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
     if u32::try_from(specs.reduced_count).is_err() {
         return Err(Decline::Unserved {
@@ -953,6 +970,7 @@ fn prepare_hypercube_last_arrival_reduce(
         hw,
         stage,
         contract,
+        include_estimate,
         ReduceLaunch {
             scope: Scope::Hypercube,
             partitioning: Partitioning::new(space, split.levels),
@@ -982,6 +1000,7 @@ fn prepare_hypercube_last_arrival_reduce(
     )
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
 fn prepare_hypercube_atomic_reduce(
     hw: &Hardware,
     stage: &StagePlan,
@@ -990,6 +1009,7 @@ fn prepare_hypercube_atomic_reduce(
     mk_settings: &CubeStagedReduceMicrokernelSettings,
     unit_lines: usize,
     contract: Option<&SinkContract>,
+    include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
     HypercubeAtomicReduceMicrokernel::admits(item)?;
     if !hw
@@ -1015,6 +1035,7 @@ fn prepare_hypercube_atomic_reduce(
         hw,
         stage,
         contract,
+        include_estimate,
         ReduceLaunch {
             scope: Scope::Hypercube,
             partitioning: Partitioning::new(specs.space(), split.levels),
@@ -1200,12 +1221,15 @@ fn atomic_staging(
 }
 
 fn dynamic_reduce_partitioning(partitioning: &Partitioning) -> Partitioning {
-    let dynamic: Vec<Dimension> = partitioning
-        .space()
-        .dimensions()
-        .filter(|&d| d != SLOTS)
-        .collect();
-    StageExtractor::with_dynamic_dims(partitioning, &dynamic)
+    let mut dynamic = [BATCH; 8];
+    let mut len = 0usize;
+    for dim in partitioning.space().dimensions() {
+        if dim != SLOTS && len < dynamic.len() {
+            dynamic[len] = dim;
+            len += 1;
+        }
+    }
+    StageExtractor::with_dynamic_dims(partitioning, &dynamic[..len])
 }
 
 fn apply_operand_binding<O: Copy + Eq>(

@@ -18,7 +18,8 @@ use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Launcher, Partitioning};
 use cubek_compose::settings::HypercubeReduceMode;
 use cubek_compose::{
-    KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel, hypercube_composition_kernel,
+    KernelOperandsLaunch, MicrokernelNode, ReduceMicrokernel, StagePlan,
+    hypercube_composition_kernel,
 };
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
@@ -182,6 +183,55 @@ const NO_U32_ATOMIC_COUNTER: Decline = Decline::Unserved {
     why: "the device does not support atomic add and load/store on u32 arrival counters",
 };
 
+impl HypercubeLastArrivalReduceRoutine {
+    pub(crate) fn prepare_from_stage(
+        hw: &Hardware,
+        problem: &ReduceRoutineProblem,
+        stage: &StagePlan,
+        settings: &HypercubeLastArrivalReduceSettings,
+    ) -> Result<(HypercubeLastArrivalReduceBlueprint, Grid), Decline> {
+        ReducePlanner::plan_admission(hw, problem)?;
+        if u32::try_from(problem.reduced_extent()).is_err() {
+            return Err(ROW_PAST_32_BITS);
+        }
+        let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
+        if !hw
+            .properties
+            .atomic_type_usage(u32_atomic)
+            .is_superset(AtomicUsage::Add | AtomicUsage::LoadStore)
+        {
+            return Err(NO_U32_ATOMIC_COUNTER);
+        }
+        let capacity = problem.workspace_capacity.ok_or(WRITES_NO_PARTIALS)?;
+        let carries_indices = problem.operation.carrier().carries_indices();
+        let extra_alignments = workspace_start_alignments(problem, carries_indices);
+        let scope_settings = ReducePreparer::hypercube_settings(
+            settings.microkernel.plane_count,
+            settings.unit_line_count,
+            HypercubeReduceMode::LastArrival,
+        );
+        let extract = |node: &MicrokernelNode| match node {
+            MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(mk)) => Some(*mk),
+            _ => None,
+        };
+        let (blueprint, grid) =
+            match ReducePreparer::extra_alignments_preserve_start(problem, extra_alignments) {
+                true => ReducePreparer::prepare_stage(problem, hw, stage, scope_settings, extract)?,
+                false => ReducePreparer::prepare_routine(
+                    problem,
+                    hw,
+                    scope_settings,
+                    extra_alignments,
+                    extract,
+                )?,
+            };
+        if !capacity.holds(&capacity_of(problem, &blueprint)) {
+            return Err(PARTIALS_TOO_SHORT);
+        }
+        Ok((blueprint, grid))
+    }
+}
+
 impl Routine for HypercubeLastArrivalReduceRoutine {
     type Problem = ReduceRoutineProblem;
     type Microkernel = HypercubeLastArrivalReduceMicrokernel;
@@ -227,6 +277,7 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
         {
             return Err(NO_U32_ATOMIC_COUNTER);
         }
+        let capacity = problem.workspace_capacity.ok_or(WRITES_NO_PARTIALS)?;
         let carries_indices = problem.operation.carrier().carries_indices();
         let extra_alignments = workspace_start_alignments(problem, carries_indices);
         let scope_settings = ReducePreparer::hypercube_settings(
@@ -244,7 +295,6 @@ impl Routine for HypercubeLastArrivalReduceRoutine {
                 _ => None,
             },
         )?;
-        let capacity = problem.workspace_capacity.ok_or(WRITES_NO_PARTIALS)?;
         if !capacity.holds(&capacity_of(problem, &blueprint)) {
             return Err(PARTIALS_TOO_SHORT);
         }

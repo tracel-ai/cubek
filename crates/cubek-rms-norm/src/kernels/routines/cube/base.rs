@@ -103,7 +103,7 @@ impl Routine for CubeRmsNormRoutine {
         });
         problem.prepare_routine(hw, scope_settings, |node| match node {
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, .. }) => {
-                Some(*microkernel)
+                Some(**microkernel)
             }
             _ => None,
         })

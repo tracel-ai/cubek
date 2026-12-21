@@ -7,7 +7,7 @@ use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
 use cubek_compose::settings::ScopeSettings;
-use cubek_compose::{MicrokernelNode, ReduceMicrokernel, unit_composition_kernel};
+use cubek_compose::{MicrokernelNode, ReduceMicrokernel, StagePlan, unit_composition_kernel};
 use cubek_microkernel::reduce::unit::{
     UnitDirectReduceMicrokernel, UnitDirectReduceMicrokernelSettings,
 };
@@ -41,6 +41,25 @@ impl core::fmt::Display for UnitDirectReduceSettings {
 }
 
 pub type UnitDirectReduceBlueprint = ReduceBlueprint<UnitDirectReduceMicrokernel>;
+
+impl UnitDirectReduceRoutine {
+    pub(crate) fn prepare_from_stage(
+        hw: &Hardware,
+        problem: &ReduceRoutineProblem,
+        stage: &StagePlan,
+        settings: &UnitDirectReduceSettings,
+    ) -> Result<(UnitDirectReduceBlueprint, Grid), Decline> {
+        ReducePlanner::plan_admission(hw, problem)?;
+        let scope_settings = ScopeSettings::Unit(ReducePreparer::unit_settings_for_planes(
+            hw,
+            settings.plane_count,
+        ));
+        ReducePreparer::prepare_stage(problem, hw, stage, scope_settings, |node| match node {
+            MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(mk)) => Some(*mk),
+            _ => None,
+        })
+    }
+}
 
 impl Routine for UnitDirectReduceRoutine {
     type Problem = ReduceRoutineProblem;

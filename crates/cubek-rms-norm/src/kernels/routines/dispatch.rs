@@ -105,17 +105,23 @@ fn build_composed<M>(
         RmsNormDispatchTarget::Plane(microkernel) => CompositionBlueprint::single(
             Scope::Plane,
             partitioning,
-            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)),
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(Box::new(microkernel))),
         ),
         RmsNormDispatchTarget::Cube(microkernel) => CompositionBlueprint::single(
             Scope::Cube,
             partitioning,
-            MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, store }),
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow {
+                microkernel: Box::new(microkernel),
+                store,
+            }),
         ),
         RmsNormDispatchTarget::CubeGroups(microkernel) => CompositionBlueprint::single(
             Scope::Cube,
             partitioning,
-            MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, store }),
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow {
+                microkernel: Box::new(microkernel),
+                store,
+            }),
         ),
     }
 }

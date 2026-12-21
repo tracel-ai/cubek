@@ -27,6 +27,68 @@ impl CubeLaunchPreparer {
     pub const fn new() -> Self {
         Self {}
     }
+
+    pub(crate) fn prepare_with_estimate(
+        &self,
+        hw: &Hardware,
+        stage: &StagePlan,
+        settings: &ScopeSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        let ScopeSettings::Cube(cube) = *settings else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_SCOPE_SETTINGS,
+            });
+        };
+        let effective_contract = contract.or(stage.sink_contract.as_ref());
+        let problem = &stage.problem;
+        if problem.has_reduction()
+            && let Ok(specs) = WindowReduceSpecs::extract(stage)
+        {
+            return WindowReducePreparer::prepare_cube(
+                hw,
+                stage,
+                &specs,
+                &cube,
+                effective_contract,
+                include_estimate,
+            );
+        }
+        if problem.has_selection() || (problem.has_reduction() && ReduceSpecs::is_standalone(stage))
+        {
+            return ReducePreparer::prepare_cube(
+                hw,
+                stage,
+                &cube,
+                effective_contract,
+                include_estimate,
+            );
+        }
+        if problem.has_reduction() {
+            check_planes(&cube)?;
+            return RowReducePreparer::prepare_cube(
+                hw,
+                stage,
+                &cube,
+                effective_contract,
+                include_estimate,
+            );
+        }
+        if problem.is_pointwise() {
+            check_planes(&cube)?;
+            return MapPreparer::prepare_cube(
+                hw,
+                stage,
+                &cube,
+                effective_contract,
+                include_estimate,
+            );
+        }
+        Err(Decline::Unserved {
+            why: UNSUPPORTED_STAGE,
+        })
+    }
 }
 
 impl LaunchPreparer for CubeLaunchPreparer {
@@ -64,39 +126,7 @@ impl LaunchPreparer for CubeLaunchPreparer {
         settings: &ScopeSettings,
         contract: Option<&SinkContract>,
     ) -> Result<PreparedStage, Decline> {
-        let ScopeSettings::Cube(cube) = *settings else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_SCOPE_SETTINGS,
-            });
-        };
-        let effective_contract = contract.or(stage.sink_contract.as_ref());
-        let problem = &stage.problem;
-        if problem.has_reduction()
-            && let Ok(specs) = WindowReduceSpecs::extract(stage)
-        {
-            return WindowReducePreparer::prepare_cube(
-                hw,
-                stage,
-                &specs,
-                &cube,
-                effective_contract,
-            );
-        }
-        if problem.has_selection() || (problem.has_reduction() && ReduceSpecs::is_standalone(stage))
-        {
-            return ReducePreparer::prepare_cube(hw, stage, &cube, effective_contract);
-        }
-        if problem.has_reduction() {
-            check_planes(&cube)?;
-            return RowReducePreparer::prepare_cube(hw, stage, &cube, effective_contract);
-        }
-        if problem.is_pointwise() {
-            check_planes(&cube)?;
-            return MapPreparer::prepare_cube(hw, stage, &cube, effective_contract);
-        }
-        Err(Decline::Unserved {
-            why: UNSUPPORTED_STAGE,
-        })
+        self.prepare_with_estimate(hw, stage, settings, contract, true)
     }
 
     fn estimate(

@@ -128,7 +128,7 @@ impl Routine for CubeSwigluRoutine {
                 cause: None,
             });
         };
-        let microkernel = *microkernel;
+        let microkernel = **microkernel;
         let partitioning = SwigluPartitioning::from_prepared(
             problem.space(),
             prepared.blueprint().partitioning(),
@@ -160,7 +160,7 @@ impl SwigluRoutine<CubeMapMicrokernel> for CubeSwigluRoutine {
                 Scope::Cube,
                 blueprint.partitioning.to_kernel(),
                 MicrokernelNode::Map(MapMicrokernel::Cube {
-                    microkernel: blueprint.microkernel,
+                    microkernel: Box::new(blueprint.microkernel),
                     store: problem.store,
                 }),
             )

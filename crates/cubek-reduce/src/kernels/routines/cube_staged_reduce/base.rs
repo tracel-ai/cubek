@@ -7,7 +7,7 @@ use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
 use cubek_compose::settings::{CubeCompositionSettings, ScopeSettings};
-use cubek_compose::{MicrokernelNode, ReduceMicrokernel, cube_composition_kernel};
+use cubek_compose::{MicrokernelNode, ReduceMicrokernel, StagePlan, cube_composition_kernel};
 use cubek_microkernel::reduce::cube::{
     CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings,
 };
@@ -36,6 +36,26 @@ impl core::fmt::Display for CubeStagedReduceSettings {
 }
 
 pub type CubeStagedReduceBlueprint = ReduceBlueprint<CubeStagedReduceMicrokernel>;
+
+impl CubeStagedReduceRoutine {
+    pub(crate) fn prepare_from_stage(
+        hw: &Hardware,
+        problem: &ReduceRoutineProblem,
+        stage: &StagePlan,
+        settings: &CubeStagedReduceSettings,
+    ) -> Result<(CubeStagedReduceBlueprint, Grid), Decline> {
+        ReducePlanner::plan_admission(hw, problem)?;
+        let scope_settings = ScopeSettings::Cube(CubeCompositionSettings {
+            planes_per_cube_count: u32::try_from(settings.microkernel.plane_count)
+                .unwrap_or(u32::MAX),
+            ..CubeCompositionSettings::DEFAULT
+        });
+        ReducePreparer::prepare_stage(problem, hw, stage, scope_settings, |node| match node {
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeStaged(mk)) => Some(*mk),
+            _ => None,
+        })
+    }
+}
 
 impl Routine for CubeStagedReduceRoutine {
     type Problem = ReduceRoutineProblem;

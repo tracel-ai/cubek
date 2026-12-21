@@ -113,7 +113,7 @@ pub fn cube_composition_kernel<
                     operands,
                     &served,
                     &partitioning,
-                    microkernel,
+                    *microkernel,
                     stage,
                 );
             }
@@ -126,7 +126,7 @@ pub fn cube_composition_kernel<
                     operands,
                     &served,
                     &partitioning,
-                    microkernel,
+                    *microkernel,
                     groups,
                     stage,
                 );
@@ -139,7 +139,7 @@ pub fn cube_composition_kernel<
                     operands,
                     &served,
                     &partitioning,
-                    microkernel,
+                    *microkernel,
                     stage,
                 );
             }
@@ -161,39 +161,42 @@ pub fn cube_composition_kernel<
                     microkernel,
                 );
             }
-            MicrokernelNode::Attention(AttentionMicrokernel::CubeStaged {
-                microkernel,
-                visibility,
-                compact,
-            }) => {
-                run_cube_staged_attention::<EA, ER, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    &partitioning,
+            MicrokernelNode::Attention(attention) => match *attention {
+                AttentionMicrokernel::CubeStaged {
                     microkernel,
                     visibility,
                     compact,
-                    comptime!(blueprint.storage().clone()),
-                );
-            }
-            MicrokernelNode::Attention(AttentionMicrokernel::CubeShuffle {
-                microkernel,
-                value_dim_count,
-                visibility,
-                compact,
-            }) => {
-                run_cube_shuffle_attention::<EA, EL, ER, E, VO, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    &partitioning,
+                } => {
+                    run_cube_staged_attention::<EA, ER, O::Served<E>>(
+                        operands,
+                        &served,
+                        &aux0,
+                        &partitioning,
+                        microkernel,
+                        visibility,
+                        compact,
+                        comptime!(blueprint.storage().clone()),
+                    );
+                }
+                AttentionMicrokernel::CubeShuffle {
                     microkernel,
                     value_dim_count,
                     visibility,
                     compact,
-                );
-            }
+                } => {
+                    run_cube_shuffle_attention::<EA, EL, ER, E, VO, O::Served<E>>(
+                        operands,
+                        &served,
+                        &aux0,
+                        &partitioning,
+                        microkernel,
+                        value_dim_count,
+                        visibility,
+                        compact,
+                    );
+                }
+                _ => {}
+            },
             MicrokernelNode::AttentionBackward(node) => {
                 run_cube_attention_backward::<EA, EL, O::Served<E>>(
                     operands,
@@ -201,7 +204,7 @@ pub fn cube_composition_kernel<
                     &aux0,
                     raw_outputs,
                     &partitioning,
-                    node,
+                    *node,
                 );
             }
             _ => {}

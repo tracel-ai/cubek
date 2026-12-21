@@ -24,6 +24,35 @@ impl HypercubeLaunchPreparer {
     pub const fn new() -> Self {
         Self {}
     }
+
+    pub(crate) fn prepare_with_estimate(
+        &self,
+        hw: &Hardware,
+        stage: &StagePlan,
+        settings: &ScopeSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        let ScopeSettings::Hypercube(hc) = *settings else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_SCOPE_SETTINGS,
+            });
+        };
+        let effective_contract = contract.or(stage.sink_contract.as_ref());
+        let problem = &stage.problem;
+        if problem.has_reduction() || problem.has_selection() {
+            return ReducePreparer::prepare_hypercube(
+                hw,
+                stage,
+                &hc,
+                effective_contract,
+                include_estimate,
+            );
+        }
+        Err(Decline::Unserved {
+            why: UNSUPPORTED_STAGE,
+        })
+    }
 }
 
 impl LaunchPreparer for HypercubeLaunchPreparer {
@@ -50,19 +79,7 @@ impl LaunchPreparer for HypercubeLaunchPreparer {
         settings: &ScopeSettings,
         contract: Option<&SinkContract>,
     ) -> Result<PreparedStage, Decline> {
-        let ScopeSettings::Hypercube(hc) = *settings else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_SCOPE_SETTINGS,
-            });
-        };
-        let effective_contract = contract.or(stage.sink_contract.as_ref());
-        let problem = &stage.problem;
-        if problem.has_reduction() || problem.has_selection() {
-            return ReducePreparer::prepare_hypercube(hw, stage, &hc, effective_contract);
-        }
-        Err(Decline::Unserved {
-            why: UNSUPPORTED_STAGE,
-        })
+        self.prepare_with_estimate(hw, stage, settings, contract, true)
     }
 
     fn estimate(

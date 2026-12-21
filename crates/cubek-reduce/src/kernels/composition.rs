@@ -12,7 +12,9 @@ use cubek_compose::settings::{
     CubeCompositionSettings, HypercubeCompositionSettings, HypercubeReduceMode, ScopeSettings,
     UnitCompositionSettings,
 };
-use cubek_compose::{Candidate, Composable, ExecutionPlan, MapMicrokernel, MicrokernelNode};
+use cubek_compose::{
+    Candidate, Composable, ExecutionPlan, MapMicrokernel, MicrokernelNode, StagePlan,
+};
 use cubek_microkernel::reduce::{BATCH, PARTIALS, REDUCED, ReduceOperation, SLOTS};
 use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 use cubek_std::Hardware;
@@ -21,6 +23,7 @@ use cubek_std::operand::{OperandBindingSpec, TensorId};
 use cubek_std::routine::Grid;
 use cubek_std::tensor::Placement;
 use cubek_std::tune_key::LineAlignment;
+use std::borrow::Cow;
 
 use crate::kernels::{
     ReduceBlueprint, ReduceIndices, ReducePlanner, ReduceRoutineProblem, UNBOUND_LINES_NARROWER,
@@ -35,32 +38,50 @@ const UNEXPECTED_MICROKERNEL: &str = "reduction prepared an unexpected microkern
 impl Composable for ReduceRoutineProblem {
     fn to_composition(&self) -> ProblemComposition {
         let has_slots = self.operation.written_per_row() > 1;
-        let (space, batch_dims, dynamic_dims) = canonical_space(self);
-        let input_dims: Vec<Dimension> = match self.lines_along() == REDUCED {
-            true => batch_dims.iter().copied().chain([REDUCED]).collect(),
-            false => core::iter::once(REDUCED)
-                .chain(batch_dims.iter().copied())
-                .collect(),
-        };
-        let out_dims = match has_slots {
-            true => batch_dims.iter().copied().chain([SLOTS]).collect(),
-            false => batch_dims,
+        let CanonicalSpace {
+            space,
+            batch_dims,
+            batch_len,
+            dynamic_dims,
+            dynamic_len,
+        } = canonical_space(self);
+        let batch = &batch_dims[..batch_len];
+        let mut input_buf = [REDUCED; 3];
+        let input_len = batch_len + 1;
+        match self.lines_along() == REDUCED {
+            true => {
+                input_buf[..batch_len].copy_from_slice(batch);
+                input_buf[batch_len] = REDUCED;
+            }
+            false => {
+                input_buf[0] = REDUCED;
+                input_buf[1..1 + batch_len].copy_from_slice(batch);
+            }
+        }
+        let mut out_buf = [SLOTS; 3];
+        out_buf[..batch_len].copy_from_slice(batch);
+        let out_len = match has_slots {
+            true => {
+                out_buf[batch_len] = SLOTS;
+                batch_len + 1
+            }
+            false => batch_len,
         };
         let mut pc = ProblemComposition::new(space);
-        let input = pc.input(&input_dims);
+        let input = pc.input(&input_buf[..input_len]);
         let (out, indices) = build_reduce_output(
             &mut pc,
             input,
             self.operation,
             self.indices.is_some(),
             has_slots,
-            &out_dims,
+            &out_buf[..out_len],
         );
         pc.output(out);
         if let Some(idx) = indices {
             pc.output(idx);
         }
-        pc.dynamic(&dynamic_dims);
+        pc.dynamic(&dynamic_dims[..dynamic_len]);
         pc
     }
 
@@ -156,6 +177,40 @@ impl ReducePreparer {
         })
     }
 
+    /// Plans `problem` into its single `cubek-compose` [`StagePlan`] so multiple routines or
+    /// settings can prepare against the same stage without re-running composition planning.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`Decline`] raised by [`ExecutionPlan::plan_composable`], or
+    /// [`Decline::Broken`] if the reduction does not plan to exactly one stage.
+    pub fn plan_stage(hw: &Hardware, problem: &ReduceRoutineProblem) -> Result<StagePlan, Decline> {
+        let plan = ExecutionPlan::plan_composable(hw, problem)?;
+        let [stage] = plan.stages() else {
+            return Err(Decline::Broken {
+                condition: UNEXPECTED_STAGE_COUNT,
+                cause: None,
+            });
+        };
+        Ok(stage.clone())
+    }
+
+    /// Prepares a pre-planned reduction `stage` for `problem` and `settings`, checking unbound
+    /// line-width constraints without re-running [`ExecutionPlan::plan_composable`].
+    ///
+    /// Assumes `stage` was produced by [`plan_stage`](Self::plan_stage) for `problem` on `hw`.
+    pub fn prepare_stage<M>(
+        problem: &ReduceRoutineProblem,
+        hw: &Hardware,
+        stage: &StagePlan,
+        settings: ScopeSettings,
+        extract: impl FnOnce(&MicrokernelNode) -> Option<M>,
+    ) -> Result<(ReduceBlueprint<M>, Grid), Decline> {
+        let prepared = Self::finish_stage(problem, hw, stage, settings, extract)?;
+        check_unbound_non_contiguous(problem)?;
+        Ok(prepared)
+    }
+
     /// Plans and prepares `problem` through `cubek-compose` for `settings` and
     /// `extra_input_alignments`, extracting the single prepared microkernel node with `extract`.
     ///
@@ -169,13 +224,21 @@ impl ReducePreparer {
     ) -> Result<(ReduceBlueprint<M>, Grid), Decline> {
         let adjusted = with_extra_input_alignments(problem, extra_input_alignments);
         let prepared = Self::prepare_composed(&adjusted, hw, settings, extract)?;
-        if problem.contiguous.is_none()
-            && problem.input_layout.elem_alignment.is_stored_piece()
-            && problem.input_layout.elem_alignment != ElemAlignment::stored_piece(1)
-        {
-            return Err(UNBOUND_LINES_NARROWER);
-        }
+        check_unbound_non_contiguous(problem)?;
         Ok(prepared)
+    }
+
+    /// Returns whether `extra_input_alignments` leaves `problem`'s effective input start alignment
+    /// unchanged so a pre-planned [`StagePlan`] for `problem` can be reused directly.
+    pub(crate) fn extra_alignments_preserve_start(
+        problem: &ReduceRoutineProblem,
+        extra: [Option<ElemAlignment>; 2],
+    ) -> bool {
+        combined_start_bytes(
+            problem.input_layout.start_bytes,
+            problem.elements.input,
+            extra,
+        ) == problem.input_layout.start_bytes
     }
 
     /// Plans and prepares the output-zeroing stage for `problem` through `cubek-compose`.
@@ -207,14 +270,29 @@ impl ReducePreparer {
 
 impl ReducePreparer {
     fn zero_composition(problem: &ReduceRoutineProblem) -> (ProblemComposition, TensorId) {
-        let (space, batch_dims, dynamic_dims) = canonical_space(problem);
-        let out_dims: Vec<Dimension> = match problem.lines_along() == BATCH {
-            true => core::iter::once(SLOTS).chain(batch_dims).collect(),
-            false => batch_dims.into_iter().chain([SLOTS]).collect(),
-        };
+        let CanonicalSpace {
+            space,
+            batch_dims,
+            batch_len,
+            dynamic_dims,
+            dynamic_len,
+        } = canonical_space(problem);
+        let batch = &batch_dims[..batch_len];
+        let mut out_buf = [SLOTS; 3];
+        let out_len = batch_len + 1;
+        match problem.lines_along() == BATCH {
+            true => {
+                out_buf[0] = SLOTS;
+                out_buf[1..1 + batch_len].copy_from_slice(batch);
+            }
+            false => {
+                out_buf[..batch_len].copy_from_slice(batch);
+                out_buf[batch_len] = SLOTS;
+            }
+        }
         let mut pc = ProblemComposition::new(space);
-        let out = pc.map_into(MapOp::Zero, &[], &out_dims);
-        pc.output(out).dynamic(&dynamic_dims);
+        let out = pc.map_into(MapOp::Zero, &[], &out_buf[..out_len]);
+        pc.output(out).dynamic(&dynamic_dims[..dynamic_len]);
         (pc, out)
     }
 
@@ -241,6 +319,16 @@ impl ReducePreparer {
                 cause: None,
             });
         };
+        Self::finish_stage(problem, hw, stage, settings, extract)
+    }
+
+    fn finish_stage<M>(
+        problem: &ReduceRoutineProblem,
+        hw: &Hardware,
+        stage: &StagePlan,
+        settings: ScopeSettings,
+        extract: impl FnOnce(&MicrokernelNode) -> Option<M>,
+    ) -> Result<(ReduceBlueprint<M>, Grid), Decline> {
         let prepared = Candidate::prepare_with_settings(hw, stage, &settings)?;
         let microkernel =
             prepared
@@ -269,17 +357,31 @@ impl ReducePreparer {
     }
 }
 
+fn check_unbound_non_contiguous(problem: &ReduceRoutineProblem) -> Result<(), Decline> {
+    if problem.contiguous.is_none()
+        && problem.input_layout.elem_alignment.is_stored_piece()
+        && problem.input_layout.elem_alignment != ElemAlignment::stored_piece(1)
+    {
+        return Err(UNBOUND_LINES_NARROWER);
+    }
+    Ok(())
+}
+
 fn with_extra_input_alignments(
     problem: &ReduceRoutineProblem,
     extra: [Option<ElemAlignment>; 2],
-) -> ReduceRoutineProblem {
-    let mut adjusted = problem.clone();
-    adjusted.input_layout.start_bytes = combined_start_bytes(
+) -> Cow<'_, ReduceRoutineProblem> {
+    let start_bytes = combined_start_bytes(
         problem.input_layout.start_bytes,
         problem.elements.input,
         extra,
     );
-    adjusted
+    if start_bytes == problem.input_layout.start_bytes {
+        return Cow::Borrowed(problem);
+    }
+    let mut adjusted = problem.clone();
+    adjusted.input_layout.start_bytes = start_bytes;
+    Cow::Owned(adjusted)
 }
 
 fn non_zero_elem_start_bytes(elem: ElemType) -> u64 {
@@ -366,28 +468,40 @@ fn build_indexed_reduce_output(
     (out, Some(idx))
 }
 
-fn canonical_space(problem: &ReduceRoutineProblem) -> (Space, Vec<Dimension>, Vec<Dimension>) {
+struct CanonicalSpace {
+    space: Space,
+    batch_dims: [Dimension; 2],
+    batch_len: usize,
+    dynamic_dims: [Dimension; 3],
+    dynamic_len: usize,
+}
+
+fn canonical_space(problem: &ReduceRoutineProblem) -> CanonicalSpace {
     let rows = problem.row_count();
     let reduced = problem.reduced_extent();
     let written = problem.operation.written_per_row();
     let inner = problem.line_stays_in();
     if problem.lines_along() == BATCH && inner > 0 && rows > inner && rows.is_multiple_of(inner) {
-        (
-            Space::new(&[
+        CanonicalSpace {
+            space: Space::new(&[
                 (OUTER_BATCH, rows / inner),
                 (BATCH, inner),
                 (REDUCED, reduced),
                 (SLOTS, written),
             ]),
-            vec![OUTER_BATCH, BATCH],
-            vec![OUTER_BATCH, BATCH, REDUCED],
-        )
+            batch_dims: [OUTER_BATCH, BATCH],
+            batch_len: 2,
+            dynamic_dims: [OUTER_BATCH, BATCH, REDUCED],
+            dynamic_len: 3,
+        }
     } else {
-        (
-            Space::new(&[(BATCH, rows), (REDUCED, reduced), (SLOTS, written)]),
-            vec![BATCH],
-            vec![BATCH, REDUCED],
-        )
+        CanonicalSpace {
+            space: Space::new(&[(BATCH, rows), (REDUCED, reduced), (SLOTS, written)]),
+            batch_dims: [BATCH, BATCH],
+            batch_len: 1,
+            dynamic_dims: [BATCH, REDUCED, REDUCED],
+            dynamic_len: 2,
+        }
     }
 }
 

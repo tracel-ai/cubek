@@ -1,5 +1,6 @@
 //! Heuristic routine selection when no autotune measurement is available ([`ReduceSelector`]).
 
+use crate::kernels::composition::ReducePreparer;
 use crate::kernels::{
     BATCH, CubeStagedReduceRoutine, HypercubeLastArrivalReduceRoutine,
     HypercubeLastArrivalReduceSettings, PlaneShuffleReduceRoutine, ReduceBlueprint, ReduceExecutor,
@@ -7,6 +8,7 @@ use crate::kernels::{
     UnitDirectReduceRoutine,
 };
 use cubecl::tile::launch::Decline;
+use cubek_compose::StagePlan;
 use cubek_microkernel::reduce::ReduceCarrier;
 use cubek_std::Hardware;
 use cubek_std::routine::{Grid, Routine};
@@ -44,26 +46,49 @@ impl ReduceSelector {
     /// or the decline from the final unit fallback when the problem is unserved on `hw`.
     pub fn select(hw: &Hardware, tensors: &ReduceTensors) -> Result<(), Decline> {
         let keyed = tensors.problem().keyed();
-        if let Some(served) = filling_the_device::<UnitDirectReduceRoutine>(hw, &keyed)?
-            && unit_keeps_up(hw, &keyed, served.blueprint.lane_count)
-            && try_launch::<UnitDirectReduceRoutine>(hw, tensors, &served.settings)?
-        {
-            return Ok(());
-        }
-        if let Some(served) = filling_the_device::<PlaneShuffleReduceRoutine>(hw, &keyed)?
-            && try_launch::<PlaneShuffleReduceRoutine>(hw, tensors, &served.settings)?
-        {
-            return Ok(());
-        }
-        if let Some(settings) = hypercube_filling_the_device(hw, &keyed)?
-            && try_launch::<HypercubeLastArrivalReduceRoutine>(hw, tensors, &settings)?
-        {
-            return Ok(());
-        }
-        if let Some(served) = first_served::<CubeStagedReduceRoutine>(hw, &keyed)?
-            && try_launch::<CubeStagedReduceRoutine>(hw, tensors, &served.settings)?
-        {
-            return Ok(());
+        if let Ok(keyed_stage) = ReducePreparer::plan_stage(hw, &keyed) {
+            if let Some(served) = filling_the_device_with::<UnitDirectReduceRoutine>(
+                hw,
+                &keyed,
+                |hw, problem, settings| {
+                    UnitDirectReduceRoutine::prepare_from_stage(hw, problem, &keyed_stage, settings)
+                },
+            )? && unit_keeps_up(hw, &keyed, served.blueprint.lane_count)
+                && try_launch::<UnitDirectReduceRoutine>(hw, tensors, &served.settings)?
+            {
+                return Ok(());
+            }
+            if let Some(served) = filling_the_device_with::<PlaneShuffleReduceRoutine>(
+                hw,
+                &keyed,
+                |hw, problem, settings| {
+                    PlaneShuffleReduceRoutine::prepare_from_stage(
+                        hw,
+                        problem,
+                        &keyed_stage,
+                        settings,
+                    )
+                },
+            )? && try_launch::<PlaneShuffleReduceRoutine>(hw, tensors, &served.settings)?
+            {
+                return Ok(());
+            }
+            if let Some(settings) =
+                hypercube_filling_the_device_from_stage(hw, &keyed, &keyed_stage)?
+                && try_launch::<HypercubeLastArrivalReduceRoutine>(hw, tensors, &settings)?
+            {
+                return Ok(());
+            }
+            if let Some(served) = first_served_with::<CubeStagedReduceRoutine>(
+                hw,
+                &keyed,
+                |hw, problem, settings| {
+                    CubeStagedReduceRoutine::prepare_from_stage(hw, problem, &keyed_stage, settings)
+                },
+            )? && try_launch::<CubeStagedReduceRoutine>(hw, tensors, &served.settings)?
+            {
+                return Ok(());
+            }
         }
         ReduceExecutor::execute_kernel(ReduceKernel::Unit, hw, tensors)
     }
@@ -110,10 +135,30 @@ fn classify_split_fit(
 /// # Errors
 ///
 /// Propagates any [`Decline::Broken`] from `prepare`.
+#[cfg(test)]
 fn hypercube_filling_the_device(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
 ) -> Result<Option<HypercubeLastArrivalReduceSettings>, Decline> {
+    if problem.workspace_capacity.is_none() {
+        return Ok(None);
+    }
+    let stage = match ReducePreparer::plan_stage(hw, problem) {
+        Ok(stage) => stage,
+        Err(broken @ Decline::Broken { .. }) => return Err(broken),
+        Err(_) => return Ok(None),
+    };
+    hypercube_filling_the_device_from_stage(hw, problem, &stage)
+}
+
+fn hypercube_filling_the_device_from_stage(
+    hw: &Hardware,
+    problem: &ReduceRoutineProblem,
+    stage: &StagePlan,
+) -> Result<Option<HypercubeLastArrivalReduceSettings>, Decline> {
+    if problem.workspace_capacity.is_none() {
+        return Ok(None);
+    }
     let mut most_cubes = None;
     let most_lines_only = matches!(
         problem.operation.carrier(),
@@ -127,7 +172,9 @@ fn hypercube_filling_the_device(
                     == HypercubeLastArrivalReduceSettings::UNIT_LINE_COUNTS[0]
         });
     for settings in settings {
-        let blueprint = match HypercubeLastArrivalReduceRoutine::prepare(hw, problem, &settings) {
+        let blueprint = match HypercubeLastArrivalReduceRoutine::prepare_from_stage(
+            hw, problem, stage, &settings,
+        ) {
             Ok((blueprint, _)) => blueprint,
             Err(broken @ Decline::Broken { .. }) => return Err(broken),
             Err(_) => continue,
@@ -161,13 +208,19 @@ struct ServedSetting<R: ReduceRoutine> {
     pub grid: Grid,
 }
 
-/// First setting of `R` that prepares `problem` on `hw`, propagating [`Decline::Broken`].
-fn first_served<R: ReduceRoutine>(
+/// First setting of `R` that prepares `problem` on `hw` using `prepare`, propagating
+/// [`Decline::Broken`].
+fn first_served_with<R: ReduceRoutine>(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
+    mut prepare: impl FnMut(
+        &Hardware,
+        &ReduceRoutineProblem,
+        &R::Settings,
+    ) -> Result<(ReduceBlueprint<R::Microkernel>, Grid), Decline>,
 ) -> Result<Option<ServedSetting<R>>, Decline> {
     for settings in R::settings(hw) {
-        match R::prepare(hw, problem, &settings) {
+        match prepare(hw, problem, &settings) {
             Ok((blueprint, grid)) => {
                 return Ok(Some(ServedSetting {
                     settings,
@@ -182,13 +235,36 @@ fn first_served<R: ReduceRoutine>(
     Ok(None)
 }
 
+/// [`first_served_with`]'s entry when its launch grid fills `hw`.
+fn filling_the_device_with<R: ReduceRoutine>(
+    hw: &Hardware,
+    problem: &ReduceRoutineProblem,
+    prepare: impl FnMut(
+        &Hardware,
+        &ReduceRoutineProblem,
+        &R::Settings,
+    ) -> Result<(ReduceBlueprint<R::Microkernel>, Grid), Decline>,
+) -> Result<Option<ServedSetting<R>>, Decline> {
+    Ok(first_served_with::<R>(hw, problem, prepare)?
+        .filter(|served| hw.halvings_short_of_filling(&served.grid.launch) == 0))
+}
+
+/// First setting of `R` that prepares `problem` on `hw`, propagating [`Decline::Broken`].
+#[cfg(test)]
+fn first_served<R: ReduceRoutine>(
+    hw: &Hardware,
+    problem: &ReduceRoutineProblem,
+) -> Result<Option<ServedSetting<R>>, Decline> {
+    first_served_with::<R>(hw, problem, R::prepare)
+}
+
 /// [`first_served`]'s entry when its launch grid fills `hw`.
+#[cfg(test)]
 fn filling_the_device<R: ReduceRoutine>(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
 ) -> Result<Option<ServedSetting<R>>, Decline> {
-    Ok(first_served::<R>(hw, problem)?
-        .filter(|served| hw.halvings_short_of_filling(&served.grid.launch) == 0))
+    filling_the_device_with::<R>(hw, problem, R::prepare)
 }
 
 /// Attempts to prepare and launch `R` at `settings` on `tensors`. Returns `Ok(false)` on

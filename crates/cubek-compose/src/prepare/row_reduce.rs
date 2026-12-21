@@ -219,6 +219,7 @@ impl RowReducePreparer {
         stage: &StagePlan,
         settings: &PlaneCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if settings.planes_per_cube_count == 0 {
             return Err(Decline::Unserved { why: ZERO_PLANES });
@@ -248,11 +249,11 @@ impl RowReducePreparer {
             ..item
         };
         let rows = partitioning.box_of(ComputeScope::Plane).extent(R) * planes;
-        let staging = specs.cube_staging(rows, specs.dim_count);
         RowStorePreparer::prepare_stage(
             hw,
             stage,
             contract,
+            include_estimate,
             RowStoreLaunch {
                 scope: Scope::Plane,
                 partitioning,
@@ -266,9 +267,9 @@ impl RowReducePreparer {
                 include_batch: true,
                 store: RowStore::Plain,
             },
-            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)),
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(Box::new(microkernel))),
             |grid, estimate| {
-                estimate.staging = Some(staging);
+                estimate.staging = Some(specs.cube_staging(rows, specs.dim_count));
                 microkernel.estimate(&settled_item, &(), grid.planes(), estimate);
             },
         )
@@ -286,6 +287,7 @@ impl RowReducePreparer {
         stage: &StagePlan,
         settings: &CubeCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         let specs = RowReduceSpecs::extract(stage)?;
         let item = specs.widest_width(hw, stage);
@@ -301,52 +303,87 @@ impl RowReducePreparer {
                 hw,
                 stage,
                 contract,
+                include_estimate,
                 &specs,
                 item,
                 settings,
                 &plane_mk_settings,
             ),
-            CubeRowNormMode::Plane => {
-                prepare_cube_plane(hw, stage, contract, &specs, item, &plane_mk_settings)
-            }
-            CubeRowNormMode::Groups => {
-                finalize_cube_groups_row_reduce(hw, stage, contract, &specs, item, settings)
-            }
+            CubeRowNormMode::Plane => prepare_cube_plane(
+                hw,
+                stage,
+                contract,
+                include_estimate,
+                &specs,
+                item,
+                &plane_mk_settings,
+            ),
+            CubeRowNormMode::Groups => finalize_cube_groups_row_reduce(
+                hw,
+                stage,
+                contract,
+                include_estimate,
+                &specs,
+                item,
+                settings,
+            ),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
 fn prepare_cube_plane(
     hw: &Hardware,
     stage: &StagePlan,
     contract: Option<&SinkContract>,
+    include_estimate: bool,
     specs: &RowReduceSpecs,
     item: RowReduceWorkItem,
     plane_mk_settings: &CubeRowReduceMicrokernelSettings,
 ) -> Result<PreparedStage, Decline> {
     let microkernel = CubeRowReduceMicrokernel::best(hw, &item, plane_mk_settings)?;
-    finalize_cube_row_reduce(hw, stage, contract, specs, item, microkernel)
+    finalize_cube_row_reduce(
+        hw,
+        stage,
+        contract,
+        include_estimate,
+        specs,
+        item,
+        microkernel,
+    )
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
 fn prepare_cube_auto(
     hw: &Hardware,
     stage: &StagePlan,
     contract: Option<&SinkContract>,
+    include_estimate: bool,
     specs: &RowReduceSpecs,
     item: RowReduceWorkItem,
     settings: &CubeCompositionSettings,
     plane_mk_settings: &CubeRowReduceMicrokernelSettings,
 ) -> Result<PreparedStage, Decline> {
     if let Ok(microkernel) = CubeRowReduceMicrokernel::best(hw, &item, plane_mk_settings) {
-        return finalize_cube_row_reduce(hw, stage, contract, specs, item, microkernel);
+        return finalize_cube_row_reduce(
+            hw,
+            stage,
+            contract,
+            include_estimate,
+            specs,
+            item,
+            microkernel,
+        );
     }
-    finalize_cube_groups_row_reduce(hw, stage, contract, specs, item, settings)
+    finalize_cube_groups_row_reduce(hw, stage, contract, include_estimate, specs, item, settings)
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
 fn finalize_cube_row_reduce(
     hw: &Hardware,
     stage: &StagePlan,
     contract: Option<&SinkContract>,
+    include_estimate: bool,
     specs: &RowReduceSpecs,
     item: RowReduceWorkItem,
     microkernel: CubeRowReduceMicrokernel,
@@ -372,11 +409,11 @@ fn finalize_cube_row_reduce(
         ..item
     };
     let stage_bytes = store.stage_bytes(specs.dim_count, specs.element);
-    let staging = specs.cube_staging(1, microkernel.run_element_count());
     RowStorePreparer::prepare_stage(
         hw,
         stage,
         contract,
+        include_estimate,
         RowStoreLaunch {
             scope: Scope::Cube,
             partitioning,
@@ -390,18 +427,23 @@ fn finalize_cube_row_reduce(
             include_batch: true,
             store,
         },
-        MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, store }),
+        MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow {
+            microkernel: Box::new(microkernel),
+            store,
+        }),
         |grid, estimate| {
-            estimate.staging = Some(staging);
+            estimate.staging = Some(specs.cube_staging(1, microkernel.run_element_count()));
             microkernel.estimate(&settled_item, &(), grid.planes(), estimate);
         },
     )
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
 fn finalize_cube_groups_row_reduce(
     hw: &Hardware,
     stage: &StagePlan,
     contract: Option<&SinkContract>,
+    include_estimate: bool,
     specs: &RowReduceSpecs,
     item: RowReduceWorkItem,
     settings: &CubeCompositionSettings,
@@ -442,12 +484,12 @@ fn finalize_cube_groups_row_reduce(
         ..item
     };
     let rows = partitioning.box_of(ComputeScope::Cube).extent(R);
-    let staging = specs.cube_staging(rows, specs.dim_count);
     let stage_bytes = store.stage_bytes(groups.saturating_mul(specs.dim_count), specs.element);
     RowStorePreparer::prepare_stage(
         hw,
         stage,
         contract,
+        include_estimate,
         RowStoreLaunch {
             scope: Scope::Cube,
             partitioning,
@@ -463,9 +505,12 @@ fn finalize_cube_groups_row_reduce(
             include_batch: true,
             store,
         },
-        MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, store }),
+        MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow {
+            microkernel: Box::new(microkernel),
+            store,
+        }),
         |grid, estimate| {
-            estimate.staging = Some(staging);
+            estimate.staging = Some(specs.cube_staging(rows, specs.dim_count));
             microkernel.estimate(&settled_item, &(), grid.planes(), estimate);
         },
     )

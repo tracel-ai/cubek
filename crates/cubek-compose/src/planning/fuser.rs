@@ -51,13 +51,11 @@ impl CompositionFuser {
                 has_streaming_bridge: false,
             };
             let external_set = id_set_from_tensors(&parts.outputs);
-            return vec![build_one_stage(
+            return vec![build_single_stage(
                 parts.space,
                 group,
-                0,
                 &external_set,
-                &[],
-                &parts.operands,
+                parts.operands,
                 bindings,
             )];
         }
@@ -65,7 +63,7 @@ impl CompositionFuser {
         let groups = group_by_structure(ordered);
         build_stage_plans(
             parts.space,
-            &parts.operands,
+            parts.operands,
             &parts.outputs,
             groups,
             bindings,
@@ -176,19 +174,17 @@ fn try_merge(
 
 fn build_stage_plans(
     space: Space,
-    operands: &[OperandSpec],
+    operands: Vec<OperandSpec>,
     external_outputs: &[TensorId],
     groups: Vec<StageGroup>,
     bindings: &[OperandBindingSpec],
 ) -> Vec<StagePlan> {
     let external_set = id_set_from_tensors(external_outputs);
     match <[StageGroup; 1]>::try_from(groups) {
-        Ok([group]) => vec![build_one_stage(
+        Ok([group]) => vec![build_single_stage(
             space,
             group,
-            0,
             &external_set,
-            &[],
             operands,
             bindings,
         )],
@@ -204,13 +200,70 @@ fn build_stage_plans(
                         stage_index,
                         &external_set,
                         &consumers,
-                        operands,
+                        &operands,
                         bindings,
                     )
                 })
                 .collect()
         }
     }
+}
+
+fn build_single_stage(
+    space: Space,
+    group: StageGroup,
+    external_outputs: &IdSet,
+    mut operands: Vec<OperandSpec>,
+    bindings: &[OperandBindingSpec],
+) -> StagePlan {
+    let produced: IdSet = group
+        .nodes
+        .iter()
+        .flat_map(|node| node.outputs.iter().map(TensorId::index))
+        .collect();
+    let inputs = collect_stage_inputs(&group.nodes, &produced);
+    let outputs = collect_stage_outputs(&group.nodes, external_outputs, None);
+    retain_stage_operands(&group.nodes, &inputs, &outputs, &mut operands);
+    let stage_bindings = collect_stage_bindings(&operands, bindings);
+    StagePlan {
+        problem: StageProblem::new(space, operands, group.nodes, inputs, outputs),
+        scratch: Vec::new(),
+        bindings: stage_bindings,
+        sink_contract: None,
+    }
+}
+
+fn retain_stage_operands(
+    nodes: &[ProblemNode],
+    inputs: &[TensorId],
+    outputs: &[TensorId],
+    operands: &mut Vec<OperandSpec>,
+) {
+    let mut used = IdSet::new();
+    for &id in inputs.iter().chain(outputs.iter()) {
+        used.insert(id.index());
+    }
+    for node in nodes {
+        for &id in node.inputs.iter().chain(node.outputs.iter()) {
+            used.insert(id.index());
+        }
+        if let Some(aux) = problem_auxiliary_id(&node.problem) {
+            used.insert(aux.index());
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for spec in operands.iter() {
+            if used.contains(spec.id.index())
+                && let Some(aux) = projection_auxiliary_id(&spec.projection)
+                && used.insert(aux.index())
+            {
+                changed = true;
+            }
+        }
+    }
+    operands.retain(|spec| used.contains(spec.id.index()));
 }
 
 fn collect_later_consumers(groups: &[StageGroup]) -> Vec<IdSet> {
