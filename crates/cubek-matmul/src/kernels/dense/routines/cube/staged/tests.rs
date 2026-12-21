@@ -2582,8 +2582,8 @@ mod base {
         }
     }
 
-    /// MXFP4 weights under MXFP8 rows prepare on the 8-bit instruction, the weights stored as
-    /// packed `e2m1` words and widened as each fragment loads.
+    /// MXFP4 weights under MXFP8 rows prepare on the mixed 8-bit instruction, the weights stored
+    /// as packed `e2m1` words and spread one code a byte as each fragment loads.
     #[test]
     fn mxfp4_weights_under_mxfp8_rows_prepare_on_the_8_bit_instruction() {
         use cubecl::quant::scheme::QuantValue;
@@ -2593,12 +2593,11 @@ mod base {
         let hw = devices::offering_block_scaled(devices::h100());
         let form = BlockScaledOperands {
             lhs: FloatKind::E4M3,
-            rhs: FloatKind::E4M3,
+            rhs: FloatKind::E2M1,
             scales: FloatKind::UE8M0,
             block_value_count: 32,
         };
-        // The inputs of the pair: e4m3 rows, e2m1 weights, whose register the instruction holds
-        // as e4m3 bytes.
+        // The inputs of the pair: e4m3 rows, e2m1 weights stored two codes a byte.
         let stored = BlockScaledOperands {
             rhs: FloatKind::E2M1x2,
             ..form
@@ -2621,10 +2620,10 @@ mod base {
         }
     }
 
-    /// The tensor map's launches and the hypercube's decline the widened pair; the unit copies
+    /// The tensor map's launches and the hypercube's decline the spread pair; the unit copies
     /// do not.
     #[test]
-    fn the_widened_pair_is_declined_by_launches_that_do_not_widen() {
+    fn the_spread_pair_is_declined_by_launches_that_do_not_spread() {
         use cubecl::tile::BlockScaledOperands;
         use cubek_microkernel::matmul::MatmulMicrokernel;
 
@@ -2646,18 +2645,18 @@ mod base {
         assert!(!prepared.is_empty());
         for (blueprint, _) in prepared {
             let plane = blueprint.microkernel.plane();
-            let refused = |by_tma, widening_served| {
+            let refused = |by_tma, spreading_served| {
                 CubeStagedMatmulRoutine::check_block_scaled_step(
                     &hw,
                     &inputs,
                     plane,
                     by_tma,
-                    widening_served,
+                    spreading_served,
                 )
             };
-            assert_eq!(refused(true, false), Err(MATMUL_WIDENED_RHS_UNSERVED));
-            assert_eq!(refused(false, false), Err(MATMUL_WIDENED_RHS_UNSERVED));
-            assert_ne!(refused(false, true), Err(MATMUL_WIDENED_RHS_UNSERVED));
+            assert_eq!(refused(true, false), Err(MATMUL_SPREAD_RHS_UNSERVED));
+            assert_eq!(refused(false, false), Err(MATMUL_SPREAD_RHS_UNSERVED));
+            assert_ne!(refused(false, true), Err(MATMUL_SPREAD_RHS_UNSERVED));
         }
     }
 

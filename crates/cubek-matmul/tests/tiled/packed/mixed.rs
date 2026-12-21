@@ -1,5 +1,6 @@
 //! An MXFP8 activation against an MXFP4 weight, as the 8-bit block-scaled instruction reads them:
-//! the weight stays packed and each fragment load widens its codes to `e4m3` bytes.
+//! the weight stays packed and each fragment load spreads its codes one a byte, into the mixed
+//! `e4m3` by `e2m1` instruction.
 
 use cubek_matmul::kernels::CubeStagedMatmulRoutine;
 use cubek_std::{Hardware, block_scaled_mma};
@@ -15,7 +16,7 @@ use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
 #[test]
 fn an_mxfp8_activation_against_an_mxfp4_weight_answers_on_the_8_bit_instruction() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
-    if !block_scaled_mma(&hw).any(|instruction| instruction.widening_rhs().is_some()) {
+    if !block_scaled_mma(&hw).any(|instruction| instruction.spreads_rhs()) {
         TestOutcome::Validated(ValidationResult::Skipped(
             "needs the 8-bit block-scaled instruction; the device offers none".to_string(),
         ))
@@ -71,7 +72,7 @@ fn an_mxfp4_weight_in_tile_order_under_mxfp8_rows_is_read_or_refused() {
     use cubek_std::layout::tile_order::TileWords;
 
     let hw = Hardware::from_client(&cubecl::test_device().client());
-    if !block_scaled_mma(&hw).any(|instruction| instruction.widening_rhs().is_some()) {
+    if !block_scaled_mma(&hw).any(|instruction| instruction.spreads_rhs()) {
         return;
     }
     let weight = Stored::PackedInExplicitTiles {

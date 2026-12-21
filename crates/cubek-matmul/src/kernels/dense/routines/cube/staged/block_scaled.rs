@@ -73,10 +73,10 @@ pub const MATMUL_BLOCK_SCALED_STEP_UNWHOLE: Decline = Decline::Unserved {
 
 /// What a launch reading packed `e2m1` weights under an 8-bit instruction declines where its
 /// fragments load by the tensor map or the hypercube's last arrival: only the cube staged routine's
-/// unit copies widen them as a fragment loads.
-pub const MATMUL_WIDENED_RHS_UNSERVED: Decline = Decline::Unserved {
-    why: "packed e2m1 weights widened to e4m3 as a fragment loads are served by the unit-copy \
-          cube staged routine alone",
+/// unit copies spread them one code a byte as a fragment loads.
+pub const MATMUL_SPREAD_RHS_UNSERVED: Decline = Decline::Unserved {
+    why: "packed e2m1 weights spread one code a byte as a fragment loads are served by the \
+          unit-copy cube staged routine alone",
 };
 
 /// The shape of a setting a block-scaled list races, counted in steps of the product
@@ -287,18 +287,18 @@ impl CubeStagedMatmulRoutine {
         inputs: &MatmulOperands<Option<Packing>>,
         plane: &PlaneFragmentMatmulMicrokernel,
         by_tma: bool,
-        widening_served: bool,
+        spreading_served: bool,
     ) -> Result<(), Decline> {
         let region = Self::block_scaled_step(hw, inputs).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
         let instruction = plane.instruction();
-        let widens = instruction.form().is_some_and(|form| {
-            form.widens(
+        let spreads = instruction.form().is_some_and(|form| {
+            form.spreads(
                 MatrixIdent::B,
                 inputs.rhs.map(|packing| packing.scheme.value),
             )
         });
-        if widens && !widening_served {
-            return Err(MATMUL_WIDENED_RHS_UNSERVED);
+        if spreads && !spreading_served {
+            return Err(MATMUL_SPREAD_RHS_UNSERVED);
         }
         let [(_, m), (_, n), (_, k)] = instruction.shape();
         if !by_tma
