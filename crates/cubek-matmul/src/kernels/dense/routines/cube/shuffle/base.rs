@@ -80,13 +80,9 @@ impl core::fmt::Display for CubeShuffleMatmulRoutineSettings {
 pub type CubeShuffleMatmulRoutineBlueprint = MatmulBlueprint<CubeShuffleMatmulMicrokernel>;
 
 impl CubeShuffleMatmulRoutine {
-    /// The settings worth racing against a packed rhs
-    /// ([`CubeShuffleMatmulMicrokernelSettings::packed`]), persistent tensor-core fragment
-    /// schedules on devices that decode each code once, and the loading schedules measured fastest
-    /// ([`LoadingSchedule::MEASURED`]): what the packed few-rows table races, and
-    /// what a caller naming the routine and no setting runs against a packed rhs, in this
-    /// order.
-    pub fn packed_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSettings> {
+    /// The settings worth racing against a packed rhs in region-handoff routines (such as gated
+    /// SwiGLU), keeping the low-M float gated-product race unchanged.
+    pub(crate) fn region_packed_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSettings> {
         CubeShuffleMatmulMicrokernelSettings::packed(hw)
             .into_iter()
             .map(|microkernel| CubeShuffleMatmulRoutineSettings {
@@ -96,6 +92,22 @@ impl CubeShuffleMatmulRoutine {
             .chain(Self::persistent_fragment_settings(hw))
             .chain(LoadingSchedule::MEASURED.map(LoadingSchedule::settings))
             .collect()
+    }
+
+    /// The settings worth racing against a packed rhs
+    /// ([`CubeShuffleMatmulMicrokernelSettings::packed`]), persistent tensor-core fragment
+    /// schedules on devices that decode each code once, the loading schedules measured fastest
+    /// ([`LoadingSchedule::MEASURED`]), and additional multi-row wave-quantized schedules: what
+    /// the packed few-rows table races, and what a caller naming the routine and no setting runs
+    /// against a packed rhs, in this order.
+    pub fn packed_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSettings> {
+        let mut listed = Self::region_packed_settings(hw);
+        for setting in Self::extended_wave_quantized_settings(hw) {
+            if !listed.contains(&setting) {
+                listed.push(setting);
+            }
+        }
+        listed
     }
 
     /// What a float rhs declines a setting reading by block or capping its launch with: both
@@ -205,6 +217,55 @@ impl CubeShuffleMatmulRoutine {
             });
         }
         settings
+    }
+
+    /// Additional plain-matmul packed schedules targeting `M = 17..=32` wide-`N` (`along_n = 4`)
+    /// persistent `InSlots` launches and exact-divisor `planes_along_k ∈ {5, 10}` splits without
+    /// altering region-handoff (`gated-swiglu`) candidate sets.
+    fn extended_wave_quantized_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSettings> {
+        if PlaneFragmentMatmulMicrokernel::decoding_on(hw) != PlaneFragmentDecoding::EachCodeOnce {
+            return Vec::new();
+        }
+        use PlaneFragmentRowsAlong as Rows;
+        let specs: &[(usize, usize, usize, usize, Option<usize>)] = &[
+            // Exact-divisor 5- and 10-plane non-persistent schedules.
+            (1, 1, 8, 10, None),
+            (1, 2, 8, 10, None),
+            (1, 4, 8, 5, None),
+            (2, 2, 8, 5, None),
+            (2, 4, 8, 5, None),
+            // M = 17..=32 persistent InSlots schedules (eliminates tail waves and keeps
+            // vectorized output width on 32×32 boxes at planes_along_k = 4, 5, 8).
+            (2, 2, 8, 5, Some(1)),
+            (2, 2, 8, 5, Some(2)),
+            (2, 2, 8, 5, Some(3)),
+            (2, 2, 4, 5, Some(1)),
+            (2, 2, 4, 5, Some(2)),
+            (2, 4, 8, 4, Some(1)),
+            (2, 4, 8, 4, Some(2)),
+            (2, 4, 8, 5, Some(1)),
+            (2, 4, 8, 5, Some(2)),
+            (2, 4, 8, 5, Some(3)),
+            (2, 4, 8, 8, Some(1)),
+            (2, 4, 8, 8, Some(2)),
+            (2, 4, 8, 8, Some(3)),
+        ];
+        specs
+            .iter()
+            .map(|&(along_m, along_n, depth, planes, per_worker)| {
+                CubeShuffleMatmulRoutineSettings {
+                    microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                        along_m,
+                        along_n,
+                        depth,
+                        planes,
+                        Rows::M,
+                    ),
+                    cubes_per_worker: per_worker
+                        .map(|n| NonZeroUsize::new(n).expect("cubes per worker is non-zero")),
+                }
+            })
+            .collect()
     }
 
     /// [`Routine::estimate`] against a float rhs: each group of units, across the cube's
