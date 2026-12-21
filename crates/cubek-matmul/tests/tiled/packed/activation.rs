@@ -104,6 +104,19 @@ fn a_packed_activation_against_a_packed_weight_answers_at_a_k_of_part_of_a_word_
 }
 
 fn block_scaled_launches_at_k(k: usize) {
+    block_scaled_launches(k, &[(64, 128), (33, 96)]);
+}
+
+/// The widths of a 2880-wide model's projections, on a few rows: the host reference bounds the
+/// rows.
+#[test]
+fn a_packed_activation_against_a_packed_weight_answers_at_wide_n() {
+    for k in [2944, 2880] {
+        block_scaled_launches(k, &[(32, 2880), (32, 5760)]);
+    }
+}
+
+fn block_scaled_launches(k: usize, shapes: &[(usize, usize)]) {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
     if settings.is_empty() {
@@ -115,7 +128,10 @@ fn block_scaled_launches_at_k(k: usize) {
             Stored::Packed { format, seed: 2 },
         )
         .k(k);
-        let products = [both.clone().m(64).n(128), both.m(33).n(96)];
+        let products: Vec<_> = shapes
+            .iter()
+            .map(|&(m, n)| both.clone().m(m).n(n))
+            .collect();
         // The routines that fill or store by other engines answer correctly or decline with a
         // cause: the hypercube routine's unit-filled settings serve a `k` of part of a word of
         // scales, and the filler and the TMA-stored routine are never wrong.
