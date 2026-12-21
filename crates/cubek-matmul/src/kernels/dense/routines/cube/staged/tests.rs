@@ -2652,7 +2652,7 @@ mod base {
     /// off TMA so copy-engine / unit staging never corrupts scales.
     #[test]
     fn scale_words_are_declined_over_block_by_block_scales_in_tiles() {
-        use crate::kernels::MATMUL_SCALE_WORDS_IN_TILES;
+        use crate::kernels::{MATMUL_BLOCK_SCALED_STEP_UNWHOLE, MATMUL_SCALE_WORDS_IN_TILES};
         use cubek_std::NVFP4_FORM;
         use cubek_std::layout::stored::BlockScales;
         use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
@@ -2686,14 +2686,24 @@ mod base {
             .features
             .tma
             .clear();
+        // A setting stepping a block at a time, listed for the formats whose scale words span more
+        // than a step, is no whole step of this NVFP4 product and declines on that first.
+        let declines: Vec<_> = CubeStagedMatmulRoutine::block_scaled_settings(&hw)
+            .into_iter()
+            .map(|settings| CubeStagedMatmulRoutine::prepare(&no_tma, &problem, &settings).err())
+            .collect();
         assert!(
-            CubeStagedMatmulRoutine::block_scaled_settings(&hw)
-                .into_iter()
-                .all(|settings| {
-                    CubeStagedMatmulRoutine::prepare(&no_tma, &problem, &settings).err()
-                        == Some(MATMUL_SCALE_WORDS_IN_TILES)
-                }),
+            declines.iter().all(|decline| {
+                *decline == Some(MATMUL_SCALE_WORDS_IN_TILES)
+                    || *decline == Some(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)
+            }),
             "BlockByBlock tiled scales off TMA must decline with MATMUL_SCALE_WORDS_IN_TILES"
+        );
+        assert!(
+            declines
+                .iter()
+                .any(|decline| *decline == Some(MATMUL_SCALE_WORDS_IN_TILES)),
+            "no setting declined over the scale words"
         );
     }
 

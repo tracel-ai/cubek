@@ -1,7 +1,7 @@
 use super::base::{
     self, CubeStagedMatmulRoutineBlueprint, CubeStagedMatmulRoutineWalk, CubeStagedTmaBinding,
 };
-use super::block_scaled::{self, StagedShape};
+use super::block_scaled::{self, ScaleReads, StagedShape};
 use crate::kernels::{
     CUBE_STRIPS, CubeOrderLabel, MatmulBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors,
@@ -704,14 +704,28 @@ impl CubeStagedMatmulRoutine {
             .filter(|_| hw.unit_async_copy())
             .chain(landed.into_iter().filter(|_| hw.bulk_tensor_copy()))
             .collect();
-        block_scaled::block_scaled_settings(
-            hw,
-            &shapes,
-            CubeStagedFill::on(hw),
-            CubeStagedStore::Fragments,
-            CubeStagedMatmulRoutineSettings::on_grid,
-            |problem, settings| Self::prepare(hw, problem, settings),
-        )
+        let list = |shapes: &[StagedShape], scales| {
+            block_scaled::block_scaled_settings(
+                hw,
+                shapes,
+                scales,
+                CubeStagedFill::on(hw),
+                CubeStagedStore::Fragments,
+                CubeStagedMatmulRoutineSettings::on_grid,
+                |problem, settings| Self::prepare(hw, problem, settings),
+            )
+        };
+        let mut listed = list(&shapes, ScaleReads::Words);
+        // Where the units fill the stages, a `k` whose rows of scales are not whole words is
+        // stepped a block at a time.
+        if hw.unit_async_copy() {
+            for setting in list(&copied, ScaleReads::Each) {
+                if !listed.contains(&setting) {
+                    listed.push(setting);
+                }
+            }
+        }
+        listed
     }
 }
 

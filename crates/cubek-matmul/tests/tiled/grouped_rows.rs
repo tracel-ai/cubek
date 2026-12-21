@@ -31,7 +31,7 @@ use half::f16;
 
 use crate::matmul::Declines;
 use crate::tiled::packed::{PackedFormat, PackedSlabs, PackedSlabsSpec};
-use crate::tiled::{ByRoutine, RoutineProduct, upload};
+use crate::tiled::{ByRoutine, RoutineProduct, distinct, upload};
 
 const SLABS: usize = 4;
 const N: usize = 96;
@@ -1038,6 +1038,43 @@ fn cube_staged_reads_packed_rows(stack: impl Fn(PackedFormat) -> GatheredStack) 
             over_stack_of(format, staged_row_group_declines),
         );
     }
+}
+
+/// Packed MXFP4 and MXFP8 rows read through the table of source rows against a stack of the same
+/// format, at a `k` whose row of block scales is whole words (92 bytes) or not (90 bytes): a
+/// device with a block-scaled instruction launches some block-scaled setting, as the grouped path
+/// is filled by the units, never by TMA.
+fn cube_staged_block_scaled_reads_packed_rows_at_k(k: usize) {
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
+    if settings.is_empty() {
+        return;
+    }
+    for format in [PackedFormat::Mxfp4, PackedFormat::Mxfp8] {
+        let product = GatheredRowsProduct {
+            stack: GatheredStack::PackedPool(format),
+            k,
+            max_rows: 32,
+            padding: SourcePadding::PastSources,
+        };
+        let (launched, refused) = staged.attempt_all(staged.at(settings.clone(), &[product]));
+        assert!(
+            launched > 0,
+            "{format:?} at k = {k}: no block-scaled setting launched of {}: {:?}",
+            refused.len(),
+            distinct(&refused)
+        );
+    }
+}
+
+#[test]
+fn cube_staged_reads_packed_rows_through_the_table_at_a_k_of_whole_words_of_scales() {
+    cube_staged_block_scaled_reads_packed_rows_at_k(2944);
+}
+
+#[test]
+fn cube_staged_reads_packed_rows_through_the_table_at_a_k_of_part_of_a_word_of_scales() {
+    cube_staged_block_scaled_reads_packed_rows_at_k(2880);
 }
 
 #[test]

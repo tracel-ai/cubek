@@ -1065,7 +1065,7 @@ impl PlaneFragmentMatmulMicrokernel {
                 let [_, _, (_, k)] = instruction.shape();
                 let scale_window = instruction
                     .form()
-                    .filter(|&form| instruction.scale_word_is_a_step(form))
+                    .filter(|&form| instruction.reads_scale_words_over(form, space.k))
                     .map_or(k, PlaneFragmentInstruction::scale_word_values);
                 let plane = Self {
                     instruction,
@@ -1079,6 +1079,17 @@ impl PlaneFragmentMatmulMicrokernel {
                 };
                 Some(plane.with_blocks(Some(space.within(k, scale_window)?)))
             })
+    }
+
+    /// Whether its block scales are read a packed word at a time: a word of them feeds whole steps
+    /// of the instruction ([`PlaneFragmentInstruction::reads_scale_words_over`]) over the `K` it
+    /// plans on. Otherwise they are read one a block, as a row of them that is not whole words
+    /// must be.
+    pub fn reads_scale_words(&self) -> bool {
+        self.instruction.form().is_some_and(|form| {
+            self.blocks
+                .is_none_or(|blocks| self.instruction.reads_scale_words_over(form, blocks.k))
+        })
     }
 
     /// Bytes one unit of a `plane_width`-wide plane keeps of its accumulator and of one step's

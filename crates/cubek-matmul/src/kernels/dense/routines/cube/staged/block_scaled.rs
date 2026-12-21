@@ -82,6 +82,24 @@ pub(crate) struct StagedShape {
     pub(crate) pipelining: Pipelining,
 }
 
+/// How a list's inputs read their block scales: a word of them a read, or one a read, which a row
+/// of scales that is not whole 32-bit words (a `k` of 2880 is 90 bytes of `ue8m0`) needs, its
+/// stage a step of the instruction deep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScaleReads {
+    Words,
+    Each,
+}
+
+impl ScaleReads {
+    fn of(self, inputs: MatmulOperands<Option<Packing>>) -> MatmulOperands<Option<Packing>> {
+        match self {
+            Self::Words => inputs,
+            Self::Each => inputs.map(|_, packing| packing.map(|packing| packing.scales_apiece())),
+        }
+    }
+}
+
 /// Registers the compiler adds around a plane's lower bound
 /// ([`registers_per_unit`](cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel::registers_per_unit)):
 /// addressing, loop state and the scale registers. A margin rather than a derivation, since the
@@ -105,6 +123,7 @@ const ADDRESSING_REGISTERS: u32 = 64;
 pub(crate) fn block_scaled_settings<S: PartialEq>(
     hw: &Hardware,
     shapes: &[StagedShape],
+    scales: ScaleReads,
     fill: CubeStagedFill,
     store: CubeStagedStore,
     settings: impl Fn(CubeStagedMatmulMicrokernelSettings) -> S,
@@ -116,6 +135,7 @@ pub(crate) fn block_scaled_settings<S: PartialEq>(
     list_block_scaled_settings(
         hw,
         shapes,
+        scales,
         |microkernel| [settings(microkernel)],
         |microkernel, setting, problem| match prepare(problem, setting) {
             Ok((blueprint, grid)) => Some((*blueprint.microkernel.plane(), grid)),
@@ -166,6 +186,7 @@ pub(crate) fn block_scaled_hypercube_settings(
     list_block_scaled_settings(
         hw,
         shapes,
+        ScaleReads::Words,
         |cube| {
             cubes_per_worker
                 .iter()
@@ -196,6 +217,7 @@ pub(crate) fn block_scaled_hypercube_settings(
 fn list_block_scaled_settings<S, I>(
     hw: &Hardware,
     shapes: &[StagedShape],
+    scales: ScaleReads,
     expand: impl Fn(CubeStagedMatmulMicrokernelSettings) -> I,
     prepare: impl Fn(
         &CubeStagedMatmulMicrokernelSettings,
@@ -209,9 +231,17 @@ where
 {
     let mut listed: Vec<S> = Vec::new();
     for inputs in block_scaled_mma(hw)
+        .filter(|instruction| {
+            scales == ScaleReads::Words
+                || PlaneFragmentInstruction::scale_word_values(instruction.form)
+                    > instruction.shape.k as usize
+        })
         .filter_map(|instruction| CubeStagedMatmulRoutine::block_scaled_inputs(&instruction.form))
+        .map(|inputs| scales.of(inputs))
     {
-        let Some(region) = CubeStagedMatmulRoutine::block_scaled_step(hw, &inputs) else {
+        let Some(region) =
+            CubeStagedMatmulRoutine::block_scaled_step_in(hw, &inputs, scales == ScaleReads::Words)
+        else {
             continue;
         };
         for &shape in shapes {
@@ -240,6 +270,16 @@ impl CubeStagedMatmulRoutine {
         hw: &Hardware,
         inputs: &MatmulOperands<Option<Packing>>,
     ) -> Option<BaseRegion> {
+        Self::block_scaled_step_in(hw, inputs, true)
+    }
+
+    /// As [`block_scaled_step`](Self::block_scaled_step), a box of the TMA engine's row wide only
+    /// where `tma_row`: the units that fill a stage of scales read one at a time move no row of it.
+    fn block_scaled_step_in(
+        hw: &Hardware,
+        inputs: &MatmulOperands<Option<Packing>>,
+        tma_row: bool,
+    ) -> Option<BaseRegion> {
         let (lhs, rhs) = (inputs.lhs?, inputs.rhs?);
         let instruction = block_scaled_for(
             hw,
@@ -258,10 +298,11 @@ impl CubeStagedMatmulRoutine {
             (N, instruction.shape.n as usize),
             (K, instruction.shape.k as usize),
         ]);
-        Some(
-            BaseRegion::new(&operands.vector_region(hw, &elements), shape)
-                .divided_by(operands.rhs.tma_row(elements.rhs)),
-        )
+        let region = BaseRegion::new(&operands.vector_region(hw, &elements), shape);
+        Some(match tma_row {
+            true => region.divided_by(operands.rhs.tma_row(elements.rhs)),
+            false => region,
+        })
     }
 
     /// Whether `plane`, reading `inputs` as stored on `hw`, steps whole numbers of the product's
@@ -279,7 +320,14 @@ impl CubeStagedMatmulRoutine {
         plane: &PlaneFragmentMatmulMicrokernel,
         by_tma: bool,
     ) -> Result<(), Decline> {
-        let region = Self::block_scaled_step(hw, inputs).ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
+        let each = inputs.map(|_, packing| {
+            packing.is_none_or(|packing| {
+                packing.operand.tile_order().is_none() && packing.reads_scales_alone()
+            })
+        });
+        let tma_row = by_tma || !(each.lhs && each.rhs);
+        let region = Self::block_scaled_step_in(hw, inputs, tma_row)
+            .ok_or(MATMUL_BLOCK_SCALED_STEP_UNWHOLE)?;
         let instruction = plane.instruction();
         let [(_, m), (_, n), (_, k)] = instruction.shape();
         if !by_tma
