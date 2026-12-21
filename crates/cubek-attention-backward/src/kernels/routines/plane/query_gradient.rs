@@ -87,7 +87,7 @@ impl PlaneFragmentQueryGradientRoutine {
         ))
     }
 
-    /// Its planes' walk owned by the queries ([`WalkCount::query_walk`]), each plane staging its
+    /// Its planes' walk owned by the queries (`WalkCount::query_walk`), each plane staging its
     /// own keys and values on its ring and reading them alone, beside its windows; its
     /// microkernel holds the work.
     pub fn estimate(

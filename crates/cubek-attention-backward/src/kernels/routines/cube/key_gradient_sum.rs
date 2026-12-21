@@ -56,7 +56,7 @@ impl CubeStagedKeyGradientSumRoutine {
     }
 
     /// Its cubes' walk owned by the keys, one head a cube, adding the gradients into their `f32`
-    /// sums ([`key_walk_count`](super::key_walk_count)).
+    /// sums (`key_walk_count`).
     pub fn estimate(
         &self,
         problem: &AttentionBackwardProblem,

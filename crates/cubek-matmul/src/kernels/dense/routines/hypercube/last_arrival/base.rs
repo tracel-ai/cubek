@@ -260,11 +260,26 @@ impl HypercubeLastArrivalMatmulRoutine {
             &Self::BLOCK_SCALED_LOW_M_SHAPES,
             &Self::BLOCK_SCALED_CUBES_PER_WORKER,
         );
-        listed.extend(block_scaled_hypercube_settings(
+        for setting in block_scaled_hypercube_settings(
+            hw,
+            &Self::BLOCK_SCALED_COMPACT_TALL_SHAPES,
+            &Self::BLOCK_SCALED_COMPACT_TALL_CUBES_PER_WORKER,
+        )
+        .into_iter()
+        .chain(block_scaled_hypercube_settings(
             hw,
             &Self::BLOCK_SCALED_TALL_SHAPES,
             &Self::BLOCK_SCALED_TALL_CUBES_PER_WORKER,
-        ));
+        ))
+        .chain(block_scaled_hypercube_settings(
+            hw,
+            &Self::BLOCK_SCALED_WIDE_SHAPES,
+            &Self::BLOCK_SCALED_WIDE_CUBES_PER_WORKER,
+        )) {
+            if !listed.contains(&setting) {
+                listed.push(setting);
+            }
+        }
         listed
     }
 }
@@ -319,23 +334,50 @@ impl HypercubeLastArrivalMatmulRoutine {
         StagedShape::rows((2, 4, 1), (1, 4), 1, Pipelining::TRIPLE),
     ];
 
-    /// Staged shapes for 4-step-`M` (`64×N` on 16-row instructions) block-scaled split-K
-    /// settings, each using two planes along `M`.
-    const BLOCK_SCALED_TALL_SHAPES: [StagedShape; 5] = [
+    /// Compact 4-plane `64×16` and `64×32` block-scaled split-K shapes raced at higher
+    /// cubes-per-worker counts for SM occupancy.
+    const BLOCK_SCALED_COMPACT_TALL_SHAPES: [StagedShape; 2] = [
+        StagedShape::rows((2, 1, 1), (2, 2), 1, Pipelining::QUAD),
+        StagedShape::rows((2, 2, 1), (2, 2), 1, Pipelining::QUAD),
+    ];
+
+    /// Staged shapes for medium and tall (`32×128`, `64×N`, `128×64` on 16-row instructions)
+    /// block-scaled split-K settings raced at one and two cubes per worker.
+    const BLOCK_SCALED_TALL_SHAPES: [StagedShape; 9] = [
         StagedShape::rows((2, 2, 1), (2, 4), 1, Pipelining::QUAD),
         StagedShape::rows((2, 4, 1), (2, 4), 1, Pipelining::TRIPLE),
         StagedShape::rows((2, 1, 1), (2, 4), 1, Pipelining::QUAD),
         StagedShape::rows((2, 4, 1), (2, 2), 1, Pipelining::QUAD),
         StagedShape::rows((2, 2, 1), (2, 2), 1, Pipelining::QUAD),
+        StagedShape::rows((1, 4, 1), (2, 4), 1, Pipelining::TRIPLE),
+        StagedShape::rows((4, 2, 1), (2, 4), 1, Pipelining::TRIPLE),
+        StagedShape::rows((2, 4, 1), (4, 2), 1, Pipelining::TRIPLE),
+        StagedShape::rows((2, 8, 1), (2, 2), 1, Pipelining::TRIPLE),
+    ];
+
+    /// Staged shapes for wide and deep-ring (`32×128`, `64×128`, `128×128` on 16-row
+    /// instructions) block-scaled split-K settings raced at one cube per worker.
+    const BLOCK_SCALED_WIDE_SHAPES: [StagedShape; 6] = [
+        StagedShape::rows((1, 4, 1), (2, 4), 1, Pipelining::QUAD),
+        StagedShape::rows((2, 4, 1), (2, 4), 1, Pipelining::QUAD),
+        StagedShape::rows((4, 4, 1), (2, 4), 1, Pipelining::TRIPLE),
+        StagedShape::rows((4, 4, 1), (2, 4), 1, Pipelining::QUAD),
+        StagedShape::rows((2, 8, 1), (4, 2), 1, Pipelining::TRIPLE),
+        StagedShape::rows((2, 8, 1), (4, 2), 1, Pipelining::QUAD),
     ];
 
     /// Cubes a worker the 1- and 2-step-`M` (`16×N` and `32×N` on 16-row instructions)
     /// block-scaled split-K settings race.
     const BLOCK_SCALED_CUBES_PER_WORKER: [usize; 2] = [4, 2];
 
-    /// Cubes a worker the 4-step-`M` (`64×N` on 16-row instructions) block-scaled split-K
-    /// settings race.
+    /// Cubes a worker the compact 4-plane `64×N` block-scaled split-K settings race.
+    const BLOCK_SCALED_COMPACT_TALL_CUBES_PER_WORKER: [usize; 2] = [4, 2];
+
+    /// Cubes a worker the medium and tall block-scaled split-K settings race.
     const BLOCK_SCALED_TALL_CUBES_PER_WORKER: [usize; 2] = [2, 1];
+
+    /// Cubes a worker the wide and deep-ring block-scaled split-K settings race.
+    const BLOCK_SCALED_WIDE_CUBES_PER_WORKER: [usize; 1] = [1];
 
     /// The cubes its grid holds on `hw` at `settings`, or [`UNSIZED`](Self::UNSIZED) on a device
     /// that does not say how many workers it has.

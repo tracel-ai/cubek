@@ -64,7 +64,7 @@ impl UnitKeyGradientRoutine {
         ))
     }
 
-    /// Its units' walk owned by the keys ([`WalkCount::key_walk`]), a step of its microkernel's
+    /// Its units' walk owned by the keys (`WalkCount::key_walk`), a step of its microkernel's
     /// queries at a time, each unit reading every query of its group where it lies; its
     /// microkernel holds the work.
     pub fn estimate(

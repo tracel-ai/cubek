@@ -72,7 +72,7 @@ impl PlaneDeltaRoutine {
     }
 
     /// Its planes' reads of the output and its gradient and writes of the dot products
-    /// ([`WalkCount::delta`]); its microkernel holds the work.
+    /// (`WalkCount::delta`); its microkernel holds the work.
     pub fn estimate(
         &self,
         problem: &AttentionBackwardProblem,

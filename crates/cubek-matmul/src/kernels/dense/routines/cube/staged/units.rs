@@ -696,6 +696,23 @@ impl CubeStagedMatmulRoutine {
             shape((2, 4, 1), (1, 4), 1, triple),
             shape((4, 4, 1), (2, 4), 1, triple),
             shape((2, 8, 1), (4, 2), 1, triple),
+            // Compact 32×N and 64×N boxes (including planes_along_k=2 schedules that read
+            // weights once without cross-cube arrival barriers on narrow N).
+            shape((2, 1, 1), (1, 2), 2, quad),
+            shape((2, 2, 1), (1, 2), 2, triple),
+            shape((2, 2, 1), (1, 2), 2, quad),
+            shape((2, 1, 1), (2, 2), 2, quad),
+            shape((2, 1, 1), (2, 2), 2, triple),
+            shape((2, 2, 1), (2, 2), 2, triple),
+            shape((2, 2, 1), (2, 2), 2, quad),
+            shape((2, 1, 1), (2, 4), 1, quad),
+            shape((2, 2, 1), (2, 2), 1, quad),
+            shape((2, 2, 1), (2, 4), 1, quad),
+            shape((2, 4, 1), (2, 2), 1, quad),
+            shape((2, 4, 1), (2, 2), 2, triple),
+            shape((2, 4, 1), (2, 4), 1, triple),
+            shape((2, 4, 1), (4, 2), 1, triple),
+            shape((4, 2, 1), (2, 4), 1, triple),
         ];
         // The units that fill a stage move no row of the TMA engine's width, so they also step `K`
         // one call at a time, which a `k` whose rows of scales are not whole words needs.

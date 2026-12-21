@@ -544,9 +544,16 @@ mod base {
             names(CubeStagedTmaStoredMatmulRoutine::settings(&hw)),
             named(tma_stored, &float)
         );
+        let tma_stored_block_scaled =
+            names(CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(&hw));
+        let expected_tma_prefix = named(tma_stored, &block_scaled);
         assert_eq!(
-            names(CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(&hw)),
-            named(tma_stored, &block_scaled)
+            &tma_stored_block_scaled[..expected_tma_prefix.len()],
+            expected_tma_prefix.as_slice()
+        );
+        assert!(
+            tma_stored_block_scaled.len() > expected_tma_prefix.len(),
+            "tma_stored block_scaled_settings should append extended whole-box settings"
         );
         assert_eq!(
             names(CubeStagedRegionMatmulRoutine::settings(&hw)),
