@@ -11,6 +11,7 @@ use cubek_matmul::kernels::{
 };
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::Hardware;
+use cubek_std::routine::Routine;
 use cubek_test_utils::{HostData, HostDataType, ScopeChecker};
 
 use crate::matmul::Declines;
