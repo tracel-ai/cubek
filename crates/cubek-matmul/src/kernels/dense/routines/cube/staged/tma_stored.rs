@@ -174,11 +174,10 @@ impl CubeStagedTmaStoredMatmulRoutine {
     }
 
     /// Additional curated `M >= 32` and large-`M` block-scaled whole-box settings raced by plain
-    /// block-scaled matmuls and dedicated block-scaled region launches on `hw`: `32×32`, `32×64`,
-    /// `32×128`, `64×32`, `64×64`, `64×128`, `128×64`, and alternate-layout `128×128` boxes
-    /// across zero and two filling planes, plus [`CUBE_STRIPS`] orders on the wide two-filler
-    /// shapes. None without a bulk tensor copy.
-    pub(crate) fn block_scaled_extended_whole_box_settings<S: PartialEq>(
+    /// block-scaled matmuls on `hw`: `32×32`, `32×64`, `32×128`, `64×32`, `64×64`, `64×128`,
+    /// `128×64`, and alternate-layout `128×128` boxes across zero and two filling planes, plus
+    /// [`CUBE_STRIPS`] orders on the wide two-filler shapes. None without a bulk tensor copy.
+    fn block_scaled_extended_whole_box_settings<S: PartialEq>(
         hw: &Hardware,
         setting: impl Fn(CubeStagedMatmulMicrokernelSettings, usize, CubeOrder) -> S,
         prepare: impl Fn(

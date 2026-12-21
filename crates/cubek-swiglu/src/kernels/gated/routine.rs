@@ -77,15 +77,6 @@ impl Display for CubeStagedGatedProductRoutineSettings {
 }
 
 impl CubeStagedGatedProductRoutine {
-    /// Block-scaled gated-product settings raced on `hw`, including the extended `M >= 32` and
-    /// large-`M` whole-box shapes from [`MatmulRegion::block_scaled_settings`].
-    pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedGatedProductRoutineSettings> {
-        MatmulRegion::block_scaled_settings(hw)
-            .into_iter()
-            .map(|product| CubeStagedGatedProductRoutineSettings { product })
-            .collect()
-    }
-
     /// The one launch of `call` as `blueprint` and `grid` prepared it.
     ///
     /// # Assumptions

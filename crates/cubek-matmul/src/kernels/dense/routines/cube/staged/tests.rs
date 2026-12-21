@@ -569,16 +569,6 @@ mod base {
             region_block_scaled.len() > expected_prefix.len(),
             "region block_scaled_settings should append TMA decode whole-box settings"
         );
-        let region_extended =
-            names(CubeStagedRegionMatmulRoutine::block_scaled_extended_settings(&hw));
-        assert_eq!(
-            &region_extended[..region_block_scaled.len()],
-            region_block_scaled.as_slice()
-        );
-        assert!(
-            region_extended.len() > region_block_scaled.len(),
-            "region block_scaled_extended_settings should append extended whole-box settings"
-        );
     }
 
     /// The TMA engine fills a stage only where the tile's own engine decision lands it there:

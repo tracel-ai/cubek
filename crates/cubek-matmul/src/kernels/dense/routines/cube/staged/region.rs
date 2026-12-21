@@ -186,35 +186,6 @@ impl CubeStagedRegionMatmulRoutine {
         )
     }
 
-    /// Extended block-scaled settings for dedicated block-scaled region-handoff races on `hw`:
-    /// [`block_scaled_settings`](Self::block_scaled_settings) plus the curated `M >= 32` and
-    /// large-`M` whole-box shapes (including two-filler and [`CUBE_STRIPS`] variants) from
-    /// [`CubeStagedTmaStoredMatmulRoutine::block_scaled_extended_whole_box_settings`].
-    pub fn block_scaled_extended_settings(
-        hw: &Hardware,
-    ) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
-        let mut listed = Self::block_scaled_settings(hw);
-        if !hw.bulk_tensor_copy() {
-            return listed;
-        }
-        let probe = |product: &MatmulRoutineProblem,
-                     setting: &CubeStagedRegionMatmulRoutineSettings| {
-            let problem = CubeStagedRegionProblem {
-                product: product.clone(),
-                spec: MatmulRegionSpec::default(),
-            };
-            Self::prepare(hw, &problem, setting)
-        };
-        for setting in CubeStagedTmaStoredMatmulRoutine::block_scaled_extended_whole_box_settings(
-            hw,
-            CubeStagedRegionMatmulRoutineSettings::new,
-            probe,
-        ) {
-            push_unique(&mut listed, setting);
-        }
-        listed
-    }
-
     /// Launches a prepared region-handoff matmul, passing the bound region to `sink` to construct
     /// the destination operand `O`.
     ///
