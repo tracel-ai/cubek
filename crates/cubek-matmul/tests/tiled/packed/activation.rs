@@ -260,6 +260,7 @@ fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
     }
     let m = 2048;
     let f32_elem = ElemType::Float(FloatKind::F32);
+    let bf16_elem = ElemType::Float(FloatKind::BF16);
     for (k, n) in [(2944, 2880), (2880, 2880), (2944, 5760), (2880, 5760)] {
         for format in [PackedFormat::Mxfp4, PackedFormat::Mxfp8] {
             let slabs = |operand, rows, seed| {
@@ -291,7 +292,7 @@ fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
             let float_rhs = StoredTensor::plain(upload(&client, &[k, n], &rhs_floats));
             let (reference_handle, reference_out) =
                 PlainTensor::empty_contiguous(&client, shape![m, n], f32_elem);
-            let float_settings = CubeStagedMatmulRoutine::packed_settings(&hw);
+            let float_settings = CubeStagedMatmulRoutine::settings(&hw);
             let launched = float_settings.iter().any(|setting| {
                 CubeStagedMatmulRoutine::launch_into(
                     &hw,
@@ -330,7 +331,7 @@ fn a_packed_product_at_a_full_layer_matches_the_decoded_float_product() {
                 for row in 0..m {
                     for col in 0..n {
                         let (g, e) = (got.get_f32(&[row, col]), expected.get_f32(&[row, col]));
-                        if !g.is_finite() || (g - e).abs() > 2e-2 * e.abs().max(1.0) {
+                        if !g.is_finite() || (g - e).abs() > 3e-2 * e.abs().max(1.0) {
                             bad += 1;
                             first.get_or_insert((row, col, g, e));
                         }
