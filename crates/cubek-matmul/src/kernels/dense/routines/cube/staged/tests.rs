@@ -2545,6 +2545,7 @@ mod base {
                     rhs: code,
                     scales: FloatKind::UE8M0,
                     block_value_count: 32,
+                    unpacks_rhs: false,
                 },
                 k,
             )
@@ -2582,6 +2583,40 @@ mod base {
         }
     }
 
+    /// MXFP4 weights under MXFP8 rows prepare on the 8-bit instruction, the weights stored as
+    /// packed `e2m1` words and widened as each fragment loads.
+    #[test]
+    fn mxfp4_weights_under_mxfp8_rows_prepare_on_the_8_bit_instruction() {
+        use cubecl::quant::scheme::QuantValue;
+        use cubecl::tile::BlockScaledOperands;
+        use cubek_microkernel::matmul::MatmulMicrokernel;
+
+        let hw = devices::offering_block_scaled(devices::h100());
+        let form = BlockScaledOperands {
+            lhs: FloatKind::E4M3,
+            rhs: FloatKind::E4M3,
+            scales: FloatKind::UE8M0,
+            block_value_count: 32,
+            unpacks_rhs: true,
+        };
+        let inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&form)
+            .expect("both inputs are packed codes");
+        let weights = inputs.rhs.expect("the weight is packed");
+        assert_eq!(weights.scheme.value, QuantValue::E2M1);
+        let problem =
+            MatmulRoutineProblem::packed(128, 256, 512, ElemType::Float(FloatKind::F16), inputs);
+        let prepared: Vec<_> = block_scaled_prepared(&hw, &problem)
+            .into_iter()
+            .filter_map(|(_, prepared)| prepared.ok())
+            .collect();
+        assert!(!prepared.is_empty());
+        for (blueprint, _) in prepared {
+            let instruction = blueprint.microkernel.plane().instruction();
+            assert_eq!(instruction.form(), Some(form));
+            assert_eq!(instruction.shape()[2].1, 32);
+        }
+    }
+
     /// MXFP4 and MXFP8 read fewer scales per step than one 32-bit word holds, so inputs whose
     /// scales live in tile order must decline off TMA (where direct `BlockScales::Fields` binding
     /// vectorizes by a full word) and prepare only through TMA's rational scale-word descriptor.
@@ -2601,6 +2636,7 @@ mod base {
                 rhs: kind,
                 scales: FloatKind::UE8M0,
                 block_value_count: 32,
+                unpacks_rhs: false,
             };
             let mut inputs =
                 CubeStagedMatmulRoutine::block_scaled_inputs(&form).expect("packed input");

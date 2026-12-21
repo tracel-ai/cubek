@@ -38,15 +38,15 @@ const SHOWN_CHARS: usize = 2000;
 /// How a list of candidates answered: those that launched and matched the host's product, those
 /// that answered otherwise or panicked, and how many were refused, and why.
 #[derive(Default)]
-struct Answers {
-    matched: usize,
-    wrong: Vec<String>,
-    refused: usize,
-    reasons: BTreeSet<String>,
+pub(crate) struct Answers {
+    pub(crate) matched: usize,
+    pub(crate) wrong: Vec<String>,
+    pub(crate) refused: usize,
+    pub(crate) reasons: BTreeSet<String>,
 }
 
 /// `routine` at each of `settings` on each of `products`, each checked against the host's product.
-fn answered<R, M, SM>(
+pub(crate) fn answered<R, M, SM>(
     routine: R,
     settings: impl FnOnce(&Hardware) -> Vec<R::Settings>,
     products: &[PackedProduct],

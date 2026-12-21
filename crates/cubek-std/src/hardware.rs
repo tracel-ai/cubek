@@ -10,6 +10,7 @@ use cubecl::tile::layout::Stagger;
 use cubecl::{
     CubeCount, CubeDim,
     client::Client,
+    cmma::MatrixIdent,
     features::{AtomicUsage, MmaConfig, Plane, ScaledMmaConfig},
     ir::{
         DeviceProperties, ElemType, FloatKind, TargetProperties, Type, UIntKind, VectorRegisters,
@@ -507,8 +508,24 @@ impl BlockScaledMma {
 
     /// The instruction `config` runs, where its operands are floats.
     pub fn of(config: &ScaledMmaConfig) -> Option<Self> {
-        let form = BlockScaledOperands::of(config)?;
+        BlockScaledOperands::of(config).map(|form| Self::over(form, config))
+    }
+
+    /// `self` with its `B` stored as packed `e2m1` and widened to `e4m3` bytes as each fragment
+    /// loads, where the instruction's `B` is `e4m3`: an MXFP4 weight under an 8-bit activation.
+    pub fn widening_rhs(&self) -> Option<Self> {
+        let form = self.form.unpacking_rhs()?;
         Some(Self {
+            shape: MmaConfig {
+                b_type: ElemType::Float(FloatKind::E2M1),
+                ..self.shape
+            },
+            form,
+        })
+    }
+
+    fn over(form: BlockScaledOperands, config: &ScaledMmaConfig) -> Self {
+        Self {
             shape: MmaConfig {
                 a_type: ElemType::Float(stored_code(form.lhs)),
                 b_type: ElemType::Float(stored_code(form.rhs)),
@@ -518,7 +535,7 @@ impl BlockScaledMma {
                 k: config.k,
             },
             form,
-        })
+        }
     }
 
     /// Whether the instruction reads, as the `lhs` input or the other, codes stored as `values`
@@ -543,7 +560,11 @@ impl BlockScaledMma {
             true => self.form.lhs,
             false => self.form.rhs,
         };
-        let register_codes = Self::REGISTER_BYTES * BlockScaledOperands::values_per_element(kind);
+        let ident = if lhs { MatrixIdent::A } else { MatrixIdent::B };
+        // A widened operand is stored two codes to each register byte.
+        let widened = if self.form.unpacks(ident) { 2 } else { 1 };
+        let register_codes =
+            Self::REGISTER_BYTES * BlockScaledOperands::values_per_element(kind) * widened;
         let block_scales = scheme
             .levels()
             .next()
@@ -563,6 +584,8 @@ pub fn block_scaled_mma(hw: &Hardware) -> impl Iterator<Item = BlockScaledMma> +
         .scaled_mma
         .iter()
         .filter_map(BlockScaledMma::of)
+        .flat_map(|instruction| [Some(instruction), instruction.widening_rhs()])
+        .flatten()
 }
 
 /// The block-scaled instructions `hw` offers over inputs packed under `lhs` and `rhs`, each with
@@ -590,6 +613,7 @@ pub const NVFP4_FORM: BlockScaledOperands = BlockScaledOperands {
     rhs: FloatKind::E2M1x2,
     scales: FloatKind::E4M3,
     block_value_count: NVFP4_BLOCK,
+    unpacks_rhs: false,
 };
 
 /// Whether `hw` offers NVFP4's block-scaled instruction ([`NVFP4_FORM`]): a preset of
@@ -936,7 +960,8 @@ mod tests {
                     lhs: fp4,
                     rhs: fp4,
                     scales: FloatKind::E4M3,
-                    block_value_count: 16
+                    block_value_count: 16,
+                    unpacks_rhs: false,
                 },
                 64
             ))
@@ -952,7 +977,8 @@ mod tests {
                     lhs: FloatKind::E4M3,
                     rhs: FloatKind::E4M3,
                     scales: FloatKind::UE8M0,
-                    block_value_count: 32
+                    block_value_count: 32,
+                    unpacks_rhs: false,
                 },
                 32
             ))
@@ -974,8 +1000,22 @@ mod tests {
         );
         assert_eq!(
             form((&mxfp8, 32), (&mxfp4, 32)),
+            Some((
+                BlockScaledOperands {
+                    lhs: FloatKind::E4M3,
+                    rhs: FloatKind::E4M3,
+                    scales: FloatKind::UE8M0,
+                    block_value_count: 32,
+                    unpacks_rhs: true,
+                },
+                32
+            )),
+            "packed e2m1 weights widen to the e4m3 bytes of the 8-bit instruction"
+        );
+        assert_eq!(
+            form((&mxfp4, 32), (&mxfp8, 32)),
             None,
-            "an e2m1 operand of the 8-bit instruction is one code a byte, not eight a word"
+            "only the right input widens"
         );
     }
 

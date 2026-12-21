@@ -40,6 +40,7 @@ use crate::kernels::{
     MatmulRoutineProblem, MatmulView, MatmulWorkspaceCapacity,
 };
 use core::num::NonZeroUsize;
+use cubecl::cmma::MatrixIdent;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 use cubecl::tile::launch::Decline;
@@ -324,12 +325,6 @@ impl CubeStagedMatmulRoutine {
             FloatKind::UE8M0 => ScaleDtype::UE8M0,
             _ => return None,
         };
-        let code = |kind: FloatKind| match kind {
-            FloatKind::E2M1x2 => Some(QuantValue::E2M1),
-            FloatKind::E4M3 => Some(QuantValue::E4M3),
-            FloatKind::E5M2 => Some(QuantValue::E5M2),
-            _ => None,
-        };
         let block = u8::try_from(form.block_value_count).ok()?;
         let scheme = |value: QuantValue, dims: &[u8], store: QuantStore| {
             let scheme = QuantScheme::new(value, store);
@@ -350,11 +345,19 @@ impl CubeStagedMatmulRoutine {
         Some(MatmulOperands {
             lhs: packing(
                 MatmulOperand::Lhs,
-                scheme(code(form.lhs)?, &[block], QuantStore::PackedU32(0)),
+                scheme(
+                    form.stored_code(MatrixIdent::A)?,
+                    &[block],
+                    QuantStore::PackedU32(0),
+                ),
             ),
             rhs: packing(
                 MatmulOperand::Rhs,
-                scheme(code(form.rhs)?, &[block, 1], QuantStore::PackedU32(1)),
+                scheme(
+                    form.stored_code(MatrixIdent::B)?,
+                    &[block, 1],
+                    QuantStore::PackedU32(1),
+                ),
             ),
             out: None,
         })

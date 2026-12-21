@@ -1,8 +1,9 @@
 mod activation;
 mod base;
 pub(crate) mod fp8;
+mod mixed;
 mod product;
-mod roles;
+pub(crate) mod roles;
 mod weight;
 
 pub(crate) use base::*;
