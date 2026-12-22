@@ -31,6 +31,7 @@ use cubek_test_utils::{
 use half::f16;
 
 use crate::matmul::Declines;
+use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
 use crate::tiled::packed::{PackedFormat, PackedSlabs, PackedSlabsSpec};
 use crate::tiled::{ByRoutine, RoutineProduct, upload};
 
@@ -410,7 +411,8 @@ fn cube_staged_packed_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
 }
 
 /// What the staged cube's packed settings decline over a small stack read in row groups: a box
-/// other than one row group, and a stage deeper than what is left of `K`.
+/// other than one row group, cubes taken in bands of cut rows, and a stage deeper than what is
+/// left of `K`.
 fn staged_row_group_declines(why: &Decline) -> bool {
     *why == MATMUL_BLOCK_SCALED_STEP_UNWHOLE
         || *why == MATMUL_BOX_OTHER_THAN_ROW_GROUP
@@ -506,6 +508,19 @@ enum GatheredStack {
     /// [`PackedRows`](Self::PackedRows), the rows where their source left them, each read through
     /// the table of source rows.
     PackedPool(PackedFormat),
+    /// A packed stack beside an activation of `e4m3` under one scale a row, the product written in
+    /// f16, the rows in group order.
+    Fp8Rows(PackedFormat),
+    /// [`Fp8Rows`](Self::Fp8Rows), the rows where their source left them, each read through the
+    /// table of source rows.
+    Fp8Pool(PackedFormat),
+}
+
+impl GatheredStack {
+    /// Whether each row is read where its source left it, through the table of source rows.
+    fn gathers(self) -> bool {
+        !matches!(self, Self::PackedRows(_) | Self::Fp8Rows(_))
+    }
 }
 
 /// What the table of source rows holds where a group ends before its tile does.
@@ -537,7 +552,9 @@ impl GatheredRowsProduct {
             GatheredStack::Float(element) => element,
             GatheredStack::Packed(_)
             | GatheredStack::PackedRows(_)
-            | GatheredStack::PackedPool(_) => GatheredElement::F16,
+            | GatheredStack::PackedPool(_)
+            | GatheredStack::Fp8Rows(_)
+            | GatheredStack::Fp8Pool(_) => GatheredElement::F16,
         }
     }
 
@@ -579,17 +596,17 @@ impl GatheredRowsProduct {
 
     /// Fewer source rows than output rows, so some are read twice, and some may be read by none.
     fn sources(&self) -> usize {
-        match self.stack {
-            GatheredStack::PackedRows(_) => self.rows(),
-            _ => self.rows() - UNCOVERED_ROWS - 3,
+        match self.stack.gathers() {
+            false => self.rows(),
+            true => self.rows() - UNCOVERED_ROWS - 3,
         }
     }
 
     /// The source row the sorted row `row` reads.
     fn source_of(&self, row: usize) -> usize {
-        match self.stack {
-            GatheredStack::PackedRows(_) => row,
-            _ => (row * 5 + 2) % self.sources(),
+        match self.stack.gathers() {
+            false => row,
+            true => (row * 5 + 2) % self.sources(),
         }
     }
 
@@ -630,6 +647,7 @@ impl GatheredRowsProduct {
             GatheredStack::PackedRows(format) | GatheredStack::PackedPool(format) => {
                 self.held_activation(format)
             }
+            GatheredStack::Fp8Rows(_) | GatheredStack::Fp8Pool(_) => self.fp8_rows().dequantized(),
             _ => self.values(self.sources() * self.k, 1),
         }
     }
@@ -641,6 +659,10 @@ impl GatheredRowsProduct {
             .flat_map(|row| (0..self.k).map(move |k| (row, k)))
             .map(|(row, k)| held.cell(0, k, row))
             .collect()
+    }
+
+    fn fp8_rows(&self) -> Fp8Rows {
+        Fp8Rows::of([self.sources(), self.k])
     }
 
     fn packed_rows(&self, format: PackedFormat) -> PackedSlabsSpec {
@@ -661,6 +683,9 @@ impl GatheredRowsProduct {
                 PackedSlabs::pitched(client, self.packed_rows(format), self.scale_pitch_bytes)
                     .matrix()
             }
+            GatheredStack::Fp8Rows(_) | GatheredStack::Fp8Pool(_) => {
+                self.fp8_rows().stored(client, Fp8Layout::Rows)
+            }
             _ => StoredTensor::plain(self.element().upload(
                 client,
                 &[self.sources(), self.k],
@@ -679,7 +704,9 @@ impl GatheredRowsProduct {
             )),
             GatheredStack::Packed(format)
             | GatheredStack::PackedRows(format)
-            | GatheredStack::PackedPool(format) => {
+            | GatheredStack::PackedPool(format)
+            | GatheredStack::Fp8Rows(format)
+            | GatheredStack::Fp8Pool(format) => {
                 PackedSlabs::new(client, self.packed_slabs(format)).stack()
             }
         }
@@ -691,7 +718,9 @@ impl GatheredRowsProduct {
             GatheredStack::Float(_) => self.values(SLABS * self.k * N, 2),
             GatheredStack::Packed(format)
             | GatheredStack::PackedRows(format)
-            | GatheredStack::PackedPool(format) => self.dequantized_cells(format),
+            | GatheredStack::PackedPool(format)
+            | GatheredStack::Fp8Rows(format)
+            | GatheredStack::Fp8Pool(format) => self.dequantized_cells(format),
         }
     }
 
@@ -721,12 +750,11 @@ impl RoutineProduct for GatheredRowsProduct {
         let rhs = self.stack(client);
         let groups = self.groups();
         let source_rows = upload(client, &[groups.len(), self.max_rows], &self.source_rows());
-        let gathered = !matches!(self.stack, GatheredStack::PackedRows(_));
         let table = slab_table(
             client,
             &groups,
             self.max_rows,
-            gathered.then_some(source_rows),
+            self.stack.gathers().then_some(source_rows),
         );
         let element = match self.element() {
             GatheredElement::F32 => ElemType::Float(FloatKind::F32),
@@ -1032,6 +1060,59 @@ fn plane_shuffle_reads_packed_rows_in_group_order() {
 #[test]
 fn plane_shuffle_reads_packed_rows_through_the_table() {
     every_packed_product_launches(GatheredStack::PackedPool);
+}
+
+#[test]
+fn plane_shuffle_reads_fp8_rows_in_group_order() {
+    every_packed_product_launches(GatheredStack::Fp8Rows);
+}
+
+#[test]
+fn plane_shuffle_reads_fp8_rows_through_the_table() {
+    every_packed_product_launches(GatheredStack::Fp8Pool);
+}
+
+#[test]
+fn cube_staged_reads_fp8_rows_in_group_order() {
+    cube_staged_reads_fp8_rows(GatheredStack::Fp8Rows);
+}
+
+#[test]
+fn cube_staged_reads_fp8_rows_through_the_table() {
+    cube_staged_reads_fp8_rows(GatheredStack::Fp8Pool);
+}
+
+/// Whether the device's matrix instructions take `e4m3` a whole NVFP4 scale block, or less, at a
+/// step of `K`.
+fn contracts_e4m3_a_scale_block(hw: &Hardware) -> bool {
+    let e4m3 = ElemType::Float(FloatKind::E4M3);
+    let mut offered = hw.properties.features.matmul.cmma.iter();
+    offered.any(|shape| shape.a_type == e4m3 && 16_usize.is_multiple_of(shape.k as usize))
+}
+
+/// Rows of `e4m3` staged beside a stack of each format match the host reference wherever a setting
+/// launches, and beside NVFP4 one does where the device contracts `e4m3` a scale block at a time.
+fn cube_staged_reads_fp8_rows(stack: impl Fn(PackedFormat) -> GatheredStack) {
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    for format in PACKED_ROWS_FORMATS {
+        let products = packed_rows_products(stack(format));
+        let (launched, refused) =
+            staged.attempt_all(staged.at(cube_staged_packed_settings(), &products));
+        assert!(
+            launched > 0
+                || format != PackedFormat::Nvfp4
+                || !contracts_e4m3_a_scale_block(staged.hw()),
+            "{format:?}: no setting launched: {refused:?}"
+        );
+        settle(
+            launched,
+            &refused,
+            |why| *why == microkernel_declines::<CubeStagedMatmulMicrokernel>(),
+            over_stack_of(format, |why| {
+                staged_row_group_declines(why) || *why == MATMUL_READS_UNCLOSED
+            }),
+        );
+    }
 }
 
 fn cube_staged_reads_packed_rows(stack: impl Fn(PackedFormat) -> GatheredStack) {
