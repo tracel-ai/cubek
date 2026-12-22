@@ -26,8 +26,8 @@ pub struct ConvPlacement {
 
 impl ConvPlacement {
     /// `partitioning` over `problem`, whose roles are `roles`, and the grid that spawns it with the
-    /// resources `cube` asks of each cube. Each operand binds at the widest width
-    /// this device reads its element in that `vectorization` admits.
+    /// resources `cube` asks of each cube. Each operand binds at the widest width this device reads
+    /// its element in that `vectorization` admits.
     ///
     /// # Errors
     ///

@@ -184,10 +184,10 @@ fn data_backward_of_out_channels(channels_out: usize) -> ConvProblem {
     })
 }
 
-/// A bounced output is written in lines, but one element wide where a stride's phases interleave its
-/// cells, where a bias is added to it, and where it lies along the rows or its channels are apart.
+/// The output binds in lines, but one element wide where a stride's phases interleave its cells,
+/// where a bias is added to it, and where it lies along the rows or its channels are apart.
 #[test]
-fn a_bounced_output_is_written_in_lines_where_its_cells_run_together() {
+fn the_output_is_written_in_lines_where_its_cells_run_together() {
     let of = |operation, stride, bias| {
         ConvProblem::from(&Conv2dProblem {
             operation,

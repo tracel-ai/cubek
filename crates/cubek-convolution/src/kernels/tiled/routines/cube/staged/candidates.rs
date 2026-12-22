@@ -43,8 +43,8 @@ const WIDE_FRAGMENTS: PlaneFragmentMatmulMicrokernelSettings =
 /// share each stage of the rhs widely while covering few output channels.
 const COLUMN_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(TALL_PLANE_COUNT, 1);
 
-/// Instruction steps of a middling stage: wide boxes of the default length can leave a processor
-/// the shared memory of one cube alone.
+/// Instruction steps of a middling stage: a longer stage of wide boxes can take so much shared
+/// memory that a processor holds only one cube.
 const MIDDLING_STAGE_STEPS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
 /// The counts of row fragments tried besides the base's.
@@ -150,14 +150,8 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
         CubeStagedConvSettings::new(shape.row_cells, BASE_FRAGMENTS, BASE_PLANES)
     }
 
-    /// The settings around `base`, an instruction of `shape`, the base first: fragments along the
-    /// rows crossed with the ring up to the base's count, the planes cut, a plane grown to the
-    /// register budget down the rows with its planes across the columns, the batch and the output
-    /// positions flattened on the base's planes, on [`FLATTENED_PLANES`] and with the fewest row
-    /// fragments, the last one with the rows of its stages in order too, each of these with one
-    /// stage in flight and with two, the flattened base on [`WIDE_FRAGMENTS`] with stages of the
-    /// default length, of one step and of two, the last on [`COLUMN_PLANES`] too, and, where
-    /// `across`, one instruction a plane with the planes spent across the output rows.
+    /// The settings around `base`, an instruction of `shape`; `across` adds those with the planes
+    /// spent across the output rows.
     fn around(
         &self,
         base: CubeStagedConvSettings,
@@ -208,10 +202,10 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
         let wide = with(WIDE_FRAGMENTS, planes).flattened();
         around.push(wide);
         around.push(wide.short_stages());
-        for planes in [planes, COLUMN_PLANES] {
+        for settings in [wide, with(WIDE_FRAGMENTS, COLUMN_PLANES).flattened()] {
             around.push(CubeStagedConvSettings {
                 stage_steps: MIDDLING_STAGE_STEPS,
-                ..with(WIDE_FRAGMENTS, planes).flattened()
+                ..settings
             });
         }
         let grown = PlaneFragmentMatmulMicrokernelSettings {

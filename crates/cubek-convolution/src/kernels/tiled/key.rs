@@ -122,6 +122,7 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
         let alignments = MatmulOperands {
             lhs: ElemAlignment::dense_rows(key.lhs_width_elems),
             rhs: ElemAlignment::dense_rows(key.rhs_width_elems),
+            // Replaced below: the row length is read from the built problem.
             out: ElemAlignment::dense_rows(1),
         };
         let mut problem = Self {

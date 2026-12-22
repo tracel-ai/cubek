@@ -38,7 +38,8 @@ impl Routine for CubeStagedConvRoutine {
             .unwrap_or_default()
     }
 
-    /// Nothing of its microkernel's: the stage fill's own reads are the partitioning's.
+    /// Nothing of its microkernel's: the stage fill's own reads are the partitioning's, and
+    /// `prepare` adds the output's lines.
     fn vectorize(
         _microkernel: &CubeStagedMatmulMicrokernel,
         partitioning: &ConvPartitioning,
