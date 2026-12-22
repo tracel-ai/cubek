@@ -24,7 +24,7 @@ impl<const N_SPATIAL: usize> ConvolutionArgs<N_SPATIAL> {
             stride: self.stride[dim],
             padding: self.padding[dim],
             dilation: self.dilation[dim],
-            end: EndPadding::AsBeginning,
+            padding_end: self.padding[dim] as isize,
         })
     }
 }
@@ -65,17 +65,18 @@ impl<const N_SPATIAL: usize> TryFrom<ArgsRepr> for ConvolutionArgs<N_SPATIAL> {
 
 /// The stride, padding before and after, and dilation of one spatial dimension.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(into = "WindowRepr", from = "WindowRepr")]
 pub struct SpatialWindow {
     pub stride: usize,
     /// The padding before the input's first position.
     pub padding: usize,
     pub dilation: usize,
-    /// The padding after the input's last position.
-    #[serde(default, skip_serializing_if = "EndPadding::is_as_beginning")]
-    pub end: EndPadding,
+    /// The padding after the input's last position, negative where the window stops that many
+    /// positions short of the input's end.
+    pub padding_end: isize,
 }
 
-/// Prints `end` only where it differs, since a tune key's text carries it into the logs.
+/// Prints the end padding only where it differs, since a tune key's text carries it into the logs.
 impl core::fmt::Debug for SpatialWindow {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut window = f.debug_struct("SpatialWindow");
@@ -83,26 +84,42 @@ impl core::fmt::Debug for SpatialWindow {
             .field("stride", &self.stride)
             .field("padding", &self.padding)
             .field("dilation", &self.dilation);
-        if !self.end.is_as_beginning() {
-            window.field("end", &self.end);
+        if let Some(end) = self.uneven_end() {
+            window.field("padding_end", &end);
         }
         window.finish()
     }
 }
 
-/// How a window pads past its input's end.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum EndPadding {
-    /// As many positions as before its start.
-    #[default]
-    AsBeginning,
-    /// None: with a padding of `(taps - 1) * dilation` at stride 1, a causal convolution.
-    Omitted,
+/// The serialized form of [`SpatialWindow`], without an end padding that is the beginning's.
+#[derive(Debug, Serialize, Deserialize)]
+struct WindowRepr {
+    stride: usize,
+    padding: usize,
+    dilation: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    padding_end: Option<isize>,
 }
 
-impl EndPadding {
-    fn is_as_beginning(&self) -> bool {
-        *self == Self::AsBeginning
+impl From<SpatialWindow> for WindowRepr {
+    fn from(window: SpatialWindow) -> Self {
+        Self {
+            stride: window.stride,
+            padding: window.padding,
+            dilation: window.dilation,
+            padding_end: window.uneven_end(),
+        }
+    }
+}
+
+impl From<WindowRepr> for SpatialWindow {
+    fn from(repr: WindowRepr) -> Self {
+        Self {
+            stride: repr.stride,
+            padding: repr.padding,
+            dilation: repr.dilation,
+            padding_end: repr.padding_end.unwrap_or(repr.padding as isize),
+        }
     }
 }
 
@@ -130,11 +147,7 @@ impl SpatialWindow {
     ///
     /// The stride is at least 1.
     pub fn output(&self, input: SpatialExtent, kernel: TapCount) -> usize {
-        let end = match self.end {
-            EndPadding::AsBeginning => self.padding,
-            EndPadding::Omitted => 0,
-        };
-        let padded = input.0 + self.padding + end;
+        let padded = (input.0 + self.padding).saturating_add_signed(self.padding_end);
         let span = self.dilation * kernel.0.saturating_sub(1) + 1;
         match padded.checked_sub(span) {
             Some(room) => room / self.stride + 1,
@@ -167,6 +180,14 @@ impl SpatialWindow {
             (tap, Scale::Static(-(self.dilation as isize))),
         ])
         .shifted(self.padding as isize)
+    }
+}
+
+impl SpatialWindow {
+    /// The end padding where it is not the beginning's: most windows pad both ends alike, and a
+    /// tune key states only what differs.
+    fn uneven_end(&self) -> Option<isize> {
+        (self.padding_end != self.padding as isize).then_some(self.padding_end)
     }
 }
 
@@ -204,20 +225,6 @@ impl ConvolutionInputs {
     }
 }
 
-impl SpatialWindow {
-    /// This window with its end padding stated one way: omitting none is mirroring none, and
-    /// one convolution takes one tune key.
-    pub(crate) fn canonical(self) -> Self {
-        match self.padding {
-            0 => Self {
-                end: EndPadding::AsBeginning,
-                ..self
-            },
-            _ => self,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,7 +234,7 @@ mod tests {
             stride,
             padding: (taps - 1) * dilation,
             dilation,
-            end: EndPadding::Omitted,
+            padding_end: 0,
         }
     }
 
@@ -238,14 +245,28 @@ mod tests {
     }
 
     #[test]
-    fn omitting_no_padding_states_the_same_window() {
-        let unpadded = causal(1, 1, 1);
-        assert_eq!(unpadded.canonical().end, EndPadding::AsBeginning);
-    }
-
-    #[test]
     fn a_strided_causal_window_yields_the_positions_it_steps_on() {
         let window = causal(2, 1, 3);
         assert_eq!(window.output(SpatialExtent(7), TapCount(3)), 4);
+    }
+
+    #[test]
+    fn a_negative_end_padding_leaves_the_last_positions_unread() {
+        let window = SpatialWindow {
+            padding: 0,
+            padding_end: -1,
+            ..causal(1, 1, 2)
+        };
+        assert_eq!(window.output(SpatialExtent(8), TapCount(2)), 6);
+    }
+
+    #[test]
+    fn a_window_that_leaves_every_position_unread_yields_nothing() {
+        let window = SpatialWindow {
+            padding: 0,
+            padding_end: -9,
+            ..causal(1, 1, 1)
+        };
+        assert_eq!(window.output(SpatialExtent(8), TapCount(1)), 0);
     }
 }

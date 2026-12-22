@@ -153,7 +153,6 @@ impl SpatialDim {
 mod tests {
     use super::*;
     use crate::kernels::tiled::ConvDimension;
-    use crate::launch::EndPadding;
     use crate::launch::{SpatialExtent, TapCount};
     use cubecl::tile::layout::Offset;
 
@@ -162,7 +161,7 @@ mod tests {
             stride,
             padding,
             dilation: 1,
-            end: EndPadding::AsBeginning,
+            padding_end: padding as isize,
         };
         let gathered = window.output(SpatialExtent(out), TapCount(kernel));
         SpatialDim {

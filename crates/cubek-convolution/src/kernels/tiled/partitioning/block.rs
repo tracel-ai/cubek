@@ -46,7 +46,7 @@ mod tests {
     use super::*;
     use crate::components::ConvolutionOperation::{self, BackwardData, BackwardWeight, Forward};
     use crate::kernels::tiled::ConvGrouping;
-    use crate::launch::{EndPadding, SpatialWindow};
+    use crate::launch::SpatialWindow;
 
     const BLOCK: ConvBlock = ConvBlock {
         rows: 16,
@@ -61,7 +61,7 @@ mod tests {
             stride: 1,
             padding: 1,
             dilation: 1,
-            end: EndPadding::AsBeginning,
+            padding_end: 1,
         };
         ConvRoles::of(
             operation,

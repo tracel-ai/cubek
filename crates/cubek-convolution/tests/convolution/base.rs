@@ -19,7 +19,7 @@ use cubecl::zspace::{Shape, Strides};
 use cubek_convolution::components::{
     ConvSetupError, ConvolutionOperation, ConvolutionProblem, Dimensionality,
 };
-use cubek_convolution::{ConvolutionArgs, ConvolutionInputs, Strategy, launch_ref};
+use cubek_convolution::{ConvolutionArgs, ConvolutionInputs, SpatialWindow, Strategy, launch_ref};
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems, MatmulSetupError};
 use cubek_std::{InputBinding, MatrixLayout};
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, Written};
@@ -99,9 +99,10 @@ pub(crate) struct Conv<const N: usize> {
     kernel: [usize; N],
     stride: [usize; N],
     dilation: [usize; N],
-    /// At the beginning and the end of each spatial axis. A routine is told only the beginning:
-    /// the end is the larger output it is handed.
-    padding: [(usize, usize); N],
+    /// At the beginning and the end of each spatial axis, an end of less than none leaving the last
+    /// positions unread. A routine handed [`Conv::args`] is told only the beginning: the end is
+    /// the output it is handed.
+    padding: [(usize, isize); N],
     bias: bool,
     bias_storage: Option<Storage>,
     storage: Storage,
@@ -171,14 +172,14 @@ impl<const N: usize> Conv<N> {
     }
 
     /// Padded `(beginning, end)` along each spatial axis.
-    pub(crate) fn padding(self, padding: [(usize, usize); N]) -> Self {
+    pub(crate) fn padding(self, padding: [(usize, isize); N]) -> Self {
         Self { padding, ..self }
     }
 
     /// Padded `padding` at both ends of each spatial axis.
     pub(crate) fn padded(self, padding: [usize; N]) -> Self {
         Self {
-            padding: padding.map(|side| (side, side)),
+            padding: padding.map(|side| (side, side as isize)),
             ..self
         }
     }
@@ -246,7 +247,8 @@ impl<const N: usize> Conv<N> {
         core::array::from_fn(|axis| {
             let (begin, end) = self.padding[axis];
             let reach = self.dilation[axis] * (self.kernel[axis] - 1) + 1;
-            (self.spatial[axis] + begin + end - reach) / self.stride[axis] + 1
+            let padded = (self.spatial[axis] + begin).strict_add_signed(end);
+            (padded - reach) / self.stride[axis] + 1
         })
     }
 
@@ -257,6 +259,16 @@ impl<const N: usize> Conv<N> {
             padding: self.padding.map(|(begin, _)| begin),
             dilation: self.dilation,
         }
+    }
+
+    /// The window of each spatial axis, its padding at both ends stated.
+    pub(crate) fn windows(&self) -> [SpatialWindow; N] {
+        core::array::from_fn(|axis| SpatialWindow {
+            stride: self.stride[axis],
+            padding: self.padding[axis].0,
+            dilation: self.dilation[axis],
+            padding_end: self.padding[axis].1,
+        })
     }
 
     pub(crate) fn input_shape(&self) -> Vec<usize> {

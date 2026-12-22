@@ -4,7 +4,7 @@
 use super::ConvTensors;
 use crate::components::ConvolutionOperation;
 use crate::kernels::tiled::{ChannelAxis, ConvDecline, ConvGrouping, SpatialDim};
-use crate::launch::{EndPadding, SpatialWindow};
+use crate::launch::SpatialWindow;
 use cubecl::ir::{ElemType, FloatKind, IntKind};
 use cubecl::prelude::TensorBinding;
 use cubecl::std::tensor::TensorHandle;
@@ -21,14 +21,14 @@ const fn window(stride: usize, padding: usize, dilation: usize) -> SpatialWindow
         stride,
         padding,
         dilation,
-        end: EndPadding::AsBeginning,
+        padding_end: padding as isize,
     }
 }
 
 const SAME: [SpatialWindow; 2] = [window(1, 1, 1); 2];
 const STRIDE_2: [SpatialWindow; 2] = [window(2, 1, 1); 2];
 const CAUSAL: [SpatialWindow; 2] = [SpatialWindow {
-    end: EndPadding::Omitted,
+    padding_end: 0,
     ..window(1, 2, 1)
 }; 2];
 
