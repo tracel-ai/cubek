@@ -133,10 +133,10 @@ impl AttentionRoutineProblem {
     /// every step of keys a routine walks.
     pub const WIDEST_CAPACITY_CLASS: usize = 2048;
 
-    /// A multiple of every step of keys a routine walks, at every setting it lists: a cache
-    /// holding a multiple of it binds its keys as whole steps, so no launch over it masks its
-    /// reads. A capacity off it compiles the bounded launch, which masks every read of its walk
-    /// rather than its last step's alone.
+    /// A multiple of every step of keys a routine walks, at every setting it lists but the staged
+    /// ones six fragments deep along the keys: a cache holding a multiple of it binds its keys as
+    /// whole steps, so no other launch over it masks its reads. A capacity off it compiles the
+    /// bounded launch, which masks every read of its walk rather than its last step's alone.
     pub const WIDEST_STEP: usize = 256;
 
     /// The capacities, up to `limit_count` keys, a caller compiling ahead of time runs a prefill
@@ -588,9 +588,10 @@ mod tests {
     }
 
     /// The widest step is a multiple of every step of keys a routine walks, at every setting it
-    /// lists on every device the fleet names and on an M2 Pro offering its square instruction, so
-    /// a cache of whole widest steps is read unmasked; and the widest class is a multiple of it,
-    /// so the classes compile every setting's launch over whole steps as well as its bounded one.
+    /// lists but [`SIX_FRAGMENTS_DEEP`] on every device the fleet names and on an M2 Pro offering
+    /// its square instruction, so a cache of whole widest steps is read unmasked; and the widest
+    /// class is a multiple of it, so the classes compile every such setting's launch over whole
+    /// steps as well as its bounded one.
     #[test]
     fn every_step_of_keys_divides_the_widest_class() {
         assert!(
@@ -786,6 +787,12 @@ mod tests {
         }
     }
 
+    /// The settings whose step is six fragments of keys, which no power of two is a multiple of.
+    const SIX_FRAGMENTS_DEEP: [&str; 2] = [
+        "fragments=1x6 query=registers heads=2 planes_along_queries=2 ",
+        "fragments=1x6 query=registers heads=4 planes_along_queries=2 ",
+    ];
+
     fn assert_steps_divide<M, SM, R>(hw: &Hardware) -> usize
     where
         R: Routine<
@@ -796,7 +803,11 @@ mod tests {
     {
         let problems = [qwen(512, 512).unbounded(), qwen(1, 4096).unbounded()];
         let mut prepared = 0;
-        for settings in R::settings(hw) {
+        let listed = R::settings(hw).into_iter().filter(|settings| {
+            let name = settings.to_string();
+            !SIX_FRAGMENTS_DEEP.iter().any(|deep| name.starts_with(deep))
+        });
+        for settings in listed {
             for problem in &problems {
                 let Ok((blueprint, _)) = R::prepare(hw, problem, &settings) else {
                     continue;
