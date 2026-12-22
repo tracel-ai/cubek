@@ -1,36 +1,41 @@
 //! Devices a dev machine cannot show you, as functions a routine's geometry is unit-tested
 //! against, and the few changes a test makes to one.
+//!
+//! A card is what its driver would report, and cubecl decides from it what the runtime would
+//! offer. An unverified card is written from published figures: it says which kernels are allowed
+//! on it, never how fast they run, and no runtime ever reads it.
 
 use std::sync::Arc;
 
-use cubecl::cmma::{LdMatrixForm, MatrixLayout};
+use cubecl::cmma::MatrixLayout;
 use cubecl::features::{
-    AtomicUsage, Features, MmaConfig, Plane, ScaledMmaConfig, Tma, TypeUsage, WgmmaConfig,
+    AtomicUsage, Features, MmaConfig, Plane, ScaledMmaConfig, TypeUsage, WgmmaConfig,
 };
-use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+use cubecl::ir::nvidia::CudaToolkitVersion;
 use cubecl::ir::{
-    DeviceIdentity, DeviceProperties, ElemType, FloatKind, FragmentPositions, HardwareProperties,
-    IntKind, MemoryDeviceProperties, MmaLanes, OpaqueType, TargetProperties, Type, UIntKind,
+    DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties, IntKind,
+    MemoryDeviceProperties, TargetProperties, Type, UIntKind,
 };
 use cubecl::profile::TimingMethod;
+use cubecl_cpp::metal::report::MetalDeviceReport;
+use cubecl_cuda::{compiler::CudaBackend, report::CudaDeviceReport};
+use cubecl_hip::{compiler::HipBackend, report::HipDeviceReport};
 
 use crate::Hardware;
 
-/// The dev machine's AMD Radeon 8060S (Strix Halo, gfx1151): wave32 planes, 1024 units per
-/// cube, 64 KiB shared memory.
+/// AMD Radeon 8060S (Strix Halo). Its multiprocessors are the 20 work group processors the driver
+/// counts for 40 compute units; its memory is whatever the host sets aside, 32 GiB here.
+///
+/// Unverified. Source: <https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html>
 pub fn strix_halo() -> Hardware {
-    let mut device = device(HardwareProperties {
-        num_streaming_multiprocessors: Some(40),
-        min_tensor_cores_dim: Some(16),
-        max_vector_size: 8,
-        ..gpu(32, 64 * 1024)
-    });
-    device.features.plane = Plane::Ops | Plane::NonUniformControlFlow;
-    device.features.device_memory_scope = true;
-    u32_atomic_counters(&mut device);
-    f32_atomic_add(&mut device);
-    shared_f32_atomic_add(&mut device);
-    hardware(device)
+    amd(HipDeviceReport {
+        arch_name: "gfx1151".into(),
+        name: "AMD Radeon 8060S".into(),
+        memory_bytes: 32 << 30,
+        multiprocessor_count: Some(20),
+        integrated: true,
+        ..amd_limits()
+    })
 }
 
 /// A WebGPU adapter with no subgroup support, reporting the plane width the wgpu runtime
@@ -62,101 +67,149 @@ pub fn rdna_range() -> Hardware {
     hardware(device)
 }
 
-/// AMD RDNA3 (`gfx11`) under ROCm: [`rdna_range`] at planes of 32, with the 16-bit `16 × 16`
-/// matrix cores sixteen and thirty-two deep, its target laying out RDNA3's lanes, which hold each
-/// cell of `B` in both halves of a plane.
+/// AMD Radeon RX 7600 (RDNA3), as its driver reports it.
 pub fn rdna3() -> Hardware {
-    rocm_rdna(AmdWmma::Rdna3)
+    amd(HipDeviceReport {
+        arch_name: "gfx1102".into(),
+        name: "AMD Radeon RX 7600".into(),
+        memory_bytes: 8_573_157_376,
+        multiprocessor_count: Some(16),
+        ..amd_limits()
+    })
 }
 
-/// AMD RDNA4 (`gfx12`) under ROCm: [`rdna3`] with RDNA4's lanes, which hold each cell of `B` once
-/// across a plane.
+/// AMD Radeon AI PRO R9700 (RDNA4), two compute units to a multiprocessor.
+///
+/// Unverified. Source: <https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html>
 pub fn rdna4() -> Hardware {
-    rocm_rdna(AmdWmma::Rdna4)
+    amd(HipDeviceReport {
+        arch_name: "gfx1201".into(),
+        name: "AMD Radeon AI PRO R9700".into(),
+        memory_bytes: 32 << 30,
+        multiprocessor_count: Some(32),
+        ..amd_limits()
+    })
 }
 
-/// AMD CDNA (MI300-class) under ROCm: an exact wave64, which halves the planes a cube can hold
-/// and doubles what each split of a shared reduction costs.
+/// AMD Instinct MI300X (CDNA3) as the one device its default partition mode presents.
+///
+/// Unverified. Source: <https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html>
 pub fn cdna_wave64() -> Hardware {
-    let mut device = device(HardwareProperties {
-        num_streaming_multiprocessors: Some(228),
-        min_tensor_cores_dim: Some(16),
-        ..gpu(64, 64 * 1024)
-    });
-    device.features.plane = Plane::Ops | Plane::NonUniformControlFlow;
-    device.features.device_memory_scope = true;
-    u32_atomic_counters(&mut device);
-    f32_atomic_add(&mut device);
-    shared_f32_atomic_add(&mut device);
-    hardware(device)
+    amd(HipDeviceReport {
+        arch_name: "gfx942".into(),
+        name: "AMD Instinct MI300X".into(),
+        memory_bytes: 192 << 30,
+        plane_lane_count: 64,
+        multiprocessor_count: Some(304),
+        ..amd_limits()
+    })
 }
 
-/// Apple M2 Pro (Metal via MSL): wave32 planes with non-uniform control flow, 1024-unit
-/// cubes, 32 KiB shared memory, Metal's 30-binding cap, no TMA.
+/// Apple M2 Pro, 19 cores and 16 GiB.
+///
+/// Unverified. Source: <https://support.apple.com/en-us/111340>
 pub fn m2_pro() -> Hardware {
-    let mut device = device(HardwareProperties {
-        num_streaming_multiprocessors: Some(19),
-        max_bindings: 30,
-        ..gpu(32, 32 * 1024)
-    });
-    device.features.plane = Plane::Ops | Plane::NonUniformControlFlow;
-    device.features.device_memory_scope = true;
-    u32_atomic_counters(&mut device);
-    f32_atomic_add(&mut device);
-    hardware(device)
+    apple(MetalDeviceReport {
+        name: "Apple M2 Pro".into(),
+        core_count: Some(19),
+        ..apple_limits(16 << 30)
+    })
 }
 
-/// Hopper (H100): TMA, async copies and barriers, big shared memory. It offers no instruction
-/// of its own: a test that needs one states it.
+/// Apple M4 Max, 40 cores and 128 GiB.
+///
+/// Unverified. Source: <https://support.apple.com/en-us/122211>
+pub fn m4_max() -> Hardware {
+    apple(MetalDeviceReport {
+        name: "Apple M4 Max".into(),
+        core_count: Some(40),
+        ..apple_limits(128 << 30)
+    })
+}
+
+/// NVIDIA H100 SXM (Hopper).
+///
+/// Unverified. Source: <https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/>
 pub fn h100() -> Hardware {
-    let mut device = device(HardwareProperties {
-        num_streaming_multiprocessors: Some(132),
-        num_tensor_cores: Some(4),
-        min_tensor_cores_dim: Some(16),
-        max_cube_dim: (1024, 1024, 64),
-        max_cube_count: (2147483647, 65535, 65535),
-        max_bindings: 32,
-        ..gpu(32, 228 * 1024)
-    });
-    device.features.plane = Plane::Ops | Plane::NonUniformControlFlow;
-    device.features.device_memory_scope = true;
-    device.features.tma = Tma::Base.into();
-    device.features.copy_async = true;
-    device.features.types.opaque.insert(OpaqueType::Barrier);
-    u32_atomic_counters(&mut device);
-    f32_atomic_add(&mut device);
-    shared_f32_atomic_add(&mut device);
-    on(device, cuda_target())
+    nvidia(CudaDeviceReport {
+        name: "NVIDIA H100".into(),
+        compute_capability: 90,
+        memory_bytes: 80 << 30,
+        max_shared_memory_bytes: 227 << 10,
+        multiprocessor_count: Some(132),
+        last_level_cache_bytes: Some(50 << 20),
+        ..nvidia_limits()
+    })
 }
 
-/// The RTX PRO 6000 (Blackwell, `sm_120`), as cubecl's CUDA runtime reports it: 188 SMs, 99 KiB
-/// of shared memory a cube, TMA beside async copies and barriers, and a 128 MiB L2. Like
-/// [`h100`] it offers no instruction of its own: a test that needs one states it.
+/// NVIDIA H200 SXM (Hopper). NVIDIA publishes neither its multiprocessors nor its L2.
+///
+/// Unverified. Source: <https://www.nvidia.com/en-us/data-center/h200/>
+pub fn h200() -> Hardware {
+    nvidia(CudaDeviceReport {
+        name: "NVIDIA H200".into(),
+        compute_capability: 90,
+        memory_bytes: 141 << 30,
+        max_shared_memory_bytes: 227 << 10,
+        ..nvidia_limits()
+    })
+}
+
+/// NVIDIA B200 (Blackwell). NVIDIA publishes neither its multiprocessors nor its L2.
+///
+/// Unverified. Source: <https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html>
+pub fn b200() -> Hardware {
+    nvidia(CudaDeviceReport {
+        name: "NVIDIA B200".into(),
+        compute_capability: 100,
+        memory_bytes: 180 << 30,
+        max_shared_memory_bytes: 227 << 10,
+        ..nvidia_limits()
+    })
+}
+
+/// NVIDIA B300 (Blackwell Ultra), at the most multiprocessors it is sold with. NVIDIA does not
+/// publish its L2.
+///
+/// Unverified. Source: <https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era>
+pub fn b300() -> Hardware {
+    nvidia(CudaDeviceReport {
+        name: "NVIDIA B300".into(),
+        compute_capability: 103,
+        memory_bytes: 288 << 30,
+        max_shared_memory_bytes: 227 << 10,
+        multiprocessor_count: Some(160),
+        ..nvidia_limits()
+    })
+}
+
+/// NVIDIA GeForce RTX 3070 Laptop (Ampere), 128 cores to a multiprocessor.
+///
+/// Unverified. Source: <https://www.nvidia.com/en-us/geforce/laptops/compare/30-series/>
+pub fn rtx_3070_laptop() -> Hardware {
+    nvidia(CudaDeviceReport {
+        name: "NVIDIA GeForce RTX 3070 Laptop GPU".into(),
+        compute_capability: 86,
+        memory_bytes: 8 << 30,
+        max_shared_memory_bytes: 99 << 10,
+        multiprocessor_count: Some(40),
+        ..nvidia_limits()
+    })
+}
+
+/// NVIDIA RTX PRO 6000 (Blackwell).
+///
+/// Unverified. Source: NVIDIA RTX Blackwell PRO GPU architecture paper, v1.0.
 pub fn rtx_pro_6000() -> Hardware {
-    let mut device = device(HardwareProperties {
-        num_streaming_multiprocessors: Some(188),
-        num_tensor_cores: Some(4),
-        min_tensor_cores_dim: Some(8),
-        max_cube_dim: (1024, 1024, 64),
-        max_cube_count: (2147483647, 65535, 65535),
-        max_bindings: 1024,
-        last_level_cache_size: Some(128 * 1024 * 1024),
-        ..gpu(32, 99 * 1024)
-    });
-    device.features.plane = Plane::Ops | Plane::Sync | Plane::NonUniformControlFlow;
-    device.features.device_memory_scope = true;
-    device.features.tma = Tma::Base | Tma::SwizzleAtomicity;
-    device.features.copy_async = true;
-    device
-        .features
-        .matmul
-        .ldmatrix_forms
-        .extend([LdMatrixForm::M8N8B16, LdMatrixForm::M16N16B8]);
-    device.features.types.opaque.insert(OpaqueType::Barrier);
-    u32_atomic_counters(&mut device);
-    f32_atomic_add(&mut device);
-    shared_f32_atomic_add(&mut device);
-    on(device, cuda_target())
+    nvidia(CudaDeviceReport {
+        name: "NVIDIA RTX PRO 6000 Blackwell".into(),
+        compute_capability: 120,
+        memory_bytes: 96 << 30,
+        max_shared_memory_bytes: 99 << 10,
+        multiprocessor_count: Some(188),
+        last_level_cache_bytes: Some(128 << 20),
+        ..nvidia_limits()
+    })
 }
 
 /// A 12-core CPU runtime, as cubecl's `CpuRuntime` reports it: single-unit planes with no
@@ -340,43 +393,96 @@ pub(crate) fn hardware(device: DeviceProperties) -> Hardware {
     on(device, accumulator_not_a_target())
 }
 
-/// An RDNA GPU as ROCm reports it, its target's lanes laid out as `core`'s: planes of 32 and the
-/// 16-bit `16 × 16` matrix cores, sixteen and thirty-two deep.
-fn rocm_rdna(core: AmdWmma) -> Hardware {
-    let mut hw = rdna_range();
-    let topology = topology(&mut hw);
-    topology.plane_size_min = 32;
-    topology.plane_size_max = 32;
-    let f16 = ElemType::Float(FloatKind::F16);
-    let shapes = || {
-        [16, 32].map(|k| MmaConfig {
-            a_type: f16,
-            b_type: f16,
-            cd_type: ElemType::Float(FloatKind::F32),
-            m: 16,
-            n: 16,
-            k,
-        })
-    };
-    let hw = offering_mma(offering_cmma(hw, shapes()), shapes());
-    let mut mma = AmdMatrixCore::Wmma(core).mma_properties();
-    mma.fragment_positions = FragmentPositions::AsElementPositions;
-    Hardware::new(hw.properties.clone(), &TargetProperties { mma })
+/// The device cubecl's CUDA runtime would open on `report`, under the oldest toolkit that offers
+/// every instruction described here.
+fn nvidia(report: CudaDeviceReport) -> Hardware {
+    on(
+        report.device_properties(
+            CudaBackend::Llvm,
+            CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1,
+        ),
+        CudaDeviceReport::target_properties(),
+    )
+}
+
+/// The device cubecl's HIP runtime would open on `report`.
+fn amd(report: HipDeviceReport) -> Hardware {
+    let device = report
+        .device_properties(HipBackend::Llvm)
+        .expect("cubecl should know the architecture of a described card");
+    on(device, report.target_properties(HipBackend::Llvm))
+}
+
+/// The device cubecl's Metal runtime would open on `report`.
+fn apple(report: MetalDeviceReport) -> Hardware {
+    on(
+        report.device_properties(),
+        MetalDeviceReport::target_properties(),
+    )
+}
+
+/// The limits every CUDA device shares, for a card to fill in the rest.
+///
+/// Source: <https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html>
+fn nvidia_limits() -> CudaDeviceReport {
+    CudaDeviceReport {
+        name: String::new(),
+        compute_capability: 0,
+        memory_bytes: 0,
+        plane_lane_count: 32,
+        max_shared_memory_bytes: 0,
+        max_cube_unit_count: 1024,
+        max_cube_dim: (1024, 1024, 64),
+        max_cube_count: (2_147_483_647, 65535, 65535),
+        multiprocessor_count: None,
+        last_level_cache_bytes: None,
+        host_memory_import: true,
+        physical: None,
+    }
+}
+
+/// The limits the driver reports for an RX 7600, which the other cards are taken to share.
+fn amd_limits() -> HipDeviceReport {
+    HipDeviceReport {
+        arch_name: String::new(),
+        name: String::new(),
+        memory_bytes: 0,
+        plane_lane_count: 32,
+        multiprocessor_count: None,
+        max_shared_memory_bytes: 64 << 10,
+        max_cube_count: (2_147_483_647, 65535, 65535),
+        max_cube_unit_count: 1024,
+        max_cube_dim: (1024, 1024, 1024),
+        alignment_bytes: 256,
+        integrated: false,
+        host_memory_import: true,
+        physical: None,
+    }
+}
+
+/// The limits of an M2 to M4 with `memory_bytes` of unified memory. Metal lets a buffer hold half
+/// of it and recommends staying under two thirds, as an M1 reports.
+///
+/// Source: <https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf>
+fn apple_limits(memory_bytes: u64) -> MetalDeviceReport {
+    MetalDeviceReport {
+        name: String::new(),
+        supports_apple7: true,
+        supports_apple10: false,
+        supports_metal4: true,
+        unified_memory: true,
+        max_buffer_bytes: memory_bytes / 2,
+        recommended_max_working_set_bytes: memory_bytes / 3 * 2,
+        max_shared_memory_bytes: 32 << 10,
+        max_cube_dim: (1024, 1024, 1024),
+        core_count: None,
+        physical: None,
+    }
 }
 
 /// `device` compiling for `target`.
 fn on(device: DeviceProperties, target: TargetProperties) -> Hardware {
     Hardware::new(Arc::new(device), &target)
-}
-
-/// The target cubecl's CUDA compiler lays matrix fragments for: an `mma` accumulator holds its
-/// cells where the `A` of the next product holds them ([`Hardware::accumulator_as_a`]).
-fn cuda_target() -> TargetProperties {
-    let mut target = TargetProperties::default();
-    target.mma.register_layout_a = target.mma.register_layout_acc;
-    target.mma.register_copy_count_a = target.mma.register_copy_count_acc;
-    target.mma.lanes = MmaLanes::MmaSync;
-    target
 }
 
 /// A target whose `mma` lays `A` across the layout of its accumulator, as CDNA's does: an

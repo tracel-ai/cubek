@@ -24,6 +24,10 @@ full = ["extended"]
 # `MatrixLayout` → `LayoutSpec`). Off by default.
 testing = ["dep:cubek-test-utils", "cubecl/test-runtime"]
 
+# Enables `pub mod devices`: the cards a test asks about without having them.
+# Only dev-dependencies turn it on, so no build that ships carries a runtime for it.
+devices = ["std", "dep:cubecl-cpp", "dep:cubecl-cuda", "dep:cubecl-hip"]
+
 # Enables `pub mod benchmarks` — catalogues for the contiguous, unary, and
 # memcpy_async subcategories. Off by default; the top-level `benchmarks`
 # crate turns it on.
@@ -35,11 +39,16 @@ cubek-test-utils = { workspace = true, optional = true }
 
 cubecl = { workspace = true, features = ["tile"] }
 cubecl-common = { workspace = true }
+cubecl-cpp = { workspace = true, features = ["std", "metal"], optional = true }
+cubecl-cuda = { workspace = true, features = ["std"], optional = true }
 cubecl-environment = { workspace = true }
+cubecl-hip = { workspace = true, features = ["std"], optional = true }
 cubecl-ir = { workspace = true, features = ["amd", "nvidia"] }
 log = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+# This crate's own tests reach the cards its `devices` feature opens.
+cubek-std = { path = ".", default-features = false, features = ["devices"] }
 cubek-test-utils = { workspace = true }
 tempfile = "3"

@@ -8,6 +8,7 @@
 pub mod algebra;
 pub mod config;
 pub mod cube_count;
+#[cfg(feature = "devices")]
 pub mod devices;
 pub mod launch;
 pub mod layout;

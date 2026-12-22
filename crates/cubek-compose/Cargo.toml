@@ -24,6 +24,7 @@ cubecl = { workspace = true, features = ["stdlib", "tile"] }
 serde = { workspace = true }
 
 [dev-dependencies]
+cubek-std = { workspace = true, features = ["devices"] }
 cubecl = { workspace = true, features = ["test-runtime"] }
 cubecl-common = { workspace = true }
 cubecl-environment = { workspace = true }
