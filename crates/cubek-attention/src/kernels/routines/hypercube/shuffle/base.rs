@@ -324,10 +324,15 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         problem.admit_extents()?;
         problem.admit_on(hw)?;
-        if let QueryLayout::EndToEnd { .. } = problem.queries
-            && M::MERGE != HypercubeMerge::LastArrival
-        {
-            return Err(PACKED_QUERIES_UNREAD);
+        if let QueryLayout::EndToEnd { .. } = problem.queries {
+            // Partial slots are indexed densely as `[batch, kv_head, group, query, split]`, so
+            // multi-sequence packed runs spanning multiple query boxes multiply scratch and grid
+            // volume by `batch_count` instead of `total_count`.
+            let multi_box_batch = problem.batch_count > 1
+                && problem.query_count > settings.microkernel.cube.plane.seq_q.get();
+            if M::MERGE != HypercubeMerge::LastArrival || multi_box_batch {
+                return Err(PACKED_QUERIES_UNREAD);
+            }
         }
         if settings.cubes_along_keys.get() < 2 {
             return Err(HYPERCUBE_ONE_CUBE);
@@ -361,7 +366,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         let blueprint =
             AttentionBlueprint::new(hw, problem, microkernel, partitioning, vectorization, ());
-        problem.admit_workspace(M::Kept::bytes(problem, Self::slots(&blueprint)))?;
+        problem.admit_workspace_on(hw, M::Kept::bytes(problem, Self::slots(&blueprint)))?;
         Ok((blueprint, grid))
     }
 }
@@ -397,9 +402,10 @@ mod tests {
         FP8_CACHES, cached, featureless, offering, offering_fp8, prepares, qwen, reach,
     };
     use crate::kernels::{
-        ATTENTION_WORKSPACE_ABSENT, AttentionCacheLayout, HYPERCUBE_CUBES_UNMET,
-        HypercubeLastArrivalShuffleAttentionRoutine, HypercubeShufflePartialAttentionRoutine,
-        LastArrivalHypercubeShuffleMerge, PartialHypercubeShuffleMerge,
+        ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_PAST_DEVICE, AttentionCacheLayout,
+        HYPERCUBE_CUBES_UNMET, HypercubeLastArrivalShuffleAttentionRoutine,
+        HypercubeShufflePartialAttentionRoutine, LastArrivalHypercubeShuffleMerge,
+        PartialHypercubeShuffleMerge,
     };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::attention::{Q, S};
@@ -742,5 +748,73 @@ mod tests {
 
         assert_eq!(last_arrival.err(), Some(HYPERCUBE_ONE_CUBE));
         assert_eq!(partial.err(), Some(HYPERCUBE_ONE_CUBE));
+    }
+
+    /// Packed multi-sequence queries spanning more than one query box multiply dense partial slots
+    /// by `batch_count`, so the last-arrival shuffle declines them while still serving single-sequence
+    /// packed prompts and single-box multi-sequence batches.
+    #[test]
+    fn packed_multi_box_multi_sequence_declines_while_single_sequence_and_single_box_prepare() {
+        let hw = devices::h100();
+        let settings = HypercubeShuffleAttentionRoutineSettings::DEFAULT;
+        let single_seq_packed = AttentionRoutineProblem {
+            queries: QueryLayout::EndToEnd { total_count: 16 },
+            ..AttentionRoutineProblem::dense((1, 32, 8), (16, 4096), (128, 128), F16).unbounded()
+        };
+        let single_box_batch_packed = AttentionRoutineProblem {
+            queries: QueryLayout::EndToEnd { total_count: 4 },
+            ..AttentionRoutineProblem::dense((4, 32, 8), (1, 4096), (128, 128), F16).unbounded()
+        };
+        let multi_box_batch_packed = AttentionRoutineProblem {
+            queries: QueryLayout::EndToEnd { total_count: 1024 },
+            ..AttentionRoutineProblem::dense((65, 32, 8), (1024, 4096), (128, 128), F16).unbounded()
+        };
+
+        assert!(
+            HypercubeLastArrivalShuffleAttentionRoutine::prepare(
+                &hw,
+                &single_seq_packed,
+                &settings
+            )
+            .is_ok()
+        );
+        assert!(
+            HypercubeLastArrivalShuffleAttentionRoutine::prepare(
+                &hw,
+                &single_box_batch_packed,
+                &settings,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            HypercubeLastArrivalShuffleAttentionRoutine::prepare(
+                &hw,
+                &multi_box_batch_packed,
+                &settings,
+            )
+            .err(),
+            Some(PACKED_QUERIES_UNREAD)
+        );
+    }
+
+    /// A workspace whose partials exceed the device's largest single allocation declines at
+    /// preparation time even when the caller sizes its workspace unbounded.
+    #[test]
+    fn workspace_past_device_allocation_limit_declines() {
+        let mut hw = devices::h100();
+        std::sync::Arc::make_mut(&mut hw.properties)
+            .memory
+            .max_page_size = 1024;
+        let settings = HypercubeShuffleAttentionRoutineSettings::DEFAULT;
+        let [decode, _] = problems();
+
+        assert_eq!(
+            HypercubeLastArrivalShuffleAttentionRoutine::prepare(&hw, &decode, &settings).err(),
+            Some(ATTENTION_WORKSPACE_PAST_DEVICE)
+        );
+        assert_eq!(
+            HypercubeShufflePartialAttentionRoutine::prepare(&hw, &decode, &settings).err(),
+            Some(ATTENTION_WORKSPACE_PAST_DEVICE)
+        );
     }
 }

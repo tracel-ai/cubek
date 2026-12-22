@@ -180,6 +180,23 @@ impl AttentionRoutineProblem {
         required.held_by(self.workspace)
     }
 
+    /// [`admit_workspace`](Self::admit_workspace), also verifying every required buffer fits
+    /// within `hw`'s largest single allocation (`max_page_size`).
+    ///
+    /// # Errors
+    ///
+    /// As [`admit_workspace`](Self::admit_workspace), and
+    /// [`ATTENTION_WORKSPACE_PAST_DEVICE`](crate::ATTENTION_WORKSPACE_PAST_DEVICE) where any
+    /// required buffer exceeds `hw`'s `max_page_size`.
+    pub fn admit_workspace_on(
+        &self,
+        hw: &Hardware,
+        required: AttentionWorkspaceBytes,
+    ) -> Result<(), Decline> {
+        self.admit_workspace(required)?;
+        required.fits_allocation_limit(hw.properties.memory.max_page_size)
+    }
+
     /// Nothing, where `hw` runs every element of this problem: it computes in and stores the
     /// query's, and stores each side of the cache's. What every routine checks as it prepares.
     ///

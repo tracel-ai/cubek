@@ -168,10 +168,13 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
         )
         .with_slot_width(slot_width_scalars);
         problem.admit_word_bindings(&blueprint)?;
-        problem.admit_workspace(PartialSlotsAttentionWorkspaceView::bytes(
-            problem,
-            Self::kept_shape(problem, &blueprint),
-        ))?;
+        problem.admit_workspace_on(
+            hw,
+            PartialSlotsAttentionWorkspaceView::bytes(
+                problem,
+                Self::kept_shape(problem, &blueprint),
+            ),
+        )?;
         Ok((blueprint, grid))
     }
 }
