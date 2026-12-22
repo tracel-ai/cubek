@@ -43,6 +43,20 @@ const WIDE_FRAGMENTS: PlaneFragmentMatmulMicrokernelSettings =
 /// share each stage of the rhs widely while covering few output channels.
 const COLUMN_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(TALL_PLANE_COUNT, 1);
 
+/// Tall planes whose boxes cover fewer channels than [`WIDE_FRAGMENTS`] on the base's planes: 64,
+/// 32 and 96 on an instruction of 16 columns. A box wider than the output's channels multiplies
+/// columns nobody reads.
+const NARROW_BOXES: [(PlaneFragmentMatmulMicrokernelSettings, MatmulPlaneLayout); 3] = [
+    (WIDE_FRAGMENTS, MatmulPlaneLayout::new(2, 1)),
+    (tall_fragments(2), COLUMN_PLANES),
+    (tall_fragments(3), BASE_PLANES),
+];
+
+/// As many fragments down the rows as [`WIDE_FRAGMENTS`], `columns` along the columns.
+const fn tall_fragments(columns: usize) -> PlaneFragmentMatmulMicrokernelSettings {
+    PlaneFragmentMatmulMicrokernelSettings::grid(WIDE_FRAGMENT_COUNT, columns, 1)
+}
+
 /// Instruction steps of a middling stage: a longer stage of wide boxes can take so much shared
 /// memory that a processor holds only one cube.
 const MIDDLING_STAGE_STEPS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
@@ -61,7 +75,7 @@ const FEWEST_ROW_FRAGMENT_COUNT: usize = 1;
 /// into the rows, on the base's planes, on taller grids of them and in the shortest boxes, the
 /// rows of those boxes' stages in order too, each flattened setting with and without the ring;
 /// the flattened base on [`WIDE_FRAGMENTS`], with stages of the default length, of one step and of
-/// two, the last on [`COLUMN_PLANES`] too).
+/// two, the last on [`COLUMN_PLANES`] too), then the [`NARROW_BOXES`] of the largest instruction.
 /// Other interactions between those moves are not listed. The device prunes the list; the problem
 /// only orders it.
 #[derive(Debug)]
@@ -82,7 +96,7 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
     }
 
     /// Every candidate, the base first: the settings around the base of each instruction the
-    /// device offers, then the base of the largest at one element a read.
+    /// device offers, then the base of the largest at one element a read and its narrow boxes.
     pub fn list(&self) -> Vec<CubeStagedConvSettings> {
         let instructions: Vec<_> = self.instruction_shapes().collect();
         let narrowest = instructions
@@ -103,7 +117,11 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
             .first()
             .map(|largest| (Self::base(largest).width_one(), largest));
         let mut list = Vec::new();
-        for (settings, shape) in around.chain(one_wide) {
+        let narrow = instructions.first().into_iter().flat_map(|largest| {
+            NARROW_BOXES
+                .map(|(fragments, planes)| (Self::narrow(largest, fragments, planes), largest))
+        });
+        for (settings, shape) in around.chain(one_wide).chain(narrow) {
             if self.fits(shape, &settings) && !list.contains(&settings) {
                 list.push(settings);
             }
@@ -148,6 +166,18 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
     /// The base setting of an instruction of `shape`.
     fn base(shape: &InstructionShape) -> CubeStagedConvSettings {
         CubeStagedConvSettings::new(shape.row_cells, BASE_FRAGMENTS, BASE_PLANES)
+    }
+
+    /// Boxes of `fragments` on `planes` of an instruction of `shape`, flattened, with middling stages.
+    fn narrow(
+        shape: &InstructionShape,
+        fragments: PlaneFragmentMatmulMicrokernelSettings,
+        planes: MatmulPlaneLayout,
+    ) -> CubeStagedConvSettings {
+        CubeStagedConvSettings {
+            stage_steps: MIDDLING_STAGE_STEPS,
+            ..CubeStagedConvSettings::new(shape.row_cells, fragments, planes).flattened()
+        }
     }
 
     /// The settings around `base`, an instruction of `shape`; `across` adds those with the planes
@@ -427,11 +457,24 @@ mod tests {
         assert!(list.contains(&middling));
     }
 
+    /// Boxes of 32, 64 and 96 columns are listed, for outputs of few channels.
+    #[test]
+    fn boxes_of_few_columns_are_listed() {
+        let list = list(&nvidia());
+        for (fragments, planes) in NARROW_BOXES {
+            let mut narrow = list[0].flattened();
+            narrow.microkernel.plane = fragments;
+            narrow.microkernel.planes = planes;
+            narrow.stage_steps = MIDDLING_STAGE_STEPS;
+            assert!(list.contains(&narrow), "{narrow}");
+        }
+    }
+
     /// Moving one setting at a time off the base keeps the list short.
     #[test]
     fn the_list_stays_short() {
         let len = list(&nvidia()).len();
-        assert!((15..=52).contains(&len), "{len} settings");
+        assert!((15..=54).contains(&len), "{len} settings");
     }
 
     /// Each instruction's base is also listed with the output positions flattened into its rows.
