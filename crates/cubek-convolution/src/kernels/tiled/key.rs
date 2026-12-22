@@ -40,6 +40,9 @@ pub struct CubeStagedConvTuneKey {
     #[serde(rename = "rhs_width")]
     #[autotune(name = "RhsWidth")]
     pub rhs_width_elems: usize,
+    /// Absent from the keys stored before it, whose inputs were read as stored.
+    #[serde(default)]
+    pub converted: Option<ElemType>,
 }
 
 impl CubeStagedConvTuneKey {
@@ -75,6 +78,7 @@ impl CubeStagedConvTuneKey {
             bias: problem.bias,
             lhs_width_elems: width(MatmulOperand::Lhs),
             rhs_width_elems: width(MatmulOperand::Rhs),
+            converted: problem.converted,
         }
     }
 
@@ -132,6 +136,7 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
                 out: key.out,
             },
             sum: key.sum,
+            converted: key.converted,
             alignments,
             start_bytes: MatmulOperands::all(0),
             out_strides: None,
@@ -302,6 +307,7 @@ mod tests {
                 "bias",
                 "lhs_width",
                 "rhs_width",
+                "converted",
             ]
         );
         assert_eq!(
@@ -338,6 +344,7 @@ mod tests {
             bias: ConvBias::Absent,
             lhs_width_elems: 8,
             rhs_width_elems: 4,
+            converted: None,
         };
         assert_eq!(
             key.to_string(),
@@ -345,7 +352,7 @@ mod tests {
              Out: Float(F16), Sum: Float(F16), Batch: 2, Groups: 1, ChannelsIn: 64, \
              ChannelsOut: 32, Spatial: [SpatialDim { gathered: 6, kernel: 3, out: 6, window: \
              SpatialWindow { stride: 1, padding: 1, dilation: 1 } }], Bias: Absent, \
-             LhsWidth: 8, RhsWidth: 4"
+             LhsWidth: 8, RhsWidth: 4, Converted: None"
         );
     }
 }

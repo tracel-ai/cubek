@@ -12,8 +12,8 @@ use cubecl::tile::{Dimension, Projection, Space};
 use cubecl::tune::Work;
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
 use cubek_microkernel::matmul::{
-    MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulReading, MatmulRows,
-    MatmulWorkItem,
+    MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulRead, MatmulReading,
+    MatmulRows, MatmulWorkItem,
 };
 use cubek_std::microkernel::OperandSource;
 use cubek_std::routine::EstimatedProblem;
@@ -172,6 +172,9 @@ pub struct ConvProblem {
     pub elements: MatmulOperands<ElemType>,
     /// The element the contraction sums in.
     pub sum: ElemType,
+    /// The element both inputs are converted to as they are staged, where the caller asks for one
+    /// they are not stored in: tf32 for an `f32` convolution that may be rounded.
+    pub converted: Option<ElemType>,
     /// The alignment of each operand's buffer.
     pub alignments: MatmulOperands<ElemAlignment>,
     /// Bytes each operand's view starts past its buffer's own start.
@@ -237,6 +240,7 @@ impl ConvProblem {
                 out: dtypes.acc_global,
             },
             sum: dtypes.acc_register,
+            converted: Self::converted_input(dtypes),
             alignments,
             start_bytes,
             out_strides: None,
@@ -394,6 +398,18 @@ impl ConvProblem {
             dimensions: self.roles().dimensions(),
             reading: MatmulReading::AsStored,
             sources: self.sources(),
+        }
+    }
+
+    /// How a stage's fill reads each input: converted where the caller asks for it.
+    pub fn input_reads(&self) -> MatmulOperands<MatmulRead> {
+        let input = self
+            .converted
+            .map_or(MatmulRead::AsBound, MatmulRead::Dequantized);
+        MatmulOperands {
+            lhs: input,
+            rhs: input,
+            out: MatmulRead::AsBound,
         }
     }
 
@@ -569,6 +585,16 @@ impl ConvProblem {
         roles.gather == ConvGather::Window
             && roles.phasing == ConvPhasing::Whole
             && self.spatial.iter().all(SpatialDim::reads_inside)
+    }
+}
+
+impl ConvProblem {
+    /// The register element of `dtypes`' inputs where they share one neither is stored in.
+    fn converted_input(dtypes: &MatmulElems) -> Option<ElemType> {
+        let read = dtypes.lhs_register;
+        let converts =
+            read == dtypes.rhs_register && read != dtypes.lhs_global && read != dtypes.rhs_global;
+        converts.then_some(read)
     }
 }
 
