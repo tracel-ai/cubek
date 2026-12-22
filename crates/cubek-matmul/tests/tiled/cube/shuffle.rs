@@ -85,10 +85,10 @@ fn rows_along_n_fragments_match_the_host_on_nvfp4_tiles() {
 }
 
 /// Every listed packed setting of the routines that hold tensor-core planes, against an NVFP4
-/// weight at the rows around a plane's second fragment along `m`. A setting that panics while
-/// expanding is one a tuner drops, so only a wrong product fails.
+/// weight at the rows around a plane's second fragment along `m`: each matches the host or is
+/// refused.
 #[test]
-fn no_listed_packed_setting_gives_a_wrong_product_past_one_fragment_of_rows() {
+fn every_listed_packed_setting_matches_the_host_past_one_fragment_of_rows() {
     if skip_unless_matrix_instruction() {
         return;
     }

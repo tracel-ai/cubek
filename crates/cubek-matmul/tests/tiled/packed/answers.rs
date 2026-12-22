@@ -14,12 +14,11 @@ use crate::tiled::ByRoutine;
 use crate::tiled::packed::PackedProduct;
 
 /// How a list of candidates answered: those that launched and matched the host's product, those
-/// that answered otherwise, those that panicked, and how many were refused, and why.
+/// that answered otherwise or panicked, and how many were refused, and why.
 #[derive(Default)]
 pub(crate) struct Answers {
     pub(crate) matched: usize,
     pub(crate) wrong: Vec<String>,
-    pub(crate) panicked: Vec<String>,
     pub(crate) refused: usize,
     pub(crate) reasons: BTreeSet<String>,
 }
@@ -43,11 +42,14 @@ where
         match catch_unwind(AssertUnwindSafe(|| checker.attempt(&client, case))) {
             Ok(Ok(TestOutcome::Validated(ValidationResult::Pass))) => answers.matched += 1,
             Ok(Ok(outcome)) => answers.wrong.push(format!("{case:?}: {outcome:?}")),
+            Ok(Err(why)) if why.is_broken() => {
+                answers.wrong.push(format!("{case:?} broken: {why:?}"));
+            }
             Ok(Err(why)) => {
                 answers.refused += 1;
                 answers.reasons.insert(why.to_string());
             }
-            Err(panic) => answers.panicked.push(drained(&client, case, panic)),
+            Err(panic) => answers.wrong.push(drained(&client, case, panic)),
         }
     }
     answers

@@ -706,20 +706,6 @@ impl PlaneFragmentMatmulMicrokernel {
                 };
                 Some(plane.with_blocks(Some(space)))
             })
-            // Judged after the grid has narrowed to one that divides `N`.
-            .filter(|plane| !plane.sums_wrong())
-    }
-
-    /// Whether this plane is known to give wrong sums against a packed rhs, for a cause not yet
-    /// found: several fragments along `m` and one along `n` of a 16-column instruction, rows laid
-    /// along `m`.
-    fn sums_wrong(&self) -> bool {
-        const WRONG_COLUMN_COUNT: usize = 16;
-        let [_, (_, columns), _] = self.instruction.shape_along(self.grid.rows_along);
-        self.grid.rows_along == PlaneFragmentRowsAlong::M
-            && self.grid.along_m.get() > 1
-            && self.grid.along_n.get() == 1
-            && columns == WRONG_COLUMN_COUNT
     }
 
     /// The plane against decoded stages of `item`, cut by the tile as a float plane is, its unit
@@ -2306,30 +2292,6 @@ mod tests {
         assert!(served(MatmulRows::Whole(25), n_four));
         assert!(served(MatmulRows::Whole(32), n_four));
         assert!(!served(MatmulRows::Whole(33), n_four));
-    }
-
-    /// On a 16-column instruction, no plane holds several fragments along `m` and one along `n` with
-    /// its rows along `m`: neither the narrower one of a grid two wide, nor the only one `n` closes.
-    #[test]
-    fn no_sixteen_column_plane_stacks_rows_one_fragment_wide() {
-        let hw = devices::rdna4();
-        let (item, space) = against_blocks_of(16);
-        let widths = |along_n, n, rows_along| -> Vec<usize> {
-            let item = MatmulWorkItem {
-                blocks: Some(MatmulBlocks { n, ..space }),
-                rows: MatmulRows::Whole(32),
-                ..item
-            };
-            let settings = PlaneFragmentMatmulMicrokernelSettings::windowed_grid(2, along_n, 4)
-                .rows_along(rows_along);
-            PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &settings)
-                .map(|plane| plane.grid.along_n.get())
-                .collect()
-        };
-        assert_eq!(widths(2, 4096, PlaneFragmentRowsAlong::M), [2]);
-        assert!(widths(2, 48, PlaneFragmentRowsAlong::M).is_empty());
-        assert!(widths(1, 4096, PlaneFragmentRowsAlong::M).is_empty());
-        assert_eq!(widths(1, 4096, PlaneFragmentRowsAlong::N), [1]);
     }
 
     /// Multi-row packed decoding planes compute consistent tile edges, blocks, step levels, and

@@ -122,7 +122,6 @@ fn the_plain_product_reads_a_paired_weight_as_its_logical_columns() {
             );
             matched += answers.matched;
             wrong.extend(answers.wrong);
-            wrong.extend(answers.panicked);
         }
         unread.extend((matched == 0).then_some(roles));
     }
