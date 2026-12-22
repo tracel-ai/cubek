@@ -8,10 +8,12 @@ use crate::eval::benchmarks::Conv2dProblem;
 use crate::eval::benchmarks::settings;
 use crate::kernels::tiled::ConvBias;
 use crate::kernels::tiled::routines::test_support::{
-    cell_stating_cmma, cmma_8x32_only, cmma_only, cpu, dense, mma_only, nvidia, problems,
+    cell_stating_cmma, cmma_8x32_only, cmma_f32_only, cmma_only, cpu, dense, mma_only, nvidia,
+    nvidia_tf32, problems,
 };
 use crate::kernels::tiled::{CI, ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings, P};
 use crate::launch::ConvolutionArgs;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::CubeCount;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
@@ -487,4 +489,26 @@ fn a_plane_group_setting_is_declined() {
         CubeStagedConvRoutine::prepare(&nvidia(), &problem, &settings).err(),
         Some(ConvDecline::WgmmaUnserved.into())
     );
+}
+
+/// A problem that may be rounded to tf32 is where the device offers it, and runs exactly on a
+/// device that offers `f32` alone.
+#[test]
+fn a_problem_that_may_be_rounded_runs_exactly_without_tf32() {
+    let problem = ConvProblem {
+        converted: Some(ElemType::Float(FloatKind::TF32)),
+        ..ConvProblem::from(&Conv2dProblem {
+            element: Conv2dElement::F32,
+            ..dense()
+        })
+    };
+    let converts = |hw| {
+        CubeStagedConvRoutine::prepare(&hw, &problem, &settings::F2X2_P2X2_T16)
+            .expect("the setting prepares")
+            .0
+            .placement
+            .converts_inputs
+    };
+    assert!(converts(nvidia_tf32()));
+    assert!(!converts(cmma_f32_only()));
 }

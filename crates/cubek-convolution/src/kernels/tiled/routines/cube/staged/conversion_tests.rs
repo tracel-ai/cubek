@@ -1,0 +1,157 @@
+//! The conversion of `f32` inputs as they are staged, on a device: to `f16`, which stands in for
+//! tf32 where the device lacks it.
+
+use super::*;
+use crate::components::ConvolutionOperation::{self, BackwardData, BackwardWeight, Forward};
+use crate::eval::benchmarks::settings;
+use crate::kernels::tiled::{ConvProblem, ConvRoutine, ConvTensors};
+use crate::launch::ConvolutionArgs;
+use cubecl::client::Client;
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::std::tensor::TensorHandle;
+use cubecl::zspace::Shape;
+use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
+use cubek_std::routine::Routine;
+use cubek_std::{Hardware, InputBinding};
+use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, assert_equals_approx};
+
+const F16: ElemType = ElemType::Float(FloatKind::F16);
+const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+/// The shapes of a convolution's operands under a `3x3` window padded by one.
+struct Shapes {
+    operation: ConvolutionOperation,
+    stride: usize,
+    input: [usize; 4],
+    rhs: [usize; 4],
+    out: [usize; 4],
+}
+
+impl Shapes {
+    /// Whole numbers every sum stays exact in, and the output they are written to.
+    fn tensors(&self, client: &Client, inputs: ElemType) -> (ConvTensors, TensorHandle) {
+        let whole = |shape: [usize; 4], modulo: usize| {
+            let cells = shape.iter().product::<usize>();
+            let data = (0..cells).map(|i| (i % modulo) as f32 - 3.0).collect();
+            let tensor = TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
+                .dtype(inputs)
+                .custom(data)
+                .generate_without_host_data();
+            InputBinding::new(tensor.binding(), inputs)
+        };
+        let (input, rhs) = (whole(self.input, 7), whole(self.rhs, 5));
+        let written = TensorHandle::empty(client, self.out.to_vec(), F32);
+        let out = written.clone().binding();
+        let window = ConvolutionArgs {
+            stride: [self.stride; 2],
+            padding: [1; 2],
+            dilation: [1; 2],
+        }
+        .windows();
+        let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
+            lhs: inputs,
+            rhs: inputs,
+            out: F32,
+        });
+        let tensors = match self.operation {
+            BackwardData => ConvTensors::backward_data(client, input, rhs, out, &window, dtypes),
+            BackwardWeight => {
+                ConvTensors::backward_weight(client, input, rhs, out, &window, dtypes)
+            }
+            _ => ConvTensors::forward(client, input, rhs, None, out, &window, dtypes),
+        };
+        (tensors.expect("the shapes agree"), written)
+    }
+
+    /// What the convolution writes from inputs stored in `stored`, converted where `converted`
+    /// says, or `None` where the device offers no instruction for it.
+    fn written(&self, stored: ElemType, converted: Option<ElemType>) -> Option<HostData> {
+        let client = cubecl::test_device().client();
+        let hw = Hardware::from_client(&client);
+        let (tensors, written) = self.tensors(&client, stored);
+        let problem = ConvProblem {
+            converted,
+            ..tensors.problem()
+        };
+        let (blueprint, grid) =
+            CubeStagedConvRoutine::prepare(&hw, &problem, &settings::F2X2_P2X2_T16).ok()?;
+        assert_eq!(blueprint.placement.converts_inputs, converted.is_some());
+        let launch = CubeStagedConvRoutine::bind_prepared(&problem, tensors, (blueprint, &grid))
+            .expect("a prepared launch binds");
+        CubeStagedConvRoutine::dispatch(launch);
+        let host = HostData::from_tensor_handle(&client, written, HostDataType::F32);
+        Some(host)
+    }
+
+    /// Inputs converted to `f16` give what the same values stored in `f16` give.
+    fn check(self) {
+        let Some(stored) = self.written(F16, None) else {
+            println!("skipped: the device offers no f16 matrix instruction of sixteen rows");
+            return;
+        };
+        let converted = self
+            .written(F32, Some(F16))
+            .expect("the instruction serves the converted inputs too");
+        TestOutcome::Validated(assert_equals_approx(&converted, &stored, 0.0)).enforce();
+    }
+}
+
+#[test]
+fn a_forward_converts_its_inputs() {
+    Shapes {
+        operation: Forward,
+        stride: 1,
+        input: [2, 9, 9, 64],
+        rhs: [64, 3, 3, 64],
+        out: [2, 9, 9, 64],
+    }
+    .check();
+}
+
+#[test]
+fn a_strided_forward_converts_its_inputs() {
+    Shapes {
+        operation: Forward,
+        stride: 2,
+        input: [2, 12, 15, 64],
+        rhs: [32, 3, 3, 64],
+        out: [2, 6, 8, 32],
+    }
+    .check();
+}
+
+#[test]
+fn a_forward_of_overhanging_channels_converts_its_inputs() {
+    Shapes {
+        operation: Forward,
+        stride: 1,
+        input: [2, 9, 9, 12],
+        rhs: [10, 3, 3, 12],
+        out: [2, 9, 9, 10],
+    }
+    .check();
+}
+
+#[test]
+fn a_weight_gradient_converts_its_inputs() {
+    Shapes {
+        operation: BackwardWeight,
+        stride: 1,
+        input: [2, 4, 12, 64],
+        rhs: [2, 4, 12, 64],
+        out: [64, 3, 3, 64],
+    }
+    .check();
+}
+
+#[test]
+fn a_strided_data_gradient_converts_its_inputs() {
+    Shapes {
+        operation: BackwardData,
+        stride: 2,
+        input: [2, 7, 6, 32],
+        rhs: [32, 3, 3, 64],
+        out: [2, 13, 11, 64],
+    }
+    .check();
+}

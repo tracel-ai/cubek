@@ -42,6 +42,11 @@ pub fn nvidia_tf32() -> Hardware {
     devices::offering_cmma(nvidia(), shapes)
 }
 
+/// A device whose only instruction reads `f32` exactly, sixteen rows at a time.
+pub fn cmma_f32_only() -> Hardware {
+    devices::offering_cmma(devices::h100(), [shape(F32, (16, 16, 16))])
+}
+
 /// A device offering the cmma instruction alone.
 pub fn cmma_only() -> Hardware {
     devices::offering_cmma(devices::h100(), [shape(F16, (16, 16, 16))])

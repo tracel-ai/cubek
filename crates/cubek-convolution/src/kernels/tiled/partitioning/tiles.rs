@@ -353,7 +353,7 @@ mod tests {
         problem: &ConvProblem,
         settings: &CubeStagedConvSettings,
     ) -> ConvTiles {
-        let plane = settings
+        let (plane, _) = settings
             .plane(hw, problem)
             .expect("the device offers the instruction");
         ConvTiles::new(problem, &plane, settings)

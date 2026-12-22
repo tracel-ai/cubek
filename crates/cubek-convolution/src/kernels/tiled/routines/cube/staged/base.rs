@@ -102,7 +102,11 @@ impl Routine for CubeStagedConvRoutine {
         ) {
             return Err(ConvDecline::StageNotInTiles.into());
         }
-        let plane = settings.plane(hw, problem)?;
+        let (plane, converted) = settings.plane(hw, problem)?;
+        let problem = &ConvProblem {
+            converted,
+            ..problem.clone()
+        };
         let tiles = ConvTiles::new(problem, &plane, settings);
         let partitioning = ConvPartitioning::cube_staged(hw, problem, &tiles);
         let roles = problem.roles();

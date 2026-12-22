@@ -1,5 +1,6 @@
 use crate::kernels::tiled::{ConvDecline, ConvFlatten, ConvProblem};
 use core::num::NonZeroUsize;
+use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::Pipelining;
@@ -134,7 +135,8 @@ impl CubeStagedConvSettings {
 
 impl CubeStagedConvSettings {
     /// The instruction of `rows` rows the tile picks for `problem`, with the grid of fragments a
-    /// plane holds.
+    /// plane holds, and the element it reads both inputs converted to: the problem's where the device
+    /// offers an instruction of these rows over it, none where it reads them exactly.
     ///
     /// # Errors
     ///
@@ -144,23 +146,28 @@ impl CubeStagedConvSettings {
         &self,
         hw: &Hardware,
         problem: &ConvProblem,
-    ) -> Result<PlaneFragmentMatmulMicrokernel, Decline> {
+    ) -> Result<(PlaneFragmentMatmulMicrokernel, Option<ElemType>), Decline> {
         let grid = self.microkernel.plane;
         if grid.holder != ComputeScope::Plane {
             return Err(ConvDecline::WgmmaUnserved.into());
         }
-        // The planes contract the stages, which hold the inputs converted.
-        let work_item = match problem.converted {
-            Some(element) => problem.work_item().read_as(element),
-            None => problem.work_item(),
-        };
-        let mut candidates =
-            PlaneFragmentMatmulMicrokernel::candidates(hw, &work_item, &grid).peekable();
+        let exact = problem.work_item();
+        let converted = problem
+            .converted
+            .map(|element| (Some(element), exact.read_as(element)));
+        let readings: Vec<_> = converted.into_iter().chain([(None, exact)]).collect();
+        let mut candidates = readings
+            .iter()
+            .flat_map(|(converted, item)| {
+                PlaneFragmentMatmulMicrokernel::candidates(hw, item, &grid)
+                    .map(move |plane| (plane, *converted))
+            })
+            .peekable();
         if candidates.peek().is_none() {
             return Err(ConvDecline::InstructionUnoffered.into());
         }
         candidates
-            .find(|plane| {
+            .find(|(plane, _)| {
                 let [(_, rows), ..] = plane.instruction().shape();
                 rows == self.rows.get()
             })

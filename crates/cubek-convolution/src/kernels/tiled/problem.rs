@@ -173,7 +173,10 @@ pub struct ConvProblem {
     /// The element the contraction sums in.
     pub sum: ElemType,
     /// The element both inputs may be rounded to as they are staged, where they are `f32` and the
-    /// caller allows it. A routine that stages nothing reads them exactly.
+    /// caller allows it. A routine that stages nothing, and a device with no instruction over it,
+    /// read them exactly.
+    ///
+    /// Only `f32` inputs: a stage's fill reads whole words, and narrower values share one.
     pub converted: Option<ElemType>,
     /// The alignment of each operand's buffer.
     pub alignments: MatmulOperands<ElemAlignment>,
@@ -589,18 +592,13 @@ impl ConvProblem {
 }
 
 impl ConvProblem {
-    /// The float element the registers of `dtypes` ask two `f32` inputs to be rounded to.
-    ///
-    /// Only `f32`: a stage's fill reads whole words, and narrower values share one, so an odd
-    /// stride or offset over them has no word of its own.
+    /// tf32, where the registers of `dtypes` ask for two `f32` inputs to be rounded to it: the one
+    /// rounding a caller asks for by its registers.
     fn converted_input(dtypes: &MatmulElems) -> Option<ElemType> {
-        let stored = ElemType::Float(FloatKind::F32);
-        let read = dtypes.lhs_register;
+        let [stored, tf32] = [FloatKind::F32, FloatKind::TF32].map(ElemType::Float);
         let rounds = [dtypes.lhs_global, dtypes.rhs_global] == [stored; 2]
-            && dtypes.rhs_register == read
-            && read != stored
-            && matches!(read, ElemType::Float(_));
-        rounds.then_some(read)
+            && [dtypes.lhs_register, dtypes.rhs_register] == [tf32; 2];
+        rounds.then_some(tf32)
     }
 }
 
@@ -719,7 +717,7 @@ mod tests {
     use crate::launch::ConvolutionArgs;
     use ConvolutionOperation::{BackwardData, BackwardWeight, Forward};
 
-    /// Only two `f32` inputs whose registers name one other element are rounded.
+    /// Only two `f32` inputs whose registers both name tf32 are rounded.
     #[test]
     fn only_f32_inputs_are_rounded() {
         use FloatKind::{BF16, F16, F32, TF32};
@@ -736,6 +734,8 @@ mod tests {
         assert_eq!(rounded([F16, F32], [TF32, TF32]), None);
         assert_eq!(rounded([F16, F16], [TF32, TF32]), None);
         assert_eq!(rounded([BF16, BF16], [F16, F16]), None);
+        assert_eq!(rounded([F32, F32], [F16, F16]), None);
+        assert_eq!(rounded([F32, F32], [BF16, BF16]), None);
     }
 
     /// The input is gathered by its window, and the weight and the input gradient by the phases

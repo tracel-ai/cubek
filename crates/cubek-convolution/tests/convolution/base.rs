@@ -28,6 +28,7 @@ use half::{bf16, f16};
 pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub(crate) const BF16: ElemType = ElemType::Float(FloatKind::BF16);
 pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub(crate) const TF32: ElemType = ElemType::Float(FloatKind::TF32);
 
 /// What a gap of a stored tensor holds: no convolution here reaches it.
 const POISON: f32 = 99.;

@@ -21,7 +21,7 @@ use cubek_test_utils::{HostData, HostDataType, ScopeChecker, TestOutcome, Valida
 
 use crate::convolution::{
     ByStrategy, Conv, ConvCase, ConvRoutine, ConvTensors, Convolves, Declines, F16, F32, Pass,
-    Storage, Values,
+    Storage, TF32, Values,
 };
 use Pass::{BackwardData, BackwardWeight, Forward};
 
@@ -796,9 +796,8 @@ fn an_empty_output_launches_nothing() {
     assert_eq!(after.get_f32(&[0, 0, 0, 0]), UNTOUCHED);
 }
 
-/// `f32` inputs converted to the element of the instruction as they are staged, here to `f16`,
-/// which holds the cases' values exactly: the path an `f32` convolution rounded to tf32 takes, on
-/// the devices that offer no tf32.
+/// `f32` inputs rounded to tf32 as they are staged, which holds the cases' values exactly. A device
+/// that offers neither tf32 nor `f32` instructions skips them.
 mod converted {
     use super::*;
 
@@ -809,7 +808,7 @@ mod converted {
         kernel: [usize; N],
         args: ConvolutionArgs<N>,
     ) -> Conv<N> {
-        conv32(batch, channels, input, kernel, args).contracted_in(F16)
+        conv32(batch, channels, input, kernel, args).contracted_in(TF32)
     }
 
     cube! {
@@ -840,6 +839,17 @@ mod converted {
         whole_channels: conv(2, (64, 64), [6, 12], [3, 3], SAME);
         stride_2_odd: conv(2, (64, 32), [13, 11], [3, 3], STRIDE_2);
         dilation_2: conv(2, (64, 32), [8, 17], [3, 3], DILATION_2);
+    }
+
+    /// The plane window routine stages nothing, so it reads the inputs exactly.
+    #[test]
+    fn plane_window_reads_them_exactly() {
+        let conv = conv(2, (8, 12), [9, 9], [3, 3], SAME);
+        let scope = Convolves::new(ByStrategy(plane_window()), Declines::Never);
+        scope.check([ConvCase {
+            conv,
+            pass: Forward,
+        }]);
     }
 }
 
