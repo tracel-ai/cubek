@@ -244,6 +244,8 @@ mod cube {
         dilation_unequal: conv(2, (64, 32), [12, 12], [3, 3], DILATION_UNEQUAL);
         no_padding_overhanging_width: conv(2, (64, 32), [5, 40], [3, 3], VALID);
         overhanging_filters: conv(2, (64, 10), [20, 20], [3, 3], SAME);
+        overhanging_filters_in_lines: conv(2, (64, 12), [20, 20], [3, 3], SAME);
+        padded_filters_in_lines: conv(2, (64, 12), [6, 7], [3, 3], SAME).stored(Storage::Padded);
         overhanging_channels: conv(2, (12, 16), [9, 9], [3, 3], SAME);
         channels_first: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
         padded_channels: conv(2, (60, 32), [6, 7], [3, 3], SAME).stored(Storage::Padded);
@@ -261,6 +263,7 @@ mod cube {
     // Row tiles spanning several output rows, over maps whose positions they overhang.
     cube_flattened! {
         forward_flattened, Forward;
+        overhanging_filters_in_lines: conv(2, (64, 12), [20, 20], [3, 3], SAME);
         narrow_map: conv(2, (64, 64), [7, 7], [3, 3], SAME);
         odd_map_three_batches: conv(3, (64, 32), [5, 9], [3, 3], SAME);
         no_padding: conv(2, (64, 32), [9, 9], [3, 3], VALID);
@@ -313,6 +316,24 @@ mod cube {
         data_grad_wide_short_stages, BackwardData;
         many_stages: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(2, (64, 64), [9, 9], [3, 3], SAME);
         odd_map_three_batches: pinned(settings::F4X4_P2X2_T16.flattened().short_stages()), Instruction, conv(3, (64, 32), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        forward_middling_stages, Forward;
+        many_stages: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(2, (64, 64), [18, 18], [3, 3], SAME);
+        overhanging: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        weight_grad_middling_stages, BackwardWeight;
+        many_stages: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(2, (64, 64), [18, 18], [3, 3], SAME);
+        overhanging: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        data_grad_middling_stages, BackwardData;
+        many_stages: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(2, (64, 64), [18, 18], [3, 3], SAME);
+        overhanging: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
     }
 
     cases! {
@@ -412,6 +433,7 @@ mod cube {
 
     cube! {
         data_grad, BackwardData;
+        overhanging_channels_in_lines: conv(2, (12, 64), [20, 20], [3, 3], SAME);
         stride_2_3x3_odd: conv(2, (64, 32), [13, 11], [3, 3], STRIDE_2);
         whole_channels: conv(2, (64, 64), [6, 12], [3, 3], SAME);
         no_padding: conv(2, (32, 32), [7, 12], [3, 3], VALID);

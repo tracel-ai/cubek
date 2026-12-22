@@ -14,6 +14,7 @@ use crate::kernels::tiled::{CI, ConvDecline, ConvProblem, ConvRoutine, CubeStage
 use crate::launch::ConvolutionArgs;
 use cubecl::prelude::CubeCount;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::ComputeScope;
 use cubek_std::devices::{self, topology};
 use cubek_std::microkernel::{KernelEstimate, StageLayout};
@@ -181,6 +182,41 @@ fn data_backward_of_out_channels(channels_out: usize) -> ConvProblem {
         weight_shape: [channels_out, channels_in, kh, kw],
         ..forward
     })
+}
+
+/// The output binds in lines, but one element wide where a stride's phases interleave its cells,
+/// where a bias is added to it, and where it lies along the rows or its channels are apart.
+#[test]
+fn the_output_is_written_in_lines_where_its_cells_run_together() {
+    let of = |operation, stride, bias| {
+        ConvProblem::from(&Conv2dProblem {
+            operation,
+            bias,
+            args: ConvolutionArgs {
+                stride: [stride; 2],
+                ..dense().args
+            },
+            ..dense()
+        })
+    };
+    let written = |problem: &ConvProblem| {
+        CubeStagedConvRoutine::prepare(&nvidia(), problem, &settings::F2X2_P2X2_T16)
+            .expect("the setting prepares")
+            .0
+            .placement
+            .widths
+            .out
+    };
+    use ConvolutionOperation::{BackwardData, BackwardWeight, Forward};
+    assert!(written(&of(Forward, 1, ConvBias::Absent)) > 1);
+    assert!(written(&of(BackwardData, 1, ConvBias::Absent)) > 1);
+    assert_eq!(written(&of(BackwardWeight, 1, ConvBias::Absent)), 1);
+    assert_eq!(written(&of(BackwardData, 2, ConvBias::Absent)), 1);
+    assert_eq!(written(&of(Forward, 1, ConvBias::PerChannel)), 1);
+    let mut channels_first = of(Forward, 1, ConvBias::Absent);
+    channels_first.alignments.out =
+        ElemAlignment::new(&[2, 56, 56, 64], &[64 * 56 * 56, 56, 1, 56 * 56]);
+    assert_eq!(written(&channels_first), 1);
 }
 
 /// A data backward reads its gradient back through the taps, so a box that overhangs the output

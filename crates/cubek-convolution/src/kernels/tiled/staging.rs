@@ -1,5 +1,3 @@
-use cubek_microkernel::matmul::MatmulOperand;
-
 /// Which operands a launch reads through a stage, as against straight from global memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConvStaging {
@@ -18,12 +16,5 @@ impl ConvStaging {
     /// Whether the output is masked whatever its extent.
     pub fn masks_out(self) -> bool {
         self == Self::Masked
-    }
-
-    pub fn operands(self) -> &'static [MatmulOperand] {
-        match self {
-            Self::Staged | Self::Masked => &[MatmulOperand::Lhs, MatmulOperand::Rhs],
-            Self::Direct => &MatmulOperand::ALL,
-        }
     }
 }
