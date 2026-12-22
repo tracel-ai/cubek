@@ -118,7 +118,9 @@ mod plane_shuffle {
     use cubek_std::devices;
     use cubek_std::routine::Routine;
 
-    /// Every setting's unit box and cube box are whole steps, at one row and at eight.
+    /// Every setting's unit box and cube box are whole steps, at one row and at eight. A read
+    /// along `N` of more values than the device writes in one vector, a q4 word or a block of 32,
+    /// is declined.
     #[test]
     fn every_box_is_whole_regions() {
         let hw = devices::m2_pro();
@@ -128,6 +130,15 @@ mod plane_shuffle {
                     let prepared = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
                     if !PlaneShuffleMatmulRoutine::sizes_packed(&settings, &problem) {
                         assert!(prepared.is_err(), "{name} at {settings} sized a plane");
+                        continue;
+                    }
+                    let by_block = settings.microkernel.by_block;
+                    if name == "q4 along n" || (name == "q8 along n" && by_block) {
+                        assert_eq!(
+                            prepared.err(),
+                            Some(PlaneShuffleMatmulRoutine::PACKED_ROWS_WIDER_THAN_OUTPUT),
+                            "{name} at {settings}"
+                        );
                         continue;
                     }
                     let (blueprint, _) =
