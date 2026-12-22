@@ -190,14 +190,17 @@ impl<'a> CubeStagedPlacement<'a> {
         {
             return Err(decline.into());
         }
-        let cube_space = view
-            .partitioning(
-                microkernel.tiling_in(problem.roles.count()),
-                &[item.dimensions.m, item.dimensions.n],
-                cube_order,
-                MatmulView::ONE_CUBE_A_BOX,
-            )
-            .cube_space();
+        let inside = microkernel.tiling_in(problem.roles.count());
+        let partitioning = view.partitioning(
+            inside.clone(),
+            &[item.dimensions.m, item.dimensions.n],
+            cube_order,
+            MatmulView::ONE_CUBE_A_BOX,
+        );
+        // Check grouped-row boxing before `resolve` lays out tiled shared-memory storage over
+        // `cube_space`, whose `M` is clamped to `max_rows` when smaller than the instruction tile.
+        partitioning.check_groups_boxed(&inside)?;
+        let cube_space = partitioning.cube_space();
         match (store, taker) {
             (CubeStagedStore::Fragments, _) => {}
             (CubeStagedStore::Tma, CubeStagedBoxTaker::Engine) => {
