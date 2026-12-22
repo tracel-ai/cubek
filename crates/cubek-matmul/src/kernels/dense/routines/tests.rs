@@ -114,9 +114,34 @@ fn whole_regions(region: &Space, space: &Space) -> bool {
 
 mod plane_shuffle {
     use super::*;
-    use crate::kernels::PlaneShuffleMatmulRoutine;
+    use crate::kernels::{PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings};
     use cubek_std::devices;
     use cubek_std::routine::Routine;
+
+    /// Whether `settings` read the problem `name` along `N` in more values than a device writing
+    /// four in one vector takes: a q4 word of eight, or a block of 32.
+    fn reads_past_output(name: &str, settings: &PlaneShuffleMatmulRoutineSettings) -> bool {
+        name == "q4 along n" || (name == "q8 along n" && settings.microkernel.by_block)
+    }
+
+    #[test]
+    fn a_read_along_n_wider_than_the_output_is_declined() {
+        let hw = devices::m2_pro();
+        for (name, problem) in problems(1) {
+            for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw)
+                .into_iter()
+                .filter(|settings| PlaneShuffleMatmulRoutine::sizes_packed(settings, &problem))
+            {
+                let prepared = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
+                assert_eq!(
+                    prepared.err()
+                        == Some(PlaneShuffleMatmulRoutine::PACKED_ROWS_WIDER_THAN_OUTPUT),
+                    reads_past_output(name, &settings),
+                    "{name} at {settings}"
+                );
+            }
+        }
+    }
 
     /// Every setting's unit box and cube box are whole steps, at one row and at eight.
     #[test]
@@ -124,7 +149,10 @@ mod plane_shuffle {
         let hw = devices::m2_pro();
         for m in [1, 8] {
             for (name, problem) in problems(m) {
-                for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw) {
+                for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw)
+                    .into_iter()
+                    .filter(|settings| !reads_past_output(name, settings))
+                {
                     let prepared = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
                     if !PlaneShuffleMatmulRoutine::sizes_packed(&settings, &problem) {
                         assert!(prepared.is_err(), "{name} at {settings} sized a plane");
@@ -724,10 +752,24 @@ mod storage_tiled_binds {
     use cubecl::zspace::metadata::Metadata;
     use cubek_microkernel::matmul::{MatmulOperand, MatmulRowsKind};
     use cubek_std::routine::{Grid, Routine};
-    use cubek_test_utils::client;
+    use cubek_test_utils::{TestOutcome, ValidationResult, client};
 
     const U32: ElemType = ElemType::UInt(UIntKind::U32);
     const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+
+    /// The test device's client where it runs `bf16`, the element every weight here is read in, and
+    /// a reported skip elsewhere: admission refuses the tensors before any plan is prepared.
+    fn bf16_client() -> Option<cubecl::client::Client> {
+        let client = client();
+        if PlainTensor::elem_runs_on(&client, BF16) {
+            return Some(client);
+        }
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "the device does not compute in bf16 and store it in a buffer".to_string(),
+        ))
+        .enforce();
+        None
+    }
 
     fn meta_span(meta: &Metadata) -> usize {
         meta.shape
@@ -769,7 +811,9 @@ mod storage_tiled_binds {
 
     #[test]
     fn every_prepared_tiled_plan_binds_without_storage_tile_error() {
-        let c = client();
+        let Some(c) = bf16_client() else {
+            return;
+        };
         let all_machines = machines();
         let mut target_machines: Vec<(&'static str, Hardware)> = all_machines
             .into_iter()
@@ -1039,7 +1083,9 @@ mod storage_tiled_binds {
     /// of 256) suffers zero such declines and keeps binding cleanly.
     #[test]
     fn rdna4_overhanging_storage_tile_declines_cleanly() {
-        let c = client();
+        let Some(c) = bf16_client() else {
+            return;
+        };
         let hw = rdna4_with_bf16();
         assert_overhanging_nvfp4_declines(&c, &hw, "rdna4-model", 64, 16);
         let live = Hardware::from_client(&c);

@@ -2,21 +2,14 @@
 //! product's gate and up are stored, read by the plain product: every reader reads the weight's
 //! own columns.
 
-use std::collections::BTreeSet;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
-    CubeStagedTmaStoredMatmulRoutine, MatmulRoutine, PlaneShuffleMatmulRoutine,
+    CubeStagedTmaStoredMatmulRoutine, PlaneShuffleMatmulRoutine,
 };
-use cubek_microkernel::matmul::MatmulMicrokernel;
-use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
-use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
-use crate::matmul::{Declines, skip_unless_matrix_instruction};
-use crate::tiled::ByRoutine;
-use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+use crate::matmul::skip_unless_matrix_instruction;
+use crate::tiled::packed::{PackedFormat, PackedProduct, Stored, answered};
 
 /// The weight's depth: eight tiles of the block-scaled step, its strips staggered.
 const K_EXTENT: usize = 1024;
@@ -34,55 +27,6 @@ const FEW_ROWS: [usize; 2] = [1, 8];
 /// The misreads a failure shows, and the characters of each.
 const SHOWN_MISREADS: usize = 6;
 const SHOWN_CHARS: usize = 2000;
-
-/// How a list of candidates answered: those that launched and matched the host's product, those
-/// that answered otherwise or panicked, and how many were refused, and why.
-#[derive(Default)]
-struct Answers {
-    matched: usize,
-    wrong: Vec<String>,
-    refused: usize,
-    reasons: BTreeSet<String>,
-}
-
-/// `routine` at each of `settings` on each of `products`, each checked against the host's product.
-fn answered<R, M, SM>(
-    routine: R,
-    settings: impl FnOnce(&Hardware) -> Vec<R::Settings>,
-    products: &[PackedProduct],
-) -> Answers
-where
-    R: MatmulRoutine<M, SM>,
-    M: MatmulMicrokernel,
-    R::Settings: Clone,
-{
-    let checker = ByRoutine::new(routine, Declines::AsItStates);
-    let client = cubecl::test_device().client();
-    let cases = checker.at(settings(checker.hw()), products);
-    let mut answers = Answers::default();
-    for case in &cases {
-        match catch_unwind(AssertUnwindSafe(|| checker.attempt(&client, case))) {
-            Ok(Ok(TestOutcome::Validated(ValidationResult::Pass))) => answers.matched += 1,
-            Ok(Ok(outcome)) => answers.wrong.push(format!("{case:?}: {outcome:?}")),
-            Ok(Err(why)) if why.is_broken() => {
-                answers.wrong.push(format!("{case:?} broken: {why:?}"));
-            }
-            Ok(Err(why)) => {
-                answers.refused += 1;
-                answers.reasons.insert(why.to_string());
-            }
-            Err(panic) => answers.wrong.push(format!(
-                "{case:?} panicked: {}",
-                panic
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or(panic.downcast_ref::<&str>().copied())
-                    .unwrap_or("a panic of another payload")
-            )),
-        }
-    }
-    answers
-}
 
 /// Every candidate of the block-scaled list (the staged routine's block-scaled settings and its
 /// default, the TMA engine's store's block-scaled settings) and of the few-rows block-scaled list
