@@ -538,41 +538,18 @@ impl CubeShuffleMatmulMicrokernel {
     }
 
     /// Bytes of shared memory one cube holds over a box of `cells` when its reduced output is
-    /// handed on at `out_elem` in lines `out_width` wide: identical to
-    /// [`shared_memory`](Self::shared_memory) for atomic meets or scalar widths, and adding the
-    /// aligned staging box (plus a packed copy when the device cannot re-view the box directly at
-    /// `out_width`) when planes meet in slots and hand on vectorized lines.
+    /// handed on at `out_elem` in lines `out_width` wide: planes meeting in slots drain scalar
+    /// cells directly into the lane-major slot layout read at `out_width`, so no intermediate
+    /// staging box is allocated.
     pub fn shared_memory_for_output(
         &self,
-        hw: &Hardware,
+        _hw: &Hardware,
         item: &MatmulWorkItem,
         cells: usize,
-        out_elem: ElemType,
-        out_width: usize,
+        _out_elem: ElemType,
+        _out_width: usize,
     ) -> usize {
-        let base = self.shared_memory(item, cells);
-        if self.meet != CubeMeet::InSlots || out_width <= 1 {
-            return base;
-        }
-        let elem_bytes = out_elem.size();
-        let staged = cells * elem_bytes + CopyEngine::TMA_STAGE_ALIGNMENT;
-        let box_columns = self.box_columns();
-        let can_reinterpret = hw.properties.features.memory_reinterpret
-            && (hw.properties.features.alignment || hw.properties.features.unaligned_io);
-        let widened_width = if can_reinterpret {
-            hw.properties
-                .io_optimized_vector_sizes(elem_bytes)
-                .find(|&width| width > 1 && box_columns.is_multiple_of(width))
-                .unwrap_or(1)
-        } else {
-            1
-        };
-        let packed = if widened_width == out_width {
-            0
-        } else {
-            cells * elem_bytes
-        };
-        base + staged + packed
+        self.shared_memory(item, cells)
     }
 
     /// Bytes of shared memory one cube holds over a box of `cells` per role across `roles` column

@@ -1275,25 +1275,18 @@ mod tests {
             ..large_uncapped
         };
 
-        use cubecl::tile::launch::CopyEngine;
         let (bp_small, grid_small) =
             CubeShuffleMatmulRoutine::prepare(&hw, &problem_8, &small).expect("small box prepares");
         assert_eq!(bp_small.microkernel.meet(), CubeMeet::InSlots);
         assert_eq!(bp_small.widths.out, 4);
-        assert_eq!(
-            grid_small.shared_memory,
-            8 * 128 * 4 + 128 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT + 128 * 2
-        );
+        assert_eq!(grid_small.shared_memory, 8 * 128 * 4);
 
         let (bp_medium, grid_medium) =
             CubeShuffleMatmulRoutine::prepare(&hw, &problem_32, &medium_multi_row)
                 .expect("16 KiB multi-row box prepares");
         assert_eq!(bp_medium.microkernel.meet(), CubeMeet::InSlots);
         assert_eq!(bp_medium.widths.out, 4);
-        assert_eq!(
-            grid_medium.shared_memory,
-            8 * 512 * 4 + 512 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT + 512 * 2
-        );
+        assert_eq!(grid_medium.shared_memory, 8 * 512 * 4);
 
         let (bp_large, grid_large) =
             CubeShuffleMatmulRoutine::prepare(&hw, &problem_32, &large_uncapped)
@@ -1307,10 +1300,7 @@ mod tests {
                 .expect("large persistent box prepares");
         assert_eq!(bp_pers.microkernel.meet(), CubeMeet::InSlots);
         assert_eq!(bp_pers.widths.out, 4);
-        assert_eq!(
-            grid_pers.shared_memory,
-            16 * 512 * 4 + 512 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT + 512 * 2
-        );
+        assert_eq!(grid_pers.shared_memory, 16 * 512 * 4);
     }
 
     /// Every packed setting prepares or declines cleanly (never `Broken`) across devices ranging
@@ -1558,10 +1548,7 @@ mod tests {
             assert_eq!(bp.microkernel.box_columns(), 8 * along_n);
             assert_eq!(bp.widths.out, 8, "along_n={along_n}");
             let cells = bp.partitioning.cells();
-            assert_eq!(
-                grid.shared_memory,
-                4 * cells * 4 + cells * 2 + cubecl::tile::launch::CopyEngine::TMA_STAGE_ALIGNMENT
-            );
+            assert_eq!(grid.shared_memory, 4 * cells * 4);
         }
 
         // Unaligned `start_bytes.out` narrows `widths.out` safely.
