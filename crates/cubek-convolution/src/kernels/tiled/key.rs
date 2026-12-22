@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// Every extent is exact, since a model has few layer shapes and anchoring would merge layers that
 /// want different settings, except the batch: a caller varies it freely, so it is anchored to the
 /// power of two above it. The widths are how wide each operand's alignment, and its view's start,
-/// lets it be read, the output's excepted: the cube staged routine writes it one element at a time.
+/// lets it be read, the output's excepted: it is taken as dense, starting at its buffer's start.
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct CubeStagedConvTuneKey {
     pub operation: ConvolutionOperation,
@@ -117,9 +117,10 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
         let alignments = MatmulOperands {
             lhs: ElemAlignment::dense_rows(key.lhs_width_elems),
             rhs: ElemAlignment::dense_rows(key.rhs_width_elems),
+            // Replaced below: the row length is read from the built problem.
             out: ElemAlignment::dense_rows(1),
         };
-        Self {
+        let mut problem = Self {
             operation: key.operation,
             batch_count: key.batch_count,
             group_count: key.group_count,
@@ -137,7 +138,10 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
             out_strides: None,
             bias: key.bias,
             flatten: ConvFlatten::Unflattened,
-        }
+        };
+        let row_length = problem.extent(problem.roles().inner.out);
+        problem.alignments.out = ElemAlignment::dense_rows(row_length);
+        problem
     }
 }
 

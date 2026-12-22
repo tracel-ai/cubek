@@ -24,8 +24,8 @@ pub struct ConvPlacement {
 
 impl ConvPlacement {
     /// `partitioning` over `problem`, whose roles are `roles`, and the grid that spawns it with the
-    /// resources `cube` asks of each cube. Each operand `staging` names binds at the widest width
-    /// this device reads its element in that `vectorization` admits.
+    /// resources `cube` asks of each cube. Each operand binds at the widest width this device reads
+    /// its element in that `vectorization` admits.
     ///
     /// # Errors
     ///
@@ -39,14 +39,7 @@ impl ConvPlacement {
         staging: ConvStaging,
         cube: CubeResources,
     ) -> Result<(Self, Grid), Decline> {
-        let widths = Self::widths(
-            hw,
-            problem,
-            roles,
-            &partitioning,
-            vectorization,
-            staging.operands(),
-        );
+        let widths = Self::widths(hw, problem, roles, &partitioning, vectorization);
         let grid = Grid::new(hw, partitioning.tile_partitioning(), cube)?;
         let placement = Self {
             partitioning,
@@ -61,18 +54,17 @@ impl ConvPlacement {
 
 impl ConvPlacement {
     /// To the requirements the routine enqueued in `vectorization`, the binding adds its own for
-    /// each of `operands`: its buffer's alignment and where its view starts, and the masking of an
+    /// each operand: its buffer's alignment and where its view starts, and the masking of an
     /// innermost run the tiles overhang. Each then binds at the widest width this device reads its
-    /// element in that they admit; an operand not listed binds one element wide.
+    /// element in that they admit.
     fn widths(
         hw: &Hardware,
         problem: &ConvProblem,
         roles: &ConvRoles,
         partitioning: &ConvPartitioning,
         mut vectorization: Vectorization<MatmulOperand>,
-        operands: &[MatmulOperand],
     ) -> MatmulOperands<usize> {
-        for &operand in operands {
+        for operand in MatmulOperand::ALL {
             vectorization.require(VectorRequirement::Aligned {
                 operand,
                 alignment: problem.alignments.get(operand),
@@ -87,10 +79,7 @@ impl ConvPlacement {
             }
         }
         let ceiling = |operand| hw.vector_ceiling(problem.elements.get(operand));
-        let width = |operand| match operands.contains(&operand) {
-            true => vectorization.width(operand, |_| ceiling(operand)),
-            false => 1,
-        };
+        let width = |operand| vectorization.width(operand, |_| ceiling(operand));
         MatmulOperands {
             lhs: width(MatmulOperand::Lhs),
             rhs: width(MatmulOperand::Rhs),
