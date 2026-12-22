@@ -114,9 +114,34 @@ fn whole_regions(region: &Space, space: &Space) -> bool {
 
 mod plane_shuffle {
     use super::*;
-    use crate::kernels::PlaneShuffleMatmulRoutine;
+    use crate::kernels::{PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings};
     use cubek_std::devices;
     use cubek_std::routine::Routine;
+
+    /// Whether `settings` read the problem `name` along `N` in more values than a device writing
+    /// four in one vector takes: a q4 word of eight, or a block of 32.
+    fn reads_past_output(name: &str, settings: &PlaneShuffleMatmulRoutineSettings) -> bool {
+        name == "q4 along n" || (name == "q8 along n" && settings.microkernel.by_block)
+    }
+
+    #[test]
+    fn a_read_along_n_wider_than_the_output_is_declined() {
+        let hw = devices::m2_pro();
+        for (name, problem) in problems(1) {
+            for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw)
+                .into_iter()
+                .filter(|settings| PlaneShuffleMatmulRoutine::sizes_packed(settings, &problem))
+            {
+                let prepared = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
+                assert_eq!(
+                    prepared.err()
+                        == Some(PlaneShuffleMatmulRoutine::PACKED_ROWS_WIDER_THAN_OUTPUT),
+                    reads_past_output(name, &settings),
+                    "{name} at {settings}"
+                );
+            }
+        }
+    }
 
     /// Every setting's unit box and cube box are whole steps, at one row and at eight.
     #[test]
@@ -124,7 +149,10 @@ mod plane_shuffle {
         let hw = devices::m2_pro();
         for m in [1, 8] {
             for (name, problem) in problems(m) {
-                for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw) {
+                for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw)
+                    .into_iter()
+                    .filter(|settings| !reads_past_output(name, settings))
+                {
                     let prepared = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
                     if !PlaneShuffleMatmulRoutine::sizes_packed(&settings, &problem) {
                         assert!(prepared.is_err(), "{name} at {settings} sized a plane");
