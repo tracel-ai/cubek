@@ -127,13 +127,13 @@ impl ConvDecline {
                 "the tiled convolution contracts at least one cell for each element it writes, a sum of nothing is not stored"
             }
             Self::ForwardExtent => {
-                "the forward output's extent is (input + padding + end padding - dilation (taps - 1) - 1) / stride + 1 along each spatial dimension, the end padding the padding or, omitted, none"
+                "the forward output's extent is (input + padding + end padding - dilation (taps - 1) - 1) / stride + 1 along each spatial dimension"
             }
             Self::WeightGradExtent => {
-                "the output gradient's extent is (input + padding + end padding - dilation (weight gradient taps - 1) - 1) / stride + 1 along each spatial dimension, the end padding the padding or, omitted, none"
+                "the output gradient's extent is (input + padding + end padding - dilation (weight gradient taps - 1) - 1) / stride + 1 along each spatial dimension"
             }
             Self::DataGradExtent => {
-                "the output gradient's extent is (input gradient + padding + end padding - dilation (taps - 1) - 1) / stride + 1 along each spatial dimension, the end padding the padding or, omitted, none"
+                "the output gradient's extent is (input gradient + padding + end padding - dilation (taps - 1) - 1) / stride + 1 along each spatial dimension"
             }
             Self::PermutedTiled => {
                 "the tiled convolution cannot reorder a tiled tensor's dims or split its channels by group"

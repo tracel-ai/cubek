@@ -7,6 +7,7 @@ use crate::definition::{ConvCost, ConvCostDim};
 use crate::launch::{SpatialExtent, SpatialWindow, TapCount};
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
+use cubecl::tile::kind::Boundary;
 use cubecl::tile::layout::{ElemAlignment, PhysicalAxisMap};
 use cubecl::tile::{Dimension, Projection, Space};
 use cubecl::tune::Work;
@@ -510,6 +511,23 @@ impl ConvProblem {
             ConvFlatten::Unflattened => projection,
             ConvFlatten::Flattened => projection.flattened(P, &self.flattened_extents(&roles)),
         }
+    }
+
+    /// The check each axis of [`Self::input_projection`] states: a zero edge on a spatial axis whose
+    /// window leaves the input, `None` on every other. A launch checks no axis whose dimensions
+    /// lie end to end, though windows that do still run past the input by their end padding.
+    pub fn input_edges(&self) -> Vec<Option<Boundary>> {
+        let spatial = self
+            .spatial
+            .iter()
+            .map(|spatial_dim| (!spatial_dim.reads_inside()).then_some(Boundary::Zero));
+        let groups = self.roles().grouping.dimensions().len();
+        [None]
+            .into_iter()
+            .chain(spatial)
+            .chain(vec![None; groups])
+            .chain([None])
+            .collect()
     }
 
     /// The weight of a phased data backward over [`ConvRoles::rhs`], whose tap axes are each

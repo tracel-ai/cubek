@@ -91,14 +91,16 @@ impl core::fmt::Debug for SpatialWindow {
     }
 }
 
-/// The serialized form of [`SpatialWindow`], without an end padding that is the beginning's.
+/// The serialized form of [`SpatialWindow`], without an end padding that is the beginning's. A field
+/// it does not know is refused, since skipping one would load another window.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WindowRepr {
-    stride: usize,
-    padding: usize,
-    dilation: usize,
+    pub stride: usize,
+    pub padding: usize,
+    pub dilation: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    padding_end: Option<isize>,
+    pub padding_end: Option<isize>,
 }
 
 impl From<SpatialWindow> for WindowRepr {
@@ -253,9 +255,10 @@ mod tests {
     #[test]
     fn a_negative_end_padding_leaves_the_last_positions_unread() {
         let window = SpatialWindow {
+            stride: 1,
             padding: 0,
+            dilation: 1,
             padding_end: -1,
-            ..causal(1, 1, 2)
         };
         assert_eq!(window.output(SpatialExtent(8), TapCount(2)), 6);
     }
@@ -263,9 +266,10 @@ mod tests {
     #[test]
     fn a_window_that_leaves_every_position_unread_yields_nothing() {
         let window = SpatialWindow {
+            stride: 1,
             padding: 0,
+            dilation: 1,
             padding_end: -9,
-            ..causal(1, 1, 1)
         };
         assert_eq!(window.output(SpatialExtent(8), TapCount(1)), 0);
     }

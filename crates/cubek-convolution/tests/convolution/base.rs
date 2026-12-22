@@ -99,7 +99,7 @@ pub(crate) struct Conv<const N: usize> {
     kernel: [usize; N],
     stride: [usize; N],
     dilation: [usize; N],
-    /// At the beginning and the end of each spatial axis, an end of less than none leaving the last
+    /// At the beginning and the end of each spatial axis, a negative end leaving the last
     /// positions unread. A routine handed [`Conv::args`] is told only the beginning: the end is
     /// the output it is handed.
     padding: [(usize, isize); N],
