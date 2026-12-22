@@ -270,7 +270,8 @@ pub fn bare_h100() -> Hardware {
     without_matrix_instructions(h100())
 }
 
-/// [`strix_halo`] [`without_matrix_unit`].
+/// [`strix_halo`] [`without_matrix_unit`]: unlike [`bare_h100`], it compiles for a target its card
+/// does not have, so its sums bounce where a real one's do not.
 pub fn bare_strix_halo() -> Hardware {
     without_matrix_unit(strix_halo())
 }

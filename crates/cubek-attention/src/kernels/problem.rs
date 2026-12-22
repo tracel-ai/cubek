@@ -129,8 +129,8 @@ impl AttentionRoutineProblem {
     /// The element every microkernel of this kind sums in, whatever it reads and writes.
     pub const SUM: ElemType = ElemType::Float(FloatKind::F32);
 
-    /// The widest capacity [`capacity_classes_up_to`](Self::capacity_classes_up_to) lists: a multiple of
-    /// every step of keys a routine walks.
+    /// The widest capacity [`capacity_classes_up_to`](Self::capacity_classes_up_to) lists: a
+    /// multiple of [`WIDEST_STEP`](Self::WIDEST_STEP).
     pub const WIDEST_CAPACITY_CLASS: usize = 2048;
 
     /// A multiple of every step of keys a routine walks, at every setting it lists but the staged
@@ -145,9 +145,9 @@ impl AttentionRoutineProblem {
     ///
     /// A routine's launch compiles apart where the capacity is not a multiple of its step of keys,
     /// the walk's last step then bounded. Two is a multiple of no step wider than it, and the
-    /// widest class of every step, so a walk over the classes compiles both launches of every
-    /// setting; the powers between land the tuning key's buckets
-    /// ([`AttentionKey`](crate::kernels::AttentionKey)).
+    /// widest class of every step [`WIDEST_STEP`](Self::WIDEST_STEP) is a multiple of, so a walk
+    /// over the classes compiles both launches of every setting of such a step; the powers between
+    /// land the tuning key's buckets ([`AttentionKey`](crate::kernels::AttentionKey)).
     ///
     /// # Guarantees
     ///
