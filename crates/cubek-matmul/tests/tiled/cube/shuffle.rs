@@ -4,19 +4,23 @@
 use core::num::NonZeroUsize;
 
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, LoadingSchedule,
-    PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings,
+    CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, CubeStagedMatmulRoutine,
+    HypercubeShuffleLastArrivalMatmulRoutine, LoadingSchedule, PlaneShuffleMatmulRoutine,
+    PlaneShuffleMatmulRoutineSettings,
 };
-use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::cube::{
+    CubeShuffleMatmulMicrokernelSettings, CubeShufflePlaneSettings,
+};
 use cubek_microkernel::matmul::plane::{
     PlaneFragmentRowsAlong, PlaneShuffleMatmulMicrokernelSettings,
 };
+use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
-use cubek_test_utils::ScopeChecker;
+use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::matmul::{Declines, Product, skip_unless_matrix_instruction};
 use crate::tiled::ByRoutine;
-use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+use crate::tiled::packed::{PackedFormat, PackedProduct, Stored, answered};
 
 #[test]
 fn every_cube_shuffle_setting_matches_the_host() {
@@ -78,6 +82,68 @@ fn rows_along_n_fragments_match_the_host_on_nvfp4_tiles() {
     ];
     let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
     cube.check(cube.at(settings, &products));
+}
+
+/// Every listed packed setting of the routines that hold tensor-core planes, against an NVFP4
+/// weight at the rows around a plane's second fragment along `m`: each matches the host or is
+/// refused.
+#[test]
+fn every_listed_packed_setting_matches_the_host_past_one_fragment_of_rows() {
+    if skip_unless_matrix_instruction() {
+        return;
+    }
+    let format = PackedFormat::Nvfp4;
+    let rows = Stored::Packed { format, seed: 3 };
+    let tiles = Stored::PackedInTiles {
+        format,
+        seed: 3,
+        roles: ColumnRoles::Single,
+    };
+    // `N = 48` narrows a grid two fragments wide to one, and `K = 2560` gives a plane several
+    // steps.
+    let products = [
+        (rows, 16, 128, 256),
+        (rows, 32, 48, 256),
+        (rows, 32, 128, 2560),
+        (tiles, 32, 128, 256),
+    ]
+    .map(|(weight, m, n, k)| PackedProduct::of(Stored::Bf16, weight).m(m).n(n).k(k));
+    // `N = 80` narrows a staged cube's grid the same way.
+    let uneven = [PackedProduct::of(Stored::Bf16, rows).m(32).n(80).k(256)];
+    let fragments = |hw: &Hardware| {
+        CubeShuffleMatmulRoutine::packed_settings(hw)
+            .into_iter()
+            .filter(|settings| {
+                matches!(
+                    settings.microkernel.plane,
+                    CubeShufflePlaneSettings::Fragment(_)
+                )
+            })
+            .collect()
+    };
+    let lists = [
+        answered(CubeShuffleMatmulRoutine, fragments, &products),
+        answered(
+            HypercubeShuffleLastArrivalMatmulRoutine,
+            HypercubeShuffleLastArrivalMatmulRoutine::packed_settings,
+            &products,
+        ),
+        answered(
+            CubeStagedMatmulRoutine,
+            CubeStagedMatmulRoutine::packed_settings,
+            &uneven,
+        ),
+    ];
+    let wrong: Vec<&str> = lists
+        .iter()
+        .flat_map(|answers| answers.wrong.iter().map(String::as_str))
+        .collect();
+    assert!(wrong.is_empty(), "wrong products:\n{}", wrong.join("\n"));
+    let outcome = match lists.iter().any(|answers| answers.matched > 0) {
+        true => ValidationResult::Pass,
+        false => ValidationResult::Skipped("no listed packed setting launched".to_string()),
+    };
+    TestOutcome::Validated(outcome).enforce();
 }
 
 fn nvfp4_few_row_products(seed: usize) -> Vec<PackedProduct> {
