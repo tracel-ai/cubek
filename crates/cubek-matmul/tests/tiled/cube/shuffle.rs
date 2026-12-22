@@ -2,9 +2,7 @@
 //! splitting the contraction between them. It holds at most a decode step's rows.
 
 use core::num::NonZeroUsize;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use cubecl::client::Client;
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, CubeStagedMatmulRoutine,
     HypercubeShuffleLastArrivalMatmulRoutine, LoadingSchedule, PlaneShuffleMatmulRoutine,
@@ -16,12 +14,13 @@ use cubek_microkernel::matmul::cube::{
 use cubek_microkernel::matmul::plane::{
     PlaneFragmentRowsAlong, PlaneShuffleMatmulMicrokernelSettings,
 };
+use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
 use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::matmul::{Declines, Product, skip_unless_matrix_instruction};
 use crate::tiled::ByRoutine;
-use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+use crate::tiled::packed::{PackedFormat, PackedProduct, Stored, answered};
 
 #[test]
 fn every_cube_shuffle_setting_matches_the_host() {
@@ -85,11 +84,11 @@ fn rows_along_n_fragments_match_the_host_on_nvfp4_tiles() {
     cube.check(cube.at(settings, &products));
 }
 
-/// Every listed packed tensor-core setting against an NVFP4 weight at the rows where a plane
-/// takes its second fragment along `m`. A setting that declines or panics while expanding is one
-/// a tuner drops, so only a wrong sum fails.
+/// Every listed packed setting of the routines that hold tensor-core planes, against an NVFP4
+/// weight at the rows around a plane's second fragment along `m`. A setting that panics while
+/// expanding is one a tuner drops, so only a wrong product fails.
 #[test]
-fn no_listed_tensor_core_setting_gives_a_wrong_sum_at_32_rows() {
+fn no_listed_packed_setting_gives_a_wrong_product_past_one_fragment_of_rows() {
     if skip_unless_matrix_instruction() {
         return;
     }
@@ -109,54 +108,41 @@ fn no_listed_tensor_core_setting_gives_a_wrong_sum_at_32_rows() {
         (tiles, 32, 128, 256),
     ]
     .map(|(weight, m, n, k)| PackedProduct::of(Stored::Bf16, weight).m(m).n(n).k(k));
-    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
-    let settings = CubeShuffleMatmulRoutine::packed_settings(cube.hw())
-        .into_iter()
-        .filter(|settings| on_tensor_cores(&settings.microkernel));
-    let mut wrong = wrong_sums(&cube, &cube.at(settings, &products));
-    let hypercube = ByRoutine::new(
-        HypercubeShuffleLastArrivalMatmulRoutine,
-        Declines::AsItStates,
-    );
-    let settings = HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(hypercube.hw());
-    wrong.extend(wrong_sums(&hypercube, &hypercube.at(settings, &products)));
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    // `N = 80` narrows a staged cube's grid the same way.
     let uneven = [PackedProduct::of(Stored::Bf16, rows).m(32).n(80).k(256)];
-    let settings = CubeStagedMatmulRoutine::packed_settings(staged.hw());
-    wrong.extend(wrong_sums(&staged, &staged.at(settings, &uneven)));
-    assert!(wrong.is_empty(), "wrong sums:\n{}", wrong.join("\n"));
-}
-
-fn on_tensor_cores(settings: &CubeShuffleMatmulMicrokernelSettings) -> bool {
-    matches!(settings.plane, CubeShufflePlaneSettings::Fragment(_))
-}
-
-/// The cases that launch and give a wrong sum, each with why.
-fn wrong_sums<C>(checker: &C, cases: &[C::Case]) -> Vec<String>
-where
-    C: ScopeChecker,
-    C::Case: core::fmt::Debug,
-{
-    let client = cubecl::test_device().client();
-    let mut wrong = Vec::new();
-    for case in cases {
-        let outcome = catch_unwind(AssertUnwindSafe(|| checker.outcome(&client, case)));
-        match outcome {
-            Ok(TestOutcome::Validated(
-                ValidationResult::Fail(why) | ValidationResult::Error(why),
-            )) => wrong.push(format!("{case:?}: {why}")),
-            Ok(_) => {}
-            Err(_) => drain(&client),
-        }
+    let fragments = |hw: &Hardware| {
+        CubeShuffleMatmulRoutine::packed_settings(hw)
+            .into_iter()
+            .filter(|settings| {
+                matches!(
+                    settings.microkernel.plane,
+                    CubeShufflePlaneSettings::Fragment(_)
+                )
+            })
+            .collect()
+    };
+    let lists = [
+        answered(CubeShuffleMatmulRoutine, fragments, &products),
+        answered(
+            HypercubeShuffleLastArrivalMatmulRoutine,
+            HypercubeShuffleLastArrivalMatmulRoutine::packed_settings,
+            &products,
+        ),
+        answered(
+            CubeStagedMatmulRoutine,
+            CubeStagedMatmulRoutine::packed_settings,
+            &uneven,
+        ),
+    ];
+    let wrong: Vec<&str> = lists
+        .iter()
+        .flat_map(|answers| answers.wrong.iter().map(String::as_str))
+        .collect();
+    assert!(wrong.is_empty(), "wrong products:\n{}", wrong.join("\n"));
+    if lists.iter().all(|answers| answers.matched == 0) {
+        let why = "no listed packed setting launched".to_string();
+        TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
     }
-    wrong
-}
-
-/// Takes what a failed launch left queued, so the next case starts clean.
-fn drain(client: &Client) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        cubecl_common::future::block_on(client.sync())
-    }));
 }
 
 fn nvfp4_few_row_products(seed: usize) -> Vec<PackedProduct> {
