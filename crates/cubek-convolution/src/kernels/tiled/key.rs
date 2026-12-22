@@ -3,6 +3,7 @@ use crate::kernels::tiled::{B, ConvBias, ConvFlatten, ConvProblem, ConvTensors, 
 use cubecl::ir::ElemType;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::{self as cubecl, AutotuneKey};
+use cubek_matmul::kernels::MatmulReading;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use serde::{Deserialize, Serialize};
@@ -40,10 +41,9 @@ pub struct CubeStagedConvTuneKey {
     #[serde(rename = "rhs_width")]
     #[autotune(name = "RhsWidth")]
     pub rhs_width_elems: usize,
-    /// The element both inputs may be rounded to. Left out of a stored key where there is none, so
-    /// a key stored without it is still found.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub converted: Option<ElemType>,
+    /// Left out of a stored key where it is as stored, so a key stored without it is still found.
+    #[serde(default, skip_serializing_if = "MatmulReading::is_as_stored")]
+    pub reading: MatmulReading,
 }
 
 impl CubeStagedConvTuneKey {
@@ -79,7 +79,7 @@ impl CubeStagedConvTuneKey {
             bias: problem.bias,
             lhs_width_elems: width(MatmulOperand::Lhs),
             rhs_width_elems: width(MatmulOperand::Rhs),
-            converted: problem.converted,
+            reading: problem.reading,
         }
     }
 
@@ -138,7 +138,7 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
                 out: key.out,
             },
             sum: key.sum,
-            converted: key.converted,
+            reading: key.reading,
             alignments,
             start_bytes: MatmulOperands::all(0),
             out_strides: None,
@@ -312,13 +312,20 @@ mod tests {
                 "bias",
                 "lhs_width",
                 "rhs_width",
-                "converted",
+                "reading",
             ]
         );
         assert_eq!(
             stored_names::<SpatialDim>(),
             ["gathered", "kernel", "out", "window"]
         );
+    }
+
+    /// A stored key names its reading only where it rounds, so the exact ones stay found.
+    #[test]
+    fn a_stored_key_leaves_out_a_reading_as_stored() {
+        assert!(MatmulReading::default().is_as_stored());
+        assert!(!MatmulReading::RoundedTf32.is_as_stored());
     }
 
     /// A key logs under a fixed text: its type name, then each field by name and value.
@@ -349,7 +356,7 @@ mod tests {
             bias: ConvBias::Absent,
             lhs_width_elems: 8,
             rhs_width_elems: 4,
-            converted: None,
+            reading: MatmulReading::AsStored,
         };
         assert_eq!(
             key.to_string(),
@@ -357,7 +364,7 @@ mod tests {
              Out: Float(F16), Sum: Float(F16), Batch: 2, Groups: 1, ChannelsIn: 64, \
              ChannelsOut: 32, Spatial: [SpatialDim { gathered: 6, kernel: 3, out: 6, window: \
              SpatialWindow { stride: 1, padding: 1, dilation: 1 } }], Bias: Absent, \
-             LhsWidth: 8, RhsWidth: 4, Converted: None"
+             LhsWidth: 8, RhsWidth: 4, Reading: AsStored"
         );
     }
 }

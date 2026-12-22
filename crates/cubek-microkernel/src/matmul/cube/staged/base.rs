@@ -806,11 +806,7 @@ impl CubeStagedMatmulMicrokernel {
         // The rounded item is built here, and a plane's candidates borrow the item they are
         // handed, so its planes are listed before the iterator leaves.
         let rounded: Vec<Self> = item.rounded().map_or_else(Vec::new, |read| {
-            let reads = MatmulOperands {
-                lhs: MatmulRead::Dequantized(read),
-                rhs: MatmulRead::Dequantized(read),
-                out: MatmulRead::AsBound,
-            };
+            let reads = MatmulOperands::inputs_at(read);
             PlaneFragmentMatmulMicrokernel::candidates(hw, &item.read_as(read), &settings.plane)
                 .map(|plane| Self::new(settings, plane, CubeStagedDepth::Steps, reads))
                 .collect()

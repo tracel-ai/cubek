@@ -108,7 +108,7 @@ mod tests {
         cmma_8x32_only, dense, nvidia, nvidia_tf32,
     };
     use crate::kernels::tiled::{ConvBias, ConvProblem, ConvRoutine, CubeStagedConvRoutine};
-    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_matmul::kernels::MatmulReading;
     use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
     use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings as Fragments;
     use cubek_std::devices::topology;
@@ -289,7 +289,7 @@ mod tests {
             ..dense()
         });
         let rounded = ConvProblem {
-            converted: Some(ElemType::Float(FloatKind::TF32)),
+            reading: MatmulReading::RoundedTf32,
             ..exact.clone()
         };
         let serves = |problem: &ConvProblem| {

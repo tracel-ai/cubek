@@ -11,6 +11,7 @@ use cubecl::prelude::TensorBinding;
 use cubecl::tile::launch::Decline;
 use cubecl::tune::Work;
 use cubek_matmul::definition::MatmulElems;
+use cubek_matmul::kernels::MatmulReading;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::InputBinding;
 use cubek_std::routine::EstimatedProblem;
@@ -26,6 +27,7 @@ pub struct ConvTensors {
     operands: ConvOperands,
     window: Vec<SpatialWindow>,
     dtypes: MatmulElems,
+    reading: MatmulReading,
 }
 
 impl core::fmt::Debug for ConvTensors {
@@ -149,6 +151,11 @@ impl ConvTensors {
     pub fn demand(&self) -> Work {
         self.problem().demand()
     }
+
+    /// These tensors, their inputs read as `reading` allows.
+    pub fn with_reading(self, reading: MatmulReading) -> Self {
+        Self { reading, ..self }
+    }
 }
 
 impl ConvTensors {
@@ -160,13 +167,17 @@ impl ConvTensors {
     /// The problem these tensors state. Their shapes are already the roles' views, as the checks
     /// that built them read each dim through those views.
     pub(crate) fn problem(&self) -> ConvProblem {
-        ConvProblem::stated_by(
+        let stated = ConvProblem::stated_by(
             &self.operands,
             self.operation,
             self.grouping,
             &self.window,
             &self.dtypes,
-        )
+        );
+        ConvProblem {
+            reading: self.reading.or_asked_by(&self.dtypes),
+            ..stated
+        }
     }
 
     /// The tensors of `operation`, `[input, rhs]`, `bias` and `out`, as given: a strided operand is
@@ -259,6 +270,7 @@ impl ConvTensors {
             },
             window: window.iter().map(|window| window.canonical()).collect(),
             dtypes,
+            reading: MatmulReading::AsStored,
         };
         if let Some(declined) = tensors.problem().window_mismatch() {
             return Err(declined.into());

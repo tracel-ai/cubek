@@ -14,11 +14,11 @@ use crate::kernels::tiled::routines::test_support::{
 use crate::kernels::tiled::{CI, ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings, P};
 use crate::launch::ConvolutionArgs;
 use core::num::NonZeroUsize;
-use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::CubeCount;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::ComputeScope;
+use cubek_matmul::kernels::MatmulReading;
 use cubek_std::devices::{self, topology};
 use cubek_std::microkernel::{KernelEstimate, StageLayout};
 use cubek_std::routine::EstimatedProblem;
@@ -497,7 +497,7 @@ fn a_plane_group_setting_is_declined() {
 #[test]
 fn a_problem_that_may_be_rounded_runs_exactly_without_tf32() {
     let problem = ConvProblem {
-        converted: Some(ElemType::Float(FloatKind::TF32)),
+        reading: MatmulReading::RoundedTf32,
         ..ConvProblem::from(&Conv2dProblem {
             element: Conv2dElement::F32,
             ..dense()

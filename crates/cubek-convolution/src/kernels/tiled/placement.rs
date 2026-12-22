@@ -27,7 +27,7 @@ pub struct ConvPlacement {
 impl ConvPlacement {
     /// `partitioning` over `problem`, whose roles are `roles`, and the grid that spawns it with the
     /// resources `cube` asks of each cube. Each operand binds at the widest width this device reads
-    /// its element in that `vectorization` admits.
+    /// its element in that `vectorization` admits, the inputs as they are stored.
     ///
     /// # Errors
     ///
@@ -47,7 +47,7 @@ impl ConvPlacement {
             partitioning,
             widths,
             masks_out: staging.masks_out(),
-            converts_inputs: problem.converted.is_some() && staging != ConvStaging::Direct,
+            converts_inputs: false,
             bias: roles.bias_dimensions(),
             elements: problem.kernel_elements(),
         };

@@ -1,6 +1,5 @@
 use crate::kernels::tiled::{ConvDecline, ConvFlatten, ConvProblem};
 use core::num::NonZeroUsize;
-use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::Pipelining;
@@ -8,6 +7,7 @@ use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, Matmu
 use cubek_microkernel::matmul::plane::{
     PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
+use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{Microkernel, StageLayout};
 
@@ -135,8 +135,8 @@ impl CubeStagedConvSettings {
 
 impl CubeStagedConvSettings {
     /// The instruction of `rows` rows the tile picks for `problem`, with the grid of fragments a
-    /// plane holds, and the element it reads both inputs converted to: the problem's where the device
-    /// offers an instruction of these rows over it, none where it reads them exactly.
+    /// plane holds, and how it reads the inputs: rounded where the problem allows it and the device
+    /// offers an instruction of these rows over tf32, as bound otherwise.
     ///
     /// # Errors
     ///
@@ -146,21 +146,24 @@ impl CubeStagedConvSettings {
         &self,
         hw: &Hardware,
         problem: &ConvProblem,
-    ) -> Result<(PlaneFragmentMatmulMicrokernel, Option<ElemType>), Decline> {
+    ) -> Result<(PlaneFragmentMatmulMicrokernel, MatmulOperands<MatmulRead>), Decline> {
         let grid = self.microkernel.plane;
         if grid.holder != ComputeScope::Plane {
             return Err(ConvDecline::WgmmaUnserved.into());
         }
         let exact = problem.work_item();
-        let converted = problem
-            .converted
-            .map(|element| (Some(element), exact.read_as(element)));
-        let readings: Vec<_> = converted.into_iter().chain([(None, exact)]).collect();
+        let rounded = exact
+            .rounded()
+            .map(|tf32| (exact.read_as(tf32), MatmulOperands::inputs_at(tf32)));
+        let readings: Vec<_> = rounded
+            .into_iter()
+            .chain([(exact, MatmulOperands::AS_BOUND)])
+            .collect();
         let mut candidates = readings
             .iter()
-            .flat_map(|(converted, item)| {
+            .flat_map(|(item, reads)| {
                 PlaneFragmentMatmulMicrokernel::candidates(hw, item, &grid)
-                    .map(move |plane| (plane, *converted))
+                    .map(move |plane| (plane, *reads))
             })
             .peekable();
         if candidates.peek().is_none() {

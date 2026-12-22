@@ -4,13 +4,16 @@
 use super::*;
 use crate::components::ConvolutionOperation::{self, BackwardData, BackwardWeight, Forward};
 use crate::eval::benchmarks::settings;
-use crate::kernels::tiled::{ConvProblem, ConvRoutine, ConvTensors};
+use crate::kernels::tiled::{ConvRoutine, ConvTensors};
 use crate::launch::ConvolutionArgs;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::{Shape, Strides};
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
+use cubek_microkernel::matmul::MatmulOperands;
+use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
+use cubek_std::microkernel::Microkernel;
 use cubek_std::routine::Routine;
 use cubek_std::{Hardware, InputBinding};
 use cubek_test_utils::{HostData, HostDataType, TestOutcome, assert_equals_approx};
@@ -125,12 +128,19 @@ impl Shapes {
         let client = cubecl::test_device().client();
         let hw = Hardware::from_client(&client);
         let (tensors, written) = self.tensors(&client, inputs, layout);
-        let problem = ConvProblem {
-            converted,
-            ..tensors.problem()
+        let problem = tensors.problem();
+        let settings = settings::F2X2_P2X2_T16;
+        let (blueprint, grid) = match converted {
+            None => CubeStagedConvRoutine::prepare(&hw, &problem, &settings).ok()?,
+            Some(element) => {
+                let item = problem.work_item().read_as(element);
+                let grid = settings.microkernel.plane;
+                let plane = PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &grid)
+                    .find(|plane| plane.instruction().shape()[0].1 == settings.rows.get())?;
+                let reads = MatmulOperands::inputs_at(element);
+                CubeStagedConvRoutine::prepare_on(&hw, &problem, &settings, plane, reads).ok()?
+            }
         };
-        let (blueprint, grid) =
-            CubeStagedConvRoutine::prepare(&hw, &problem, &settings::F2X2_P2X2_T16).ok()?;
         assert_eq!(blueprint.placement.converts_inputs, converted.is_some());
         let launch = CubeStagedConvRoutine::bind_prepared(&problem, tensors, (blueprint, &grid))
             .expect("a prepared launch binds");

@@ -306,6 +306,15 @@ impl MatmulOperands<MatmulRead> {
         rhs: MatmulRead::AsBound,
         out: MatmulRead::AsBound,
     };
+
+    /// Both inputs read at `element`, the output as bound.
+    pub fn inputs_at(element: ElemType) -> Self {
+        Self {
+            lhs: MatmulRead::Dequantized(element),
+            rhs: MatmulRead::Dequantized(element),
+            out: MatmulRead::AsBound,
+        }
+    }
 }
 
 impl MatmulRead {

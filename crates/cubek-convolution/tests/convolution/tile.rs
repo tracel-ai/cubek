@@ -853,6 +853,91 @@ mod converted {
     }
 }
 
+/// Each pass drops the bits tf32 has no room for, on a device that lists it: keeping those of either
+/// input changes the sum, and a refusal there fails.
+mod rounded {
+    use super::*;
+    use cubecl::zspace::Shape;
+
+    const BATCHES: usize = 2;
+    const SIZE: usize = 8;
+    const CHANNELS: usize = 64;
+    /// A quarter of tf32's step at 1, and an eighth of its step at 2.
+    const DROPPED: f32 = 1.0 / 4096.0;
+
+    /// Whether `client`'s device lists an instruction over tf32 inputs that sums in `f32`.
+    fn offers_tf32(client: &Client) -> bool {
+        let features = &client.properties().features.matmul;
+        (features.cmma.iter())
+            .chain(&features.mma)
+            .any(|offered| [offered.a_type, offered.b_type, offered.cd_type] == [TF32, TF32, F32])
+    }
+
+    /// The `pass` of a 1x1 convolution, each cell a sum of `terms` products of 1 and 2.
+    fn check(pass: Pass, terms: usize) {
+        let client = cubecl::test_device().client();
+        if !offers_tf32(&client) {
+            println!("skipped: the device offers no tf32 matrix instruction");
+            return;
+        }
+        let map = Shape::from(vec![BATCHES, SIZE, SIZE, CHANNELS]);
+        let weight = Shape::from(vec![CHANNELS, 1, 1, CHANNELS]);
+        let filled = |shape: &Shape, value: f32| {
+            let values = vec![value; shape.num_elements()];
+            let handle = client.create_from_slice(bytemuck::cast_slice(&values));
+            let tensor = TensorHandle::new_contiguous(shape.clone(), handle, F32);
+            InputBinding::new(tensor.binding(), F32)
+        };
+        let [ones, twos] = [1.0, 2.0].map(|value| value + DROPPED);
+        let out = match pass {
+            BackwardWeight => weight.clone(),
+            _ => map.clone(),
+        };
+        let written = TensorHandle::empty(&client, out, F32);
+        let into = written.clone().binding();
+        let inputs = match pass {
+            Forward => ConvolutionInputs::Forward {
+                input: filled(&map, ones),
+                weight: filled(&weight, twos),
+                bias: None,
+                out: into,
+            },
+            BackwardWeight => ConvolutionInputs::BackwardWeight {
+                input: filled(&map, ones),
+                out_grad: filled(&map, twos),
+                weight_grad: into,
+            },
+            BackwardData => ConvolutionInputs::BackwardData {
+                out_grad: filled(&map, ones),
+                weights: filled(&weight, twos),
+                in_grad: into,
+            },
+        };
+        let dtypes = Conv::<2>::of(F32).contracted_in(TF32).matmul_elems();
+        launch_ref(&first_served(), &client, inputs, VALID, dtypes)
+            .expect("a device that lists tf32 rounds to it");
+        let actual = HostData::from_tensor_handle(&client, written, HostDataType::F32);
+        for cell in actual.iter_indices() {
+            assert_eq!(actual.get_f32(&cell), 2.0 * terms as f32, "at {cell:?}");
+        }
+    }
+
+    #[test]
+    fn forward_drops_the_bits_tf32_lacks() {
+        check(Forward, CHANNELS);
+    }
+
+    #[test]
+    fn weight_grad_drops_the_bits_tf32_lacks() {
+        check(BackwardWeight, BATCHES * SIZE * SIZE);
+    }
+
+    #[test]
+    fn data_grad_drops_the_bits_tf32_lacks() {
+        check(BackwardData, CHANNELS);
+    }
+}
+
 /// A channels-first input and weight are read one element at a time along their strided channels.
 #[test]
 fn a_channels_first_operand_is_read_narrow() {
