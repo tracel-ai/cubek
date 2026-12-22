@@ -66,8 +66,7 @@ impl<const N_SPATIAL: usize> TryFrom<ArgsRepr> for ConvolutionArgs<N_SPATIAL> {
 }
 
 /// The stride, padding before and after, and dilation of one spatial dimension.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(into = "WindowRepr", from = "WindowRepr")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpatialWindow {
     pub stride: usize,
     /// The padding before the input's first position.
@@ -76,55 +75,6 @@ pub struct SpatialWindow {
     /// The padding after the input's last position, negative where the window stops that many
     /// positions short of the input's end.
     pub padding_end: isize,
-}
-
-/// Prints the end padding only where it differs, since a tune key's text carries it into the logs.
-impl core::fmt::Debug for SpatialWindow {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let mut window = f.debug_struct("SpatialWindow");
-        window
-            .field("stride", &self.stride)
-            .field("padding", &self.padding)
-            .field("dilation", &self.dilation);
-        if let Some(end) = self.uneven_end() {
-            window.field("padding_end", &end);
-        }
-        window.finish()
-    }
-}
-
-/// The serialized form of [`SpatialWindow`], without an end padding that is the beginning's. A field
-/// it does not know is refused, since skipping one would load another window.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WindowRepr {
-    pub stride: usize,
-    pub padding: usize,
-    pub dilation: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub padding_end: Option<isize>,
-}
-
-impl From<SpatialWindow> for WindowRepr {
-    fn from(window: SpatialWindow) -> Self {
-        Self {
-            stride: window.stride,
-            padding: window.padding,
-            dilation: window.dilation,
-            padding_end: window.uneven_end(),
-        }
-    }
-}
-
-impl From<WindowRepr> for SpatialWindow {
-    fn from(repr: WindowRepr) -> Self {
-        Self {
-            stride: repr.stride,
-            padding: repr.padding,
-            dilation: repr.dilation,
-            padding_end: repr.padding_end.unwrap_or(repr.padding as isize),
-        }
-    }
 }
 
 /// The length of a spatial dim.
@@ -184,14 +134,6 @@ impl SpatialWindow {
             (tap, Scale::Static(-(self.dilation as isize))),
         ])
         .shifted(self.padding as isize)
-    }
-}
-
-impl SpatialWindow {
-    /// The end padding where it is not the beginning's: most windows pad both ends alike, and a
-    /// tune key states only what differs.
-    fn uneven_end(&self) -> Option<isize> {
-        (self.padding_end != self.padding as isize).then_some(self.padding_end)
     }
 }
 
@@ -274,19 +216,5 @@ mod tests {
             padding_end: -9,
         };
         assert_eq!(window.output(SpatialExtent(8), TapCount(1)), 0);
-    }
-
-    #[test]
-    fn a_stored_window_loads_with_the_end_padding_it_had() {
-        for padding_end in [-3, 0, 1, 2] {
-            let window = SpatialWindow {
-                stride: 2,
-                padding: 1,
-                dilation: 1,
-                padding_end,
-            };
-            let stored = WindowRepr::from(window);
-            assert_eq!(SpatialWindow::from(stored), window);
-        }
     }
 }
