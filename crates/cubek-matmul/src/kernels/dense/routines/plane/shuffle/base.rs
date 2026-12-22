@@ -114,6 +114,14 @@ impl PlaneShuffleMatmulRoutine {
         why: "a plane shuffle's capped launch walks one dimension of columns, not batches beside them",
     };
 
+    /// What a rhs packed along `N` declines where the output is not written in vectors as wide as
+    /// a stored word holds values: the plane sums the decoded words in place, which nothing
+    /// narrows before the write.
+    pub const PACKED_ROWS_WIDER_THAN_OUTPUT: Decline = Decline::Unserved {
+        why: "the plane shuffle writes the values one word of a rhs packed along `N` holds in one \
+              vector, wider than the device or the output's buffer takes",
+    };
+
     /// What a device that does not say how many compute units it has declines a capped launch
     /// with: uncapped, it would be [`PACKED`](PlaneShuffleMatmulRoutineSettings::PACKED) again,
     /// raced twice under two names.
@@ -487,6 +495,9 @@ impl PlaneShuffleMatmulRoutine {
             shared_memory: 0,
         };
         let blueprint = MatmulBlueprint::packed(hw, problem, packing, microkernel, partitioning);
+        if packing.operand.lined() == N && blueprint.widths.out != packing.operand.read(N) {
+            return Err(Self::PACKED_ROWS_WIDER_THAN_OUTPUT);
+        }
         let grid = Grid::new(hw, blueprint.partitioning.as_tile(), cube)?;
         let blocks = view.blocks();
         blueprint.partitioning.check_storage_tiles(
@@ -1091,6 +1102,28 @@ mod tests {
         }
     }
 
+    /// A q4 word of eight values along `N` is declined where a vector holds four, and a q8 word of
+    /// four is not.
+    #[test]
+    fn a_word_along_n_wider_than_the_output_is_declined() {
+        let mut hw = devices::strix_halo();
+        let prepare = |hw: &Hardware, value| {
+            PlaneShuffleMatmulRoutine::prepare(
+                hw,
+                &packed(1, 4096, 4096, N, value),
+                &PlaneShuffleMatmulRoutineSettings::PACKED,
+            )
+            .map(|(blueprint, _)| blueprint.widths.out)
+        };
+        assert_eq!(prepare(&hw, QuantValue::Q4S), Ok(8));
+        devices::topology(&mut hw).max_vector_size = 4;
+        assert_eq!(
+            prepare(&hw, QuantValue::Q4S),
+            Err(PlaneShuffleMatmulRoutine::PACKED_ROWS_WIDER_THAN_OUTPUT)
+        );
+        assert_eq!(prepare(&hw, QuantValue::Q8S), Ok(4));
+    }
+
     /// Every setting prepares wherever the device commits to a plane width, one tile only where
     /// the rhs is stored in tiles, and declines with its reason wherever it does not.
     #[test]
@@ -1148,7 +1181,7 @@ mod tests {
         let problems = [
             packed_projection(1),
             packed(1, 151_936, 1024, K, QuantValue::Q4S),
-            packed(1, 4096, 4096, N, QuantValue::Q4S),
+            packed(1, 4096, 4096, N, QuantValue::Q8S),
             packed(3, 1024, 2048, K, QuantValue::Q8S),
             packed(3, 96, 1024, K, QuantValue::Q4S),
         ];
