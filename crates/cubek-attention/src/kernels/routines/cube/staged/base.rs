@@ -792,12 +792,10 @@ mod tests {
         }
     }
 
-    /// Over a packed cache the kernel opens the output's sum on values its stages decode, which
-    /// fragments kept as the value's `A` name no element to contract against: where the lead
-    /// keeps its score in fragments over a float cache, it reads it through its windows over a
-    /// packed one, as the kernel can expand.
+    /// A packed cache's stages hold decoded values, so the lead keeps its score in fragments over
+    /// it as it does over a float one.
     #[test]
-    fn a_packed_cache_is_read_with_its_score_through_the_windows() {
+    fn a_packed_cache_keeps_its_score_in_fragments() {
         use crate::kernels::{AttentionCacheLayout, KeyFixup, KvBitWidths, PackedLayout};
         let hw = offering_manual_mma(offering(devices::h100(), 16));
         let holder = |problem: &AttentionRoutineProblem| {
@@ -818,7 +816,7 @@ mod tests {
             ..float.clone()
         };
         assert_eq!(holder(&float), ScoreHolder::Fragments);
-        assert_eq!(holder(&packed), ScoreHolder::Window);
+        assert_eq!(holder(&packed), ScoreHolder::Fragments);
     }
 
     /// A score kept in fragments leaves each unit its own rows' state, which no other plane's
