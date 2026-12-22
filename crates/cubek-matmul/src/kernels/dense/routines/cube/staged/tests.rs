@@ -915,6 +915,7 @@ mod base {
                 cube: tall.microkernel,
             },
             cubes_per_worker: NonZeroUsize::new(4).unwrap(),
+            filling_planes: 0,
         };
         assert!(HypercubeLastArrivalMatmulRoutine::packed_settings(&rdna4).contains(&hypercube));
         let hypercube_problem = problem
@@ -984,6 +985,7 @@ mod base {
                 cube: tall.microkernel,
             },
             cubes_per_worker: NonZeroUsize::new(4).unwrap(),
+            filling_planes: 0,
         };
         let hypercube_at = |rows| {
             let problem =

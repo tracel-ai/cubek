@@ -228,3 +228,51 @@ fn hypercube_shuffle_last_arrival_matches_the_host_on_nvfp4_tiles() {
         }
     }
 }
+
+/// Block-scaled [`HypercubeLastArrivalMatmulRoutine`] with warp-specialized TMA filler planes
+/// (`filling_planes = 2`) matches the host reference across multi-tile Stream-K splits
+/// (`holders == 1`, `holders == 2`, and `holders >= 3`), non-power-of-two `M`/`N`, and both row
+/// and tile-ordered NVFP4 activations.
+#[test]
+fn block_scaled_last_arrival_with_filling_planes_matches_the_host() {
+    if skip_unless_matrix_instruction() {
+        return;
+    }
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let filled: Vec<_> = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw)
+        .into_iter()
+        .filter(|setting| setting.filling_planes > 0)
+        .take(4)
+        .collect();
+    if filled.is_empty() {
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "device lists no block-scaled hypercube last-arrival setting with filling planes"
+                .to_string(),
+        ))
+        .enforce();
+        return;
+    }
+    let rhs = Stored::PackedInTiles {
+        format: PackedFormat::Nvfp4,
+        seed: 17,
+        roles: ColumnRoles::Single,
+    };
+    let lhs_rows = Stored::Packed {
+        format: PackedFormat::Nvfp4,
+        seed: 7,
+    };
+    let lhs_tiles = Stored::PackedInExplicitTiles {
+        format: PackedFormat::Nvfp4,
+        seed: 13,
+        words: cubek_std::layout::tile_order::TileWords::RowByRow,
+        tile: (128, 16),
+    };
+    let products = [
+        PackedProduct::of(lhs_rows, rhs).m(48).n(192).k(1024),
+        PackedProduct::of(lhs_tiles, rhs).m(64).n(256).k(2048),
+        PackedProduct::of(lhs_tiles, rhs).m(32).n(128).k(2048),
+    ];
+    let routine = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+    routine.check(routine.at(filled, &products));
+}

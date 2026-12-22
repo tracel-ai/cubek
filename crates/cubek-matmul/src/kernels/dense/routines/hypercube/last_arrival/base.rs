@@ -62,6 +62,9 @@ pub struct HypercubeLastArrivalMatmulRoutineSettings {
     pub microkernel: HypercubeStagedMatmulMicrokernelSettings,
     /// Cubes the grid holds for every worker of the device.
     pub cubes_per_worker: NonZeroUsize,
+    /// Planes set aside to fill stages via TMA beside the contracting planes (`0` when every plane
+    /// fills and contracts).
+    pub filling_planes: usize,
 }
 
 impl HypercubeLastArrivalMatmulRoutineSettings {
@@ -72,6 +75,7 @@ impl HypercubeLastArrivalMatmulRoutineSettings {
     pub const DEFAULT: Self = Self {
         microkernel: HypercubeStagedMatmulMicrokernelSettings::CUBE_BOX,
         cubes_per_worker: NonZeroUsize::new(4).unwrap(),
+        filling_planes: 0,
     };
 }
 
@@ -81,7 +85,11 @@ impl core::fmt::Display for HypercubeLastArrivalMatmulRoutineSettings {
             f,
             "hypercube-last-arrival-matmul {} cubes_per_worker={}",
             self.microkernel, self.cubes_per_worker
-        )
+        )?;
+        if self.filling_planes > 0 {
+            write!(f, " filling_planes={}", self.filling_planes)?;
+        }
+        Ok(())
     }
 }
 
@@ -196,6 +204,7 @@ impl HypercubeLastArrivalMatmulRoutine {
                     HypercubeLastArrivalMatmulRoutineSettings {
                         microkernel: HypercubeStagedMatmulMicrokernelSettings { cube },
                         cubes_per_worker: NonZeroUsize::new(cubes).expect("a count of cubes"),
+                        filling_planes: 0,
                     }
                 })
             })
@@ -231,6 +240,7 @@ impl HypercubeLastArrivalMatmulRoutine {
                 [2usize, 4].map(|cubes| HypercubeLastArrivalMatmulRoutineSettings {
                     microkernel: HypercubeStagedMatmulMicrokernelSettings { cube },
                     cubes_per_worker: NonZeroUsize::new(cubes).expect("a count of cubes"),
+                    filling_planes: 0,
                 })
             })
             .collect()
@@ -259,22 +269,26 @@ impl HypercubeLastArrivalMatmulRoutine {
             hw,
             &Self::BLOCK_SCALED_LOW_M_SHAPES,
             &Self::BLOCK_SCALED_CUBES_PER_WORKER,
+            &Self::BLOCK_SCALED_FILLING_PLANES,
         );
         for setting in block_scaled_hypercube_settings(
             hw,
             &Self::BLOCK_SCALED_COMPACT_TALL_SHAPES,
             &Self::BLOCK_SCALED_COMPACT_TALL_CUBES_PER_WORKER,
+            &Self::BLOCK_SCALED_FILLING_PLANES,
         )
         .into_iter()
         .chain(block_scaled_hypercube_settings(
             hw,
             &Self::BLOCK_SCALED_TALL_SHAPES,
             &Self::BLOCK_SCALED_TALL_CUBES_PER_WORKER,
+            &Self::BLOCK_SCALED_FILLING_PLANES,
         ))
         .chain(block_scaled_hypercube_settings(
             hw,
             &Self::BLOCK_SCALED_WIDE_SHAPES,
             &Self::BLOCK_SCALED_WIDE_CUBES_PER_WORKER,
+            &Self::BLOCK_SCALED_FILLING_PLANES,
         )) {
             if !listed.contains(&setting) {
                 listed.push(setting);
@@ -499,6 +513,11 @@ impl HypercubeLastArrivalMatmulRoutine {
     /// Cubes a worker the wide and deep-ring block-scaled split-K settings race.
     const BLOCK_SCALED_WIDE_CUBES_PER_WORKER: [usize; 1] = [1];
 
+    /// Filling-plane counts raced by block-scaled split-K settings on TMA hardware: `0` (every
+    /// plane fills and contracts) and `2` (two dedicated TMA/scale filler planes beside the
+    /// contracting planes).
+    const BLOCK_SCALED_FILLING_PLANES: [usize; 2] = [0, 2];
+
     /// The cubes its grid holds on `hw` at `settings`, or [`UNSIZED`](Self::UNSIZED) on a device
     /// that does not say how many workers it has.
     fn cubes(
@@ -559,7 +578,7 @@ impl HypercubeLastArrivalMatmulRoutine {
             .filter(|candidate| {
                 !landed || item.blocks.is_some() || candidate.cube().decoded().is_none()
             })
-            .find_map(|candidate| candidate.with_fill(fill.engine).summed(hw, item))
+            .find_map(|candidate| candidate.with_fill(fill).summed(hw, item))
             .ok_or(Decline::Unserved {
                 why: HypercubeStagedMatmulMicrokernel::DECLINE,
             })
@@ -578,9 +597,17 @@ impl HypercubeLastArrivalMatmulRoutine {
         ),
         Decline,
     > {
-        CubeStagedMatmulRoutine::prepare_landed_first(hw, &settings.microkernel.cube, |fill| {
+        if settings.filling_planes > 0 {
+            let fill = CubeStagedFill {
+                engine: CopyEngine::Tma,
+                filling_planes: settings.filling_planes,
+            };
             Self::prepare_filled_core(hw, problem, settings, fill)
-        })
+        } else {
+            CubeStagedMatmulRoutine::prepare_landed_first(hw, &settings.microkernel.cube, |fill| {
+                Self::prepare_filled_core(hw, problem, settings, fill)
+            })
+        }
     }
 
     fn prepare_filled_core(
@@ -752,6 +779,7 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         let prefetched = [2, 4].map(|cubes| Self::Settings {
             microkernel: lead.microkernel.pipelined(Pipelining::DOUBLE),
             cubes_per_worker: NonZeroUsize::new(cubes).unwrap(),
+            filling_planes: 0,
         });
         [lead]
             .into_iter()
@@ -1615,5 +1643,40 @@ mod tests {
     fn block_scaled_settings_empty_without_block_scaled_instruction() {
         let hw = devices::rtx_pro_6000();
         assert!(HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw).is_empty());
+    }
+
+    #[test]
+    fn block_scaled_settings_include_two_tma_filling_planes_and_decline_without_tma() {
+        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw);
+        let filled: Vec<_> = settings
+            .iter()
+            .copied()
+            .filter(|setting| setting.filling_planes == 2)
+            .collect();
+        assert!(
+            !filled.is_empty(),
+            "expected block-scaled last-arrival settings with two TMA filling planes"
+        );
+        let problem = nvfp4_tiled_rhs_problem(&hw, 64, 5120, 32768);
+        let mut no_tma = hw.clone();
+        devices::features(&mut no_tma).tma = Default::default();
+        for setting in &filled {
+            let (blueprint, _) = HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, setting)
+                .unwrap_or_else(|decline| panic!("{setting}: {decline:?}"));
+            assert_eq!(blueprint.partitioning.as_tile().fillers(), 2, "{setting}");
+            assert_eq!(
+                blueprint.microkernel.cube().fill().filling_planes,
+                2,
+                "{setting}"
+            );
+            assert!(
+                matches!(
+                    HypercubeLastArrivalMatmulRoutine::prepare(&no_tma, &problem, setting),
+                    Err(decline) if !decline.is_broken()
+                ),
+                "{setting} must decline without bulk tensor copy"
+            );
+        }
     }
 }

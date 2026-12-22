@@ -234,6 +234,7 @@ fn a_hypercube_box_near_the_shared_memory_limit_answers_or_is_declined() {
             .pipelined(Pipelining::DOUBLE),
         },
         cubes_per_worker: NonZeroUsize::MIN,
+        filling_planes: 0,
     };
     let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
     hypercube.check(hypercube.at([settings], &[product]));

@@ -8,7 +8,7 @@ use crate::matmul::{
     MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite,
     MatmulStatement, MatmulWorkItem,
 };
-use cubecl::tile::launch::{CopyEngine, Decline, Vectorization};
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Scratch, StageStorage};
 use cubek_std::Hardware;
@@ -86,14 +86,11 @@ impl HypercubeStagedMatmulMicrokernel {
         &self.cube
     }
 
-    /// This microkernel with its cubes' stages filled by `engine`, every plane contracting: each
-    /// cube walks its run into one sum its planes hold, so none is set aside to fill.
-    pub fn with_fill(self, engine: CopyEngine) -> Self {
+    /// This microkernel with its cubes' stages filled as `fill` says: the engine that moves
+    /// operands copied as stored and the planes set aside to fill beside the contracting ones.
+    pub fn with_fill(self, fill: CubeStagedFill) -> Self {
         Self {
-            cube: self.cube.with_fill(CubeStagedFill {
-                engine,
-                filling_planes: 0,
-            }),
+            cube: self.cube.with_fill(fill),
         }
     }
 

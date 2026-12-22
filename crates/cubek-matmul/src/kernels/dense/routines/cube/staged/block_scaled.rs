@@ -161,7 +161,9 @@ pub(crate) fn block_scaled_hypercube_settings(
     hw: &Hardware,
     shapes: &[StagedShape],
     cubes_per_worker: &[usize],
+    filling_planes: &[usize],
 ) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
+    use cubek_microkernel::matmul::MatmulStoredTile;
     use cubek_std::routine::Routine;
     list_block_scaled_settings(
         hw,
@@ -170,20 +172,44 @@ pub(crate) fn block_scaled_hypercube_settings(
             cubes_per_worker
                 .iter()
                 .filter_map(move |&count| NonZeroUsize::new(count))
-                .map(
-                    move |cubes_per_worker| HypercubeLastArrivalMatmulRoutineSettings {
-                        microkernel:
-                            cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings {
-                                cube,
-                            },
-                        cubes_per_worker,
-                    },
-                )
+                .flat_map(move |cubes_per_worker| {
+                    filling_planes.iter().map(
+                        move |&filling_planes| HypercubeLastArrivalMatmulRoutineSettings {
+                            microkernel:
+                                cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings {
+                                    cube,
+                                },
+                            cubes_per_worker,
+                            filling_planes,
+                        },
+                    )
+                })
         },
         |_, setting, problem| {
-            let probed = problem
+            let mut probed = problem
                 .clone()
                 .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+            if setting.filling_planes > 0
+                && let Some(rhs_packing) = probed.inputs.rhs.packing()
+                && let Some(region) =
+                    CubeStagedMatmulRoutine::block_scaled_step(hw, &probed.packings())
+                && let Some(order) = crate::tiled::storage::tile_order_on(
+                    hw,
+                    &rhs_packing.scheme,
+                    (region.along(K), region.along(N)),
+                    (probed.k, probed.n),
+                )
+            {
+                let words = hw.load_values(ElemType::UInt(cubecl::ir::UIntKind::U32));
+                if let Some(tiled_rhs) = rhs_packing.operand.in_tile_order(order, N, words) {
+                    let (tile_k, tile_n) = order.tile();
+                    probed.inputs.rhs.operand = tiled_rhs;
+                    probed.stored_tiles.rhs = Some(MatmulStoredTile {
+                        rows: tile_n,
+                        columns: tile_k,
+                    });
+                }
+            }
             HypercubeLastArrivalMatmulRoutine::prepare(hw, &probed, setting)
                 .ok()
                 .map(|(blueprint, grid)| (*blueprint.microkernel.cube().plane(), grid))

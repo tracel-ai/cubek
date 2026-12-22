@@ -118,7 +118,8 @@ impl CubeStagedMatmulResolved {
 
     /// The sum of `a · b` over `run`, a run of `K` of the box `over` covers, opened over `over`
     /// and returned rather than drained: every plane fills the stages a step of `K` at a time and
-    /// contracts its tile out of each with the plane microkernel. The inputs' outermost scales,
+    /// contracts its tile out of each with the plane microkernel, or, when `filling_planes > 0`,
+    /// the planes set aside fill the stages while the rest contract. The inputs' outermost scales,
     /// which the instruction cannot take, ride the sum it returns ([`Tile::factor`]).
     ///
     /// # Assumptions
@@ -129,8 +130,8 @@ impl CubeStagedMatmulResolved {
     ///
     /// # Guarantees
     ///
-    /// - The ring's stages are freed when it returns, and the sum is ready to drain, its
-    ///   fragments bouncing through the walk's scratch where it holds one.
+    /// - The ring's stages and barriers are freed when it returns, and the sum is ready to drain,
+    ///   its fragments bouncing through the walk's scratch where it holds one.
     pub fn matmul_sum<EA: Numeric>(
         &self,
         run: Walk,
@@ -139,7 +140,12 @@ impl CubeStagedMatmulResolved {
         over: &Tile,
         #[comptime] storage: StageStorage,
     ) -> Tile {
-        CubeStagedMatmulResolved::scaled_sum::<EA>(run, a, b, over, self.decisions(), storage)
+        let walk = self.decisions();
+        if comptime!(walk.filling_planes == 0) {
+            CubeStagedMatmulResolved::scaled_sum::<EA>(run, a, b, over, walk, storage)
+        } else {
+            CubeStagedMatmulResolved::planes_set_aside_freed::<EA>(run, a, b, over, walk, storage)
+        }
     }
 }
 
@@ -310,6 +316,44 @@ impl CubeStagedMatmulResolved {
             sum: sum.mul(&a_scale).mul(&b_scale),
             role: stages.role(),
         }
+    }
+
+    /// [`planes_set_aside`](Self::planes_set_aside) for callers that loop over boxes (such as a
+    /// hypercube run): frees the ring's shared memory and invalidates its rendezvous barriers
+    /// before returning the scaled sum.
+    fn planes_set_aside_freed<EA: Numeric>(
+        run: Walk,
+        a: &Tile,
+        b: &Tile,
+        over: &Tile,
+        #[comptime] walk: CubeStagedMatmulResolved,
+        #[comptime] storage: StageStorage,
+    ) -> Tile {
+        let (a, a_scale) = a.factor();
+        let (b, b_scale) = b.factor();
+        let (a, b) = (Self::as_staged(&a, walk), Self::as_staged(&b, walk));
+        let sum = Self::open_sum::<EA>(over, &a, &b, walk);
+
+        let mut stages = Stages::smem_factors(
+            &run,
+            &a,
+            &b,
+            walk.staged,
+            walk.contracted(),
+            storage,
+            walk.pipelining,
+            comptime!(Some(walk.room)),
+            walk.reads.decoded_stage(),
+        );
+
+        match stages.role() {
+            Role::Fill => Self::fill_laps(&run, &mut stages),
+            Role::Compute => Self::contract_laps(&run, &mut stages, &sum, walk),
+        }
+
+        Self::free_ring_for_box(&stages);
+
+        sum.mul(&a_scale).mul(&b_scale)
     }
 
     /// A filling plane's walk of the ring: each slot filled a lap ahead of its read. Both sets
