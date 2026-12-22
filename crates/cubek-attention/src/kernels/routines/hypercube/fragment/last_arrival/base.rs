@@ -170,10 +170,13 @@ impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
         )
         .with_slot_width(slot_width_scalars);
         problem.admit_word_bindings(&blueprint)?;
-        problem.admit_workspace(ArrivingSlotsAttentionWorkspaceView::bytes(
-            problem,
-            Self::kept_shape(problem, &blueprint),
-        ))?;
+        problem.admit_workspace_on(
+            hw,
+            ArrivingSlotsAttentionWorkspaceView::bytes(
+                problem,
+                Self::kept_shape(problem, &blueprint),
+            ),
+        )?;
         Ok((blueprint, grid))
     }
 }

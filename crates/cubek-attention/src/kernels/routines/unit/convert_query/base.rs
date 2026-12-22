@@ -140,7 +140,9 @@ impl Routine for UnitConvertQueryAttentionRoutine {
         if u32::try_from(problem.element_count).is_err() {
             return Err(CONVERTED_QUERY_UNCOUNTED);
         }
-        problem.workspace_bytes().held_by(problem.workspace)?;
+        let required = problem.workspace_bytes();
+        required.held_by(problem.workspace)?;
+        required.fits_allocation_limit(hw.properties.memory.max_page_size)?;
         let (cube, resources) = super::super::cube::capped_unit_cube(hw, settings.units);
         let levels = Levels::leaf(&[(ELEMENT, 1)])
             .launch_units(&[ELEMENT], cube)

@@ -187,7 +187,7 @@ pub struct ConvProblem {
 
 impl ConvProblem {
     /// The problem of `roles`' operation over operands whose shapes, as `roles` view them
-    /// ([`ConvRoles::views`]), are `views`, summing in `dtypes`' registers.
+    /// (`ConvRoles::views`), are `views`, summing in `dtypes`' registers.
     ///
     /// # Assumptions
     ///
