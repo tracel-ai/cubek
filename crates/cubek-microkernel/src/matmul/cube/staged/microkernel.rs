@@ -261,14 +261,14 @@ impl CubeStagedMatmulResolved {
         let (a, a_scale) = a.factor();
         let (b, b_scale) = b.factor();
         let (lhs, rhs) = comptime!((walk.headroom_log2.lhs, walk.headroom_log2.rhs));
-        let a = Self::as_staged(&times_power_of_two(&a, comptime!(-lhs)), walk);
-        let b = Self::as_staged(&times_power_of_two(&b, comptime!(-rhs)), walk);
+        let a = Self::as_staged(&times_power_of_two(&a, -lhs), walk);
+        let b = Self::as_staged(&times_power_of_two(&b, -rhs), walk);
         let sum = Self::open_sum::<EA>(over, &a, &b, walk);
 
         Self::sum_walk(run, &sum, &a, &b, walk, storage);
 
         let sum = Self::drain_sum(sum, walk).mul(&a_scale).mul(&b_scale);
-        times_power_of_two(&sum, comptime!(lhs + rhs))
+        times_power_of_two(&sum, lhs + rhs)
     }
 
     /// The sum of `a · b` over `run`, opened over `over`, planes set aside to fill the stages:
@@ -294,8 +294,8 @@ impl CubeStagedMatmulResolved {
         let (a, a_scale) = a.factor();
         let (b, b_scale) = b.factor();
         let (lhs, rhs) = comptime!((walk.headroom_log2.lhs, walk.headroom_log2.rhs));
-        let a = Self::as_staged(&times_power_of_two(&a, comptime!(-lhs)), walk);
-        let b = Self::as_staged(&times_power_of_two(&b, comptime!(-rhs)), walk);
+        let a = Self::as_staged(&times_power_of_two(&a, -lhs), walk);
+        let b = Self::as_staged(&times_power_of_two(&b, -rhs), walk);
         let sum = Self::open_sum::<EA>(over, &a, &b, walk);
 
         let mut stages = Stages::smem_factors(
@@ -321,7 +321,7 @@ impl CubeStagedMatmulResolved {
         }
 
         PlanesSumDrainer {
-            sum: times_power_of_two(&sum.mul(&a_scale).mul(&b_scale), comptime!(lhs + rhs)),
+            sum: times_power_of_two(&sum.mul(&a_scale).mul(&b_scale), lhs + rhs),
             role: stages.role(),
         }
     }
@@ -665,20 +665,20 @@ fn times_power_of_two(tile: &Tile, #[comptime] log2: i32) -> Tile {
     if log2 == 0 {
         tile.clone()
     } else {
-        tile.mul(&power_of_two(log2))
+        tile.mul(&power_of_two::<f32>(log2))
     }
 }
 
 /// A tile that is `2^log2` everywhere, along no dimension.
 #[cube]
-fn power_of_two(#[comptime] log2: i32) -> Tile {
-    Procedural::new::<f32, Constant<f32>>(
+fn power_of_two<T: Float>(#[comptime] log2: i32) -> Tile {
+    Procedural::new::<T, Constant<T>>(
         comptime!(Space::new(&[])),
-        Constant::<f32> {
-            value: f32::new(comptime!(2f64.powi(log2))),
+        Constant::<T> {
+            value: T::new(comptime!(2f64.powi(log2))),
         },
     )
-    .tile::<f32>()
+    .tile::<T>()
 }
 
 /// What a cube's planes contract of each stage of the walk ([`StepContractor`]): the stage
