@@ -2889,7 +2889,11 @@ mod base {
         use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
         use cubek_microkernel::matmul::cube::CubeStagedDepth;
 
-        let hw = offering(devices::rtx_pro_6000());
+        let mut hw = offering(devices::rtx_pro_6000());
+        // Decoded MXFP4 padded stages budget row padding for full packed `u32` vector loads, so a
+        // 4-block single-buffered stage takes 112 KiB; give the device 128 KiB so one 4-block
+        // stage (and two 2-block stages) fit while two 4-block stages outgrow it.
+        devices::topology(&mut hw).max_shared_memory_size = 128 * 1024;
         let scheme = QuantScheme::default()
             .with_value(QuantValue::E2M1)
             .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)])
