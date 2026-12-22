@@ -4,18 +4,21 @@
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::space::ComputeScope;
-use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
+use cubecl::tile::{Partitioning, Space, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::matmul::cube::{
     CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings, CubeShuffleMatmulResolved,
     CubeStagedMatmulMicrokernel, CubeStagedMatmulMicrokernelSettings, CubeStagedMatmulResolved,
-    CubeStagedNeighbours,
+    CubeStagedNeighbours, CubeStagedRegistersMatmulMicrokernel,
+    CubeStagedRegistersMatmulMicrokernelSettings, CubeStagedRegistersMatmulResolution,
+    CubeStagedRegistersMatmulResolved,
 };
 use cubek_microkernel::matmul::{
-    MatmulLayout, MatmulMicrokernel, MatmulOperands, MatmulRead, MatmulRows,
+    MatmulLayout, MatmulLines, MatmulMicrokernel, MatmulOperands, MatmulRead, MatmulRows,
+    MatmulStage,
 };
 use cubek_std::Hardware;
-use cubek_std::matmul_dimensions::{M, N};
+use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::Microkernel;
 
 use super::{MatmulElements, MatmulLaunch, OneCube, WholeRows};
@@ -301,6 +304,158 @@ fn cube_staged_kernel<EA: Numeric, EL: Numeric>(
     #[comptime] walk: CubeStagedMatmulResolved,
     #[comptime] storage: StageStorage,
     #[define(EA, EL)] _elements: [ElemType; 2],
+) {
+    let a = lhs.tile(&partitioning);
+    let b = rhs.tile(&partitioning);
+    let c = out.tile_mut(&partitioning);
+    for cube in &partitioning {
+        let b = b.at(&cube);
+        walk.runtime().matmul::<EA, Tile>(
+            cube.walk_within(&b),
+            &a.at(&cube),
+            &b,
+            &c,
+            &cube,
+            storage.clone(),
+        );
+    }
+}
+
+/// One cube staged registers microkernel ready to launch on one cube's box, `steps` stages of `K`
+/// deep: its units fill the stages, contract them and drain the cells they sum; its operands
+/// `widths` values a line.
+#[derive(Debug, Clone)]
+pub struct CubeStagedRegistersLaunch {
+    pub elements: MatmulElements,
+    /// Whether it decodes its inputs out of words rather than stage their elements.
+    in_words: bool,
+    widths: MatmulOperands<usize>,
+    resolution: CubeStagedRegistersMatmulResolution,
+    plane_width: u32,
+    one_cube: OneCube,
+}
+
+impl CubeStagedRegistersLaunch {
+    /// The cube staged registers microkernel `hw` lists at `settings` for a row rhs: its first,
+    /// which decodes its inputs out of words, where `lines` are as wide as a routine binds them,
+    /// and the one staging their elements where they hold one value.
+    ///
+    /// # Errors
+    ///
+    /// Why the device cannot hold its units, or its stages in its shared memory.
+    pub fn new(
+        hw: &Hardware,
+        elements: MatmulElements,
+        settings: &CubeStagedRegistersMatmulMicrokernelSettings,
+        lines: Lines,
+        steps: usize,
+    ) -> Result<Self, Decline> {
+        let item = elements.work_item();
+        CubeStagedRegistersMatmulMicrokernel::admits(&item)?;
+        let in_words = lines == Lines::Widest;
+        let stated = match in_words {
+            true => MatmulLines::Words,
+            false => MatmulLines::AsStored,
+        };
+        let microkernel = CubeStagedRegistersMatmulMicrokernel::candidates(hw, &item, settings)
+            .find(|candidate| {
+                let lines = candidate.statement().lines;
+                lines.lhs == stated && lines.rhs == stated
+            })
+            .expect("a float product lists a candidate for either lines of its inputs");
+        let one_cube = OneCube::deep(
+            microkernel.statement().tiling.cubes(&[M, N]).build(),
+            ComputeScope::Cube,
+            settings.stage_depth.get() * steps,
+        );
+        let [m, n, _] = one_cube.shape;
+        let stage = Space::new(&[(M, m), (N, n), (K, settings.stage_depth.get())]);
+        let resolution = microkernel.resolve(hw, &item, &MatmulStage::new(stage, item.dimensions));
+        let units = one_cube
+            .partitioning
+            .cube_dim(microkernel.plane_width() as u32);
+        if resolution.ring.bytes() > hw.shared_memory_budget()
+            || units.num_elems() > hw.properties.hardware.max_units_per_cube
+        {
+            return Err(Decline::Unserved {
+                why: "the cube holds more units or more shared memory than the device has",
+            });
+        }
+        let mut vectorization = Vectorization::new();
+        microkernel.vectorize(&one_cube.cube_space(), &mut vectorization);
+        Ok(Self {
+            elements,
+            in_words,
+            widths: elements.widths(hw, lines, &vectorization),
+            resolution,
+            plane_width: microkernel.plane_width() as u32,
+            one_cube,
+        })
+    }
+}
+
+impl MatmulLaunch for CubeStagedRegistersLaunch {
+    fn elements(&self) -> MatmulElements {
+        self.elements
+    }
+
+    fn shape(&self) -> [usize; 3] {
+        self.one_cube.shape
+    }
+
+    fn launch(
+        &self,
+        client: &Client,
+        lhs: TensorArg,
+        rhs: TensorArg,
+        out: TensorArg,
+    ) -> Result<(), Decline> {
+        let launcher = self.one_cube.launcher(client, self.plane_width)?;
+        let operands = [lhs, rhs, out];
+        let [lhs, rhs, out] = match self.in_words {
+            true => self
+                .elements
+                .bound_in_words(&launcher, operands, self.widths),
+            false => self
+                .elements
+                .bound(&launcher, operands, self.rhs_layout(), self.widths),
+        };
+        // SAFETY: every operand is bound through the launcher at the problem's own extents, and
+        // the kernel indexes no buffer but through its tiles; its shared memory is its stages.
+        unsafe {
+            cube_staged_registers_kernel::launch_unchecked(
+                client,
+                launcher.cube_count(),
+                launcher.cube_dim(),
+                lhs,
+                rhs,
+                out,
+                launcher.partitioning_arg(),
+                self.resolution.walk,
+                self.resolution.storage.clone(),
+                self.elements.sum,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The one cube walking its box's `K` a stage at a time, its units contracting in their registers.
+///
+/// # Operand Leaves
+///
+/// - `lhs`: float tile tensor bound through `partitioning`, its elements or the words they lie in.
+/// - `rhs`: as `lhs`.
+/// - `out`: tile tensor bound through `partitioning`, written once; must not alias `lhs` or `rhs`.
+#[cube(launch_unchecked)]
+fn cube_staged_registers_kernel<EA: Numeric>(
+    lhs: &TileTensor<'_>,
+    rhs: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
+    partitioning: Partitioning,
+    #[comptime] walk: CubeStagedRegistersMatmulResolved,
+    #[comptime] storage: StageStorage,
+    #[define(EA)] _sum: ElemType,
 ) {
     let a = lhs.tile(&partitioning);
     let b = rhs.tile(&partitioning);

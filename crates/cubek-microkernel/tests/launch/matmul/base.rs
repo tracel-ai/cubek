@@ -8,7 +8,7 @@ use cubecl::prelude::*;
 use cubecl::tile::kind::Boundary;
 use cubecl::tile::launch::{BoundaryPolicy, Decline, Grid, Vectorization};
 use cubecl::tile::space::ComputeScope;
-use cubecl::tile::{Launcher, Level, Partitioning, Space, TileSpec, TileTensorLaunch};
+use cubecl::tile::{Dimension, Launcher, Level, Partitioning, Space, TileSpec, TileTensorLaunch};
 use cubek_microkernel::matmul::cube::MatmulCubeSpace;
 use cubek_microkernel::matmul::{
     MatmulDestination, MatmulDimensions, MatmulDimensionsKind, MatmulLayout, MatmulOperand,
@@ -193,21 +193,67 @@ impl MatmulElements {
             MatmulLayout::Col => &[N, K],
             _ => &[K, N],
         };
-        let units = launcher.cube_dim().num_elems() as usize;
-        let bound = |arg, element, width, dimensions: &[_]| {
+        [
+            bound(launcher, lhs, self.input, widths.lhs, &[M, K]),
+            bound(launcher, rhs, self.input, widths.rhs, rhs_dimensions),
+            bound(launcher, out, self.out, widths.out, &[M, N]),
+        ]
+    }
+
+    /// [`bound`](Self::bound) over a row rhs, both inputs as the `u32` words their values lie in,
+    /// which the kernel decodes.
+    ///
+    /// # Panics
+    ///
+    /// On inputs that are no float, or on lines of theirs holding part of a word.
+    pub(crate) fn bound_in_words(
+        &self,
+        launcher: &Launcher,
+        [lhs, rhs, out]: [TensorArg; 3],
+        widths: MatmulOperands<usize>,
+    ) -> [TileTensorLaunch; 3] {
+        let ElemType::Float(kind) = self.input else {
+            panic!(
+                "only a float input is read out of words, not {:?}",
+                self.input
+            );
+        };
+        let values_per_word = size_of::<u32>() / self.input.size();
+        let in_words = |arg, width: usize, dimensions: &[_]| {
+            assert!(
+                width.is_multiple_of(values_per_word),
+                "a line of {width} values holds part of a word"
+            );
             TileTensorLaunch::new(
                 arg,
-                element,
-                width,
-                TileSpec::direct(dimensions)
-                    .boundary(BoundaryPolicy::Every(Boundary::Zero))
-                    .cube_units(units),
+                u32::elem_type_native(),
+                width / values_per_word,
+                checked(launcher, dimensions).packed(kind),
             )
         };
         [
-            bound(lhs, self.input, widths.lhs, &[M, K]),
-            bound(rhs, self.input, widths.rhs, rhs_dimensions),
-            bound(out, self.out, widths.out, &[M, N]),
+            in_words(lhs, widths.lhs, &[M, K]),
+            in_words(rhs, widths.rhs, &[K, N]),
+            bound(launcher, out, self.out, widths.out, &[M, N]),
         ]
     }
+}
+
+/// `arg`, holding `element`, bound over `dimensions` `width` values a line.
+fn bound(
+    launcher: &Launcher,
+    arg: TensorArg,
+    element: ElemType,
+    width: usize,
+    dimensions: &[Dimension],
+) -> TileTensorLaunch {
+    TileTensorLaunch::new(arg, element, width, checked(launcher, dimensions))
+}
+
+/// An operand over `dimensions`, its reads and writes past the problem masked, under `launcher`'s
+/// cube units.
+fn checked(launcher: &Launcher, dimensions: &[Dimension]) -> TileSpec {
+    TileSpec::direct(dimensions)
+        .boundary(BoundaryPolicy::Every(Boundary::Zero))
+        .cube_units(launcher.cube_dim().num_elems() as usize)
 }

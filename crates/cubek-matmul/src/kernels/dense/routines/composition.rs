@@ -11,10 +11,11 @@
 
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine,
-    MatmulRoutineProblem, MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine,
-    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    CubeStagedRegistersMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
+    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
+    HypercubeShuffleLastArrivalMatmulRoutine, MatmulRoutineProblem, MatmulWorkspaceCapacity,
+    PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine,
+    UnitWholeKMatmulRoutine,
 };
 use crate::tiled::storage::{StoredValues, stored_tile, tile_order_on};
 use cubecl::features::MmaConfig;
@@ -402,6 +403,16 @@ pub fn every_routine(
             settings_of::<CubeStagedWgmmaMatmulRoutine>(
                 hw,
                 [CubeStagedWgmmaMatmulRoutine::settings(hw)],
+            ),
+        ),
+        (
+            "cube-staged-registers",
+            settings_of::<CubeStagedRegistersMatmulRoutine>(
+                hw,
+                [match any_packed {
+                    true => CubeStagedRegistersMatmulRoutine::packed_settings(hw),
+                    false => CubeStagedRegistersMatmulRoutine::settings(hw),
+                }],
             ),
         ),
         (

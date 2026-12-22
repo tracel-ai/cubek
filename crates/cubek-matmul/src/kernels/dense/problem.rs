@@ -670,26 +670,36 @@ impl MatmulRoutineProblem {
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
         for operand in MatmulOperand::ALL {
-            vectorization.require(VectorRequirement::Aligned {
-                operand,
-                alignment: self.alignment(operand, orders.get(operand)),
-            });
-            vectorization.require(VectorRequirement::Aligned {
-                operand,
-                alignment: ElemAlignment::at_start(
-                    self.start_bytes.get(operand),
-                    self.elements.get(operand).size(),
-                ),
-            });
-            let innermost = MatmulDimensions::MNK.of(orders.innermost(operand));
-            let indexed_along_a_line = self
-                .placements()
-                .get_ref(operand)
-                .as_ref()
-                .is_some_and(|placement| placement.indexing().dimension() == innermost);
-            if indexed_along_a_line {
-                vectorization.require(VectorRequirement::Elementwise { operand });
-            }
+            self.require_read(operand, orders, vectorization);
+        }
+    }
+
+    /// What `operand` alone asks of a read of it, as [`require_reads`](Self::require_reads).
+    pub fn require_read(
+        &self,
+        operand: MatmulOperand,
+        orders: MatmulOperands<BindingOrder>,
+        vectorization: &mut Vectorization<MatmulOperand>,
+    ) {
+        vectorization.require(VectorRequirement::Aligned {
+            operand,
+            alignment: self.alignment(operand, orders.get(operand)),
+        });
+        vectorization.require(VectorRequirement::Aligned {
+            operand,
+            alignment: ElemAlignment::at_start(
+                self.start_bytes.get(operand),
+                self.elements.get(operand).size(),
+            ),
+        });
+        let innermost = MatmulDimensions::MNK.of(orders.innermost(operand));
+        let indexed_along_a_line = self
+            .placements()
+            .get_ref(operand)
+            .as_ref()
+            .is_some_and(|placement| placement.indexing().dimension() == innermost);
+        if indexed_along_a_line {
+            vectorization.require(VectorRequirement::Elementwise { operand });
         }
     }
 
