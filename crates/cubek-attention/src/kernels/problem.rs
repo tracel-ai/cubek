@@ -129,14 +129,14 @@ impl AttentionRoutineProblem {
     /// The element every microkernel of this kind sums in, whatever it reads and writes.
     pub const SUM: ElemType = ElemType::Float(FloatKind::F32);
 
-    /// The widest capacity [`capacity_classes_up_to`](Self::capacity_classes_up_to) lists: a multiple of
-    /// every step of keys a routine walks.
+    /// The widest capacity [`capacity_classes_up_to`](Self::capacity_classes_up_to) lists: a
+    /// multiple of [`WIDEST_STEP`](Self::WIDEST_STEP).
     pub const WIDEST_CAPACITY_CLASS: usize = 2048;
 
-    /// A multiple of every step of keys a routine walks, at every setting it lists: a cache
-    /// holding a multiple of it binds its keys as whole steps, so no launch over it masks its
-    /// reads. A capacity off it compiles the bounded launch, which masks every read of its walk
-    /// rather than its last step's alone.
+    /// A multiple of every step of keys a routine walks, at every setting it lists but the staged
+    /// ones six fragments deep along the keys: a cache holding a multiple of it binds its keys as
+    /// whole steps, so no other launch over it masks its reads. A capacity off it compiles the
+    /// bounded launch, which masks every read of its walk rather than its last step's alone.
     pub const WIDEST_STEP: usize = 256;
 
     /// The capacities, up to `limit_count` keys, a caller compiling ahead of time runs a prefill
@@ -145,9 +145,9 @@ impl AttentionRoutineProblem {
     ///
     /// A routine's launch compiles apart where the capacity is not a multiple of its step of keys,
     /// the walk's last step then bounded. Two is a multiple of no step wider than it, and the
-    /// widest class of every step, so a walk over the classes compiles both launches of every
-    /// setting; the powers between land the tuning key's buckets
-    /// ([`AttentionKey`](crate::kernels::AttentionKey)).
+    /// widest class of every step [`WIDEST_STEP`](Self::WIDEST_STEP) is a multiple of, so a walk
+    /// over the classes compiles both launches of every setting of such a step; the powers between
+    /// land the tuning key's buckets ([`AttentionKey`](crate::kernels::AttentionKey)).
     ///
     /// # Guarantees
     ///
@@ -539,10 +539,10 @@ mod tests {
         let problem = cached(1, 4096, e4m3, e4m3);
 
         assert_eq!(
-            problem.admit_on(&devices::m2_pro()),
+            problem.admit_on(&devices::cpu_12()),
             Err(ELEMENT_NOT_ON_DEVICE)
         );
-        assert_eq!(problem.admit_on(&storing_fp8(devices::m2_pro())), Ok(()));
+        assert_eq!(problem.admit_on(&storing_fp8(devices::cpu_12())), Ok(()));
     }
 
     /// A problem of no sequence or no query, a sequence's or all of them end to end, is declined;
@@ -588,9 +588,10 @@ mod tests {
     }
 
     /// The widest step is a multiple of every step of keys a routine walks, at every setting it
-    /// lists on every device the fleet names and on an M2 Pro offering its square instruction, so
-    /// a cache of whole widest steps is read unmasked; and the widest class is a multiple of it,
-    /// so the classes compile every setting's launch over whole steps as well as its bounded one.
+    /// lists but [`SIX_FRAGMENTS_DEEP`] on every device the fleet names and on an M2 Pro offering
+    /// its square instruction, so a cache of whole widest steps is read unmasked; and the widest
+    /// class is a multiple of it, so the classes compile every such setting's launch over whole
+    /// steps as well as its bounded one.
     #[test]
     fn every_step_of_keys_divides_the_widest_class() {
         assert!(
@@ -786,6 +787,12 @@ mod tests {
         }
     }
 
+    /// The settings whose step is six fragments of keys, which no power of two is a multiple of.
+    const SIX_FRAGMENTS_DEEP: [&str; 2] = [
+        "fragments=1x6 query=registers heads=2 planes_along_queries=2 ",
+        "fragments=1x6 query=registers heads=4 planes_along_queries=2 ",
+    ];
+
     fn assert_steps_divide<M, SM, R>(hw: &Hardware) -> usize
     where
         R: Routine<
@@ -796,7 +803,11 @@ mod tests {
     {
         let problems = [qwen(512, 512).unbounded(), qwen(1, 4096).unbounded()];
         let mut prepared = 0;
-        for settings in R::settings(hw) {
+        let listed = R::settings(hw).into_iter().filter(|settings| {
+            let name = settings.to_string();
+            !SIX_FRAGMENTS_DEEP.iter().any(|deep| name.starts_with(deep))
+        });
+        for settings in listed {
             for problem in &problems {
                 let Ok((blueprint, _)) = R::prepare(hw, problem, &settings) else {
                     continue;

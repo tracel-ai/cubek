@@ -378,7 +378,10 @@ mod tests {
             n: 8,
             k: 16,
         };
-        devices::offering_mma(devices::rtx_pro_6000(), [shape])
+        devices::offering_mma(
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
+            [shape],
+        )
     }
 
     fn paired_nvfp4_region(

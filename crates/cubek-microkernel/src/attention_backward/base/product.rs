@@ -237,7 +237,7 @@ mod tests {
             n: 16,
             k: 16,
         };
-        let hw = devices::offering_cmma(devices::h100(), [shape]);
+        let hw = devices::offering_cmma(devices::bare_h100(), [shape]);
         let item = AttentionBackwardWorkItem {
             element: F16,
             sum: F32,

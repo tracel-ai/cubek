@@ -816,7 +816,7 @@ mod tests {
 
     fn offering_f16(hw: Hardware, edge: u32) -> Hardware {
         devices::offering_cmma(
-            hw,
+            devices::without_matrix_instructions(hw),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -919,7 +919,7 @@ mod tests {
     /// per unit, 16 registers total).
     #[test]
     fn a_single_unit_filled_stage_counts_its_fetched_lines() {
-        let hw = offering_f16(devices::strix_halo(), 16);
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
         let item = f16_item();
         let (plane, total, microkernel) = estimate_registers(
             &hw,
@@ -938,7 +938,7 @@ mod tests {
     /// for each waiting stage (20 registers per waiting stage for `f16_item()` over 128 units).
     #[test]
     fn a_held_unit_filled_ring_counts_every_waiting_stage() {
-        let hw = offering_f16(devices::strix_halo(), 16);
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
         let item = f16_item();
         let lead = CubeStagedAttentionMicrokernelSettings::DEFAULT;
         let (plane_double, total_double, mk_double) = estimate_registers(
@@ -989,7 +989,7 @@ mod tests {
     /// same slots: the cube declines them, naming the shared slots.
     #[test]
     fn planes_splitting_the_keys_of_two_row_groups_decline() {
-        let hw = offering_f16(devices::strix_halo(), 16);
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
         let settings = CubeStagedAttentionMicrokernelSettings {
             plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
                 .held_in(ScoreHolder::Window),
@@ -1010,7 +1010,7 @@ mod tests {
     /// the head and the plane fragments, and run where the group holds one.
     #[test]
     fn planes_splitting_the_keys_of_two_heads_decline_by_the_group() {
-        let hw = offering_f16(devices::strix_halo(), 16);
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
         let settings = CubeStagedAttentionMicrokernelSettings {
             heads: NonZeroUsize::new(2).unwrap(),
             ..split_keys(2)
@@ -1032,7 +1032,7 @@ mod tests {
     /// plane's softmax state: four planes of sixteen rows over a value dim of 128, in `f32`.
     #[test]
     fn the_merge_counts_every_planes_softmax_state() {
-        let hw = offering_f16(devices::strix_halo(), 16);
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
         let item = f16_item();
         let microkernel = CubeStagedAttentionMicrokernel::best(&hw, &item, &split_keys(4))
             .expect("the device runs four planes along the keys");
@@ -1046,7 +1046,7 @@ mod tests {
     /// keys, a row's work shared among a plane's units.
     #[test]
     fn planes_merge_reads_the_slots_attention_leaves() {
-        let hw = offering_f16(devices::strix_halo(), 16);
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
         let item = f16_item();
         let microkernel = CubeStagedAttentionMicrokernel::best(&hw, &item, &split_keys(2))
             .expect("the device runs two planes along the keys");
@@ -1072,7 +1072,7 @@ mod tests {
     /// for an `e4m3` cache rather than its narrower stored element size.
     #[test]
     fn walk_then_shared_memory_counts_widened_fp8_stage_bytes() {
-        let hw = offering_f16(devices::strix_halo(), 16);
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
         let f16 = f16_item();
         let fp8 = AttentionWorkItem {
             elements: AttentionOperands {
@@ -1108,7 +1108,7 @@ mod tests {
     /// padding beyond plain `f16` padded stages.
     #[test]
     fn walk_then_shared_memory_counts_decoded_padded_row_slack() {
-        let hw = offering_f16(devices::strix_halo(), 16);
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
         let f16 = f16_item();
         let fp8 = AttentionWorkItem {
             elements: AttentionOperands {
@@ -1141,7 +1141,7 @@ mod tests {
     /// non-direct page table, so its shared-memory budget counts both slots of the ring.
     #[test]
     fn paged_double_buffered_cache_budgets_both_ring_slots() {
-        let mut hw = offering_f16(devices::strix_halo(), 16);
+        let mut hw = offering_f16(devices::bare_strix_halo(), 16);
         devices::topology(&mut hw).max_shared_memory_size = 101_376;
         let mut paged = f16_item();
         paged.elements.key = E4M3;
@@ -1176,7 +1176,7 @@ mod tests {
     /// 128-byte alignment.
     #[test]
     fn fragment_partial_bytes_aligns_window_and_state_to_128_bytes() {
-        let hw = offering_f16(devices::strix_halo(), 16);
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
         let item = AttentionWorkItem {
             group: 6,
             head_dim: 256,
@@ -1201,7 +1201,7 @@ mod tests {
     /// the fragment output window at a single plane.
     #[test]
     fn fragment_partial_bytes_keeps_single_plane_window_across_row_groups() {
-        let hw = offering_f16(devices::strix_halo(), 16);
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
         let item = AttentionWorkItem {
             group: 6,
             head_dim: 256,
@@ -1234,8 +1234,10 @@ mod tests {
             n,
             k,
         };
-        let hw =
-            devices::offering_mma(devices::rtx_pro_6000(), [shape(16, 8, 16), shape(16, 8, 8)]);
+        let hw = devices::offering_mma(
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
+            [shape(16, 8, 16), shape(16, 8, 8)],
+        );
         let item = AttentionWorkItem {
             group: 8,
             head_dim: 512,
@@ -1279,7 +1281,7 @@ mod tests {
     /// `planes_along_values` that does not divide `val_dim` yields no candidate.
     #[test]
     fn planes_along_values_declines_split_keys_and_indivisible_dim() {
-        let hw = offering_f16(devices::strix_halo(), 16);
+        let hw = offering_f16(devices::bare_strix_halo(), 16);
         let both = CubeStagedAttentionMicrokernelSettings {
             heads: NonZeroUsize::MIN,
             planes_along_keys: NonZeroUsize::new(2).unwrap(),

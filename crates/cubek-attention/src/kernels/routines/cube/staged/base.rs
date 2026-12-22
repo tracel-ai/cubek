@@ -332,7 +332,7 @@ mod tests {
             k,
         };
         devices::offering_cmma(
-            hw,
+            devices::without_matrix_instructions(hw),
             [
                 shape(F16, (16, 16, 16)),
                 shape(F16, (32, 8, 16)),
@@ -490,7 +490,7 @@ mod tests {
             })
         });
         let squares = squares.as_flattened();
-        let hw = devices::offering_cmma(devices::h100(), squares.to_vec());
+        let hw = devices::offering_cmma(devices::bare_h100(), squares.to_vec());
         let mut hw = devices::offering_mma(hw, squares.to_vec());
         devices::topology(&mut hw).max_shared_memory_size = 64 * 1024;
         let target = TargetProperties {
@@ -825,7 +825,7 @@ mod tests {
     /// merges into: planes splitting the keys decline it where nothing else is offered.
     #[test]
     fn planes_splitting_the_keys_decline_a_score_kept_in_fragments() {
-        let hw = offering_manual_mma(devices::offering_cmma(devices::h100(), []));
+        let hw = offering_manual_mma(devices::offering_cmma(devices::bare_h100(), []));
         let split = CubeStagedAttentionMicrokernelSettings {
             heads: NonZeroUsize::new(1).unwrap(),
             planes_along_keys: NonZeroUsize::new(2).unwrap(),
@@ -958,7 +958,7 @@ mod tests {
         const BF16: ElemType = ElemType::Float(FloatKind::BF16);
 
         let no_fp8_mma = storing_fp8(devices::offering_cmma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [F16, BF16].map(|element| MmaConfig {
                 a_type: element,
                 b_type: element,

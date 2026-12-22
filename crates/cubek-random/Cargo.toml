@@ -40,4 +40,5 @@ serde = { workspace = true }
 half = { workspace = true }
 
 [dev-dependencies]
+cubek-std = { workspace = true, features = ["devices"] }
 cubecl = { workspace = true, features = ["test-runtime"] }

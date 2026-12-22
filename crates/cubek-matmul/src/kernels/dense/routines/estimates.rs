@@ -25,7 +25,7 @@ const F32: ElemType = ElemType::Float(FloatKind::F32);
 /// Strix Halo offering `16×16×16` `f16 -> f32` CMMA.
 fn strix_halo() -> Hardware {
     devices::offering_cmma(
-        devices::strix_halo(),
+        devices::without_matrix_instructions(devices::strix_halo()),
         [MmaConfig {
             a_type: F16,
             b_type: F16,
@@ -60,7 +60,7 @@ fn hopper() -> Hardware {
         k: 16,
     };
     devices::offering_wgmma(
-        devices::offering_mma(devices::offering_cmma(devices::h100(), [cmma]), [mma]),
+        devices::offering_mma(devices::offering_cmma(devices::bare_h100(), [cmma]), [mma]),
         [wgmma],
     )
 }
@@ -248,7 +248,7 @@ fn packed_routines_estimate_every_setting_whole() {
     );
 
     let rtx = devices::offering_mma(
-        devices::rtx_pro_6000(),
+        devices::without_matrix_instructions(devices::rtx_pro_6000()),
         [MmaConfig {
             a_type: F16,
             b_type: F16,

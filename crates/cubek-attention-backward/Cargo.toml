@@ -30,6 +30,7 @@ half = { workspace = true, optional = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+cubek-std = { workspace = true, features = ["devices"] }
 cubek-attention = { workspace = true, features = ["std", "tiled"] }
 cubek-test-utils = { workspace = true }
 half = { workspace = true }

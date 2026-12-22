@@ -42,6 +42,7 @@ half = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+cubek-std = { workspace = true, features = ["devices"] }
 cubek-microkernel = { workspace = true, features = ["reduce", "zero", "cpu-reference"] }
 cubek-test-utils = { workspace = true }
 
