@@ -4,6 +4,7 @@
 use core::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use cubecl::client::Client;
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, LoadingSchedule,
     PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings,
@@ -120,15 +121,17 @@ fn no_listed_tensor_core_setting_gives_a_wrong_sum_at_32_rows() {
                 ValidationResult::Fail(why) | ValidationResult::Error(why),
             )) => wrong.push(format!("{case:?}: {why}")),
             Ok(_) => {}
-            // Drains what the failed launch left queued, so the next case starts clean.
-            Err(_) => {
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    cubecl_common::future::block_on(client.sync())
-                }));
-            }
+            Err(_) => drain(&client),
         }
     }
     assert!(wrong.is_empty(), "wrong sums:\n{}", wrong.join("\n"));
+}
+
+/// Takes what a failed launch left queued, so the next case starts clean.
+fn drain(client: &Client) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        cubecl_common::future::block_on(client.sync())
+    }));
 }
 
 fn nvfp4_few_row_products(seed: usize) -> Vec<PackedProduct> {

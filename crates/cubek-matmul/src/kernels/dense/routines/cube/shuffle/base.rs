@@ -134,12 +134,16 @@ impl CubeShuffleMatmulRoutine {
     /// A tensor-core grid two fragments along `m` and one along `n`, rows laid along `m`, gives
     /// wrong sums once both rows of fragments are used.
     fn sums_wrong(settings: &CubeShuffleMatmulRoutineSettings) -> bool {
+        const ALONG_M: usize = 2;
+        const ALONG_N: usize = 1;
+        // Stands for any count: only the plane is compared.
+        const PLANES_ALONG_K: usize = 1;
         [4, 8].into_iter().any(|depth| {
             let grid = CubeShuffleMatmulMicrokernelSettings::fragments_grid(
-                2,
-                1,
+                ALONG_M,
+                ALONG_N,
                 depth,
-                1,
+                PLANES_ALONG_K,
                 PlaneFragmentRowsAlong::M,
             );
             settings.microkernel.plane == grid.plane
