@@ -592,7 +592,7 @@ mod tests {
 
     fn rtx_pro_6000_decoding() -> Hardware {
         devices::offering_mma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [BF16, F16].map(|element| MmaConfig {
                 a_type: element,
                 b_type: element,

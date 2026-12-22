@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn race_classifies_float_and_block_scaled_keys() {
         let h100 = devices::h100();
-        let blackwell = devices::offering_nvfp4(devices::h100());
+        let blackwell = devices::offering_nvfp4(devices::bare_h100());
 
         assert_eq!(
             MatmulRace::from_key(
@@ -282,7 +282,7 @@ mod tests {
             ),
             Some(MatmulRace::BlockScaled)
         );
-        let full_blackwell = devices::offering_block_scaled(devices::h100());
+        let full_blackwell = devices::offering_block_scaled(devices::bare_h100());
         let mx_pair = |value: QuantValue| {
             use cubecl::quant::scheme::{BlockScale, QuantStore, ScaleDtype};
             let lhs = QuantScheme::new(value, QuantStore::PackedU32(0))

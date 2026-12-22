@@ -944,7 +944,7 @@ mod tests {
 
     fn offering(hw: Hardware) -> Hardware {
         devices::offering_cmma(
-            hw,
+            devices::without_matrix_instructions(hw),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -1232,7 +1232,7 @@ mod tests {
 
         let bf16 = ElemType::Float(FloatKind::BF16);
         let mut hw = devices::offering_cmma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: bf16,
                 b_type: bf16,
@@ -1323,7 +1323,8 @@ mod tests {
 
     #[test]
     fn block_scaled_settings_prepare_low_m_nvfp4_by_tma() {
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let split_settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw);
         assert!(!split_settings.is_empty());
         let workers = hw.workers().expect("RTX PRO 6000 reports workers") as u64;
@@ -1381,7 +1382,8 @@ mod tests {
 
     #[test]
     fn empty_dimensions_decline_as_unserved() {
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw)[0];
         let mut zero_batch = nvfp4_tiled_rhs_problem(&hw, 8, 5120, 4096);
         zero_batch.batches = vec![0];
@@ -1400,7 +1402,8 @@ mod tests {
 
     #[test]
     fn multi_role_problem_declines_as_unserved() {
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw)[0];
         let multi_role = nvfp4_tiled_rhs_problem(&hw, 8, 5120, 4096)
             .in_roles(cubek_std::layout::ColumnRoles::Pairs);
@@ -1458,7 +1461,8 @@ mod tests {
 
     #[test]
     fn block_scaled_settings_empty_without_zero_worker_or_scope_or_tma() {
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let mut no_scope = hw.clone();
         devices::features(&mut no_scope).device_memory_scope = false;
         let mut zero_workers = hw.clone();
@@ -1475,7 +1479,8 @@ mod tests {
 
     #[test]
     fn prepare_falls_back_off_tma_when_bulk_tensor_copy_absent() {
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw)[0];
         let mut no_tma = hw.clone();
         std::sync::Arc::make_mut(&mut no_tma.properties)
@@ -1560,7 +1565,9 @@ mod tests {
 
     #[test]
     fn block_scaled_settings_lists_no_duplicates() {
-        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        let hw = devices::offering_block_scaled(devices::without_matrix_instructions(
+            devices::rtx_pro_6000(),
+        ));
         let settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw);
         for (index, setting) in settings.iter().enumerate() {
             assert!(
@@ -1574,7 +1581,8 @@ mod tests {
     fn block_scaled_settings_cover_64_rows_in_one_box_along_m() {
         use cubek_std::matmul_dimensions::{MI, NI};
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw);
         for (m, n, k) in [
             (48, 5120, 32768),

@@ -208,7 +208,7 @@ mod tests {
         let f16 = ElemType::Float(FloatKind::F16);
         let f32 = ElemType::Float(FloatKind::F32);
         let hw = devices::offering_cmma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: f32,
                 b_type: f32,

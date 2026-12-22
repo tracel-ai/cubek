@@ -422,7 +422,7 @@ mod tests {
     /// An H100 offering the fragment API's three `f16` shapes and the manual `16 × 8 × 16`.
     fn nvidia() -> Hardware {
         let hw = devices::offering_cmma(
-            devices::h100(),
+            devices::bare_h100(),
             [(16, 16, 16), (32, 8, 16), (8, 32, 16)].map(shape),
         );
         devices::offering_mma(hw, [shape((16, 8, 16))])
@@ -431,7 +431,13 @@ mod tests {
     /// An M2 offering `simdgroup_matrix`'s `8 × 8 × 8` through both transports.
     fn m2() -> Hardware {
         let eight = shape((8, 8, 8));
-        devices::offering_mma(devices::offering_cmma(devices::m2_pro(), [eight]), [eight])
+        devices::offering_mma(
+            devices::offering_cmma(
+                devices::without_matrix_instructions(devices::m2_pro()),
+                [eight],
+            ),
+            [eight],
+        )
     }
 
     fn item(head_dim: usize) -> AttentionBackwardWorkItem {

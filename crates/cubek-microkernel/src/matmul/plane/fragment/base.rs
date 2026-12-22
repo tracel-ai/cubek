@@ -2006,7 +2006,7 @@ mod tests {
         };
         let hw = devices::offering_mma(
             devices::offering_cmma(
-                devices::h100(),
+                devices::bare_h100(),
                 [shape(16, 16, 16), shape(32, 8, 16), shape(8, 32, 16)],
             ),
             [shape(16, 8, 16)],
@@ -2063,7 +2063,10 @@ mod tests {
             n: 8,
             k: 16,
         };
-        devices::offering_nvfp4(devices::offering_mma(devices::rtx_pro_6000(), [decoding]))
+        devices::offering_nvfp4(devices::offering_mma(
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
+            [decoding],
+        ))
     }
 
     /// Both inputs of [`against_blocks_of`] NVFP4, each read as the `e2m1` codes it stores, its
@@ -2239,7 +2242,7 @@ mod tests {
     fn admits_every_item_candidates_serve() {
         let f16 = ElemType::Float(FloatKind::F16);
         let hw = devices::offering_mma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,
@@ -2374,7 +2377,7 @@ mod tests {
         let f16 = ElemType::Float(FloatKind::F16);
         let f32 = ElemType::Float(FloatKind::F32);
         let hw = devices::offering_cmma(
-            devices::strix_halo(),
+            devices::without_matrix_instructions(devices::strix_halo()),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,
@@ -2581,7 +2584,7 @@ mod tests {
         let f16 = ElemType::Float(FloatKind::F16);
         let f32 = ElemType::Float(FloatKind::F32);
         let hw = devices::offering_mma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,

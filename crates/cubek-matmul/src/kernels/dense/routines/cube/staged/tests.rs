@@ -429,7 +429,13 @@ mod base {
             ),
             (
                 "m2_pro",
-                devices::offering_mma(devices::offering_cmma(devices::m2_pro(), [eight]), [eight]),
+                devices::offering_mma(
+                    devices::offering_cmma(
+                        devices::without_matrix_instructions(devices::m2_pro()),
+                        [eight],
+                    ),
+                    [eight],
+                ),
             ),
         ];
         for (device, hw) in devices {
@@ -1115,7 +1121,7 @@ mod base {
             };
         let aligned = col_rhs_of(256, 512, 64);
         let (blueprint, _) = prepared(
-            devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+            devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
             &aligned,
             &settings,
         )
@@ -1125,7 +1131,7 @@ mod base {
 
         let overhanging = col_rhs_of(33, 512, 64);
         let (blueprint, _) = prepared(
-            devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+            devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
             &overhanging,
             &settings,
         )
@@ -1146,12 +1152,12 @@ mod base {
                 CubeStagedTmaStoreDecline::NoBulkTensorCopy,
             ),
             (
-                devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+                devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
                 &misaligned,
                 CubeStagedTmaStoreDecline::Misaligned,
             ),
             (
-                devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+                devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
                 &batched,
                 CubeStagedTmaStoreDecline::Batched,
             ),
@@ -1163,7 +1169,7 @@ mod base {
             );
         }
         let split = prepared(
-            devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+            devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
             &aligned,
             &stored(CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K),
         );
@@ -1175,7 +1181,7 @@ mod base {
     /// where the TMA store refuses it, and planes splitting `K` still decline.
     #[test]
     fn prepare_for_region_skips_the_descriptor_checks() {
-        let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let hw = devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]);
         let region_settings =
             |settings: CubeStagedMatmulRoutineSettings| CubeStagedRegionMatmulRoutineSettings {
                 microkernel: settings.microkernel,
@@ -1270,7 +1276,8 @@ mod base {
         use cubek_std::layout::tile_order::nvfp4_row_scheme;
         use cubek_std::matmul_dimensions::{MI, NI};
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let packing = |scheme: cubecl::quant::scheme::QuantScheme, dimensions| Packing {
             operand: Operand::of_scheme(&scheme, K, dimensions)
                 .expect("NVFP4 is one block along k"),
@@ -1353,7 +1360,8 @@ mod base {
     fn region_block_scaled_settings_prepare_tma_and_non_tma_decode_boxes() {
         use cubek_std::matmul_dimensions::{MI, NI};
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         for m in [7, 29, 32] {
             let problem = CubeStagedRegionProblem {
                 product: paired_w4a4(&hw, m, 2 * 4 * 8 * 3, 5120, true),
@@ -1706,7 +1714,8 @@ mod base {
     /// roles lie apart, a gate then an up, and no setting lands them.
     #[test]
     fn a_region_apart_from_whole_strips_is_unsupported() {
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let laid = |tiled: bool| CubeStagedRegionProblem {
             product: paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, tiled),
             spec: MatmulRegionSpec::default(),
@@ -1737,7 +1746,8 @@ mod base {
     fn a_region_over_planes_holding_both_roles_is_unsupported() {
         use cubek_microkernel::matmul::cube::{CubeStagedBoxDecline, MatmulPlaneLayout};
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let problem = CubeStagedRegionProblem {
             product: paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, true),
             spec: MatmulRegionSpec::default(),
@@ -1767,7 +1777,8 @@ mod base {
         use cubek_std::layout::ColumnRoles;
         use cubek_std::matmul_dimensions::N;
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let plain = |role: usize| MatmulRoutineProblem {
             n: 2 * role,
             roles: ColumnRoles::Single,
@@ -1923,7 +1934,7 @@ mod base {
     /// why, where the routine at the same numbers prepares on another engine.
     #[test]
     fn a_tma_fill_is_delivered_where_nothing_refuses_it() {
-        let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let hw = devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]);
         let settings = default_with(|microkernel| microkernel.pipelining = Pipelining::DOUBLE);
         let aligned = col_rhs_of(256, 512, 64);
         let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &aligned, &settings)
@@ -2044,7 +2055,7 @@ mod base {
     #[test]
     fn a_packed_rhs_in_tiles_lands_by_tma_where_its_stage_holds_it_as_stored() {
         // The `16 × 8 × 16` instruction a plane decodes the rhs's fragments into.
-        let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let hw = devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]);
         let scheme = tile_order::nvfp4_scheme();
         let rhs = Packing {
             operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
@@ -2109,7 +2120,7 @@ mod base {
         };
         let problem = col_rhs_of(256, 512, 64);
         let (blueprint, _) = CubeStagedFillerMatmulRoutine::prepare(
-            &devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+            &devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
             &problem,
             &settings,
         )
@@ -2162,7 +2173,7 @@ mod base {
         assert_eq!(
             set_aside(
                 Pipelining::DOUBLE,
-                devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+                devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
                 &covered
             ),
             Ok((1, computing + 1))
@@ -2170,7 +2181,7 @@ mod base {
         assert_eq!(
             set_aside(
                 Pipelining::SINGLE,
-                devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+                devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
                 &covered
             ),
             Err(CubeStagedFillingDecline::OneStage.into())
@@ -2506,7 +2517,7 @@ mod base {
         use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
         use cubek_std::microkernel::KernelEstimate;
 
-        let hw = devices::offering_nvfp4(devices::h100());
+        let hw = devices::offering_nvfp4(devices::bare_h100());
         let packing = |scheme: cubecl::quant::scheme::QuantScheme, dimensions| Packing {
             operand: Operand::of_scheme(&scheme, K, dimensions)
                 .expect("NVFP4 is one block along k"),
@@ -2546,7 +2557,7 @@ mod base {
         use cubek_std::NVFP4_FORM;
         use cubek_std::layout::stored::BlockScales;
 
-        let hw = devices::offering_block_scaled(devices::h100());
+        let hw = devices::offering_block_scaled(devices::bare_h100());
         let ue8m0 = |code, k| {
             (
                 BlockScaledOperands {
@@ -2602,7 +2613,9 @@ mod base {
         use cubek_microkernel::matmul::MatmulStoredTile;
         use cubek_std::layout::tile_order::{TileOrder, TileWords};
 
-        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        let hw = devices::offering_block_scaled(devices::without_matrix_instructions(
+            devices::rtx_pro_6000(),
+        ));
         let read = hw.load_values(ElemType::UInt(UIntKind::U32));
         for kind in [FloatKind::E2M1x2, FloatKind::E4M3] {
             let form = BlockScaledOperands {
@@ -2666,7 +2679,7 @@ mod base {
         use cubek_std::layout::stored::BlockScales;
         use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 
-        let hw = devices::offering_block_scaled(devices::h100());
+        let hw = devices::offering_block_scaled(devices::bare_h100());
         let mut inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
             .expect("NVFP4 is a packed input");
         let mut rhs = inputs.rhs.expect("the weight is packed");
@@ -2714,7 +2727,8 @@ mod base {
         use cubek_std::layout::stored::BlockScales;
         use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 
-        let rtx = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let rtx =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let mut row_inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
             .expect("NVFP4 is a packed input");
         let row_order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
@@ -2765,7 +2779,7 @@ mod base {
 
         // The M2 as Metal reports it: its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`.
         let hw = devices::offering_cmma(
-            devices::m2_pro(),
+            devices::without_matrix_instructions(devices::m2_pro()),
             [MmaConfig {
                 a_type: ElemType::Float(FloatKind::F16),
                 b_type: ElemType::Float(FloatKind::F16),
@@ -2829,7 +2843,7 @@ mod base {
         let f16 = ElemType::Float(FloatKind::F16);
         // The M2 as Metal reports it: its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`.
         let hw = devices::offering_cmma(
-            devices::m2_pro(),
+            devices::without_matrix_instructions(devices::m2_pro()),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,
@@ -2980,7 +2994,7 @@ mod base {
             CubeStagedMatmulMicrokernelSettings::in_steps((4, 2), (2, 4), Pipelining::DOUBLE)
                 .stage_steps(CubeStagedMatmulRoutine::PACKED_STAGE_STEPS[0]),
         );
-        let hw = devices::offering_mma(devices::h100(), [mma]);
+        let hw = devices::offering_mma(devices::bare_h100(), [mma]);
         assert!(CubeStagedMatmulRoutine::packed_settings(&hw).contains(&settings));
         let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
             .expect("the setting prepares against an NVFP4 weight");
@@ -3009,7 +3023,7 @@ mod base {
         let f16 = ElemType::Float(FloatKind::F16);
         // An L4's instruction: `16 × 8 × 16` over `f16` into `f32`, on 32-unit planes.
         let hw = devices::offering_mma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,
@@ -3066,7 +3080,8 @@ mod base {
         use cubek_microkernel::matmul::MatmulDim;
         use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let packing = |scheme: cubecl::quant::scheme::QuantScheme, dimensions| Packing {
             operand: Operand::of_scheme(&scheme, K, dimensions)
                 .expect("NVFP4 is one block along k"),
@@ -3114,7 +3129,8 @@ mod base {
         use crate::kernels::MATMUL_BLOCK_SCALED_STEP_UNWHOLE;
         use cubek_std::NVFP4_FORM;
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
             .expect("NVFP4 is a packed input");
         let problem = MatmulRoutineProblem::packed(128, 6144, 5120, F16, inputs);
@@ -3145,7 +3161,8 @@ mod base {
         use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
         use cubek_std::matmul_dimensions::{KB, KI};
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let packing = |scheme: cubecl::quant::scheme::QuantScheme, dimensions| Packing {
             operand: Operand::of_scheme(&scheme, K, dimensions)
                 .expect("NVFP4 is one block along k"),
@@ -3234,7 +3251,8 @@ mod base {
     fn a_w4a4_product_with_both_inputs_in_tile_order_lands_by_tma() {
         use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
             .expect("NVFP4 lays a 128 x 8 tile");
         // Each input read in tile order across its rows' dimension, as a reader reads it off the
@@ -3317,7 +3335,7 @@ mod base {
 
         let bf16 = ElemType::Float(FloatKind::BF16);
         let hw = devices::offering_nvfp4(devices::offering_mma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [MmaConfig {
                 a_type: bf16,
                 b_type: bf16,

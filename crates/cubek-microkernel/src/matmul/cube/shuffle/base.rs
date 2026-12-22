@@ -1098,7 +1098,7 @@ mod tests {
     use cubek_std::microkernel::OperandSource;
 
     /// The planes meet by atomics only where the device adds the sum's own element atomically in
-    /// shared memory: an `i32` sum on a device that adds only `f32` there meets in slots.
+    /// shared memory: an H100 adds `f32` there and no `bf16`.
     #[test]
     fn the_planes_meet_by_atomics_only_where_the_sum_adds_atomically() {
         let hw = devices::h100();
@@ -1107,7 +1107,7 @@ mod tests {
             CubeMeet::Atomic
         );
         assert_eq!(
-            CubeMeet::of(&devices::m2_pro(), ElemType::Float(FloatKind::F32)),
+            CubeMeet::of(&hw, ElemType::Float(FloatKind::BF16)),
             CubeMeet::InSlots
         );
     }

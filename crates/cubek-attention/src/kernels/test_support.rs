@@ -368,7 +368,7 @@ pub fn manual_mma_64k_lds() -> Hardware {
         })
     });
     let squares = squares.as_flattened();
-    let hw = devices::offering_cmma(devices::h100(), squares.to_vec());
+    let hw = devices::offering_cmma(devices::bare_h100(), squares.to_vec());
     let mut hw = storing_fp8(devices::offering_mma(hw, squares.to_vec()));
     devices::topology(&mut hw).max_shared_memory_size = SHARED_MEMORY_BYTES;
     let target = TargetProperties {

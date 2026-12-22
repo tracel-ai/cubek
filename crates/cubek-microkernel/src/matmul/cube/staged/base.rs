@@ -1777,7 +1777,7 @@ mod tests {
             n: 16,
             k: 16,
         };
-        let hw = devices::offering_cmma(devices::h100(), [shape]);
+        let hw = devices::offering_cmma(devices::bare_h100(), [shape]);
         let item = MatmulWorkItem {
             elements: MatmulOperands::all(f16),
             sum: f16,
@@ -1817,7 +1817,7 @@ mod tests {
             ElemType::Float(FloatKind::TF32),
         );
         let hw = devices::offering_cmma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: tf32,
                 b_type: tf32,
@@ -1856,7 +1856,7 @@ mod tests {
             ElemType::Float(FloatKind::F32),
         );
         let hw = devices::offering_cmma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,
@@ -1892,7 +1892,7 @@ mod tests {
             n: 16,
             k,
         };
-        let hw = devices::offering_cmma(devices::h100(), [shape(16), shape(32)]);
+        let hw = devices::offering_cmma(devices::bare_h100(), [shape(16), shape(32)]);
         let item = decoding_nvfp4(None, f16, f32);
         let staged = CubeStagedMatmulMicrokernel::best(
             &hw,
@@ -1972,7 +1972,7 @@ mod tests {
     fn offering_f16() -> Hardware {
         let f16 = ElemType::Float(FloatKind::F16);
         devices::offering_cmma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,
@@ -2150,6 +2150,70 @@ mod tests {
         assert_eq!(
             resolved.unwrap_err(),
             Decline::from(CubeStagedBoxDecline::SplitAlongK)
+        );
+    }
+
+    /// Planes running the `mma` intrinsics write their own cells, so a whole-grid scratch is
+    /// declined there and a one-tile one resolves to none.
+    #[test]
+    fn a_whole_grid_scratch_is_declined_where_nothing_bounces() {
+        let (f16, f32) = (
+            ElemType::Float(FloatKind::F16),
+            ElemType::Float(FloatKind::F32),
+        );
+        let hw = devices::offering_mma(
+            devices::bare_h100(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: f32,
+                m: 16,
+                n: 8,
+                k: 16,
+            }],
+        );
+        let item = MatmulWorkItem {
+            elements: MatmulOperands::all(f16),
+            sum: f32,
+            layouts: MatmulOperands::all(MatmulLayout::Row),
+            blocks: None,
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::MNK,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        let cube_space = MatmulCubeSpace {
+            space: Space::new(&[(M, 64), (N, 64), (K, 128)]),
+            leaf: Space::new(&[(M, 16), (N, 8), (K, 16)]),
+            overhangs_output: false,
+            batched: false,
+            dimensions_kind: crate::matmul::MatmulDimensionsKind::Plain,
+        };
+        let resolve = |scratch| {
+            CubeStagedMatmulMicrokernel::candidates(
+                &hw,
+                &item,
+                &CubeStagedMatmulMicrokernelSettings {
+                    scratch,
+                    ..CubeStagedMatmulMicrokernelSettings::SPLIT_ALONG_K
+                },
+            )
+            .next()
+            .expect("the device offers the instruction")
+            .resolve(
+                &hw,
+                &item,
+                item.packings(),
+                &cube_space,
+                CubeStagedNeighbours::NONE,
+            )
+            .map(|resolved| resolved.microkernel.scratch())
+        };
+        assert_eq!(resolve(Scratch::OneTile).unwrap(), Scratch::None);
+        assert_eq!(
+            resolve(Scratch::WholeGrid).unwrap_err(),
+            CubeStagedMatmulMicrokernel::NOTHING_TO_BOUNCE
         );
     }
 

@@ -965,7 +965,7 @@ mod tests {
     /// Every tensor-core setting prepares on a device offering the 16-bit `16 × 8 × 16`
     /// instruction whenever its `along_m` matches the row bucket's fragment count (up to 32 rows),
     /// on each of a decode's projections; and declines with its plane's reason where the device
-    /// offers no such instruction, the H100 fixture among them.
+    /// offers no such instruction.
     #[test]
     fn a_fragment_setting_runs_where_the_device_offers_the_instruction() {
         let shapes = [(6144, 2560), (2560, 4096), (9728, 2560), (2560, 9728)];
@@ -1526,7 +1526,7 @@ mod tests {
         let bf16 = ElemType::Float(FloatKind::BF16);
         let f32_elem = ElemType::Float(FloatKind::F32);
         let mut hw = devices::offering_mma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [MmaConfig {
                 a_type: bf16,
                 b_type: bf16,

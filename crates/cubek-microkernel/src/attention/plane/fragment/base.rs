@@ -919,7 +919,7 @@ mod tests {
             k,
         };
         let hw = devices::offering_mma(
-            devices::offering_cmma(devices::h100(), [shape(16, 16, 16)]),
+            devices::offering_cmma(devices::bare_h100(), [shape(16, 16, 16)]),
             [shape(16, 8, 16), shape(16, 8, 8)],
         );
         let item = AttentionWorkItem {
@@ -966,7 +966,7 @@ mod tests {
             n: 16,
             k,
         };
-        let mut hw = devices::offering_cmma(devices::h100(), [cmma(F16, 16), cmma(tf32, 8)]);
+        let mut hw = devices::offering_cmma(devices::bare_h100(), [cmma(F16, 16), cmma(tf32, 8)]);
         devices::topology(&mut hw).max_vector_size = 2;
         let fp8_item = AttentionWorkItem {
             elements: AttentionOperands {
@@ -1014,7 +1014,7 @@ mod tests {
     fn decodes_refuse_float_wider_than_a_u32_word() {
         let f64_elem = ElemType::Float(FloatKind::F64);
         let hw = devices::offering_cmma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: F32,
                 b_type: F32,

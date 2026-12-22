@@ -118,11 +118,13 @@ pub fn m2_pro() -> Hardware {
 
 /// Apple M4 Max, 40 cores and 128 GiB.
 ///
-/// Unverified. Source: <https://support.apple.com/en-us/122211>
+/// Unverified. Sources: <https://support.apple.com/en-us/122211>, and for the working set
+/// <https://ithelp.ithome.com.tw/articles/10403674>
 pub fn m4_max() -> Hardware {
     apple(MetalDeviceReport {
         name: "Apple M4 Max".into(),
         core_count: Some(40),
+        recommended_max_working_set_bytes: 115_448_730_000,
         ..apple_limits(128 << 30)
     })
 }

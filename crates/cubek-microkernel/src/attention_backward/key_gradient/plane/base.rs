@@ -519,7 +519,7 @@ mod tests {
     /// An H100 offering the fragment API's three `f16` shapes and the manual `16 × 8 × 16`.
     fn nvidia() -> Hardware {
         let hw = devices::offering_cmma(
-            devices::h100(),
+            devices::bare_h100(),
             [(16, 16, 16), (32, 8, 16), (8, 32, 16)].map(shape),
         );
         devices::offering_mma(hw, [shape((16, 8, 16))])

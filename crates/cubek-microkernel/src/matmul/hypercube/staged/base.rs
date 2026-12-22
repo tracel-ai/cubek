@@ -443,7 +443,7 @@ mod tests {
             ElemType::Float(FloatKind::F32),
         );
         let hw = devices::offering_cmma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,
