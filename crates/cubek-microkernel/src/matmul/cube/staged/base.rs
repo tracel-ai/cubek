@@ -647,7 +647,7 @@ impl CubeStagedMatmulResolution {
             },
         };
         Ok(Self {
-            walk: CubeStagedMatmulResolved::new(&microkernel, memory.room),
+            walk: CubeStagedMatmulResolved::new(&microkernel, packings, memory.room),
             microkernel,
             storage,
             plane_width,

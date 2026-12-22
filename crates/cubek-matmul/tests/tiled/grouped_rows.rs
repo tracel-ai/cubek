@@ -1090,17 +1090,24 @@ fn contracts_e4m3_a_scale_block(hw: &Hardware) -> bool {
     offered.any(|shape| shape.a_type == e4m3 && 16_usize.is_multiple_of(shape.k as usize))
 }
 
+/// The formats a stack is staged in beside `e4m3` rows.
+const STACKS_BESIDE_FP8_ROWS: [PackedFormat; 3] = [
+    PackedFormat::Mxfp4,
+    PackedFormat::Mxfp8,
+    PackedFormat::Nvfp4WideBlockScales,
+];
+
 /// Rows of `e4m3` staged beside a stack of each format match the host reference wherever a setting
 /// launches, and beside NVFP4 one does where the device contracts `e4m3` a scale block at a time.
 fn cube_staged_reads_fp8_rows(stack: impl Fn(PackedFormat) -> GatheredStack) {
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    for format in PACKED_ROWS_FORMATS {
+    for format in STACKS_BESIDE_FP8_ROWS {
         let products = packed_rows_products(stack(format));
         let (launched, refused) =
             staged.attempt_all(staged.at(cube_staged_packed_settings(), &products));
         assert!(
             launched > 0
-                || format != PackedFormat::Nvfp4
+                || format != PackedFormat::Nvfp4WideBlockScales
                 || !contracts_e4m3_a_scale_block(staged.hw()),
             "{format:?}: no setting launched: {refused:?}"
         );

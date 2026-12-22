@@ -64,6 +64,10 @@ pub(crate) enum PackedFormat {
     Nvfp4RowFactoredWide,
     /// [`Nvfp4RowFactored`](Self::Nvfp4RowFactored) under [`ODD_ROW_SCALES`].
     Nvfp4RowFactoredOdd,
+    /// NVFP4 with block scales from near `ue4m3`'s largest, where a checkpoint's writer puts its
+    /// own, down to `2^-4`, a power of two a row: a value under them passes 448, `e4m3`'s largest,
+    /// or is a small one, and each is exact in `e4m3` at an eighth.
+    Nvfp4WideBlockScales,
     Mxfp8,
     Mxfp8E5M2,
 }
@@ -89,7 +93,7 @@ impl PackedFormat {
             Self::Q8F => blocks_of_32(QuantValue::Q8F),
             Self::Q4 => blocks_of_32(QuantValue::Q4S),
             Self::Q4F => blocks_of_32(QuantValue::Q4F),
-            Self::Nvfp4 => nvfp4_scheme(),
+            Self::Nvfp4 | Self::Nvfp4WideBlockScales => nvfp4_scheme(),
             Self::Mxfp4 => QuantScheme::default()
                 .with_value(QuantValue::E2M1)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
@@ -435,7 +439,11 @@ impl PackedSlabsSpec {
                     ScaleDtype::UE8M0 => MANTISSAS[0],
                     _ => MANTISSAS[h % 4],
                 };
-                let scale = mantissa * 2f32.powi(-headroom - ((h / 4) % 3) as i32);
+                let exponent = match self.format {
+                    PackedFormat::Nvfp4WideBlockScales => 7 - (i / self.k % 12) as i32,
+                    _ => -headroom - ((h / 4) % 3) as i32,
+                };
+                let scale = mantissa * 2f32.powi(exponent);
                 let pick = hashed(i, self.seed) % (2 * codes.len());
                 let code = match within {
                     0 => anchor,
@@ -517,6 +525,7 @@ fn outer_scales(format: PackedFormat, rows: usize) -> Option<Vec<f32>> {
         _ => ROW_SCALES,
     };
     Some(match format.scaled_by_row() {
+        false if format == PackedFormat::Nvfp4WideBlockScales => vec![0.5],
         false => vec![GLOBAL_SCALE],
         true => (0..rows)
             .map(|row| row_scales[row % row_scales.len()])

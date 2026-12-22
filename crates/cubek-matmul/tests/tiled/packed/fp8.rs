@@ -173,6 +173,27 @@ fn fp8_stored_for_the_read_answers_at_every_staged_setting() {
     ]);
 }
 
+/// Beside NVFP4 columns whose block scales take their values past what `e4m3` holds, and others far
+/// under it: neither is clipped nor lost, over a spread of the settings.
+#[test]
+fn rows_of_fp8_answer_beside_nvfp4_under_wide_block_scales() {
+    let product = PackedProduct::of(
+        Stored::Fp8Rows {
+            layout: Fp8Layout::Rows,
+        },
+        Stored::Packed {
+            format: PackedFormat::Nvfp4WideBlockScales,
+            seed: 5,
+        },
+    );
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let settings = CubeStagedMatmulRoutine::packed_settings(staged.hw());
+    staged.check(staged.at(
+        settings.into_iter().step_by(24),
+        &[product.m(128).n(128).k(1024)],
+    ));
+}
+
 #[test]
 fn rows_of_fp8_answer_a_decode_step() {
     let products = [projection(Fp8Layout::Rows).m(4).n(96).k(512)];
