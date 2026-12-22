@@ -140,6 +140,15 @@ impl CubeStagedRegionMatmulRoutine {
                 CubeStagedRegionMatmulRoutineSettings::new,
                 probe,
             );
+            for setting in
+                CubeStagedTmaStoredMatmulRoutine::block_scaled_extended_whole_box_settings(
+                    hw,
+                    CubeStagedRegionMatmulRoutineSettings::new,
+                    probe,
+                )
+            {
+                push_unique(&mut listed, setting);
+            }
             let (triple, quad) = (Pipelining::TRIPLE, Pipelining::QUAD);
             let decode_shapes = [
                 shape((1, 1, 1), (1, 4), quad),

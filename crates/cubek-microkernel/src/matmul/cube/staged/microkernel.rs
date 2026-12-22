@@ -233,8 +233,14 @@ impl CubeStagedMatmulResolved {
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> PlanesSumDrainer {
+        let sum = Self::scaled_sum::<EA>(run, a, b, over, walk, storage);
+        if comptime!(walk.store == CubeStagedStore::Tma) {
+            // Wait for every plane to finish reading the freed ring before `store_by_tma`
+            // opens the output box in its shared-memory bytes.
+            sync_cube();
+        }
         PlanesSumDrainer {
-            sum: Self::scaled_sum::<EA>(run, a, b, over, walk, storage),
+            sum,
             role: Role::new_Compute(),
         }
     }
@@ -458,26 +464,9 @@ impl CubeStagedMatmulResolved {
     }
 
     /// `c = a · b` over `run`, drained into a box in shared memory laid as `c` and handed to
-    /// `dest` at `cube`, which a storing destination over a tensor map bulk-stores: the box
-    /// declared after the walk where planes are set aside to fill, so it takes the ring's bytes,
-    /// before it otherwise.
+    /// `dest` at `cube`, which a storing destination over a tensor map bulk-stores: the box is
+    /// declared after the walk frees its stages so it always reuses the ring's shared-memory bytes.
     fn store_by_tma<EA: Numeric, D: ServedDestination>(
-        run: Walk,
-        a: &Tile,
-        b: &Tile,
-        dest: &D,
-        cube: &Region,
-        #[comptime] walk: CubeStagedMatmulResolved,
-        #[comptime] storage: StageStorage,
-    ) {
-        if walk.filling_planes > 0 {
-            Self::stage_after_walk::<EA, D>(run, a, b, dest, cube, walk, storage)
-        } else {
-            Self::stage_before_walk::<EA, D>(run, a, b, dest, cube, walk, storage)
-        }
-    }
-
-    fn stage_after_walk<EA: Numeric, D: ServedDestination>(
         run: Walk,
         a: &Tile,
         b: &Tile,
@@ -490,20 +479,6 @@ impl CubeStagedMatmulResolved {
         let sum = Self::sum_planes::<EA>(run, a, b, &c, walk, storage);
         let staged = c.smem_box();
         sum.drain_into(&staged);
-        staged.consumed_by::<D>(dest, cube);
-    }
-
-    fn stage_before_walk<EA: Numeric, D: ServedDestination>(
-        run: Walk,
-        a: &Tile,
-        b: &Tile,
-        dest: &D,
-        cube: &Region,
-        #[comptime] walk: CubeStagedMatmulResolved,
-        #[comptime] storage: StageStorage,
-    ) {
-        let staged = dest.tile().at(cube).smem_box();
-        Self::sum_planes::<EA>(run, a, b, &staged, walk, storage).drain_into(&staged);
         staged.consumed_by::<D>(dest, cube);
     }
 

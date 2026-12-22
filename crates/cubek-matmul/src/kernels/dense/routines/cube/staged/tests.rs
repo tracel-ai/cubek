@@ -560,14 +560,25 @@ mod base {
             named(region, &region_float)
         );
         let region_block_scaled = names(CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw));
-        let expected_prefix = named(region, &block_scaled);
+        let region_expected_prefix = named(
+            region,
+            &[
+                "units=4x4x2 planes=2x4 stages_in_flight=3 filling_planes=0",
+                "units=2x4x2 planes=4x2 stages_in_flight=3 filling_planes=0",
+                "units=2x4x2 planes=2x4 stages_in_flight=3 filling_planes=0",
+                "units=4x4x4 planes=2x4 stages_in_flight=3 filling_planes=0",
+                "units=2x4x4 planes=4x2 stages_in_flight=3 filling_planes=0",
+                "units=2x4x4 planes=2x4 stages_in_flight=3 filling_planes=0",
+                "units=4x4x2 planes=2x4 stages_in_flight=4 filling_planes=2",
+            ],
+        );
         assert_eq!(
-            &region_block_scaled[..expected_prefix.len()],
-            expected_prefix.as_slice()
+            &region_block_scaled[..region_expected_prefix.len()],
+            region_expected_prefix.as_slice()
         );
         assert!(
-            region_block_scaled.len() > expected_prefix.len(),
-            "region block_scaled_settings should append TMA decode whole-box settings"
+            region_block_scaled.len() > region_expected_prefix.len(),
+            "region block_scaled_settings should append extended and decode whole-box settings"
         );
     }
 

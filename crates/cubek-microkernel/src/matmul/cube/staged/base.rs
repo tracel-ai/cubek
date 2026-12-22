@@ -1254,15 +1254,9 @@ impl CubeStagedMatmulPlan {
             |fill| self.fill.engine_of(fill),
         ) + scales;
         let drained = windows + accumulator;
-        // The box planes set aside to fill drain into opens once the walk has freed its stages;
-        // otherwise it sits beside them.
-        let box_beside = match self.fill.filling_planes > 0 {
-            true => 0,
-            false => stored,
-        };
-        // The windows and the accumulator open once the walk has freed its stages, and take
-        // their bytes (`CubeStagedMatmulResolved::drain_sum`, `cube_staged_microkernel`), or open beside
-        // them where the routine keeps the stages live.
+        // The stored output box always opens after the walk has freed its stages and met on a
+        // cube barrier (`store_by_tma`), so it reuses the ring's shared memory rather than sitting
+        // beside it.
         let neighbours = placed.neighbours;
         let drained_beside = match neighbours.windows {
             CubeStagedWindowPlacement::InFreedStages => 0,
@@ -1275,7 +1269,7 @@ impl CubeStagedMatmulPlan {
             stage_bytes,
             budget_bytes: hw
                 .shared_memory_budget()
-                .saturating_sub(box_beside + drained_beside + routine_bytes),
+                .saturating_sub(drained_beside + routine_bytes),
         };
         let fill = self.ring_fill(item, packings, stage);
         let stages = RingLayout::new(room, self.pipelining, fill).bytes();
@@ -1283,10 +1277,7 @@ impl CubeStagedMatmulPlan {
             CubeStagedWindowPlacement::InFreedStages => stages.max(drained),
             CubeStagedWindowPlacement::BesideStages => stages + drained,
         };
-        let held = match self.fill.filling_planes > 0 {
-            true => live.max(stored),
-            false => live + stored,
-        };
+        let held = live.max(stored);
         CubeStagedSharedMemory {
             bytes: held + routine_bytes,
             room,
