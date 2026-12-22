@@ -501,7 +501,6 @@ struct PlaneFragmentAttentionReading {
     pub read: AttentionRead,
     pub cache_stage: ElemType,
     pub probability_scale_exponent: u32,
-    pub values: FragmentSource,
     pub score_item: MatmulWorkItem,
     pub value_item: MatmulWorkItem,
     pub grid: PlaneFragmentMatmulMicrokernelSettings,
@@ -551,7 +550,6 @@ impl PlaneFragmentAttentionReading {
             read,
             cache_stage,
             probability_scale_exponent: read.probability_scale_exponent(item.sum),
-            values,
             score_item,
             value_item,
             grid,
@@ -622,7 +620,8 @@ impl PlaneFragmentAttentionReading {
             hw,
             &score,
             &self.value_item,
-            self.values,
+            // Decoded or not, a stage holds its values in the element they are read in.
+            FragmentSource::Values(self.read.value),
             grid,
             self.value_tile,
         )?;
