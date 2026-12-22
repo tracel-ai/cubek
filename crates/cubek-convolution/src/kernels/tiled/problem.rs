@@ -513,10 +513,9 @@ impl ConvProblem {
         }
     }
 
-    /// The check each axis of [`Self::input_projection`] states: a zero edge on a spatial axis whose
-    /// window leaves the input, `None`, which leaves the launch's own, on every other. A launch
-    /// checks no axis whose dimensions lie end to end, though windows that do still run past the
-    /// input by their end padding. It checks every axis a data gradient reads past.
+    /// The check to state on each axis of [`Self::input_projection`]: a zero edge where a window
+    /// leaves the input, `None` where the launch's own holds. The launch takes windows laid end to
+    /// end as in bounds, but the last of them can still run past the input by its end padding.
     pub fn input_edges(&self) -> Vec<Option<Boundary>> {
         let spatial = self
             .spatial

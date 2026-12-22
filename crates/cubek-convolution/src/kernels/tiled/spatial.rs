@@ -157,11 +157,20 @@ mod tests {
     use cubecl::tile::layout::Offset;
 
     fn strided(kernel: usize, stride: usize, padding: usize, out: usize) -> SpatialDim {
+        padded(kernel, stride, (padding, padding as isize), out)
+    }
+
+    fn padded(
+        kernel: usize,
+        stride: usize,
+        (padding, padding_end): (usize, isize),
+        out: usize,
+    ) -> SpatialDim {
         let window = SpatialWindow {
             stride,
             padding,
             dilation: 1,
-            padding_end: padding as isize,
+            padding_end,
         };
         let gathered = window.output(SpatialExtent(out), TapCount(kernel));
         SpatialDim {
@@ -172,14 +181,20 @@ mod tests {
         }
     }
 
-    /// The dims the phase tests sweep: every window whose forward output has at least one cell.
+    /// The dims the phase tests sweep: every window whose forward output has at least one cell, its
+    /// end padded as its beginning, less and more.
     fn swept_dims() -> impl Iterator<Item = SpatialDim> {
         (1..=7_usize).flat_map(|kernel| {
             (2..=4_usize).flat_map(move |stride| {
                 (0..kernel).flat_map(move |padding| {
-                    (1..=17_usize)
-                        .filter(move |out| out + 2 * padding >= kernel)
-                        .map(move |out| strided(kernel, stride, padding, out))
+                    (-2..=2_isize).flat_map(move |uneven| {
+                        let ends = (padding, padding as isize + uneven);
+                        (1..=17_usize)
+                            .filter(move |&out| {
+                                (out + padding) as isize + ends.1 >= kernel as isize
+                            })
+                            .map(move |out| padded(kernel, stride, ends, out))
+                    })
                 })
             })
         })

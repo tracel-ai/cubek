@@ -200,3 +200,9 @@ fn a_strided_data_grad_is_zero_at_the_positions_no_window_reads() {
         .padding([(1, -3); 2]);
     check_conv(CUBE, Pass::BackwardData, [16; 2], conv);
 }
+
+#[test]
+fn a_strided_data_grad_padded_more_after_its_input_matches_the_host() {
+    let conv = Conv::of(F16).kernel([4]).stride([2]).padding([(1, 3)]);
+    check_conv(CUBE, Pass::BackwardData, [37], conv);
+}

@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 /// Spatial convolution arguments (stride / beginning padding / dilation per spatial dim).
 ///
-/// End padding is represented by the spatial extent of the output binding.
+/// The tiled routines pad the end as the beginning, and decline an output of another extent: a
+/// window that pads its ends apart is a [`SpatialWindow`]. The other kernels read the end padding
+/// from the output's extent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(into = "ArgsRepr", try_from = "ArgsRepr")]
 pub struct ConvolutionArgs<const N_SPATIAL: usize> {
@@ -272,5 +274,19 @@ mod tests {
             padding_end: -9,
         };
         assert_eq!(window.output(SpatialExtent(8), TapCount(1)), 0);
+    }
+
+    #[test]
+    fn a_stored_window_loads_with_the_end_padding_it_had() {
+        for padding_end in [-3, 0, 1, 2] {
+            let window = SpatialWindow {
+                stride: 2,
+                padding: 1,
+                dilation: 1,
+                padding_end,
+            };
+            let stored = WindowRepr::from(window);
+            assert_eq!(SpatialWindow::from(stored), window);
+        }
     }
 }
