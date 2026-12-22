@@ -51,14 +51,14 @@ fn stored(
         }
         data[cell] = *value;
     }
-    let handle = match element {
-        F16 => {
-            let halves: Vec<f16> = data.into_iter().map(f16::from_f32).collect();
-            client.create_from_slice(bytemuck::cast_slice(&halves))
-        }
-        _ => client.create_from_slice(bytemuck::cast_slice(&data)),
+    let halves: Vec<f16> = data.iter().copied().map(f16::from_f32).collect();
+    let bytes: &[u8] = match element {
+        F16 => bytemuck::cast_slice(&halves),
+        _ => bytemuck::cast_slice(&data),
     };
-    let handle = handle.offset_start((lead * element.size()) as u64);
+    let handle = client
+        .create_from_slice(bytes)
+        .offset_start((lead * element.size()) as u64);
     TensorHandle::new(
         handle,
         Shape::from(shape.to_vec()),
