@@ -139,10 +139,11 @@ fn no_listed_packed_setting_gives_a_wrong_product_past_one_fragment_of_rows() {
         .flat_map(|answers| answers.wrong.iter().map(String::as_str))
         .collect();
     assert!(wrong.is_empty(), "wrong products:\n{}", wrong.join("\n"));
-    if lists.iter().all(|answers| answers.matched == 0) {
-        let why = "no listed packed setting launched".to_string();
-        TestOutcome::Validated(ValidationResult::Skipped(why)).enforce();
-    }
+    let outcome = match lists.iter().any(|answers| answers.matched > 0) {
+        true => ValidationResult::Pass,
+        false => ValidationResult::Skipped("no listed packed setting launched".to_string()),
+    };
+    TestOutcome::Validated(outcome).enforce();
 }
 
 fn nvfp4_few_row_products(seed: usize) -> Vec<PackedProduct> {

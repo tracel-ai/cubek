@@ -1,6 +1,9 @@
+use std::any::Any;
 use std::collections::BTreeSet;
+use std::fmt::Debug;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use cubecl::client::Client;
 use cubek_matmul::kernels::MatmulRoutine;
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_std::Hardware;
@@ -44,21 +47,21 @@ where
                 answers.refused += 1;
                 answers.reasons.insert(why.to_string());
             }
-            Err(panic) => {
-                answers.panicked.push(format!(
-                    "{case:?} panicked: {}",
-                    panic
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                        .or(panic.downcast_ref::<&str>().copied())
-                        .unwrap_or("a panic of another payload")
-                ));
-                // The failed launch leaves its error queued, which the next case would read.
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    cubecl_common::future::block_on(client.sync())
-                }));
-            }
+            Err(panic) => answers.panicked.push(drained(&client, case, panic)),
         }
     }
     answers
+}
+
+/// What `case` panicked with, once `client` is drained of the error the failed launch leaves queued,
+/// which the next case would read.
+fn drained(client: &Client, case: &impl Debug, panic: Box<dyn Any + Send>) -> String {
+    let sync = AssertUnwindSafe(|| cubecl_common::future::block_on(client.sync()));
+    let _ = catch_unwind(sync);
+    let why = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or(panic.downcast_ref::<&str>().copied())
+        .unwrap_or("a panic of another payload");
+    format!("{case:?} panicked: {why}")
 }
