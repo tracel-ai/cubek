@@ -148,18 +148,6 @@ impl PlaneFragmentMatmulMicrokernel {
         self.grid
     }
 
-    /// Whether this plane is known to give wrong sums: two fragments along `m` and one along `n`
-    /// of a 16-column instruction, rows laid along `m`, once both rows of fragments are used.
-    pub fn sums_wrong(&self) -> bool {
-        const ROWS_OF_FRAGMENTS: usize = 2;
-        const WRONG_COLUMNS: usize = 16;
-        let [_, (_, columns), _] = self.instruction.shape_along(self.grid.rows_along);
-        self.grid.rows_along == PlaneFragmentRowsAlong::M
-            && self.grid.along_m.get() == ROWS_OF_FRAGMENTS
-            && self.grid.along_n.get() == 1
-            && columns == WRONG_COLUMNS
-    }
-
     /// `product` on this plane's instruction, `along_m` by `along_n` fragments, `depth` steps of
     /// its contraction, spending what the instruction does on `hw`: a product that states its
     /// fragments, beside the one this plane computes. Its other grid values are this plane's.
@@ -718,6 +706,19 @@ impl PlaneFragmentMatmulMicrokernel {
                 };
                 Some(plane.with_blocks(Some(space)))
             })
+            // Judged after the grid has narrowed to one that divides `N`.
+            .filter(|plane| !plane.sums_wrong())
+    }
+
+    /// Whether this plane is known to give wrong sums: several fragments along `m` and one along
+    /// `n` of a 16-column instruction, rows laid along `m`.
+    fn sums_wrong(&self) -> bool {
+        const WRONG_COLUMNS: usize = 16;
+        let [_, (_, columns), _] = self.instruction.shape_along(self.grid.rows_along);
+        self.grid.rows_along == PlaneFragmentRowsAlong::M
+            && self.grid.along_m.get() > 1
+            && self.grid.along_n.get() == 1
+            && columns == WRONG_COLUMNS
     }
 
     /// The plane against decoded stages of `item`, cut by the tile as a float plane is, its unit

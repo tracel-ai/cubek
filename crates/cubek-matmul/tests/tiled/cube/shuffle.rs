@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use cubecl::client::Client;
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings,
+    CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, CubeStagedMatmulRoutine,
     HypercubeShuffleLastArrivalMatmulRoutine, LoadingSchedule, PlaneShuffleMatmulRoutine,
     PlaneShuffleMatmulRoutineSettings,
 };
@@ -120,6 +120,10 @@ fn no_listed_tensor_core_setting_gives_a_wrong_sum_at_32_rows() {
     );
     let settings = HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(hypercube.hw());
     wrong.extend(wrong_sums(&hypercube, &hypercube.at(settings, &products)));
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let uneven = [PackedProduct::of(Stored::Bf16, rows).m(32).n(80).k(256)];
+    let settings = CubeStagedMatmulRoutine::packed_settings(staged.hw());
+    wrong.extend(wrong_sums(&staged, &staged.at(settings, &uneven)));
     assert!(wrong.is_empty(), "wrong sums:\n{}", wrong.join("\n"));
 }
 

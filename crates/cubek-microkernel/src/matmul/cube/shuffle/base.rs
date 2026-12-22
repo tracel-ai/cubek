@@ -730,9 +730,7 @@ impl CubeShuffleMatmulMicrokernel {
         let planes = PlaneFragmentMatmulMicrokernel::admits(item)
             .is_ok()
             .then(|| PlaneFragmentMatmulMicrokernel::candidates(hw, item, settings));
-        // Judged after the plane has narrowed its grid to one that divides `N`.
-        let planes = flatten_optional(planes).filter(|plane| !plane.sums_wrong());
-        planes.filter_map(move |plane| {
+        flatten_optional(planes).filter_map(move |plane| {
             let windows = item.blocks?.k / plane.tile_extent(plane.dimensions().k);
             let planes_along_k = NonZeroUsize::new(split_planes(windows, target))?;
             let cells =
