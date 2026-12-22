@@ -92,6 +92,11 @@ impl ConvBinding {
         let input = match inside {
             true => input,
             false => input.boundary(BoundaryPolicy::Every(Boundary::Zero)),
+        }
+        .build()?;
+        let input = match problem.reads_inside() {
+            true => input,
+            false => input.with_boundaries(&problem.input_edges())?,
         };
         let phased = roles.phasing != ConvPhasing::Whole;
         let rhs_axes = roles.rhs_axes();
@@ -122,7 +127,7 @@ impl ConvBinding {
             true => out.with_boundaries(&masked)?,
             false => out,
         };
-        let (input, rhs) = (input.build()?, rhs.build()?);
+        let rhs = rhs.build()?;
         let bias = operands
             .bias
             .map(|bias| {

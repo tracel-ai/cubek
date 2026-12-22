@@ -31,12 +31,12 @@ impl std::fmt::Debug for SpatialDim {
 }
 
 impl SpatialDim {
-    /// Whether every position the window reads lies in the gathered operand, so no read needs a
-    /// check of its own.
+    /// Whether every position the window of a forward or a weight gradient reads lies in the input,
+    /// so no read needs a check of its own. A data gradient reads by another map.
     pub fn reads_inside(&self) -> bool {
         let last = self.out_cells.saturating_sub(1) * self.window.stride
             + self.tap_count.saturating_sub(1) * self.window.dilation;
-        self.window.padding == 0 && last < self.gathered_cells
+        self.window.padding_start == 0 && last < self.gathered_cells
     }
 }
 
@@ -52,7 +52,10 @@ impl SpatialDim {
     ///
     /// On a stride of 0, against the assumption.
     pub fn phase_lead(&self) -> usize {
-        match (self.window.padding, self.out_cells % self.window.stride) {
+        match (
+            self.window.padding_start,
+            self.out_cells % self.window.stride,
+        ) {
             (0, 0) => 0,
             (0, _) => self.window.stride,
             (padding, _) => padding,
@@ -107,7 +110,7 @@ impl SpatialDim {
     ///
     /// On a stride of 0, against the assumption.
     pub fn phased_gradient_map(&self, out: Dimension, tap: Dimension) -> PhysicalAxisMap {
-        let behind = (self.phase_lead() - self.window.padding) / self.window.stride;
+        let behind = (self.phase_lead() - self.window.padding_start) / self.window.stride;
         PhysicalAxisMap::scaled(&[(out, Scale::Static(1)), (tap, Scale::Static(-1))])
             .shifted(-(behind as isize))
     }
@@ -153,16 +156,24 @@ impl SpatialDim {
 mod tests {
     use super::*;
     use crate::kernels::tiled::ConvDimension;
-    use crate::launch::EndPadding;
     use crate::launch::{SpatialExtent, TapCount};
     use cubecl::tile::layout::Offset;
 
     fn strided(kernel: usize, stride: usize, padding: usize, out: usize) -> SpatialDim {
+        padded(kernel, stride, (padding, padding as isize), out)
+    }
+
+    fn padded(
+        kernel: usize,
+        stride: usize,
+        (padding_start, padding_end): (usize, isize),
+        out: usize,
+    ) -> SpatialDim {
         let window = SpatialWindow {
             stride,
-            padding,
+            padding_start,
             dilation: 1,
-            end: EndPadding::AsBeginning,
+            padding_end,
         };
         let gathered = window.output(SpatialExtent(out), TapCount(kernel));
         SpatialDim {
@@ -173,14 +184,20 @@ mod tests {
         }
     }
 
-    /// The dims the phase tests sweep: every window whose forward output has at least one cell.
+    /// The dims the phase tests sweep: every window whose forward output has at least one cell, its
+    /// end padded as its beginning, less and more.
     fn swept_dims() -> impl Iterator<Item = SpatialDim> {
         (1..=7_usize).flat_map(|kernel| {
             (2..=4_usize).flat_map(move |stride| {
                 (0..kernel).flat_map(move |padding| {
-                    (1..=17_usize)
-                        .filter(move |out| out + 2 * padding >= kernel)
-                        .map(move |out| strided(kernel, stride, padding, out))
+                    (-2..=2_isize).flat_map(move |uneven| {
+                        let ends = (padding, padding as isize + uneven);
+                        (1..=17_usize)
+                            .filter(move |&out| {
+                                (out + padding) as isize + ends.1 >= kernel as isize
+                            })
+                            .map(move |out| padded(kernel, stride, ends, out))
+                    })
                 })
             })
         })
@@ -213,9 +230,13 @@ mod tests {
     #[test]
     fn each_tap_pairs_the_forward_row() {
         for dim in swept_dims() {
-            let (stride, padding) = (dim.window.stride as isize, dim.window.padding as isize);
+            let (stride, padding) = (
+                dim.window.stride as isize,
+                dim.window.signed_padding_start(),
+            );
             let rows = dim.gathered_cells as isize;
-            let behind = ((dim.phase_lead() - dim.window.padding) / dim.window.stride) as isize;
+            let behind =
+                ((dim.phase_lead() - dim.window.padding_start) / dim.window.stride) as isize;
             for phase in 0..dim.window.stride {
                 for (cell, position) in written_cells(&dim, phase) {
                     for tap in 0..dim.phased_taps() {
