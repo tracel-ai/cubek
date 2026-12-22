@@ -128,6 +128,12 @@ impl CubeStagedMatmulMicrokernel {
         why: "a copy engine lands every input it fills in a stage, so it reads none where it lies",
     };
 
+    /// What a whole-grid scratch is declined with where the planes write their own cells: it runs as
+    /// the one-tile scratch does, so a race would time one kernel twice.
+    pub const NOTHING_TO_BOUNCE: Decline = Decline::Unserved {
+        why: "a whole-grid scratch holds what the planes bounce, and these planes write their own cells",
+    };
+
     /// The microkernel `settings` ask for, its planes running `plane`, a stage spanning `depth`
     /// along the contraction, each operand read as `reads` says.
     pub fn new(
@@ -359,7 +365,9 @@ impl CubeStagedMatmulMicrokernel {
     /// # Errors
     ///
     /// A matrix instruction on a device that commits to no plane width; an input read where it
-    /// lies beside a fill an engine moves ([`IN_PLACE_BY_ENGINE`](Self::IN_PLACE_BY_ENGINE));
+    /// lies beside a fill an engine moves ([`IN_PLACE_BY_ENGINE`](Self::IN_PLACE_BY_ENGINE)); a
+    /// whole-grid scratch for planes that bounce nothing
+    /// ([`NOTHING_TO_BOUNCE`](Self::NOTHING_TO_BOUNCE));
     /// planes set aside to fill where they cannot be ([`CubeStagedFillingDecline`]); a plane group
     /// MMA its fill and drain do not serve; planes merging along `K` into a box the TMA engine
     /// stores ([`CubeStagedBoxDecline::SplitAlongK`]).
@@ -593,6 +601,9 @@ impl CubeStagedMatmulResolution {
             Some(_) => plan.scratch.at_least_bouncing(true),
             None => Scratch::None,
         };
+        if plan.scratch == Scratch::WholeGrid && window == Scratch::None {
+            return Err(CubeStagedMatmulMicrokernel::NOTHING_TO_BOUNCE);
+        }
         let merges = matches!(drain, CubeStagedDrain::Merged { .. });
         let bounces = merges || cut_short || item.destination == MatmulDestination::Sink;
         let scratch = match bounces {
