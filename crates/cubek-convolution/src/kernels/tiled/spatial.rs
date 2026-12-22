@@ -36,7 +36,7 @@ impl SpatialDim {
     pub fn reads_inside(&self) -> bool {
         let last = self.out_cells.saturating_sub(1) * self.window.stride
             + self.tap_count.saturating_sub(1) * self.window.dilation;
-        self.window.padding == 0 && last < self.gathered_cells
+        self.window.padding_start == 0 && last < self.gathered_cells
     }
 }
 
@@ -52,7 +52,10 @@ impl SpatialDim {
     ///
     /// On a stride of 0, against the assumption.
     pub fn phase_lead(&self) -> usize {
-        match (self.window.padding, self.out_cells % self.window.stride) {
+        match (
+            self.window.padding_start,
+            self.out_cells % self.window.stride,
+        ) {
             (0, 0) => 0,
             (0, _) => self.window.stride,
             (padding, _) => padding,
@@ -107,7 +110,7 @@ impl SpatialDim {
     ///
     /// On a stride of 0, against the assumption.
     pub fn phased_gradient_map(&self, out: Dimension, tap: Dimension) -> PhysicalAxisMap {
-        let behind = (self.phase_lead() - self.window.padding) / self.window.stride;
+        let behind = (self.phase_lead() - self.window.padding_start) / self.window.stride;
         PhysicalAxisMap::scaled(&[(out, Scale::Static(1)), (tap, Scale::Static(-1))])
             .shifted(-(behind as isize))
     }
@@ -163,12 +166,12 @@ mod tests {
     fn padded(
         kernel: usize,
         stride: usize,
-        (padding, padding_end): (usize, isize),
+        (padding_start, padding_end): (usize, isize),
         out: usize,
     ) -> SpatialDim {
         let window = SpatialWindow {
             stride,
-            padding,
+            padding_start,
             dilation: 1,
             padding_end,
         };
@@ -227,9 +230,13 @@ mod tests {
     #[test]
     fn each_tap_pairs_the_forward_row() {
         for dim in swept_dims() {
-            let (stride, padding) = (dim.window.stride as isize, dim.window.padding as isize);
+            let (stride, padding) = (
+                dim.window.stride as isize,
+                dim.window.signed_padding_start(),
+            );
             let rows = dim.gathered_cells as isize;
-            let behind = ((dim.phase_lead() - dim.window.padding) / dim.window.stride) as isize;
+            let behind =
+                ((dim.phase_lead() - dim.window.padding_start) / dim.window.stride) as isize;
             for phase in 0..dim.window.stride {
                 for (cell, position) in written_cells(&dim, phase) {
                     for tap in 0..dim.phased_taps() {

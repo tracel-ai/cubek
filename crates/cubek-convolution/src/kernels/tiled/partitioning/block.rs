@@ -59,7 +59,7 @@ mod tests {
     fn roles(operation: ConvolutionOperation, groups: usize) -> ConvRoles {
         let window = SpatialWindow {
             stride: 1,
-            padding: 1,
+            padding_start: 1,
             dilation: 1,
             padding_end: 1,
         };

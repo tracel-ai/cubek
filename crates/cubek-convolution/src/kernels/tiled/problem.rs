@@ -480,7 +480,7 @@ impl ConvProblem {
             || self
                 .spatial
                 .iter()
-                .any(|spatial_dim| spatial_dim.window.padding > 0)
+                .any(|spatial_dim| spatial_dim.window.padding_start > 0)
     }
 
     /// The input as the tiled contraction reads it, over [`ConvRoles::lhs`]: a channels last buffer,

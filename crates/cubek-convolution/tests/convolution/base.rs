@@ -265,7 +265,7 @@ impl<const N: usize> Conv<N> {
     pub(crate) fn windows(&self) -> [SpatialWindow; N] {
         core::array::from_fn(|axis| SpatialWindow {
             stride: self.stride[axis],
-            padding: self.padding[axis].0,
+            padding_start: self.padding[axis].0,
             dilation: self.dilation[axis],
             padding_end: self.padding[axis].1,
         })

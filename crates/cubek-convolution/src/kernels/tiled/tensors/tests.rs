@@ -19,7 +19,7 @@ const F32: ElemType = ElemType::Float(FloatKind::F32);
 const fn window(stride: usize, padding: usize, dilation: usize) -> SpatialWindow {
     SpatialWindow {
         stride,
-        padding,
+        padding_start: padding,
         dilation,
         padding_end: padding as isize,
     }

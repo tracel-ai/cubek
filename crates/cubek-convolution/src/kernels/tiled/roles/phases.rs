@@ -72,7 +72,7 @@ mod tests {
         (strides.iter())
             .map(|&stride| SpatialWindow {
                 stride,
-                padding: 1,
+                padding_start: 1,
                 dilation: 1,
                 padding_end: 1,
             })
