@@ -525,10 +525,12 @@ mod tests {
         devices::offering_mma(hw, [shape((16, 8, 16))])
     }
 
-    /// An M2 offering `simdgroup_matrix`'s `8 × 8 × 8` through both transports.
+    /// An M2 offering `8 × 8 × 8` through both transports, on a target whose accumulator is not the
+    /// next product's `A`.
     fn m2() -> Hardware {
         let eight = shape((8, 8, 8));
-        devices::offering_mma(devices::offering_cmma(devices::m2_pro(), [eight]), [eight])
+        let hw = devices::without_matrix_unit(devices::m2_pro());
+        devices::offering_mma(devices::offering_cmma(hw, [eight]), [eight])
     }
 
     fn item() -> AttentionBackwardWorkItem {

@@ -1008,7 +1008,7 @@ mod tests {
     fn every_setting_prepares_where_cubes_meet() {
         let problem = MatmulRoutineProblem::dense(37, 29, 300, F16)
             .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
-        for hw in [devices::strix_halo(), devices::h100()].map(offering) {
+        for hw in [devices::bare_strix_halo(), devices::h100()].map(offering) {
             for settings in HypercubeLastArrivalMatmulRoutine::settings(&hw) {
                 let (blueprint, _) =
                     HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings)
@@ -1031,7 +1031,7 @@ mod tests {
     #[test]
     fn declines_lacking_every_feature() {
         let problem = MatmulRoutineProblem::dense(64, 64, 512, F16);
-        let lacking = devices::lacking_every_feature(offering(devices::strix_halo()));
+        let lacking = devices::lacking_every_feature(offering(devices::bare_strix_halo()));
         let declined = HypercubeLastArrivalMatmulRoutine::prepare(
             &lacking,
             &problem,
@@ -1048,7 +1048,7 @@ mod tests {
         let problem = MatmulRoutineProblem::dense(64, 64, 512, F16);
         let settings = HypercubeLastArrivalMatmulRoutineSettings::DEFAULT;
         let isolated = {
-            let mut hw = offering(devices::strix_halo());
+            let mut hw = offering(devices::bare_strix_halo());
             devices::features(&mut hw).device_memory_scope = false;
             hw
         };
@@ -1063,7 +1063,7 @@ mod tests {
             "{declined:?}"
         );
         let uncounted = {
-            let mut hw = offering(devices::strix_halo());
+            let mut hw = offering(devices::bare_strix_halo());
             devices::topology(&mut hw).num_streaming_multiprocessors = None;
             hw
         };
@@ -1074,20 +1074,20 @@ mod tests {
         );
     }
 
-    /// The grid is the device's workers times the setting's count, whatever the product: forty
-    /// workers at four a worker spawn a hundred and sixty cubes for a product of fewer tiles, of as
+    /// The grid is the device's workers times the setting's count, whatever the product: twenty
+    /// workers at four a worker spawn eighty cubes for a product of fewer tiles, of as
     /// many and of many more, and each cube's box holds the whole of `K`.
     #[test]
     fn the_grid_is_the_devices_whatever_the_product() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let settings = HypercubeLastArrivalMatmulRoutineSettings::DEFAULT;
-        for (m, n, k) in [(159 * 128, 256, 512), (2560, 2048, 256), (2048, 4096, 1024)] {
+        for (m, n, k) in [(79 * 128, 256, 512), (2560, 1024, 256), (2048, 4096, 1024)] {
             let problem = MatmulRoutineProblem::dense(m, n, k, F16)
                 .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
             let (blueprint, grid) =
                 HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings)
                     .expect("the routine runs here");
-            assert_eq!(grid.cubes(), Some(160), "{m}x{n}x{k}");
+            assert_eq!(grid.cubes(), Some(80), "{m}x{n}x{k}");
             assert_eq!(
                 blueprint.partitioning.cube_space().extent(K),
                 k,
@@ -1098,11 +1098,10 @@ mod tests {
 
     /// A cube is estimated by its run of the line, whichever tiles it lies in: `4096 × 2048 × 1024`
     /// in the default's `128 × 256` boxes, sixteen of `K` a stage, is two hundred and fifty-six
-    /// boxes of sixty-four stages, which a hundred and sixty cubes share in runs of a hundred and
-    /// three stages.
+    /// boxes of sixty-four stages, which eighty cubes share in runs of two hundred and five stages.
     #[test]
     fn a_cube_is_estimated_by_its_run() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let problem = MatmulRoutineProblem::dense(4096, 2048, 1024, F16)
             .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
         let (blueprint, grid) = HypercubeLastArrivalMatmulRoutine::prepare(
@@ -1115,13 +1114,13 @@ mod tests {
         let cube = partitioning.cube_space().space;
         assert_eq!((cube.extent(M), cube.extent(N)), (128, 256));
         assert_eq!(partitioning.stage().extent(K), 16);
-        let run = HypercubeLastArrivalMatmulRoutine::one_run(partitioning, 160)
+        let run = HypercubeLastArrivalMatmulRoutine::one_run(partitioning, 80)
             .cube_space()
             .space;
-        assert_eq!(grid.cubes(), Some(160));
+        assert_eq!(grid.cubes(), Some(80));
         assert_eq!(
             (run.extent(M), run.extent(N), run.extent(K)),
-            (128, 256, 103 * 16)
+            (128, 256, 205 * 16)
         );
     }
 
@@ -1154,7 +1153,7 @@ mod tests {
             ("rdna3", rdna3, AsElementPositions, 4),
             ("unstated", MmaLanes::Unstated, AsElementPositions, 1),
         ] {
-            let hw = holding(offering(devices::strix_halo()), lanes, stated);
+            let hw = holding(offering(devices::bare_strix_halo()), lanes, stated);
             let (blueprint, _) =
                 HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings)
                     .expect("the routine runs here");
@@ -1175,7 +1174,7 @@ mod tests {
         use cubek_std::layout::stored::{Operand, Packing};
         use cubek_std::layout::tile_order;
 
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let scheme = tile_order::nvfp4_scheme();
         let weight = Packing {
             operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
@@ -1418,7 +1417,7 @@ mod tests {
     /// launch, but dropping either changes the set.
     #[test]
     fn lists_every_float_candidate_a_race_takes_in_order() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let names: Vec<String> = HypercubeLastArrivalMatmulRoutine::settings(&hw)
             .iter()
             .map(ToString::to_string)
@@ -1442,7 +1441,7 @@ mod tests {
     /// cubes meet, it lists some for each.
     #[test]
     fn lists_nothing_where_cubes_cannot_meet_or_the_grid_has_no_size() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         assert!(!HypercubeLastArrivalMatmulRoutine::settings(&hw).is_empty());
         assert!(!HypercubeLastArrivalMatmulRoutine::packed_settings(&hw).is_empty());
         let mut no_scope = hw.clone();
@@ -1496,7 +1495,7 @@ mod tests {
     fn validates_workspace_zero_extents_atomics_and_roles() {
         use cubek_std::layout::ColumnRoles;
 
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let settings = HypercubeLastArrivalMatmulRoutineSettings::DEFAULT;
         let base = MatmulRoutineProblem::dense(256, 256, 512, F16);
 
@@ -1613,7 +1612,7 @@ mod tests {
 
     #[test]
     fn block_scaled_settings_empty_without_block_scaled_instruction() {
-        let hw = devices::rtx_pro_6000();
+        let hw = devices::without_matrix_instructions(devices::rtx_pro_6000());
         assert!(HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw).is_empty());
     }
 }

@@ -244,6 +244,35 @@ pub fn lacking_every_feature(mut hw: Hardware) -> Hardware {
     hw
 }
 
+/// `hw` with no matrix instruction, for a test to offer the only ones it asks of.
+pub fn without_matrix_instructions(mut hw: Hardware) -> Hardware {
+    let matmul = &mut features(&mut hw).matmul;
+    matmul.cmma.clear();
+    matmul.cube_mma.clear();
+    matmul.mma.clear();
+    matmul.scaled_mma.clear();
+    matmul.quantized_mma.clear();
+    matmul.wgmma.clear();
+    hw
+}
+
+/// [`without_matrix_instructions`], compiling for a target that hides which unit holds a cmma
+/// fragment's cell, so its sum bounces, and whose accumulator is not the next product's `A`.
+pub fn without_matrix_unit(hw: Hardware) -> Hardware {
+    let hw = without_matrix_instructions(hw);
+    on((*hw.properties).clone(), accumulator_not_a_target())
+}
+
+/// [`h100`] [`without_matrix_instructions`].
+pub fn bare_h100() -> Hardware {
+    without_matrix_instructions(h100())
+}
+
+/// [`strix_halo`] [`without_matrix_unit`].
+pub fn bare_strix_halo() -> Hardware {
+    without_matrix_unit(strix_halo())
+}
+
 /// `hw` offering exactly `shapes` through the vendor's fragment API (`cmma`).
 pub fn offering_cmma(mut hw: Hardware, shapes: impl IntoIterator<Item = MmaConfig>) -> Hardware {
     features(&mut hw).matmul.cmma = shapes.into_iter().collect();

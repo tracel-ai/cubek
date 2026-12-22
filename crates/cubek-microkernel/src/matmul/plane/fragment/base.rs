@@ -2112,7 +2112,7 @@ mod tests {
             PlaneFragmentDecoding::EachCodeRepeated
         );
         assert_eq!(
-            decoding(&devices::strix_halo()),
+            decoding(&devices::bare_strix_halo()),
             PlaneFragmentDecoding::Unoffered
         );
     }

@@ -539,10 +539,10 @@ mod tests {
         let problem = cached(1, 4096, e4m3, e4m3);
 
         assert_eq!(
-            problem.admit_on(&devices::m2_pro()),
+            problem.admit_on(&devices::cpu_12()),
             Err(ELEMENT_NOT_ON_DEVICE)
         );
-        assert_eq!(problem.admit_on(&storing_fp8(devices::m2_pro())), Ok(()));
+        assert_eq!(problem.admit_on(&storing_fp8(devices::cpu_12())), Ok(()));
     }
 
     /// A problem of no sequence or no query, a sequence's or all of them end to end, is declined;

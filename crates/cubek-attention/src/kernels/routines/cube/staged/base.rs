@@ -332,7 +332,7 @@ mod tests {
             k,
         };
         devices::offering_cmma(
-            hw,
+            devices::without_matrix_instructions(hw),
             [
                 shape(F16, (16, 16, 16)),
                 shape(F16, (32, 8, 16)),
@@ -958,7 +958,7 @@ mod tests {
         const BF16: ElemType = ElemType::Float(FloatKind::BF16);
 
         let no_fp8_mma = storing_fp8(devices::offering_cmma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [F16, BF16].map(|element| MmaConfig {
                 a_type: element,
                 b_type: element,

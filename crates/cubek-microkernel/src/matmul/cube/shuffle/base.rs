@@ -1093,7 +1093,7 @@ impl MatmulMicrokernel for CubeShuffleMatmulMicrokernel {
 mod tests {
     use super::*;
     use crate::matmul::{MatmulDestination, MatmulDimensions, MatmulReading, MatmulRows};
-    use cubecl::ir::{ElemType, FloatKind, IntKind};
+    use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
     use cubek_std::microkernel::OperandSource;
 
@@ -1107,7 +1107,7 @@ mod tests {
             CubeMeet::Atomic
         );
         assert_eq!(
-            CubeMeet::of(&hw, ElemType::Int(IntKind::I32)),
+            CubeMeet::of(&devices::m2_pro(), ElemType::Float(FloatKind::F32)),
             CubeMeet::InSlots
         );
     }

@@ -283,7 +283,8 @@ mod cube_staged {
             n,
             k,
         };
-        let mma_alone = devices::offering_mma(devices::strix_halo(), [f16_into_f32(16, 8, 16)]);
+        let mma_alone =
+            devices::offering_mma(devices::bare_strix_halo(), [f16_into_f32(16, 8, 16)]);
         let both = devices::offering_cmma(mma_alone.clone(), [f16_into_f32(16, 16, 16)]);
         let (_, problem) = problems(512)
             .into_iter()
