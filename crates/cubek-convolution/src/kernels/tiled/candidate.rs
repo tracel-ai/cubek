@@ -79,9 +79,9 @@ impl CubeStagedConvCandidate {
     ///
     /// Where it is `None`, [`launch`](Self::launch) declines before compiling anything. The launch
     /// is the one [`launch`](Self::launch) compiles for a convolution `key` keys only where its
-    /// batch is exact (or not contracted) and its output is dense: the key rounds a contracted
-    /// batch up to a power of two, which sets the stage walk, and omits the output's layout, which
-    /// sets the masking.
+    /// batch is exact (or not contracted) and its output is dense from its buffer's start: the key
+    /// rounds a contracted batch up to a power of two, which sets the stage walk, and omits the
+    /// output's layout, which sets the masking and the width it is written at.
     pub fn prepared(&self, key: &CubeStagedConvTuneKey) -> Option<CubeStagedConvPrepared> {
         self.preparer.prepare_keyed(key)
     }
@@ -102,12 +102,12 @@ impl CubeStagedConvCandidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::ConvolutionOperation;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, settings};
-    use crate::kernels::tiled::ConvProblem;
     use crate::kernels::tiled::routines::test_support::{
         cmma_8x32_only, dense, nvidia, nvidia_tf32,
     };
-    use crate::kernels::tiled::{ConvRoutine, CubeStagedConvRoutine};
+    use crate::kernels::tiled::{ConvBias, ConvProblem, ConvRoutine, CubeStagedConvRoutine};
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
     use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings as Fragments;
@@ -257,7 +257,15 @@ mod tests {
         let aligned = ConvProblem::from(&dense());
         let mut shifted = aligned.clone();
         shifted.start_bytes.lhs = 2;
-        for problem in [aligned, shifted] {
+        let biased = ConvProblem::from(&Conv2dProblem {
+            bias: ConvBias::PerChannel,
+            ..dense()
+        });
+        let data_grad = ConvProblem::from(&Conv2dProblem {
+            operation: ConvolutionOperation::BackwardData,
+            ..dense()
+        });
+        for problem in [aligned, shifted, biased, data_grad] {
             let key = CubeStagedConvTuneKey::of_problem(&problem, &hw);
             for candidate in CubeStagedConvCandidate::list(&hw) {
                 let settings = candidate.settings();
