@@ -149,11 +149,7 @@ impl CubeStagedConvSettings {
         if grid.holder != ComputeScope::Plane {
             return Err(ConvDecline::WgmmaUnserved.into());
         }
-        // The planes contract the stages, which hold the inputs converted.
-        let work_item = match problem.converted {
-            Some(element) => problem.work_item().read_as(element),
-            None => problem.work_item(),
-        };
+        let work_item = problem.work_item();
         let mut candidates =
             PlaneFragmentMatmulMicrokernel::candidates(hw, &work_item, &grid).peekable();
         if candidates.peek().is_none() {

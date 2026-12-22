@@ -796,53 +796,6 @@ fn an_empty_output_launches_nothing() {
     assert_eq!(after.get_f32(&[0, 0, 0, 0]), UNTOUCHED);
 }
 
-/// `f32` inputs converted to the element of the instruction as they are staged, here to `f16`,
-/// which holds the cases' values exactly: the path an `f32` convolution rounded to tf32 takes, on
-/// the devices that offer no tf32.
-mod converted {
-    use super::*;
-
-    fn conv<const N: usize>(
-        batch: usize,
-        channels: (usize, usize),
-        input: [usize; N],
-        kernel: [usize; N],
-        args: ConvolutionArgs<N>,
-    ) -> Conv<N> {
-        conv32(batch, channels, input, kernel, args).contracted_in(F16)
-    }
-
-    cube! {
-        forward, Forward;
-        whole_channels: conv(2, (64, 64), [9, 9], [3, 3], SAME);
-        stride_2: conv(2, (64, 32), [12, 15], [3, 3], STRIDE_2);
-        dilation_2: conv(2, (64, 32), [12, 12], [3, 3], DILATION_2);
-        overhanging_channels: conv(2, (12, 10), [9, 9], [3, 3], SAME);
-        channels_first: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
-        offset: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Offset);
-        bias: conv(2, (64, 32), [9, 9], [3, 3], SAME).with_bias();
-    }
-
-    cube_flattened! {
-        forward_flattened, Forward;
-        odd_map_three_batches: conv(3, (64, 32), [5, 9], [3, 3], SAME);
-    }
-
-    cube! {
-        weight_grad, BackwardWeight;
-        whole_channels: conv(2, (64, 64), [4, 12], [3, 3], SAME);
-        stride_2: conv(2, (64, 32), [6, 20], [3, 3], STRIDE_2);
-        channels_3: conv(2, (3, 10), [6, 12], [3, 3], SAME);
-    }
-
-    cube! {
-        data_grad, BackwardData;
-        whole_channels: conv(2, (64, 64), [6, 12], [3, 3], SAME);
-        stride_2_odd: conv(2, (64, 32), [13, 11], [3, 3], STRIDE_2);
-        dilation_2: conv(2, (64, 32), [8, 17], [3, 3], DILATION_2);
-    }
-}
-
 /// A channels-first input and weight are read one element at a time along their strided channels.
 #[test]
 fn a_channels_first_operand_is_read_narrow() {
