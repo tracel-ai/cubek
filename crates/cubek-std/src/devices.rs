@@ -17,9 +17,9 @@ use cubecl::ir::{
     MemoryDeviceProperties, TargetProperties, Type, UIntKind,
 };
 use cubecl::profile::TimingMethod;
-use cubecl_cpp::metal::report::MetalDeviceReport;
-use cubecl_cuda::{compiler::CudaBackend, report::CudaDeviceReport};
-use cubecl_hip::{compiler::HipBackend, report::HipDeviceReport};
+use cubecl_ir::devices::{
+    Codegen, cuda::CudaDeviceReport, hip::HipDeviceReport, metal::MetalDeviceReport,
+};
 
 use crate::Hardware;
 
@@ -397,10 +397,7 @@ pub(crate) fn hardware(device: DeviceProperties) -> Hardware {
 /// every instruction described here.
 fn nvidia(report: CudaDeviceReport) -> Hardware {
     on(
-        report.device_properties(
-            CudaBackend::Llvm,
-            CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1,
-        ),
+        report.device_properties(Codegen::Llvm, CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1),
         CudaDeviceReport::target_properties(),
     )
 }
@@ -408,9 +405,9 @@ fn nvidia(report: CudaDeviceReport) -> Hardware {
 /// The device cubecl's HIP runtime would open on `report`.
 fn amd(report: HipDeviceReport) -> Hardware {
     let device = report
-        .device_properties(HipBackend::Llvm)
+        .device_properties(Codegen::Llvm)
         .expect("cubecl should know the architecture of a described card");
-    on(device, report.target_properties(HipBackend::Llvm))
+    on(device, report.target_properties(Codegen::Llvm))
 }
 
 /// The device cubecl's Metal runtime would open on `report`.

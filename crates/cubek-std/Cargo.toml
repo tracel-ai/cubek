@@ -25,8 +25,8 @@ full = ["extended"]
 testing = ["dep:cubek-test-utils", "cubecl/test-runtime"]
 
 # Enables `pub mod devices`: the cards a test asks about without having them.
-# Only dev-dependencies turn it on, so no build that ships carries a runtime for it.
-devices = ["std", "dep:cubecl-cpp", "dep:cubecl-cuda", "dep:cubecl-hip"]
+# Only dev-dependencies turn it on.
+devices = ["cubecl-ir/apple"]
 
 # Enables `pub mod benchmarks` — catalogues for the contiguous, unary, and
 # memcpy_async subcategories. Off by default; the top-level `benchmarks`
@@ -39,10 +39,7 @@ cubek-test-utils = { workspace = true, optional = true }
 
 cubecl = { workspace = true, features = ["tile"] }
 cubecl-common = { workspace = true }
-cubecl-cpp = { workspace = true, features = ["std", "metal"], optional = true }
-cubecl-cuda = { workspace = true, features = ["std"], optional = true }
 cubecl-environment = { workspace = true }
-cubecl-hip = { workspace = true, features = ["std"], optional = true }
 cubecl-ir = { workspace = true, features = ["amd", "nvidia"] }
 log = { workspace = true }
 serde = { workspace = true }
