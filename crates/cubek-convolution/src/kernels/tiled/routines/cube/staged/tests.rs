@@ -8,11 +8,12 @@ use crate::eval::benchmarks::Conv2dProblem;
 use crate::eval::benchmarks::settings;
 use crate::kernels::tiled::ConvBias;
 use crate::kernels::tiled::routines::test_support::{
-    cell_stating_cmma, cmma_8x32_only, cmma_f32_only, cmma_only, cpu, dense, mma_only, nvidia,
-    nvidia_tf32, problems,
+    cell_stating_cmma, cmma_8x32_only, cmma_f32_only, cmma_only, cmma_tf32_and_f32, cpu, dense,
+    mma_only, nvidia, nvidia_tf32, problems,
 };
 use crate::kernels::tiled::{CI, ConvDecline, ConvProblem, ConvRoutine, CubeStagedConvSettings, P};
 use crate::launch::ConvolutionArgs;
+use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::CubeCount;
 use cubecl::tile::launch::Decline;
@@ -491,8 +492,8 @@ fn a_plane_group_setting_is_declined() {
     );
 }
 
-/// A problem that may be rounded to tf32 is where the device offers it, and runs exactly on a
-/// device that offers `f32` alone.
+/// A problem that may be rounded to tf32 is where the device offers an instruction of the setting's
+/// rows over it, and runs exactly where only `f32` has one.
 #[test]
 fn a_problem_that_may_be_rounded_runs_exactly_without_tf32() {
     let problem = ConvProblem {
@@ -502,13 +503,19 @@ fn a_problem_that_may_be_rounded_runs_exactly_without_tf32() {
             ..dense()
         })
     };
-    let converts = |hw| {
-        CubeStagedConvRoutine::prepare(&hw, &problem, &settings::F2X2_P2X2_T16)
+    let converts = |hw, rows| {
+        let settings = CubeStagedConvSettings {
+            rows: NonZeroUsize::new(rows).unwrap(),
+            ..settings::F2X2_P2X2_T16
+        };
+        CubeStagedConvRoutine::prepare(&hw, &problem, &settings)
             .expect("the setting prepares")
             .0
             .placement
             .converts_inputs
     };
-    assert!(converts(nvidia_tf32()));
-    assert!(!converts(cmma_f32_only()));
+    assert!(converts(nvidia_tf32(), 16));
+    assert!(!converts(cmma_f32_only(), 16));
+    assert!(converts(cmma_tf32_and_f32(), 16));
+    assert!(!converts(cmma_tf32_and_f32(), 8));
 }

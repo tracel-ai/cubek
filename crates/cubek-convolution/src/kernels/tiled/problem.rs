@@ -404,7 +404,8 @@ impl ConvProblem {
         }
     }
 
-    /// How a stage's fill reads each input: converted where the caller asks for it.
+    /// How a stage's fill reads each input: converted to [`converted`](Self::converted), which the
+    /// device offers an instruction over.
     pub fn input_reads(&self) -> MatmulOperands<MatmulRead> {
         let input = self
             .converted

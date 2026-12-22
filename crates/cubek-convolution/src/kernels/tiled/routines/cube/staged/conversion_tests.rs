@@ -9,14 +9,63 @@ use crate::launch::ConvolutionArgs;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::std::tensor::TensorHandle;
-use cubecl::zspace::Shape;
+use cubecl::zspace::{Shape, Strides};
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
 use cubek_std::routine::Routine;
 use cubek_std::{Hardware, InputBinding};
-use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, assert_equals_approx};
+use cubek_test_utils::{HostData, HostDataType, TestOutcome, assert_equals_approx};
+use half::f16;
 
 const F16: ElemType = ElemType::Float(FloatKind::F16);
 const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+/// How the inputs lie in their buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Dense,
+    /// Dense from the buffer's second element on.
+    Offset,
+    ChannelsFirst,
+}
+
+/// `values` of `shape`, stored in `element` as `layout` says.
+fn stored(
+    client: &Client,
+    shape: [usize; 4],
+    values: &[f32],
+    element: ElemType,
+    layout: Layout,
+) -> TensorHandle {
+    let [batches, rows, columns, channels] = shape;
+    let strides = match layout {
+        Layout::ChannelsFirst => [channels * rows * columns, columns, 1, rows * columns],
+        _ => [rows * columns * channels, columns * channels, channels, 1],
+    };
+    let lead = usize::from(layout == Layout::Offset);
+    let mut data = vec![f32::NAN; lead + batches * rows * columns * channels];
+    for (index, value) in values.iter().enumerate() {
+        let (mut rest, mut cell) = (index, lead);
+        for axis in (0..shape.len()).rev() {
+            cell += rest % shape[axis] * strides[axis];
+            rest /= shape[axis];
+        }
+        data[cell] = *value;
+    }
+    let handle = match element {
+        F16 => {
+            let halves: Vec<f16> = data.into_iter().map(f16::from_f32).collect();
+            client.create_from_slice(bytemuck::cast_slice(&halves))
+        }
+        _ => client.create_from_slice(bytemuck::cast_slice(&data)),
+    };
+    let handle = handle.offset_start((lead * element.size()) as u64);
+    TensorHandle::new(
+        handle,
+        Shape::from(shape.to_vec()),
+        Strides::new(&strides),
+        element,
+    )
+}
 
 /// The shapes of a convolution's operands under a `3x3` window padded by one.
 struct Shapes {
@@ -29,14 +78,16 @@ struct Shapes {
 
 impl Shapes {
     /// Whole numbers every sum stays exact in, and the output they are written to.
-    fn tensors(&self, client: &Client, inputs: ElemType) -> (ConvTensors, TensorHandle) {
+    fn tensors(
+        &self,
+        client: &Client,
+        inputs: ElemType,
+        layout: Layout,
+    ) -> (ConvTensors, TensorHandle) {
         let whole = |shape: [usize; 4], modulo: usize| {
             let cells = shape.iter().product::<usize>();
-            let data = (0..cells).map(|i| (i % modulo) as f32 - 3.0).collect();
-            let tensor = TestInput::builder(client.clone(), Shape::from(shape.to_vec()))
-                .dtype(inputs)
-                .custom(data)
-                .generate_without_host_data();
+            let values: Vec<f32> = (0..cells).map(|i| (i % modulo) as f32 - 3.0).collect();
+            let tensor = stored(client, shape, &values, inputs, layout);
             InputBinding::new(tensor.binding(), inputs)
         };
         let (input, rhs) = (whole(self.input, 7), whole(self.rhs, 5));
@@ -63,12 +114,17 @@ impl Shapes {
         (tensors.expect("the shapes agree"), written)
     }
 
-    /// What the convolution writes from inputs stored in `stored`, converted where `converted`
+    /// What the convolution writes from inputs stored in `inputs`, converted where `converted`
     /// says, or `None` where the device offers no instruction for it.
-    fn written(&self, stored: ElemType, converted: Option<ElemType>) -> Option<HostData> {
+    fn written(
+        &self,
+        inputs: ElemType,
+        converted: Option<ElemType>,
+        layout: Layout,
+    ) -> Option<HostData> {
         let client = cubecl::test_device().client();
         let hw = Hardware::from_client(&client);
-        let (tensors, written) = self.tensors(&client, stored);
+        let (tensors, written) = self.tensors(&client, inputs, layout);
         let problem = ConvProblem {
             converted,
             ..tensors.problem()
@@ -84,15 +140,15 @@ impl Shapes {
     }
 
     /// Inputs converted to `f16` give what the same values stored in `f16` give.
-    fn check(self) {
-        let Some(stored) = self.written(F16, None) else {
+    fn check(self, layout: Layout) {
+        let Some(exact) = self.written(F16, None, Layout::Dense) else {
             println!("skipped: the device offers no f16 matrix instruction of sixteen rows");
             return;
         };
         let converted = self
-            .written(F32, Some(F16))
+            .written(F32, Some(F16), layout)
             .expect("the instruction serves the converted inputs too");
-        TestOutcome::Validated(assert_equals_approx(&converted, &stored, 0.0)).enforce();
+        TestOutcome::Validated(assert_equals_approx(&converted, &exact, 0.0)).enforce();
     }
 }
 
@@ -105,7 +161,7 @@ fn a_forward_converts_its_inputs() {
         rhs: [64, 3, 3, 64],
         out: [2, 9, 9, 64],
     }
-    .check();
+    .check(Layout::Dense);
 }
 
 #[test]
@@ -117,7 +173,7 @@ fn a_strided_forward_converts_its_inputs() {
         rhs: [32, 3, 3, 64],
         out: [2, 6, 8, 32],
     }
-    .check();
+    .check(Layout::Dense);
 }
 
 #[test]
@@ -129,7 +185,7 @@ fn a_forward_of_overhanging_channels_converts_its_inputs() {
         rhs: [10, 3, 3, 12],
         out: [2, 9, 9, 10],
     }
-    .check();
+    .check(Layout::Dense);
 }
 
 #[test]
@@ -141,7 +197,7 @@ fn a_weight_gradient_converts_its_inputs() {
         rhs: [2, 4, 12, 64],
         out: [64, 3, 3, 64],
     }
-    .check();
+    .check(Layout::Dense);
 }
 
 #[test]
@@ -153,5 +209,25 @@ fn a_strided_data_gradient_converts_its_inputs() {
         rhs: [32, 3, 3, 64],
         out: [2, 13, 11, 64],
     }
-    .check();
+    .check(Layout::Dense);
+}
+
+#[test]
+fn an_offset_forward_converts_its_inputs() {
+    odd_map().check(Layout::Offset);
+}
+
+#[test]
+fn a_channels_first_forward_converts_its_inputs() {
+    odd_map().check(Layout::ChannelsFirst);
+}
+
+fn odd_map() -> Shapes {
+    Shapes {
+        operation: Forward,
+        stride: 1,
+        input: [2, 6, 7, 64],
+        rhs: [32, 3, 3, 64],
+        out: [2, 6, 7, 32],
+    }
 }
