@@ -39,6 +39,14 @@ const WIDE_FRAGMENT_COUNT: usize = 4;
 const WIDE_FRAGMENTS: PlaneFragmentMatmulMicrokernelSettings =
     PlaneFragmentMatmulMicrokernelSettings::grid(WIDE_FRAGMENT_COUNT, WIDE_FRAGMENT_COUNT, 1);
 
+/// Four planes down the rows, one along the columns: on [`WIDE_FRAGMENTS`], boxes tall enough to
+/// share each stage of the rhs widely while covering few output channels.
+const COLUMN_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(TALL_PLANE_COUNT, 1);
+
+/// Instruction steps of a middling stage: wide boxes of the default length can leave a processor
+/// the shared memory of one cube alone.
+const MIDDLING_STAGE_STEPS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+
 /// The counts of row fragments tried besides the base's.
 const OTHER_ROW_FRAGMENT_COUNTS: [usize; 2] = [FEWEST_ROW_FRAGMENT_COUNT, 4];
 
@@ -52,7 +60,8 @@ const FEWEST_ROW_FRAGMENT_COUNT: usize = 1;
 /// output rows over the instruction of fewest rows; the batch and the output positions flattened
 /// into the rows, on the base's planes, on taller grids of them and in the shortest boxes, the
 /// rows of those boxes' stages in order too, each flattened setting with and without the ring;
-/// the flattened base on [`WIDE_FRAGMENTS`], with stages of the default length and of one step).
+/// the flattened base on [`WIDE_FRAGMENTS`], with stages of the default length, of one step and of
+/// two, the last on [`COLUMN_PLANES`] too).
 /// Other interactions between those moves are not listed. The device prunes the list; the problem
 /// only orders it.
 #[derive(Debug)]
@@ -147,8 +156,8 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
     /// positions flattened on the base's planes, on [`FLATTENED_PLANES`] and with the fewest row
     /// fragments, the last one with the rows of its stages in order too, each of these with one
     /// stage in flight and with two, the flattened base on [`WIDE_FRAGMENTS`] with stages of the
-    /// default length and of one step, and, where `across`, one instruction a plane
-    /// with the planes spent across the output rows.
+    /// default length, of one step and of two, the last on [`COLUMN_PLANES`] too, and, where
+    /// `across`, one instruction a plane with the planes spent across the output rows.
     fn around(
         &self,
         base: CubeStagedConvSettings,
@@ -199,6 +208,12 @@ impl<'a> CubeStagedConvSettingsLister<'a> {
         let wide = with(WIDE_FRAGMENTS, planes).flattened();
         around.push(wide);
         around.push(wide.short_stages());
+        for planes in [planes, COLUMN_PLANES] {
+            around.push(CubeStagedConvSettings {
+                stage_steps: MIDDLING_STAGE_STEPS,
+                ..with(WIDE_FRAGMENTS, planes).flattened()
+            });
+        }
         let grown = PlaneFragmentMatmulMicrokernelSettings {
             along_m: count(self.fragments_in_budget(shape)),
             along_n: NonZeroUsize::MIN,
@@ -403,6 +418,19 @@ mod tests {
         wide.microkernel.plane = WIDE_FRAGMENTS;
         assert!(list.contains(&wide));
         assert!(list.contains(&wide.short_stages()));
+    }
+
+    /// The wide fragments are listed with stages of two steps, on the base's planes and in one
+    /// column of them.
+    #[test]
+    fn the_wide_fragments_are_listed_with_stages_of_two_steps() {
+        let list = list(&nvidia());
+        let mut middling = list[0].flattened();
+        middling.microkernel.plane = WIDE_FRAGMENTS;
+        middling.stage_steps = MIDDLING_STAGE_STEPS;
+        assert!(list.contains(&middling));
+        middling.microkernel.planes = COLUMN_PLANES;
+        assert!(list.contains(&middling));
     }
 
     /// Moving one setting at a time off the base keeps the list short.

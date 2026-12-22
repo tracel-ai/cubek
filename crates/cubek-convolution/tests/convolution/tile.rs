@@ -319,6 +319,24 @@ mod cube {
     }
 
     cases! {
+        forward_middling_stages, Forward;
+        many_stages: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(2, (64, 64), [18, 18], [3, 3], SAME);
+        overhanging: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        weight_grad_middling_stages, BackwardWeight;
+        many_stages: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(2, (64, 64), [18, 18], [3, 3], SAME);
+        overhanging: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
+        data_grad_middling_stages, BackwardData;
+        many_stages: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(2, (64, 64), [18, 18], [3, 3], SAME);
+        overhanging: pinned(settings::F4X4_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
+    }
+
+    cases! {
         planes_across_grouped_forward_flattened, Forward;
         two: pinned(settings::F1X2_P1X2_T16.across(2).flattened()), Instruction, conv(2, (64, 64), [7, 7], [3, 3], SAME).groups(2);
     }
