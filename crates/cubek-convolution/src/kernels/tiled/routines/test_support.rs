@@ -34,6 +34,14 @@ pub fn nvidia() -> Hardware {
     devices::offering_mma(hw, [shape(F16, (16, 8, 8))])
 }
 
+/// An NVIDIA GPU of the generation that reads `f32` rounded to tf32: [`nvidia`] with that
+/// instruction.
+pub fn nvidia_tf32() -> Hardware {
+    let tf32 = ElemType::Float(FloatKind::TF32);
+    let shapes = [shape(F16, (16, 16, 16)), shape(tf32, (16, 16, 8))];
+    devices::offering_cmma(nvidia(), shapes)
+}
+
 /// A device offering the cmma instruction alone.
 pub fn cmma_only() -> Hardware {
     devices::offering_cmma(devices::h100(), [shape(F16, (16, 16, 16))])

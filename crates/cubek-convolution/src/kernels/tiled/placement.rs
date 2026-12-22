@@ -15,6 +15,8 @@ pub struct ConvPlacement {
     pub widths: MatmulOperands<usize>,
     /// Whether the output is masked whatever its extent ([`ConvStaging::Masked`]).
     pub masks_out: bool,
+    /// Whether both inputs are bound as the words a stage's fill converts them from.
+    pub converts_inputs: bool,
     /// The dimensions the bias is bound by ([`ConvRoles::bias_dimensions`]), read by position in
     /// the kernel's order.
     pub bias: Vec<Dimension>,
@@ -45,6 +47,7 @@ impl ConvPlacement {
             partitioning,
             widths,
             masks_out: staging.masks_out(),
+            converts_inputs: problem.converted.is_some() && staging != ConvStaging::Direct,
             bias: roles.bias_dimensions(),
             elements: problem.kernel_elements(),
         };

@@ -12,9 +12,7 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMatmulMicrokernel,
     CubeStagedNeighbours,
 };
-use cubek_microkernel::matmul::{
-    MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite,
-};
+use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulOutputWrite};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel, StageLayout};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -116,7 +114,7 @@ impl Routine for CubeStagedConvRoutine {
             &pipelined,
             plane,
             CubeStagedDepth::Steps,
-            MatmulOperands::AS_BOUND,
+            problem.input_reads(),
         )
         .with_fill(CubeStagedFill::on(hw));
         let item = problem.work_item();

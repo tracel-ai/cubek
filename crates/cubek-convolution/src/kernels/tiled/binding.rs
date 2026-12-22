@@ -1,7 +1,8 @@
 use super::tensors::ConvOperands;
 use super::{ConvPhasing, ConvPlacement, ConvProblem, ConvRoutine};
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::tile::kind::Boundary;
-use cubecl::tile::launch::{BoundaryPolicy, Decline};
+use cubecl::tile::launch::{Arg, BoundaryPolicy, Decline, Labelled};
 use cubecl::tile::{Launcher, TileTensorLaunch};
 
 /// The arguments of one launch, its operands bound under its launcher. Its `Debug` names the type
@@ -12,6 +13,37 @@ pub struct ConvBinding {
     pub rhs: TileTensorLaunch,
     pub out: TileTensorLaunch,
     pub bias: Option<TileTensorLaunch>,
+}
+
+/// The element an input's buffer is bound in.
+#[derive(Debug, Clone, Copy)]
+enum InputElement {
+    Stored(ElemType),
+    /// Words of values of this kind, which a stage's fill converts.
+    Words(FloatKind),
+}
+
+impl InputElement {
+    fn of(stored: ElemType, placement: &ConvPlacement) -> Self {
+        match (stored, placement.converts_inputs) {
+            (ElemType::Float(kind), true) => Self::Words(kind),
+            _ => Self::Stored(stored),
+        }
+    }
+
+    fn bound(self) -> ElemType {
+        match self {
+            Self::Stored(element) => element,
+            Self::Words(_) => ElemType::UInt(UIntKind::U32),
+        }
+    }
+
+    fn read(self, input: Arg<'_, Labelled>) -> Arg<'_, Labelled> {
+        match self {
+            Self::Stored(_) => input,
+            Self::Words(kind) => input.packed(kind),
+        }
+    }
 }
 
 /// One launch ready to dispatch: operands bound for a blueprint, which is the one the kernel
@@ -82,10 +114,12 @@ impl ConvBinding {
         let partitioning = &placement.partitioning;
         let roles = problem.roles();
         let widths = placement.widths;
+        let [lhs, rhs] = [problem.elements.lhs, problem.elements.rhs]
+            .map(|stored| InputElement::of(stored, placement));
         let input = launcher
-            .arg(operands.input, problem.elements.lhs)
-            .gathered(problem.input_projection())
-            .vectorize(widths.lhs);
+            .arg(operands.input, lhs.bound())
+            .gathered(problem.input_projection());
+        let input = lhs.read(input).vectorize(widths.lhs);
         // A box that overhangs a gathered dimension reads past the input even where every real
         // output position reads inside it.
         let inside = problem.reads_inside() && !partitioning.overhangs_gathered(&roles);
@@ -95,12 +129,12 @@ impl ConvBinding {
         };
         let phased = roles.phasing != ConvPhasing::Whole;
         let rhs_axes = roles.rhs_axes();
-        let rhs = launcher.arg(operands.rhs, problem.elements.rhs);
-        let rhs = match phased {
-            true => rhs.gathered(problem.phased_weight_projection()),
-            false => rhs.dimensions(&rhs_axes),
-        }
-        .vectorize(widths.rhs);
+        let weight = launcher.arg(operands.rhs, rhs.bound());
+        let weight = match phased {
+            true => weight.gathered(problem.phased_weight_projection()),
+            false => weight.dimensions(&rhs_axes),
+        };
+        let rhs = rhs.read(weight).vectorize(widths.rhs);
         // A tap past the weight's end reads zero, which only a checked axis does.
         let rhs = match problem.phased_tap_strides().next().is_none() {
             true => rhs,

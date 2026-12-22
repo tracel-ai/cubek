@@ -5,15 +5,15 @@ use super::{
 use crate::components::ConvolutionOperation;
 use crate::definition::{ConvCost, ConvCostDim};
 use crate::launch::{SpatialExtent, SpatialWindow, TapCount};
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::layout::{ElemAlignment, PhysicalAxisMap};
 use cubecl::tile::{Dimension, Projection, Space};
 use cubecl::tune::Work;
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
 use cubek_microkernel::matmul::{
-    MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulReading, MatmulRows,
-    MatmulWorkItem,
+    MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulRead, MatmulReading,
+    MatmulRows, MatmulWorkItem,
 };
 use cubek_std::microkernel::OperandSource;
 use cubek_std::routine::EstimatedProblem;
@@ -172,6 +172,9 @@ pub struct ConvProblem {
     pub elements: MatmulOperands<ElemType>,
     /// The element the contraction sums in.
     pub sum: ElemType,
+    /// The element both inputs may be rounded to as they are staged, where they are `f32` and the
+    /// caller allows it. A routine that stages nothing reads them exactly.
+    pub converted: Option<ElemType>,
     /// The alignment of each operand's buffer.
     pub alignments: MatmulOperands<ElemAlignment>,
     /// Bytes each operand's view starts past its buffer's own start.
@@ -237,6 +240,7 @@ impl ConvProblem {
                 out: dtypes.acc_global,
             },
             sum: dtypes.acc_register,
+            converted: Self::converted_input(dtypes),
             alignments,
             start_bytes,
             out_strides: None,
@@ -394,6 +398,18 @@ impl ConvProblem {
             dimensions: self.roles().dimensions(),
             reading: MatmulReading::AsStored,
             sources: self.sources(),
+        }
+    }
+
+    /// How a stage's fill reads each input: converted where the caller asks for it.
+    pub fn input_reads(&self) -> MatmulOperands<MatmulRead> {
+        let input = self
+            .converted
+            .map_or(MatmulRead::AsBound, MatmulRead::Dequantized);
+        MatmulOperands {
+            lhs: input,
+            rhs: input,
+            out: MatmulRead::AsBound,
         }
     }
 
@@ -573,6 +589,22 @@ impl ConvProblem {
 }
 
 impl ConvProblem {
+    /// The float element the registers of `dtypes` ask two `f32` inputs to be rounded to.
+    ///
+    /// Only `f32`: a stage's fill reads whole words, and narrower values share one, so an odd
+    /// stride or offset over them has no word of its own.
+    fn converted_input(dtypes: &MatmulElems) -> Option<ElemType> {
+        let stored = ElemType::Float(FloatKind::F32);
+        let read = dtypes.lhs_register;
+        let rounds = [dtypes.lhs_global, dtypes.rhs_global] == [stored; 2]
+            && dtypes.rhs_register == read
+            && read != stored
+            && matches!(read, ElemType::Float(_));
+        rounds.then_some(read)
+    }
+}
+
+impl ConvProblem {
     /// How the channels are grouped: per channel for a forward of one input and one output
     /// channel a group, the one operation computed that way.
     fn grouping(&self) -> ConvGrouping {
@@ -686,6 +718,25 @@ mod tests {
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem};
     use crate::launch::ConvolutionArgs;
     use ConvolutionOperation::{BackwardData, BackwardWeight, Forward};
+
+    /// Only two `f32` inputs whose registers name one other element are rounded.
+    #[test]
+    fn only_f32_inputs_are_rounded() {
+        use FloatKind::{BF16, F16, F32, TF32};
+        let rounded = |stored: [FloatKind; 2], registers: [FloatKind; 2]| {
+            let [lhs, rhs] = stored.map(ElemType::Float);
+            let mut dtypes = MatmulElems::from_globals(&MatmulGlobalElems { lhs, rhs, out: lhs });
+            [dtypes.lhs_register, dtypes.rhs_register] = registers.map(ElemType::Float);
+            ConvProblem::converted_input(&dtypes)
+        };
+        let tf32 = Some(ElemType::Float(TF32));
+        assert_eq!(rounded([F32, F32], [TF32, TF32]), tf32);
+        assert_eq!(rounded([F32, F32], [F32, F32]), None);
+        assert_eq!(rounded([F32, F32], [TF32, F32]), None);
+        assert_eq!(rounded([F16, F32], [TF32, TF32]), None);
+        assert_eq!(rounded([F16, F16], [TF32, TF32]), None);
+        assert_eq!(rounded([BF16, BF16], [F16, F16]), None);
+    }
 
     /// The input is gathered by its window, and the weight and the input gradient by the phases
     /// only where a data backward is phased.
