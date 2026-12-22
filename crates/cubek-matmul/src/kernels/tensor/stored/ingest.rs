@@ -293,10 +293,11 @@ mod tests {
         let u8_elem = ElemType::UInt(UIntKind::U8);
         // Existing sub-slice `offset_end` must never be widened even when rounding to 4B would
         // want 1 extra byte past the slice's end.
-        let plain = PlainTensor::from_handle(TensorHandle::zeros(&client, vec![3], u8_elem));
-        let original_end = plain.binding().handle.offset_end;
-        let bounded = bound_to_whole_words(plain);
-        assert_eq!(bounded.binding().handle.offset_end, original_end);
+        let mut binding = TensorHandle::zeros(&client, vec![3], u8_elem).binding();
+        let tight_end = Some(binding.handle.size - 3);
+        binding.handle.offset_end = tight_end;
+        let bounded = bound_to_whole_words(PlainTensor::new(binding, u8_elem));
+        assert_eq!(bounded.binding().handle.offset_end, tight_end);
 
         // Tight handle (`size == 3`, `offset_end == None`): `bytes.next_multiple_of(4) == 4 > 3`
         // must clamp cleanly to `offset_end == Some(0)` without underflow.
