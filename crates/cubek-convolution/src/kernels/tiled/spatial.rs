@@ -31,8 +31,8 @@ impl std::fmt::Debug for SpatialDim {
 }
 
 impl SpatialDim {
-    /// Whether every position the window reads lies in the gathered operand, so no read needs a
-    /// check of its own.
+    /// Whether every position the window of a forward or a weight gradient reads lies in the input,
+    /// so no read needs a check of its own. A data gradient reads by another map.
     pub fn reads_inside(&self) -> bool {
         let last = self.out_cells.saturating_sub(1) * self.window.stride
             + self.tap_count.saturating_sub(1) * self.window.dilation;
