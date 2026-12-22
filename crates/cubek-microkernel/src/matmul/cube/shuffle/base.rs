@@ -283,6 +283,25 @@ impl CubeShuffleMatmulMicrokernelSettings {
         self.plane.rhs_load()
     }
 
+    /// Whether these settings are known to give wrong sums: a tensor-core grid two fragments
+    /// along `m` and one along `n`, rows laid along `m`, once both rows of fragments are used.
+    pub fn sums_wrong(&self) -> bool {
+        const ALONG_M: usize = 2;
+        const ALONG_N: usize = 1;
+        // Stands for any count: only the plane is compared.
+        const PLANES_ALONG_K: usize = 1;
+        [4, 8].into_iter().any(|depth| {
+            let grid = Self::fragments_grid(
+                ALONG_M,
+                ALONG_N,
+                depth,
+                PLANES_ALONG_K,
+                PlaneFragmentRowsAlong::M,
+            );
+            self.plane == grid.plane
+        })
+    }
+
     /// The settings worth racing against a packed rhs, the lead first. The software planes: the
     /// lead, then counts of planes along `K` from two to sixteen, at one to four reads a step. A
     /// cube's planes split `K` for the few long columns a plane alone would leave the device idle

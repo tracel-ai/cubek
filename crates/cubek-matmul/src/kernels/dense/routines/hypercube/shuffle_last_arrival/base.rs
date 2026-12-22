@@ -210,6 +210,9 @@ impl HypercubeShuffleLastArrivalMatmulRoutine {
             let microkernel = CubeShuffleMatmulMicrokernelSettings::fragments_grid(
                 along_m, along_n, depth, planes, rows_along,
             );
+            if microkernel.sums_wrong() {
+                continue;
+            }
             for &cpw in cpws {
                 settings.push(HypercubeShuffleLastArrivalMatmulRoutineSettings {
                     microkernel,
@@ -772,7 +775,7 @@ mod tests {
     fn packed_settings_count_and_workspace_sizing() {
         let hw = rtx_pro_6000_decoding();
         let settings = HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(&hw);
-        assert_eq!(settings.len(), 86);
+        assert_eq!(settings.len(), 80);
 
         // On non-dividing grids (`boxes = 192`, `workers = 188`), streamed-once `rhs` and carry
         // reads never exceed their `operand_bytes` across the launch (preventing false re-read

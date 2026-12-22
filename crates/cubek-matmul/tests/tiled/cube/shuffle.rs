@@ -6,8 +6,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use cubecl::client::Client;
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, LoadingSchedule,
-    PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings,
+    CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings,
+    HypercubeShuffleLastArrivalMatmulRoutine, LoadingSchedule, PlaneShuffleMatmulRoutine,
+    PlaneShuffleMatmulRoutineSettings,
 };
 use cubek_microkernel::matmul::cube::{
     CubeShuffleMatmulMicrokernelSettings, CubeShufflePlaneSettings,
@@ -106,16 +107,31 @@ fn no_listed_tensor_core_setting_gives_a_wrong_sum_at_32_rows() {
     let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
     let settings = CubeShuffleMatmulRoutine::packed_settings(cube.hw())
         .into_iter()
-        .filter(|settings| {
-            matches!(
-                settings.microkernel.plane,
-                CubeShufflePlaneSettings::Fragment(_)
-            )
-        });
+        .filter(|settings| on_tensor_cores(&settings.microkernel));
+    let mut wrong = wrong_sums(&cube, &cube.at(settings, &products));
+    let hypercube = ByRoutine::new(
+        HypercubeShuffleLastArrivalMatmulRoutine,
+        Declines::AsItStates,
+    );
+    let settings = HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(hypercube.hw());
+    wrong.extend(wrong_sums(&hypercube, &hypercube.at(settings, &products)));
+    assert!(wrong.is_empty(), "wrong sums:\n{}", wrong.join("\n"));
+}
+
+fn on_tensor_cores(settings: &CubeShuffleMatmulMicrokernelSettings) -> bool {
+    matches!(settings.plane, CubeShufflePlaneSettings::Fragment(_))
+}
+
+/// The cases that launch and give a wrong sum, each with why.
+fn wrong_sums<C>(checker: &C, cases: &[C::Case]) -> Vec<String>
+where
+    C: ScopeChecker,
+    C::Case: core::fmt::Debug,
+{
     let client = cubecl::test_device().client();
     let mut wrong = Vec::new();
-    for case in cube.at(settings, &products) {
-        let outcome = catch_unwind(AssertUnwindSafe(|| cube.outcome(&client, &case)));
+    for case in cases {
+        let outcome = catch_unwind(AssertUnwindSafe(|| checker.outcome(&client, case)));
         match outcome {
             Ok(TestOutcome::Validated(
                 ValidationResult::Fail(why) | ValidationResult::Error(why),
@@ -124,7 +140,7 @@ fn no_listed_tensor_core_setting_gives_a_wrong_sum_at_32_rows() {
             Err(_) => drain(&client),
         }
     }
-    assert!(wrong.is_empty(), "wrong sums:\n{}", wrong.join("\n"));
+    wrong
 }
 
 /// Takes what a failed launch left queued, so the next case starts clean.
