@@ -113,6 +113,14 @@ fn first_served() -> Strategy {
     Strategy::Tile(ConvRoutineKind::CubeStaged(None))
 }
 
+/// Whether `client`'s device lists an instruction over tf32 inputs that sums in `f32`.
+fn offers_tf32(client: &Client) -> bool {
+    let features = &client.properties().features.matmul;
+    (features.cmma.iter())
+        .chain(&features.mma)
+        .any(|offered| [offered.a_type, offered.b_type, offered.cd_type] == [TF32, TF32, F32])
+}
+
 /// The refusals a tile routine may answer a case with, by the reason it states.
 #[derive(Debug, Clone, Copy)]
 enum Accepts {
@@ -180,9 +188,10 @@ impl<const N: usize> ConvRoutine<N> for Tile {
             conv.args(),
             conv.matmul_elems(),
         );
+        let must_round = conv.is_contracted_in(TF32) && offers_tf32(client);
         launched.inspect_err(|error| {
             assert!(
-                self.accepts.covers(error),
+                !must_round && self.accepts.covers(error),
                 "a setting that serves this problem refused it: {error:?}"
             )
         })
@@ -797,7 +806,7 @@ fn an_empty_output_launches_nothing() {
 }
 
 /// `f32` inputs rounded to tf32 as they are staged, which holds the cases' values exactly. A device
-/// that offers neither tf32 nor `f32` instructions skips them.
+/// that offers neither tf32 nor `f32` instructions skips them, and one that offers tf32 refuses none.
 mod converted {
     use super::*;
 
@@ -820,6 +829,7 @@ mod converted {
         channels_first: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
         offset: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Offset);
         bias: conv(2, (64, 32), [9, 9], [3, 3], SAME).with_bias();
+        groups_2: conv(2, (64, 64), [9, 9], [3, 3], SAME).groups(2);
     }
 
     cube_flattened! {
@@ -858,6 +868,8 @@ mod converted {
 mod rounded {
     use super::*;
     use cubecl::zspace::Shape;
+    use cubek_convolution::kernels::tiled::ConvTensors;
+    use cubek_matmul::kernels::MatmulReading;
 
     const BATCHES: usize = 2;
     const SIZE: usize = 8;
@@ -865,16 +877,31 @@ mod rounded {
     /// A quarter of tf32's step at 1, and an eighth of its step at 2.
     const DROPPED: f32 = 1.0 / 4096.0;
 
-    /// Whether `client`'s device lists an instruction over tf32 inputs that sums in `f32`.
-    fn offers_tf32(client: &Client) -> bool {
-        let features = &client.properties().features.matmul;
-        (features.cmma.iter())
-            .chain(&features.mma)
-            .any(|offered| [offered.a_type, offered.b_type, offered.cd_type] == [TF32, TF32, F32])
+    /// How a caller allows its inputs to be rounded.
+    #[derive(Debug, Clone, Copy)]
+    enum Asks {
+        ByRegisters,
+        ByReading,
+    }
+
+    impl Asks {
+        fn registers(self) -> ElemType {
+            match self {
+                Self::ByRegisters => TF32,
+                Self::ByReading => F32,
+            }
+        }
+
+        fn reading(self) -> MatmulReading {
+            match self {
+                Self::ByRegisters => MatmulReading::AsStored,
+                Self::ByReading => MatmulReading::RoundedTf32,
+            }
+        }
     }
 
     /// The `pass` of a 1x1 convolution, each cell a sum of `terms` products of 1 and 2.
-    fn check(pass: Pass, terms: usize) {
+    fn check(pass: Pass, terms: usize, asks: Asks) {
         let client = cubecl::test_device().client();
         if !offers_tf32(&client) {
             println!("skipped: the device offers no tf32 matrix instruction");
@@ -913,8 +940,13 @@ mod rounded {
                 in_grad: into,
             },
         };
-        let dtypes = Conv::<2>::of(F32).contracted_in(TF32).matmul_elems();
-        launch_ref(&first_served(), &client, inputs, VALID, dtypes)
+        let conv = Conv::<2>::of(F32).contracted_in(asks.registers());
+        ConvTensors::of(&client, inputs, &VALID.windows(), conv.matmul_elems())
+            .map(|tensors| tensors.with_reading(asks.reading()))
+            .and_then(|tensors| {
+                ConvRoutineKind::CubeStaged(None)
+                    .launch_on(&Hardware::from_client(&client), tensors)
+            })
             .expect("a device that lists tf32 rounds to it");
         let actual = HostData::from_tensor_handle(&client, written, HostDataType::F32);
         for cell in actual.iter_indices() {
@@ -924,17 +956,22 @@ mod rounded {
 
     #[test]
     fn forward_drops_the_bits_tf32_lacks() {
-        check(Forward, CHANNELS);
+        check(Forward, CHANNELS, Asks::ByRegisters);
+    }
+
+    #[test]
+    fn a_forward_asked_by_its_reading_drops_the_bits_tf32_lacks() {
+        check(Forward, CHANNELS, Asks::ByReading);
     }
 
     #[test]
     fn weight_grad_drops_the_bits_tf32_lacks() {
-        check(BackwardWeight, BATCHES * SIZE * SIZE);
+        check(BackwardWeight, BATCHES * SIZE * SIZE, Asks::ByRegisters);
     }
 
     #[test]
     fn data_grad_drops_the_bits_tf32_lacks() {
-        check(BackwardData, CHANNELS);
+        check(BackwardData, CHANNELS, Asks::ByRegisters);
     }
 }
 

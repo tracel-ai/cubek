@@ -24,8 +24,8 @@ enum InputElement {
 }
 
 impl InputElement {
-    fn of(stored: ElemType, placement: &ConvPlacement) -> Self {
-        match (stored, placement.converts_inputs) {
+    fn of(stored: ElemType, converts: bool) -> Self {
+        match (stored, converts) {
             (ElemType::Float(kind), true) => Self::Words(kind),
             _ => Self::Stored(stored),
         }
@@ -74,7 +74,9 @@ impl<B> ConvLaunch<B> {
         problem: &ConvProblem,
         blueprint: B,
     ) -> Result<Self, Decline> {
-        let binding = ConvBinding::bind(launcher, operands, problem, R::placement(&blueprint))?;
+        let placement = R::placement(&blueprint);
+        let converts_inputs = R::converts_inputs(&blueprint);
+        let binding = ConvBinding::bind(launcher, operands, problem, placement, converts_inputs)?;
         Ok(Self { binding, blueprint })
     }
 
@@ -92,7 +94,7 @@ impl core::fmt::Debug for ConvBinding {
 
 impl ConvBinding {
     /// The `operands` of `problem` bound under `launcher`, each masked where a box of `placement`
-    /// overhangs it.
+    /// overhangs it, both inputs as words where `converts_inputs`.
     ///
     /// # Assumptions
     ///
@@ -110,12 +112,13 @@ impl ConvBinding {
         operands: ConvOperands,
         problem: &ConvProblem,
         placement: &ConvPlacement,
+        converts_inputs: bool,
     ) -> Result<Self, Decline> {
         let partitioning = &placement.partitioning;
         let roles = problem.roles();
         let widths = placement.widths;
         let [lhs, rhs] = [problem.elements.lhs, problem.elements.rhs]
-            .map(|stored| InputElement::of(stored, placement));
+            .map(|stored| InputElement::of(stored, converts_inputs));
         let input = launcher
             .arg(operands.input, lhs.bound())
             .gathered(problem.input_projection());

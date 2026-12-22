@@ -138,7 +138,10 @@ impl Shapes {
             Some(element) => converting(&hw, &problem, &settings, element),
         }
         .ok()?;
-        assert_eq!(blueprint.placement.converts_inputs, converted.is_some());
+        assert_eq!(
+            CubeStagedConvRoutine::converts_inputs(&blueprint),
+            converted.is_some()
+        );
         let launch = CubeStagedConvRoutine::bind_prepared(&problem, tensors, (blueprint, &grid))
             .expect("a prepared launch binds");
         CubeStagedConvRoutine::dispatch(launch);
@@ -206,6 +209,19 @@ fn a_forward_of_overhanging_channels_converts_its_inputs() {
         input: [2, 9, 9, 12],
         rhs: [10, 3, 3, 12],
         out: [2, 9, 9, 10],
+    }
+    .check(Layout::Dense);
+}
+
+/// Two groups, which the channels of the weight state.
+#[test]
+fn a_grouped_forward_converts_its_inputs() {
+    Shapes {
+        operation: Forward,
+        stride: 1,
+        input: [2, 9, 9, 64],
+        rhs: [64, 3, 3, 32],
+        out: [2, 9, 9, 64],
     }
     .check(Layout::Dense);
 }

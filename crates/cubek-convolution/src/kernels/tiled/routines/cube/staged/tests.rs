@@ -508,11 +508,9 @@ fn a_problem_that_may_be_rounded_runs_exactly_without_tf32() {
             rows: NonZeroUsize::new(rows).unwrap(),
             ..settings::F2X2_P2X2_T16
         };
-        CubeStagedConvRoutine::prepare(&hw, &problem, &settings)
-            .expect("the setting prepares")
-            .0
-            .placement
-            .converts_inputs
+        let (blueprint, _) =
+            CubeStagedConvRoutine::prepare(&hw, &problem, &settings).expect("the setting prepares");
+        CubeStagedConvRoutine::converts_inputs(&blueprint)
     };
     assert!(converts(nvidia_tf32(), 16));
     assert!(!converts(cmma_f32_only(), 16));

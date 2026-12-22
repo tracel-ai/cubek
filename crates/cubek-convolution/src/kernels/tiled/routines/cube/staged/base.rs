@@ -113,6 +113,10 @@ impl Routine for CubeStagedConvRoutine {
 impl CubeStagedConvRoutine {
     /// What [`prepare`](Routine::prepare) returns once `settings` picked `plane`, whose stages the
     /// fill reads into as `reads` says.
+    ///
+    /// # Assumptions
+    ///
+    /// `plane` contracts the inputs in the element `reads` leaves them in.
     pub fn prepare_on(
         hw: &Hardware,
         problem: &ConvProblem,
@@ -166,10 +170,7 @@ impl CubeStagedConvRoutine {
         )?;
         let blueprint = CubeStagedConvBlueprint {
             microkernel: resolved.microkernel,
-            placement: ConvPlacement {
-                converts_inputs: reads != MatmulOperands::AS_BOUND,
-                ..placement
-            },
+            placement,
             walk: resolved.walk,
         };
         Ok((blueprint, grid))
@@ -204,6 +205,10 @@ impl ConvRoutine for CubeStagedConvRoutine {
 
     fn placement(blueprint: &CubeStagedConvBlueprint) -> &ConvPlacement {
         &blueprint.placement
+    }
+
+    fn converts_inputs(blueprint: &CubeStagedConvBlueprint) -> bool {
+        blueprint.microkernel.reads() != MatmulOperands::AS_BOUND
     }
 
     /// Every cube staging for its planes, which read the stage.

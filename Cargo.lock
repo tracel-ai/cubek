@@ -1420,6 +1420,7 @@ name = "cubek-convolution"
 version = "0.4.0-pre.4"
 dependencies = [
  "bytemuck",
+ "ciborium",
  "cubecl",
  "cubecl-common",
  "cubecl-ir",

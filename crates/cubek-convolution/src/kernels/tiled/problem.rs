@@ -240,7 +240,7 @@ impl ConvProblem {
                 out: dtypes.acc_global,
             },
             sum: dtypes.acc_register,
-            reading: MatmulReading::AsStored.or_asked_by(dtypes),
+            reading: MatmulReading::AsStored,
             alignments,
             start_bytes,
             out_strides: None,

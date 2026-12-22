@@ -31,6 +31,11 @@ pub trait ConvRoutine: Routine<Problem = ConvProblem, Partitioning = ConvPartiti
 
     fn placement(blueprint: &Self::Blueprint) -> &ConvPlacement;
 
+    /// Whether `blueprint`'s stage fill converts both inputs, which it then reads as words.
+    fn converts_inputs(_blueprint: &Self::Blueprint) -> bool {
+        false
+    }
+
     /// Launch the kernel `launch`'s blueprint compiles over its binding.
     fn dispatch(launch: ConvLaunch<Self::Blueprint>);
 

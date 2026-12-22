@@ -217,6 +217,10 @@ impl<const N: usize> Conv<N> {
         }
     }
 
+    pub(crate) fn is_contracted_in(&self, element: ElemType) -> bool {
+        self.contracted == element
+    }
+
     pub(crate) fn contracted_in(self, contracted: ElemType) -> Self {
         Self { contracted, ..self }
     }

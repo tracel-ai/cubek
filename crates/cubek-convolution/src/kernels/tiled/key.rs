@@ -79,7 +79,10 @@ impl CubeStagedConvTuneKey {
             bias: problem.bias,
             lhs_width_elems: width(MatmulOperand::Lhs),
             rhs_width_elems: width(MatmulOperand::Rhs),
-            reading: problem.reading,
+            reading: problem
+                .work_item()
+                .rounded()
+                .map_or(MatmulReading::AsStored, |_| problem.reading),
         }
     }
 
@@ -154,7 +157,7 @@ impl From<&CubeStagedConvTuneKey> for ConvProblem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::benchmarks::Conv2dProblem;
+    use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem};
     use crate::kernels::tiled::routines::test_support::{dense, nvidia, problems};
     use crate::launch::{EndPadding, SpatialWindow};
     use cubecl::ir::FloatKind;
@@ -324,8 +327,23 @@ mod tests {
     /// A stored key names its reading only where it rounds, so the exact ones stay found.
     #[test]
     fn a_stored_key_leaves_out_a_reading_as_stored() {
-        assert!(MatmulReading::default().is_as_stored());
-        assert!(!MatmulReading::RoundedTf32.is_as_stored());
+        let names_reading = |key: &CubeStagedConvTuneKey| {
+            let stored = ciborium::Value::serialized(key).expect("a key is stored");
+            let fields = stored.as_map().expect("a key is stored by field");
+            fields
+                .iter()
+                .any(|(name, _)| name.as_text() == Some("reading"))
+        };
+        let exact = key(Conv2dProblem {
+            element: Conv2dElement::F32,
+            ..dense()
+        });
+        let rounded = CubeStagedConvTuneKey {
+            reading: MatmulReading::RoundedTf32,
+            ..exact.clone()
+        };
+        assert!(!names_reading(&exact));
+        assert!(names_reading(&rounded));
     }
 
     /// A key logs under a fixed text: its type name, then each field by name and value.
