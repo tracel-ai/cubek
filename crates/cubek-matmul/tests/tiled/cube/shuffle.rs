@@ -2,17 +2,20 @@
 //! splitting the contraction between them. It holds at most a decode step's rows.
 
 use core::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, LoadingSchedule,
     PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings,
 };
-use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::cube::{
+    CubeShuffleMatmulMicrokernelSettings, CubeShufflePlaneSettings,
+};
 use cubek_microkernel::matmul::plane::{
     PlaneFragmentRowsAlong, PlaneShuffleMatmulMicrokernelSettings,
 };
 use cubek_std::layout::ColumnRoles;
-use cubek_test_utils::ScopeChecker;
+use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::matmul::{Declines, Product, skip_unless_matrix_instruction};
 use crate::tiled::ByRoutine;
@@ -78,6 +81,54 @@ fn rows_along_n_fragments_match_the_host_on_nvfp4_tiles() {
     ];
     let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
     cube.check(cube.at(settings, &products));
+}
+
+/// Every listed packed tensor-core setting against an NVFP4 weight at the rows where a plane
+/// takes its second fragment along `m`. A setting that declines or panics while expanding is one
+/// a tuner drops, so only a wrong sum fails.
+#[test]
+fn no_listed_tensor_core_setting_gives_a_wrong_sum_at_32_rows() {
+    if skip_unless_matrix_instruction() {
+        return;
+    }
+    let format = PackedFormat::Nvfp4;
+    let weights = [
+        Stored::Packed { format, seed: 3 },
+        Stored::PackedInTiles {
+            format,
+            seed: 3,
+            roles: ColumnRoles::Single,
+        },
+    ];
+    let products =
+        weights.map(|weight| PackedProduct::of(Stored::Bf16, weight).m(32).n(128).k(256));
+    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    let settings = CubeShuffleMatmulRoutine::packed_settings(cube.hw())
+        .into_iter()
+        .filter(|settings| {
+            matches!(
+                settings.microkernel.plane,
+                CubeShufflePlaneSettings::Fragment(_)
+            )
+        });
+    let client = cubecl::test_device().client();
+    let mut wrong = Vec::new();
+    for case in cube.at(settings, &products) {
+        let outcome = catch_unwind(AssertUnwindSafe(|| cube.outcome(&client, &case)));
+        match outcome {
+            Ok(TestOutcome::Validated(
+                ValidationResult::Fail(why) | ValidationResult::Error(why),
+            )) => wrong.push(format!("{case:?}: {why}")),
+            Ok(_) => {}
+            // Drains what the failed launch left queued, so the next case starts clean.
+            Err(_) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    cubecl_common::future::block_on(client.sync())
+                }));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong sums:\n{}", wrong.join("\n"));
 }
 
 fn nvfp4_few_row_products(seed: usize) -> Vec<PackedProduct> {

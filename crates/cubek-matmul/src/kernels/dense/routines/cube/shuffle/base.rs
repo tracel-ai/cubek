@@ -91,6 +91,7 @@ impl CubeShuffleMatmulRoutine {
             })
             .chain(Self::persistent_fragment_settings(hw))
             .chain(LoadingSchedule::MEASURED.map(LoadingSchedule::settings))
+            .filter(|settings| !Self::sums_wrong(settings))
             .collect()
     }
 
@@ -103,7 +104,7 @@ impl CubeShuffleMatmulRoutine {
     pub fn packed_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSettings> {
         let mut listed = Self::region_packed_settings(hw);
         for setting in Self::extended_wave_quantized_settings(hw) {
-            if !listed.contains(&setting) {
+            if !Self::sums_wrong(&setting) && !listed.contains(&setting) {
                 listed.push(setting);
             }
         }
@@ -130,6 +131,21 @@ impl CubeShuffleMatmulRoutine {
 }
 
 impl CubeShuffleMatmulRoutine {
+    /// A tensor-core grid two fragments along `m` and one along `n`, rows laid along `m`, gives
+    /// wrong sums once both rows of fragments are used.
+    fn sums_wrong(settings: &CubeShuffleMatmulRoutineSettings) -> bool {
+        [4, 8].into_iter().any(|depth| {
+            let grid = CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                2,
+                1,
+                depth,
+                1,
+                PlaneFragmentRowsAlong::M,
+            );
+            settings.microkernel.plane == grid.plane
+        })
+    }
+
     /// Persistent tensor-core fragment settings on devices that decode each code once.
     fn persistent_fragment_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSettings> {
         if PlaneFragmentMatmulMicrokernel::decoding_on(hw) != PlaneFragmentDecoding::EachCodeOnce {
