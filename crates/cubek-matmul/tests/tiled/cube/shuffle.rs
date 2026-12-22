@@ -94,16 +94,21 @@ fn no_listed_tensor_core_setting_gives_a_wrong_sum_at_32_rows() {
         return;
     }
     let format = PackedFormat::Nvfp4;
-    let weights = [
-        Stored::Packed { format, seed: 3 },
-        Stored::PackedInTiles {
-            format,
-            seed: 3,
-            roles: ColumnRoles::Single,
-        },
-    ];
-    let products =
-        weights.map(|weight| PackedProduct::of(Stored::Bf16, weight).m(32).n(128).k(256));
+    let rows = Stored::Packed { format, seed: 3 };
+    let tiles = Stored::PackedInTiles {
+        format,
+        seed: 3,
+        roles: ColumnRoles::Single,
+    };
+    // `N = 48` narrows a grid two fragments wide to one, and `K = 2560` gives a plane several
+    // steps.
+    let products = [
+        (rows, 16, 128, 256),
+        (rows, 32, 48, 256),
+        (rows, 32, 128, 2560),
+        (tiles, 32, 128, 256),
+    ]
+    .map(|(weight, m, n, k)| PackedProduct::of(Stored::Bf16, weight).m(m).n(n).k(k));
     let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
     let settings = CubeShuffleMatmulRoutine::packed_settings(cube.hw())
         .into_iter()

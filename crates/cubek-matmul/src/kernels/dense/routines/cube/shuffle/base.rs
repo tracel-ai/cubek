@@ -91,7 +91,6 @@ impl CubeShuffleMatmulRoutine {
             })
             .chain(Self::persistent_fragment_settings(hw))
             .chain(LoadingSchedule::MEASURED.map(LoadingSchedule::settings))
-            .filter(|settings| !settings.microkernel.sums_wrong())
             .collect()
     }
 
@@ -104,7 +103,7 @@ impl CubeShuffleMatmulRoutine {
     pub fn packed_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSettings> {
         let mut listed = Self::region_packed_settings(hw);
         for setting in Self::extended_wave_quantized_settings(hw) {
-            if !setting.microkernel.sums_wrong() && !listed.contains(&setting) {
+            if !listed.contains(&setting) {
                 listed.push(setting);
             }
         }
