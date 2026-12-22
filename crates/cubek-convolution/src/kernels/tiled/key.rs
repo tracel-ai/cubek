@@ -40,8 +40,9 @@ pub struct CubeStagedConvTuneKey {
     #[serde(rename = "rhs_width")]
     #[autotune(name = "RhsWidth")]
     pub rhs_width_elems: usize,
-    /// Absent from the keys stored before it, whose inputs were read as stored.
-    #[serde(default)]
+    /// The element both inputs may be rounded to. Left out of a stored key where there is none, so
+    /// a key stored without it is still found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converted: Option<ElemType>,
 }
 

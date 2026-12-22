@@ -5,7 +5,7 @@ use super::{
 use crate::components::ConvolutionOperation;
 use crate::definition::{ConvCost, ConvCostDim};
 use crate::launch::{SpatialExtent, SpatialWindow, TapCount};
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::layout::{ElemAlignment, PhysicalAxisMap};
 use cubecl::tile::{Dimension, Projection, Space};
@@ -172,8 +172,8 @@ pub struct ConvProblem {
     pub elements: MatmulOperands<ElemType>,
     /// The element the contraction sums in.
     pub sum: ElemType,
-    /// The element both inputs are converted to as they are staged, where the caller asks for one
-    /// they are not stored in: tf32 for an `f32` convolution that may be rounded.
+    /// The element both inputs may be rounded to as they are staged, where they are `f32` and the
+    /// caller allows it. A routine that stages nothing reads them exactly.
     pub converted: Option<ElemType>,
     /// The alignment of each operand's buffer.
     pub alignments: MatmulOperands<ElemAlignment>,
@@ -589,12 +589,18 @@ impl ConvProblem {
 }
 
 impl ConvProblem {
-    /// The register element of `dtypes`' inputs where they share one neither is stored in.
+    /// The float element the registers of `dtypes` ask two `f32` inputs to be rounded to.
+    ///
+    /// Only `f32`: a stage's fill reads whole words, and narrower values share one, so an odd
+    /// stride or offset over them has no word of its own.
     fn converted_input(dtypes: &MatmulElems) -> Option<ElemType> {
+        let stored = ElemType::Float(FloatKind::F32);
         let read = dtypes.lhs_register;
-        let converts =
-            read == dtypes.rhs_register && read != dtypes.lhs_global && read != dtypes.rhs_global;
-        converts.then_some(read)
+        let rounds = [dtypes.lhs_global, dtypes.rhs_global] == [stored; 2]
+            && dtypes.rhs_register == read
+            && read != stored
+            && matches!(read, ElemType::Float(_));
+        rounds.then_some(read)
     }
 }
 
@@ -712,6 +718,25 @@ mod tests {
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem};
     use crate::launch::ConvolutionArgs;
     use ConvolutionOperation::{BackwardData, BackwardWeight, Forward};
+
+    /// Only two `f32` inputs whose registers name one other element are rounded.
+    #[test]
+    fn only_f32_inputs_are_rounded() {
+        use FloatKind::{BF16, F16, F32, TF32};
+        let rounded = |stored: [FloatKind; 2], registers: [FloatKind; 2]| {
+            let [lhs, rhs] = stored.map(ElemType::Float);
+            let mut dtypes = MatmulElems::from_globals(&MatmulGlobalElems { lhs, rhs, out: lhs });
+            [dtypes.lhs_register, dtypes.rhs_register] = registers.map(ElemType::Float);
+            ConvProblem::converted_input(&dtypes)
+        };
+        let tf32 = Some(ElemType::Float(TF32));
+        assert_eq!(rounded([F32, F32], [TF32, TF32]), tf32);
+        assert_eq!(rounded([F32, F32], [F32, F32]), None);
+        assert_eq!(rounded([F32, F32], [TF32, F32]), None);
+        assert_eq!(rounded([F16, F32], [TF32, TF32]), None);
+        assert_eq!(rounded([F16, F16], [TF32, TF32]), None);
+        assert_eq!(rounded([BF16, BF16], [F16, F16]), None);
+    }
 
     /// The input is gathered by its window, and the weight and the input gradient by the phases
     /// only where a data backward is phased.
