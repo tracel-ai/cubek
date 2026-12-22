@@ -326,11 +326,10 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         problem.admit_on(hw)?;
         if let QueryLayout::EndToEnd { .. } = problem.queries {
             // Partial slots are indexed densely as `[batch, kv_head, group, query, split]`, so
-            // multi-sequence packed runs spanning multiple query boxes multiply scratch and grid
-            // volume by `batch_count` instead of `total_count`.
-            let multi_box_batch = problem.batch_count > 1
-                && problem.query_count > settings.microkernel.cube.plane.seq_q.get();
-            if M::MERGE != HypercubeMerge::LastArrival || multi_box_batch {
+            // multi-sequence packed runs with more than one query per sequence cannot use
+            // `EndToEnd` per-sequence lengths and multiply scratch by `batch_count`.
+            let multi_query_batch = problem.batch_count > 1 && problem.query_count > 1;
+            if M::MERGE != HypercubeMerge::LastArrival || multi_query_batch {
                 return Err(PACKED_QUERIES_UNREAD);
             }
         }
@@ -795,6 +794,24 @@ mod tests {
             .err(),
             Some(PACKED_QUERIES_UNREAD)
         );
+
+        let rtx = devices::rtx_pro_6000();
+        let multi_seq_runs = AttentionRoutineProblem {
+            queries: QueryLayout::EndToEnd { total_count: 8 },
+            ..AttentionRoutineProblem::dense((3, 2, 2), (4, 300), (32, 32), F16).unbounded()
+        };
+        for settings in HypercubeLastArrivalShuffleAttentionRoutine::settings(&rtx) {
+            assert_eq!(
+                HypercubeLastArrivalShuffleAttentionRoutine::prepare(
+                    &rtx,
+                    &multi_seq_runs,
+                    &settings,
+                )
+                .err(),
+                Some(PACKED_QUERIES_UNREAD),
+                "multi-sequence EndToEnd runs must decline under {settings}"
+            );
+        }
     }
 
     /// A workspace whose partials exceed the device's largest single allocation declines at
