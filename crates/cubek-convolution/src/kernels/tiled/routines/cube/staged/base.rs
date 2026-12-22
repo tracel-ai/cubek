@@ -113,7 +113,7 @@ impl Routine for CubeStagedConvRoutine {
 impl CubeStagedConvRoutine {
     /// What [`prepare`](Routine::prepare) returns once `settings` picked `plane`, whose stages the
     /// fill reads into as `reads` says.
-    pub(crate) fn prepare_on(
+    pub fn prepare_on(
         hw: &Hardware,
         problem: &ConvProblem,
         settings: &CubeStagedConvSettings,
@@ -174,7 +174,9 @@ impl CubeStagedConvRoutine {
         };
         Ok((blueprint, grid))
     }
+}
 
+impl CubeStagedConvRoutine {
     /// The lines a plane writes its tile of the output in: runs of columns, where the output lies
     /// along them. One element wide where phases interleave the output's cells, and where a bias is
     /// added, which reads them back one at a time.

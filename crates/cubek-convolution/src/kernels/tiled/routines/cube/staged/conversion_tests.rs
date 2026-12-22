@@ -4,17 +4,20 @@
 use super::*;
 use crate::components::ConvolutionOperation::{self, BackwardData, BackwardWeight, Forward};
 use crate::eval::benchmarks::settings;
-use crate::kernels::tiled::{ConvRoutine, ConvTensors};
+use crate::kernels::tiled::{
+    ConvDecline, ConvProblem, ConvRoutine, ConvTensors, CubeStagedConvSettings,
+};
 use crate::launch::ConvolutionArgs;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::std::tensor::TensorHandle;
+use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, Strides};
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
 use cubek_microkernel::matmul::MatmulOperands;
 use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use cubek_std::microkernel::Microkernel;
-use cubek_std::routine::Routine;
+use cubek_std::routine::{Grid, Routine};
 use cubek_std::{Hardware, InputBinding};
 use cubek_test_utils::{HostData, HostDataType, TestOutcome, assert_equals_approx};
 use half::f16;
@@ -131,16 +134,10 @@ impl Shapes {
         let problem = tensors.problem();
         let settings = settings::F2X2_P2X2_T16;
         let (blueprint, grid) = match converted {
-            None => CubeStagedConvRoutine::prepare(&hw, &problem, &settings).ok()?,
-            Some(element) => {
-                let item = problem.work_item().read_as(element);
-                let grid = settings.microkernel.plane;
-                let plane = PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &grid)
-                    .find(|plane| plane.instruction().shape()[0].1 == settings.rows.get())?;
-                let reads = MatmulOperands::inputs_at(element);
-                CubeStagedConvRoutine::prepare_on(&hw, &problem, &settings, plane, reads).ok()?
-            }
-        };
+            None => CubeStagedConvRoutine::prepare(&hw, &problem, &settings),
+            Some(element) => converting(&hw, &problem, &settings, element),
+        }
+        .ok()?;
         assert_eq!(blueprint.placement.converts_inputs, converted.is_some());
         let launch = CubeStagedConvRoutine::bind_prepared(&problem, tensors, (blueprint, &grid))
             .expect("a prepared launch binds");
@@ -160,6 +157,21 @@ impl Shapes {
             .expect("the instruction serves the converted inputs too");
         TestOutcome::Validated(assert_equals_approx(&converted, &exact, 0.0)).enforce();
     }
+}
+
+/// `problem` prepared to convert its inputs to `element`, which no caller can ask for but tf32.
+fn converting(
+    hw: &Hardware,
+    problem: &ConvProblem,
+    settings: &CubeStagedConvSettings,
+    element: ElemType,
+) -> Result<(CubeStagedConvBlueprint, Grid), Decline> {
+    let item = problem.work_item().read_as(element);
+    let plane = PlaneFragmentMatmulMicrokernel::candidates(hw, &item, &settings.microkernel.plane)
+        .find(|plane| plane.instruction().shape()[0].1 == settings.rows.get())
+        .ok_or(ConvDecline::InstructionUnoffered)?;
+    let reads = MatmulOperands::inputs_at(element);
+    CubeStagedConvRoutine::prepare_on(hw, problem, settings, plane, reads)
 }
 
 #[test]

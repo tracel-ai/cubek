@@ -295,11 +295,6 @@ pub enum MatmulRead {
 }
 
 impl MatmulOperands<MatmulRead> {
-    /// The common element of inputs decoded by the stage fill, or `None` if both are read as bound.
-    pub(crate) fn decoded_stage(&self) -> Option<ElemType> {
-        self.lhs.staged().or(self.rhs.staged())
-    }
-
     /// Every operand read as bound.
     pub const AS_BOUND: Self = Self {
         lhs: MatmulRead::AsBound,
@@ -314,6 +309,13 @@ impl MatmulOperands<MatmulRead> {
             rhs: MatmulRead::Dequantized(element),
             out: MatmulRead::AsBound,
         }
+    }
+}
+
+impl MatmulOperands<MatmulRead> {
+    /// The common element of inputs decoded by the stage fill, or `None` if both are read as bound.
+    pub(crate) fn decoded_stage(&self) -> Option<ElemType> {
+        self.lhs.staged().or(self.rhs.staged())
     }
 }
 
