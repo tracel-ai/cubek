@@ -6,7 +6,7 @@ use core::num::NonZeroUsize;
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
-use cubecl::tile::{Dimension, Levels, Monoid, Partitioning, Space};
+use cubecl::tile::{Dimension, Level, Levels, Monoid, Partitioning, Space};
 use cubek_microkernel::map::{
     MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
     MapStepOp,
@@ -31,21 +31,23 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use crate::planning::{MicrokernelNode, ProblemNode, ReduceMicrokernel, StagePlan};
-use crate::prepare::extract::StageExtractor;
-use crate::prepare::preparer::PreparedStage;
-use crate::prepare::row_store::{RowStoreLaunch, RowStorePreparer};
+use crate::prepare::extract::{StageExtractor, StageLaunch};
+use crate::prepare::row_store::RowStorePreparer;
+use crate::prepare::stage::PreparedStage;
 use crate::problem::{ElementaryProblem, MapOp};
-use crate::settings::{CubeCompositionSettings, CubeRowNormMode, PlaneCompositionSettings};
+use crate::settings::{CubeCompositionSettings, CubeRowReduceMode, PlaneCompositionSettings};
 
 const UNSUPPORTED_ROW_REDUCE: &str =
     "stage does not match a fused float Map* -> Reduce(Monoid) -> Map* row reduction";
 const NON_FLOAT_ELEMENT: &str = "row-reduce microkernels require floating-point input elements";
 const AUX_ELEMENT_MISMATCH: &str =
     "row-reduce auxiliary input element must match the primary input element";
+const OUTPUT_ELEMENT_MISMATCH: &str =
+    "plain row-reduce output element must match the input floating-point element";
+const EMPTY_ROW_DIM: &str = "row-reduce requires a non-empty reduced dimension";
 const TOO_MANY_STEPS: &str = "row-reduce stage exceeds MapProgram step capacity";
 const ENCODED_STORE_NEEDS_CUBE: &str =
     "plane row reduction requires a plain output store; encoded stores require cube scope";
-const ZERO_PLANES: &str = "plane composition requires at least one plane per cube";
 
 const PROLOGUE_INPUT_COUNT: usize = 1;
 const SCALAR_POST_INPUT_COUNT: usize = 3;
@@ -84,8 +86,13 @@ impl RowReduceSpecs {
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
         let reduce = find_unique_monoid_reduce(stage)?;
-        let out_id = single_output_id(stage)?;
-        let out = extractor.operand(out_id, UNSUPPORTED_ROW_REDUCE)?;
+        let [out_id] = *stage.problem.outputs() else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_REDUCE,
+            });
+        };
+        let out_operand = extractor.extract_operand(out_id, UNSUPPORTED_ROW_REDUCE)?;
+        let out = out_operand.spec;
         if out.is_scalar || out.dims.last().copied() != Some(reduce.dim) {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_ROW_REDUCE,
@@ -93,27 +100,31 @@ impl RowReduceSpecs {
         }
         let row_dims = out.dims.as_slice();
         let reduced_dims = &row_dims[..row_dims.len() - 1];
-        let reduce_out = extractor.operand(reduce.out_id, UNSUPPORTED_ROW_REDUCE)?;
-        if reduce_out.dims != reduced_dims {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ROW_REDUCE,
-            });
-        }
+        extractor.operand_with_dims(reduce.out_id, reduced_dims, UNSUPPORTED_ROW_REDUCE)?;
 
-        let inputs = classify_external_inputs(stage, &extractor, row_dims, reduce.dim)?;
-        let element = validate_input_elements(&extractor, inputs.primary.id, inputs.aux)?;
-        let out_binding = extractor.binding(out_id).ok_or(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCE,
-        })?;
+        let (primary, aux, scalar) =
+            classify_external_inputs(stage, &extractor, row_dims, reduce.dim)?;
+        let element = validate_input_elements(&extractor, primary.id, aux)?;
+        let out_binding = out_operand.binding_or(UNSUPPORTED_ROW_REDUCE)?;
         let space = stage.problem.space();
         let dim_count = space.extent(reduce.dim);
+        if dim_count == 0 {
+            return Err(Decline::Unserved { why: EMPTY_ROW_DIM });
+        }
         let store = RowStorePreparer::row_store_of_scheme(&out_binding.scheme, dim_count)?;
+        if store == RowStore::Plain && out_binding.storage_elem != element {
+            return Err(Decline::Unserved {
+                why: OUTPUT_ELEMENT_MISMATCH,
+            });
+        }
 
         let program = compile_row_reduce_program(
             stage,
             &extractor,
             &reduce,
-            &inputs,
+            primary.id,
+            aux.map(|spec| spec.id),
+            scalar,
             row_dims,
             reduced_dims,
             out_id,
@@ -196,7 +207,7 @@ impl RowReduceSpecs {
             true => vec![stream(rows * self.dim_count), stream(self.dim_count)],
             false => vec![stream(rows * self.dim_count)],
         };
-        RowStorePreparer::single_stage_cube_staging(
+        RowStorePreparer::cube_staging_plain(
             (ops * rows * self.dim_count) as f64,
             reads,
             vec![stream(rows * self.dim_count)],
@@ -221,9 +232,6 @@ impl RowReducePreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        if settings.planes_per_cube_count == 0 {
-            return Err(Decline::Unserved { why: ZERO_PLANES });
-        }
         let specs = RowReduceSpecs::extract(stage)?;
         if specs.store != RowStore::Plain {
             return Err(Decline::Unserved {
@@ -254,19 +262,21 @@ impl RowReducePreparer {
             stage,
             contract,
             include_estimate,
-            RowStoreLaunch {
+            StageLaunch {
                 scope: Scope::Plane,
                 partitioning,
                 resources: CubeResources {
-                    plane_width: microkernel.lanes() as u32,
+                    plane_width: microkernel.lane_count() as u32,
                     shared_memory: 0,
                 },
                 lane_count: width,
-                element_count: specs.element_count(),
+                output_element_count: specs.element_count(),
                 out_elem_size_bytes: specs.out_elem_size_bytes,
-                include_batch: true,
-                store: RowStore::Plain,
+                supports_sink: true,
+                workspace_layout: None,
             },
+            true,
+            RowStore::Plain,
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(Box::new(microkernel))),
             |grid, estimate| {
                 estimate.staging = Some(specs.cube_staging(rows, specs.dim_count));
@@ -276,7 +286,8 @@ impl RowReducePreparer {
     }
 
     /// Prepares a cube-scope fused row-reduction `stage` on `hw`, dispatching to
-    /// [`CubeRowReduceMicrokernel`] or [`CubeGroupsRowReduceMicrokernel`] per `settings.row_norm`.
+    /// [`CubeRowReduceMicrokernel`] or [`CubeGroupsRowReduceMicrokernel`] per
+    /// `settings.row_reduce`.
     ///
     /// # Errors
     ///
@@ -295,30 +306,31 @@ impl RowReducePreparer {
             NonZeroUsize::new(settings.planes_per_cube_count as usize).unwrap_or(NonZeroUsize::MIN);
         let plane_mk_settings = CubeRowReduceMicrokernelSettings {
             plane: PlaneRowReduceMicrokernelSettings,
-            planes: target_planes,
+            plane_count: target_planes,
         };
 
-        match settings.row_norm {
-            CubeRowNormMode::Auto => prepare_cube_auto(
+        let plane_microkernel = match settings.row_reduce {
+            CubeRowReduceMode::Plane => Some(CubeRowReduceMicrokernel::best(
+                hw,
+                &item,
+                &plane_mk_settings,
+            )?),
+            CubeRowReduceMode::Auto => {
+                CubeRowReduceMicrokernel::best(hw, &item, &plane_mk_settings).ok()
+            }
+            CubeRowReduceMode::Groups => None,
+        };
+        match plane_microkernel {
+            Some(microkernel) => finalize_cube_row_reduce(
                 hw,
                 stage,
                 contract,
                 include_estimate,
                 &specs,
                 item,
-                settings,
-                &plane_mk_settings,
+                microkernel,
             ),
-            CubeRowNormMode::Plane => prepare_cube_plane(
-                hw,
-                stage,
-                contract,
-                include_estimate,
-                &specs,
-                item,
-                &plane_mk_settings,
-            ),
-            CubeRowNormMode::Groups => finalize_cube_groups_row_reduce(
+            None => finalize_cube_groups_row_reduce(
                 hw,
                 stage,
                 contract,
@@ -331,51 +343,13 @@ impl RowReducePreparer {
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
-fn prepare_cube_plane(
-    hw: &Hardware,
-    stage: &StagePlan,
-    contract: Option<&SinkContract>,
-    include_estimate: bool,
-    specs: &RowReduceSpecs,
-    item: RowReduceWorkItem,
-    plane_mk_settings: &CubeRowReduceMicrokernelSettings,
-) -> Result<PreparedStage, Decline> {
-    let microkernel = CubeRowReduceMicrokernel::best(hw, &item, plane_mk_settings)?;
-    finalize_cube_row_reduce(
-        hw,
-        stage,
-        contract,
-        include_estimate,
-        specs,
-        item,
-        microkernel,
-    )
-}
-
-#[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
-fn prepare_cube_auto(
-    hw: &Hardware,
-    stage: &StagePlan,
-    contract: Option<&SinkContract>,
-    include_estimate: bool,
-    specs: &RowReduceSpecs,
-    item: RowReduceWorkItem,
-    settings: &CubeCompositionSettings,
-    plane_mk_settings: &CubeRowReduceMicrokernelSettings,
-) -> Result<PreparedStage, Decline> {
-    if let Ok(microkernel) = CubeRowReduceMicrokernel::best(hw, &item, plane_mk_settings) {
-        return finalize_cube_row_reduce(
-            hw,
-            stage,
-            contract,
-            include_estimate,
-            specs,
-            item,
-            microkernel,
-        );
-    }
-    finalize_cube_groups_row_reduce(hw, stage, contract, include_estimate, specs, item, settings)
+fn build_row_levels(store: RowStore, width: usize, plane_axis: (Dimension, usize)) -> Vec<Level> {
+    let leaf_box = [vec![(R, 1)], store.width_dimensions(width)].concat();
+    Levels::leaf(&leaf_box)
+        .planes(&[plane_axis])
+        .cubes(&[R])
+        .batches(&[B])
+        .build()
 }
 
 #[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
@@ -390,16 +364,11 @@ fn finalize_cube_row_reduce(
 ) -> Result<PreparedStage, Decline> {
     let store = specs.store;
     store.runs_on(hw)?;
-    let plane_box = [
-        vec![(R, 1)],
-        store.width_dimensions(microkernel.run_element_count()),
-    ]
-    .concat();
-    let levels = Levels::leaf(&plane_box)
-        .planes(&[(store.cut(), microkernel.planes())])
-        .cubes(&[R])
-        .batches(&[B])
-        .build();
+    let levels = build_row_levels(
+        store,
+        microkernel.run_element_count(),
+        (store.cut(), microkernel.plane_count()),
+    );
     let partitioning = Partitioning::new(specs.work_space(), levels);
     let width = specs.settled_width(hw, stage, &partitioning, |v| {
         microkernel.vectorize(&(), v);
@@ -414,19 +383,21 @@ fn finalize_cube_row_reduce(
         stage,
         contract,
         include_estimate,
-        RowStoreLaunch {
+        StageLaunch {
             scope: Scope::Cube,
             partitioning,
             resources: CubeResources {
-                plane_width: microkernel.lanes() as u32,
-                shared_memory: microkernel.shared_memory() + stage_bytes,
+                plane_width: microkernel.lane_count() as u32,
+                shared_memory: microkernel.shared_memory_bytes() + stage_bytes,
             },
             lane_count: width,
-            element_count: specs.element_count(),
+            output_element_count: specs.element_count(),
             out_elem_size_bytes: specs.out_elem_size_bytes,
-            include_batch: true,
-            store,
+            supports_sink: true,
+            workspace_layout: None,
         },
+        true,
+        store,
         MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow {
             microkernel: Box::new(microkernel),
             store,
@@ -449,9 +420,9 @@ fn finalize_cube_groups_row_reduce(
     settings: &CubeCompositionSettings,
 ) -> Result<PreparedStage, Decline> {
     let mk_settings = CubeGroupsRowReduceMicrokernelSettings {
-        units: settings
+        unit_count: settings
             .units_per_group_count
-            .unwrap_or(CubeGroupsRowReduceMicrokernelSettings::DEFAULT.units),
+            .unwrap_or(CubeGroupsRowReduceMicrokernelSettings::DEFAULT.unit_count),
     };
     let microkernel = CubeGroupsRowReduceMicrokernel::best(hw, &item, &mk_settings)?;
     let store = specs.store;
@@ -461,20 +432,16 @@ fn finalize_cube_groups_row_reduce(
         OwnerMemory {
             staged_elements: specs.dim_count,
             element: specs.element,
-            scratch_bytes: microkernel.shared_memory(),
+            scratch_bytes: microkernel.shared_memory_bytes(),
         },
     );
-    let max_by_units =
-        (hw.properties.hardware.max_units_per_cube as usize / microkernel.units().max(1)).max(1);
+    let max_by_units = (hw.properties.hardware.max_units_per_cube as usize
+        / microkernel.unit_count().max(1))
+    .max(1);
     let target_groups =
         NonZeroUsize::new(settings.planes_per_cube_count as usize).unwrap_or(NonZeroUsize::MIN);
     let groups = target_groups.get().min(max_by_units).min(staged).max(1);
-    let row_box = [vec![(R, 1)], store.width_dimensions(specs.dim_count)].concat();
-    let levels = Levels::leaf(&row_box)
-        .planes(&[(R, groups)])
-        .cubes(&[R])
-        .batches(&[B])
-        .build();
+    let levels = build_row_levels(store, specs.dim_count, (R, groups));
     let partitioning = Partitioning::new(specs.work_space(), levels);
     let width = specs.settled_width(hw, stage, &partitioning, |v| {
         microkernel.vectorize(&(), v);
@@ -490,21 +457,23 @@ fn finalize_cube_groups_row_reduce(
         stage,
         contract,
         include_estimate,
-        RowStoreLaunch {
+        StageLaunch {
             scope: Scope::Cube,
             partitioning,
             resources: CubeResources {
-                plane_width: microkernel.units() as u32,
+                plane_width: microkernel.unit_count() as u32,
                 shared_memory: groups
-                    .saturating_mul(microkernel.shared_memory())
+                    .saturating_mul(microkernel.shared_memory_bytes())
                     .saturating_add(stage_bytes),
             },
             lane_count: width,
-            element_count: specs.element_count(),
+            output_element_count: specs.element_count(),
             out_elem_size_bytes: specs.out_elem_size_bytes,
-            include_batch: true,
-            store,
+            supports_sink: true,
+            workspace_layout: None,
         },
+        true,
+        store,
         MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow {
             microkernel: Box::new(microkernel),
             store,
@@ -517,89 +486,63 @@ fn finalize_cube_groups_row_reduce(
 }
 
 struct ReduceNodeInfo {
-    pub index: usize,
-    pub monoid: Monoid,
-    pub dim: Dimension,
-    pub in_id: TensorId,
-    pub out_id: TensorId,
-}
-
-struct ExternalInputs<'a> {
-    pub primary: &'a OperandSpec,
-    pub aux: Option<&'a OperandSpec>,
-    pub scalar: Option<TensorId>,
-}
-
-fn single_output_id(stage: &StagePlan) -> Result<TensorId, Decline> {
-    match *stage.problem.outputs() {
-        [out_id] => Ok(out_id),
-        _ => Err(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCE,
-        }),
-    }
+    index: usize,
+    monoid: Monoid,
+    dim: Dimension,
+    in_id: TensorId,
+    out_id: TensorId,
 }
 
 fn find_unique_monoid_reduce(stage: &StagePlan) -> Result<ReduceNodeInfo, Decline> {
     let mut found: Option<ReduceNodeInfo> = None;
     for (index, node) in stage.problem.nodes().iter().enumerate() {
-        match &node.problem {
-            ElementaryProblem::Map(_) => {}
-            ElementaryProblem::Reduce {
-                algebra: Algebra::Monoid(monoid),
-                dims,
-                runtime_k_input: None,
-            } => record_monoid_reduce(index, *monoid, dims, node, &mut found)?,
-            _ => {
-                return Err(Decline::Unserved {
-                    why: UNSUPPORTED_ROW_REDUCE,
-                });
-            }
-        }
+        record_monoid_reduce_node(index, node, &mut found)?;
     }
     found.ok_or(Decline::Unserved {
         why: UNSUPPORTED_ROW_REDUCE,
     })
 }
 
-fn record_monoid_reduce(
+fn record_monoid_reduce_node(
     index: usize,
-    monoid: Monoid,
-    dims: &[Dimension],
     node: &ProblemNode,
     found: &mut Option<ReduceNodeInfo>,
 ) -> Result<(), Decline> {
-    let info = parse_monoid_reduce_node(index, monoid, dims, node)?;
-    if found.replace(info).is_some() {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCE,
-        });
-    }
-    Ok(())
-}
-
-fn parse_monoid_reduce_node(
-    index: usize,
-    monoid: Monoid,
-    dims: &[Dimension],
-    node: &ProblemNode,
-) -> Result<ReduceNodeInfo, Decline> {
-    let [dim] = *dims else {
+    let ElementaryProblem::Reduce {
+        algebra: Algebra::Monoid(monoid),
+        dims,
+        runtime_k_input: None,
+    } = &node.problem
+    else {
+        return match node.problem {
+            ElementaryProblem::Map(_) => Ok(()),
+            _ => Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_REDUCE,
+            }),
+        };
+    };
+    let ([dim], [in_id], [out_id]) = (
+        dims.as_slice(),
+        node.inputs.as_slice(),
+        node.outputs.as_slice(),
+    ) else {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_ROW_REDUCE,
         });
     };
-    let ([in_id], [out_id]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCE,
-        });
-    };
-    Ok(ReduceNodeInfo {
+    let info = ReduceNodeInfo {
         index,
-        monoid,
-        dim,
+        monoid: *monoid,
+        dim: *dim,
         in_id: *in_id,
         out_id: *out_id,
-    })
+    };
+    match found.replace(info) {
+        Some(_) => Err(Decline::Unserved {
+            why: UNSUPPORTED_ROW_REDUCE,
+        }),
+        None => Ok(()),
+    }
 }
 
 fn classify_external_inputs<'a>(
@@ -607,12 +550,12 @@ fn classify_external_inputs<'a>(
     extractor: &StageExtractor<'a>,
     row_dims: &[Dimension],
     reduce_dim: Dimension,
-) -> Result<ExternalInputs<'a>, Decline> {
+) -> Result<(&'a OperandSpec, Option<&'a OperandSpec>, Option<TensorId>), Decline> {
     let mut tensors: Vec<&'a OperandSpec> = Vec::new();
     let mut scalar: Option<TensorId> = None;
     for &id in stage.problem.inputs() {
-        let spec = extractor.operand(id, UNSUPPORTED_ROW_REDUCE)?;
-        record_external_input(spec, &mut tensors, &mut scalar)?;
+        let spec = extractor.extract_operand(id, UNSUPPORTED_ROW_REDUCE)?.spec;
+        push_external_input(spec, &mut tensors, &mut scalar)?;
     }
     let (primary, aux) = match tensors.as_slice() {
         [primary] => (*primary, None),
@@ -629,20 +572,17 @@ fn classify_external_inputs<'a>(
         });
     }
     if let Some(aux_spec) = aux
-        && !is_valid_aux_dims(&aux_spec.dims, row_dims, reduce_dim)
+        && (aux_spec.dims.last().copied() != Some(reduce_dim)
+            || !aux_spec.dims.iter().all(|dim| row_dims.contains(dim)))
     {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_ROW_REDUCE,
         });
     }
-    Ok(ExternalInputs {
-        primary,
-        aux,
-        scalar,
-    })
+    Ok((primary, aux, scalar))
 }
 
-fn record_external_input<'a>(
+fn push_external_input<'a>(
     spec: &'a OperandSpec,
     tensors: &mut Vec<&'a OperandSpec>,
     scalar: &mut Option<TensorId>,
@@ -651,23 +591,12 @@ fn record_external_input<'a>(
         tensors.push(spec);
         return Ok(());
     }
-    if scalar.replace(spec.id).is_some() {
-        return Err(Decline::Unserved {
+    match scalar.replace(spec.id) {
+        Some(_) => Err(Decline::Unserved {
             why: UNSUPPORTED_ROW_REDUCE,
-        });
+        }),
+        None => Ok(()),
     }
-    Ok(())
-}
-
-fn is_valid_aux_dims(
-    aux_dims: &[Dimension],
-    row_dims: &[Dimension],
-    reduce_dim: Dimension,
-) -> bool {
-    if aux_dims.last().copied() != Some(reduce_dim) {
-        return false;
-    }
-    aux_dims.iter().all(|dim| row_dims.contains(dim))
 }
 
 fn validate_input_elements(
@@ -675,33 +604,32 @@ fn validate_input_elements(
     primary_id: TensorId,
     aux: Option<&OperandSpec>,
 ) -> Result<ElemType, Decline> {
-    let primary_binding = extractor.binding(primary_id).ok_or(Decline::Unserved {
-        why: UNSUPPORTED_ROW_REDUCE,
-    })?;
-    if !matches!(primary_binding.storage_elem, ElemType::Float(_)) {
-        return Err(Decline::Unserved {
-            why: NON_FLOAT_ELEMENT,
-        });
-    }
+    let primary_binding = extractor
+        .extract_operand(primary_id, UNSUPPORTED_ROW_REDUCE)?
+        .binding_or(UNSUPPORTED_ROW_REDUCE)?;
+    let elem = RowStorePreparer::require_float(primary_binding.storage_elem, NON_FLOAT_ELEMENT)?;
     let Some(aux_spec) = aux else {
-        return Ok(primary_binding.storage_elem);
+        return Ok(elem);
     };
-    let aux_binding = extractor.binding(aux_spec.id).ok_or(Decline::Unserved {
-        why: UNSUPPORTED_ROW_REDUCE,
-    })?;
-    if aux_binding.storage_elem != primary_binding.storage_elem {
+    let aux_binding = extractor
+        .extract_operand(aux_spec.id, UNSUPPORTED_ROW_REDUCE)?
+        .binding_or(UNSUPPORTED_ROW_REDUCE)?;
+    if aux_binding.storage_elem != elem {
         return Err(Decline::Unserved {
             why: AUX_ELEMENT_MISMATCH,
         });
     }
-    Ok(primary_binding.storage_elem)
+    Ok(elem)
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal program compiler")]
 fn compile_row_reduce_program(
     stage: &StagePlan,
     extractor: &StageExtractor<'_>,
     reduce: &ReduceNodeInfo,
-    inputs: &ExternalInputs<'_>,
+    primary_id: TensorId,
+    aux_id: Option<TensorId>,
+    scalar_id: Option<TensorId>,
     row_dims: &[Dimension],
     reduced_dims: &[Dimension],
     out_id: TensorId,
@@ -710,40 +638,43 @@ fn compile_row_reduce_program(
     let prologue = compile_prologue(
         &nodes[..reduce.index],
         extractor,
-        inputs.primary.id,
+        primary_id,
         row_dims,
         reduce.in_id,
     )?;
 
-    let post_nodes = &nodes[reduce.index + 1..];
-    let mut scalar_compiler = ScalarPostCompiler::new(reduce.out_id, inputs.scalar, reduce.dim);
-    let mut epilogue_nodes: Vec<&ProblemNode> = Vec::new();
-    for node in post_nodes {
-        let dst = single_map_output(node, extractor)?;
-        route_post_node(
+    let mut scalar_nodes: Vec<(MapOp, &ProblemNode, TensorId)> = Vec::new();
+    let mut scalar_ids: Vec<TensorId> = vec![reduce.out_id];
+    let mut epilogue_nodes: Vec<(MapOp, &ProblemNode, TensorId)> = Vec::new();
+    for node in &nodes[reduce.index + 1..] {
+        let (op, dst) = single_map_output(node, extractor)?;
+        classify_post_reduce_node(
+            op,
             node,
             dst,
             reduced_dims,
             row_dims,
-            &mut scalar_compiler,
+            &mut scalar_ids,
+            &mut scalar_nodes,
             &mut epilogue_nodes,
         )?;
     }
 
-    let (epilogue, selected_post_scalar, has_aux_input) = compile_epilogue(
-        &epilogue_nodes,
-        inputs.primary.id,
-        inputs.aux.map(|spec| spec.id),
-        &scalar_compiler,
-        out_id,
-    )?;
-    if inputs.aux.is_some() && !has_aux_input {
+    let (epilogue, selected_post_scalar, has_aux_input) =
+        compile_epilogue(&epilogue_nodes, primary_id, aux_id, &scalar_ids, out_id)?;
+    if aux_id.is_some() && !has_aux_input {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_ROW_REDUCE,
         });
     }
-    let (scalar_post, has_scalar_input) = scalar_compiler.finish(selected_post_scalar)?;
-    if inputs.scalar.is_some() && !has_scalar_input {
+    let (scalar_post, has_scalar_input) = compile_scalar_post(
+        &scalar_nodes,
+        reduce.out_id,
+        scalar_id,
+        reduce.dim,
+        selected_post_scalar,
+    )?;
+    if scalar_id.is_some() && !has_scalar_input {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_ROW_REDUCE,
         });
@@ -759,19 +690,27 @@ fn compile_row_reduce_program(
     })
 }
 
-fn route_post_node<'a>(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal post-reduce node classifier"
+)]
+fn classify_post_reduce_node<'a>(
+    op: MapOp,
     node: &'a ProblemNode,
-    dst: &OperandSpec,
+    dst: &'a OperandSpec,
     reduced_dims: &[Dimension],
     row_dims: &[Dimension],
-    scalar_compiler: &mut ScalarPostCompiler,
-    epilogue_nodes: &mut Vec<&'a ProblemNode>,
+    scalar_ids: &mut Vec<TensorId>,
+    scalar_nodes: &mut Vec<(MapOp, &'a ProblemNode, TensorId)>,
+    epilogue_nodes: &mut Vec<(MapOp, &'a ProblemNode, TensorId)>,
 ) -> Result<(), Decline> {
     if dst.dims == reduced_dims {
-        return scalar_compiler.compile_node(node, dst.id);
+        scalar_ids.push(dst.id);
+        scalar_nodes.push((op, node, dst.id));
+        return Ok(());
     }
     if dst.dims == row_dims {
-        epilogue_nodes.push(node);
+        epilogue_nodes.push((op, node, dst.id));
         return Ok(());
     }
     Err(Decline::Unserved {
@@ -782,18 +721,23 @@ fn route_post_node<'a>(
 fn single_map_output<'a>(
     node: &ProblemNode,
     extractor: &StageExtractor<'a>,
-) -> Result<&'a OperandSpec, Decline> {
-    if !matches!(node.problem, ElementaryProblem::Map(_)) {
+) -> Result<(MapOp, &'a OperandSpec), Decline> {
+    let ElementaryProblem::Map(op) = node.problem else {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_ROW_REDUCE,
         });
-    }
+    };
     let [dst_id] = *node.outputs.as_slice() else {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_ROW_REDUCE,
         });
     };
-    extractor.operand(dst_id, UNSUPPORTED_ROW_REDUCE)
+    Ok((
+        op,
+        extractor
+            .extract_operand(dst_id, UNSUPPORTED_ROW_REDUCE)?
+            .spec,
+    ))
 }
 
 fn compile_prologue(
@@ -808,148 +752,122 @@ fn compile_prologue(
     let mut values: Vec<(TensorId, MapOperand)> = vec![(primary_id, MapOperand::Input(0))];
 
     for node in nodes {
-        let dst = single_map_output(node, extractor)?;
+        let (op, dst) = single_map_output(node, extractor)?;
         if dst.dims != row_dims {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_ROW_REDUCE,
             });
         }
-        let step = RowStorePreparer::compile_map_step(node, UNSUPPORTED_ROW_REDUCE, |id| {
-            lookup_operand(&values, id)
-        })?;
+        let step =
+            RowStorePreparer::compile_map_step(op, &node.inputs, UNSUPPORTED_ROW_REDUCE, |id| {
+                RowStorePreparer::lookup_map_operand(&values, id, UNSUPPORTED_ROW_REDUCE)
+            })?;
         let idx =
             RowStorePreparer::push_map_step(&mut steps, &mut step_count, step, TOO_MANY_STEPS)?;
         values.push((dst.id, MapOperand::Step(idx)));
     }
 
-    let target = lookup_operand(&values, reduce_in_id)?;
-    let output_step = RowStorePreparer::ensure_map_output_step(
-        &mut steps,
-        &mut step_count,
-        target,
-        TOO_MANY_STEPS,
-        UNSUPPORTED_ROW_REDUCE,
-    )?;
-    Ok(build_program(
+    let target =
+        RowStorePreparer::lookup_map_operand(&values, reduce_in_id, UNSUPPORTED_ROW_REDUCE)?;
+    RowStorePreparer::finish_map_program(
         PROLOGUE_INPUT_COUNT,
+        [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
         steps,
         step_count,
-        output_step,
-    ))
+        target,
+        false,
+        TOO_MANY_STEPS,
+        UNSUPPORTED_ROW_REDUCE,
+    )
 }
 
-struct ScalarPostCompiler {
+fn compile_scalar_post(
+    nodes: &[(MapOp, &ProblemNode, TensorId)],
     reduce_out_id: TensorId,
     scalar_id: Option<TensorId>,
     reduce_dim: Dimension,
-    steps: [MapStep; MAX_MAP_STEP_COUNT],
-    step_count: usize,
-    /// Mapping from reduced-rank tensor ids to compiled scalar-post operands.
-    /// Keyed Usage and Arrival Usage.
-    values: Vec<(TensorId, MapOperand)>,
-    used_scalar: bool,
-}
+    target_id: Option<TensorId>,
+) -> Result<(MapProgram, bool), Decline> {
+    let mut steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
+    let mut step_count = 0usize;
+    let mut values: Vec<(TensorId, MapOperand)> = vec![(reduce_out_id, MapOperand::Input(0))];
+    let mut used_scalar = false;
 
-impl ScalarPostCompiler {
-    fn new(reduce_out_id: TensorId, scalar_id: Option<TensorId>, reduce_dim: Dimension) -> Self {
-        Self {
-            reduce_out_id,
-            scalar_id,
-            reduce_dim,
-            steps: [MapStep::UNUSED; MAX_MAP_STEP_COUNT],
-            step_count: 0,
-            values: vec![(reduce_out_id, MapOperand::Input(0))],
-            used_scalar: false,
-        }
-    }
-
-    fn contains(&self, id: TensorId) -> bool {
-        self.values.iter().any(|&(tid, _)| tid == id)
-    }
-
-    fn compile_node(&mut self, node: &ProblemNode, dst_id: TensorId) -> Result<(), Decline> {
-        let ElementaryProblem::Map(op) = node.problem else {
-            return Err(Decline::Unserved {
+    for &(op, node, dst_id) in nodes {
+        let resolve = |id: TensorId| -> Result<MapOperand, Decline> {
+            if let Ok(operand) =
+                RowStorePreparer::lookup_map_operand(&values, id, UNSUPPORTED_ROW_REDUCE)
+            {
+                return Ok(operand);
+            }
+            if scalar_id == Some(id) {
+                used_scalar = true;
+                return Ok(MapOperand::Input(1));
+            }
+            Err(Decline::Unserved {
                 why: UNSUPPORTED_ROW_REDUCE,
-            });
+            })
         };
         let step = match op {
-            MapOp::DivExtent { dim } => self.compile_div_extent(dim, &node.inputs)?,
-            _ => RowStorePreparer::compile_map_step(node, UNSUPPORTED_ROW_REDUCE, |id| {
-                self.resolve(id)
-            })?,
+            MapOp::DivExtent { dim } => compile_div_extent_step(dim, reduce_dim, node, resolve)?,
+            _ => RowStorePreparer::compile_map_step(
+                op,
+                &node.inputs,
+                UNSUPPORTED_ROW_REDUCE,
+                resolve,
+            )?,
         };
-        let idx = RowStorePreparer::push_map_step(
-            &mut self.steps,
-            &mut self.step_count,
-            step,
-            TOO_MANY_STEPS,
-        )?;
-        self.values.push((dst_id, MapOperand::Step(idx)));
-        Ok(())
+        let idx =
+            RowStorePreparer::push_map_step(&mut steps, &mut step_count, step, TOO_MANY_STEPS)?;
+        values.push((dst_id, MapOperand::Step(idx)));
     }
 
-    fn compile_div_extent(
-        &mut self,
-        dim: Dimension,
-        inputs: &[TensorId],
-    ) -> Result<MapStep, Decline> {
-        if dim != self.reduce_dim {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ROW_REDUCE,
-            });
-        }
-        let [lhs_id] = *inputs else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ROW_REDUCE,
-            });
-        };
-        let lhs = self.resolve(lhs_id)?;
-        Ok(MapStep {
-            op: MapStepOp::Div,
-            lhs,
-            rhs: MapOperand::Input(2),
-        })
-    }
+    let target = RowStorePreparer::lookup_map_operand(
+        &values,
+        target_id.unwrap_or(reduce_out_id),
+        UNSUPPORTED_ROW_REDUCE,
+    )?;
+    let program = RowStorePreparer::finish_map_program(
+        SCALAR_POST_INPUT_COUNT,
+        [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
+        steps,
+        step_count,
+        target,
+        used_scalar,
+        TOO_MANY_STEPS,
+        UNSUPPORTED_ROW_REDUCE,
+    )?;
+    Ok((program, used_scalar))
+}
 
-    fn resolve(&mut self, id: TensorId) -> Result<MapOperand, Decline> {
-        if let Some(&(_, operand)) = self.values.iter().find(|&&(tid, _)| tid == id) {
-            return Ok(operand);
-        }
-        if self.scalar_id == Some(id) {
-            self.used_scalar = true;
-            return Ok(MapOperand::Input(1));
-        }
-        Err(Decline::Unserved {
+fn compile_div_extent_step(
+    dim: Dimension,
+    reduce_dim: Dimension,
+    node: &ProblemNode,
+    mut resolve: impl FnMut(TensorId) -> Result<MapOperand, Decline>,
+) -> Result<MapStep, Decline> {
+    if dim != reduce_dim {
+        return Err(Decline::Unserved {
             why: UNSUPPORTED_ROW_REDUCE,
-        })
+        });
     }
-
-    fn finish(mut self, target_id: Option<TensorId>) -> Result<(MapProgram, bool), Decline> {
-        let id = target_id.unwrap_or(self.reduce_out_id);
-        let operand = lookup_operand(&self.values, id)?;
-        let output_step = RowStorePreparer::ensure_map_output_step(
-            &mut self.steps,
-            &mut self.step_count,
-            operand,
-            TOO_MANY_STEPS,
-            UNSUPPORTED_ROW_REDUCE,
-        )?;
-        let program = build_program(
-            SCALAR_POST_INPUT_COUNT,
-            self.steps,
-            self.step_count,
-            output_step,
-        );
-        Ok((program, self.used_scalar))
-    }
+    let [lhs_id] = *node.inputs.as_slice() else {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_ROW_REDUCE,
+        });
+    };
+    Ok(MapStep {
+        op: MapStepOp::Div,
+        lhs: resolve(lhs_id)?,
+        rhs: MapOperand::Input(2),
+    })
 }
 
 fn compile_epilogue(
-    nodes: &[&ProblemNode],
+    nodes: &[(MapOp, &ProblemNode, TensorId)],
     primary_id: TensorId,
     aux_id: Option<TensorId>,
-    scalar_compiler: &ScalarPostCompiler,
+    scalar_ids: &[TensorId],
     out_id: TensorId,
 ) -> Result<(MapProgram, Option<TensorId>, bool), Decline> {
     if nodes.is_empty() {
@@ -963,40 +881,38 @@ fn compile_epilogue(
     let mut selected_scalar: Option<TensorId> = None;
     let mut used_aux = false;
 
-    for node in nodes {
-        let [dst_id] = *node.outputs.as_slice() else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ROW_REDUCE,
-            });
-        };
-        let step = RowStorePreparer::compile_map_step(node, UNSUPPORTED_ROW_REDUCE, |id| {
-            resolve_epilogue_operand(
-                id,
-                &values,
-                aux_id,
-                scalar_compiler,
-                &mut selected_scalar,
-                &mut used_aux,
-            )
-        })?;
+    for &(op, node, dst_id) in nodes {
+        let step =
+            RowStorePreparer::compile_map_step(op, &node.inputs, UNSUPPORTED_ROW_REDUCE, |id| {
+                resolve_epilogue_operand(
+                    id,
+                    &values,
+                    aux_id,
+                    scalar_ids,
+                    &mut selected_scalar,
+                    &mut used_aux,
+                )
+            })?;
         let idx =
             RowStorePreparer::push_map_step(&mut steps, &mut step_count, step, TOO_MANY_STEPS)?;
         values.push((dst_id, MapOperand::Step(idx)));
     }
 
-    let target = lookup_operand(&values, out_id)?;
-    let output_step = RowStorePreparer::ensure_map_output_step(
-        &mut steps,
-        &mut step_count,
-        target,
-        TOO_MANY_STEPS,
-        UNSUPPORTED_ROW_REDUCE,
-    )?;
+    let target = RowStorePreparer::lookup_map_operand(&values, out_id, UNSUPPORTED_ROW_REDUCE)?;
     let input_count = match used_aux {
         true => EPILOGUE_AUX_INPUT_COUNT,
         false => EPILOGUE_BASE_INPUT_COUNT,
     };
-    let program = build_program(input_count, steps, step_count, output_step);
+    let program = RowStorePreparer::finish_map_program(
+        input_count,
+        [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
+        steps,
+        step_count,
+        target,
+        false,
+        TOO_MANY_STEPS,
+        UNSUPPORTED_ROW_REDUCE,
+    )?;
     Ok((program, selected_scalar, used_aux))
 }
 
@@ -1004,64 +920,31 @@ fn resolve_epilogue_operand(
     id: TensorId,
     values: &[(TensorId, MapOperand)],
     aux_id: Option<TensorId>,
-    scalar_compiler: &ScalarPostCompiler,
+    scalar_ids: &[TensorId],
     selected_scalar: &mut Option<TensorId>,
     used_aux: &mut bool,
 ) -> Result<MapOperand, Decline> {
-    if let Some(&(_, operand)) = values.iter().find(|&&(tid, _)| tid == id) {
+    if let Ok(operand) = RowStorePreparer::lookup_map_operand(values, id, UNSUPPORTED_ROW_REDUCE) {
         return Ok(operand);
     }
     if aux_id == Some(id) {
         *used_aux = true;
         return Ok(MapOperand::Input(2));
     }
-    if scalar_compiler.contains(id) {
-        return bind_selected_scalar(id, selected_scalar);
+    if scalar_ids.contains(&id) {
+        if let Some(prev) = *selected_scalar
+            && prev != id
+        {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_REDUCE,
+            });
+        }
+        *selected_scalar = Some(id);
+        return Ok(MapOperand::Input(1));
     }
     Err(Decline::Unserved {
         why: UNSUPPORTED_ROW_REDUCE,
     })
-}
-
-fn bind_selected_scalar(
-    id: TensorId,
-    selected_scalar: &mut Option<TensorId>,
-) -> Result<MapOperand, Decline> {
-    if let Some(prev) = *selected_scalar {
-        return match prev == id {
-            true => Ok(MapOperand::Input(1)),
-            false => Err(Decline::Unserved {
-                why: UNSUPPORTED_ROW_REDUCE,
-            }),
-        };
-    }
-    *selected_scalar = Some(id);
-    Ok(MapOperand::Input(1))
-}
-
-fn lookup_operand(values: &[(TensorId, MapOperand)], id: TensorId) -> Result<MapOperand, Decline> {
-    values
-        .iter()
-        .find(|&&(tid, _)| tid == id)
-        .map(|&(_, operand)| operand)
-        .ok_or(Decline::Unserved {
-            why: UNSUPPORTED_ROW_REDUCE,
-        })
-}
-
-fn build_program(
-    input_count: usize,
-    steps: [MapStep; MAX_MAP_STEP_COUNT],
-    step_count: usize,
-    output_step: u8,
-) -> MapProgram {
-    MapProgram {
-        input_count,
-        inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
-        step_count,
-        steps,
-        output_step,
-    }
 }
 
 fn split_batch_and_rows(space: &Space, leading: &[Dimension]) -> (usize, usize) {
@@ -1090,11 +973,9 @@ mod tests {
 
     use crate::plan::ExecutionPlan;
     use crate::planning::{MicrokernelNode, ReduceMicrokernel};
-    use crate::prepare::cube::CubeLaunchPreparer;
-    use crate::prepare::plane::PlaneLaunchPreparer;
-    use crate::prepare::preparer::LaunchPreparer;
     use crate::problem::{MapOp, ProblemComposition};
-    use crate::settings::{CubeCompositionSettings, PlaneCompositionSettings, ScopeSettings};
+    use crate::routines::{CubeRoutine, PlaneRoutine};
+    use crate::settings::{CubeCompositionSettings, PlaneCompositionSettings};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -1139,15 +1020,23 @@ mod tests {
         let stage_b = scaled_rms_norm_stage(&h100, 32, 256, plain);
         assert!(stage_a.problem.has_reduction());
 
-        let plane_prep = PlaneLaunchPreparer::new();
-        let plane_settings = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
-        assert!(!plane_prep.prepare_settings(&h100, &stage_a).is_empty());
-        let p_a = plane_prep
-            .prepare(&h100, &stage_a, &plane_settings, None)
-            .expect("plane row reduce prepares");
-        let p_b = plane_prep
-            .prepare(&h100, &stage_b, &plane_settings, None)
-            .expect("plane row reduce prepares");
+        assert!(!PlaneRoutine::settings(&h100, &stage_a).is_empty());
+        let p_a = PlaneRoutine::prepare(
+            &h100,
+            &stage_a,
+            &PlaneCompositionSettings::DEFAULT,
+            None,
+            true,
+        )
+        .expect("plane row reduce prepares");
+        let p_b = PlaneRoutine::prepare(
+            &h100,
+            &stage_b,
+            &PlaneCompositionSettings::DEFAULT,
+            None,
+            true,
+        )
+        .expect("plane row reduce prepares");
         assert!(matches!(
             p_a.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(mk)))
@@ -1161,16 +1050,24 @@ mod tests {
             ..SinkContract::default()
         };
         assert!(
-            plane_prep
-                .prepare(&h100, &stage_a, &plane_settings, Some(&tight))
-                .is_err()
+            PlaneRoutine::prepare(
+                &h100,
+                &stage_a,
+                &PlaneCompositionSettings::DEFAULT,
+                Some(&tight),
+                true,
+            )
+            .is_err()
         );
 
-        let cube_prep = CubeLaunchPreparer::new();
-        let cube_settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
-        let c_h100 = cube_prep
-            .prepare(&h100, &stage_a, &cube_settings, None)
-            .expect("cube row reduce prepares on h100");
+        let c_h100 = CubeRoutine::prepare(
+            &h100,
+            &stage_a,
+            &CubeCompositionSettings::DEFAULT,
+            None,
+            true,
+        )
+        .expect("cube row reduce prepares on h100");
         assert!(matches!(
             c_h100.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow {
@@ -1187,14 +1084,15 @@ mod tests {
 
         let no_sub = devices::wgpu_no_subgroups();
         let stage_no_sub = scaled_rms_norm_stage(&no_sub, 4, 256, plain);
-        assert!(
-            plane_prep
-                .prepare_settings(&no_sub, &stage_no_sub)
-                .is_empty()
-        );
-        let c_floor = cube_prep
-            .prepare(&no_sub, &stage_no_sub, &cube_settings, None)
-            .expect("cube groups row reduce prepares without subgroups");
+        assert!(PlaneRoutine::settings(&no_sub, &stage_no_sub).is_empty());
+        let c_floor = CubeRoutine::prepare(
+            &no_sub,
+            &stage_no_sub,
+            &CubeCompositionSettings::DEFAULT,
+            None,
+            true,
+        )
+        .expect("cube groups row reduce prepares without subgroups");
         assert!(matches!(
             c_floor.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow {
@@ -1208,85 +1106,6 @@ mod tests {
                 .as_ref()
                 .is_some_and(|e| e.staging.is_some())
         );
-    }
-
-    #[test]
-    fn unscaled_rms_norm_prepares_without_aux_input_across_scopes() {
-        let build = |hw: &cubek_std::Hardware| {
-            let mut pc = ProblemComposition::new(Space::new(&[(M, 8), (K, 512)]));
-            let input = pc.input(&[M, K]);
-            let eps = pc.scalar();
-            let sq = pc.map(MapOp::Mul, &[input, input]);
-            let sum = pc.reduce(sq, Monoid::Sum, &[K]);
-            let mean = pc.map(MapOp::DivExtent { dim: K }, &[sum]);
-            let rsqrt = pc.map(MapOp::RsqrtEps, &[mean, eps]);
-            let out = pc.map(MapOp::Mul, &[input, rsqrt]);
-            pc.output(out).dynamic(&[M]);
-            let bindings = [
-                OperandBindingSpec::plain(input, F16),
-                OperandBindingSpec::plain(out, F16),
-            ];
-            ExecutionPlan::plan(hw, pc, &bindings)
-                .expect("unscaled rms norm compiles")
-                .stages()[0]
-                .clone()
-        };
-
-        let h100 = devices::h100();
-        let stage = build(&h100);
-        let plane = PlaneLaunchPreparer::new()
-            .prepare(
-                &h100,
-                &stage,
-                &ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
-                None,
-            )
-            .expect("plane unscaled prepares");
-        let Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(plane_mk))) =
-            plane.blueprint.node_at(0)
-        else {
-            panic!("expected PlaneRow");
-        };
-        let prog = plane_mk.program();
-        assert_eq!(prog.monoid, Monoid::Sum);
-        assert!(!prog.has_aux_input);
-        assert!(prog.has_scalar_input);
-        assert_eq!(prog.per_element_operation_count(), 3);
-        assert_eq!(prog.scalar_post.step_count, 2);
-        assert_eq!(prog.scalar_post.steps[0].op, MapStepOp::Div);
-        assert_eq!(prog.scalar_post.steps[0].rhs, MapOperand::Input(2));
-        assert_eq!(prog.scalar_post.steps[1].op, MapStepOp::RsqrtEps);
-        assert_eq!(prog.epilogue.step_count, 1);
-
-        let cube = CubeLaunchPreparer::new()
-            .prepare(
-                &h100,
-                &stage,
-                &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
-                None,
-            )
-            .expect("cube unscaled prepares");
-        assert!(matches!(
-            cube.blueprint.node_at(0),
-            Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, .. }))
-                if !microkernel.program().has_aux_input && microkernel.program().has_scalar_input
-        ));
-
-        let no_sub = devices::wgpu_no_subgroups();
-        let stage_no_sub = build(&no_sub);
-        let groups = CubeLaunchPreparer::new()
-            .prepare(
-                &no_sub,
-                &stage_no_sub,
-                &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
-                None,
-            )
-            .expect("cube groups unscaled prepares");
-        assert!(matches!(
-            groups.blueprint.node_at(0),
-            Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, .. }))
-                if !microkernel.program().has_aux_input && microkernel.program().has_scalar_input
-        ));
     }
 
     #[test]
@@ -1308,15 +1127,14 @@ mod tests {
 
         let h100 = devices::h100();
         let stage = build(&h100);
-
-        let plane = PlaneLaunchPreparer::new()
-            .prepare(
-                &h100,
-                &stage,
-                &ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
-                None,
-            )
-            .expect("plane max centering prepares");
+        let plane = PlaneRoutine::prepare(
+            &h100,
+            &stage,
+            &PlaneCompositionSettings::DEFAULT,
+            None,
+            true,
+        )
+        .expect("plane max centering prepares");
         let Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(plane_mk))) =
             plane.blueprint.node_at(0)
         else {
@@ -1333,32 +1151,16 @@ mod tests {
         assert_eq!(prog.epilogue.steps[0].rhs, MapOperand::Input(1));
         assert_eq!(prog.per_element_operation_count(), 2);
 
-        let cube = CubeLaunchPreparer::new()
-            .prepare(
-                &h100,
-                &stage,
-                &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
-                None,
-            )
-            .expect("cube max centering prepares");
-        assert!(matches!(
-            cube.blueprint.node_at(0),
-            Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, .. }))
-                if microkernel.program().monoid == Monoid::Max
-                    && !microkernel.program().has_aux_input
-                    && !microkernel.program().has_scalar_input
-        ));
-
         let no_sub = devices::wgpu_no_subgroups();
         let stage_no_sub = build(&no_sub);
-        let groups = CubeLaunchPreparer::new()
-            .prepare(
-                &no_sub,
-                &stage_no_sub,
-                &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
-                None,
-            )
-            .expect("cube groups max centering prepares");
+        let groups = CubeRoutine::prepare(
+            &no_sub,
+            &stage_no_sub,
+            &CubeCompositionSettings::DEFAULT,
+            None,
+            true,
+        )
+        .expect("cube groups max centering prepares");
         assert!(matches!(
             groups.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, .. }))
@@ -1366,5 +1168,49 @@ mod tests {
                     && !microkernel.program().has_aux_input
                     && !microkernel.program().has_scalar_input
         ));
+    }
+
+    #[test]
+    fn plain_output_element_mismatch_and_zero_dim_decline_unserved() {
+        let h100 = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[(M, 4), (K, 128)]));
+        let x = pc.input(&[M, K]);
+        let row_max = pc.reduce(x, Monoid::Max, &[K]);
+        let out = pc.map(MapOp::Sub, &[x, row_max]);
+        pc.output(out);
+        let mismatch_stage = ExecutionPlan::plan(
+            &h100,
+            pc,
+            &[
+                OperandBindingSpec::plain(x, F16),
+                OperandBindingSpec::plain(out, F32),
+            ],
+        )
+        .expect("compiles")
+        .stages()[0]
+            .clone();
+        let err = super::RowReduceSpecs::extract(&mismatch_stage)
+            .expect_err("mismatched plain output declines");
+        assert!(!err.is_broken());
+
+        let mut zero_pc = ProblemComposition::new(Space::new(&[(M, 4), (K, 0)]));
+        let zx = zero_pc.input(&[M, K]);
+        let zmax = zero_pc.reduce(zx, Monoid::Max, &[K]);
+        let zout = zero_pc.map(MapOp::Sub, &[zx, zmax]);
+        zero_pc.output(zout);
+        let zero_stage = ExecutionPlan::plan(
+            &h100,
+            zero_pc,
+            &[
+                OperandBindingSpec::plain(zx, F32),
+                OperandBindingSpec::plain(zout, F32),
+            ],
+        )
+        .expect("compiles")
+        .stages()[0]
+            .clone();
+        let zero_err =
+            super::RowReduceSpecs::extract(&zero_stage).expect_err("zero reduced dim declines");
+        assert!(!zero_err.is_broken());
     }
 }

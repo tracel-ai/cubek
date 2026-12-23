@@ -1,46 +1,57 @@
-//! Unified sink launcher ([`SinkLauncher`]) and arrival-counter zeroing helper.
+//! Unified sink launcher ([`SinkLauncher`]) and composable arrival-counter zeroing helper.
 
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, UIntKind};
-use cubecl::prelude::{BufferArg, ComptimeOptionArgs};
+use cubecl::prelude::{BufferArg, LaunchArg};
 use cubecl::std::tensor::TensorHandle;
+use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::kind::Write;
 use cubecl::tile::launch::{
-    Buffered, Decline, DestinationLaunch, StoredTileOperand, TmaStored, Unbound,
+    Buffered, Decline, DestinationLaunch, StoredTileOperand, TileOperand, TmaStored, Unbound,
 };
-use cubecl::tile::space::UnitCube;
-use cubecl::tile::{Dimension, Levels, Partitioning, Space, TileTensorLaunch};
+use cubecl::tile::layout::ElemAlignment;
 use cubek_microkernel::arrival::HypercubeArrivalGate;
-use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
+use cubek_microkernel::reduce::BATCH;
 use cubek_std::Hardware;
-use cubek_std::routine::{CubeResources, Grid};
+use cubek_std::operand::OperandBindingSpec;
+use cubek_std::routine::Grid;
 use cubek_std::scope::Scope;
 use cubek_std::sink::{SinkError, SinkOutputShape};
-use cubek_std::tensor::ArrivalCounters;
+use cubek_std::tensor::{ArrivalCounters, Placement};
 
 use crate::blueprint::CompositionBlueprint;
-use crate::launch::kernels::cube::cube_composition_kernel;
-use crate::launch::kernels::hypercube::hypercube_composition_kernel;
-use crate::launch::kernels::plane::plane_composition_kernel;
-use crate::launch::kernels::unit::unit_composition_kernel;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
+use crate::launch::prepared::{LaunchOperands, PreparedLaunch};
 use crate::launch::sink_binding::{HypercubeExchange, SinkBinding};
 use crate::launch::sink_validator::{SinkValidationInput, SinkValidator};
-use crate::planning::{MapMicrokernel, MicrokernelNode};
+use crate::problem::{Composable, CompositionRecorder, MapOp};
+use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
+use crate::settings::{ScopeSettings, UnitCompositionSettings};
 
 const HYPERCUBE_MISSING_EXCHANGE: &str =
     "hypercube sink binding requires scratch slots and arrival counters";
+const HYPERCUBE_NEEDS_MERGE_ARGS: &str =
+    "hypercube prepared launch requires execute_hypercube with bound scratch slots and arrivals";
 const UNSUPPORTED_SINK_SCOPE: &str = "sink binding scope is not served by a composition kernel";
+const UNSUPPORTED_EXECUTE_SCOPE: &str =
+    "prepared launch scope is not served by a composition kernel";
 
-/// Validates and dispatches a prepared sink into the composition kernel matching its [`Scope`].
+enum SinkTarget {
+    Unit,
+    Plane,
+    Cube,
+    CubeTma(Box<TileTensorLaunch>),
+    Hypercube(Box<HypercubeExchange>),
+}
+
+/// Validates and dispatches a prepared sink into the canonical scope routine matching its
+/// [`Scope`].
 pub struct SinkLauncher {
-    scope: Scope,
+    target: SinkTarget,
     client: Client,
     partitioning: PartitioningArg,
     operands: KernelOperandsLaunch,
     unbound: Unbound,
-    tma_output: Option<TileTensorLaunch>,
-    hypercube: Option<HypercubeExchange>,
     elements: [ElemType; 4],
     output_shape: SinkOutputShape,
     blueprint: CompositionBlueprint,
@@ -58,24 +69,21 @@ impl SinkLauncher {
     /// [`Decline::Broken`] when `binding.scope` is unsupported or omits required hypercube
     /// exchange buffers.
     pub fn try_new(hw: &Hardware, binding: SinkBinding) -> Result<Self, Decline> {
-        match binding.scope {
-            Scope::Unit | Scope::Plane | Scope::PlaneGroup(_) | Scope::Cube => {}
-            Scope::Hypercube => {
-                HypercubeArrivalGate::runs_on(hw)?;
-                if binding.hypercube.is_none() {
-                    return Err(Decline::Broken {
-                        condition: HYPERCUBE_MISSING_EXCHANGE,
-                        cause: None,
-                    });
-                }
-            }
+        let target = match binding.scope {
+            Scope::Unit => SinkTarget::Unit,
+            Scope::Plane => SinkTarget::Plane,
+            Scope::Cube | Scope::PlaneGroup(_) => match binding.tma_output {
+                Some(tma) => SinkTarget::CubeTma(Box::new(tma)),
+                None => SinkTarget::Cube,
+            },
+            Scope::Hypercube => validate_hypercube_exchange(hw, binding.hypercube)?,
             Scope::UnitGroup(_) | Scope::CubeGroup(_) => {
                 return Err(Decline::Broken {
                     condition: UNSUPPORTED_SINK_SCOPE,
                     cause: None,
                 });
             }
-        }
+        };
         let input = SinkValidationInput {
             contract: binding.contract,
             output_shape: binding.output_shape.clone(),
@@ -89,13 +97,11 @@ impl SinkLauncher {
             .validate(hw, &input)
             .map_err(SinkError::into_decline)?;
         Ok(Self {
-            scope: binding.scope,
+            target,
             client: binding.client,
             partitioning: binding.partitioning,
             operands: binding.operands,
             unbound: binding.unbound,
-            tma_output: binding.tma_output,
-            hypercube: binding.hypercube,
             elements: binding.elements,
             output_shape: binding.output_shape,
             blueprint: binding.blueprint,
@@ -109,264 +115,287 @@ impl SinkLauncher {
     }
 
     /// Launches the validated sink kernel into `O`, zeroing arrival counters for
-    /// [`Scope::Hypercube`] and using [`TmaStored`] when a cube-scope TMA output was bound.
+    /// [`Scope::Hypercube`].
     pub fn launch<O: DestinationLaunch>(self, sink: impl FnOnce(Unbound) -> O::Operand) {
         let width = self.output_shape.width_count;
-        match self.scope {
-            Scope::Unit | Scope::Plane => Self::launch_direct::<O>(
-                self.scope,
-                &self.client,
-                &self.grid,
-                width,
-                self.operands,
-                sink(self.unbound),
-                self.partitioning,
-                self.blueprint,
-                self.elements,
-            ),
-            Scope::Cube | Scope::PlaneGroup(_) => match self.tma_output {
-                Some(tma_out) => Self::launch_direct::<TmaStored>(
-                    self.scope,
+        // SAFETY: `try_new` validated `self.grid`, `self.blueprint`, and `self.target` against the
+        // target hardware, and `SinkBinding`'s caller contract guarantees all operands match
+        // `self.partitioning` and `self.blueprint` with non-aliasing destination `O`.
+        unsafe {
+            match self.target {
+                SinkTarget::Unit => UnitRoutine::launch::<O, StoredTileOperand>(
                     &self.client,
                     &self.grid,
                     width,
                     self.operands,
-                    tma_out,
+                    None,
+                    sink(self.unbound),
+                    None,
                     self.partitioning,
                     self.blueprint,
                     self.elements,
                 ),
-                None => Self::launch_direct::<O>(
-                    self.scope,
+                SinkTarget::Plane => PlaneRoutine::launch::<O, StoredTileOperand>(
+                    &self.client,
+                    &self.grid,
+                    width,
+                    self.operands,
+                    None,
+                    sink(self.unbound),
+                    None,
+                    self.partitioning,
+                    self.blueprint,
+                    self.elements,
+                ),
+                SinkTarget::Cube => CubeRoutine::launch::<O, StoredTileOperand>(
+                    &self.client,
+                    &self.grid,
+                    width,
+                    self.operands,
+                    None,
+                    sink(self.unbound),
+                    None,
+                    self.partitioning,
+                    self.blueprint,
+                    self.elements,
+                ),
+                SinkTarget::CubeTma(tma_out) => {
+                    CubeRoutine::launch::<TmaStored, StoredTileOperand>(
+                        &self.client,
+                        &self.grid,
+                        width,
+                        self.operands,
+                        None,
+                        *tma_out,
+                        None,
+                        self.partitioning,
+                        self.blueprint,
+                        self.elements,
+                    )
+                }
+                SinkTarget::Hypercube(exchange) => launch_hypercube_sink::<O>(
                     &self.client,
                     &self.grid,
                     width,
                     self.operands,
                     sink(self.unbound),
+                    *exchange,
                     self.partitioning,
                     self.blueprint,
                     self.elements,
                 ),
-            },
-            Scope::Hypercube => {
-                let exchange = self
-                    .hypercube
-                    .expect("hypercube exchange validated at construction");
-                let arrivals = zero_arrival_counters(&self.client, exchange.arrivals);
-                Self::launch_hypercube_direct::<O>(
-                    &self.client,
-                    &self.grid,
-                    width,
-                    self.operands,
-                    sink(self.unbound),
-                    exchange.slots,
-                    arrivals,
-                    self.partitioning,
-                    self.blueprint,
-                    self.elements,
-                );
-            }
-            Scope::UnitGroup(_) | Scope::CubeGroup(_) => {
-                unreachable!("sink scope validated at construction")
             }
         }
     }
 
-    /// Dispatches the unit, plane, or cube composition kernel directly for a caller-supplied
-    /// destination operand.
+    /// Dispatches the unit, plane, or cube canonical scope routine with optional caller-bound
+    /// input and auxiliary output operands.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Broken`] when `scope` is [`Scope::Hypercube`] or unsupported.
+    ///
+    /// # Safety
+    ///
+    /// - `grid` and `blueprint` were produced by the owning scope routine's `prepare` on `client`'s
+    ///   device.
+    /// - Every operand in `operands`, `unbound_in`, `out`, and `aux_out` was bound through the
+    ///   launcher matching `partitioning`, `blueprint`, and `output_width_count`, with `out`
+    ///   non-aliasing any input buffer.
+    /// - `elements` matches the `[accum, lhs, rhs, out]` element types required by `blueprint`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "forwards validated launch arguments straight to the scope composition kernel"
+        reason = "forwards validated launch arguments straight to the owning scope routine"
     )]
-    pub fn launch_direct<O: DestinationLaunch>(
+    pub unsafe fn launch_scope<O: DestinationLaunch, I: TileOperand>(
         scope: Scope,
         client: &Client,
         grid: &Grid,
         output_width_count: usize,
         operands: KernelOperandsLaunch,
+        unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
         out: O::Operand,
+        aux_out: Option<TileTensorLaunch>,
         partitioning: PartitioningArg,
         blueprint: CompositionBlueprint,
         elements: [ElemType; 4],
-    ) {
-        let cube_count = grid.launch.cube_count.clone();
-        let cube_dim = grid.launch.cube_dim;
-        // SAFETY: every operand is bound through the validated launcher (masking out-of-bounds
-        // reads and writes) or a TMA descriptor (zero-filling reads and clipping stores); `grid`
-        // and `blueprint` were validated against the target device's limits and shared-memory
-        // budget.
+    ) -> Result<(), Decline> {
+        // SAFETY: caller upholds this function's `# Safety` contract for the owning scope routine.
         unsafe {
             match scope {
-                Scope::Unit => {
-                    unit_composition_kernel::launch_unchecked::<O, StoredTileOperand>(
-                        client,
-                        cube_count,
-                        cube_dim,
-                        output_width_count,
-                        operands,
-                        ComptimeOptionArgs::None,
-                        O::arg(out),
-                        ComptimeOptionArgs::None,
-                        ComptimeOptionArgs::None,
-                        partitioning,
-                        blueprint,
-                        elements,
-                    );
+                Scope::Unit => UnitRoutine::launch::<O, I>(
+                    client,
+                    grid,
+                    output_width_count,
+                    operands,
+                    unbound_in,
+                    out,
+                    aux_out,
+                    partitioning,
+                    blueprint,
+                    elements,
+                ),
+                Scope::Plane => PlaneRoutine::launch::<O, I>(
+                    client,
+                    grid,
+                    output_width_count,
+                    operands,
+                    unbound_in,
+                    out,
+                    aux_out,
+                    partitioning,
+                    blueprint,
+                    elements,
+                ),
+                Scope::Cube | Scope::PlaneGroup(_) => CubeRoutine::launch::<O, I>(
+                    client,
+                    grid,
+                    output_width_count,
+                    operands,
+                    unbound_in,
+                    out,
+                    aux_out,
+                    partitioning,
+                    blueprint,
+                    elements,
+                ),
+                Scope::Hypercube => {
+                    return Err(Decline::Broken {
+                        condition: HYPERCUBE_NEEDS_MERGE_ARGS,
+                        cause: None,
+                    });
                 }
-                Scope::Plane => {
-                    plane_composition_kernel::launch_unchecked::<O, StoredTileOperand>(
-                        client,
-                        cube_count,
-                        cube_dim,
-                        output_width_count,
-                        operands,
-                        ComptimeOptionArgs::None,
-                        O::arg(out),
-                        ComptimeOptionArgs::None,
-                        ComptimeOptionArgs::None,
-                        partitioning,
-                        blueprint,
-                        elements,
-                    );
-                }
-                Scope::Cube | Scope::PlaneGroup(_) => {
-                    cube_composition_kernel::launch_unchecked::<O, StoredTileOperand>(
-                        client,
-                        cube_count,
-                        cube_dim,
-                        output_width_count,
-                        operands,
-                        ComptimeOptionArgs::None,
-                        O::arg(out),
-                        ComptimeOptionArgs::None,
-                        ComptimeOptionArgs::None,
-                        partitioning,
-                        blueprint,
-                        elements,
-                    );
-                }
-                Scope::Hypercube | Scope::UnitGroup(_) | Scope::CubeGroup(_) => {
-                    unreachable!("launch_direct accepts only unit, plane, or cube scopes")
+                Scope::UnitGroup(_) | Scope::CubeGroup(_) => {
+                    return Err(Decline::Broken {
+                        condition: UNSUPPORTED_EXECUTE_SCOPE,
+                        cause: None,
+                    });
                 }
             }
         }
-    }
-
-    /// Dispatches [`hypercube_composition_kernel`] directly for a caller-supplied destination
-    /// operand, scratch slots, and zeroed arrival-counter buffer.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "forwards validated launch arguments straight to hypercube_composition_kernel"
-    )]
-    pub fn launch_hypercube_direct<O: DestinationLaunch>(
-        client: &Client,
-        grid: &Grid,
-        output_width_count: usize,
-        operands: KernelOperandsLaunch,
-        out: O::Operand,
-        slots: TileTensorLaunch,
-        arrivals: BufferArg,
-        partitioning: PartitioningArg,
-        blueprint: CompositionBlueprint,
-        elements: [ElemType; 4],
-    ) {
-        // SAFETY: every operand is bound through the validated launcher (or TMA descriptors),
-        // which masks or zeroes out-of-bounds accesses; `slots` and zeroed `arrivals` match the
-        // partitioning; `grid` and `blueprint` were validated against the target device's limits
-        // and shared-memory budget.
-        unsafe {
-            hypercube_composition_kernel::launch_unchecked::<O, StoredTileOperand>(
-                client,
-                grid.launch.cube_count.clone(),
-                grid.launch.cube_dim,
-                output_width_count,
-                operands,
-                ComptimeOptionArgs::None,
-                O::arg(out),
-                ComptimeOptionArgs::None,
-                ComptimeOptionArgs::None,
-                ComptimeOptionArgs::None,
-                ComptimeOptionArgs::Some(slots),
-                ComptimeOptionArgs::Some(arrivals),
-                partitioning,
-                blueprint,
-                elements,
-            );
-        }
+        Ok(())
     }
 }
 
-/// Zeroes the bounded counter region of `counters` on `client` via [`unit_composition_kernel`] and
-/// returns its raw [`BufferArg`] without touching words past `counters`'s count.
+fn validate_hypercube_exchange(
+    hw: &Hardware,
+    exchange: Option<HypercubeExchange>,
+) -> Result<SinkTarget, Decline> {
+    HypercubeArrivalGate::runs_on(hw)?;
+    let exchange = exchange.ok_or(Decline::Broken {
+        condition: HYPERCUBE_MISSING_EXCHANGE,
+        cause: None,
+    })?;
+    Ok(SinkTarget::Hypercube(Box::new(exchange)))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "forwards hypercube sink launch arguments straight to HypercubeRoutine::launch"
+)]
+unsafe fn launch_hypercube_sink<O: DestinationLaunch>(
+    client: &Client,
+    grid: &Grid,
+    width: usize,
+    operands: KernelOperandsLaunch,
+    out: O::Operand,
+    exchange: HypercubeExchange,
+    partitioning: PartitioningArg,
+    blueprint: CompositionBlueprint,
+    elements: [ElemType; 4],
+) {
+    let arrivals = zero_arrival_counters(client, exchange.arrivals);
+    // SAFETY: caller validated the hypercube exchange and `zero_arrival_counters` zeroed `arrivals`.
+    unsafe {
+        HypercubeRoutine::launch::<O, StoredTileOperand>(
+            client,
+            grid,
+            width,
+            operands,
+            None,
+            out,
+            None,
+            None,
+            Some(exchange.slots),
+            Some(arrivals),
+            partitioning,
+            blueprint,
+            elements,
+        );
+    }
+}
+
+struct ArrivalZeroProblem {
+    count: usize,
+    alignment: ElemAlignment,
+    start_bytes: u64,
+}
+
+impl Composable for ArrivalZeroProblem {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        recorder.dims(&[(BATCH, self.count)]);
+        let out = recorder.map_into(MapOp::Zero, &[], &[BATCH]);
+        recorder.output(out).dynamic(&[BATCH]);
+        recorder.bind(
+            OperandBindingSpec::plain(out, u32_elem).with_placement(Placement {
+                elem_alignment: self.alignment,
+                start_bytes: self.start_bytes,
+            }),
+        );
+    }
+}
+
+/// Zeroes the bounded counter region of `counters` on `client` through [`PreparedLaunch`] over a
+/// composable 1-D [`MapOp::Zero`] problem and returns its raw [`BufferArg`] without touching words
+/// past `counters`'s count.
 fn zero_arrival_counters(client: &Client, counters: ArrivalCounters) -> BufferArg {
     let (memory, count) = counters.into_raw();
     if count > 0 {
-        let u32_elem = ElemType::UInt(UIntKind::U32);
-        let hw = Hardware::from_client(client);
-        let limits = &hw.properties.hardware;
-        let plane_width = hw
-            .dispatch_plane_size()
-            .min(limits.max_units_per_cube)
-            .min(limits.max_cube_dim.0)
-            .max(1);
-        let dim = Dimension(0);
-        let space = Space::new(&[(dim, count)]);
-        let levels = Levels::leaf(&[(dim, 1)])
-            .launch_units(
-                &[dim],
-                UnitCube {
-                    plane_unit_count: plane_width as usize,
-                    plane_count: 1,
-                },
-            )
-            .build();
-        let partitioning = Partitioning::new(space, levels);
-        let grid = Grid::new(
-            &hw,
-            &partitioning,
-            CubeResources {
-                plane_width,
-                shared_memory: 0,
-            },
-        )
-        .expect("1D arrival-counter zeroing grid fits every device");
-        let dynamic = partitioning.clone().all_dynamic();
-        let launcher = grid
-            .launcher(client, || (dynamic.clone(), partitioning.space().clone()))
-            .expect("1D arrival-counter launcher matches its grid");
-        let handle = TensorHandle::new_contiguous([count], memory.clone(), u32_elem);
-        let out = launcher
-            .arg(handle.binding(), u32_elem)
-            .dimensions(&[dim])
-            .vectorize(1)
-            .build()
-            .expect("contiguous u32 arrival counters bind");
-        let composed = CompositionBlueprint::single(
-            Scope::Unit,
-            dynamic,
-            MicrokernelNode::Map(MapMicrokernel::UnitZero(UnitDirectZeroMicrokernel {})),
-        );
-        // SAFETY: `memory` holds at least `count` `u32` words; the launcher masks any unit past
-        // `count`, leaving words past `count` untouched.
-        unsafe {
-            unit_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
-                client,
-                grid.launch.cube_count,
-                grid.launch.cube_dim,
-                1,
-                KernelOperandsLaunch::empty(),
-                ComptimeOptionArgs::None,
-                Buffered::arg((out, Write::Replace)),
-                ComptimeOptionArgs::None,
-                ComptimeOptionArgs::None,
-                launcher.partitioning_arg(),
-                composed,
-                [u32_elem, u32_elem, u32_elem, u32_elem],
-            );
-        }
+        zero_bounded_counters(client, &memory, count);
     }
     // SAFETY: `memory` holds at least `count` `u32` words, checked by `ArrivalCounters::new`.
     unsafe { BufferArg::from_raw_parts(memory, count) }
+}
+
+fn zero_bounded_counters(client: &Client, memory: &cubecl::server::Handle, count: usize) {
+    let u32_elem = ElemType::UInt(UIntKind::U32);
+    let hw = Hardware::from_client(client);
+    let handle = TensorHandle::new_contiguous([count], memory.clone(), u32_elem);
+    let binding = handle.binding();
+    let problem = ArrivalZeroProblem {
+        count,
+        alignment: ElemAlignment::new(&binding.shape, &binding.strides),
+        start_bytes: memory.offset_start.unwrap_or(0),
+    };
+    let settings = ScopeSettings::Unit(UnitCompositionSettings {
+        units_per_cube_count: UnitCompositionSettings::clamped_dispatch_plane(&hw),
+    });
+    let prepared = PreparedLaunch::prepare_composable(&hw, &problem, &settings)
+        .expect("1D arrival-counter zeroing prepares on every device");
+    let launcher = prepared
+        .launcher(client)
+        .expect("1D arrival-counter launcher matches its grid");
+    let width = prepared.width();
+    let out = launcher
+        .arg(binding, u32_elem)
+        .dimensions(&[BATCH])
+        .vectorize(width)
+        .build()
+        .expect("contiguous u32 arrival counters bind");
+    prepared
+        .execute::<Buffered>(
+            client,
+            LaunchOperands {
+                partitioning: launcher.partitioning_arg(),
+                operands: KernelOperandsLaunch::empty(),
+                elements: [u32_elem; 4],
+                output_width_count: width,
+            },
+            (out, Write::Replace),
+            None,
+        )
+        .expect("1D arrival-counter zeroing executes");
 }
 
 #[cfg(test)]
@@ -384,5 +413,18 @@ mod tests {
         let words = u32::from_bytes(&words);
         assert!(words[..1001].iter().all(|word| *word == 0));
         assert_eq!(words[1001..], [7, 7]);
+    }
+
+    #[test]
+    fn zeroes_offset_arrival_counters_without_panicking() {
+        let client = cubecl::test_device().client();
+        let memory = client.create_from_slice(u32::as_bytes(&[9; 12]));
+        let offset = memory.clone().offset_start(4);
+        let _ = zero_arrival_counters(&client, ArrivalCounters::new(offset, 8));
+        let words = client.read_one(memory).expect("the counters read back");
+        let words = u32::from_bytes(&words);
+        assert_eq!(words[0], 9);
+        assert!(words[1..9].iter().all(|word| *word == 0));
+        assert_eq!(words[9..], [9, 9, 9]);
     }
 }

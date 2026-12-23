@@ -1,7 +1,5 @@
 //! Hypercube-scope composition settings ([`HypercubeCompositionSettings`]).
 
-use super::CubeCompositionSettings;
-
 /// Hypercube-scope reduction merge variant selected by [`HypercubeCompositionSettings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HypercubeReduceMode {
@@ -17,19 +15,20 @@ pub enum HypercubeReduceMode {
 /// Tunable knobs for a hypercube-scope composition launch splitting work across cubes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeCompositionSettings {
-    /// Number of cooperating cube splits along the partitioned reduction dimension.
-    pub split_count: u32,
-    /// Per-cube settings governing each cooperating cube.
-    pub cube: CubeCompositionSettings,
+    /// Number of compute planes spawned per cooperating cube.
+    pub planes_per_cube_count: u32,
+    /// Number of vector lines each unit reads per split part along the reduced dimension.
+    pub unit_line_count: usize,
     /// Merge variant used when preparing a hypercube-scope reduction stage.
     pub reduce_mode: HypercubeReduceMode,
 }
 
 impl HypercubeCompositionSettings {
-    /// Baseline hypercube-scope configuration with four cubes per worker and default cube settings.
+    /// Baseline hypercube-scope configuration with four planes per cube, 32 lines per unit, and
+    /// automatic merge selection.
     pub const DEFAULT: Self = Self {
-        split_count: 4,
-        cube: CubeCompositionSettings::DEFAULT,
+        planes_per_cube_count: 4,
+        unit_line_count: 32,
         reduce_mode: HypercubeReduceMode::Auto,
     };
 }

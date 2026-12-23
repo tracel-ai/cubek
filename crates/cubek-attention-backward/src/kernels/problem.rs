@@ -4,18 +4,14 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Dimension, Monoid, Semiring, Space};
-use cubek_compose::Composable;
-use cubek_compose::problem::{MapOp, ProblemComposition};
+use cubek_compose::problem::MapOp;
+use cubek_compose::{Composable, CompositionRecorder};
 use cubek_microkernel::attention::{AttentionVisibility, B, D, DV, G, KV, Q, S};
 use cubek_microkernel::attention_backward::{
     AttentionBackwardOperand, AttentionBackwardOperands, AttentionBackwardWorkItem,
 };
 use cubek_std::algebra::Algebra;
 use cubek_std::microkernel::StagedOperand;
-use cubek_std::operand::OperandBindingSpec;
-
-const UNEXPECTED_COMPOSITION_SHAPE: &str =
-    "attention backward composition did not match expected operand arity";
 
 /// What a backward pass declines before preparing anything: query heads that do not split
 /// evenly over the key heads.
@@ -47,50 +43,39 @@ pub struct AttentionBackwardProblem {
 }
 
 impl Composable for AttentionBackwardProblem {
-    fn to_composition(&self) -> ProblemComposition {
-        let mut pc = ProblemComposition::new(self.space());
-        let query = pc.input(&[B, KV, G, Q, D]);
-        let key = pc.input(&[B, KV, S, D]);
-        let value = pc.input(&[B, KV, S, DV]);
-        let out = pc.input(&[B, KV, G, Q, DV]);
-        let out_gradient = pc.input(&[B, KV, G, Q, DV]);
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        recorder.dims(&[
+            (B, self.batch),
+            (KV, self.num_kv_heads),
+            (G, self.group),
+            (Q, self.seq_q),
+            (S, self.seq_kv),
+            (D, self.head_dim),
+            (DV, self.val_dim),
+        ]);
+        let query = recorder.input(&[B, KV, G, Q, D]);
+        let key = recorder.input(&[B, KV, S, D]);
+        let value = recorder.input(&[B, KV, S, DV]);
+        let out = recorder.input(&[B, KV, G, Q, DV]);
+        let out_gradient = recorder.input(&[B, KV, G, Q, DV]);
 
-        let out_mul = pc.map(MapOp::Mul, &[out, out_gradient]);
-        let delta = pc.reduce(out_mul, Monoid::Sum, &[DV]);
-        let scores = pc.contract(query, key, Semiring::SumProd, &[D]);
-        let probs = pc.reduce(scores, Algebra::OnlineSoftmax, &[S]);
-        let value_gradient = pc.contract(probs, out_gradient, Semiring::SumProd, &[G, Q]);
-        let d_probs = pc.contract(out_gradient, value, Semiring::SumProd, &[DV]);
-        let diff = pc.map(MapOp::Sub, &[d_probs, delta]);
-        let d_scores = pc.map(MapOp::Mul, &[probs, diff]);
-        let query_gradient = pc.contract(d_scores, key, Semiring::SumProd, &[S]);
-        let key_gradient = pc.contract(d_scores, query, Semiring::SumProd, &[G, Q]);
+        let out_mul = recorder.map(MapOp::Mul, &[out, out_gradient]);
+        let delta = recorder.reduce(out_mul, Monoid::Sum, &[DV]);
+        let scores = recorder.contract(query, key, Semiring::SumProd, &[D]);
+        let probs = recorder.reduce(scores, Algebra::OnlineSoftmax, &[S]);
+        let value_gradient = recorder.contract(probs, out_gradient, Semiring::SumProd, &[G, Q]);
+        let d_probs = recorder.contract(out_gradient, value, Semiring::SumProd, &[DV]);
+        let diff = recorder.map(MapOp::Sub, &[d_probs, delta]);
+        let d_scores = recorder.map(MapOp::Mul, &[probs, diff]);
+        let query_gradient = recorder.contract(d_scores, key, Semiring::SumProd, &[S]);
+        let key_gradient = recorder.contract(d_scores, query, Semiring::SumProd, &[G, Q]);
 
-        pc.output(query_gradient)
+        recorder
+            .output(query_gradient)
             .output(key_gradient)
             .output(value_gradient)
             .output(delta)
             .dynamic(&[B, Q, S]);
-        pc
-    }
-
-    fn to_bindings(
-        &self,
-        composition: &ProblemComposition,
-    ) -> Result<Vec<OperandBindingSpec>, Decline> {
-        let [_, _, _, _, _] = *composition.inputs() else {
-            return Err(Decline::Broken {
-                condition: UNEXPECTED_COMPOSITION_SHAPE,
-                cause: None,
-            });
-        };
-        let [_, _, _, _] = *composition.outputs() else {
-            return Err(Decline::Broken {
-                condition: UNEXPECTED_COMPOSITION_SHAPE,
-                cause: None,
-            });
-        };
-        Ok(Vec::new())
     }
 }
 

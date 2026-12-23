@@ -1,0 +1,242 @@
+//! Integration tests verifying zero heap allocations on structural planner cache hits across
+//! row-reduction, pointwise map, windowed reduction, and standalone reduction compositions.
+
+use core::alloc::{GlobalAlloc, Layout};
+use core::cell::Cell;
+use std::alloc::System;
+
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::tile::{Dimension, Monoid};
+use cubek_compose::problem::MapOp;
+use cubek_compose::settings::{
+    CubeCompositionSettings, HypercubeCompositionSettings, HypercubeReduceMode,
+    PlaneCompositionSettings, ScopeSettings,
+};
+use cubek_compose::{Composable, CompositionRecorder, PreparedLaunch, WorkspacePolicy};
+use cubek_std::devices;
+use cubek_std::operand::OperandBindingSpec;
+
+struct CountingAllocator;
+
+thread_local! {
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record_alloc() {
+    let _ = TRACKING.try_with(|tracking| {
+        if tracking.get() {
+            let _ = ALLOC_COUNT.try_with(|count| count.set(count.get() + 1));
+        }
+    });
+}
+
+// SAFETY: delegates all allocation and deallocation directly to the system allocator.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_alloc();
+        // SAFETY: forwarded to `System::alloc` with identical layout.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded to `System::dealloc` with identical pointer and layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_alloc();
+        // SAFETY: forwarded to `System::realloc` with identical arguments.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn count_allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    ALLOC_COUNT.with(|count| count.set(0));
+    TRACKING.with(|tracking| tracking.set(true));
+    let result = f();
+    TRACKING.with(|tracking| tracking.set(false));
+    let count = ALLOC_COUNT.with(Cell::get);
+    (result, count)
+}
+
+const F16: ElemType = ElemType::Float(FloatKind::F16);
+const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+struct RmsNormFixture {
+    rows: usize,
+    dim: usize,
+}
+
+impl Composable for RmsNormFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const R: Dimension = Dimension(0);
+        const D: Dimension = Dimension(1);
+        recorder.dims(&[(R, self.rows), (D, self.dim)]);
+        let x = recorder.input(&[R, D]);
+        let w = recorder.input(&[D]);
+        let eps = recorder.scalar();
+        let sq = recorder.map(MapOp::Mul, &[x, x]);
+        let sum = recorder.reduce(sq, Monoid::Sum, &[D]);
+        let mean = recorder.map(MapOp::DivExtent { dim: D }, &[sum]);
+        let rsqrt = recorder.map(MapOp::RsqrtEps, &[mean, eps]);
+        let norm = recorder.map(MapOp::Mul, &[x, rsqrt]);
+        let out = recorder.map(MapOp::Mul, &[norm, w]);
+        recorder.output(out).dynamic(&[R]);
+        recorder.bind(OperandBindingSpec::plain(x, F16));
+        recorder.bind(OperandBindingSpec::plain(w, F16));
+        recorder.bind(OperandBindingSpec::plain(out, F16));
+    }
+}
+
+struct SwigluFixture {
+    rows: usize,
+    dim: usize,
+}
+
+impl Composable for SwigluFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const R: Dimension = Dimension(0);
+        const H: Dimension = Dimension(1);
+        const D: Dimension = Dimension(2);
+        recorder.dims(&[(R, self.rows), (H, 2), (D, self.dim)]);
+        let input = recorder.input(&[R, H, D]);
+        let gate = recorder.restrict(input, H, 0);
+        let up = recorder.restrict(input, H, 1);
+        let silu = recorder.map(MapOp::Silu, &[gate]);
+        let out = recorder.map(MapOp::Mul, &[silu, up]);
+        recorder.output(out).dynamic(&[R]);
+        recorder.bind(OperandBindingSpec::plain(input, F16));
+        recorder.bind(OperandBindingSpec::plain(out, F16));
+    }
+}
+
+struct PoolFixture {
+    batch: usize,
+    oh: usize,
+    ow: usize,
+    channels: usize,
+}
+
+impl Composable for PoolFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const BATCH: Dimension = Dimension(0);
+        const OH: Dimension = Dimension(1);
+        const OW: Dimension = Dimension(2);
+        const KH: Dimension = Dimension(3);
+        const KW: Dimension = Dimension(4);
+        const CH: Dimension = Dimension(5);
+        recorder.dims(&[
+            (BATCH, self.batch),
+            (OH, self.oh),
+            (OW, self.ow),
+            (KH, 3),
+            (KW, 3),
+            (CH, self.channels),
+        ]);
+        let input = recorder.input(&[BATCH, OH, OW, KH, KW, CH]);
+        recorder.set_windowed_projection(input, &[2, 2], &[1, 1], &[1, 1]);
+        let out = recorder.reduce(input, Monoid::Max, &[KH, KW]);
+        recorder.output(out);
+        recorder.bind(OperandBindingSpec::plain(input, F32));
+        recorder.bind(OperandBindingSpec::plain(out, F32));
+    }
+}
+
+struct ReduceFixture {
+    rows: usize,
+    reduced: usize,
+}
+
+impl Composable for ReduceFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const R: Dimension = Dimension(0);
+        const K: Dimension = Dimension(1);
+        recorder.dims(&[(R, self.rows), (K, self.reduced)]);
+        let input = recorder.input(&[R, K]);
+        let out = recorder.reduce(input, Monoid::Sum, &[K]);
+        recorder.output(out).dynamic(&[R, K]);
+        recorder.bind(OperandBindingSpec::plain(input, F32));
+        recorder.bind(OperandBindingSpec::plain(out, F32));
+    }
+}
+
+#[test]
+fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
+    let hw = devices::h100();
+
+    let rms = RmsNormFixture {
+        rows: 16,
+        dim: 1024,
+    };
+    let rms_settings = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
+    let rms_warm = PreparedLaunch::prepare_composable(&hw, &rms, &rms_settings).expect("rms warms");
+    let (rms_hit, rms_allocs) =
+        count_allocations(|| PreparedLaunch::prepare_composable(&hw, &rms, &rms_settings));
+    assert_eq!(
+        rms_allocs, 0,
+        "RMSNorm cache hit must perform 0 heap allocs"
+    );
+    assert!(rms_warm.ptr_eq(&rms_hit.expect("rms hits")));
+
+    let swiglu = SwigluFixture {
+        rows: 16,
+        dim: 2048,
+    };
+    let swiglu_settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+    let swiglu_warm =
+        PreparedLaunch::prepare_composable(&hw, &swiglu, &swiglu_settings).expect("swiglu warms");
+    let (swiglu_hit, swiglu_allocs) =
+        count_allocations(|| PreparedLaunch::prepare_composable(&hw, &swiglu, &swiglu_settings));
+    assert_eq!(
+        swiglu_allocs, 0,
+        "SwiGLU cache hit must perform 0 heap allocs"
+    );
+    assert!(swiglu_warm.ptr_eq(&swiglu_hit.expect("swiglu hits")));
+
+    let pool = PoolFixture {
+        batch: 2,
+        oh: 16,
+        ow: 16,
+        channels: 64,
+    };
+    let pool_settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+    let pool_warm =
+        PreparedLaunch::prepare_composable(&hw, &pool, &pool_settings).expect("pool warms");
+    let (pool_hit, pool_allocs) =
+        count_allocations(|| PreparedLaunch::prepare_composable(&hw, &pool, &pool_settings));
+    assert_eq!(pool_allocs, 0, "Pool cache hit must perform 0 heap allocs");
+    assert!(pool_warm.ptr_eq(&pool_hit.expect("pool hits")));
+
+    let reduce = ReduceFixture {
+        rows: 8,
+        reduced: 8192,
+    };
+    let reduce_settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+        reduce_mode: HypercubeReduceMode::LastArrival,
+        ..HypercubeCompositionSettings::DEFAULT
+    });
+    let reduce_warm = PreparedLaunch::prepare_composable_with_workspace(
+        &hw,
+        &reduce,
+        &reduce_settings,
+        WorkspacePolicy::Unbounded,
+    )
+    .expect("reduce warms");
+    let (reduce_hit, reduce_allocs) = count_allocations(|| {
+        PreparedLaunch::prepare_composable_with_workspace(
+            &hw,
+            &reduce,
+            &reduce_settings,
+            WorkspacePolicy::Unbounded,
+        )
+    });
+    assert_eq!(
+        reduce_allocs, 0,
+        "Reduce cache hit must perform 0 heap allocs"
+    );
+    assert!(reduce_warm.ptr_eq(&reduce_hit.expect("reduce hits")));
+}

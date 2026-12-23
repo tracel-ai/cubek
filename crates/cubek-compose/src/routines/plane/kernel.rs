@@ -10,22 +10,20 @@ use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
     TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
 };
-use cubek_microkernel::row_reduce::D;
 use cubek_microkernel::row_reduce::plane::PlaneRowReduceMicrokernel;
+use cubek_microkernel::row_reduce::{D, window_optional};
 use cubek_microkernel::row_store::OwnerLines;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::boxed_tile::BoxedTileTensor;
-use crate::launch::kernels::attention::run_plane_split_keys_merge;
-use crate::launch::kernels::attention_backward::run_plane_attention_backward;
-use crate::launch::kernels::reduce_input::{
-    optional_aux_tile, optional_f32_scalar, serve_reduce_input, window_optional_tile,
-};
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
     AttentionMicrokernel, ContractMicrokernel, MicrokernelNode, ReduceMicrokernel,
 };
+use crate::routines::attention::run_plane_split_keys_merge;
+use crate::routines::attention_backward::run_plane_attention_backward;
+use crate::routines::reduce_input::serve_reduce_input;
 
 /// Runs a plane-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -35,14 +33,17 @@ use crate::planning::{
 ///
 /// # Operand Leaves
 ///
-/// - `operands.in0`: left-hand input tile tensor (float, scaled 8-bit, or packed block-scaled)
-///   bound through `partitioning`.
-/// - `operands.in1`: right-hand input tile tensor (float or packed block-scaled, plain or
-///   slab-stacked) bound through `partitioning`.
-/// - `operands.f32_scalar`, `operands.extra`: optional runtime `f32` scalar leaf and boxed
-///   extended operand bundle (`in2`..`in5`, `raw_in0`..`raw_in1`, `u32_scalars`).
+/// - `operands.in0`: left-hand or primary input tile tensor (float, scaled 8-bit, or packed
+///   block-scaled) bound through `partitioning`.
+/// - `operands.in1`: right-hand or optional secondary input tile tensor (such as a row weight
+///   vector) bound through `partitioning`.
+/// - `operands.f32_scalar`, `operands.u32_scalar0`, `operands.u32_scalar1`, `operands.extra`:
+///   optional runtime scalar leaves and boxed extended operand bundle (`in2..in5`,
+///   `raw_in0..raw_in1`, `u32_scalars`).
+/// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, with overhanging writes masked by its spec.
+/// - `aux_out`: optional auxiliary writable output tensor (such as reduction indices).
 /// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
 /// - `partitioning`: runtime partitioning carrying dynamic extents and strides.
 #[allow(
@@ -161,20 +162,23 @@ fn run_plane_row_reduce<S: ServedDestination>(
     partitioning: &Partitioning,
     #[comptime] microkernel: PlaneRowReduceMicrokernel,
 ) {
-    let program = microkernel.program();
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
-    let aux = optional_aux_tile(operands, partitioning, program.has_aux_input);
+    let aux = operands.optional_input1_tile(partitioning);
     let o = served.tile();
-    let scalar0 = optional_f32_scalar(operands, program.has_scalar_input);
-    let dim = comptime!(x.space().extent(D));
+    let scalar0 = operands.optional_f32_scalar();
+    let dim_count = comptime!(x.space().extent(D));
 
     for plane in partitioning {
         let mut row_out = OwnerLines::from_window(o.at(&plane));
-        let aux_plane = window_optional_tile(&aux, &plane);
-        microkernel
-            .runtime()
-            .run::<EF>(&x.at(&plane), &aux_plane, &mut row_out, scalar0, dim);
+        let aux_plane = window_optional(&aux, &plane);
+        microkernel.runtime().row_reduce::<EF>(
+            &x.at(&plane),
+            &aux_plane,
+            &mut row_out,
+            scalar0,
+            dim_count,
+        );
     }
 }
 
@@ -201,41 +205,43 @@ fn run_plane_reduce<
     let x = serve_reduce_input::<In, I>(operands, unbound_in, partitioning);
     let o = served.tile();
 
-    if comptime!(matches!(carrier, ReduceCarrier::Values)) {
-        run_plane_reduce_carrier::<In, Acc, Out, Idx, N, K, ValuesReduceCarrierFamily>(
-            microkernel,
-            &x,
-            &o,
-            indices,
-            partitioning,
-        );
-    }
-    if comptime!(matches!(carrier, ReduceCarrier::Indexed)) {
-        run_plane_reduce_carrier::<In, Acc, Out, Idx, N, K, IndexedReduceCarrierFamily>(
-            microkernel,
-            &x,
-            &o,
-            indices,
-            partitioning,
-        );
-    }
-    if comptime!(matches!(carrier, ReduceCarrier::TopK { .. })) {
-        run_plane_reduce_carrier::<In, Acc, Out, Idx, N, K, TopKReduceCarrierFamily>(
-            microkernel,
-            &x,
-            &o,
-            indices,
-            partitioning,
-        );
-    }
-    if comptime!(matches!(carrier, ReduceCarrier::TopValues { .. })) {
-        run_plane_reduce_carrier::<In, Acc, Out, Idx, N, K, TopValuesReduceCarrierFamily>(
-            microkernel,
-            &x,
-            &o,
-            indices,
-            partitioning,
-        );
+    match carrier {
+        ReduceCarrier::Values => {
+            run_plane_reduce_carrier::<In, Acc, Out, Idx, N, K, ValuesReduceCarrierFamily>(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                partitioning,
+            );
+        }
+        ReduceCarrier::Indexed => {
+            run_plane_reduce_carrier::<In, Acc, Out, Idx, N, K, IndexedReduceCarrierFamily>(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                partitioning,
+            );
+        }
+        ReduceCarrier::TopK { .. } => {
+            run_plane_reduce_carrier::<In, Acc, Out, Idx, N, K, TopKReduceCarrierFamily>(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                partitioning,
+            );
+        }
+        ReduceCarrier::TopValues { .. } => {
+            run_plane_reduce_carrier::<In, Acc, Out, Idx, N, K, TopValuesReduceCarrierFamily>(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                partitioning,
+            );
+        }
     }
 }
 
