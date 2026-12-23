@@ -49,7 +49,6 @@ half = { workspace = true, features = ["bytemuck"] }
 serde = { workspace = true }
 
 [dev-dependencies]
-cubek-attention = { workspace = true, features = ["std", "tiled"] }
 cubek-std = { workspace = true, features = ["devices"] }
 bytemuck = { workspace = true }
 cubek-microkernel = { workspace = true, features = ["testing"] }
