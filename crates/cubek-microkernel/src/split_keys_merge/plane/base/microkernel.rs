@@ -433,25 +433,22 @@ pub fn plane_merge_slot_slice_rows_microkernel<EA: Float, E: Float, N: Size>(
     write_logsumexp: bool,
     #[comptime] slots: PlaneSplitKeysMergeMicrokernel,
 ) {
-    let queries = slots.queries;
-    #[unroll]
-    for r in 0..queries {
-        if r < rows {
-            merge_slot_row::<EA, E, N>(
-                slot_out,
-                slot_max,
-                slot_sum,
-                out,
-                logsumexp,
-                first_row,
-                r,
-                holders,
-                dv_origin,
-                total_val_dim,
-                write_logsumexp,
-                slots,
-            );
-        }
+    let limit = rows.min(slots.queries);
+    for r in 0..limit {
+        merge_slot_row::<EA, E, N>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            logsumexp,
+            first_row,
+            r,
+            holders,
+            dv_origin,
+            total_val_dim,
+            write_logsumexp,
+            slots,
+        );
     }
 }
 

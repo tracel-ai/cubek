@@ -61,14 +61,14 @@ impl CubeStagedAttentionMicrokernelSettings {
     }
 
     /// Whether these settings target single-query decode with a register-held query over swizzled
-    /// `(1, 4)` or `(1, 8)` stages (`planes_along_queries == 1`, `planes_along_keys == 1`).
+    /// `(1, 4)` or `(1, 8)` stages (`planes_along_queries == 1`, `planes_along_keys ∈ {1, 2, 4}`).
     pub fn is_decode_held_query(&self) -> bool {
         self.plane.query == QueryHolder::Registers
             && self.plane.seq_q.get() == 1
             && matches!(self.plane.seq_kv.get(), 4 | 8)
             && self.plane.value_lines == CacheLines::AsStored
             && self.planes_along_queries.get() == 1
-            && self.planes_along_keys.get() == 1
+            && matches!(self.planes_along_keys.get(), 1 | 2 | 4)
             && self.layout == StageLayout::SwizzledBlocks
     }
 }
@@ -95,31 +95,27 @@ impl CubeStagedAttentionMicrokernelSettings {
     pub(crate) const SPLIT_KEYS_ON_ONE_HEAD: &str = "planes that split the keys hold one head of \
          the item's group, and run on plane fragments the device runs";
 
-    /// Why a cube declines splitting both keys and values across planes at once.
-    pub(crate) const SPLIT_KEYS_AND_VALUES: &str = "planes that split the value dim hold all keys \
-         of their rows in one plane (planes_along_keys == 1)";
+    /// Why a cube declines splitting both keys and values across windowed-score planes at once.
+    pub(crate) const SPLIT_KEYS_AND_VALUES: &str = "windowed-score planes that split the value \
+         dim hold all keys of their rows in one plane (planes_along_keys == 1)";
 
-    /// Why a cube at these settings may find no candidate: the planes that split the keys, where
-    /// they cannot merge whatever the item; both causes where the item's group decides whether
-    /// their heads share slots; else the plane fragments' reason.
+    /// Why a cube at these settings may find no candidate: windowed-score planes that split the
+    /// keys where they cannot merge whatever the item, else the plane fragments' reason.
     pub(crate) fn decline(&self) -> &'static str {
         let merges = self.planes_along_keys.get() > 1;
         let splits_values = self.planes_along_values.get() > 1;
         let along_queries = self.planes_along_queries.get() > 1;
-        if merges && splits_values {
+        if self.plane.score == ScoreHolder::Window && merges && splits_values {
             return Self::SPLIT_KEYS_AND_VALUES;
         }
         match (
+            self.plane.score,
             merges,
             along_queries,
-            self.plane.score,
             self.heads.get() > 1,
         ) {
-            (true, true, _, _) => Self::ROW_GROUPS_SHARE_SLOTS,
-            (true, false, ScoreHolder::Fragments, _) => {
-                PlaneFragmentAttentionMicrokernel::MERGED_ROWS_UNSERVED
-            }
-            (true, false, ScoreHolder::Window, true) => Self::SPLIT_KEYS_ON_ONE_HEAD,
+            (ScoreHolder::Window, true, true, _) => Self::ROW_GROUPS_SHARE_SLOTS,
+            (ScoreHolder::Window, true, false, true) => Self::SPLIT_KEYS_ON_ONE_HEAD,
             _ => PlaneFragmentAttentionMicrokernel::DECLINE,
         }
     }
@@ -456,40 +452,61 @@ impl CubeStagedAttentionMicrokernelSettings {
                 )
             });
         // Register-held-query single-query decode boxes over swizzled `(1, 8)` and compact `(1, 4)`
-        // stages across one head (`planes_along_values ∈ {1, 2, 4}`) and four heads
-        // (`planes_along_values ∈ {1, 2}`): zero workspace, zero arrival atomics, and full-width
-        // output writes when batch * kv_heads already saturates the device without splitting keys
-        // across cubes.
+        // stages across single-key-plane (`planes_along_keys == 1`) and intra-cube split-keys
+        // (`planes_along_keys ∈ {2, 4}`) layouts with `planes_along_values ∈ {1, 2, 4}`: zero
+        // global workspace, zero arrival atomics, and full-width vectorized output writes when
+        // `batch * kv_heads` already fills the device without splitting keys across cubes.
         let decode_held_query = [
-            (8, 1, 1, Pipelining::SINGLE),
-            (8, 1, 1, Pipelining::DOUBLE),
-            (8, 1, 2, Pipelining::SINGLE),
-            (8, 1, 2, Pipelining::DOUBLE),
-            (8, 1, 4, Pipelining::SINGLE),
-            (8, 1, 4, Pipelining::DOUBLE),
-            (8, 4, 1, Pipelining::SINGLE),
-            (8, 4, 1, Pipelining::DOUBLE),
-            (8, 4, 2, Pipelining::SINGLE),
-            (8, 4, 2, Pipelining::DOUBLE),
-            (4, 4, 1, Pipelining::SINGLE),
-            (4, 4, 1, Pipelining::DOUBLE),
-            (4, 4, 2, Pipelining::SINGLE),
-            (4, 4, 2, Pipelining::DOUBLE),
-            (4, 1, 1, Pipelining::DOUBLE),
-            (4, 1, 2, Pipelining::DOUBLE),
+            (8, 1, 1, 1, Pipelining::SINGLE),
+            (8, 1, 1, 1, Pipelining::DOUBLE),
+            (8, 1, 1, 2, Pipelining::SINGLE),
+            (8, 1, 1, 2, Pipelining::DOUBLE),
+            (8, 1, 1, 2, Pipelining::TRIPLE),
+            (8, 1, 1, 4, Pipelining::SINGLE),
+            (8, 1, 1, 4, Pipelining::DOUBLE),
+            (8, 1, 1, 4, Pipelining::TRIPLE),
+            (8, 4, 1, 1, Pipelining::SINGLE),
+            (8, 4, 1, 1, Pipelining::DOUBLE),
+            (8, 4, 1, 2, Pipelining::SINGLE),
+            (8, 4, 1, 2, Pipelining::DOUBLE),
+            (4, 4, 1, 1, Pipelining::SINGLE),
+            (4, 4, 1, 1, Pipelining::DOUBLE),
+            (4, 4, 1, 2, Pipelining::SINGLE),
+            (4, 4, 1, 2, Pipelining::DOUBLE),
+            (4, 1, 1, 1, Pipelining::DOUBLE),
+            (4, 1, 1, 2, Pipelining::DOUBLE),
+            (4, 1, 1, 2, Pipelining::TRIPLE),
+            (4, 1, 1, 4, Pipelining::SINGLE),
+            (4, 1, 1, 4, Pipelining::DOUBLE),
+            (4, 1, 1, 4, Pipelining::TRIPLE),
+            (4, 1, 2, 1, Pipelining::DOUBLE),
+            (4, 1, 2, 2, Pipelining::SINGLE),
+            (4, 1, 2, 2, Pipelining::DOUBLE),
+            (4, 1, 2, 2, Pipelining::TRIPLE),
+            (4, 1, 2, 4, Pipelining::SINGLE),
+            (4, 1, 2, 4, Pipelining::DOUBLE),
+            (4, 1, 4, 1, Pipelining::DOUBLE),
+            (4, 1, 4, 2, Pipelining::SINGLE),
+            (4, 1, 4, 2, Pipelining::DOUBLE),
+            (8, 1, 2, 2, Pipelining::SINGLE),
+            (8, 1, 2, 2, Pipelining::DOUBLE),
+            (8, 1, 2, 4, Pipelining::SINGLE),
         ]
-        .map(|(seq_kv, heads, planes_along_values, pipelining)| Self {
-            heads: count(heads),
-            planes_along_queries: count(1),
-            planes_along_values: count(planes_along_values),
-            pipelining,
-            layout: StageLayout::SwizzledBlocks,
-            ..with(
-                PlaneFragmentAttentionMicrokernelSettings::fragments(1, seq_kv)
-                    .querying(QueryHolder::Registers)
-                    .along(CacheLines::AsStored),
-            )
-        });
+        .map(
+            |(seq_kv, heads, planes_along_keys, planes_along_values, pipelining)| Self {
+                heads: count(heads),
+                planes_along_queries: count(1),
+                planes_along_keys: count(planes_along_keys),
+                planes_along_values: count(planes_along_values),
+                pipelining,
+                layout: StageLayout::SwizzledBlocks,
+                ..with(
+                    PlaneFragmentAttentionMicrokernelSettings::fragments(1, seq_kv)
+                        .querying(QueryHolder::Registers)
+                        .along(CacheLines::AsStored),
+                )
+            },
+        );
         // Each with its fragments loaded ahead ([`FRAGMENTS_AHEAD`]). On a Radeon 8060S
         // (Qwen3-0.6B's prompt of 2048, 16/8 heads, head dim 128), the lead two stages in flight
         // went from 35 spilled registers and 4.15 ms to none and 3.19 ms with no step ahead;
@@ -600,10 +617,11 @@ mod tests {
         assert!(split.to_string().contains("planes_along_values=2"));
     }
 
-    /// `is_decode_held_query` matches exactly the sixteen single-query register-held-query swizzled
-    /// `(1, 8)` and `(1, 4)` boxes listed on manual-MMA hardware and rejects prefill settings.
+    /// `is_decode_held_query` matches all thirty-four single-query register-held-query swizzled
+    /// `(1, 8)` and `(1, 4)` boxes (including triple-buffered and intra-cube split-keys layouts)
+    /// listed on manual-MMA hardware and rejects prefill settings.
     #[test]
-    fn is_decode_held_query_matches_sixteen_decode_settings_on_manual_mma() {
+    fn is_decode_held_query_matches_decode_settings_on_manual_mma() {
         use cubecl::features::MmaConfig;
         use cubecl::ir::{ElemType, FloatKind};
         use cubek_std::devices;
@@ -622,13 +640,14 @@ mod tests {
             }],
         );
         let listed = CubeStagedAttentionMicrokernelSettings::DEFAULT.listed(&hw);
-        let matched: Vec<(usize, usize, usize, Pipelining)> = listed
+        let matched: Vec<(usize, usize, usize, usize, Pipelining)> = listed
             .iter()
             .filter(|s| s.is_decode_held_query())
             .map(|s| {
                 (
                     s.plane.seq_kv.get(),
                     s.heads.get(),
+                    s.planes_along_keys.get(),
                     s.planes_along_values.get(),
                     s.pipelining,
                 )
@@ -637,22 +656,40 @@ mod tests {
         assert_eq!(
             matched,
             vec![
-                (8, 1, 1, Pipelining::SINGLE),
-                (8, 1, 1, Pipelining::DOUBLE),
-                (8, 1, 2, Pipelining::SINGLE),
-                (8, 1, 2, Pipelining::DOUBLE),
-                (8, 1, 4, Pipelining::SINGLE),
-                (8, 1, 4, Pipelining::DOUBLE),
-                (8, 4, 1, Pipelining::SINGLE),
-                (8, 4, 1, Pipelining::DOUBLE),
-                (8, 4, 2, Pipelining::SINGLE),
-                (8, 4, 2, Pipelining::DOUBLE),
-                (4, 4, 1, Pipelining::SINGLE),
-                (4, 4, 1, Pipelining::DOUBLE),
-                (4, 4, 2, Pipelining::SINGLE),
-                (4, 4, 2, Pipelining::DOUBLE),
-                (4, 1, 1, Pipelining::DOUBLE),
-                (4, 1, 2, Pipelining::DOUBLE),
+                (8, 1, 1, 1, Pipelining::SINGLE),
+                (8, 1, 1, 1, Pipelining::DOUBLE),
+                (8, 1, 1, 2, Pipelining::SINGLE),
+                (8, 1, 1, 2, Pipelining::DOUBLE),
+                (8, 1, 1, 2, Pipelining::TRIPLE),
+                (8, 1, 1, 4, Pipelining::SINGLE),
+                (8, 1, 1, 4, Pipelining::DOUBLE),
+                (8, 1, 1, 4, Pipelining::TRIPLE),
+                (8, 4, 1, 1, Pipelining::SINGLE),
+                (8, 4, 1, 1, Pipelining::DOUBLE),
+                (8, 4, 1, 2, Pipelining::SINGLE),
+                (8, 4, 1, 2, Pipelining::DOUBLE),
+                (4, 4, 1, 1, Pipelining::SINGLE),
+                (4, 4, 1, 1, Pipelining::DOUBLE),
+                (4, 4, 1, 2, Pipelining::SINGLE),
+                (4, 4, 1, 2, Pipelining::DOUBLE),
+                (4, 1, 1, 1, Pipelining::DOUBLE),
+                (4, 1, 1, 2, Pipelining::DOUBLE),
+                (4, 1, 1, 2, Pipelining::TRIPLE),
+                (4, 1, 1, 4, Pipelining::SINGLE),
+                (4, 1, 1, 4, Pipelining::DOUBLE),
+                (4, 1, 1, 4, Pipelining::TRIPLE),
+                (4, 1, 2, 1, Pipelining::DOUBLE),
+                (4, 1, 2, 2, Pipelining::SINGLE),
+                (4, 1, 2, 2, Pipelining::DOUBLE),
+                (4, 1, 2, 2, Pipelining::TRIPLE),
+                (4, 1, 2, 4, Pipelining::SINGLE),
+                (4, 1, 2, 4, Pipelining::DOUBLE),
+                (4, 1, 4, 1, Pipelining::DOUBLE),
+                (4, 1, 4, 2, Pipelining::SINGLE),
+                (4, 1, 4, 2, Pipelining::DOUBLE),
+                (8, 1, 2, 2, Pipelining::SINGLE),
+                (8, 1, 2, 2, Pipelining::DOUBLE),
+                (8, 1, 2, 4, Pipelining::SINGLE),
             ]
         );
         assert!(!CubeStagedAttentionMicrokernelSettings::DEFAULT.is_decode_held_query());

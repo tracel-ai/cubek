@@ -5,7 +5,7 @@ mod shuffle;
 pub use fragment::BLOCK_ROW_BYTES;
 pub use fragment::{
     PlaneFragmentAttentionMicrokernel, PlaneFragmentAttentionMicrokernelSettings, QueryHolder,
-    ROW_STATE_HELD_BY_UNIT, ScoreHolder,
+    ScoreHolder,
 };
 pub use shuffle::{
     PackedStepReads, PlaneShuffleAttentionMicrokernel, PlaneShuffleAttentionMicrokernelSettings,

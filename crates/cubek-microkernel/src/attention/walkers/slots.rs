@@ -9,10 +9,12 @@ use cubecl::tile::{Region, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// Every fragment plane of a cube laid out as `layout` leaving its queries' partial in the cube's
-/// slot, `cube_slot` of `splits`, draining in turns through one cube-owned single-plane scratch so
-/// shared memory stays independent of the cube's head, query, and value plane counts. When
-/// `layout.planes_along_values > 1`, each value plane drains its disjoint `DV` slice and only the
-/// `DV`-origin-zero plane writes `slot_max` and `slot_sum`.
+/// slot, `cube_slot` of `splits`. When `layout.row_groups() == 1` (e.g. decode), all value planes
+/// drain their disjoint `DV` slices in parallel through one cube-scoped `[1, seq_q, val_dim]`
+/// scratch tile with no `sync_cube()` turns; otherwise planes drain in turns through one
+/// cube-owned single-plane scratch so shared memory stays independent of head and query plane
+/// counts. When `layout.planes_along_values > 1`, only the `DV`-origin-zero plane writes
+/// `slot_max` and `slot_sum`.
 ///
 /// # Assumptions
 ///
@@ -43,6 +45,66 @@ pub fn store_fragment_plane_partials<EA: Float, EV: Float, N: Size>(
     let first = run.region(0);
     let slot_box = plane_slot_box::<EA>(slot_max, &first, queries * layout.planes_along_queries);
 
+    if comptime!(layout.row_groups() == 1) {
+        store_single_group_fragment_partials::<EA, EV, N>(
+            planes, run, cube_slot, slot_out, slot_max, slot_sum, layout, queries, splits,
+        );
+    } else {
+        store_multi_group_fragment_partials::<EA, EV, N>(
+            planes, run, &first, cube_slot, slot_out, slot_max, slot_sum, layout, queries, splits,
+        );
+    }
+
+    slot_box
+}
+
+/// Parallel drain for a single row group (`layout.row_groups() == 1`): every value plane owns a
+/// disjoint `DV` slice inside one cube-scoped `[1, seq_q, val_dim]` scratch tile and drains
+/// simultaneously with no `sync_cube()` turns.
+#[cube]
+fn store_single_group_fragment_partials<EA: Float, EV: Float, N: Size>(
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    run: &Walk,
+    cube_slot: usize,
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    #[comptime] layout: CubePlaneLayout,
+    #[comptime] queries: usize,
+    #[comptime] splits: usize,
+) {
+    let out_scratch = Tile::scratch::<EA>(run, comptime!(vec![G, Q, DV]), StageStorage::STRIDED);
+    let max_scratch = Tile::scratch::<EA>(run, comptime!(vec![G, Q]), StageStorage::STRIDED);
+    let sum_scratch = Tile::scratch::<EA>(run, comptime!(vec![G, Q]), StageStorage::STRIDED);
+
+    for plane in run.planes() {
+        let scratch = FragmentPartialScratch {
+            out: out_scratch.at(&plane),
+            max: max_scratch.at(&plane),
+            sum: sum_scratch.at(&plane),
+        };
+        drain_fragment_plane_partial::<EA, EV, N>(
+            planes, &plane, &scratch, slot_out, slot_max, slot_sum, cube_slot, layout, queries,
+            splits,
+        );
+    }
+}
+
+/// Turn-by-turn drain for multiple row groups (`layout.row_groups() > 1`) through one single-plane
+/// `smem_box()` scratch window.
+#[cube]
+fn store_multi_group_fragment_partials<EA: Float, EV: Float, N: Size>(
+    planes: &mut PlaneFragmentAttention<EA, EV>,
+    run: &Walk,
+    first: &Region,
+    cube_slot: usize,
+    slot_out: &mut Tensor<Vector<EA, N>>,
+    slot_max: &mut Tensor<EA>,
+    slot_sum: &mut Tensor<EA>,
+    #[comptime] layout: CubePlaneLayout,
+    #[comptime] queries: usize,
+    #[comptime] splits: usize,
+) {
     let turns = layout.planes();
     let out_scratch = planes.sum_at(&first.walk().region(0)).smem_box();
     let max_scratch = Tile::scratch::<EA>(run, comptime!(vec![G, Q]), StageStorage::STRIDED);
@@ -62,8 +124,6 @@ pub fn store_fragment_plane_partials<EA: Float, EV: Float, N: Size>(
         }
         sync_partial_window(layout);
     }
-
-    slot_box
 }
 
 /// Every shuffle plane of a cube laid out as `layout` leaving its queries' partial in the cube's

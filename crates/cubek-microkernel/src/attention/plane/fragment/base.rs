@@ -13,7 +13,7 @@ use crate::matmul::{MatmulDim, MatmulMicrokernel, MatmulWorkItem};
 use cubecl::cmma::{LdMatrixForm, MatrixLayout};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::kind::Field;
-use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, VectorRequirement, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{
     Dimension, FragmentSource, Level, Levels, MmaOperands, Region, Scratch, Space, StageStorage,
@@ -75,12 +75,6 @@ pub struct PlaneFragmentAttentionMicrokernel {
     #[cube(comptime)]
     value_pairs_b8: bool,
 }
-
-/// What a routine whose planes' rows merge with another holder's declines where a plane keeps its
-/// score in fragments, each unit holding the state of its own rows.
-pub const ROW_STATE_HELD_BY_UNIT: Decline = Decline::Unserved {
-    why: PlaneFragmentAttentionMicrokernel::MERGED_ROWS_UNSERVED,
-};
 
 /// The bytes a row of a stage block spans at least, where the dim holds them: a cache line.
 pub const BLOCK_ROW_BYTES: usize = 128;
@@ -394,20 +388,6 @@ impl PlaneFragmentAttentionMicrokernel {
         self.cache_stage
     }
 
-    /// Whether its rows' softmax state merges with another plane's of the same rows, as planes that
-    /// split a cube's keys merge it.
-    ///
-    /// # Errors
-    ///
-    /// Where it keeps the score in its fragments, each unit holding the state of its own rows:
-    /// the routine keeps the score in windows instead ([`ScoreHolder::Window`]).
-    pub(crate) fn merges_rows(&self) -> Result<(), Decline> {
-        match self.score_holder {
-            ScoreHolder::Window => Ok(()),
-            ScoreHolder::Fragments => Err(ROW_STATE_HELD_BY_UNIT),
-        }
-    }
-
     /// Where the plane keeps its query across the walk: its settings', where the plane can hold
     /// it so.
     pub(crate) fn query_holder(&self) -> QueryHolder {
@@ -425,11 +405,6 @@ impl PlaneFragmentAttentionMicrokernel {
     ) -> StageStorage {
         self.plan().query_storage(layout, engine, stage)
     }
-
-    /// Why planes whose rows merge with another holder's decline a score kept in fragments.
-    pub(crate) const MERGED_ROWS_UNSERVED: &'static str = "planes whose rows merge with another \
-         holder's read the score through their windows: a score kept in fragments leaves each unit \
-         its own rows' state";
 
     /// How much of its output's fragments a correction bounces through at once.
     pub(crate) fn scratch(&self) -> Scratch {
