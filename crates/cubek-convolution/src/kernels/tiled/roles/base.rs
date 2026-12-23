@@ -10,6 +10,7 @@ use crate::kernels::tiled::{B, CI, CO, ConvDecline, ConvDimension, G, P, Spatial
 use crate::launch::SpatialWindow;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
+#[cfg(feature = "benchmarks")]
 use cubecl::tile::layout::ElemAlignment;
 use cubek_microkernel::matmul::{MatmulDimensions, MatmulLayout, MatmulOperand, MatmulOperands};
 
@@ -241,6 +242,7 @@ impl ConvRoles {
     /// `shapes`, the operation's operands in their own layouts and split by group where the roles
     /// are grouped, as each is viewed through the roles' `rhs_order` and
     /// `out_order`.
+    #[cfg(feature = "benchmarks")]
     pub fn views(&self, shapes: &MatmulOperands<Vec<usize>>) -> MatmulOperands<Vec<usize>> {
         let view =
             |order: ViewOrder, shape: &[usize]| order.view(self.spatial_dims, self.grouping, shape);
@@ -262,6 +264,7 @@ impl ConvRoles {
     /// # Panics
     ///
     /// On a shape with no dim, against the assumption.
+    #[cfg(feature = "benchmarks")]
     pub fn dense_alignments(
         &self,
         shapes: &MatmulOperands<Vec<usize>>,
@@ -471,7 +474,6 @@ impl ConvRoles {
 mod tests {
     use super::*;
     use crate::kernels::tiled::G;
-    use crate::launch::EndPadding;
     use ConvolutionOperation::{BackwardData, BackwardWeight, Forward};
     use std::collections::HashSet;
 
@@ -482,9 +484,9 @@ mod tests {
         (strides.iter())
             .map(|&stride| SpatialWindow {
                 stride,
-                padding: 1,
+                padding_start: 1,
                 dilation: 1,
-                end: EndPadding::AsBeginning,
+                padding_end: 1,
             })
             .collect()
     }

@@ -190,14 +190,17 @@ impl<'a> CubeStagedPlacement<'a> {
         {
             return Err(decline.into());
         }
-        let cube_space = view
-            .partitioning(
-                microkernel.tiling_in(problem.roles.count()),
-                &[item.dimensions.m, item.dimensions.n],
-                cube_order,
-                MatmulView::ONE_CUBE_A_BOX,
-            )
-            .cube_space();
+        let inside = microkernel.tiling_in(problem.roles.count());
+        let partitioning = view.partitioning(
+            inside.clone(),
+            &[item.dimensions.m, item.dimensions.n],
+            cube_order,
+            MatmulView::ONE_CUBE_A_BOX,
+        );
+        // Check grouped-row boxing before `resolve` lays out tiled shared-memory storage over
+        // `cube_space`, whose `M` is clamped to `max_rows` when smaller than the instruction tile.
+        partitioning.check_groups_boxed(&inside)?;
+        let cube_space = partitioning.cube_space();
         match (store, taker) {
             (CubeStagedStore::Fragments, _) => {}
             (CubeStagedStore::Tma, CubeStagedBoxTaker::Engine) => {
@@ -1128,7 +1131,8 @@ mod tests {
     /// problem states no stored tile for it, as for rows.
     #[test]
     fn an_lhs_laid_block_by_block_is_declined_by_a_tma_fill() {
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let packing = |scheme: QuantScheme, dimensions: [Dimension; 2], across, words| {
             let order = TileOrder::laid(&tile_order::nvfp4_scheme(), words, (128, 8))
                 .expect("NVFP4 lays a 128 x 8 tile");
@@ -1269,7 +1273,7 @@ mod tests {
     fn rtx_f16_mma() -> Hardware {
         let f16 = ElemType::Float(FloatKind::F16);
         devices::offering_mma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,

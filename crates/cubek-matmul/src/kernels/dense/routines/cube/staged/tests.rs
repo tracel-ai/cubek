@@ -105,10 +105,11 @@ mod base {
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-    /// A device offering the `16×16×16` `f16` instruction summed in `f32`.
+    /// `hw` whose only matrix instruction is the `16×16×16` `f16` one of the fragment API, summed in
+    /// `f32`.
     fn offering(hw: Hardware) -> Hardware {
         devices::offering_cmma(
-            hw,
+            devices::without_matrix_instructions(hw),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -209,7 +210,7 @@ mod base {
     /// stage its placement states.
     #[test]
     fn every_setting_prepares_where_the_instruction_is_offered() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         for problem in [problem(), col_rhs()] {
             for (position, settings) in CubeStagedMatmulRoutine::settings(&hw).iter().enumerate() {
                 let prepared = CubeStagedMatmulRoutine::prepare(&hw, &problem, settings);
@@ -246,7 +247,7 @@ mod base {
             };
             microkernel.pipelining = Pipelining::DOUBLE;
         });
-        let small = offering(devices::strix_halo());
+        let small = offering(devices::bare_strix_halo());
         let large = {
             let mut hw = small.clone();
             devices::topology(&mut hw).max_shared_memory_size = 128 * 1024;
@@ -276,7 +277,7 @@ mod base {
     /// prepares or declines as it does there.
     #[test]
     fn a_ring_declines_a_stack_scaled_by_slab_row() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let settings = [
             CubeStagedMatmulRoutine::packed_settings(&hw),
             CubeStagedMatmulRoutine::packed_group_settings(),
@@ -320,7 +321,7 @@ mod base {
     #[test]
     fn a_setting_settles_alike_at_the_rows_a_key_anchors() {
         use crate::kernels::{MatmulBatching, MatmulKey, OperandKey};
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let key = |m, n, k, rhs| {
             MatmulKey::dense(
                 F16,
@@ -389,7 +390,7 @@ mod base {
     /// DSL's at the same shape, which would build a twin.
     #[test]
     fn the_candidates_are_the_tiles_pick_alone() {
-        let hw = devices::offering_mma(offering(devices::strix_halo()), [SHAPE]);
+        let hw = devices::offering_mma(offering(devices::bare_strix_halo()), [SHAPE]);
         let item = MatmulView::new(&problem(), CubeStagedMatmulRoutine::ROWS_KIND)
             .expect(MatmulView::PREPARED)
             .work_item();
@@ -428,7 +429,13 @@ mod base {
             ),
             (
                 "m2_pro",
-                devices::offering_mma(devices::offering_cmma(devices::m2_pro(), [eight]), [eight]),
+                devices::offering_mma(
+                    devices::offering_cmma(
+                        devices::without_matrix_instructions(devices::m2_pro()),
+                        [eight],
+                    ),
+                    [eight],
+                ),
             ),
         ];
         for (device, hw) in devices {
@@ -639,7 +646,7 @@ mod base {
     /// A device offering its shape only under the tile DSL's transport runs it there.
     #[test]
     fn a_shape_offered_only_to_mma_runs_through_it() {
-        let hw = devices::offering_mma(devices::strix_halo(), [SHAPE]);
+        let hw = devices::offering_mma(devices::bare_strix_halo(), [SHAPE]);
         let (instruction, width) = elected(hw, &problem());
         assert!(
             matches!(instruction, PlaneFragmentInstruction::Mma { .. }),
@@ -737,8 +744,8 @@ mod base {
                 .expect("the routine runs here")
                 .0
         };
-        let cmma = prepared(offering(devices::strix_halo()));
-        let mma = prepared(devices::offering_mma(devices::strix_halo(), [SHAPE]));
+        let cmma = prepared(offering(devices::bare_strix_halo()));
+        let mma = prepared(devices::offering_mma(devices::bare_strix_halo(), [SHAPE]));
         for blueprint in [cmma, mma] {
             assert_eq!(
                 blueprint.microkernel.plane().statement().orders.rhs,
@@ -754,7 +761,7 @@ mod base {
     #[test]
     fn a_row_rhs_is_bound_as_the_product_names_it() {
         let problem = MatmulRoutineProblem::dense(128, 256, 512, F16);
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let (blueprint, _) = CubeStagedMatmulRoutine::prepare(
             &hw,
             &problem,
@@ -774,7 +781,7 @@ mod base {
     fn the_plane_routine_refuses_where_no_matrix_instruction_runs() {
         let settings = CubeStagedMatmulRoutineSettings::DEFAULT;
         for hw in [
-            devices::strix_halo(),
+            devices::bare_strix_halo(),
             offering(devices::rdna_range()),
             offering(devices::wgpu_no_subgroups()),
         ] {
@@ -810,7 +817,7 @@ mod base {
     /// the depth to the kernel's ring.
     #[test]
     fn a_double_ring_holds_two_stages() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let problem = MatmulRoutineProblem::dense(256, 512, 64, F16);
         let prepared = |ring| {
             let settings = default_with(|microkernel| microkernel.pipelining = ring);
@@ -1114,7 +1121,7 @@ mod base {
             };
         let aligned = col_rhs_of(256, 512, 64);
         let (blueprint, _) = prepared(
-            devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+            devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
             &aligned,
             &settings,
         )
@@ -1124,7 +1131,7 @@ mod base {
 
         let overhanging = col_rhs_of(33, 512, 64);
         let (blueprint, _) = prepared(
-            devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+            devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
             &overhanging,
             &settings,
         )
@@ -1140,17 +1147,17 @@ mod base {
         };
         for (hw, problem, decline) in [
             (
-                devices::offering_mma(devices::strix_halo(), [MmaConfig { n: 8, ..SHAPE }]),
+                devices::offering_mma(devices::bare_strix_halo(), [MmaConfig { n: 8, ..SHAPE }]),
                 &aligned,
                 CubeStagedTmaStoreDecline::NoBulkTensorCopy,
             ),
             (
-                devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+                devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
                 &misaligned,
                 CubeStagedTmaStoreDecline::Misaligned,
             ),
             (
-                devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+                devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
                 &batched,
                 CubeStagedTmaStoreDecline::Batched,
             ),
@@ -1162,7 +1169,7 @@ mod base {
             );
         }
         let split = prepared(
-            devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+            devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
             &aligned,
             &stored(CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K),
         );
@@ -1174,7 +1181,7 @@ mod base {
     /// where the TMA store refuses it, and planes splitting `K` still decline.
     #[test]
     fn prepare_for_region_skips_the_descriptor_checks() {
-        let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let hw = devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]);
         let region_settings =
             |settings: CubeStagedMatmulRoutineSettings| CubeStagedRegionMatmulRoutineSettings {
                 microkernel: settings.microkernel,
@@ -1217,7 +1224,7 @@ mod base {
     /// filling planes as unsupported, never broken.
     #[test]
     fn prepare_for_region_without_bulk_tensor_copy_declines_filling_planes() {
-        let hw = devices::offering_mma(devices::strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
+        let hw = devices::offering_mma(devices::bare_strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
         let problem = CubeStagedRegionProblem {
             product: col_rhs_of(256, 512, 64),
             spec: MatmulRegionSpec::default(),
@@ -1236,7 +1243,7 @@ mod base {
     /// and stores through `CubeStagedStore::Tma` when `filling_planes == 0`.
     #[test]
     fn prepare_for_region_without_bulk_tensor_copy_uses_unit_fill() {
-        let hw = devices::offering_mma(devices::strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
+        let hw = devices::offering_mma(devices::bare_strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
         let problem = CubeStagedRegionProblem {
             product: col_rhs_of(256, 512, 64),
             spec: MatmulRegionSpec::default(),
@@ -1254,8 +1261,8 @@ mod base {
 
     #[test]
     fn region_packed_settings_gate_on_matrix_instructions() {
-        assert!(CubeStagedRegionMatmulRoutine::packed_settings(&devices::h100()).is_empty());
-        let no_mma = devices::m2_pro();
+        assert!(CubeStagedRegionMatmulRoutine::packed_settings(&devices::bare_h100()).is_empty());
+        let no_mma = devices::without_matrix_instructions(devices::m2_pro());
         assert!(!no_mma.offers_matrix_instruction());
         assert!(CubeStagedRegionMatmulRoutine::packed_settings(&no_mma).is_empty());
         assert!(
@@ -1269,7 +1276,8 @@ mod base {
         use cubek_std::layout::tile_order::nvfp4_row_scheme;
         use cubek_std::matmul_dimensions::{MI, NI};
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let packing = |scheme: cubecl::quant::scheme::QuantScheme, dimensions| Packing {
             operand: Operand::of_scheme(&scheme, K, dimensions)
                 .expect("NVFP4 is one block along k"),
@@ -1352,7 +1360,8 @@ mod base {
     fn region_block_scaled_settings_prepare_tma_and_non_tma_decode_boxes() {
         use cubek_std::matmul_dimensions::{MI, NI};
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         for m in [7, 29, 32] {
             let problem = CubeStagedRegionProblem {
                 product: paired_w4a4(&hw, m, 2 * 4 * 8 * 3, 5120, true),
@@ -1545,7 +1554,7 @@ mod base {
 
     #[test]
     fn region_float_settings_prepare_compact_decode_boxes_on_tma_and_non_tma() {
-        let tma_mma_hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let tma_mma_hw = devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]);
         let tma_cmma_hw =
             devices::offering_mma(offering(devices::h100()), [MmaConfig { n: 8, ..SHAPE }]);
         let non_tma_hw = devices::rdna4();
@@ -1600,7 +1609,7 @@ mod base {
             )),
             offering(devices::h100()),
             devices::rdna4(),
-            offering(devices::strix_halo()),
+            offering(devices::bare_strix_halo()),
             devices::m2_pro(),
             devices::cpu_12(),
         ] {
@@ -1705,7 +1714,8 @@ mod base {
     /// roles lie apart, a gate then an up, and no setting lands them.
     #[test]
     fn a_region_apart_from_whole_strips_is_unsupported() {
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let laid = |tiled: bool| CubeStagedRegionProblem {
             product: paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, tiled),
             spec: MatmulRegionSpec::default(),
@@ -1736,7 +1746,8 @@ mod base {
     fn a_region_over_planes_holding_both_roles_is_unsupported() {
         use cubek_microkernel::matmul::cube::{CubeStagedBoxDecline, MatmulPlaneLayout};
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let problem = CubeStagedRegionProblem {
             product: paired_w4a4(&hw, 512, 2 * 4 * 8 * 3, 5120, true),
             spec: MatmulRegionSpec::default(),
@@ -1766,7 +1777,8 @@ mod base {
         use cubek_std::layout::ColumnRoles;
         use cubek_std::matmul_dimensions::N;
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let plain = |role: usize| MatmulRoutineProblem {
             n: 2 * role,
             roles: ColumnRoles::Single,
@@ -1922,7 +1934,7 @@ mod base {
     /// why, where the routine at the same numbers prepares on another engine.
     #[test]
     fn a_tma_fill_is_delivered_where_nothing_refuses_it() {
-        let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let hw = devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]);
         let settings = default_with(|microkernel| microkernel.pipelining = Pipelining::DOUBLE);
         let aligned = col_rhs_of(256, 512, 64);
         let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &aligned, &settings)
@@ -1944,7 +1956,8 @@ mod base {
                 .map(|(blueprint, _)| blueprint.microkernel.fill().engine)
         };
         // A device with no bulk tensor copy refuses the engine, and its units fill the stages.
-        let no_engine = devices::offering_mma(devices::strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
+        let no_engine =
+            devices::offering_mma(devices::bare_strix_halo(), [MmaConfig { n: 8, ..SHAPE }]);
         assert_eq!(
             by_tma(&no_engine, &aligned),
             Some(Decline::DeliveryNotOnDevice(CopyEngine::Tma))
@@ -2010,7 +2023,7 @@ mod base {
     #[test]
     fn a_col_rhs_stages_land_by_tma_under_a_matrix_instruction() {
         let settings = default_with(|microkernel| microkernel.pipelining = Pipelining::DOUBLE);
-        let through_mma = devices::offering_mma(devices::h100(), [SHAPE]);
+        let through_mma = devices::offering_mma(devices::bare_h100(), [SHAPE]);
         for (hw, chunks) in [
             (offering(devices::h100()), RowChunks::InOrder),
             (through_mma, RowChunks::Swizzled),
@@ -2042,7 +2055,7 @@ mod base {
     #[test]
     fn a_packed_rhs_in_tiles_lands_by_tma_where_its_stage_holds_it_as_stored() {
         // The `16 × 8 × 16` instruction a plane decodes the rhs's fragments into.
-        let hw = devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]);
+        let hw = devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]);
         let scheme = tile_order::nvfp4_scheme();
         let rhs = Packing {
             operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 is one block along k"),
@@ -2107,7 +2120,7 @@ mod base {
         };
         let problem = col_rhs_of(256, 512, 64);
         let (blueprint, _) = CubeStagedFillerMatmulRoutine::prepare(
-            &devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+            &devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
             &problem,
             &settings,
         )
@@ -2160,7 +2173,7 @@ mod base {
         assert_eq!(
             set_aside(
                 Pipelining::DOUBLE,
-                devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+                devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
                 &covered
             ),
             Ok((1, computing + 1))
@@ -2168,7 +2181,7 @@ mod base {
         assert_eq!(
             set_aside(
                 Pipelining::SINGLE,
-                devices::offering_mma(devices::h100(), [MmaConfig { n: 8, ..SHAPE }]),
+                devices::offering_mma(devices::bare_h100(), [MmaConfig { n: 8, ..SHAPE }]),
                 &covered
             ),
             Err(CubeStagedFillingDecline::OneStage.into())
@@ -2213,7 +2226,7 @@ mod base {
     /// `n`, the strips along `n` one ragged strip.
     #[test]
     fn the_cubes_run_in_the_strips_their_setting_names() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let order = |cube_order| {
             let settings = CubeStagedMatmulRoutineSettings {
                 cube_order,
@@ -2233,7 +2246,7 @@ mod base {
     #[test]
     fn declines_a_cube_past_the_shared_memory() {
         let hw = {
-            let mut hw = offering(devices::strix_halo());
+            let mut hw = offering(devices::bare_strix_halo());
             devices::topology(&mut hw).max_shared_memory_size = 1024;
             hw
         };
@@ -2249,7 +2262,7 @@ mod base {
     /// holds no scratch; one its tiles overhang bounces through one.
     #[test]
     fn only_an_overhanging_output_drains_through_a_scratch() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let settings = CubeStagedMatmulRoutineSettings::DEFAULT;
         let scratch = |m, n, k| {
             let problem = MatmulRoutineProblem::dense(m, n, k, F16);
@@ -2265,7 +2278,7 @@ mod base {
     /// An output not laid in rows bounces through a scratch even where its tiles cover it exactly.
     #[test]
     fn an_output_not_laid_in_rows_drains_through_a_scratch() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let mut problem = MatmulRoutineProblem::dense(256, 512, 64, F16);
         problem.layouts.out = MatmulLayout::Col;
         let (blueprint, _) = CubeStagedMatmulRoutine::prepare(
@@ -2281,7 +2294,7 @@ mod base {
     /// exactly still bounces through a scratch when it is one.
     #[test]
     fn a_sink_drains_every_fragment_through_a_scratch() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let problem = MatmulRoutineProblem {
             destination: MatmulDestination::Sink,
             ..MatmulRoutineProblem::dense(256, 512, 64, F16)
@@ -2305,7 +2318,7 @@ mod base {
     /// here.
     #[test]
     fn the_widths_are_what_the_accesses_and_the_binding_admit() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let widest = hw.vector_ceiling(F16);
         let widths = |m, n, k| {
             let problem = MatmulRoutineProblem::dense(m, n, k, F16);
@@ -2332,7 +2345,7 @@ mod base {
     /// staged for `cmma` here, is the padded one.
     #[test]
     fn a_stage_counts_a_chunk_after_every_block_row_only_when_padded() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         for problem in [problem(), col_rhs()] {
             let (blueprint, _) = CubeStagedMatmulRoutine::prepare(
                 &hw,
@@ -2386,7 +2399,7 @@ mod base {
                 .expect("the default's box prepares")
                 .0
         };
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let blueprint = prepared(&hw, &problem(), &in_order);
         assert!(matches!(
             blueprint.shared_memory.storage,
@@ -2420,7 +2433,7 @@ mod base {
             },
             ..CubeStagedMatmulRoutineSettings::DEFAULT
         };
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem(), &swizzled)
             .expect("a swizzled stage prepares under cmma");
         assert!(matches!(
@@ -2440,7 +2453,7 @@ mod base {
     /// an `f32` there still prepares them.
     #[test]
     fn a_split_along_k_prepares_without_an_atomic_add_in_shared_memory() {
-        let mut hw = offering(devices::strix_halo());
+        let mut hw = offering(devices::bare_strix_halo());
         devices::features(&mut hw).types.shared_atomic.clear();
         let settings = CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K;
         assert!(CubeStagedMatmulRoutine::prepare(&hw, &problem(), &settings).is_ok());
@@ -2450,7 +2463,7 @@ mod base {
     /// no scratch runs with one fragment's window.
     #[test]
     fn a_fragment_always_bounces_into_the_accumulator() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let settings = split_with(|microkernel| microkernel.scratch = Scratch::None);
         let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem(), &settings)
             .expect("the routine runs here");
@@ -2473,7 +2486,7 @@ mod base {
     /// The output is copied out of the planes' slots as wide as an unsplit box writes it.
     #[test]
     fn a_split_along_k_writes_its_output_as_wide_as_an_unsplit_box() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let shape = (256, 512, 64);
         let split = CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K;
         let unsplit = CubeStagedMatmulRoutineSettings::DEFAULT;
@@ -2484,7 +2497,7 @@ mod base {
     /// `k` the stages overhang masks the lhs, whose contiguous dimension it is.
     #[test]
     fn a_split_along_k_reads_its_inputs_as_wide_as_the_device_reads_f16() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let widest = hw.vector_ceiling(F16);
         let split = CubeStagedMatmulRoutineSettings::SPLIT_ALONG_K;
         let (lhs, rhs, _) = widths(&hw, split, (256, 512, 64));
@@ -2504,7 +2517,7 @@ mod base {
         use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
         use cubek_std::microkernel::KernelEstimate;
 
-        let hw = devices::offering_nvfp4(devices::h100());
+        let hw = devices::offering_nvfp4(devices::bare_h100());
         let packing = |scheme: cubecl::quant::scheme::QuantScheme, dimensions| Packing {
             operand: Operand::of_scheme(&scheme, K, dimensions)
                 .expect("NVFP4 is one block along k"),
@@ -2544,7 +2557,7 @@ mod base {
         use cubek_std::NVFP4_FORM;
         use cubek_std::layout::stored::BlockScales;
 
-        let hw = devices::offering_block_scaled(devices::h100());
+        let hw = devices::offering_block_scaled(devices::bare_h100());
         let ue8m0 = |code, k| {
             (
                 BlockScaledOperands {
@@ -2600,7 +2613,9 @@ mod base {
         use cubek_microkernel::matmul::MatmulStoredTile;
         use cubek_std::layout::tile_order::{TileOrder, TileWords};
 
-        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        let hw = devices::offering_block_scaled(devices::without_matrix_instructions(
+            devices::rtx_pro_6000(),
+        ));
         let read = hw.load_values(ElemType::UInt(UIntKind::U32));
         for kind in [FloatKind::E2M1x2, FloatKind::E4M3] {
             let form = BlockScaledOperands {
@@ -2664,7 +2679,7 @@ mod base {
         use cubek_std::layout::stored::BlockScales;
         use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 
-        let hw = devices::offering_block_scaled(devices::h100());
+        let hw = devices::offering_block_scaled(devices::bare_h100());
         let mut inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
             .expect("NVFP4 is a packed input");
         let mut rhs = inputs.rhs.expect("the weight is packed");
@@ -2712,7 +2727,8 @@ mod base {
         use cubek_std::layout::stored::BlockScales;
         use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 
-        let rtx = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let rtx =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let mut row_inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
             .expect("NVFP4 is a packed input");
         let row_order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
@@ -2763,7 +2779,7 @@ mod base {
 
         // The M2 as Metal reports it: its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`.
         let hw = devices::offering_cmma(
-            devices::m2_pro(),
+            devices::without_matrix_instructions(devices::m2_pro()),
             [MmaConfig {
                 a_type: ElemType::Float(FloatKind::F16),
                 b_type: ElemType::Float(FloatKind::F16),
@@ -2827,7 +2843,7 @@ mod base {
         let f16 = ElemType::Float(FloatKind::F16);
         // The M2 as Metal reports it: its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`.
         let hw = devices::offering_cmma(
-            devices::m2_pro(),
+            devices::without_matrix_instructions(devices::m2_pro()),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,
@@ -2889,7 +2905,11 @@ mod base {
         use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
         use cubek_microkernel::matmul::cube::CubeStagedDepth;
 
-        let hw = offering(devices::rtx_pro_6000());
+        let mut hw = offering(devices::rtx_pro_6000());
+        // Decoded MXFP4 padded stages budget row padding for full packed `u32` vector loads, so a
+        // 4-block single-buffered stage takes 112 KiB; give the device 128 KiB so one 4-block
+        // stage (and two 2-block stages) fit while two 4-block stages outgrow it.
+        devices::topology(&mut hw).max_shared_memory_size = 128 * 1024;
         let scheme = QuantScheme::default()
             .with_value(QuantValue::E2M1)
             .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)])
@@ -2974,7 +2994,7 @@ mod base {
             CubeStagedMatmulMicrokernelSettings::in_steps((4, 2), (2, 4), Pipelining::DOUBLE)
                 .stage_steps(CubeStagedMatmulRoutine::PACKED_STAGE_STEPS[0]),
         );
-        let hw = devices::offering_mma(devices::h100(), [mma]);
+        let hw = devices::offering_mma(devices::bare_h100(), [mma]);
         assert!(CubeStagedMatmulRoutine::packed_settings(&hw).contains(&settings));
         let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
             .expect("the setting prepares against an NVFP4 weight");
@@ -3003,7 +3023,7 @@ mod base {
         let f16 = ElemType::Float(FloatKind::F16);
         // An L4's instruction: `16 × 8 × 16` over `f16` into `f32`, on 32-unit planes.
         let hw = devices::offering_mma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,
@@ -3060,7 +3080,8 @@ mod base {
         use cubek_microkernel::matmul::MatmulDim;
         use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let packing = |scheme: cubecl::quant::scheme::QuantScheme, dimensions| Packing {
             operand: Operand::of_scheme(&scheme, K, dimensions)
                 .expect("NVFP4 is one block along k"),
@@ -3108,7 +3129,8 @@ mod base {
         use crate::kernels::MATMUL_BLOCK_SCALED_STEP_UNWHOLE;
         use cubek_std::NVFP4_FORM;
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
             .expect("NVFP4 is a packed input");
         let problem = MatmulRoutineProblem::packed(128, 6144, 5120, F16, inputs);
@@ -3139,7 +3161,8 @@ mod base {
         use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
         use cubek_std::matmul_dimensions::{KB, KI};
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let packing = |scheme: cubecl::quant::scheme::QuantScheme, dimensions| Packing {
             operand: Operand::of_scheme(&scheme, K, dimensions)
                 .expect("NVFP4 is one block along k"),
@@ -3228,7 +3251,8 @@ mod base {
     fn a_w4a4_product_with_both_inputs_in_tile_order_lands_by_tma() {
         use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
             .expect("NVFP4 lays a 128 x 8 tile");
         // Each input read in tile order across its rows' dimension, as a reader reads it off the
@@ -3311,7 +3335,7 @@ mod base {
 
         let bf16 = ElemType::Float(FloatKind::BF16);
         let hw = devices::offering_nvfp4(devices::offering_mma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [MmaConfig {
                 a_type: bf16,
                 b_type: bf16,
@@ -3387,7 +3411,7 @@ mod base {
     /// shared memory in, which is every byte of it.
     #[test]
     fn a_decoding_ring_waits_in_slots_where_they_fit_and_in_registers_where_not() {
-        let hw = offering(devices::strix_halo());
+        let hw = offering(devices::bare_strix_halo());
         let problem = nvfp4_weight(512, 256, 4096);
         let item = work_item_of(&problem);
         let listed = CubeStagedMatmulRoutine::packed_settings(&hw);
@@ -3428,7 +3452,7 @@ mod base {
 
         let problem = nvfp4_weight(4096, 2048, 4096);
         for hw in [
-            offering(devices::strix_halo()),
+            offering(devices::bare_strix_halo()),
             rocm_rdna(AmdWmma::Rdna4),
             offering(devices::h100()),
         ] {

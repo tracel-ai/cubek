@@ -133,46 +133,21 @@ fn sixteen_bit(m: u32, n: u32, k: u32) -> impl Iterator<Item = MmaConfig> {
     })
 }
 
-/// The devices whose instructions differ, each offering what its vendor's backend registers: a
-/// Blackwell workstation GPU with the block-scaled instruction, a Hopper datacenter GPU, an RDNA4
-/// GPU under ROCm, an AMD GPU under Vulkan, whose plane width the driver picks between 32 and 64,
-/// and a Mac's `8 × 8 × 8` simdgroup matrix.
+/// The devices whose instructions differ, each offering what its driver reports: a Blackwell
+/// workstation GPU with the block-scaled instruction, a Hopper datacenter GPU, an RDNA4 GPU under
+/// ROCm and a Mac. An AMD GPU under Vulkan, whose plane width the driver picks between 32 and 64,
+/// has no report to read, so its `16 × 16 × 16` is stated.
 pub fn machines() -> Vec<(&'static str, Hardware)> {
-    let nvidia = |hw| {
-        devices::offering_mma(
-            devices::offering_cmma(hw, sixteen_bit(16, 16, 16)),
-            sixteen_bit(16, 8, 16),
-        )
-    };
     vec![
-        (
-            "rtx-pro-6000",
-            devices::offering_block_scaled(nvidia(devices::rtx_pro_6000())),
-        ),
-        ("h100", nvidia(devices::h100())),
-        ("rdna4-rocm", rocm_rdna4()),
+        ("rtx-pro-6000", devices::rtx_pro_6000()),
+        ("h100", devices::h100()),
+        ("rdna4-rocm", devices::rdna4()),
         (
             "rdna-vulkan",
             devices::offering_cmma(devices::rdna_range(), sixteen_bit(16, 16, 16)),
         ),
-        (
-            "m2-pro",
-            devices::offering_cmma(devices::m2_pro(), sixteen_bit(8, 8, 8)),
-        ),
+        ("m2-pro", devices::m2_pro()),
     ]
-}
-
-/// An RDNA4 GPU as ROCm reports it: planes of the warp size, 32, and the `16 × 16 × 16` 16-bit
-/// matrix cores both as the fragment API and as the manual mma.
-fn rocm_rdna4() -> Hardware {
-    let mut hw = devices::rdna_range();
-    let topology = devices::topology(&mut hw);
-    topology.plane_size_min = 32;
-    topology.plane_size_max = 32;
-    devices::offering_mma(
-        devices::offering_cmma(hw, sixteen_bit(16, 16, 16)),
-        sixteen_bit(16, 16, 16),
-    )
 }
 
 /// `rows` rows of `activation` against a `k × n` weight in `weight`, the weight stored as a load on

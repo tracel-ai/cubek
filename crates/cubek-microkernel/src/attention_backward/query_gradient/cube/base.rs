@@ -274,7 +274,7 @@ mod tests {
             n: 16,
             k: 16,
         };
-        devices::offering_cmma(devices::h100(), [shape])
+        devices::offering_cmma(devices::bare_h100(), [shape])
     }
 
     fn item(group: usize) -> AttentionBackwardWorkItem {

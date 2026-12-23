@@ -2,10 +2,12 @@ use super::CubeStagedConvBlueprint;
 use super::CubeStagedConvSettingsLister;
 use super::kernel::cube_staged_conv_kernel;
 use crate::kernels::tiled::{
-    ConvBinding, ConvDecline, ConvFlatten, ConvLaunch, ConvPartitioning, ConvPlacement,
-    ConvProblem, ConvRoutine, ConvStaging, ConvTiles, CubeStagedConvSettings,
+    ConvBias, ConvBinding, ConvDecline, ConvFlatten, ConvLaunch, ConvPartitioning, ConvPhasing,
+    ConvPlacement, ConvProblem, ConvRoles, ConvRoutine, ConvStaging, ConvTiles,
+    CubeStagedConvSettings,
 };
-use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::cmma::MatrixLayout;
+use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMatmulMicrokernel,
     CubeStagedNeighbours,
@@ -38,7 +40,8 @@ impl Routine for CubeStagedConvRoutine {
             .unwrap_or_default()
     }
 
-    /// Nothing of its microkernel's: the stage fill's own reads are the partitioning's.
+    /// Nothing of its microkernel's: the stage fill's own reads are the partitioning's, and
+    /// `prepare` adds the output's lines.
     fn vectorize(
         _microkernel: &CubeStagedMatmulMicrokernel,
         partitioning: &ConvPartitioning,
@@ -136,6 +139,7 @@ impl Routine for CubeStagedConvRoutine {
         let resolved = microkernel.resolve_in(hw, &item, item.packings(), &placed)?;
         let mut vectorization = Vectorization::new();
         Self::vectorize(&resolved.microkernel, &partitioning, &mut vectorization);
+        vectorization.require(Self::output_lines(problem, &roles, &resolved.microkernel));
         let cube = CubeResources {
             plane_width: resolved.plane_width,
             shared_memory: resolved.shared_memory_bytes,
@@ -155,6 +159,27 @@ impl Routine for CubeStagedConvRoutine {
             walk: resolved.walk,
         };
         Ok((blueprint, grid))
+    }
+}
+
+impl CubeStagedConvRoutine {
+    /// The lines a plane writes its tile of the output in: runs of columns, where the output lies
+    /// along them. One element wide where phases interleave the output's cells, and where a bias is
+    /// added, which reads them back one at a time.
+    fn output_lines(
+        problem: &ConvProblem,
+        roles: &ConvRoles,
+        microkernel: &CubeStagedMatmulMicrokernel,
+    ) -> VectorRequirement<MatmulOperand> {
+        let in_runs = roles.phasing == ConvPhasing::Whole
+            && problem.bias == ConvBias::Absent
+            && roles.inner.out == roles.dimensions().n;
+        let layout = match in_runs {
+            true => MatrixLayout::RowMajor,
+            false => MatrixLayout::Undefined,
+        };
+        let cost = microkernel.plane().cost();
+        cost.line_requirement(MatmulOperand::Out, layout)
     }
 }
 

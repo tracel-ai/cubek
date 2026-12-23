@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 /// Spatial convolution arguments (stride / beginning padding / dilation per spatial dim).
 ///
-/// End padding is represented by the spatial extent of the output binding.
+/// The tiled routines pad the end as the beginning, and decline an output of another extent: a
+/// window that pads its ends apart is a [`SpatialWindow`]. The other kernels read the end padding
+/// from the output's extent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(into = "ArgsRepr", try_from = "ArgsRepr")]
 pub struct ConvolutionArgs<const N_SPATIAL: usize> {
@@ -22,9 +24,9 @@ impl<const N_SPATIAL: usize> ConvolutionArgs<N_SPATIAL> {
     pub fn windows(&self) -> [SpatialWindow; N_SPATIAL] {
         std::array::from_fn(|dim| SpatialWindow {
             stride: self.stride[dim],
-            padding: self.padding[dim],
+            padding_start: self.padding[dim],
             dilation: self.dilation[dim],
-            end: EndPadding::AsBeginning,
+            padding_end: self.padding[dim] as isize,
         })
     }
 }
@@ -64,46 +66,15 @@ impl<const N_SPATIAL: usize> TryFrom<ArgsRepr> for ConvolutionArgs<N_SPATIAL> {
 }
 
 /// The stride, padding before and after, and dilation of one spatial dimension.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpatialWindow {
     pub stride: usize,
     /// The padding before the input's first position.
-    pub padding: usize,
+    pub padding_start: usize,
     pub dilation: usize,
-    /// The padding after the input's last position.
-    #[serde(default, skip_serializing_if = "EndPadding::is_as_beginning")]
-    pub end: EndPadding,
-}
-
-/// Prints `end` only where it differs, since a tune key's text carries it into the logs.
-impl core::fmt::Debug for SpatialWindow {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let mut window = f.debug_struct("SpatialWindow");
-        window
-            .field("stride", &self.stride)
-            .field("padding", &self.padding)
-            .field("dilation", &self.dilation);
-        if !self.end.is_as_beginning() {
-            window.field("end", &self.end);
-        }
-        window.finish()
-    }
-}
-
-/// How a window pads past its input's end.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum EndPadding {
-    /// As many positions as before its start.
-    #[default]
-    AsBeginning,
-    /// None: with a padding of `(taps - 1) * dilation` at stride 1, a causal convolution.
-    Omitted,
-}
-
-impl EndPadding {
-    fn is_as_beginning(&self) -> bool {
-        *self == Self::AsBeginning
-    }
+    /// The padding after the input's last position, negative where the window stops that many
+    /// positions short of the input's end.
+    pub padding_end: isize,
 }
 
 /// The length of a spatial dim.
@@ -123,6 +94,11 @@ pub struct SpatialPosition(pub usize);
 pub struct TapIndex(pub usize);
 
 impl SpatialWindow {
+    /// The padding before the input's first position, signed as the maps shift by it.
+    pub fn signed_padding_start(&self) -> isize {
+        self.padding_start as isize
+    }
+
     /// The extent a window of `kernel` taps yields over an `input` of that extent, zero where the
     /// dilated taps do not fit the padded input.
     ///
@@ -130,11 +106,7 @@ impl SpatialWindow {
     ///
     /// The stride is at least 1.
     pub fn output(&self, input: SpatialExtent, kernel: TapCount) -> usize {
-        let end = match self.end {
-            EndPadding::AsBeginning => self.padding,
-            EndPadding::Omitted => 0,
-        };
-        let padded = input.0 + self.padding + end;
+        let padded = (input.0 + self.padding_start).saturating_add_signed(self.padding_end);
         let span = self.dilation * kernel.0.saturating_sub(1) + 1;
         match padded.checked_sub(span) {
             Some(room) => room / self.stride + 1,
@@ -143,21 +115,21 @@ impl SpatialWindow {
     }
 
     /// The input position a forward window reads at output position `out` and tap `tap`,
-    /// `out * stride + tap * dilation - padding`: negative before the input's start.
+    /// `out * stride + tap * dilation - padding_start`: negative before the input's start.
     pub fn position(&self, out: SpatialPosition, tap: TapIndex) -> isize {
-        (out.0 * self.stride + tap.0 * self.dilation) as isize - self.padding as isize
+        (out.0 * self.stride + tap.0 * self.dilation) as isize - self.signed_padding_start()
     }
 
     /// The gradient position the data backward reads at input position `pos` and tap `tap`,
-    /// `pos + padding - tap * dilation`, at stride 1: negative before the gradient's start.
+    /// `pos + padding_start - tap * dilation`, at stride 1: negative before the gradient's start.
     pub fn gradient_position(&self, pos: SpatialPosition, tap: TapIndex) -> isize {
-        (pos.0 + self.padding) as isize - (tap.0 * self.dilation) as isize
+        pos.0 as isize + self.signed_padding_start() - (tap.0 * self.dilation) as isize
     }
 
     /// [`Self::position`] as a map over the dimensions `out` and `tap`, for a tile projection.
     pub fn position_map(&self, out: Dimension, tap: Dimension) -> PhysicalAxisMap {
         PhysicalAxisMap::affine(&[(out, self.stride), (tap, self.dilation)])
-            .shifted(-(self.padding as isize))
+            .shifted(-self.signed_padding_start())
     }
 
     /// [`Self::gradient_position`] as a map over the dimensions `pos` and `tap`.
@@ -166,7 +138,7 @@ impl SpatialWindow {
             (pos, Scale::Static(1)),
             (tap, Scale::Static(-(self.dilation as isize))),
         ])
-        .shifted(self.padding as isize)
+        .shifted(self.signed_padding_start())
     }
 }
 
@@ -204,20 +176,6 @@ impl ConvolutionInputs {
     }
 }
 
-impl SpatialWindow {
-    /// This window with its end padding stated one way: omitting none is mirroring none, and
-    /// one convolution takes one tune key.
-    pub(crate) fn canonical(self) -> Self {
-        match self.padding {
-            0 => Self {
-                end: EndPadding::AsBeginning,
-                ..self
-            },
-            _ => self,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,9 +183,9 @@ mod tests {
     fn causal(stride: usize, dilation: usize, taps: usize) -> SpatialWindow {
         SpatialWindow {
             stride,
-            padding: (taps - 1) * dilation,
+            padding_start: (taps - 1) * dilation,
             dilation,
-            end: EndPadding::Omitted,
+            padding_end: 0,
         }
     }
 
@@ -238,14 +196,30 @@ mod tests {
     }
 
     #[test]
-    fn omitting_no_padding_states_the_same_window() {
-        let unpadded = causal(1, 1, 1);
-        assert_eq!(unpadded.canonical().end, EndPadding::AsBeginning);
-    }
-
-    #[test]
     fn a_strided_causal_window_yields_the_positions_it_steps_on() {
         let window = causal(2, 1, 3);
         assert_eq!(window.output(SpatialExtent(7), TapCount(3)), 4);
+    }
+
+    #[test]
+    fn a_negative_end_padding_leaves_the_last_positions_unread() {
+        let window = SpatialWindow {
+            stride: 1,
+            padding_start: 0,
+            dilation: 1,
+            padding_end: -1,
+        };
+        assert_eq!(window.output(SpatialExtent(8), TapCount(2)), 6);
+    }
+
+    #[test]
+    fn a_window_that_leaves_every_position_unread_yields_nothing() {
+        let window = SpatialWindow {
+            stride: 1,
+            padding_start: 0,
+            dilation: 1,
+            padding_end: -9,
+        };
+        assert_eq!(window.output(SpatialExtent(8), TapCount(1)), 0);
     }
 }

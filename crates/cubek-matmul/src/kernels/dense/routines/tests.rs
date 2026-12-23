@@ -114,9 +114,34 @@ fn whole_regions(region: &Space, space: &Space) -> bool {
 
 mod plane_shuffle {
     use super::*;
-    use crate::kernels::PlaneShuffleMatmulRoutine;
+    use crate::kernels::{PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings};
     use cubek_std::devices;
     use cubek_std::routine::Routine;
+
+    /// Whether `settings` read the problem `name` along `N` in more values than a device writing
+    /// four in one vector takes: a q4 word of eight, or a block of 32.
+    fn reads_past_output(name: &str, settings: &PlaneShuffleMatmulRoutineSettings) -> bool {
+        name == "q4 along n" || (name == "q8 along n" && settings.microkernel.by_block)
+    }
+
+    #[test]
+    fn a_read_along_n_wider_than_the_output_is_declined() {
+        let hw = devices::m2_pro();
+        for (name, problem) in problems(1) {
+            for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw)
+                .into_iter()
+                .filter(|settings| PlaneShuffleMatmulRoutine::sizes_packed(settings, &problem))
+            {
+                let prepared = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
+                assert_eq!(
+                    prepared.err()
+                        == Some(PlaneShuffleMatmulRoutine::PACKED_ROWS_WIDER_THAN_OUTPUT),
+                    reads_past_output(name, &settings),
+                    "{name} at {settings}"
+                );
+            }
+        }
+    }
 
     /// Every setting's unit box and cube box are whole steps, at one row and at eight.
     #[test]
@@ -124,7 +149,10 @@ mod plane_shuffle {
         let hw = devices::m2_pro();
         for m in [1, 8] {
             for (name, problem) in problems(m) {
-                for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw) {
+                for settings in PlaneShuffleMatmulRoutine::indexed_packed_settings(&hw)
+                    .into_iter()
+                    .filter(|settings| !reads_past_output(name, settings))
+                {
                     let prepared = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
                     if !PlaneShuffleMatmulRoutine::sizes_packed(&settings, &problem) {
                         assert!(prepared.is_err(), "{name} at {settings} sized a plane");
@@ -221,7 +249,7 @@ mod cube_staged {
     fn every_box_is_whole_regions() {
         // The M2 as Metal reports it: its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`.
         let hw = devices::offering_cmma(
-            devices::m2_pro(),
+            devices::without_matrix_instructions(devices::m2_pro()),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -283,7 +311,8 @@ mod cube_staged {
             n,
             k,
         };
-        let mma_alone = devices::offering_mma(devices::strix_halo(), [f16_into_f32(16, 8, 16)]);
+        let mma_alone =
+            devices::offering_mma(devices::bare_strix_halo(), [f16_into_f32(16, 8, 16)]);
         let both = devices::offering_cmma(mma_alone.clone(), [f16_into_f32(16, 16, 16)]);
         let (_, problem) = problems(512)
             .into_iter()
@@ -334,7 +363,7 @@ mod cube_staged {
     #[test]
     fn an_mxfp4_rhs_decoding_into_a_stage_widens_to_a_full_block_when_stage_feeds_every_unit() {
         let hw = devices::offering_cmma(
-            devices::m2_pro(),
+            devices::without_matrix_instructions(devices::m2_pro()),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -410,7 +439,7 @@ mod packed_lhs {
     #[test]
     fn a_packed_lhs_is_decoded_where_the_streaming_routines_decline_it() {
         let hw = devices::offering_cmma(
-            devices::m2_pro(),
+            devices::without_matrix_instructions(devices::m2_pro()),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -507,7 +536,7 @@ mod hypercube_last_arrival {
     #[test]
     fn two_packed_inputs_decline_without_block_scaled_instruction() {
         let h100 = devices::offering_mma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -534,7 +563,8 @@ mod hypercube_last_arrival {
     /// device offering the block-scaled instruction.
     #[test]
     fn two_packed_inputs_prepare_with_block_scaled_instruction() {
-        let blackwell = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let blackwell =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let problem = two_nvfp4_problem();
         let block_scaled = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&blackwell);
         assert!(
@@ -552,7 +582,7 @@ mod hypercube_last_arrival {
     /// A device whose cubes meet, offering the `f16` instruction the packed settings contract on.
     fn meeting_device() -> Hardware {
         devices::offering_mma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -725,10 +755,24 @@ mod storage_tiled_binds {
     use cubecl::zspace::metadata::Metadata;
     use cubek_microkernel::matmul::{MatmulOperand, MatmulRowsKind};
     use cubek_std::routine::{Grid, Routine};
-    use cubek_test_utils::client;
+    use cubek_test_utils::{TestOutcome, ValidationResult, client};
 
     const U32: ElemType = ElemType::UInt(UIntKind::U32);
     const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+
+    /// The test device's client where it runs `bf16`, the element every weight here is read in, and
+    /// a reported skip elsewhere: admission refuses the tensors before any plan is prepared.
+    fn bf16_client() -> Option<cubecl::client::Client> {
+        let client = client();
+        if PlainTensor::elem_runs_on(&client, BF16) {
+            return Some(client);
+        }
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "the device does not compute in bf16 and store it in a buffer".to_string(),
+        ))
+        .enforce();
+        None
+    }
 
     fn meta_span(meta: &Metadata) -> usize {
         meta.shape
@@ -763,14 +807,19 @@ mod storage_tiled_binds {
             k,
         });
         devices::offering_mma(
-            devices::offering_cmma(devices::rdna4(), bf16_shapes),
+            devices::offering_cmma(
+                devices::without_matrix_instructions(devices::rdna4()),
+                bf16_shapes,
+            ),
             bf16_shapes,
         )
     }
 
     #[test]
     fn every_prepared_tiled_plan_binds_without_storage_tile_error() {
-        let c = client();
+        let Some(c) = bf16_client() else {
+            return;
+        };
         let all_machines = machines();
         let mut target_machines: Vec<(&'static str, Hardware)> = all_machines
             .into_iter()
@@ -1045,7 +1094,9 @@ mod storage_tiled_binds {
     /// of 256) suffers zero such declines and keeps binding cleanly.
     #[test]
     fn rdna4_overhanging_storage_tile_declines_cleanly() {
-        let c = client();
+        let Some(c) = bf16_client() else {
+            return;
+        };
         let hw = rdna4_with_bf16();
         assert_overhanging_nvfp4_declines(&c, &hw, "rdna4-model", 64, 16);
         let live = Hardware::from_client(&c);

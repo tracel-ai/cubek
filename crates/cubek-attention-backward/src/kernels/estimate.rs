@@ -442,7 +442,7 @@ mod tests {
             k,
         };
         let hw = devices::offering_cmma(
-            devices::h100(),
+            devices::bare_h100(),
             [(16, 16, 16), (32, 8, 16), (8, 32, 16)].map(shape),
         );
         devices::offering_mma(hw, [shape((16, 8, 16))])

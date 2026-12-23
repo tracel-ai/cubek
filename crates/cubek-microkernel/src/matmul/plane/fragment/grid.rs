@@ -193,7 +193,10 @@ mod tests {
             sources: MatmulOperands::all(OperandSource::Direct),
         };
         let grid = PlaneFragmentGrid::from(PlaneFragmentMatmulMicrokernelSettings::grid(2, 3, 1));
-        let hw = devices::offering_cmma(devices::strix_halo(), unit);
+        let hw = devices::offering_cmma(
+            devices::without_matrix_instructions(devices::strix_halo()),
+            unit,
+        );
         assert_eq!(grid.unit_tile(&hw, &item), Some([32, 48]));
         let uncommitted = devices::offering_cmma(devices::wgpu_no_subgroups(), unit);
         assert_eq!(grid.unit_tile(&uncommitted, &item), None);

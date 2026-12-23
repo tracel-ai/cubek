@@ -719,7 +719,7 @@ mod tests {
 
         let f16 = ElemType::Float(FloatKind::F16);
         let hw = devices::offering_cmma(
-            devices::strix_halo(),
+            devices::without_matrix_instructions(devices::strix_halo()),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,

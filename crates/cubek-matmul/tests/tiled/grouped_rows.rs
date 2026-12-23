@@ -15,7 +15,8 @@ use cubecl::{
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
-    HypercubeLastArrivalMatmulRoutine, MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_PACKED_WALK_PAST_K,
+    HypercubeLastArrivalMatmulRoutine, MATMUL_BLOCK_SCALED_STEP_UNWHOLE,
+    MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED, MATMUL_PACKED_WALK_PAST_K,
     MatmulIndexTable, MatmulRoutine, PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings,
     RowGroups,
 };
@@ -411,7 +412,10 @@ fn cube_staged_packed_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
 /// What the staged cube's packed settings decline over a small stack read in row groups: a box
 /// other than one row group, and a stage deeper than what is left of `K`.
 fn staged_row_group_declines(why: &Decline) -> bool {
-    *why == MATMUL_BOX_OTHER_THAN_ROW_GROUP || *why == MATMUL_PACKED_WALK_PAST_K
+    *why == MATMUL_BLOCK_SCALED_STEP_UNWHOLE
+        || *why == MATMUL_BOX_OTHER_THAN_ROW_GROUP
+        || *why == MATMUL_GROUPED_ROWS_SWIZZLED
+        || *why == MATMUL_PACKED_WALK_PAST_K
 }
 
 /// What the staged cube's packed settings decline over a small routed stack: a box whose step its

@@ -356,7 +356,7 @@ mod tests {
         planes_along_queries: usize,
     ) -> HypercubeStagedAttentionMicrokernel {
         let hw = devices::offering_cmma(
-            devices::strix_halo(),
+            devices::without_matrix_instructions(devices::strix_halo()),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,

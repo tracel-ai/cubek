@@ -431,7 +431,8 @@ mod tests {
     }
 
     fn rtx_pro_6000_for_amax() -> Hardware {
-        let mut hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let mut hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
         let props = std::sync::Arc::make_mut(&mut hw.properties);
         props.register_atomic_type_usage(u32_atomic, AtomicUsage::LoadStore | AtomicUsage::MinMax);

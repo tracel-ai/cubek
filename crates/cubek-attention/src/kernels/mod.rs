@@ -56,8 +56,8 @@ pub use scoring::*;
 pub use settings::*;
 pub use tensors::*;
 pub use workspace::{
-    ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT, AttentionWorkspace,
-    AttentionWorkspaceBytes,
+    ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_PAST_DEVICE, ATTENTION_WORKSPACE_SHORT,
+    AttentionWorkspace, AttentionWorkspaceBytes,
 };
 
 pub(crate) use blueprint::*;

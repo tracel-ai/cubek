@@ -66,16 +66,15 @@ impl ConvPhasing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch::EndPadding;
     use ConvolutionOperation::{BackwardData, BackwardWeight, Forward};
 
     fn windows(strides: &[usize]) -> Vec<SpatialWindow> {
         (strides.iter())
             .map(|&stride| SpatialWindow {
                 stride,
-                padding: 1,
+                padding_start: 1,
                 dilation: 1,
-                end: EndPadding::AsBeginning,
+                padding_end: 1,
             })
             .collect()
     }
