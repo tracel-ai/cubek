@@ -299,19 +299,34 @@ impl AttentionExecutor {
         )
     }
 
-    /// The launches `settings` prepare for the problem `key` describes, paired with that problem,
-    /// each problem prepared once by `preparer`: `None` where they do not serve it.
+    /// The problem `key` describes and the launches `settings` prepare for it, each problem
+    /// prepared once by `preparer`.
     ///
     /// # Errors
     ///
-    /// The [`Decline::Broken`] of a preparation.
-    pub fn prepare_keyed(
+    /// Why the key describes no problem, else why the launches do not serve it.
+    pub fn admit_keyed(
         hw: &Hardware,
         settings: &AttentionRoutineSettings,
         preparer: &AttentionLaunchPreparer,
         key: &AttentionKey,
-    ) -> Result<Option<(AttentionRoutineProblem, AttentionPrepared)>, Decline> {
-        Self::keyed(hw, settings, preparer, key)
+    ) -> Result<(AttentionRoutineProblem, AttentionPrepared), Decline> {
+        let problem = AttentionRoutineProblem::try_from(key)?;
+        let prepared = preparer.prepare(hw, settings, &problem)?;
+        Ok((problem, prepared))
+    }
+
+    /// What `admitted` holds where the launches serve, `None` where they decline as unsupported.
+    ///
+    /// # Errors
+    ///
+    /// The [`Decline::Broken`] of `admitted`.
+    pub fn served<T>(admitted: Result<T, Decline>) -> Result<Option<T>, Decline> {
+        match admitted {
+            Ok(admitted) => Ok(Some(admitted)),
+            Err(broken) if broken.is_broken() => Err(broken),
+            Err(_) => Ok(None),
+        }
     }
 
     /// The workspace the launches `settings` prepare for `tensors` keep, prepared as on a
@@ -474,37 +489,6 @@ impl AttentionExecutor {
             AttentionStep::Lead(kernel) => Self::lead(hw, kernel, problem),
             AttentionStep::Launch(settings) => Self::prepare(hw, &settings, problem),
         }
-    }
-
-    /// The prepared launches where they serve, `None` where they decline as unsupported.
-    fn served(
-        prepared: Result<AttentionPrepared, Decline>,
-    ) -> Result<Option<AttentionPrepared>, Decline> {
-        match prepared {
-            Ok(prepared) => Ok(Some(prepared)),
-            Err(broken) if broken.is_broken() => Err(broken),
-            Err(_) => Ok(None),
-        }
-    }
-
-    /// The problem `key` describes and the launches `settings` prepare for it, each problem
-    /// prepared once by `preparer`: `None` where the key describes no problem or the launches do
-    /// not serve it.
-    ///
-    /// # Errors
-    ///
-    /// The [`Decline::Broken`] of a preparation.
-    fn keyed(
-        hw: &Hardware,
-        settings: &AttentionRoutineSettings,
-        preparer: &AttentionLaunchPreparer,
-        key: &AttentionKey,
-    ) -> Result<Option<(AttentionRoutineProblem, AttentionPrepared)>, Decline> {
-        let Ok(problem) = AttentionRoutineProblem::try_from(key) else {
-            return Ok(None);
-        };
-        let prepared = Self::served(preparer.prepare(hw, settings, &problem))?;
-        Ok(prepared.map(|prepared| (problem, prepared)))
     }
 
     /// The settings routine `R` lists on `hw`, each as `into` names it.
