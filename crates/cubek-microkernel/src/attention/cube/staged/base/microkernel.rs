@@ -615,9 +615,8 @@ fn merge_shared_holder_slots<EA: Float, E: Float, N: Size>(
 /// A cube's planes over `run` of `make_walk()`: its query staged once, its keys and values a
 /// stage at a time through the ring for every plane, as they are stored, each plane taking its
 /// part of every stage into its rows of one head with the plane fragment microkernel. Returns
-/// the planes' rows as the walk leaves them, the keys' per-tensor scale on the score the
-/// softmax reads (`StagedCache`), for the level above
-/// to end.
+/// the planes' rows as the walk leaves them, the keys' per-tensor scale on the score the softmax
+/// reads and the values' on the output's sum (`StagedCache`), for the level above to end.
 ///
 /// When `bias.unmasked` is present, the unmasked interior runs pipelined through `stages.walk`
 /// and the short leading and trailing boundary steps run one stage at a time through

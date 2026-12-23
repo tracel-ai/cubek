@@ -24,7 +24,8 @@ pub struct StagedCache {
 
 #[cube]
 impl StagedCache {
-    /// `key` and `value` factored, their scales left to the softmax and to the output's sum.
+    /// `key` and `value` factored, their scales left to the softmax and to the output's sum. The
+    /// outermost scale of `value`, where it has one, is one element.
     pub fn new(key: &Tile, value: &Tile) -> StagedCache {
         let (key, key_scale) = key.factor();
         let (value, value_scale) = value.factor();

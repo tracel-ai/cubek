@@ -478,8 +478,7 @@ impl AttentionBinder<'_> {
     ) -> Result<AttentionCacheBinding, Decline> {
         // A side's scale is one value over the whole side, read at no coordinate: bound over the
         // side's head dim alone, which no page moves, it broadcasts to every value. The keys' is
-        // the softmax's to apply; the values' is applied where the microkernel's sum and its
-        // decode split it.
+        // the softmax's to apply; the values' is applied to the microkernel's sum.
         let per_tensor = |scale: &PlainTensor, head: Dimension| {
             TileTensorLaunch::new(
                 scale.binding().clone().into_tensor_arg(),

@@ -233,11 +233,14 @@ pub(crate) const fn per_tensor_caches(case: AttentionCase) -> [AttentionCase; 2]
 /// The wide prompt over a cache quantized per tensor.
 pub(crate) const PROMPTS_WIDE_PER_TENSOR: [AttentionCase; 2] = per_tensor_caches(PROMPT_WIDE);
 
-/// The wide prompt over `e4m3` keys beside `f16` values, each side quantized per tensor: scaled
-/// values rounded to the keys' element would miss the host.
+/// The wide prompt over `e4m3` keys beside `f16` values, each side quantized per tensor, the
+/// values under a scale large enough that rounding them to the keys' element would miss the host.
 pub(crate) const PROMPT_WIDE_FP8_KEYS_PER_TENSOR: AttentionCase = AttentionCase {
     keys: FloatKind::E4M3,
-    scales: Some(PER_TENSOR),
+    scales: Some(KvScales {
+        value: 10.0,
+        ..PER_TENSOR
+    }),
     ..PROMPT_WIDE
 };
 
