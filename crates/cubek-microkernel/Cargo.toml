@@ -30,7 +30,6 @@ reduce = ["arrival"]
 # kernels against it.
 cpu-reference = ["reduce"]
 zero = []
-rms-norm = ["row-store"]
 swiglu = ["row-store", "dep:half"]
 map = ["row-store"]
 row-reduce = ["map", "row-store"]

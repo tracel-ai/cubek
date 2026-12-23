@@ -10,7 +10,7 @@ pub const MAX_MAP_STEP_COUNT: usize = 8;
 /// dimension before flattening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MapInputView {
-    /// Index of the input tile operand in the launch's input sequence.
+    /// Index of the input tile operand in the microkernel's input slots (`0..MAX_MAP_INPUT_COUNT`).
     pub operand_index: u8,
     /// Optional `(dimension, index)` role restriction applied prior to flattening.
     pub restricted_dim: Option<(Dimension, usize)>,
@@ -31,6 +31,8 @@ pub enum MapOperand {
     Input(u8),
     /// Reads the `f32` register produced by an earlier step at the given index.
     Step(u8),
+    /// Reads the optional runtime `f32` scalar broadcast across all lanes.
+    Scalar0,
     /// Unused slot for nullary or unary operations.
     Unused,
 }
@@ -100,11 +102,13 @@ impl MapStep {
 /// # Assumptions
 ///
 /// - `input_count <= MAX_MAP_INPUT_COUNT` and `step_count` lies in `1..=MAX_MAP_STEP_COUNT`.
-/// - `usize::from(output_step) < step_count`.
+/// - `usize::from(output_step_index) < step_count`.
 /// - Every `MapOperand::Input(i)` satisfies `usize::from(i) < input_count`.
 /// - Every `MapOperand::Step(s)` in `steps[k]` satisfies `usize::from(s) < k`.
 /// - Every active `inputs[i].operand_index` lies in `0..MAX_MAP_INPUT_COUNT` and names a present
 ///   input tile of the launch.
+/// - `has_scalar_input` is true if and only if at least one active step reads
+///   [`MapOperand::Scalar0`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MapProgram {
     /// Number of active flattened input views in [`inputs`](Self::inputs).
@@ -116,7 +120,9 @@ pub struct MapProgram {
     /// Ordered bytecode instructions; entries `0..step_count` are active.
     pub steps: [MapStep; MAX_MAP_STEP_COUNT],
     /// Index of the step whose `f32` result is rounded once and written to the output.
-    pub output_step: u8,
+    pub output_step_index: u8,
+    /// Whether any active step consumes [`MapOperand::Scalar0`].
+    pub has_scalar_input: bool,
 }
 
 impl MapProgram {
@@ -179,7 +185,8 @@ mod tests {
             inputs,
             step_count: 2,
             steps,
-            output_step: 1,
+            output_step_index: 1,
+            has_scalar_input: false,
         };
         assert_eq!(program.operation_count(), 5);
         assert_eq!(program.distinct_operand_count(), 1);
