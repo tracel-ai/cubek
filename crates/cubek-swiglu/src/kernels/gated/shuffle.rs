@@ -300,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn feature_stripped_device_declines_every_setting_as_unserved() {
+    fn feature_stripped_device_declines_every_setting_for_what_it_lacks() {
         let full = rtx_pro_6000_decoding();
         let lacking = devices::lacking_every_feature(full.clone());
         let problem = paired_nvfp4_problem(&full, 8, 256, 2048, false);
@@ -311,7 +311,7 @@ mod tests {
             let decline = CubeShuffleGatedProductRoutine::prepare(&lacking, &problem, setting)
                 .expect_err("feature-stripped device must decline");
             assert!(
-                matches!(decline, Decline::Unserved { .. }),
+                matches!(decline, Decline::CardLacks { .. }),
                 "{setting}: {decline:?}"
             );
         }

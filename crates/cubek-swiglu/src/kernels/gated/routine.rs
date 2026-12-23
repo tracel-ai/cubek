@@ -999,9 +999,9 @@ mod tests {
 
     /// On RTX PRO 6000 over Devstral paired NVFP4 shapes (`n_half = 32768`, `k = 5120`, W4A16 and
     /// W4A4), every `CubeStagedGatedProductRoutine` setting either prepares cleanly or declines
-    /// with `Decline::Unserved`, never `Decline::Broken`.
+    /// without breaking.
     #[test]
-    fn paired_nvfp4_gated_settings_prepare_or_decline_unserved_on_rtx_pro_6000() {
+    fn paired_nvfp4_gated_settings_prepare_or_decline_on_rtx_pro_6000() {
         use cubecl::quant::scheme::{BlockScale, QuantStore, QuantValue, ScaleDtype};
         use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
         use cubek_std::layout::stored::{Operand, Packing};

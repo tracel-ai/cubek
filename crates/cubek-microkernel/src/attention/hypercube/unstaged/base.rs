@@ -7,7 +7,7 @@ use crate::attention::{
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::Vectorization;
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::{Space, Tile, Walk};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
@@ -142,6 +142,15 @@ impl Microkernel for HypercubeUnstagedAttentionMicrokernel {
     type CubeSpace = Space;
 
     const DECLINE: &'static str = "the unstaged hypercube splits one head's keys across cubes, on planes of one precise width";
+
+    /// A device committing to no plane width, else a shape its cubes do not take.
+    fn refusal(hw: &Hardware, _item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
+        let why = Self::decline(settings);
+        match hw.plane_dim() {
+            Err(_) => Decline::CardLacks { why },
+            Ok(_) => Decline::ShapeUnserved { why },
+        }
+    }
 
     /// Its lead's list ([`HypercubeUnstagedAttentionMicrokernelSettings::listed`]).
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {

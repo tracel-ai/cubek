@@ -7,7 +7,7 @@ use crate::attention::{
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{CopyEngine, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, Vectorization};
 use cubecl::tile::{Levels, Region, Space, Tile, Walk};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
@@ -171,6 +171,11 @@ impl Microkernel for CubeUnstagedAttentionMicrokernel {
     type CubeSpace = Space;
 
     const DECLINE: &'static str = PlaneShuffleAttentionMicrokernel::DECLINE;
+
+    /// Its planes'.
+    fn refusal(hw: &Hardware, item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
+        PlaneShuffleAttentionMicrokernel::refusal(hw, item, &settings.plane)
+    }
 
     /// Its lead's list ([`CubeUnstagedAttentionMicrokernelSettings::listed`]).
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {

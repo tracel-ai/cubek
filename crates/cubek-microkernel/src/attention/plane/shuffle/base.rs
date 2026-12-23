@@ -6,7 +6,7 @@ use crate::attention::{
     AttentionWorkItem, CacheOrder, G, Q, S, StepRange, VisibleKeys,
 };
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{CopyEngine, MoveFill, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::{Levels, Space};
 use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -117,6 +117,15 @@ impl Microkernel for PlaneShuffleAttentionMicrokernel {
 
     const DECLINE: &'static str =
         "the plane shuffle needs a fixed plane width its units per key divide, and at most 8 rows";
+
+    /// A device committing to no plane width, else rows or units the settings do not fit.
+    fn refusal(hw: &Hardware, _item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
+        let why = Self::decline(settings);
+        match hw.plane_dim() {
+            Err(_) => Decline::CardLacks { why },
+            Ok(_) => Decline::ShapeUnserved { why },
+        }
+    }
 
     /// A star off the default: eight rows a plane, thirty-two units on a key, four keys in flight.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
