@@ -19,9 +19,9 @@ use cubek_microkernel::split_keys_merge::SlotBox;
 use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 
-use crate::launch::kernels::packed_route::PackedTileRoute;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
+use crate::routines::packed_route::PackedTileRoute;
 
 /// Dimension 0 of the single-axis unit helper spaces (`UnitBlockPages` and `UnitConvertQuery`).
 const HELPER_DIM: Dimension = Dimension(0);
@@ -68,7 +68,7 @@ fn visible_keys_from_operands(
     }
 }
 
-/// Runs [`UnitBlockPages`](crate::planning::MapMicrokernel::UnitBlockPages).
+/// Runs [`UnitBlockPages`](crate::planning::AttentionMicrokernel::UnitBlockPages).
 #[cube]
 pub fn run_unit_block_pages(
     operands: &KernelOperands,
@@ -106,7 +106,7 @@ pub fn run_unit_block_pages(
     }
 }
 
-/// Runs [`UnitConvertQuery`](crate::planning::MapMicrokernel::UnitConvertQuery).
+/// Runs [`UnitConvertQuery`](crate::planning::AttentionMicrokernel::UnitConvertQuery).
 #[cube]
 pub fn run_unit_convert_query<ES: Numeric, ED: Numeric>(
     operands: &KernelOperands,

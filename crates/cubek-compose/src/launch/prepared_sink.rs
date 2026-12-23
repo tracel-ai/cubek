@@ -106,6 +106,7 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::space::CubeOrder;
     use cubecl::tile::{Dimension, Geometry, Launcher, Levels, Partitioning, Space, StageStorage};
+    use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
     use cubek_std::devices;
     use cubek_std::routine::{CubeResources, Grid};
     use cubek_std::scope::Scope;
@@ -182,7 +183,9 @@ mod tests {
             partitioning,
             MicrokernelComposition {
                 scope: Scope::Cube,
-                steps: vec![MicrokernelNode::Map(MapMicrokernel::UnitConvertQuery)],
+                steps: vec![MicrokernelNode::Map(MapMicrokernel::UnitZero(
+                    UnitDirectZeroMicrokernel {},
+                ))],
                 tile_slot_count: 1,
                 max_unroll_count: 1,
             },

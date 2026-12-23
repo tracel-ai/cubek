@@ -11,8 +11,8 @@ use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Semiring, Space};
 use cubecl::tune::Work;
 use cubecl::zspace::metadata::Metadata;
-use cubek_compose::Composable;
-use cubek_compose::problem::{MapOp, ProblemComposition};
+use cubek_compose::problem::MapOp;
+use cubek_compose::{Composable, CompositionRecorder};
 use cubek_microkernel::attention::{
     AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands,
     AttentionReading, AttentionWorkItem, B, D, DV, G, KV, Q, S,
@@ -23,9 +23,6 @@ use cubek_std::operand::{CodebookSpec, OperandBindingSpec, ProjectionKind, Tenso
 use cubek_std::routine::EstimatedProblem;
 use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 use serde::{Deserialize, Serialize};
-
-const UNEXPECTED_COMPOSITION_SHAPE: &str =
-    "attention composition did not match expected operand arity";
 
 /// What every attention routine declines of an empty problem: no sequence, head, query or feature,
 /// whose output holds nothing to write.
@@ -375,49 +372,32 @@ impl AttentionRoutineProblem {
 }
 
 impl Composable for AttentionRoutineProblem {
-    fn to_composition(&self) -> ProblemComposition {
-        let mut pc = ProblemComposition::new(self.space());
-        let query = pc.input(&[B, KV, G, Q, D]);
-        let key = pc.input(&[B, KV, S, D]);
-        let value = pc.input(&[B, KV, S, DV]);
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        recorder.dims(&[
+            (B, self.batch_count),
+            (KV, self.kv_head_count),
+            (G, self.group_count),
+            (Q, self.query_count),
+            (S, self.key_count),
+            (D, self.head_dim_count),
+            (DV, self.value_dim_count),
+        ]);
+        let query = recorder.input(&[B, KV, G, Q, D]);
+        let key = recorder.input(&[B, KV, S, D]);
+        let value = recorder.input(&[B, KV, S, DV]);
 
-        if let AttentionCacheLayout::Pages { page_size } = self.cache {
-            set_paged_projection(&mut pc, key, value, page_size);
-        }
-
-        let scores = pc.contract(query, key, Semiring::SumProd, &[D]);
-        let softmax_in = apply_visibility_mask(&mut pc, scores, self.visibility);
-        let probs = pc.reduce(softmax_in, Algebra::OnlineSoftmax, &[S]);
-        let out = pc.contract(probs, value, Semiring::SumProd, &[S]);
-        pc.output(out).dynamic(&[B, Q, S]);
-        pc
-    }
-
-    fn to_bindings(
-        &self,
-        composition: &ProblemComposition,
-    ) -> Result<Vec<OperandBindingSpec>, Decline> {
-        let has_page_table = matches!(self.cache, AttentionCacheLayout::Pages { .. });
-        let has_window = self.visibility.window().is_some();
-        let (query, key, value, table, window) =
-            match (has_page_table, has_window, composition.inputs()) {
-                (false, false, [q, k, v]) => (*q, *k, *v, None, None),
-                (true, false, [q, k, v, table]) => (*q, *k, *v, Some(*table), None),
-                (false, true, [q, k, v, window]) => (*q, *k, *v, None, Some(*window)),
-                (true, true, [q, k, v, table, window]) => (*q, *k, *v, Some(*table), Some(*window)),
-                _ => {
-                    return Err(Decline::Broken {
-                        condition: UNEXPECTED_COMPOSITION_SHAPE,
-                        cause: None,
-                    });
-                }
-            };
-        let [out] = *composition.outputs() else {
-            return Err(Decline::Broken {
-                condition: UNEXPECTED_COMPOSITION_SHAPE,
-                cause: None,
-            });
+        let table = match self.cache {
+            AttentionCacheLayout::Pages { page_size } => {
+                Some(set_paged_projection(recorder, key, value, page_size))
+            }
+            _ => None,
         };
+
+        let scores = recorder.contract(query, key, Semiring::SumProd, &[D]);
+        let (softmax_in, window) = apply_visibility_mask(recorder, scores, self.visibility);
+        let probs = recorder.reduce(softmax_in, Algebra::OnlineSoftmax, &[S]);
+        let out = recorder.contract(probs, value, Semiring::SumProd, &[S]);
+        recorder.output(out).dynamic(&[B, Q, S]);
 
         let mut k_binding = OperandBindingSpec::plain(key, self.elements.key);
         let mut v_binding = OperandBindingSpec::plain(value, self.elements.value);
@@ -425,35 +405,32 @@ impl Composable for AttentionRoutineProblem {
             bind_packed_cache(layout, &mut k_binding, &mut v_binding);
         }
 
-        let mut bindings = vec![
-            OperandBindingSpec::plain(query, self.elements.query),
-            k_binding,
-            v_binding,
-            OperandBindingSpec::plain(out, self.elements.out),
-        ];
+        recorder
+            .bind_plain(query, self.elements.query)
+            .bind(k_binding)
+            .bind(v_binding)
+            .bind_plain(out, self.elements.out);
         for extra_id in [table, window].into_iter().flatten() {
-            bindings.push(OperandBindingSpec::plain(
-                extra_id,
-                ElemType::UInt(UIntKind::U32),
-            ));
+            recorder.bind_plain(extra_id, ElemType::UInt(UIntKind::U32));
         }
-        Ok(bindings)
     }
 }
 
 fn set_paged_projection(
-    pc: &mut ProblemComposition,
+    recorder: &mut CompositionRecorder,
     key: TensorId,
     value: TensorId,
     page_size: usize,
-) {
-    let table = pc.input(&[B]);
+) -> TensorId {
+    let table = recorder.input(&[B]);
     let projection = ProjectionKind::Paged {
         page_table_input: table,
         page_size_count: page_size.min(u32::MAX as usize) as u32,
     };
-    pc.set_projection(key, projection.clone())
+    recorder
+        .set_projection(key, projection.clone())
         .set_projection(value, projection);
+    table
 }
 
 fn bind_packed_cache(
@@ -479,22 +456,23 @@ fn bind_packed_cache(
 }
 
 fn apply_visibility_mask(
-    pc: &mut ProblemComposition,
+    recorder: &mut CompositionRecorder,
     scores: TensorId,
     visibility: AttentionVisibility,
-) -> TensorId {
+) -> (TensorId, Option<TensorId>) {
     if !visibility.is_causal() && visibility.window().is_none() {
-        return scores;
+        return (scores, None);
     }
-    let window_input = visibility.window().map(|_| pc.scalar());
-    pc.map(
+    let window_input = visibility.window().map(|_| recorder.scalar());
+    let masked = recorder.map(
         MapOp::AttentionMask {
             causal: visibility.is_causal(),
             window_input,
             alibi: false,
         },
         &[scores],
-    )
+    );
+    (masked, window_input)
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! Shared device helpers for serving reduction inputs and hypercube split coordinates across
-//! composition kernels.
+//! scope composition kernels.
 
 use cubecl::tile::launch::TileOperand;
 use cubecl::tile::{Partitioning, Region, Tile};
@@ -20,41 +20,6 @@ pub fn serve_reduce_input<In: Numeric, I: TileOperand>(
         I::tile::<In>(unbound_in.as_ref().unwrap(), partitioning)
     } else {
         operands.input0_tile(partitioning)
-    }
-}
-
-/// Serves the optional auxiliary input tile (`operands.in1`) when `has_aux` is true.
-#[cube]
-pub fn optional_aux_tile(
-    operands: &KernelOperands,
-    partitioning: &Partitioning,
-    #[comptime] has_aux: bool,
-) -> ComptimeOption<Tile> {
-    if has_aux {
-        ComptimeOption::new_Some(operands.input1_tile(partitioning))
-    } else {
-        ComptimeOption::new_None()
-    }
-}
-
-/// Reads the optional runtime `f32` scalar (`operands.f32_scalar`) when `has_scalar` is true,
-/// or yields `0.0f32` otherwise.
-#[cube]
-pub fn optional_f32_scalar(operands: &KernelOperands, #[comptime] has_scalar: bool) -> f32 {
-    if has_scalar {
-        operands.f32_scalar()
-    } else {
-        0.0f32.runtime()
-    }
-}
-
-/// Windows an optional auxiliary tile onto `region` at compile time when present.
-#[cube]
-pub fn window_optional_tile(tile: &ComptimeOption<Tile>, region: &Region) -> ComptimeOption<Tile> {
-    #[comptime]
-    match tile {
-        ComptimeOption::Some(aux) => ComptimeOption::new_Some(aux.at(region)),
-        ComptimeOption::None => ComptimeOption::new_None(),
     }
 }
 

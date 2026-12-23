@@ -1,129 +1,21 @@
 //! Fixed-slot runtime operand bundle ([`KernelOperands`]) for composition kernels.
 
-use std::sync::Arc;
-
 use cubecl::prelude::*;
 use cubecl::tile::{Partitioning, Tile, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, CubeLaunch, CubeType, cube};
 
+use crate::launch::extra_operands::{ExtraOperands, ExtraOperandsInnerLaunch};
 use crate::launch::raw_tensor::{RawTensor, RawTensorLaunch};
 
 /// Runtime argument type produced by [`cubecl::tile::Launcher::partitioning_arg`].
 pub type PartitioningArg = <Partitioning as LaunchArg>::RuntimeArg;
 
-/// Extended operand bundle for multi-input, raw-tensor, and `u32`-scalar composition launches.
-///
-/// Heap-boxed at launch so absent [`ComptimeOption<ExtraOperands>`] slots occupy a single pointer
-/// with zero allocation on single- and dual-input kernels.
-#[derive(CubeType)]
-pub struct ExtraOperands {
-    /// Input operand slot 2.
-    pub in2: ComptimeOption<TileTensor<'static>>,
-    /// Input operand slot 3.
-    pub in3: ComptimeOption<TileTensor<'static>>,
-    /// Input operand slot 4.
-    pub in4: ComptimeOption<TileTensor<'static>>,
-    /// Input operand slot 5.
-    pub in5: ComptimeOption<TileTensor<'static>>,
-    /// Optional read-only raw tensor slot 0 (such as sequence lengths, listed blocks, or strided query).
-    pub raw_in0: ComptimeOption<RawTensor>,
-    /// Optional read-only raw tensor slot 1 (such as cumulative query ends or cache page table).
-    pub raw_in1: ComptimeOption<RawTensor>,
-    /// Runtime `u32` scalar leaves (such as dynamic lengths or runtime `k`).
-    pub u32_scalars: Sequence<u32>,
-}
-
-/// Runtime payload for [`ExtraOperands`], heap-allocated inside [`Box`] only when present.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "extended operand slots are expanded at compile time; absent slots emit no payload"
-)]
-pub struct ExtraOperandsInnerLaunch {
-    /// Input operand slot 2.
-    pub in2: ComptimeOptionArgs<TileTensor<'static>>,
-    /// Input operand slot 3.
-    pub in3: ComptimeOptionArgs<TileTensor<'static>>,
-    /// Input operand slot 4.
-    pub in4: ComptimeOptionArgs<TileTensor<'static>>,
-    /// Input operand slot 5.
-    pub in5: ComptimeOptionArgs<TileTensor<'static>>,
-    /// Optional read-only raw tensor slot 0.
-    pub raw_in0: ComptimeOptionArgs<RawTensor>,
-    /// Optional read-only raw tensor slot 1.
-    pub raw_in1: ComptimeOptionArgs<RawTensor>,
-    /// Runtime `u32` scalar leaves.
-    pub u32_scalars: SequenceArg<u32>,
-}
-
-impl ExtraOperandsInnerLaunch {
-    /// Builds an empty extended operand payload with all slots absent and no scalars.
-    pub fn empty() -> Self {
-        Self {
-            in2: ComptimeOptionArgs::None,
-            in3: ComptimeOptionArgs::None,
-            in4: ComptimeOptionArgs::None,
-            in5: ComptimeOptionArgs::None,
-            raw_in0: ComptimeOptionArgs::None,
-            raw_in1: ComptimeOptionArgs::None,
-            u32_scalars: SequenceArg::new(),
-        }
-    }
-}
-
-/// Compile-time specialization key for [`ExtraOperands`].
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct ExtraOperandsInnerCompilationArg {
-    /// Compilation key for input operand slot 2.
-    pub in2: ComptimeOptionCompilationArg<TileTensor<'static>>,
-    /// Compilation key for input operand slot 3.
-    pub in3: ComptimeOptionCompilationArg<TileTensor<'static>>,
-    /// Compilation key for input operand slot 4.
-    pub in4: ComptimeOptionCompilationArg<TileTensor<'static>>,
-    /// Compilation key for input operand slot 5.
-    pub in5: ComptimeOptionCompilationArg<TileTensor<'static>>,
-    /// Compilation key for raw input slot 0.
-    pub raw_in0: ComptimeOptionCompilationArg<RawTensor>,
-    /// Compilation key for raw input slot 1.
-    pub raw_in1: ComptimeOptionCompilationArg<RawTensor>,
-    /// Compilation key for runtime `u32` scalar leaves.
-    pub u32_scalars: SequenceCompilationArg<u32>,
-}
-
-impl LaunchArg for ExtraOperands {
-    type RuntimeArg = Box<ExtraOperandsInnerLaunch>;
-    type CompilationArg = Arc<ExtraOperandsInnerCompilationArg>;
-
-    fn register(arg: Self::RuntimeArg, launcher: &mut KernelLauncher) -> Self::CompilationArg {
-        let inner = *arg;
-        Arc::new(ExtraOperandsInnerCompilationArg {
-            in2: ComptimeOption::<TileTensor<'static>>::register(inner.in2, launcher),
-            in3: ComptimeOption::<TileTensor<'static>>::register(inner.in3, launcher),
-            in4: ComptimeOption::<TileTensor<'static>>::register(inner.in4, launcher),
-            in5: ComptimeOption::<TileTensor<'static>>::register(inner.in5, launcher),
-            raw_in0: ComptimeOption::<RawTensor>::register(inner.raw_in0, launcher),
-            raw_in1: ComptimeOption::<RawTensor>::register(inner.raw_in1, launcher),
-            u32_scalars: Sequence::<u32>::register(inner.u32_scalars, launcher),
-        })
-    }
-
-    fn expand(arg: &Self::CompilationArg, builder: &mut KernelBuilder) -> Self::ExpandType {
-        ExtraOperandsExpand {
-            in2: ComptimeOption::<TileTensor<'static>>::expand(&arg.in2, builder),
-            in3: ComptimeOption::<TileTensor<'static>>::expand(&arg.in3, builder),
-            in4: ComptimeOption::<TileTensor<'static>>::expand(&arg.in4, builder),
-            in5: ComptimeOption::<TileTensor<'static>>::expand(&arg.in5, builder),
-            raw_in0: ComptimeOption::<RawTensor>::expand(&arg.raw_in0, builder),
-            raw_in1: ComptimeOption::<RawTensor>::expand(&arg.raw_in1, builder),
-            u32_scalars: Sequence::<u32>::expand(&arg.u32_scalars, builder),
-        }
-    }
-}
-
 /// Fixed-slot runtime operand bundle passed into composition kernels.
 ///
-/// Present slots hold up to two primary [`TileTensor`]s, an optional runtime `f32` scalar leaf,
-/// and an optional heap-boxed [`ExtraOperands`] extension; absent slots compile away via
-/// [`ComptimeOption`].
+/// Holds up to two inline [`TileTensor`] inputs, one optional runtime `f32` scalar leaf, two
+/// optional inline runtime `u32` scalar leaves, and an optional heap-boxed [`ExtraOperands`]
+/// extension (`in2..in5`, `raw_in0..raw_in1`, `u32_scalars`); absent slots compile away via
+/// [`ComptimeOption`] with zero heap allocation on single- and dual-input launches.
 #[derive(CubeType, CubeLaunch)]
 #[allow(
     clippy::large_enum_variant,
@@ -136,14 +28,21 @@ pub struct KernelOperands {
     pub in1: ComptimeOption<TileTensor<'static>>,
     /// Optional runtime `f32` scalar leaf (such as normalization epsilon or attention scale).
     pub f32_scalar: ComptimeOption<f32>,
-    /// Optional extended operand bundle (`in2..in5`, `raw_in0..raw_in1`, `u32_scalars`).
+    /// Optional inline runtime `u32` scalar leaf 0 (such as split part count).
+    pub u32_scalar0: ComptimeOption<u32>,
+    /// Optional inline runtime `u32` scalar leaf 1 (such as partial value count).
+    pub u32_scalar1: ComptimeOption<u32>,
+    /// Optional extended operand bundle (`in2..in5`, `raw_in0..raw_in1`, `u32_scalars`), boxed to
+    /// a single pointer when absent.
     pub extra: ComptimeOption<ExtraOperands>,
 }
 
 impl KernelOperandsLaunch {
-    /// Builds launch operands with every slot absent.
+    /// Builds launch operands with every slot absent and zero heap allocation.
     pub fn empty() -> Self {
         Self::new(
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
             ComptimeOptionArgs::None,
             ComptimeOptionArgs::None,
             ComptimeOptionArgs::None,
@@ -151,21 +50,7 @@ impl KernelOperandsLaunch {
         )
     }
 
-    /// Builds launch operands carrying two runtime `u32` scalar leaves (`u32_scalars[0..2]`).
-    pub fn two_u32_scalars(first: u32, second: u32) -> Self {
-        let mut u32_scalars = SequenceArg::new();
-        u32_scalars.push(first);
-        u32_scalars.push(second);
-        Self {
-            extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
-                u32_scalars,
-                ..ExtraOperandsInnerLaunch::empty()
-            })),
-            ..Self::empty()
-        }
-    }
-
-    /// Builds launch operands carrying a single input tensor (`in0`), with all other slots absent.
+    /// Builds launch operands carrying a single input tensor (`in0`) with zero heap allocation.
     pub fn one_input(input: TileTensorLaunch) -> Self {
         Self {
             in0: ComptimeOptionArgs::Some(input),
@@ -173,8 +58,8 @@ impl KernelOperandsLaunch {
         }
     }
 
-    /// Builds launch operands carrying only two input tensors (`in0` and `in1`), with all other
-    /// slots absent.
+    /// Builds launch operands carrying two input tensors (`in0` and `in1`) with zero heap
+    /// allocation.
     pub fn two_inputs(lhs: TileTensorLaunch, rhs: TileTensorLaunch) -> Self {
         Self {
             in0: ComptimeOptionArgs::Some(lhs),
@@ -183,8 +68,18 @@ impl KernelOperandsLaunch {
         }
     }
 
+    /// Builds launch operands carrying one input tensor (`in0`) and one runtime `f32` scalar leaf
+    /// with zero heap allocation.
+    pub fn one_input_with_f32_scalar(in0: TileTensorLaunch, scalar: f32) -> Self {
+        Self {
+            in0: ComptimeOptionArgs::Some(in0),
+            f32_scalar: ComptimeOptionArgs::Some(scalar),
+            ..Self::empty()
+        }
+    }
+
     /// Builds launch operands carrying two input tensors (`in0` and `in1`) and one runtime `f32`
-    /// scalar leaf (`f32_scalar`).
+    /// scalar leaf with zero heap allocation.
     pub fn two_inputs_with_f32_scalar(
         in0: TileTensorLaunch,
         in1: TileTensorLaunch,
@@ -194,7 +89,54 @@ impl KernelOperandsLaunch {
             in0: ComptimeOptionArgs::Some(in0),
             in1: ComptimeOptionArgs::Some(in1),
             f32_scalar: ComptimeOptionArgs::Some(scalar),
-            extra: ComptimeOptionArgs::None,
+            ..Self::empty()
+        }
+    }
+
+    /// Builds launch operands carrying two runtime `u32` scalar leaves (`u32_scalar0`,
+    /// `u32_scalar1`) with zero heap allocation.
+    pub fn two_u32_scalars(first: u32, second: u32) -> Self {
+        Self {
+            u32_scalar0: ComptimeOptionArgs::Some(first),
+            u32_scalar1: ComptimeOptionArgs::Some(second),
+            ..Self::empty()
+        }
+    }
+
+    /// Builds launch operands carrying one input tensor (`in0`) and two runtime `u32` scalar
+    /// leaves (`u32_scalar0`, `u32_scalar1`) with zero heap allocation.
+    pub fn one_input_with_two_u32_scalars(in0: TileTensorLaunch, first: u32, second: u32) -> Self {
+        Self {
+            in0: ComptimeOptionArgs::Some(in0),
+            u32_scalar0: ComptimeOptionArgs::Some(first),
+            u32_scalar1: ComptimeOptionArgs::Some(second),
+            ..Self::empty()
+        }
+    }
+
+    /// Builds launch operands carrying up to four optional input tensors (`in0..in3`) and one
+    /// optional runtime `f32` scalar leaf, allocating the extra-operand extension only when `in2`
+    /// or `in3` is present.
+    pub fn four_inputs_with_optional_f32_scalar(
+        in0: Option<TileTensorLaunch>,
+        in1: Option<TileTensorLaunch>,
+        in2: Option<TileTensorLaunch>,
+        in3: Option<TileTensorLaunch>,
+        scalar: Option<f32>,
+    ) -> Self {
+        let extra = match (in2, in3) {
+            (None, None) => ComptimeOptionArgs::None,
+            (in2, in3) => ComptimeOptionArgs::Some(Box::new(
+                ExtraOperandsInnerLaunch::two_extra_inputs(in2, in3),
+            )),
+        };
+        Self {
+            in0: ComptimeOptionArgs::from(in0),
+            in1: ComptimeOptionArgs::from(in1),
+            f32_scalar: ComptimeOptionArgs::from(scalar),
+            u32_scalar0: ComptimeOptionArgs::None,
+            u32_scalar1: ComptimeOptionArgs::None,
+            extra,
         }
     }
 
@@ -218,6 +160,8 @@ impl KernelOperandsLaunch {
             in0: ComptimeOptionArgs::Some(in0),
             in1: ComptimeOptionArgs::Some(in1),
             f32_scalar: ComptimeOptionArgs::Some(f32_0),
+            u32_scalar0: ComptimeOptionArgs::None,
+            u32_scalar1: ComptimeOptionArgs::None,
             extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
                 in2: ComptimeOptionArgs::Some(in2),
                 in3: ComptimeOptionArgs::Some(in3),
@@ -275,6 +219,8 @@ impl KernelOperandsLaunch {
             in0: ComptimeOptionArgs::Some(query),
             in1: ComptimeOptionArgs::Some(key),
             f32_scalar: ComptimeOptionArgs::Some(scale),
+            u32_scalar0: ComptimeOptionArgs::None,
+            u32_scalar1: ComptimeOptionArgs::None,
             extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
                 in2: ComptimeOptionArgs::Some(value),
                 in3: key_fixup.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
@@ -299,22 +245,14 @@ impl KernelOperands {
         self.in0.as_ref().unwrap().element()
     }
 
-    /// Reads the runtime `u32` scalar leaf at compile-time `index`.
-    ///
-    /// # Assumptions
-    ///
-    /// - `extra` is `ComptimeOption::Some` and `index < extra.u32_scalars.len()`.
-    pub fn u32_scalar(&self, #[comptime] index: usize) -> u32 {
-        *self.extra.as_ref().unwrap().u32_scalars.index(index)
-    }
-
-    /// Reads the runtime `f32` scalar leaf.
-    ///
-    /// # Assumptions
-    ///
-    /// - `f32_scalar` is `ComptimeOption::Some` for this launch.
-    pub fn f32_scalar(&self) -> f32 {
-        *self.f32_scalar.as_ref().unwrap()
+    /// Returns the compile-time [`ElemType`] of `in0` when present, or `fallback` when `in0` is
+    /// absent.
+    pub fn input0_element_or(&self, #[comptime] fallback: ElemType) -> comptime_type!(ElemType) {
+        #[comptime]
+        match &self.in0 {
+            ComptimeOption::Some(tensor) => tensor.element(),
+            ComptimeOption::None => comptime!(fallback),
+        }
     }
 
     /// Serves `in0` as a [`Tile`] under `partitioning`.
@@ -333,6 +271,16 @@ impl KernelOperands {
     /// - `in1` is `ComptimeOption::Some` for this launch.
     pub fn input1_tile(&self, partitioning: &Partitioning) -> Tile {
         self.in1.as_ref().unwrap().tile(partitioning)
+    }
+
+    /// Serves `in0` as an optional [`Tile`] under `partitioning`.
+    pub fn optional_input0_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
+        self.in0.as_ref().map(|tensor| tensor.tile(partitioning))
+    }
+
+    /// Serves `in1` as an optional [`Tile`] under `partitioning`.
+    pub fn optional_input1_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
+        self.in1.as_ref().map(|tensor| tensor.tile(partitioning))
     }
 
     /// Returns the compile-time [`ElemType`] of `extra.in2`.
@@ -404,46 +352,48 @@ impl KernelOperands {
             .tile(partitioning)
     }
 
+    /// Serves `extra.in2` as an optional [`Tile`] under `partitioning`.
+    pub fn optional_input2_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
+        #[comptime]
+        match &self.extra {
+            ComptimeOption::Some(extra) => {
+                extra.in2.as_ref().map(|tensor| tensor.tile(partitioning))
+            }
+            ComptimeOption::None => ComptimeOption::new_None(),
+        }
+    }
+
     /// Serves `extra.in3` as an optional [`Tile`] under `partitioning`.
-    ///
-    /// # Assumptions
-    ///
-    /// - `extra` is `ComptimeOption::Some` for this launch.
     pub fn optional_input3_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
-        self.extra
-            .as_ref()
-            .unwrap()
-            .in3
-            .as_ref()
-            .map(|t| t.tile(partitioning))
+        #[comptime]
+        match &self.extra {
+            ComptimeOption::Some(extra) => {
+                extra.in3.as_ref().map(|tensor| tensor.tile(partitioning))
+            }
+            ComptimeOption::None => ComptimeOption::new_None(),
+        }
     }
 
     /// Serves `extra.in4` as an optional [`Tile`] under `partitioning`.
-    ///
-    /// # Assumptions
-    ///
-    /// - `extra` is `ComptimeOption::Some` for this launch.
     pub fn optional_input4_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
-        self.extra
-            .as_ref()
-            .unwrap()
-            .in4
-            .as_ref()
-            .map(|t| t.tile(partitioning))
+        #[comptime]
+        match &self.extra {
+            ComptimeOption::Some(extra) => {
+                extra.in4.as_ref().map(|tensor| tensor.tile(partitioning))
+            }
+            ComptimeOption::None => ComptimeOption::new_None(),
+        }
     }
 
     /// Serves `extra.in5` as an optional [`Tile`] under `partitioning`.
-    ///
-    /// # Assumptions
-    ///
-    /// - `extra` is `ComptimeOption::Some` for this launch.
     pub fn optional_input5_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
-        self.extra
-            .as_ref()
-            .unwrap()
-            .in5
-            .as_ref()
-            .map(|t| t.tile(partitioning))
+        #[comptime]
+        match &self.extra {
+            ComptimeOption::Some(extra) => {
+                extra.in5.as_ref().map(|tensor| tensor.tile(partitioning))
+            }
+            ComptimeOption::None => ComptimeOption::new_None(),
+        }
     }
 
     /// Borrows the read-only raw tensor in slot 0.
@@ -486,6 +436,55 @@ impl KernelOperands {
             .as_ref()
             .map(|raw| raw.as_tensor::<u32>())
     }
+
+    /// Reads the runtime `f32` scalar leaf.
+    ///
+    /// # Assumptions
+    ///
+    /// - `f32_scalar` is `ComptimeOption::Some` for this launch.
+    pub fn f32_scalar(&self) -> f32 {
+        self.f32_scalar.unwrap()
+    }
+
+    /// Returns the optional runtime `f32` scalar leaf.
+    pub fn optional_f32_scalar(&self) -> ComptimeOption<f32> {
+        self.f32_scalar
+    }
+
+    /// Reads inline runtime `u32` scalar leaf 0.
+    ///
+    /// # Assumptions
+    ///
+    /// - `u32_scalar0` is `ComptimeOption::Some` for this launch.
+    pub fn u32_scalar0(&self) -> u32 {
+        self.u32_scalar0.unwrap()
+    }
+
+    /// Reads inline runtime `u32` scalar leaf 1.
+    ///
+    /// # Assumptions
+    ///
+    /// - `u32_scalar1` is `ComptimeOption::Some` for this launch.
+    pub fn u32_scalar1(&self) -> u32 {
+        self.u32_scalar1.unwrap()
+    }
+
+    /// Reads the runtime `u32` scalar leaf at compile-time `index`, preferring inline
+    /// `u32_scalar0` / `u32_scalar1` when present and falling back to `extra.u32_scalars`.
+    ///
+    /// # Assumptions
+    ///
+    /// - Either the matching inline slot (`0` or `1`) is `ComptimeOption::Some`, or `extra` is
+    ///   `ComptimeOption::Some` and `index < extra.u32_scalars.len()`.
+    pub fn u32_scalar(&self, #[comptime] index: usize) -> u32 {
+        if comptime!(index == 0 && self.u32_scalar0.is_some()) {
+            self.u32_scalar0.unwrap()
+        } else if comptime!(index == 1 && self.u32_scalar1.is_some()) {
+            self.u32_scalar1.unwrap()
+        } else {
+            *self.extra.as_ref().unwrap().u32_scalars.index(index)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -494,24 +493,12 @@ mod tests {
     use cubecl::prelude::{ComptimeOptionArgs, ComptimeOptionCompilationArg};
     use cubecl::tile::TileTensor;
 
-    use super::{ExtraOperands, KernelOperandsCompilationArg, KernelOperandsLaunch};
+    use super::{KernelOperandsCompilationArg, KernelOperandsLaunch};
 
     #[test]
-    fn extra_operands_option_uses_single_pointer_niche() {
-        assert_eq!(
-            size_of::<ComptimeOptionArgs<ExtraOperands>>(),
-            size_of::<usize>()
-        );
-        assert_eq!(
-            size_of::<ComptimeOptionCompilationArg<ExtraOperands>>(),
-            size_of::<usize>()
-        );
-    }
-
-    #[test]
-    fn kernel_operands_launch_holds_only_two_inline_tensors_plus_scalar_and_pointer() {
+    fn kernel_operands_launch_stays_compact_for_two_inline_tensors_and_scalars() {
         let two_tensors = 2 * size_of::<ComptimeOptionArgs<TileTensor<'static>>>();
-        let expected_upper_bound = two_tensors + 2 * size_of::<usize>();
+        let expected_upper_bound = two_tensors + 4 * size_of::<usize>();
         assert!(
             size_of::<KernelOperandsLaunch>() <= expected_upper_bound,
             "KernelOperandsLaunch grew to {} bytes (two tensors = {} bytes)",
@@ -519,7 +506,7 @@ mod tests {
             two_tensors
         );
         let two_comp_tensors = 2 * size_of::<ComptimeOptionCompilationArg<TileTensor<'static>>>();
-        let comp_upper_bound = two_comp_tensors + 2 * size_of::<usize>();
+        let comp_upper_bound = two_comp_tensors + 4 * size_of::<usize>();
         assert!(
             size_of::<KernelOperandsCompilationArg>() <= comp_upper_bound,
             "KernelOperandsCompilationArg grew to {} bytes (two tensors = {} bytes)",

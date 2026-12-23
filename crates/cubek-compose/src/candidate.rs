@@ -12,11 +12,9 @@ use crate::launch::prepared::PreparedLaunch;
 use crate::launch::prepared_sink::PreparedSink;
 use crate::launch::sink_binding::SinkBinding;
 use crate::planning::StagePlan;
-use crate::prepare::cube::CubeLaunchPreparer;
-use crate::prepare::hypercube::HypercubeLaunchPreparer;
-use crate::prepare::plane::PlaneLaunchPreparer;
-use crate::prepare::preparer::{LaunchPreparer, PreparedStage};
-use crate::prepare::unit::UnitLaunchPreparer;
+use crate::prepare::PreparedStage;
+use crate::prepare::workspace::WorkspacePolicy;
+use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
 use crate::select::CostModelCoefficients;
 use crate::select::predictor::TimePredictor;
 use crate::settings::ScopeSettings;
@@ -50,30 +48,7 @@ impl Candidate {
         stage: &StagePlan,
         coefficients: CostModelCoefficients,
     ) -> Vec<Candidate> {
-        let shared_hw = Arc::new(hw.clone());
-        let all_settings = UnitLaunchPreparer::new()
-            .prepare_settings(hw, stage)
-            .into_iter()
-            .chain(PlaneLaunchPreparer::new().prepare_settings(hw, stage))
-            .chain(CubeLaunchPreparer::new().prepare_settings(hw, stage))
-            .chain(HypercubeLaunchPreparer::new().prepare_settings(hw, stage));
-        let mut entries: Vec<(Option<f64>, Candidate)> = all_settings
-            .map(|settings| {
-                let candidate = Candidate {
-                    hw: Arc::clone(&shared_hw),
-                    settings,
-                    coefficients,
-                    cached: Arc::new(OnceLock::new()),
-                };
-                let key = candidate.predicted_time(stage).map(|time| time.total_ns);
-                (key, candidate)
-            })
-            .collect();
-        entries.sort_by(|(left, _), (right, _)| compare_predicted_ns(*left, *right));
-        entries
-            .into_iter()
-            .map(|(_, candidate)| candidate)
-            .collect()
+        list_candidates(hw, stage, coefficients)
     }
 
     /// Returns the scope settings represented by this candidate.
@@ -101,7 +76,8 @@ impl Candidate {
         stage: &StagePlan,
         settings: &ScopeSettings,
     ) -> Result<PreparedLaunch, Decline> {
-        let prepared = prepare_for_settings(hw, stage, settings, None, false)?;
+        let prepared =
+            PreparedStage::prepare(hw, stage, settings, WorkspacePolicy::Unbounded, None, false)?;
         Ok(PreparedLaunch::from_stage(prepared))
     }
 
@@ -112,7 +88,9 @@ impl Candidate {
         stage: &StagePlan,
         settings: &ScopeSettings,
     ) -> Option<KernelEstimate> {
-        estimate_for_settings(hw, stage, settings)
+        PreparedStage::prepare(hw, stage, settings, WorkspacePolicy::Unbounded, None, true)
+            .ok()?
+            .estimate
     }
 
     /// Validates `contract` against this candidate's preparation of `stage` and builds a
@@ -127,17 +105,22 @@ impl Candidate {
         contract: SinkContract,
         binding: SinkBinding,
     ) -> Result<PreparedSink, Decline> {
-        prepare_for_settings(&self.hw, stage, &self.settings, Some(&contract), false)?;
+        PreparedStage::prepare(
+            &self.hw,
+            stage,
+            &self.settings,
+            WorkspacePolicy::Unbounded,
+            Some(&contract),
+            false,
+        )?;
         PreparedSink::try_new(&self.hw, binding)
     }
 
     /// Returns the analytical [`KernelEstimate`] for `stage`, or `None` if preparation declines.
     pub fn estimate(&self, stage: &StagePlan) -> Option<KernelEstimate> {
-        match self.cached.get() {
-            Some(Ok(prepared)) => prepared.estimate.clone(),
-            Some(Err(_)) => None,
-            None => estimate_for_settings(&self.hw, stage, &self.settings),
-        }
+        self.prepared_stage(stage)
+            .ok()
+            .and_then(|prepared| prepared.estimate)
     }
 
     /// Returns the analytical [`PredictedTime`] for `stage`, or `None` if preparation declines or
@@ -151,61 +134,61 @@ impl Candidate {
 impl Candidate {
     fn prepared_stage(&self, stage: &StagePlan) -> Result<PreparedStage, Decline> {
         self.cached
-            .get_or_init(|| prepare_for_settings(&self.hw, stage, &self.settings, None, true))
+            .get_or_init(|| {
+                PreparedStage::prepare(
+                    &self.hw,
+                    stage,
+                    &self.settings,
+                    WorkspacePolicy::Unbounded,
+                    None,
+                    true,
+                )
+            })
             .clone()
     }
 }
 
-fn prepare_for_settings(
+fn list_candidates(
     hw: &Hardware,
     stage: &StagePlan,
-    settings: &ScopeSettings,
-    contract: Option<&SinkContract>,
-    include_estimate: bool,
-) -> Result<PreparedStage, Decline> {
-    match settings {
-        ScopeSettings::Unit(_) => UnitLaunchPreparer::new().prepare_with_estimate(
-            hw,
-            stage,
-            settings,
-            contract,
-            include_estimate,
-        ),
-        ScopeSettings::Plane(_) => PlaneLaunchPreparer::new().prepare_with_estimate(
-            hw,
-            stage,
-            settings,
-            contract,
-            include_estimate,
-        ),
-        ScopeSettings::Cube(_) => CubeLaunchPreparer::new().prepare_with_estimate(
-            hw,
-            stage,
-            settings,
-            contract,
-            include_estimate,
-        ),
-        ScopeSettings::Hypercube(_) => HypercubeLaunchPreparer::new().prepare_with_estimate(
-            hw,
-            stage,
-            settings,
-            contract,
-            include_estimate,
-        ),
-    }
-}
-
-fn estimate_for_settings(
-    hw: &Hardware,
-    stage: &StagePlan,
-    settings: &ScopeSettings,
-) -> Option<KernelEstimate> {
-    match settings {
-        ScopeSettings::Unit(_) => UnitLaunchPreparer::new().estimate(hw, stage, settings),
-        ScopeSettings::Plane(_) => PlaneLaunchPreparer::new().estimate(hw, stage, settings),
-        ScopeSettings::Cube(_) => CubeLaunchPreparer::new().estimate(hw, stage, settings),
-        ScopeSettings::Hypercube(_) => HypercubeLaunchPreparer::new().estimate(hw, stage, settings),
-    }
+    coefficients: CostModelCoefficients,
+) -> Vec<Candidate> {
+    let shared_hw = Arc::new(hw.clone());
+    let all_settings = UnitRoutine::settings(hw, stage)
+        .into_iter()
+        .map(ScopeSettings::Unit)
+        .chain(
+            PlaneRoutine::settings(hw, stage)
+                .into_iter()
+                .map(ScopeSettings::Plane),
+        )
+        .chain(
+            CubeRoutine::settings(hw, stage)
+                .into_iter()
+                .map(ScopeSettings::Cube),
+        )
+        .chain(
+            HypercubeRoutine::settings(hw, stage)
+                .into_iter()
+                .map(ScopeSettings::Hypercube),
+        );
+    let mut entries: Vec<(Option<f64>, Candidate)> = all_settings
+        .map(|settings| {
+            let candidate = Candidate {
+                hw: Arc::clone(&shared_hw),
+                settings,
+                coefficients,
+                cached: Arc::new(OnceLock::new()),
+            };
+            let key = candidate.predicted_time(stage).map(|time| time.total_ns);
+            (key, candidate)
+        })
+        .collect();
+    entries.sort_by(|(left, _), (right, _)| compare_predicted_ns(*left, *right));
+    entries
+        .into_iter()
+        .map(|(_, candidate)| candidate)
+        .collect()
 }
 
 fn compare_predicted_ns(left: Option<f64>, right: Option<f64>) -> core::cmp::Ordering {
@@ -312,5 +295,28 @@ mod tests {
         let prepared = cube.prepare(&stage).expect("cube candidate prepares");
         assert_eq!(prepared.workspace_bytes(), 0);
         assert!(cube.estimate(&stage).is_some());
+    }
+
+    #[test]
+    fn estimate_populates_cache_for_subsequent_prepare() {
+        let hw = devices::h100();
+        let stage = reduction_stage(&hw);
+        let candidate = Candidate {
+            hw: std::sync::Arc::new(hw),
+            settings: crate::settings::ScopeSettings::Cube(
+                crate::settings::CubeCompositionSettings::DEFAULT,
+            ),
+            coefficients: coefficients(),
+            cached: std::sync::Arc::new(std::sync::OnceLock::new()),
+        };
+        assert!(candidate.cached.get().is_none());
+        let estimate = candidate.estimate(&stage);
+        assert!(estimate.is_some());
+        assert!(
+            candidate.cached.get().is_some(),
+            "estimate must populate the candidate cache"
+        );
+        let prepared = candidate.prepare(&stage).expect("prepare reuses cache");
+        assert_eq!(prepared.estimate(), estimate.as_ref());
     }
 }

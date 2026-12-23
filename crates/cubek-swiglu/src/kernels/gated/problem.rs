@@ -1,21 +1,17 @@
 //! The problem a gated product solves ([`GatedProductProblem`]).
 
 use cubecl::quant::scheme::QuantScheme;
-use cubecl::tile::launch::Decline;
+use cubecl::tile::Semiring;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Semiring, Space};
 use cubecl::tune::Work;
-use cubek_compose::Composable;
-use cubek_compose::problem::{MapOp, ProblemComposition};
+use cubek_compose::problem::MapOp;
+use cubek_compose::{Composable, CompositionRecorder};
 use cubek_matmul::kernels::MatmulRoutineProblem;
 use cubek_microkernel::row_store::Nvfp4Packing;
 use cubek_std::algebra::Algebra;
 use cubek_std::matmul_dimensions::{K, M, N, S};
-use cubek_std::operand::{OperandBindingSpec, TensorId};
+use cubek_std::operand::TensorId;
 use cubek_std::routine::EstimatedProblem;
-
-const UNEXPECTED_COMPOSITION_SHAPE: &str =
-    "gated product composition did not match expected operand arity";
 
 /// `out[m, j] = silu((lhs · w)[m, 0, j]) · (lhs · w)[m, 1, j]`, over a weight `w` whose columns
 /// hold a gate and an up in pairs: the product's problem, stated in its roles, and what its
@@ -86,59 +82,38 @@ impl GatedOutputFormat {
 }
 
 impl Composable for GatedProductProblem {
-    fn to_composition(&self) -> ProblemComposition {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
         let product = &self.product;
-        let mut pc = ProblemComposition::new(Space::new(&[
+        recorder.dims(&[
             (M, product.stated_rows),
             (S, product.roles.count()),
             (N, product.n),
             (K, product.k),
-        ]));
-        let lhs = pc.input(&[M, K]);
-        let rhs = pc.input(&[K, S, N]);
-        pc.set_roles(rhs, product.roles);
-        let proj = pc.contract(lhs, rhs, Semiring::SumProd, &[K]);
-        pc.set_roles(proj, product.roles);
-        let gate = pc.restrict(proj, S, 0);
-        let up = pc.restrict(proj, S, 1);
-        let silu = pc.map(MapOp::Silu, &[gate]);
-        let gated = pc.map(MapOp::Mul, &[silu, up]);
+        ]);
+        let lhs = recorder.input(&[M, K]);
+        let rhs = recorder.input(&[K, S, N]);
+        recorder.set_roles(rhs, product.roles);
+        let proj = recorder.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        recorder.set_roles(proj, product.roles);
+        let gate = recorder.restrict(proj, S, 0);
+        let up = recorder.restrict(proj, S, 1);
+        let silu_gate = recorder.map(MapOp::Silu, &[gate]);
+        let gated = recorder.map(MapOp::Mul, &[silu_gate, up]);
 
         let primary_out = match self.epilogue.output {
             GatedOutputFormat::Float { .. } => gated,
-            GatedOutputFormat::Quantized { scheme, .. } => pc.map(
+            GatedOutputFormat::Quantized { scheme, .. } => recorder.map(
                 MapOp::QuantizeTo {
                     target_scheme: scheme,
                 },
                 &[gated],
             ),
         };
-        pc.output(primary_out);
+        recorder.output(primary_out);
         if self.epilogue.amax {
-            append_amax_output(&mut pc, gated);
+            append_amax_output(recorder, gated);
         }
-        pc.dynamic(&[M]);
-        pc
-    }
-
-    fn to_bindings(
-        &self,
-        composition: &ProblemComposition,
-    ) -> Result<Vec<OperandBindingSpec>, Decline> {
-        let [_, _] = *composition.inputs() else {
-            return Err(Decline::Broken {
-                condition: UNEXPECTED_COMPOSITION_SHAPE,
-                cause: None,
-            });
-        };
-        let expected_outputs = 1 + usize::from(self.epilogue.amax);
-        if composition.outputs().len() != expected_outputs {
-            return Err(Decline::Broken {
-                condition: UNEXPECTED_COMPOSITION_SHAPE,
-                cause: None,
-            });
-        }
-        Ok(Vec::new())
+        recorder.dynamic(&[M]);
     }
 }
 
@@ -151,9 +126,9 @@ impl GatedProductProblem {
 }
 
 /// Appends the full-tensor absolute-maximum reduction of `gated` as a composition output.
-fn append_amax_output(pc: &mut ProblemComposition, gated: TensorId) {
-    let amax = pc.reduce(gated, Algebra::MaxAbs, &[M, N]);
-    pc.output(amax);
+fn append_amax_output(recorder: &mut CompositionRecorder, gated: TensorId) {
+    let amax = recorder.reduce(gated, Algebra::MaxAbs, &[M, N]);
+    recorder.output(amax);
 }
 
 impl EstimatedProblem for GatedProductProblem {

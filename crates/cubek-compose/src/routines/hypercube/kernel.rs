@@ -11,21 +11,22 @@ use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
     TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
 };
+use cubek_microkernel::row_reduce::window_optional;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::boxed_tile::BoxedTileTensor;
-use crate::launch::kernels::attention::{
-    run_hypercube_fragment_partial_attention, run_hypercube_last_arrival_shuffle_attention,
-    run_hypercube_shuffle_partial_attention, run_hypercube_stream_fragment_attention,
-};
-use crate::launch::kernels::attention_backward::run_hypercube_attention_backward;
-use crate::launch::kernels::reduce_input::{serve_reduce_input, split_place};
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
     AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MicrokernelNode,
     ReduceMicrokernel,
 };
+use crate::routines::attention::{
+    run_hypercube_fragment_partial_attention, run_hypercube_last_arrival_shuffle_attention,
+    run_hypercube_shuffle_partial_attention, run_hypercube_stream_fragment_attention,
+};
+use crate::routines::attention_backward::run_hypercube_attention_backward;
+use crate::routines::reduce_input::{serve_reduce_input, split_place};
 
 /// Runs a hypercube-scope [`CompositionBlueprint`] over `operands`, coordinating split reduction
 /// partials through optional `slots` and `arrivals` and delivering each completed output tile
@@ -37,18 +38,20 @@ use crate::planning::{
 ///
 /// # Operand Leaves
 ///
-/// - `operands.in0`: left-hand input tile tensor (buffer or TMA descriptor) bound through
-///   `partitioning`.
-/// - `operands.in1`: right-hand input tile tensor (buffer or TMA descriptor) bound through
-///   `partitioning`.
-/// - `operands.f32_scalar`, `operands.extra`: optional runtime `f32` scalar leaf and boxed
-///   extended operand bundle (`in2`..`in5`, `raw_in0`..`raw_in1`, `u32_scalars`).
+/// - `operands.in0`: left-hand or primary input tile tensor (buffer or TMA descriptor) bound
+///   through `partitioning`.
+/// - `operands.in1`: right-hand or auxiliary input tile tensor (buffer or TMA descriptor) bound
+///   through `partitioning`.
+/// - `operands.f32_scalar`, `operands.u32_scalar0`, `operands.u32_scalar1`, `operands.extra`:
+///   optional runtime scalar leaves and boxed extended operand bundle (`in2..in5`,
+///   `raw_in0..raw_in1`, `u32_scalars`).
 /// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, `slots`, or `arrivals`.
 /// - `aux_out0`: optional auxiliary writable output tensor (such as reduction indices).
 /// - `aux_out1`: optional second auxiliary writable output tensor (such as partial reduction
 ///   indices).
+/// - `raw_outputs`: optional writable raw tensor and atomic output bundle.
 /// - `slots`: optional caller-owned scratch partial tile tensor sized to at least the
 ///   partitioning's arrival slots in `EA`.
 /// - `arrivals`: optional caller-owned zero-initialized `Atomic<u32>` slice sized to at least the
@@ -290,64 +293,74 @@ fn run_hypercube_last_arrival_reduce<
     let x = serve_reduce_input::<In, I>(operands, unbound_in, partitioning);
     let o = served.tile();
     let p = partials.tile_mut(partitioning);
-    let part_count = operands.u32_scalar(0usize);
-    let value_count = operands.u32_scalar(1usize);
+    let part_count = operands.u32_scalar0();
+    let value_count = operands.u32_scalar1();
 
-    if comptime!(matches!(carrier, ReduceCarrier::Values)) {
-        run_hypercube_last_arrival_carrier::<In, Acc, Out, Idx, N, K, ValuesReduceCarrierFamily>(
-            microkernel,
-            &x,
-            &o,
-            indices,
-            &p,
-            partial_indices,
-            arrivals,
-            part_count,
-            value_count,
-            partitioning,
-        );
-    }
-    if comptime!(matches!(carrier, ReduceCarrier::Indexed)) {
-        run_hypercube_last_arrival_carrier::<In, Acc, Out, Idx, N, K, IndexedReduceCarrierFamily>(
-            microkernel,
-            &x,
-            &o,
-            indices,
-            &p,
-            partial_indices,
-            arrivals,
-            part_count,
-            value_count,
-            partitioning,
-        );
-    }
-    if comptime!(matches!(carrier, ReduceCarrier::TopK { .. })) {
-        run_hypercube_last_arrival_carrier::<In, Acc, Out, Idx, N, K, TopKReduceCarrierFamily>(
-            microkernel,
-            &x,
-            &o,
-            indices,
-            &p,
-            partial_indices,
-            arrivals,
-            part_count,
-            value_count,
-            partitioning,
-        );
-    }
-    if comptime!(matches!(carrier, ReduceCarrier::TopValues { .. })) {
-        run_hypercube_last_arrival_carrier::<In, Acc, Out, Idx, N, K, TopValuesReduceCarrierFamily>(
-            microkernel,
-            &x,
-            &o,
-            indices,
-            &p,
-            partial_indices,
-            arrivals,
-            part_count,
-            value_count,
-            partitioning,
-        );
+    match carrier {
+        ReduceCarrier::Values => {
+            run_hypercube_last_arrival_carrier::<In, Acc, Out, Idx, N, K, ValuesReduceCarrierFamily>(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                &p,
+                partial_indices,
+                arrivals,
+                part_count,
+                value_count,
+                partitioning,
+            );
+        }
+        ReduceCarrier::Indexed => {
+            run_hypercube_last_arrival_carrier::<In, Acc, Out, Idx, N, K, IndexedReduceCarrierFamily>(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                &p,
+                partial_indices,
+                arrivals,
+                part_count,
+                value_count,
+                partitioning,
+            );
+        }
+        ReduceCarrier::TopK { .. } => {
+            run_hypercube_last_arrival_carrier::<In, Acc, Out, Idx, N, K, TopKReduceCarrierFamily>(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                &p,
+                partial_indices,
+                arrivals,
+                part_count,
+                value_count,
+                partitioning,
+            );
+        }
+        ReduceCarrier::TopValues { .. } => {
+            run_hypercube_last_arrival_carrier::<
+                In,
+                Acc,
+                Out,
+                Idx,
+                N,
+                K,
+                TopValuesReduceCarrierFamily,
+            >(
+                microkernel,
+                &x,
+                &o,
+                indices,
+                &p,
+                partial_indices,
+                arrivals,
+                part_count,
+                value_count,
+                partitioning,
+            );
+        }
     }
 }
 
@@ -380,9 +393,9 @@ fn run_hypercube_last_arrival_carrier<
             .reduce::<In, Acc, Out, Idx, N, F::Carrier<Acc, N, K>>(
                 &x.at(&cube),
                 &mut o.at(&cube),
-                &indices.clone().map(|idx| idx.at(&cube)),
+                &window_optional(indices, &cube),
                 &mut partials.at(&cube),
-                &partial_indices.clone().map(|pi| pi.at(&cube)),
+                &window_optional(partial_indices, &cube),
                 arrivals,
                 place.counter,
                 place.part,

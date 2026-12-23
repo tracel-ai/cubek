@@ -1,0 +1,522 @@
+//! Pure launch preparation output ([`PreparedStage`]) and unified stage classification/dispatch.
+
+use cubecl::ir::{Type, features::AtomicUsage};
+use cubecl::tile::Space;
+use cubecl::tile::launch::Decline;
+use cubek_microkernel::arrival::HypercubeArrivalGate;
+use cubek_microkernel::reduce::{ReduceOperation, ReduceWrites};
+use cubek_microkernel::row_store::RowStore;
+use cubek_std::Hardware;
+use cubek_std::microkernel::KernelEstimate;
+use cubek_std::routine::Grid;
+use cubek_std::sink::{SinkContract, SinkOutputShape};
+
+use crate::blueprint::CompositionBlueprint;
+use crate::planning::StagePlan;
+use crate::prepare::map::{MapPreparer, MapSpecs};
+use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
+use crate::prepare::row_reduce::{RowReducePreparer, RowReduceSpecs};
+use crate::prepare::window_reduce::{WindowReducePreparer, WindowReduceSpecs};
+use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
+use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
+use crate::settings::{
+    CubeCompositionSettings, HypercubeCompositionSettings, PlaneCompositionSettings, ScopeSettings,
+    UnitCompositionSettings,
+};
+
+const DEFAULT_UNIT_COUNTS: [u32; 3] = [128, 64, 256];
+const DEFAULT_PLANE_COUNTS: [u32; 4] = [4, 1, 2, 8];
+const ZERO_UNITS: &str = "unit composition requires at least one unit per cube";
+const ZERO_PLANES: &str = "composition requires at least one plane per cube";
+const ZERO_CUBE_PLANES: &str = "cube composition requires at least one compute plane";
+const UNSUPPORTED_STAGE: &str = "stage is not served by this composition scope routine";
+
+enum StageKind {
+    WindowReduce(WindowReduceSpecs),
+    Reduce,
+    RowReduce,
+    ZeroFill,
+    PointwiseMap,
+    Unsupported,
+}
+
+impl StageKind {
+    fn classify(stage: &StagePlan) -> Self {
+        let problem = &stage.problem;
+        if problem.has_contraction() {
+            return Self::Unsupported;
+        }
+        if problem.has_selection() {
+            return Self::Reduce;
+        }
+        if problem.has_reduction() {
+            if let Ok(specs) = WindowReduceSpecs::extract(stage) {
+                return Self::WindowReduce(specs);
+            }
+            return match ReduceSpecs::is_standalone(stage) {
+                true => Self::Reduce,
+                false => Self::RowReduce,
+            };
+        }
+        if problem.is_pointwise() {
+            return match ReduceSpecs::is_zero(stage) {
+                true => Self::ZeroFill,
+                false => Self::PointwiseMap,
+            };
+        }
+        Self::Unsupported
+    }
+}
+
+/// Result of purely preparing one [`StagePlan`](crate::planning::StagePlan) at a chosen
+/// [`ScopeSettings`](crate::settings::ScopeSettings).
+#[derive(Debug, Clone)]
+pub struct PreparedStage {
+    /// Compile-time blueprint crossed into the scope's launch function.
+    pub blueprint: CompositionBlueprint,
+    /// Concrete coordinate space extents used to settle the tile launcher alongside `blueprint`.
+    pub concrete_space: Space,
+    /// Validated launch grid and cube resource footprint.
+    pub grid: Grid,
+    /// Output shape and dispatch metadata exposed to sink callers.
+    pub output_shape: SinkOutputShape,
+    /// Total non-retained scratch workspace required by the stage, in bytes.
+    pub workspace_bytes: usize,
+    /// Structured scratch buffer layout for multi-cube split stages, when required.
+    pub workspace_layout: Option<WorkspaceLayout>,
+    /// Analytical cost estimate for the prepared launch, when computable.
+    pub estimate: Option<KernelEstimate>,
+}
+
+impl PreparedStage {
+    /// Purely prepares `stage` on `hw` under `settings`, `workspace`, and optional `contract`,
+    /// routing through the owning canonical scope routine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when `stage` is unsupported for `settings`, `hw` declines the
+    /// microkernel or grid, `workspace` is insufficient, or `contract` is violated.
+    pub fn prepare(
+        hw: &Hardware,
+        stage: &StagePlan,
+        settings: &ScopeSettings,
+        workspace: WorkspacePolicy,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<Self, Decline> {
+        match settings {
+            ScopeSettings::Unit(unit) => {
+                UnitRoutine::prepare(hw, stage, unit, contract, include_estimate)
+            }
+            ScopeSettings::Plane(plane) => {
+                PlaneRoutine::prepare(hw, stage, plane, contract, include_estimate)
+            }
+            ScopeSettings::Cube(cube) => {
+                CubeRoutine::prepare(hw, stage, cube, contract, include_estimate)
+            }
+            ScopeSettings::Hypercube(hc) => {
+                HypercubeRoutine::prepare(hw, stage, hc, workspace, contract, include_estimate)
+            }
+        }
+    }
+
+    /// Prepares `stage` on `hw` by classifying its graph and dispatching directly to the
+    /// scope-specific preparer for `settings`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when `settings` are degenerate, `stage` is unsupported for `settings`,
+    /// `hw` declines the microkernel or grid, `workspace` is insufficient, or `contract` is
+    /// violated.
+    pub fn prepare_classified(
+        hw: &Hardware,
+        stage: &StagePlan,
+        settings: &ScopeSettings,
+        workspace: WorkspacePolicy,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<Self, Decline> {
+        match settings {
+            ScopeSettings::Unit(unit) if unit.units_per_cube_count == 0 => {
+                return Err(Decline::Unserved { why: ZERO_UNITS });
+            }
+            ScopeSettings::Plane(plane) if plane.planes_per_cube_count == 0 => {
+                return Err(Decline::Unserved { why: ZERO_PLANES });
+            }
+            ScopeSettings::Cube(cube) if cube.planes_per_cube_count == 0 => {
+                return Err(Decline::Unserved {
+                    why: ZERO_CUBE_PLANES,
+                });
+            }
+            ScopeSettings::Hypercube(hc) if hc.planes_per_cube_count == 0 => {
+                return Err(Decline::Unserved { why: ZERO_PLANES });
+            }
+            _ => {}
+        }
+        let effective_contract = contract.or(stage.sink_contract.as_ref());
+        match (StageKind::classify(stage), settings) {
+            (StageKind::Reduce, ScopeSettings::Unit(unit)) => {
+                ReducePreparer::prepare_unit(hw, stage, unit, effective_contract, include_estimate)
+            }
+            (StageKind::ZeroFill, ScopeSettings::Unit(unit)) => ReducePreparer::prepare_unit_zero(
+                hw,
+                stage,
+                unit,
+                effective_contract,
+                include_estimate,
+            ),
+            (StageKind::Reduce, ScopeSettings::Plane(plane)) => ReducePreparer::prepare_plane(
+                hw,
+                stage,
+                plane,
+                effective_contract,
+                include_estimate,
+            ),
+            (StageKind::RowReduce, ScopeSettings::Plane(plane)) => {
+                RowReducePreparer::prepare_plane(
+                    hw,
+                    stage,
+                    plane,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::WindowReduce(specs), ScopeSettings::Cube(cube)) => {
+                WindowReducePreparer::prepare_cube(
+                    hw,
+                    stage,
+                    &specs,
+                    cube,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::Reduce, ScopeSettings::Cube(cube)) => {
+                ReducePreparer::prepare_cube(hw, stage, cube, effective_contract, include_estimate)
+            }
+            (StageKind::RowReduce, ScopeSettings::Cube(cube)) => RowReducePreparer::prepare_cube(
+                hw,
+                stage,
+                cube,
+                effective_contract,
+                include_estimate,
+            ),
+            (StageKind::PointwiseMap | StageKind::ZeroFill, ScopeSettings::Cube(cube)) => {
+                MapPreparer::prepare_cube(hw, stage, cube, effective_contract, include_estimate)
+            }
+            (StageKind::Reduce, ScopeSettings::Hypercube(hc)) => ReducePreparer::prepare_hypercube(
+                hw,
+                stage,
+                hc,
+                workspace,
+                effective_contract,
+                include_estimate,
+            ),
+            _ => Err(Decline::Unserved {
+                why: UNSUPPORTED_STAGE,
+            }),
+        }
+    }
+
+    /// Lists hardware-admitted unit-scope settings for `stage`.
+    pub fn unit_settings(hw: &Hardware, stage: &StagePlan) -> Vec<UnitCompositionSettings> {
+        let supported = match StageKind::classify(stage) {
+            StageKind::ZeroFill => true,
+            StageKind::Reduce => ReduceSpecs::extract(stage).is_ok(),
+            _ => false,
+        };
+        if !supported {
+            return Vec::new();
+        }
+        let max_units = hw.properties.hardware.max_units_per_cube.max(1);
+        let mut listed: Vec<UnitCompositionSettings> = DEFAULT_UNIT_COUNTS
+            .into_iter()
+            .filter(|&count| count <= max_units)
+            .map(|units_per_cube_count| UnitCompositionSettings {
+                units_per_cube_count,
+            })
+            .collect();
+        if listed.is_empty() {
+            listed.push(UnitCompositionSettings {
+                units_per_cube_count: max_units,
+            });
+        }
+        listed
+    }
+
+    /// Lists hardware-admitted plane-scope settings for `stage`.
+    pub fn plane_settings(hw: &Hardware, stage: &StagePlan) -> Vec<PlaneCompositionSettings> {
+        let supported = match StageKind::classify(stage) {
+            StageKind::Reduce => supports_plane_reduce(hw, stage),
+            StageKind::RowReduce => {
+                hw.plane_dim().is_ok()
+                    && RowReduceSpecs::extract(stage).is_ok_and(|s| s.store == RowStore::Plain)
+            }
+            _ => false,
+        };
+        if !supported {
+            return Vec::new();
+        }
+        DEFAULT_PLANE_COUNTS
+            .into_iter()
+            .map(|planes_per_cube_count| PlaneCompositionSettings {
+                planes_per_cube_count,
+            })
+            .collect()
+    }
+
+    /// Lists hardware-admitted cube-scope settings for `stage`.
+    pub fn cube_settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
+        match StageKind::classify(stage) {
+            StageKind::WindowReduce(_) => WindowReduceSpecs::default_settings(),
+            StageKind::Reduce if supports_plane_reduce(hw, stage) => {
+                cube_settings_for(&DEFAULT_PLANE_COUNTS)
+            }
+            StageKind::RowReduce if RowReduceSpecs::extract(stage).is_ok() => {
+                cube_settings_for(&DEFAULT_PLANE_COUNTS)
+            }
+            StageKind::PointwiseMap | StageKind::ZeroFill if MapSpecs::extract(stage).is_ok() => {
+                cube_settings_for(&[1, 4])
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Lists hardware-admitted hypercube-scope settings for `stage`.
+    pub fn hypercube_settings(
+        hw: &Hardware,
+        stage: &StagePlan,
+    ) -> Vec<HypercubeCompositionSettings> {
+        match supports_hypercube_reduce(hw, stage) {
+            true => vec![HypercubeCompositionSettings::DEFAULT],
+            false => Vec::new(),
+        }
+    }
+}
+
+fn supports_plane_reduce(hw: &Hardware, stage: &StagePlan) -> bool {
+    hw.plane_size().is_ok() && ReduceSpecs::extract(stage).is_ok()
+}
+
+fn supports_hypercube_reduce(hw: &Hardware, stage: &StagePlan) -> bool {
+    if !matches!(StageKind::classify(stage), StageKind::Reduce) || hw.plane_size().is_err() {
+        return false;
+    }
+    let Ok(specs) = ReduceSpecs::extract(stage) else {
+        return false;
+    };
+    let can_atomic = specs.operation == ReduceOperation::Sum
+        && specs.writes == ReduceWrites::Values
+        && hw
+            .properties
+            .atomic_type_usage(Type::atomic(specs.out_elem))
+            .contains(AtomicUsage::Add);
+    HypercubeArrivalGate::runs_on(hw).is_ok() || can_atomic
+}
+
+fn cube_settings_for(plane_counts: &[u32]) -> Vec<CubeCompositionSettings> {
+    plane_counts
+        .iter()
+        .map(|&planes_per_cube_count| CubeCompositionSettings {
+            planes_per_cube_count,
+            ..CubeCompositionSettings::DEFAULT
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::{Dimension, Monoid, Space};
+    use cubek_std::devices;
+    use cubek_std::operand::OperandBindingSpec;
+
+    use crate::launch::prepared::PreparedLaunch;
+    use crate::plan::ExecutionPlan;
+    use crate::problem::{Composable, CompositionRecorder, MapOp, ProblemComposition};
+    use crate::routines::HypercubeRoutine;
+    use crate::settings::{CubeCompositionSettings, ScopeSettings, UnitCompositionSettings};
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    struct RmsNormFixture {
+        rows: usize,
+        dim: usize,
+    }
+    impl Composable for RmsNormFixture {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            const R: Dimension = Dimension(0);
+            const D: Dimension = Dimension(1);
+            recorder.dims(&[(R, self.rows), (D, self.dim)]);
+            let x = recorder.input(&[R, D]);
+            let w = recorder.input(&[D]);
+            let eps = recorder.scalar();
+            let sq = recorder.map(MapOp::Mul, &[x, x]);
+            let sum = recorder.reduce(sq, Monoid::Sum, &[D]);
+            let mean = recorder.map(MapOp::DivExtent { dim: D }, &[sum]);
+            let rsqrt = recorder.map(MapOp::RsqrtEps, &[mean, eps]);
+            let norm = recorder.map(MapOp::Mul, &[x, rsqrt]);
+            let out = recorder.map(MapOp::Mul, &[norm, w]);
+            recorder.output(out).dynamic(&[R]);
+            recorder.bind(OperandBindingSpec::plain(x, F16));
+            recorder.bind(OperandBindingSpec::plain(w, F16));
+            recorder.bind(OperandBindingSpec::plain(out, F16));
+        }
+    }
+
+    struct SwigluFixture {
+        rows: usize,
+        dim: usize,
+    }
+    impl Composable for SwigluFixture {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            const R: Dimension = Dimension(0);
+            const H: Dimension = Dimension(1);
+            const D: Dimension = Dimension(2);
+            recorder.dims(&[(R, self.rows), (H, 2), (D, self.dim)]);
+            let input = recorder.input(&[R, H, D]);
+            let gate = recorder.restrict(input, H, 0);
+            let up = recorder.restrict(input, H, 1);
+            let silu = recorder.map(MapOp::Silu, &[gate]);
+            let out = recorder.map(MapOp::Mul, &[silu, up]);
+            recorder.output(out).dynamic(&[R]);
+            recorder.bind(OperandBindingSpec::plain(input, F16));
+            recorder.bind(OperandBindingSpec::plain(out, F16));
+        }
+    }
+
+    struct PoolFixture {
+        batch: usize,
+        oh: usize,
+        ow: usize,
+        channels: usize,
+    }
+    impl Composable for PoolFixture {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            const BATCH: Dimension = Dimension(0);
+            const OH: Dimension = Dimension(1);
+            const OW: Dimension = Dimension(2);
+            const KH: Dimension = Dimension(3);
+            const KW: Dimension = Dimension(4);
+            const CH: Dimension = Dimension(5);
+            recorder.dims(&[
+                (BATCH, self.batch),
+                (OH, self.oh),
+                (OW, self.ow),
+                (KH, 3),
+                (KW, 3),
+                (CH, self.channels),
+            ]);
+            let input = recorder.input(&[BATCH, OH, OW, KH, KW, CH]);
+            recorder.set_windowed_projection(input, &[2, 2], &[1, 1], &[1, 1]);
+            let out = recorder.reduce(input, Monoid::Max, &[KH, KW]);
+            recorder.output(out);
+            recorder.bind(OperandBindingSpec::plain(input, F32));
+            recorder.bind(OperandBindingSpec::plain(out, F32));
+        }
+    }
+
+    struct ReduceFixture {
+        rows: usize,
+        reduced: usize,
+    }
+    impl Composable for ReduceFixture {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            const R: Dimension = Dimension(0);
+            const K: Dimension = Dimension(1);
+            recorder.dims(&[(R, self.rows), (K, self.reduced)]);
+            let input = recorder.input(&[R, K]);
+            let out = recorder.reduce(input, Monoid::Sum, &[K]);
+            recorder.output(out).dynamic(&[R, K]);
+            recorder.bind(OperandBindingSpec::plain(input, F32));
+            recorder.bind(OperandBindingSpec::plain(out, F32));
+        }
+    }
+
+    #[test]
+    fn all_seven_synthetic_hardware_profiles_prepare_supported_scopes() {
+        let profiles = [
+            ("h100", devices::h100()),
+            ("strix_halo", devices::strix_halo()),
+            ("cdna_wave64", devices::cdna_wave64()),
+            ("m2_pro", devices::m2_pro()),
+            ("rdna_range", devices::rdna_range()),
+            ("wgpu_no_subgroups", devices::wgpu_no_subgroups()),
+            ("cpu_12", devices::cpu_12()),
+        ];
+        let rms = RmsNormFixture { rows: 8, dim: 256 };
+        let swiglu = SwigluFixture { rows: 8, dim: 256 };
+        let pool = PoolFixture {
+            batch: 1,
+            oh: 8,
+            ow: 8,
+            channels: 16,
+        };
+        let reduce = ReduceFixture {
+            rows: 8,
+            reduced: 256,
+        };
+
+        for (name, hw) in profiles {
+            let rms_cube = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &rms, &rms_cube).is_ok(),
+                "{name}: cube rms-norm should prepare"
+            );
+            let swiglu_cube = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &swiglu, &swiglu_cube).is_ok(),
+                "{name}: cube swiglu should prepare"
+            );
+            let pool_planes = (hw.properties.hardware.max_units_per_cube
+                / hw.dispatch_plane_size().max(1))
+            .min(4)
+            .max(1);
+            let pool_cube = ScopeSettings::Cube(CubeCompositionSettings {
+                planes_per_cube_count: pool_planes,
+                ..CubeCompositionSettings::DEFAULT
+            });
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &pool, &pool_cube).is_ok(),
+                "{name}: cube window reduce should prepare"
+            );
+            let unit_count = UnitCompositionSettings::DEFAULT
+                .units_per_cube_count
+                .min(hw.properties.hardware.max_units_per_cube.max(1));
+            let reduce_unit = ScopeSettings::Unit(UnitCompositionSettings {
+                units_per_cube_count: unit_count,
+            });
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &reduce, &reduce_unit).is_ok(),
+                "{name}: unit reduce should prepare"
+            );
+        }
+    }
+
+    #[test]
+    fn hypercube_settings_admits_atomic_sum_without_arrival_gate() {
+        const R: Dimension = Dimension(0);
+        const K: Dimension = Dimension(1);
+        let mut hw = devices::h100();
+        devices::features(&mut hw).device_memory_scope = false;
+
+        let mut pc = ProblemComposition::new(Space::new(&[(R, 4), (K, 1024)]));
+        let x = pc.input(&[R, K]);
+        let out = pc.reduce(x, Monoid::Sum, &[K]);
+        pc.output(out).dynamic(&[R, K]);
+        let stage = ExecutionPlan::plan(
+            &hw,
+            pc,
+            &[
+                OperandBindingSpec::plain(x, F32),
+                OperandBindingSpec::plain(out, F32),
+            ],
+        )
+        .expect("sum plans")
+        .stages()[0]
+            .clone();
+
+        assert!(!HypercubeRoutine::settings(&hw, &stage).is_empty());
+    }
+}

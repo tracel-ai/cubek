@@ -15,10 +15,10 @@ use cubek_microkernel::attention_backward::query_gradient::cube::CubeQueryGradie
 use cubek_microkernel::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
 use cubek_microkernel::attention_backward::query_gradient::unit::UnitQueryGradientMicrokernel;
 
-use crate::launch::kernels::attention::elem_of;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::AttentionBackwardMicrokernel;
+use crate::routines::attention::elem_of;
 
 /// Runs a unit-scope attention backward node.
 #[cube]
