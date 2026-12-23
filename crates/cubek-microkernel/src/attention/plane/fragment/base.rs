@@ -520,8 +520,8 @@ impl PlaneFragmentAttentionReading {
     ) -> Option<Self> {
         // A stage of the cache decodes a side that lies packed, or that it reads at another
         // element, as an `f32` read at tf32 or `e4m3` values read at `f16` are: its fragments load
-        // the values it decodes, and the kernel opens its sums on them as decoded. Both sides
-        // decoded are decoded to one element alike.
+        // the values it decodes, and the kernel opens its sums on the element they decode to. Both
+        // sides decoded are decoded to one element alike.
         let holds = Self::holds_query(settings.query, item, read)
             && Self::lays_values(settings.value_lines, item, read)
             && Self::decodes_within_vector_limit(hw, item, read);
