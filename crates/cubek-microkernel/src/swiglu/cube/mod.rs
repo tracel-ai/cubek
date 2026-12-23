@@ -1,4 +1,5 @@
-//! The cube scope: a Region of a product its planes drained into memory, gated by the whole cube.
+//! Cube-scope region SwiGLU microkernels gating a product region drained into shared memory or
+//! packing directly to NVFP4.
 
 mod region;
 mod region_nvfp4;

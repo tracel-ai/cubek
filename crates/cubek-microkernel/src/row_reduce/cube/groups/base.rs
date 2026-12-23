@@ -18,8 +18,8 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 ///
 /// # Assumptions
 ///
-/// - The launch cube arranges groups of [`units`](Self::units) units along `x` (one group per row)
-///   and groups along `y`.
+/// - The launch cube arranges groups of [`unit_count`](Self::unit_count) units along `x` (one
+///   group per row) and groups along `y`.
 ///
 /// # Guarantees
 ///
@@ -28,9 +28,9 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeGroupsRowReduceMicrokernel {
     #[cube(comptime)]
-    units: usize,
+    unit_count: usize,
     #[cube(comptime)]
-    dim: usize,
+    dim_count: usize,
     #[cube(comptime)]
     reduce: GroupReduce,
     #[cube(comptime)]
@@ -44,33 +44,33 @@ pub enum GroupReduce {
     Alone,
     /// A group within one plane reduces via plane shuffles with zero shared memory.
     Shuffles,
-    /// A group of whole planes of `lanes` units reduces each plane via plane instructions, then
-    /// combines plane slots in shared memory.
+    /// A group of whole planes of `lane_count` units reduces each plane via plane instructions,
+    /// then combines plane slots in shared memory.
     Planes {
         /// Committed plane width in units.
-        lanes: usize,
+        lane_count: usize,
     },
     /// Fallback reduction halving through shared memory with one `f32` slot per unit.
     Halving,
 }
 
 impl GroupReduce {
-    /// Selects the reduction strategy for a group of `units` units on `hw`.
+    /// Selects the reduction strategy for a group of `unit_count` units on `hw`.
     ///
     /// # Assumptions
     ///
-    /// - `units` is a power of two.
+    /// - `unit_count` is a power of two.
     ///
     /// # Guarantees
     ///
     /// - Selects a plane-based strategy only when `hw` commits to a plane width; [`Halving`](Self::Halving)
     ///   asks nothing of the hardware.
-    pub fn of(hw: &Hardware, units: usize) -> Self {
-        match (units, hw.plane_dim()) {
+    pub fn of(hw: &Hardware, unit_count: usize) -> Self {
+        match (unit_count, hw.plane_dim()) {
             (1, _) => Self::Alone,
             (units, Ok(lanes)) if units <= lanes as usize => Self::Shuffles,
             (units, Ok(lanes)) if units.is_multiple_of(lanes as usize) => Self::Planes {
-                lanes: lanes as usize,
+                lane_count: lanes as usize,
             },
             _ => Self::Halving,
         }
@@ -81,15 +81,15 @@ impl GroupReduce {
     ///
     /// # Assumptions
     ///
-    /// - For [`Self::Planes`], `lanes` is at least one.
+    /// - For [`Self::Planes`], `lane_count` is at least one.
     ///
     /// # Panics
     ///
-    /// Panics for [`Self::Planes`] if `lanes == 0`, violating its Assumption.
+    /// Panics for [`Self::Planes`] if `lane_count == 0`, violating its Assumption.
     pub fn bytes_for_unit_count(&self, unit_count: usize) -> usize {
         let slots = match self {
             Self::Alone | Self::Shuffles => 0,
-            Self::Planes { lanes } => unit_count / lanes,
+            Self::Planes { lane_count } => unit_count / lane_count,
             Self::Halving => unit_count,
         };
         slots * size_of::<f32>()
@@ -103,13 +103,13 @@ impl CubeGroupsRowReduceMicrokernel {
     ///
     /// - A power of two at most the cube's unit limit and the row's lines at its work item's
     ///   width.
-    pub fn units(&self) -> usize {
-        self.units
+    pub fn unit_count(&self) -> usize {
+        self.unit_count
     }
 
     /// Elements along the reduced row dimension.
-    pub fn dim(&self) -> usize {
-        self.dim
+    pub fn dim_count(&self) -> usize {
+        self.dim_count
     }
 
     /// Compile-time `Map -> Reduce -> Map` program executed over each row.
@@ -119,32 +119,36 @@ impl CubeGroupsRowReduceMicrokernel {
 
     /// Bytes of shared memory required per group for reduction slots, excluding any encoded-output
     /// stage.
-    pub fn shared_memory(&self) -> usize {
-        self.reduce.bytes_for_unit_count(self.units)
+    pub fn shared_memory_bytes(&self) -> usize {
+        self.reduce.bytes_for_unit_count(self.unit_count)
     }
 }
 
 #[cube]
 impl CubeGroupsRowReduceMicrokernel {
-    /// Evaluates `self.program` over `cube`'s `groups` rows of `input` (and optional `aux`),
-    /// writing `out` through [`CubeStore`](crate::row_store::CubeStore) configured by `stage`.
+    /// Evaluates [`program`](Self::program) over `cube`'s `group_count` rows of `input` (and
+    /// optional `aux`), writing `out` through [`CubeStore`](crate::row_store::CubeStore)
+    /// configured by `stage`.
     ///
     /// # Assumptions
     ///
     /// - Active operands (`aux` when `Some`, and `out` under [`CubeStage::Direct`]) bind at
-    ///   `input`'s vector width, which divides [`dim`](Self::dim).
-    /// - `aux` is `ComptimeOption::Some` if and only if `self.program.has_aux_input`.
+    ///   `input`'s vector width, which divides [`dim_count`](Self::dim_count).
+    /// - `aux` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
+    ///   `has_aux_input` is true.
+    /// - `scalar0` is `ComptimeOption::Some` if and only if [`program`](Self::program)'s
+    ///   `has_scalar_input` is true.
     /// - `cube` yields at most one group per unit per call, and every unit of the cube calls this
     ///   in uniform control flow.
     #[allow(clippy::too_many_arguments)]
-    pub fn run<E: Float>(
+    pub fn row_reduce<E: Float>(
         &self,
         cube: &Region,
         input: &Tile,
         aux: &ComptimeOption<Tile>,
         out: &Tile,
-        scalar0: f32,
-        #[comptime] groups: usize,
+        scalar0: ComptimeOption<f32>,
+        #[comptime] group_count: usize,
         #[comptime] stage: CubeStage,
     ) {
         let size!(N) = input.vector_size();
@@ -155,11 +159,11 @@ impl CubeGroupsRowReduceMicrokernel {
             out,
             scalar0,
             comptime!(RunShare {
-                elements: self.dim,
-                units: self.units,
+                elements: self.dim_count,
+                units: self.unit_count,
             }),
             self.reduce,
-            groups,
+            group_count,
             self.program,
             stage,
         );
@@ -169,15 +173,15 @@ impl CubeGroupsRowReduceMicrokernel {
 impl CubeGroupsRowReduceMicrokernel {
     fn share(&self) -> RunShare {
         RunShare {
-            elements: self.dim,
-            units: self.units,
+            elements: self.dim_count,
+            units: self.unit_count,
         }
     }
 }
 
 impl core::fmt::Display for CubeGroupsRowReduceMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "units={}", self.units)
+        write!(f, "units={}", self.unit_count)
     }
 }
 
@@ -203,7 +207,7 @@ impl Microkernel for CubeGroupsRowReduceMicrokernel {
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<RowReduceOperand>) {
-        for requirement in RowReduceOperand::along_run(self.dim, self.program.has_aux_input) {
+        for requirement in RowReduceOperand::along_run(self.dim_count, self.program.has_aux_input) {
             vectorization.require(requirement);
         }
     }
@@ -230,13 +234,13 @@ fn pick_candidate(
         .div_ceil(RunShare::MAX_UNROLLED_LINES)
         .next_power_of_two();
     let ceiling = RunShare::units_within(lines.min(max_units));
-    let units = RunShare::units_within(settings.units.get())
+    let unit_count = RunShare::units_within(settings.unit_count.get())
         .max(needed)
         .min(ceiling);
     CubeGroupsRowReduceMicrokernel {
-        units,
-        dim: item.dim_count,
-        reduce: GroupReduce::of(hw, units),
+        unit_count,
+        dim_count: item.dim_count,
+        reduce: GroupReduce::of(hw, unit_count),
         program: item.program,
     }
 }
@@ -244,68 +248,24 @@ fn pick_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::{
-        MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
-        MapStepOp,
-    };
     use crate::row_store::RowStore;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::tile::Monoid;
     use cubek_std::devices;
-
-    fn max_center_program() -> RowReduceProgram {
-        let mut id_steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
-        id_steps[0] = MapStep {
-            op: MapStepOp::Identity,
-            lhs: MapOperand::Input(0),
-            rhs: MapOperand::Unused,
-        };
-        let identity = MapProgram {
-            input_count: 1,
-            inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
-            step_count: 1,
-            steps: id_steps,
-            output_step: 0,
-        };
-        let mut epi_steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
-        epi_steps[0] = MapStep {
-            op: MapStepOp::Sub,
-            lhs: MapOperand::Input(0),
-            rhs: MapOperand::Input(1),
-        };
-        RowReduceProgram {
-            monoid: Monoid::Max,
-            prologue: identity,
-            scalar_post: MapProgram {
-                input_count: 3,
-                ..identity
-            },
-            epilogue: MapProgram {
-                input_count: 2,
-                inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
-                step_count: 1,
-                steps: epi_steps,
-                output_step: 0,
-            },
-            has_aux_input: false,
-            has_scalar_input: false,
-        }
-    }
 
     #[test]
     fn group_reduce_selects_alone_shuffles_planes_and_halving() {
         let m2 = devices::m2_pro();
-        let lanes = m2.plane_dim().unwrap() as usize;
+        let lane_count = m2.plane_dim().unwrap() as usize;
         assert_eq!(GroupReduce::of(&m2, 1), GroupReduce::Alone);
-        assert_eq!(GroupReduce::of(&m2, lanes / 2), GroupReduce::Shuffles);
-        assert_eq!(GroupReduce::of(&m2, lanes), GroupReduce::Shuffles);
-        assert_eq!(GroupReduce::Shuffles.bytes_for_unit_count(lanes), 0);
+        assert_eq!(GroupReduce::of(&m2, lane_count / 2), GroupReduce::Shuffles);
+        assert_eq!(GroupReduce::of(&m2, lane_count), GroupReduce::Shuffles);
+        assert_eq!(GroupReduce::Shuffles.bytes_for_unit_count(lane_count), 0);
         assert_eq!(
-            GroupReduce::of(&m2, 8 * lanes),
-            GroupReduce::Planes { lanes }
+            GroupReduce::of(&m2, 8 * lane_count),
+            GroupReduce::Planes { lane_count }
         );
         assert_eq!(
-            GroupReduce::Planes { lanes }.bytes_for_unit_count(8 * lanes),
+            GroupReduce::Planes { lane_count }.bytes_for_unit_count(8 * lane_count),
             32
         );
         for hw in [devices::wgpu_no_subgroups(), devices::rdna_range()] {
@@ -318,7 +278,7 @@ mod tests {
     fn a_group_grows_to_hold_its_row_within_the_bound() {
         let hw = devices::m2_pro();
         let item = RowReduceWorkItem {
-            program: max_center_program(),
+            program: RowReduceProgram::max_center_fixture(),
             element: ElemType::Float(FloatKind::F32),
             dim_count: 16_384,
             store: RowStore::Plain,
@@ -327,10 +287,10 @@ mod tests {
         let microkernel = CubeGroupsRowReduceMicrokernel::best(
             &hw,
             &item,
-            &CubeGroupsRowReduceMicrokernelSettings::with_units(1),
+            &CubeGroupsRowReduceMicrokernelSettings::with_unit_count(1),
         )
         .unwrap();
-        assert_eq!(microkernel.units(), 256);
+        assert_eq!(microkernel.unit_count(), 256);
         assert_eq!(
             microkernel.share().per_unit_at_width(item.lane_count),
             RunShare::MAX_UNROLLED_LINES

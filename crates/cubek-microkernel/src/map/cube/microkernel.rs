@@ -8,17 +8,16 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// One cube's runs, a unit group each laid out as `share` says: executes `program` elementwise in
 /// `f32` SSA registers over hoisted flat input views and writes the output step through
 /// [`CubeStore`].
-///
-/// All input tile restrictions and flat views are hoisted outside `for i in 0..per_unit`.
-/// Intermediate step values live in `Sequence<Vector<f32, N>>` (pure SSA virtual registers, no
-/// local-memory arrays). Transcendentals (`Silu`, `Exp2`, `RsqrtEps`) walk lanes explicitly in
-/// `f32`, casting inputs to `f32` once and rounding the final `output_step` once into
-/// `Vector<E, N>`.
+#[allow(clippy::too_many_arguments)]
 #[cube]
 pub fn cube_map_microkernel<E: Float, N: Size>(
     cube: &Region,
-    inputs: &Sequence<Tile>,
+    in0: &ComptimeOption<Tile>,
+    in1: &ComptimeOption<Tile>,
+    in2: &ComptimeOption<Tile>,
+    in3: &ComptimeOption<Tile>,
     out: &Tile,
+    scalar0: ComptimeOption<f32>,
     #[comptime] share: RunShare,
     #[comptime] program: MapProgram,
     #[comptime] stage: CubeStage,
@@ -32,11 +31,10 @@ pub fn cube_map_microkernel<E: Float, N: Size>(
     for group in cube {
         let (slot, unit) = (UNIT_POS_Y as usize, UNIT_POS_X as usize);
 
-        // Hoist every restricted tile and flat view outside the inner line walk.
-        let view_tiles = build_view_tiles(inputs, &group, program);
+        let view_tiles = build_view_tiles(in0, in1, in2, in3, &group, program);
         let mut flats = Sequence::<Masked<'_, Vector<E, N>, Coords1d>>::new();
         #[unroll]
-        for input_idx in 0..program.input_count {
+        for input_idx in 0..comptime!(program.input_count) {
             flats.push(view_tiles.index(input_idx).flat::<E, N>());
         }
         let mut run_out = store.owner(&group, slot * run_lines);
@@ -45,7 +43,7 @@ pub fn cube_map_microkernel<E: Float, N: Size>(
         for i in 0..per_unit {
             let line = unit + i * share.units;
             if run_holds_line::<N>(line, share) {
-                eval_and_write_line::<E, N>(&flats, &mut run_out, line, program);
+                eval_and_write_line::<E, N>(&flats, &mut run_out, line, scalar0, program);
             }
         }
     }
@@ -58,20 +56,24 @@ fn eval_and_write_line<E: Float, N: Size>(
     flats: &Sequence<Masked<'_, Vector<E, N>, Coords1d>>,
     run_out: &mut OwnerLines,
     line: usize,
+    scalar0: ComptimeOption<f32>,
     #[comptime] program: MapProgram,
 ) {
     let mut loaded = Sequence::<Vector<f32, N>>::new();
     #[unroll]
-    for input_idx in 0..program.input_count {
+    for input_idx in 0..comptime!(program.input_count) {
         loaded.push(cast_to_f32::<E, N>(flats.index(input_idx).read(line)));
     }
-    let result = eval_program::<E, N>(&loaded, program);
+    let result = eval_program::<E, N>(&loaded, scalar0, program);
     run_out.write::<E, N>(line, result);
 }
 
 #[cube]
 fn build_view_tiles(
-    inputs: &Sequence<Tile>,
+    in0: &ComptimeOption<Tile>,
+    in1: &ComptimeOption<Tile>,
+    in2: &ComptimeOption<Tile>,
+    in3: &ComptimeOption<Tile>,
     group: &Region,
     #[comptime] program: MapProgram,
 ) -> Sequence<Tile> {
@@ -81,15 +83,37 @@ fn build_view_tiles(
         reason = "CubeCL #[unroll] loops require an integer range"
     )]
     #[unroll]
-    for input_idx in 0..program.input_count {
+    for input_idx in 0..comptime!(program.input_count) {
         let spec = comptime!(program.inputs[input_idx]);
-        let tile = inputs
-            .index(comptime!(spec.operand_index as usize))
-            .at(group);
-        let view = restrict_if_present(&tile, spec.restricted_dim);
+        let tile = select_input_tile(in0, in1, in2, in3, group, comptime!(spec.operand_index));
+        let view = restrict_if_present(&tile, comptime!(spec.restricted_dim));
         views.push(view);
     }
     views
+}
+
+#[cube]
+fn select_input_tile(
+    in0: &ComptimeOption<Tile>,
+    in1: &ComptimeOption<Tile>,
+    in2: &ComptimeOption<Tile>,
+    in3: &ComptimeOption<Tile>,
+    group: &Region,
+    #[comptime] operand_index: u8,
+) -> Tile {
+    match operand_index {
+        0 => tile_at(in0, group),
+        1 => tile_at(in1, group),
+        2 => tile_at(in2, group),
+        _ => tile_at(in3, group),
+    }
+}
+
+#[cube]
+fn tile_at(tile: &ComptimeOption<Tile>, group: &Region) -> Tile {
+    tile.as_ref()
+        .unwrap_or_else(|| comptime!(panic!("MapProgram referenced an absent input tile operand")))
+        .at(group)
 }
 
 #[cube]
@@ -118,7 +142,7 @@ mod tests {
         let mut loaded = Sequence::<Vector<f32, N>>::new();
         loaded.push(cast_to_f32::<E, N>(a));
         loaded.push(cast_to_f32::<E, N>(b));
-        eval_program::<E, N>(&loaded, program)
+        eval_program::<E, N>(&loaded, ComptimeOption::new_None(), program)
     }
 
     fn silu_mul_program() -> MapProgram {
@@ -147,7 +171,8 @@ mod tests {
             inputs,
             step_count: 2,
             steps,
-            output_step: 1,
+            output_step_index: 1,
+            has_scalar_input: false,
         }
     }
 
@@ -213,7 +238,8 @@ mod tests {
             inputs,
             step_count: 2,
             steps,
-            output_step: 1,
+            output_step_index: 1,
+            has_scalar_input: false,
         };
         let a = [-3.0f32, -0.5, 1.0, 2.0];
         let b = [1.0f32, 2.0, 3.0, -1.5];
