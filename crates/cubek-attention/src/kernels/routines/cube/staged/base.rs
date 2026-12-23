@@ -277,7 +277,7 @@ mod tests {
     use cubecl::tile::stage::Pipelining;
     use cubecl::tile::stage::RowChunks;
     use cubek_microkernel::attention::plane::{
-        PlaneFragmentAttentionMicrokernelSettings, QueryHolder, ROW_STATE_HELD_BY_UNIT, ScoreHolder,
+        PlaneFragmentAttentionMicrokernelSettings, QueryHolder, ScoreHolder,
     };
     use cubek_microkernel::attention::{AttentionMicrokernel, CacheLines, D, G, Q, S};
     use cubek_microkernel::matmul::MatmulDim;
@@ -763,14 +763,13 @@ mod tests {
         assert_eq!(grid.planes().count, heads);
     }
 
-    /// Planes splitting the same rows' keys merge their softmax states row by row, so they read
-    /// the score through their windows, where every unit holds every row's; one plane along the
-    /// keys keeps it in its fragments.
+    /// Windowed split-key settings read their score through windows while register-held-query
+    /// fragment split-key settings keep their score in manual-MMA fragments.
     #[test]
-    fn planes_splitting_the_keys_read_the_score_through_their_windows() {
+    fn planes_splitting_the_keys_keep_each_settings_score_holder() {
         let hw = offering_manual_mma(offering(devices::h100(), 16));
-        let holder = |settings: CubeStagedAttentionMicrokernelSettings| {
-            let (blueprint, _) = CubeStagedAttentionRoutine::prepare(
+        let prepare_holder = |settings: CubeStagedAttentionMicrokernelSettings| {
+            CubeStagedAttentionRoutine::prepare(
                 &hw,
                 &problems()[2],
                 &Settings {
@@ -778,18 +777,33 @@ mod tests {
                     ..Settings::DEFAULT
                 },
             )
-            .expect("prepares where both cmma and the manual mma are offered");
-            blueprint.microkernel.plane().score_holder()
+            .map(|(blueprint, _)| blueprint.microkernel.plane().score_holder())
         };
         let settings = CubeStagedAttentionRoutine::settings(&hw);
         let lead = settings[0].microkernel;
-        assert_eq!(holder(lead), ScoreHolder::Fragments);
+        assert_eq!(
+            prepare_holder(lead).expect("lead prepares"),
+            ScoreHolder::Fragments
+        );
+        let mut saw_window = false;
+        let mut saw_fragments = false;
         for split in settings
             .iter()
             .filter(|settings| settings.microkernel.planes_along_keys.get() > 1)
         {
-            assert_eq!(holder(split.microkernel), ScoreHolder::Window, "{split}");
+            match prepare_holder(split.microkernel) {
+                Ok(holder) => {
+                    assert_eq!(holder, split.microkernel.plane.score, "{split}");
+                    match holder {
+                        ScoreHolder::Window => saw_window = true,
+                        ScoreHolder::Fragments => saw_fragments = true,
+                    }
+                }
+                Err(Decline::SharedMemoryPastDevice { .. }) => {}
+                Err(other) => panic!("{split}: unexpected decline {other:?}"),
+            }
         }
+        assert!(saw_window && saw_fragments);
     }
 
     /// Over a packed cache the kernel opens the output's sum on values its stages decode, which
@@ -821,28 +835,46 @@ mod tests {
         assert_eq!(holder(&packed), ScoreHolder::Window);
     }
 
-    /// A score kept in fragments leaves each unit its own rows' state, which no other plane's
-    /// merges into: planes splitting the keys decline it where nothing else is offered.
+    /// A score kept in fragments composes with splitting keys (and values) across planes within
+    /// one cube on manual-MMA hardware via in-shared-memory softmax merge and cyclic output
+    /// accumulation, and declines cleanly without manual MMA or matrix instructions.
     #[test]
-    fn planes_splitting_the_keys_decline_a_score_kept_in_fragments() {
+    fn planes_splitting_the_keys_prepare_with_score_in_fragments_on_manual_mma() {
         let hw = offering_manual_mma(devices::offering_cmma(devices::bare_h100(), []));
         let split = CubeStagedAttentionMicrokernelSettings {
             heads: NonZeroUsize::new(1).unwrap(),
             planes_along_keys: NonZeroUsize::new(2).unwrap(),
+            planes_along_values: NonZeroUsize::new(2).unwrap(),
             ..Settings::DEFAULT.microkernel
         };
-        let prepared = CubeStagedAttentionRoutine::prepare(
+        let (blueprint, grid) = CubeStagedAttentionRoutine::prepare(
             &hw,
             &problems()[2],
             &Settings {
                 microkernel: split,
                 ..Settings::DEFAULT
             },
-        );
+        )
+        .expect("planes splitting keys and values prepare with score in fragments on manual MMA");
         assert_eq!(
-            prepared.err(),
-            Some(ROW_STATE_HELD_BY_UNIT),
-            "planes splitting the keys decline a score kept in fragments"
+            blueprint.microkernel.plane().score_holder(),
+            ScoreHolder::Fragments
+        );
+        assert_eq!(blueprint.microkernel.layout().planes_along_keys, 2);
+        assert_eq!(blueprint.microkernel.layout().planes_along_values, 2);
+        assert_eq!(grid.planes().count, 4);
+
+        let cmma_only = offering(devices::h100(), 16);
+        assert!(
+            CubeStagedAttentionRoutine::prepare(
+                &cmma_only,
+                &problems()[2],
+                &Settings {
+                    microkernel: split,
+                    ..Settings::DEFAULT
+                },
+            )
+            .is_err()
         );
     }
 
@@ -1044,5 +1076,235 @@ mod tests {
             blueprint.microkernel.plane().read(),
             AttentionRead::all(ElemType::Float(FloatKind::TF32))
         );
+    }
+
+    /// Expanding `cube_staged_attention_kernel` on Blackwell (`rtx_pro_6000`) for Devstral-shaped
+    /// paged FP8 decode (`batch=32, heads=32, kv_heads=8, seq_q=1, head_dim=128, val_dim=128,
+    /// page_size=64`) succeeds cleanly across triple-buffered single-key-plane and intra-cube
+    /// split-keys (`planes_along_keys ∈ {2, 4}`, `planes_along_values ∈ {2, 4}`, with and without
+    /// `logsumexp`), preserves full-width 128-bit FP8 value reads and 128-bit BF16 output writes,
+    /// keeps streaming markers exclusively on K and V, and omits the query-staging barrier when Q
+    /// is held in registers.
+    #[test]
+    fn blackwell_ir_expands_decode_held_query_split_keys_and_triple_buffered() {
+        use crate::kernels::binder::AttentionQueryArg;
+        use crate::kernels::test_support::offering_fp8;
+        use crate::kernels::{
+            AttentionCache, AttentionQueries, AttentionScoring, AttentionTensors,
+            AttentionVisibility, KvSource, QueryPlacement, ScoreTables,
+        };
+        use cubecl::frontend::{DynamicScalar, GenericSlot};
+        use cubecl::ir::attributes::streaming_buffer_positions;
+        use cubecl::ir::pliron::printable::Printable;
+        use cubecl::ir::{AddressType, UIntKind, settings};
+        use cubecl::prelude::{
+            ComptimeOption, KernelBuilder, KernelLauncher, KernelSettings, LaunchArg, Tensor,
+        };
+        use cubecl::std::tensor::TensorHandle;
+        use cubecl::tile::{Partitioning, TileTensor};
+        use cubek_std::tensor::PlainTensor;
+
+        const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+        const U32: ElemType = ElemType::UInt(UIntKind::U32);
+
+        let client = cubecl::test_device().client();
+        let hw = offering_fp8();
+        let zeros = |shape: &[usize], elem: ElemType| {
+            PlainTensor::from_handle(TensorHandle::zeros(&client, shape.to_vec(), elem))
+        };
+
+        let (batch, heads, kv_heads, head_dim, val_dim, page_size, pages_per_seq) = (
+            32usize, 32usize, 8usize, 128usize, 128usize, 64usize, 8usize,
+        );
+        let pool_pages = batch * pages_per_seq;
+        let kv = KvSource::new(AttentionCache::float(
+            zeros(&[pool_pages, kv_heads, page_size, head_dim], E4M3),
+            zeros(&[pool_pages, kv_heads, page_size, val_dim], E4M3),
+        ))
+        .paged(zeros(&[batch, pages_per_seq], U32));
+        let lengths = zeros(&[batch], U32);
+        let queries = AttentionQueries::Dense {
+            query: zeros(&[batch, heads, 1, head_dim], BF16),
+            lengths,
+        };
+        let out = zeros(&[batch, 1, heads, val_dim], BF16);
+        let tensors_no_lse = AttentionTensors::attention(
+            &client,
+            queries.clone(),
+            kv.clone(),
+            AttentionScoring::standard(AttentionVisibility::new(false, None, QueryPlacement::Last)),
+            out.clone(),
+        )
+        .expect("paged FP8 decode tensors");
+        let tensors_with_lse = AttentionTensors::attention(
+            &client,
+            queries,
+            kv,
+            AttentionScoring::standard(AttentionVisibility::new(false, None, QueryPlacement::Last)),
+            out,
+        )
+        .expect("paged FP8 decode tensors")
+        .with_logsumexp(zeros(&[batch, heads, 1], F32))
+        .expect("decode logsumexp");
+
+        let cases = [
+            (4usize, 1usize, 4usize, Pipelining::TRIPLE, false),
+            (4, 2, 2, Pipelining::DOUBLE, false),
+            (4, 2, 2, Pipelining::DOUBLE, true),
+            (4, 2, 4, Pipelining::DOUBLE, false),
+            (4, 4, 2, Pipelining::DOUBLE, false),
+            (8, 2, 2, Pipelining::DOUBLE, false),
+        ];
+
+        for (seq_kv, pk, pv, pipelining, with_lse) in cases {
+            let tensors = if with_lse {
+                &tensors_with_lse
+            } else {
+                &tensors_no_lse
+            };
+            let binder = AttentionBinder::new(tensors);
+            let problem = tensors.problem();
+            let setting = Settings {
+                microkernel: CubeStagedAttentionMicrokernelSettings {
+                    plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, seq_kv)
+                        .querying(QueryHolder::Registers)
+                        .along(CacheLines::AsStored),
+                    heads: NonZeroUsize::MIN,
+                    planes_along_queries: NonZeroUsize::MIN,
+                    planes_along_keys: NonZeroUsize::new(pk).unwrap(),
+                    planes_along_values: NonZeroUsize::new(pv).unwrap(),
+                    pipelining,
+                    layout: StageLayout::SwizzledBlocks,
+                },
+                queries: QueryOrder::LastFirst,
+            };
+            assert!(setting.microkernel.is_decode_held_query());
+            let (bp, grid) = CubeStagedAttentionRoutine::prepare(&hw, problem, &setting)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "prepare seq_kv={seq_kv} pk={pk} pv={pv} {pipelining} lse={with_lse}: {e:?}"
+                    )
+                });
+            assert_eq!(bp.widths.value, 16);
+            assert_eq!(bp.widths.out, 1);
+            assert_eq!(grid.planes().count, pk * pv);
+            let cubecl::CubeCount::Static(cx, cy, cz) = grid.launch.cube_count else {
+                panic!(
+                    "expected static cube count, got {:?}",
+                    grid.launch.cube_count
+                );
+            };
+            assert_eq!((cx * cy * cz) as usize, batch * kv_heads);
+
+            let mut bind_grid = grid.clone();
+            bind_grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+            bind_grid.shared_memory = 0;
+            let binding = binder
+                .bind(&bp, &bind_grid, &AttentionQueryArg::AsStored)
+                .expect("cube staged binds");
+            let (key_a, val_a) = binding.cache.into_tiles().expect("float cache");
+
+            let ks = KernelSettings::new(
+                settings::Dim3::new_3d(
+                    grid.launch.cube_dim.x,
+                    grid.launch.cube_dim.y,
+                    grid.launch.cube_dim.z,
+                ),
+                settings::ExecutionMode::Checked,
+                AddressType::U32,
+            );
+            let mut launcher = KernelLauncher::new(ks.clone());
+            let mut builder = KernelBuilder::new(ks);
+            builder.scope.device_properties(hw.properties.clone());
+            builder.scope.state_mut().target_properties = (*hw.target).clone();
+
+            let q_c = TileTensor::register(binding.query, &mut launcher);
+            let k_c = TileTensor::register(key_a, &mut launcher);
+            let v_c = TileTensor::register(val_a, &mut launcher);
+            let o_c = TileTensor::register(binding.out, &mut launcher);
+            let lse_c = <ComptimeOption<&mut TileTensor<'static>> as LaunchArg>::register(
+                binding.logsumexp.into(),
+                &mut launcher,
+            );
+            let tbl_c = ScoreTables::register(binding.tables, &mut launcher);
+            let len_c = <Tensor<u32> as LaunchArg>::register(binding.lengths, &mut launcher);
+            let qe_c = <ComptimeOption<&Tensor<u32>> as LaunchArg>::register(
+                binding.query_ends.into(),
+                &mut launcher,
+            );
+            let part_c = Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
+
+            let q_e = TileTensor::expand(&q_c, &mut builder);
+            let k_e = TileTensor::expand(&k_c, &mut builder);
+            let v_e = TileTensor::expand(&v_c, &mut builder);
+            let mut o_e = TileTensor::expand(&o_c, &mut builder);
+            let lse_e = <ComptimeOption<&mut TileTensor<'static>> as LaunchArg>::expand(
+                &lse_c,
+                &mut builder,
+            );
+            let tbl_e = ScoreTables::expand(&tbl_c, &mut builder);
+            let len_e = <Tensor<u32> as LaunchArg>::expand(&len_c, &mut builder);
+            let qe_e = <ComptimeOption<&Tensor<u32>> as LaunchArg>::expand(&qe_c, &mut builder);
+            let part_e = Partitioning::expand(&part_c, &mut builder);
+
+            assert_eq!(
+                streaming_buffer_positions(builder.scope.ctx(), builder.scope.state().entry_func),
+                vec![1, 3],
+                "decode K/V must stream, not Q or page tables"
+            );
+
+            let [sum, _, staged, prob] = bp
+                .microkernel
+                .served(&problem.work_item())
+                .served_kernel_elements();
+            type Es = DynamicScalar<GenericSlot<1>>;
+            type Ev = DynamicScalar<GenericSlot<2>>;
+            builder.scope.register_type::<Es>(staged);
+            builder.scope.register_type::<Ev>(prob);
+            let queries_e = u32::expand(&(), &mut builder);
+            let max_q_blocks_e = u32::expand(&(), &mut builder);
+            let keys_e = u32::expand(&(), &mut builder);
+            let scale_e = f32::expand(&(), &mut builder);
+
+            cube_staged_attention_kernel::expand::<f32, Es, Ev>(
+                &builder.scope,
+                &q_e,
+                &k_e,
+                &v_e,
+                &mut o_e,
+                lse_e,
+                &tbl_e,
+                &len_e,
+                qe_e,
+                queries_e,
+                max_q_blocks_e,
+                keys_e,
+                scale_e,
+                part_e,
+                bp.microkernel,
+                bp.shared_memory.clone(),
+                problem.visibility,
+                bp.compact_packed_queries,
+                [sum, staged, prob],
+            );
+
+            let ir = builder
+                .scope
+                .state()
+                .entry_func
+                .disp(builder.scope.ctx())
+                .to_string();
+            assert!(!ir.is_empty());
+            assert!(
+                !ir.contains("sync_scope Device"),
+                "CubeStaged must not emit device-scope storage fences"
+            );
+            let plane_syncs = ir.matches("sync_scope Plane").count();
+            if pk == 1 {
+                assert_eq!(plane_syncs, 0);
+            } else {
+                assert_eq!(plane_syncs, 1);
+            }
+        }
     }
 }

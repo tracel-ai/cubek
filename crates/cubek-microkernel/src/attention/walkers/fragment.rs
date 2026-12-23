@@ -168,6 +168,42 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
         sum
     }
 
+    /// Writes `plane`'s running softmax `max` and `sum` per row into plane-scoped scratch tiles
+    /// `max` and `sum` ([`OnlineSoftmax::store_rows`]).
+    ///
+    /// # Assumptions
+    ///
+    /// - `plane` is a plane region of the walk this attention was opened over.
+    /// - `max` and `sum` are plane-scoped shared-memory tiles of `seq_q` elements at `EA`.
+    /// - All units of `plane` call this uniformly.
+    ///
+    /// # Guarantees
+    ///
+    /// - Writes every row's running `(max, sum)` of `plane` into `max` and `sum` (visible to the
+    ///   plane after `sync_plane()`).
+    pub fn store_softmax_rows(&self, plane: &Region, max: &mut Tile, sum: &mut Tile) {
+        self.softmax
+            .store_rows(&self.score.at(plane).scores(), max, sum);
+    }
+
+    /// Rescales `plane`'s unnormalized output sum in place by one factor per row (`factors` holds
+    /// one entry for every row of the plane) and returns the rescaled sum tile.
+    ///
+    /// # Assumptions
+    ///
+    /// - `plane` is a plane region of the walk this attention was opened over.
+    /// - `factors.len() == seq_q`.
+    /// - All units of `plane` call this uniformly.
+    ///
+    /// # Guarantees
+    ///
+    /// - Multiplies every row `r` of `plane`'s sum by `factors[r]` in registers and returns it.
+    pub fn rescale_sum_rows(&self, plane: &Region, factors: &Array<EA>) -> Tile {
+        let sum = self.sum_at(plane);
+        sum.along(DV).mul_every_slice(factors);
+        sum
+    }
+
     /// Each plane's rows' logsumexp, `max + ln(sum)` of their scaled scores, written into
     /// `logsumexp`, `region`'s window of it, from their state kept where the score is
     /// ([`OnlineSoftmax::store_logsumexp`]).
@@ -319,24 +355,22 @@ fn copy_partial_rows<EA: Float, N: Size>(
     #[comptime] plane_value: usize,
     #[comptime] total_value: usize,
 ) {
-    #[unroll]
-    for r in 0..seq_q {
-        if r < rows {
-            copy_partial_row::<EA, N>(
-                out,
-                max,
-                sum,
-                slot_out,
-                slot_max,
-                slot_sum,
-                r,
-                first_slot + r * row_stride,
-                dv_origin,
-                write_state,
-                plane_value,
-                total_value,
-            );
-        }
+    let limit = rows.min(seq_q);
+    for r in 0..limit {
+        copy_partial_row::<EA, N>(
+            out,
+            max,
+            sum,
+            slot_out,
+            slot_max,
+            slot_sum,
+            r,
+            first_slot + r * row_stride,
+            dv_origin,
+            write_state,
+            plane_value,
+            total_value,
+        );
     }
 }
 

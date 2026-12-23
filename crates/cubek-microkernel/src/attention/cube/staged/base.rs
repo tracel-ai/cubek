@@ -231,24 +231,18 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
     }
 
     /// The plane fragments' candidates, a plane each for every head the cube holds along every
-    /// plane of its queries and of their keys, the ring resolved against the stages the cube's
-    /// units fill. Planes that split the keys merge their rows' softmax state: they hold one group
-    /// of rows, and the candidates end at the first plane that keeps its score in its fragments,
-    /// each unit holding the state of its own rows.
+    /// plane of its queries, keys, and values, the ring resolved against the stages the cube's
+    /// units fill. Windowed-score planes (`ScoreHolder::Window`) hold all values in one plane and
+    /// require one row group when splitting keys; fragment-score planes (`ScoreHolder::Fragments`)
+    /// compose splitting along keys, values, and row groups freely.
     fn candidates(
         hw: &Hardware,
         item: &AttentionWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
         let layout = settings.plane_layout().within_group(item.group);
-        let merges = layout.planes_along_keys > 1;
-        let splits_values = layout.planes_along_values > 1;
         let divisible = item.val_dim.is_multiple_of(layout.planes_along_values);
-        let units = hw
-            .plane_dim()
-            .ok()
-            .filter(|_| (!merges || layout.row_groups() == 1) && !(merges && splits_values))
-            .filter(|_| divisible);
+        let units = hw.plane_dim().ok().filter(|_| divisible);
         let plane_item = if divisible {
             layout.plane_item(*item)
         } else {
@@ -257,10 +251,7 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
         let (pipelining, stage_layout) = (settings.pipelining, settings.layout);
         let planes: Vec<_> = if units.is_some() {
             PlaneFragmentAttentionMicrokernel::candidates(hw, &plane_item, &settings.plane)
-                .take_while(|plane| !merges || plane.merges_rows().is_ok())
-                .filter(|plane| {
-                    !splits_values || plane.score_holder_kind() == ScoreHolder::Fragments
-                })
+                .filter(|plane| Self::admits_plane(plane, layout))
                 .collect()
         } else {
             Vec::new()
@@ -533,9 +524,11 @@ impl CubeStagedAttentionMicrokernel {
         self.planes_merge_over(item.val_dim)
     }
 
-    /// Bytes of shared memory its planes leave their rows in slots through: fragments drain in
-    /// turns through one single-plane window over the value dim plus per-row scratch cells for
-    /// each row group's softmax max and sum, each allocation aligned to 128 bytes.
+    /// Bytes of shared memory its planes leave their rows in slots through: a single row group
+    /// drains all value planes in parallel through one cube-scoped `[1, seq_q, val_dim]` window;
+    /// multiple row groups drain in turns through one single-plane `smem_box()` window plus
+    /// per-row scratch cells for each row group's softmax max and sum, each allocation aligned to
+    /// 128 bytes.
     ///
     /// # Assumptions
     ///
@@ -543,9 +536,11 @@ impl CubeStagedAttentionMicrokernel {
     ///
     /// # Guarantees
     ///
-    /// - Returns the sum of `CopyEngine::TMA_STAGE_ALIGNMENT` slack for `smem_box()` plus the
-    ///   128-byte-aligned single-plane output window bytes and two 128-byte-aligned per-row-group
-    ///   softmax state scratch buffers.
+    /// - When `layout.row_groups() == 1`, returns the 128-byte-aligned `[1, seq_q, val_dim]`
+    ///   output window bytes plus two 128-byte-aligned softmax state scratch buffers.
+    /// - When `layout.row_groups() > 1`, returns `CopyEngine::TMA_STAGE_ALIGNMENT` slack for
+    ///   `smem_box()` plus the 128-byte-aligned single-plane output window bytes and two
+    ///   128-byte-aligned per-row-group softmax state scratch buffers.
     pub(crate) fn partial_bytes(&self, item: &AttentionWorkItem) -> usize {
         self.plan().partial_bytes(item)
     }
@@ -554,6 +549,19 @@ impl CubeStagedAttentionMicrokernel {
     fn planes_merge_over(&self, val_dim: usize) -> PlaneSplitKeysMergeMicrokernel {
         let splits = self.layout.planes_along_keys;
         PlaneSplitKeysMergeMicrokernel::counted(self.units, val_dim, splits, self.plane.seq_q())
+    }
+
+    /// Whether `plane` can run under `layout`: fragment-score planes compose splitting along keys,
+    /// values, and row groups freely; windowed-score planes hold all values in one plane and need
+    /// a single row group when splitting keys.
+    fn admits_plane(plane: &PlaneFragmentAttentionMicrokernel, layout: CubePlaneLayout) -> bool {
+        match plane.score_holder_kind() {
+            ScoreHolder::Fragments => true,
+            ScoreHolder::Window => {
+                layout.planes_along_values == 1
+                    && (layout.planes_along_keys == 1 || layout.row_groups() == 1)
+            }
+        }
     }
 
     /// What its host functions compute from its resolved values.
@@ -675,29 +683,62 @@ impl CubeStagedAttentionPlan<'_> {
     }
 
     /// Bytes of shared memory its planes that split the same rows' keys meet in once the walk
-    /// ends; none where no planes split them: the sum of the products of the planes holding the
-    /// same rows, and the maxima and sums of every plane's softmax state, beside the stages, since
-    /// the compiler does not hand a freed stage's bytes to what is declared after it.
+    /// ends; none where no planes split them. Windowed-score planes allocate their softmax state
+    /// and cyclic output accumulator; fragment-score planes additionally hold per-plane scratch
+    /// tiles used to publish each unit's rows into the shared softmax arrays.
     fn merge_bytes(&self, item: &AttentionWorkItem) -> usize {
-        let layout = self.cube.layout;
-        if layout.planes_along_keys == 1 {
+        if self.cube.layout.planes_along_keys == 1 {
             return 0;
         }
-        let rows = layout.row_groups() * self.cube.plane.seq_q();
-        let softmax = 2 * layout.planes_along_keys * self.cube.plane.seq_q();
+        match self.cube.plane.score_holder_kind() {
+            ScoreHolder::Window => self.window_merge_bytes(item),
+            ScoreHolder::Fragments => self.fragment_merge_bytes(item),
+        }
+    }
+
+    /// Merge shared-memory bytes for windowed-score planes splitting keys.
+    fn window_merge_bytes(&self, item: &AttentionWorkItem) -> usize {
+        let layout = self.cube.layout;
+        let seq_q = self.cube.plane.seq_q();
+        let rows = layout.row_groups() * seq_q;
+        let softmax = 2 * layout.planes_along_keys * seq_q;
         (rows * item.val_dim + softmax) * item.sum.size()
+    }
+
+    /// Merge shared-memory bytes for fragment-score planes splitting keys.
+    fn fragment_merge_bytes(&self, item: &AttentionWorkItem) -> usize {
+        let layout = self.cube.layout;
+        let seq_q = self.cube.plane.seq_q();
+        let elem = item.sum.size();
+        let rows = layout.row_groups() * seq_q;
+        let per_plane =
+            layout.planes() * (seq_q * elem).next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let shared_state = (layout.row_groups() * layout.planes_along_keys * seq_q * elem)
+            .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let sums = (rows * item.val_dim * elem).next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        2 * per_plane + 2 * shared_state + sums
     }
 
     /// [`CubeStagedAttentionMicrokernel::partial_bytes`].
     fn partial_bytes(&self, item: &AttentionWorkItem) -> usize {
         let elem = item.sum.size();
-        let plane_val_dim = item.val_dim / self.cube.layout.planes_along_values;
-        let out = CopyEngine::TMA_STAGE_ALIGNMENT
-            + (self.cube.plane.seq_q() * plane_val_dim * elem)
-                .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
         let state = (self.cube.layout.row_groups() * self.cube.plane.seq_q() * elem)
             .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES);
+        let out = if self.cube.layout.row_groups() == 1 {
+            (self.cube.plane.seq_q() * item.val_dim * elem)
+                .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES)
+        } else {
+            self.multi_group_partial_out_bytes(item)
+        };
         out + 2 * state
+    }
+
+    /// Output scratch bytes for multi-row-group turn-by-turn partial drains through `smem_box()`.
+    fn multi_group_partial_out_bytes(&self, item: &AttentionWorkItem) -> usize {
+        let plane_val_dim = item.val_dim / self.cube.layout.planes_along_values;
+        CopyEngine::TMA_STAGE_ALIGNMENT
+            + (self.cube.plane.seq_q() * plane_val_dim * item.sum.size())
+                .next_multiple_of(PARTIAL_SCRATCH_ALIGNMENT_BYTES)
     }
 
     /// The settings it was resolved from.
@@ -1171,9 +1212,9 @@ mod tests {
         );
     }
 
-    /// Fragment partial scratch includes `CopyEngine::TMA_STAGE_ALIGNMENT` slack for `smem_box()`
-    /// and rounds both the single-plane output window and each softmax state buffer up to
-    /// 128-byte alignment.
+    /// Single-row-group fragment partial scratch allocates one cube-scoped `[1, seq_q, val_dim]`
+    /// output window (no `TMA_STAGE_ALIGNMENT` slack) and two 128-byte-aligned softmax state
+    /// buffers so every value plane drains in parallel.
     #[test]
     fn fragment_partial_bytes_aligns_window_and_state_to_128_bytes() {
         let hw = offering_f16(devices::bare_strix_halo(), 16);
@@ -1189,12 +1230,8 @@ mod tests {
         };
         let cube = CubeStagedAttentionMicrokernel::best(&hw, &item, &settings)
             .expect("the device runs a 16x16 f16 fragment cube");
-        // TMA slack (1024) + 16 * 256 * 4 = 16384 (already 128-byte aligned);
-        // state = 16 * 4 = 64 -> 128 each.
-        assert_eq!(
-            cube.partial_bytes(&item),
-            CopyEngine::TMA_STAGE_ALIGNMENT + 16_384 + 2 * 128
-        );
+        // 16 * 256 * 4 = 16384 (already 128-byte aligned); state = 16 * 4 = 64 -> 128 each.
+        assert_eq!(cube.partial_bytes(&item), 16_384 + 2 * 128);
     }
 
     /// Adding head or query planes scales only the aligned softmax state buffers while keeping
@@ -1277,28 +1314,57 @@ mod tests {
         );
     }
 
-    /// Splitting both keys and values across planes declines with `SPLIT_KEYS_AND_VALUES`, and
+    /// Splitting both keys and values across planes succeeds on manual-MMA hardware
+    /// (`ScoreHolder::Fragments`) and declines on CMMA-only hardware (`ScoreHolder::Window`), and
     /// `planes_along_values` that does not divide `val_dim` yields no candidate.
     #[test]
-    fn planes_along_values_declines_split_keys_and_indivisible_dim() {
-        let hw = offering_f16(devices::bare_strix_halo(), 16);
+    fn planes_along_values_composes_with_split_keys_on_manual_mma_and_declines_otherwise() {
+        let cmma_hw = offering_f16(devices::bare_strix_halo(), 16);
+        let shape = |m, n, k| MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: F32,
+            m,
+            n,
+            k,
+        };
+        let manual_hw = devices::offering_mma(
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
+            [shape(16, 8, 16), shape(16, 8, 8)],
+        );
         let both = CubeStagedAttentionMicrokernelSettings {
             heads: NonZeroUsize::MIN,
             planes_along_keys: NonZeroUsize::new(2).unwrap(),
             planes_along_values: NonZeroUsize::new(2).unwrap(),
             ..CubeStagedAttentionMicrokernelSettings::DEFAULT
         };
+        assert!(CubeStagedAttentionMicrokernel::best(&cmma_hw, &f16_item(), &both).is_err());
+        let resolved = CubeStagedAttentionMicrokernel::best(&manual_hw, &f16_item(), &both)
+            .expect("manual-MMA fragment attention composes split keys and values");
+        assert_eq!(resolved.plane().score_holder_kind(), ScoreHolder::Fragments);
+        assert_eq!(resolved.layout().planes_along_keys, 2);
+        assert_eq!(resolved.layout().planes_along_values, 2);
+
+        let window_both = CubeStagedAttentionMicrokernelSettings {
+            plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                .held_in(ScoreHolder::Window),
+            ..both
+        };
         assert_eq!(
-            CubeStagedAttentionMicrokernel::decline(&both),
+            CubeStagedAttentionMicrokernel::decline(&window_both),
             CubeStagedAttentionMicrokernelSettings::SPLIT_KEYS_AND_VALUES
         );
-        assert!(CubeStagedAttentionMicrokernel::best(&hw, &f16_item(), &both).is_err());
+        assert!(
+            CubeStagedAttentionMicrokernel::best(&manual_hw, &f16_item(), &window_both).is_err()
+        );
 
         let indivisible = CubeStagedAttentionMicrokernelSettings {
             planes_along_values: NonZeroUsize::new(3).unwrap(),
             ..CubeStagedAttentionMicrokernelSettings::DEFAULT
         };
-        assert!(CubeStagedAttentionMicrokernel::best(&hw, &f16_item(), &indivisible).is_err());
+        assert!(
+            CubeStagedAttentionMicrokernel::best(&manual_hw, &f16_item(), &indivisible).is_err()
+        );
 
         // CMMA-only device (no manual MMA) falls back to ScoreHolder::Window, which declines
         // `planes_along_values > 1` because its score scratch is indexed by `[G, Q, S]`.
@@ -1306,6 +1372,6 @@ mod tests {
             planes_along_values: NonZeroUsize::new(2).unwrap(),
             ..CubeStagedAttentionMicrokernelSettings::DEFAULT
         };
-        assert!(CubeStagedAttentionMicrokernel::best(&hw, &f16_item(), &window_only).is_err());
+        assert!(CubeStagedAttentionMicrokernel::best(&cmma_hw, &f16_item(), &window_only).is_err());
     }
 }

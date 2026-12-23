@@ -327,7 +327,7 @@ mod tests {
     fn settings_cover_multiwarp_decode_and_decline_without_device_memory_scope() {
         let hw = offering_fp8();
         let listed = HypercubeLastArrivalFragmentAttentionRoutine::settings(&hw);
-        assert_eq!(listed.len(), 21 * 11);
+        assert_eq!(listed.len(), 25 * 11);
         assert_eq!(
             listed[0],
             HypercubeLastArrivalFragmentAttentionRoutineSettings::DEFAULT
@@ -340,6 +340,18 @@ mod tests {
             assert!(
                 listed.contains(&decode_setting(pv, Pipelining::DOUBLE, 8)),
                 "missing double-buffered pv={pv} split=8"
+            );
+        }
+        for pv in [2, 4] {
+            assert!(
+                listed.contains(&decode_setting(pv, Pipelining::TRIPLE, 2)),
+                "missing triple-buffered (1, 8) pv={pv} split=2"
+            );
+            let mut compact_triple = decode_setting(pv, Pipelining::TRIPLE, 2);
+            compact_triple.microkernel.cube.plane.seq_kv = NonZeroUsize::new(4).unwrap();
+            assert!(
+                listed.contains(&compact_triple),
+                "missing triple-buffered (1, 4) pv={pv} split=2"
             );
         }
         for splits in [3, 6, 12, 24] {
@@ -655,6 +667,7 @@ mod tests {
             (1, Pipelining::SINGLE),
             (2, Pipelining::DOUBLE),
             (4, Pipelining::SINGLE),
+            (4, Pipelining::TRIPLE),
         ] {
             let la_setting = decode_setting(pv, pipelining, 4);
             let part_setting = HypercubeFragmentPartialAttentionRoutineSettings {
@@ -867,6 +880,25 @@ mod tests {
                     bp.shared_memory.clone(),
                     [sum, out_elem, staged, prob],
                 );
+                {
+                    use cubecl::ir::pliron::printable::Printable;
+                    let ir = builder
+                        .scope
+                        .state()
+                        .entry_func
+                        .disp(builder.scope.ctx())
+                        .to_string();
+                    let after_plane_sync = ir
+                        .split_once("sync_scope Plane")
+                        .expect("fragment partial drain issues sync_plane")
+                        .1;
+                    let expected_epilogue_cube_syncs = if pv > 1 { 2 } else { 1 };
+                    assert_eq!(
+                        after_plane_sync.matches("sync_scope Cube").count(),
+                        expected_epilogue_cube_syncs,
+                        "single-row-group parallel drain must avoid per-plane turns (pv={pv})"
+                    );
+                }
             }
         }
 
