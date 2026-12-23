@@ -269,8 +269,8 @@ impl CubeStagedMatmulResolved {
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> Tile {
-        let (a, a_scale) = Self::staged_factor(a, comptime!(walk.fill_shift_log2.lhs), walk);
-        let (b, b_scale) = Self::staged_factor(b, comptime!(walk.fill_shift_log2.rhs), walk);
+        let (a, a_scale) = Self::staged_factor(a, walk.fill_shift_log2.lhs, walk);
+        let (b, b_scale) = Self::staged_factor(b, walk.fill_shift_log2.rhs, walk);
         let sum = Self::open_sum::<EA>(over, &a, &b, walk);
 
         Self::sum_walk(run, &sum, &a, &b, walk, storage);
@@ -298,8 +298,8 @@ impl CubeStagedMatmulResolved {
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> PlanesSumDrainer {
-        let (a, a_scale) = Self::staged_factor(a, comptime!(walk.fill_shift_log2.lhs), walk);
-        let (b, b_scale) = Self::staged_factor(b, comptime!(walk.fill_shift_log2.rhs), walk);
+        let (a, a_scale) = Self::staged_factor(a, walk.fill_shift_log2.lhs, walk);
+        let (b, b_scale) = Self::staged_factor(b, walk.fill_shift_log2.rhs, walk);
         let sum = Self::open_sum::<EA>(over, &a, &b, walk);
 
         let mut stages = Stages::smem_factors(
