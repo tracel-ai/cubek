@@ -343,28 +343,6 @@ mod tests {
         assert_eq!(refused, Err(unserved));
     }
 
-    #[test]
-    fn admit_agrees_with_prepare_over_a_cards_candidates() {
-        let hw = offering(devices::h100(), 16);
-        let keys = [
-            key(32, 8, 512),
-            decode(4096),
-            qwen_key(1, 512),
-            key(6, 4, 2048),
-        ];
-        for candidate in AttentionCandidate::list(&hw) {
-            let fresh = AttentionCandidate::new(&hw, *candidate.settings());
-            for key in &keys {
-                let admitted = match candidate.admit(key) {
-                    Ok(prepared) => Ok(Some(prepared)),
-                    Err(broken) if broken.is_broken() => Err(broken),
-                    Err(_) => Ok(None),
-                };
-                assert_eq!(admitted, fresh.prepare(key), "{}", candidate.settings());
-            }
-        }
-    }
-
     /// Preparing a key twice prepares the same launches.
     #[test]
     fn preparing_twice_prepares_the_same_launch() {

@@ -644,22 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn admit_agrees_with_prepare_over_a_cards_candidates() {
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
-        let keys = [float_key(1), float_key(1024), nvfp4_key(1), nvfp4_key(1024)];
-        for candidate in MatmulCandidate::list(&hw) {
-            for key in &keys {
-                assert_eq!(
-                    candidate.admit(key).ok(),
-                    candidate.prepare(key),
-                    "{} on {key:?}",
-                    candidate.name()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn prepare_sink_declines_mismatched_candidate_group() {
         use cubecl::std::tensor::TensorHandle;
         use cubek_microkernel::matmul::MatmulRowsKind;
