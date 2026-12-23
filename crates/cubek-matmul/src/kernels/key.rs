@@ -446,10 +446,6 @@ fn is_buffer_destination(destination: &MatmulDestination) -> bool {
     *destination == MatmulDestination::Buffer
 }
 
-fn is_as_stored(reading: &MatmulReading) -> bool {
-    *reading == MatmulReading::AsStored
-}
-
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -512,7 +508,7 @@ pub struct MatmulKey {
         with = "destination_serde"
     )]
     pub destination: MatmulDestination,
-    #[serde(default, skip_serializing_if = "is_as_stored")]
+    #[serde(default, skip_serializing_if = "MatmulReading::is_as_stored")]
     pub reading: MatmulReading,
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_workspace: bool,
@@ -558,7 +554,7 @@ impl core::fmt::Debug for MatmulKey {
             &mut key,
             "reading",
             &self.reading,
-            !is_as_stored(&self.reading),
+            !self.reading.is_as_stored(),
         );
         debug_optional_field(
             &mut key,
