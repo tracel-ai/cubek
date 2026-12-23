@@ -28,21 +28,21 @@ pub const WORD: ElemType = ElemType::UInt(UIntKind::U32);
 
 /// What [`StoredTensor::of_quantized`] declines: a scheme with no block scales along the dimension
 /// its words run along, or with a coarser level of more than one scale.
-pub const SCALES_NOT_ALONG_WORDS: Decline = Decline::Unserved {
+pub const SCALES_NOT_ALONG_WORDS: Decline = Decline::FormatUnserved {
     why: "the packed routines read block scales along the dimension the words run along, under \
           at most one scale for the whole tensor",
 };
 
 /// What [`StoredTensor::of_quantized`] declines: a batch of matrices, or values stored other than
 /// in contiguous rows.
-pub const PACKED_NOT_ONE_MATRIX_IN_ROWS: Decline = Decline::Unserved {
+pub const PACKED_NOT_ONE_MATRIX_IN_ROWS: Decline = Decline::FormatUnserved {
     why: "the packed routines read one quantized matrix in row-major rows",
 };
 
 /// What reading a packed tensor as a stack of slabs declines: slabs that split one read of its
 /// words, one block of its scales or one word of block scales; and for words stored in tiles,
 /// slabs along anything but its rows, or that split a strip of its tiles.
-pub const PACKED_STACK_UNREAD: Decline = Decline::Unserved {
+pub const PACKED_STACK_UNREAD: Decline = Decline::FormatUnserved {
     why: "a packed stack is read slab by slab, each slab whole reads, whole scale blocks and \
           whole words of block scales, and in tiles whole strips of its rows",
 };
@@ -51,13 +51,13 @@ pub const PACKED_STACK_UNREAD: Decline = Decline::Unserved {
 /// stored in tiles, outer scales a batch cannot share (any but the whole tensor's) or any under a
 /// window, a read already stacked or windowed, rows a batch does not divide, or rows past the
 /// matrix's.
-pub const PACKED_BATCH_UNREAD: Decline = Decline::Unserved {
+pub const PACKED_BATCH_UNREAD: Decline = Decline::FormatUnserved {
     why: "a packed batch or window is read from words in rows, a batch with no outer scale but \
           the whole tensor's and a window with none, once, over rows the matrix holds",
 };
 
 /// What a read of a packed tensor declines: values stored in tiles it reads no whole load of.
-pub const STORED_TILES_UNREAD: Decline = Decline::Unserved {
+pub const STORED_TILES_UNREAD: Decline = Decline::FormatUnserved {
     why: "a packed read takes values stored in tiles shaped [n, k / block, block] from a \
           whole word, a load one run along k and one along n",
 };

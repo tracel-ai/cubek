@@ -238,16 +238,24 @@ impl PlaneShuffleMatmulMicrokernelSettings {
     /// Why these settings serve nothing on a device: settings reading in stored tiles or by block
     /// read a packed rhs alone, and every setting needs what the shuffle's `DECLINE` names.
     pub(crate) fn decline(&self) -> &'static str {
+        match self.reads_packed_alone() {
+            true => PACKED_SETTINGS_DECLINE,
+            false => PlaneShuffleMatmulMicrokernel::DECLINE,
+        }
+    }
+
+    /// Whether these settings read in stored tiles or by block, which only a packed rhs is.
+    pub(crate) fn reads_packed_alone(&self) -> bool {
         match (self.by_block, self.load_word_count, self.k_split) {
             (true, _, _)
             | (_, Some(_), _)
-            | (false, None, PlaneShuffleKSplit::Run(Run::StoredTile)) => PACKED_SETTINGS_DECLINE,
+            | (false, None, PlaneShuffleKSplit::Run(Run::StoredTile)) => true,
             (
                 false,
                 None,
                 PlaneShuffleKSplit::WholePlane
                 | PlaneShuffleKSplit::Run(Run::Load | Run::Transaction),
-            ) => PlaneShuffleMatmulMicrokernel::DECLINE,
+            ) => false,
         }
     }
 }

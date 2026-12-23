@@ -119,7 +119,7 @@ const ARRIVAL_SLOT_BYTES: usize = size_of::<u32>();
 impl HypercubeLastArrivalMatmulRoutine {
     /// What it declines on a device that does not say how many workers it has, the count its grid
     /// is sized by.
-    pub const UNSIZED: Decline = Decline::Unserved {
+    pub const UNSIZED: Decline = Decline::CardLacks {
         why: "the last-arrival routine sizes its grid by the device's workers, which this device does not report",
     };
 
@@ -564,9 +564,7 @@ impl HypercubeLastArrivalMatmulRoutine {
                 !landed || item.blocks.is_some() || candidate.cube().decoded().is_none()
             })
             .find_map(|candidate| candidate.with_fill(fill.engine).summed(hw, item))
-            .ok_or(Decline::Unserved {
-                why: HypercubeStagedMatmulMicrokernel::DECLINE,
-            })
+            .ok_or_else(|| HypercubeStagedMatmulMicrokernel::refusal(hw, item, settings))
     }
 
     /// Core preparation returning `(blueprint, grid, required_workspace_bytes)`.
@@ -1050,7 +1048,14 @@ mod tests {
         };
         let declined = HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings);
         assert!(
-            matches!(declined, Err(Decline::Unserved { .. })),
+            matches!(
+                declined,
+                Err(Decline::Unserved { .. }
+                    | Decline::CardLacks { .. }
+                    | Decline::FormatUnserved { .. }
+                    | Decline::ShapeUnserved { .. }
+                    | Decline::NotItsInput { .. })
+            ),
             "{settings}: {declined:?}"
         );
     }
@@ -1108,12 +1113,7 @@ mod tests {
         };
         let declined = HypercubeLastArrivalMatmulRoutine::prepare(&isolated, &problem, &settings);
         assert!(
-            matches!(
-                declined,
-                Err(Decline::Unserved {
-                    why: HypercubeStagedMatmulMicrokernel::DECLINE
-                })
-            ),
+            declined.as_ref().err() == Some(&HypercubeStagedMatmulMicrokernel::CUBES_UNMET),
             "{declined:?}"
         );
         let uncounted = {
@@ -1463,7 +1463,11 @@ mod tests {
             .in_roles(cubek_std::layout::ColumnRoles::Pairs);
         assert!(matches!(
             HypercubeLastArrivalMatmulRoutine::prepare(&hw, &multi_role, &settings),
-            Err(Decline::Unserved { .. })
+            Err(Decline::Unserved { .. }
+                | Decline::CardLacks { .. }
+                | Decline::FormatUnserved { .. }
+                | Decline::ShapeUnserved { .. }
+                | Decline::NotItsInput { .. })
         ));
     }
 
@@ -1613,7 +1617,11 @@ mod tests {
         let paired = exact.in_roles(ColumnRoles::Pairs);
         assert!(matches!(
             HypercubeLastArrivalMatmulRoutine::prepare(&hw, &paired, &settings),
-            Err(Decline::Unserved { .. })
+            Err(Decline::Unserved { .. }
+                | Decline::CardLacks { .. }
+                | Decline::FormatUnserved { .. }
+                | Decline::ShapeUnserved { .. }
+                | Decline::NotItsInput { .. })
         ));
     }
 

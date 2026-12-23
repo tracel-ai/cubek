@@ -12,7 +12,7 @@ use cubek_std::{Hardware, Instructions, block_scaled_mma};
 /// What a launch of this kind declines whatever the routine: a packed input a read of which
 /// straddles two scale tiles, or an `n` or a `k` that the [vector
 /// region](cubecl::tile::VectorRegion) does not divide.
-pub const MATMUL_READS_UNCLOSED: Decline = Decline::Unserved {
+pub const MATMUL_READS_UNCLOSED: Decline = Decline::ShapeUnserved {
     why: "the packed routines read packed inputs whose reads sit inside one scale tile, and whose \
           n and k are whole reads: the least box every load of the inputs' values and of their \
           scales fills whole",
@@ -20,7 +20,7 @@ pub const MATMUL_READS_UNCLOSED: Decline = Decline::Unserved {
 
 /// What a product of two packed inputs declines where a read of one along `K` splits a word of
 /// the other: the two are contracted a read at a time.
-pub const MATMUL_PACKED_READS_SPLIT: Decline = Decline::Unserved {
+pub const MATMUL_PACKED_READS_SPLIT: Decline = Decline::FormatUnserved {
     why: "two packed inputs are contracted a read along k at a time, and a read of one splits a \
           word of the other",
 };

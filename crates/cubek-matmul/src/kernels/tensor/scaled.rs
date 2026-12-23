@@ -12,7 +12,7 @@ use cubek_std::matmul_dimensions::K;
 
 /// What [`StoredTensor::of_quantized`](super::StoredTensor::of_quantized) declines: a scheme or
 /// layout it does not read as scaled 8-bit floats.
-pub const SCALES_WITHIN_CONTRACTION: Decline = Decline::Unserved {
+pub const SCALES_WITHIN_CONTRACTION: Decline = Decline::FormatUnserved {
     why: "a matrix under scales alone is 8-bit floats a byte each, under one level of scales, \
           each over the whole contraction and over one position or all of the other dimension",
 };

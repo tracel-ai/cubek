@@ -13,7 +13,7 @@ use cubek_std::tensor::PlainTensor;
 
 /// What a packed launch declines before preparing anything: a packed cache whose buffers are not as
 /// [`PackedAttentionCache`] says.
-pub const PACKED_CACHE_UNREAD: Decline = Decline::Unserved {
+pub const PACKED_CACHE_UNREAD: Decline = Decline::FormatUnserved {
     why: "a packed cache is u32 words whose fields of a row are adjacent, f32 norms of the same \
           rows, and f32 codebooks with an entry for every index",
 };

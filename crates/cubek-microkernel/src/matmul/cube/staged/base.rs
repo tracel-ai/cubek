@@ -17,7 +17,7 @@ use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
-use cubecl::tile::space::Coverage;
+use cubecl::tile::space::{ComputeScope, Coverage};
 use cubecl::tile::stage::{Pipelining, RingFill, RingRoom, RingShape, StagedOperands};
 use cubecl::tile::{
     BaseRegion, Dimension, FragmentSource, LaneMap, Levels, Scratch, Space, StageStorage,
@@ -120,7 +120,60 @@ pub enum CubeStagedDrain {
 
 impl CubeStagedMatmulMicrokernel {
     /// What a packed item whose scales do not group `K` is declined with.
-    pub const UNGROUPED_K: Decline = Decline::Unserved {
+    /// What a device committing to no plane width is declined with.
+    pub const NO_PLANE_WIDTH: Decline = Decline::CardLacks {
+        why: "a plane's matrix instruction needs a plane width the device commits to, and this \
+              device commits to none",
+    };
+
+    /// What a device with no matrix instruction is declined with.
+    pub const NO_MATRIX_INSTRUCTION: Decline = Decline::CardLacks {
+        why: "the device offers no matrix instruction",
+    };
+
+    /// What a float product no matrix instruction opens a sum for is declined with.
+    pub const NO_FRAGMENT: Decline = Decline::CardLacks {
+        why: "the device offers no matrix instruction for the product's elements and sum at these \
+              settings' grid",
+    };
+
+    /// What a setting leaving an input unstaged that no plane reads in place is declined with.
+    pub const UNSTAGED_UNREAD: Decline = Decline::FormatUnserved {
+        why: "these settings leave an input unstaged, which a plane reads where it lies only \
+              through a manual mma, undecoded, and in fragments a stage deep only at a 16-bit \
+              element",
+    };
+
+    /// What two packed inputs no instruction multiplies as stored are declined with.
+    pub const NO_BLOCK_SCALED_INSTRUCTION: Decline = Decline::CardLacks {
+        why: "two packed inputs are read as stored, and the device offers no block-scaled matrix \
+              instruction for their formats at these settings",
+    };
+
+    /// What two packed inputs are declined with at settings staging more than one step.
+    pub const PACKED_PAIR_STAGES_ONE_STEP: Decline = Decline::ShapeUnserved {
+        why: "two packed inputs are read as stored, one instruction step of K a stage, and these \
+              settings stage more",
+    };
+
+    /// What a packed input no matrix instruction takes once decoded is declined with.
+    pub const NO_DECODED_INSTRUCTION: Decline = Decline::CardLacks {
+        why: "the device offers no matrix instruction for the float input's element whose step of \
+              K divides the packed input's scale block",
+    };
+
+    /// What a step of K that is not whole scale blocks is declined with.
+    pub const DECODED_STEP_UNWHOLE: Decline = Decline::ShapeUnserved {
+        why: "against a packed input a step of K is whole scale blocks, each a whole number of the \
+              instruction's steps in the loads the units read, and these settings' step is not",
+    };
+
+    /// What candidates a routine's copy engine takes none of are declined with.
+    pub const LANDED_UNSUMMED: Decline = Decline::CardLacks {
+        why: "the operands the copy engine lands open no sum on these settings' planes",
+    };
+
+    pub const UNGROUPED_K: Decline = Decline::FormatUnserved {
         why: "the packed staged matmul stages K a scale block at a time, and this packed input's scales do not group K",
     };
 
@@ -735,18 +788,34 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
         item: &MatmulWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let float = item
-            .blocks
-            .is_none()
-            .then(|| Self::as_stored_candidates(hw, item, settings));
-        let packed = item
-            .blocks
-            .is_some()
-            .then(|| Self::candidates_in_blocks(hw, item, settings));
-        (float.into_iter().flatten())
-            .chain(packed.into_iter().flatten())
-            .filter_map(|candidate| candidate.summed(hw, item))
+        Self::opened(hw, item, settings)
             .filter(|candidate| candidate.plan.reads_unstaged_where_it_lies(hw, item))
+    }
+
+    /// The first cause that empties the candidates. Candidates that stand are ones a routine's
+    /// copy engine refused.
+    fn refusal(hw: &Hardware, item: &MatmulWorkItem, settings: &Self::Settings) -> Decline {
+        if Self::candidates(hw, item, settings).next().is_some() {
+            return Self::LANDED_UNSUMMED;
+        }
+        if settings.plane.holder == ComputeScope::MMA_PLANE_GROUP {
+            return Decline::CardLacks {
+                why: settings.decline(),
+            };
+        }
+        if hw.plane_dim().is_err() {
+            return Self::NO_PLANE_WIDTH;
+        }
+        if !hw.offers_matrix_instruction() {
+            return Self::NO_MATRIX_INSTRUCTION;
+        }
+        if Self::opened(hw, item, settings).next().is_some() {
+            return Self::UNSTAGED_UNREAD;
+        }
+        match item.blocks {
+            None => Self::NO_FRAGMENT,
+            Some(space) => Self::refusal_in_blocks(hw, item, settings, space),
+        }
     }
 
     /// Its ring reads both operands out of their tiles a stage at a time, in stretches of the
@@ -839,6 +908,53 @@ impl CubeStagedMatmulMicrokernel {
                 )
             });
         rounded.into_iter().chain(as_stored)
+    }
+
+    /// The planes whose sum opens, before the input each leaves unstaged is checked.
+    fn opened(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &CubeStagedMatmulMicrokernelSettings,
+    ) -> impl Iterator<Item = Self> {
+        let float = item
+            .blocks
+            .is_none()
+            .then(|| Self::as_stored_candidates(hw, item, settings));
+        let packed = item
+            .blocks
+            .is_some()
+            .then(|| Self::candidates_in_blocks(hw, item, settings));
+        (float.into_iter().flatten())
+            .chain(packed.into_iter().flatten())
+            .filter_map(|candidate| candidate.summed(hw, item))
+    }
+
+    /// Why no plane opens over the block-split `space` of `item`.
+    fn refusal_in_blocks(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &CubeStagedMatmulMicrokernelSettings,
+        space: MatmulBlocks,
+    ) -> Decline {
+        if space.packings.lhs.is_some() && space.packings.rhs.is_some() {
+            return match settings.stage_steps.get() {
+                1 => Self::NO_BLOCK_SCALED_INSTRUCTION,
+                _ => Self::PACKED_PAIR_STAGES_ONE_STEP,
+            };
+        }
+        let item = &item.with_blocks(space.finest());
+        let plane = CubeStagedMatmulPlan::block(item).and_then(|block| {
+            PlaneFragmentMatmulMicrokernel::decoding_plane(
+                hw,
+                &item.decoded(),
+                &PlaneFragmentMatmulMicrokernelSettings::DEFAULT,
+                block,
+            )
+        });
+        match plane {
+            None => Self::NO_DECODED_INSTRUCTION,
+            Some(_) => Self::DECODED_STEP_UNWHOLE,
+        }
     }
 
     /// The planes over the block-split space of `item`: first those reading its packed inputs as

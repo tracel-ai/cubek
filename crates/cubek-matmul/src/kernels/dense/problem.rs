@@ -1111,25 +1111,25 @@ impl EstimatedProblem for MatmulRoutineProblem {
 
 /// What a routine whose kernel reads no packed operand declines: a packed one, which the packed
 /// routines read.
-pub const MATMUL_PACKED_UNREAD: Decline = Decline::Unserved {
+pub const MATMUL_PACKED_UNREAD: Decline = Decline::FormatUnserved {
     why: "this routine reads float operands; a packed one runs on the packed routines",
 };
 
 /// What a launch declines for a packed stack under [`OuterScaleSpread::PerSlabRow`] scales whose
 /// values are decoded in an 8-bit element, which holds no product with them.
-pub const MATMUL_SLAB_ROW_SCALES_IN_8_BITS: Decline = Decline::Unserved {
+pub const MATMUL_SLAB_ROW_SCALES_IN_8_BITS: Decline = Decline::FormatUnserved {
     why: "a packed stack's outer scales of each slab's rows are multiplied into its values as \
           they are read, which an 8-bit element holds no product with",
 };
 
 /// What a routine whose planes cut the rows declines: grouped rows, which no level cuts.
-pub const MATMUL_GROUPED_ROWS_UNREAD: Decline = Decline::Unserved {
+pub const MATMUL_GROUPED_ROWS_UNREAD: Decline = Decline::FormatUnserved {
     why: "this routine's planes cut the rows, which a table ending row groups places whole",
 };
 
 /// What a launch declines whatever the device: a cube's box holding other rows than a row group,
 /// which no level cuts.
-pub const MATMUL_BOX_OTHER_THAN_ROW_GROUP: Decline = Decline::Unserved {
+pub const MATMUL_BOX_OTHER_THAN_ROW_GROUP: Decline = Decline::ShapeUnserved {
     why: "a cube's box holds exactly `max_rows` rows, one row group, which no level cuts",
 };
 
@@ -1141,19 +1141,19 @@ pub const MATMUL_GROUPED_ROWS_SWIZZLED: Decline = Decline::Unserved {
 
 /// What a launch declines whatever the device: grouped rows over an lhs stored in tiles, which a
 /// row group is not placed over.
-pub const MATMUL_GROUPED_ROWS_OVER_TILED_LHS: Decline = Decline::Unserved {
+pub const MATMUL_GROUPED_ROWS_OVER_TILED_LHS: Decline = Decline::FormatUnserved {
     why: "grouped rows are read in rows, which an lhs stored in tiles is not",
 };
 
 /// What a launch declines whatever the device: gathered rows over an lhs whose rows are not
 /// contiguous, which a row read through a table is.
-pub const MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS: Decline = Decline::Unserved {
+pub const MATMUL_GATHERED_LHS_ROWS_NOT_CONTIGUOUS: Decline = Decline::FormatUnserved {
     why: "gathered rows are read a whole row at a time, which needs an lhs whose rows are contiguous",
 };
 
 /// What a launch declines whatever the device: gathered rows whose table is not one source row per
 /// row of each group.
-pub const MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW: Decline = Decline::Unserved {
+pub const MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW: Decline = Decline::ShapeUnserved {
     why: "the table of source rows holds one `u32` per row of each group, `[groups, max_rows]`",
 };
 
@@ -1193,19 +1193,19 @@ pub const MATMUL_WORKSPACE_TOO_SMALL: Decline = Decline::Unserved {
 };
 
 /// What a last-arrival routine declines on devices lacking global `Atomic<u32>` add/load-store.
-pub const MATMUL_ATOMIC_U32_UNSUPPORTED: Decline = Decline::Unserved {
+pub const MATMUL_ATOMIC_U32_UNSUPPORTED: Decline = Decline::CardLacks {
     why: "the last-arrival routine requires global Atomic<u32> add and load-store support",
 };
 
 /// What a fixed-grid routine declines on empty (`0`-extent) products.
-pub const MATMUL_ZERO_EXTENT_UNSUPPORTED: Decline = Decline::Unserved {
+pub const MATMUL_ZERO_EXTENT_UNSUPPORTED: Decline = Decline::ShapeUnserved {
     why: "a fixed-grid last-arrival launch declines zero-extent products",
 };
 
 /// What a launch taking its block scales as words copied by the units declines: scales kept in
 /// tiles of their own ([`TileOrder::scales_in_tiles`]). The units bind the words from the rows a
 /// matrix in rows keeps them in; only the TMA engine lands the tiles whole.
-pub const MATMUL_SCALE_WORDS_IN_TILES: Decline = Decline::Unserved {
+pub const MATMUL_SCALE_WORDS_IN_TILES: Decline = Decline::FormatUnserved {
     why: "this launch's units copy its block scales as words of their rows, and this matrix keeps \
           them in tiles of their own, which only the TMA engine lands",
 };
@@ -1213,7 +1213,7 @@ pub const MATMUL_SCALE_WORDS_IN_TILES: Decline = Decline::Unserved {
 /// What a fill or a store the TMA engine moves declines: an operand of rows one element wide
 /// ([`rows_one_element_wide`](MatmulRoutineProblem::rows_one_element_wide)), whose rows a tensor
 /// map cannot step between, so the cube's units move them.
-pub const MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA: Decline = Decline::Unserved {
+pub const MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA: Decline = Decline::ShapeUnserved {
     why: "a tensor map steps between rows by whole 16-byte lines, and this operand's rows are one \
           element wide; the cube's units move them",
 };
@@ -1221,14 +1221,14 @@ pub const MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA: Decline = Decline::Unserved {
 /// What a launch whose stages the TMA engine would fill declines where the tile, handed the tensor
 /// map the launch would bind over a plain input, would move that input by another engine: the
 /// launch binds tensor maps only where the tile reads them as it lands them.
-pub const MATMUL_TILE_LANDS_NO_TMA_BOX: Decline = Decline::Unserved {
+pub const MATMUL_TILE_LANDS_NO_TMA_BOX: Decline = Decline::FormatUnserved {
     why: "the tile moves this input by another engine than the TMA engine through the tensor map \
           the launch would bind over it",
 };
 
 /// What a launch over a packed input declines where its levels reach past the end of `K`: the
 /// input is bound a whole read wide along `K`, and no mask checks a vector line of its words.
-pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {
+pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::ShapeUnserved {
     why: "a packed input is read a whole read wide along k, which no mask checks, and this \
           launch's levels reach past the end of k",
 };
@@ -1237,7 +1237,7 @@ pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {
 /// window matches a contiguous storage tile and the launch overhangs a dimension that operand
 /// addresses: inside its storage tile a window is read as one unmasked run, so binding refuses
 /// the launch ([`Decline::CheckedInsideStorageTile`]).
-pub const MATMUL_STORAGE_TILE_OVERHANGS: Decline = Decline::Unserved {
+pub const MATMUL_STORAGE_TILE_OVERHANGS: Decline = Decline::ShapeUnserved {
     why: "a storage-tiled packed input is read as one unmasked run at a matching partitioning \
           level, and this launch overhangs a dimension it addresses",
 };

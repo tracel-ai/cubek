@@ -158,7 +158,7 @@ mod tests {
             let prepared =
                 CubeRmsNormRoutine::prepare(&hw, &problem, &CubeRmsNormRoutineSettings::DEFAULT);
             assert!(
-                matches!(prepared, Err(Decline::Unserved { why: details }) if details == CubeRowReduceMicrokernel::DECLINE),
+                matches!(prepared, Err(Decline::Unserved { why: details } | Decline::CardLacks { why: details } | Decline::FormatUnserved { why: details } | Decline::ShapeUnserved { why: details } | Decline::NotItsInput { why: details }) if details == CubeRowReduceMicrokernel::DECLINE),
                 "{hw:?}"
             );
         }

@@ -313,7 +313,11 @@ mod tests {
                 let zero = CubeMaxPoolRoutineSettings::new(0, 2, 1);
                 assert!(matches!(
                     CubeMaxPoolRoutine::prepare(&hw, problem, &zero),
-                    Err(Decline::Unserved { .. })
+                    Err(Decline::Unserved { .. }
+                        | Decline::CardLacks { .. }
+                        | Decline::FormatUnserved { .. }
+                        | Decline::ShapeUnserved { .. }
+                        | Decline::NotItsInput { .. })
                 ));
             }
         }

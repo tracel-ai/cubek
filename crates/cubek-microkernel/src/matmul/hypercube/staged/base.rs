@@ -255,6 +255,20 @@ impl core::fmt::Display for HypercubeStagedMatmulMicrokernelSettings {
     }
 }
 
+impl HypercubeStagedMatmulMicrokernel {
+    /// What a device where one cube's stores do not reach another is declined with.
+    pub const CUBES_UNMET: Decline = Decline::CardLacks {
+        why: "the hypercube's cubes meet at their box, which needs a device where one cube's \
+              stores reach another within a launch",
+    };
+
+    /// What a cube whose planes do not each drain their own tile is declined with.
+    pub const PLANES_MERGE: Decline = Decline::Unserved {
+        why: "the hypercube's planes each drain their own tile with none set aside to fill, and \
+              these settings' cube drains otherwise",
+    };
+}
+
 impl Microkernel for HypercubeStagedMatmulMicrokernel {
     type WorkItem = MatmulWorkItem;
     type Settings = HypercubeStagedMatmulMicrokernelSettings;
@@ -293,6 +307,18 @@ impl Microkernel for HypercubeStagedMatmulMicrokernel {
         CubeStagedMatmulMicrokernel::candidates(hw, item, &settings.cube)
             .filter(move |cube| meets && cube.drain() == CubeStagedDrain::EachPlane)
             .map(|cube| Self { cube })
+    }
+
+    /// A device whose cubes cannot meet, then the cube microkernel's own refusal, then a cube
+    /// whose planes do not each drain their tile.
+    fn refusal(hw: &Hardware, item: &MatmulWorkItem, settings: &Self::Settings) -> Decline {
+        if !hw.properties.features.device_memory_scope {
+            return Self::CUBES_UNMET;
+        }
+        match CubeStagedMatmulMicrokernel::candidates(hw, item, &settings.cube).next() {
+            None => CubeStagedMatmulMicrokernel::refusal(hw, item, &settings.cube),
+            Some(_) => Self::PLANES_MERGE,
+        }
     }
 
     /// Its cubes' microkernel's: each plane drains its tile in lines to where its box meets the

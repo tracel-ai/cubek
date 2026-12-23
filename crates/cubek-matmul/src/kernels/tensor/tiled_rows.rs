@@ -9,7 +9,7 @@ use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
 /// What a tiled launch declines before preparing anything: an output that is not a float matrix
 /// of the producer's rows stored in tiles, at the producer's element.
-pub const TILED_ROWS_UNSERVED: Decline = Decline::Unserved {
+pub const TILED_ROWS_UNSERVED: Decline = Decline::FormatUnserved {
     why: "a tiled output is a float matrix of the producer's rows, stored in tiles, at its element",
 };
 

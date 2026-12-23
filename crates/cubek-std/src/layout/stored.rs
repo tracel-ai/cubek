@@ -651,7 +651,7 @@ impl Operand {
         let read = self.read(dimension);
         let Some(scale) = self.grouping(dimension, extent) else {
             let Some(reads_per_unit) = whole_reads_per_unit(extent, read, units) else {
-                return Err(Decline::Unserved {
+                return Err(Decline::ShapeUnserved {
                     why: "a unit's run of the dimension is not positive whole reads: the units \
                           cut it finer than one read brings",
                 });
@@ -677,7 +677,7 @@ impl Operand {
             }
         };
         if !valid_spread {
-            return Err(Decline::Unserved {
+            return Err(Decline::ShapeUnserved {
                 why: "the units do not distribute the scales' words: a turn is a word of scales a \
                       unit, and the blocks do not hold whole words for every unit",
             });
@@ -1230,7 +1230,11 @@ mod tests {
     fn a_unit_run_short_of_a_read_is_declined() {
         assert!(matches!(
             one_block().spread_across(K, 32, 32),
-            Err(Decline::Unserved { .. })
+            Err(Decline::Unserved { .. }
+                | Decline::CardLacks { .. }
+                | Decline::FormatUnserved { .. }
+                | Decline::ShapeUnserved { .. }
+                | Decline::NotItsInput { .. })
         ));
     }
 
@@ -1239,7 +1243,11 @@ mod tests {
     fn a_unit_run_with_partial_read_is_declined() {
         assert!(matches!(
             ungrouped_k_reads().spread_across(K, 24, 1),
-            Err(Decline::Unserved { .. })
+            Err(Decline::Unserved { .. }
+                | Decline::CardLacks { .. }
+                | Decline::FormatUnserved { .. }
+                | Decline::ShapeUnserved { .. }
+                | Decline::NotItsInput { .. })
         ));
     }
 
@@ -1248,7 +1256,11 @@ mod tests {
     fn an_empty_ungrouped_extent_is_declined() {
         assert!(matches!(
             one_block().spread_across(K, 0, 1),
-            Err(Decline::Unserved { .. })
+            Err(Decline::Unserved { .. }
+                | Decline::CardLacks { .. }
+                | Decline::FormatUnserved { .. }
+                | Decline::ShapeUnserved { .. }
+                | Decline::NotItsInput { .. })
         ));
     }
 
@@ -1327,7 +1339,11 @@ mod tests {
     fn a_grouped_dimension_with_fewer_scale_words_than_units_is_declined() {
         assert!(matches!(
             nvfp4().spread_across(K, 128, 4),
-            Err(Decline::Unserved { .. })
+            Err(Decline::Unserved { .. }
+                | Decline::CardLacks { .. }
+                | Decline::FormatUnserved { .. }
+                | Decline::ShapeUnserved { .. }
+                | Decline::NotItsInput { .. })
         ));
     }
 

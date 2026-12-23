@@ -138,7 +138,7 @@ mod tests {
     };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernel;
-    use cubek_std::devices;
+    use cubek_std::devices::{self, DescribedCard};
     use cubek_std::microkernel::Microkernel;
     use cubek_std::routine::{EstimatedProblem, Routine};
 
@@ -339,7 +339,7 @@ mod tests {
         let refused = staged(&bare).admit(&qwen_key(1, 2048));
 
         assert!(admitted.is_ok(), "{admitted:?}");
-        let unserved = Decline::Unserved {
+        let unserved = Decline::CardLacks {
             why: CubeStagedAttentionMicrokernel::decline(&settings.microkernel),
         };
         assert_eq!(refused, Err(unserved));
@@ -359,6 +359,22 @@ mod tests {
                 "{}",
                 candidate.settings()
             );
+        }
+    }
+
+    /// Every case a candidate takes on a described card says how it computes.
+    #[test]
+    fn every_accepted_candidate_on_a_described_card_says_its_instruction() {
+        let keys = [qwen_key(1, 2048), qwen_key(256, 256)];
+        for card in DescribedCard::ALL {
+            for candidate in AttentionCandidate::list(&card.to_hardware()) {
+                for key in &keys {
+                    let accepted = candidate.admit(key).is_ok();
+                    let estimate = candidate.estimate(key).expect("nothing breaks");
+                    let says = estimate.is_some_and(|estimate| estimate.attention.work.is_some());
+                    assert_eq!(says, accepted, "{card:?} {key:?}");
+                }
+            }
         }
     }
 }

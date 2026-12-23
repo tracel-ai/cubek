@@ -206,7 +206,7 @@ impl PlaneFragmentMatmulMicrokernel {
 
     /// What a packed item holding none or more than
     /// [`MAX_PACKED_ROW_COUNT`](Self::MAX_PACKED_ROW_COUNT) rows whole is declined with.
-    pub const ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
+    pub const ROWS_OUT_OF_RANGE: Decline = Decline::ShapeUnserved {
         why: "the plane fragment holds from one to \
               `PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT` rows whole against a packed \
               rhs across its fragments along m, or rows a stage tiles",
@@ -534,7 +534,7 @@ impl PlaneFragmentMatmulMicrokernel {
     /// What a packed item whose operands are not a 16-bit lhs against an rhs of `e2m1` codes under
     /// one level of `ue4m3` or `ue8m0` scale blocks a multiple of sixteen along `K`, read along
     /// `K` alone, is declined with.
-    const OPERANDS_UNSERVED: Decline = Decline::Unserved {
+    const OPERANDS_UNSERVED: Decline = Decline::FormatUnserved {
         why: "the plane fragment contracts a packed rhs of e2m1 codes under one level of ue4m3 or \
               ue8m0 scale blocks against a 16-bit lhs, the rhs read along K alone, in blocks of \
               sixteen",
@@ -587,7 +587,7 @@ impl PlaneFragmentMatmulMicrokernel {
     /// has, its target laying that instruction's lanes out as lane runs read them
     /// ([`LaneMap`]), and its planes are the width that lane map is laid over. RDNA3's map holds
     /// each cell of `B` in both halves of the plane, so a plane there decodes each code twice.
-    fn decodes(hw: &Hardware, lhs: ElemType, sum: ElemType) -> bool {
+    pub(crate) fn decodes(hw: &Hardware, lhs: ElemType, sum: ElemType) -> bool {
         let offered = Self::decoding_instruction(hw, lhs, sum)
             .is_some_and(|decoding| manual_mma(hw).any(|shape| shape == decoding));
         offered && hw.plane_size() == Ok(LaneMap::PLANE_UNITS as u32)

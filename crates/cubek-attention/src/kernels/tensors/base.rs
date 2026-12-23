@@ -24,39 +24,39 @@ use admitter::AttentionAdmitter;
 
 /// What a launch declines before preparing anything: an element the routines do not take, or
 /// operands of two elements other than an FP8 score's.
-pub const ATTENTION_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
+pub const ATTENTION_ELEMENT_UNVERIFIED: Decline = Decline::FormatUnserved {
     why: "the microkernel attention takes an f32, f16 or bf16 query, and keys and values each in \
           one of those or in e4m3",
 };
 
 /// What a packed launch declines before preparing anything: an operand packed at a width the
 /// decode does not read, two, four and eight bits being the ones it does.
-pub const PACKED_WIDTH_UNREAD: Decline = Decline::Unserved {
+pub const PACKED_WIDTH_UNREAD: Decline = Decline::FormatUnserved {
     why: "the packed attention reads operands of two, four and eight bits",
 };
 
 /// What a launch declines before preparing anything: query heads that do not split evenly over
 /// the key heads.
-pub const ATTENTION_GROUP_UNEVEN: Decline = Decline::Unserved {
+pub const ATTENTION_GROUP_UNEVEN: Decline = Decline::ShapeUnserved {
     why: "the microkernel attention's query heads are a whole group per key head",
 };
 
 /// What a launch declines before preparing anything: queries that are no `[b, h, q, d]`, or, lying
 /// end to end, no `[Σ q_b, h, d]` under `u32` ends `[b]`, or whose `d` is not what the cache's keys
 /// are scored over.
-pub const ATTENTION_QUERIES_UNREAD: Decline = Decline::Unserved {
+pub const ATTENTION_QUERIES_UNREAD: Decline = Decline::ShapeUnserved {
     why: "queries are [b, h, q, d], or [Σ q_b, h, d] under u32 ends [b], d the keys' head dim, \
           twice it under a QJL fix-up",
 };
 
 /// What a launch declines before preparing anything: more query elements than a `u32` counts.
-pub const ATTENTION_QUERIES_UNCOUNTED: Decline = Decline::Unserved {
+pub const ATTENTION_QUERIES_UNCOUNTED: Decline = Decline::ShapeUnserved {
     why: "a query's elements are counted in a u32",
 };
 
 /// What a launch declines before preparing anything: attended lengths other than one `u32`, or one
 /// a sequence.
-pub const ATTENTION_LENGTHS_UNREAD: Decline = Decline::Unserved {
+pub const ATTENTION_LENGTHS_UNREAD: Decline = Decline::FormatUnserved {
     why: "attended lengths are u32 of rank one, one value or one a sequence",
 };
 
@@ -73,20 +73,20 @@ pub const ATTENTION_CACHE_UNPAGED: Decline = Decline::Unserved {
 
 /// What an attention declines when replacing the page table with a tensor that is not `u32` of the
 /// admitted `[b, pages_per_sequence]` shape.
-pub const ATTENTION_PAGES_UNREAD: Decline = Decline::Unserved {
+pub const ATTENTION_PAGES_UNREAD: Decline = Decline::ShapeUnserved {
     why: "a replacement page table is u32 of the admitted table's [b, pages_per_sequence] shape",
 };
 
 /// What an attention declines of a mask: another shape than the scores', or queries that lie end
 /// to end.
-pub const ATTENTION_MASK_UNREAD: Decline = Decline::Unserved {
+pub const ATTENTION_MASK_UNREAD: Decline = Decline::ShapeUnserved {
     why: "a mask is [b, h, q, s], one cell a score, over queries [b, h, q, d]",
 };
 
 /// What an attention declines of a distance bias: a table that is no `[b, h, q, extent]`, or
 /// `[Σ q_b, h, extent]` for queries that lie end to end, of an element the routines do not read, or
 /// of no distance.
-pub const ATTENTION_DISTANCE_BIAS_UNREAD: Decline = Decline::Unserved {
+pub const ATTENTION_DISTANCE_BIAS_UNREAD: Decline = Decline::ShapeUnserved {
     why: "a distance bias is [b, h, q, extent], or [Σ q_b, h, extent] for queries end to end, of \
           f32, f16 or bf16, its extent at least one",
 };
@@ -106,14 +106,14 @@ pub const ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED: Decline = Decline::Unserved 
 
 /// What an attention declines of a logsumexp: one over a packed cache, or another than `[b, h, q]`
 /// (`[Σ q_b, h]` for queries end to end) in the sum's element.
-pub const ATTENTION_LOGSUMEXP_UNWRITTEN: Decline = Decline::Unserved {
+pub const ATTENTION_LOGSUMEXP_UNWRITTEN: Decline = Decline::FormatUnserved {
     why: "an attention writes its logsumexp [b, h, q], or [Σ q_b, h] for queries end to end, in \
           f32 over a float cache",
 };
 
 /// What a launch declines before preparing anything: an output of another shape or element than
 /// the attention writes.
-pub const ATTENTION_OUTPUT_UNWRITTEN: Decline = Decline::Unserved {
+pub const ATTENTION_OUTPUT_UNWRITTEN: Decline = Decline::ShapeUnserved {
     why: "the output is [b, q, h, dv], or [Σ q_b, h, dv] for queries end to end, at the query's \
           element",
 };
@@ -122,7 +122,7 @@ pub const ATTENTION_OUTPUT_UNWRITTEN: Decline = Decline::Unserved {
 /// two of its cells at one address, which two writers would race on. The check is sufficient, not
 /// exact: dims whose strides do not nest, each past the whole of the one before, are declined even
 /// where their cells lie apart.
-pub const ATTENTION_OUTPUT_OVERLAPS: Decline = Decline::Unserved {
+pub const ATTENTION_OUTPUT_OVERLAPS: Decline = Decline::FormatUnserved {
     why: "an output or a logsumexp lays each of its cells at an address of its own",
 };
 

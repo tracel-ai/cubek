@@ -55,11 +55,20 @@ pub trait Microkernel: Debug + Clone + PartialEq + Sized {
         Self::DECLINE
     }
 
+    /// Why [`candidates`](Self::candidates) comes back empty for `item` at `settings` on `hw`: a
+    /// device lacking what [`decline`](Self::decline) names, where a microkernel tells no causes
+    /// apart.
+    fn refusal(_hw: &Hardware, _item: &Self::WorkItem, settings: &Self::Settings) -> Decline {
+        Decline::CardLacks {
+            why: Self::decline(settings),
+        }
+    }
+
     /// The best candidate.
     ///
     /// # Errors
     ///
-    /// [`admits`](Self::admits)'s reason, then [`decline`](Self::decline)'s where this device runs
+    /// [`admits`](Self::admits)'s reason, then [`refusal`](Self::refusal)'s where this device runs
     /// none.
     fn best(
         hw: &Hardware,
@@ -69,9 +78,7 @@ pub trait Microkernel: Debug + Clone + PartialEq + Sized {
         Self::admits(item)?;
         Self::candidates(hw, item, settings)
             .next()
-            .ok_or(Decline::Unserved {
-                why: Self::decline(settings),
-            })
+            .ok_or_else(|| Self::refusal(hw, item, settings))
     }
 
     /// Enqueue what the accesses this microkernel's own code makes to the tiles it is handed

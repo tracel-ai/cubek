@@ -650,6 +650,51 @@ impl CubeShuffleMatmulMicrokernel {
     /// What a cube of tensor-core planes declines.
     pub(crate) const FRAGMENT_DECLINE: &'static str = "the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads";
 
+    /// What a packed rhs beside more rows than a plane holds whole is declined with.
+    pub const PACKED_ROWS_OUT_OF_RANGE: Decline = Decline::ShapeUnserved {
+        why: "against a packed rhs a cube shuffle holds every row whole, from one to \
+              `PlaneShuffleMatmulMicrokernel::MAX_ROWS`; more rows run once the rhs is decoded",
+    };
+
+    /// What a tensor-core cube declines a float rhs with.
+    pub const FRAGMENT_READS_PACKED: Decline = Decline::NotItsInput {
+        why: "the cube shuffle's plane fragment reads a packed rhs, and this one is float",
+    };
+
+    /// What a tensor-core cube declines a device without its decoding instruction with.
+    pub const FRAGMENT_UNDECODED: Decline = Decline::CardLacks {
+        why: "the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a \
+              32-unit plane",
+    };
+
+    /// What a tensor-core cube declines extents its windows do not close with.
+    pub const FRAGMENT_UNWHOLE: Decline = Decline::ShapeUnserved {
+        why: "the cube shuffle's plane fragment needs columns whole fragments of eight, and K \
+              whole windows each unit reads in whole loads",
+    };
+
+    /// Why a tensor-core cube comes back empty for `item` on `hw`.
+    fn fragment_refusal(hw: &Hardware, item: &MatmulWorkItem) -> Decline {
+        if item.blocks.is_none() {
+            return Self::FRAGMENT_READS_PACKED;
+        }
+        if let Err(declined) = PlaneFragmentMatmulMicrokernel::admits(item) {
+            return declined;
+        }
+        match PlaneFragmentMatmulMicrokernel::decodes(hw, item.elements.lhs, item.sum) {
+            true => Self::FRAGMENT_UNWHOLE,
+            false => Self::FRAGMENT_UNDECODED,
+        }
+    }
+
+    /// Why a cube of software planes comes back empty on `hw`.
+    fn shuffle_refusal(hw: &Hardware) -> Decline {
+        match hw.plane_dim() {
+            Err(_) => Decline::CardLacks { why: Self::DECLINE },
+            Ok(_) => Decline::ShapeUnserved { why: Self::DECLINE },
+        }
+    }
+
     /// The dimension its planes split `K` along: `K` itself, or a packed rhs's scale blocks.
     pub(crate) fn split(&self) -> Dimension {
         self.plane.split()
@@ -982,8 +1027,12 @@ fn admits_item(item: &MatmulWorkItem) -> Result<(), Decline> {
             .or_else(|_| PlaneShuffleMatmulMicrokernel::admits(item));
     };
     MatmulCubeSpace::admits(item)?;
-    PlaneShuffleMatmulMicrokernel::admits(item)?;
-    Ok(())
+    PlaneShuffleMatmulMicrokernel::admits(item).map_err(|declined| {
+        match declined == PlaneShuffleMatmulMicrokernel::ROWS_OUT_OF_RANGE {
+            true => CubeShuffleMatmulMicrokernel::PACKED_ROWS_OUT_OF_RANGE,
+            false => declined,
+        }
+    })
 }
 
 impl core::fmt::Display for CubeShufflePlaneDispatch {
@@ -1042,6 +1091,13 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
             }
         };
         flatten_optional(shuffle).chain(flatten_optional(fragment))
+    }
+
+    fn refusal(hw: &Hardware, item: &MatmulWorkItem, settings: &Self::Settings) -> Decline {
+        match &settings.plane {
+            CubeShufflePlaneSettings::Fragment(_) => Self::fragment_refusal(hw, item),
+            CubeShufflePlaneSettings::Shuffle(_) => Self::shuffle_refusal(hw),
+        }
     }
 
     /// Its planes read as the plane microkernel's: a col rhs's step down `K` paired with the

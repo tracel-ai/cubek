@@ -311,6 +311,15 @@ mod tests {
         )
         .err();
 
-        assert!(matches!(declined, Some(Decline::Unserved { .. })));
+        assert!(matches!(
+            declined,
+            Some(
+                Decline::Unserved { .. }
+                    | Decline::CardLacks { .. }
+                    | Decline::FormatUnserved { .. }
+                    | Decline::ShapeUnserved { .. }
+                    | Decline::NotItsInput { .. }
+            )
+        ));
     }
 }

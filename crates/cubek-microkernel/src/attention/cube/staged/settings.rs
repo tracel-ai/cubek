@@ -6,6 +6,7 @@ use crate::attention::plane::{
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::Scratch;
+use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
 use cubek_std::microkernel::{FRAGMENTS_AHEAD, Microkernel, StageLayout};
 use cubek_std::{Hardware, manual_mma};
@@ -99,15 +100,23 @@ impl CubeStagedAttentionMicrokernelSettings {
     pub(crate) const SPLIT_KEYS_AND_VALUES: &str = "planes that split the value dim hold all keys \
          of their rows in one plane (planes_along_keys == 1)";
 
-    /// Why a cube at these settings may find no candidate: the planes that split the keys, where
-    /// they cannot merge whatever the item; both causes where the item's group decides whether
-    /// their heads share slots; else the plane fragments' reason.
+    /// Why a cube at these settings may find no candidate.
     pub(crate) fn decline(&self) -> &'static str {
+        self.refusal()
+            .why()
+            .unwrap_or(PlaneFragmentAttentionMicrokernel::DECLINE)
+    }
+
+    /// The planes that split the keys, where they cannot merge whatever the item; both causes where
+    /// the item's group decides whether their heads share slots; else the plane fragments' reason.
+    pub(crate) fn refusal(&self) -> Decline {
         let merges = self.planes_along_keys.get() > 1;
         let splits_values = self.planes_along_values.get() > 1;
         let along_queries = self.planes_along_queries.get() > 1;
         if merges && splits_values {
-            return Self::SPLIT_KEYS_AND_VALUES;
+            return Decline::Unserved {
+                why: Self::SPLIT_KEYS_AND_VALUES,
+            };
         }
         match (
             merges,
@@ -115,12 +124,18 @@ impl CubeStagedAttentionMicrokernelSettings {
             self.plane.score,
             self.heads.get() > 1,
         ) {
-            (true, true, _, _) => Self::ROW_GROUPS_SHARE_SLOTS,
-            (true, false, ScoreHolder::Fragments, _) => {
-                PlaneFragmentAttentionMicrokernel::MERGED_ROWS_UNSERVED
-            }
-            (true, false, ScoreHolder::Window, true) => Self::SPLIT_KEYS_ON_ONE_HEAD,
-            _ => PlaneFragmentAttentionMicrokernel::DECLINE,
+            (true, true, _, _) => Decline::Unserved {
+                why: Self::ROW_GROUPS_SHARE_SLOTS,
+            },
+            (true, false, ScoreHolder::Fragments, _) => Decline::Unserved {
+                why: PlaneFragmentAttentionMicrokernel::MERGED_ROWS_UNSERVED,
+            },
+            (true, false, ScoreHolder::Window, true) => Decline::ShapeUnserved {
+                why: Self::SPLIT_KEYS_ON_ONE_HEAD,
+            },
+            _ => Decline::CardLacks {
+                why: PlaneFragmentAttentionMicrokernel::DECLINE,
+            },
         }
     }
 

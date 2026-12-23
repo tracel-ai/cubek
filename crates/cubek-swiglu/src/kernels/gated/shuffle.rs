@@ -518,7 +518,11 @@ mod tests {
             assert!(
                 matches!(
                     CubeShuffleGatedProductRoutine::prepare(&hw, &invalid, &setting),
-                    Err(Decline::Unserved { .. })
+                    Err(Decline::Unserved { .. }
+                        | Decline::CardLacks { .. }
+                        | Decline::FormatUnserved { .. }
+                        | Decline::ShapeUnserved { .. }
+                        | Decline::NotItsInput { .. })
                 ),
                 "{setting} must decline E2M1 with F16 block scales"
             );

@@ -180,7 +180,15 @@ mod base {
         ));
         for (name, prepared) in prepared {
             assert!(
-                matches!(prepared, Ok(_) | Err(Decline::Unserved { .. })),
+                matches!(
+                    prepared,
+                    Ok(_)
+                        | Err(Decline::Unserved { .. }
+                            | Decline::CardLacks { .. }
+                            | Decline::FormatUnserved { .. }
+                            | Decline::ShapeUnserved { .. }
+                            | Decline::NotItsInput { .. })
+                ),
                 "{name}: {prepared:?}"
             );
         }
@@ -199,7 +207,15 @@ mod base {
             let prepared =
                 CubeStagedRegionMatmulRoutine::prepare(&lacking, &region, &settings).map(|_| ());
             assert!(
-                matches!(prepared, Ok(()) | Err(Decline::Unserved { .. })),
+                matches!(
+                    prepared,
+                    Ok(())
+                        | Err(Decline::Unserved { .. }
+                            | Decline::CardLacks { .. }
+                            | Decline::FormatUnserved { .. }
+                            | Decline::ShapeUnserved { .. }
+                            | Decline::NotItsInput { .. })
+                ),
                 "{settings}: {prepared:?}"
             );
         }
@@ -693,7 +709,16 @@ mod base {
                     blueprint.microkernel.plane().instruction(),
                     PlaneFragmentInstruction::Wgmma { n: 128, .. }
                 )),
-                (false, Err(Decline::Unserved { .. })) => {}
+                (
+                    false,
+                    Err(
+                        Decline::Unserved { .. }
+                        | Decline::CardLacks { .. }
+                        | Decline::FormatUnserved { .. }
+                        | Decline::ShapeUnserved { .. }
+                        | Decline::NotItsInput { .. },
+                    ),
+                ) => {}
                 (_, prepared) => panic!("on a col rhs {col}: {prepared:?}"),
             }
             for (position, settings) in CubeStagedMatmulRoutine::settings(&hw).iter().enumerate() {

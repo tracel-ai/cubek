@@ -26,7 +26,7 @@ pub const HYPERCUBE_CUBES_UNMET: Decline = HypercubeSplitKeysMergeMicrokernel::C
 
 /// What a split-keys hypercube routine declines when asked to place one cube on a box: a single
 /// cube walking a box's keys is a cube routine's job.
-pub const HYPERCUBE_ONE_CUBE: Decline = Decline::Unserved {
+pub const HYPERCUBE_ONE_CUBE: Decline = Decline::ShapeUnserved {
     why: "splitting a box's keys across cubes takes at least two cubes along the keys",
 };
 

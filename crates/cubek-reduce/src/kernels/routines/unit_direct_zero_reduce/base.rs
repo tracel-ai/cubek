@@ -223,7 +223,11 @@ mod tests {
         problem.elements.out = f16;
         assert!(matches!(
             UnitDirectZeroReduceRoutine::prepare_first_served(&hw, &problem),
-            Err(Decline::Unserved { .. })
+            Err(Decline::Unserved { .. }
+                | Decline::CardLacks { .. }
+                | Decline::FormatUnserved { .. }
+                | Decline::ShapeUnserved { .. }
+                | Decline::NotItsInput { .. })
         ));
     }
 

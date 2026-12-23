@@ -285,6 +285,10 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
         settings.decline()
     }
 
+    fn refusal(_hw: &Hardware, _item: &Self::WorkItem, settings: &Self::Settings) -> Decline {
+        settings.refusal()
+    }
+
     /// Its planes', whose reads its ring copies. Fragment-ahead pipelining loads single fragments
     /// per cell, so staged values stay within a single fragment's edge along `DV`.
     fn vectorize(&self, cube_space: &Space, vectorization: &mut Vectorization<AttentionOperand>) {
@@ -1021,7 +1025,7 @@ mod tests {
         };
         assert_eq!(
             CubeStagedAttentionMicrokernel::best(&hw, &f16_item(), &settings).err(),
-            Some(Decline::Unserved {
+            Some(Decline::ShapeUnserved {
                 why: CubeStagedAttentionMicrokernelSettings::SPLIT_KEYS_ON_ONE_HEAD
             })
         );

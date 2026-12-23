@@ -101,7 +101,7 @@ impl PlaneShuffleMatmulMicrokernel {
     pub const MAX_ROWS: usize = 8;
 
     /// What a product of no rows, or of more than [`MAX_ROWS`](Self::MAX_ROWS), is declined with.
-    pub const ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
+    pub const ROWS_OUT_OF_RANGE: Decline = Decline::ShapeUnserved {
         why: "the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, \
               every one against one read of the rhs",
     };
@@ -168,13 +168,13 @@ impl PlaneShuffleMatmulMicrokernel {
     /// What a packed lhs whose read along `K` is longer than the packed rhs's is declined with: the
     /// plane lines the lhs at the values the rhs serves a step, which would split a word of the
     /// lhs. A `q4` activation's word of eight against a `q8` weight's of four, say.
-    pub(crate) const PACKED_LHS_READ_PAST_RHS: Decline = Decline::Unserved {
+    pub(crate) const PACKED_LHS_READ_PAST_RHS: Decline = Decline::FormatUnserved {
         why: "the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read \
               of the lhs along K is longer than the rhs's",
     };
 
     /// What an rhs lined along neither of its dimensions is declined with.
-    const STRIDED_RHS: Decline = Decline::Unserved {
+    const STRIDED_RHS: Decline = Decline::FormatUnserved {
         why: "the plane shuffle reads an rhs lined along `K` or `N`",
     };
 
@@ -238,6 +238,19 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
     /// of its dimensions, and a packed lhs read along `K` no longer than a packed rhs.
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
         admitted(item)
+    }
+
+    /// Settings for a packed rhs asked about a float one, then a device committing to no plane
+    /// width, then extents the settings do not close.
+    fn refusal(hw: &Hardware, item: &MatmulWorkItem, settings: &Self::Settings) -> Decline {
+        let why = settings.decline();
+        if item.blocks.is_none() && settings.reads_packed_alone() {
+            return Decline::NotItsInput { why };
+        }
+        match hw.plane_dim() {
+            Err(_) => Decline::CardLacks { why },
+            Ok(_) => Decline::ShapeUnserved { why },
+        }
     }
 
     /// The one the settings size, where the device commits to a plane width: its units merge their

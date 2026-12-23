@@ -8,23 +8,24 @@ use crate::kernels::{
     CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
     HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey,
     MatmulPrepared, MatmulRace, MatmulRoutineProblem, MatmulRoutineSettings, MatmulSink,
-    MatmulSinkOutput, MatmulTensors, MatmulWorkspace, PlaneShuffleMatmulRoutine, TensorDequantizer,
-    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    MatmulSinkOutput, MatmulTensors, MatmulWorkspace, OperandKey, PlaneShuffleMatmulRoutine,
+    TensorDequantizer, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_std::Hardware;
+use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::Routine;
 
 /// Declined by [`MatmulCandidate::launch_activation_decoded`] when `lhs` is already float or `rhs`
 /// is float (so decoding `lhs` would leave a float product that a packed candidate cannot run).
-const ACTIVATION_DECODE_UNNECESSARY: Decline = Decline::Unserved {
+const ACTIVATION_DECODE_UNNECESSARY: Decline = Decline::NotItsInput {
     why: "activation-decoded packed launch requires a packed lhs beside a packed rhs",
 };
 
 /// Refused by [`MatmulCandidate::admit`] when [`MatmulKey::to_problem`] answers none.
-pub const MATMUL_KEY_UNREAD: Decline = Decline::Unserved {
+pub const MATMUL_KEY_UNREAD: Decline = Decline::FormatUnserved {
     why: "no problem reads the key on this device: the scheme or layout of a packed input, or the \
           layout of a float input beside it, has no reading there",
 };
@@ -196,6 +197,27 @@ impl MatmulCandidate {
     /// [`admit`](Self::admit) without its reason.
     pub fn prepare(&self, key: &MatmulKey) -> Option<MatmulPrepared> {
         self.admit(key).ok()
+    }
+
+    /// Whether this candidate takes `key` once its packed lhs is decoded to the output's element:
+    /// the case [`launch_activation_decoded`](Self::launch_activation_decoded) asks, on the
+    /// workspace that launch attaches.
+    ///
+    /// # Errors
+    ///
+    /// That launch's refusal unless both inputs are packed under block scales, else
+    /// [`admit`](Self::admit)'s of the decoded key.
+    pub fn admit_activation_decoded(&self, key: &MatmulKey) -> Result<MatmulPrepared, Decline> {
+        let lhs = key.lhs.packing([M, K], &self.hw);
+        let rhs = key.rhs.packing([K, N], &self.hw);
+        if !matches!((lhs, rhs), (Some(Some(_)), Some(Some(_)))) {
+            return Err(ACTIVATION_DECODE_UNNECESSARY);
+        }
+        let mut decoded = key.clone();
+        decoded.elements.lhs = key.elements.out;
+        decoded.lhs = OperandKey::float(Some(K), key.lhs.batching);
+        decoded.has_workspace = true;
+        self.admit(&decoded)
     }
 
     /// Cost estimate for `key`, returning `None` if this candidate declines `key`.
@@ -481,7 +503,10 @@ mod tests {
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::matmul::MatmulDestination;
-    use cubek_std::devices;
+    use cubek_microkernel::matmul::cube::{
+        CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel,
+    };
+    use cubek_std::devices::{self, DescribedCard};
     use cubek_std::layout::ColumnRoles;
     use cubek_std::matmul_dimensions::{K, N};
     use cubek_std::tune_key::LineAlignment;
@@ -662,7 +687,7 @@ mod tests {
             MatmulCandidate::from_settings(bare, admitted.settings(), admitted.group()).admit(&key);
 
         assert!(
-            matches!(refused, Err(Decline::Unserved { why }) if why.contains("matrix instruction")),
+            matches!(refused, Err(Decline::Unserved { why } | Decline::CardLacks { why } | Decline::FormatUnserved { why } | Decline::ShapeUnserved { why } | Decline::NotItsInput { why }) if why.contains("matrix instruction")),
             "{refused:?}"
         );
     }
@@ -792,5 +817,82 @@ mod tests {
         )
         .expect("decoded float x packed should size a workspace");
         assert!(bytes.partials_bytes > 0 && bytes.arrivals_bytes > 0);
+    }
+
+    /// Every case a candidate takes on a described card says how it computes.
+    #[test]
+    fn every_accepted_candidate_on_a_described_card_says_its_instruction() {
+        let keys = [float_key(1), float_key(1024), nvfp4_key(8), nvfp4_key(1024)];
+        for card in DescribedCard::ALL {
+            for candidate in MatmulCandidate::list(&card.to_hardware()) {
+                for key in &keys {
+                    let accepted = candidate.admit(key).is_ok();
+                    let says = candidate
+                        .estimate(key)
+                        .is_some_and(|estimate| estimate.work.is_some());
+                    assert_eq!(says, accepted, "{card:?} {}", candidate.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_decoded_activation_is_asked_on_its_decoded_key() {
+        let candidates = MatmulCandidate::list(&DescribedCard::RtxPro6000.to_hardware());
+
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.admit_activation_decoded(&nvfp4_key(16)).is_ok())
+        );
+        for candidate in &candidates {
+            assert_eq!(
+                candidate.admit_activation_decoded(&float_key(16)).err(),
+                Some(ACTIVATION_DECODE_UNNECESSARY)
+            );
+        }
+    }
+
+    /// A cube with no matrix instruction says so, and a hypercube of such cubes says the same.
+    #[test]
+    fn a_hypercube_keeps_its_cubes_refusal() {
+        let hw = DescribedCard::RtxPro6000.to_hardware();
+        let bare = devices::without_matrix_instructions(hw.clone());
+        let key = MatmulKey {
+            has_workspace: true,
+            ..float_key(1024)
+        };
+        let staged: fn(&MatmulRoutineSettings) -> bool =
+            |settings| matches!(settings, MatmulRoutineSettings::CubeStaged(_));
+        let hypercube: fn(&MatmulRoutineSettings) -> bool =
+            |settings| matches!(settings, MatmulRoutineSettings::HypercubeLastArrival(_));
+        for family in [staged, hypercube] {
+            let admitted = MatmulCandidate::list(&hw)
+                .into_iter()
+                .find(|candidate| family(&candidate.settings()) && candidate.admit(&key).is_ok())
+                .expect("the card takes the family");
+            let refused =
+                MatmulCandidate::from_settings(bare.clone(), admitted.settings(), admitted.group())
+                    .admit(&key);
+            assert_eq!(
+                refused.err(),
+                Some(CubeStagedMatmulMicrokernel::NO_MATRIX_INSTRUCTION)
+            );
+        }
+    }
+
+    /// A cube shuffle asked for more rows than it holds beside a packed rhs names the packed rhs.
+    #[test]
+    fn a_cube_shuffle_names_the_packed_rhs_that_bounds_its_rows() {
+        let candidates = MatmulCandidate::list(&DescribedCard::RtxPro6000.to_hardware());
+        let refusals: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| {
+                matches!(candidate.settings(), MatmulRoutineSettings::CubeShuffle(_))
+            })
+            .filter_map(|candidate| candidate.admit(&nvfp4_key(16)).err())
+            .collect();
+
+        assert!(refusals.contains(&CubeShuffleMatmulMicrokernel::PACKED_ROWS_OUT_OF_RANGE));
     }
 }

@@ -67,19 +67,27 @@ impl<R: ReduceRoutine> ReduceSettingLauncher<R> {
         R::launch(tensors, blueprint, grid)
     }
 
-    /// The prepared blueprint, grid, and analytical estimate for `key`, or `None` when the
-    /// routine declines `key` on this device.
-    pub fn plan(&self, key: &ReduceKey) -> Option<ReduceSettingPlan<R::Microkernel>> {
+    /// The prepared blueprint, grid, and analytical estimate for `key`.
+    ///
+    /// # Errors
+    ///
+    /// Why the routine cannot run `key` on this device.
+    pub fn admit(&self, key: &ReduceKey) -> Result<ReduceSettingPlan<R::Microkernel>, Decline> {
         let problem = ReduceRoutineProblem::from(key);
-        let (blueprint, grid) = R::prepare(&self.hw, &problem, &self.settings).ok()?;
+        let (blueprint, grid) = R::prepare(&self.hw, &problem, &self.settings)?;
         let mut estimate = KernelEstimate::from(&grid);
         R::estimate(&problem, &blueprint, &grid, &mut estimate);
         estimate.demand = Some(problem.demand());
-        Some(ReduceSettingPlan {
+        Ok(ReduceSettingPlan {
             blueprint,
             grid,
             estimate,
         })
+    }
+
+    /// [`admit`](Self::admit) without its reason.
+    pub fn plan(&self, key: &ReduceKey) -> Option<ReduceSettingPlan<R::Microkernel>> {
+        self.admit(key).ok()
     }
 
     /// `tensors`, whose input the caller binds, reduced at this setting.
@@ -101,14 +109,19 @@ impl<R: ReduceRoutine> ReduceSettingLauncher<R> {
 impl ReduceSettingLauncher<HypercubeAtomicReduceRoutine> {
     /// Plans an atomic hypercube launch after verifying that its prerequisite output-zeroing
     /// routine also prepares on this device.
-    pub fn plan_zeroed(
+    ///
+    /// # Errors
+    ///
+    /// Why the zeroing or the routine cannot run `key` on this device.
+    pub fn admit_zeroed(
         &self,
         key: &ReduceKey,
-    ) -> Option<ReduceSettingPlan<<HypercubeAtomicReduceRoutine as Routine>::Microkernel>> {
+    ) -> Result<ReduceSettingPlan<<HypercubeAtomicReduceRoutine as Routine>::Microkernel>, Decline>
+    {
         let problem = ReduceRoutineProblem::from(key);
         let (zero_blueprint, zero_grid) =
-            UnitDirectZeroReduceRoutine::prepare_first_served(&self.hw, &problem).ok()?;
-        let mut plan = self.plan(key)?;
+            UnitDirectZeroReduceRoutine::prepare_first_served(&self.hw, &problem)?;
+        let mut plan = self.admit(key)?;
         // Include the prerequisite zeroing launch's output writes in the combined estimate.
         let mut zero_estimate = KernelEstimate::from(&zero_grid);
         UnitDirectZeroReduceRoutine::estimate(
@@ -123,7 +136,15 @@ impl ReduceSettingLauncher<HypercubeAtomicReduceRoutine> {
             zero_grid.cubes().unwrap_or(1),
             plan.grid.cubes().unwrap_or(1),
         );
-        Some(plan)
+        Ok(plan)
+    }
+
+    /// [`admit_zeroed`](Self::admit_zeroed) without its reason.
+    pub fn plan_zeroed(
+        &self,
+        key: &ReduceKey,
+    ) -> Option<ReduceSettingPlan<<HypercubeAtomicReduceRoutine as Routine>::Microkernel>> {
+        self.admit_zeroed(key).ok()
     }
 
     /// `tensors` summed at this setting into their output, which the zeroing sets first. Both

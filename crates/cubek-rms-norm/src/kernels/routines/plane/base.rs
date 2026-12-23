@@ -20,7 +20,7 @@ use cubek_std::routine::{Grid, Routine};
 
 /// What the plane routine declines a store that encodes its rows with: the cube is where a stage
 /// of the rows is encoded, and its owners meet in no cube.
-pub const ENCODED_STORE_NEEDS_A_CUBE: Decline = Decline::Unserved {
+pub const ENCODED_STORE_NEEDS_A_CUBE: Decline = Decline::FormatUnserved {
     why: "a store that encodes its rows encodes a cube's stage once its owners have written it, \
           and this routine walks the launch's planes, which no cube holds",
 };
@@ -174,7 +174,16 @@ mod tests {
                     hw.plane_dim().is_ok(),
                 ) {
                     (Ok(_), true) => {}
-                    (Err(Decline::Unserved { why: details }), false) => {
+                    (
+                        Err(
+                            Decline::Unserved { why: details }
+                            | Decline::CardLacks { why: details }
+                            | Decline::FormatUnserved { why: details }
+                            | Decline::ShapeUnserved { why: details }
+                            | Decline::NotItsInput { why: details },
+                        ),
+                        false,
+                    ) => {
                         assert_eq!(details, PlaneRowReduceMicrokernel::DECLINE, "{settings}")
                     }
                     (prepared, _) => panic!("{settings} on {hw:?}: {prepared:?}"),

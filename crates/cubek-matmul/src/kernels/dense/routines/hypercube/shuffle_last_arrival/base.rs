@@ -84,7 +84,7 @@ const ARRIVAL_SLOT_BYTES: usize = size_of::<u32>();
 
 impl HypercubeShuffleLastArrivalMatmulRoutine {
     /// Declined when handed a float rhs: this routine only reads packed block-scaled weights.
-    pub const PACKED_RHS_ONLY: Decline = Decline::Unserved {
+    pub const PACKED_RHS_ONLY: Decline = Decline::NotItsInput {
         why: "the hypercube shuffle last-arrival routine reads a packed rhs only",
     };
 
@@ -94,12 +94,12 @@ impl HypercubeShuffleLastArrivalMatmulRoutine {
     };
 
     /// Declined on a device whose cubes cannot publish writes to each other within one dispatch.
-    pub const NO_DEVICE_MEMORY_SCOPE: Decline = Decline::Unserved {
+    pub const NO_DEVICE_MEMORY_SCOPE: Decline = Decline::CardLacks {
         why: "the hypercube shuffle last-arrival routine requires device-scope memory visibility between cubes",
     };
 
     /// Declined on a device that does not report how many hardware workers it has.
-    pub const UNSIZED: Decline = Decline::Unserved {
+    pub const UNSIZED: Decline = Decline::CardLacks {
         why: "the hypercube shuffle last-arrival routine sizes its grid by the device's workers, which this device does not report",
     };
 

@@ -22,7 +22,7 @@ use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::{EstimatedProblem, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 
 /// A strategy naming a kernel that reads no packed cache, over a packed cache.
-pub const PACKED_PIN_UNREAD: Decline = Decline::Unserved {
+pub const PACKED_PIN_UNREAD: Decline = Decline::FormatUnserved {
     why: "of the attention kernels, only the hypercube last-arrival shuffle, the hypercube \
           shuffle partial and the cube staged read a packed cache",
 };
