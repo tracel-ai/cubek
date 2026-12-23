@@ -7,9 +7,9 @@ use crate::kernels::{
     CandidateGroup, CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine,
     CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
     HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey,
-    MatmulPrepared, MatmulRace, MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors,
-    MatmulWorkspace, PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutine,
-    UnitWholeKMatmulRoutine,
+    MatmulPrepared, MatmulRace, MatmulRoutineProblem, MatmulRoutineSettings, MatmulSink,
+    MatmulSinkOutput, MatmulTensors, MatmulWorkspace, PlaneShuffleMatmulRoutine, TensorDequantizer,
+    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::MatmulOperand;
@@ -21,6 +21,12 @@ use cubek_std::routine::Routine;
 /// is float (so decoding `lhs` would leave a float product that a packed candidate cannot run).
 const ACTIVATION_DECODE_UNNECESSARY: Decline = Decline::Unserved {
     why: "activation-decoded packed launch requires a packed lhs beside a packed rhs",
+};
+
+/// Refused by [`MatmulCandidate::admit`] when [`MatmulKey::to_problem`] answers none.
+pub const MATMUL_KEY_UNREAD: Decline = Decline::Unserved {
+    why: "no problem reads the key on this device: the scheme or layout of a packed input, or the \
+          layout of a float input beside it, has no reading there",
 };
 
 /// Non-generic candidate unifying float and packed matmul routines for autotuning.
@@ -173,22 +179,28 @@ impl MatmulCandidate {
         self.settings.to_string()
     }
 
-    /// Pure preparation for `key`, returning `None` if this candidate's group or routine declines.
+    /// Pure preparation for `key`, or the first reason this candidate refuses it.
     ///
     /// # Guarantees
     ///
     /// - Touches no GPU handle and performs no allocations on the device.
+    ///
+    /// # Errors
+    ///
+    /// The [`CandidateGroup`]'s refusal of the key's operand kinds, else
+    /// [`MATMUL_KEY_UNREAD`], else the routine's [`Decline`].
+    pub fn admit(&self, key: &MatmulKey) -> Result<MatmulPrepared, Decline> {
+        self.admit_problem(key).map(|(_, prepared)| prepared)
+    }
+
+    /// [`admit`](Self::admit) without its reason.
     pub fn prepare(&self, key: &MatmulKey) -> Option<MatmulPrepared> {
-        self.group.admits(key.is_packed()).ok()?;
-        let problem = key.to_problem(&self.hw)?;
-        MatmulSettingLauncher::prepare(&self.hw, &problem, self.settings).ok()
+        self.admit(key).ok()
     }
 
     /// Cost estimate for `key`, returning `None` if this candidate declines `key`.
     pub fn estimate(&self, key: &MatmulKey) -> Option<KernelEstimate> {
-        self.group.admits(key.is_packed()).ok()?;
-        let problem = key.to_problem(&self.hw)?;
-        let prepared = MatmulSettingLauncher::prepare(&self.hw, &problem, self.settings).ok()?;
+        let (problem, prepared) = self.admit_problem(key).ok()?;
         Some(prepared.estimate(&problem))
     }
 
@@ -283,6 +295,16 @@ impl MatmulCandidate {
 }
 
 impl MatmulCandidate {
+    fn admit_problem(
+        &self,
+        key: &MatmulKey,
+    ) -> Result<(MatmulRoutineProblem, MatmulPrepared), Decline> {
+        self.group.admits(key.is_packed())?;
+        let problem = key.to_problem(&self.hw).ok_or(MATMUL_KEY_UNREAD)?;
+        let prepared = MatmulSettingLauncher::prepare(&self.hw, &problem, self.settings)?;
+        Ok((problem, prepared))
+    }
+
     fn list_few_rows(hw: &Hardware) -> Vec<Self> {
         let mut float = Vec::new();
         float.extend(
@@ -547,6 +569,102 @@ mod tests {
             assert!(prepared.cube_block().n_count > 0);
             assert!(prepared.cube_block().k_count > 0);
         }
+    }
+
+    /// A dense float key of `rows` rows.
+    fn float_key(rows: usize) -> MatmulKey {
+        let (float_width, single_batch) = (256, 1);
+        MatmulKey::dense(
+            F16,
+            rows,
+            float_width,
+            float_width,
+            single_batch,
+            OperandKey::float(Some(K), MatmulBatching::Shared),
+            OperandKey::float(Some(N), MatmulBatching::Shared),
+        )
+    }
+
+    /// An NVFP4 by NVFP4 key of `rows` rows.
+    fn nvfp4_key(rows: usize) -> MatmulKey {
+        use cubek_std::layout::tile_order::{nvfp4_row_scheme, nvfp4_scheme};
+
+        let (packed_width, single_batch) = (4096, 1);
+        MatmulKey::dense(
+            F16,
+            rows,
+            packed_width,
+            packed_width,
+            single_batch,
+            OperandKey {
+                kind: OperandKind::Quantized(nvfp4_row_scheme()),
+                ..OperandKey::float(Some(K), MatmulBatching::Shared)
+            },
+            OperandKey {
+                kind: OperandKind::Quantized(nvfp4_scheme()),
+                ..OperandKey::float(Some(K), MatmulBatching::Shared)
+            },
+        )
+    }
+
+    #[test]
+    fn admit_names_a_group_that_reads_other_inputs() {
+        let floor = MatmulCandidate::from_settings(
+            devices::cpu_12(),
+            MatmulRoutineSettings::UnitRegisters(
+                crate::kernels::UnitRegistersMatmulRoutineSettings::DEFAULT,
+            ),
+            CandidateGroup::Packed,
+        );
+
+        assert_eq!(
+            floor.admit(&float_key(256)),
+            Err(crate::kernels::PACKED_SETTING_FLOAT_INPUTS)
+        );
+    }
+
+    #[test]
+    fn admit_names_a_scheme_no_problem_reads() {
+        use cubecl::quant::scheme::QuantStore;
+
+        let mut key = nvfp4_key(1024);
+        key.rhs.kind = match key.rhs.kind {
+            OperandKind::Quantized(scheme) => {
+                OperandKind::Quantized(scheme.with_store(QuantStore::Native))
+            }
+            kind => kind,
+        };
+        let packed = MatmulCandidate::from_settings(
+            devices::rtx_pro_6000(),
+            MatmulRoutineSettings::UnitRegisters(
+                crate::kernels::UnitRegistersMatmulRoutineSettings::DEFAULT,
+            ),
+            CandidateGroup::Packed,
+        );
+
+        assert_eq!(packed.admit(&key), Err(MATMUL_KEY_UNREAD));
+    }
+
+    #[test]
+    fn admit_names_the_tile_instruction_a_card_lacks() {
+        let bare = devices::without_matrix_instructions(devices::rtx_pro_6000());
+        let offering = devices::offering_nvfp4(bare.clone());
+        let key = nvfp4_key(1024);
+        let admitted = MatmulCandidate::list_for(&offering, MatmulRace::BlockScaled)
+            .into_iter()
+            .find(|candidate| {
+                matches!(candidate.settings(), MatmulRoutineSettings::CubeStaged(_))
+                    && candidate.admit(&key).is_ok()
+            })
+            .expect("a staged setting admits NVFP4 where the card offers its instruction");
+
+        let refused =
+            MatmulCandidate::from_settings(bare, admitted.settings(), admitted.group()).admit(&key);
+
+        assert!(
+            matches!(refused, Err(Decline::Unserved { why }) if why.contains("matrix instruction")),
+            "{refused:?}"
+        );
     }
 
     #[test]
