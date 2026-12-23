@@ -1,9 +1,9 @@
 //! Devices a dev machine cannot show you, as functions a routine's geometry is unit-tested
 //! against, and the few changes a test makes to one.
 //!
-//! A card is what its driver would report, and cubecl decides from it what the runtime would
-//! offer. An unverified card is written from published figures: it says which kernels are allowed
-//! on it, never how fast they run, and no runtime ever reads it.
+//! A card is what its driver would report, which its `_report` function returns, and cubecl
+//! decides from it what the runtime would offer. An unverified card is written from published
+//! figures: it says which kernels are allowed on it, never how fast they run, and no runtime ever reads it.
 
 use std::sync::Arc;
 
@@ -23,19 +23,24 @@ use cubecl_ir::devices::{
 
 use crate::Hardware;
 
+/// The device cubecl opens on [`strix_halo_report`]: AMD Radeon 8060S (Strix Halo).
+pub fn strix_halo() -> Hardware {
+    amd(strix_halo_report())
+}
+
 /// AMD Radeon 8060S (Strix Halo). Its multiprocessors are the 20 work group processors the driver
 /// counts for 40 compute units; its memory is whatever the host sets aside, 32 GiB here.
 ///
 /// Unverified. Source: <https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html>
-pub fn strix_halo() -> Hardware {
-    amd(HipDeviceReport {
+pub fn strix_halo_report() -> HipDeviceReport {
+    HipDeviceReport {
         arch_name: "gfx1151".into(),
         name: "AMD Radeon 8060S".into(),
         memory_bytes: 32 << 30,
         multiprocessor_count: Some(20),
         integrated: true,
         ..amd_limits()
-    })
+    }
 }
 
 /// A WebGPU adapter with no subgroup support, reporting the plane width the wgpu runtime
@@ -67,73 +72,103 @@ pub fn rdna_range() -> Hardware {
     hardware(device)
 }
 
-/// AMD Radeon RX 7600 (RDNA3), as its driver reports it.
+/// The device cubecl opens on [`rdna3_report`]: AMD Radeon RX 7600 (RDNA3).
 pub fn rdna3() -> Hardware {
-    amd(HipDeviceReport {
+    amd(rdna3_report())
+}
+
+/// AMD Radeon RX 7600 (RDNA3), as its driver reports it.
+pub fn rdna3_report() -> HipDeviceReport {
+    HipDeviceReport {
         arch_name: "gfx1102".into(),
         name: "AMD Radeon RX 7600".into(),
         memory_bytes: 8_573_157_376,
         multiprocessor_count: Some(16),
         ..amd_limits()
-    })
+    }
+}
+
+/// The device cubecl opens on [`rdna4_report`]: AMD Radeon AI PRO R9700 (RDNA4).
+pub fn rdna4() -> Hardware {
+    amd(rdna4_report())
 }
 
 /// AMD Radeon AI PRO R9700 (RDNA4), two compute units to a multiprocessor.
 ///
 /// Unverified. Source: <https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html>
-pub fn rdna4() -> Hardware {
-    amd(HipDeviceReport {
+pub fn rdna4_report() -> HipDeviceReport {
+    HipDeviceReport {
         arch_name: "gfx1201".into(),
         name: "AMD Radeon AI PRO R9700".into(),
         memory_bytes: 32 << 30,
         multiprocessor_count: Some(32),
         ..amd_limits()
-    })
+    }
+}
+
+/// The device cubecl opens on [`cdna_wave64_report`]: AMD Instinct MI300X (CDNA3).
+pub fn cdna_wave64() -> Hardware {
+    amd(cdna_wave64_report())
 }
 
 /// AMD Instinct MI300X (CDNA3) as the one device its default partition mode presents.
 ///
 /// Unverified. Source: <https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html>
-pub fn cdna_wave64() -> Hardware {
-    amd(HipDeviceReport {
+pub fn cdna_wave64_report() -> HipDeviceReport {
+    HipDeviceReport {
         arch_name: "gfx942".into(),
         name: "AMD Instinct MI300X".into(),
         memory_bytes: 192 << 30,
         plane_lane_count: 64,
         multiprocessor_count: Some(304),
         ..amd_limits()
-    })
+    }
+}
+
+/// The device cubecl opens on [`m2_pro_report`]: Apple M2 Pro.
+pub fn m2_pro() -> Hardware {
+    apple(m2_pro_report())
 }
 
 /// Apple M2 Pro, 19 cores and 16 GiB.
 ///
 /// Unverified. Source: <https://support.apple.com/en-us/111340>
-pub fn m2_pro() -> Hardware {
-    apple(MetalDeviceReport {
+pub fn m2_pro_report() -> MetalDeviceReport {
+    MetalDeviceReport {
         name: "Apple M2 Pro".into(),
         core_count: Some(19),
         ..apple_limits(16 << 30)
-    })
+    }
+}
+
+/// The device cubecl opens on [`m4_max_report`]: Apple M4 Max.
+pub fn m4_max() -> Hardware {
+    apple(m4_max_report())
 }
 
 /// Apple M4 Max, 40 cores and 128 GiB.
 ///
 /// Unverified. Sources: <https://support.apple.com/en-us/122211>, and for the working set
 /// <https://ithelp.ithome.com.tw/articles/10403674>
-pub fn m4_max() -> Hardware {
-    apple(MetalDeviceReport {
+pub fn m4_max_report() -> MetalDeviceReport {
+    MetalDeviceReport {
         name: "Apple M4 Max".into(),
         core_count: Some(40),
         recommended_max_working_set_bytes: 115_448_730_000,
         ..apple_limits(128 << 30)
-    })
+    }
+}
+
+/// The device cubecl opens on [`h100_report`]: NVIDIA H100 SXM (Hopper).
+pub fn h100() -> Hardware {
+    nvidia(h100_report())
 }
 
 /// NVIDIA H100 SXM (Hopper).
 ///
 /// Unverified. Source: <https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/>
-pub fn h100() -> Hardware {
-    nvidia(CudaDeviceReport {
+pub fn h100_report() -> CudaDeviceReport {
+    CudaDeviceReport {
         name: "NVIDIA H100".into(),
         compute_capability: 90,
         memory_bytes: 80 << 30,
@@ -141,69 +176,94 @@ pub fn h100() -> Hardware {
         multiprocessor_count: Some(132),
         last_level_cache_bytes: Some(50 << 20),
         ..nvidia_limits()
-    })
+    }
+}
+
+/// The device cubecl opens on [`h200_report`]: NVIDIA H200 SXM (Hopper).
+pub fn h200() -> Hardware {
+    nvidia(h200_report())
 }
 
 /// NVIDIA H200 SXM (Hopper). NVIDIA publishes neither its multiprocessors nor its L2.
 ///
 /// Unverified. Source: <https://www.nvidia.com/en-us/data-center/h200/>
-pub fn h200() -> Hardware {
-    nvidia(CudaDeviceReport {
+pub fn h200_report() -> CudaDeviceReport {
+    CudaDeviceReport {
         name: "NVIDIA H200".into(),
         compute_capability: 90,
         memory_bytes: 141 << 30,
         max_shared_memory_bytes: 227 << 10,
         ..nvidia_limits()
-    })
+    }
+}
+
+/// The device cubecl opens on [`b200_report`]: NVIDIA B200 (Blackwell).
+pub fn b200() -> Hardware {
+    nvidia(b200_report())
 }
 
 /// NVIDIA B200 (Blackwell). NVIDIA publishes neither its multiprocessors nor its L2.
 ///
 /// Unverified. Source: <https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html>
-pub fn b200() -> Hardware {
-    nvidia(CudaDeviceReport {
+pub fn b200_report() -> CudaDeviceReport {
+    CudaDeviceReport {
         name: "NVIDIA B200".into(),
         compute_capability: 100,
         memory_bytes: 180 << 30,
         max_shared_memory_bytes: 227 << 10,
         ..nvidia_limits()
-    })
+    }
+}
+
+/// The device cubecl opens on [`b300_report`]: NVIDIA B300 (Blackwell Ultra).
+pub fn b300() -> Hardware {
+    nvidia(b300_report())
 }
 
 /// NVIDIA B300 (Blackwell Ultra), at the most multiprocessors it is sold with. NVIDIA does not
 /// publish its L2.
 ///
 /// Unverified. Source: <https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era>
-pub fn b300() -> Hardware {
-    nvidia(CudaDeviceReport {
+pub fn b300_report() -> CudaDeviceReport {
+    CudaDeviceReport {
         name: "NVIDIA B300".into(),
         compute_capability: 103,
         memory_bytes: 288 << 30,
         max_shared_memory_bytes: 227 << 10,
         multiprocessor_count: Some(160),
         ..nvidia_limits()
-    })
+    }
+}
+
+/// The device cubecl opens on [`rtx_3070_laptop_report`]: NVIDIA GeForce RTX 3070 Laptop (Ampere).
+pub fn rtx_3070_laptop() -> Hardware {
+    nvidia(rtx_3070_laptop_report())
 }
 
 /// NVIDIA GeForce RTX 3070 Laptop (Ampere), 128 cores to a multiprocessor.
 ///
 /// Unverified. Source: <https://www.nvidia.com/en-us/geforce/laptops/compare/30-series/>
-pub fn rtx_3070_laptop() -> Hardware {
-    nvidia(CudaDeviceReport {
+pub fn rtx_3070_laptop_report() -> CudaDeviceReport {
+    CudaDeviceReport {
         name: "NVIDIA GeForce RTX 3070 Laptop GPU".into(),
         compute_capability: 86,
         memory_bytes: 8 << 30,
         max_shared_memory_bytes: 99 << 10,
         multiprocessor_count: Some(40),
         ..nvidia_limits()
-    })
+    }
+}
+
+/// The device cubecl opens on [`rtx_pro_6000_report`]: NVIDIA RTX PRO 6000 (Blackwell).
+pub fn rtx_pro_6000() -> Hardware {
+    nvidia(rtx_pro_6000_report())
 }
 
 /// NVIDIA RTX PRO 6000 (Blackwell).
 ///
 /// Unverified. Source: NVIDIA RTX Blackwell PRO GPU architecture paper, v1.0.
-pub fn rtx_pro_6000() -> Hardware {
-    nvidia(CudaDeviceReport {
+pub fn rtx_pro_6000_report() -> CudaDeviceReport {
+    CudaDeviceReport {
         name: "NVIDIA RTX PRO 6000 Blackwell".into(),
         compute_capability: 120,
         memory_bytes: 96 << 30,
@@ -211,7 +271,7 @@ pub fn rtx_pro_6000() -> Hardware {
         multiprocessor_count: Some(188),
         last_level_cache_bytes: Some(128 << 20),
         ..nvidia_limits()
-    })
+    }
 }
 
 /// A 12-core CPU runtime, as cubecl's `CpuRuntime` reports it: single-unit planes with no
