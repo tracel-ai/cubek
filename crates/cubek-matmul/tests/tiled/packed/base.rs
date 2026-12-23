@@ -68,6 +68,9 @@ pub(crate) enum PackedFormat {
     /// own, down to `2^-4`, a power of two a row: a value under them passes 448, `e4m3`'s largest,
     /// or is a small one, and each is exact in `e4m3` at an eighth.
     Nvfp4WideBlockScales,
+    /// [`Nvfp4WideBlockScales`](Self::Nvfp4WideBlockScales) under one more scale a row in place of
+    /// its one over the matrix.
+    Nvfp4WideBlockScalesRowFactored,
     Mxfp8,
     Mxfp8E5M2,
 }
@@ -99,12 +102,13 @@ impl PackedFormat {
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
                 .with_store(QuantStore::PackedU32(0)),
             Self::Mxfp4RowFactored => QuantScheme::mxfp4_row_factored(),
-            Self::Nvfp4RowFactored | Self::Nvfp4RowFactoredWide | Self::Nvfp4RowFactoredOdd => {
-                nvfp4_scheme().with_levels([
-                    block_scales(&nvfp4_scheme()),
-                    BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
-                ])
-            }
+            Self::Nvfp4RowFactored
+            | Self::Nvfp4RowFactoredWide
+            | Self::Nvfp4RowFactoredOdd
+            | Self::Nvfp4WideBlockScalesRowFactored => nvfp4_scheme().with_levels([
+                block_scales(&nvfp4_scheme()),
+                BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+            ]),
             Self::Mxfp8 => QuantScheme::default()
                 .with_value(QuantValue::E4M3)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
@@ -440,7 +444,8 @@ impl PackedSlabsSpec {
                     _ => MANTISSAS[h % 4],
                 };
                 let exponent = match self.format {
-                    PackedFormat::Nvfp4WideBlockScales => 7 - (i / self.k % 12) as i32,
+                    PackedFormat::Nvfp4WideBlockScales
+                    | PackedFormat::Nvfp4WideBlockScalesRowFactored => 7 - (i / self.k % 12) as i32,
                     _ => -headroom - ((h / 4) % 3) as i32,
                 };
                 let scale = mantissa * 2f32.powi(exponent);

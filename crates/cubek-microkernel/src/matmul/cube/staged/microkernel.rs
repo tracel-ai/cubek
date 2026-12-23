@@ -3,8 +3,6 @@ use crate::matmul::cube::CubeStagedStore;
 use crate::matmul::plane::{PlaneFragmentMatmulMicrokernel, PlaneFragmentRowsAlong, PlaneStep};
 use crate::matmul::{MatmulOperands, MatmulRead};
 use core::num::NonZeroUsize;
-use cubecl::ir::{ElemType, FloatKind};
-use cubecl::quant::scheme::QuantValue;
 use cubecl::tile::launch::{
     OpenedDestination, OpenedDestinationExpand, ServedDestination, ServedDestinationExpand,
 };
@@ -59,7 +57,7 @@ pub struct CubeStagedMatmulResolved {
     /// The power of two each input's fill divides its decoded values by, so that the largest fits
     /// the element its stage holds, and its sum multiplies back.
     #[cube(comptime)]
-    headroom_log2: MatmulOperands<i32>,
+    fill_shift_log2: MatmulOperands<i32>,
     /// The room its ring is laid out in, as its kernel selection counted the cube's shared memory
     /// in it.
     #[cube(comptime)]
@@ -164,7 +162,7 @@ impl CubeStagedMatmulResolved {
             staged: self.staged,
             store: self.store,
             reads: self.reads,
-            headroom_log2: self.headroom_log2,
+            fill_shift_log2: self.fill_shift_log2,
             room: self.room,
         })
     }
@@ -190,6 +188,19 @@ impl CubeStagedMatmulResolved {
 
         sum.zero();
         sum
+    }
+
+    /// `input` as the walk's stages hold it ([`as_staged`](Self::as_staged)), and the scale the
+    /// sum takes for it: its outermost, times the `2^fill_shift_log2` its values are staged
+    /// divided by.
+    fn staged_factor(
+        input: &Tile,
+        #[comptime] fill_shift_log2: i32,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) -> (Tile, Tile) {
+        let (values, scale) = input.factor();
+        let staged = Self::as_staged(&times_power_of_two(&values, -fill_shift_log2), walk);
+        (staged, times_power_of_two(&scale, fill_shift_log2))
     }
 
     /// `input` as the walk's stages hold it: as it lies, its scales kept beside its values, where
@@ -258,17 +269,13 @@ impl CubeStagedMatmulResolved {
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> Tile {
-        let (a, a_scale) = a.factor();
-        let (b, b_scale) = b.factor();
-        let (lhs, rhs) = comptime!((walk.headroom_log2.lhs, walk.headroom_log2.rhs));
-        let a = Self::as_staged(&times_power_of_two(&a, -lhs), walk);
-        let b = Self::as_staged(&times_power_of_two(&b, -rhs), walk);
+        let (a, a_scale) = Self::staged_factor(a, comptime!(walk.fill_shift_log2.lhs), walk);
+        let (b, b_scale) = Self::staged_factor(b, comptime!(walk.fill_shift_log2.rhs), walk);
         let sum = Self::open_sum::<EA>(over, &a, &b, walk);
 
         Self::sum_walk(run, &sum, &a, &b, walk, storage);
 
-        let sum = Self::drain_sum(sum, walk).mul(&a_scale).mul(&b_scale);
-        times_power_of_two(&sum, lhs + rhs)
+        Self::drain_sum(sum, walk).mul(&a_scale).mul(&b_scale)
     }
 
     /// The sum of `a · b` over `run`, opened over `over`, planes set aside to fill the stages:
@@ -291,11 +298,8 @@ impl CubeStagedMatmulResolved {
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> PlanesSumDrainer {
-        let (a, a_scale) = a.factor();
-        let (b, b_scale) = b.factor();
-        let (lhs, rhs) = comptime!((walk.headroom_log2.lhs, walk.headroom_log2.rhs));
-        let a = Self::as_staged(&times_power_of_two(&a, -lhs), walk);
-        let b = Self::as_staged(&times_power_of_two(&b, -rhs), walk);
+        let (a, a_scale) = Self::staged_factor(a, comptime!(walk.fill_shift_log2.lhs), walk);
+        let (b, b_scale) = Self::staged_factor(b, comptime!(walk.fill_shift_log2.rhs), walk);
         let sum = Self::open_sum::<EA>(over, &a, &b, walk);
 
         let mut stages = Stages::smem_factors(
@@ -321,7 +325,7 @@ impl CubeStagedMatmulResolved {
         }
 
         PlanesSumDrainer {
-            sum: times_power_of_two(&sum.mul(&a_scale).mul(&b_scale), lhs + rhs),
+            sum: sum.mul(&a_scale).mul(&b_scale),
             role: stages.role(),
         }
     }
@@ -618,10 +622,10 @@ impl CubeStagedMatmulResolved {
             staged: microkernel.staged(),
             store: microkernel.store(),
             reads: microkernel.reads(),
-            headroom_log2: packings.map(|_, packing| {
+            fill_shift_log2: packings.map(|_, packing| {
                 packing
                     .zip(decoded)
-                    .map_or(0, |(packing, into)| headroom_log2(&packing, into))
+                    .map_or(0, |(packing, into)| packing.overflow_log2_in(into))
             }),
             room,
         }
@@ -642,21 +646,6 @@ impl CubeStagedMatmulResolved {
             }
         }
     }
-}
-
-/// The least power of two that brings the largest value `packing` holds under its block scales
-/// within an 8-bit `into`: NVFP4's reach `6 · 448`, past `e4m3`'s 448. Zero for a wider element.
-fn headroom_log2(packing: &Packing, into: ElemType) -> i32 {
-    let held = match into {
-        ElemType::Float(FloatKind::E4M3) => QuantValue::E4M3,
-        ElemType::Float(FloatKind::E5M2) => QuantValue::E5M2,
-        _ => return 0,
-    };
-    let value = packing.scheme.value;
-    packing.scheme.levels().next().map_or(0, |level| {
-        let largest = value.range().1 * level.dtype.largest_under_coarser(value);
-        (largest / held.range().1).log2().ceil().max(0.) as i32
-    })
 }
 
 /// `tile` times `2^log2`.
@@ -832,7 +821,7 @@ mod tests {
         MatmulWorkItem,
     };
     use cubecl::features::MmaConfig;
-    use cubecl::quant::scheme::QuantScheme;
+    use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
     use cubek_std::layout::stored::Operand;
     use cubek_std::layout::tile_order;
@@ -905,24 +894,5 @@ mod tests {
             let walk = CubeStagedMatmulResolved::new(&cube, item.packings(), room);
             assert_eq!(walk.contracted(), contracted);
         }
-    }
-
-    /// Only NVFP4's block scales reach past what `e4m3` holds: an `mxfp4` stack's largest is
-    /// placed under it, and a 16-bit stage holds every product.
-    #[test]
-    fn a_stage_of_e4m3_leaves_headroom_for_nvfp4_alone() {
-        let (e4m3, f16) = (
-            ElemType::Float(FloatKind::E4M3),
-            ElemType::Float(FloatKind::F16),
-        );
-        let packing = |scheme, block| Packing {
-            operand: Operand::packed(K, 8, K, block, 4),
-            scheme,
-        };
-        let nvfp4 = packing(tile_order::nvfp4_scheme(), cubek_std::NVFP4_BLOCK);
-        let mxfp4 = packing(QuantScheme::mxfp4_row_factored(), 32);
-        assert_eq!(headroom_log2(&nvfp4, e4m3), 3);
-        assert_eq!(headroom_log2(&nvfp4, f16), 0);
-        assert_eq!(headroom_log2(&mxfp4, e4m3), 0);
     }
 }

@@ -51,7 +51,7 @@ pub const MATMUL_SCALED_BESIDE_FLOAT: Decline = Decline::Unserved {
 };
 
 /// What a product reading a table declines of 8-bit floats under scales whose rows it does not
-/// group: one scale a row spans no batch.
+/// group.
 pub const MATMUL_SCALED_ROWS_UNGROUPED: Decline = Decline::Unserved {
     why: "a product reading a table multiplies 8-bit floats under scales as groups of rows",
 };

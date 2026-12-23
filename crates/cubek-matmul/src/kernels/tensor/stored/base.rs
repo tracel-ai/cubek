@@ -349,8 +349,12 @@ impl StoredTensor {
     }
 
     /// `values`, its values bound as a tile, under its scales: one operand the kernel factors them
-    /// out of. `values` hold the rows and columns `blocks` states, a row a page along `page` where
-    /// they are a pool.
+    /// out of.
+    ///
+    /// # Assumptions
+    ///
+    /// - `values` hold the rows and columns `blocks` states, a row a page along `page` where they
+    ///   are a pool.
     ///
     /// # Errors
     ///

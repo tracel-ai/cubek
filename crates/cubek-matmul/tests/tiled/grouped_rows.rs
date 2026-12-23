@@ -23,8 +23,8 @@ use cubek_matmul::kernels::{
 use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::matmul::{MATMUL_READS_UNCLOSED, MatmulMicrokernel, MatmulOperand};
-use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
+use cubek_std::{Hardware, NVFP4_BLOCK};
 use cubek_test_utils::{
     HostData, HostDataVec, HostMatmul, ScopeChecker, TestOutcome, ValidationResult,
 };
@@ -1018,7 +1018,7 @@ fn refused_by_device(why: &Decline) -> bool {
     )
 }
 
-/// The formats whose rows are packed beside a stack packed alike.
+/// The formats a stack beside packed or 8-bit rows is packed in.
 const PACKED_ROWS_FORMATS: [PackedFormat; 3] = [
     PackedFormat::Mxfp4,
     PackedFormat::Mxfp8,
@@ -1087,7 +1087,7 @@ fn cube_staged_reads_fp8_rows_through_the_table() {
 fn contracts_e4m3_a_scale_block(hw: &Hardware) -> bool {
     let e4m3 = ElemType::Float(FloatKind::E4M3);
     let mut offered = hw.properties.features.matmul.cmma.iter();
-    offered.any(|shape| shape.a_type == e4m3 && 16_usize.is_multiple_of(shape.k as usize))
+    offered.any(|shape| shape.a_type == e4m3 && NVFP4_BLOCK.is_multiple_of(shape.k as usize))
 }
 
 /// The formats a stack is staged in beside `e4m3` rows.
