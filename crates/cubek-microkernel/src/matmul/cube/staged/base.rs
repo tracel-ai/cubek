@@ -456,6 +456,31 @@ impl CubeStagedMatmulMicrokernel {
     ) -> Result<CubeStagedMatmulResolution, Decline> {
         CubeStagedMatmulResolution::new(self, hw, item, packings, placed)
     }
+
+    /// What `take` makes of the first candidate it takes, else why it took none, both from one
+    /// listing: a routine asks [`admits`](Microkernel::admits) first.
+    ///
+    /// # Errors
+    ///
+    /// The first cause that leaves no candidate, or [`LANDED_UNSUMMED`](Self::LANDED_UNSUMMED)
+    /// where `take` refused every one.
+    pub fn first_candidate<T>(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &CubeStagedMatmulMicrokernelSettings,
+        take: impl FnMut(Self) -> Option<T>,
+    ) -> Result<T, Decline> {
+        let (mut opens, mut stands) = (false, false);
+        let taken = Self::opened(hw, item, settings)
+            .inspect(|_| opens = true)
+            .filter(|candidate| candidate.plan.reads_unstaged_where_it_lies(hw, item))
+            .inspect(|_| stands = true)
+            .find_map(take);
+        taken.ok_or_else(|| match (stands, opens) {
+            (true, _) => Self::LANDED_UNSUMMED,
+            (false, opens) => Self::emptied(hw, item, settings, opens),
+        })
+    }
 }
 
 impl CubeStagedMatmulMicrokernel {
@@ -886,31 +911,6 @@ impl CubeStagedMatmulMicrokernel {
                 )
             });
         rounded.into_iter().chain(as_stored)
-    }
-
-    /// What `take` makes of the first candidate it takes, else why it took none, both from one
-    /// listing: a routine asks [`admits`](Microkernel::admits) first.
-    ///
-    /// # Errors
-    ///
-    /// The first cause that leaves no candidate, or [`LANDED_UNSUMMED`](Self::LANDED_UNSUMMED)
-    /// where `take` refused every one.
-    pub fn first_candidate<T>(
-        hw: &Hardware,
-        item: &MatmulWorkItem,
-        settings: &CubeStagedMatmulMicrokernelSettings,
-        take: impl FnMut(Self) -> Option<T>,
-    ) -> Result<T, Decline> {
-        let (mut opens, mut stands) = (false, false);
-        let taken = Self::opened(hw, item, settings)
-            .inspect(|_| opens = true)
-            .filter(|candidate| candidate.plan.reads_unstaged_where_it_lies(hw, item))
-            .inspect(|_| stands = true)
-            .find_map(take);
-        taken.ok_or_else(|| match (stands, opens) {
-            (true, _) => Self::LANDED_UNSUMMED,
-            (false, opens) => Self::emptied(hw, item, settings, opens),
-        })
     }
 
     /// Why no candidate stands, `opens` saying whether any plane's sum opened.
