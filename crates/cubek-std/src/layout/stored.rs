@@ -979,15 +979,19 @@ impl Packing {
         }
     }
 
-    /// The least power of two that, dividing the values under their block scales, keeps the
-    /// largest within an 8-bit `element`: NVFP4's reach `6 · 448`, past `e4m3`'s 448. Zero for a
-    /// wider element, and where no coarser level lies over the block scales: those are then the
-    /// values' own magnitude, which `element` has to hold as it is.
+    /// The power of two to divide the values under their block scales by for an 8-bit `element` to
+    /// hold them: NVFP4's reach `6 · 448`, past `e4m3`'s 448.
     ///
     /// # Assumptions
     ///
     /// - Block scales under a coarser level lie near the largest their dtype takes there, as a
     ///   writer normalizes them: what the division flushes to zero is then negligible.
+    ///
+    /// # Guarantees
+    ///
+    /// - It is the least that keeps the largest value within `element`, zero for a wider one.
+    /// - It is zero where no coarser level lies over the block scales: those are then the values'
+    ///   own magnitude, which `element` has to hold as it is.
     pub fn overflow_log2_in(&self, element: ElemType) -> i32 {
         let held = match element {
             ElemType::Float(FloatKind::E4M3) => QuantValue::E4M3,
