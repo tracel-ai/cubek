@@ -265,6 +265,34 @@ impl HypercubeStagedMatmulMicrokernel {
     pub const PLANES_MERGE: Decline = Decline::Unserved {
         why: "these settings merge planes, and a hypercube's planes each drain their own tile",
     };
+
+    /// [`CubeStagedMatmulMicrokernel::first_candidate`] over the cubes that can meet.
+    ///
+    /// # Errors
+    ///
+    /// [`CUBES_UNMET`](Self::CUBES_UNMET), else the cube's cause, else
+    /// [`PLANES_MERGE`](Self::PLANES_MERGE) where its cubes stand and `take` took none.
+    pub fn first_candidate<T>(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &HypercubeStagedMatmulMicrokernelSettings,
+        mut take: impl FnMut(Self) -> Option<T>,
+    ) -> Result<T, Decline> {
+        if !hw.properties.features.device_memory_scope {
+            return Err(Self::CUBES_UNMET);
+        }
+        CubeStagedMatmulMicrokernel::first_candidate(hw, item, &settings.cube, |cube| {
+            (cube.drain() == CubeStagedDrain::EachPlane)
+                .then(|| take(Self { cube }))
+                .flatten()
+        })
+        .map_err(
+            |why| match why == CubeStagedMatmulMicrokernel::LANDED_UNSUMMED {
+                true => Self::PLANES_MERGE,
+                false => why,
+            },
+        )
+    }
 }
 
 impl Microkernel for HypercubeStagedMatmulMicrokernel {
@@ -306,16 +334,13 @@ impl Microkernel for HypercubeStagedMatmulMicrokernel {
             .map(|cube| Self { cube })
     }
 
-    /// A device whose cubes cannot meet, then the cube microkernel's own refusal, then a cube
-    /// whose planes do not each drain their tile.
-    fn refusal(hw: &Hardware, item: &MatmulWorkItem, settings: &Self::Settings) -> Decline {
-        if !hw.properties.features.device_memory_scope {
-            return Self::CUBES_UNMET;
-        }
-        match CubeStagedMatmulMicrokernel::candidates(hw, item, &settings.cube).next() {
-            None => CubeStagedMatmulMicrokernel::refusal(hw, item, &settings.cube),
-            Some(_) => Self::PLANES_MERGE,
-        }
+    fn best(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &Self::Settings,
+    ) -> Result<Self, Decline> {
+        Self::admits(item)?;
+        Self::first_candidate(hw, item, settings, Some)
     }
 
     /// Its cubes' microkernel's: each plane drains its tile in lines to where its box meets the

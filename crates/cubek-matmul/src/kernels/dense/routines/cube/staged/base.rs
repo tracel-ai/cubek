@@ -274,10 +274,12 @@ impl<'a> CubeStagedPlacement<'a> {
     ) -> Result<CubeStagedMatmulMicrokernel, Decline> {
         CubeStagedMatmulMicrokernel::admits(item)?;
         let landed = fill.engine == CopyEngine::Tma;
-        CubeStagedMatmulMicrokernel::candidates(hw, item, settings)
-            .filter(|candidate| !landed || item.blocks.is_some() || candidate.decoded().is_none())
-            .find_map(|candidate| candidate.with_fill(fill).with_store(store).summed(hw, item))
-            .ok_or_else(|| CubeStagedMatmulMicrokernel::refusal(hw, item, settings))
+        CubeStagedMatmulMicrokernel::first_candidate(hw, item, settings, |candidate| {
+            if landed && item.blocks.is_none() && candidate.decoded().is_some() {
+                return None;
+            }
+            candidate.with_fill(fill).with_store(store).summed(hw, item)
+        })
     }
 
     fn microkernel(&self) -> &CubeStagedMatmulMicrokernel {

@@ -119,7 +119,6 @@ pub enum CubeStagedDrain {
 }
 
 impl CubeStagedMatmulMicrokernel {
-    /// What a packed item whose scales do not group `K` is declined with.
     /// What a device committing to no plane width is declined with.
     pub const NO_PLANE_WIDTH: Decline = Decline::CardLacks {
         why: "a plane's matrix instruction needs a plane width the device commits to, and this \
@@ -168,6 +167,7 @@ impl CubeStagedMatmulMicrokernel {
         why: "the operands the copy engine lands open no sum on these settings' planes",
     };
 
+    /// What a packed item whose scales do not group `K` is declined with.
     pub const UNGROUPED_K: Decline = Decline::FormatUnserved {
         why: "the packed staged matmul stages K a scale block at a time, and this packed input's scales do not group K",
     };
@@ -787,30 +787,13 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
             .filter(|candidate| candidate.plan.reads_unstaged_where_it_lies(hw, item))
     }
 
-    /// The first cause that empties the candidates. Candidates that stand are ones a routine's
-    /// copy engine refused.
-    fn refusal(hw: &Hardware, item: &MatmulWorkItem, settings: &Self::Settings) -> Decline {
-        if Self::candidates(hw, item, settings).next().is_some() {
-            return Self::LANDED_UNSUMMED;
-        }
-        if settings.plane.holder == ComputeScope::MMA_PLANE_GROUP {
-            return Decline::CardLacks {
-                why: settings.decline(),
-            };
-        }
-        if hw.plane_dim().is_err() {
-            return Self::NO_PLANE_WIDTH;
-        }
-        if !hw.offers_matrix_instruction() {
-            return Self::NO_MATRIX_INSTRUCTION;
-        }
-        if Self::opened(hw, item, settings).next().is_some() {
-            return Self::UNSTAGED_UNREAD;
-        }
-        match item.blocks {
-            None => Self::NO_FRAGMENT,
-            Some(space) => Self::refusal_in_blocks(hw, item, settings, space),
-        }
+    fn best(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &Self::Settings,
+    ) -> Result<Self, Decline> {
+        Self::admits(item)?;
+        Self::first_candidate(hw, item, settings, Some)
     }
 
     /// Its ring reads both operands out of their tiles a stage at a time, in stretches of the
@@ -903,6 +886,58 @@ impl CubeStagedMatmulMicrokernel {
                 )
             });
         rounded.into_iter().chain(as_stored)
+    }
+
+    /// What `take` makes of the first candidate it takes, else why it took none, both from one
+    /// listing: a routine asks [`admits`](Microkernel::admits) first.
+    ///
+    /// # Errors
+    ///
+    /// The first cause that leaves no candidate, or [`LANDED_UNSUMMED`](Self::LANDED_UNSUMMED)
+    /// where `take` refused every one.
+    pub fn first_candidate<T>(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &CubeStagedMatmulMicrokernelSettings,
+        take: impl FnMut(Self) -> Option<T>,
+    ) -> Result<T, Decline> {
+        let (mut opens, mut stands) = (false, false);
+        let taken = Self::opened(hw, item, settings)
+            .inspect(|_| opens = true)
+            .filter(|candidate| candidate.plan.reads_unstaged_where_it_lies(hw, item))
+            .inspect(|_| stands = true)
+            .find_map(take);
+        taken.ok_or_else(|| match (stands, opens) {
+            (true, _) => Self::LANDED_UNSUMMED,
+            (false, opens) => Self::emptied(hw, item, settings, opens),
+        })
+    }
+
+    /// Why no candidate stands, `opens` saying whether any plane's sum opened.
+    fn emptied(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &CubeStagedMatmulMicrokernelSettings,
+        opens: bool,
+    ) -> Decline {
+        if settings.plane.holder == ComputeScope::MMA_PLANE_GROUP {
+            return Decline::CardLacks {
+                why: settings.decline(),
+            };
+        }
+        if hw.plane_dim().is_err() {
+            return Self::NO_PLANE_WIDTH;
+        }
+        if !hw.offers_matrix_instruction() {
+            return Self::NO_MATRIX_INSTRUCTION;
+        }
+        if opens {
+            return Self::UNSTAGED_UNREAD;
+        }
+        match item.blocks {
+            None => Self::NO_FRAGMENT,
+            Some(space) => Self::refusal_in_blocks(hw, item, settings, space),
+        }
     }
 
     /// The planes whose sum opens, before the input each leaves unstaged is checked.

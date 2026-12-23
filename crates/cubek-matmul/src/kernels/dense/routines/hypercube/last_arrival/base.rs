@@ -559,12 +559,12 @@ impl HypercubeLastArrivalMatmulRoutine {
     ) -> Result<HypercubeStagedMatmulMicrokernel, Decline> {
         HypercubeStagedMatmulMicrokernel::admits(item)?;
         let landed = fill.engine == CopyEngine::Tma;
-        HypercubeStagedMatmulMicrokernel::candidates(hw, item, settings)
-            .filter(|candidate| {
-                !landed || item.blocks.is_some() || candidate.cube().decoded().is_none()
-            })
-            .find_map(|candidate| candidate.with_fill(fill.engine).summed(hw, item))
-            .ok_or_else(|| HypercubeStagedMatmulMicrokernel::refusal(hw, item, settings))
+        HypercubeStagedMatmulMicrokernel::first_candidate(hw, item, settings, |candidate| {
+            if landed && item.blocks.is_none() && candidate.cube().decoded().is_some() {
+                return None;
+            }
+            candidate.with_fill(fill.engine).summed(hw, item)
+        })
     }
 
     /// Core preparation returning `(blueprint, grid, required_workspace_bytes)`.
