@@ -4,30 +4,30 @@ served by: unit-registers 12/12, plane-shuffle 15/15, cube-shuffle 5/5, cube-sta
   refused (plane-dequantize): the packed placement walks the block-split space of the [k, n] input it streams, and this one is float
 
 # rtx-pro-6000 · 1 rows · f16 × q8 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 183/282, hypercube-last-arrival 220/419
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 183/314, hypercube-last-arrival 220/467
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 1 rows · f16 × q4 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 163/282, hypercube-last-arrival 194/419
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 163/314, hypercube-last-arrival 194/467
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 1 rows · f16 × nvfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 233/282, cube-staged-filler 3/5, hypercube-last-arrival 326/419, hypercube-shuffle-last-arrival 38/86
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 233/314, cube-staged-filler 3/5, hypercube-last-arrival 326/467, hypercube-shuffle-last-arrival 38/86
   refused (cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 1 rows · f16 × mxfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 166/282, hypercube-last-arrival 197/419, hypercube-shuffle-last-arrival 38/86
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 166/314, hypercube-last-arrival 197/467, hypercube-shuffle-last-arrival 38/86
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (cube-staged-filler): the rhs's block scales are read one at a time, and the engine lands values beside words of scales only
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 1 rows · f16 × mxfp8 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 183/282, hypercube-last-arrival 220/419
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 183/314, hypercube-last-arrival 220/467
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -38,30 +38,30 @@ served by: unit-registers 12/12, plane-shuffle 15/15, cube-shuffle 5/5, cube-sta
   refused (plane-dequantize): the packed placement walks the block-split space of the [k, n] input it streams, and this one is float
 
 # rtx-pro-6000 · 1 rows · bf16 × q8 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 183/282, hypercube-last-arrival 220/419
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 183/314, hypercube-last-arrival 220/467
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 1 rows · bf16 × q4 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 163/282, hypercube-last-arrival 194/419
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 163/314, hypercube-last-arrival 194/467
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 1 rows · bf16 × nvfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 233/282, cube-staged-filler 3/5, hypercube-last-arrival 326/419, hypercube-shuffle-last-arrival 38/86
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 233/314, cube-staged-filler 3/5, hypercube-last-arrival 326/467, hypercube-shuffle-last-arrival 38/86
   refused (cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 1 rows · bf16 × mxfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 166/282, hypercube-last-arrival 197/419, hypercube-shuffle-last-arrival 38/86
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 166/314, hypercube-last-arrival 197/467, hypercube-shuffle-last-arrival 38/86
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (cube-staged-filler): the rhs's block scales are read one at a time, and the engine lands values beside words of scales only
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 1 rows · bf16 × mxfp8 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 183/282, hypercube-last-arrival 220/419
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 183/314, hypercube-last-arrival 220/467
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -143,7 +143,7 @@ served by: none
   refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rtx-pro-6000 · 1 rows · nvfp4 × nvfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 85/282, cube-staged-filler 1/5, cube-staged-tma-stored 46/79, hypercube-last-arrival 78/419
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 85/314, cube-staged-filler 1/5, cube-staged-tma-stored 46/79, hypercube-last-arrival 78/467
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -179,7 +179,7 @@ served by: none
   refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rtx-pro-6000 · 1 rows · mxfp4 × mxfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 39/282, cube-staged-filler 1/5, cube-staged-tma-stored 46/79, hypercube-last-arrival 42/419
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 39/314, cube-staged-filler 1/5, cube-staged-tma-stored 46/79, hypercube-last-arrival 42/467
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -221,7 +221,7 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 1 rows · mxfp8 × mxfp8 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 21/282, cube-staged-tma-stored 33/79, hypercube-last-arrival 36/419
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 21/314, cube-staged-tma-stored 33/79, hypercube-last-arrival 36/467
   refused (cube-staged-filler): Launcher: a cube holding 107520 bytes of shared memory, but the device gives one at most 101376
   refused (cube-staged-filler): a block-scaled product read as stored is staged in whole steps of its instruction's region, a word of scales and a load of each input, and this plane's step is not
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
@@ -235,32 +235,32 @@ served by: unit-registers 12/12, cube-staged 40/42, hypercube-last-arrival 6/6
   refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
 
 # rtx-pro-6000 · 512 rows · f16 × q8 (rows)
-served by: plane-dequantize 1/1, cube-staged 183/282, hypercube-last-arrival 220/419
+served by: plane-dequantize 1/1, cube-staged 183/314, hypercube-last-arrival 220/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 512 rows · f16 × q4 (rows)
-served by: plane-dequantize 1/1, cube-staged 163/282, hypercube-last-arrival 194/419
+served by: plane-dequantize 1/1, cube-staged 163/314, hypercube-last-arrival 194/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 512 rows · f16 × nvfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 233/282, cube-staged-filler 3/5, hypercube-last-arrival 326/419
+served by: plane-dequantize 1/1, cube-staged 233/314, cube-staged-filler 3/5, hypercube-last-arrival 326/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 512 rows · f16 × mxfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 166/282, hypercube-last-arrival 197/419
+served by: plane-dequantize 1/1, cube-staged 166/314, hypercube-last-arrival 197/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (cube-staged-filler): the rhs's block scales are read one at a time, and the engine lands values beside words of scales only
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 512 rows · f16 × mxfp8 (tiles)
-served by: plane-dequantize 1/1, cube-staged 183/282, hypercube-last-arrival 220/419
+served by: plane-dequantize 1/1, cube-staged 183/314, hypercube-last-arrival 220/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -272,32 +272,32 @@ served by: unit-registers 12/12, cube-staged 40/42, hypercube-last-arrival 6/6
   refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
 
 # rtx-pro-6000 · 512 rows · bf16 × q8 (rows)
-served by: plane-dequantize 1/1, cube-staged 183/282, hypercube-last-arrival 220/419
+served by: plane-dequantize 1/1, cube-staged 183/314, hypercube-last-arrival 220/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 512 rows · bf16 × q4 (rows)
-served by: plane-dequantize 1/1, cube-staged 163/282, hypercube-last-arrival 194/419
+served by: plane-dequantize 1/1, cube-staged 163/314, hypercube-last-arrival 194/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 512 rows · bf16 × nvfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 233/282, cube-staged-filler 3/5, hypercube-last-arrival 326/419
+served by: plane-dequantize 1/1, cube-staged 233/314, cube-staged-filler 3/5, hypercube-last-arrival 326/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 512 rows · bf16 × mxfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 166/282, hypercube-last-arrival 197/419
+served by: plane-dequantize 1/1, cube-staged 166/314, hypercube-last-arrival 197/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (cube-staged-filler): the rhs's block scales are read one at a time, and the engine lands values beside words of scales only
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 512 rows · bf16 × mxfp8 (tiles)
-served by: plane-dequantize 1/1, cube-staged 183/282, hypercube-last-arrival 220/419
+served by: plane-dequantize 1/1, cube-staged 183/314, hypercube-last-arrival 220/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -380,7 +380,7 @@ served by: none
   refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rtx-pro-6000 · 512 rows · nvfp4 × nvfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 85/282, cube-staged-filler 1/5, cube-staged-tma-stored 46/79, hypercube-last-arrival 78/419
+served by: plane-dequantize 1/1, cube-staged 85/314, cube-staged-filler 1/5, cube-staged-tma-stored 46/79, hypercube-last-arrival 78/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -416,7 +416,7 @@ served by: none
   refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rtx-pro-6000 · 512 rows · mxfp4 × mxfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 39/282, cube-staged-filler 1/5, cube-staged-tma-stored 46/79, hypercube-last-arrival 42/419
+served by: plane-dequantize 1/1, cube-staged 39/314, cube-staged-filler 1/5, cube-staged-tma-stored 46/79, hypercube-last-arrival 42/467
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
@@ -456,7 +456,7 @@ served by: plane-dequantize 1/1
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rtx-pro-6000 · 512 rows · mxfp8 × mxfp8 (tiles)
-served by: plane-dequantize 1/1, cube-staged 21/282, cube-staged-tma-stored 33/79, hypercube-last-arrival 36/419
+served by: plane-dequantize 1/1, cube-staged 21/314, cube-staged-tma-stored 33/79, hypercube-last-arrival 36/467
   refused (cube-staged-filler): Launcher: a cube holding 107520 bytes of shared memory, but the device gives one at most 101376
   refused (cube-staged-filler): a block-scaled product read as stored is staged in whole steps of its instruction's region, a word of scales and a load of each input, and this plane's step is not
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
@@ -467,68 +467,70 @@ served by: plane-dequantize 1/1, cube-staged 21/282, cube-staged-tma-stored 33/7
 served by: unit-registers 12/12, plane-shuffle 15/15, cube-shuffle 5/5, cube-staged 42/42, hypercube-last-arrival 6/6
   refused (cube-staged-filler, cube-staged-tma-stored): one box cannot land the rhs's stage as its instruction reads it
   refused (plane-dequantize): the packed placement walks the block-split space of the [k, n] input it streams, and this one is float
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · f16 × q8 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 178/211, hypercube-last-arrival 288/342
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 178/243, hypercube-last-arrival 288/390
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 1 rows · f16 × q4 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 168/211, hypercube-last-arrival 258/342
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 166/243, hypercube-last-arrival 258/390
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 1 rows · f16 × nvfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 208/211, cube-staged-filler 3/5, hypercube-last-arrival 336/342, hypercube-shuffle-last-arrival 38/86
-  refused (cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 208/243, cube-staged-filler 3/5, hypercube-last-arrival 336/390, hypercube-shuffle-last-arrival 38/86
+  refused (cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 1 rows · f16 × mxfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 168/211, hypercube-last-arrival 258/342, hypercube-shuffle-last-arrival 38/86
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 166/243, hypercube-last-arrival 258/390, hypercube-shuffle-last-arrival 38/86
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (cube-staged-filler): the rhs's block scales are read one at a time, and the engine lands values beside words of scales only
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 1 rows · f16 × mxfp8 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 178/211, hypercube-last-arrival 288/342
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 178/243, hypercube-last-arrival 288/390
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 1 rows · bf16 × bf16 (rows)
 served by: unit-registers 12/12, plane-shuffle 15/15, cube-shuffle 5/5, cube-staged 42/42, hypercube-last-arrival 6/6
   refused (cube-staged-filler, cube-staged-tma-stored): one box cannot land the rhs's stage as its instruction reads it
   refused (plane-dequantize): the packed placement walks the block-split space of the [k, n] input it streams, and this one is float
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · bf16 × q8 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 178/211, hypercube-last-arrival 288/342
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 178/243, hypercube-last-arrival 288/390
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 1 rows · bf16 × q4 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 168/211, hypercube-last-arrival 258/342
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 166/243, hypercube-last-arrival 258/390
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 1 rows · bf16 × nvfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 208/211, cube-staged-filler 3/5, hypercube-last-arrival 336/342, hypercube-shuffle-last-arrival 38/86
-  refused (cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 208/243, cube-staged-filler 3/5, hypercube-last-arrival 336/390, hypercube-shuffle-last-arrival 38/86
+  refused (cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 1 rows · bf16 × mxfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 168/211, hypercube-last-arrival 258/342, hypercube-shuffle-last-arrival 38/86
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 166/243, hypercube-last-arrival 258/390, hypercube-shuffle-last-arrival 38/86
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (cube-staged-filler): the rhs's block scales are read one at a time, and the engine lands values beside words of scales only
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 1 rows · bf16 × mxfp8 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 178/211, hypercube-last-arrival 288/342
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 178/243, hypercube-last-arrival 288/390
   refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 1 rows · q8 × q8 (rows)
@@ -537,6 +539,7 @@ served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · q8 × q4 (rows)
 served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146
@@ -544,11 +547,12 @@ served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · q8 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 1 rows · q8 × mxfp4 (tiles)
 served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
@@ -556,6 +560,7 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · q8 × mxfp8 (tiles)
 served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
@@ -563,6 +568,7 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · q4 × q8 (rows)
 served by: none
@@ -570,6 +576,7 @@ served by: none
   refused (plane-shuffle, plane-dequantize, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read of the lhs along K is longer than the rhs's
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · q4 × q4 (rows)
 served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146
@@ -577,11 +584,12 @@ served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · q4 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 1 rows · q4 × mxfp4 (tiles)
 served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
@@ -589,6 +597,7 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · q4 × mxfp8 (tiles)
 served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
@@ -596,16 +605,17 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · nvfp4 × q8 (rows)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 1 rows · nvfp4 × q4 (rows)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 1 rows · nvfp4 × nvfp4 (tiles)
 served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
@@ -613,16 +623,17 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · nvfp4 × mxfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 1 rows · nvfp4 × mxfp8 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 1 rows · mxfp4 × q8 (rows)
 served by: none
@@ -630,6 +641,7 @@ served by: none
   refused (plane-shuffle, plane-dequantize, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read of the lhs along K is longer than the rhs's
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · mxfp4 × q4 (rows)
 served by: cube-shuffle 3/146
@@ -639,11 +651,12 @@ served by: cube-shuffle 3/146
   refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · mxfp4 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 1 rows · mxfp4 × mxfp4 (tiles)
 served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
@@ -651,6 +664,7 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · mxfp4 × mxfp8 (tiles)
 served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
@@ -658,6 +672,7 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · mxfp8 × q8 (rows)
 served by: cube-shuffle 3/146
@@ -667,6 +682,7 @@ served by: cube-shuffle 3/146
   refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · mxfp8 × q4 (rows)
 served by: cube-shuffle 3/146
@@ -676,11 +692,12 @@ served by: cube-shuffle 3/146
   refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · mxfp8 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 1 rows · mxfp8 × mxfp4 (tiles)
 served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
@@ -688,6 +705,7 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 1 rows · mxfp8 × mxfp8 (tiles)
 served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
@@ -695,42 +713,44 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · f16 × f16 (rows)
 served by: unit-registers 12/12, cube-staged 42/42, hypercube-last-arrival 6/6
   refused (cube-staged-filler, cube-staged-tma-stored): one box cannot land the rhs's stage as its instruction reads it
   refused (plane-dequantize): the packed placement walks the block-split space of the [k, n] input it streams, and this one is float
   refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · f16 × q8 (rows)
-served by: plane-dequantize 1/1, cube-staged 178/211, hypercube-last-arrival 288/342
+served by: plane-dequantize 1/1, cube-staged 178/243, hypercube-last-arrival 288/390
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 512 rows · f16 × q4 (rows)
-served by: plane-dequantize 1/1, cube-staged 168/211, hypercube-last-arrival 258/342
+served by: plane-dequantize 1/1, cube-staged 166/243, hypercube-last-arrival 258/390
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 512 rows · f16 × nvfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 208/211, cube-staged-filler 3/5, hypercube-last-arrival 336/342
+served by: plane-dequantize 1/1, cube-staged 208/243, cube-staged-filler 3/5, hypercube-last-arrival 336/390
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
-  refused (cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+  refused (cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 512 rows · f16 × mxfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 168/211, hypercube-last-arrival 258/342
+served by: plane-dequantize 1/1, cube-staged 166/243, hypercube-last-arrival 258/390
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (cube-staged-filler): the rhs's block scales are read one at a time, and the engine lands values beside words of scales only
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 512 rows · f16 × mxfp8 (tiles)
-served by: plane-dequantize 1/1, cube-staged 178/211, hypercube-last-arrival 288/342
+served by: plane-dequantize 1/1, cube-staged 178/243, hypercube-last-arrival 288/390
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 512 rows · bf16 × bf16 (rows)
@@ -738,36 +758,37 @@ served by: unit-registers 12/12, cube-staged 42/42, hypercube-last-arrival 6/6
   refused (cube-staged-filler, cube-staged-tma-stored): one box cannot land the rhs's stage as its instruction reads it
   refused (plane-dequantize): the packed placement walks the block-split space of the [k, n] input it streams, and this one is float
   refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · bf16 × q8 (rows)
-served by: plane-dequantize 1/1, cube-staged 178/211, hypercube-last-arrival 288/342
+served by: plane-dequantize 1/1, cube-staged 178/243, hypercube-last-arrival 288/390
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 512 rows · bf16 × q4 (rows)
-served by: plane-dequantize 1/1, cube-staged 168/211, hypercube-last-arrival 258/342
+served by: plane-dequantize 1/1, cube-staged 166/243, hypercube-last-arrival 258/390
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs's rows are not whole 16-byte lines contiguous along their own dimension
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 512 rows · bf16 × nvfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 208/211, cube-staged-filler 3/5, hypercube-last-arrival 336/342
+served by: plane-dequantize 1/1, cube-staged 208/243, cube-staged-filler 3/5, hypercube-last-arrival 336/390
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
-  refused (cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+  refused (cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 512 rows · bf16 × mxfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 168/211, hypercube-last-arrival 258/342
+served by: plane-dequantize 1/1, cube-staged 166/243, hypercube-last-arrival 258/390
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (cube-staged-filler): the rhs's block scales are read one at a time, and the engine lands values beside words of scales only
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 512 rows · bf16 × mxfp8 (tiles)
-served by: plane-dequantize 1/1, cube-staged 178/211, hypercube-last-arrival 288/342
+served by: plane-dequantize 1/1, cube-staged 178/243, hypercube-last-arrival 288/390
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
-  refused (cube-staged-filler, cube-staged-tma-stored): the rhs is stored in tiles a descriptor cannot land a stage of row by row
+  refused (cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma): the rhs is stored in tiles a descriptor cannot land a stage of row by row
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # h100 · 512 rows · q8 × q8 (rows)
@@ -776,6 +797,7 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · q8 × q4 (rows)
 served by: plane-dequantize 1/1
@@ -783,11 +805,12 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · q8 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 512 rows · q8 × mxfp4 (tiles)
 served by: plane-dequantize 1/1
@@ -795,6 +818,7 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · q8 × mxfp8 (tiles)
 served by: plane-dequantize 1/1
@@ -802,6 +826,7 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · q4 × q8 (rows)
 served by: none
@@ -810,6 +835,7 @@ served by: none
   refused (plane-dequantize): the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read of the lhs along K is longer than the rhs's
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · q4 × q4 (rows)
 served by: plane-dequantize 1/1
@@ -817,11 +843,12 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · q4 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 512 rows · q4 × mxfp4 (tiles)
 served by: plane-dequantize 1/1
@@ -829,6 +856,7 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · q4 × mxfp8 (tiles)
 served by: plane-dequantize 1/1
@@ -836,16 +864,17 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · nvfp4 × q8 (rows)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 512 rows · nvfp4 × q4 (rows)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 512 rows · nvfp4 × nvfp4 (tiles)
 served by: plane-dequantize 1/1
@@ -853,16 +882,17 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · nvfp4 × mxfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 512 rows · nvfp4 × mxfp8 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 512 rows · mxfp4 × q8 (rows)
 served by: none
@@ -871,6 +901,7 @@ served by: none
   refused (plane-dequantize): the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read of the lhs along K is longer than the rhs's
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · mxfp4 × q4 (rows)
 served by: none
@@ -879,11 +910,12 @@ served by: none
   refused (plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · mxfp4 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 512 rows · mxfp4 × mxfp4 (tiles)
 served by: plane-dequantize 1/1
@@ -891,6 +923,7 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · mxfp4 × mxfp8 (tiles)
 served by: plane-dequantize 1/1
@@ -898,6 +931,7 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · mxfp8 × q8 (rows)
 served by: none
@@ -906,6 +940,7 @@ served by: none
   refused (plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · mxfp8 × q4 (rows)
 served by: none
@@ -914,11 +949,12 @@ served by: none
   refused (plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · mxfp8 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, cube-staged-filler, cube-staged-tma-stored, cube-staged-wgmma, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # h100 · 512 rows · mxfp8 × mxfp4 (tiles)
 served by: plane-dequantize 1/1
@@ -926,6 +962,7 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # h100 · 512 rows · mxfp8 × mxfp8 (tiles)
 served by: plane-dequantize 1/1
@@ -933,63 +970,72 @@ served by: plane-dequantize 1/1
   refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged, cube-staged-filler, cube-staged-tma-stored): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
+  refused (cube-staged-wgmma): this setting deals tiles to plane groups, whose plane group MMA this device or product does not take
 
 # rdna4-rocm · 1 rows · f16 × f16 (rows)
-served by: unit-registers 12/12, plane-shuffle 15/15, cube-shuffle 5/5, cube-staged 35/38, hypercube-last-arrival 6/6
+served by: unit-registers 12/12, plane-shuffle 15/15, cube-shuffle 5/5, cube-staged 36/38, hypercube-last-arrival 6/6
   refused (plane-dequantize): the packed placement walks the block-split space of the [k, n] input it streams, and this one is float
 
 # rdna4-rocm · 1 rows · f16 × q8 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/23, cube-staged 60/207, hypercube-last-arrival 49/342
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 90/247, hypercube-last-arrival 112/408
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · f16 × q4 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/23, cube-staged 50/207, hypercube-last-arrival 36/342
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 90/247, hypercube-last-arrival 112/408
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · f16 × nvfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23, cube-staged 160/207, hypercube-last-arrival 234/342
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 190/247, hypercube-last-arrival 324/408, hypercube-shuffle-last-arrival 38/86
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · f16 × mxfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 23/23, cube-staged 79/207, hypercube-last-arrival 84/342
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 136/247, hypercube-last-arrival 201/408, hypercube-shuffle-last-arrival 38/86
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · f16 × mxfp8 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23, cube-staged 96/207, hypercube-last-arrival 105/342
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 140/247, hypercube-last-arrival 207/408
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · bf16 × bf16 (rows)
-served by: unit-registers 12/12, plane-shuffle 15/15, cube-shuffle 5/5, cube-staged 35/38, hypercube-last-arrival 6/6
+served by: unit-registers 12/12, plane-shuffle 15/15, cube-shuffle 5/5, cube-staged 36/38, hypercube-last-arrival 6/6
   refused (plane-dequantize): the packed placement walks the block-split space of the [k, n] input it streams, and this one is float
 
 # rdna4-rocm · 1 rows · bf16 × q8 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/23, cube-staged 60/207, hypercube-last-arrival 49/342
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 90/247, hypercube-last-arrival 112/408
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · bf16 × q4 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/23, cube-staged 50/207, hypercube-last-arrival 36/342
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146, cube-staged 90/247, hypercube-last-arrival 112/408
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · bf16 × nvfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23, cube-staged 160/207, hypercube-last-arrival 234/342
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 190/247, hypercube-last-arrival 324/408, hypercube-shuffle-last-arrival 38/86
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · bf16 × mxfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 23/23, cube-staged 79/207, hypercube-last-arrival 84/342
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 77/146, cube-staged 136/247, hypercube-last-arrival 201/408, hypercube-shuffle-last-arrival 38/86
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · bf16 × mxfp8 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23, cube-staged 96/207, hypercube-last-arrival 105/342
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146, cube-staged 140/247, hypercube-last-arrival 207/408
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · q8 × q8 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/23
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · q8 × q4 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/23
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -997,16 +1043,18 @@ served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/23
 # rdna4-rocm · 1 rows · q8 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 1 rows · q8 × mxfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · q8 × mxfp8 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -1014,12 +1062,13 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
 # rdna4-rocm · 1 rows · q4 × q8 (rows)
 served by: none
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, plane-dequantize, cube-shuffle): the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read of the lhs along K is longer than the rhs's
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read of the lhs along K is longer than the rhs's
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · q4 × q4 (rows)
-served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/23
+served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -1027,16 +1076,18 @@ served by: plane-shuffle 11/24, plane-dequantize 1/1, cube-shuffle 14/23
 # rdna4-rocm · 1 rows · q4 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 1 rows · q4 × mxfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · q4 × mxfp8 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -1044,15 +1095,16 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
 # rdna4-rocm · 1 rows · nvfp4 × q8 (rows)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 1 rows · nvfp4 × q4 (rows)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 1 rows · nvfp4 × nvfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -1060,22 +1112,23 @@ served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
 # rdna4-rocm · 1 rows · nvfp4 × mxfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 1 rows · nvfp4 × mxfp8 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 1 rows · mxfp4 × q8 (rows)
 served by: none
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, plane-dequantize, cube-shuffle): the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read of the lhs along K is longer than the rhs's
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read of the lhs along K is longer than the rhs's
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · mxfp4 × q4 (rows)
-served by: cube-shuffle 3/23
+served by: cube-shuffle 3/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
   refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
@@ -1085,22 +1138,25 @@ served by: cube-shuffle 3/23
 # rdna4-rocm · 1 rows · mxfp4 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 1 rows · mxfp4 × mxfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · mxfp4 × mxfp8 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · mxfp8 × q8 (rows)
-served by: cube-shuffle 3/23
+served by: cube-shuffle 3/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
   refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
@@ -1108,7 +1164,8 @@ served by: cube-shuffle 3/23
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · mxfp8 × q4 (rows)
-served by: cube-shuffle 3/23
+served by: cube-shuffle 3/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (plane-shuffle, plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
   refused (plane-shuffle): the plane shuffle reads in stored tiles or by block a packed rhs alone, and needs a plane width the device commits to, settings one read deep, stored tiles holding more than one read down K, a split of K its scale words close and unit columns that close n
@@ -1118,117 +1175,119 @@ served by: cube-shuffle 3/23
 # rdna4-rocm · 1 rows · mxfp8 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 1 rows · mxfp8 × mxfp4 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 1 rows · mxfp8 × mxfp8 (tiles)
-served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/23
+served by: plane-shuffle 16/24, plane-dequantize 1/1, cube-shuffle 21/146
+  refused (hypercube-shuffle-last-arrival): the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a 32-unit plane, a packed rhs, columns whole fragments of eight, and K whole windows each unit reads in whole loads
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · f16 × f16 (rows)
-served by: unit-registers 12/12, cube-staged 35/38, hypercube-last-arrival 6/6
+served by: unit-registers 12/12, cube-staged 36/38, hypercube-last-arrival 6/6
   refused (plane-dequantize): the packed placement walks the block-split space of the [k, n] input it streams, and this one is float
   refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
 
 # rdna4-rocm · 512 rows · f16 × q8 (rows)
-served by: plane-dequantize 1/1, cube-staged 60/207, hypercube-last-arrival 49/342
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+served by: plane-dequantize 1/1, cube-staged 90/247, hypercube-last-arrival 112/408
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · f16 × q4 (rows)
-served by: plane-dequantize 1/1, cube-staged 50/207, hypercube-last-arrival 36/342
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+served by: plane-dequantize 1/1, cube-staged 90/247, hypercube-last-arrival 112/408
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · f16 × nvfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 160/207, hypercube-last-arrival 234/342
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+served by: plane-dequantize 1/1, cube-staged 190/247, hypercube-last-arrival 324/408
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · f16 × mxfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 79/207, hypercube-last-arrival 84/342
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+served by: plane-dequantize 1/1, cube-staged 136/247, hypercube-last-arrival 201/408
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · f16 × mxfp8 (tiles)
-served by: plane-dequantize 1/1, cube-staged 96/207, hypercube-last-arrival 105/342
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+served by: plane-dequantize 1/1, cube-staged 140/247, hypercube-last-arrival 207/408
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · bf16 × bf16 (rows)
-served by: unit-registers 12/12, cube-staged 35/38, hypercube-last-arrival 6/6
+served by: unit-registers 12/12, cube-staged 36/38, hypercube-last-arrival 6/6
   refused (plane-dequantize): the packed placement walks the block-split space of the [k, n] input it streams, and this one is float
   refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
 
 # rdna4-rocm · 512 rows · bf16 × q8 (rows)
-served by: plane-dequantize 1/1, cube-staged 60/207, hypercube-last-arrival 49/342
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+served by: plane-dequantize 1/1, cube-staged 90/247, hypercube-last-arrival 112/408
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · bf16 × q4 (rows)
-served by: plane-dequantize 1/1, cube-staged 50/207, hypercube-last-arrival 36/342
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+served by: plane-dequantize 1/1, cube-staged 90/247, hypercube-last-arrival 112/408
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · bf16 × nvfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 160/207, hypercube-last-arrival 234/342
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+served by: plane-dequantize 1/1, cube-staged 190/247, hypercube-last-arrival 324/408
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · bf16 × mxfp4 (tiles)
-served by: plane-dequantize 1/1, cube-staged 79/207, hypercube-last-arrival 84/342
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+served by: plane-dequantize 1/1, cube-staged 136/247, hypercube-last-arrival 201/408
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · bf16 × mxfp8 (tiles)
-served by: plane-dequantize 1/1, cube-staged 96/207, hypercube-last-arrival 105/342
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+served by: plane-dequantize 1/1, cube-staged 140/247, hypercube-last-arrival 207/408
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · q8 × q8 (rows)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · q8 × q4 (rows)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · q8 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 512 rows · q8 × mxfp4 (tiles)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · q8 × mxfp8 (tiles)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · q4 × q8 (rows)
 served by: none
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (plane-dequantize): the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read of the lhs along K is longer than the rhs's
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -1236,60 +1295,60 @@ served by: none
 # rdna4-rocm · 512 rows · q4 × q4 (rows)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · q4 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 512 rows · q4 × mxfp4 (tiles)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · q4 × mxfp8 (tiles)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · nvfp4 × q8 (rows)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 512 rows · nvfp4 × q4 (rows)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 512 rows · nvfp4 × nvfp4 (tiles)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · nvfp4 × mxfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 512 rows · nvfp4 × mxfp8 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 512 rows · mxfp4 × q8 (rows)
 served by: none
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (plane-dequantize): the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read of the lhs along K is longer than the rhs's
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -1297,7 +1356,7 @@ served by: none
 # rdna4-rocm · 512 rows · mxfp4 × q4 (rows)
 served by: none
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -1305,26 +1364,26 @@ served by: none
 # rdna4-rocm · 512 rows · mxfp4 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 512 rows · mxfp4 × mxfp4 (tiles)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · mxfp4 × mxfp8 (tiles)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · mxfp8 × q8 (rows)
 served by: none
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -1332,7 +1391,7 @@ served by: none
 # rdna4-rocm · 512 rows · mxfp8 × q4 (rows)
 served by: none
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (plane-dequantize): the plane shuffle needs a plane width the device commits to, and against a packed rhs settings one read deep, a split of K its scale words close and unit columns that close n
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
@@ -1340,19 +1399,19 @@ served by: none
 # rdna4-rocm · 512 rows · mxfp8 × nvfp4 (tiles)
 served by: none
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
-  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
+  refused (plane-shuffle, plane-dequantize, cube-shuffle, cube-staged, hypercube-last-arrival, hypercube-shuffle-last-arrival): two packed operands are read in one block-split space, so their scales group k alike
 
 # rdna4-rocm · 512 rows · mxfp8 × mxfp4 (tiles)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 
 # rdna4-rocm · 512 rows · mxfp8 × mxfp8 (tiles)
 served by: plane-dequantize 1/1
   refused (hypercube-last-arrival): the hypercube's cubes meet at their box, which needs a device where one cube's stores reach another within a launch, and planes that each drain their own tile with none set aside to fill
-  refused (plane-shuffle, cube-shuffle): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
+  refused (plane-shuffle, cube-shuffle, hypercube-shuffle-last-arrival): the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, every one against one read of the rhs
   refused (cube-staged): this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps
   refused (unit-registers): this routine reads float operands; a packed one runs on the packed routines
 

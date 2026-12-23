@@ -240,8 +240,10 @@ mod tests {
     fn a_line_reader_keeps_its_tiles_line_by_line() {
         assert_eq!(tile_words(&devices::h100()), TileWords::RowByRow);
         assert_eq!(tile_words(&devices::rtx_pro_6000()), TileWords::RowByRow);
-        let mut without_tma =
-            devices::offering_mma(devices::rtx_pro_6000(), [plane_fragment_mma()]);
+        let mut without_tma = devices::offering_mma(
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
+            [plane_fragment_mma()],
+        );
         devices::features(&mut without_tma).tma = EnumSet::empty();
         assert_eq!(
             tile_words(&without_tma),

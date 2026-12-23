@@ -105,7 +105,7 @@ mod tests {
             n,
             k,
         };
-        let hw = devices::offering_cmma(devices::h100(), [shape((16, 16, 16))]);
+        let hw = devices::offering_cmma(devices::bare_h100(), [shape((16, 16, 16))]);
         devices::offering_mma(hw, [shape((16, 8, 16))])
     }
 

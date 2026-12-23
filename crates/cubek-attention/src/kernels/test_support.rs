@@ -22,8 +22,8 @@ use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, ValidationResult};
 use std::collections::BTreeSet;
 
-/// `hw` offering the square `edge`-wide instruction for `f16`, `bf16` and `f32` operands summed in
-/// `f32`.
+/// `hw` whose only matrix instruction is the square `edge`-wide one of the fragment API, for `f16`,
+/// `bf16` and `f32` operands summed in `f32`.
 pub fn offering(hw: Hardware, edge: u32) -> Hardware {
     let square = |element| MmaConfig {
         a_type: element,
@@ -34,7 +34,7 @@ pub fn offering(hw: Hardware, edge: u32) -> Hardware {
         k: edge,
     };
     devices::offering_cmma(
-        hw,
+        devices::without_matrix_instructions(hw),
         [
             square(ElemType::Float(FloatKind::F16)),
             square(ElemType::Float(FloatKind::BF16)),
@@ -79,16 +79,16 @@ pub fn manual_mma(element: ElemType, k: u32) -> MmaConfig {
     }
 }
 
-/// An RTX PRO 6000 offering the manual `mma`'s 16-bit forms and its `e4m3` one, which serves the
-/// score and the value alike, with CUDA's unbounded vector size (`load_width = 128` caps each
-/// element to its 128-bit load ceiling).
+/// An RTX PRO 6000 whose only matrix instructions are the manual `mma`'s 16-bit forms and its
+/// `e4m3` one, which serves the score and the value alike, with CUDA's unbounded vector size
+/// (`load_width = 128` caps each element to its 128-bit load ceiling).
 pub fn offering_fp8() -> Hardware {
     let (f16, e4m3) = (
         ElemType::Float(FloatKind::F16),
         ElemType::Float(FloatKind::E4M3),
     );
     let mut hw = storing_fp8(devices::offering_mma(
-        devices::rtx_pro_6000(),
+        devices::without_matrix_instructions(devices::rtx_pro_6000()),
         [
             manual_mma(f16, 8),
             manual_mma(f16, 16),
@@ -102,8 +102,7 @@ pub fn offering_fp8() -> Hardware {
 /// `hw` lacking every feature an attention routine reads: no planes, no stores reaching other
 /// cubes within a launch, no atomics, no matrix instruction and no copy engine.
 pub fn featureless(hw: Hardware) -> Hardware {
-    let hw = devices::lacking_every_feature(hw);
-    let mut hw = devices::offering_mma(devices::offering_cmma(hw, []), []);
+    let mut hw = devices::without_matrix_instructions(devices::lacking_every_feature(hw));
     devices::features(&mut hw).copy_async = false;
     devices::features(&mut hw).matmul.ldmatrix_forms.clear();
     hw
@@ -369,7 +368,7 @@ pub fn manual_mma_64k_lds() -> Hardware {
         })
     });
     let squares = squares.as_flattened();
-    let hw = devices::offering_cmma(devices::h100(), squares.to_vec());
+    let hw = devices::offering_cmma(devices::bare_h100(), squares.to_vec());
     let mut hw = storing_fp8(devices::offering_mma(hw, squares.to_vec()));
     devices::topology(&mut hw).max_shared_memory_size = SHARED_MEMORY_BYTES;
     let target = TargetProperties {

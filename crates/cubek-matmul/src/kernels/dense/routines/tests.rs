@@ -249,7 +249,7 @@ mod cube_staged {
     fn every_box_is_whole_regions() {
         // The M2 as Metal reports it: its simdgroup matrix, `8 × 8 × 8` over `f16` into `f32`.
         let hw = devices::offering_cmma(
-            devices::m2_pro(),
+            devices::without_matrix_instructions(devices::m2_pro()),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -311,7 +311,8 @@ mod cube_staged {
             n,
             k,
         };
-        let mma_alone = devices::offering_mma(devices::strix_halo(), [f16_into_f32(16, 8, 16)]);
+        let mma_alone =
+            devices::offering_mma(devices::bare_strix_halo(), [f16_into_f32(16, 8, 16)]);
         let both = devices::offering_cmma(mma_alone.clone(), [f16_into_f32(16, 16, 16)]);
         let (_, problem) = problems(512)
             .into_iter()
@@ -362,7 +363,7 @@ mod cube_staged {
     #[test]
     fn an_mxfp4_rhs_decoding_into_a_stage_widens_to_a_full_block_when_stage_feeds_every_unit() {
         let hw = devices::offering_cmma(
-            devices::m2_pro(),
+            devices::without_matrix_instructions(devices::m2_pro()),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -438,7 +439,7 @@ mod packed_lhs {
     #[test]
     fn a_packed_lhs_is_decoded_where_the_streaming_routines_decline_it() {
         let hw = devices::offering_cmma(
-            devices::m2_pro(),
+            devices::without_matrix_instructions(devices::m2_pro()),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -535,7 +536,7 @@ mod hypercube_last_arrival {
     #[test]
     fn two_packed_inputs_decline_without_block_scaled_instruction() {
         let h100 = devices::offering_mma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -562,7 +563,8 @@ mod hypercube_last_arrival {
     /// device offering the block-scaled instruction.
     #[test]
     fn two_packed_inputs_prepare_with_block_scaled_instruction() {
-        let blackwell = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let blackwell =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let problem = two_nvfp4_problem();
         let block_scaled = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&blackwell);
         assert!(
@@ -580,7 +582,7 @@ mod hypercube_last_arrival {
     /// A device whose cubes meet, offering the `f16` instruction the packed settings contract on.
     fn meeting_device() -> Hardware {
         devices::offering_mma(
-            devices::h100(),
+            devices::bare_h100(),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -804,7 +806,10 @@ mod storage_tiled_binds {
             k,
         });
         devices::offering_mma(
-            devices::offering_cmma(devices::rdna4(), bf16_shapes),
+            devices::offering_cmma(
+                devices::without_matrix_instructions(devices::rdna4()),
+                bf16_shapes,
+            ),
             bf16_shapes,
         )
     }

@@ -152,7 +152,7 @@ mod tests {
             k,
         };
         devices::offering_cmma(
-            devices::strix_halo(),
+            devices::without_matrix_instructions(devices::strix_halo()),
             [(16, 16, 16), (32, 8, 16), (8, 32, 16)].map(shape),
         )
     }

@@ -268,7 +268,7 @@ impl ConvTensors {
                 out,
                 bias: None,
             },
-            window: window.iter().map(|window| window.canonical()).collect(),
+            window: window.to_vec(),
             dtypes,
             reading: MatmulReading::AsStored,
         };

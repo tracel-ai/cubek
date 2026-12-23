@@ -235,7 +235,10 @@ mod tests {
             n: 8,
             k: 16,
         };
-        let mut hw = devices::offering_mma(devices::rtx_pro_6000(), [shape]);
+        let mut hw = devices::offering_mma(
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
+            [shape],
+        );
         let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
         let props = std::sync::Arc::make_mut(&mut hw.properties);
         props.register_atomic_type_usage(u32_atomic, AtomicUsage::LoadStore | AtomicUsage::MinMax);

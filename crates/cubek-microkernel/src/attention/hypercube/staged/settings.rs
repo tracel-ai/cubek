@@ -390,7 +390,7 @@ mod tests {
 
     fn cmma_only_hardware() -> Hardware {
         devices::offering_cmma(
-            devices::strix_halo(),
+            devices::bare_strix_halo(),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,

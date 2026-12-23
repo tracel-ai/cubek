@@ -670,8 +670,8 @@ mod tests {
             n,
             k,
         };
-        let none = devices::m2_pro();
-        let simdgroup = devices::offering_cmma(devices::m2_pro(), [mma(F16, 8, 8, 8)]);
+        let none = devices::without_matrix_instructions(devices::m2_pro());
+        let simdgroup = devices::offering_cmma(none.clone(), [mma(F16, 8, 8, 8)]);
         let mut block_scaled = devices::offering_nvfp4(simdgroup.clone());
         let features = devices::features(&mut block_scaled);
         features.tma = Tma::Base.into();

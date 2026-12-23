@@ -469,7 +469,7 @@ mod tests {
 
     fn offering_f16(hw: Hardware) -> Hardware {
         devices::offering_cmma(
-            hw,
+            devices::without_matrix_instructions(hw),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -622,7 +622,7 @@ mod tests {
         use cubek_std::layout::tile_order::{nvfp4_row_scheme, nvfp4_scheme};
 
         let hw = devices::offering_mma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,

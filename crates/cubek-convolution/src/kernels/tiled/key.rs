@@ -159,7 +159,7 @@ mod tests {
     use super::*;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem};
     use crate::kernels::tiled::routines::test_support::{dense, nvidia, problems};
-    use crate::launch::{EndPadding, SpatialWindow};
+    use crate::launch::SpatialWindow;
     use cubecl::ir::FloatKind;
     use cubek_std::devices::topology;
 
@@ -366,9 +366,9 @@ mod tests {
                 out_cells: 6,
                 window: SpatialWindow {
                     stride: 1,
-                    padding: 1,
+                    padding_start: 1,
                     dilation: 1,
-                    end: EndPadding::AsBeginning,
+                    padding_end: 1,
                 },
             }],
             bias: ConvBias::Absent,
@@ -381,8 +381,8 @@ mod tests {
             "CubeStagedConvTuneKey - Operation: Forward, Lhs: Float(F16), Rhs: Float(F16), \
              Out: Float(F16), Sum: Float(F16), Batch: 2, Groups: 1, ChannelsIn: 64, \
              ChannelsOut: 32, Spatial: [SpatialDim { gathered: 6, kernel: 3, out: 6, window: \
-             SpatialWindow { stride: 1, padding: 1, dilation: 1 } }], Bias: Absent, \
-             LhsWidth: 8, RhsWidth: 4, Reading: AsStored"
+             SpatialWindow { stride: 1, padding_start: 1, dilation: 1, padding_end: 1 } }], \
+             Bias: Absent, LhsWidth: 8, RhsWidth: 4, Reading: AsStored"
         );
     }
 }

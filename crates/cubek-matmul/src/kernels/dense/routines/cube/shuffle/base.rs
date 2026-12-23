@@ -726,6 +726,7 @@ mod tests {
     use super::*;
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind, UIntKind};
+    use cubecl::tile::launch::CopyEngine;
     use cubek_microkernel::matmul::cube::CubeShufflePlaneSettings;
     use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
     use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
@@ -885,8 +886,8 @@ mod tests {
         }
     }
 
-    /// An H100 offering the one manual mma the tensor-core plane contracts on, the 16-bit
-    /// `16 × 8 × 16`: the fixture offers none of its own.
+    /// An H100 whose only matrix instruction is the manual mma the tensor-core plane contracts
+    /// on, the 16-bit `16 × 8 × 16`.
     fn tensor_cores() -> Hardware {
         let shape = MmaConfig {
             a_type: F16,
@@ -896,7 +897,7 @@ mod tests {
             n: 8,
             k: 16,
         };
-        devices::offering_mma(devices::h100(), [shape])
+        devices::offering_mma(devices::bare_h100(), [shape])
     }
 
     /// `m` rows against an NVFP4 `k × n` rhs in tile order, read as `hw` loads it.
@@ -964,7 +965,7 @@ mod tests {
     /// Every tensor-core setting prepares on a device offering the 16-bit `16 × 8 × 16`
     /// instruction whenever its `along_m` matches the row bucket's fragment count (up to 32 rows),
     /// on each of a decode's projections; and declines with its plane's reason where the device
-    /// offers no such instruction, the H100 fixture among them.
+    /// offers no such instruction.
     #[test]
     fn a_fragment_setting_runs_where_the_device_offers_the_instruction() {
         let shapes = [(6144, 2560), (2560, 4096), (9728, 2560), (2560, 9728)];
@@ -996,7 +997,7 @@ mod tests {
                 }
             }
         }
-        for other in [devices::rdna_range(), devices::h100()] {
+        for other in [devices::rdna_range(), devices::bare_h100()] {
             for settings in &fragment_settings {
                 match CubeShuffleMatmulRoutine::prepare(
                     &other,
@@ -1157,7 +1158,7 @@ mod tests {
     fn rtx_pro_6000_tensor_cores() -> Hardware {
         let f32 = ElemType::Float(FloatKind::F32);
         devices::offering_mma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [FloatKind::F16, FloatKind::BF16].map(|kind| MmaConfig {
                 a_type: ElemType::Float(kind),
                 b_type: ElemType::Float(kind),
@@ -1275,24 +1276,23 @@ mod tests {
             ..large_uncapped
         };
 
-        use cubecl::tile::launch::CopyEngine;
         let (bp_small, grid_small) =
             CubeShuffleMatmulRoutine::prepare(&hw, &problem_8, &small).expect("small box prepares");
         assert_eq!(bp_small.microkernel.meet(), CubeMeet::InSlots);
-        assert_eq!(bp_small.widths.out, 4);
+        assert_eq!(bp_small.widths.out, 8);
         assert_eq!(
             grid_small.shared_memory,
-            8 * 128 * 4 + 128 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT + 128 * 2
+            8 * 128 * 4 + 128 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT
         );
 
         let (bp_medium, grid_medium) =
             CubeShuffleMatmulRoutine::prepare(&hw, &problem_32, &medium_multi_row)
                 .expect("16 KiB multi-row box prepares");
         assert_eq!(bp_medium.microkernel.meet(), CubeMeet::InSlots);
-        assert_eq!(bp_medium.widths.out, 4);
+        assert_eq!(bp_medium.widths.out, 8);
         assert_eq!(
             grid_medium.shared_memory,
-            8 * 512 * 4 + 512 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT + 512 * 2
+            8 * 512 * 4 + 512 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT
         );
 
         let (bp_large, grid_large) =
@@ -1306,10 +1306,33 @@ mod tests {
             CubeShuffleMatmulRoutine::prepare(&hw, &problem_32, &large_persistent)
                 .expect("large persistent box prepares");
         assert_eq!(bp_pers.microkernel.meet(), CubeMeet::InSlots);
-        assert_eq!(bp_pers.widths.out, 4);
+        assert_eq!(bp_pers.widths.out, 8);
         assert_eq!(
             grid_pers.shared_memory,
-            16 * 512 * 4 + 512 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT + 512 * 2
+            16 * 512 * 4 + 512 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT
+        );
+    }
+
+    /// A device that cannot re-view its staged box as vectors holds a packed copy of it too.
+    #[test]
+    fn a_staged_box_the_device_cannot_re_view_holds_a_packed_copy() {
+        let mut hw = rtx_pro_6000_tensor_cores();
+        devices::features(&mut hw).memory_reinterpret = false;
+        let settings = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(
+                1,
+                8,
+                PlaneFragmentRowsAlong::N,
+            ),
+            cubes_per_worker: None,
+        };
+        let (blueprint, grid) =
+            CubeShuffleMatmulRoutine::prepare(&hw, &nvfp4(&hw, 8, 256, 4096), &settings)
+                .expect("small box prepares");
+        assert_eq!(blueprint.widths.out, 8);
+        assert_eq!(
+            grid.shared_memory,
+            8 * 128 * 4 + 128 * 2 + CopyEngine::TMA_STAGE_ALIGNMENT + 128 * 2
         );
     }
 
@@ -1503,7 +1526,7 @@ mod tests {
         let bf16 = ElemType::Float(FloatKind::BF16);
         let f32_elem = ElemType::Float(FloatKind::F32);
         let mut hw = devices::offering_mma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [MmaConfig {
                 a_type: bf16,
                 b_type: bf16,

@@ -28,7 +28,7 @@ fn shape(element: ElemType, (m, n, k): (u32, u32, u32)) -> MmaConfig {
 /// An NVIDIA GPU offering cmma `16x16x16` and `8x32x16`, and manual mma `16x8x8`, all over `f16`.
 pub fn nvidia() -> Hardware {
     let hw = devices::offering_cmma(
-        devices::h100(),
+        devices::bare_h100(),
         [shape(F16, (16, 16, 16)), shape(F16, (8, 32, 16))],
     );
     devices::offering_mma(hw, [shape(F16, (16, 8, 8))])
@@ -46,23 +46,23 @@ pub fn nvidia_tf32() -> Hardware {
 pub fn cmma_tf32_and_f32() -> Hardware {
     let tf32 = ElemType::Float(FloatKind::TF32);
     let shapes = [shape(tf32, (16, 16, 8)), shape(F32, (8, 8, 8))];
-    devices::offering_cmma(devices::h100(), shapes)
+    devices::offering_cmma(devices::bare_h100(), shapes)
 }
 
 /// A device whose only instruction reads `f32` exactly, sixteen rows at a time.
 pub fn cmma_f32_only() -> Hardware {
-    devices::offering_cmma(devices::h100(), [shape(F32, (16, 16, 16))])
+    devices::offering_cmma(devices::bare_h100(), [shape(F32, (16, 16, 16))])
 }
 
 /// A device offering the cmma instruction alone.
 pub fn cmma_only() -> Hardware {
-    devices::offering_cmma(devices::h100(), [shape(F16, (16, 16, 16))])
+    devices::offering_cmma(devices::bare_h100(), [shape(F16, (16, 16, 16))])
 }
 
 /// A device offering the manual mma `16x8x8` alone, which the tile picks where no fragment API
 /// serves.
 pub fn mma_only() -> Hardware {
-    let hw = devices::offering_cmma(devices::h100(), []);
+    let hw = devices::offering_cmma(devices::bare_h100(), []);
     devices::offering_mma(hw, [shape(F16, (16, 8, 8))])
 }
 
@@ -78,7 +78,7 @@ pub fn cell_stating_cmma() -> Hardware {
 
 /// A device offering the cmma instruction of eight rows alone.
 pub fn cmma_8x32_only() -> Hardware {
-    devices::offering_cmma(devices::h100(), [shape(F16, (8, 32, 16))])
+    devices::offering_cmma(devices::bare_h100(), [shape(F16, (8, 32, 16))])
 }
 
 /// A dense NHWC forward convolution with no padding or dilation, in `f16`: the 64 channel layer of

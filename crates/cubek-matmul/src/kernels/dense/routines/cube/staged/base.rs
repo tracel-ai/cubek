@@ -1131,7 +1131,8 @@ mod tests {
     /// problem states no stored tile for it, as for rows.
     #[test]
     fn an_lhs_laid_block_by_block_is_declined_by_a_tma_fill() {
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let packing = |scheme: QuantScheme, dimensions: [Dimension; 2], across, words| {
             let order = TileOrder::laid(&tile_order::nvfp4_scheme(), words, (128, 8))
                 .expect("NVFP4 lays a 128 x 8 tile");
@@ -1272,7 +1273,7 @@ mod tests {
     fn rtx_f16_mma() -> Hardware {
         let f16 = ElemType::Float(FloatKind::F16);
         devices::offering_mma(
-            devices::rtx_pro_6000(),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [MmaConfig {
                 a_type: f16,
                 b_type: f16,

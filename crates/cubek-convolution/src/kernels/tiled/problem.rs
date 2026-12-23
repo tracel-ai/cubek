@@ -7,6 +7,7 @@ use crate::definition::{ConvCost, ConvCostDim};
 use crate::launch::{SpatialExtent, SpatialWindow, TapCount};
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
+use cubecl::tile::kind::Boundary;
 use cubecl::tile::layout::{ElemAlignment, PhysicalAxisMap};
 use cubecl::tile::{Dimension, Projection, Space};
 use cubecl::tune::Work;
@@ -483,7 +484,7 @@ impl ConvProblem {
             || self
                 .spatial
                 .iter()
-                .any(|spatial_dim| spatial_dim.window.padding > 0)
+                .any(|spatial_dim| spatial_dim.window.padding_start > 0)
     }
 
     /// The input as the tiled contraction reads it, over [`ConvRoles::lhs`]: a channels last buffer,
@@ -514,6 +515,23 @@ impl ConvProblem {
             ConvFlatten::Unflattened => projection,
             ConvFlatten::Flattened => projection.flattened(P, &self.flattened_extents(&roles)),
         }
+    }
+
+    /// The check to state on each axis of [`Self::input_projection`]: a zero edge where a window
+    /// leaves the input, `None` where the launch's own holds. The launch takes windows laid end to
+    /// end as in bounds, but the last of them can still run past the input by its end padding.
+    pub fn input_edges(&self) -> Vec<Option<Boundary>> {
+        let spatial = self
+            .spatial
+            .iter()
+            .map(|spatial_dim| (!spatial_dim.reads_inside()).then_some(Boundary::Zero));
+        let groups = self.roles().grouping.dimensions().len();
+        [None]
+            .into_iter()
+            .chain(spatial)
+            .chain(vec![None; groups])
+            .chain([None])
+            .collect()
     }
 
     /// The weight of a phased data backward over [`ConvRoles::rhs`], whose tap axes are each

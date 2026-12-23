@@ -1807,11 +1807,15 @@ mod tests {
             ("cpu_12()", devices::cpu_12()),
             (
                 "offering_block_scaled(rtx_pro_6000())",
-                devices::offering_block_scaled(devices::rtx_pro_6000()),
+                devices::offering_block_scaled(devices::without_matrix_instructions(
+                    devices::rtx_pro_6000(),
+                )),
             ),
             (
                 "offering_nvfp4(rtx_pro_6000())",
-                devices::offering_nvfp4(devices::rtx_pro_6000()),
+                devices::offering_nvfp4(devices::without_matrix_instructions(
+                    devices::rtx_pro_6000(),
+                )),
             ),
         ];
         fixtures.into_iter().chain(machines()).collect()
@@ -1910,7 +1914,8 @@ mod tests {
         use cubek_std::devices;
         use cubek_std::layout::tile_order::nvfp4_row_scheme;
 
-        let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
         let lhs = OperandKey {
             kind: OperandKind::Quantized(nvfp4_row_scheme()),
             layout: OperandLayout::Tiles(

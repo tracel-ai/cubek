@@ -43,6 +43,7 @@ serde = { workspace = true }
 
 [dev-dependencies]
 ciborium = "0.2.2"
+cubek-std = { workspace = true, features = ["devices"] }
 cubecl-ir = { workspace = true, features = ["amd"] }
 cubek-convolution = { path = ".", features = ["benchmarks"] }
 cubek-test-utils = { workspace = true }

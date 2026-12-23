@@ -611,7 +611,7 @@ mod tests {
         const F16: ElemType = ElemType::Float(FloatKind::F16);
         const F32: ElemType = ElemType::Float(FloatKind::F32);
         let hw = devices::offering_mma(
-            devices::strix_halo(),
+            devices::without_matrix_instructions(devices::strix_halo()),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
