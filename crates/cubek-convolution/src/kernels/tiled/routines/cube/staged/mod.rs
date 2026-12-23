@@ -1,6 +1,8 @@
 mod base;
 mod blueprint;
 mod candidates;
+#[cfg(test)]
+mod conversion_tests;
 mod kernel;
 #[cfg(test)]
 mod tests;

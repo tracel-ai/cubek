@@ -2,8 +2,9 @@
 
 use crate::kernels::{SwigluPartitioning, SwigluRoutineProblem};
 use cubecl::tile::launch::Vectorization;
+use cubek_compose::CompositionBlueprint;
+use cubek_microkernel::map::MapTileOperand;
 use cubek_microkernel::row_store::CubeStage;
-use cubek_microkernel::swiglu::SwigluOperand;
 use cubek_std::Hardware;
 
 /// What a launch of this kind compiles: the microkernel, the partitioning that places its runs,
@@ -12,13 +13,27 @@ use cubek_std::Hardware;
 ///
 /// One type for every routine of this kind, named per routine by an alias: what differs between
 /// them is the microkernel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SwigluBlueprint<M> {
     pub microkernel: M,
     pub partitioning: SwigluPartitioning,
     pub width: usize,
     pub stage: CubeStage,
+    /// Prebuilt compile-time composition blueprint cached by `prepare` to avoid rebuilding on
+    /// dispatch.
+    pub composed: Option<CompositionBlueprint>,
 }
+
+impl<M: PartialEq> PartialEq for SwigluBlueprint<M> {
+    fn eq(&self, other: &Self) -> bool {
+        self.microkernel == other.microkernel
+            && self.partitioning == other.partitioning
+            && self.width == other.width
+            && self.stage == other.stage
+    }
+}
+
+impl<M: Eq> Eq for SwigluBlueprint<M> {}
 
 impl<M> SwigluBlueprint<M> {
     /// `microkernel` placed by `partitioning`: the blueprint once its width is settled.
@@ -42,24 +57,25 @@ impl<M> SwigluBlueprint<M> {
         problem: &SwigluRoutineProblem,
         microkernel: M,
         partitioning: SwigluPartitioning,
-        mut vectorization: Vectorization<SwigluOperand>,
+        mut vectorization: Vectorization<MapTileOperand>,
     ) -> Self {
         for requirement in problem.binding_requirements() {
             vectorization.require(requirement);
         }
-        for operand in SwigluOperand::ALL {
+        for operand in [MapTileOperand::Input(0), MapTileOperand::Out] {
             if let Some(mask) = problem.store.mask(operand, partitioning.as_tile()) {
                 vectorization.require(mask);
             }
         }
         let width =
-            vectorization.width(SwigluOperand::Input, |_| hw.vector_ceiling(problem.element));
+            vectorization.width(MapTileOperand::Out, |_| hw.vector_ceiling(problem.element));
         let stage = problem.store.cube_stage(&partitioning.cube_box());
         Self {
             microkernel,
             partitioning,
             width,
             stage,
+            composed: None,
         }
     }
 }

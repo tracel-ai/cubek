@@ -4,7 +4,6 @@
 //! engines refuse, which each routine checks between [`CubeStagedPlacement::new`] and
 //! [`CubeStagedPlacement::prepare`].
 
-use super::kernel::cube_staged_matmul_kernel;
 use crate::kernels::{
     CubeStagedMatmulRoutine, MATMUL_INDEX_UNREAD_BY_TMA, MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA,
     MATMUL_PACKED_WALK_PAST_K, MATMUL_TILE_LANDS_NO_TMA_BOX, MatmulBinding, MatmulBlueprint,
@@ -21,6 +20,9 @@ use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::RowChunks;
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
+use cubek_compose::{
+    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, cube_composition_kernel,
+};
 use cubek_microkernel::matmul::cube::{
     CubeStagedBoxDecline, CubeStagedFill, CubeStagedMatmulMicrokernel,
     CubeStagedMatmulMicrokernelSettings, CubeStagedMatmulResolution, CubeStagedMatmulResolved,
@@ -36,6 +38,7 @@ use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{K, KB, KI, N};
 use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
+use cubek_std::scope::Scope;
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 use std::borrow::Cow;
 
@@ -359,15 +362,12 @@ impl<'a> CubeStagedPlacement<'a> {
         if problem.has_slab_row_scales() && microkernel.pipelining().stage_count() > 1 {
             return Err(CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING);
         }
+        let walk = CubeStagedMatmulRoutineWalk {
+            walk: resolved.walk,
+            storage,
+        };
         let blueprint = match item.blocks {
-            None => float_blueprint(
-                hw,
-                problem,
-                microkernel,
-                partitioning,
-                resolved.walk,
-                storage,
-            ),
+            None => float_blueprint(hw, problem, microkernel, partitioning, walk),
             Some(_) => blueprint_in_blocks(
                 hw,
                 problem,
@@ -375,10 +375,7 @@ impl<'a> CubeStagedPlacement<'a> {
                 microkernel,
                 partitioning,
                 block_scales,
-                CubeStagedMatmulRoutineWalk {
-                    walk: resolved.walk,
-                    storage,
-                },
+                walk,
             ),
         };
         blueprint.partitioning.check_storage_tiles(
@@ -732,12 +729,16 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     blueprint: CubeStagedMatmulRoutineBlueprint,
     grid: Grid,
 ) {
+    let item = tensors.work_item();
     // The elements of the item its planes contract: packed inputs it decodes at the element
     // they decode into, ones it reads as stored at the element their values name.
-    let elements = blueprint
-        .microkernel
-        .contracted(&tensors.work_item())
-        .kernel_elements();
+    let elements = blueprint.microkernel.contracted(&item).kernel_elements();
+    let composed = build_composed_blueprint(
+        &blueprint.microkernel,
+        blueprint.shared_memory.walk,
+        &blueprint.shared_memory.storage,
+    );
+    let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
     // SAFETY: every operand is bound through the launcher, which masks the reads and writes
     // of a tile the problem's edge cuts short, or by a descriptor, whose copies fill what lies
     // past the operand with zeros and whose stores leave what lies past it unwritten; the
@@ -745,20 +746,37 @@ pub(crate) fn launch_through<D: DestinationLaunch, Out: MatmulLanding>(
     // of the grid it launches on: the stage fill counts `grid.launch.cube_dim`'s units, the
     // scratch windows `grid.planes()`.
     unsafe {
-        cube_staged_matmul_kernel::launch_unchecked::<D>(
+        cube_composition_kernel::launch_unchecked::<D, cubecl::tile::launch::StoredTileOperand>(
             tensors.client(),
             grid.launch.cube_count.clone(),
             grid.launch.cube_dim,
             blueprint.widths.out,
-            binding.lhs,
-            binding.rhs,
+            operands,
+            cubecl::prelude::ComptimeOptionArgs::None,
             D::arg(binding.out),
+            cubecl::prelude::ComptimeOptionArgs::None,
+            cubecl::prelude::ComptimeOptionArgs::None,
             binding.launcher.partitioning_arg(),
-            blueprint.shared_memory.walk,
-            blueprint.shared_memory.storage,
+            composed,
             elements,
         );
     }
+}
+
+/// Builds the compile-time [`CompositionBlueprint`] for a cube-staged matmul launch.
+pub(crate) fn build_composed_blueprint(
+    microkernel: &CubeStagedMatmulMicrokernel,
+    walk: CubeStagedMatmulResolved,
+    storage: &StageStorage,
+) -> CompositionBlueprint {
+    const SINGLE_UNROLL_COUNT: u8 = 1;
+    CompositionBlueprint::for_contract_with(
+        Scope::Cube,
+        ContractMicrokernel::CubeStaged(Box::new(walk)),
+        storage.clone(),
+        microkernel.pipelining().stage_count() as u16,
+        SINGLE_UNROLL_COUNT,
+    )
 }
 
 /// The blueprint of a float product: each operand at the widest width its accesses, its
@@ -768,19 +786,11 @@ fn float_blueprint(
     problem: &MatmulRoutineProblem,
     microkernel: CubeStagedMatmulMicrokernel,
     partitioning: MatmulPartitioning,
-    walk: CubeStagedMatmulResolved,
-    storage: StageStorage,
+    walk: CubeStagedMatmulRoutineWalk,
 ) -> CubeStagedMatmulRoutineBlueprint {
     let mut vectorization = Vectorization::new();
     vectorize(&microkernel, &partitioning, &mut vectorization);
-    MatmulBlueprint::new(
-        hw,
-        problem,
-        microkernel,
-        partitioning,
-        vectorization,
-        CubeStagedMatmulRoutineWalk { walk, storage },
-    )
+    MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, walk)
 }
 
 /// Checks that every packed input decoded into a stage has a [`decoded_width`] of at least one
@@ -954,6 +964,7 @@ fn float_width_in_blocks(
     partitioning: &MatmulPartitioning,
     operand: MatmulOperand,
     widest: usize,
+    decoding_run: Option<usize>,
 ) -> usize {
     let columns = match operand {
         MatmulOperand::Lhs => K,
@@ -972,13 +983,14 @@ fn float_width_in_blocks(
             problem.elements.get(operand).size(),
         ),
     });
-    if partitioning.overhangs(inside) {
-        vectorization.require(VectorRequirement::masked(
-            operand,
-            partitioning.space(),
-            inside,
-        ));
+    let access = decoding_run.map(|elements| VectorRequirement::Access { operand, elements });
+    let masked = partitioning
+        .overhangs(inside)
+        .then(|| VectorRequirement::masked(operand, partitioning.space(), inside));
+    for requirement in access.into_iter().chain(masked) {
+        vectorization.require(requirement);
     }
+    let widest = decoding_run.map_or(widest, |run| widest.min(run));
     vectorization.width(operand, |_| widest)
 }
 
@@ -1009,7 +1021,14 @@ fn unstaged_width_in_blocks(
                 .decoding_run(hw)
                 .map_or(widest, |run| widest.min(run)),
         },
-        None => float_width_in_blocks(problem, blocks, partitioning, operand, widest),
+        None => float_width_in_blocks(
+            problem,
+            blocks,
+            partitioning,
+            operand,
+            widest,
+            microkernel.plane().decoding_run(hw),
+        ),
     }
 }
 

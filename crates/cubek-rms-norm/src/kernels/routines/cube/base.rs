@@ -1,23 +1,21 @@
+use super::super::dispatch::{RmsNormDispatchTarget, RmsNormDispatcher};
 use crate::kernels::RmsNormPartitioning;
 use crate::kernels::{
     RmsNormBinding, RmsNormBlueprint, RmsNormCubeRows, RmsNormRoutine, RmsNormRoutineProblem,
     RmsNormTensors,
 };
-use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::DestinationLaunch;
 use cubecl::tile::launch::Vectorization;
 use cubek_compose::settings::{CubeCompositionSettings, CubeRowNormMode, ScopeSettings};
-use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MicrokernelNode, RowNormMicrokernel,
-    cube_composition_kernel,
+use cubek_compose::{MicrokernelNode, ReduceMicrokernel};
+use cubek_microkernel::row_reduce::RowReduceOperand;
+use cubek_microkernel::row_reduce::cube::{
+    CubeRowReduceMicrokernel, CubeRowReduceMicrokernelSettings,
 };
-use cubek_microkernel::rms_norm::RmsNormOperand;
-use cubek_microkernel::rms_norm::cube::{CubeRmsNormMicrokernel, CubeRmsNormMicrokernelSettings};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Grid, Routine};
-use cubek_std::scope::Scope;
 
 /// The norm with every row owned by a cube, its planes each summing a contiguous run of the row
 /// and meeting once in shared memory. What a single row of the model's width wants: more units
@@ -29,12 +27,12 @@ pub struct CubeRmsNormRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeRmsNormRoutineSettings {
-    pub microkernel: CubeRmsNormMicrokernelSettings,
+    pub microkernel: CubeRowReduceMicrokernelSettings,
 }
 
 impl CubeRmsNormRoutineSettings {
     pub const DEFAULT: Self = Self {
-        microkernel: CubeRmsNormMicrokernelSettings::DEFAULT,
+        microkernel: CubeRowReduceMicrokernelSettings::DEFAULT,
     };
 }
 
@@ -44,19 +42,19 @@ impl core::fmt::Display for CubeRmsNormRoutineSettings {
     }
 }
 
-pub type CubeRmsNormRoutineBlueprint = RmsNormBlueprint<CubeRmsNormMicrokernel>;
+pub type CubeRmsNormRoutineBlueprint = RmsNormBlueprint<CubeRowReduceMicrokernel>;
 
 impl Routine for CubeRmsNormRoutine {
     type Problem = RmsNormRoutineProblem;
-    type Microkernel = CubeRmsNormMicrokernel;
+    type Microkernel = CubeRowReduceMicrokernel;
     type Settings = CubeRmsNormRoutineSettings;
     type Blueprint = CubeRmsNormRoutineBlueprint;
     type Partitioning = RmsNormPartitioning;
 
-    /// Its microkernel's settings ([`CubeRmsNormMicrokernel::settings`]): it has no knob of its
+    /// Its microkernel's settings ([`CubeRowReduceMicrokernel::settings`]): it has no knob of its
     /// own.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        CubeRmsNormMicrokernel::settings(hw)
+        CubeRowReduceMicrokernel::settings(hw)
             .into_iter()
             .map(|microkernel| Self::Settings { microkernel })
             .collect()
@@ -65,9 +63,9 @@ impl Routine for CubeRmsNormRoutine {
     /// Nothing of its own: it walks cubes, and its microkernel walks their planes and makes every
     /// access.
     fn vectorize(
-        microkernel: &CubeRmsNormMicrokernel,
+        microkernel: &CubeRowReduceMicrokernel,
         _: &RmsNormPartitioning,
-        vectorization: &mut Vectorization<RmsNormOperand>,
+        vectorization: &mut Vectorization<RowReduceOperand>,
     ) {
         microkernel.vectorize(&(), vectorization);
     }
@@ -82,9 +80,9 @@ impl Routine for CubeRmsNormRoutine {
     ) {
         estimate.staging = Some(problem.cube_staging(RmsNormCubeRows {
             rows: 1,
-            run: blueprint.microkernel.run(),
+            run: blueprint.microkernel.run_element_count(),
         }));
-        let item = problem.work_item_at_width(blueprint.width);
+        let item = problem.work_item_at_width(blueprint.microkernel.program(), blueprint.width);
         blueprint
             .microkernel
             .estimate(&item, &(), grid.planes(), estimate);
@@ -103,21 +101,16 @@ impl Routine for CubeRmsNormRoutine {
             row_norm: CubeRowNormMode::Plane,
             ..CubeCompositionSettings::DEFAULT
         });
-        problem.prepare_routine(
-            hw,
-            scope_settings,
-            |node| match node {
-                MicrokernelNode::RowNorm(RowNormMicrokernel::CubeRmsNorm {
-                    microkernel, ..
-                }) => Some(*microkernel),
-                _ => None,
-            },
-            Self::vectorize,
-        )
+        problem.prepare_routine(hw, scope_settings, |node| match node {
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, .. }) => {
+                Some(**microkernel)
+            }
+            _ => None,
+        })
     }
 }
 
-impl RmsNormRoutine<CubeRmsNormMicrokernel> for CubeRmsNormRoutine {
+impl RmsNormRoutine<CubeRowReduceMicrokernel> for CubeRmsNormRoutine {
     fn dispatch<O: DestinationLaunch, Out>(
         &self,
         tensors: &RmsNormTensors<Out>,
@@ -126,41 +119,14 @@ impl RmsNormRoutine<CubeRmsNormMicrokernel> for CubeRmsNormRoutine {
         grid: Grid,
         epsilon: f32,
     ) {
-        let problem = tensors.problem();
-        let composed = CompositionBlueprint::single(
-            Scope::Cube,
-            blueprint.partitioning.to_kernel(),
-            MicrokernelNode::RowNorm(RowNormMicrokernel::CubeRmsNorm {
-                microkernel: blueprint.microkernel,
-                store: problem.store,
-            }),
-        );
-        let operands = KernelOperandsLaunch::two_inputs_with_f32_scalar(
-            binding.input.arg(),
-            binding.weight.arg(),
+        RmsNormDispatcher::dispatch::<O, _, _>(
+            tensors,
+            binding,
+            &blueprint,
+            grid,
             epsilon,
+            RmsNormDispatchTarget::Cube(blueprint.microkernel),
         );
-        let accum = ElemType::Float(FloatKind::F32);
-        // SAFETY: every operand is bound through the launcher, and the output through `O`, which
-        // mask the reads and writes of a tile the problem's edge cuts short, and the kernel
-        // indexes no buffer but through its tiles; its shared memory is a slot a plane, indexed
-        // by plane, and a packed store's stage, each plane writing its own run, encoded only once
-        // the cube has synced.
-        unsafe {
-            cube_composition_kernel::launch_unchecked::<O, cubecl::tile::launch::StoredTileOperand>(
-                tensors.client(),
-                grid.launch.cube_count,
-                grid.launch.cube_dim,
-                blueprint.width,
-                operands,
-                cubecl::prelude::ComptimeOptionArgs::None,
-                O::arg(binding.out),
-                cubecl::prelude::ComptimeOptionArgs::None,
-                binding.launcher.partitioning_arg(),
-                composed,
-                [accum, problem.element, problem.element, problem.element],
-            );
-        }
     }
 }
 
@@ -192,7 +158,7 @@ mod tests {
             let prepared =
                 CubeRmsNormRoutine::prepare(&hw, &problem, &CubeRmsNormRoutineSettings::DEFAULT);
             assert!(
-                matches!(prepared, Err(Decline::Unserved { why: details }) if details == CubeRmsNormMicrokernel::DECLINE),
+                matches!(prepared, Err(Decline::Unserved { why: details }) if details == CubeRowReduceMicrokernel::DECLINE),
                 "{hw:?}"
             );
         }

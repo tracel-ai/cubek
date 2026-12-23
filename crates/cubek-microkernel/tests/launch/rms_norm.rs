@@ -1,22 +1,16 @@
-//! The RMS norm microkernels on their work item: `rows` rows of `dim`, each normalized by its own
-//! root mean square and scaled by one weight row, `out = x / rms(x) · γ`. A plane takes a row, a
-//! cube one row across its planes, a cube of groups one row a group; every output is written
-//! straight into a plain output.
+//! The cube-groups RMS norm microkernel on its work item: `rows` rows of `dim`, each normalized
+//! by its own root mean square and scaled by one weight row, `out = x / rms(x) · γ`. A cube of
+//! groups takes one row a group; every output is written straight into a plain output.
 
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Grid, Vectorization};
-use cubecl::tile::space::{CubeOrder, PlaneOrder};
 use cubecl::tile::{Launcher, Levels, Partitioning, Space, TileSpec, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::rms_norm::cube::{
-    CubeGroupsRmsNormMicrokernel, CubeGroupsRmsNormMicrokernelSettings, CubeRmsNormMicrokernel,
-    CubeRmsNormMicrokernelSettings,
-};
-use cubek_microkernel::rms_norm::plane::{
-    PlaneRmsNormMicrokernel, PlaneRmsNormMicrokernelSettings,
+    CubeGroupsRmsNormMicrokernel, CubeGroupsRmsNormMicrokernelSettings,
 };
 use cubek_microkernel::rms_norm::{B, D, R, RmsNormOperand, RmsNormWorkItem};
-use cubek_microkernel::row_store::{CubeStage, OwnerLines, RowStore};
+use cubek_microkernel::row_store::{CubeStage, RowStore};
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
@@ -25,8 +19,6 @@ use super::{Lines, RowBatch};
 /// Which RMS norm microkernel normalizes the rows, at the settings it is picked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RmsNormSettings {
-    Plane(PlaneRmsNormMicrokernelSettings),
-    Cube(CubeRmsNormMicrokernelSettings),
     /// A cube of `groups` groups, a row each.
     CubeGroups {
         group: CubeGroupsRmsNormMicrokernelSettings,
@@ -37,8 +29,6 @@ pub enum RmsNormSettings {
 /// The microkernel a device picks for [`RmsNormSettings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RmsNormMicrokernel {
-    Plane(PlaneRmsNormMicrokernel),
-    Cube(CubeRmsNormMicrokernel),
     CubeGroups {
         microkernel: CubeGroupsRmsNormMicrokernel,
         groups: usize,
@@ -82,22 +72,12 @@ impl RmsNormLaunch {
             lane_count: planned.width(RmsNormOperand::Input, &vectorization, ceiling),
         };
         let microkernel = match settings {
-            RmsNormSettings::Plane(settings) => {
-                RmsNormMicrokernel::Plane(PlaneRmsNormMicrokernel::best(hw, &item, settings)?)
-            }
-            RmsNormSettings::Cube(settings) => {
-                RmsNormMicrokernel::Cube(CubeRmsNormMicrokernel::best(hw, &item, settings)?)
-            }
             RmsNormSettings::CubeGroups { group, groups } => RmsNormMicrokernel::CubeGroups {
                 microkernel: CubeGroupsRmsNormMicrokernel::best(hw, &item, group)?,
                 groups: *groups,
             },
         };
         match microkernel {
-            RmsNormMicrokernel::Plane(microkernel) => {
-                microkernel.vectorize(&(), &mut vectorization)
-            }
-            RmsNormMicrokernel::Cube(microkernel) => microkernel.vectorize(&(), &mut vectorization),
             RmsNormMicrokernel::CubeGroups { microkernel, .. } => {
                 microkernel.vectorize(&(), &mut vectorization)
             }
@@ -125,22 +105,10 @@ impl RmsNormLaunch {
         out: TensorArg,
         epsilon: f32,
     ) -> Result<(), Decline> {
-        let (store, dim) = (self.item.store, self.item.dim);
+        let dim = self.item.dim;
         let space = Space::new(&[(B, 1), (R, self.rows), (D, dim)]);
-        // A cube for every box of rows of the batch entry, or a plane of the launch for every row.
+        // A cube for every box of rows of the batch entry.
         let (levels, plane_width) = match self.microkernel {
-            RmsNormMicrokernel::Plane(microkernel) => (
-                Levels::leaf(&[(R, 1), (D, dim)])
-                    .launch_planes(&[R, B], PlaneOrder::new(&[(R, 1)], CubeOrder::RowMajor)),
-                microkernel.lanes(),
-            ),
-            RmsNormMicrokernel::Cube(microkernel) => (
-                Levels::leaf(&[(R, 1), (D, microkernel.run())])
-                    .planes(&[(store.cut(), microkernel.planes())])
-                    .cubes(&[R])
-                    .batches(&[B]),
-                microkernel.lanes(),
-            ),
             RmsNormMicrokernel::CubeGroups {
                 microkernel,
                 groups,
@@ -171,30 +139,6 @@ impl RmsNormLaunch {
         // the kernel indexes no buffer but through its tiles; a plain store stages nothing.
         unsafe {
             match self.microkernel {
-                RmsNormMicrokernel::Plane(microkernel) => plane_rms_norm_kernel::launch_unchecked(
-                    client,
-                    launcher.cube_count(),
-                    launcher.cube_dim(),
-                    input,
-                    weight,
-                    out,
-                    epsilon,
-                    launcher.partitioning_arg(),
-                    microkernel,
-                    element,
-                ),
-                RmsNormMicrokernel::Cube(microkernel) => cube_rms_norm_kernel::launch_unchecked(
-                    client,
-                    launcher.cube_count(),
-                    launcher.cube_dim(),
-                    input,
-                    weight,
-                    out,
-                    epsilon,
-                    launcher.partitioning_arg(),
-                    microkernel,
-                    element,
-                ),
                 RmsNormMicrokernel::CubeGroups {
                     microkernel,
                     groups,
@@ -214,75 +158,6 @@ impl RmsNormLaunch {
             }
         }
         Ok(())
-    }
-}
-
-/// The one plane normalizing its row.
-///
-/// - `input`: the rows, `[1, rows, dim]`, read once.
-/// - `weight`: the scale each column takes, `[dim]`, broadcast over the rows.
-/// - `out`: the normalized rows, `[1, rows, dim]`, written once.
-/// - `epsilon`: what the mean square is offset by before its root.
-/// - `partitioning`: the launch's planes and the row each owns.
-#[cube(launch_unchecked)]
-fn plane_rms_norm_kernel<E: Float>(
-    input: &TileTensor<'_>,
-    weight: &TileTensor<'_>,
-    out: &mut TileTensor<'_>,
-    epsilon: f32,
-    partitioning: Partitioning,
-    #[comptime] microkernel: PlaneRmsNormMicrokernel,
-    #[define(E)] _element: ElemType,
-) {
-    let (x, w, o) = (
-        input.tile(&partitioning),
-        weight.tile(&partitioning),
-        out.tile_mut(&partitioning),
-    );
-    let dim = comptime!(x.space().extent(D));
-    for plane in &partitioning {
-        let mut row_out = OwnerLines::from_window(o.at(&plane));
-        microkernel.runtime().rms_norm::<E>(
-            &x.at(&plane),
-            &w.at(&plane),
-            &mut row_out,
-            epsilon,
-            dim,
-        );
-    }
-}
-
-/// Every cube normalizing its row across its planes, written straight into the output.
-///
-/// - `input`: the rows, `[1, rows, dim]`, read once.
-/// - `weight`: the scale each column takes, `[dim]`, broadcast over the rows.
-/// - `out`: the normalized rows, `[1, rows, dim]`, written once.
-/// - `epsilon`: what the mean square is offset by before its root.
-/// - `partitioning`: the launch's cubes, the row each owns and its planes' runs of it.
-#[cube(launch_unchecked)]
-fn cube_rms_norm_kernel<E: Float>(
-    input: &TileTensor<'_>,
-    weight: &TileTensor<'_>,
-    out: &mut TileTensor<'_>,
-    epsilon: f32,
-    partitioning: Partitioning,
-    #[comptime] microkernel: CubeRmsNormMicrokernel,
-    #[define(E)] _element: ElemType,
-) {
-    let (x, w, o) = (
-        input.tile(&partitioning),
-        weight.tile(&partitioning),
-        out.tile_mut(&partitioning),
-    );
-    for cube in &partitioning {
-        microkernel.runtime().rms_norm::<E>(
-            &cube,
-            &x.at(&cube),
-            &w.at(&cube),
-            &o.at(&cube),
-            epsilon,
-            CubeStage::Direct,
-        );
     }
 }
 

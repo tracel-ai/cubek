@@ -1,12 +1,17 @@
 //! [`PlaneDeltaRoutine`]: each query's dot product of the output with its gradient, alone.
 
-use super::kernel::plane_delta_kernel;
 use crate::kernels::{
     AttentionBackwardProblem, AttentionBackwardTensors, AttentionBackwardWalk, WalkCount,
 };
+use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
+use cubek_compose::{
+    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
+    plane_composition_kernel,
+};
 use cubek_microkernel::attention::{B, G, KV, Q};
 use cubek_microkernel::attention_backward::delta::plane::{
     PlaneDeltaMicrokernel, PlaneDeltaMicrokernelSettings,
@@ -14,6 +19,7 @@ use cubek_microkernel::attention_backward::delta::plane::{
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
+use cubek_std::scope::Scope;
 
 /// Every plane owns a box of queries of one head, a plane a cube, and writes their dot product of
 /// the output with its gradient: what a walk owned by the keys reads where no walk owned by the
@@ -98,19 +104,30 @@ impl PlaneDeltaRoutine {
         let binding = tensors.bind(walk)?;
         let operands = binding.operands;
 
+        let composed = CompositionBlueprint::for_attention_backward(
+            Scope::Plane,
+            AttentionBackwardMicrokernel::PlaneDelta,
+        );
+        let sum = AttentionBackwardProblem::SUM;
+        let kb_operands =
+            KernelOperandsLaunch::two_inputs(operands.out.arg(), operands.out_gradient.arg());
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles. Each plane writes only its own queries' dot products.
         unsafe {
-            plane_delta_kernel::launch_unchecked(
+            plane_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
                 tensors.client(),
                 walk.grid.launch.cube_count.clone(),
                 walk.grid.launch.cube_dim,
-                operands.out.arg(),
-                operands.out_gradient.arg(),
-                operands.delta.arg(),
+                1,
+                kb_operands,
+                ComptimeOptionArgs::None,
+                OutputArgs::Tensor(operands.delta.arg()),
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                AttentionBackwardProblem::SUM,
+                composed,
+                [sum, sum, sum, sum],
             );
         }
         Ok(())

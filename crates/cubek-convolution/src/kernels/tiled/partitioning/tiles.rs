@@ -298,11 +298,7 @@ mod tests {
 
     /// The tiles of the 2x2 grid on the mma device on `problem`.
     fn tiles(problem: &ConvProblem) -> ConvTiles {
-        let settings = settings::F2X2_P2X2_T16;
-        let plane = settings
-            .plane(&mma_only(), problem)
-            .expect("the device offers mma");
-        ConvTiles::new(problem, &plane, &settings)
+        tiles_on(&mma_only(), problem, &settings::F2X2_P2X2_T16)
     }
 
     /// The steps a stage of the Mma 2x2 grid holds on `problem`, within `budget`.
@@ -353,7 +349,7 @@ mod tests {
         problem: &ConvProblem,
         settings: &CubeStagedConvSettings,
     ) -> ConvTiles {
-        let plane = settings
+        let (plane, _) = settings
             .plane(hw, problem)
             .expect("the device offers the instruction");
         ConvTiles::new(problem, &plane, settings)

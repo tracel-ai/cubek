@@ -101,7 +101,7 @@ impl Candidate {
         stage: &StagePlan,
         settings: &ScopeSettings,
     ) -> Result<PreparedLaunch, Decline> {
-        let prepared = prepare_for_settings(hw, stage, settings, None)?;
+        let prepared = prepare_for_settings(hw, stage, settings, None, false)?;
         Ok(PreparedLaunch::from_stage(prepared))
     }
 
@@ -127,7 +127,7 @@ impl Candidate {
         contract: SinkContract,
         binding: SinkBinding,
     ) -> Result<PreparedSink, Decline> {
-        prepare_for_settings(&self.hw, stage, &self.settings, Some(&contract))?;
+        prepare_for_settings(&self.hw, stage, &self.settings, Some(&contract), false)?;
         PreparedSink::try_new(&self.hw, binding)
     }
 
@@ -151,7 +151,7 @@ impl Candidate {
 impl Candidate {
     fn prepared_stage(&self, stage: &StagePlan) -> Result<PreparedStage, Decline> {
         self.cached
-            .get_or_init(|| prepare_for_settings(&self.hw, stage, &self.settings, None))
+            .get_or_init(|| prepare_for_settings(&self.hw, stage, &self.settings, None, true))
             .clone()
     }
 }
@@ -161,16 +161,37 @@ fn prepare_for_settings(
     stage: &StagePlan,
     settings: &ScopeSettings,
     contract: Option<&SinkContract>,
+    include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
     match settings {
-        ScopeSettings::Unit(_) => UnitLaunchPreparer::new().prepare(hw, stage, settings, contract),
-        ScopeSettings::Plane(_) => {
-            PlaneLaunchPreparer::new().prepare(hw, stage, settings, contract)
-        }
-        ScopeSettings::Cube(_) => CubeLaunchPreparer::new().prepare(hw, stage, settings, contract),
-        ScopeSettings::Hypercube(_) => {
-            HypercubeLaunchPreparer::new().prepare(hw, stage, settings, contract)
-        }
+        ScopeSettings::Unit(_) => UnitLaunchPreparer::new().prepare_with_estimate(
+            hw,
+            stage,
+            settings,
+            contract,
+            include_estimate,
+        ),
+        ScopeSettings::Plane(_) => PlaneLaunchPreparer::new().prepare_with_estimate(
+            hw,
+            stage,
+            settings,
+            contract,
+            include_estimate,
+        ),
+        ScopeSettings::Cube(_) => CubeLaunchPreparer::new().prepare_with_estimate(
+            hw,
+            stage,
+            settings,
+            contract,
+            include_estimate,
+        ),
+        ScopeSettings::Hypercube(_) => HypercubeLaunchPreparer::new().prepare_with_estimate(
+            hw,
+            stage,
+            settings,
+            contract,
+            include_estimate,
+        ),
     }
 }
 

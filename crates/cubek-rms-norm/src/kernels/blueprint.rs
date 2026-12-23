@@ -2,7 +2,8 @@
 
 use crate::kernels::{RmsNormPartitioning, RmsNormRoutineProblem};
 use cubecl::tile::launch::Vectorization;
-use cubek_microkernel::rms_norm::RmsNormOperand;
+use cubek_compose::CompositionBlueprint;
+use cubek_microkernel::row_reduce::RowReduceOperand;
 use cubek_microkernel::row_store::CubeStage;
 use cubek_std::Hardware;
 
@@ -12,13 +13,27 @@ use cubek_std::Hardware;
 ///
 /// One type for every routine of this kind, named per routine by an alias: what differs between
 /// them is the microkernel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RmsNormBlueprint<M> {
     pub microkernel: M,
     pub partitioning: RmsNormPartitioning,
     pub width: usize,
     pub stage: CubeStage,
+    /// Prebuilt compile-time composition blueprint cached by `prepare` to avoid rebuilding on
+    /// dispatch.
+    pub composed: Option<CompositionBlueprint>,
 }
+
+impl<M: PartialEq> PartialEq for RmsNormBlueprint<M> {
+    fn eq(&self, other: &Self) -> bool {
+        self.microkernel == other.microkernel
+            && self.partitioning == other.partitioning
+            && self.width == other.width
+            && self.stage == other.stage
+    }
+}
+
+impl<M: Eq> Eq for RmsNormBlueprint<M> {}
 
 impl<M> RmsNormBlueprint<M> {
     /// `microkernel` placed by `partitioning`: the blueprint once its width is settled.
@@ -42,17 +57,17 @@ impl<M> RmsNormBlueprint<M> {
         problem: &RmsNormRoutineProblem,
         microkernel: M,
         partitioning: RmsNormPartitioning,
-        mut vectorization: Vectorization<RmsNormOperand>,
+        mut vectorization: Vectorization<RowReduceOperand>,
     ) -> Self {
         for requirement in problem.binding_requirements() {
             vectorization.require(requirement);
         }
-        for operand in RmsNormOperand::ALL {
+        for operand in RowReduceOperand::ALL {
             if let Some(mask) = problem.store.mask(operand, partitioning.as_tile()) {
                 vectorization.require(mask);
             }
         }
-        let width = vectorization.width(RmsNormOperand::Input, |_| {
+        let width = vectorization.width(RowReduceOperand::Input, |_| {
             hw.vector_ceiling(problem.element)
         });
         let stage = problem.store.cube_stage(&partitioning.cube_box());
@@ -61,6 +76,7 @@ impl<M> RmsNormBlueprint<M> {
             partitioning,
             width,
             stage,
+            composed: None,
         }
     }
 }

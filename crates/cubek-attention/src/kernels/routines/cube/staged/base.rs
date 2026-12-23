@@ -1,12 +1,16 @@
-use super::kernel::cube_staged_attention_kernel;
 use crate::kernels::routines::cube::packed::{COMPACT_REQUIRES_QUERY_ENDS, PackedQueryGrid};
 use crate::kernels::{
     AttentionBinder, AttentionBlueprint, AttentionCacheLayout, AttentionPartitioning,
     AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs, EmptyAttentionWorkspaceView,
     KeyFixup, PackedLayout, QueryOrder,
 };
+use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::StageStorage;
+use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::launch::{Decline, Vectorization};
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, RawTensorLaunch, cube_composition_kernel,
+};
 use cubek_microkernel::attention::cube::{
     CubeStagedAttentionMicrokernel, CubeStagedAttentionMicrokernelSettings,
 };
@@ -14,6 +18,7 @@ use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand, Cache
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Breakable, CubeResources, Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// What the staged cube declines on a packed cache whose keys carry the QJL fix-up: its stage
 /// holds the keys decoded from one tile, and the fix-up is a second.
@@ -221,6 +226,30 @@ impl AttentionRoutine<CubeStagedAttentionMicrokernel, StageStorage> for CubeStag
             binding.query_count as usize,
             blueprint.microkernel.seq_q(),
         );
+        let composed = CompositionBlueprint::for_attention_with(
+            Scope::Cube,
+            cubek_compose::AttentionMicrokernel::CubeStaged {
+                microkernel: blueprint.microkernel,
+                visibility: problem.visibility,
+                compact: blueprint.compact_packed_queries,
+            },
+            blueprint.shared_memory.clone(),
+            1,
+            1,
+        );
+        let out_elem = problem.elements.out;
+        let operands = KernelOperandsLaunch::attention(
+            binding.query,
+            key,
+            value,
+            None,
+            binding.tables.mask,
+            binding.tables.distance_bias,
+            RawTensorLaunch::u32(binding.lengths),
+            binding.query_ends.map(RawTensorLaunch::u32),
+            &[binding.query_count, max_q_blocks, problem.key_count as u32],
+            binding.scale,
+        );
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
         // a tile the problem's edge cuts short, the keys and values are read no further than the
         // attended length, capped at the keys the launch is given, the problem's positions the
@@ -228,28 +257,19 @@ impl AttentionRoutine<CubeStagedAttentionMicrokernel, StageStorage> for CubeStag
         // each sequence's entry of the lengths and of the query ends; each plane's windows are its
         // own.
         Ok(move || unsafe {
-            cube_staged_attention_kernel::launch_unchecked(
+            cube_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
-                binding.query,
-                key,
-                value,
-                binding.out,
-                binding.logsumexp.into(),
-                binding.tables,
-                binding.lengths,
-                binding.query_ends.into(),
-                binding.query_count,
-                max_q_blocks,
-                problem.key_count as u32,
-                binding.scale,
+                1,
+                operands,
+                ComptimeOptionArgs::None,
+                OutputArgs::Tensor(binding.out),
+                binding.logsumexp.map(Box::new).into(),
+                ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                blueprint.shared_memory.clone(),
-                problem.visibility,
-                blueprint.compact_packed_queries,
-                [sum, staged, probabilities],
+                composed,
+                [sum, staged, probabilities, out_elem],
             );
         })
     }
@@ -792,20 +812,11 @@ mod tests {
         }
     }
 
-    /// Over a packed cache the kernel opens the output's sum on values its stages decode, which
-    /// fragments kept as the value's `A` name no element to contract against: where the lead
-    /// keeps its score in fragments over a float cache, it reads it through its windows over a
-    /// packed one, as the kernel can expand.
+    /// A packed cache's stages hold decoded values, so the lead keeps its score in fragments over
+    /// it as it does over a float one.
     #[test]
-    fn a_packed_cache_is_read_with_its_score_through_the_windows() {
+    fn a_packed_cache_keeps_its_score_in_fragments() {
         use crate::kernels::{AttentionCacheLayout, KeyFixup, KvBitWidths, PackedLayout};
-        let hw = offering_manual_mma(offering(devices::h100(), 16));
-        let holder = |problem: &AttentionRoutineProblem| {
-            let (blueprint, _) =
-                CubeStagedAttentionRoutine::prepare(&hw, problem, &Settings::DEFAULT)
-                    .expect("the lead prepares where both cmma and the manual mma are offered");
-            blueprint.microkernel.plane().score_holder()
-        };
         let [_, _, float, _] = problems();
         let packed = AttentionRoutineProblem {
             cache: AttentionCacheLayout::Packed(PackedLayout {
@@ -817,8 +828,29 @@ mod tests {
             }),
             ..float.clone()
         };
-        assert_eq!(holder(&float), ScoreHolder::Fragments);
-        assert_eq!(holder(&packed), ScoreHolder::Window);
+        assert_eq!(lead_over(&float).1, ScoreHolder::Fragments);
+        assert_eq!(lead_over(&packed).1, ScoreHolder::Fragments);
+    }
+
+    /// `e4m3` keys and values read at `f16`, as where no instruction multiplies `e4m3`, are
+    /// decoded by their stages as a packed cache is.
+    #[test]
+    fn a_widened_fp8_cache_keeps_its_score_in_fragments() {
+        let [_, _, mut fp8, _] = problems();
+        fp8.elements.key = E4M3;
+        fp8.elements.value = E4M3;
+        let widened = AttentionRead::all(F16);
+        assert_eq!(lead_over(&fp8), (widened, ScoreHolder::Fragments));
+    }
+
+    /// The elements the lead reads `problem`'s cache in and where it holds its score, on a device
+    /// storing `e4m3` and multiplying `f16` alone.
+    fn lead_over(problem: &AttentionRoutineProblem) -> (AttentionRead, ScoreHolder) {
+        let hw = storing_fp8(offering_manual_mma(offering(devices::h100(), 16)));
+        let (blueprint, _) = CubeStagedAttentionRoutine::prepare(&hw, problem, &Settings::DEFAULT)
+            .expect("the lead prepares where both cmma and the manual mma are offered");
+        let plane = blueprint.microkernel.plane();
+        (plane.read(), plane.score_holder())
     }
 
     /// A score kept in fragments leaves each unit its own rows' state, which no other plane's

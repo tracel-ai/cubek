@@ -1,5 +1,4 @@
-//! Hypercube-scope launch preparer ([`HypercubeLaunchPreparer`]) backed by
-//! [`HypercubeArrivalGate`].
+//! Hypercube-scope launch preparer ([`HypercubeLaunchPreparer`]).
 
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::arrival::HypercubeArrivalGate;
@@ -25,24 +24,52 @@ impl HypercubeLaunchPreparer {
     pub const fn new() -> Self {
         Self {}
     }
+
+    pub(crate) fn prepare_with_estimate(
+        &self,
+        hw: &Hardware,
+        stage: &StagePlan,
+        settings: &ScopeSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        let ScopeSettings::Hypercube(hc) = *settings else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_SCOPE_SETTINGS,
+            });
+        };
+        let effective_contract = contract.or(stage.sink_contract.as_ref());
+        let problem = &stage.problem;
+        if problem.has_reduction() || problem.has_selection() {
+            return ReducePreparer::prepare_hypercube(
+                hw,
+                stage,
+                &hc,
+                effective_contract,
+                include_estimate,
+            );
+        }
+        Err(Decline::Unserved {
+            why: UNSUPPORTED_STAGE,
+        })
+    }
 }
 
 impl LaunchPreparer for HypercubeLaunchPreparer {
     fn prepare_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<ScopeSettings> {
         let problem = &stage.problem;
-        if !problem.has_contraction() && (problem.has_reduction() || problem.has_selection()) {
-            if hw.plane_size().is_err()
-                || HypercubeArrivalGate::runs_on(hw).is_err()
-                || ReduceSpecs::extract(stage).is_err()
-            {
-                return Vec::new();
-            }
-            vec![ScopeSettings::Hypercube(
-                HypercubeCompositionSettings::DEFAULT,
-            )]
-        } else {
-            Vec::new()
+        if !(problem.has_reduction() || problem.has_selection()) {
+            return Vec::new();
         }
+        if hw.plane_size().is_err()
+            || HypercubeArrivalGate::runs_on(hw).is_err()
+            || ReduceSpecs::extract(stage).is_err()
+        {
+            return Vec::new();
+        }
+        vec![ScopeSettings::Hypercube(
+            HypercubeCompositionSettings::DEFAULT,
+        )]
     }
 
     fn prepare(
@@ -52,20 +79,7 @@ impl LaunchPreparer for HypercubeLaunchPreparer {
         settings: &ScopeSettings,
         contract: Option<&SinkContract>,
     ) -> Result<PreparedStage, Decline> {
-        let ScopeSettings::Hypercube(hc) = *settings else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_SCOPE_SETTINGS,
-            });
-        };
-        let effective_contract = contract.or(stage.sink_contract.as_ref());
-        let problem = &stage.problem;
-        if !problem.has_contraction() && (problem.has_reduction() || problem.has_selection()) {
-            ReducePreparer::prepare_hypercube(hw, stage, &hc, effective_contract)
-        } else {
-            Err(Decline::Unserved {
-                why: UNSUPPORTED_STAGE,
-            })
-        }
+        self.prepare_with_estimate(hw, stage, settings, contract, true)
     }
 
     fn estimate(

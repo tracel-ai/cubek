@@ -50,6 +50,12 @@ pub const MATMUL_SCALED_BESIDE_FLOAT: Decline = Decline::Unserved {
     why: "8-bit floats under scales are multiplied with a packed input, as one matrix",
 };
 
+/// What a product reading a table declines of 8-bit floats under scales whose rows it does not
+/// group.
+pub const MATMUL_SCALED_ROWS_UNGROUPED: Decline = Decline::Unserved {
+    why: "a product reading a table multiplies 8-bit floats under scales as groups of rows",
+};
+
 /// What a product reading a table declines of packed rows beside a float stack.
 pub const MATMUL_PACKED_ROWS_BESIDE_FLOAT: Decline = Decline::Unserved {
     why: "a product reading a table multiplies packed rows with a packed stack",

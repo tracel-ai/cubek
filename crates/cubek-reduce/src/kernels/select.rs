@@ -114,6 +114,9 @@ fn hypercube_filling_the_device(
     hw: &Hardware,
     problem: &ReduceRoutineProblem,
 ) -> Result<Option<HypercubeLastArrivalReduceSettings>, Decline> {
+    if problem.workspace_capacity.is_none() {
+        return Ok(None);
+    }
     let mut most_cubes = None;
     let most_lines_only = matches!(
         problem.operation.carrier(),

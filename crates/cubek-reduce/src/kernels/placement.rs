@@ -202,8 +202,7 @@ impl ReducePlanner {
         Ok(lane_count)
     }
 
-    /// Settles the vectorization lane count for zeroing `problem`'s output on `hw`, respecting
-    /// both stride alignment and start byte offset.
+    /// Settles the vectorization lane count for zeroing `problem`'s output buffer on `hw`.
     pub fn plan_zero_lane_count(
         hw: &Hardware,
         problem: &ReduceRoutineProblem,

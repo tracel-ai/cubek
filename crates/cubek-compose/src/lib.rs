@@ -28,14 +28,17 @@ mod select;
 pub use blueprint::CompositionBlueprint;
 pub use candidate::Candidate;
 pub use launch::{
-    HypercubeExchange, KernelOperands, KernelOperandsLaunch, LaunchOperands, PartitioningArg,
-    PreparedLaunch, PreparedSink, SinkBinding, SinkValidationInput, cube_composition_kernel,
-    hypercube_composition_kernel, plane_composition_kernel, unit_composition_kernel,
+    BoxedTileTensor, ExtraOperands, ExtraOperandsInnerCompilationArg, ExtraOperandsInnerLaunch,
+    HypercubeExchange, KernelOperands, KernelOperandsLaunch, LaunchOperands, PackedTileRoute,
+    PartitioningArg, PreparedLaunch, PreparedSink, RawOutputs, RawOutputsInnerCompilationArg,
+    RawOutputsLaunch, RawTensor, RawTensorLaunch, SinkBinding, SinkValidationInput,
+    VoidDestination, cube_composition_kernel, hypercube_composition_kernel,
+    plane_composition_kernel, unit_composition_kernel,
 };
 pub use plan::ExecutionPlan;
 pub use planning::{
-    MapMicrokernel, MicrokernelComposition, MicrokernelNode, ReduceMicrokernel, RowNormMicrokernel,
-    StagePlan, StageProblem,
+    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode, ReduceMicrokernel, StagePlan, StageProblem,
 };
 pub use problem::Composable;
 pub use select::{CostModelCoefficients, HardwareRates};

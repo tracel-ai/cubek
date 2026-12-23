@@ -289,11 +289,15 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
             ScoreHolder::Window => microkernel.scratch(),
             ScoreHolder::Fragments => Scratch::None,
         });
+        // The element the plane was sized for, which a scaled value read beside keys of another
+        // element does not share with its stage.
+        let decoded = comptime!(Some(microkernel.read_elements().value));
         let mut sum = out.rescaled_accumulator::<EA>(
             &score.probabilities(),
             value,
             Semiring::SumProd,
             scratch,
+            decoded,
         );
 
         sum.zero();

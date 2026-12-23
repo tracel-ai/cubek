@@ -4,7 +4,7 @@ use cubecl::tile::{
     Levels, Partitioning, Space,
     space::{ComputeScope, PlaneOrder},
 };
-use cubek_microkernel::rms_norm::{B, D, R};
+use cubek_microkernel::row_reduce::{B, D, R};
 use cubek_microkernel::row_store::RowStore;
 
 /// How a routine of this kind places its microkernel's rows over a problem: a cube for every box

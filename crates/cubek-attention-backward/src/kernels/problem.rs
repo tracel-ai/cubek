@@ -3,12 +3,19 @@
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Dimension, Space};
+use cubecl::tile::{Dimension, Monoid, Semiring, Space};
+use cubek_compose::Composable;
+use cubek_compose::problem::{MapOp, ProblemComposition};
 use cubek_microkernel::attention::{AttentionVisibility, B, D, DV, G, KV, Q, S};
 use cubek_microkernel::attention_backward::{
     AttentionBackwardOperand, AttentionBackwardOperands, AttentionBackwardWorkItem,
 };
+use cubek_std::algebra::Algebra;
 use cubek_std::microkernel::StagedOperand;
+use cubek_std::operand::OperandBindingSpec;
+
+const UNEXPECTED_COMPOSITION_SHAPE: &str =
+    "attention backward composition did not match expected operand arity";
 
 /// What a backward pass declines before preparing anything: query heads that do not split
 /// evenly over the key heads.
@@ -37,6 +44,54 @@ pub struct AttentionBackwardProblem {
     pub elem_alignments: AttentionBackwardOperands<ElemAlignment>,
     /// Bytes each operand's view starts past its buffer's own start.
     pub start_bytes: AttentionBackwardOperands<u64>,
+}
+
+impl Composable for AttentionBackwardProblem {
+    fn to_composition(&self) -> ProblemComposition {
+        let mut pc = ProblemComposition::new(self.space());
+        let query = pc.input(&[B, KV, G, Q, D]);
+        let key = pc.input(&[B, KV, S, D]);
+        let value = pc.input(&[B, KV, S, DV]);
+        let out = pc.input(&[B, KV, G, Q, DV]);
+        let out_gradient = pc.input(&[B, KV, G, Q, DV]);
+
+        let out_mul = pc.map(MapOp::Mul, &[out, out_gradient]);
+        let delta = pc.reduce(out_mul, Monoid::Sum, &[DV]);
+        let scores = pc.contract(query, key, Semiring::SumProd, &[D]);
+        let probs = pc.reduce(scores, Algebra::OnlineSoftmax, &[S]);
+        let value_gradient = pc.contract(probs, out_gradient, Semiring::SumProd, &[G, Q]);
+        let d_probs = pc.contract(out_gradient, value, Semiring::SumProd, &[DV]);
+        let diff = pc.map(MapOp::Sub, &[d_probs, delta]);
+        let d_scores = pc.map(MapOp::Mul, &[probs, diff]);
+        let query_gradient = pc.contract(d_scores, key, Semiring::SumProd, &[S]);
+        let key_gradient = pc.contract(d_scores, query, Semiring::SumProd, &[G, Q]);
+
+        pc.output(query_gradient)
+            .output(key_gradient)
+            .output(value_gradient)
+            .output(delta)
+            .dynamic(&[B, Q, S]);
+        pc
+    }
+
+    fn to_bindings(
+        &self,
+        composition: &ProblemComposition,
+    ) -> Result<Vec<OperandBindingSpec>, Decline> {
+        let [_, _, _, _, _] = *composition.inputs() else {
+            return Err(Decline::Broken {
+                condition: UNEXPECTED_COMPOSITION_SHAPE,
+                cause: None,
+            });
+        };
+        let [_, _, _, _] = *composition.outputs() else {
+            return Err(Decline::Broken {
+                condition: UNEXPECTED_COMPOSITION_SHAPE,
+                cause: None,
+            });
+        };
+        Ok(Vec::new())
+    }
 }
 
 impl AttentionBackwardProblem {
@@ -100,5 +155,33 @@ impl AttentionBackwardProblem {
             AttentionBackwardOperand::Logsumexp | AttentionBackwardOperand::Delta => Self::SUM,
             _ => self.element,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubek_compose::ExecutionPlan;
+    use cubek_std::devices;
+
+    #[test]
+    fn backward_problem_compiles_to_multi_stage_plan() {
+        let hw = devices::h100();
+        let problem = AttentionBackwardProblem {
+            batch: 2,
+            num_kv_heads: 4,
+            group: 2,
+            seq_q: 32,
+            seq_kv: 64,
+            head_dim: 64,
+            val_dim: 64,
+            visibility: AttentionVisibility::Attended,
+            element: ElemType::Float(FloatKind::F16),
+            elem_alignments: AttentionBackwardOperands::from_fn(|_| ElemAlignment::dense_rows(8)),
+            start_bytes: AttentionBackwardOperands::from_fn(|_| 0),
+        };
+        let plan =
+            ExecutionPlan::plan_composable(&hw, &problem).expect("backward composition compiles");
+        assert!(plan.stages().len() >= 2);
     }
 }

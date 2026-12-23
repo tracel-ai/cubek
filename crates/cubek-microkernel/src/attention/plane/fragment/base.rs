@@ -501,7 +501,6 @@ struct PlaneFragmentAttentionReading {
     pub read: AttentionRead,
     pub cache_stage: ElemType,
     pub probability_scale_exponent: u32,
-    pub values: FragmentSource,
     pub score_item: MatmulWorkItem,
     pub value_item: MatmulWorkItem,
     pub grid: PlaneFragmentMatmulMicrokernelSettings,
@@ -521,8 +520,8 @@ impl PlaneFragmentAttentionReading {
     ) -> Option<Self> {
         // A stage of the cache decodes a side that lies packed, or that it reads at another
         // element, as an `f32` read at tf32 or `e4m3` values read at `f16` are: its fragments load
-        // the values it decodes, and the kernel opens its sums on them as decoded. Both sides
-        // decoded are decoded to one element alike.
+        // the values it decodes, and the kernel opens its sums on the element they decode to. Both
+        // sides decoded are decoded to one element alike.
         let holds = Self::holds_query(settings.query, item, read)
             && Self::lays_values(settings.value_lines, item, read)
             && Self::decodes_within_vector_limit(hw, item, read);
@@ -551,7 +550,6 @@ impl PlaneFragmentAttentionReading {
             read,
             cache_stage,
             probability_scale_exponent: read.probability_scale_exponent(item.sum),
-            values,
             score_item,
             value_item,
             grid,
@@ -622,7 +620,8 @@ impl PlaneFragmentAttentionReading {
             hw,
             &score,
             &self.value_item,
-            self.values,
+            // Decoded or not, a stage holds its values in the element they are read in.
+            FragmentSource::Values(self.read.value),
             grid,
             self.value_tile,
         )?;

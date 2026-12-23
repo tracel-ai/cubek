@@ -38,13 +38,15 @@
 //!   `ReduceCarrierFamily` (`ValuesReduceCarrierFamily`, `IndexedReduceCarrierFamily`,
 //!   `TopKReduceCarrierFamily`, `TopValuesReduceCarrierFamily`).
 //! - `zero`: `UnitDirectZeroMicrokernel`.
-//! - `rms_norm`: `PlaneRmsNormMicrokernel`, `CubeRmsNormMicrokernel`, and
-//!   `CubeGroupsRmsNormMicrokernel`.
-//! - `swiglu`: `CubeSwigluMicrokernel`, `CubeRegionSwigluMicrokernel`, and
+//! - `rms_norm`: `CubeGroupsRmsNormMicrokernel`.
+//! - `swiglu`: `CubeRegionSwigluMicrokernel` and
 //!   `CubeRegionNvfp4SwigluMicrokernel` (quantizing to `Nvfp4Packing`).
+//! - `map`: `CubeMapMicrokernel`.
+//! - `row_reduce`: `PlaneRowReduceMicrokernel`, `CubeRowReduceMicrokernel`, and
+//!   `CubeGroupsRowReduceMicrokernel`.
 //! - `row_store`: `CubeStore` and `OwnerLines`.
 //! - `interpolate`: `CubeInterpolateMicrokernel`.
-//! - `pool`: `CubeMaxPoolMicrokernel`.
+//! - `window_reduce`: `CubeWindowReduceMicrokernel`.
 //! - `random`: `Distribution`, `PrngState`, `UnitRandomMicrokernel`, and `PlaneRandomMicrokernel`.
 //!
 //! A folder per problem, behind its family's feature: what the problem is in its `base`, beside a
@@ -60,21 +62,25 @@ pub mod attention;
 pub mod attention_backward;
 #[cfg(feature = "interpolate")]
 pub mod interpolate;
+#[cfg(feature = "map")]
+pub mod map;
 #[cfg(feature = "matmul")]
 pub mod matmul;
-#[cfg(feature = "pool")]
-pub mod pool;
 #[cfg(feature = "random")]
 pub mod random;
 #[cfg(feature = "reduce")]
 pub mod reduce;
 #[cfg(feature = "rms-norm")]
 pub mod rms_norm;
+#[cfg(feature = "row-reduce")]
+pub mod row_reduce;
 #[cfg(feature = "row-store")]
 pub mod row_store;
 #[cfg(feature = "split-keys-merge")]
 pub mod split_keys_merge;
 #[cfg(feature = "swiglu")]
 pub mod swiglu;
+#[cfg(feature = "window-reduce")]
+pub mod window_reduce;
 #[cfg(feature = "zero")]
 pub mod zero;
