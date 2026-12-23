@@ -53,11 +53,11 @@ pub enum DescribedCard {
     ///
     /// Unverified. Source: <https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/>
     H100,
-    /// NVIDIA H200 SXM (Hopper). NVIDIA publishes neither its multiprocessors nor its L2.
+    /// NVIDIA H200 SXM (Hopper). NVIDIA does not publish its L2.
     ///
     /// Unverified. Source: <https://www.nvidia.com/en-us/data-center/h200/>
     H200,
-    /// NVIDIA B200 (Blackwell). NVIDIA publishes neither its multiprocessors nor its L2.
+    /// NVIDIA B200 (Blackwell). NVIDIA does not publish its L2.
     ///
     /// Unverified. Source: <https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html>
     B200,
@@ -121,7 +121,7 @@ impl DescribedCard {
         matches!(self, Self::Rx7600 | Self::R9700)
     }
 
-    /// What the card's driver would report.
+    /// What the card's driver would report. Only the RX 7600 and R9700 are read whole from theirs.
     pub fn to_report(self) -> CardReport {
         match self {
             Self::StrixHalo => Self::hip(HipDeviceReport {
@@ -158,6 +158,7 @@ impl DescribedCard {
             Self::M2Pro => Self::metal(MetalDeviceReport {
                 name: "Apple M2 Pro".into(),
                 core_count: Some(19),
+                recommended_max_working_set_bytes: 12_713_000_000,
                 ..apple_limits(16 << 30)
             }),
             Self::M4Max => Self::metal(MetalDeviceReport {
@@ -169,7 +170,7 @@ impl DescribedCard {
             Self::H100 => Self::cuda(CudaDeviceReport {
                 name: "NVIDIA H100".into(),
                 compute_capability: 90,
-                memory_bytes: 80 << 30,
+                memory_bytes: 81_559 << 20,
                 max_shared_memory_bytes: 227 << 10,
                 multiprocessor_count: Some(132),
                 last_level_cache_bytes: Some(50 << 20),
@@ -178,21 +179,23 @@ impl DescribedCard {
             Self::H200 => Self::cuda(CudaDeviceReport {
                 name: "NVIDIA H200".into(),
                 compute_capability: 90,
-                memory_bytes: 141 << 30,
+                memory_bytes: 143_771 << 20,
                 max_shared_memory_bytes: 227 << 10,
+                multiprocessor_count: Some(132),
                 ..nvidia_limits()
             }),
             Self::B200 => Self::cuda(CudaDeviceReport {
                 name: "NVIDIA B200".into(),
                 compute_capability: 100,
-                memory_bytes: 180 << 30,
+                memory_bytes: 183_359 << 20,
                 max_shared_memory_bytes: 227 << 10,
+                multiprocessor_count: Some(148),
                 ..nvidia_limits()
             }),
             Self::B300 => Self::cuda(CudaDeviceReport {
                 name: "NVIDIA B300".into(),
                 compute_capability: 103,
-                memory_bytes: 288 << 30,
+                memory_bytes: 275_040 << 20,
                 max_shared_memory_bytes: 227 << 10,
                 multiprocessor_count: Some(160),
                 ..nvidia_limits()
@@ -683,6 +686,15 @@ mod tests {
             let accepted = card.to_report().to_device_properties();
 
             assert!(accepted.is_ok(), "{}: {accepted:?}", card.name());
+        }
+    }
+
+    #[test]
+    fn every_cuda_card_states_its_multiprocessor_count() {
+        for card in DescribedCard::ALL {
+            if let CardReport::Cuda { report, .. } = card.to_report() {
+                assert!(report.multiprocessor_count.is_some(), "{}", card.name());
+            }
         }
     }
 
