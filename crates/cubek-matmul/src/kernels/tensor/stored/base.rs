@@ -351,6 +351,11 @@ impl StoredTensor {
     /// `values`, its values bound as a tile, under its scales: one operand the kernel factors them
     /// out of.
     ///
+    /// # Assumptions
+    ///
+    /// - `values` hold the rows and columns `blocks` states, a row a page along `page` where they
+    ///   are a pool.
+    ///
     /// # Errors
     ///
     /// [`Decline::Broken`] where the tile engine refuses the scales as the routine prepared them.
@@ -358,9 +363,10 @@ impl StoredTensor {
         &self,
         launcher: &Launcher,
         blocks: &MatmulBlocks,
+        page: Option<Dimension>,
         values: TileTensorLaunch,
     ) -> Result<TileTensorLaunch, Decline> {
-        bind::bind_scales_along(self, launcher, blocks, values)
+        bind::bind_scales_along(self, launcher, blocks, page, values)
     }
 
     /// `values`, a producer's rows of 8-bit floats bound over

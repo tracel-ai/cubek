@@ -239,6 +239,7 @@ pub fn tma_packed_operands<Out: MatmulLanding>(
         StoredRead::ScalesAlong(_) => tensors.lhs.bind_scales_along(
             launcher,
             &blocks(tensors),
+            None,
             tma_float_lhs(
                 tensors,
                 tensors.lhs.values(),
