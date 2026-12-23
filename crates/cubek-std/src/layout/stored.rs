@@ -1230,10 +1230,10 @@ mod tests {
         assert!(matches!(
             one_block().spread_across(K, 32, 32),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
     }
 
@@ -1243,10 +1243,10 @@ mod tests {
         assert!(matches!(
             ungrouped_k_reads().spread_across(K, 24, 1),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
     }
 
@@ -1256,10 +1256,10 @@ mod tests {
         assert!(matches!(
             one_block().spread_across(K, 0, 1),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
     }
 
@@ -1339,10 +1339,10 @@ mod tests {
         assert!(matches!(
             nvfp4().spread_across(K, 128, 4),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
     }
 

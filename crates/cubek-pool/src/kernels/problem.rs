@@ -314,10 +314,10 @@ mod tests {
                 assert!(matches!(
                     CubeMaxPoolRoutine::prepare(&hw, problem, &zero),
                     Err(Decline::Unserved { .. }
-                        | Decline::CardLacks { .. }
+                        | Decline::DeviceLacks { .. }
                         | Decline::FormatUnserved { .. }
                         | Decline::ShapeUnserved { .. }
-                        | Decline::NotItsInput { .. })
+                        | Decline::InputUnserved { .. })
                 ));
             }
         }

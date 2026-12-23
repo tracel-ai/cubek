@@ -176,10 +176,10 @@ mod tests {
                     (
                         Err(
                             Decline::Unserved { why: details }
-                            | Decline::CardLacks { why: details }
+                            | Decline::DeviceLacks { why: details }
                             | Decline::FormatUnserved { why: details }
                             | Decline::ShapeUnserved { why: details }
-                            | Decline::NotItsInput { why: details },
+                            | Decline::InputUnserved { why: details },
                         ),
                         false,
                     ) => {

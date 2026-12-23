@@ -106,7 +106,7 @@ pub type PlaneShuffleMatmulRoutineBlueprint = MatmulBlueprint<PlaneShuffleMatmul
 
 impl PlaneShuffleMatmulRoutine {
     /// What a float rhs declines a capped launch with.
-    pub const PERSISTENT_FLOAT: Decline = Decline::NotItsInput {
+    pub const PERSISTENT_FLOAT: Decline = Decline::InputUnserved {
         why: "a plane shuffle's launch is capped only against a packed rhs, whose planes walk one \
               dimension of columns",
     };
@@ -120,14 +120,14 @@ impl PlaneShuffleMatmulRoutine {
     /// What a rhs packed along `N` declines where the output is not written in vectors as wide as
     /// a stored word holds values: the plane sums the decoded words in place, which nothing
     /// narrows before the write.
-    pub const PACKED_ROWS_WIDER_THAN_OUTPUT: Decline = Decline::CardLacks {
+    pub const PACKED_ROWS_WIDER_THAN_OUTPUT: Decline = Decline::DeviceLacks {
         why: "a word of the packed rhs holds more values than one vector takes",
     };
 
     /// What a device that does not say how many compute units it has declines a capped launch
     /// with: uncapped, it would be [`PACKED`](PlaneShuffleMatmulRoutineSettings::PACKED) again,
     /// raced twice under two names.
-    pub const PERSISTENT_UNSIZED: Decline = Decline::CardLacks {
+    pub const PERSISTENT_UNSIZED: Decline = Decline::DeviceLacks {
         why: "the device does not report its compute units, which a capped launch counts",
     };
 
@@ -814,10 +814,10 @@ mod tests {
                     (
                         Err(
                             Decline::Unserved { why: details }
-                            | Decline::CardLacks { why: details }
+                            | Decline::DeviceLacks { why: details }
                             | Decline::FormatUnserved { why: details }
                             | Decline::ShapeUnserved { why: details }
-                            | Decline::NotItsInput { why: details },
+                            | Decline::InputUnserved { why: details },
                         ),
                         false,
                     ) => {
@@ -1160,10 +1160,10 @@ mod tests {
                     (
                         Err(
                             Decline::Unserved { why: details }
-                            | Decline::CardLacks { why: details }
+                            | Decline::DeviceLacks { why: details }
                             | Decline::FormatUnserved { why: details }
                             | Decline::ShapeUnserved { why: details }
-                            | Decline::NotItsInput { why: details },
+                            | Decline::InputUnserved { why: details },
                         ),
                         false,
                     ) => {
@@ -1402,10 +1402,10 @@ mod tests {
                     matches!(
                         declined,
                         Err(Decline::Unserved { .. }
-                            | Decline::CardLacks { .. }
+                            | Decline::DeviceLacks { .. }
                             | Decline::FormatUnserved { .. }
                             | Decline::ShapeUnserved { .. }
-                            | Decline::NotItsInput { .. })
+                            | Decline::InputUnserved { .. })
                     ),
                     "{settings}: {declined:?}"
                 );
@@ -1422,10 +1422,10 @@ mod tests {
                     || matches!(
                         result,
                         Err(Decline::Unserved { .. }
-                            | Decline::CardLacks { .. }
+                            | Decline::DeviceLacks { .. }
                             | Decline::FormatUnserved { .. }
                             | Decline::ShapeUnserved { .. }
-                            | Decline::NotItsInput { .. })
+                            | Decline::InputUnserved { .. })
                     ),
                 "cpu {settings}: {result:?}"
             );

@@ -184,10 +184,10 @@ mod base {
                     prepared,
                     Ok(_)
                         | Err(Decline::Unserved { .. }
-                            | Decline::CardLacks { .. }
+                            | Decline::DeviceLacks { .. }
                             | Decline::FormatUnserved { .. }
                             | Decline::ShapeUnserved { .. }
-                            | Decline::NotItsInput { .. })
+                            | Decline::InputUnserved { .. })
                 ),
                 "{name}: {prepared:?}"
             );
@@ -211,10 +211,10 @@ mod base {
                     prepared,
                     Ok(())
                         | Err(Decline::Unserved { .. }
-                            | Decline::CardLacks { .. }
+                            | Decline::DeviceLacks { .. }
                             | Decline::FormatUnserved { .. }
                             | Decline::ShapeUnserved { .. }
-                            | Decline::NotItsInput { .. })
+                            | Decline::InputUnserved { .. })
                 ),
                 "{settings}: {prepared:?}"
             );
@@ -713,10 +713,10 @@ mod base {
                     false,
                     Err(
                         Decline::Unserved { .. }
-                        | Decline::CardLacks { .. }
+                        | Decline::DeviceLacks { .. }
                         | Decline::FormatUnserved { .. }
                         | Decline::ShapeUnserved { .. }
-                        | Decline::NotItsInput { .. },
+                        | Decline::InputUnserved { .. },
                     ),
                 ) => {}
                 (_, prepared) => panic!("on a col rhs {col}: {prepared:?}"),

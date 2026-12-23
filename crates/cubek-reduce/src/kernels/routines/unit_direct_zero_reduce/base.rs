@@ -224,10 +224,10 @@ mod tests {
         assert!(matches!(
             UnitDirectZeroReduceRoutine::prepare_first_served(&hw, &problem),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
     }
 

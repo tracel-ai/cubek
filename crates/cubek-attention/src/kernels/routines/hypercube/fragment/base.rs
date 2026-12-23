@@ -412,7 +412,7 @@ mod tests {
 
         let declined = HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, &settings);
 
-        let unserved = Decline::CardLacks {
+        let unserved = Decline::DeviceLacks {
             why: HypercubeStagedAttentionMicrokernel::decline(&settings.microkernel),
         };
         assert_eq!(declined.err(), Some(unserved));

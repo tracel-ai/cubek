@@ -113,7 +113,7 @@ impl CubeShuffleMatmulRoutine {
 
     /// What a float rhs declines a setting reading by block or capping its launch with: both
     /// read a packed rhs's columns only.
-    pub const PACKED_ONLY: Decline = Decline::NotItsInput {
+    pub const PACKED_ONLY: Decline = Decline::InputUnserved {
         why: "a cube shuffle reads by block, and caps its launch, against a packed rhs only",
     };
 
@@ -124,7 +124,7 @@ impl CubeShuffleMatmulRoutine {
     };
 
     /// What a device that does not report compute units declines a capped launch with.
-    pub const PERSISTENT_UNSIZED: Decline = Decline::CardLacks {
+    pub const PERSISTENT_UNSIZED: Decline = Decline::DeviceLacks {
         why: "the device does not report its compute units, which a capped launch counts",
     };
 }
@@ -761,10 +761,10 @@ mod tests {
                 matches!(
                     declined,
                     Err(Decline::Unserved { .. }
-                        | Decline::CardLacks { .. }
+                        | Decline::DeviceLacks { .. }
                         | Decline::FormatUnserved { .. }
                         | Decline::ShapeUnserved { .. }
-                        | Decline::NotItsInput { .. })
+                        | Decline::InputUnserved { .. })
                 ),
                 "{settings}: {declined:?}"
             );
@@ -825,10 +825,10 @@ mod tests {
                     (
                         Err(
                             Decline::Unserved { why: details }
-                            | Decline::CardLacks { why: details }
+                            | Decline::DeviceLacks { why: details }
                             | Decline::FormatUnserved { why: details }
                             | Decline::ShapeUnserved { why: details }
-                            | Decline::NotItsInput { why: details },
+                            | Decline::InputUnserved { why: details },
                         ),
                         false,
                     ) => {
@@ -1023,10 +1023,10 @@ mod tests {
                 ) {
                     Err(
                         Decline::Unserved { why }
-                        | Decline::CardLacks { why }
+                        | Decline::DeviceLacks { why }
                         | Decline::FormatUnserved { why }
                         | Decline::ShapeUnserved { why }
-                        | Decline::NotItsInput { why },
+                        | Decline::InputUnserved { why },
                     ) => {
                         assert_eq!(
                             Some(why),
@@ -1379,10 +1379,10 @@ mod tests {
                     matches!(
                         declined,
                         Err(Decline::Unserved { .. }
-                            | Decline::CardLacks { .. }
+                            | Decline::DeviceLacks { .. }
                             | Decline::FormatUnserved { .. }
                             | Decline::ShapeUnserved { .. }
-                            | Decline::NotItsInput { .. })
+                            | Decline::InputUnserved { .. })
                     ),
                     "{settings}: {declined:?}"
                 );
@@ -1730,10 +1730,10 @@ mod tests {
                 matches!(
                     CubeShuffleMatmulRoutine::prepare(&hw, &f16_scale_problem, &settings),
                     Err(Decline::Unserved { .. }
-                        | Decline::CardLacks { .. }
+                        | Decline::DeviceLacks { .. }
                         | Decline::FormatUnserved { .. }
                         | Decline::ShapeUnserved { .. }
-                        | Decline::NotItsInput { .. })
+                        | Decline::InputUnserved { .. })
                 ),
                 "{settings} must decline E2M1 with F16 block scales"
             );
@@ -1755,10 +1755,10 @@ mod tests {
         assert!(matches!(
             CubeShuffleMatmulRoutine::prepare(&hw, &split_block_problem, &split_block_settings),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
 
         // 3. Valid NVFP4 `units=1x2x8 fragments_through_stage rows_along=n` schedules prepare
@@ -1785,10 +1785,10 @@ mod tests {
                     matches!(
                         CubeShuffleMatmulRoutine::prepare(&hw, &over_rows, &settings),
                         Err(Decline::Unserved { .. }
-                            | Decline::CardLacks { .. }
+                            | Decline::DeviceLacks { .. }
                             | Decline::FormatUnserved { .. }
                             | Decline::ShapeUnserved { .. }
-                            | Decline::NotItsInput { .. })
+                            | Decline::InputUnserved { .. })
                     ),
                     "m=16 {settings} must decline cleanly"
                 );

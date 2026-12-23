@@ -104,7 +104,7 @@ impl Routine for HypercubeAtomicReduceRoutine {
             .atomic_type_usage(Type::atomic(problem.elements.out))
             .contains(AtomicUsage::Add)
         {
-            return Err(Decline::CardLacks {
+            return Err(Decline::DeviceLacks {
                 why: "the device has no atomic add for the output's element",
             });
         }
@@ -282,10 +282,10 @@ mod tests {
             matches!(
                 prepared,
                 Err(Decline::Unserved { .. }
-                    | Decline::CardLacks { .. }
+                    | Decline::DeviceLacks { .. }
                     | Decline::FormatUnserved { .. }
                     | Decline::ShapeUnserved { .. }
-                    | Decline::NotItsInput { .. })
+                    | Decline::InputUnserved { .. })
             ),
             "{prepared:?}"
         );

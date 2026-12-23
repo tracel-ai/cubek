@@ -315,10 +315,10 @@ mod tests {
             declined,
             Some(
                 Decline::Unserved { .. }
-                    | Decline::CardLacks { .. }
+                    | Decline::DeviceLacks { .. }
                     | Decline::FormatUnserved { .. }
                     | Decline::ShapeUnserved { .. }
-                    | Decline::NotItsInput { .. }
+                    | Decline::InputUnserved { .. }
             )
         ));
     }

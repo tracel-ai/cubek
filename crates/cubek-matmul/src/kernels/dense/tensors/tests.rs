@@ -595,10 +595,10 @@ fn a_half_of_another_shape_is_unserved() {
     assert!(matches!(
         MATMUL_REGION_OUTPUT_MISSHAPEN,
         Decline::Unserved { .. }
-            | Decline::CardLacks { .. }
+            | Decline::DeviceLacks { .. }
             | Decline::FormatUnserved { .. }
             | Decline::ShapeUnserved { .. }
-            | Decline::NotItsInput { .. }
+            | Decline::InputUnserved { .. }
     ));
     assert_ne!(
         declined([rows, n / 2]),

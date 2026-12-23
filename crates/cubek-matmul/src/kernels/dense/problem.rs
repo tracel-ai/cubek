@@ -1191,7 +1191,7 @@ pub const MATMUL_WORKSPACE_TOO_SMALL: Decline = Decline::Unserved {
 };
 
 /// What a last-arrival routine declines on devices lacking global `Atomic<u32>` add/load-store.
-pub const MATMUL_ATOMIC_U32_UNSUPPORTED: Decline = Decline::CardLacks {
+pub const MATMUL_ATOMIC_U32_UNSUPPORTED: Decline = Decline::DeviceLacks {
     why: "the last-arrival routine requires global Atomic<u32> add and load-store support",
 };
 

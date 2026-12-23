@@ -632,10 +632,10 @@ impl Routine for CubeStagedRegionMatmulRoutine {
                 Ok(prepared) => return Ok(prepared),
                 Err(
                     Decline::Unserved { .. }
-                    | Decline::CardLacks { .. }
+                    | Decline::DeviceLacks { .. }
                     | Decline::FormatUnserved { .. }
                     | Decline::ShapeUnserved { .. }
-                    | Decline::NotItsInput { .. },
+                    | Decline::InputUnserved { .. },
                 ) => {}
                 Err(decline) => return Err(decline),
             }

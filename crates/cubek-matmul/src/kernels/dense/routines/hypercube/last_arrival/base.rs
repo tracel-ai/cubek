@@ -119,7 +119,7 @@ const ARRIVAL_SLOT_BYTES: usize = size_of::<u32>();
 impl HypercubeLastArrivalMatmulRoutine {
     /// What it declines on a device that does not say how many workers it has, the count its grid
     /// is sized by.
-    pub const UNSIZED: Decline = Decline::CardLacks {
+    pub const UNSIZED: Decline = Decline::DeviceLacks {
         why: "the last-arrival routine sizes its grid by the device's workers, which this device does not report",
     };
 
@@ -1051,10 +1051,10 @@ mod tests {
             matches!(
                 declined,
                 Err(Decline::Unserved { .. }
-                    | Decline::CardLacks { .. }
+                    | Decline::DeviceLacks { .. }
                     | Decline::FormatUnserved { .. }
                     | Decline::ShapeUnserved { .. }
-                    | Decline::NotItsInput { .. })
+                    | Decline::InputUnserved { .. })
             ),
             "{settings}: {declined:?}"
         );
@@ -1464,10 +1464,10 @@ mod tests {
         assert!(matches!(
             HypercubeLastArrivalMatmulRoutine::prepare(&hw, &multi_role, &settings),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
     }
 
@@ -1618,10 +1618,10 @@ mod tests {
         assert!(matches!(
             HypercubeLastArrivalMatmulRoutine::prepare(&hw, &paired, &settings),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
     }
 

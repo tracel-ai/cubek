@@ -266,7 +266,7 @@ mod tests {
         for hw in [devices::wgpu_no_subgroups(), devices::rdna_range()] {
             assert_eq!(
                 PlaneRowReduceMicrokernel::best(&hw, &item, &PlaneRowReduceMicrokernelSettings),
-                Err(Decline::CardLacks {
+                Err(Decline::DeviceLacks {
                     why: PlaneRowReduceMicrokernel::DECLINE
                 })
             );

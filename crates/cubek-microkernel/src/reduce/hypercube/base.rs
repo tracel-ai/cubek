@@ -187,7 +187,7 @@ impl Microkernel for HypercubeLastArrivalReduceMicrokernel {
     ) -> Result<Self, Decline> {
         let part = CubeStagedReduceMicrokernel::best(hw, item, settings)?;
         if !meets_in_device_memory(hw) {
-            return Err(Decline::CardLacks { why: Self::DECLINE });
+            return Err(Decline::DeviceLacks { why: Self::DECLINE });
         }
         Ok(Self {
             part: part.as_strided(),
@@ -331,7 +331,7 @@ mod tests {
         let settings = HypercubeLastArrivalReduceMicrokernel::settings(&hw)[0];
         assert_eq!(
             HypercubeLastArrivalReduceMicrokernel::best(&hw, &item, &settings),
-            Err(Decline::CardLacks {
+            Err(Decline::DeviceLacks {
                 why: HypercubeLastArrivalReduceMicrokernel::DECLINE
             })
         );

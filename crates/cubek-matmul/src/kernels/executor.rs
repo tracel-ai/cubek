@@ -29,13 +29,13 @@ use cubek_std::{Hardware, InputBinding};
 
 /// Declined when a storage-tiled packed input cannot be decoded by [`PlaneDequantizeMatmulRoutine`]
 /// (external framework dequantizers only read plain row-major buffers).
-const TILED_INPUT_UNDECODED: Decline = Decline::CardLacks {
+const TILED_INPUT_UNDECODED: Decline = Decline::DeviceLacks {
     why: "storage-tiled packed input could not be decoded on this device",
 };
 
 /// Declined when [`MatmulKernel::BlockScaledTensorCores`] is requested for inputs or hardware that
 /// do not support a block-scaled tensor-core instruction.
-pub const BLOCK_SCALED_TENSOR_CORES_UNSERVED: Decline = Decline::CardLacks {
+pub const BLOCK_SCALED_TENSOR_CORES_UNSERVED: Decline = Decline::DeviceLacks {
     why: "no block-scaled tensor-core instruction takes these two packed inputs",
 };
 

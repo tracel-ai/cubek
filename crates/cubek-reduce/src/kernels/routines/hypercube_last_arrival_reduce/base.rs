@@ -178,7 +178,7 @@ const ROW_PAST_32_BITS: Decline = Decline::ShapeUnserved {
     why: "a row split across cubes holds more values than 32 bits count",
 };
 
-const NO_U32_ATOMIC_COUNTER: Decline = Decline::CardLacks {
+const NO_U32_ATOMIC_COUNTER: Decline = Decline::DeviceLacks {
     why: "the device does not support atomic add and load/store on u32 arrival counters",
 };
 
@@ -569,10 +569,10 @@ mod tests {
             matches!(
                 prepared,
                 Err(Decline::Unserved { .. }
-                    | Decline::CardLacks { .. }
+                    | Decline::DeviceLacks { .. }
                     | Decline::FormatUnserved { .. }
                     | Decline::ShapeUnserved { .. }
-                    | Decline::NotItsInput { .. })
+                    | Decline::InputUnserved { .. })
             ),
             "{prepared:?}"
         );

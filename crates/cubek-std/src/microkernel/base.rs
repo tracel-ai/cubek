@@ -59,7 +59,7 @@ pub trait Microkernel: Debug + Clone + PartialEq + Sized {
     /// device lacking what [`decline`](Self::decline) names, where a microkernel tells no causes
     /// apart.
     fn refusal(_hw: &Hardware, _item: &Self::WorkItem, settings: &Self::Settings) -> Decline {
-        Decline::CardLacks {
+        Decline::DeviceLacks {
             why: Self::decline(settings),
         }
     }

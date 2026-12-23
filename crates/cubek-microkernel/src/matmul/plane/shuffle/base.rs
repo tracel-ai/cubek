@@ -241,10 +241,10 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
     fn refusal(hw: &Hardware, item: &MatmulWorkItem, settings: &Self::Settings) -> Decline {
         let why = settings.decline();
         if item.blocks.is_none() && settings.reads_packed_alone() {
-            return Decline::NotItsInput { why };
+            return Decline::InputUnserved { why };
         }
         match hw.plane_dim() {
-            Err(_) => Decline::CardLacks { why },
+            Err(_) => Decline::DeviceLacks { why },
             Ok(_) => Decline::ShapeUnserved { why },
         }
     }

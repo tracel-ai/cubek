@@ -657,12 +657,12 @@ impl CubeShuffleMatmulMicrokernel {
     };
 
     /// What a tensor-core cube declines a float rhs with.
-    pub const FRAGMENT_READS_PACKED: Decline = Decline::NotItsInput {
+    pub const FRAGMENT_READS_PACKED: Decline = Decline::InputUnserved {
         why: "the cube shuffle's plane fragment reads a packed rhs, and this one is float",
     };
 
     /// What a tensor-core cube declines a device without its decoding instruction with.
-    pub const FRAGMENT_UNDECODED: Decline = Decline::CardLacks {
+    pub const FRAGMENT_UNDECODED: Decline = Decline::DeviceLacks {
         why: "the cube shuffle's plane fragment needs the device's 16-bit 16x8x16 manual mma on a \
               32-unit plane",
     };
@@ -693,7 +693,7 @@ impl CubeShuffleMatmulMicrokernel {
             == Err(PlaneShuffleMatmulMicrokernel::ROWS_OUT_OF_RANGE);
         match (rows_past, hw.plane_dim()) {
             (true, _) => Self::PACKED_ROWS_OUT_OF_RANGE,
-            (false, Err(_)) => Decline::CardLacks { why: Self::DECLINE },
+            (false, Err(_)) => Decline::DeviceLacks { why: Self::DECLINE },
             (false, Ok(_)) => Decline::ShapeUnserved { why: Self::DECLINE },
         }
     }

@@ -339,7 +339,7 @@ mod tests {
         let refused = staged(&bare).admit(&qwen_key(1, 2048));
 
         assert!(admitted.is_ok(), "{admitted:?}");
-        let unserved = Decline::CardLacks {
+        let unserved = Decline::DeviceLacks {
             why: CubeStagedAttentionMicrokernel::decline(&settings.microkernel),
         };
         assert_eq!(refused, Err(unserved));

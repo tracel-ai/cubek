@@ -132,7 +132,7 @@ impl CubeStagedAttentionMicrokernelSettings {
             (true, false, ScoreHolder::Window, true) => Decline::ShapeUnserved {
                 why: Self::SPLIT_KEYS_ON_ONE_HEAD,
             },
-            _ => Decline::CardLacks {
+            _ => Decline::DeviceLacks {
                 why: PlaneFragmentAttentionMicrokernel::DECLINE,
             },
         }

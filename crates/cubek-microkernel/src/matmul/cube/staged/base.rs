@@ -120,18 +120,18 @@ pub enum CubeStagedDrain {
 
 impl CubeStagedMatmulMicrokernel {
     /// What a device committing to no plane width is declined with.
-    pub const NO_PLANE_WIDTH: Decline = Decline::CardLacks {
+    pub const NO_PLANE_WIDTH: Decline = Decline::DeviceLacks {
         why: "a plane's matrix instruction needs a plane width the device commits to, and this \
               device commits to none",
     };
 
     /// What a device with no matrix instruction is declined with.
-    pub const NO_MATRIX_INSTRUCTION: Decline = Decline::CardLacks {
+    pub const NO_MATRIX_INSTRUCTION: Decline = Decline::DeviceLacks {
         why: "the device offers no matrix instruction",
     };
 
     /// What a float product no matrix instruction opens a sum for is declined with.
-    pub const NO_FRAGMENT: Decline = Decline::CardLacks {
+    pub const NO_FRAGMENT: Decline = Decline::DeviceLacks {
         why: "the device offers no matrix instruction for the product's elements and sum at these \
               settings' grid",
     };
@@ -142,7 +142,7 @@ impl CubeStagedMatmulMicrokernel {
     };
 
     /// What two packed inputs no instruction multiplies as stored are declined with.
-    pub const NO_BLOCK_SCALED_INSTRUCTION: Decline = Decline::CardLacks {
+    pub const NO_BLOCK_SCALED_INSTRUCTION: Decline = Decline::DeviceLacks {
         why: "no block-scaled matrix instruction takes the two packed inputs' formats",
     };
 
@@ -153,7 +153,7 @@ impl CubeStagedMatmulMicrokernel {
     };
 
     /// What a packed input no matrix instruction takes once decoded is declined with.
-    pub const NO_DECODED_INSTRUCTION: Decline = Decline::CardLacks {
+    pub const NO_DECODED_INSTRUCTION: Decline = Decline::DeviceLacks {
         why: "no matrix instruction for the float input has a step of K that divides the scale block",
     };
 
@@ -163,7 +163,7 @@ impl CubeStagedMatmulMicrokernel {
     };
 
     /// What candidates a routine's copy engine takes none of are declined with.
-    pub const LANDED_UNSUMMED: Decline = Decline::CardLacks {
+    pub const LANDED_UNSUMMED: Decline = Decline::DeviceLacks {
         why: "the operands the copy engine lands open no sum on these settings' planes",
     };
 
@@ -921,7 +921,7 @@ impl CubeStagedMatmulMicrokernel {
         opens: bool,
     ) -> Decline {
         if settings.plane.holder == ComputeScope::MMA_PLANE_GROUP {
-            return Decline::CardLacks {
+            return Decline::DeviceLacks {
                 why: settings.decline(),
             };
         }

@@ -230,7 +230,7 @@ mod tests {
         let settings = CubeRowReduceMicrokernelSettings::DEFAULT;
         assert_eq!(
             CubeRowReduceMicrokernel::best(&devices::wgpu_no_subgroups(), &item, &settings),
-            Err(Decline::CardLacks {
+            Err(Decline::DeviceLacks {
                 why: CubeRowReduceMicrokernel::DECLINE
             })
         );

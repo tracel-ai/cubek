@@ -122,7 +122,7 @@ impl Microkernel for PlaneShuffleAttentionMicrokernel {
     fn refusal(hw: &Hardware, _item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
         let why = Self::decline(settings);
         match hw.plane_dim() {
-            Err(_) => Decline::CardLacks { why },
+            Err(_) => Decline::DeviceLacks { why },
             Ok(_) => Decline::ShapeUnserved { why },
         }
     }

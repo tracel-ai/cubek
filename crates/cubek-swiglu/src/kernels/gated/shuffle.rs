@@ -311,7 +311,7 @@ mod tests {
             let decline = CubeShuffleGatedProductRoutine::prepare(&lacking, &problem, setting)
                 .expect_err("feature-stripped device must decline");
             assert!(
-                matches!(decline, Decline::CardLacks { .. }),
+                matches!(decline, Decline::DeviceLacks { .. }),
                 "{setting}: {decline:?}"
             );
         }
@@ -519,10 +519,10 @@ mod tests {
                 matches!(
                     CubeShuffleGatedProductRoutine::prepare(&hw, &invalid, &setting),
                     Err(Decline::Unserved { .. }
-                        | Decline::CardLacks { .. }
+                        | Decline::DeviceLacks { .. }
                         | Decline::FormatUnserved { .. }
                         | Decline::ShapeUnserved { .. }
-                        | Decline::NotItsInput { .. })
+                        | Decline::InputUnserved { .. })
                 ),
                 "{setting} must decline E2M1 with F16 block scales"
             );

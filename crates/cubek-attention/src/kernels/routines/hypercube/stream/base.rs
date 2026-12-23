@@ -80,7 +80,7 @@ pub type HypercubeStreamFragmentAttentionRoutineBlueprint =
 impl HypercubeStreamFragmentAttentionRoutine {
     /// What it declines on a device that does not say how many workers it has, the count its grid
     /// is sized by.
-    pub const UNSIZED: Decline = Decline::CardLacks {
+    pub const UNSIZED: Decline = Decline::DeviceLacks {
         why: "the stream routine sizes its grid by the device's workers, which this device does \
               not report",
     };

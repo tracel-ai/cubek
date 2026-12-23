@@ -643,7 +643,7 @@ mod tests {
         let declined = CubeStagedAttentionRoutine::prepare(&hw, &problem, &in_registers);
 
         let why = CubeStagedAttentionMicrokernel::decline(&in_registers.microkernel);
-        assert_eq!(declined.err(), Some(Decline::CardLacks { why }));
+        assert_eq!(declined.err(), Some(Decline::DeviceLacks { why }));
     }
 
     /// A swizzled stage is one a cmma fragment cannot read, which takes its tiles off a pointer
@@ -975,7 +975,7 @@ mod tests {
 
         let declined = CubeStagedAttentionRoutine::prepare(&hw, &problem, &Settings::DEFAULT);
 
-        let unserved = Decline::CardLacks {
+        let unserved = Decline::DeviceLacks {
             why: CubeStagedAttentionMicrokernel::decline(&Settings::DEFAULT.microkernel),
         };
         assert_eq!(declined.err(), Some(unserved));

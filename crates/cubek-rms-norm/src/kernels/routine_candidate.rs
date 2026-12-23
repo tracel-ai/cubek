@@ -311,7 +311,7 @@ mod tests {
         assert!(
             refused
                 .iter()
-                .all(|class| *class == DeclineClass::CardLacks),
+                .all(|class| *class == DeclineClass::DeviceLacks),
             "{refused:?}"
         );
     }

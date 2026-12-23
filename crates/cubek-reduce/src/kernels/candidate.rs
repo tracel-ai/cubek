@@ -393,7 +393,7 @@ mod tests {
         );
         assert_eq!(
             cube.admit(&key).map(|_| ()).map_err(|why| why.class()),
-            Err(DeclineClass::CardLacks)
+            Err(DeclineClass::DeviceLacks)
         );
     }
 

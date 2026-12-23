@@ -20,7 +20,7 @@ use cubek_std::routine::Routine;
 
 /// Declined by [`MatmulCandidate::launch_activation_decoded`] when `lhs` is already float or `rhs`
 /// is float (so decoding `lhs` would leave a float product that a packed candidate cannot run).
-const ACTIVATION_DECODE_UNNECESSARY: Decline = Decline::NotItsInput {
+const ACTIVATION_DECODE_UNNECESSARY: Decline = Decline::InputUnserved {
     why: "activation-decoded packed launch requires a packed lhs beside a packed rhs",
 };
 
@@ -687,7 +687,7 @@ mod tests {
             MatmulCandidate::from_settings(bare, admitted.settings(), admitted.group()).admit(&key);
 
         assert!(
-            matches!(refused, Err(Decline::Unserved { why } | Decline::CardLacks { why } | Decline::FormatUnserved { why } | Decline::ShapeUnserved { why } | Decline::NotItsInput { why }) if why.contains("matrix instruction")),
+            matches!(refused, Err(Decline::Unserved { why } | Decline::DeviceLacks { why } | Decline::FormatUnserved { why } | Decline::ShapeUnserved { why } | Decline::InputUnserved { why }) if why.contains("matrix instruction")),
             "{refused:?}"
         );
     }

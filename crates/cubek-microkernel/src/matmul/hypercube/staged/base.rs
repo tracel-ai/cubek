@@ -257,7 +257,7 @@ impl core::fmt::Display for HypercubeStagedMatmulMicrokernelSettings {
 
 impl HypercubeStagedMatmulMicrokernel {
     /// What a device where one cube's stores do not reach another is declined with.
-    pub const CUBES_UNMET: Decline = Decline::CardLacks {
+    pub const CUBES_UNMET: Decline = Decline::DeviceLacks {
         why: "the device's cubes do not see each other's stores within a launch",
     };
 

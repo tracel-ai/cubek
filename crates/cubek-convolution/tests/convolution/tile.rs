@@ -798,10 +798,10 @@ fn cube_staged_data_grad_of_half_precision_sums_in_f32() {
 fn why(declined: impl Into<Decline>) -> &'static str {
     match declined.into() {
         Decline::Unserved { why }
-        | Decline::CardLacks { why }
+        | Decline::DeviceLacks { why }
         | Decline::FormatUnserved { why }
         | Decline::ShapeUnserved { why }
-        | Decline::NotItsInput { why } => why,
+        | Decline::InputUnserved { why } => why,
         other => panic!("a refusal with no stated reason: {other:?}"),
     }
 }

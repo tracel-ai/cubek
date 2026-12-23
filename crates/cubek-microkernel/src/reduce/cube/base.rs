@@ -206,7 +206,7 @@ fn candidate_of(
 ) -> Result<CubeStagedReduceMicrokernel, Decline> {
     let lanes = hw.plane_dim()?;
     if settings.plane_count > hw.full_cube_planes() {
-        return Err(Decline::CardLacks {
+        return Err(Decline::DeviceLacks {
             why: CubeStagedReduceMicrokernel::DECLINE,
         });
     }
@@ -385,7 +385,7 @@ mod tests {
         };
         assert_eq!(
             CubeStagedReduceMicrokernel::best(&hw, &item(), &settings),
-            Err(Decline::CardLacks {
+            Err(Decline::DeviceLacks {
                 why: CubeStagedReduceMicrokernel::DECLINE
             })
         );

@@ -111,7 +111,7 @@ impl ReducePlanner {
             .type_usage(elem)
             .contains(TypeUsage::Buffer)
         {
-            return Err(Decline::CardLacks {
+            return Err(Decline::DeviceLacks {
                 why: "the device does not support this operand element in buffers",
             });
         }
@@ -456,7 +456,7 @@ fn check_numeric_arithmetic(hw: &Hardware, elem: ElemType) -> Result<(), Decline
         .type_usage(elem)
         .contains(TypeUsage::Arithmetic)
     {
-        return Err(Decline::CardLacks {
+        return Err(Decline::DeviceLacks {
             why: "the device does not support arithmetic on this element",
         });
     }
@@ -805,10 +805,10 @@ mod tests {
         assert!(matches!(
             ReducePlanner::plan_admission(&hw, &problem),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
     }
 
@@ -819,10 +819,10 @@ mod tests {
         assert!(matches!(
             ReducePlanner::plan_admission(&hw, &problem),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
     }
 
@@ -834,10 +834,10 @@ mod tests {
         assert!(matches!(
             ReducePlanner::plan_admission(&hw, &problem),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
     }
 
@@ -850,10 +850,10 @@ mod tests {
         assert!(matches!(
             ReducePlanner::plan_admission(&hw, &problem),
             Err(Decline::Unserved { .. }
-                | Decline::CardLacks { .. }
+                | Decline::DeviceLacks { .. }
                 | Decline::FormatUnserved { .. }
                 | Decline::ShapeUnserved { .. }
-                | Decline::NotItsInput { .. })
+                | Decline::InputUnserved { .. })
         ));
     }
 
