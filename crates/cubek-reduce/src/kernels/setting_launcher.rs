@@ -85,11 +85,6 @@ impl<R: ReduceRoutine> ReduceSettingLauncher<R> {
         })
     }
 
-    /// [`admit`](Self::admit) without its reason.
-    pub fn plan(&self, key: &ReduceKey) -> Option<ReduceSettingPlan<R::Microkernel>> {
-        self.admit(key).ok()
-    }
-
     /// `tensors`, whose input the caller binds, reduced at this setting.
     ///
     /// # Errors
@@ -137,14 +132,6 @@ impl ReduceSettingLauncher<HypercubeAtomicReduceRoutine> {
             plan.grid.cubes().unwrap_or(1),
         );
         Ok(plan)
-    }
-
-    /// [`admit_zeroed`](Self::admit_zeroed) without its reason.
-    pub fn plan_zeroed(
-        &self,
-        key: &ReduceKey,
-    ) -> Option<ReduceSettingPlan<<HypercubeAtomicReduceRoutine as Routine>::Microkernel>> {
-        self.admit_zeroed(key).ok()
     }
 
     /// `tensors` summed at this setting into their output, which the zeroing sets first. Both
@@ -252,7 +239,7 @@ mod tests {
             &UnitDirectReduceRoutine::settings(&hw)[0],
         )
         .expect("the unit routine serves every problem");
-        let plan = unit().plan(&key).expect("unit serves key");
+        let plan = unit().admit(&key).expect("unit serves key");
         assert_eq!(plan.blueprint, prepared);
         assert!(plan.estimate.demand.is_some());
         assert!(plan.estimate.staging.is_some());
@@ -261,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_setting_that_declines_the_key_plans_nothing() {
-        assert!(declining().plan(&key_of_eight_rows()).is_none());
+        assert!(declining().admit(&key_of_eight_rows()).is_err());
     }
 
     #[test]
@@ -302,7 +289,7 @@ mod tests {
             ReduceOperation::Sum,
         ));
         let plan = atomic()
-            .plan_zeroed(&key)
+            .admit_zeroed(&key)
             .expect("atomic serves f32 sum on m2 pro");
         let staging = plan.estimate.staging.expect("staging populated");
         assert!(staging.writes.len() >= 2);
