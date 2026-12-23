@@ -43,9 +43,9 @@ const WIDE_FRAGMENTS: PlaneFragmentMatmulMicrokernelSettings =
 /// share each stage of the rhs widely while covering few output channels.
 const COLUMN_PLANES: MatmulPlaneLayout = MatmulPlaneLayout::new(TALL_PLANE_COUNT, 1);
 
-/// Tall planes whose boxes cover fewer channels than [`WIDE_FRAGMENTS`] on the base's planes: 64,
-/// 32 and 96 on an instruction of 16 columns. A box wider than the output's channels multiplies
-/// columns nobody reads.
+/// Boxes of [`WIDE_FRAGMENT_COUNT`] fragments down the rows covering fewer channels than
+/// [`WIDE_FRAGMENTS`] on the base's planes: 64, 32 and 96 on an instruction of 16 columns. A box
+/// wider than the output's channels multiplies columns nobody reads.
 const NARROW_BOXES: [(PlaneFragmentMatmulMicrokernelSettings, MatmulPlaneLayout); 3] = [
     (WIDE_FRAGMENTS, MatmulPlaneLayout::new(2, 1)),
     (tall_fragments(2), COLUMN_PLANES),

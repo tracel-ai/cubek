@@ -339,18 +339,21 @@ mod cube {
     cases! {
         forward_narrow_boxes, Forward;
         of_96_columns: pinned(settings::F4X3_P2X2_T16_S2.flattened()), Instruction, conv(2, (96, 96), [9, 9], [3, 3], SAME);
+        of_64_columns: pinned(settings::F4X4_P2X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
         of_32_columns: pinned(settings::F4X2_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
     }
 
     cases! {
         weight_grad_narrow_boxes, BackwardWeight;
         of_96_columns: pinned(settings::F4X3_P2X2_T16_S2.flattened()), Instruction, conv(2, (96, 96), [9, 9], [3, 3], SAME);
+        of_64_columns: pinned(settings::F4X4_P2X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
         of_32_columns: pinned(settings::F4X2_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
     }
 
     cases! {
         data_grad_narrow_boxes, BackwardData;
         of_96_columns: pinned(settings::F4X3_P2X2_T16_S2.flattened()), Instruction, conv(2, (96, 96), [9, 9], [3, 3], SAME);
+        of_64_columns: pinned(settings::F4X4_P2X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
         of_32_columns: pinned(settings::F4X2_P4X1_T16_S2.flattened()), Instruction, conv(3, (60, 44), [5, 9], [3, 3], SAME);
     }
 
