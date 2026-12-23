@@ -26,8 +26,7 @@ const ACTIVATION_DECODE_UNNECESSARY: Decline = Decline::NotItsInput {
 
 /// Refused by [`MatmulCandidate::admit`] when [`MatmulKey::to_problem`] answers none.
 pub const MATMUL_KEY_UNREAD: Decline = Decline::FormatUnserved {
-    why: "no problem reads the key on this device: the scheme or layout of a packed input, or the \
-          layout of a float input beside it, has no reading there",
+    why: "the device has no reading for this layout or scheme beside a packed input",
 };
 
 /// Non-generic candidate unifying float and packed matmul routines for autotuning.
@@ -506,6 +505,7 @@ mod tests {
     use cubek_microkernel::matmul::cube::{
         CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel,
     };
+    use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
     use cubek_std::devices::{self, DescribedCard};
     use cubek_std::layout::ColumnRoles;
     use cubek_std::matmul_dimensions::{K, N};
@@ -881,18 +881,29 @@ mod tests {
         }
     }
 
-    /// A cube shuffle asked for more rows than it holds beside a packed rhs names the packed rhs.
+    /// Past the rows its software planes hold, a cube shuffle names the packed lhs that keeps
+    /// the fragment planes out, and the packed rhs once the lhs is decoded.
     #[test]
-    fn a_cube_shuffle_names_the_packed_rhs_that_bounds_its_rows() {
-        let candidates = MatmulCandidate::list(&DescribedCard::RtxPro6000.to_hardware());
-        let refusals: Vec<_> = candidates
-            .iter()
+    fn a_cube_shuffle_names_what_blocks_its_packed_rows() {
+        let shuffles: Vec<_> = MatmulCandidate::list(&DescribedCard::RtxPro6000.to_hardware())
+            .into_iter()
             .filter(|candidate| {
                 matches!(candidate.settings(), MatmulRoutineSettings::CubeShuffle(_))
             })
-            .filter_map(|candidate| candidate.admit(&nvfp4_key(16)).err())
+            .collect();
+        let key = nvfp4_key(16);
+
+        let as_stored: Vec<_> = shuffles
+            .iter()
+            .filter_map(|candidate| candidate.admit(&key).err())
+            .collect();
+        let decoded: Vec<_> = shuffles
+            .iter()
+            .filter_map(|candidate| candidate.admit_activation_decoded(&key).err())
             .collect();
 
-        assert!(refusals.contains(&CubeShuffleMatmulMicrokernel::PACKED_ROWS_OUT_OF_RANGE));
+        assert!(!as_stored.is_empty());
+        assert!(!as_stored.contains(&PlaneShuffleMatmulMicrokernel::ROWS_OUT_OF_RANGE));
+        assert!(decoded.contains(&CubeShuffleMatmulMicrokernel::PACKED_ROWS_OUT_OF_RANGE));
     }
 }

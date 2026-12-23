@@ -515,13 +515,13 @@ impl From<CubeStagedTmaDecline> for Decline {
             }
             CubeStagedTmaDecline::TileRowsUnderSwizzle(operand) => match operand {
                 MatmulOperand::Lhs => {
-                    "a stage is deeper than one of the lhs's tiles whose rows are shorter than the stage's swizzle, which the engine pads"
+                    "a stage is deeper than an lhs tile with rows shorter than its swizzle"
                 }
                 MatmulOperand::Rhs => {
-                    "a stage is deeper than one of the rhs's tiles whose rows are shorter than the stage's swizzle, which the engine pads"
+                    "a stage is deeper than an rhs tile with rows shorter than its swizzle"
                 }
                 MatmulOperand::Out => {
-                    "a stage is deeper than one of the output's tiles whose rows are shorter than the stage's swizzle, which the engine pads"
+                    "a stage is deeper than an output tile with rows shorter than its swizzle"
                 }
             },
             CubeStagedTmaDecline::ScalesReadAlone(operand) => match operand {
@@ -537,17 +537,17 @@ impl From<CubeStagedTmaDecline> for Decline {
             },
             CubeStagedTmaDecline::ScalesDeeperThanATile(operand) => match operand {
                 MatmulOperand::Lhs => {
-                    "a stage is deeper than one of the lhs's tiles, and its block scales lie in tiles a box lands one tile deep"
+                    "a stage is deeper than an lhs tile, whose block scales lie one tile deep"
                 }
                 MatmulOperand::Rhs => {
-                    "a stage is deeper than one of the rhs's tiles, and its block scales lie in tiles a box lands one tile deep"
+                    "a stage is deeper than an rhs tile, whose block scales lie one tile deep"
                 }
                 MatmulOperand::Out => {
-                    "a stage is deeper than one of the output's tiles, and its block scales lie in tiles a box lands one tile deep"
+                    "a stage is deeper than an output tile, whose block scales lie one tile deep"
                 }
             },
             CubeStagedTmaDecline::RolesApart => {
-                "a stage reads the weight's roles apart from how they are laid: every role but not whole strips of its tile, or one role's columns straddling two"
+                "a stage reads the weight's roles apart from how they are laid"
             }
         };
         Decline::Unserved { why }

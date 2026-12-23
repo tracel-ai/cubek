@@ -25,8 +25,7 @@ use admitter::AttentionAdmitter;
 /// What a launch declines before preparing anything: an element the routines do not take, or
 /// operands of two elements other than an FP8 score's.
 pub const ATTENTION_ELEMENT_UNVERIFIED: Decline = Decline::FormatUnserved {
-    why: "the microkernel attention takes an f32, f16 or bf16 query, and keys and values each in \
-          one of those or in e4m3",
+    why: "attention takes f32, f16 or bf16 queries, and those or e4m3 keys and values",
 };
 
 /// What a packed launch declines before preparing anything: an operand packed at a width the
@@ -45,8 +44,7 @@ pub const ATTENTION_GROUP_UNEVEN: Decline = Decline::ShapeUnserved {
 /// end to end, no `[Σ q_b, h, d]` under `u32` ends `[b]`, or whose `d` is not what the cache's keys
 /// are scored over.
 pub const ATTENTION_QUERIES_UNREAD: Decline = Decline::ShapeUnserved {
-    why: "queries are [b, h, q, d], or [Σ q_b, h, d] under u32 ends [b], d the keys' head dim, \
-          twice it under a QJL fix-up",
+    why: "the queries' shape is not one attention reads",
 };
 
 /// What a launch declines before preparing anything: more query elements than a `u32` counts.
@@ -87,8 +85,7 @@ pub const ATTENTION_MASK_UNREAD: Decline = Decline::ShapeUnserved {
 /// `[Σ q_b, h, extent]` for queries that lie end to end, of an element the routines do not read, or
 /// of no distance.
 pub const ATTENTION_DISTANCE_BIAS_UNREAD: Decline = Decline::ShapeUnserved {
-    why: "a distance bias is [b, h, q, extent], or [Σ q_b, h, extent] for queries end to end, of \
-          f32, f16 or bf16, its extent at least one",
+    why: "the distance bias's shape or element is not one attention reads",
 };
 
 /// What an attention declines of a distance bias over keys read through an index list: a listed
@@ -100,15 +97,13 @@ pub const ATTENTION_DISTANCE_BIAS_OVER_LISTED_KEYS: Decline = Decline::Unserved 
 /// What an attention declines of a distance bias over several query positions, or over queries
 /// lying end to end however few, that no causal visibility places among the keys.
 pub const ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED: Decline = Decline::Unserved {
-    why: "a distance bias over several query positions, or queries end to end, needs a causal \
-          visibility to place them",
+    why: "a distance bias over these queries needs a causal visibility",
 };
 
 /// What an attention declines of a logsumexp: one over a packed cache, or another than `[b, h, q]`
 /// (`[Σ q_b, h]` for queries end to end) in the sum's element.
 pub const ATTENTION_LOGSUMEXP_UNWRITTEN: Decline = Decline::FormatUnserved {
-    why: "an attention writes its logsumexp [b, h, q], or [Σ q_b, h] for queries end to end, in \
-          f32 over a float cache",
+    why: "the logsumexp is not f32 [b, h, q] over a float cache",
 };
 
 /// What a launch declines before preparing anything: an output of another shape or element than

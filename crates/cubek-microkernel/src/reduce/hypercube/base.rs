@@ -157,8 +157,8 @@ impl Microkernel for HypercubeLastArrivalReduceMicrokernel {
     type Operand = ReduceOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = "the last-arrival hypercube needs one cube's stores reaching \
-        another within a launch (`device_memory_scope`)";
+    const DECLINE: &'static str =
+        "the device's cubes do not see each other's stores within a launch";
 
     /// The cube microkernel's.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {

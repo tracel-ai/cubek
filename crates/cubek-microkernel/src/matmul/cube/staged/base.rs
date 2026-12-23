@@ -139,15 +139,12 @@ impl CubeStagedMatmulMicrokernel {
 
     /// What a setting leaving an input unstaged that no plane reads in place is declined with.
     pub const UNSTAGED_UNREAD: Decline = Decline::FormatUnserved {
-        why: "these settings leave an input unstaged, which a plane reads where it lies only \
-              through a manual mma, undecoded, and in fragments a stage deep only at a 16-bit \
-              element",
+        why: "a plane cannot read the unstaged input where it lies",
     };
 
     /// What two packed inputs no instruction multiplies as stored are declined with.
     pub const NO_BLOCK_SCALED_INSTRUCTION: Decline = Decline::CardLacks {
-        why: "two packed inputs are read as stored, and the device offers no block-scaled matrix \
-              instruction for their formats at these settings",
+        why: "no block-scaled matrix instruction takes the two packed inputs' formats",
     };
 
     /// What two packed inputs are declined with at settings staging more than one step.
@@ -158,14 +155,12 @@ impl CubeStagedMatmulMicrokernel {
 
     /// What a packed input no matrix instruction takes once decoded is declined with.
     pub const NO_DECODED_INSTRUCTION: Decline = Decline::CardLacks {
-        why: "the device offers no matrix instruction for the float input's element whose step of \
-              K divides the packed input's scale block",
+        why: "no matrix instruction for the float input has a step of K that divides the scale block",
     };
 
     /// What a step of K that is not whole scale blocks is declined with.
     pub const DECODED_STEP_UNWHOLE: Decline = Decline::ShapeUnserved {
-        why: "against a packed input a step of K is whole scale blocks, each a whole number of the \
-              instruction's steps in the loads the units read, and these settings' step is not",
+        why: "these settings' step of K is not whole scale blocks",
     };
 
     /// What candidates a routine's copy engine takes none of are declined with.
@@ -735,7 +730,7 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
     type Operand = MatmulOperand;
     type CubeSpace = MatmulCubeSpace;
 
-    const DECLINE: &'static str = "this device runs no plane of these settings: against a packed input a plane runs a matrix instruction the device offers for the float input's element, at a plane width it commits to, whose step of K is whole scale blocks, each a whole number of the instruction's steps";
+    const DECLINE: &'static str = "this device runs no plane of these settings";
 
     /// A star around the default, one dimension a setting names at a time: the fragment grid, the
     /// plane layout. Then the named boxes a star moving one dimension never reaches: the deep
@@ -1843,8 +1838,7 @@ impl From<CubeStagedWgmmaDecline> for Decline {
                 "a plane group MMA reads its stages as the TMA engine lands them"
             }
             CubeStagedWgmmaDecline::NoFillingPlanes => {
-                "a plane group MMA releases its stages once its MMAs are done, which needs planes \
-                 of their own to fill them"
+                "a plane group MMA needs planes of their own to fill its stages"
             }
             CubeStagedWgmmaDecline::Merged => {
                 "a plane group MMA's sum drains straight into its output, which no merge of the planes' sums reaches"

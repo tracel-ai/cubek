@@ -258,14 +258,12 @@ impl core::fmt::Display for HypercubeStagedMatmulMicrokernelSettings {
 impl HypercubeStagedMatmulMicrokernel {
     /// What a device where one cube's stores do not reach another is declined with.
     pub const CUBES_UNMET: Decline = Decline::CardLacks {
-        why: "the hypercube's cubes meet at their box, which needs a device where one cube's \
-              stores reach another within a launch",
+        why: "the device's cubes do not see each other's stores within a launch",
     };
 
     /// What a cube whose planes do not each drain their own tile is declined with.
     pub const PLANES_MERGE: Decline = Decline::Unserved {
-        why: "the hypercube's planes each drain their own tile with none set aside to fill, and \
-              these settings' cube drains otherwise",
+        why: "these settings merge planes, and a hypercube's planes each drain their own tile",
     };
 }
 
@@ -275,9 +273,8 @@ impl Microkernel for HypercubeStagedMatmulMicrokernel {
     type Operand = MatmulOperand;
     type CubeSpace = MatmulCubeSpace;
 
-    const DECLINE: &'static str = "the hypercube's cubes meet at their box, which needs a device where one cube's \
-         stores reach another within a launch, and planes that each drain their own tile with \
-         none set aside to fill";
+    const DECLINE: &'static str =
+        "the hypercube needs cubes that meet and planes that each drain their own tile";
 
     /// The boxes worth sharing between cubes: the default, the staged cube's box, the default's
     /// box with its whole partition resident in the scratch, a second stage in flight; the square and deep boxes of four planes; the default's grid

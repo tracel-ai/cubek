@@ -13,9 +13,7 @@ use cubek_std::{Hardware, Instructions, block_scaled_mma};
 /// straddles two scale tiles, or an `n` or a `k` that the [vector
 /// region](cubecl::tile::VectorRegion) does not divide.
 pub const MATMUL_READS_UNCLOSED: Decline = Decline::ShapeUnserved {
-    why: "the packed routines read packed inputs whose reads sit inside one scale tile, and whose \
-          n and k are whole reads: the least box every load of the inputs' values and of their \
-          scales fills whole",
+    why: "the packed inputs' n, k and scale tiles do not hold whole reads",
 };
 
 /// What a product of two packed inputs declines where a read of one along `K` splits a word of

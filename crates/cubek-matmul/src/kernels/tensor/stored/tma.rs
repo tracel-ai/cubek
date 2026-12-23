@@ -27,8 +27,7 @@ const TMA_LANDS_THE_ROLES_LAID: &str =
     "a box lands a weight's columns in the roles they are laid in, every role of its rows together";
 
 /// What should hold of a stage the TMA engine fills from words in tiles.
-const TMA_STAGE_OF_WHOLE_TILES: &str = "a stage the TMA engine fills from words in tiles is whole \
-     tiles along its rows, and whole tiles or a part dividing one along k";
+const TMA_STAGE_OF_WHOLE_TILES: &str = "the TMA stage is not whole tiles of the stored words";
 
 /// What should hold of a stage the TMA engine fills from scales in tiles.
 const TMA_STAGE_OF_WHOLE_STRIPS: &str =

@@ -36,8 +36,7 @@ const TILED_INPUT_UNDECODED: Decline = Decline::CardLacks {
 /// Declined when [`MatmulKernel::BlockScaledTensorCores`] is requested for inputs or hardware that
 /// do not support a block-scaled tensor-core instruction.
 pub const BLOCK_SCALED_TENSOR_CORES_UNSERVED: Decline = Decline::CardLacks {
-    why: "BlockScaledTensorCores multiplies two packed inputs, their words along k, on a GPU with a \
-          block-scaled tensor-core instruction of their format",
+    why: "no block-scaled tensor-core instruction takes these two packed inputs",
 };
 
 /// Default crate-private [`TensorDequantizer`] that declines every framework dequantization

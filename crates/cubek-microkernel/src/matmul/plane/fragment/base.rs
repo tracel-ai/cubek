@@ -207,9 +207,7 @@ impl PlaneFragmentMatmulMicrokernel {
     /// What a packed item holding none or more than
     /// [`MAX_PACKED_ROW_COUNT`](Self::MAX_PACKED_ROW_COUNT) rows whole is declined with.
     pub const ROWS_OUT_OF_RANGE: Decline = Decline::ShapeUnserved {
-        why: "the plane fragment holds from one to \
-              `PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT` rows whole against a packed \
-              rhs across its fragments along m, or rows a stage tiles",
+        why: "against a packed rhs the plane fragment holds from 1 to 32 rows whole, or tiled rows",
     };
 
     /// How `hw`'s planes decode a packed rhs for any lhs, one of the 16-bit floats summed in
@@ -535,9 +533,7 @@ impl PlaneFragmentMatmulMicrokernel {
     /// one level of `ue4m3` or `ue8m0` scale blocks a multiple of sixteen along `K`, read along
     /// `K` alone, is declined with.
     const OPERANDS_UNSERVED: Decline = Decline::FormatUnserved {
-        why: "the plane fragment contracts a packed rhs of e2m1 codes under one level of ue4m3 or \
-              ue8m0 scale blocks against a 16-bit lhs, the rhs read along K alone, in blocks of \
-              sixteen",
+        why: "the plane fragment takes e2m1 codes in blocks of sixteen along K against a 16-bit lhs",
     };
 
     /// The instruction whose fragments decode a packed rhs as they load on `hw`, over an lhs of
@@ -1575,12 +1571,8 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
     type Operand = MatmulOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = concat!(
-        "the plane microkernel needs a matrix instruction the device offers for the product's ",
-        "elements at a plane width it commits to, one the tile picks for the grid's fragments, ",
-        "and against a packed rhs a grid a stage deep whose windows of K are whole scale blocks ",
-        "and reads and close K",
-    );
+    const DECLINE: &'static str =
+        "the device offers no matrix instruction the plane takes for these elements and extents";
 
     /// [`DECLINE`](Self::DECLINE), and for a grid dealt to plane groups what the plane group MMA
     /// runs under.

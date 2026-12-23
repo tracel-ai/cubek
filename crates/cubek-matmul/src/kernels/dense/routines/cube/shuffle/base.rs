@@ -125,8 +125,7 @@ impl CubeShuffleMatmulRoutine {
 
     /// What a device that does not report compute units declines a capped launch with.
     pub const PERSISTENT_UNSIZED: Decline = Decline::CardLacks {
-        why: "a cube shuffle's launch is capped at cubes a compute unit, and the device does \
-              not say how many compute units it has",
+        why: "the device does not report its compute units, which a capped launch counts",
     };
 }
 
@@ -899,7 +898,7 @@ mod tests {
                     &projection(m, 2048, MatmulLayout::Col),
                     &settings
                 ),
-                Err(error) if error == CubeShuffleMatmulMicrokernel::PACKED_ROWS_OUT_OF_RANGE
+                Err(error) if error == PlaneShuffleMatmulMicrokernel::ROWS_OUT_OF_RANGE
             ));
         }
     }

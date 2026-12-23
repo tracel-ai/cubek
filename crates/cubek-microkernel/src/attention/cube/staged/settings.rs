@@ -87,9 +87,8 @@ impl CubeStagedAttentionMicrokernelSettings {
 
     /// Why a cube declines planes that split the keys beside more than one plane along a head's
     /// queries: the softmax state they merge lies in slots indexed by their place along the keys.
-    pub(crate) const ROW_GROUPS_SHARE_SLOTS: &str = "planes that split the keys merge their \
-         softmax state in slots indexed by their place along the keys alone, so they hold one \
-         head and one plane along its queries";
+    pub(crate) const ROW_GROUPS_SHARE_SLOTS: &str =
+        "planes that split the keys hold one head and one plane along its queries";
 
     /// Why a cube may decline planes that split the keys of several heads: the item's group
     /// bounds its heads, which the settings alone do not tell.

@@ -100,7 +100,7 @@ impl HypercubeShuffleLastArrivalMatmulRoutine {
 
     /// Declined on a device that does not report how many hardware workers it has.
     pub const UNSIZED: Decline = Decline::CardLacks {
-        why: "the hypercube shuffle last-arrival routine sizes its grid by the device's workers, which this device does not report",
+        why: "the device does not report its workers, which size the grid",
     };
 
     /// Whether cross-cube last-arrival synchronization is supported on `hw`: device-scope memory

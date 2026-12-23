@@ -29,8 +29,8 @@ const SCALE_WORDS_PITCH_ALIGNED: &str =
     "block scales bound as u32 words must have a 4-byte-aligned row pitch";
 
 /// What should hold when a paired packed matrix is bound with a role axis (`S`) in `launcher`.
-const PAIRED_ROLES_REQUIRES_TILED_SCALES: &str = "a paired packed tensor bound by role stores \
-    block scales in tiles as fields and has no per-column outer scales";
+const PAIRED_ROLES_REQUIRES_TILED_SCALES: &str =
+    "a paired packed tensor keeps its block scales in tiles";
 
 /// The extents of one scale, and the strides of a column of them.
 const ONE_SCALE: [usize; 2] = [1, 1];

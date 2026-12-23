@@ -189,10 +189,10 @@ impl From<CubeStagedBoxDecline> for Decline {
                 "the planes split K and merge in shared memory, which the cube copies out itself"
             }
             CubeStagedBoxDecline::BlockSplit => {
-                "the packed inputs' scales cut the output's rows or columns into blocks, and a box is laid over its rows and columns"
+                "the packed inputs' scales cut the output's box into blocks"
             }
             CubeStagedBoxDecline::RolesInOnePlane => {
-                "the planes along the columns are not a whole number of the weight's roles, so a plane would hold two roles"
+                "the planes along the columns are not a whole number of the weight's roles"
             }
         };
         Decline::Unserved { why }

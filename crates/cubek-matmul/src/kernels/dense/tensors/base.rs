@@ -29,7 +29,7 @@ use std::borrow::Cow;
 /// product's, of an element the routines do not write, stored in tiles, overlapping, or, read for
 /// every row whole, whose leading dims do not merge into rows.
 pub const MATMUL_OUTPUT_UNREAD: Decline = Decline::FormatUnserved {
-    why: "the output handed in is not the product's shape, in an element the routines write, laid in non-overlapping rows",
+    why: "the output's shape, element or layout is not one the routines write",
 };
 
 /// What a launch beside a packed input declines before preparing anything: a float operand of an
@@ -79,13 +79,12 @@ pub const MATMUL_TABLE_NOT_U32: Decline = Decline::FormatUnserved {
 
 /// A stack a table does not fit.
 pub const MATMUL_STACK_NOT_THE_TABLES: Decline = Decline::ShapeUnserved {
-    why: "a product reading a table reads the stack its index names: the table's slabs, their dim \
-          stored as one dim of its buffer, or one matrix it reads runs of",
+    why: "the stack is not the one the table's index names",
 };
 
 /// Row group ends that are not one untiled `u32` end per row group.
 pub const MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP: Decline = Decline::ShapeUnserved {
-    why: "grouped rows read one `u32` end per row group, in a table shaped as the entries",
+    why: "the group ends are not one u32 per row group",
 };
 
 /// Inputs of a product that are no two matrices sharing their contraction.
@@ -100,8 +99,7 @@ pub const MATMUL_BATCHES_DO_NOT_BROADCAST: Decline = Decline::ShapeUnserved {
 
 /// An operand stored in tiles that each step down a column first.
 pub const MATMUL_COLUMN_FIRST_TILES: Decline = Decline::FormatUnserved {
-    why: "the matmul kernels read storage tiles stored a row at a time; this operand's are \
-              stored a column at a time",
+    why: "the matmul kernels read no storage tiles stored a column at a time",
 };
 
 /// What a launch tiling the rows declines before preparing anything: operands of two ranks.
@@ -112,7 +110,7 @@ pub const MATMUL_TILED_ROWS_RANKS_DIFFER: Decline = Decline::ShapeUnserved {
 /// What a launch holding every row whole declines before preparing anything: an rhs contiguous
 /// along neither of its dimensions, or one stored in tiles.
 pub const MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED: Decline = Decline::FormatUnserved {
-    why: "a matmul holding every row whole reads one rhs matrix contiguous along `k` or `n`",
+    why: "the rhs of a matmul holding every row whole is not contiguous along k or n",
 };
 
 /// What a launch handing whole Regions to a destination declines of a weight its tile order does
@@ -125,7 +123,7 @@ pub const MATMUL_REGION_ROLES_UNLAID: Decline = Decline::FormatUnserved {
 /// than the product's rows by one role's columns, untiled, nonoverlapping and in a verified
 /// element.
 pub const MATMUL_REGION_OUTPUT_MISSHAPEN: Decline = Decline::ShapeUnserved {
-    why: "a region output is the product's rows by one role's columns, untiled, nonoverlapping, in a verified element",
+    why: "the region output is not the product's rows by one role's columns",
 };
 
 /// The gated product's name for [`MATMUL_REGION_OUTPUT_MISSHAPEN`]: the half it writes is the

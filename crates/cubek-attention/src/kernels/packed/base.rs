@@ -14,8 +14,7 @@ use cubek_std::tensor::PlainTensor;
 /// What a packed launch declines before preparing anything: a packed cache whose buffers are not as
 /// [`PackedAttentionCache`] says.
 pub const PACKED_CACHE_UNREAD: Decline = Decline::FormatUnserved {
-    why: "a packed cache is u32 words whose fields of a row are adjacent, f32 norms of the same \
-          rows, and f32 codebooks with an entry for every index",
+    why: "the packed cache's words, norms or codebooks are not laid as the kernels read them",
 };
 
 /// The element of a packed operand's words.
@@ -310,4 +309,4 @@ fn paged(operand: TileTensorLaunch, source: &KvSource) -> Result<TileTensorLaunc
 /// What every packed binding rests on, checked by
 /// [`AttentionTensors::attention`](crate::kernels::AttentionTensors::attention).
 const CHECKED_BY_ATTENTION: &str =
-    "a packed cache and its table are as AttentionTensors::attention checks them";
+    "the packed cache and its table are not as the tensors were checked";

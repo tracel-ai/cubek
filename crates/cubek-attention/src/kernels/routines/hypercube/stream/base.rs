@@ -90,8 +90,7 @@ impl HypercubeStreamFragmentAttentionRoutine {
     /// worker does not finish its launch, while the same box over one cube a worker, the cube
     /// routine and the second-launch routine match the reference with it.
     pub const SCORE_RUNS: Decline = Decline::Unserved {
-        why: "the stream routine keeps a plane's score in fragments only where the value \
-              contracts a stage's keys in one call",
+        why: "the value does not contract a stage's keys in one call",
     };
 }
 

@@ -678,8 +678,7 @@ impl Operand {
         };
         if !valid_spread {
             return Err(Decline::ShapeUnserved {
-                why: "the units do not distribute the scales' words: a turn is a word of scales a \
-                      unit, and the blocks do not hold whole words for every unit",
+                why: "the units do not hold whole words of block scales each",
             });
         }
         Ok(Spread {

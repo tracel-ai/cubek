@@ -13,8 +13,7 @@ use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 /// lhs (`[M, K]`) holding the producer's rows, packed in blocks along each row or as 8-bit floats
 /// under one scale a row.
 pub const ENCODED_ROWS_UNSERVED: Decline = Decline::FormatUnserved {
-    why: "an encoded output is a product's [M, K] lhs, the producer's rows by their width, packed \
-          in blocks along each row or 8-bit floats under one scale a row",
+    why: "the output's shape or scheme is not one an encoded output takes",
 };
 
 /// A `[rows, width]` matrix a producer encodes its rows into, as the lhs of a product reads it:

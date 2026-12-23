@@ -121,16 +121,14 @@ impl PlaneShuffleMatmulRoutine {
     /// a stored word holds values: the plane sums the decoded words in place, which nothing
     /// narrows before the write.
     pub const PACKED_ROWS_WIDER_THAN_OUTPUT: Decline = Decline::CardLacks {
-        why: "the plane shuffle writes the values one word of a rhs packed along `N` holds in one \
-              vector, wider than the device or the output's buffer takes",
+        why: "a word of the packed rhs holds more values than one vector takes",
     };
 
     /// What a device that does not say how many compute units it has declines a capped launch
     /// with: uncapped, it would be [`PACKED`](PlaneShuffleMatmulRoutineSettings::PACKED) again,
     /// raced twice under two names.
     pub const PERSISTENT_UNSIZED: Decline = Decline::CardLacks {
-        why: "a plane shuffle's launch is capped at planes a compute unit, and the device does \
-              not say how many compute units it has",
+        why: "the device does not report its compute units, which a capped launch counts",
     };
 
     /// The settings worth racing against a packed rhs: on wide-plane devices, the lead

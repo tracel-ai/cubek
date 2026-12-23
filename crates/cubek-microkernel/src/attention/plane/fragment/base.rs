@@ -199,12 +199,8 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     type Operand = AttentionOperand;
     type CubeSpace = Space;
 
-    const DECLINE: &'static str = "the plane microkernel runs on a cmma instruction, or a 16-bit or \
-         e4m3 manual mma whose accumulator the device lays out as its A operand, beside one a whole \
-         number of its fragments deep that the plane's keys divide into, of the operands' element \
-         summing in f32, \
-         whose k divides the head dim and whose n divides the value dim and the stage's keys, on a \
-         device that commits to one plane width";
+    const DECLINE: &'static str =
+        "the device offers no matrix instruction the plane attention runs at these extents";
 
     /// A star off the default: each other tile shape, the whole grid bounced at once, the score
     /// read through the windows, and the query held in registers.
@@ -427,9 +423,8 @@ impl PlaneFragmentAttentionMicrokernel {
     }
 
     /// Why planes whose rows merge with another holder's decline a score kept in fragments.
-    pub(crate) const MERGED_ROWS_UNSERVED: &'static str = "planes whose rows merge with another \
-         holder's read the score through their windows: a score kept in fragments leaves each unit \
-         its own rows' state";
+    pub(crate) const MERGED_ROWS_UNSERVED: &'static str =
+        "a score kept in fragments does not let rows merge across holders";
 
     /// How much of its output's fragments a correction bounces through at once.
     pub(crate) fn scratch(&self) -> Scratch {
