@@ -464,4 +464,64 @@ mod tests {
             Some((8 * 256 * F16.size()) as u64)
         );
     }
+
+    /// `CubeShuffleGatedProductRoutine::prepare` declines `fragments_through_stage` settings when
+    /// the packed weight's block scales are not `ue4m3` or `ue8m0` (such as `ScaleDtype::F16`) or
+    /// when a fragment depth splits a scale block, while cleanly preparing paired NVFP4 shapes on
+    /// RTX PRO 6000.
+    #[test]
+    fn paired_nvfp4_and_invalid_scale_shuffle_gated_settings_prepare_or_decline_cleanly() {
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+        use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernelSettings;
+        use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
+
+        let hw = devices::rtx_pro_6000();
+        let valid = paired_nvfp4_problem(&hw, 8, 32768, 5120, false);
+        let mut prepared = 0usize;
+        for setting in CubeShuffleGatedProductRoutine::settings(&hw) {
+            match CubeShuffleGatedProductRoutine::prepare(&hw, &valid, &setting) {
+                Ok(_) => prepared += 1,
+                Err(decline) => assert!(!decline.is_broken(), "{setting}: {decline:?}"),
+            }
+        }
+        assert!(prepared > 0);
+
+        let f16_scheme = QuantScheme::default()
+            .with_value(QuantValue::E2M1)
+            .with_levels([BlockScale::per_block([16, 1], ScaleDtype::F16)])
+            .with_store(QuantStore::PackedU32(1));
+        let f16_packing = Packing {
+            operand: Operand::of_scheme(&f16_scheme, K, [K, N]).expect("E2M1 F16 blocks K"),
+            scheme: f16_scheme,
+        };
+        let invalid = GatedProductProblem {
+            product: MatmulRoutineProblem::packed(
+                8,
+                2 * 32768,
+                5120,
+                F16,
+                MatmulOperands {
+                    rhs: Some(f16_packing),
+                    ..MatmulOperands::all(None)
+                },
+            )
+            .in_roles(ColumnRoles::Pairs),
+            epilogue: valid.epilogue.clone(),
+        };
+        for rows_along in [PlaneFragmentRowsAlong::M, PlaneFragmentRowsAlong::N] {
+            let setting = CubeShuffleGatedProductRoutineSettings {
+                product: CubeShuffleRegionMatmulRoutineSettings {
+                    microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(2, 8, rows_along),
+                    cubes_per_worker: None,
+                },
+            };
+            assert!(
+                matches!(
+                    CubeShuffleGatedProductRoutine::prepare(&hw, &invalid, &setting),
+                    Err(Decline::Unserved { .. })
+                ),
+                "{setting} must decline E2M1 with F16 block scales"
+            );
+        }
+    }
 }
