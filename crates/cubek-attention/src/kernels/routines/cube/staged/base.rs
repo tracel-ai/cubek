@@ -797,13 +797,6 @@ mod tests {
     #[test]
     fn a_packed_cache_keeps_its_score_in_fragments() {
         use crate::kernels::{AttentionCacheLayout, KeyFixup, KvBitWidths, PackedLayout};
-        let hw = offering_manual_mma(offering(devices::h100(), 16));
-        let holder = |problem: &AttentionRoutineProblem| {
-            let (blueprint, _) =
-                CubeStagedAttentionRoutine::prepare(&hw, problem, &Settings::DEFAULT)
-                    .expect("the lead prepares where both cmma and the manual mma are offered");
-            blueprint.microkernel.plane().score_holder()
-        };
         let [_, _, float, _] = problems();
         let packed = AttentionRoutineProblem {
             cache: AttentionCacheLayout::Packed(PackedLayout {
@@ -815,8 +808,29 @@ mod tests {
             }),
             ..float.clone()
         };
-        assert_eq!(holder(&float), ScoreHolder::Fragments);
-        assert_eq!(holder(&packed), ScoreHolder::Fragments);
+        assert_eq!(lead_over(&float).1, ScoreHolder::Fragments);
+        assert_eq!(lead_over(&packed).1, ScoreHolder::Fragments);
+    }
+
+    /// `e4m3` keys and values read at `f16`, as where no instruction multiplies `e4m3`, are
+    /// decoded by their stages as a packed cache is.
+    #[test]
+    fn a_widened_fp8_cache_keeps_its_score_in_fragments() {
+        let [_, _, mut fp8, _] = problems();
+        fp8.elements.key = E4M3;
+        fp8.elements.value = E4M3;
+        let widened = AttentionRead::all(F16);
+        assert_eq!(lead_over(&fp8), (widened, ScoreHolder::Fragments));
+    }
+
+    /// The elements the lead reads `problem`'s cache in and where it holds its score, on a device
+    /// storing `e4m3` and multiplying `f16` alone.
+    fn lead_over(problem: &AttentionRoutineProblem) -> (AttentionRead, ScoreHolder) {
+        let hw = storing_fp8(offering_manual_mma(offering(devices::h100(), 16)));
+        let (blueprint, _) = CubeStagedAttentionRoutine::prepare(&hw, problem, &Settings::DEFAULT)
+            .expect("the lead prepares where both cmma and the manual mma are offered");
+        let plane = blueprint.microkernel.plane();
+        (plane.read(), plane.score_holder())
     }
 
     /// A score kept in fragments leaves each unit its own rows' state, which no other plane's
