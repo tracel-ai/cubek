@@ -28,9 +28,9 @@ use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::routine::Routine;
 use cubek_swiglu::kernels::{
     BoundElement, CubeShuffleGatedProductRoutine, CubeShuffleGatedProductRoutineSettings,
-    CubeStagedGatedProductRoutine, CubeSwigluRoutine, GateActivation, GatedEpilogue, GatedOutput,
-    GatedOutputFormat, GatedProductCall, GatedQuantizedLayout, GatedQuantizedOutput, GatedSink,
-    Nvfp4LayoutSpec, SwigluCall, SwigluRoutineCandidate,
+    CubeStagedGatedProductRoutine, GateActivation, GatedEpilogue, GatedOutput, GatedOutputFormat,
+    GatedProductCall, GatedQuantizedLayout, GatedQuantizedOutput, GatedSink, Nvfp4LayoutSpec,
+    SwigluCall, SwigluCandidate,
 };
 use cubek_test_utils::{HostData, HostDataType, InputDataType, TestInput};
 
@@ -552,10 +552,10 @@ fn product_then_swiglu(
 }
 
 fn run_swiglu(hw: &Hardware, client: &Client, both: TensorHandle) -> Result<TensorHandle, Decline> {
-    let swiglu = SwigluRoutineCandidate::list(CubeSwigluRoutine, hw)
+    let swiglu = SwigluCandidate::list(hw)
         .into_iter()
         .next()
-        .expect("the cube SwiGLU lists a setting");
+        .expect("SwiGLU lists a candidate");
     swiglu.launch(&SwigluCall {
         client: client.clone(),
         both: PlainTensor::from_handle(both),

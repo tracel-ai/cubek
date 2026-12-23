@@ -1,4 +1,4 @@
-//! The pool routine trait, the tensors a launch binds, and the launch of one routine.
+//! Operands ([`PoolTensors`], [`PoolBinding`]) and composable launch for 2-D max pooling.
 
 use crate::definition::{MaxPoolOptions, PoolWindow};
 use crate::kernels::PoolRoutineProblem;
@@ -6,64 +6,23 @@ use crate::kernels::space::{self, BATCH, CHANNEL, OUTPUT_H, OUTPUT_W, WindowDime
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
-use cubecl::tile::kind::Boundary;
-use cubecl::tile::launch::{Bound, BoundaryPolicy, Decline};
+use cubecl::tile::Launcher;
+use cubecl::tile::kind::{Boundary, Write};
+use cubecl::tile::launch::{Bound, BoundaryPolicy, Buffered, Decline};
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Launcher, Partitioning};
+use cubek_compose::settings::{CubeCompositionSettings, ScopeSettings};
+use cubek_compose::{KernelOperandsLaunch, LaunchOperands, PreparedLaunch};
 use cubek_std::Hardware;
-use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable, Grid, Routine};
+use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
-/// A routine of this kind: it prepares a launch of a max pooling and launches it on tensors.
-///
-/// # Assumptions
-///
-/// [`dispatch`](Self::dispatch) is handed the binding [`bind`](Self::bind) returned for the same
-/// tensors, blueprint and grid.
-///
-/// # Guarantees
-///
-/// [`dispatch`](Self::dispatch) launches whatever it is handed: every refusal of a launch is met
-/// while binding, before its kernel launches.
-pub trait PoolRoutine: Routine<Problem = PoolRoutineProblem> {
-    /// `tensors`' operands bound as `blueprint` states them, on `grid`.
-    ///
-    /// # Errors
-    ///
-    /// As [`PoolTensors::bind`].
-    fn bind(
-        &self,
-        tensors: &PoolTensors,
-        blueprint: &Self::Blueprint,
-        grid: &Grid,
-    ) -> Result<PoolBinding, Decline>;
-
-    /// Launch the kernel `blueprint` compiles on `grid` over `binding`, `tensors`' operands as
-    /// [`bind`](Self::bind) bound them.
-    fn dispatch(
-        &self,
-        tensors: &PoolTensors,
-        binding: PoolBinding,
-        blueprint: Self::Blueprint,
-        grid: Grid,
-    );
-}
-
-/// `tensors` pooled by `routine` at `settings` on `hw`.
-///
-/// # Errors
-///
-/// Why the routine cannot run the problem here.
-pub fn launch_pool_routine<R: PoolRoutine>(
-    routine: &R,
-    hw: &Hardware,
-    tensors: &PoolTensors,
-    settings: &R::Settings,
-) -> Result<(), Decline> {
-    let (blueprint, grid) = R::prepare(hw, tensors.problem(), settings)?;
-    let binding = routine.bind(tensors, &blueprint, &grid)?;
-    routine.dispatch(tensors, binding, blueprint, grid);
-    Ok(())
-}
+/// Default cube-scope settings for 2-D max pooling: four planes of two rows per cube, one column
+/// per unit.
+pub const DEFAULT_MAX_POOL2D_SETTINGS: CubeCompositionSettings = CubeCompositionSettings {
+    planes_per_cube_count: 4,
+    rows_per_plane_count: Some(2),
+    cols_per_unit_count: Some(1),
+    ..CubeCompositionSettings::DEFAULT
+};
 
 /// The NHWC input and output of one max pooling, and the problem they state.
 #[derive(Clone)]
@@ -92,6 +51,7 @@ impl PoolTensors {
             element,
             elem_alignments: [&input, &output]
                 .map(|binding| ElemAlignment::new(&binding.shape, &binding.strides)),
+            start_bytes: [&input, &output].map(|binding| binding.handle.offset_start.unwrap_or(0)),
         };
         Self {
             client: client.clone(),
@@ -109,27 +69,20 @@ impl PoolTensors {
         &self.client
     }
 
-    /// Both operands bound on `grid` at `width`, placed by `partitioning`: the input gathered over
-    /// every output position's window, its reads masked where `checked`, past which the reduce
-    /// reads the max's identity.
+    /// Both operands bound on `prepared`: the input gathered over every output position's window,
+    /// its reads masked when any tap reaches past the input edge, past which the reduce reads the
+    /// max's identity.
     ///
     /// # Errors
     ///
-    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
-    pub fn bind(
-        &self,
-        partitioning: &Partitioning,
-        width: usize,
-        checked: bool,
-        grid: &Grid,
-    ) -> Result<PoolBinding, Decline> {
-        let launcher = grid.launcher(&self.client, || {
-            (partitioning.clone(), partitioning.space().clone())
-        })?;
+    /// [`Decline::Broken`] where the tile engine refuses what preparation admitted.
+    pub fn bind(&self, prepared: &PreparedLaunch) -> Result<PoolBinding, Decline> {
+        let launcher = prepared.launcher(&self.client)?;
+        let width = prepared.width();
         let problem = &self.problem;
-        let boundary = match checked {
-            true => BoundaryPolicy::Every(Boundary::Zero),
-            false => BoundaryPolicy::Unchecked,
+        let boundary = match problem.taps_in_bounds() {
+            true => BoundaryPolicy::Unchecked,
+            false => BoundaryPolicy::Every(Boundary::Zero),
         };
         let [rows, cols] = problem.windows;
         let input = launcher
@@ -150,6 +103,35 @@ impl PoolTensors {
             input,
             output,
         })
+    }
+
+    /// Prepares, binds, and launches 2-D max pooling on this tensor bundle's client through
+    /// `cubek-compose`'s cube-scope routine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when the composition cannot prepare on the client's hardware or the
+    /// tile engine refuses the prepared operands.
+    pub fn launch_max_pool2d(self, settings: &CubeCompositionSettings) -> Result<(), Decline> {
+        let hw = Hardware::from_client(&self.client);
+        let prepared = PreparedLaunch::prepare_composable(
+            &hw,
+            self.problem(),
+            &ScopeSettings::Cube(*settings),
+        )?;
+        let binding = self.bind(&prepared)?;
+        let elem = self.problem().element;
+        prepared.execute::<Buffered>(
+            &self.client,
+            LaunchOperands {
+                operands: KernelOperandsLaunch::one_input(binding.input.arg()),
+                partitioning: binding.launcher.partitioning_arg(),
+                elements: [elem, elem, elem, elem],
+                output_width_count: prepared.width(),
+            },
+            (binding.output, Write::Replace),
+            None,
+        )
     }
 }
 

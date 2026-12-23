@@ -11,14 +11,10 @@ use cubek_std::{
     Hardware,
     layout::tile_order::nvfp4_row_scheme,
     matmul_dimensions::{K, M},
-    microkernel::Microkernel,
 };
 use cubek_test_utils::{Nvfp4Out, RunSamples, TestInput};
 
-use crate::kernels::{
-    CubeGroupsRmsNormRoutine, CubeRmsNormRoutine, PlaneRmsNormRoutine, RmsNormCall, RmsNormRoutine,
-    RmsNormRoutineCandidate,
-};
+use crate::kernels::{RmsNormCall, RmsNormCandidate};
 
 use super::{RmsNormOutput, RmsNormSpec, RmsNormStrategy};
 
@@ -74,44 +70,9 @@ struct RmsNormBench {
 }
 
 #[derive(Clone)]
-enum RmsNormCandidate {
-    CubeGroups(RmsNormRoutineCandidate<CubeGroupsRmsNormRoutine>),
-    Plane(RmsNormRoutineCandidate<PlaneRmsNormRoutine>),
-    Cube(RmsNormRoutineCandidate<CubeRmsNormRoutine>),
-}
-
-#[derive(Clone)]
 enum RmsNormOut {
     Plain(TensorHandle),
     Encoded(Box<StoredTensor>),
-}
-
-impl RmsNormCandidate {
-    fn launch(&self, call: &RmsNormCall, out: RmsNormOut) -> Result<(), String> {
-        match (self, out) {
-            (Self::CubeGroups(c), RmsNormOut::Plain(h)) => c
-                .launch_contiguous(call, h)
-                .map(|_| ())
-                .map_err(|e| format!("{e}")),
-            (Self::Plane(c), RmsNormOut::Plain(h)) => c
-                .launch_contiguous(call, h)
-                .map(|_| ())
-                .map_err(|e| format!("{e}")),
-            (Self::Cube(c), RmsNormOut::Plain(h)) => c
-                .launch_contiguous(call, h)
-                .map(|_| ())
-                .map_err(|e| format!("{e}")),
-            (Self::CubeGroups(c), RmsNormOut::Encoded(s)) => {
-                c.launch_encoded(call, *s).map_err(|e| format!("{e}"))
-            }
-            (Self::Plane(c), RmsNormOut::Encoded(s)) => {
-                c.launch_encoded(call, *s).map_err(|e| format!("{e}"))
-            }
-            (Self::Cube(c), RmsNormOut::Encoded(s)) => {
-                c.launch_encoded(call, *s).map_err(|e| format!("{e}"))
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -142,28 +103,15 @@ fn nvfp4_stored(client: &Client, rows: usize, dim: usize) -> StoredTensor {
     )
 }
 
-fn first_candidate<R: RmsNormRoutine<Mk> + Copy, Mk: Microkernel>(
-    routine: R,
-    hw: &Hardware,
-) -> Result<RmsNormRoutineCandidate<R>, String> {
-    RmsNormRoutineCandidate::list(routine, hw)
-        .into_iter()
-        .next()
-        .ok_or_else(|| "routine lists no candidate on this device".to_string())
-}
-
 fn select_candidate(strategy: RmsNormStrategy, hw: &Hardware) -> Result<RmsNormCandidate, String> {
-    match strategy {
-        RmsNormStrategy::CubeGroups => {
-            first_candidate(CubeGroupsRmsNormRoutine, hw).map(RmsNormCandidate::CubeGroups)
-        }
-        RmsNormStrategy::Plane => {
-            first_candidate(PlaneRmsNormRoutine, hw).map(RmsNormCandidate::Plane)
-        }
-        RmsNormStrategy::Cube => {
-            first_candidate(CubeRmsNormRoutine, hw).map(RmsNormCandidate::Cube)
-        }
-    }
+    let list = match strategy {
+        RmsNormStrategy::CubeGroups => RmsNormCandidate::list_cube_groups(hw),
+        RmsNormStrategy::Plane => RmsNormCandidate::list_plane(hw),
+        RmsNormStrategy::Cube => RmsNormCandidate::list_cube(hw),
+    };
+    list.into_iter()
+        .next()
+        .ok_or_else(|| "strategy lists no candidate on this device".to_string())
 }
 
 impl Benchmark for RmsNormBench {
@@ -203,7 +151,17 @@ impl Benchmark for RmsNormBench {
             weight: PlainTensor::from_handle(input.weight),
             epsilon: EPSILON,
         };
-        input.candidate.launch(&call, input.out)
+        match input.out {
+            RmsNormOut::Plain(handle) => input
+                .candidate
+                .launch_contiguous(&call, handle)
+                .map(|_| ())
+                .map_err(|e| format!("{e}")),
+            RmsNormOut::Encoded(stored) => input
+                .candidate
+                .launch_encoded(&call, *stored)
+                .map_err(|e| format!("{e}")),
+        }
     }
 
     fn num_samples(&self) -> usize {

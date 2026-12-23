@@ -1,14 +1,16 @@
 //! The scratch a reduction's caller gives it ([`ReduceWorkspace`]): cubek allocates none.
 
 use crate::kernels::{
-    HypercubeLastArrivalReduceRoutine, ReduceDomainValidator, ReduceElements, ReduceOutputMode,
-    ReduceRoutineProblem, ReduceWorkspaceCapacity,
+    ReduceCandidate, ReduceDomainValidator, ReduceElements, ReduceOutputMode, ReduceRoutineProblem,
+    ReduceWorkspaceCapacity,
 };
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::server::Handle;
 use cubek_microkernel::reduce::ReduceOperation;
+use cubek_microkernel::reduce::hypercube::HypercubeLastArrivalReduceMicrokernel;
 use cubek_std::Hardware;
+use cubek_std::microkernel::Microkernel;
 
 /// What should hold of a launch that finds its caller's workspace gone.
 pub const WORKSPACE_CHECKED_BY_PREPARE: &str =
@@ -85,19 +87,16 @@ impl ReduceWorkspace {
             contiguous: Some(axis),
             ..problem.clone()
         };
-        let mut capacity = HypercubeLastArrivalReduceRoutine::capacity_bound(&hw, &problem).max(
-            HypercubeLastArrivalReduceRoutine::capacity_bound(&hw, &along_reduced),
-        );
-        if let Some(other_axis) = (0..shape.len()).find(|&dim| dim != axis) {
-            let along_batch = ReduceRoutineProblem {
-                contiguous: Some(other_axis),
-                ..problem
-            };
-            capacity = capacity.max(HypercubeLastArrivalReduceRoutine::capacity_bound(
-                &hw,
-                &along_batch,
-            ));
-        }
+        let capacity = capacity_bound(&hw, &problem).max(capacity_bound(&hw, &along_reduced));
+        let capacity = (0..shape.len())
+            .find(|&dim| dim != axis)
+            .map_or(capacity, |other_axis| {
+                let along_batch = ReduceRoutineProblem {
+                    contiguous: Some(other_axis),
+                    ..problem
+                };
+                capacity.max(capacity_bound(&hw, &along_batch))
+            });
         ReduceWorkspaceBytes {
             partials_bytes: capacity.value_count as u64 * elements.accumulator.size() as u64,
             partial_indices_bytes: capacity.index_count as u64 * size_of::<u32>() as u64,
@@ -121,10 +120,72 @@ impl ReduceWorkspace {
     }
 }
 
+/// Largest scratch capacity any last-arrival hypercube setting writes for `problem` across every
+/// legal vector width on `hw`.
+fn capacity_bound(hw: &Hardware, problem: &ReduceRoutineProblem) -> ReduceWorkspaceCapacity {
+    let lane_counts = lane_counts_up_to_widest(hw.vector_ceiling(problem.elements.input));
+    let item = problem.work_item();
+    HypercubeLastArrivalReduceMicrokernel::settings(hw)
+        .into_iter()
+        .filter_map(|mk_settings| {
+            HypercubeLastArrivalReduceMicrokernel::best(hw, &item, &mk_settings)
+                .ok()
+                .map(|mk| mk.part().units())
+        })
+        .flat_map(|units| {
+            ReduceCandidate::HYPERCUBE_UNIT_LINE_COUNTS
+                .into_iter()
+                .map(move |unit_lines| (units, unit_lines))
+        })
+        .flat_map(|(units, unit_lines)| {
+            lane_counts.iter().map(move |&lane_count| {
+                let row_lanes = problem.row_value_count_at_lane_count(lane_count);
+                let part = units * unit_lines * row_lanes;
+                capacity_at(problem, part, lane_count)
+            })
+        })
+        .fold(
+            ReduceWorkspaceCapacity::default(),
+            ReduceWorkspaceCapacity::max,
+        )
+}
+
+fn lane_counts_up_to_widest(widest_count: usize) -> Vec<usize> {
+    core::iter::successors(Some(1usize), |lane_count| Some(lane_count * 2))
+        .take_while(|lane_count| *lane_count <= widest_count)
+        .collect()
+}
+
+fn capacity_at(
+    problem: &ReduceRoutineProblem,
+    part: usize,
+    lane_count: usize,
+) -> ReduceWorkspaceCapacity {
+    let cells = problem.reduced_extent().div_ceil(part) * problem.operation.written_per_row();
+    let partial_count = cells * problem.row_value_count_at_lane_count(lane_count);
+    let value_count: usize = problem
+        .shape_with_reduced_count(partial_count)
+        .iter()
+        .product();
+    ReduceWorkspaceCapacity {
+        value_count,
+        index_count: match problem.operation.carrier().carries_indices() {
+            true => value_count,
+            false => 0,
+        },
+        arrival_count: problem.row_box_count_at_lane_count(lane_count),
+        partials_start_bytes: 0,
+        partial_indices_start_bytes: 0,
+        arrivals_start_bytes: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::{ReduceCandidate, ReduceKernel};
     use cubecl::ir::FloatKind;
+    use cubek_std::devices;
 
     const SHAPE: [usize; 2] = [3, 70001];
     const AXIS: usize = 1;
@@ -142,9 +203,7 @@ mod tests {
             contiguous: Some(0),
             ..problem.clone()
         };
-        let capacity = HypercubeLastArrivalReduceRoutine::capacity_bound(&hw, &problem).max(
-            HypercubeLastArrivalReduceRoutine::capacity_bound(&hw, &along_batch),
-        );
+        let capacity = capacity_bound(&hw, &problem).max(capacity_bound(&hw, &along_batch));
         ReduceWorkspaceBytes {
             partials_bytes: 4 * capacity.value_count as u64,
             partial_indices_bytes: 4 * capacity.index_count as u64,
@@ -178,6 +237,35 @@ mod tests {
         assert_eq!(
             bytes,
             bound(ReduceOperation::ArgMax, ReduceOutputMode::WithIndices)
+        );
+    }
+
+    #[test]
+    fn the_bound_holds_the_shortest_parts_partials() {
+        let hw = devices::m2_pro();
+        let problem = ReduceRoutineProblem {
+            workspace_capacity: Some(ReduceWorkspaceCapacity::UNBOUNDED),
+            ..ReduceRoutineProblem::dense(&SHAPE, AXIS, ReduceOperation::ArgTopK { k: 3 })
+        };
+        let settings = *ReduceCandidate::settings_for(&hw, ReduceKernel::HypercubeLastArrival)
+            .last()
+            .expect("it lists settings");
+        let prepared = cubek_compose::PreparedLaunch::prepare_composable_with_workspace(
+            &hw,
+            &problem,
+            &settings,
+            problem.workspace_policy(),
+        )
+        .expect("an M2 Pro serves it");
+        let layout = prepared
+            .workspace_layout()
+            .expect("last arrival reports workspace layout");
+        let bound = capacity_bound(&hw, &problem);
+        assert!(
+            bound.value_count >= layout.value_count
+                && bound.index_count >= layout.index_count
+                && bound.arrival_count >= layout.arrival_count,
+            "{bound:?} against {layout:?}"
         );
     }
 
@@ -254,7 +342,7 @@ mod tests {
                 ReduceOutputMode::Single,
             )
         };
-        let needed = HypercubeLastArrivalReduceRoutine::capacity_bound(&hw, &transposed);
+        let needed = capacity_bound(&hw, &transposed);
         assert!(bytes.partials_bytes >= needed.value_count as u64 * 4);
         assert!(bytes.arrivals_bytes >= needed.arrival_count as u64 * 4);
     }

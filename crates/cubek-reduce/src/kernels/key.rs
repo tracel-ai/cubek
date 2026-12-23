@@ -1,8 +1,8 @@
 //! What tells one reduction from another for the autotune ([`ReduceKey`]).
 
 use crate::kernels::{
-    ReduceElements, ReduceIndices, ReduceOperandLayout, ReducePlanner, ReduceRoutineProblem,
-    ReduceTensors, ReduceWorkspaceCapacity,
+    ReduceElements, ReduceIndices, ReduceOperandLayout, ReduceRoutineProblem, ReduceTensors,
+    ReduceWorkspaceCapacity,
 };
 use cubecl::AutotuneKey;
 use cubecl::ir::ElemType;
@@ -78,7 +78,7 @@ fn keyed_row_value_count(
 ) -> usize {
     let raw = problem.reduced_extent();
     let bucket = bucket_of_row_value_count(raw);
-    let Some(limit) = ReducePlanner::max_admitted_row_value_count(problem) else {
+    let Some(limit) = problem.max_admitted_row_value_count() else {
         return bucket;
     };
     if raw > limit {
@@ -394,6 +394,7 @@ mod tests {
 
     #[test]
     fn keying_a_narrow_i8_argmax_preserves_admission_and_idempotence() {
+        use crate::kernels::ReduceCandidate;
         use cubecl::ir::IntKind;
         use cubek_std::devices;
         let hw = devices::m2_pro();
@@ -401,17 +402,19 @@ mod tests {
         problem.elements.out = ElemType::Int(IntKind::I8);
         let key = ReduceKey::from(&problem);
         let keyed_problem = ReduceRoutineProblem::from(&key);
-        assert!(ReducePlanner::plan_admission(&hw, &keyed_problem).is_ok());
+        let candidate = ReduceCandidate::list(&hw).remove(0);
+        assert!(candidate.prepared(&key).is_some());
         assert_eq!(ReduceKey::from(&keyed_problem), key);
     }
 
     #[test]
     fn keying_an_indexed_row_past_32_bits_keeps_it_declined() {
+        use crate::kernels::ReduceCandidate;
         use cubek_std::devices;
         let hw = devices::m2_pro();
         let problem = ReduceRoutineProblem::dense(&[1, 1usize << 32], 1, ReduceOperation::ArgMax);
         let key = ReduceKey::from(&problem);
-        let keyed_problem = ReduceRoutineProblem::from(&key);
-        assert!(ReducePlanner::plan_admission(&hw, &keyed_problem).is_err());
+        let candidate = ReduceCandidate::list(&hw).remove(0);
+        assert!(candidate.prepared(&key).is_none());
     }
 }
