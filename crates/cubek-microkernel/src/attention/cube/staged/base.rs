@@ -603,13 +603,17 @@ impl CubeStagedAttentionPlan<'_> {
         let [key, value] = served.stage(self.cube.seq_kv(), self.cube.cache_order());
         let side = |operand: StagedOperand, stored: ElemType, read: ElemType| {
             let operand = match (stored != read, stored.size() < size_of::<u32>()) {
-                (true, true) => operand.decoded_by_fill(stored.size_bits()),
+                (true, true) => operand
+                    .decoded_by_fill(stored.size_bits())
+                    .without_register_fetch(),
                 (true, false) => operand.converted_by_fill(),
                 (false, _) => operand,
             };
             let operand = match item.cache {
                 AttentionCacheKind::Pages { .. } => operand.without_register_fetch(),
-                AttentionCacheKind::Sequences | AttentionCacheKind::Packed => operand,
+                // Its sides are stated at the element they decode to, which reads as a plain copy.
+                AttentionCacheKind::Packed => operand.converted_by_fill(),
+                AttentionCacheKind::Sequences => operand,
             };
             operand.moved_on(hw)
         };
@@ -1144,7 +1148,6 @@ mod tests {
         let mut hw = offering_f16(devices::bare_strix_halo(), 16);
         devices::topology(&mut hw).max_shared_memory_size = 101_376;
         let mut paged = f16_item();
-        paged.elements.key = E4M3;
         paged.cache = AttentionCacheKind::Pages { page_size: 64 };
         let settings = CubeStagedAttentionMicrokernelSettings {
             plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 8),
@@ -1155,7 +1158,7 @@ mod tests {
             ..CubeStagedAttentionMicrokernelSettings::DEFAULT
         };
         let mk = CubeStagedAttentionMicrokernel::best(&hw, &paged, &settings)
-            .expect("paged double-buffered e4m3/f16 resolves");
+            .expect("a paged double-buffered f16 cache resolves");
         let stage = Space::new(&[
             (B, 1),
             (KV, 1),
@@ -1169,6 +1172,34 @@ mod tests {
             smem > hw.properties.hardware.max_shared_memory_size,
             "expected both ring slots to exceed 101376 B, got {smem}"
         );
+    }
+
+    /// Units hold no stage they decode in registers while it waits, so a double-buffered cache
+    /// takes both slots of its ring whether its fill decodes packed codes or widens `e4m3`.
+    #[test]
+    fn a_decoded_cache_takes_every_slot_of_its_ring() {
+        let mut hw = offering_f16(devices::bare_strix_halo(), 16);
+        devices::topology(&mut hw).max_shared_memory_size = 101_376;
+        let mut packed = f16_item();
+        packed.cache = AttentionCacheKind::Packed;
+        let mut widened = f16_item();
+        widened.elements.key = E4M3;
+        widened.elements.value = E4M3;
+        let settings = CubeStagedAttentionMicrokernelSettings {
+            plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 8),
+            heads: NonZeroUsize::new(4).unwrap(),
+            planes_along_queries: NonZeroUsize::new(2).unwrap(),
+            pipelining: Pipelining::DOUBLE,
+            layout: StageLayout::Blocks,
+            ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+        };
+        let slots = |item: &AttentionWorkItem| {
+            CubeStagedAttentionMicrokernel::best(&hw, item, &settings)
+                .map(|microkernel| microkernel.ring.slot_count)
+        };
+        assert_eq!(slots(&f16_item()), Ok(1));
+        assert_eq!(slots(&packed), Ok(2));
+        assert_eq!(slots(&widened), Ok(2));
     }
 
     /// Fragment partial scratch includes `CopyEngine::TMA_STAGE_ALIGNMENT` slack for `smem_box()`
