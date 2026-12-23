@@ -277,8 +277,9 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
 
     /// The output's accumulator every stage's product adds into, at `EA`, opened at zero on `out`
     /// against what each stage contracts with the value, `score`'s probabilities, its rows scaled
-    /// by each stage's correction ([`Tile::rescaled_accumulator_with_decoded`]): where the tile holds it in the
-    /// fragment API, a window's sum bounces each correction through the settings' scratch.
+    /// by each stage's correction ([`Tile::rescaled_accumulator_with_decoded`]): where the tile
+    /// holds it in the fragment API, a window's sum bounces each correction through the settings'
+    /// scratch.
     pub fn open_sum(
         out: &Tile,
         score: &StageScore,
