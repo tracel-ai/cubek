@@ -339,10 +339,18 @@ mod tests {
             assert!(!settings.is_empty(), "{name} should list shuffle settings");
             for m in 1..=max_m {
                 let problem = paired_nvfp4_problem(&hw, m, 256, 2048, false);
-                let prepared = settings
-                    .iter()
-                    .filter(|s| CubeShuffleGatedProductRoutine::prepare(&hw, &problem, s).is_ok())
-                    .count();
+                let mut prepared = 0usize;
+                for setting in &settings {
+                    match CubeShuffleGatedProductRoutine::prepare(&hw, &problem, setting) {
+                        Ok(_) => prepared += 1,
+                        Err(decline) => {
+                            assert!(
+                                !decline.is_broken(),
+                                "{name} {setting} at M={m}: {decline:?}"
+                            )
+                        }
+                    }
+                }
                 assert!(prepared > 0, "{name} should prepare at M={m}");
             }
             let too_many = paired_nvfp4_problem(&hw, 64, 256, 2048, false);
@@ -465,27 +473,16 @@ mod tests {
         );
     }
 
-    /// `CubeShuffleGatedProductRoutine::prepare` declines `fragments_through_stage` settings when
-    /// the packed weight's block scales are not `ue4m3` or `ue8m0` (such as `ScaleDtype::F16`) or
-    /// when a fragment depth splits a scale block, while cleanly preparing paired NVFP4 shapes on
-    /// RTX PRO 6000.
+    /// `CubeShuffleGatedProductRoutine::prepare` declines `fragments_through_stage` settings with
+    /// `Decline::Unserved` when the packed weight's block scales are not `ue4m3` or `ue8m0` (such
+    /// as `ScaleDtype::F16`).
     #[test]
-    fn paired_nvfp4_and_invalid_scale_shuffle_gated_settings_prepare_or_decline_cleanly() {
+    fn fragments_decline_e2m1_with_f16_block_scales() {
         use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
         use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernelSettings;
         use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
 
         let hw = devices::rtx_pro_6000();
-        let valid = paired_nvfp4_problem(&hw, 8, 32768, 5120, false);
-        let mut prepared = 0usize;
-        for setting in CubeShuffleGatedProductRoutine::settings(&hw) {
-            match CubeShuffleGatedProductRoutine::prepare(&hw, &valid, &setting) {
-                Ok(_) => prepared += 1,
-                Err(decline) => assert!(!decline.is_broken(), "{setting}: {decline:?}"),
-            }
-        }
-        assert!(prepared > 0);
-
         let f16_scheme = QuantScheme::default()
             .with_value(QuantValue::E2M1)
             .with_levels([BlockScale::per_block([16, 1], ScaleDtype::F16)])
@@ -506,7 +503,14 @@ mod tests {
                 },
             )
             .in_roles(ColumnRoles::Pairs),
-            epilogue: valid.epilogue,
+            epilogue: GatedEpilogue {
+                activation: GateActivation::Silu,
+                amax: false,
+                output: GatedOutputFormat::Float {
+                    alignment: ElemAlignment::dense_rows(32768),
+                    start_bytes: 0,
+                },
+            },
         };
         for rows_along in [PlaneFragmentRowsAlong::M, PlaneFragmentRowsAlong::N] {
             let setting = CubeShuffleGatedProductRoutineSettings {
