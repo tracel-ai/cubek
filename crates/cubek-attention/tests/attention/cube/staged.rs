@@ -14,10 +14,10 @@ use cubek_test_utils::ScopeChecker;
 use crate::attention::{
     AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward, PROMPT,
     PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512, PROMPT_MASKED, PROMPT_PAGED_F32, PROMPT_SUNK_FP8,
-    PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED,
-    PROMPTS, PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED,
-    PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR,
-    PROMPTS_WINDOWED_LONG_DISTANCE,
+    PROMPT_WIDE, PROMPT_WIDE_FP8_KEYS_PER_TENSOR, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG,
+    PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED,
+    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PAGED_FP8,
+    PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 
@@ -200,6 +200,17 @@ fn every_cube_staged_setting_keeps_the_weight_beside_an_fp8_sink() {
 fn every_cube_staged_setting_reads_a_cache_quantized_per_tensor() {
     let forward = Forward::new(AttentionKernel::CubeStaged);
     forward.check(forward.at_every_setting(&PROMPTS_WIDE_PER_TENSOR));
+}
+
+/// `f16` values under a per-tensor scale beside `e4m3` keys keep their precision at every pipeline
+/// depth: their stage holds them as stored, and the output drains under their scale.
+#[test]
+fn values_quantized_per_tensor_keep_their_precision_beside_fp8_keys() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at(
+        pipelined_lead_settings(),
+        &[PROMPT_WIDE_FP8_KEYS_PER_TENSOR],
+    ));
 }
 
 /// The lead setting across all three pipeline depths (`SINGLE`, `DOUBLE`, `TRIPLE`).

@@ -233,6 +233,14 @@ pub(crate) const fn per_tensor_caches(case: AttentionCase) -> [AttentionCase; 2]
 /// The wide prompt over a cache quantized per tensor.
 pub(crate) const PROMPTS_WIDE_PER_TENSOR: [AttentionCase; 2] = per_tensor_caches(PROMPT_WIDE);
 
+/// The wide prompt over `e4m3` keys beside `f16` values, each side quantized per tensor: scaled
+/// values rounded to the keys' element would miss the host.
+pub(crate) const PROMPT_WIDE_FP8_KEYS_PER_TENSOR: AttentionCase = AttentionCase {
+    keys: FloatKind::E4M3,
+    scales: Some(PER_TENSOR),
+    ..PROMPT_WIDE
+};
+
 /// The wide decode step over a cache quantized per tensor.
 pub(crate) const DECODES_WIDE_PER_TENSOR: [AttentionCase; 2] = per_tensor_caches(DECODE_WIDE);
 
@@ -1165,7 +1173,7 @@ impl ScopeChecker for Forward {
 /// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
 #[test]
 fn no_case_repeats_a_row_of_its_inputs() {
-    let every_case: [(&str, &[AttentionCase]); 37] = [
+    let every_case: [(&str, &[AttentionCase]); 38] = [
         ("PROMPT", &[PROMPT]),
         ("PROMPT_WIDE", &[PROMPT_WIDE]),
         ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
@@ -1176,6 +1184,10 @@ fn no_case_repeats_a_row_of_its_inputs() {
         ("PROMPT_SUNK_FP8", &[PROMPT_SUNK_FP8]),
         ("DECODES_WIDE_FP8", &DECODES_WIDE_FP8),
         ("PROMPTS_WIDE_PER_TENSOR", &PROMPTS_WIDE_PER_TENSOR),
+        (
+            "PROMPT_WIDE_FP8_KEYS_PER_TENSOR",
+            &[PROMPT_WIDE_FP8_KEYS_PER_TENSOR],
+        ),
         ("DECODES_WIDE_PER_TENSOR", &DECODES_WIDE_PER_TENSOR),
         ("PROMPTS_WIDE_PAGED", &PROMPTS_WIDE_PAGED),
         ("PROMPTS_WIDE_PAGED_FP8", &PROMPTS_WIDE_PAGED_FP8),
