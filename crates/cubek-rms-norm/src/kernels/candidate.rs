@@ -1,126 +1,496 @@
-//! A routine of the RMS-norm family at one of its settings, whichever routine it is
-//! ([`RmsNormCandidate`]), and that routine and setting as a value ([`RmsNormRoutineSettings`]).
+//! Non-generic RMS-norm candidate ([`RmsNormCandidate`]) and settings ([`RmsNormSettings`])
+//! backed by `cubek-compose`'s canonical scope routines.
+
+use core::num::NonZeroUsize;
+
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::std::tensor::TensorHandle;
+use cubecl::tile::kind::Write;
+use cubecl::tile::launch::{Bound, Buffered, Decline, DestinationLaunch, SinkLaunchVisitor};
+use cubek_compose::settings::{
+    CubeCompositionSettings, CubeRowReduceMode, PlaneCompositionSettings, ScopeSettings,
+};
+use cubek_compose::{KernelOperandsLaunch, LaunchOperands, PreparedLaunch};
+use cubek_matmul::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
+use cubek_microkernel::row_reduce::cube::{
+    CubeGroupsRowReduceMicrokernelSettings, CubeRowReduceMicrokernelSettings,
+};
+use cubek_microkernel::row_store::EncodedDestination;
+use cubek_std::Hardware;
 
 use crate::kernels::{
-    CubeGroupsRmsNormRoutine, CubeGroupsRmsNormRoutineSettings, CubeRmsNormRoutine,
-    CubeRmsNormRoutineSettings, PlaneRmsNormRoutine, PlaneRmsNormRoutineSettings, RmsNormCall,
-    RmsNormRoutineCandidate,
+    RmsNormBinding, RmsNormCall, RmsNormKey, RmsNormPrepared, RmsNormRoutineProblem,
+    RmsNormSinkLaunch, RmsNormTensors,
 };
-use cubecl::tile::launch::{Decline, SinkLaunchVisitor};
-use cubek_matmul::kernels::tensor::StoredTensor;
 
-/// A routine of this kind at one of its settings, as a value: what a fused tail's election hashes,
-/// and what names a candidate ([`RmsNormCandidate::settings`]).
+/// What a sink launch declines: zero rows, which no grid spawns and no sink takes.
+pub const RMS_NORM_SINK_TAKES_NO_ROWS: Decline = Decline::Unserved {
+    why: "a sink takes the norm of at least one row",
+};
+
+/// Hardware-independent RMS-norm schedule setting identifying a scope configuration for tuning and
+/// candidate selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RmsNormRoutineSettings {
-    /// [`CubeGroupsRmsNormRoutine`], which serves every float row on every device.
-    CubeGroups(CubeGroupsRmsNormRoutineSettings),
-    /// [`PlaneRmsNormRoutine`], a candidate.
-    Plane(PlaneRmsNormRoutineSettings),
-    /// [`CubeRmsNormRoutine`], a candidate.
-    Cube(CubeRmsNormRoutineSettings),
+pub enum RmsNormSettings {
+    /// Cube-scope unit groups (floor serving every float row on every device).
+    CubeGroups {
+        /// Target units per row group.
+        unit_count: NonZeroUsize,
+        /// Target groups per cube.
+        group_count: NonZeroUsize,
+    },
+    /// Plane-scope row reduction (one plane per row).
+    Plane {
+        /// Planes per cube.
+        plane_count: NonZeroUsize,
+    },
+    /// Cube-scope plane-split row reduction (one cube per row).
+    Cube {
+        /// Target planes splitting each row.
+        plane_count: NonZeroUsize,
+    },
 }
 
-/// A routine of this family at one of its settings, whichever routine it is: what a caller that
-/// measures the routines identifies a candidate by, and hands back for the one it found fastest, so
-/// a launch outside a round reads the launches the winner prepared in it.
+impl RmsNormSettings {
+    /// Default cube-groups floor setting (`256` units per group, `1` group per cube).
+    pub const FLOOR: Self = Self::CubeGroups {
+        unit_count: CubeGroupsRowReduceMicrokernelSettings::DEFAULT.unit_count,
+        group_count: NonZeroUsize::MIN,
+    };
+
+    /// Converts this schedule setting into the canonical `cubek-compose` [`ScopeSettings`].
+    pub fn scope_settings(self) -> ScopeSettings {
+        match self {
+            Self::CubeGroups {
+                unit_count,
+                group_count,
+            } => ScopeSettings::Cube(CubeCompositionSettings {
+                planes_per_cube_count: saturate_u32(group_count),
+                row_reduce: CubeRowReduceMode::Groups,
+                units_per_group_count: Some(unit_count),
+                ..CubeCompositionSettings::DEFAULT
+            }),
+            Self::Plane { plane_count } => ScopeSettings::Plane(PlaneCompositionSettings {
+                planes_per_cube_count: saturate_u32(plane_count),
+            }),
+            Self::Cube { plane_count } => ScopeSettings::Cube(CubeCompositionSettings {
+                planes_per_cube_count: saturate_u32(plane_count),
+                row_reduce: CubeRowReduceMode::Plane,
+                ..CubeCompositionSettings::DEFAULT
+            }),
+        }
+    }
+}
+
+fn saturate_u32(count: NonZeroUsize) -> u32 {
+    u32::try_from(count.get()).unwrap_or(u32::MAX)
+}
+
+const fn non_zero(count: usize) -> NonZeroUsize {
+    NonZeroUsize::MIN.saturating_add(count - 1)
+}
+
+const CUBE_GROUP_SETTINGS: [RmsNormSettings; 5] = [
+    RmsNormSettings::CubeGroups {
+        unit_count: non_zero(256),
+        group_count: non_zero(1),
+    },
+    RmsNormSettings::CubeGroups {
+        unit_count: non_zero(64),
+        group_count: non_zero(4),
+    },
+    RmsNormSettings::CubeGroups {
+        unit_count: non_zero(16),
+        group_count: non_zero(16),
+    },
+    RmsNormSettings::CubeGroups {
+        unit_count: non_zero(1),
+        group_count: non_zero(64),
+    },
+    RmsNormSettings::CubeGroups {
+        unit_count: non_zero(1),
+        group_count: non_zero(1),
+    },
+];
+
+const PLANE_SETTINGS: [RmsNormSettings; 4] = [
+    RmsNormSettings::Plane {
+        plane_count: non_zero(4),
+    },
+    RmsNormSettings::Plane {
+        plane_count: non_zero(1),
+    },
+    RmsNormSettings::Plane {
+        plane_count: non_zero(2),
+    },
+    RmsNormSettings::Plane {
+        plane_count: non_zero(8),
+    },
+];
+
+impl core::fmt::Display for RmsNormSettings {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::CubeGroups {
+                unit_count,
+                group_count,
+            } => write!(
+                f,
+                "cube-groups-rms-norm units={unit_count} groups={group_count}"
+            ),
+            Self::Plane { plane_count } => {
+                write!(f, "plane-rms-norm default planes={plane_count}")
+            }
+            Self::Cube { plane_count } => write!(f, "cube-rms-norm planes={plane_count}"),
+        }
+    }
+}
+
+/// Composable RMS-norm candidate bound to target [`Hardware`] and an [`RmsNormSettings`] schedule.
+///
+/// Preparation and blueprint caching are served directly by `cubek-compose`'s zero-allocation
+/// structural planner cache.
 #[derive(Debug, Clone)]
-pub enum RmsNormCandidate {
-    /// [`CubeGroupsRmsNormRoutine`], which serves every float row on every device.
-    CubeGroups(RmsNormRoutineCandidate<CubeGroupsRmsNormRoutine>),
-    /// [`PlaneRmsNormRoutine`], a candidate.
-    Plane(RmsNormRoutineCandidate<PlaneRmsNormRoutine>),
-    /// [`CubeRmsNormRoutine`], a candidate.
-    Cube(RmsNormRoutineCandidate<CubeRmsNormRoutine>),
+pub struct RmsNormCandidate {
+    hw: Hardware,
+    settings: RmsNormSettings,
 }
 
 impl RmsNormCandidate {
-    /// The routine this candidate launches, at its setting.
-    pub fn settings(&self) -> RmsNormRoutineSettings {
-        match self {
-            Self::CubeGroups(candidate) => (*candidate.settings()).into(),
-            Self::Plane(candidate) => (*candidate.settings()).into(),
-            Self::Cube(candidate) => (*candidate.settings()).into(),
+    /// Creates a candidate for `settings` on `hw`.
+    pub fn new(settings: RmsNormSettings, hw: &Hardware) -> Self {
+        Self {
+            hw: hw.clone(),
+            settings,
         }
     }
 
-    /// The norm of `input`'s rows scaled by `weight`, written into `out` as a product reads its
-    /// lhs ([`RmsNormRoutineCandidate::launch_into`]).
+    /// Returns the cube-groups floor candidate that serves every float row on every device.
+    pub fn floor(hw: &Hardware) -> Self {
+        Self::new(RmsNormSettings::FLOOR, hw)
+    }
+
+    /// Lists all cube-groups candidates (default floor first).
+    pub fn list_cube_groups(hw: &Hardware) -> Vec<Self> {
+        candidates_from(hw, CUBE_GROUP_SETTINGS)
+    }
+
+    /// Lists all plane-scope candidates.
+    pub fn list_plane(hw: &Hardware) -> Vec<Self> {
+        candidates_from(hw, PLANE_SETTINGS)
+    }
+
+    /// Lists all cube-plane candidates.
+    pub fn list_cube(hw: &Hardware) -> Vec<Self> {
+        candidates_from(
+            hw,
+            CubeRowReduceMicrokernelSettings::TARGETS.map(|mk| RmsNormSettings::Cube {
+                plane_count: mk.plane_count,
+            }),
+        )
+    }
+
+    /// Lists every RMS-norm candidate across cube-groups, plane, and cube families.
+    pub fn list(hw: &Hardware) -> Vec<Self> {
+        let mut all = Self::list_cube_groups(hw);
+        all.extend(Self::list_plane(hw));
+        all.extend(Self::list_cube(hw));
+        all
+    }
+
+    /// Returns the schedule setting represented by this candidate.
+    pub fn settings(&self) -> RmsNormSettings {
+        self.settings
+    }
+
+    /// Returns the canonical `cubek-compose` [`ScopeSettings`] for this candidate.
+    pub fn scope_settings(&self) -> ScopeSettings {
+        self.settings.scope_settings()
+    }
+
+    /// Purely prepares `problem` through `cubek-compose`'s cached structural planner.
     ///
     /// # Errors
     ///
-    /// Why the routine cannot write the norm into `out` at its setting (the plane routine, whose
-    /// planes no cube holds, never encodes), or why `out` cannot hold it.
+    /// Returns [`Decline`] when this device cannot run `problem` at this candidate's setting.
+    pub fn prepare(&self, problem: &RmsNormRoutineProblem) -> Result<PreparedLaunch, Decline> {
+        PreparedLaunch::prepare_composable(&self.hw, problem, &self.settings.scope_settings())
+    }
+
+    /// `input / sqrt(mean(input², last) + epsilon) · weight`, launched on `call.client`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when operands are invalid or this setting cannot run on the device.
+    pub fn launch(&self, call: &RmsNormCall) -> Result<TensorHandle, Decline> {
+        let tensors = RmsNormTensors::new(
+            &call.client,
+            &self.hw,
+            call.input.clone(),
+            call.weight.clone(),
+        )?;
+        self.launch_rows(call, tensors)
+    }
+
+    /// Launches into a caller-allocated contiguous output buffer `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when operands or `out` are invalid or this setting declines.
+    pub fn launch_contiguous(
+        &self,
+        call: &RmsNormCall,
+        out: TensorHandle,
+    ) -> Result<TensorHandle, Decline> {
+        let tensors = RmsNormTensors::contiguous(
+            &call.client,
+            &self.hw,
+            call.input.clone(),
+            call.weight.clone(),
+            out,
+        )?;
+        self.launch_rows(call, tensors)
+    }
+
+    /// Launches into a caller-allocated storage-tiled float output `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when operands or `out` are invalid or this setting declines.
+    pub fn launch_tiled(&self, call: &RmsNormCall, out: PlainTensor) -> Result<(), Decline> {
+        let tensors = RmsNormTensors::tiled(
+            &call.client,
+            &self.hw,
+            call.input.clone(),
+            call.weight.clone(),
+            out,
+        )?;
+        self.launch_buffered(call, &tensors, |prepared| tensors.bind(prepared))
+    }
+
+    /// Launches and encodes into a quantized [`StoredTensor`] output `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when operands or `out` are invalid or this setting cannot encode.
+    pub fn launch_encoded(&self, call: &RmsNormCall, out: StoredTensor) -> Result<(), Decline> {
+        let tensors = RmsNormTensors::encoded(
+            &call.client,
+            &self.hw,
+            call.input.clone(),
+            call.weight.clone(),
+            out,
+        )?;
+        self.launch_on::<EncodedDestination, _>(call, &tensors, |prepared| tensors.bind(prepared))
+    }
+
+    /// Dispatches to [`launch_tiled`](Self::launch_tiled) for floats and
+    /// [`launch_encoded`](Self::launch_encoded) for quantized outputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] from the selected launch path.
     pub fn launch_into(&self, call: &RmsNormCall, out: StoredTensor) -> Result<(), Decline> {
-        match self {
-            Self::CubeGroups(candidate) => candidate.launch_into(call, out),
-            Self::Plane(candidate) => candidate.launch_into(call, out),
-            Self::Cube(candidate) => candidate.launch_into(call, out),
+        match out.read() {
+            StoredRead::Float => self.launch_tiled(call, out.into_values()),
+            StoredRead::Blocks(_) | StoredRead::ScalesAlong(_) => self.launch_encoded(call, out),
         }
     }
 
-    /// The norm of `input`'s rows scaled by `weight` prepared for a sink
-    /// ([`RmsNormRoutineCandidate::sink_launch`]), and given to `visitor`.
-    pub fn sink_launch<V: SinkLaunchVisitor>(&self, call: &RmsNormCall, visitor: V) -> V::Output {
-        match self {
-            Self::CubeGroups(candidate) => visitor.visit(candidate.sink_launch(call)),
-            Self::Plane(candidate) => visitor.visit(candidate.sink_launch(call)),
-            Self::Cube(candidate) => visitor.visit(candidate.sink_launch(call)),
+    /// Prepares an [`RmsNormSinkLaunch`] for a caller-supplied destination sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RMS_NORM_SINK_TAKES_NO_ROWS`] for empty inputs, or any operand/preparation
+    /// decline.
+    pub fn sink_launch(&self, call: &RmsNormCall) -> Result<RmsNormSinkLaunch, Decline> {
+        let tensors = RmsNormTensors::sink(
+            &call.client,
+            &self.hw,
+            call.input.clone(),
+            call.weight.clone(),
+        )?;
+        if tensors.problem().is_empty() {
+            return Err(RMS_NORM_SINK_TAKES_NO_ROWS);
         }
+        let prepared = self.prepare(tensors.problem())?;
+        let binding = tensors.bind(&prepared)?;
+        Ok(RmsNormSinkLaunch::new(
+            tensors,
+            prepared,
+            call.epsilon,
+            binding,
+        ))
+    }
+
+    /// Prepares a sink launch and passes it to `visitor`.
+    pub fn visit_sink_launch<V: SinkLaunchVisitor>(
+        &self,
+        call: &RmsNormCall,
+        visitor: V,
+    ) -> V::Output {
+        visitor.visit(self.sink_launch(call))
+    }
+
+    /// Returns the prepared launch metadata for tuning `key`, or `None` if declined.
+    pub fn prepared(&self, key: &RmsNormKey) -> Option<RmsNormPrepared> {
+        self.prepare(&RmsNormRoutineProblem::from(key))
+            .ok()
+            .map(RmsNormPrepared::new)
     }
 }
 
-/// The candidate's name: its setting's.
+impl RmsNormCandidate {
+    pub(crate) fn dispatch_prepared<O: DestinationLaunch, Out>(
+        tensors: &RmsNormTensors<Out>,
+        binding: RmsNormBinding<O::Operand>,
+        prepared: &PreparedLaunch,
+        epsilon: f32,
+    ) -> Result<(), Decline> {
+        let elem = tensors.problem().element;
+        let accum = ElemType::Float(FloatKind::F32);
+        prepared.execute::<O>(
+            tensors.client(),
+            LaunchOperands {
+                partitioning: binding.launcher.partitioning_arg(),
+                operands: KernelOperandsLaunch::two_inputs_with_f32_scalar(
+                    binding.input.arg(),
+                    binding.weight.arg(),
+                    epsilon,
+                ),
+                elements: [accum, elem, elem, elem],
+                output_width_count: prepared.width(),
+            },
+            binding.out,
+            None,
+        )
+    }
+
+    fn launch_on<O: DestinationLaunch, Out>(
+        &self,
+        call: &RmsNormCall,
+        tensors: &RmsNormTensors<Out>,
+        bind: impl FnOnce(&PreparedLaunch) -> Result<RmsNormBinding<O::Operand>, Decline>,
+    ) -> Result<(), Decline> {
+        if tensors.problem().is_empty() {
+            return Ok(());
+        }
+        let prepared = self.prepare(tensors.problem())?;
+        let binding = bind(&prepared)?;
+        Self::dispatch_prepared::<O, _>(tensors, binding, &prepared, call.epsilon)
+    }
+
+    fn launch_buffered<Out>(
+        &self,
+        call: &RmsNormCall,
+        tensors: &RmsNormTensors<Out>,
+        bind: impl FnOnce(&PreparedLaunch) -> Result<RmsNormBinding<Bound>, Decline>,
+    ) -> Result<(), Decline> {
+        self.launch_on::<Buffered, _>(call, tensors, |prepared| {
+            bind(prepared).map(|binding| binding.map_out(|out| (out, Write::Replace)))
+        })
+    }
+
+    fn launch_rows(
+        &self,
+        call: &RmsNormCall,
+        tensors: RmsNormTensors,
+    ) -> Result<TensorHandle, Decline> {
+        self.launch_buffered(call, &tensors, |prepared| tensors.bind(prepared))?;
+        Ok(tensors.into_out())
+    }
+}
+
 impl core::fmt::Display for RmsNormCandidate {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.settings().fmt(f)
+        self.settings.fmt(f)
     }
 }
 
-impl From<RmsNormRoutineCandidate<CubeGroupsRmsNormRoutine>> for RmsNormCandidate {
-    fn from(candidate: RmsNormRoutineCandidate<CubeGroupsRmsNormRoutine>) -> Self {
-        Self::CubeGroups(candidate)
-    }
+fn candidates_from<const N: usize>(
+    hw: &Hardware,
+    settings: [RmsNormSettings; N],
+) -> Vec<RmsNormCandidate> {
+    settings
+        .into_iter()
+        .map(|setting| RmsNormCandidate::new(setting, hw))
+        .collect()
 }
 
-impl From<RmsNormRoutineCandidate<PlaneRmsNormRoutine>> for RmsNormCandidate {
-    fn from(candidate: RmsNormRoutineCandidate<PlaneRmsNormRoutine>) -> Self {
-        Self::Plane(candidate)
-    }
-}
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
 
-impl From<RmsNormRoutineCandidate<CubeRmsNormRoutine>> for RmsNormCandidate {
-    fn from(candidate: RmsNormRoutineCandidate<CubeRmsNormRoutine>) -> Self {
-        Self::Cube(candidate)
-    }
-}
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
 
-/// The routine's own settings' name: what a candidate is named by, and so what a persisted winner
-/// is checksummed by.
-impl core::fmt::Display for RmsNormRoutineSettings {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::CubeGroups(settings) => settings.fmt(f),
-            Self::Plane(settings) => settings.fmt(f),
-            Self::Cube(settings) => settings.fmt(f),
+    use super::{RmsNormCandidate, RmsNormSettings};
+    use crate::kernels::RmsNormKey;
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+
+    #[test]
+    fn every_device_keeps_the_floor() {
+        for key in [
+            RmsNormKey::new(F16, 2560, 1),
+            RmsNormKey::new(F16, 128, 512 * 24),
+            RmsNormKey::new(F16, 8192, 1),
+        ] {
+            for hw in [
+                devices::rdna_range(),
+                devices::cdna_wave64(),
+                devices::h100(),
+                devices::wgpu_no_subgroups(),
+                devices::cpu_12(),
+            ] {
+                for floor in RmsNormCandidate::list_cube_groups(&hw) {
+                    assert!(floor.prepared(&key).is_some(), "{}", floor.settings());
+                }
+            }
         }
     }
-}
 
-impl From<CubeGroupsRmsNormRoutineSettings> for RmsNormRoutineSettings {
-    fn from(settings: CubeGroupsRmsNormRoutineSettings) -> Self {
-        Self::CubeGroups(settings)
+    #[test]
+    fn default_floor_leads_and_no_setting_repeats() {
+        let candidates = RmsNormCandidate::list(&devices::strix_halo());
+        assert_eq!(candidates[0].settings(), RmsNormSettings::FLOOR);
+        let names: HashSet<_> = candidates.iter().map(ToString::to_string).collect();
+        assert_eq!(names.len(), candidates.len());
     }
-}
 
-impl From<PlaneRmsNormRoutineSettings> for RmsNormRoutineSettings {
-    fn from(settings: PlaneRmsNormRoutineSettings) -> Self {
-        Self::Plane(settings)
-    }
-}
+    #[test]
+    fn settings_snapping_to_one_launch_prepare_one_launch() {
+        fn distinct<P: PartialEq>(prepared: impl Iterator<Item = Option<P>>) -> (usize, usize) {
+            let mut seen: Vec<P> = Vec::new();
+            let mut listed = 0;
+            for launch in prepared {
+                listed += 1;
+                let launch = launch.expect("the candidate prepares the row");
+                if !seen.contains(&launch) {
+                    seen.push(launch);
+                }
+            }
+            (seen.len(), listed)
+        }
+        let hw = devices::h100();
 
-impl From<CubeRmsNormRoutineSettings> for RmsNormRoutineSettings {
-    fn from(settings: CubeRmsNormRoutineSettings) -> Self {
-        Self::Cube(settings)
+        let key = RmsNormKey::new(F16, 512, 512);
+        let (cubes, listed) = distinct(
+            RmsNormCandidate::list_cube(&hw)
+                .iter()
+                .map(|candidate| candidate.prepared(&key)),
+        );
+        assert!(cubes < listed, "{cubes} launches of {listed} cube settings");
+
+        let key = RmsNormKey::new(F16, 65536, 1);
+        let (groups, listed) = distinct(
+            RmsNormCandidate::list_cube_groups(&hw)
+                .iter()
+                .map(|candidate| candidate.prepared(&key)),
+        );
+        assert!(
+            groups < listed,
+            "{groups} launches of {listed} cube-groups settings"
+        );
     }
 }

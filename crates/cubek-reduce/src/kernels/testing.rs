@@ -4,8 +4,8 @@
 use crate::eval::cpu_reference::ReduceReferenceEvaluator;
 use crate::eval::workspace::ReduceWorkspaceAllocator;
 use crate::kernels::{
-    ReduceElements, ReduceOutputMode, ReduceRoutine, ReduceRoutineProblem, ReduceTensors,
-    ReduceWorkspace, ReduceWorkspaceCapacity,
+    ReduceCandidate, ReduceElements, ReduceExecutor, ReduceKernel, ReduceOutputMode,
+    ReduceRoutineProblem, ReduceTensors, ReduceWorkspace, ReduceWorkspaceCapacity,
 };
 use cubecl::CubeElement;
 use cubecl::client::Client;
@@ -16,8 +16,7 @@ use cubecl::tile::launch::{Decline, StoredTileOperand, Unbound};
 use cubecl::tile::{Geometry, TileTensorLaunch};
 use cubecl::zspace::Shape;
 use cubek_microkernel::reduce::{ReduceOperation, ReduceWrites};
-use cubek_std::routine::Routine;
-use cubek_std::{Hardware, devices};
+use cubek_std::Hardware;
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 
 const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -182,13 +181,14 @@ fn buffer_tensors(
     .with_workspace(given_workspace(client, reduction))
 }
 
-/// The tensors `R` reduces unbound: `input`'s geometry, stated at the lanes the routine picks for
-/// it bound, and `out`.
+/// The tensors `kernel` reduces unbound: `input`'s geometry, stated at the lanes the schedule
+/// picks for it bound, and `out`.
 ///
 /// # Errors
 ///
-/// Why `R` prepares no such reduction here.
-pub fn unbound_tensors<R: ReduceRoutine>(
+/// Why `kernel` prepares no such reduction here.
+pub fn unbound_tensors(
+    kernel: ReduceKernel,
     client: &Client,
     input: &TensorBinding,
     out: TensorBinding,
@@ -196,11 +196,11 @@ pub fn unbound_tensors<R: ReduceRoutine>(
 ) -> Result<ReduceTensors<Geometry>, Decline> {
     let buffers = buffer_tensors(client, input.clone(), out.clone(), reduction);
     let hw = Hardware::from_client(client);
-    let (blueprint, _) = R::prepare_first_served(&hw, buffers.problem())?;
+    let prepared = ReduceCandidate::prepare_first_served(&hw, buffers.problem(), kernel)?;
     Ok(ReduceTensors::unbound(
         client,
         Geometry::from(input),
-        blueprint.lane_count,
+        prepared.width(),
         out,
         reduction.axis,
         reduction.operation,
@@ -225,21 +225,32 @@ pub fn bound_back(mut input: TensorBinding) -> impl FnOnce(Unbound) -> TileTenso
     }
 }
 
-/// `reduction` by `R` launched unbound over `input`, bound back as the buffer it is, into `out`.
+/// `reduction` by `kernel` launched unbound over `input`, bound back as the buffer it is, into
+/// `out`.
 ///
 /// # Errors
 ///
 /// As [`unbound_tensors`].
-pub fn launch_unbound<R: ReduceRoutine>(
+pub fn launch_unbound(
+    kernel: ReduceKernel,
     client: &Client,
     input: TensorBinding,
     out: TensorBinding,
     reduction: &Reduction,
 ) -> Result<(), Decline> {
-    let tensors = unbound_tensors::<R>(client, &input, out, reduction)?;
+    let tensors = unbound_tensors(kernel, client, &input, out, reduction)?;
     let hw = Hardware::from_client(client);
-    let (blueprint, grid) = R::prepare_first_served(&hw, tensors.problem())?;
-    R::launch_unbound::<StoredTileOperand>(&tensors, blueprint, grid, bound_back(input))
+    let prepared = ReduceCandidate::prepare_first_served(&hw, tensors.problem(), kernel)?;
+    match kernel {
+        ReduceKernel::HypercubeAtomic => ReduceExecutor::execute_zeroed_atomic_unbound::<
+            StoredTileOperand,
+        >(&hw, &tensors, &prepared, bound_back(input)),
+        _ => ReduceExecutor::execute_prepared_unbound::<StoredTileOperand>(
+            &tensors,
+            &prepared,
+            bound_back(input),
+        ),
+    }
 }
 
 enum ReduceCheckMode {
@@ -512,108 +523,6 @@ macro_rules! on_each_device {
                     $check(&$hw);
                 }
             )*
-        }
-    };
-}
-
-/// A test that `$routine` prepares four row axes, more than a launch grid has: every row axis is
-/// one [`BATCH`](crate::kernels::BATCH).
-macro_rules! prepares_more_row_axes_than_the_grid_holds {
-    ($routine:ty) => {
-        #[test]
-        fn prepares_more_row_axes_than_the_grid_holds() {
-            let hw = cubek_std::devices::m2_pro();
-            let operation = cubek_microkernel::reduce::ReduceOperation::ArgMax;
-            let problem = ReduceRoutineProblem {
-                workspace_capacity: Some($crate::kernels::ReduceWorkspaceCapacity::UNBOUNDED),
-                ..ReduceRoutineProblem::dense(&[2, 2, 2, 2, 64], 4, operation)
-            };
-            let settings = <$routine>::settings(&hw)[0];
-            let prepared = <$routine>::prepare(&hw, &problem, &settings).map(|_| ());
-            assert!(prepared.is_ok(), "{prepared:?}");
-        }
-    };
-}
-
-/// A test that `$routine`, which reads a Feature, declines a sum on a device lacking every one, as
-/// a launch it does not serve, not a broken one.
-macro_rules! declines_lacking_every_feature {
-    ($routine:ty) => {
-        #[test]
-        fn declines_lacking_every_feature() {
-            let prepared = $crate::kernels::testing::prepared_lacking_every_feature::<$routine>();
-            assert!(
-                matches!(&prepared, Err(decline) if !decline.is_broken()),
-                "{prepared:?}"
-            );
-        }
-    };
-}
-
-/// A test that `$routine`, which reads no Feature, prepares a sum on a device lacking every one.
-macro_rules! prepares_lacking_every_feature {
-    ($routine:ty) => {
-        #[test]
-        fn prepares_lacking_every_feature() {
-            let prepared = $crate::kernels::testing::prepared_lacking_every_feature::<$routine>();
-            assert!(prepared.is_ok(), "{prepared:?}");
-        }
-    };
-}
-
-/// Whether `R`'s first setting prepares a sum on a device lacking every Feature.
-pub fn prepared_lacking_every_feature<R: Routine<Problem = ReduceRoutineProblem>>()
--> Result<(), Decline> {
-    const ROW_COUNT: usize = 4;
-    const ROW_VALUE_COUNT: usize = 4096;
-    const REDUCE_AXIS: usize = 1;
-    let hw = devices::lacking_every_feature(devices::m2_pro());
-    let problem = ReduceRoutineProblem {
-        workspace_capacity: Some(ReduceWorkspaceCapacity::UNBOUNDED),
-        ..ReduceRoutineProblem::dense(
-            &[ROW_COUNT, ROW_VALUE_COUNT],
-            REDUCE_AXIS,
-            ReduceOperation::Sum,
-        )
-    };
-    R::prepare(&hw, &problem, &R::settings(&hw)[0]).map(|_| ())
-}
-
-/// A test that `$routine`'s first setting is named `$name`, which the tuning cache keys it by.
-macro_rules! names_its_setting {
-    ($routine:ty, $name:expr) => {
-        #[test]
-        fn names_its_setting() {
-            let setting = <$routine>::settings(&cubek_std::devices::m2_pro())[0];
-            assert_eq!(setting.to_string(), $name);
-        }
-    };
-}
-
-/// A test that `$routine` populates both microkernel `work` and `staging` on its estimate.
-macro_rules! estimates_its_microkernel {
-    ($routine:ty, $item:expr) => {
-        #[test]
-        fn estimates_its_microkernel() {
-            let hw = cubek_std::devices::m2_pro();
-            let problem = ReduceRoutineProblem {
-                workspace_capacity: Some($crate::kernels::ReduceWorkspaceCapacity::UNBOUNDED),
-                ..ReduceRoutineProblem::dense(
-                    &[4, 4096],
-                    1,
-                    cubek_microkernel::reduce::ReduceOperation::Sum,
-                )
-            };
-            let (blueprint, grid) = <$routine>::prepare_first_served(&hw, &problem)
-                .expect("an M2 Pro runs every routine");
-            let mut expected = KernelEstimate::from(&grid);
-            blueprint
-                .microkernel
-                .estimate(&$item(&problem), &(), grid.planes(), &mut expected);
-            let mut estimate = KernelEstimate::from(&grid);
-            <$routine>::estimate(&problem, &blueprint, &grid, &mut estimate);
-            assert_eq!(estimate.work, expected.work);
-            assert!(estimate.staging.is_some(), "estimate must populate staging");
         }
     };
 }

@@ -25,8 +25,7 @@ use cubek_std::{
 use cubek_test_utils::{Nvfp4Out, RunSamples, TestInput};
 
 use crate::kernels::{
-    CubeStagedGatedProductRoutine, CubeSwigluRoutine, GatedOutput, GatedProductCall, SwigluCall,
-    SwigluRoutineCandidate,
+    CubeStagedGatedProductRoutine, GatedOutput, GatedProductCall, SwigluCall, SwigluCandidate,
 };
 
 use super::{SwigluKind, SwigluSpec, SwigluStrategy};
@@ -105,7 +104,7 @@ enum SwigluOut {
 #[derive(Clone)]
 enum SwigluInputs {
     Standalone {
-        candidate: SwigluRoutineCandidate<CubeSwigluRoutine>,
+        candidate: SwigluCandidate,
         both: TensorHandle,
         out: SwigluOut,
     },
@@ -231,10 +230,10 @@ fn prepare_standalone(
     spec: SwigluSpec,
     out: SwigluOut,
 ) -> Result<SwigluInputs, String> {
-    let candidate = SwigluRoutineCandidate::list(CubeSwigluRoutine, hw)
+    let candidate = SwigluCandidate::list(hw)
         .into_iter()
         .next()
-        .ok_or_else(|| "CubeSwigluRoutine lists no candidate".to_string())?;
+        .ok_or_else(|| "SwigluCandidate lists no candidate".to_string())?;
     let both = uniform(
         client,
         vec![spec.rows, 2 * spec.dim],
@@ -310,7 +309,7 @@ fn prepare_gated_nvfp4(
 
 fn execute_standalone(
     client: &Client,
-    candidate: SwigluRoutineCandidate<CubeSwigluRoutine>,
+    candidate: SwigluCandidate,
     both: TensorHandle,
     out: SwigluOut,
 ) -> Result<(), String> {

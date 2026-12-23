@@ -1,76 +1,128 @@
-//! A routine of the SwiGLU family at one of its settings ([`SwigluRoutineCandidate`]), as a caller
-//! lists, launches and identifies it, and as a caller that measures the routines races it.
+//! Non-generic standalone SwiGLU candidate ([`SwigluCandidate`]) and settings ([`SwigluSettings`])
+//! backed by `cubek-compose`'s canonical cube routine.
 
-use crate::kernels::{
-    CubeSwigluRoutine, CubeSwigluRoutineSettings, SwigluBinding, SwigluBlueprint, SwigluCall,
-    SwigluKey, SwigluRoutine, SwigluRoutinePrepared, SwigluRoutineProblem, SwigluTensors,
-};
+use core::num::NonZeroUsize;
+
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::kind::Write;
 use cubecl::tile::launch::{Buffered, Decline, DestinationLaunch};
+use cubek_compose::settings::{CubeCompositionSettings, ScopeSettings};
+use cubek_compose::{KernelOperandsLaunch, LaunchOperands, PreparedLaunch};
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
+use cubek_microkernel::map::cube::CubeMapMicrokernelSettings;
 use cubek_microkernel::row_store::EncodedDestination;
 use cubek_std::Hardware;
-use cubek_std::routine::{Grid, PreparedLaunches, Routine};
-use std::sync::Arc;
 
-/// A routine of this kind at one of its settings, prepared for the device it was listed for, and
-/// the launches of the gate written once: each problem prepared once by every clone.
-#[derive(Debug, Clone)]
-pub struct SwigluRoutineCandidate<R: Routine> {
-    routine: R,
-    settings: R::Settings,
-    hw: Hardware,
-    /// The launches this candidate prepared, shared by its clones: they launch the same routine
-    /// at the same setting on the same device.
-    prepared: Arc<PreparedLaunches<R>>,
+use crate::kernels::{
+    SwigluBinding, SwigluCall, SwigluKey, SwigluPrepared, SwigluRoutineProblem, SwigluTensors,
+};
+
+/// Standalone SwiGLU schedule setting: unit-group size, per-unit line count, and groups per cube.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SwigluSettings {
+    /// Microkernel target group and line counts.
+    pub microkernel: CubeMapMicrokernelSettings,
+    /// Target groups per cube (one row per group).
+    pub group_count: NonZeroUsize,
 }
 
-impl<R: Routine> SwigluRoutineCandidate<R> {
-    /// `routine` at `settings`, on `hw`, having prepared nothing yet.
-    pub fn new(routine: R, settings: R::Settings, hw: &Hardware) -> Self {
+impl SwigluSettings {
+    /// Default floor setting (`256` units, `4` lines per unit, `1` group per cube).
+    pub const DEFAULT: Self = Self {
+        microkernel: CubeMapMicrokernelSettings::DEFAULT,
+        group_count: NonZeroUsize::MIN,
+    };
+
+    /// Constructs a setting with explicit `microkernel` targets and `group_count`.
+    pub const fn new(microkernel: CubeMapMicrokernelSettings, group_count: NonZeroUsize) -> Self {
         Self {
-            routine,
-            settings,
-            hw: hw.clone(),
-            prepared: Arc::default(),
+            microkernel,
+            group_count,
         }
     }
 
-    /// The setting this candidate launches the routine at.
-    pub fn settings(&self) -> &R::Settings {
-        &self.settings
+    /// Converts this schedule setting into the canonical `cubek-compose` [`ScopeSettings`].
+    pub fn scope_settings(self) -> ScopeSettings {
+        ScopeSettings::Cube(CubeCompositionSettings {
+            planes_per_cube_count: u32::try_from(self.group_count.get()).unwrap_or(u32::MAX),
+            units_per_group_count: Some(self.microkernel.unit_count),
+            lines_per_unit_count: Some(self.microkernel.line_count),
+            ..CubeCompositionSettings::DEFAULT
+        })
     }
 }
 
-impl SwigluRoutineCandidate<CubeSwigluRoutine> {
-    /// The cube routine at its default, which gates every float row on every device: the floor of
-    /// a caller that measures the routines.
+impl core::fmt::Display for SwigluSettings {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "cube-swiglu {} groups={}",
+            self.microkernel, self.group_count
+        )
+    }
+}
+
+/// Composable standalone SwiGLU candidate bound to target [`Hardware`] and a [`SwigluSettings`]
+/// schedule.
+#[derive(Debug, Clone)]
+pub struct SwigluCandidate {
+    hw: Hardware,
+    settings: SwigluSettings,
+}
+
+impl SwigluCandidate {
+    /// Creates a candidate for `settings` on `hw`.
+    pub fn new(settings: SwigluSettings, hw: &Hardware) -> Self {
+        Self {
+            hw: hw.clone(),
+            settings,
+        }
+    }
+
+    /// Returns the floor candidate that gates every float row on every device.
     pub fn floor(hw: &Hardware) -> Self {
-        Self::new(CubeSwigluRoutine, CubeSwigluRoutineSettings::DEFAULT, hw)
+        Self::new(SwigluSettings::DEFAULT, hw)
     }
-}
 
-impl<R: Routine + Copy> SwigluRoutineCandidate<R> {
-    /// Every setting `routine` lists on `hw`, as candidates, its default first.
-    pub fn list(routine: R, hw: &Hardware) -> Vec<Self> {
-        R::settings(hw)
+    /// Lists all standalone SwiGLU schedule candidates on `hw`, default floor first.
+    pub fn list(hw: &Hardware) -> Vec<Self> {
+        const FOUR_GROUPS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
+        let on = |microkernel, groups| Self::new(SwigluSettings::new(microkernel, groups), hw);
+        CubeMapMicrokernelSettings::TARGETS
             .into_iter()
-            .map(|settings| Self::new(routine, settings, hw))
+            .map(|microkernel| on(microkernel, NonZeroUsize::MIN))
+            .chain([
+                on(CubeMapMicrokernelSettings::SHORT_RUNS, FOUR_GROUPS),
+                on(CubeMapMicrokernelSettings::LONG_RUNS, FOUR_GROUPS),
+            ])
             .collect()
     }
-}
 
-impl<R, M> SwigluRoutineCandidate<R>
-where
-    R: SwigluRoutine<M> + Routine<Microkernel = M, Blueprint = SwigluBlueprint<M>>,
-{
-    /// `silu(gate) ⊙ up` over `both`, `(..., 2 · d)` laid out `[gate | up]`, in `f32`, launched
-    /// on its device ([`SwigluTensors::new`]).
+    /// Returns the schedule setting represented by this candidate.
+    pub fn settings(&self) -> SwigluSettings {
+        self.settings
+    }
+
+    /// Returns the canonical `cubek-compose` [`ScopeSettings`] for this candidate.
+    pub fn scope_settings(&self) -> ScopeSettings {
+        self.settings.scope_settings()
+    }
+
+    /// Purely prepares `problem` through `cubek-compose`'s cached structural planner.
     ///
     /// # Errors
     ///
-    /// Why this device cannot run the gate at this setting.
+    /// Returns [`Decline`] when this device cannot run `problem` at this candidate's setting.
+    pub fn prepare(&self, problem: &SwigluRoutineProblem) -> Result<PreparedLaunch, Decline> {
+        PreparedLaunch::prepare_composable(&self.hw, problem, &self.settings.scope_settings())
+    }
+
+    /// `silu(gate) ⊙ up` over `call.both`, allocating the output buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when operands are invalid or this setting declines.
     pub fn launch(&self, call: &SwigluCall) -> Result<TensorHandle, Decline> {
         self.launch_rows(SwigluTensors::new(
             &call.client,
@@ -79,15 +131,11 @@ where
         )?)
     }
 
-    /// The gate of [`launch`](Self::launch), written into `out`, a contiguous buffer the caller
-    /// allocated ([`SwigluTensors::allocate_out`]), and handed back: what every candidate of a race
-    /// writes into.
+    /// Launches into a caller-allocated contiguous output buffer `out`.
     ///
     /// # Errors
     ///
-    /// Why this device cannot run the gate at this setting, and
-    /// [`SWIGLU_OUTPUT_UNREAD`](crate::kernels::SWIGLU_OUTPUT_UNREAD) for an `out` of another shape
-    /// or element than the gate's, or not dense.
+    /// Returns [`Decline`] when operands or `out` are invalid or this setting declines.
     pub fn launch_contiguous(
         &self,
         call: &SwigluCall,
@@ -101,50 +149,36 @@ where
         )?)
     }
 
-    /// The gate of [`launch`](Self::launch), written into `out`, a float `[rows, d]` matrix
-    /// stored in tiles the caller allocated, the gated rows landing in its tiles as they are
-    /// written ([`SwigluTensors::tiled`]).
+    /// Launches into a caller-allocated storage-tiled float output `out`.
     ///
     /// # Errors
     ///
-    /// Why this device cannot run the gate at this setting, or why `out` cannot hold it.
+    /// Returns [`Decline`] when operands or `out` are invalid or this setting declines.
     pub fn launch_tiled(&self, call: &SwigluCall, out: PlainTensor) -> Result<(), Decline> {
         let tensors = SwigluTensors::tiled(&call.client, &self.hw, call.both.clone(), out)?;
-        self.launch_on::<Buffered, _>(&tensors, |blueprint, grid| {
+        self.launch_on::<Buffered, _>(&tensors, |prepared| {
             tensors
-                .bind(blueprint, grid)
+                .bind(prepared)
                 .map(|binding| binding.map_out(|out| (out, Write::Replace)))
         })
     }
 
-    /// The gate of [`launch`](Self::launch), encoded into `out`, a quantized `[rows, d]` matrix the
-    /// caller allocated, packed under block scales along each row or 8-bit floats under one scale
-    /// a row: each scale calibrated from the gated rows rounded to their element, under the
-    /// matrix's own scale where it has one, so the result is the gate's output quantized
-    /// ([`SwigluTensors::encoded`]).
-    ///
-    /// # Assumptions
-    ///
-    /// Where `out`'s scheme has a scale over the whole matrix, `out` holds it before the launch,
-    /// as [`SwigluTensors::encoded`] assumes.
+    /// Launches and encodes into a quantized [`StoredTensor`] output `out`.
     ///
     /// # Errors
     ///
-    /// Why this device cannot encode the gate at this setting, or why `out` cannot hold it.
+    /// Returns [`Decline`] when operands or `out` are invalid or this setting cannot encode.
     pub fn launch_encoded(&self, call: &SwigluCall, out: StoredTensor) -> Result<(), Decline> {
         let tensors = SwigluTensors::encoded(&call.client, &self.hw, call.both.clone(), out)?;
-        self.launch_on::<EncodedDestination, _>(&tensors, |blueprint, grid| {
-            tensors.bind(blueprint, grid)
-        })
+        self.launch_on::<EncodedDestination, _>(&tensors, |prepared| tensors.bind(prepared))
     }
 
-    /// The gate of [`launch`](Self::launch), written into `out` as a product reads its lhs:
-    /// [`launch_encoded`](Self::launch_encoded) for quantized values,
-    /// [`launch_tiled`](Self::launch_tiled) for floats.
+    /// Dispatches to [`launch_tiled`](Self::launch_tiled) for floats and
+    /// [`launch_encoded`](Self::launch_encoded) for quantized outputs.
     ///
     /// # Errors
     ///
-    /// Those of the launch `out` names.
+    /// Returns [`Decline`] from the selected launch path.
     pub fn launch_into(&self, call: &SwigluCall, out: StoredTensor) -> Result<(), Decline> {
         match out.read() {
             StoredRead::Float => self.launch_tiled(call, out.into_values()),
@@ -152,57 +186,51 @@ where
         }
     }
 
-    /// The launch this candidate prepares for the problem `key` describes, or `None` where the
-    /// routine declines it on the device it was listed for.
-    pub fn prepared(&self, key: &SwigluKey) -> Option<SwigluRoutinePrepared<M>> {
+    /// Returns the prepared launch metadata for tuning `key`, or `None` if declined.
+    pub fn prepared(&self, key: &SwigluKey) -> Option<SwigluPrepared> {
         self.prepare(&SwigluRoutineProblem::from(key))
             .ok()
-            .map(|(blueprint, grid)| SwigluRoutinePrepared::new(blueprint, grid))
+            .map(SwigluPrepared::new)
     }
 }
 
-impl<R, M> SwigluRoutineCandidate<R>
-where
-    R: SwigluRoutine<M> + Routine<Microkernel = M, Blueprint = SwigluBlueprint<M>>,
-{
-    /// The gate on `tensors`, bound by `bind` and written through `O`. No elements is no launch: a
-    /// grid of no cubes is one no device spawns.
+impl SwigluCandidate {
     fn launch_on<O: DestinationLaunch, Out>(
         &self,
         tensors: &SwigluTensors<Out>,
-        bind: impl FnOnce(&SwigluBlueprint<M>, &Grid) -> Result<SwigluBinding<O::Operand>, Decline>,
+        bind: impl FnOnce(&PreparedLaunch) -> Result<SwigluBinding<O::Operand>, Decline>,
     ) -> Result<(), Decline> {
         if tensors.problem().is_empty() {
             return Ok(());
         }
-        let (blueprint, grid) = self.prepare(tensors.problem())?;
-        let binding = bind(&blueprint, &grid)?;
-        self.routine
-            .dispatch::<O, _>(tensors, binding, blueprint, grid);
-        Ok(())
+        let prepared = self.prepare(tensors.problem())?;
+        let binding = bind(&prepared)?;
+        let elem = tensors.problem().element;
+        let accum = ElemType::Float(FloatKind::F32);
+        prepared.execute::<O>(
+            tensors.client(),
+            LaunchOperands {
+                partitioning: binding.launcher.partitioning_arg(),
+                operands: KernelOperandsLaunch::one_input(binding.input.arg()),
+                elements: [accum, elem, elem, elem],
+                output_width_count: prepared.width(),
+            },
+            binding.out,
+            None,
+        )
     }
 
-    /// The launch this candidate prepared for `problem`, or prepares now and holds.
-    fn prepare(
-        &self,
-        problem: &SwigluRoutineProblem,
-    ) -> Result<(SwigluBlueprint<M>, Grid), Decline> {
-        self.prepared.prepare(&self.hw, problem, &self.settings)
-    }
-
-    /// The gate written into the rows `tensors` hold, handed back.
     fn launch_rows(&self, tensors: SwigluTensors) -> Result<TensorHandle, Decline> {
-        self.launch_on::<Buffered, _>(&tensors, |blueprint, grid| {
+        self.launch_on::<Buffered, _>(&tensors, |prepared| {
             tensors
-                .bind(blueprint, grid)
+                .bind(prepared)
                 .map(|binding| binding.map_out(|out| (out, Write::Replace)))
         })?;
         Ok(tensors.into_out())
     }
 }
 
-/// The candidate's name: its setting's, which is what a persisted winner is checksummed by.
-impl<R: Routine<Settings: core::fmt::Display>> core::fmt::Display for SwigluRoutineCandidate<R> {
+impl core::fmt::Display for SwigluCandidate {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.settings.fmt(f)
     }
@@ -210,14 +238,14 @@ impl<R: Routine<Settings: core::fmt::Display>> core::fmt::Display for SwigluRout
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
 
+    use super::SwigluCandidate;
+    use crate::kernels::SwigluKey;
+
     const F16: ElemType = ElemType::Float(FloatKind::F16);
 
-    /// On devices a dev machine cannot show, every setting prepares: the routine is the floor, so a
-    /// decline would leave a key with nothing to measure.
     #[test]
     fn every_device_prepares_every_setting() {
         for key in [
@@ -232,7 +260,7 @@ mod tests {
                 devices::wgpu_no_subgroups(),
                 devices::cpu_12(),
             ] {
-                for candidate in SwigluRoutineCandidate::list(CubeSwigluRoutine, &hw) {
+                for candidate in SwigluCandidate::list(&hw) {
                     assert!(candidate.prepared(&key).is_some(), "{candidate}");
                 }
             }
