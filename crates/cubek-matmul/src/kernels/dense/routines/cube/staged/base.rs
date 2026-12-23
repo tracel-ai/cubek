@@ -954,6 +954,7 @@ fn float_width_in_blocks(
     partitioning: &MatmulPartitioning,
     operand: MatmulOperand,
     widest: usize,
+    decoding_run: Option<usize>,
 ) -> usize {
     let columns = match operand {
         MatmulOperand::Lhs => K,
@@ -972,13 +973,14 @@ fn float_width_in_blocks(
             problem.elements.get(operand).size(),
         ),
     });
-    if partitioning.overhangs(inside) {
-        vectorization.require(VectorRequirement::masked(
-            operand,
-            partitioning.space(),
-            inside,
-        ));
+    let access = decoding_run.map(|elements| VectorRequirement::Access { operand, elements });
+    let masked = partitioning
+        .overhangs(inside)
+        .then(|| VectorRequirement::masked(operand, partitioning.space(), inside));
+    for requirement in access.into_iter().chain(masked) {
+        vectorization.require(requirement);
     }
+    let widest = decoding_run.map_or(widest, |run| widest.min(run));
     vectorization.width(operand, |_| widest)
 }
 
@@ -1009,7 +1011,14 @@ fn unstaged_width_in_blocks(
                 .decoding_run(hw)
                 .map_or(widest, |run| widest.min(run)),
         },
-        None => float_width_in_blocks(problem, blocks, partitioning, operand, widest),
+        None => float_width_in_blocks(
+            problem,
+            blocks,
+            partitioning,
+            operand,
+            widest,
+            microkernel.plane().decoding_run(hw),
+        ),
     }
 }
 
