@@ -9,7 +9,7 @@ use cubek_std::Hardware;
 use cubek_test_utils::ScopeChecker;
 
 use crate::convolution::{
-    Conv, ConvCase, ConvRoutine, ConvTensors, Convolves, Declines, F16, F32, Pass, Values,
+    Conv, ConvCase, ConvRoutine, ConvTensors, Convolves, Declines, F16, F32, Pass, TF32, Values,
 };
 
 const TAPS: usize = 3;
@@ -68,8 +68,13 @@ fn check_ends(pass: Pass, padding: (usize, isize)) {
 /// `routine`'s `pass` of windows laid end to end, `taps` by `taps`, the last of each axis reaching
 /// past the input by its end padding: 16 windows an axis, which every tile divides.
 fn check_end_to_end(routine: ConvRoutineKind, pass: Pass, taps: usize) {
+    check_end_to_end_of(Conv::of(element(routine)), routine, pass, taps);
+}
+
+/// [`check_end_to_end`] in the elements of `conv`.
+fn check_end_to_end_of(conv: Conv<2>, routine: ConvRoutineKind, pass: Pass, taps: usize) {
     const OVER: usize = 3;
-    let conv = Conv::of(element(routine))
+    let conv = conv
         .kernel([taps; 2])
         .stride([taps; 2])
         .padding([(0, OVER as isize); 2]);
@@ -159,6 +164,17 @@ fn a_cube_staged_forward_of_windows_end_to_end_reads_zero_past_the_input() {
 #[test]
 fn a_cube_staged_weight_grad_of_windows_end_to_end_reads_zero_past_the_input() {
     check_end_to_end(CUBE, Pass::BackwardWeight, 4);
+}
+
+#[test]
+fn a_rounded_forward_of_windows_end_to_end_reads_zero_past_the_input() {
+    check_end_to_end_of(Conv::of(F32).contracted_in(TF32), CUBE, Pass::Forward, 4);
+}
+
+#[test]
+fn a_rounded_weight_grad_of_windows_end_to_end_reads_zero_past_the_input() {
+    let conv = Conv::of(F32).contracted_in(TF32);
+    check_end_to_end_of(conv, CUBE, Pass::BackwardWeight, 4);
 }
 
 #[test]

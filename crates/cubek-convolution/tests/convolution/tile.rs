@@ -826,8 +826,9 @@ fn an_empty_output_launches_nothing() {
     assert_eq!(after.get_f32(&[0, 0, 0, 0]), UNTOUCHED);
 }
 
-/// `f32` inputs rounded to tf32 as they are staged, which holds the cases' values exactly. A device
-/// that offers neither tf32 nor `f32` instructions skips them, and one that offers tf32 refuses none.
+/// `f32` inputs a caller lets be rounded to tf32, which holds the cases' values exactly. A device
+/// with no tf32 or `f32` instruction of sixteen rows skips the cube staged cases, and one that offers
+/// tf32 refuses none.
 mod converted {
     use super::*;
 
@@ -872,9 +873,9 @@ mod converted {
         dilation_2: conv(2, (64, 32), [8, 17], [3, 3], DILATION_2);
     }
 
-    /// The plane window routine stages nothing, so it reads the inputs exactly.
+    /// The plane window routine, which rounds nothing, still serves inputs that may be.
     #[test]
-    fn plane_window_reads_them_exactly() {
+    fn plane_window_serves_them() {
         let conv = conv(2, (8, 12), [9, 9], [3, 3], SAME);
         let scope = Convolves::new(ByStrategy(plane_window()), Declines::Never);
         scope.check([ConvCase {
@@ -925,7 +926,10 @@ mod rounded {
     fn check(pass: Pass, terms: usize, asks: Asks) {
         let client = cubecl::test_device().client();
         if !offers_tf32(&client) {
-            println!("skipped: the device offers no tf32 matrix instruction");
+            TestOutcome::Validated(ValidationResult::Skipped(
+                "the device offers no tf32 matrix instruction".to_string(),
+            ))
+            .enforce();
             return;
         }
         let map = Shape::from(vec![BATCHES, SIZE, SIZE, CHANNELS]);

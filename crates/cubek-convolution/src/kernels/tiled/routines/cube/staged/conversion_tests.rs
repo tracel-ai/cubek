@@ -7,7 +7,7 @@ use crate::eval::benchmarks::settings;
 use crate::kernels::tiled::{
     ConvDecline, ConvProblem, ConvRoutine, ConvTensors, CubeStagedConvSettings,
 };
-use crate::launch::ConvolutionArgs;
+use crate::launch::SpatialWindow;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::std::tensor::TensorHandle;
@@ -73,10 +73,11 @@ fn stored(
     )
 }
 
-/// The shapes of a convolution's operands under a `3x3` window padded by one.
+/// The shapes of a convolution's operands, and the window they agree under.
+#[derive(Debug)]
 struct Shapes {
     operation: ConvolutionOperation,
-    stride: usize,
+    window: SpatialWindow,
     input: [usize; 4],
     rhs: [usize; 4],
     out: [usize; 4],
@@ -99,12 +100,7 @@ impl Shapes {
         let (input, rhs) = (whole(self.input, 7), whole(self.rhs, 5));
         let written = TensorHandle::empty(client, self.out.to_vec(), F32);
         let out = written.clone().binding();
-        let window = ConvolutionArgs {
-            stride: [self.stride; 2],
-            padding: [1; 2],
-            dilation: [1; 2],
-        }
-        .windows();
+        let window = [self.window; 2];
         let dtypes = MatmulElems::from_globals(&MatmulGlobalElems {
             lhs: inputs,
             rhs: inputs,
@@ -121,13 +117,17 @@ impl Shapes {
     }
 
     /// What the convolution writes from inputs stored in `inputs`, converted where `converted`
-    /// says, or `None` where the device offers no instruction for it.
+    /// says.
+    ///
+    /// # Errors
+    ///
+    /// What the routine declines the setting for.
     fn written(
         &self,
         inputs: ElemType,
         converted: Option<ElemType>,
         layout: Layout,
-    ) -> Option<HostData> {
+    ) -> Result<HostData, Decline> {
         let client = cubecl::test_device().client();
         let hw = Hardware::from_client(&client);
         let (tensors, written) = self.tensors(&client, inputs, layout);
@@ -136,8 +136,7 @@ impl Shapes {
         let (blueprint, grid) = match converted {
             None => CubeStagedConvRoutine::prepare(&hw, &problem, &settings),
             Some(element) => converting(&hw, &problem, &settings, element),
-        }
-        .ok()?;
+        }?;
         assert_eq!(
             CubeStagedConvRoutine::converts_inputs(&blueprint),
             converted.is_some()
@@ -146,14 +145,27 @@ impl Shapes {
             .expect("a prepared launch binds");
         CubeStagedConvRoutine::dispatch(launch);
         let host = HostData::from_tensor_handle(&client, written, HostDataType::F32);
-        Some(host)
+        Ok(host)
+    }
+
+    /// The skip of a device `why` says offers no instruction for the setting.
+    fn unoffered(&self, why: Decline) -> TestOutcome {
+        let skipped = [
+            ConvDecline::InstructionUnoffered,
+            ConvDecline::RowsNotPicked,
+        ];
+        assert!(
+            skipped.map(Decline::from).contains(&why),
+            "the setting serves this problem: {why}"
+        );
+        TestOutcome::refused(self, &why)
     }
 
     /// Inputs converted to `f16` give what the same values stored in `f16` give.
     fn check(self, layout: Layout) {
-        let Some(exact) = self.written(F16, None, Layout::Dense) else {
-            println!("skipped: the device offers no f16 matrix instruction of sixteen rows");
-            return;
+        let exact = match self.written(F16, None, Layout::Dense) {
+            Ok(exact) => exact,
+            Err(why) => return self.unoffered(why).enforce(),
         };
         let converted = self
             .written(F32, Some(F16), layout)
@@ -181,7 +193,7 @@ fn converting(
 fn a_forward_converts_its_inputs() {
     Shapes {
         operation: Forward,
-        stride: 1,
+        window: padded_by_one(1),
         input: [2, 9, 9, 64],
         rhs: [64, 3, 3, 64],
         out: [2, 9, 9, 64],
@@ -193,7 +205,7 @@ fn a_forward_converts_its_inputs() {
 fn a_strided_forward_converts_its_inputs() {
     Shapes {
         operation: Forward,
-        stride: 2,
+        window: padded_by_one(2),
         input: [2, 12, 15, 64],
         rhs: [32, 3, 3, 64],
         out: [2, 6, 8, 32],
@@ -205,7 +217,7 @@ fn a_strided_forward_converts_its_inputs() {
 fn a_forward_of_overhanging_channels_converts_its_inputs() {
     Shapes {
         operation: Forward,
-        stride: 1,
+        window: padded_by_one(1),
         input: [2, 9, 9, 12],
         rhs: [10, 3, 3, 12],
         out: [2, 9, 9, 10],
@@ -218,7 +230,7 @@ fn a_forward_of_overhanging_channels_converts_its_inputs() {
 fn a_grouped_forward_converts_its_inputs() {
     Shapes {
         operation: Forward,
-        stride: 1,
+        window: padded_by_one(1),
         input: [2, 9, 9, 64],
         rhs: [64, 3, 3, 32],
         out: [2, 9, 9, 64],
@@ -230,7 +242,7 @@ fn a_grouped_forward_converts_its_inputs() {
 fn a_weight_gradient_converts_its_inputs() {
     Shapes {
         operation: BackwardWeight,
-        stride: 1,
+        window: padded_by_one(1),
         input: [2, 4, 12, 64],
         rhs: [2, 4, 12, 64],
         out: [64, 3, 3, 64],
@@ -242,7 +254,7 @@ fn a_weight_gradient_converts_its_inputs() {
 fn a_strided_data_gradient_converts_its_inputs() {
     Shapes {
         operation: BackwardData,
-        stride: 2,
+        window: padded_by_one(2),
         input: [2, 7, 6, 32],
         rhs: [32, 3, 3, 64],
         out: [2, 13, 11, 64],
@@ -260,10 +272,52 @@ fn a_channels_first_forward_converts_its_inputs() {
     odd_map().check(Layout::ChannelsFirst);
 }
 
+/// Windows laid end to end, the last reaching past the input by its end padding alone.
+#[test]
+fn a_forward_of_windows_end_to_end_converts_its_inputs() {
+    Shapes {
+        operation: Forward,
+        window: END_TO_END,
+        input: [2, 61, 61, 64],
+        rhs: [32, 4, 4, 64],
+        out: [2, 16, 16, 32],
+    }
+    .check(Layout::Dense);
+}
+
+#[test]
+fn a_weight_gradient_of_windows_end_to_end_converts_its_inputs() {
+    Shapes {
+        operation: BackwardWeight,
+        window: END_TO_END,
+        input: [2, 61, 61, 64],
+        rhs: [2, 16, 16, 32],
+        out: [32, 4, 4, 64],
+    }
+    .check(Layout::Dense);
+}
+
+/// Four taps every four positions, over an input three positions short of whole windows.
+const END_TO_END: SpatialWindow = SpatialWindow {
+    stride: 4,
+    padding_start: 0,
+    dilation: 1,
+    padding_end: 3,
+};
+
+fn padded_by_one(stride: usize) -> SpatialWindow {
+    SpatialWindow {
+        stride,
+        padding_start: 1,
+        dilation: 1,
+        padding_end: 1,
+    }
+}
+
 fn odd_map() -> Shapes {
     Shapes {
         operation: Forward,
-        stride: 1,
+        window: padded_by_one(1),
         input: [2, 6, 7, 64],
         rhs: [32, 3, 3, 64],
         out: [2, 6, 7, 32],
