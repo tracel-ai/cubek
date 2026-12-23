@@ -21,7 +21,7 @@ pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
     let mut store = CubeStore::new::<E, N>(out.clone(), stage);
     let width = N::value();
     let run_lines = comptime!(RunShare::lines_of(plane.run_element_count(), width));
-    let monoid = comptime!(plane.program().monoid);
+    let monoid = plane.program().monoid;
     let dim = plane.run_element_count() * planes;
     let owner = plane.runtime();
 

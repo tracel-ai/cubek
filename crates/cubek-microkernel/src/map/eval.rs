@@ -26,7 +26,7 @@ pub fn eval_program_f32<N: Size>(
         reason = "CubeCL #[unroll] loops require an integer range"
     )]
     #[unroll]
-    for step_idx in 0..comptime!(program.step_count) {
+    for step_idx in 0..program.step_count {
         let step = comptime!(program.steps[step_idx]);
         results.push(eval_step::<N>(loaded, &results, step));
     }
@@ -75,7 +75,7 @@ pub fn eval_scalar_map(in0: f32, in1: f32, in2: f32, #[comptime] program: MapPro
         reason = "CubeCL #[unroll] loops require an integer range"
     )]
     #[unroll]
-    for step_idx in 0..comptime!(program.step_count) {
+    for step_idx in 0..program.step_count {
         let step = comptime!(program.steps[step_idx]);
         results.push(eval_scalar_step(&loaded, &results, step));
     }

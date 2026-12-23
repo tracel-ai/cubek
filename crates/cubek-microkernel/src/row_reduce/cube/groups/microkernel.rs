@@ -11,7 +11,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// each unit reads its lines of the group's row, evaluates `program.prologue`, reduces partials
 /// across its group under `program.monoid` via `reduce`, evaluates `program.scalar_post`, and
 /// writes `program.epilogue` through [`CubeStore`].
-#[allow(clippy::too_many_arguments)]
 #[cube]
 pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
     cube: &Region,
@@ -28,7 +27,7 @@ pub fn cube_groups_row_reduce_microkernel<E: Float, N: Size>(
     let mut store = CubeStore::new::<E, N>(out.clone(), stage);
     let width = N::value();
     let row_lines = comptime!(share.lines_at_width(width));
-    let monoid = comptime!(program.monoid);
+    let monoid = program.monoid;
 
     for group in cube {
         let (slot, unit) = (UNIT_POS_Y as usize, UNIT_POS_X as usize);

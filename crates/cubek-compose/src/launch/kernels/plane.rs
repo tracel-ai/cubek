@@ -75,7 +75,7 @@ pub fn plane_composition_kernel<
 
     #[unroll]
     for node_index in 0..node_count {
-        match comptime!(blueprint.step_at(node_index)) {
+        match blueprint.step_at(node_index) {
             MicrokernelNode::Contract(ContractMicrokernel::PlaneShuffle(microkernel)) => {
                 run_plane_shuffle::<EA, O::Served<E>>(
                     operands,
@@ -161,12 +161,12 @@ fn run_plane_row_reduce<S: ServedDestination>(
     partitioning: &Partitioning,
     #[comptime] microkernel: PlaneRowReduceMicrokernel,
 ) {
-    let program = comptime!(microkernel.program());
+    let program = microkernel.program();
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
-    let aux = optional_aux_tile(operands, partitioning, comptime!(program.has_aux_input));
+    let aux = optional_aux_tile(operands, partitioning, program.has_aux_input);
     let o = served.tile();
-    let scalar0 = optional_f32_scalar(operands, comptime!(program.has_scalar_input));
+    let scalar0 = optional_f32_scalar(operands, program.has_scalar_input);
     let dim = comptime!(x.space().extent(D));
 
     for plane in partitioning {

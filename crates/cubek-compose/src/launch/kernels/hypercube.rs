@@ -88,7 +88,7 @@ pub fn hypercube_composition_kernel<
 
     #[unroll]
     for node_index in 0..node_count {
-        match comptime!(blueprint.step_at(node_index)) {
+        match blueprint.step_at(node_index) {
             MicrokernelNode::Contract(ContractMicrokernel::HypercubeStaged(walk)) => {
                 let slot_tensor = slots.as_mut().unwrap();
                 let arrival_slice = arrivals.unwrap();
@@ -99,7 +99,7 @@ pub fn hypercube_composition_kernel<
                     arrival_slice,
                     &partitioning,
                     *walk,
-                    comptime!(blueprint.storage().clone()),
+                    blueprint.storage().clone(),
                 );
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(microkernel)) => {
@@ -179,7 +179,7 @@ pub fn hypercube_composition_kernel<
                         microkernel,
                         cube_count,
                         visibility,
-                        comptime!(blueprint.storage().clone()),
+                        blueprint.storage().clone(),
                     );
                 }
                 AttentionMicrokernel::HypercubeStreamFragment {
@@ -199,7 +199,7 @@ pub fn hypercube_composition_kernel<
                         microkernel,
                         split_count,
                         visibility,
-                        comptime!(blueprint.storage().clone()),
+                        blueprint.storage().clone(),
                     );
                 }
                 _ => {}

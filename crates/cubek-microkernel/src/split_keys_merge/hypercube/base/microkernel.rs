@@ -50,10 +50,6 @@ pub fn hypercube_split_keys_merge_microkernel<EA: Float, E: Float, N: Size, NO: 
 /// Merge the box across the cube's planes and reset the arrival counter when more than one cube
 /// participated.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards slot tensors, arrival gate, and comptime merge config into the merge step"
-)]
 fn merge_and_reset<EA: Float, E: Float, N: Size, NO: Size>(
     slot_out: &mut Tensor<Vector<EA, N>>,
     slot_max: &mut Tensor<EA>,

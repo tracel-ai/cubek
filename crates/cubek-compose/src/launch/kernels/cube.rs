@@ -81,14 +81,14 @@ pub fn cube_composition_kernel<
 
     #[unroll]
     for node_index in 0..node_count {
-        match comptime!(blueprint.step_at(node_index)) {
+        match blueprint.step_at(node_index) {
             MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(walk)) => {
                 run_cube_staged::<EA, O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
                     *walk,
-                    comptime!(blueprint.storage().clone()),
+                    blueprint.storage().clone(),
                 );
             }
             MicrokernelNode::Contract(ContractMicrokernel::CubeShuffle {
@@ -175,7 +175,7 @@ pub fn cube_composition_kernel<
                         microkernel,
                         visibility,
                         compact,
-                        comptime!(blueprint.storage().clone()),
+                        blueprint.storage().clone(),
                     );
                 }
                 AttentionMicrokernel::CubeShuffle {
@@ -250,7 +250,7 @@ fn run_cube_shuffle<E: Numeric, EA: Numeric, D: ServedDestination>(
     let a = operands.input0_tile(partitioning);
     let b = operands.input1_tile(partitioning);
 
-    let cubes = if comptime!(persistent) {
+    let cubes = if persistent {
         partitioning.walk().portion_of(1usize).regions()
     } else {
         partitioning.walk()
@@ -275,12 +275,12 @@ fn run_cube_row_reduce<D: ServedDestination>(
     #[comptime] microkernel: CubeRowReduceMicrokernel,
     #[comptime] stage: CubeStage,
 ) {
-    let program = comptime!(microkernel.program());
+    let program = microkernel.program();
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
-    let aux = optional_aux_tile(operands, partitioning, comptime!(program.has_aux_input));
+    let aux = optional_aux_tile(operands, partitioning, program.has_aux_input);
     let o = served.tile();
-    let scalar0 = optional_f32_scalar(operands, comptime!(program.has_scalar_input));
+    let scalar0 = optional_f32_scalar(operands, program.has_scalar_input);
 
     for cube in partitioning {
         let aux_cube = window_optional_tile(&aux, &cube);
@@ -304,12 +304,12 @@ fn run_cube_groups_row_reduce<D: ServedDestination>(
     #[comptime] groups: usize,
     #[comptime] stage: CubeStage,
 ) {
-    let program = comptime!(microkernel.program());
+    let program = microkernel.program();
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
-    let aux = optional_aux_tile(operands, partitioning, comptime!(program.has_aux_input));
+    let aux = optional_aux_tile(operands, partitioning, program.has_aux_input);
     let o = served.tile();
-    let scalar0 = optional_f32_scalar(operands, comptime!(program.has_scalar_input));
+    let scalar0 = optional_f32_scalar(operands, program.has_scalar_input);
 
     for cube in partitioning {
         let aux_cube = window_optional_tile(&aux, &cube);
@@ -333,8 +333,8 @@ fn run_cube_map<E: Numeric, D: ServedDestination>(
     #[comptime] microkernel: CubeMapMicrokernel,
     #[comptime] stage: CubeStage,
 ) {
-    let operand_count = comptime!(microkernel.program().distinct_operand_count());
-    let define!(EF) = match comptime!(operand_count > 0) {
+    let operand_count = microkernel.program().distinct_operand_count();
+    let define!(EF) = match operand_count > 0 {
         true => operands.input0_element(),
         false => elem_of::<E>(),
     };
@@ -362,7 +362,7 @@ fn collect_map_input_tiles(
     let mut tiles = Sequence::<Tile>::new();
     #[unroll]
     for idx in 0..operand_count {
-        let tile = match comptime!(idx) {
+        let tile = match idx {
             0 => operands.input0_tile(partitioning),
             1 => operands.input1_tile(partitioning),
             2 => operands.input2_tile(partitioning),

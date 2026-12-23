@@ -273,7 +273,6 @@ fn hypercube_last_arrival_reduce_microkernel<
 }
 
 /// Has unit 0 merge every cube's partial for the row and then resets the arrival counter.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn merge_and_reset_last<
     Acc: Numeric,

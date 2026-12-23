@@ -74,7 +74,7 @@ pub fn unit_composition_kernel<
 
     #[unroll]
     for node_index in 0..node_count {
-        match comptime!(blueprint.step_at(node_index)) {
+        match blueprint.step_at(node_index) {
             MicrokernelNode::Contract(ContractMicrokernel::UnitRegisters(microkernel)) => {
                 run_unit_registers::<EA, O::Served<E>>(
                     operands,

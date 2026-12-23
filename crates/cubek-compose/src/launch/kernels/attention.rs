@@ -50,7 +50,7 @@ fn visible_keys_from_operands(
     #[comptime] with_query_ends: bool,
 ) -> VisibleKeys {
     let len = operands.raw_input0().as_tensor::<u32>();
-    if comptime!(with_query_ends) {
+    if with_query_ends {
         let query_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
         VisibleKeys::new(len, &query_ends, owner, queries, keys, mask, visibility)
             .with_distance_bias(distance_bias)
@@ -238,7 +238,7 @@ pub fn run_plane_split_keys_merge<EA: Numeric, E: Numeric, N: Size>(
     let mut out = raw.raw3.as_mut().unwrap().as_owned::<Vector<Out, NO>>();
     let has_lse = comptime!(raw.raw4.is_some());
 
-    if comptime!(has_lse) {
+    if has_lse {
         let mut lse = raw.raw4.as_mut().unwrap().as_owned::<Sum>();
         run_plane_merge_typed::<Sum, Out, N, NO>(
             &mut out,
@@ -294,10 +294,6 @@ fn run_plane_merge_typed<Sum: Float, Out: Float, N: Size, NO: Size>(
 
 /// Runs cube-scope staged forward attention.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards staged attention operands, visibility, compaction flag, and stage storage"
-)]
 pub fn run_cube_staged_attention<EA: Numeric, ER: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -323,10 +319,6 @@ pub fn run_cube_staged_attention<EA: Numeric, ER: Numeric, D: ServedDestination>
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards staged attention operands, storage, visibility, and compaction flag"
-)]
 fn run_cube_staged_entry<Sum: Float, Prob: Float, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -349,7 +341,7 @@ fn run_cube_staged_entry<Sum: Float, Prob: Float, D: ServedDestination>(
     let scale = operands.f32_scalar();
     let has_query_ends = operands.has_raw_input1();
 
-    if comptime!(compact) {
+    if compact {
         let query_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
         let route = PackedTileRoute::from_partitioning(
             partitioning,
@@ -413,10 +405,6 @@ fn run_cube_staged_entry<Sum: Float, Prob: Float, D: ServedDestination>(
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards per-cube staged attention tiles, visibility tables, and storage"
-)]
 fn run_cube_staged_one<Sum: Float, Prob: Float>(
     operands: &KernelOperands,
     cube: &Region,
@@ -446,7 +434,7 @@ fn run_cube_staged_one<Sum: Float, Prob: Float>(
         visibility,
         true,
     );
-    if comptime!(check_box_in_bounds) {
+    if check_box_in_bounds {
         if u32::cast_from(cube.origin(Q)) < visible.seq_q() {
             run_cube_staged_active::<Sum, Prob>(
                 cube,
@@ -480,10 +468,6 @@ fn run_cube_staged_one<Sum: Float, Prob: Float>(
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards active cube staged attention tiles and stage storage"
-)]
 fn run_cube_staged_active<Sum: Float, Prob: Float>(
     cube: &Region,
     partitioning: &Partitioning,
@@ -522,10 +506,6 @@ fn run_cube_staged_active<Sum: Float, Prob: Float>(
 
 /// Runs cube-scope unstaged shuffle forward attention.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards shuffle attention operands, dimensions, visibility, and compaction flag"
-)]
 pub fn run_cube_shuffle_attention<
     EA: Numeric,
     EL: Numeric,
@@ -561,10 +541,6 @@ pub fn run_cube_shuffle_attention<
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards shuffle attention operands, dimensions, visibility, and compaction flag"
-)]
 fn run_cube_shuffle_entry<
     Sum: Float,
     Eq: Float,
@@ -595,7 +571,7 @@ fn run_cube_shuffle_entry<
     let scale = operands.f32_scalar();
     let has_query_ends = operands.has_raw_input1();
 
-    if comptime!(compact) {
+    if compact {
         let query_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
         let route = PackedTileRoute::from_partitioning(
             partitioning,
@@ -657,10 +633,6 @@ fn run_cube_shuffle_entry<
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards per-cube shuffle attention readers, visibility tables, and dimensions"
-)]
 fn run_cube_shuffle_one<Sum: Float, Eq: Float, Ek: Float, Ev: Float, Eo: Float, N: Size>(
     operands: &KernelOperands,
     cube: &Region,
@@ -689,7 +661,7 @@ fn run_cube_shuffle_one<Sum: Float, Eq: Float, Ek: Float, Ev: Float, Eo: Float, 
         visibility,
         true,
     );
-    if comptime!(check_box_in_bounds) {
+    if check_box_in_bounds {
         if u32::cast_from(cube.origin(Q)) < visible.seq_q() {
             let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.region_keys());
             microkernel
@@ -731,10 +703,6 @@ fn run_cube_shuffle_one<Sum: Float, Eq: Float, Ek: Float, Ev: Float, Eo: Float, 
 /// Idle cubes (`turn.cube_slot >= turn.active_cube_count`) execute neither `attention_partial` nor
 /// `merge` and fall through uniformly so every cube reaches `served.finish()`.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards hypercube attention operands, writable slots, and arrival counters"
-)]
 pub fn run_hypercube_last_arrival_shuffle_attention<
     EA: Numeric,
     EL: Numeric,
@@ -763,7 +731,7 @@ pub fn run_hypercube_last_arrival_shuffle_attention<
         .unwrap()
         .as_owned::<Vector<Eo, Const<1>>>();
 
-    if comptime!(packed) {
+    if packed {
         let key = PackedStepReads {
             tile: operands.input1_tile(partitioning),
             fixup: operands.optional_input3_tile(partitioning),
@@ -793,7 +761,7 @@ pub fn run_hypercube_last_arrival_shuffle_attention<
         let key = TileStepReads::<Ek>::from_tile(&operands.input1_tile(partitioning));
         let value = TileStepReads::<Ev>::from_tile(&operands.input2_tile(partitioning));
         let has_lse = comptime!(raw.raw4.is_some());
-        if comptime!(has_lse) {
+        if has_lse {
             let mut lse = raw.raw4.as_mut().unwrap().as_owned::<Sum>();
             run_hypercube_last_arrival_reads::<Sum, Eq, Eo, N, TileStepReads<Ek>, TileStepReads<Ev>>(
                 operands,
@@ -831,10 +799,6 @@ pub fn run_hypercube_last_arrival_shuffle_attention<
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards typed step readers, partial slots, and arrival counters to the microkernel"
-)]
 fn run_hypercube_last_arrival_reads<
     Sum: Float,
     Eq: Float,
@@ -952,10 +916,6 @@ fn output_slot_box(
 
 /// Runs hypercube-scope partial shuffle attention (float or packed+QJL).
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards hypercube partial shuffle operands, slots, and split dimensions"
-)]
 pub fn run_hypercube_shuffle_partial_attention<EA: Numeric, EL: Numeric, ER: Numeric, N: Size>(
     operands: &KernelOperands,
     raw: &mut RawOutputs,
@@ -972,7 +932,7 @@ pub fn run_hypercube_shuffle_partial_attention<EA: Numeric, EL: Numeric, ER: Num
     let mut slot_max = raw.raw1.as_mut().unwrap().as_owned::<Sum>();
     let mut slot_sum = raw.raw2.as_mut().unwrap().as_owned::<Sum>();
 
-    if comptime!(packed) {
+    if packed {
         let key = PackedStepReads {
             tile: operands.input1_tile(partitioning),
             fixup: operands.optional_input3_tile(partitioning),
@@ -1016,10 +976,6 @@ pub fn run_hypercube_shuffle_partial_attention<EA: Numeric, EL: Numeric, ER: Num
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards typed step readers and partial slots to attention_partial"
-)]
 fn run_hypercube_partial_reads<
     Sum: Float,
     Eq: Float,
@@ -1083,10 +1039,6 @@ fn run_hypercube_partial_reads<
 
 /// Runs hypercube-scope partial staged fragment attention.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards hypercube fragment partial operands, slots, and stage storage"
-)]
 pub fn run_hypercube_fragment_partial_attention<EA: Numeric, ER: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -1118,10 +1070,6 @@ pub fn run_hypercube_fragment_partial_attention<EA: Numeric, ER: Numeric, D: Ser
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards typed partial slots and stage storage to hypercube staged attention_partial"
-)]
 fn run_hypercube_fragment_partial_typed<Sum: Float, Prob: Float, N: Size, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -1191,10 +1139,6 @@ fn run_hypercube_fragment_partial_typed<Sum: Float, Prob: Float, N: Size, D: Ser
 
 /// Runs hypercube-scope streaming staged fragment attention.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards hypercube stream fragment operands, slots, arrivals, and stage storage"
-)]
 pub fn run_hypercube_stream_fragment_attention<
     EA: Numeric,
     ER: Numeric,
@@ -1236,10 +1180,6 @@ pub fn run_hypercube_stream_fragment_attention<
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards typed stream fragment slots, arrivals, and storage to attention_shared"
-)]
 fn run_hypercube_stream_fragment_typed<
     Sum: Float,
     Prob: Float,

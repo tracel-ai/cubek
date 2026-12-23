@@ -30,7 +30,7 @@ pub fn run_unit_attention_backward<EA: Numeric, D: ServedDestination>(
     #[comptime] node: AttentionBackwardMicrokernel,
 ) {
     let define!(Sum) = elem_of::<EA>();
-    match comptime!(node) {
+    match node {
         AttentionBackwardMicrokernel::UnitQueryGradient {
             microkernel,
             visibility,
@@ -154,7 +154,7 @@ pub fn run_plane_attention_backward<EA: Numeric, EL: Numeric, D: ServedDestinati
     #[comptime] node: AttentionBackwardMicrokernel,
 ) {
     let define!(Sum) = elem_of::<EA>();
-    match comptime!(node) {
+    match node {
         AttentionBackwardMicrokernel::PlaneFragmentQueryGradient {
             microkernel,
             pipelining,
@@ -221,10 +221,6 @@ pub fn run_plane_attention_backward<EA: Numeric, EL: Numeric, D: ServedDestinati
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards plane query-gradient operands, pipelining, plane count, and visibility"
-)]
 fn run_plane_query_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -270,10 +266,6 @@ fn run_plane_query_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards plane key-gradient operands, pipelining, plane count, and visibility"
-)]
 fn run_plane_key_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -348,7 +340,7 @@ pub fn run_cube_attention_backward<EA: Numeric, EL: Numeric, D: ServedDestinatio
     #[comptime] node: AttentionBackwardMicrokernel,
 ) {
     let define!(Stage) = elem_of::<EL>();
-    match comptime!(node) {
+    match node {
         AttentionBackwardMicrokernel::CubeStagedQueryGradient {
             microkernel,
             pipelining,
@@ -407,10 +399,6 @@ pub fn run_cube_attention_backward<EA: Numeric, EL: Numeric, D: ServedDestinatio
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards cube staged query-gradient operands, pipelining, and visibility"
-)]
 fn run_cube_query_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -454,10 +442,6 @@ fn run_cube_query_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards cube staged key-gradient operands, pipelining, and visibility"
-)]
 fn run_cube_key_gradient<Sum: Float, Stage: Float>(
     operands: &KernelOperands,
     d_k: &Tile,
@@ -501,10 +485,6 @@ fn run_cube_key_gradient<Sum: Float, Stage: Float>(
 
 /// Runs a hypercube-scope key-gradient attention backward node.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards hypercube attention backward operands, pipelining, visibility, and atomic flag"
-)]
 pub fn run_hypercube_attention_backward<EA: Numeric, EL: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -519,7 +499,7 @@ pub fn run_hypercube_attention_backward<EA: Numeric, EL: Numeric, D: ServedDesti
     let define!(Stage) = elem_of::<EL>();
     let d_k = served.tile();
     let raw = raw_outputs.as_mut().unwrap();
-    if comptime!(atomic_kv) {
+    if atomic_kv {
         let d_v = raw.atomic0.as_mut().unwrap().tile_mut(partitioning);
         let d_q = raw.atomic1.as_mut().unwrap().tile_mut(partitioning);
         run_hypercube_key_gradient::<f32, Stage>(
@@ -549,10 +529,6 @@ pub fn run_hypercube_attention_backward<EA: Numeric, EL: Numeric, D: ServedDesti
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards hypercube key-gradient tiles, pipelining, and visibility"
-)]
 fn run_hypercube_key_gradient<Sum: Float, Stage: Float>(
     operands: &KernelOperands,
     d_k: &Tile,

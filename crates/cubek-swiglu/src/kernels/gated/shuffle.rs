@@ -506,7 +506,7 @@ mod tests {
                 },
             )
             .in_roles(ColumnRoles::Pairs),
-            epilogue: valid.epilogue.clone(),
+            epilogue: valid.epilogue,
         };
         for rows_along in [PlaneFragmentRowsAlong::M, PlaneFragmentRowsAlong::N] {
             let setting = CubeShuffleGatedProductRoutineSettings {

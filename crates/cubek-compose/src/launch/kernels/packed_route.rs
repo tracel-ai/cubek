@@ -100,10 +100,6 @@ impl PackedTileRoute {
 }
 
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards routing inputs and mutable output fields inside cube expansion"
-)]
 fn scan_packed_tiles(
     ends: &Tensor<u32>,
     num_sequences: usize,
