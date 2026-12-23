@@ -261,7 +261,6 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
 mod tests {
     use super::*;
     use crate::kernels::binder::AttentionQueryArg;
-    use crate::kernels::routines::hypercube::fragment::kernel::hypercube_fragment_partial_attention_kernel;
     use crate::kernels::test_support::{cached, featureless, offering_fp8};
     use crate::kernels::{
         ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT, AttentionCache, AttentionExecutor,
@@ -686,32 +685,84 @@ mod tests {
                     .expect("partial binds");
                 let (key_a, val_a) = binding.cache.into_tiles().expect("float cache");
 
+                use cubecl::prelude::{ComptimeOptionArgs, ComptimeOptionExpand};
+                use cubecl::tile::launch::{Buffered, Destination, OutputArgs, StoredTileOperand};
+                use cubek_compose::{
+                    AttentionMicrokernel, CompositionBlueprint, KernelOperands,
+                    KernelOperandsLaunch, RawOutputs, RawOutputsLaunch, RawTensorLaunch,
+                    hypercube_composition_kernel,
+                };
+                use cubek_std::scope::Scope;
+
+                let [sum, _, staged, prob] = bp
+                    .microkernel
+                    .served(&decode_problem.work_item())
+                    .served_kernel_elements();
+                let out_elem = decode_problem.elements.out;
+                let composed = CompositionBlueprint::for_attention_with(
+                    Scope::Hypercube,
+                    AttentionMicrokernel::HypercubeFragmentPartial {
+                        microkernel: bp.microkernel,
+                        cube_count: la_setting.cubes_along_keys.get(),
+                        visibility: decode_problem.visibility,
+                    },
+                    bp.shared_memory.clone(),
+                    1,
+                    1,
+                );
+                let operands_arg = KernelOperandsLaunch::attention(
+                    binding.query,
+                    key_a,
+                    val_a,
+                    None,
+                    binding.tables.mask,
+                    binding.tables.distance_bias,
+                    RawTensorLaunch::u32(binding.lengths),
+                    None,
+                    &[
+                        decode_problem.query_count as u32,
+                        decode_problem.key_count as u32,
+                    ],
+                    binding.scale,
+                );
+                let raw_out_arg = RawOutputsLaunch::attention_slots(
+                    RawTensorLaunch::vectorized(slot_out_a, sum, bp.slot_width_scalars),
+                    RawTensorLaunch::scalar(slot_max_a, sum),
+                    RawTensorLaunch::scalar(slot_sum_a, sum),
+                    None,
+                    None,
+                );
+
                 let (mut launcher, mut builder) = make_scope(grid.launch.cube_dim);
-                let q_c = TileTensor::register(binding.query, &mut launcher);
-                let k_c = TileTensor::register(key_a, &mut launcher);
-                let v_c = TileTensor::register(val_a, &mut launcher);
-                let o_c = TileTensor::register(binding.out, &mut launcher);
-                let so_c = <Tensor<Vector<f32, Const<4>>> as LaunchArg>::register(
-                    slot_out_a,
+                type Es = DynamicScalar<GenericSlot<1>>;
+                type Ev = DynamicScalar<GenericSlot<2>>;
+                type Eo = DynamicScalar<GenericSlot<3>>;
+                builder.scope.register_type::<Es>(staged);
+                builder.scope.register_type::<Ev>(prob);
+                builder.scope.register_type::<Eo>(out_elem);
+
+                let operands_c = KernelOperands::register(operands_arg, &mut launcher);
+                let unbound_c = ComptimeOption::<
+                    <StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+                >::register(ComptimeOptionArgs::None, &mut launcher);
+                let o_c = <Buffered as Destination>::Arg::<Eo>::register(
+                    OutputArgs::Tensor(binding.out),
                     &mut launcher,
                 );
-                let sm_c = <Tensor<f32> as LaunchArg>::register(slot_max_a, &mut launcher);
-                let ss_c = <Tensor<f32> as LaunchArg>::register(slot_sum_a, &mut launcher);
-                let tbl_c = ScoreTables::register(binding.tables, &mut launcher);
-                let len_c = <Tensor<u32> as LaunchArg>::register(binding.lengths, &mut launcher);
+                let raw_out_c = ComptimeOption::<RawOutputs>::register(
+                    ComptimeOptionArgs::Some(raw_out_arg),
+                    &mut launcher,
+                );
                 let part_c =
                     Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
 
-                let q_e = TileTensor::expand(&q_c, &mut builder);
-                let k_e = TileTensor::expand(&k_c, &mut builder);
-                let v_e = TileTensor::expand(&v_c, &mut builder);
-                let mut o_e = TileTensor::expand(&o_c, &mut builder);
-                let mut so_e =
-                    <Tensor<Vector<f32, Const<4>>> as LaunchArg>::expand(&so_c, &mut builder);
-                let mut sm_e = <Tensor<f32> as LaunchArg>::expand(&sm_c, &mut builder);
-                let mut ss_e = <Tensor<f32> as LaunchArg>::expand(&ss_c, &mut builder);
-                let tbl_e = ScoreTables::expand(&tbl_c, &mut builder);
-                let len_e = <Tensor<u32> as LaunchArg>::expand(&len_c, &mut builder);
+                let operands_e = KernelOperands::expand(&operands_c, &mut builder);
+                let unbound_e = ComptimeOption::<
+                    <StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+                >::expand(&unbound_c, &mut builder);
+                let mut o_e = <Buffered as Destination>::Arg::<Eo>::expand(&o_c, &mut builder);
+                let mut raw_out_e = ComptimeOption::<RawOutputs>::expand(&raw_out_c, &mut builder);
+                let mut slots_e = ComptimeOptionExpand::None;
                 let part_e = Partitioning::expand(&part_c, &mut builder);
 
                 // Buffer positions: 0=Q, 1=K, 2=K page_table, 3=V, 4=V page_table, ...
@@ -726,38 +777,28 @@ mod tests {
                     "decode K/V must stream, not Q or page tables"
                 );
 
-                let [sum, _, staged, prob] = bp
-                    .microkernel
-                    .served(&decode_problem.work_item())
-                    .served_kernel_elements();
-                type Es = DynamicScalar<GenericSlot<1>>;
-                type Ev = DynamicScalar<GenericSlot<2>>;
-                builder.scope.register_type::<Es>(staged);
-                builder.scope.register_type::<Ev>(prob);
-                let queries_e = u32::expand(&(), &mut builder);
-                let keys_e = u32::expand(&(), &mut builder);
-                let scale_e = f32::expand(&(), &mut builder);
-                hypercube_fragment_partial_attention_kernel::expand::<f32, Es, Ev, Const<4>>(
+                hypercube_composition_kernel::expand::<
+                    f32,
+                    Es,
+                    Ev,
+                    Eo,
+                    Const<1>,
+                    Buffered,
+                    StoredTileOperand,
+                >(
                     &builder.scope,
-                    bp.slot_width_scalars,
-                    &q_e,
-                    &k_e,
-                    &v_e,
+                    1,
+                    &operands_e,
+                    &unbound_e,
                     &mut o_e,
-                    &mut so_e,
-                    &mut sm_e,
-                    &mut ss_e,
-                    &tbl_e,
-                    &len_e,
-                    queries_e,
-                    keys_e,
-                    scale_e,
+                    ComptimeOptionExpand::None,
+                    ComptimeOptionExpand::None,
+                    &mut raw_out_e,
+                    &mut slots_e,
+                    ComptimeOptionExpand::None,
                     part_e,
-                    bp.microkernel,
-                    la_setting.cubes_along_keys.get(),
-                    decode_problem.visibility,
-                    bp.shared_memory.clone(),
-                    [sum, staged, prob],
+                    composed,
+                    [sum, staged, prob, out_elem],
                 );
             }
 

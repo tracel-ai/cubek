@@ -24,16 +24,18 @@ attention = ["matmul", "split-keys-merge"]
 attention-backward = ["attention"]
 random = []
 # How the cubes of a split-keys attention merge their partial rows.
-split-keys-merge = []
-reduce = []
+split-keys-merge = ["arrival"]
+reduce = ["arrival"]
 # The host's answer to each reduce operation, for the tests that check the reduce microkernels and
 # kernels against it.
 cpu-reference = ["reduce"]
 zero = []
 rms-norm = ["row-store"]
 swiglu = ["row-store", "dep:half"]
+map = ["row-store"]
+row-reduce = ["map", "row-store"]
 interpolate = []
-pool = []
+window-reduce = []
 # Where a producer of rows writes them, as computed or packed for a product's lhs.
 row-store = []
 # Items only tests outside the crate reach: the queries a consumer's tests read off a microkernel

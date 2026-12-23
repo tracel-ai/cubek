@@ -249,13 +249,15 @@ fn extract_mean(
     let out_binding = extractor.binding(mean.out_id).ok_or(Decline::Unserved {
         why: UNSUPPORTED_REDUCE,
     })?;
-    let accum_elem = extractor
-        .binding(mean.mid_id)
-        .or_else(|| extractor.binding(mean.count_id))
-        .map_or_else(
-            || accumulator_for(ReduceOperation::Mean, input_binding.storage_elem),
-            |binding| binding.storage_elem,
-        );
+    let accum_elem = out_binding
+        .accumulator_elem
+        .or_else(|| {
+            extractor
+                .binding(mean.mid_id)
+                .or_else(|| extractor.binding(mean.count_id))
+                .map(|binding| binding.storage_elem)
+        })
+        .unwrap_or_else(|| accumulator_for(ReduceOperation::Mean, input_binding.storage_elem));
     let space = stage.problem.space();
     let reduced_count = space.extent(mean.reduce_dim);
     if reduced_count == 0 {
@@ -312,15 +314,16 @@ fn extract_single_reduce(
         why: UNSUPPORTED_REDUCE,
     })?;
     let has_runtime_k = validate_runtime_k(extractor, *runtime_k_input)?;
-    let (out_id, out, out_elem, indices_id, indices_elem) = match node.outputs.as_slice() {
-        [out_id] => extract_single_output(extractor, *out_id)?,
-        [val_id, idx_id] => extract_indexed_outputs(extractor, *val_id, *idx_id)?,
-        _ => {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_REDUCE,
-            });
-        }
-    };
+    let (out_id, out, out_elem, accum_override, indices_id, indices_elem) =
+        match node.outputs.as_slice() {
+            [out_id] => extract_single_output(extractor, *out_id)?,
+            [val_id, idx_id] => extract_indexed_outputs(extractor, *val_id, *idx_id)?,
+            _ => {
+                return Err(Decline::Unserved {
+                    why: UNSUPPORTED_REDUCE,
+                });
+            }
+        };
     let space = stage.problem.space();
     let reduced_count = space.extent(*reduce_dim);
     if reduced_count == 0 {
@@ -347,7 +350,8 @@ fn extract_single_reduce(
         out_id,
         indices_id,
         input_elem: input_binding.storage_elem,
-        accum_elem: accumulator_for(operation, input_binding.storage_elem),
+        accum_elem: accum_override
+            .unwrap_or_else(|| accumulator_for(operation, input_binding.storage_elem)),
         out_elem,
         indices_elem,
         reduced_is_innermost: input.dims.last().copied() == Some(*reduce_dim),
@@ -359,6 +363,7 @@ type ExtractedOutputs<'a> = (
     TensorId,
     &'a cubek_std::operand::OperandSpec,
     ElemType,
+    Option<ElemType>,
     Option<TensorId>,
     Option<ElemType>,
 );
@@ -371,7 +376,14 @@ fn extract_single_output<'a>(
     let out_binding = extractor.binding(out_id).ok_or(Decline::Unserved {
         why: UNSUPPORTED_REDUCE,
     })?;
-    Ok((out_id, out, out_binding.storage_elem, None, None))
+    Ok((
+        out_id,
+        out,
+        out_binding.storage_elem,
+        out_binding.accumulator_elem,
+        None,
+        None,
+    ))
 }
 
 fn extract_indexed_outputs<'a>(
@@ -391,6 +403,7 @@ fn extract_indexed_outputs<'a>(
         val_id,
         val,
         val_binding.storage_elem,
+        val_binding.accumulator_elem,
         Some(idx_id),
         Some(idx_binding.storage_elem),
     ))
@@ -441,6 +454,7 @@ impl ReducePreparer {
         stage: &StagePlan,
         settings: &UnitCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if settings.units_per_cube_count == 0 {
             return Err(Decline::Unserved { why: ZERO_UNITS });
@@ -460,6 +474,7 @@ impl ReducePreparer {
             hw,
             stage,
             contract,
+            include_estimate,
             ReduceLaunch {
                 scope: Scope::Unit,
                 partitioning: Partitioning::new(specs.space(), levels),
@@ -495,6 +510,7 @@ impl ReducePreparer {
         stage: &StagePlan,
         settings: &UnitCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if settings.units_per_cube_count == 0 {
             return Err(Decline::Unserved { why: ZERO_UNITS });
@@ -521,6 +537,7 @@ impl ReducePreparer {
             hw,
             stage,
             contract,
+            include_estimate,
             ReduceLaunch {
                 scope: Scope::Unit,
                 partitioning: Partitioning::new(space, levels),
@@ -556,6 +573,7 @@ impl ReducePreparer {
         stage: &StagePlan,
         settings: &PlaneCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if settings.planes_per_cube_count == 0 {
             return Err(Decline::Unserved { why: ZERO_PLANES });
@@ -582,6 +600,7 @@ impl ReducePreparer {
             hw,
             stage,
             contract,
+            include_estimate,
             ReduceLaunch {
                 scope: Scope::Plane,
                 partitioning: Partitioning::new(specs.space(), levels),
@@ -619,6 +638,7 @@ impl ReducePreparer {
         stage: &StagePlan,
         settings: &CubeCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if settings.planes_per_cube_count == 0 {
             return Err(Decline::Unserved { why: ZERO_PLANES });
@@ -642,6 +662,7 @@ impl ReducePreparer {
             hw,
             stage,
             contract,
+            include_estimate,
             ReduceLaunch {
                 scope: Scope::Cube,
                 partitioning: Partitioning::new(specs.space(), levels),
@@ -683,6 +704,7 @@ impl ReducePreparer {
         stage: &StagePlan,
         settings: &HypercubeCompositionSettings,
         contract: Option<&SinkContract>,
+        include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if settings.split_count == 0 {
             return Err(Decline::Unserved {
@@ -719,6 +741,7 @@ impl ReducePreparer {
                 &mk_settings,
                 unit_lines,
                 contract,
+                include_estimate,
             ),
             false => prepare_hypercube_last_arrival_reduce(
                 hw,
@@ -728,6 +751,7 @@ impl ReducePreparer {
                 &mk_settings,
                 unit_lines,
                 contract,
+                include_estimate,
             ),
         }
     }
@@ -855,6 +879,7 @@ fn finalize_reduce(
     hw: &Hardware,
     stage: &StagePlan,
     contract: Option<&SinkContract>,
+    include_estimate: bool,
     launch: ReduceLaunch,
     node: MicrokernelNode,
     estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
@@ -868,8 +893,11 @@ fn finalize_reduce(
         false,
     )
     .validate(hw, &grid, contract)?;
-    let mut estimate = KernelEstimate::from(&grid);
-    estimate_fn(&grid, &mut estimate);
+    let estimate = include_estimate.then(|| {
+        let mut est = KernelEstimate::from(&grid);
+        estimate_fn(&grid, &mut est);
+        est
+    });
     let blueprint = CompositionBlueprint::single(
         launch.scope,
         dynamic_reduce_partitioning(&launch.partitioning),
@@ -882,10 +910,11 @@ fn finalize_reduce(
         workspace_bytes: StageExtractor::new(stage)
             .workspace_bytes()
             .saturating_add(launch.extra_workspace_bytes),
-        estimate: Some(estimate),
+        estimate,
     })
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
 fn prepare_hypercube_last_arrival_reduce(
     hw: &Hardware,
     stage: &StagePlan,
@@ -894,6 +923,7 @@ fn prepare_hypercube_last_arrival_reduce(
     mk_settings: &CubeStagedReduceMicrokernelSettings,
     unit_lines: usize,
     contract: Option<&SinkContract>,
+    include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
     if u32::try_from(specs.reduced_count).is_err() {
         return Err(Decline::Unserved {
@@ -940,6 +970,7 @@ fn prepare_hypercube_last_arrival_reduce(
         hw,
         stage,
         contract,
+        include_estimate,
         ReduceLaunch {
             scope: Scope::Hypercube,
             partitioning: Partitioning::new(space, split.levels),
@@ -969,6 +1000,7 @@ fn prepare_hypercube_last_arrival_reduce(
     )
 }
 
+#[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
 fn prepare_hypercube_atomic_reduce(
     hw: &Hardware,
     stage: &StagePlan,
@@ -977,6 +1009,7 @@ fn prepare_hypercube_atomic_reduce(
     mk_settings: &CubeStagedReduceMicrokernelSettings,
     unit_lines: usize,
     contract: Option<&SinkContract>,
+    include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
     HypercubeAtomicReduceMicrokernel::admits(item)?;
     if !hw
@@ -1002,6 +1035,7 @@ fn prepare_hypercube_atomic_reduce(
         hw,
         stage,
         contract,
+        include_estimate,
         ReduceLaunch {
             scope: Scope::Hypercube,
             partitioning: Partitioning::new(specs.space(), split.levels),
@@ -1187,12 +1221,15 @@ fn atomic_staging(
 }
 
 fn dynamic_reduce_partitioning(partitioning: &Partitioning) -> Partitioning {
-    let dynamic: Vec<Dimension> = partitioning
-        .space()
-        .dimensions()
-        .filter(|&d| d != SLOTS)
-        .collect();
-    StageExtractor::with_dynamic_dims(partitioning, &dynamic)
+    let mut dynamic = [BATCH; 8];
+    let mut len = 0usize;
+    for dim in partitioning.space().dimensions() {
+        if dim != SLOTS && len < dynamic.len() {
+            dynamic[len] = dim;
+            len += 1;
+        }
+    }
+    StageExtractor::with_dynamic_dims(partitioning, &dynamic[..len])
 }
 
 fn apply_operand_binding<O: Copy + Eq>(

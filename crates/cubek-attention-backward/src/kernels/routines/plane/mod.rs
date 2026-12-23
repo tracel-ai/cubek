@@ -5,7 +5,6 @@
 
 mod base;
 mod delta;
-mod kernel;
 mod key_gradient;
 mod query_gradient;
 

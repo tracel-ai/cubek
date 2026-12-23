@@ -1,14 +1,16 @@
-use crate::kernels::MatmulPartitioning;
-use crate::kernels::MatmulRoutineProblem;
+use crate::kernels::{MatmulPartitioning, MatmulRoutineProblem};
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
+use cubek_compose::{CompositionBlueprint, ContractMicrokernel};
+use cubek_microkernel::matmul::cube::{CubeShuffleMatmulMicrokernel, CubeShuffleMatmulResolved};
 use cubek_microkernel::matmul::{
-    MatmulDimensions, MatmulMicrokernel, MatmulOperand, MatmulOperands,
+    MatmulDimensions, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulWorkItem,
 };
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::{BlockScales, Packing};
 use cubek_std::matmul_dimensions::{K, N, NI};
+use cubek_std::scope::Scope;
 
 /// What a routine's launch compiles: the microkernel, the partitioning that places its
 /// work items, the width each operand binds at, and what its cubes walk beside the microkernel.
@@ -147,5 +149,24 @@ impl<M> MatmulBlueprint<M> {
             block_scales: MatmulOperands::all(BlockScales::Fields),
             shared_memory: (),
         }
+    }
+}
+
+impl MatmulBlueprint<CubeShuffleMatmulMicrokernel> {
+    /// Builds the compile-time [`CompositionBlueprint`] for a prepared cube-shuffle matmul using
+    /// `resolved` (which may specialize for one or multiple column roles).
+    pub(crate) fn to_composition_blueprint(
+        &self,
+        item: &MatmulWorkItem,
+        resolved: CubeShuffleMatmulResolved,
+    ) -> CompositionBlueprint {
+        CompositionBlueprint::for_contract(
+            Scope::Cube,
+            ContractMicrokernel::CubeShuffle {
+                microkernel: resolved,
+                reads: self.microkernel.reads(item),
+                persistent: self.partitioning.shares_boxes(),
+            },
+        )
     }
 }

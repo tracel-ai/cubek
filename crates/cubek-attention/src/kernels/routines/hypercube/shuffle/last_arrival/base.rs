@@ -1,7 +1,3 @@
-use super::kernel::{
-    hypercube_last_arrival_shuffle_attention_kernel,
-    hypercube_last_arrival_shuffle_attention_packed_kernel,
-};
 use crate::kernels::{
     ArrivingSlotsAttentionWorkspaceView, AttentionArrivingSlots, AttentionBinder,
     AttentionCacheBinding, AttentionMergeArgs, AttentionRoutine, AttentionRoutineProblem,
@@ -9,11 +5,18 @@ use crate::kernels::{
     HypercubeShuffleAttentionRoutineBlueprint, HypercubeShuffleAttentionRoutineSettings,
     HypercubeShuffleLaunch, HypercubeShuffleMerge, PackedCacheBinding,
 };
+use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::prelude::{BufferArg, TensorArg};
 use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::launch::StoredTileOperand;
+use cubek_compose::{
+    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
+    RawTensorLaunch, VoidDestination, hypercube_composition_kernel,
+};
 use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernel;
 use cubek_std::routine::Grid;
+use cubek_std::scope::Scope;
 
 /// The hypercube shuffle merged in its own launch: every cube counts itself in at its box, and
 /// the last to arrive merges the box's slots into the output ([`HypercubeMerge::LastArrival`]).
@@ -103,32 +106,52 @@ fn arrive_over_tiles(
     // strides, and reads no slot but its box's, acquired after every cube of the box stored its own
     // where the counters start at zero, as every launch leaves them. A box whose counter does not
     // is merged early or never, which costs its answer: no access leaves its buffer.
+    let composed = CompositionBlueprint::for_attention(
+        Scope::Hypercube,
+        AttentionMicrokernel::HypercubeLastArrivalShuffle {
+            microkernel: launch.microkernel,
+            merge: launch.shape,
+            visibility: launch.visibility,
+            packed: false,
+        },
+    );
+    let [sum, eq, ek, _ev, eo] = launch.operand_elements;
+    let operands = KernelOperandsLaunch::attention(
+        launch.query,
+        key,
+        value,
+        None,
+        launch.tables.mask,
+        launch.tables.distance_bias,
+        RawTensorLaunch::u32(launch.lengths),
+        launch.query_ends.map(RawTensorLaunch::u32),
+        &[launch.query_count, launch.key_count],
+        launch.scale,
+    );
+    let raw_out = RawOutputsLaunch::attention_slots(
+        RawTensorLaunch::vectorized(slot_out, sum, launch.width_scalars),
+        RawTensorLaunch::scalar(slot_max, sum),
+        RawTensorLaunch::scalar(slot_sum, sum),
+        Some(RawTensorLaunch::scalar(out, eo)),
+        logsumexp.map(|t| RawTensorLaunch::scalar(t, sum)),
+    );
     unsafe {
-        hypercube_last_arrival_shuffle_attention_kernel::launch_unchecked(
+        hypercube_composition_kernel::launch_unchecked::<VoidDestination, StoredTileOperand>(
             launch.client,
             launch.cube_count,
             launch.cube_dim,
             launch.width_scalars,
-            launch.query,
-            key,
-            value,
-            out,
-            logsumexp.into(),
-            slot_out,
-            slot_max,
-            slot_sum,
-            arrivals,
-            launch.tables,
-            launch.lengths,
-            launch.query_ends.into(),
-            launch.query_count,
-            launch.key_count,
-            launch.scale,
+            operands,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::Some(raw_out),
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::Some(arrivals),
             launch.launcher.partitioning_arg(),
-            launch.microkernel,
-            launch.shape,
-            launch.visibility,
-            launch.operand_elements,
+            composed,
+            [sum, eq, ek, eo],
         );
     }
 }
@@ -143,34 +166,54 @@ fn arrive_over_packed(
     arrivals: BufferArg,
 ) {
     let [slot_out, slot_max, slot_sum] = launch.slots;
+    let composed = CompositionBlueprint::for_attention(
+        Scope::Hypercube,
+        AttentionMicrokernel::HypercubeLastArrivalShuffle {
+            microkernel: launch.microkernel,
+            merge: launch.shape,
+            visibility: launch.visibility,
+            packed: true,
+        },
+    );
+    let [sum, e] = launch.kernel_elements;
+    let operands = KernelOperandsLaunch::attention(
+        launch.query,
+        cache.key,
+        cache.value,
+        cache.fixup,
+        launch.tables.mask,
+        launch.tables.distance_bias,
+        RawTensorLaunch::u32(launch.lengths),
+        launch.query_ends.map(RawTensorLaunch::u32),
+        &[launch.query_count, launch.key_count],
+        launch.scale,
+    );
+    let raw_out = RawOutputsLaunch::attention_slots(
+        RawTensorLaunch::vectorized(slot_out, sum, launch.width_scalars),
+        RawTensorLaunch::scalar(slot_max, sum),
+        RawTensorLaunch::scalar(slot_sum, sum),
+        Some(RawTensorLaunch::scalar(out, e)),
+        None,
+    );
     // SAFETY: as the tiles' launch; a field indexes its codebook, which holds an entry for every
     // index (`PackedAttentionCache::admit`).
     unsafe {
-        hypercube_last_arrival_shuffle_attention_packed_kernel::launch_unchecked(
+        hypercube_composition_kernel::launch_unchecked::<VoidDestination, StoredTileOperand>(
             launch.client,
             launch.cube_count,
             launch.cube_dim,
             launch.width_scalars,
-            launch.query,
-            cache.key,
-            cache.value,
-            cache.fixup.into(),
-            out,
-            slot_out,
-            slot_max,
-            slot_sum,
-            arrivals,
-            launch.tables,
-            launch.lengths,
-            launch.query_ends.into(),
-            launch.query_count,
-            launch.key_count,
-            launch.scale,
+            operands,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::Some(raw_out),
+            ComptimeOptionArgs::None,
+            ComptimeOptionArgs::Some(arrivals),
             launch.launcher.partitioning_arg(),
-            launch.microkernel,
-            launch.shape,
-            launch.visibility,
-            launch.kernel_elements,
+            composed,
+            [sum, e, e, e],
         );
     }
 }

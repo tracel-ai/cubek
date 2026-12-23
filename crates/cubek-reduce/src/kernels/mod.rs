@@ -8,6 +8,7 @@ pub mod testing;
 mod binder;
 mod blueprint;
 mod candidate;
+mod composition;
 mod domain;
 mod executor;
 mod key;

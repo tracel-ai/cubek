@@ -1,7 +1,5 @@
 //! Hypercube-scope composition settings ([`HypercubeCompositionSettings`]).
 
-use cubecl::tile::space::CubeOrder;
-
 use super::CubeCompositionSettings;
 
 /// Hypercube-scope reduction merge variant selected by [`HypercubeCompositionSettings`].
@@ -21,8 +19,6 @@ pub enum HypercubeReduceMode {
 pub struct HypercubeCompositionSettings {
     /// Number of cooperating cube splits along the partitioned reduction dimension.
     pub split_count: u32,
-    /// Dispatch order distributing boxes across the grid.
-    pub cube_order: CubeOrder,
     /// Per-cube settings governing each cooperating cube.
     pub cube: CubeCompositionSettings,
     /// Merge variant used when preparing a hypercube-scope reduction stage.
@@ -33,7 +29,6 @@ impl HypercubeCompositionSettings {
     /// Baseline hypercube-scope configuration with four cubes per worker and default cube settings.
     pub const DEFAULT: Self = Self {
         split_count: 4,
-        cube_order: CubeOrder::RowMajor,
         cube: CubeCompositionSettings::DEFAULT,
         reduce_mode: HypercubeReduceMode::Auto,
     };
