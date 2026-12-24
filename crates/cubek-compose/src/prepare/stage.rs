@@ -471,8 +471,7 @@ mod tests {
             );
             let pool_planes = (hw.properties.hardware.max_units_per_cube
                 / hw.dispatch_plane_size().max(1))
-            .min(4)
-            .max(1);
+            .clamp(1, 4);
             let pool_cube = ScopeSettings::Cube(CubeCompositionSettings {
                 planes_per_cube_count: pool_planes,
                 ..CubeCompositionSettings::DEFAULT

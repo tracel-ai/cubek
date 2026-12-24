@@ -28,7 +28,7 @@ pub fn eval_program_f32<N: Size>(
         reason = "CubeCL #[unroll] loops require an integer range"
     )]
     #[unroll]
-    for step_idx in 0..comptime!(program.step_count) {
+    for step_idx in 0..program.step_count {
         let step = comptime!(program.steps[step_idx]);
         results.push(eval_step::<N>(loaded, &results, scalar0, step));
     }

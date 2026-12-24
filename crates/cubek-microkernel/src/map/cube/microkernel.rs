@@ -8,7 +8,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// One cube's runs, a unit group each laid out as `share` says: executes `program` elementwise in
 /// `f32` SSA registers over hoisted flat input views and writes the output step through
 /// [`CubeStore`].
-#[allow(clippy::too_many_arguments)]
 #[cube]
 pub fn cube_map_microkernel<E: Float, N: Size>(
     cube: &Region,
@@ -34,7 +33,7 @@ pub fn cube_map_microkernel<E: Float, N: Size>(
         let view_tiles = build_view_tiles(in0, in1, in2, in3, &group, program);
         let mut flats = Sequence::<Masked<'_, Vector<E, N>, Coords1d>>::new();
         #[unroll]
-        for input_idx in 0..comptime!(program.input_count) {
+        for input_idx in 0..program.input_count {
             flats.push(view_tiles.index(input_idx).flat::<E, N>());
         }
         let mut run_out = store.owner(&group, slot * run_lines);
@@ -61,7 +60,7 @@ fn eval_and_write_line<E: Float, N: Size>(
 ) {
     let mut loaded = Sequence::<Vector<f32, N>>::new();
     #[unroll]
-    for input_idx in 0..comptime!(program.input_count) {
+    for input_idx in 0..program.input_count {
         loaded.push(cast_to_f32::<E, N>(flats.index(input_idx).read(line)));
     }
     let result = eval_program::<E, N>(&loaded, scalar0, program);
@@ -83,10 +82,10 @@ fn build_view_tiles(
         reason = "CubeCL #[unroll] loops require an integer range"
     )]
     #[unroll]
-    for input_idx in 0..comptime!(program.input_count) {
+    for input_idx in 0..program.input_count {
         let spec = comptime!(program.inputs[input_idx]);
-        let tile = select_input_tile(in0, in1, in2, in3, group, comptime!(spec.operand_index));
-        let view = restrict_if_present(&tile, comptime!(spec.restricted_dim));
+        let tile = select_input_tile(in0, in1, in2, in3, group, spec.operand_index);
+        let view = restrict_if_present(&tile, spec.restricted_dim);
         views.push(view);
     }
     views

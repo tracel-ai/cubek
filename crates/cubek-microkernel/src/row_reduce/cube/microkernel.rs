@@ -7,7 +7,6 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// One cube's row: each of `cube`'s `plane_count` planes reduces its run of the row through
 /// `plane`, writes its partial to its shared-memory slot, synchronizes, combines all slots under
 /// `plane.program().monoid`, synchronizes again before slot reuse, and writes through `CubeStore`.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
     cube: &Region,
@@ -22,7 +21,7 @@ pub fn cube_row_reduce_microkernel<E: Float, N: Size>(
     let mut store = CubeStore::new::<E, N>(out.clone(), stage);
     let width = N::value();
     let run_lines = comptime!(RunShare::lines_of(plane.run_element_count(), width));
-    let monoid = comptime!(plane.program().monoid);
+    let monoid = plane.program().monoid;
     let dim_count = plane.run_element_count() * plane_count;
     let owner = plane.runtime();
 
