@@ -1,9 +1,9 @@
 //! Devices a dev machine cannot show you, as functions a routine's geometry is unit-tested
 //! against, and the few changes a test makes to one.
 //!
-//! A card is what its driver would report ([`DescribedCard`]), and cubecl decides from it what
-//! the runtime would offer. An unverified card is written from published figures: it says which
-//! kernels are allowed on it, never how fast they run, and no runtime ever reads it.
+//! A card is what its driver would report, and cubecl decides from it what the runtime would
+//! offer. An unverified card is written from published figures: it says which kernels are allowed
+//! on it, never how fast they run, and no runtime ever reads it.
 
 use std::sync::Arc;
 
