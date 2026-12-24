@@ -408,15 +408,6 @@ impl CubeShuffleMatmulMicrokernelSettings {
             Self::new(Shuffle(Plane::ONE_READ_ONE_TRANSACTION), 8),
         ]
     }
-
-    /// Why the cubes these settings name come back empty: their plane's reason
-    /// ([`Microkernel::decline`]).
-    fn decline(&self) -> &'static str {
-        match self.plane {
-            CubeShufflePlaneSettings::Shuffle(_) => CubeShuffleMatmulMicrokernel::DECLINE,
-            CubeShufflePlaneSettings::Fragment(_) => CubeShuffleMatmulMicrokernel::FRAGMENT_DECLINE,
-        }
-    }
 }
 
 impl core::fmt::Display for CubeShuffleMatmulMicrokernelSettings {
@@ -647,10 +638,6 @@ impl CubeShuffleMatmulMicrokernel {
 }
 
 impl CubeShuffleMatmulMicrokernel {
-    /// What a cube of tensor-core planes declines.
-    pub(crate) const FRAGMENT_DECLINE: &'static str =
-        "the cube shuffle's fragment planes need a manual mma and extents they cover whole";
-
     /// What a packed rhs beside more rows than a plane holds whole is declined with.
     pub const PACKED_ROWS_OUT_OF_RANGE: Decline = Decline::ShapeUnserved {
         why: "against a packed rhs these planes hold every row whole, at most 8",
@@ -1078,11 +1065,6 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
     /// admits.
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
         admits_item(item)
-    }
-
-    /// Why a setting's cubes come back empty: its plane's reason.
-    fn decline(settings: &Self::Settings) -> &'static str {
-        settings.decline()
     }
 
     /// Its plane microkernel's at the settings' plane count, its planes meeting as `hw`'s cubes

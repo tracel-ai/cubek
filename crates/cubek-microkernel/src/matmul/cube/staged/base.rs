@@ -118,6 +118,9 @@ pub enum CubeStagedDrain {
     },
 }
 
+const NO_PLANE_GROUP_WHY: &str = "this setting deals tiles to plane groups, whose plane group MMA \
+                                  this device or product does not take";
+
 const NO_FRAGMENT_WHY: &str = "the device offers no matrix instruction for the product's elements \
                                and sum at these settings' grid";
 
@@ -798,12 +801,6 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
         CubeStagedMatmulPlan::admits(item)
     }
 
-    /// Where the settings put the planes on plane groups, that the plane group MMA's rules do not
-    /// hold for this device or product; [`DECLINE`](Self::DECLINE) otherwise.
-    fn decline(settings: &Self::Settings) -> &'static str {
-        settings.decline()
-    }
-
     /// Every plane microkernel this device offers, at the settings' layout and requests; against
     /// packed inputs, those over their block-split space
     /// (`candidates_in_blocks`). Each one whose sum the tile layer opens in the instruction its
@@ -926,7 +923,7 @@ impl CubeStagedMatmulMicrokernel {
         opens: bool,
     ) -> Decline {
         if settings.plane.holder == ComputeScope::MMA_PLANE_GROUP {
-            return Self::elements_refusal(hw, item, settings.plane.holder, settings.decline());
+            return Self::elements_refusal(hw, item, settings.plane.holder, NO_PLANE_GROUP_WHY);
         }
         if hw.plane_dim().is_err() {
             return Self::NO_PLANE_WIDTH;
@@ -2067,30 +2064,19 @@ mod tests {
             ElemType::Float(FloatKind::F16),
             ElemType::Float(FloatKind::F32),
         );
-        let hw = devices::offering_cmma(
-            devices::bare_h100(),
-            [MmaConfig {
-                a_type: f16,
-                b_type: f16,
-                cd_type: f32,
-                m: 16,
-                n: 16,
-                k: 16,
-            }],
-        );
-        let two_steps = CubeStagedMatmulMicrokernelSettings::DEFAULT.stage_steps(2);
-
-        let refused =
-            CubeStagedMatmulMicrokernel::best(&hw, &decoding_nvfp4(nvfp4(), f16, f32), &two_steps);
-
+        let refused = |hw: &Hardware| {
+            let two_steps = CubeStagedMatmulMicrokernelSettings::DEFAULT.stage_steps(2);
+            let pair = decoding_nvfp4(nvfp4(), f16, f32);
+            CubeStagedMatmulMicrokernel::best(hw, &pair, &two_steps).err()
+        };
         assert_eq!(
-            refused.err(),
+            refused(&offering_f16()),
             Some(CubeStagedMatmulMicrokernel::NO_BLOCK_SCALED_INSTRUCTION)
         );
 
         let e4m3 = ElemType::Float(FloatKind::E4M3);
-        let hw = devices::offering_scaled_mma(
-            hw,
+        let of_other_formats = devices::offering_scaled_mma(
+            offering_f16(),
             [ScaledMmaConfig {
                 a_type: e4m3,
                 b_type: e4m3,
@@ -2102,14 +2088,10 @@ mod tests {
                 scales_factor: 1,
             }],
         );
-        let refused =
-            CubeStagedMatmulMicrokernel::best(&hw, &decoding_nvfp4(nvfp4(), f16, f32), &two_steps);
-
+        let why = NO_BLOCK_SCALED_INSTRUCTION_WHY;
         assert_eq!(
-            refused.err(),
-            Some(Decline::FormatUnserved {
-                why: NO_BLOCK_SCALED_INSTRUCTION_WHY
-            })
+            refused(&of_other_formats),
+            Some(Decline::FormatUnserved { why })
         );
     }
 
@@ -2117,15 +2099,18 @@ mod tests {
     /// one takes them.
     #[test]
     fn a_refusal_blames_the_card_only_for_elements_no_instruction_takes() {
-        let f16 = ElemType::Float(FloatKind::F16);
-        let f64 = ElemType::Float(FloatKind::F64);
-        let hw = devices::offering_wgmma(
+        let (f16, f32, f64) = (
+            ElemType::Float(FloatKind::F16),
+            ElemType::Float(FloatKind::F32),
+            ElemType::Float(FloatKind::F64),
+        );
+        let wgmma = devices::offering_wgmma(
             devices::bare_h100(),
             [WgmmaConfig {
                 elems: WgmmaElems {
                     a: f16,
                     b: f16,
-                    cd: ElemType::Float(FloatKind::F32),
+                    cd: f32,
                 },
                 m: 64,
                 n_granularity: 8,
@@ -2133,37 +2118,29 @@ mod tests {
                 k: 16,
             }],
         );
-        let item = |element, sum| MatmulWorkItem {
-            elements: MatmulOperands::all(element),
-            sum,
-            blocks: None,
-            dimensions: MatmulDimensions::MNK,
-            ..decoding_nvfp4(None, f16, sum)
-        };
-        let grouped =
-            CubeStagedMatmulMicrokernelSettings::DEFAULT.held_by(ComputeScope::MMA_PLANE_GROUP);
-        let why = grouped.decline();
-        let f32 = ElemType::Float(FloatKind::F32);
+        let ungrouped = CubeStagedMatmulMicrokernelSettings::DEFAULT;
+        let grouped = ungrouped.held_by(ComputeScope::MMA_PLANE_GROUP);
+        let refused =
+            |hw: &Hardware, settings: &CubeStagedMatmulMicrokernelSettings, element, sum| {
+                let item = MatmulWorkItem {
+                    elements: MatmulOperands::all(element),
+                    sum,
+                    blocks: None,
+                    dimensions: MatmulDimensions::MNK,
+                    ..decoding_nvfp4(None, f16, sum)
+                };
+                CubeStagedMatmulMicrokernel::emptied(hw, &item, settings, false)
+            };
 
-        let lacking = CubeStagedMatmulMicrokernel::best(&hw, &item(f64, f64), &grouped);
-        let offered = CubeStagedMatmulMicrokernel::emptied(&hw, &item(f16, f32), &grouped, false);
-
-        assert_eq!(lacking.err(), Some(Decline::DeviceLacks { why }));
-        assert_eq!(offered, Decline::Unserved { why });
-
-        let settings = CubeStagedMatmulMicrokernelSettings::DEFAULT;
-        let ungridded = CubeStagedMatmulMicrokernel::emptied(
-            &offering_f16(),
-            &item(f16, f32),
-            &settings,
-            false,
-        );
-        assert_eq!(
-            ungridded,
-            Decline::Unserved {
-                why: NO_FRAGMENT_WHY
-            }
-        );
+        for (hw, settings, why) in [
+            (wgmma, grouped, NO_PLANE_GROUP_WHY),
+            (offering_f16(), ungrouped, NO_FRAGMENT_WHY),
+        ] {
+            let lacking = refused(&hw, &settings, f64, f64);
+            let offered = refused(&hw, &settings, f16, f32);
+            assert_eq!(lacking, Decline::DeviceLacks { why });
+            assert_eq!(offered, Decline::Unserved { why });
+        }
     }
 
     /// A device whose deepest 16-bit instruction is deeper than an NVFP4 scale block, as RDNA's
