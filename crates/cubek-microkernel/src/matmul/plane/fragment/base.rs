@@ -446,14 +446,19 @@ impl PlaneFragmentMatmulMicrokernel {
         }
     }
 
+    /// The values of `K` one unit reads in one lane run on `hw`, where this plane loads its
+    /// fragments in lane runs: manual MMA fragments a stage deep on a target whose [`LaneMap`]
+    /// covers the instruction's shape and plane width. `None` otherwise.
+    pub fn lane_run(&self, hw: &Hardware) -> Option<usize> {
+        lane_run(self, hw)
+    }
+
     /// The values of `K` one unit reads in one run where it decodes a packed rhs as it loads its
     /// fragments on `hw`: its share of each of the settings' steps of its instruction. A load of
     /// the rhs is no wider. `None` for a plane reading no packed rhs so: a float one, or the
     /// block-scaled instruction's.
     pub fn decoding_run(&self, hw: &Hardware) -> Option<usize> {
-        let run = Self::decoding_values(hw)?;
-        self.decodes_packed_rhs()
-            .then(|| self.grid.depth.get() * run)
+        decoding_run(self, hw)
     }
 
     /// Whether its units decode a packed rhs as they load its fragments: a plane over a packed
@@ -593,30 +598,6 @@ impl PlaneFragmentMatmulMicrokernel {
         offered && hw.plane_size() == Ok(LaneMap::PLANE_UNITS as u32)
     }
 
-    /// Whether a packed `item`'s operands are what the fragments contract: a 16-bit lhs, and a
-    /// packed rhs of `e2m1` codes under one level of `ue4m3` or `ue8m0` block scales (every outer
-    /// level a single whole-tensor scale stripped for the sum), read along `K` alone, under scale
-    /// blocks along `K` a whole number of
-    /// [`DECODED_BLOCK_VALUE_COUNT`](Self::DECODED_BLOCK_VALUE_COUNT) long.
-    fn serves(item: &MatmulWorkItem, space: &MatmulBlocks) -> bool {
-        let rhs = &space.operand(MatmulOperand::Rhs);
-        let sixteen_bits = matches!(
-            item.elements.lhs,
-            ElemType::Float(FloatKind::F16 | FloatKind::BF16)
-        );
-        let e2m1_exact = space
-            .packings
-            .rhs
-            .is_some_and(|packing| exact_fragment_scales(&packing.scheme));
-        sixteen_bits
-            && e2m1_exact
-            && rhs.lined() == K
-            && rhs.read(N) == 1
-            && rhs
-                .grouping(K, space.k)
-                .is_some_and(|block| block.is_multiple_of(Self::DECODED_BLOCK_VALUE_COUNT))
-    }
-
     /// The planes against the packed rhs of `space`: the fewest fragments along `m` covering the
     /// rows where the item holds its rows whole (up to
     /// [`MAX_PACKED_ROW_COUNT`](Self::MAX_PACKED_ROW_COUNT)), or the settings' fragments along
@@ -636,82 +617,7 @@ impl PlaneFragmentMatmulMicrokernel {
         Self::decoding_instruction(hw, item.elements.lhs, item.sum)
             .zip(Self::decoding_values(hw))
             .into_iter()
-            .flat_map(move |(shape, run)| Self::decoding_planes(hw, item, grid, space, shape, run))
-    }
-
-    /// [`packed_candidates`](Self::packed_candidates) on the decoding instruction of `shape`, whose
-    /// units each read `run` values of `K` of one instruction.
-    fn decoding_planes(
-        hw: &Hardware,
-        item: &MatmulWorkItem,
-        grid: PlaneFragmentGrid,
-        space: MatmulBlocks,
-        shape: MmaConfig,
-        run: usize,
-    ) -> impl Iterator<Item = Self> {
-        let window = grid.depth.get() * shape.k as usize;
-        // A unit's run of the window, its share of `k` of each of the window's instructions, is
-        // whole reads of the rhs, and the window whole reads of its scales: each read as widely as
-        // the device's word load and the run hold whole ([`MatmulBlocks::within`]). Tile-ordered
-        // NVFP4 row-by-row widens to 4 words (32 values = 2 scale blocks) at `depth = 8` (`run =
-        // 32`) on 128-bit load hardware and stays at 2 words (16 values) at `depth = 4` (`run =
-        // 16`).
-        let run_values = grid.depth.get() * run;
-        let hw_word_cap = hw.register_values(ElemType::UInt(UIntKind::U32));
-        let capped_run = space.packings.rhs.map_or(run_values, |packing| {
-            run_values.min(hw_word_cap.saturating_mul(packing.scheme.num_quants()))
-        });
-        let planned = space.within(capped_run, window).filter(|planned| {
-            run_values.is_multiple_of(planned.operand(MatmulOperand::Rhs).read(K))
-        });
-        let reads_whole = planned.is_some();
-        let space = planned.unwrap_or(space);
-        // A window states `K` as whole scale blocks, and each unit's run reads whole scale blocks
-        // whenever it spans more than one (`load_e2m1_run`).
-        let blocks_whole = space
-            .operand(MatmulOperand::Rhs)
-            .grouping(K, space.k)
-            .is_some_and(|block| {
-                window.is_multiple_of(block) && run_values.is_multiple_of(block.min(run_values))
-            });
-        let instruction = PlaneFragmentInstruction::mma(shape);
-        let [(_, rows_edge), (_, columns), _] = instruction.shape_along(grid.rows_along);
-        // A plane holding every row whole holds the fewest fragments along `m` covering those rows
-        // (up to `MAX_PACKED_ROW_COUNT`); one whose rows are tiled, a stage's, holds the grid's
-        // fragments along `m`, each against the rhs fragment decoded once a step.
-        let rows_fit = match item.rows {
-            MatmulRows::Whole(rows) => {
-                (1..=Self::MAX_PACKED_ROW_COUNT).contains(&rows)
-                    && grid.along_m.get() == rows.div_ceil(rows_edge)
-            }
-            MatmulRows::Tiled => true,
-        };
-        let windowed = rows_fit && grid.fragment_depth == PlaneFragmentDepth::Stage;
-        let offered = windowed
-            && Self::serves(item, &space)
-            && reads_whole
-            && blocks_whole
-            && space.k.is_multiple_of(window)
-            && Self::decodes(hw, item.elements.lhs, item.sum);
-        (1..=grid.along_n.get())
-            .rev()
-            .filter(move |&along_n| offered && space.n.is_multiple_of(along_n * columns))
-            .filter_map(move |along_n| {
-                let plane = Self {
-                    instruction,
-                    cost: instruction.cost(&hw.target),
-                    orders: instruction.orders(item.layouts),
-                    grid: PlaneFragmentGrid {
-                        along_n: NonZeroUsize::new(along_n)?,
-                        ..grid
-                    },
-                    dimensions: item.dimensions,
-                    blocks: None,
-                    k_stated: PlaneFragmentKStatement::Caller,
-                    unit: PlaneUnit::Instruction,
-                };
-                Some(plane.with_blocks(Some(space)))
-            })
+            .flat_map(move |(shape, run)| decoding_planes(hw, item, grid, space, shape, run))
     }
 
     /// The plane against decoded stages of `item`, cut by the tile as a float plane is, its unit
@@ -1579,7 +1485,8 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
         "the plane microkernel needs a matrix instruction the device offers for the product's ",
         "elements at a plane width it commits to, one the tile picks for the grid's fragments, ",
         "and against a packed rhs a grid a stage deep whose windows of K are whole scale blocks ",
-        "and reads and close K",
+        "and reads and close K, with each unit's run of K spanning whole scale blocks or dividing ",
+        "one scale block",
     );
 
     /// [`DECLINE`](Self::DECLINE), and for a grid dealt to plane groups what the plane group MMA
@@ -1705,24 +1612,154 @@ impl MatmulMicrokernel for PlaneFragmentMatmulMicrokernel {
     }
 }
 
-/// Whether `scheme` is `e2m1` codes under one block-scale level of `ue4m3` or `ue8m0` scales
-/// (whose product with an `e2m1` code is exact in 16 bits), every outer level a single whole-tensor
-/// scale that the sum takes: the only packed formats lane runs decode.
-fn exact_fragment_scales(scheme: &QuantScheme) -> bool {
-    let inner_exact = matches!(
-        scheme.levels[0],
-        Some(BlockScale {
-            dtype: ScaleDtype::UE4M3 | ScaleDtype::UE8M0,
-            ..
-        })
+/// As [`PlaneFragmentMatmulMicrokernel::lane_run`].
+fn lane_run(plane: &PlaneFragmentMatmulMicrokernel, hw: &Hardware) -> Option<usize> {
+    let PlaneFragmentInstruction::Mma { shape, .. } = plane.instruction else {
+        return None;
+    };
+    if plane.grid.fragment_depth != PlaneFragmentDepth::Stage {
+        return None;
+    }
+    if hw.plane_size() != Ok(LaneMap::PLANE_UNITS as u32) {
+        return None;
+    }
+    let map = LaneMap::try_from(&*hw.target).ok()?;
+    let matches_shape = map.edges() == (shape.m as usize, shape.n as usize)
+        && map.depths().contains(&(shape.k as usize));
+    matches_shape.then(|| plane.grid.depth.get() * map.values_per_unit(shape.k as usize))
+}
+
+/// As [`PlaneFragmentMatmulMicrokernel::decoding_run`].
+fn decoding_run(plane: &PlaneFragmentMatmulMicrokernel, hw: &Hardware) -> Option<usize> {
+    if !plane.decodes_packed_rhs() {
+        return None;
+    }
+    lane_run(plane, hw)
+}
+
+/// Whether a packed `item`'s operands are what the fragments contract: a 16-bit lhs, and a packed
+/// rhs of `e2m1` codes under one level of `ue4m3` (with any outer whole-tensor scales stripped for
+/// the sum) or `ue8m0` (with no outer levels) block scales, read along `K` alone, under scale
+/// blocks along `K` a whole number of
+/// [`PlaneFragmentMatmulMicrokernel::DECODED_BLOCK_VALUE_COUNT`] long.
+fn serves_packed(item: &MatmulWorkItem, space: &MatmulBlocks) -> bool {
+    let rhs = &space.operand(MatmulOperand::Rhs);
+    let sixteen_bits = matches!(
+        item.elements.lhs,
+        ElemType::Float(FloatKind::F16 | FloatKind::BF16)
     );
-    let outer_whole_tensor = scheme
-        .levels
-        .iter()
-        .skip(1)
-        .flatten()
-        .all(|level| level.size == BlockSize::TENSOR);
-    scheme.value == QuantValue::E2M1 && inner_exact && outer_whole_tensor
+    let e2m1_exact = space
+        .packings
+        .rhs
+        .is_some_and(|packing| exact_fragment_scales(&packing.scheme));
+    sixteen_bits
+        && e2m1_exact
+        && rhs.lined() == K
+        && rhs.read(N) == 1
+        && rhs.grouping(K, space.k).is_some_and(|block| {
+            block.is_multiple_of(PlaneFragmentMatmulMicrokernel::DECODED_BLOCK_VALUE_COUNT)
+        })
+}
+
+/// Packed-rhs candidates on the decoding instruction of `shape`, whose units each read `run`
+/// values of `K` of one instruction.
+fn decoding_planes(
+    hw: &Hardware,
+    item: &MatmulWorkItem,
+    grid: PlaneFragmentGrid,
+    space: MatmulBlocks,
+    shape: MmaConfig,
+    run: usize,
+) -> impl Iterator<Item = PlaneFragmentMatmulMicrokernel> {
+    let window = grid.depth.get() * shape.k as usize;
+    // A unit's run of the window, its share of `k` of each of the window's instructions, is whole
+    // reads of the rhs, and the window whole reads of its scales: each read as widely as the
+    // device's word load and the run hold whole ([`MatmulBlocks::within`]). Tile-ordered NVFP4
+    // row-by-row widens to 4 words (32 values = 2 scale blocks) at `depth = 8` (`run = 32`) on
+    // 128-bit load hardware and stays at 2 words (16 values) at `depth = 4` (`run = 16`).
+    let run_values = grid.depth.get() * run;
+    let hw_word_cap = hw.register_values(ElemType::UInt(UIntKind::U32));
+    let capped_run = space.packings.rhs.map_or(run_values, |packing| {
+        run_values.min(hw_word_cap.saturating_mul(packing.scheme.num_quants()))
+    });
+    let planned = space
+        .within(capped_run, window)
+        .filter(|planned| run_values.is_multiple_of(planned.operand(MatmulOperand::Rhs).read(K)));
+    let reads_whole = planned.is_some();
+    let space = planned.unwrap_or(space);
+    // A window states `K` as whole scale blocks, and each unit's run either spans whole scale
+    // blocks or divides one scale block so no unit crosses a block boundary (`load_e2m1_run`).
+    let blocks_whole = space
+        .operand(MatmulOperand::Rhs)
+        .grouping(K, space.k)
+        .is_some_and(|block| {
+            window.is_multiple_of(block)
+                && (run_values.is_multiple_of(block) || block.is_multiple_of(run_values))
+        });
+    let instruction = PlaneFragmentInstruction::mma(shape);
+    let [(_, rows_edge), (_, columns), _] = instruction.shape_along(grid.rows_along);
+    // A plane holding every row whole holds the fewest fragments along `m` covering those rows
+    // (up to `MAX_PACKED_ROW_COUNT`); one whose rows are tiled, a stage's, holds the grid's
+    // fragments along `m`, each against the rhs fragment decoded once a step.
+    let rows_fit = match item.rows {
+        MatmulRows::Whole(rows) => {
+            (1..=PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT).contains(&rows)
+                && grid.along_m.get() == rows.div_ceil(rows_edge)
+        }
+        MatmulRows::Tiled => true,
+    };
+    let windowed = rows_fit && grid.fragment_depth == PlaneFragmentDepth::Stage;
+    let offered = windowed
+        && serves_packed(item, &space)
+        && reads_whole
+        && blocks_whole
+        && space.k.is_multiple_of(window)
+        && PlaneFragmentMatmulMicrokernel::decodes(hw, item.elements.lhs, item.sum);
+    (1..=grid.along_n.get())
+        .rev()
+        .filter(move |&along_n| offered && space.n.is_multiple_of(along_n * columns))
+        .filter_map(move |along_n| {
+            let plane = PlaneFragmentMatmulMicrokernel {
+                instruction,
+                cost: instruction.cost(&hw.target),
+                orders: instruction.orders(item.layouts),
+                grid: PlaneFragmentGrid {
+                    along_n: NonZeroUsize::new(along_n)?,
+                    ..grid
+                },
+                dimensions: item.dimensions,
+                blocks: None,
+                k_stated: PlaneFragmentKStatement::Caller,
+                unit: PlaneUnit::Instruction,
+            };
+            Some(plane.with_blocks(Some(space)))
+        })
+}
+
+/// Whether `scheme` is `e2m1` codes under one block-scale level of `ue4m3` (with any outer
+/// whole-tensor scales stripped for the sum) or a single level of `ue8m0` scales (no outer
+/// levels, as the sum does not strip outer scales over `ue8m0`): the only packed formats lane
+/// runs decode.
+fn exact_fragment_scales(scheme: &QuantScheme) -> bool {
+    if scheme.value != QuantValue::E2M1 {
+        return false;
+    }
+    match scheme.levels[0] {
+        Some(BlockScale {
+            dtype: ScaleDtype::UE4M3,
+            ..
+        }) => scheme
+            .levels
+            .iter()
+            .skip(1)
+            .flatten()
+            .all(|level| level.size == BlockSize::TENSOR),
+        Some(BlockScale {
+            dtype: ScaleDtype::UE8M0,
+            ..
+        }) => scheme.levels.iter().skip(1).all(Option::is_none),
+        _ => false,
+    }
 }
 
 /// How `hw`'s planes decode a packed rhs for a 16-bit lhs summed in `f32`, `Unoffered` where
@@ -1749,10 +1786,8 @@ fn admitted(item: &MatmulWorkItem) -> Result<(), Decline> {
         {
             return Err(PlaneFragmentMatmulMicrokernel::ROWS_OUT_OF_RANGE);
         }
-        MatmulRows::Whole(_) => PlaneFragmentMatmulMicrokernel::serves(item, space),
-        MatmulRows::Tiled => {
-            item.both_stored_as_codes() || PlaneFragmentMatmulMicrokernel::serves(item, space)
-        }
+        MatmulRows::Whole(_) => serves_packed(item, space),
+        MatmulRows::Tiled => item.both_stored_as_codes() || serves_packed(item, space),
     };
     match served {
         true => Ok(()),
@@ -1867,7 +1902,7 @@ mod tests {
     fn the_fragments_decode_under_blocks_a_whole_number_of_sixteen_long() {
         let serves = |block| {
             let (item, space) = against_blocks_of(block);
-            PlaneFragmentMatmulMicrokernel::serves(&item, &space)
+            serves_packed(&item, &space)
         };
         assert!(serves(16));
         assert!(serves(32));
@@ -1884,7 +1919,7 @@ mod tests {
             .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)])
             .with_store(QuantStore::PackedU32(1));
         let (item, space) = against(mxfp8, 32);
-        assert!(!PlaneFragmentMatmulMicrokernel::serves(&item, &space));
+        assert!(!serves_packed(&item, &space));
     }
 
     /// A plane over `instruction` at `settings`, its rows along `rows`.
@@ -2644,9 +2679,8 @@ mod tests {
         }
     }
 
-    /// Lane-run decoding accepts `e2m1` codes only under `ue4m3` or `ue8m0` block scales (exact in
-    /// 16 bits); wider block-scale dtypes and schemes with more than one inner scale level are
-    /// declined by `admits`.
+    /// Lane-run decoding accepts `e2m1` codes only under `ue4m3` or `ue8m0` inner block scales
+    /// (exact in 16 bits); wider block-scale dtypes are declined by `admits`.
     #[test]
     fn the_fragments_decode_under_ue4m3_and_ue8m0_scales_alone() {
         let with_scale = |dtype: ScaleDtype| {
@@ -2670,6 +2704,36 @@ mod tests {
                 "{unsupported:?} should decline"
             );
         }
+    }
+
+    /// Outer whole-tensor scale levels are admitted for `ue4m3` (where the sum strips them) and
+    /// declined for `ue8m0` (where the sum does not strip outer levels); multiple block-scale
+    /// levels are always declined.
+    #[test]
+    fn the_fragments_admit_outer_tensor_scales_for_ue4m3_alone() {
+        let ue4m3_with_tensor = QuantScheme::default()
+            .with_value(QuantValue::E2M1)
+            .with_levels([
+                BlockScale::per_block([16, 1], ScaleDtype::UE4M3),
+                BlockScale::per_tensor(ScaleDtype::F32),
+            ])
+            .with_store(QuantStore::PackedU32(1));
+        let (item, _) = against(ue4m3_with_tensor, 16);
+        assert!(PlaneFragmentMatmulMicrokernel::admits(&item).is_ok());
+
+        let ue8m0_with_tensor = QuantScheme::default()
+            .with_value(QuantValue::E2M1)
+            .with_levels([
+                BlockScale::per_block([32, 1], ScaleDtype::UE8M0),
+                BlockScale::per_tensor(ScaleDtype::F32),
+            ])
+            .with_store(QuantStore::PackedU32(1));
+        let (item, _) = against(ue8m0_with_tensor, 32);
+        assert_eq!(
+            PlaneFragmentMatmulMicrokernel::admits(&item),
+            Err(PlaneFragmentMatmulMicrokernel::OPERANDS_UNSERVED)
+        );
+
         let two_block_levels = QuantScheme::default()
             .with_value(QuantValue::E2M1)
             .with_levels([
@@ -2682,6 +2746,7 @@ mod tests {
             PlaneFragmentMatmulMicrokernel::admits(&item),
             Err(PlaneFragmentMatmulMicrokernel::OPERANDS_UNSERVED)
         );
+
         let three_levels = QuantScheme::default()
             .with_value(QuantValue::E2M1)
             .with_levels([
@@ -2726,5 +2791,95 @@ mod tests {
                 "depth={valid_depth} holds whole 16-value blocks per unit run"
             );
         }
+    }
+
+    /// A stage-deep decoding fragment whose per-unit run is shorter than one scale block must
+    /// divide that block so no unit straddles a block boundary: MXFP4 (`block = 32`) declines
+    /// `depth = 6` (`run = 24`) and admits `depth = 4` (`run = 16`) and `depth = 8` (`run = 32`).
+    #[test]
+    fn the_fragments_decline_a_short_unit_run_that_does_not_divide_the_scale_block() {
+        let hw = devices::rtx_pro_6000();
+        let mxfp4 = QuantScheme::default()
+            .with_value(QuantValue::E2M1)
+            .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)])
+            .with_store(QuantStore::PackedU32(1));
+        let (mut item, mut space) = against(mxfp4, 32);
+        space.k = 960;
+        item.blocks = Some(space);
+        let straddling = PlaneFragmentMatmulMicrokernelSettings::windowed(1, 6);
+        assert_eq!(
+            PlaneFragmentMatmulMicrokernel::candidates(&hw, &item, &straddling).count(),
+            0,
+            "depth=6 (run=24) straddles MXFP4's 32-value scale blocks and must decline"
+        );
+        for valid_depth in [4, 8] {
+            let mut valid_space = space;
+            valid_space.k = 1024;
+            let valid_item = MatmulWorkItem {
+                blocks: Some(valid_space),
+                ..item
+            };
+            let settings = PlaneFragmentMatmulMicrokernelSettings::windowed(1, valid_depth);
+            assert!(
+                PlaneFragmentMatmulMicrokernel::candidates(&hw, &valid_item, &settings)
+                    .next()
+                    .is_some(),
+                "depth={valid_depth} aligns with MXFP4's 32-value scale blocks"
+            );
+        }
+    }
+
+    /// `lane_run` returns a unit's `K` run only for stage-deep manual MMA fragments whose shape
+    /// and plane width match the target's `LaneMap`.
+    #[test]
+    fn lane_run_requires_stage_deep_mma_matching_target_lane_map() {
+        let hw = devices::rtx_pro_6000();
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let m16n8k16 = MmaConfig {
+            a_type: f16,
+            b_type: f16,
+            cd_type: f32,
+            m: 16,
+            n: 8,
+            k: 16,
+        };
+        let stage_deep = PlaneFragmentMatmulMicrokernelSettings::windowed(1, 3);
+        let instruction_deep = PlaneFragmentMatmulMicrokernelSettings::grid(1, 1, 3);
+        let mma_stage = plane(
+            PlaneFragmentInstruction::mma(m16n8k16),
+            stage_deep,
+            PlaneFragmentRowsAlong::M,
+        );
+        assert_eq!(mma_stage.lane_run(&hw), Some(12));
+
+        let mma_instruction = plane(
+            PlaneFragmentInstruction::mma(m16n8k16),
+            instruction_deep,
+            PlaneFragmentRowsAlong::M,
+        );
+        assert_eq!(mma_instruction.lane_run(&hw), None);
+
+        let cmma_stage = plane(
+            PlaneFragmentInstruction::Cmma { shape: m16n8k16 },
+            stage_deep,
+            PlaneFragmentRowsAlong::M,
+        );
+        assert_eq!(cmma_stage.lane_run(&hw), None);
+
+        let wider_k = plane(
+            PlaneFragmentInstruction::mma(MmaConfig { k: 32, ..m16n8k16 }),
+            stage_deep,
+            PlaneFragmentRowsAlong::M,
+        );
+        assert_eq!(wider_k.lane_run(&hw), None);
+
+        let mut wide_plane = hw.clone();
+        let topology = devices::topology(&mut wide_plane);
+        topology.plane_size_min = 64;
+        topology.plane_size_max = 64;
+        assert_eq!(mma_stage.lane_run(&wide_plane), None);
+
+        assert_eq!(mma_stage.lane_run(&devices::cdna_wave64()), None);
     }
 }
