@@ -758,14 +758,7 @@ mod tests {
         for settings in CubeShuffleMatmulRoutine::settings(&full) {
             let declined = CubeShuffleMatmulRoutine::prepare(&lacking, &problem, &settings);
             assert!(
-                matches!(
-                    declined,
-                    Err(Decline::Unserved { .. }
-                        | Decline::DeviceLacks { .. }
-                        | Decline::FormatUnserved { .. }
-                        | Decline::ShapeUnserved { .. }
-                        | Decline::InputUnserved { .. })
-                ),
+                declined.as_ref().is_err_and(|why| why.why().is_some()),
                 "{settings}: {declined:?}"
             );
         }
@@ -822,17 +815,12 @@ mod tests {
                     adds,
                 ) {
                     (Ok(_), true) => {}
-                    (
-                        Err(
-                            Decline::Unserved { why: details }
-                            | Decline::DeviceLacks { why: details }
-                            | Decline::FormatUnserved { why: details }
-                            | Decline::ShapeUnserved { why: details }
-                            | Decline::InputUnserved { why: details },
-                        ),
-                        false,
-                    ) => {
-                        assert_eq!(details, CubeShuffleMatmulMicrokernel::DECLINE, "{settings}")
+                    (Err(declined), false) => {
+                        assert_eq!(
+                            declined.why(),
+                            Some(CubeShuffleMatmulMicrokernel::DECLINE),
+                            "{settings}"
+                        )
                     }
                     (prepared, _) => panic!("{settings} at k={k} on {hw:?}: {prepared:?}"),
                 }
@@ -1021,15 +1009,9 @@ mod tests {
                     &nvfp4(&other, 8, 2560, 4096),
                     settings,
                 ) {
-                    Err(
-                        Decline::Unserved { why }
-                        | Decline::DeviceLacks { why }
-                        | Decline::FormatUnserved { why }
-                        | Decline::ShapeUnserved { why }
-                        | Decline::InputUnserved { why },
-                    ) => {
+                    Err(declined) => {
                         assert_eq!(
-                            Some(why),
+                            declined.why(),
                             CubeShuffleMatmulMicrokernel::FRAGMENT_UNDECODED.why(),
                             "{other:?}"
                         )
@@ -1376,14 +1358,7 @@ mod tests {
             for settings in CubeShuffleMatmulRoutine::packed_settings(&rtx) {
                 let declined = CubeShuffleMatmulRoutine::prepare(hw, &problem, &settings);
                 assert!(
-                    matches!(
-                        declined,
-                        Err(Decline::Unserved { .. }
-                            | Decline::DeviceLacks { .. }
-                            | Decline::FormatUnserved { .. }
-                            | Decline::ShapeUnserved { .. }
-                            | Decline::InputUnserved { .. })
-                    ),
+                    declined.as_ref().is_err_and(|why| why.why().is_some()),
                     "{settings}: {declined:?}"
                 );
             }
@@ -1727,14 +1702,8 @@ mod tests {
                 cubes_per_worker: None,
             };
             assert!(
-                matches!(
-                    CubeShuffleMatmulRoutine::prepare(&hw, &f16_scale_problem, &settings),
-                    Err(Decline::Unserved { .. }
-                        | Decline::DeviceLacks { .. }
-                        | Decline::FormatUnserved { .. }
-                        | Decline::ShapeUnserved { .. }
-                        | Decline::InputUnserved { .. })
-                ),
+                CubeShuffleMatmulRoutine::prepare(&hw, &f16_scale_problem, &settings)
+                    .is_err_and(|why| why.why().is_some()),
                 "{settings} must decline E2M1 with F16 block scales"
             );
         }
@@ -1752,14 +1721,10 @@ mod tests {
             ),
             cubes_per_worker: None,
         };
-        assert!(matches!(
-            CubeShuffleMatmulRoutine::prepare(&hw, &split_block_problem, &split_block_settings),
-            Err(Decline::Unserved { .. }
-                | Decline::DeviceLacks { .. }
-                | Decline::FormatUnserved { .. }
-                | Decline::ShapeUnserved { .. }
-                | Decline::InputUnserved { .. })
-        ));
+        assert!(
+            CubeShuffleMatmulRoutine::prepare(&hw, &split_block_problem, &split_block_settings)
+                .is_err_and(|why| why.why().is_some())
+        );
 
         // 3. Valid NVFP4 `units=1x2x8 fragments_through_stage rows_along=n` schedules prepare
         // cleanly for `m <= 8` and decline cleanly for `m > 8` on Devstral `5120 x 5120`.
@@ -1782,14 +1747,8 @@ mod tests {
                 }
                 let over_rows = make_problem(16, 5120, 5120, nvfp4);
                 assert!(
-                    matches!(
-                        CubeShuffleMatmulRoutine::prepare(&hw, &over_rows, &settings),
-                        Err(Decline::Unserved { .. }
-                            | Decline::DeviceLacks { .. }
-                            | Decline::FormatUnserved { .. }
-                            | Decline::ShapeUnserved { .. }
-                            | Decline::InputUnserved { .. })
-                    ),
+                    CubeShuffleMatmulRoutine::prepare(&hw, &over_rows, &settings)
+                        .is_err_and(|why| why.why().is_some()),
                     "m=16 {settings} must decline cleanly"
                 );
             }

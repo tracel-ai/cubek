@@ -1048,14 +1048,7 @@ mod tests {
         };
         let declined = HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings);
         assert!(
-            matches!(
-                declined,
-                Err(Decline::Unserved { .. }
-                    | Decline::DeviceLacks { .. }
-                    | Decline::FormatUnserved { .. }
-                    | Decline::ShapeUnserved { .. }
-                    | Decline::InputUnserved { .. })
-            ),
+            declined.as_ref().is_err_and(|why| why.why().is_some()),
             "{settings}: {declined:?}"
         );
     }
@@ -1461,14 +1454,10 @@ mod tests {
         let settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw)[0];
         let multi_role = nvfp4_tiled_rhs_problem(&hw, 8, 5120, 4096)
             .in_roles(cubek_std::layout::ColumnRoles::Pairs);
-        assert!(matches!(
-            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &multi_role, &settings),
-            Err(Decline::Unserved { .. }
-                | Decline::DeviceLacks { .. }
-                | Decline::FormatUnserved { .. }
-                | Decline::ShapeUnserved { .. }
-                | Decline::InputUnserved { .. })
-        ));
+        assert!(
+            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &multi_role, &settings)
+                .is_err_and(|why| why.why().is_some())
+        );
     }
 
     /// Each listed float setting is one Tunable of a race's set, in the order listed and the
@@ -1615,14 +1604,10 @@ mod tests {
         );
 
         let paired = exact.in_roles(ColumnRoles::Pairs);
-        assert!(matches!(
-            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &paired, &settings),
-            Err(Decline::Unserved { .. }
-                | Decline::DeviceLacks { .. }
-                | Decline::FormatUnserved { .. }
-                | Decline::ShapeUnserved { .. }
-                | Decline::InputUnserved { .. })
-        ));
+        assert!(
+            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &paired, &settings)
+                .is_err_and(|why| why.why().is_some())
+        );
     }
 
     #[test]

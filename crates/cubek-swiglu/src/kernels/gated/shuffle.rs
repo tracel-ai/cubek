@@ -516,14 +516,8 @@ mod tests {
                 },
             };
             assert!(
-                matches!(
-                    CubeShuffleGatedProductRoutine::prepare(&hw, &invalid, &setting),
-                    Err(Decline::Unserved { .. }
-                        | Decline::DeviceLacks { .. }
-                        | Decline::FormatUnserved { .. }
-                        | Decline::ShapeUnserved { .. }
-                        | Decline::InputUnserved { .. })
-                ),
+                CubeShuffleGatedProductRoutine::prepare(&hw, &invalid, &setting)
+                    .is_err_and(|why| why.why().is_some()),
                 "{setting} must decline E2M1 with F16 block scales"
             );
         }

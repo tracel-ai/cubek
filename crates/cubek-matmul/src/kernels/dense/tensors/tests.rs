@@ -592,14 +592,7 @@ fn a_half_of_another_shape_is_unserved() {
     };
 
     assert_eq!(declined([rows, n]), Some(MATMUL_REGION_OUTPUT_MISSHAPEN));
-    assert!(matches!(
-        MATMUL_REGION_OUTPUT_MISSHAPEN,
-        Decline::Unserved { .. }
-            | Decline::DeviceLacks { .. }
-            | Decline::FormatUnserved { .. }
-            | Decline::ShapeUnserved { .. }
-            | Decline::InputUnserved { .. }
-    ));
+    assert!(MATMUL_REGION_OUTPUT_MISSHAPEN.why().is_some());
     assert_ne!(
         declined([rows, n / 2]),
         Some(MATMUL_REGION_OUTPUT_MISSHAPEN)

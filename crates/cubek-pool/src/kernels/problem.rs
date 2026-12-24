@@ -311,14 +311,10 @@ mod tests {
                     }
                 }
                 let zero = CubeMaxPoolRoutineSettings::new(0, 2, 1);
-                assert!(matches!(
-                    CubeMaxPoolRoutine::prepare(&hw, problem, &zero),
-                    Err(Decline::Unserved { .. }
-                        | Decline::DeviceLacks { .. }
-                        | Decline::FormatUnserved { .. }
-                        | Decline::ShapeUnserved { .. }
-                        | Decline::InputUnserved { .. })
-                ));
+                assert!(
+                    CubeMaxPoolRoutine::prepare(&hw, problem, &zero)
+                        .is_err_and(|why| why.why().is_some())
+                );
             }
         }
     }

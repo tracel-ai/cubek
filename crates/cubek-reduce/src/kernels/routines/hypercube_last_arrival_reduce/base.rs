@@ -566,14 +566,7 @@ mod tests {
         let prepared =
             HypercubeLastArrivalReduceRoutine::prepare(&hw, &problem, &settings).map(|_| ());
         assert!(
-            matches!(
-                prepared,
-                Err(Decline::Unserved { .. }
-                    | Decline::DeviceLacks { .. }
-                    | Decline::FormatUnserved { .. }
-                    | Decline::ShapeUnserved { .. }
-                    | Decline::InputUnserved { .. })
-            ),
+            prepared.as_ref().is_err_and(|why| why.why().is_some()),
             "{prepared:?}"
         );
     }

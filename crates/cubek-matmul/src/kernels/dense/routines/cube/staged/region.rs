@@ -630,13 +630,7 @@ impl Routine for CubeStagedRegionMatmulRoutine {
         if hw.bulk_tensor_copy() {
             match Self::prepare_filled(hw, problem, settings, CubeStagedFill::BY_TMA) {
                 Ok(prepared) => return Ok(prepared),
-                Err(
-                    Decline::Unserved { .. }
-                    | Decline::DeviceLacks { .. }
-                    | Decline::FormatUnserved { .. }
-                    | Decline::ShapeUnserved { .. }
-                    | Decline::InputUnserved { .. },
-                ) => {}
+                Err(declined) if declined.why().is_some() => {}
                 Err(decline) => return Err(decline),
             }
         }

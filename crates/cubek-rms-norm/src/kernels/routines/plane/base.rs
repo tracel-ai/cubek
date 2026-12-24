@@ -173,17 +173,12 @@ mod tests {
                     hw.plane_dim().is_ok(),
                 ) {
                     (Ok(_), true) => {}
-                    (
-                        Err(
-                            Decline::Unserved { why: details }
-                            | Decline::DeviceLacks { why: details }
-                            | Decline::FormatUnserved { why: details }
-                            | Decline::ShapeUnserved { why: details }
-                            | Decline::InputUnserved { why: details },
-                        ),
-                        false,
-                    ) => {
-                        assert_eq!(details, PlaneRowReduceMicrokernel::DECLINE, "{settings}")
+                    (Err(declined), false) => {
+                        assert_eq!(
+                            declined.why(),
+                            Some(PlaneRowReduceMicrokernel::DECLINE),
+                            "{settings}"
+                        )
                     }
                     (prepared, _) => panic!("{settings} on {hw:?}: {prepared:?}"),
                 }

@@ -311,15 +311,6 @@ mod tests {
         )
         .err();
 
-        assert!(matches!(
-            declined,
-            Some(
-                Decline::Unserved { .. }
-                    | Decline::DeviceLacks { .. }
-                    | Decline::FormatUnserved { .. }
-                    | Decline::ShapeUnserved { .. }
-                    | Decline::InputUnserved { .. }
-            )
-        ));
+        assert!(declined.is_some_and(|why| why.why().is_some()));
     }
 }

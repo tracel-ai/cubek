@@ -1198,7 +1198,6 @@ mod tests {
     use crate::matmul_dimensions::{K, KB, KI, N, NI};
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::quant::scheme::{BlockScale, BlockSize, QuantScheme, QuantValue, ScaleDtype};
-    use cubecl::tile::launch::Decline;
     use cubecl::tile::layout::Run;
 
     /// Words one 128-bit load holds.
@@ -1227,40 +1226,31 @@ mod tests {
     /// A plane of 32 units would each take one value of a `K` of 32, short of the read of 32.
     #[test]
     fn a_unit_run_short_of_a_read_is_declined() {
-        assert!(matches!(
-            one_block().spread_across(K, 32, 32),
-            Err(Decline::Unserved { .. }
-                | Decline::DeviceLacks { .. }
-                | Decline::FormatUnserved { .. }
-                | Decline::ShapeUnserved { .. }
-                | Decline::InputUnserved { .. })
-        ));
+        assert!(
+            one_block()
+                .spread_across(K, 32, 32)
+                .is_err_and(|why| why.why().is_some())
+        );
     }
 
     /// An ungrouped run longer than one read that leaves a partial read is declined.
     #[test]
     fn a_unit_run_with_partial_read_is_declined() {
-        assert!(matches!(
-            ungrouped_k_reads().spread_across(K, 24, 1),
-            Err(Decline::Unserved { .. }
-                | Decline::DeviceLacks { .. }
-                | Decline::FormatUnserved { .. }
-                | Decline::ShapeUnserved { .. }
-                | Decline::InputUnserved { .. })
-        ));
+        assert!(
+            ungrouped_k_reads()
+                .spread_across(K, 24, 1)
+                .is_err_and(|why| why.why().is_some())
+        );
     }
 
     /// An empty ungrouped extent has no positive read walk and is declined.
     #[test]
     fn an_empty_ungrouped_extent_is_declined() {
-        assert!(matches!(
-            one_block().spread_across(K, 0, 1),
-            Err(Decline::Unserved { .. }
-                | Decline::DeviceLacks { .. }
-                | Decline::FormatUnserved { .. }
-                | Decline::ShapeUnserved { .. }
-                | Decline::InputUnserved { .. })
-        ));
+        assert!(
+            one_block()
+                .spread_across(K, 0, 1)
+                .is_err_and(|why| why.why().is_some())
+        );
     }
 
     /// An ungrouped dimension of whole reads spreads across units that divide those reads.
@@ -1336,14 +1326,11 @@ mod tests {
     /// A grouped dimension whose blocks hold fewer scale words than units is declined.
     #[test]
     fn a_grouped_dimension_with_fewer_scale_words_than_units_is_declined() {
-        assert!(matches!(
-            nvfp4().spread_across(K, 128, 4),
-            Err(Decline::Unserved { .. }
-                | Decline::DeviceLacks { .. }
-                | Decline::FormatUnserved { .. }
-                | Decline::ShapeUnserved { .. }
-                | Decline::InputUnserved { .. })
-        ));
+        assert!(
+            nvfp4()
+                .spread_across(K, 128, 4)
+                .is_err_and(|why| why.why().is_some())
+        );
     }
 
     /// A grouped dimension whose scale words are not a multiple of `units` still uses the widest

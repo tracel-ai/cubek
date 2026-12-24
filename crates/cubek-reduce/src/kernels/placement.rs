@@ -802,28 +802,14 @@ mod tests {
         devices::features(&mut hw).types.elem.remove(&F16);
         let mut problem = ReduceRoutineProblem::dense(&[4, 64], 1, ReduceOperation::Sum);
         problem.elements = ReduceElements::for_operation(ReduceOperation::Sum, F16, None);
-        assert!(matches!(
-            ReducePlanner::plan_admission(&hw, &problem),
-            Err(Decline::Unserved { .. }
-                | Decline::DeviceLacks { .. }
-                | Decline::FormatUnserved { .. }
-                | Decline::ShapeUnserved { .. }
-                | Decline::InputUnserved { .. })
-        ));
+        assert!(ReducePlanner::plan_admission(&hw, &problem).is_err_and(|why| why.why().is_some()));
     }
 
     #[test]
     fn admission_declines_indexed_row_past_32_bits() {
         let hw = devices::m2_pro();
         let problem = ReduceRoutineProblem::dense(&[1, 1usize << 32], 1, ReduceOperation::ArgMax);
-        assert!(matches!(
-            ReducePlanner::plan_admission(&hw, &problem),
-            Err(Decline::Unserved { .. }
-                | Decline::DeviceLacks { .. }
-                | Decline::FormatUnserved { .. }
-                | Decline::ShapeUnserved { .. }
-                | Decline::InputUnserved { .. })
-        ));
+        assert!(ReducePlanner::plan_admission(&hw, &problem).is_err_and(|why| why.why().is_some()));
     }
 
     #[test]
@@ -831,14 +817,7 @@ mod tests {
         let hw = devices::m2_pro();
         let mut problem = ReduceRoutineProblem::dense(&[2, 300], 1, ReduceOperation::ArgMax);
         problem.elements.out = U8;
-        assert!(matches!(
-            ReducePlanner::plan_admission(&hw, &problem),
-            Err(Decline::Unserved { .. }
-                | Decline::DeviceLacks { .. }
-                | Decline::FormatUnserved { .. }
-                | Decline::ShapeUnserved { .. }
-                | Decline::InputUnserved { .. })
-        ));
+        assert!(ReducePlanner::plan_admission(&hw, &problem).is_err_and(|why| why.why().is_some()));
     }
 
     #[test]
@@ -847,14 +826,7 @@ mod tests {
         let mut problem =
             ReduceRoutineProblem::dense(&[1, (i32::MAX as usize) + 1], 1, ReduceOperation::Mean);
         problem.elements = ReduceElements::for_operation(ReduceOperation::Mean, I32, None);
-        assert!(matches!(
-            ReducePlanner::plan_admission(&hw, &problem),
-            Err(Decline::Unserved { .. }
-                | Decline::DeviceLacks { .. }
-                | Decline::FormatUnserved { .. }
-                | Decline::ShapeUnserved { .. }
-                | Decline::InputUnserved { .. })
-        ));
+        assert!(ReducePlanner::plan_admission(&hw, &problem).is_err_and(|why| why.why().is_some()));
     }
 
     #[test]

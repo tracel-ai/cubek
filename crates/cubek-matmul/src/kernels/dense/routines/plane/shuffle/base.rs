@@ -811,19 +811,12 @@ mod tests {
                             assert_eq!(blueprint.widths.out, 1, "{settings} on {hw:?}");
                         }
                     }
-                    (
-                        Err(
-                            Decline::Unserved { why: details }
-                            | Decline::DeviceLacks { why: details }
-                            | Decline::FormatUnserved { why: details }
-                            | Decline::ShapeUnserved { why: details }
-                            | Decline::InputUnserved { why: details },
-                        ),
-                        false,
-                    ) => {
+                    (Err(declined), false) => {
                         assert_eq!(
-                            details,
-                            PlaneShuffleMatmulMicrokernel::decline(&settings.microkernel),
+                            declined.why(),
+                            Some(PlaneShuffleMatmulMicrokernel::decline(
+                                &settings.microkernel
+                            )),
                             "{settings}"
                         )
                     }
@@ -1157,19 +1150,12 @@ mod tests {
                         && PlaneShuffleMatmulRoutine::sizes_packed(&settings, &problem),
                 ) {
                     (Ok(_), true) => {}
-                    (
-                        Err(
-                            Decline::Unserved { why: details }
-                            | Decline::DeviceLacks { why: details }
-                            | Decline::FormatUnserved { why: details }
-                            | Decline::ShapeUnserved { why: details }
-                            | Decline::InputUnserved { why: details },
-                        ),
-                        false,
-                    ) => {
+                    (Err(declined), false) => {
                         assert_eq!(
-                            details,
-                            PlaneShuffleMatmulMicrokernel::decline(&settings.microkernel),
+                            declined.why(),
+                            Some(PlaneShuffleMatmulMicrokernel::decline(
+                                &settings.microkernel
+                            )),
                             "{settings}"
                         )
                     }
@@ -1399,14 +1385,7 @@ mod tests {
             for settings in settings_list {
                 let declined = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
                 assert!(
-                    matches!(
-                        declined,
-                        Err(Decline::Unserved { .. }
-                            | Decline::DeviceLacks { .. }
-                            | Decline::FormatUnserved { .. }
-                            | Decline::ShapeUnserved { .. }
-                            | Decline::InputUnserved { .. })
-                    ),
+                    declined.as_ref().is_err_and(|why| why.why().is_some()),
                     "{settings}: {declined:?}"
                 );
             }
@@ -1418,15 +1397,7 @@ mod tests {
         for settings in PlaneShuffleMatmulRoutine::packed_settings(&cpu) {
             let result = PlaneShuffleMatmulRoutine::prepare(&cpu, &cpu_problem, &settings);
             assert!(
-                result.is_ok()
-                    || matches!(
-                        result,
-                        Err(Decline::Unserved { .. }
-                            | Decline::DeviceLacks { .. }
-                            | Decline::FormatUnserved { .. }
-                            | Decline::ShapeUnserved { .. }
-                            | Decline::InputUnserved { .. })
-                    ),
+                result.as_ref().err().is_none_or(|why| why.why().is_some()),
                 "cpu {settings}: {result:?}"
             );
         }

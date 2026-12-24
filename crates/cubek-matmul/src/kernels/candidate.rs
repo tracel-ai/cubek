@@ -687,7 +687,11 @@ mod tests {
             MatmulCandidate::from_settings(bare, admitted.settings(), admitted.group()).admit(&key);
 
         assert!(
-            matches!(refused, Err(Decline::Unserved { why } | Decline::DeviceLacks { why } | Decline::FormatUnserved { why } | Decline::ShapeUnserved { why } | Decline::InputUnserved { why }) if why.contains("matrix instruction")),
+            refused
+                .as_ref()
+                .err()
+                .and_then(Decline::why)
+                .is_some_and(|why| why.contains("matrix instruction")),
             "{refused:?}"
         );
     }
