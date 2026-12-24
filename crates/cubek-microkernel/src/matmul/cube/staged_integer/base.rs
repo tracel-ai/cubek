@@ -10,7 +10,6 @@ use crate::matmul::{
     MatmulStatement, MatmulWorkItem,
 };
 use cubecl::ir::{ElemType, UIntKind};
-use cubecl::quant::scheme::{QuantStore, QuantValue};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::stage::{RingFill, RingRoom, RingShape};
 use cubecl::tile::{Dimension, Space, StageStorage};
@@ -147,7 +146,7 @@ impl Microkernel for CubeStagedIntegerMatmulMicrokernel {
         let (Some(lhs), Some(rhs)) = (packings.lhs, packings.rhs) else {
             return Err(Self::FLOAT_INPUT);
         };
-        if ![lhs, rhs].iter().all(holds_8_bit_integers) {
+        if ![lhs, rhs].iter().all(Packing::holds_8_bit_integers) {
             return Err(Self::OTHER_THAN_8_BIT_INTEGERS);
         }
         match in_words(item) {
@@ -174,7 +173,7 @@ impl Microkernel for CubeStagedIntegerMatmulMicrokernel {
     }
 
     /// Its ring: both operands' words and scales read once a cube and staged as they are stored,
-    /// every plane reading its rows and columns of them back; and its units' vector arithmetic.
+    /// every plane reading its rows and columns of them back; and its units' packed dot products.
     ///
     /// # Assumptions
     ///
@@ -212,7 +211,7 @@ impl Microkernel for CubeStagedIntegerMatmulMicrokernel {
         staging.shared_reads = lhs * planes(&self.plan.columns) + rhs * planes(&self.plan.rows);
         estimate.staging = Some(staging);
         estimate.work = Some(UnitWork {
-            instruction: ArithmeticInstruction::Vector,
+            instruction: ArithmeticInstruction::PackedDot,
             registers: self.plan.registers_per_unit().min(UNIT_REGISTERS),
         });
     }
@@ -269,10 +268,4 @@ impl CubeStagedIntegerMatmulMicrokernel {
 /// The product's space with `K` counted in words, each of its inputs read a whole word at a time.
 fn in_words(item: &MatmulWorkItem) -> Option<MatmulBlocks> {
     item.blocks.and_then(|blocks| blocks.in_words())
-}
-
-/// Whether `packing` holds signed 8-bit integers in `u32` words.
-fn holds_8_bit_integers(packing: &Packing) -> bool {
-    matches!(packing.scheme.value, QuantValue::Q8S | QuantValue::Q8F)
-        && matches!(packing.scheme.store, QuantStore::PackedU32(_))
 }

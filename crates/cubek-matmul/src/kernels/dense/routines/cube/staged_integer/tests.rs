@@ -13,6 +13,7 @@ use cubek_microkernel::matmul::MatmulOperands;
 use cubek_microkernel::matmul::cube::CubeStagedIntegerMatmulMicrokernel;
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_std::microkernel::{ArithmeticInstruction, KernelEstimate};
 use cubek_std::routine::{Grid, Routine};
 use cubek_std::{Hardware, devices};
 
@@ -94,6 +95,17 @@ fn every_setting_prepares_lacking_every_feature() {
             assert_eq!(with, without, "{settings}");
         }
     }
+}
+
+/// Its units' work is counted at the rate of packed dot products, not of products of floats.
+#[test]
+fn its_work_is_counted_in_packed_dots() {
+    let problem = integers([512, 2048, 2048], 32);
+    let (blueprint, grid) = at_its_default(&devices::h100(), &problem).expect("the box fits");
+    let mut estimate = KernelEstimate::from(&grid);
+    CubeStagedIntegerMatmulRoutine::estimate(&problem, &blueprint, &grid, &mut estimate);
+    let work = estimate.work.expect("a cube counts its units' work");
+    assert_eq!(work.instruction, ArithmeticInstruction::PackedDot);
 }
 
 /// A device whose cubes hold too few units for a box refuses it as unserved.

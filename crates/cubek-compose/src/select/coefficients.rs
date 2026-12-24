@@ -32,6 +32,8 @@ pub struct CostModelCoefficients {
 pub struct HardwareRates {
     /// Peak vector arithmetic throughput, in operations per second.
     pub vector_ops_per_s: Option<f64>,
+    /// Peak throughput of packed dot products of 8-bit integers, in operations per second.
+    pub packed_dot_ops_per_s: Option<f64>,
     /// Peak matrix-instruction throughput, in operations per second.
     pub matrix_ops_per_s: Option<f64>,
     /// Peak global memory bandwidth, in bytes per second.

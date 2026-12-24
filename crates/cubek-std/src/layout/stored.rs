@@ -978,6 +978,13 @@ pub struct Packing {
 }
 
 impl Packing {
+    /// Whether its values are signed 8-bit integers, four to a `u32` word: what the packed integer
+    /// dot product multiplies as they are stored.
+    pub fn holds_8_bit_integers(&self) -> bool {
+        matches!(self.scheme.value, QuantValue::Q8S | QuantValue::Q8F)
+            && matches!(self.scheme.store, QuantStore::PackedU32(_))
+    }
+
     /// Where its outer scales vary, as its scheme's level over the block scales states them: one
     /// varying along either dimension is one a row of its words, which its reads take constant
     /// along the words ([`Operand::of_scheme`]). Whether it is a stack's is its holder's to say.
