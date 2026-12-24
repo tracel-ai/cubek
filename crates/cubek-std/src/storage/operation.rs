@@ -35,7 +35,7 @@ pub enum RelayoutStrategy {
 ///
 /// # Guarantees
 ///
-/// - Every device copy launches through [`CubeRelayoutRoutine`].
+/// - Every device copy launches through `CubeRelayoutRoutine`.
 /// - Nothing is launched when any logical dimension has zero extent.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Relayout {

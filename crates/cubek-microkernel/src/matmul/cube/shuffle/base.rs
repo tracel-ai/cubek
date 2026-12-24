@@ -656,7 +656,8 @@ impl CubeShuffleMatmulMicrokernel {
 
     /// What a tensor-core cube declines extents its windows do not close with.
     pub const FRAGMENT_UNWHOLE: Decline = Decline::ShapeUnserved {
-        why: "columns are not whole eights, or K not whole windows of whole loads",
+        why: "columns are not whole eights, K not whole windows of whole loads, or a unit's run of K \
+              straddles a scale block",
     };
 
     /// Why a tensor-core cube comes back empty for `item` on `hw`.

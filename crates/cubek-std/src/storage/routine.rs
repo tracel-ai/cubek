@@ -86,7 +86,7 @@ impl Microkernel for CubeRelayoutMicrokernel {
     }
 }
 
-/// Tunable settings for [`CubeRelayoutRoutine`].
+/// Tunable settings for `CubeRelayoutRoutine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeRelayoutRoutineSettings {
     /// Planes per cube copying one storage tile.

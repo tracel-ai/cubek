@@ -1004,6 +1004,8 @@ fn staged_cube_declines(why: &Decline) -> bool {
         CubeStagedMatmulMicrokernel::NO_PLANE_WIDTH,
         CubeStagedMatmulMicrokernel::NO_MATRIX_INSTRUCTION,
         CubeStagedMatmulMicrokernel::UNSTAGED_UNREAD,
+        CubeStagedMatmulMicrokernel::UNSTAGED_OFF_RUNS,
+        CubeStagedMatmulMicrokernel::NO_LANE_RUNS,
         CubeStagedMatmulMicrokernel::LANDED_UNSUMMED,
         CubeStagedMatmulMicrokernel::NO_DECODED_INSTRUCTION,
         CubeStagedMatmulMicrokernel::DECODED_STEP_UNWHOLE,
