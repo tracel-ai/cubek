@@ -47,6 +47,7 @@ pub use planning::{
     AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MapMicrokernel,
     MicrokernelComposition, MicrokernelNode, ReduceMicrokernel, StagePlan, StageProblem,
 };
+pub use prepare::row_reduce::ENCODED_STORE_NEEDS_CUBE;
 pub use prepare::{WorkspaceBudget, WorkspaceLayout, WorkspacePolicy};
 pub use problem::{Composable, CompositionRecorder};
 pub use routines::{
