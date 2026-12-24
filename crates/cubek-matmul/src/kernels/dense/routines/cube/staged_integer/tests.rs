@@ -108,6 +108,28 @@ fn its_work_is_counted_in_packed_dots() {
     assert_eq!(work.instruction, ArithmeticInstruction::PackedDot);
 }
 
+/// It serves every count of rows a tune key stands for, cutting each the box the key was raced on.
+#[test]
+fn every_row_count_is_cut_the_same_box() {
+    let hw = devices::h100();
+    for settings in CubeStagedIntegerMatmulRoutine::settings(&hw) {
+        let cut = |rows| {
+            let problem = integers([rows, 2048, 2048], 32);
+            let (blueprint, _) = CubeStagedIntegerMatmulRoutine::prepare(&hw, &problem, &settings)
+                .unwrap_or_else(|why| panic!("{settings}: {why}"));
+            (
+                blueprint.partitioning.cube_space().space,
+                blueprint.widths,
+                blueprint.shared_memory,
+            )
+        };
+        let key = cut(32);
+        for rows in [1, 7, 17, 31] {
+            assert_eq!(cut(rows), key, "{settings} at {rows} rows");
+        }
+    }
+}
+
 /// A device whose cubes hold too few units for a box refuses it as unserved.
 #[test]
 fn a_device_too_small_for_a_box_declines_it() {
