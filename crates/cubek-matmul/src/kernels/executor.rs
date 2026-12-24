@@ -88,17 +88,6 @@ pub fn decode_operand(
 pub struct MatmulExecutor;
 
 impl MatmulExecutor {
-    /// [`BLOCK_SCALED_TENSOR_CORES_UNSERVED`], as the device's lack where it has no block-scaled
-    /// instruction at all.
-    fn block_scaled_refusal(hw: &Hardware) -> Decline {
-        match block_scaled_mma(hw).next() {
-            Some(_) => BLOCK_SCALED_TENSOR_CORES_UNSERVED,
-            None => Decline::DeviceLacks {
-                why: NO_BLOCK_SCALED_TENSOR_CORES,
-            },
-        }
-    }
-
     /// Bounds scratch buffer byte sizes required across every
     /// [`HypercubeLastArrivalMatmulRoutine`] setting that admits `key` on `hw`.
     pub fn workspace_bytes(hw: &Hardware, key: &MatmulKey) -> Option<MatmulWorkspaceBytes> {
@@ -225,6 +214,17 @@ impl MatmulExecutor {
 }
 
 impl MatmulExecutor {
+    /// [`BLOCK_SCALED_TENSOR_CORES_UNSERVED`], as the device's lack where it has no block-scaled
+    /// instruction at all.
+    fn block_scaled_refusal(hw: &Hardware) -> Decline {
+        match block_scaled_mma(hw).next() {
+            Some(_) => BLOCK_SCALED_TENSOR_CORES_UNSERVED,
+            None => Decline::DeviceLacks {
+                why: NO_BLOCK_SCALED_TENSOR_CORES,
+            },
+        }
+    }
+
     fn execute_float_heuristic(hw: &Hardware, tensors: &MatmulTensors) -> Result<(), Decline> {
         let attempts = [Self::launch_first_served::<PlaneShuffleMatmulRoutine, _, _>(hw, tensors)];
         match first_served(attempts, ROUTINE_LISTS_NO_SETTING) {
@@ -324,7 +324,7 @@ impl MatmulExecutor {
             settings
                 .into_iter()
                 .map(|s| MatmulSettingLauncher::launch(hw, tensors, s)),
-            Self::block_scaled_refusal(hw),
+            BLOCK_SCALED_TENSOR_CORES_UNSERVED,
         )
     }
 
