@@ -116,7 +116,7 @@ impl Microkernel for PlaneShuffleAttentionMicrokernel {
     type CubeSpace = Space;
 
     const DECLINE: &'static str =
-        "the plane shuffle needs a fixed plane width its units per key divide, and few rows";
+        "the plane shuffle needs a fixed plane width its units per key divide, and at most 8 rows";
 
     fn runs_on(hw: &Hardware, _: &AttentionWorkItem, _: &Self::Settings) -> bool {
         hw.plane_dim().is_ok()

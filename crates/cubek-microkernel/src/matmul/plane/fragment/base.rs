@@ -207,7 +207,7 @@ impl PlaneFragmentMatmulMicrokernel {
     /// What a packed item holding none or more than
     /// [`MAX_PACKED_ROW_COUNT`](Self::MAX_PACKED_ROW_COUNT) rows whole is declined with.
     pub const ROWS_OUT_OF_RANGE: Decline = Decline::ShapeUnserved {
-        why: "against a packed rhs the plane fragment holds a few rows whole, or tiled rows",
+        why: "against a packed rhs the plane fragment holds from 1 to 32 rows whole, or tiled rows",
     };
 
     /// How `hw`'s planes decode a packed rhs for any lhs, one of the 16-bit floats summed in

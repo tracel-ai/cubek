@@ -640,7 +640,7 @@ impl CubeShuffleMatmulMicrokernel {
 impl CubeShuffleMatmulMicrokernel {
     /// What a packed rhs beside more rows than a plane holds whole is declined with.
     pub const PACKED_ROWS_OUT_OF_RANGE: Decline = Decline::ShapeUnserved {
-        why: "against a packed rhs these planes hold every row whole, and these are too many",
+        why: "against a packed rhs these planes hold every row whole, at most 8",
     };
 
     /// What a tensor-core cube declines a float rhs with.
@@ -1047,7 +1047,8 @@ impl Microkernel for CubeShuffleMatmulMicrokernel {
     type Operand = MatmulOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = "the cube shuffle needs a plane width the device commits to, and against a packed rhs one whose scales group K and two turns of K or more for its planes";
+    const DECLINE: &'static str =
+        "the cube shuffle needs a fixed plane width, and a packed rhs's K to split across planes";
 
     /// Never one plane: a run one plane owns is the plane routine's. Every setting's step of `K`,
     /// its planes' step times their count, divides a decode projection's `K` (2048, 6144) on a
