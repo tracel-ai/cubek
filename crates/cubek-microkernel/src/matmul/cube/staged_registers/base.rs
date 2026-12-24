@@ -267,7 +267,7 @@ impl CubeStagedRegistersMatmulMicrokernel {
             .zip(MatmulOperand::INPUTS)
             .map(|(staged, operand)| match self.plan.lines.get(operand) {
                 _ if item.packings().get(operand).is_some() => staged,
-                MatmulLines::AsStored => staged,
+                MatmulLines::AsStored | MatmulLines::WholeWords => staged,
                 MatmulLines::Words | MatmulLines::WordsAlongK => {
                     staged.decoded_by_fill(item.elements.get(operand).size_bits())
                 }

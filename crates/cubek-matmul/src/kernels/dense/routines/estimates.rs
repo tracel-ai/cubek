@@ -2,8 +2,8 @@
 //! least what the problem asks, across both float and packed inputs.
 
 use crate::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedRegistersMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
+    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedIntegerMatmulRoutine,
+    CubeStagedMatmulRoutine, CubeStagedRegistersMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
     CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
     HypercubeShuffleLastArrivalMatmulRoutine, MatmulRoutine, MatmulRoutineProblem,
     MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
@@ -11,12 +11,13 @@ use crate::kernels::{
 };
 use cubecl::features::{MmaConfig, WgmmaConfig, WgmmaElems};
 use cubecl::ir::{ElemType, FloatKind};
+use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 use cubek_microkernel::matmul::{MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::devices;
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::layout::tile_order;
-use cubek_std::matmul_dimensions::{K, N};
+use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::{EstimatedProblem, Routine};
 
@@ -198,6 +199,43 @@ fn few_rows_routines_estimate_every_setting_whole() {
         &CubeShuffleMatmulRoutine::settings(&hw),
         &problems,
     );
+}
+
+/// Two inputs of 8-bit integers, whose bytes a cube reads and stages as they are stored: a quarter
+/// of the values a product of floats counts, and their scales.
+#[test]
+fn the_integer_routine_estimates_every_setting_whole_in_the_bytes_it_reads() {
+    let hw = strix_halo();
+    let packing = |dimensions, block: &[u8], store| {
+        let scheme = QuantScheme::new(QuantValue::Q8S, store)
+            .with_levels([BlockScale::per_block(block.to_vec(), ScaleDtype::F16)]);
+        let operand = Operand::of_scheme(&scheme, K, dimensions).expect("one block along k");
+        Some(Packing { operand, scheme })
+    };
+    let packings = MatmulOperands {
+        lhs: packing([M, K], &[32], QuantStore::PackedU32(0)),
+        rhs: packing([K, N], &[32, 1], QuantStore::PackedU32(1)),
+        out: None,
+    };
+    let problems = [(512, 2048, 2048), (37, 129, 96)]
+        .map(|(m, n, k)| MatmulRoutineProblem::packed(m, n, k, F16, packings));
+    let settings = CubeStagedIntegerMatmulRoutine::packed_settings(&hw);
+    assert_estimates_whole::<_, _, CubeStagedIntegerMatmulRoutine>(&hw, &settings, &problems);
+
+    let [problem, _] = &problems;
+    let (blueprint, grid) = CubeStagedIntegerMatmulRoutine::prepare(&hw, problem, &settings[0])
+        .expect("the device holds the box");
+    let mut estimate = KernelEstimate::from(&grid);
+    CubeStagedIntegerMatmulRoutine::estimate(problem, &blueprint, &grid, &mut estimate);
+    let staging = estimate.staging.expect("it stages");
+    let block = blueprint.partitioning.cube_block();
+    let row_bytes = 2048 + 2048 / 32 * 2;
+    let read: Vec<u64> = staging.reads.iter().map(|stream| stream.bytes).collect();
+    assert_eq!(
+        read,
+        [block.m_count, block.n_count].map(|rows| rows as u64 * row_bytes)
+    );
+    assert_eq!(staging.shared_writes, read.iter().sum::<u64>());
 }
 
 #[test]

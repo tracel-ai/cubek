@@ -5,11 +5,11 @@ use crate::kernels::prepared::MatmulSettingLauncher;
 use crate::kernels::tensor::{StoredRead, StoredTensor};
 use crate::kernels::{
     CandidateGroup, CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine,
-    CubeStagedMatmulRoutine, CubeStagedRegistersMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
-    HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey, MatmulPrepared, MatmulRace,
-    MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors, MatmulWorkspace,
-    PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutine,
+    CubeStagedIntegerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedRegistersMatmulRoutine,
+    CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey,
+    MatmulPrepared, MatmulRace, MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors,
+    MatmulWorkspace, PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutine,
     UnitWholeKMatmulRoutine,
 };
 use cubecl::tile::launch::Decline;
@@ -132,6 +132,11 @@ impl MatmulCandidate {
         );
         packed.extend(
             CubeStagedRegistersMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            CubeStagedIntegerMatmulRoutine::packed_settings(hw)
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
         );
@@ -397,6 +402,11 @@ impl MatmulCandidate {
         );
         packed.extend(
             CubeStagedRegistersMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            CubeStagedIntegerMatmulRoutine::packed_settings(hw)
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
         );

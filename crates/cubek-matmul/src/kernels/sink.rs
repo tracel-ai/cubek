@@ -2,7 +2,8 @@
 
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutine,
-    CubeStagedMatmulRoutine, CubeStagedMatmulRoutineWalk, CubeStagedRegistersMatmulRoutine,
+    CubeStagedIntegerMatmulRoutine, CubeStagedIntegerMatmulRoutineWalk, CubeStagedMatmulRoutine,
+    CubeStagedMatmulRoutineWalk, CubeStagedRegistersMatmulRoutine,
     CubeStagedRegistersMatmulRoutineWalk, CubeStagedTmaBinding, CubeStagedTmaStoredMatmulRoutine,
     CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
     HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutine,
@@ -18,7 +19,8 @@ use cubek_compose::{
 };
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::cube::{
-    CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel, CubeStagedRegistersMatmulMicrokernel,
+    CubeShuffleMatmulMicrokernel, CubeStagedIntegerMatmulMicrokernel, CubeStagedMatmulMicrokernel,
+    CubeStagedRegistersMatmulMicrokernel,
 };
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_std::Hardware;
@@ -41,6 +43,15 @@ enum SinkInner {
                 CubeStagedRegistersMatmulRoutine,
                 CubeStagedRegistersMatmulMicrokernel,
                 CubeStagedRegistersMatmulRoutineWalk,
+            >,
+        >,
+    ),
+    CubeStagedInteger(
+        Box<
+            MatmulSinkLaunch<
+                CubeStagedIntegerMatmulRoutine,
+                CubeStagedIntegerMatmulMicrokernel,
+                CubeStagedIntegerMatmulRoutineWalk,
             >,
         >,
     ),
@@ -104,6 +115,10 @@ impl MatmulSink {
                 prepare_sink::<CubeStagedRegistersMatmulRoutine, _, _>(hw, tensors, &s)
                     .map(|launch| SinkInner::CubeStagedRegisters(Box::new(launch)))?
             }
+            MatmulRoutineSettings::CubeStagedInteger(s) => {
+                prepare_sink::<CubeStagedIntegerMatmulRoutine, _, _>(hw, tensors, &s)
+                    .map(|launch| SinkInner::CubeStagedInteger(Box::new(launch)))?
+            }
             MatmulRoutineSettings::HypercubeLastArrival(s) => {
                 SinkInner::Composed(Box::new(prepare_composed_hypercube_sink(hw, tensors, &s)?))
             }
@@ -121,6 +136,7 @@ impl SinkLaunch for MatmulSink {
         match &self.inner {
             SinkInner::Composed(s) => s.width(),
             SinkInner::CubeStagedRegisters(s) => s.width(),
+            SinkInner::CubeStagedInteger(s) => s.width(),
             SinkInner::HypercubeShuffleLastArrival(s) => s.width(),
         }
     }
@@ -129,6 +145,7 @@ impl SinkLaunch for MatmulSink {
         match &self.inner {
             SinkInner::Composed(s) => s.elements(),
             SinkInner::CubeStagedRegisters(s) => s.elements(),
+            SinkInner::CubeStagedInteger(s) => s.elements(),
             SinkInner::HypercubeShuffleLastArrival(s) => s.elements(),
         }
     }
@@ -137,6 +154,7 @@ impl SinkLaunch for MatmulSink {
         match self.inner {
             SinkInner::Composed(s) => s.launch::<O>(sink),
             SinkInner::CubeStagedRegisters(s) => s.launch::<O>(sink),
+            SinkInner::CubeStagedInteger(s) => s.launch::<O>(sink),
             SinkInner::HypercubeShuffleLastArrival(s) => s.launch::<O>(sink),
         }
     }

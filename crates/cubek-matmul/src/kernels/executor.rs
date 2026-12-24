@@ -7,8 +7,8 @@ use crate::kernels::prepared::MatmulSettingLauncher;
 use crate::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::workspace_sizer::WorkspaceSizer;
 use crate::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedMatmulRoutineSettings, CubeStagedRegistersMatmulRoutine,
+    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedIntegerMatmulRoutine,
+    CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings, CubeStagedRegistersMatmulRoutine,
     CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
     HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey,
     MatmulRace, MatmulReading, MatmulRoutine, MatmulRoutineProblem, MatmulRoutineSettings,
@@ -181,8 +181,10 @@ impl MatmulExecutor {
     /// Runs the heuristic fallback chain:
     /// - Float inputs: `PlaneShuffle` (first served) -> `CubeStaged` (default) -> `UnitRegisters`
     ///   (default).
-    /// - Streamed packed inputs at 1 row: `PlaneShuffle` (packed) -> decode -> float heuristic.
-    /// - Streamed packed inputs at >1 row or unread schemes: decode -> float heuristic.
+    /// - Streamed packed inputs at 1 row: `PlaneShuffle` (packed) -> as at >1 row.
+    /// - Streamed packed inputs at >1 row or unread schemes: on a device with no matrix instruction
+    ///   `CubeStagedInteger` (first served), for two inputs its caller stored in 8-bit integers ->
+    ///   decode -> float heuristic.
     ///
     /// Stops immediately on any [`Decline::Broken`].
     pub fn execute_heuristic(
@@ -200,6 +202,14 @@ impl MatmulExecutor {
         let streamed = MatmulRace::from_key(hw, &key).is_some();
         if streamed && key.streamed_rows() == Some(1) {
             match Self::launch_first_served::<PlaneShuffleMatmulRoutine, _, _>(hw, tensors) {
+                Ok(()) => return Ok(()),
+                Err(broken) if broken.is_broken() => return Err(broken),
+                Err(_) => {}
+            }
+        }
+
+        if !hw.offers_matrix_instruction() {
+            match Self::launch_first_served::<CubeStagedIntegerMatmulRoutine, _, _>(hw, tensors) {
                 Ok(()) => return Ok(()),
                 Err(broken) if broken.is_broken() => return Err(broken),
                 Err(_) => {}
@@ -266,6 +276,9 @@ impl MatmulExecutor {
             }
             MatmulKernel::CubeStagedRegisters => {
                 Self::launch_first_served::<CubeStagedRegistersMatmulRoutine, _, _>(hw, tensors)
+            }
+            MatmulKernel::CubeStagedInteger => {
+                Self::launch_first_served::<CubeStagedIntegerMatmulRoutine, _, _>(hw, tensors)
             }
             MatmulKernel::HypercubeLastArrival => {
                 Self::launch_first_served::<HypercubeLastArrivalMatmulRoutine, _, _>(hw, tensors)

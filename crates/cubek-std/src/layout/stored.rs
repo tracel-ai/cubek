@@ -231,6 +231,19 @@ impl Operand {
         })
     }
 
+    /// This operand with the dimension its words run along counted in words of `values_per_word`
+    /// values: a read brings one word, and each scale, read alone, covers the words of its block.
+    /// `None` in tile order, where its scales group another dimension, or where a scale covers part
+    /// of a word.
+    fn in_words(self, values_per_word: usize) -> Option<Self> {
+        let lined = self.lined();
+        let block = self
+            .scale(lined)
+            .filter(|block| block.is_multiple_of(values_per_word))?;
+        let in_rows = self.tiles.is_none() && self.scaled_along() == Some(lined);
+        in_rows.then(|| Operand::packed(lined, 1, lined, block / values_per_word, 1))
+    }
+
     /// Whether one read takes a single scale on its own, not a word of them.
     fn reads_scales_alone(&self) -> bool {
         self.scaled_along()
@@ -1021,6 +1034,18 @@ impl Packing {
         .filter(Packing::scales_read_alone)
     }
 
+    /// This packing with the dimension its words run along counted in words, each read whole and
+    /// each block scale alone: what a reader that computes on a word of codes at once plans on.
+    /// `None` where its matrix is stored in tile order, its scales group another dimension, or one
+    /// covers no whole words.
+    pub fn in_words(&self) -> Option<Packing> {
+        Some(Packing {
+            operand: self.operand.in_words(self.scheme.num_quants())?,
+            scheme: self.scheme,
+        })
+        .filter(Packing::scales_read_alone)
+    }
+
     /// This packing read `words` words to a load in tile order, spanning whole scale blocks along
     /// `K` on one row across `across` ([`Operand::by_load`]). `None` in rows or where `words`
     /// words do not cover whole scale blocks on one row.
@@ -1198,7 +1223,9 @@ mod tests {
     use crate::layout::tile_order::{self, TileOrder, TileWords};
     use crate::matmul_dimensions::{K, KB, KI, N, NI};
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::quant::scheme::{BlockScale, BlockSize, QuantScheme, QuantValue, ScaleDtype};
+    use cubecl::quant::scheme::{
+        BlockScale, BlockSize, QuantScheme, QuantStore, QuantValue, ScaleDtype,
+    };
     use cubecl::tile::launch::Decline;
     use cubecl::tile::layout::Run;
 
@@ -1223,6 +1250,38 @@ mod tests {
         let scale = 32;
         let scales_per_word = 1;
         Operand::packed(K, read, N, scale, scales_per_word)
+    }
+
+    /// Signed 8-bit integers packed along `K` under blocks of 32 of it.
+    fn integers() -> Packing {
+        let scales = BlockScale::per_block([32, 1], ScaleDtype::F16);
+        let store = QuantStore::PackedU32(1);
+        let scheme = QuantScheme::new(QuantValue::Q8S, store).with_levels([scales]);
+        Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("the blocks group K"),
+            scheme,
+        }
+    }
+
+    /// `K` counted in words is read a word at a time, each block's scale alone over its words.
+    #[test]
+    fn codes_in_words_are_grouped_by_the_words_of_a_block() {
+        let in_words = integers().in_words().expect("eight words a block");
+        assert_eq!(in_words.operand, Operand::packed(K, 1, K, 8, 1));
+        assert_eq!(in_words.operand.dimensions(K, 16), [(KB, 2), (KI, 8)]);
+    }
+
+    /// Blocks along another dimension than the words, and codes in tile order, have no run of whole
+    /// words under one scale.
+    #[test]
+    fn codes_whose_blocks_hold_no_run_of_words_have_none() {
+        let across = Packing {
+            operand: ungrouped_k_reads(),
+            ..integers()
+        };
+        assert_eq!(across.in_words(), None);
+        let tiled = in_order(tile_order::nvfp4_scheme(), WORDS);
+        assert_eq!(tiled.in_words(), None);
     }
 
     /// A plane of 32 units would each take one value of a `K` of 32, short of the read of 32.

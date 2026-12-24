@@ -165,3 +165,43 @@ fn block_scaled_tensor_cores_matches_host_or_skips() {
         }
     }
 }
+
+/// On a device with no matrix instruction, the rule-based choice multiplies two inputs of 8-bit
+/// integers as they are stored: it is given no dequantizer. Skipped where the device has one, since
+/// the inputs are then decoded for it.
+#[test]
+fn the_heuristic_multiplies_two_integer_inputs_undecoded() {
+    use cubek_matmul::{Matmul, MatmulStrategy, PlainTensor};
+    use cubek_std::Hardware;
+    use cubek_test_utils::{
+        HostData, HostDataType, TestOutcome, ValidationResult, assert_equals_approx,
+    };
+
+    use crate::tiled::RoutineProduct;
+    use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+
+    let client = cubecl::test_device().client();
+    if Hardware::from_client(&client).offers_matrix_instruction() {
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "the device has a matrix instruction".into(),
+        ))
+        .enforce();
+        return;
+    }
+    let (m, n, k) = (33, 77, 96);
+    let [lhs, rhs] = [1, 2].map(|seed| Stored::Packed {
+        format: PackedFormat::Q8,
+        seed,
+    });
+    let product = PackedProduct::of(lhs, rhs).m(m).n(n).k(k);
+    let (lhs, rhs) = product.operands(&client);
+    let (out_handle, out) = PlainTensor::empty_contiguous(&client, shape![m, n], F32);
+
+    Matmul::new(MatmulStrategy::Heuristic)
+        .execute(&client, lhs, rhs, out)
+        .expect("the staged integer routine serves the product");
+    let actual = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
+    assert_equals_approx(&actual, &product.reference(), product.tolerance())
+        .as_test_outcome()
+        .enforce();
+}
