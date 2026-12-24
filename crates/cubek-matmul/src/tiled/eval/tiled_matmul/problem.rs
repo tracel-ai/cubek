@@ -5,6 +5,11 @@ use cubek_test_utils::CatalogEntry;
 pub enum TiledMatmulFormat {
     Bf16,
     Fp8PerRow,
+    /// A `bf16` activation beside an FP8 weight stated as blocks: `ue8m0` scales all one, and one
+    /// `f32` scale a row outside them.
+    Fp8UnitBlocksWeightOnly,
+    /// The same weight beside FP8 rows.
+    Fp8UnitBlocksBoth,
     Nvfp4WeightOnly,
     Nvfp4Both,
     Mxfp4WeightOnly,
@@ -19,6 +24,8 @@ impl TiledMatmulFormat {
         match self {
             Self::Bf16 => "bf16",
             Self::Fp8PerRow => "fp8",
+            Self::Fp8UnitBlocksWeightOnly => "fp8_unit_blocks_w8a16",
+            Self::Fp8UnitBlocksBoth => "fp8_unit_blocks_w8a8",
             Self::Nvfp4WeightOnly => "nvfp4_w4a16",
             Self::Nvfp4Both => "nvfp4_w4a4",
             Self::Mxfp4WeightOnly => "mxfp4_w4a16",
@@ -50,6 +57,8 @@ const SHAPES: &[(&str, usize, usize, usize)] = &[
 const FORMATS: &[TiledMatmulFormat] = &[
     TiledMatmulFormat::Bf16,
     TiledMatmulFormat::Fp8PerRow,
+    TiledMatmulFormat::Fp8UnitBlocksWeightOnly,
+    TiledMatmulFormat::Fp8UnitBlocksBoth,
     TiledMatmulFormat::Nvfp4WeightOnly,
     TiledMatmulFormat::Nvfp4Both,
     TiledMatmulFormat::Mxfp4WeightOnly,

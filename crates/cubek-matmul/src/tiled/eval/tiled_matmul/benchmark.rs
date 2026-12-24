@@ -3,11 +3,14 @@ use cubecl::{
     client::Client,
     future,
     ir::{ComplexKind, ElemType, FloatKind, UIntKind},
-    quant::scheme::{BlockExtent, BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype},
+    quant::scheme::{
+        BlockExtent, BlockScale, BlockSize, QuantScheme, QuantStore, QuantValue, ScaleDtype,
+    },
     std::tensor::TensorHandle,
     tile::Dimension,
     zspace::Shape,
 };
+use cubecl_common::ue8m0;
 use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_std::{
     Hardware, InputBinding,
@@ -66,6 +69,8 @@ fn validate_spec(spec: &TiledMatmulSpec) -> Result<(), String> {
         TiledMatmulFormat::Bf16 | TiledMatmulFormat::C32 => 1,
         TiledMatmulFormat::Nvfp4WeightOnly | TiledMatmulFormat::Nvfp4Both => Nvfp4Out::BLOCK,
         TiledMatmulFormat::Fp8PerRow
+        | TiledMatmulFormat::Fp8UnitBlocksWeightOnly
+        | TiledMatmulFormat::Fp8UnitBlocksBoth
         | TiledMatmulFormat::Mxfp4WeightOnly
         | TiledMatmulFormat::Mxfp4Both
         | TiledMatmulFormat::Mxfp8WeightOnly
@@ -162,6 +167,47 @@ fn mx_matrix(
     )
 }
 
+/// An FP8 `[n, k]` weight of one scale a row, stated as blocks under scales all one.
+fn fp8_unit_blocks_weight(client: &Client, n: usize, k: usize) -> StoredTensor {
+    let scheme = QuantScheme::default()
+        .with_value(QuantValue::E4M3)
+        .with_levels([
+            BlockScale::per_block([MX_BLOCK as u8], ScaleDtype::UE8M0),
+            BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+        ])
+        .with_store(QuantStore::PackedU32(0));
+    let words = TensorHandle::zeros(
+        client,
+        Shape::new([n, k / scheme.num_quants()]),
+        ElemType::UInt(UIntKind::U32),
+    );
+    let blocks = k / MX_BLOCK;
+    let block_scales = TensorHandle::new_contiguous(
+        Shape::new([n, blocks]),
+        client.create_from_slice(&vec![ue8m0::from_f32(1.0).to_bits(); n * blocks]),
+        ElemType::from_scale_dtype(ScaleDtype::UE8M0),
+    );
+    StoredTensor::new(
+        PlainTensor::from_handle(words),
+        PlainTensor::from_handle(block_scales),
+        Some(row_scales(client, n)),
+        scheme,
+        K,
+        None,
+        [(N, n), (K, k)],
+    )
+}
+
+/// One `f32` scale for each of `rows` rows.
+fn row_scales(client: &Client, rows: usize) -> PlainTensor {
+    PlainTensor::from_handle(
+        TestInput::builder(client.clone(), Shape::new([rows, 1]))
+            .dtype(ElemType::Float(FloatKind::F32))
+            .uniform(3, 0.5, 1.0)
+            .generate_without_host_data(),
+    )
+}
+
 fn fp8_per_row_matrix(client: &Client, rows: usize, k: usize) -> StoredTensor {
     let hw = Hardware::from_client(client);
     let values = PlainTensor::from_handle(TensorHandle::zeros(
@@ -169,18 +215,12 @@ fn fp8_per_row_matrix(client: &Client, rows: usize, k: usize) -> StoredTensor {
         Shape::new([rows, k]),
         ElemType::Float(FloatKind::E4M3),
     ));
-    let scales = PlainTensor::from_handle(
-        TestInput::builder(client.clone(), Shape::new([rows, 1]))
-            .dtype(ElemType::Float(FloatKind::F32))
-            .uniform(3, 0.5, 1.0)
-            .generate_without_host_data(),
-    );
     StoredTensor::of_quantized(
         client,
         &hw,
         values.into_binding(),
         QuantScheme::fp8_per_row(),
-        scales,
+        row_scales(client, rows),
         None,
         [M, K],
     )
@@ -271,6 +311,14 @@ impl Benchmark for TiledMatmulBench {
             TiledMatmulFormat::Fp8PerRow => (
                 fp8_per_row_matrix(&self.client, s.m, s.k),
                 mx_matrix(&self.client, s.n, s.k, N, QuantValue::E4M3),
+            ),
+            TiledMatmulFormat::Fp8UnitBlocksWeightOnly => (
+                plain_uniform(&self.client, [s.m, s.k], bf16, 0),
+                fp8_unit_blocks_weight(&self.client, s.n, s.k),
+            ),
+            TiledMatmulFormat::Fp8UnitBlocksBoth => (
+                fp8_per_row_matrix(&self.client, s.m, s.k),
+                fp8_unit_blocks_weight(&self.client, s.n, s.k),
             ),
             TiledMatmulFormat::Nvfp4WeightOnly => (
                 plain_uniform(&self.client, [s.m, s.k], bf16, 0),

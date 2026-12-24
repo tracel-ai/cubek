@@ -43,6 +43,13 @@ const WIDE_ROW_SCALES: [f32; 5] = [64., 0.015_625, 1., 8., 0.125];
 /// scale, kept in the values, rounds in the element they are decoded in.
 const ODD_ROW_SCALES: [f32; 5] = [1.7, 0.3, 2.9, 0.65, 1.1];
 
+/// Scales a row from `2^-10` to `2^6`, neighbours far apart.
+const UNEVEN_ROW_SCALES: [f32; 5] = [64., 0.000_976_562_5, 1., 8., 0.125];
+
+/// Scales a row that bring a sum of `e4m3`'s smallest values well above the tolerance, so a kernel
+/// that flushes them fails.
+const LARGE_ROW_SCALES: [f32; 5] = [512., 1024., 2048., 256., 4096.];
+
 /// Block scales with one or two mantissa bits, which the quantizer and a `ue4m3` byte hold exactly;
 /// a `ue8m0` byte holds only the first.
 const MANTISSAS: [f32; 4] = [1., 1.5, 2., 3.];
@@ -73,6 +80,14 @@ pub(crate) enum PackedFormat {
     Nvfp4WideBlockScalesRowFactored,
     Mxfp8,
     Mxfp8E5M2,
+    /// 8-bit floats under one scale a row, stated as blocks: every `e4m3` code, each block's first
+    /// value 448, under block scales all one and the row's scale outside them.
+    Fp8UnitBlocks,
+    /// [`Fp8UnitBlocks`](Self::Fp8UnitBlocks) under [`UNEVEN_ROW_SCALES`].
+    Fp8UnitBlocksUneven,
+    /// [`Fp8UnitBlocks`](Self::Fp8UnitBlocks) holding only `e4m3`'s subnormals, from `2^-9`, under
+    /// [`LARGE_ROW_SCALES`].
+    Fp8UnitBlocksSmallest,
 }
 
 impl PackedFormat {
@@ -82,6 +97,14 @@ impl PackedFormat {
             .levels()
             .nth(1)
             .is_some_and(|outer| outer.size != BlockSize::TENSOR)
+    }
+
+    /// Whether its block scales are all one.
+    fn has_unit_blocks(self) -> bool {
+        matches!(
+            self,
+            Self::Fp8UnitBlocks | Self::Fp8UnitBlocksUneven | Self::Fp8UnitBlocksSmallest
+        )
     }
 
     pub(crate) fn scheme(self) -> QuantScheme {
@@ -117,6 +140,15 @@ impl PackedFormat {
                 .with_value(QuantValue::E5M2)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
                 .with_store(QuantStore::PackedU32(0)),
+            Self::Fp8UnitBlocks | Self::Fp8UnitBlocksUneven | Self::Fp8UnitBlocksSmallest => {
+                QuantScheme::default()
+                    .with_value(QuantValue::E4M3)
+                    .with_levels([
+                        BlockScale::per_block([32], ScaleDtype::UE8M0),
+                        BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+                    ])
+                    .with_store(QuantStore::PackedU32(0))
+            }
         }
     }
 }
@@ -180,23 +212,39 @@ impl PackedSlabs {
         let scheme = spec.format.scheme();
         let rows = spec.slabs * spec.rows;
         let exact = spec.exact_values(&scheme);
-        let quantized = TestInput::builder(client.clone(), Shape::from(vec![rows, spec.k]))
-            .dtype(InputDataType::Quantized(block_level(&scheme)))
-            .custom(exact.clone())
-            .generate_test_tensor();
-        let scales = stored_scales(
-            client,
-            &scheme,
-            quantized.quantization.expect("a quantized tensor").scale,
-            (rows, spec.k / block_of(&scheme)),
-            pitch_bytes,
-        );
+        let blocks = (rows, spec.k / block_of(&scheme));
+        let (words, scales) = match spec.format.has_unit_blocks() {
+            true => {
+                assert!(pitch_bytes.is_none(), "unit blocks are built unpitched");
+                (
+                    e4m3_words(client, &exact, spec.k),
+                    PlainTensor::from_handle(unit_scales(client, blocks)),
+                )
+            }
+            false => {
+                let quantized = TestInput::builder(client.clone(), Shape::from(vec![rows, spec.k]))
+                    .dtype(InputDataType::Quantized(block_level(&scheme)))
+                    .custom(exact)
+                    .generate_test_tensor();
+                let scales = quantized.quantization.expect("a quantized tensor").scale;
+                (
+                    PlainTensor::from_handle(quantized.handle),
+                    PlainTensor::from_handle(stored_scales(
+                        client,
+                        &scheme,
+                        scales,
+                        blocks,
+                        pitch_bytes,
+                    )),
+                )
+            }
+        };
         let outer_scales = outer_scales(spec.format, rows)
             .map(|scales| upload(client, &[scales.len(), 1], &scales));
         let across = across(spec.operand);
         let tensor = StoredTensor::new(
-            PlainTensor::from_handle(quantized.handle),
-            PlainTensor::from_handle(scales),
+            words,
+            scales,
             outer_scales,
             scheme,
             K,
@@ -423,16 +471,19 @@ impl PackedSlabsSpec {
     fn exact_values(&self, scheme: &QuantScheme) -> Vec<f32> {
         let block = block_of(scheme);
         let (range_min, peak) = scheme.value.range();
-        let anchor = if range_min.abs() > peak {
-            range_min
-        } else {
-            peak
-        };
         let codes: Vec<f32> = match scheme.value {
             QuantValue::E2M1 => vec![0., 0.5, 1., 1.5, 2., 3., 4., 6.],
+            QuantValue::E4M3 if self.format == PackedFormat::Fp8UnitBlocksSmallest => {
+                e4m3_codes()[..8].to_vec()
+            }
             QuantValue::E4M3 => e4m3_codes(),
             QuantValue::E5M2 => e5m2_codes(),
             _ => (0..=peak as usize).map(|code| code as f32).collect(),
+        };
+        let anchor = match self.format {
+            PackedFormat::Fp8UnitBlocksSmallest => codes[1],
+            _ if range_min.abs() > peak => range_min,
+            _ => peak,
         };
         let headroom = anchor.abs().log2().ceil() as i32 + 2;
         (0..self.slabs * self.rows * self.k)
@@ -446,6 +497,7 @@ impl PackedSlabsSpec {
                 let exponent = match self.format {
                     PackedFormat::Nvfp4WideBlockScales
                     | PackedFormat::Nvfp4WideBlockScalesRowFactored => 7 - (i / self.k % 12) as i32,
+                    format if format.has_unit_blocks() => 0,
                     _ => -headroom - ((h / 4) % 3) as i32,
                 };
                 let scale = mantissa * 2f32.powi(exponent);
@@ -527,6 +579,8 @@ fn outer_scales(format: PackedFormat, rows: usize) -> Option<Vec<f32>> {
     let row_scales = match format {
         PackedFormat::Nvfp4RowFactoredWide => WIDE_ROW_SCALES,
         PackedFormat::Nvfp4RowFactoredOdd => ODD_ROW_SCALES,
+        PackedFormat::Fp8UnitBlocksUneven => UNEVEN_ROW_SCALES,
+        PackedFormat::Fp8UnitBlocksSmallest => LARGE_ROW_SCALES,
         _ => ROW_SCALES,
     };
     Some(match format.scaled_by_row() {
@@ -557,6 +611,25 @@ fn block_level(scheme: &QuantScheme) -> QuantScheme {
             ScaleDtype::F32,
         )])
         .with_store(scheme.store)
+}
+
+/// `values`, each one `e4m3` holds, in rows of `k`, four to a word.
+fn e4m3_words(client: &Client, values: &[f32], k: usize) -> PlainTensor {
+    let bits = |value: &f32| e4m3::from_f32(*value).to_bits();
+    let words: Vec<u32> = values
+        .chunks(4)
+        .map(|word| u32::from_le_bytes(core::array::from_fn(|at| bits(&word[at]))))
+        .collect();
+    upload(client, &[values.len() / k, k / 4], &words)
+}
+
+/// `[rows, blocks]` block scales of `ue8m0`, all one.
+fn unit_scales(client: &Client, (rows, blocks): (usize, usize)) -> TensorHandle {
+    TensorHandle::new_contiguous(
+        Shape::from(vec![rows, blocks]),
+        client.create_from_slice(&vec![ue8m0::from_f32(1.).to_bits(); rows * blocks]),
+        ElemType::from_scale_dtype(ScaleDtype::UE8M0),
+    )
 }
 
 /// `scales`, `f32` block scales of `[rows, blocks]`, stored in the type `scheme` states.
