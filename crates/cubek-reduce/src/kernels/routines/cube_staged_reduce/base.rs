@@ -1,12 +1,11 @@
-use super::kernel::cube_staged_reduce_kernel;
 use crate::kernels::{
     BATCH, ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine, ReduceRoutineProblem,
 };
 use cubecl::client::Client;
 use cubecl::prelude::LaunchArg;
 use cubecl::tile::Launcher;
-use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::{Bound, Decline, TileOperand, Vectorization};
+use cubek_compose::{CompositionBlueprint, ReduceMicrokernel, cube_composition_kernel};
 use cubek_microkernel::reduce::cube::{
     CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings,
 };
@@ -14,6 +13,7 @@ use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// Every owner a cube, whose units reduce its rows together: few long rows, a cube each. Where its
 /// units all read one line of rows, they are the cube's `x`, as many as its microkernel's planes
@@ -77,11 +77,16 @@ impl Routine for CubeStagedReduceRoutine {
             shared_memory: microkernel.shared_memory_bytes_at_lane_count(lane_count),
         };
         let (partitioning, grid) = ReducePlanner::place(hw, problem.space(), levels, cube)?;
+        let composed = CompositionBlueprint::for_reduce(
+            Scope::Cube,
+            ReduceMicrokernel::CubeStaged(microkernel),
+        );
         Ok((
             ReduceBlueprint {
                 microkernel,
                 partitioning,
                 lane_count,
+                composed,
             },
             grid,
         ))
@@ -121,28 +126,31 @@ impl Routine for CubeStagedReduceRoutine {
 impl ReduceRoutine for CubeStagedReduceRoutine {
     const NAME: &'static str = "cube-staged-reduce";
 
-    type Out = TileTensorLaunch;
+    type Out = Bound;
 
-    fn out_arg(out: Bound) -> TileTensorLaunch {
-        out.arg()
+    fn out_arg(out: Bound) -> Bound {
+        out
     }
 
     fn dispatch<F: ReduceCarrierFamily, I: TileOperand>(
         problem: &ReduceRoutineProblem,
         client: &Client,
         launcher: &Launcher,
-        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, TileTensorLaunch>,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, Bound>,
         blueprint: CubeStagedReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
+        let lane_count = blueprint.lane_count;
         launch_reduce_kernel!(
-            cube_staged_reduce_kernel::<F, I>,
+            cube_composition_kernel,
+            blueprint.composed,
+            I,
             problem,
             client,
             launcher,
             binding,
-            blueprint,
-            grid,
+            lane_count,
+            grid
         );
         Ok(())
     }

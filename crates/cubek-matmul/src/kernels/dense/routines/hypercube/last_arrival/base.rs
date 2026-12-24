@@ -1,8 +1,7 @@
 use super::super::blueprint::hypercube_blueprint;
-use super::kernel::hypercube_last_arrival_matmul_kernel;
 use crate::kernels::dense::routines::cube::{
     StagedShape, bind_tma_inputs_for, block_scaled_hypercube_settings, check_decoded_widths,
-    check_tma_fill,
+    check_tma_fill, first_served_block_scaled_hypercube_settings,
 };
 use crate::kernels::{
     CubeStagedMatmulRoutine, MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_PACKED_WALK_PAST_K,
@@ -17,6 +16,9 @@ use cubecl::ir::{ElemType, Type, UIntKind};
 use cubecl::tile::launch::{CopyEngine, Decline, DestinationLaunch, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Launcher, Space, StageStorage, TileTensorLaunch};
+use cubek_compose::{
+    CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, hypercube_composition_kernel,
+};
 use cubek_microkernel::matmul::cube::{
     CubeStagedFill, CubeStagedNeighbours, CubeStagedWindowPlacement, MatmulCubeWrite,
 };
@@ -31,6 +33,7 @@ use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{KB, KI, M, N};
 use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
+use cubek_std::scope::Scope;
 use std::borrow::Cow;
 
 /// `out = lhs · rhs` with every tile's steps of `K` laid end to end and shared between a fixed
@@ -547,6 +550,7 @@ impl HypercubeLastArrivalMatmulRoutine {
         }
     }
 
+    #[inline(never)]
     fn pick_filled(
         hw: &Hardware,
         item: &cubek_microkernel::matmul::MatmulWorkItem,
@@ -765,13 +769,49 @@ impl Routine for HypercubeLastArrivalMatmulRoutine {
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
-        let mut settings = match problem.packings() != MatmulOperands::all(None) {
+        let packings = problem.packings();
+        if packings.lhs.is_some() && packings.rhs.is_some() {
+            if hw.bulk_tensor_copy() && Self::runs_on(hw) {
+                for (shapes, cubes_per_worker) in [
+                    (
+                        Self::BLOCK_SCALED_LOW_M_SHAPES.as_slice(),
+                        Self::BLOCK_SCALED_CUBES_PER_WORKER.as_slice(),
+                    ),
+                    (
+                        Self::BLOCK_SCALED_COMPACT_TALL_SHAPES.as_slice(),
+                        Self::BLOCK_SCALED_COMPACT_TALL_CUBES_PER_WORKER.as_slice(),
+                    ),
+                    (
+                        Self::BLOCK_SCALED_TALL_SHAPES.as_slice(),
+                        Self::BLOCK_SCALED_TALL_CUBES_PER_WORKER.as_slice(),
+                    ),
+                    (
+                        Self::BLOCK_SCALED_WIDE_SHAPES.as_slice(),
+                        Self::BLOCK_SCALED_WIDE_CUBES_PER_WORKER.as_slice(),
+                    ),
+                ] {
+                    if let Some(found) = first_served_block_scaled_hypercube_settings(
+                        hw,
+                        shapes,
+                        cubes_per_worker,
+                        |settings| Self::prepare(hw, problem, settings),
+                    )? {
+                        return Ok(found);
+                    }
+                }
+            }
+            let packed = Self::packed_settings(hw);
+            return first_served(
+                packed
+                    .iter()
+                    .map(|settings| Self::prepare(hw, problem, settings)),
+                ROUTINE_LISTS_NO_SETTING,
+            );
+        }
+        let settings = match packings != MatmulOperands::all(None) {
             true => Self::packed_settings(hw),
             false => Self::settings(hw),
         };
-        if problem.packings().lhs.is_some() && problem.packings().rhs.is_some() {
-            settings.extend(Self::block_scaled_settings(hw));
-        }
         first_served(
             settings
                 .iter()
@@ -874,13 +914,22 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
         let (lhs, rhs) = extras.inputs.unwrap_or((binding.lhs, binding.rhs));
         let merge = extras.merge;
         let arrivals = merge.arrivals.into_arg();
+        let item = tensors.work_item();
         // The elements its cubes contract: packed inputs a fill decodes at the element they decode
         // into, ones read as stored at the element their values name.
         let elements = blueprint
             .microkernel
             .cube()
-            .contracted(&tensors.work_item())
+            .contracted(&item)
             .kernel_elements();
+        let composed = CompositionBlueprint::for_contract_with(
+            Scope::Hypercube,
+            ContractMicrokernel::HypercubeStaged(Box::new(blueprint.shared_memory.walk)),
+            blueprint.shared_memory.storage,
+            blueprint.microkernel.cube().pipelining().stage_count() as u16,
+            1,
+        );
+        let operands = KernelOperandsLaunch::two_inputs(lhs, rhs);
         let out_width = blueprint.widths.out;
         // SAFETY: every operand is bound through the launcher or TMA descriptors checked in
         // `prepare`, which mask or zero reads and writes past the problem's edge; the kernel
@@ -889,19 +938,24 @@ impl MatmulRoutine<HypercubeStagedMatmulMicrokernel, HypercubeLastArrivalMatmulR
         // fill counts `grid.launch.cube_dim`'s units, the scratch windows `grid.planes()`. The
         // counters arrive holding zero.
         unsafe {
-            hypercube_last_arrival_matmul_kernel::launch_unchecked::<O>(
+            hypercube_composition_kernel::launch_unchecked::<
+                O,
+                cubecl::tile::launch::StoredTileOperand,
+            >(
                 tensors.client(),
                 grid.launch.cube_count.clone(),
                 grid.launch.cube_dim,
                 out_width,
-                lhs,
-                rhs,
+                operands,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 O::arg(binding.out),
-                merge.slots.arg(),
-                arrivals,
+                cubecl::prelude::ComptimeOptionArgs::None,
+                cubecl::prelude::ComptimeOptionArgs::None,
+                cubecl::prelude::ComptimeOptionArgs::None,
+                cubecl::prelude::ComptimeOptionArgs::Some(merge.slots.arg()),
+                cubecl::prelude::ComptimeOptionArgs::Some(arrivals),
                 binding.launcher.partitioning_arg(),
-                blueprint.shared_memory.walk,
-                blueprint.shared_memory.storage,
+                composed,
                 elements,
             );
         }

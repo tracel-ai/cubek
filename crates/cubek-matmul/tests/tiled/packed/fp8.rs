@@ -130,12 +130,14 @@ impl Fp8Rows {
 
 /// `m` rows of 8-bit floats laid as `layout` says, against MXFP4 columns under a scale each.
 fn projection(layout: Fp8Layout) -> PackedProduct {
+    beside(layout, PackedFormat::Mxfp4RowFactored)
+}
+
+/// `m` rows of 8-bit floats laid as `layout` says, against columns packed in `format`.
+fn beside(layout: Fp8Layout, format: PackedFormat) -> PackedProduct {
     PackedProduct::of(
         Stored::Fp8Rows { layout },
-        Stored::Packed {
-            format: PackedFormat::Mxfp4RowFactored,
-            seed: 5,
-        },
+        Stored::Packed { format, seed: 5 },
     )
 }
 
@@ -171,6 +173,25 @@ fn fp8_stored_for_the_read_answers_at_every_staged_setting() {
         stored.clone().m(128).n(128).k(1024),
         stored.m(48).n(96).k(512),
     ]);
+}
+
+/// Beside NVFP4 columns whose block scales take their values past what `e4m3` holds, and others far
+/// under it: neither is clipped nor lost.
+#[test]
+fn rows_of_fp8_answer_beside_nvfp4_under_wide_block_scales() {
+    let product = |format| beside(Fp8Layout::Rows, format).m(128).n(128).k(1024);
+    check_staged(&[
+        product(PackedFormat::Nvfp4WideBlockScales),
+        product(PackedFormat::Nvfp4WideBlockScalesRowFactored),
+    ]);
+}
+
+/// Beside `e5m2` columns under block scales alone, small as weights are: none is lost. A deeper
+/// product sums more roundings to `e4m3` than the tolerance allows.
+#[test]
+fn rows_of_fp8_answer_beside_mxfp8_e5m2() {
+    let product = beside(Fp8Layout::Rows, PackedFormat::Mxfp8E5M2);
+    check_staged(&[product.m(128).n(128).k(256)]);
 }
 
 #[test]

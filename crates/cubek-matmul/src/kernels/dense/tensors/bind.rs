@@ -418,7 +418,8 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
         StoredRead::Float => values(which, operand.values(), dimensions, width),
         StoredRead::ScalesAlong(_) => operand.bind_scales_along(
             &launcher,
-            &blks,
+            &blocks_of(tensors, which, operand.values(), blks),
+            page_of(tensors, which),
             values(which, operand.values(), dimensions, width)?,
         ),
         StoredRead::Blocks(planned) => blocks(which, operand, planned, width),
@@ -628,6 +629,19 @@ fn restated_input<Out: MatmulLanding>(
     }
 }
 
+/// The dimension the pages of a pool of one-row pages lie along, none for an operand read
+/// otherwise.
+fn page_of<Out: MatmulLanding>(
+    tensors: &MatmulTensors<Out>,
+    operand: MatmulOperand,
+) -> Option<Dimension> {
+    match placement(tensors, operand) {
+        Some(TablePlacement::RowPages { .. }) => Some(TablePlacement::page_group()),
+        _ => None,
+    }
+}
+
+/// `blks` over the rows `tensor` stores, where a table places groups of them.
 fn blocks_of<Out: MatmulLanding>(
     tensors: &MatmulTensors<Out>,
     operand: MatmulOperand,
@@ -635,7 +649,7 @@ fn blocks_of<Out: MatmulLanding>(
     blks: MatmulBlocks,
 ) -> MatmulBlocks {
     match placement(tensors, operand) {
-        Some(TablePlacement::RowRuns { .. }) => MatmulBlocks {
+        Some(TablePlacement::RowRuns { .. } | TablePlacement::RowPages { .. }) => MatmulBlocks {
             m: tensor.shape()[0],
             ..blks
         },

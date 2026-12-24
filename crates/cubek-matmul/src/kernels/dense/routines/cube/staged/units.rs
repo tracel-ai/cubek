@@ -661,7 +661,7 @@ impl CubeStagedMatmulRoutine {
     /// and two by four on two by two, two stages in flight, and four by four on two by four
     /// planes and two by eight on four by two, three; for a decode's, a stage one step deep, the
     /// most one box lands, three or four in flight.
-    pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedMatmulRoutineSettings> {
+    fn block_scaled_shapes(hw: &Hardware) -> Vec<StagedShape> {
         let shape = |steps, planes, planes_along_k, pipelining| StagedShape {
             steps,
             planes,
@@ -716,11 +716,15 @@ impl CubeStagedMatmulRoutine {
             shape((2, 4, 1), (4, 2), 1, triple),
             shape((4, 2, 1), (2, 4), 1, triple),
         ];
-        let shapes: Vec<StagedShape> = copied
+        copied
             .into_iter()
             .filter(|_| hw.unit_async_copy())
             .chain(landed.into_iter().filter(|_| hw.bulk_tensor_copy()))
-            .collect();
+            .collect()
+    }
+
+    pub fn block_scaled_settings(hw: &Hardware) -> Vec<CubeStagedMatmulRoutineSettings> {
+        let shapes = Self::block_scaled_shapes(hw);
         block_scaled::block_scaled_settings(
             hw,
             &shapes,
@@ -803,14 +807,30 @@ impl Routine for CubeStagedMatmulRoutine {
         problem: &MatmulRoutineProblem,
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         let packings = problem.packings();
-        let settings = if packings.lhs.is_some() && packings.rhs.is_some() {
-            let mut list = Self::block_scaled_settings(hw);
-            list.extend(Self::packed_settings(hw));
-            list
-        } else if packings != MatmulOperands::all(None) {
-            Self::packed_settings(hw)
-        } else {
-            Self::settings(hw)
+        if packings.lhs.is_some() && packings.rhs.is_some() {
+            let shapes = Self::block_scaled_shapes(hw);
+            if let Some(found) = block_scaled::first_served_block_scaled_settings(
+                hw,
+                &shapes,
+                CubeStagedFill::on(hw),
+                CubeStagedStore::Fragments,
+                CubeStagedMatmulRoutineSettings::on_grid,
+                |probe, settings| Self::prepare(hw, probe, settings),
+                |settings| Self::prepare(hw, problem, settings),
+            )? {
+                return Ok(found);
+            }
+            let packed = Self::packed_settings(hw);
+            return first_served(
+                packed
+                    .iter()
+                    .map(|settings| Self::prepare(hw, problem, settings)),
+                ROUTINE_LISTS_NO_SETTING,
+            );
+        }
+        let settings = match packings != MatmulOperands::all(None) {
+            true => Self::packed_settings(hw),
+            false => Self::settings(hw),
         };
         first_served(
             settings

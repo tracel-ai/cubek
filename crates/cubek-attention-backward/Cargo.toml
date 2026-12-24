@@ -15,12 +15,13 @@ workspace = true
 
 [features]
 default = ["std", "cubecl/default"]
-std = ["cubecl/std", "cubek-std/std"]
+std = ["cubecl/std", "cubek-compose/std", "cubek-std/std"]
 # Enables `eval::benchmarks`, the catalogue of backward problems and routines the top-level
 # `benchmarks` crate runs.
 benchmarks = ["std", "dep:cubek-test-utils", "dep:half", "cubecl/test-runtime"]
 
 [dependencies]
+cubek-compose = { workspace = true }
 cubek-microkernel = { workspace = true, features = ["attention-backward"] }
 cubek-std = { workspace = true }
 

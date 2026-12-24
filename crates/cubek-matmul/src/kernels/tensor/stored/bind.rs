@@ -263,37 +263,42 @@ fn bind_tiled_words<'l>(
         .dimensions(values_bound)
 }
 
-/// Binds contraction-constant scales onto already-bound 8-bit float `values`.
+/// Binds contraction-constant scales onto already-bound 8-bit float `values`, stored over the
+/// positions `blocks` states: a page of `page` each where `values` are a pool of one-row pages.
 pub fn bind_scales_along(
     tensor: &StoredTensor,
     launcher: &Launcher,
     blocks: &MatmulBlocks,
+    page: Option<Dimension>,
     values: TileTensorLaunch,
 ) -> Result<TileTensorLaunch, Decline> {
     let StoredRead::ScalesAlong(scaled_along) = tensor.read() else {
         panic!("only 8-bit floats under scales constant along the contraction are bound so");
     };
-    let (position, axis, count) = match scaled_along {
-        Some(dimension) => {
-            let position = blocked(dimension).1;
-            (
-                position,
-                PhysicalAxisMap::of(position),
-                blocks.extent(dimension),
-            )
-        }
-        None => (blocked(K).1, PhysicalAxisMap::broadcast(), 1),
-    };
+    let count = scaled_along.map_or(1, |dimension| blocks.extent(dimension));
     let scales = block_scale_tensor(tensor).bound_as(Metadata::new([count, 1], ONE_COLUMN_STRIDES));
     let scales = launcher
         .arg(scales, block_scale_tensor(tensor).elem())
-        .gathered(Projection::new(
-            &[position],
-            &[axis, PhysicalAxisMap::broadcast()],
-        ))
+        .gathered(scales_along_projection(scaled_along, page))
         .build()
         .or_broken(ADMITTED_PLAN_RUNS)?;
     Ok(values.scales(scales.arg()))
+}
+
+/// How a column of scales, one a position of `scaled_along` or one over the matrix, is read: a
+/// scale a page where the positions are the pages of a pool.
+fn scales_along_projection(scaled_along: Option<Dimension>, page: Option<Dimension>) -> Projection {
+    let one = PhysicalAxisMap::broadcast();
+    match (scaled_along.map(|dimension| blocked(dimension).1), page) {
+        (Some(position), Some(page)) => Projection::new(
+            &[page, position],
+            &[PhysicalAxisMap::of(page), PhysicalAxisMap::of(position)],
+        ),
+        (Some(position), None) => {
+            Projection::new(&[position], &[PhysicalAxisMap::of(position), one])
+        }
+        (None, _) => Projection::new(&[blocked(K).1], &[one.clone(), one]),
+    }
 }
 
 /// Binds per-row scales onto a producer's rows of 8-bit floats.

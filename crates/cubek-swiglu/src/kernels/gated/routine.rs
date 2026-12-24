@@ -996,4 +996,82 @@ mod tests {
             }
         );
     }
+
+    /// On RTX PRO 6000 over Devstral paired NVFP4 shapes (`n_half = 32768`, `k = 5120`, W4A16 and
+    /// W4A4), every `CubeStagedGatedProductRoutine` setting either prepares cleanly or declines
+    /// with `Decline::Unserved`, never `Decline::Broken`.
+    #[test]
+    fn paired_nvfp4_gated_settings_prepare_or_decline_unserved_on_rtx_pro_6000() {
+        use cubecl::quant::scheme::{BlockScale, QuantStore, QuantValue, ScaleDtype};
+        use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
+        use cubek_std::layout::stored::{Operand, Packing};
+        use cubek_std::layout::tile_order::{TileOrder, TileWords};
+        use cubek_std::matmul_dimensions::{K, M, N};
+
+        let hw = devices::rtx_pro_6000();
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let scheme = tile_order::nvfp4_scheme();
+        let order = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 128x8")
+            .in_roles(ColumnRoles::Pairs);
+        let rhs_operand = Operand::of_scheme(&scheme, K, [K, N])
+            .expect("NVFP4 blocks K")
+            .in_tile_order(order, N, hw.load_values(ElemType::UInt(UIntKind::U32)))
+            .expect("tile order reads");
+        let rhs_packing = Packing {
+            operand: rhs_operand,
+            scheme,
+        };
+        let lhs_scheme = QuantScheme::default()
+            .with_value(QuantValue::E2M1)
+            .with_levels([
+                BlockScale::per_block([1, 16], ScaleDtype::UE4M3),
+                BlockScale::per_tensor(ScaleDtype::F32),
+            ])
+            .with_store(QuantStore::PackedU32(1));
+        let lhs_packing = Packing {
+            operand: Operand::of_scheme(&lhs_scheme, K, [M, K]).expect("NVFP4 blocks K"),
+            scheme: lhs_scheme,
+        };
+        let settings = CubeStagedGatedProductRoutine::settings(&hw);
+        assert!(!settings.is_empty());
+
+        for (w4a4, rows) in [(false, 8usize), (false, 32), (true, 64)] {
+            let packings = MatmulOperands {
+                lhs: w4a4.then_some(lhs_packing),
+                rhs: Some(rhs_packing),
+                out: None,
+            };
+            let product = MatmulRoutineProblem {
+                stored_tiles: MatmulOperands {
+                    lhs: None,
+                    rhs: Some(MatmulStoredTile {
+                        rows: 8,
+                        columns: 128,
+                    }),
+                    out: None,
+                },
+                ..MatmulRoutineProblem::packed(rows, 2 * 32768, 5120, bf16, packings)
+            }
+            .in_roles(ColumnRoles::Pairs);
+            let problem = GatedProductProblem {
+                product,
+                epilogue: epilogue_of(GatedSink::Swiglu, 32768),
+            };
+            let mut prepared = 0usize;
+            for setting in &settings {
+                match CubeStagedGatedProductRoutine::prepare(&hw, &problem, setting) {
+                    Ok(_) => prepared += 1,
+                    Err(decline) => assert!(
+                        !decline.is_broken(),
+                        "w4a4={w4a4} rows={rows} {setting}: {decline:?}"
+                    ),
+                }
+            }
+            assert!(
+                prepared > 0,
+                "w4a4={w4a4} rows={rows}: at least one staged gated setting must prepare"
+            );
+        }
+    }
 }

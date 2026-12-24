@@ -872,7 +872,6 @@ mod tests {
     /// `along_m ∈ {1, 2}`, proving zero tile-DSL or MMA `store_cells` panics during expansion.
     #[test]
     fn blackwell_kernels_expand_cleanly_at_vectorized_output_widths() {
-        use crate::kernels::dense::routines::cube::cube_shuffle_matmul_kernel;
         use crate::kernels::tensor::{PlainTensor, StoredTensor, StoredTiles};
         use crate::kernels::{CubeShuffleMatmulRoutineSettings, MatmulWorkspace};
         use cubecl::cmma::MatrixLayout;
@@ -886,6 +885,7 @@ mod tests {
         use cubecl::tile::kind::Write;
         use cubecl::tile::launch::{Buffered, Destination, DestinationLaunch};
         use cubecl::tile::{Partitioning, TileTensor};
+        use cubek_compose::{KernelOperands, KernelOperandsLaunch, cube_composition_kernel};
         use cubek_std::layout::tile_order::{TileOrder, TileWords};
         use cubek_std::matmul_dimensions::N;
         use cubek_test_utils::client;
@@ -987,30 +987,50 @@ mod tests {
                 .expect("cube shuffle binds")
                 .map_out(|out| (out, Write::Replace));
             let (mut launcher, mut builder) = make_scope(grid.launch.cube_dim, &dev);
-            let lhs_c = TileTensor::register(binding.lhs, &mut launcher);
-            let rhs_c = TileTensor::register(binding.rhs, &mut launcher);
+            let operands_c = KernelOperands::register(
+                KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs),
+                &mut launcher,
+            );
+            let unbound_c = cubecl::prelude::ComptimeOption::<
+                <cubecl::tile::launch::StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+            >::register(
+                cubecl::prelude::ComptimeOptionArgs::None, &mut launcher
+            );
             let out_c = <Buffered as Destination>::Arg::<f16>::register(
                 Buffered::arg(binding.out),
                 &mut launcher,
             );
             let part_c = Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
-            let lhs_e = TileTensor::expand(&lhs_c, &mut builder);
-            let rhs_e = TileTensor::expand(&rhs_c, &mut builder);
+            let operands_e = KernelOperands::expand(&operands_c, &mut builder);
+            let unbound_e = cubecl::prelude::ComptimeOption::<
+                <cubecl::tile::launch::StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+            >::expand(&unbound_c, &mut builder);
             let mut out_e = <Buffered as Destination>::Arg::<f16>::expand(&out_c, &mut builder);
+            let aux_e = cubecl::prelude::ComptimeOptionExpand::None;
+            let mut raw_out_e = cubecl::prelude::ComptimeOptionExpand::None;
             let part_e = Partitioning::expand(&part_c, &mut builder);
             let item = tensors.work_item();
-            let [sum, _, _, out_elem] = item.kernel_elements();
-            cube_shuffle_matmul_kernel::expand::<f32, f16, Const<8>, Buffered>(
+            let elements = item.kernel_elements();
+            let composed = bp.to_composition_blueprint(&item, bp.microkernel.resolved());
+            cube_composition_kernel::expand::<
+                f32,
+                f16,
+                f16,
+                f16,
+                Const<8>,
+                Buffered,
+                cubecl::tile::launch::StoredTileOperand,
+            >(
                 &builder.scope,
                 bp.widths.out,
-                &lhs_e,
-                &rhs_e,
+                &operands_e,
+                &unbound_e,
                 &mut out_e,
+                aux_e,
+                &mut raw_out_e,
                 part_e,
-                bp.microkernel.resolved(),
-                bp.microkernel.reads(&item),
-                bp.partitioning.shares_boxes(),
-                [sum, out_elem],
+                composed,
+                elements,
             );
         }
 

@@ -1,7 +1,18 @@
 //! The table composing listed blocks of keys with a cache's pages
 //! ([`UnitBlockPagesAttentionRoutine`]).
 
-use super::kernel::{LISTED, unit_block_pages_attention_kernel};
+use cubecl::ir::{ElemType, UIntKind};
+use cubecl::prelude::ComptimeOptionArgs;
+use cubecl::tile::Dimension;
+use cubecl::tile::launch::StoredTileOperand;
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, MapMicrokernel, RawOutputsLaunch, RawTensorLaunch,
+    VoidDestination, unit_composition_kernel,
+};
+use cubek_std::scope::Scope;
+
+/// The listed blocks, one a unit: the only dimension of the block-pages space.
+const LISTED: Dimension = Dimension(0);
 use super::microkernel::{UnitBlockPagesMicrokernel, UnitBlockPagesOperand};
 use crate::kernels::ATTENTION_EXTENT_EMPTY;
 use core::fmt::{self, Display};
@@ -173,19 +184,41 @@ impl UnitBlockPagesAttentionRoutine {
                 partitioning.space().clone(),
             )
         })?;
-        unit_block_pages_attention_kernel::launch(
-            client,
-            grid.launch.cube_count.clone(),
-            grid.launch.cube_dim,
-            args.blocks.binding().clone().into_tensor_arg(),
-            args.pages.binding().clone().into_tensor_arg(),
-            args.block_pages.binding().clone().into_tensor_arg(),
-            problem.listed_count as u32,
-            problem.blocks_per_page_count as u32,
-            args.page_step_block_count as u32,
-            args.last_page as u32,
-            launcher.partitioning_arg(),
+        let composed = CompositionBlueprint::for_map(Scope::Unit, MapMicrokernel::UnitBlockPages);
+        let operands = KernelOperandsLaunch::raw_inputs(
+            RawTensorLaunch::u32(args.blocks.binding().clone().into_tensor_arg()),
+            Some(RawTensorLaunch::u32(
+                args.pages.binding().clone().into_tensor_arg(),
+            )),
+            &[
+                problem.listed_count as u32,
+                problem.blocks_per_page_count as u32,
+                args.page_step_block_count as u32,
+                args.last_page as u32,
+            ],
         );
+        let raw_out = RawOutputsLaunch::one_raw(RawTensorLaunch::u32(
+            args.block_pages.binding().clone().into_tensor_arg(),
+        ));
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        // SAFETY: every unit past `block_pages.len()` writes nothing; each writes its own entry
+        // and clamps its page column and pool page index.
+        unsafe {
+            unit_composition_kernel::launch_unchecked::<VoidDestination, StoredTileOperand>(
+                client,
+                grid.launch.cube_count.clone(),
+                grid.launch.cube_dim,
+                1,
+                operands,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::Some(raw_out),
+                launcher.partitioning_arg(),
+                composed,
+                [u32_elem, u32_elem, u32_elem, u32_elem],
+            );
+        }
         Ok(())
     }
 }

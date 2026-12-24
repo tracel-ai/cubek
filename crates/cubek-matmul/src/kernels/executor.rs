@@ -18,7 +18,7 @@ use crate::kernels::{
 };
 use crate::strategy::{MatmulKernel, MatmulStrategy};
 use cubecl::client::Client;
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
@@ -170,7 +170,7 @@ impl MatmulExecutor {
             MatmulRowsKind::Tiled,
         )
         .map_err(MatmulSetupError::from)?
-        .with_reading(resolve_reading(reading, dtypes));
+        .with_reading(reading.or_asked_by(dtypes));
         if let Some(workspace) = workspace {
             tensors = tensors.with_workspace(workspace);
         }
@@ -363,17 +363,6 @@ fn orient_decoded(handle: cubecl::std::tensor::TensorHandle, laid_along_k: bool)
     match laid_along_k {
         true => decoded,
         false => decoded.transposed(),
-    }
-}
-
-fn resolve_reading(reading: MatmulReading, dtypes: &MatmulElems) -> MatmulReading {
-    let tf32 = ElemType::Float(FloatKind::TF32);
-    match reading {
-        MatmulReading::RoundedTf32 => MatmulReading::RoundedTf32,
-        MatmulReading::AsStored if dtypes.lhs_register == tf32 && dtypes.rhs_register == tf32 => {
-            MatmulReading::RoundedTf32
-        }
-        MatmulReading::AsStored => MatmulReading::AsStored,
     }
 }
 

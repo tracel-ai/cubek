@@ -8,8 +8,8 @@
 use crate::TMA_ROW_BYTES;
 use crate::layout::tile_order::{TileOrder, scales_dimensions, values_dimensions};
 use crate::matmul_dimensions::{K, blocked};
-use cubecl::ir::ElemType;
-use cubecl::quant::scheme::{BlockExtent, BlockScale, QuantScheme, QuantStore};
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::quant::scheme::{BlockExtent, BlockScale, QuantScheme, QuantStore, QuantValue};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::{Run, VectorTile};
 use cubecl::tile::{Dimension, Instruction, MicroTile, OperandReads, Space, kind::Field};
@@ -979,6 +979,33 @@ impl Packing {
         }
     }
 
+    /// The power of two to divide the values under their block scales by for an 8-bit `element` to
+    /// hold them: NVFP4's reach `6 · 448`, past `e4m3`'s 448.
+    ///
+    /// # Assumptions
+    ///
+    /// - Block scales under a coarser level lie near the largest their dtype takes there, as a
+    ///   writer normalizes them: what the division flushes to zero is then negligible.
+    ///
+    /// # Guarantees
+    ///
+    /// - It is the least that keeps the largest value within `element`, zero for a wider one.
+    /// - It is zero where no coarser level lies over the block scales: those are then the values'
+    ///   own magnitude, which `element` has to hold as it is.
+    pub fn overflow_log2_in(&self, element: ElemType) -> i32 {
+        let held = match element {
+            ElemType::Float(FloatKind::E4M3) => QuantValue::E4M3,
+            ElemType::Float(FloatKind::E5M2) => QuantValue::E5M2,
+            _ => return 0,
+        };
+        let value = self.scheme.value;
+        let mut levels = self.scheme.levels();
+        levels.next().zip(levels.next()).map_or(0, |(block, _)| {
+            let largest = value.range().1 * block.dtype.largest_under_coarser(value);
+            (largest / held.range().1).log2().ceil().max(0.) as i32
+        })
+    }
+
     /// Widest `u32` word vector load [`read_within`](Self::read_within) may widen a tile-ordered
     /// operand to when a run holds multiple contiguous scale blocks along `K`.
     const MAX_TILED_LOAD_WORD_COUNT: usize = 4;
@@ -1170,7 +1197,8 @@ mod tests {
     use crate::layout::stored::{Operand, OuterScaleSpread, Packing, Spread, Walked};
     use crate::layout::tile_order::{self, TileOrder, TileWords};
     use crate::matmul_dimensions::{K, KB, KI, N, NI};
-    use cubecl::quant::scheme::{BlockScale, BlockSize, ScaleDtype};
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::quant::scheme::{BlockScale, BlockSize, QuantScheme, QuantValue, ScaleDtype};
     use cubecl::tile::launch::Decline;
     use cubecl::tile::layout::Run;
 
@@ -1737,5 +1765,42 @@ mod tests {
 
         let untiled = packing(None);
         assert_eq!(reads(untiled.read_within(N, 32, 128)), Some((8, 64)));
+    }
+
+    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+
+    /// Only NVFP4's block scales reach past what `e4m3` holds: an `mxfp4` stack's largest is
+    /// placed under it, and a 16-bit element holds every product.
+    #[test]
+    fn only_nvfp4_overflows_e4m3_under_a_coarser_scale() {
+        let packing = |scheme, block| Packing {
+            operand: Operand::packed(K, 8, K, block, 4),
+            scheme,
+        };
+        let nvfp4 = packing(tile_order::nvfp4_scheme(), crate::NVFP4_BLOCK);
+        let mxfp4 = packing(QuantScheme::mxfp4_row_factored(), 32);
+        assert_eq!(nvfp4.overflow_log2_in(E4M3), 3);
+        assert_eq!(nvfp4.overflow_log2_in(ElemType::Float(FloatKind::F16)), 0);
+        assert_eq!(mxfp4.overflow_log2_in(E4M3), 0);
+    }
+
+    /// Dividing by what a dtype could reach would flush values scaled by it alone to zero.
+    #[test]
+    fn block_scales_under_no_coarser_one_state_no_overflow() {
+        for (value, dtype) in [
+            (QuantValue::E5M2, ScaleDtype::UE8M0),
+            (QuantValue::Q8S, ScaleDtype::F16),
+            (QuantValue::Q4S, ScaleDtype::F16),
+            (QuantValue::E2M1, ScaleDtype::UE4M3),
+        ] {
+            let packing = Packing {
+                operand: Operand::packed(K, 8, K, 32, 4),
+                scheme: QuantScheme::default()
+                    .with_value(value)
+                    .with_levels([BlockScale::per_block([32], dtype)]),
+            };
+            let overflow = packing.overflow_log2_in(E4M3);
+            assert_eq!(overflow, 0, "{value:?} under {dtype:?}");
+        }
     }
 }

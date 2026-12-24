@@ -1,12 +1,17 @@
-use super::kernel::unit_attention_kernel;
 use crate::kernels::{
     ATTENTION_PACKED_UNREAD, AttentionBinder, AttentionBlueprint, AttentionCacheLayout,
     AttentionPartitioning, AttentionRoutine, AttentionRoutineProblem, AttentionWorkspaceArgs,
     EmptyAttentionWorkspaceView, PACKED_QUERIES_UNREAD, QueryLayout,
 };
 use core::num::NonZeroUsize;
+use cubecl::prelude::ComptimeOptionArgs;
+use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::space::UnitCube;
+use cubek_compose::{
+    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawTensorLaunch,
+    unit_composition_kernel,
+};
 use cubek_microkernel::attention::unit::{
     UnitAttentionMicrokernel, UnitAttentionMicrokernelSettings,
 };
@@ -16,6 +21,7 @@ use cubek_microkernel::attention::{
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// Attention with every unit owning rows of one head. This kind's floor: it asks nothing of the
 /// hardware, so it runs everywhere.
@@ -181,30 +187,46 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
         let binding = binder.bind(&blueprint, &grid, &args.query)?;
         let problem = tensors.problem();
         let (key, value) = binding.cache.into_tiles()?;
+        let composed = CompositionBlueprint::for_attention(
+            Scope::Unit,
+            AttentionMicrokernel::Unit {
+                microkernel: blueprint.microkernel,
+                visibility: problem.visibility,
+            },
+        );
+        let sum = problem.work_item().sum;
+        let out_elem = problem.elements.out;
+        let operands = KernelOperandsLaunch::attention(
+            binding.query,
+            key,
+            value,
+            None,
+            binding.tables.mask,
+            binding.tables.distance_bias,
+            RawTensorLaunch::u32(binding.lengths),
+            None,
+            &[problem.query_count as u32, problem.key_count as u32],
+            binding.scale,
+        );
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes of
         // a tile the problem's edge cuts short, the keys and values are read no further than the
         // attended length, capped at the keys the launch is given, the problem's positions the
         // buffers or their table reach, and the kernel indexes no buffer but through its tiles and
         // each sequence's entry of the lengths.
         Ok(move || unsafe {
-            unit_attention_kernel::launch_unchecked(
+            unit_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
-                binding.query,
-                key,
-                value,
-                binding.out,
-                binding.logsumexp.into(),
-                binding.tables,
-                binding.lengths,
-                problem.query_count as u32,
-                problem.key_count as u32,
-                binding.scale,
+                1,
+                operands,
+                ComptimeOptionArgs::None,
+                OutputArgs::Tensor(binding.out),
+                binding.logsumexp.map(Box::new).into(),
+                ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                blueprint.microkernel,
-                problem.visibility,
-                problem.work_item().sum,
+                composed,
+                [sum, sum, sum, out_elem],
             );
         })
     }

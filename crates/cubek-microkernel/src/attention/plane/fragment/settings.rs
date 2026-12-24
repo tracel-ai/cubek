@@ -66,8 +66,8 @@ impl ScoreHolder {
     /// plane's `tile`, against `rhs`, its `B` as the kernel opens the product's sum on it, its
     /// settings `grid`: out of the window, cast to the operands' element; held in registers, runs of
     /// `kept`'s cells as they lie ([`PlaneFragmentMatmulMicrokernel::kept_sum`]). Held cells name no
-    /// element, so the tile picks nothing for them against values a stage's fill decodes
-    /// ([`FragmentSource::Decoded`]).
+    /// element, so an `rhs` a stage's fill decodes is stated as values of the element it decodes
+    /// into, never as [`FragmentSource::Decoded`], which the tile picks nothing for.
     ///
     /// # Assumptions
     ///

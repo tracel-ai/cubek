@@ -1,15 +1,21 @@
 //! [`CastQueryGradientRoutine`], and the sum it reads.
 
-use super::kernel::cast_query_gradient_kernel;
 use crate::kernels::{
     AttentionBackwardProblem, AttentionBackwardTensors, AttentionBackwardWalk, WalkCount,
 };
+use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::launch::{Buffered, OutputArgs, StoredTileOperand};
 use cubecl::tile::space::ComputeScope;
+use cubek_compose::{
+    AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
+    plane_composition_kernel,
+};
 use cubek_microkernel::attention_backward::AttentionBackwardOperand;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
+use cubek_std::scope::Scope;
 use cubek_std::tensor::PlainTensor;
 
 /// The queries' gradient, summed in `f32` by every cube that owns keys those queries see: what
@@ -97,18 +103,31 @@ impl CastQueryGradientRoutine {
             AttentionBackwardOperand::QueryGradient,
         )?;
 
+        let composed = CompositionBlueprint::for_attention_backward(
+            Scope::Plane,
+            AttentionBackwardMicrokernel::PlaneCastQueryGradient,
+        );
+        let sum_elem = AttentionBackwardProblem::SUM;
+        let out_elem = tensors.problem().element;
+        let kb_operands = KernelOperandsLaunch::one_input(sum.arg());
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles. Each plane writes only its own queries' gradient, out of the sum the
         // launches before finished adding into, which the launches' order sees done.
         unsafe {
-            cast_query_gradient_kernel::launch_unchecked(
+            plane_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
                 tensors.client(),
                 walk.grid.launch.cube_count.clone(),
                 walk.grid.launch.cube_dim,
-                sum.arg(),
-                binding.operands.query_gradient.arg(),
+                1,
+                kb_operands,
+                ComptimeOptionArgs::None,
+                OutputArgs::Tensor(binding.operands.query_gradient.arg()),
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
+                composed,
+                [sum_elem, sum_elem, sum_elem, out_elem],
             );
         }
         Ok(())

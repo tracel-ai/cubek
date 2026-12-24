@@ -7,14 +7,16 @@ use cubecl::tile::launch::{
     OpenedDestination, OpenedDestinationExpand, ServedDestination, ServedDestinationExpand,
 };
 use cubecl::tile::ops::matmul::Side;
+use cubecl::tile::procedural::{Constant, Procedural};
 use cubecl::tile::stage::{
     AsyncStage, AsyncStageExpand, OperandPair, Pipelining, RingRoom, Role, StagedOperands,
     StepContractor, StepContractorExpand,
 };
 use cubecl::tile::{
-    Dimension, Instruction, Region, Scratch, Semiring, StageStorage, Stages, Tile, Walk,
+    Dimension, Instruction, Region, Scratch, Semiring, Space, StageStorage, Stages, Tile, Walk,
 };
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
+use cubek_std::layout::stored::Packing;
 
 /// A cube microkernel as its kernel runs it: the decisions resolving it against its box settled,
 /// its ring's room counted ([`CubeStagedMatmulResolution`](super::CubeStagedMatmulResolution)).
@@ -52,6 +54,10 @@ pub struct CubeStagedMatmulResolved {
     /// which a stage the fill decodes holds too.
     #[cube(comptime)]
     reads: MatmulOperands<MatmulRead>,
+    /// The power of two each input's fill divides its decoded values by, so that the largest fits
+    /// the element its stage holds, and its sum multiplies back.
+    #[cube(comptime)]
+    fill_shift_log2: MatmulOperands<i32>,
     /// The room its ring is laid out in, as its kernel selection counted the cube's shared memory
     /// in it.
     #[cube(comptime)]
@@ -156,6 +162,7 @@ impl CubeStagedMatmulResolved {
             staged: self.staged,
             store: self.store,
             reads: self.reads,
+            fill_shift_log2: self.fill_shift_log2,
             room: self.room,
         })
     }
@@ -181,6 +188,19 @@ impl CubeStagedMatmulResolved {
 
         sum.zero();
         sum
+    }
+
+    /// `input` as the walk's stages hold it ([`as_staged`](Self::as_staged)), and the scale the
+    /// sum takes for it: its outermost, times the `2^fill_shift_log2` its values are staged
+    /// divided by.
+    fn staged_factor(
+        input: &Tile,
+        #[comptime] fill_shift_log2: i32,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) -> (Tile, Tile) {
+        let (values, scale) = input.factor();
+        let staged = Self::as_staged(&times_power_of_two(&values, -fill_shift_log2), walk);
+        (staged, times_power_of_two(&scale, fill_shift_log2))
     }
 
     /// `input` as the walk's stages hold it: as it lies, its scales kept beside its values, where
@@ -249,9 +269,8 @@ impl CubeStagedMatmulResolved {
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> Tile {
-        let (a, a_scale) = a.factor();
-        let (b, b_scale) = b.factor();
-        let (a, b) = (Self::as_staged(&a, walk), Self::as_staged(&b, walk));
+        let (a, a_scale) = Self::staged_factor(a, walk.fill_shift_log2.lhs, walk);
+        let (b, b_scale) = Self::staged_factor(b, walk.fill_shift_log2.rhs, walk);
         let sum = Self::open_sum::<EA>(over, &a, &b, walk);
 
         Self::sum_walk(run, &sum, &a, &b, walk, storage);
@@ -279,9 +298,8 @@ impl CubeStagedMatmulResolved {
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> PlanesSumDrainer {
-        let (a, a_scale) = a.factor();
-        let (b, b_scale) = b.factor();
-        let (a, b) = (Self::as_staged(&a, walk), Self::as_staged(&b, walk));
+        let (a, a_scale) = Self::staged_factor(a, walk.fill_shift_log2.lhs, walk);
+        let (b, b_scale) = Self::staged_factor(b, walk.fill_shift_log2.rhs, walk);
         let sum = Self::open_sum::<EA>(over, &a, &b, walk);
 
         let mut stages = Stages::smem_factors(
@@ -588,8 +606,13 @@ impl CubeStagedMatmulResolved {
 }
 
 impl CubeStagedMatmulResolved {
-    /// `microkernel`, resolved, its ring laid out in `room`.
-    pub(crate) fn new(microkernel: &CubeStagedMatmulMicrokernel, room: RingRoom) -> Self {
+    /// `microkernel`, resolved over inputs packed as `packings`, its ring laid out in `room`.
+    pub(crate) fn new(
+        microkernel: &CubeStagedMatmulMicrokernel,
+        packings: MatmulOperands<Option<Packing>>,
+        room: RingRoom,
+    ) -> Self {
+        let decoded = microkernel.reads().decoded_stage();
         Self {
             plane: *microkernel.plane(),
             drain: microkernel.drain(),
@@ -599,6 +622,11 @@ impl CubeStagedMatmulResolved {
             staged: microkernel.staged(),
             store: microkernel.store(),
             reads: microkernel.reads(),
+            fill_shift_log2: packings.map(|_, packing| {
+                packing
+                    .zip(decoded)
+                    .map_or(0, |(packing, into)| packing.overflow_log2_in(into))
+            }),
             room,
         }
     }
@@ -618,6 +646,28 @@ impl CubeStagedMatmulResolved {
             }
         }
     }
+}
+
+/// `tile` times `2^log2`.
+#[cube]
+fn times_power_of_two(tile: &Tile, #[comptime] log2: i32) -> Tile {
+    if log2 == 0 {
+        tile.clone()
+    } else {
+        tile.mul(&power_of_two::<f32>(log2))
+    }
+}
+
+/// A tile that is `2^log2` everywhere, along no dimension.
+#[cube]
+fn power_of_two<T: Float>(#[comptime] log2: i32) -> Tile {
+    Procedural::new::<T, Constant<T>>(
+        comptime!(Space::new(&[])),
+        Constant::<T> {
+            value: T::new(comptime!(2f64.powi(log2))),
+        },
+    )
+    .tile::<T>()
 }
 
 /// What a cube's planes contract of each stage of the walk ([`StepContractor`]): the stage
@@ -773,7 +823,7 @@ mod tests {
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
-    use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::stored::Operand;
     use cubek_std::layout::tile_order;
     use cubek_std::matmul_dimensions::{K, KI};
     use cubek_std::microkernel::{Microkernel, OperandSource};
@@ -841,7 +891,7 @@ mod tests {
                 &CubeStagedMatmulMicrokernelSettings::DEFAULT,
             )
             .expect("the device offers the default cube");
-            let walk = CubeStagedMatmulResolved::new(&cube, room);
+            let walk = CubeStagedMatmulResolved::new(&cube, item.packings(), room);
             assert_eq!(walk.contracted(), contracted);
         }
     }

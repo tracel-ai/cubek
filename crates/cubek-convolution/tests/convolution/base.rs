@@ -28,6 +28,7 @@ use half::{bf16, f16};
 pub(crate) const F16: ElemType = ElemType::Float(FloatKind::F16);
 pub(crate) const BF16: ElemType = ElemType::Float(FloatKind::BF16);
 pub(crate) const F32: ElemType = ElemType::Float(FloatKind::F32);
+pub(crate) const TF32: ElemType = ElemType::Float(FloatKind::TF32);
 
 /// What a gap of a stored tensor holds: no convolution here reaches it.
 const POISON: f32 = 99.;
@@ -108,6 +109,8 @@ pub(crate) struct Conv<const N: usize> {
     storage: Storage,
     out_grad_storage: Storage,
     element: ElemType,
+    /// The element the inputs are contracted in.
+    contracted: ElemType,
     values: Values,
 }
 
@@ -130,6 +133,7 @@ impl<const N: usize> Conv<N> {
             storage: Storage::Dense,
             out_grad_storage: Storage::Dense,
             element,
+            contracted: element,
             values: Values::SixtyFourths,
         }
     }
@@ -212,6 +216,14 @@ impl<const N: usize> Conv<N> {
             out_grad_storage: storage,
             ..self
         }
+    }
+
+    pub(crate) fn is_contracted_in(&self, element: ElemType) -> bool {
+        self.contracted == element
+    }
+
+    pub(crate) fn contracted_in(self, contracted: ElemType) -> Self {
+        Self { contracted, ..self }
     }
 
     pub(crate) fn values(self, values: Values) -> Self {
@@ -628,7 +640,11 @@ impl<const N: usize> Conv<N> {
 
     /// The elements a routine planned on the matmul reads and sums at.
     pub(crate) fn matmul_elems(&self) -> MatmulElems {
-        MatmulElems::from_globals(&self.global_elems())
+        MatmulElems {
+            lhs_register: self.contracted,
+            rhs_register: self.contracted,
+            ..MatmulElems::from_globals(&self.global_elems())
+        }
     }
 }
 

@@ -256,7 +256,7 @@ fn grouped_rows_over_a_packed_lhs_stored_in_tiles_decline() {
         [(M, rows), (K, k)],
     );
     let table = MatmulIndexTable::Slab {
-        slabs: 4,
+        slabs: 2,
         entries: zeros(&[2], U32),
         groups: Some(RowGroups {
             ends: zeros(&[2], U32),

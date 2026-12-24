@@ -11,8 +11,6 @@ mod attention_backward;
 mod interpolate;
 #[cfg(feature = "matmul")]
 mod matmul;
-#[cfg(feature = "pool")]
-mod pool;
 #[cfg(feature = "random")]
 mod random;
 #[cfg(feature = "rms-norm")]

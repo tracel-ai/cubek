@@ -1,4 +1,4 @@
-use super::{LoadingSchedule, cube_shuffle_matmul_kernel};
+use super::LoadingSchedule;
 use crate::kernels::{
     MatmulBinding, MatmulBlueprint, MatmulOutput, MatmulPartitioning, MatmulRoutine,
     MatmulRoutineProblem, MatmulTensors, MatmulView,
@@ -9,6 +9,7 @@ use cubecl::tile::launch::{Decline, DestinationLaunch, VectorRequirement, Vector
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::{Launcher, TileTensorLaunch};
+use cubek_compose::{KernelOperandsLaunch, cube_composition_kernel};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::MatmulRowsKind;
@@ -623,25 +624,26 @@ impl MatmulRoutine<CubeShuffleMatmulMicrokernel> for CubeShuffleMatmulRoutine {
     ) {
         let microkernel = blueprint.microkernel;
         let item = tensors.work_item();
-        let [sum, _, _, out] = item.kernel_elements();
-        let persistent = blueprint.partitioning.shares_boxes();
+        let elements = item.kernel_elements();
+        let composed = blueprint.to_composition_blueprint(&item, microkernel.resolved());
+        let operands = KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs);
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles; its shared memory is the accumulator the tile DSL sizes to the cube's run.
         unsafe {
-            cube_shuffle_matmul_kernel::launch_unchecked::<O>(
+            cube_composition_kernel::launch_unchecked::<O, cubecl::tile::launch::StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.widths.out,
-                binding.lhs,
-                binding.rhs,
+                operands,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 O::arg(binding.out),
+                cubecl::prelude::ComptimeOptionArgs::None,
+                cubecl::prelude::ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
-                microkernel.resolved(),
-                microkernel.reads(&item),
-                persistent,
-                [sum, out],
+                composed,
+                elements,
             );
         }
     }
@@ -1658,5 +1660,99 @@ mod tests {
         let (bp_col, _) =
             CubeShuffleMatmulRoutine::prepare(&hw, &col_out, &settings_box16).expect("prepares");
         assert_eq!(bp_col.widths.out, 1);
+    }
+
+    /// `CubeShuffleMatmulRoutine::prepare` declines packed `e2m1` weights with non-FP8 block
+    /// scales (`ScaleDtype::F16`) and fragment depths whose unit run splits a scale block
+    /// (`depth = 6` -> `run = 24` over 16-value blocks) with `Decline::Unserved`, while preparing
+    /// valid NVFP4 `rows_along=n` fragment settings cleanly on RTX PRO 6000.
+    #[test]
+    fn nvfp4_rows_along_n_and_invalid_scale_or_depth_settings_prepare_or_decline_cleanly() {
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+
+        let hw = devices::rtx_pro_6000();
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let make_problem = |m: usize, n: usize, k: usize, scheme: QuantScheme| {
+            let operand = Operand::of_scheme(&scheme, K, [K, N]).expect("blocks K");
+            let packing = Packing { operand, scheme };
+            MatmulRoutineProblem::packed(
+                m,
+                n,
+                k,
+                bf16,
+                MatmulOperands {
+                    rhs: Some(packing),
+                    ..MatmulOperands::all(None)
+                },
+            )
+        };
+
+        // 1. E2M1 with F16 block scales must decline for every `fragments_through_stage` setting.
+        let e2m1_f16 = QuantScheme::default()
+            .with_value(QuantValue::E2M1)
+            .with_levels([BlockScale::per_block([16, 1], ScaleDtype::F16)])
+            .with_store(QuantStore::PackedU32(1));
+        let f16_scale_problem = make_problem(8, 5120, 5120, e2m1_f16);
+        for rows_along in [PlaneFragmentRowsAlong::M, PlaneFragmentRowsAlong::N] {
+            let settings = CubeShuffleMatmulRoutineSettings {
+                microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(2, 8, rows_along),
+                cubes_per_worker: None,
+            };
+            assert!(
+                matches!(
+                    CubeShuffleMatmulRoutine::prepare(&hw, &f16_scale_problem, &settings),
+                    Err(Decline::Unserved { .. })
+                ),
+                "{settings} must decline E2M1 with F16 block scales"
+            );
+        }
+
+        // 2. NVFP4 with depth=6 (unit run = 24, splitting 16-value scale blocks) must decline.
+        let nvfp4 = tile_order::nvfp4_scheme();
+        let split_block_problem = make_problem(8, 5120, 960, nvfp4);
+        let split_block_settings = CubeShuffleMatmulRoutineSettings {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                1,
+                2,
+                6,
+                2,
+                PlaneFragmentRowsAlong::N,
+            ),
+            cubes_per_worker: None,
+        };
+        assert!(matches!(
+            CubeShuffleMatmulRoutine::prepare(&hw, &split_block_problem, &split_block_settings),
+            Err(Decline::Unserved { .. })
+        ));
+
+        // 3. Valid NVFP4 `units=1x2x8 fragments_through_stage rows_along=n` schedules prepare
+        // cleanly for `m <= 8` and decline cleanly for `m > 8` on Devstral `5120 x 5120`.
+        for planes_along_k in [4usize, 8, 16] {
+            for cpw in [None, NonZeroUsize::new(2), NonZeroUsize::new(4)] {
+                let settings = CubeShuffleMatmulRoutineSettings {
+                    microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(
+                        2,
+                        planes_along_k,
+                        PlaneFragmentRowsAlong::N,
+                    ),
+                    cubes_per_worker: cpw,
+                };
+                for m in [1usize, 8] {
+                    let problem = make_problem(m, 5120, 5120, nvfp4);
+                    assert!(
+                        CubeShuffleMatmulRoutine::prepare(&hw, &problem, &settings).is_ok(),
+                        "m={m} {settings} should prepare cleanly on RTX PRO 6000"
+                    );
+                }
+                let over_rows = make_problem(16, 5120, 5120, nvfp4);
+                assert!(
+                    matches!(
+                        CubeShuffleMatmulRoutine::prepare(&hw, &over_rows, &settings),
+                        Err(Decline::Unserved { .. })
+                    ),
+                    "m=16 {settings} must decline cleanly"
+                );
+            }
+        }
     }
 }

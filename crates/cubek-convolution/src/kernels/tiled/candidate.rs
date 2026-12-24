@@ -104,8 +104,11 @@ mod tests {
     use super::*;
     use crate::components::ConvolutionOperation;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, settings};
-    use crate::kernels::tiled::routines::test_support::{cmma_8x32_only, dense, nvidia};
+    use crate::kernels::tiled::routines::test_support::{
+        cmma_8x32_only, dense, nvidia, nvidia_tf32,
+    };
     use crate::kernels::tiled::{ConvBias, ConvProblem, ConvRoutine, CubeStagedConvRoutine};
+    use cubek_matmul::kernels::MatmulReading;
     use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
     use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings as Fragments;
     use cubek_std::devices::topology;
@@ -275,6 +278,28 @@ mod tests {
                 assert_eq!(real, candidate.prepared(&key), "{settings}");
             }
         }
+    }
+
+    /// An `f32` problem prepares on a tf32 instruction only where its caller asks to be rounded.
+    #[test]
+    fn an_f32_problem_takes_a_tf32_instruction_only_when_rounded() {
+        let hw = nvidia_tf32();
+        let exact = ConvProblem::from(&Conv2dProblem {
+            element: Conv2dElement::F32,
+            ..dense()
+        });
+        let rounded = ConvProblem {
+            reading: MatmulReading::RoundedTf32,
+            ..exact.clone()
+        };
+        let serves = |problem: &ConvProblem| {
+            let key = CubeStagedConvTuneKey::of_problem(problem, &hw);
+            CubeStagedConvCandidate::list(&hw)
+                .iter()
+                .any(|candidate| candidate.prepared(&key).is_some())
+        };
+        assert!(serves(&rounded));
+        assert!(!serves(&exact));
     }
 
     /// A device whose plane width is a range lists nothing.

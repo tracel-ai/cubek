@@ -1,4 +1,3 @@
-use super::kernel::hypercube_atomic_reduce_kernel;
 use crate::kernels::{
     LaneCountLimits, REDUCED, ReduceBinding, ReduceBlueprint, ReducePlanner, ReduceRoutine,
     ReduceRoutineProblem, ReduceStagingShape,
@@ -6,16 +5,23 @@ use crate::kernels::{
 use cubecl::client::Client;
 use cubecl::ir::Type;
 use cubecl::ir::features::AtomicUsage;
-use cubecl::prelude::LaunchArg;
+use cubecl::prelude::{ComptimeOptionArgs, LaunchArg};
 use cubecl::tile::Launcher;
-use cubecl::tile::launch::{AccumulateArgLaunch, Bound, Decline, TileOperand, Vectorization};
+use cubecl::tile::kind::Write;
+use cubecl::tile::launch::{
+    Bound, Buffered, Decline, DestinationLaunch, TileOperand, Vectorization,
+};
 use cubecl::tile::space::ComputeScope;
+use cubek_compose::{
+    CompositionBlueprint, KernelOperandsLaunch, ReduceMicrokernel, hypercube_composition_kernel,
+};
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernelSettings;
 use cubek_microkernel::reduce::hypercube::HypercubeAtomicReduceMicrokernel;
 use cubek_microkernel::reduce::{ReduceCarrierFamily, ReduceOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
+use cubek_std::scope::Scope;
 
 /// Every row split into parts along the reduced dim, a cube a part, which reduces it as the cube
 /// routine reduces a row and adds its total into the output: a sum of few rows, too long for one
@@ -57,10 +63,6 @@ impl core::fmt::Display for HypercubeAtomicReduceSettings {
 }
 
 pub type HypercubeAtomicReduceBlueprint = ReduceBlueprint<HypercubeAtomicReduceMicrokernel>;
-
-/// The output as its kernel takes it: an argument the cubes add into atomically, in the element
-/// the launch defines.
-type AtomicOut = AccumulateArgLaunch<'static, hypercube_atomic_reduce_kernel::Out>;
 
 impl Routine for HypercubeAtomicReduceRoutine {
     type Problem = ReduceRoutineProblem;
@@ -133,11 +135,16 @@ impl Routine for HypercubeAtomicReduceRoutine {
             settings.unit_line_count,
             lane_count,
         )?;
+        let composed = CompositionBlueprint::for_reduce(
+            Scope::Hypercube,
+            ReduceMicrokernel::HypercubeAtomic(microkernel),
+        );
         Ok((
             ReduceBlueprint {
                 microkernel,
                 partitioning,
                 lane_count,
+                composed,
             },
             grid,
         ))
@@ -186,38 +193,49 @@ impl Routine for HypercubeAtomicReduceRoutine {
 impl ReduceRoutine for HypercubeAtomicReduceRoutine {
     const NAME: &'static str = "hypercube-atomic-reduce";
 
-    type Out = AtomicOut;
+    type Out = Bound;
 
-    fn out_arg(out: Bound) -> AtomicOut {
-        let (spec, lane_count) = (out.spec().clone(), out.vector_size());
-        AccumulateArgLaunch::new(out.tensor(), lane_count, spec)
+    fn out_arg(out: Bound) -> Bound {
+        out
     }
 
     fn dispatch<F: ReduceCarrierFamily, I: TileOperand>(
         problem: &ReduceRoutineProblem,
         client: &Client,
         launcher: &Launcher,
-        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, AtomicOut>,
+        binding: ReduceBinding<<I::Arg as LaunchArg>::RuntimeArg, Bound>,
         blueprint: HypercubeAtomicReduceBlueprint,
         grid: Grid,
     ) -> Result<(), Decline> {
         let elements = problem.elements;
+        let composed = blueprint.composed;
         // SAFETY: both operands are bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles; the output only receives atomic adds. Its shared memory is the slots its
         // microkernel declares, which the grid counted.
         unsafe {
-            hypercube_atomic_reduce_kernel::launch_unchecked::<I>(
+            hypercube_composition_kernel::launch_unchecked::<Buffered, I>(
                 client,
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
                 blueprint.lane_count,
-                binding.input,
-                binding.out,
+                KernelOperandsLaunch::empty(),
+                ComptimeOptionArgs::Some(binding.input),
+                Buffered::arg((binding.out, Write::Accumulate)),
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
                 launcher.partitioning_arg(),
-                blueprint.microkernel,
-                [elements.input, elements.accumulator, elements.out],
-            )
+                composed,
+                [
+                    elements.accumulator,
+                    elements.input,
+                    elements.out,
+                    elements.out,
+                ],
+            );
         }
         Ok(())
     }

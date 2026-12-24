@@ -12,8 +12,9 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedBox, CubeStagedDepth, CubeStagedFill, CubeStagedMatmulMicrokernel,
     CubeStagedNeighbours,
 };
+use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
 use cubek_microkernel::matmul::{
-    MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite,
+    MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite, MatmulRead,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel, StageLayout};
@@ -60,8 +61,8 @@ impl Routine for CubeStagedConvRoutine {
         grid: &Grid,
         estimate: &mut KernelEstimate,
     ) {
-        let item = problem.work_item();
         let microkernel = &blueprint.microkernel;
+        let item = microkernel.contracted(&problem.work_item());
         let partitioning = &blueprint.placement.partitioning;
         let stage = partitioning.block().stage(&problem.roles());
         estimate.staging = Some(CubeStaging {
@@ -104,7 +105,25 @@ impl Routine for CubeStagedConvRoutine {
         ) {
             return Err(ConvDecline::StageNotInTiles.into());
         }
-        let plane = settings.plane(hw, problem)?;
+        let (plane, reads) = settings.plane(hw, problem)?;
+        Self::prepare_on(hw, problem, settings, plane, reads)
+    }
+}
+
+impl CubeStagedConvRoutine {
+    /// What [`prepare`](Routine::prepare) returns once `settings` picked `plane`, whose stages the
+    /// fill reads into as `reads` says.
+    ///
+    /// # Assumptions
+    ///
+    /// `plane` contracts the inputs in the element `reads` leaves them in.
+    pub fn prepare_on(
+        hw: &Hardware,
+        problem: &ConvProblem,
+        settings: &CubeStagedConvSettings,
+        plane: PlaneFragmentMatmulMicrokernel,
+        reads: MatmulOperands<MatmulRead>,
+    ) -> Result<(CubeStagedConvBlueprint, Grid), Decline> {
         let tiles = ConvTiles::new(problem, &plane, settings);
         let partitioning = ConvPartitioning::cube_staged(hw, problem, &tiles);
         let roles = problem.roles();
@@ -112,14 +131,10 @@ impl Routine for CubeStagedConvRoutine {
         let pipelined = settings
             .microkernel
             .pipelined(partitioning.pipelining(settings.microkernel.pipelining));
-        let microkernel = CubeStagedMatmulMicrokernel::new(
-            &pipelined,
-            plane,
-            CubeStagedDepth::Steps,
-            MatmulOperands::AS_BOUND,
-        )
-        .with_fill(CubeStagedFill::on(hw));
-        let item = problem.work_item();
+        let microkernel =
+            CubeStagedMatmulMicrokernel::new(&pipelined, plane, CubeStagedDepth::Steps, reads)
+                .with_fill(CubeStagedFill::on(hw));
+        let item = microkernel.contracted(&problem.work_item());
         // A fragment that bounces its cells writes them under the mask, whatever the layout.
         let output_write = match microkernel.bounces_masked_output() {
             true => MatmulOutputWrite::Masked,
@@ -190,6 +205,10 @@ impl ConvRoutine for CubeStagedConvRoutine {
 
     fn placement(blueprint: &CubeStagedConvBlueprint) -> &ConvPlacement {
         &blueprint.placement
+    }
+
+    fn converts_inputs(blueprint: &CubeStagedConvBlueprint) -> bool {
+        blueprint.microkernel.reads() != MatmulOperands::AS_BOUND
     }
 
     /// Every cube staging for its planes, which read the stage.

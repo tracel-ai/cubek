@@ -7,6 +7,7 @@ use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, Matmu
 use cubek_microkernel::matmul::plane::{
     PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
 };
+use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{Microkernel, StageLayout};
 
@@ -134,7 +135,8 @@ impl CubeStagedConvSettings {
 
 impl CubeStagedConvSettings {
     /// The instruction of `rows` rows the tile picks for `problem`, with the grid of fragments a
-    /// plane holds.
+    /// plane holds, and how it reads the inputs: rounded where the problem allows it and the device
+    /// offers an instruction of these rows over tf32, as bound otherwise.
     ///
     /// # Errors
     ///
@@ -144,19 +146,31 @@ impl CubeStagedConvSettings {
         &self,
         hw: &Hardware,
         problem: &ConvProblem,
-    ) -> Result<PlaneFragmentMatmulMicrokernel, Decline> {
+    ) -> Result<(PlaneFragmentMatmulMicrokernel, MatmulOperands<MatmulRead>), Decline> {
         let grid = self.microkernel.plane;
         if grid.holder != ComputeScope::Plane {
             return Err(ConvDecline::WgmmaUnserved.into());
         }
-        let work_item = problem.work_item();
-        let mut candidates =
-            PlaneFragmentMatmulMicrokernel::candidates(hw, &work_item, &grid).peekable();
+        let exact = problem.work_item();
+        let rounded = exact
+            .rounded()
+            .map(|tf32| (exact.read_as(tf32), MatmulOperands::inputs_at(tf32)));
+        let readings: Vec<_> = rounded
+            .into_iter()
+            .chain([(exact, MatmulOperands::AS_BOUND)])
+            .collect();
+        let mut candidates = readings
+            .iter()
+            .flat_map(|(item, reads)| {
+                PlaneFragmentMatmulMicrokernel::candidates(hw, item, &grid)
+                    .map(move |plane| (plane, *reads))
+            })
+            .peekable();
         if candidates.peek().is_none() {
             return Err(ConvDecline::InstructionUnoffered.into());
         }
         candidates
-            .find(|plane| {
+            .find(|(plane, _)| {
                 let [(_, rows), ..] = plane.instruction().shape();
                 rows == self.rows.get()
             })
