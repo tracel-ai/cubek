@@ -18,7 +18,7 @@ use cubecl::tile::launch::{
 };
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
-use cubecl::tile::stage::RowChunks;
+use cubecl::tile::stage::{RowChunks, StagedOperands};
 use cubecl::tile::{Launcher, StageStorage, TileTensorLaunch};
 use cubek_compose::{
     CompositionBlueprint, ContractMicrokernel, KernelOperandsLaunch, cube_composition_kernel,
@@ -780,7 +780,8 @@ pub(crate) fn build_composed_blueprint(
 }
 
 /// The blueprint of a float product: each operand at the widest width its accesses, its
-/// buffer and the device admit.
+/// buffer and the device admit. Stage-deep unstaged plans load both inputs in lane runs, so both
+/// widths must also divide one unit's run of `K`.
 fn float_blueprint(
     hw: &Hardware,
     problem: &MatmulRoutineProblem,
@@ -790,6 +791,15 @@ fn float_blueprint(
 ) -> CubeStagedMatmulRoutineBlueprint {
     let mut vectorization = Vectorization::new();
     vectorize(&microkernel, &partitioning, &mut vectorization);
+    let lane_run = (microkernel.staged() != StagedOperands::Both
+        && microkernel.plane().grid().depth.get() > 1)
+        .then(|| microkernel.plane().lane_run(hw))
+        .flatten();
+    if let Some(elements) = lane_run {
+        for operand in MatmulOperand::INPUTS {
+            vectorization.require(VectorRequirement::Access { operand, elements });
+        }
+    }
     MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, walk)
 }
 
@@ -990,7 +1000,6 @@ fn float_width_in_blocks(
     for requirement in access.into_iter().chain(masked) {
         vectorization.require(requirement);
     }
-    let widest = decoding_run.map_or(widest, |run| widest.min(run));
     vectorization.width(operand, |_| widest)
 }
 
@@ -1001,9 +1010,10 @@ const PACKED_WORD: ElemType = ElemType::UInt(UIntKind::U32);
 const PACKED_WORD_BYTES: usize = size_of::<u32>();
 
 /// The width an unstaged `operand` binds at over a block-split space, at most `widest`.
-/// In tile order a packed read is the load its microkernel planned; in rows a read is a word,
-/// and a load as many as the device takes, within a unit's run where its planes decode the input
-/// as they load it. A float input narrows as its dimensions require ([`float_width_in_blocks`]).
+/// In tile order a packed read is capped by the load its microkernel planned; in rows a read is a
+/// word, and a load as many as the device takes, narrowed to a power-of-two divisor of a unit's
+/// run where its planes decode the input as they load it. A float input narrows as its dimensions
+/// require ([`float_width_in_blocks`]).
 fn unstaged_width_in_blocks(
     hw: &Hardware,
     problem: &MatmulRoutineProblem,
@@ -1013,23 +1023,31 @@ fn unstaged_width_in_blocks(
     operand: MatmulOperand,
     widest: usize,
 ) -> usize {
+    let decoding_run = microkernel.plane().decoding_run(hw);
     match problem.inputs.get(operand).packing() {
-        Some(packing) => match packing.operand.tile_order() {
-            Some(_) => packing.operand.read_values().min(widest),
-            None => microkernel
-                .plane()
-                .decoding_run(hw)
-                .map_or(widest, |run| widest.min(run)),
-        },
-        None => float_width_in_blocks(
-            problem,
-            blocks,
-            partitioning,
-            operand,
-            widest,
-            microkernel.plane().decoding_run(hw),
-        ),
+        Some(packing) => packed_width_in_blocks(operand, &packing, widest, decoding_run),
+        None => float_width_in_blocks(problem, blocks, partitioning, operand, widest, decoding_run),
     }
+}
+
+/// The power-of-two width a packed `operand` binds at over a block-split space, at most `widest`
+/// (and at most its planned tile-order load), dividing `decoding_run` when its planes decode the
+/// input in lane runs.
+fn packed_width_in_blocks(
+    operand: MatmulOperand,
+    packing: &Packing,
+    widest: usize,
+    decoding_run: Option<usize>,
+) -> usize {
+    let ceiling = match packing.operand.tile_order() {
+        Some(_) => packing.operand.read_values().min(widest),
+        None => widest,
+    };
+    let mut vectorization = Vectorization::new();
+    if let Some(elements) = decoding_run {
+        vectorization.require(VectorRequirement::Access { operand, elements });
+    }
+    vectorization.width(operand, |_| ceiling)
 }
 
 /// The total cells `operand` holds across every block and role of one stage.
@@ -1353,5 +1371,132 @@ mod tests {
             filling_units(&hw, &blueprint.microkernel),
             blueprint.microkernel.fill().filling_planes * hw.plane_size().unwrap_or(1) as usize
         );
+    }
+
+    /// `float_width_in_blocks` narrows `widest` to the largest power-of-two divisor of
+    /// `decoding_run` when present, and keeps `widest` when absent.
+    #[test]
+    fn float_width_in_blocks_narrows_to_power_of_two_divisor_of_decoding_run() {
+        let hw = rtx_f16_mma();
+        let f16 = ElemType::Float(FloatKind::F16);
+        let scheme = tile_order::nvfp4_scheme();
+        let packing = Packing {
+            operand: Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 groups K"),
+            scheme,
+        };
+        let problem = MatmulRoutineProblem::packed(
+            64,
+            512,
+            512,
+            f16,
+            MatmulOperands {
+                rhs: Some(packing),
+                ..MatmulOperands::all(None)
+            },
+        );
+        let settings = CubeStagedMatmulRoutine::settings(&hw)
+            .into_iter()
+            .next()
+            .expect("staged setting");
+        let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
+            .expect("packed staged setting prepares");
+        let blocks = MatmulView::new(&problem, CubeStagedMatmulRoutine::ROWS_KIND)
+            .expect("valid view")
+            .work_item()
+            .blocks
+            .expect("block-split problem has blocks");
+        assert_eq!(
+            float_width_in_blocks(
+                &problem,
+                &blocks,
+                &blueprint.partitioning,
+                MatmulOperand::Lhs,
+                8,
+                Some(12),
+            ),
+            4
+        );
+        assert_eq!(
+            float_width_in_blocks(
+                &problem,
+                &blocks,
+                &blueprint.partitioning,
+                MatmulOperand::Lhs,
+                8,
+                None,
+            ),
+            8
+        );
+    }
+
+    /// `packed_width_in_blocks` narrows packed reads to a power-of-two divisor of `decoding_run`
+    /// (for example `8` for `run = 24`, never non-power-of-two `24` or non-divisor `16`), and
+    /// caps tile-order reads at their planned load width.
+    #[test]
+    fn packed_width_in_blocks_narrows_to_power_of_two_divisor_of_decoding_run() {
+        let row_packing = packed_rows_of_block_values(32);
+        assert_eq!(
+            packed_width_in_blocks(MatmulOperand::Rhs, &row_packing, 32, Some(24)),
+            8
+        );
+        assert_eq!(
+            packed_width_in_blocks(MatmulOperand::Rhs, &row_packing, 16, Some(24)),
+            8
+        );
+        assert_eq!(
+            packed_width_in_blocks(MatmulOperand::Rhs, &row_packing, 32, None),
+            32
+        );
+
+        let tiled_packing = packed_tile_order_of_read_words(2);
+        assert_eq!(
+            packed_width_in_blocks(MatmulOperand::Rhs, &tiled_packing, 32, Some(32)),
+            16
+        );
+        assert_eq!(
+            packed_width_in_blocks(MatmulOperand::Rhs, &tiled_packing, 32, Some(24)),
+            8
+        );
+    }
+
+    /// A float stage-deep unstaged plan loads both inputs in lane runs (`load_plain_run`), so its
+    /// blueprint narrows both input vector widths to divide one unit's run of `K` (`depth = 3` ->
+    /// `run = 12` narrows `8 -> 4`), while staging both inputs keeps `8`.
+    #[test]
+    fn float_stage_deep_unstaged_narrows_input_widths_to_divide_lane_run() {
+        use cubek_microkernel::matmul::MatmulLayout;
+
+        let hw = rtx_f16_mma();
+        let f16 = ElemType::Float(FloatKind::F16);
+        let problem = MatmulRoutineProblem::dense(256, 256, 384, f16)
+            .laid(MatmulOperand::Rhs, MatmulLayout::Col);
+
+        let unstaged_settings =
+            CubeStagedMatmulMicrokernelSettings::stored((2, 2, 3), (2, 2), Pipelining::SINGLE)
+                .staging(StagedOperands::Rhs);
+        let (unstaged, _) = prepare_filled(
+            &hw,
+            &problem,
+            &unstaged_settings,
+            CubeOrder::RowMajor,
+            CubeStagedFill::BY_UNITS,
+        )
+        .expect("stage-deep unstaged depth=3 prepares");
+        assert_eq!(unstaged.microkernel.plane().lane_run(&hw), Some(12));
+        assert_eq!(unstaged.widths.lhs, 4);
+        assert_eq!(unstaged.widths.rhs, 4);
+
+        let both_settings =
+            CubeStagedMatmulMicrokernelSettings::stored((2, 2, 3), (2, 2), Pipelining::SINGLE);
+        let (both, _) = prepare_filled(
+            &hw,
+            &problem,
+            &both_settings,
+            CubeOrder::RowMajor,
+            CubeStagedFill::BY_UNITS,
+        )
+        .expect("stage-deep both-staged depth=3 prepares");
+        assert_eq!(both.widths.lhs, 8);
+        assert_eq!(both.widths.rhs, 8);
     }
 }
