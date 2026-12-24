@@ -80,7 +80,7 @@ impl core::fmt::Display for CubeShuffleRegionMatmulRoutineSettings {
 
 impl CubeShuffleRegionMatmulRoutine {
     /// Declined when a region-handoff cube shuffle is handed a float rhs.
-    pub const PACKED_RHS_ONLY: Decline = Decline::Unserved {
+    pub const PACKED_RHS_ONLY: Decline = Decline::InputUnserved {
         why: "a cube shuffle region launch reads a packed rhs only",
     };
 

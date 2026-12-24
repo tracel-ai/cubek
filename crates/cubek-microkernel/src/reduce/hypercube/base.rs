@@ -157,8 +157,8 @@ impl Microkernel for HypercubeLastArrivalReduceMicrokernel {
     type Operand = ReduceOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = "the last-arrival hypercube needs one cube's stores reaching \
-        another within a launch (`device_memory_scope`)";
+    const DECLINE: &'static str =
+        "the device's cubes do not see each other's stores within a launch";
 
     /// The cube microkernel's.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
@@ -187,7 +187,7 @@ impl Microkernel for HypercubeLastArrivalReduceMicrokernel {
     ) -> Result<Self, Decline> {
         let part = CubeStagedReduceMicrokernel::best(hw, item, settings)?;
         if !meets_in_device_memory(hw) {
-            return Err(Decline::Unserved { why: Self::DECLINE });
+            return Err(Decline::DeviceLacks { why: Self::DECLINE });
         }
         Ok(Self {
             part: part.as_strided(),
@@ -331,7 +331,7 @@ mod tests {
         let settings = HypercubeLastArrivalReduceMicrokernel::settings(&hw)[0];
         assert_eq!(
             HypercubeLastArrivalReduceMicrokernel::best(&hw, &item, &settings),
-            Err(Decline::Unserved {
+            Err(Decline::DeviceLacks {
                 why: HypercubeLastArrivalReduceMicrokernel::DECLINE
             })
         );

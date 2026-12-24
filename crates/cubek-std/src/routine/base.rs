@@ -13,7 +13,7 @@ pub const ADMITTED_PLAN_RUNS: &str =
 
 /// What [`Routine::prepare_first_served`] declines with for a routine listing no
 /// setting.
-pub const ROUTINE_LISTS_NO_SETTING: Decline = Decline::Unserved {
+pub const ROUTINE_LISTS_NO_SETTING: Decline = Decline::DeviceLacks {
     why: "the routine lists no setting on this device",
 };
 

@@ -55,10 +55,8 @@ impl UnitRegistersMatmulMicrokernel {
     pub const MAX_WHOLE_ROW_COUNT: usize = 8;
 
     /// What a work item holding no rows, or more than a block holds whole, is declined with.
-    pub const WHOLE_ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
-        why: "the unit microkernel holds from one to \
-              `UnitRegistersMatmulMicrokernel::MAX_WHOLE_ROW_COUNT` rows whole, each a row of the \
-              block it unrolls",
+    pub const WHOLE_ROWS_OUT_OF_RANGE: Decline = Decline::ShapeUnserved {
+        why: "the unit microkernel holds from 1 to 8 rows whole",
     };
 
     /// The block one unit owns, and how deep one step of its walk reads.

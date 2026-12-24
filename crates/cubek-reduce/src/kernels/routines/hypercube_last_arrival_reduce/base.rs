@@ -170,15 +170,15 @@ const WRITES_NO_PARTIALS: Decline = Decline::Unserved {
     why: "the problem writes no partials, which the last-arrival hypercube's parts meet through",
 };
 
-const PARTIALS_TOO_SHORT: Decline = Decline::Unserved {
+const PARTIALS_TOO_SHORT: Decline = Decline::ShapeUnserved {
     why: "the partials' buffers hold fewer cells than the parts the rows are split into",
 };
 
-const ROW_PAST_32_BITS: Decline = Decline::Unserved {
+const ROW_PAST_32_BITS: Decline = Decline::ShapeUnserved {
     why: "a row split across cubes holds more values than 32 bits count",
 };
 
-const NO_U32_ATOMIC_COUNTER: Decline = Decline::Unserved {
+const NO_U32_ATOMIC_COUNTER: Decline = Decline::DeviceLacks {
     why: "the device does not support atomic add and load/store on u32 arrival counters",
 };
 
@@ -566,7 +566,7 @@ mod tests {
         let prepared =
             HypercubeLastArrivalReduceRoutine::prepare(&hw, &problem, &settings).map(|_| ());
         assert!(
-            matches!(prepared, Err(Decline::Unserved { .. })),
+            prepared.as_ref().is_err_and(|why| why.why().is_some()),
             "{prepared:?}"
         );
     }

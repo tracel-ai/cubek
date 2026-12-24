@@ -165,6 +165,10 @@ impl Microkernel for PlaneRowReduceMicrokernel {
     const DECLINE: &'static str =
         "the plane microkernel reduces across a plane, and the device commits to no plane width";
 
+    fn runs_on(hw: &Hardware, _: &RowReduceWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok()
+    }
+
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![PlaneRowReduceMicrokernelSettings]
     }
@@ -266,7 +270,7 @@ mod tests {
         for hw in [devices::wgpu_no_subgroups(), devices::rdna_range()] {
             assert_eq!(
                 PlaneRowReduceMicrokernel::best(&hw, &item, &PlaneRowReduceMicrokernelSettings),
-                Err(Decline::Unserved {
+                Err(Decline::DeviceLacks {
                     why: PlaneRowReduceMicrokernel::DECLINE
                 })
             );

@@ -53,7 +53,7 @@ pub struct RmsNormRoutineSinkLaunch<R, M> {
 }
 
 /// What a sink launch declines: rows of no rows, which no grid spawns and no sink takes.
-pub const RMS_NORM_SINK_TAKES_NO_ROWS: Decline = Decline::Unserved {
+pub const RMS_NORM_SINK_TAKES_NO_ROWS: Decline = Decline::ShapeUnserved {
     why: "a sink takes the norm of at least one row",
 };
 

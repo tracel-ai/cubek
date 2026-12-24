@@ -300,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn feature_stripped_device_declines_every_setting_as_unserved() {
+    fn feature_stripped_device_declines_every_setting_for_what_it_lacks() {
         let full = rtx_pro_6000_decoding();
         let lacking = devices::lacking_every_feature(full.clone());
         let problem = paired_nvfp4_problem(&full, 8, 256, 2048, false);
@@ -311,7 +311,7 @@ mod tests {
             let decline = CubeShuffleGatedProductRoutine::prepare(&lacking, &problem, setting)
                 .expect_err("feature-stripped device must decline");
             assert!(
-                matches!(decline, Decline::Unserved { .. }),
+                matches!(decline, Decline::DeviceLacks { .. }),
                 "{setting}: {decline:?}"
             );
         }
@@ -473,9 +473,9 @@ mod tests {
         );
     }
 
-    /// `CubeShuffleGatedProductRoutine::prepare` declines `fragments_through_stage` settings with
-    /// `Decline::Unserved` when the packed weight's block scales are not `ue4m3` or `ue8m0` (such
-    /// as `ScaleDtype::F16`).
+    /// `CubeShuffleGatedProductRoutine::prepare` declines `fragments_through_stage` settings
+    /// when the packed weight's block scales are not `ue4m3` or `ue8m0` (such as
+    /// `ScaleDtype::F16`).
     #[test]
     fn fragments_decline_e2m1_with_f16_block_scales() {
         use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
@@ -520,10 +520,8 @@ mod tests {
                 },
             };
             assert!(
-                matches!(
-                    CubeShuffleGatedProductRoutine::prepare(&hw, &invalid, &setting),
-                    Err(Decline::Unserved { .. })
-                ),
+                CubeShuffleGatedProductRoutine::prepare(&hw, &invalid, &setting)
+                    .is_err_and(|why| why.why().is_some()),
                 "{setting} must decline E2M1 with F16 block scales"
             );
         }

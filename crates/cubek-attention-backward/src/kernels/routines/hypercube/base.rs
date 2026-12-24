@@ -20,7 +20,7 @@ use cubek_std::microkernel::{KernelEstimate, Microkernel};
 
 /// What the hypercube routines decline on a device that cannot add `f32` atomically: the query's
 /// gradient is summed across the cubes that own its keys.
-pub const ATTENTION_BACKWARD_NO_ATOMIC_ADD: Decline = Decline::Unserved {
+pub const ATTENTION_BACKWARD_NO_ATOMIC_ADD: Decline = Decline::DeviceLacks {
     why: "the hypercube backward pass sums the query's gradient with f32 atomic adds, which this \
           device does not have",
 };

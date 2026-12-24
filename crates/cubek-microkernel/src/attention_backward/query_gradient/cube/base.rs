@@ -187,6 +187,10 @@ impl Microkernel for CubeQueryGradientMicrokernel {
          scratch bouncing the sum through shared memory only where the instruction drains so; \
          and a cube's heads divide the group";
 
+    fn runs_on(hw: &Hardware, item: &AttentionBackwardWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok() && hw.offers_instruction_for(item.element, item.element, item.sum)
+    }
+
     /// The list its Settings keep.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::listed()

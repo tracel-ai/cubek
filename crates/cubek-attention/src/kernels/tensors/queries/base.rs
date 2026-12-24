@@ -5,7 +5,7 @@ use cubek_std::tensor::PlainTensor;
 
 /// What an attention routine declines where the sequences' queries lie end to end: one that merges
 /// its split keys outside the tiles that place each sequence's run.
-pub const PACKED_QUERIES_UNREAD: Decline = Decline::Unserved {
+pub const PACKED_QUERIES_UNREAD: Decline = Decline::ShapeUnserved {
     why: "this attention routine reads queries as [b, h, q, d], every sequence the same q",
 };
 

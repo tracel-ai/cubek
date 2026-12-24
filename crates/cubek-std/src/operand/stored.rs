@@ -35,7 +35,7 @@ impl StoredOperand {
     ///
     /// # Errors
     ///
-    /// Returns [`Decline::Unserved`] when `scales.len()` does not match `scheme`'s level count,
+    /// Returns [`Decline::FormatUnserved`] when `scales.len()` does not match `scheme`'s level count,
     /// when codebook presence disagrees with `scheme.value.is_index()`, or when `qjl_residual` is
     /// provided without `codebook`.
     pub fn try_new(
@@ -93,22 +93,22 @@ fn validate_stored_operand(
     has_qjl_residual: bool,
 ) -> Result<(), Decline> {
     if scale_count != scheme.levels().count() {
-        return Err(Decline::Unserved {
+        return Err(Decline::FormatUnserved {
             why: SCALE_COUNT_MISMATCH,
         });
     }
     if scheme.value.is_index() && !has_codebook {
-        return Err(Decline::Unserved {
+        return Err(Decline::FormatUnserved {
             why: MISSING_CODEBOOK,
         });
     }
     if !scheme.value.is_index() && has_codebook {
-        return Err(Decline::Unserved {
+        return Err(Decline::FormatUnserved {
             why: UNEXPECTED_CODEBOOK,
         });
     }
     if has_qjl_residual && !has_codebook {
-        return Err(Decline::Unserved {
+        return Err(Decline::FormatUnserved {
             why: RESIDUAL_WITHOUT_CODEBOOK,
         });
     }
@@ -139,7 +139,7 @@ mod tests {
         let result = validate_stored_operand(&nvfp4_scheme(), 1, false, false);
         assert_eq!(
             result,
-            Err(Decline::Unserved {
+            Err(Decline::FormatUnserved {
                 why: SCALE_COUNT_MISMATCH,
             })
         );
@@ -150,7 +150,7 @@ mod tests {
         let index_scheme = QuantScheme::new(QuantValue::Index4, QuantStore::PackedU32(0));
         assert_eq!(
             validate_stored_operand(&index_scheme, 0, false, false),
-            Err(Decline::Unserved {
+            Err(Decline::FormatUnserved {
                 why: MISSING_CODEBOOK,
             })
         );
@@ -166,7 +166,7 @@ mod tests {
         let f32_scheme = QuantScheme::new(QuantValue::F32, QuantStore::Native);
         assert_eq!(
             validate_stored_operand(&f32_scheme, 0, true, false),
-            Err(Decline::Unserved {
+            Err(Decline::FormatUnserved {
                 why: UNEXPECTED_CODEBOOK,
             })
         );
@@ -177,7 +177,7 @@ mod tests {
         let f32_scheme = QuantScheme::new(QuantValue::F32, QuantStore::Native);
         assert_eq!(
             validate_stored_operand(&f32_scheme, 0, false, true),
-            Err(Decline::Unserved {
+            Err(Decline::FormatUnserved {
                 why: RESIDUAL_WITHOUT_CODEBOOK,
             })
         );

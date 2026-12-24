@@ -27,7 +27,7 @@ use cubek_std::routine::{EstimatedProblem, Grid, Routine};
 use cubek_std::tensor::PlainTensor;
 
 /// What the block-pages routine declines of a table whose entries a `u32` does not count.
-pub const BLOCK_PAGES_UNCOUNTED: Decline = Decline::Unserved {
+pub const BLOCK_PAGES_UNCOUNTED: Decline = Decline::ShapeUnserved {
     why: "the listed blocks of every sequence are counted in a u32",
 };
 

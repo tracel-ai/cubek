@@ -8,7 +8,7 @@ use crate::attention::{
 use crate::matmul::unit::{UnitRegistersMatmulMicrokernel, UnitRegistersMatmulMicrokernelSettings};
 use crate::matmul::{MatmulMicrokernel, MatmulWorkItem};
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::Vectorization;
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::{Levels, Region, Space, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
@@ -150,6 +150,15 @@ impl Microkernel for UnitAttentionMicrokernel {
 
     const DECLINE: &'static str = "the unit microkernel asks nothing of the hardware, and computes \
          in its operands' one element";
+
+    /// Mixed elements, else a shape the registers do not take: no device lacks anything.
+    fn refusal(_hw: &Hardware, item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
+        let why = Self::decline(settings);
+        match item.in_one_element() {
+            false => Decline::FormatUnserved { why },
+            true => Decline::ShapeUnserved { why },
+        }
+    }
 
     /// The default, then two rows a unit against eight keys, and a row a unit against four and
     /// sixteen.

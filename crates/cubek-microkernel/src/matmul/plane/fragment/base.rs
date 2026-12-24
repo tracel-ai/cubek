@@ -24,7 +24,7 @@ use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::OuterScale;
 use cubek_std::matmul_dimensions::{K, N, blocked};
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, StageLayout, UnitWork};
-use cubek_std::{Hardware, Instructions, block_scaled_for, manual_mma};
+use cubek_std::{Hardware, Instructions, block_scaled_for, block_scaled_mma, manual_mma};
 
 /// A tile of the output one plane owns: a grid of instructions its units hold between them,
 /// contracted a stage of `K` at a time out of shared memory, as its settings size it. The
@@ -206,10 +206,8 @@ impl PlaneFragmentMatmulMicrokernel {
 
     /// What a packed item holding none or more than
     /// [`MAX_PACKED_ROW_COUNT`](Self::MAX_PACKED_ROW_COUNT) rows whole is declined with.
-    pub const ROWS_OUT_OF_RANGE: Decline = Decline::Unserved {
-        why: "the plane fragment holds from one to \
-              `PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT` rows whole against a packed \
-              rhs across its fragments along m, or rows a stage tiles",
+    pub const ROWS_OUT_OF_RANGE: Decline = Decline::ShapeUnserved {
+        why: "against a packed rhs the plane fragment holds from 1 to 32 rows whole, or tiled rows",
     };
 
     /// How `hw`'s planes decode a packed rhs for any lhs, one of the 16-bit floats summed in
@@ -538,11 +536,10 @@ impl PlaneFragmentMatmulMicrokernel {
 
     /// What a packed item whose operands are not a 16-bit lhs against an rhs of `e2m1` codes under
     /// one level of `ue4m3` or `ue8m0` scale blocks a multiple of sixteen along `K`, read along
-    /// `K` alone, is declined with.
-    const OPERANDS_UNSERVED: Decline = Decline::Unserved {
-        why: "the plane fragment contracts a packed rhs of e2m1 codes under one level of ue4m3 or \
-              ue8m0 scale blocks against a 16-bit lhs, the rhs read along K alone, in blocks of \
-              sixteen",
+    /// `K` alone, and no outer scale over `ue8m0` ones, is declined with.
+    const OPERANDS_UNSERVED: Decline = Decline::FormatUnserved {
+        why: "the plane fragment takes a 16-bit lhs against e2m1 codes in blocks of sixteen along K, \
+              scaled by ue4m3, or by ue8m0 with no outer scale",
     };
 
     /// The instruction whose fragments decode a packed rhs as they load on `hw`, over an lhs of
@@ -592,10 +589,32 @@ impl PlaneFragmentMatmulMicrokernel {
     /// has, its target laying that instruction's lanes out as lane runs read them
     /// ([`LaneMap`]), and its planes are the width that lane map is laid over. RDNA3's map holds
     /// each cell of `B` in both halves of the plane, so a plane there decodes each code twice.
-    fn decodes(hw: &Hardware, lhs: ElemType, sum: ElemType) -> bool {
+    pub(crate) fn decodes(hw: &Hardware, lhs: ElemType, sum: ElemType) -> bool {
         let offered = Self::decoding_instruction(hw, lhs, sum)
             .is_some_and(|decoding| manual_mma(hw).any(|shape| shape == decoding));
         offered && hw.plane_size() == Ok(LaneMap::PLANE_UNITS as u32)
+    }
+
+    /// Whether `hw` has a matrix instruction, the plane group MMA for a tile `holder` deals to
+    /// plane groups, for the elements `item`'s planes contract: a packed rhs decoded into its
+    /// lhs's, two packed inputs by a block-scaled one.
+    pub(crate) fn offered_for(hw: &Hardware, item: &MatmulWorkItem, holder: ComputeScope) -> bool {
+        let (MatmulOperands { lhs, rhs, .. }, sum) = (item.elements, item.sum);
+        let pair = item
+            .blocks
+            .is_some_and(|space| space.packings.lhs.is_some() && space.packings.rhs.is_some());
+        if pair {
+            return block_scaled_mma(hw).next().is_some();
+        }
+        let rhs = match item.blocks {
+            Some(_) => lhs,
+            None => rhs,
+        };
+        match holder == ComputeScope::MMA_PLANE_GROUP {
+            true => (hw.properties.features.matmul.wgmma.iter())
+                .any(|form| [form.elems.a, form.elems.b, form.elems.cd] == [lhs, rhs, sum]),
+            false => hw.offers_instruction_for(lhs, rhs, sum),
+        }
     }
 
     /// The planes against the packed rhs of `space`: the fewest fragments along `m` covering the
@@ -1481,18 +1500,17 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
     type Operand = MatmulOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str = concat!(
-        "the plane microkernel needs a matrix instruction the device offers for the product's ",
-        "elements at a plane width it commits to, one the tile picks for the grid's fragments, ",
-        "and against a packed rhs a grid a stage deep whose windows of K are whole scale blocks ",
-        "and reads and close K, with each unit's run of K spanning whole scale blocks or dividing ",
-        "one scale block",
-    );
+    const DECLINE: &'static str =
+        "the device offers no matrix instruction the plane takes for these elements and extents";
 
     /// [`DECLINE`](Self::DECLINE), and for a grid dealt to plane groups what the plane group MMA
     /// runs under.
     fn decline(settings: &Self::Settings) -> &'static str {
         settings.decline()
+    }
+
+    fn runs_on(hw: &Hardware, item: &MatmulWorkItem, settings: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok() && Self::offered_for(hw, item, settings.holder)
     }
 
     /// Its [`RACED`](PlaneFragmentMatmulMicrokernelSettings::RACED) grids, the same on every

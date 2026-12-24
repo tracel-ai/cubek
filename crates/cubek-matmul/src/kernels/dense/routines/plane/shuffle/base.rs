@@ -106,14 +106,14 @@ pub type PlaneShuffleMatmulRoutineBlueprint = MatmulBlueprint<PlaneShuffleMatmul
 
 impl PlaneShuffleMatmulRoutine {
     /// What a float rhs declines a capped launch with.
-    pub const PERSISTENT_FLOAT: Decline = Decline::Unserved {
+    pub const PERSISTENT_FLOAT: Decline = Decline::InputUnserved {
         why: "a plane shuffle's launch is capped only against a packed rhs, whose planes walk one \
               dimension of columns",
     };
 
     /// What a batched product, whose planes are handed batches beside columns, declines a capped
     /// launch with.
-    pub const PERSISTENT_BATCHED: Decline = Decline::Unserved {
+    pub const PERSISTENT_BATCHED: Decline = Decline::ShapeUnserved {
         why: "a plane shuffle's capped launch walks one dimension of columns, not batches beside them",
     };
 
@@ -121,16 +121,14 @@ impl PlaneShuffleMatmulRoutine {
     /// a stored word holds values: the plane sums the decoded words in place, which nothing
     /// narrows before the write.
     pub const PACKED_ROWS_WIDER_THAN_OUTPUT: Decline = Decline::Unserved {
-        why: "the plane shuffle writes the values one word of a rhs packed along `N` holds in one \
-              vector, wider than the device or the output's buffer takes",
+        why: "a word of the packed rhs holds more values than one vector of the output takes",
     };
 
     /// What a device that does not say how many compute units it has declines a capped launch
     /// with: uncapped, it would be [`PACKED`](PlaneShuffleMatmulRoutineSettings::PACKED) again,
     /// raced twice under two names.
-    pub const PERSISTENT_UNSIZED: Decline = Decline::Unserved {
-        why: "a plane shuffle's launch is capped at planes a compute unit, and the device does \
-              not say how many compute units it has",
+    pub const PERSISTENT_UNSIZED: Decline = Decline::DeviceLacks {
+        why: "the device does not report its compute units, which a capped launch counts",
     };
 
     /// The settings worth racing against a packed rhs: on wide-plane devices, the lead
@@ -813,10 +811,12 @@ mod tests {
                             assert_eq!(blueprint.widths.out, 1, "{settings} on {hw:?}");
                         }
                     }
-                    (Err(Decline::Unserved { why: details }), false) => {
+                    (Err(declined), false) => {
                         assert_eq!(
-                            details,
-                            PlaneShuffleMatmulMicrokernel::decline(&settings.microkernel),
+                            declined.why(),
+                            Some(PlaneShuffleMatmulMicrokernel::decline(
+                                &settings.microkernel
+                            )),
                             "{settings}"
                         )
                     }
@@ -1150,10 +1150,12 @@ mod tests {
                         && PlaneShuffleMatmulRoutine::sizes_packed(&settings, &problem),
                 ) {
                     (Ok(_), true) => {}
-                    (Err(Decline::Unserved { why: details }), false) => {
+                    (Err(declined), false) => {
                         assert_eq!(
-                            details,
-                            PlaneShuffleMatmulMicrokernel::decline(&settings.microkernel),
+                            declined.why(),
+                            Some(PlaneShuffleMatmulMicrokernel::decline(
+                                &settings.microkernel
+                            )),
                             "{settings}"
                         )
                     }
@@ -1383,7 +1385,7 @@ mod tests {
             for settings in settings_list {
                 let declined = PlaneShuffleMatmulRoutine::prepare(&hw, &problem, &settings);
                 assert!(
-                    matches!(declined, Err(Decline::Unserved { .. })),
+                    declined.as_ref().is_err_and(|why| why.why().is_some()),
                     "{settings}: {declined:?}"
                 );
             }
@@ -1395,7 +1397,7 @@ mod tests {
         for settings in PlaneShuffleMatmulRoutine::packed_settings(&cpu) {
             let result = PlaneShuffleMatmulRoutine::prepare(&cpu, &cpu_problem, &settings);
             assert!(
-                result.is_ok() || matches!(result, Err(Decline::Unserved { .. })),
+                result.as_ref().err().is_none_or(|why| why.why().is_some()),
                 "cpu {settings}: {result:?}"
             );
         }

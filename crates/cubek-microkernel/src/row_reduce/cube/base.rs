@@ -115,6 +115,10 @@ impl Microkernel for CubeRowReduceMicrokernel {
     const DECLINE: &'static str =
         "the cube's planes reduce across a plane, and the device commits to no plane width";
 
+    fn runs_on(hw: &Hardware, _: &RowReduceWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok()
+    }
+
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::TARGETS.into()
     }
@@ -230,7 +234,7 @@ mod tests {
         let settings = CubeRowReduceMicrokernelSettings::DEFAULT;
         assert_eq!(
             CubeRowReduceMicrokernel::best(&devices::wgpu_no_subgroups(), &item, &settings),
-            Err(Decline::Unserved {
+            Err(Decline::DeviceLacks {
                 why: CubeRowReduceMicrokernel::DECLINE
             })
         );

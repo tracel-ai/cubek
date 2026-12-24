@@ -67,15 +67,18 @@ impl<R: ReduceRoutine> ReduceSettingLauncher<R> {
         R::launch(tensors, blueprint, grid)
     }
 
-    /// The prepared blueprint, grid, and analytical estimate for `key`, or `None` when the
-    /// routine declines `key` on this device.
-    pub fn plan(&self, key: &ReduceKey) -> Option<ReduceSettingPlan<R::Microkernel>> {
+    /// The prepared blueprint, grid, and analytical estimate for `key`.
+    ///
+    /// # Errors
+    ///
+    /// Why the routine cannot run `key` on this device.
+    pub fn admit(&self, key: &ReduceKey) -> Result<ReduceSettingPlan<R::Microkernel>, Decline> {
         let problem = ReduceRoutineProblem::from(key);
-        let (blueprint, grid) = R::prepare(&self.hw, &problem, &self.settings).ok()?;
+        let (blueprint, grid) = R::prepare(&self.hw, &problem, &self.settings)?;
         let mut estimate = KernelEstimate::from(&grid);
         R::estimate(&problem, &blueprint, &grid, &mut estimate);
         estimate.demand = Some(problem.demand());
-        Some(ReduceSettingPlan {
+        Ok(ReduceSettingPlan {
             blueprint,
             grid,
             estimate,
@@ -101,14 +104,19 @@ impl<R: ReduceRoutine> ReduceSettingLauncher<R> {
 impl ReduceSettingLauncher<HypercubeAtomicReduceRoutine> {
     /// Plans an atomic hypercube launch after verifying that its prerequisite output-zeroing
     /// routine also prepares on this device.
-    pub fn plan_zeroed(
+    ///
+    /// # Errors
+    ///
+    /// Why the zeroing or the routine cannot run `key` on this device.
+    pub fn admit_zeroed(
         &self,
         key: &ReduceKey,
-    ) -> Option<ReduceSettingPlan<<HypercubeAtomicReduceRoutine as Routine>::Microkernel>> {
+    ) -> Result<ReduceSettingPlan<<HypercubeAtomicReduceRoutine as Routine>::Microkernel>, Decline>
+    {
         let problem = ReduceRoutineProblem::from(key);
         let (zero_blueprint, zero_grid) =
-            UnitDirectZeroReduceRoutine::prepare_first_served(&self.hw, &problem).ok()?;
-        let mut plan = self.plan(key)?;
+            UnitDirectZeroReduceRoutine::prepare_first_served(&self.hw, &problem)?;
+        let mut plan = self.admit(key)?;
         // Include the prerequisite zeroing launch's output writes in the combined estimate.
         let mut zero_estimate = KernelEstimate::from(&zero_grid);
         UnitDirectZeroReduceRoutine::estimate(
@@ -123,7 +131,7 @@ impl ReduceSettingLauncher<HypercubeAtomicReduceRoutine> {
             zero_grid.cubes().unwrap_or(1),
             plan.grid.cubes().unwrap_or(1),
         );
-        Some(plan)
+        Ok(plan)
     }
 
     /// `tensors` summed at this setting into their output, which the zeroing sets first. Both
@@ -231,7 +239,7 @@ mod tests {
             &UnitDirectReduceRoutine::settings(&hw)[0],
         )
         .expect("the unit routine serves every problem");
-        let plan = unit().plan(&key).expect("unit serves key");
+        let plan = unit().admit(&key).expect("unit serves key");
         assert_eq!(plan.blueprint, prepared);
         assert!(plan.estimate.demand.is_some());
         assert!(plan.estimate.staging.is_some());
@@ -240,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_setting_that_declines_the_key_plans_nothing() {
-        assert!(declining().plan(&key_of_eight_rows()).is_none());
+        assert!(declining().admit(&key_of_eight_rows()).is_err());
     }
 
     #[test]
@@ -281,7 +289,7 @@ mod tests {
             ReduceOperation::Sum,
         ));
         let plan = atomic()
-            .plan_zeroed(&key)
+            .admit_zeroed(&key)
             .expect("atomic serves f32 sum on m2 pro");
         let staging = plan.estimate.staging.expect("staging populated");
         assert!(staging.writes.len() >= 2);

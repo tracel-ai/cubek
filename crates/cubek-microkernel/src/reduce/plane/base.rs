@@ -158,6 +158,10 @@ impl Microkernel for PlaneShuffleReduceMicrokernel {
 
     const DECLINE: &'static str = "the plane reduce needs a plane width the device commits to";
 
+    fn runs_on(hw: &Hardware, _: &ReduceWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok()
+    }
+
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![PlaneShuffleReduceMicrokernelSettings]
     }

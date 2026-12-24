@@ -113,20 +113,19 @@ impl CubeShuffleMatmulRoutine {
 
     /// What a float rhs declines a setting reading by block or capping its launch with: both
     /// read a packed rhs's columns only.
-    pub const PACKED_ONLY: Decline = Decline::Unserved {
+    pub const PACKED_ONLY: Decline = Decline::InputUnserved {
         why: "a cube shuffle reads by block, and caps its launch, against a packed rhs only",
     };
 
     /// What a batched product, whose cubes are handed batches beside boxes, declines a capped
     /// launch with.
-    pub const CAPPED_BATCHED: Decline = Decline::Unserved {
+    pub const CAPPED_BATCHED: Decline = Decline::ShapeUnserved {
         why: "a cube shuffle's capped launch walks one dimension of boxes, not batches beside them",
     };
 
     /// What a device that does not report compute units declines a capped launch with.
-    pub const PERSISTENT_UNSIZED: Decline = Decline::Unserved {
-        why: "a cube shuffle's launch is capped at cubes a compute unit, and the device does \
-              not say how many compute units it has",
+    pub const PERSISTENT_UNSIZED: Decline = Decline::DeviceLacks {
+        why: "the device does not report its compute units, which a capped launch counts",
     };
 }
 
@@ -759,7 +758,7 @@ mod tests {
         for settings in CubeShuffleMatmulRoutine::settings(&full) {
             let declined = CubeShuffleMatmulRoutine::prepare(&lacking, &problem, &settings);
             assert!(
-                matches!(declined, Err(Decline::Unserved { .. })),
+                declined.as_ref().is_err_and(|why| why.why().is_some()),
                 "{settings}: {declined:?}"
             );
         }
@@ -816,8 +815,12 @@ mod tests {
                     adds,
                 ) {
                     (Ok(_), true) => {}
-                    (Err(Decline::Unserved { why: details }), false) => {
-                        assert_eq!(details, CubeShuffleMatmulMicrokernel::DECLINE, "{settings}")
+                    (Err(declined), false) => {
+                        assert_eq!(
+                            declined.why(),
+                            Some(CubeShuffleMatmulMicrokernel::DECLINE),
+                            "{settings}"
+                        )
                     }
                     (prepared, _) => panic!("{settings} at k={k} on {hw:?}: {prepared:?}"),
                 }
@@ -1006,10 +1009,10 @@ mod tests {
                     &nvfp4(&other, 8, 2560, 4096),
                     settings,
                 ) {
-                    Err(Decline::Unserved { why }) => {
+                    Err(declined) => {
                         assert_eq!(
-                            why,
-                            CubeShuffleMatmulMicrokernel::decline(&settings.microkernel),
+                            declined.why(),
+                            CubeShuffleMatmulMicrokernel::FRAGMENT_UNDECODED.why(),
                             "{other:?}"
                         )
                     }
@@ -1349,13 +1352,13 @@ mod tests {
         let m2 = devices::m2_pro();
         let cpu = devices::cpu_12();
 
-        // Devices lacking a committed plane width decline every packed setting as Unserved.
+        // Devices lacking a committed plane width decline every packed setting with a sentence.
         for hw in [&lacking, &wgpu] {
             let problem = nvfp4(hw, 4, 256, 4096);
             for settings in CubeShuffleMatmulRoutine::packed_settings(&rtx) {
                 let declined = CubeShuffleMatmulRoutine::prepare(hw, &problem, &settings);
                 assert!(
-                    matches!(declined, Err(Decline::Unserved { .. })),
+                    declined.as_ref().is_err_and(|why| why.why().is_some()),
                     "{settings}: {declined:?}"
                 );
             }
@@ -1685,8 +1688,8 @@ mod tests {
     }
 
     /// `CubeShuffleMatmulRoutine::prepare` declines packed `e2m1` weights with non-FP8 block
-    /// scales (`ScaleDtype::F16`) with `Decline::Unserved` for every `fragments_through_stage`
-    /// row orientation.
+    /// scales (`ScaleDtype::F16`) with `Decline::FormatUnserved` for every
+    /// `fragments_through_stage` row orientation.
     #[test]
     fn fragments_decline_e2m1_with_f16_block_scales() {
         use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
@@ -1705,7 +1708,7 @@ mod tests {
             assert!(
                 matches!(
                     CubeShuffleMatmulRoutine::prepare(&hw, &problem, &settings),
-                    Err(Decline::Unserved { .. })
+                    Err(Decline::FormatUnserved { .. })
                 ),
                 "{settings} must decline E2M1 with F16 block scales"
             );
@@ -1714,7 +1717,7 @@ mod tests {
 
     /// `CubeShuffleMatmulRoutine::prepare` declines fragment depths whose per-unit run splits a
     /// scale block (`depth = 6` -> `run = 24` over NVFP4's 16-value blocks) with
-    /// `Decline::Unserved`.
+    /// `Decline::ShapeUnserved`.
     #[test]
     fn fragments_decline_depth_splitting_scale_block() {
         let hw = devices::rtx_pro_6000();
@@ -1731,7 +1734,7 @@ mod tests {
         };
         assert!(matches!(
             CubeShuffleMatmulRoutine::prepare(&hw, &problem, &settings),
-            Err(Decline::Unserved { .. })
+            Err(Decline::ShapeUnserved { .. })
         ));
     }
 }

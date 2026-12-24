@@ -22,12 +22,12 @@ pub const FLOAT_FEW_ROWS: usize = PlaneShuffleMatmulMicrokernel::MAX_ROWS;
 pub const QUANTIZED_FEW_ROWS: usize = PlaneFragmentMatmulMicrokernel::MAX_PACKED_ROW_COUNT;
 
 /// Declined when a float-only candidate is invoked on a packed product.
-pub const FLOAT_SETTING_PACKED_INPUT: Decline = Decline::Unserved {
+pub const FLOAT_SETTING_PACKED_INPUT: Decline = Decline::InputUnserved {
     why: "a setting listed for float inputs reads them, and an input is packed",
 };
 
 /// Declined when a packed-only candidate is invoked on a float product.
-pub const PACKED_SETTING_FLOAT_INPUTS: Decline = Decline::Unserved {
+pub const PACKED_SETTING_FLOAT_INPUTS: Decline = Decline::InputUnserved {
     why: "a setting listed for a packed input reads one, and both inputs are float",
 };
 

@@ -143,6 +143,10 @@ impl Microkernel for HypercubeUnstagedAttentionMicrokernel {
 
     const DECLINE: &'static str = "the unstaged hypercube splits one head's keys across cubes, on planes of one precise width";
 
+    fn runs_on(hw: &Hardware, _: &AttentionWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok()
+    }
+
     /// Its lead's list ([`HypercubeUnstagedAttentionMicrokernelSettings::listed`]).
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         HypercubeUnstagedAttentionMicrokernelSettings::DEFAULT.listed()
@@ -212,6 +216,7 @@ mod tests {
     use crate::attention::cube::CubeUnstagedAttentionMicrokernelSettings;
     use crate::attention::{AttentionCacheKind, AttentionOperands, AttentionReading};
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::launch::Decline;
     use cubek_std::devices;
 
     /// Its partial task names one head in its slot box, so a setting holding more than one head
@@ -243,6 +248,12 @@ mod tests {
         assert!(
             HypercubeUnstagedAttentionMicrokernel::best(&devices::m2_pro(), &item, &multi_head)
                 .is_err()
+        );
+        assert_eq!(
+            HypercubeUnstagedAttentionMicrokernel::best(&devices::h100(), &item, &multi_head).err(),
+            Some(Decline::Unserved {
+                why: HypercubeUnstagedAttentionMicrokernel::DECLINE
+            })
         );
     }
 }

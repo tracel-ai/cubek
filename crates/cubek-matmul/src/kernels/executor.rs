@@ -25,7 +25,7 @@ use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::routine::{ROUTINE_LISTS_NO_SETTING, first_served};
-use cubek_std::{Hardware, InputBinding};
+use cubek_std::{Hardware, InputBinding, block_scaled_mma};
 
 /// Declined when a storage-tiled packed input cannot be decoded by [`PlaneDequantizeMatmulRoutine`]
 /// (external framework dequantizers only read plain row-major buffers).
@@ -36,9 +36,11 @@ const TILED_INPUT_UNDECODED: Decline = Decline::Unserved {
 /// Declined when [`MatmulKernel::BlockScaledTensorCores`] is requested for inputs or hardware that
 /// do not support a block-scaled tensor-core instruction.
 pub const BLOCK_SCALED_TENSOR_CORES_UNSERVED: Decline = Decline::Unserved {
-    why: "BlockScaledTensorCores multiplies two packed inputs, their words along k, on a GPU with a \
-          block-scaled tensor-core instruction of their format",
+    why: NO_BLOCK_SCALED_TENSOR_CORES,
 };
+
+const NO_BLOCK_SCALED_TENSOR_CORES: &str =
+    "no block-scaled tensor-core instruction takes these two packed inputs";
 
 /// Default crate-private [`TensorDequantizer`] that declines every framework dequantization
 /// request.
@@ -212,6 +214,17 @@ impl MatmulExecutor {
 }
 
 impl MatmulExecutor {
+    /// [`BLOCK_SCALED_TENSOR_CORES_UNSERVED`], as the device's lack where it has no block-scaled
+    /// instruction at all.
+    fn block_scaled_refusal(hw: &Hardware) -> Decline {
+        match block_scaled_mma(hw).next() {
+            Some(_) => BLOCK_SCALED_TENSOR_CORES_UNSERVED,
+            None => Decline::DeviceLacks {
+                why: NO_BLOCK_SCALED_TENSOR_CORES,
+            },
+        }
+    }
+
     fn execute_float_heuristic(hw: &Hardware, tensors: &MatmulTensors) -> Result<(), Decline> {
         let attempts = [Self::launch_first_served::<PlaneShuffleMatmulRoutine, _, _>(hw, tensors)];
         match first_served(attempts, ROUTINE_LISTS_NO_SETTING) {
@@ -295,7 +308,7 @@ impl MatmulExecutor {
     fn execute_block_scaled(hw: &Hardware, tensors: &MatmulTensors) -> Result<(), Decline> {
         let key = MatmulKey::from_tensors(tensors);
         if !MatmulRace::block_scaled_supported(hw, &key) {
-            return Err(BLOCK_SCALED_TENSOR_CORES_UNSERVED);
+            return Err(Self::block_scaled_refusal(hw));
         }
         let settings: Vec<MatmulRoutineSettings> =
             CubeStagedMatmulRoutine::block_scaled_settings(hw)
@@ -402,5 +415,21 @@ fn stored_from_input_binding(
             StoredTensor::of_quantized(client, hw, data, scheme, scales, None, dimensions)
                 .map_err(MatmulSetupError::from)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::tile::launch::DeclineClass;
+    use cubek_std::devices;
+
+    #[test]
+    fn a_card_with_no_block_scaled_instruction_lacks_it() {
+        let lacking = MatmulExecutor::block_scaled_refusal(&devices::bare_h100());
+        let offered = MatmulExecutor::block_scaled_refusal(&devices::rtx_pro_6000());
+
+        assert_eq!(lacking.class(), DeclineClass::DeviceLacks);
+        assert_eq!(offered, BLOCK_SCALED_TENSOR_CORES_UNSERVED);
     }
 }

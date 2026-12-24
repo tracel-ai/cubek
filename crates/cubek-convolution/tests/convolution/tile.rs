@@ -796,10 +796,10 @@ fn cube_staged_data_grad_of_half_precision_sums_in_f32() {
 
 /// The reason a refusal the routines name states.
 fn why(declined: impl Into<Decline>) -> &'static str {
-    match declined.into() {
-        Decline::Unserved { why } => why,
-        other => panic!("a refusal with no stated reason: {other:?}"),
-    }
+    let declined = declined.into();
+    declined
+        .why()
+        .unwrap_or_else(|| panic!("a refusal with no stated reason: {declined:?}"))
 }
 
 /// An output with no element has nothing to compute: the launch returns and writes nowhere, as

@@ -20,9 +20,8 @@ pub const WIDTH: Dimension = K;
 /// What a packed store declines before preparing anything: an output whose scales are not blocks
 /// along the row, under at most one scale over the whole tensor, or a row that is not whole words
 /// of block scales, which every read of them takes.
-pub const PACKED_STORE_UNSERVED: Decline = Decline::Unserved {
-    why: "a packed store writes block scales along each row, whole words of them a row, under at \
-          most one scale over the whole tensor",
+pub const PACKED_STORE_UNSERVED: Decline = Decline::FormatUnserved {
+    why: "a packed store writes block scales along each row, whole words of them",
 };
 
 /// How a producer stores the rows it computes: as its element, packed under block scales of

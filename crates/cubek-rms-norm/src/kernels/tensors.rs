@@ -22,7 +22,7 @@ use cubek_std::routine::Grid;
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
 /// What a launch of this kind declines before preparing anything: rows that are not floats.
-pub const RMS_NORM_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
+pub const RMS_NORM_ELEMENT_UNVERIFIED: Decline = Decline::FormatUnserved {
     why: "the microkernel RMS norm normalizes float rows",
 };
 
@@ -73,38 +73,38 @@ pub struct RmsNormOutputBuffer {
 
 /// What a launch of this kind declines before preparing anything: a weight of another element
 /// than the rows'.
-pub const RMS_NORM_WEIGHT_ELEMENT_DIFFERS: Decline = Decline::Unserved {
+pub const RMS_NORM_WEIGHT_ELEMENT_DIFFERS: Decline = Decline::FormatUnserved {
     why: "the weight is the rows' element",
 };
 
 /// What a launch of this kind declines before preparing anything: a weight that is not whole rows
 /// of the normalized dim.
-pub const RMS_NORM_WEIGHT_NOT_ROWS: Decline = Decline::Unserved {
+pub const RMS_NORM_WEIGHT_NOT_ROWS: Decline = Decline::ShapeUnserved {
     why: "the weight spans the normalized dim, once or once a row",
 };
 
 /// What a launch of this kind declines before preparing anything: a weight a row whose rows do
 /// not divide the input's.
-pub const RMS_NORM_WEIGHT_ROWS_UNDIVIDED: Decline = Decline::Unserved {
+pub const RMS_NORM_WEIGHT_ROWS_UNDIVIDED: Decline = Decline::ShapeUnserved {
     why: "a weight of several rows scales whole groups of as many rows",
 };
 
 /// What a launch of this kind declines before preparing anything: an input of no dim to
 /// normalize.
-pub const RMS_NORM_INPUT_OF_NO_DIM: Decline = Decline::Unserved {
+pub const RMS_NORM_INPUT_OF_NO_DIM: Decline = Decline::ShapeUnserved {
     why: "the RMS norm normalizes the last dim of its input, and this one has none",
 };
 
 /// What a launch into a buffer its caller allocated declines: an output of another shape or
 /// element than the input's, or not dense.
-pub const RMS_NORM_OUTPUT_UNREAD: Decline = Decline::Unserved {
+pub const RMS_NORM_OUTPUT_UNREAD: Decline = Decline::FormatUnserved {
     why: "the output takes the input's shape and element, laid densely",
 };
 
 /// What a packed or tiled launch declines before preparing anything: a weight a row whose rows
 /// are not the input's, which puts the rows in several batch entries, where a matrix of rows lies
 /// in one.
-pub const RMS_NORM_ROWS_IN_ENTRIES: Decline = Decline::Unserved {
+pub const RMS_NORM_ROWS_IN_ENTRIES: Decline = Decline::ShapeUnserved {
     why: "a packed or tiled RMS norm writes dense rows, one batch entry of them",
 };
 

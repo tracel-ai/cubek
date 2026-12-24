@@ -44,7 +44,7 @@ use std::borrow::Cow;
 
 /// What a cube staged launch decoding a packed input into a swizzled stage declines where the
 /// stage's chunk holds fewer decoded values than one packed word.
-pub const MATMUL_DECODED_LINE_NARROWER_THAN_WORD: Decline = Decline::Unserved {
+pub const MATMUL_DECODED_LINE_NARROWER_THAN_WORD: Decline = Decline::FormatUnserved {
     why: "a swizzled stage's decoded line holds fewer values than one packed word",
 };
 
@@ -274,12 +274,12 @@ impl<'a> CubeStagedPlacement<'a> {
     ) -> Result<CubeStagedMatmulMicrokernel, Decline> {
         CubeStagedMatmulMicrokernel::admits(item)?;
         let landed = fill.engine == CopyEngine::Tma;
-        CubeStagedMatmulMicrokernel::candidates(hw, item, settings)
-            .filter(|candidate| !landed || item.blocks.is_some() || candidate.decoded().is_none())
-            .find_map(|candidate| candidate.with_fill(fill).with_store(store).summed(hw, item))
-            .ok_or(Decline::Unserved {
-                why: CubeStagedMatmulMicrokernel::decline(settings),
-            })
+        CubeStagedMatmulMicrokernel::first_candidate(hw, item, settings, |candidate| {
+            if landed && item.blocks.is_none() && candidate.decoded().is_some() {
+                return None;
+            }
+            candidate.with_fill(fill).with_store(store).summed(hw, item)
+        })
     }
 
     fn microkernel(&self) -> &CubeStagedMatmulMicrokernel {

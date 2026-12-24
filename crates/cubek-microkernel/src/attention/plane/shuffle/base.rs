@@ -115,9 +115,12 @@ impl Microkernel for PlaneShuffleAttentionMicrokernel {
     type Operand = AttentionOperand;
     type CubeSpace = Space;
 
-    const DECLINE: &'static str = "the plane shuffle sums a key's partial dots across its team, \
-         which needs a plane width the device commits to and its settings' units per key divide, \
-         a power of two, and holds at most `PlaneShuffleAttentionMicrokernel::MAX_ROWS` rows";
+    const DECLINE: &'static str =
+        "the plane shuffle needs a fixed plane width its units per key divide, and at most 8 rows";
+
+    fn runs_on(hw: &Hardware, _: &AttentionWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok()
+    }
 
     /// A star off the default: eight rows a plane, thirty-two units on a key, four keys in flight.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {

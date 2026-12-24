@@ -31,7 +31,7 @@ pub struct HypercubeArrivalGate {}
 impl HypercubeArrivalGate {
     /// Decline returned when the device cannot exchange storage writes between cubes through a
     /// `u32` atomic counter.
-    pub const CUBE_MEETING_UNSUPPORTED: Decline = Decline::Unserved {
+    pub const CUBE_MEETING_UNSUPPORTED: Decline = Decline::DeviceLacks {
         why: "hypercube arrival gate requires device-scope memory visibility and u32 atomic add/load-store",
     };
 

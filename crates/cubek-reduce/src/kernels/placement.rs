@@ -16,7 +16,7 @@ use cubek_std::microkernel::{CubePlanes, CubeStaging, GlobalStream};
 use cubek_std::routine::{CubeResources, Grid};
 
 /// Why a problem with a storage-tiled operand declines: reduce routines bind plain strided buffers.
-pub const TILED_OPERAND_UNSUPPORTED: Decline = Decline::Unserved {
+pub const TILED_OPERAND_UNSUPPORTED: Decline = Decline::FormatUnserved {
     why: "reduce kernels do not serve storage-tiled operands",
 };
 
@@ -85,7 +85,7 @@ impl ReducePlanner {
     ///
     /// # Errors
     ///
-    /// [`Decline::Unserved`] whenever any precondition is not satisfied on `hw`.
+    /// A refusal whenever any precondition is not satisfied on `hw`.
     pub fn plan_admission(hw: &Hardware, problem: &ReduceRoutineProblem) -> Result<(), Decline> {
         if problem.has_tiled_operand() {
             return Err(TILED_OPERAND_UNSUPPORTED);
@@ -102,7 +102,7 @@ impl ReducePlanner {
     ///
     /// # Errors
     ///
-    /// [`Decline::Unserved`] when `elem` is non-numeric or unsupported in buffers on `hw`.
+    /// A refusal when `elem` is non-numeric or unsupported in buffers on `hw`.
     pub fn check_numeric_buffer(hw: &Hardware, elem: ElemType) -> Result<(), Decline> {
         check_numeric(elem)?;
         if !hw
@@ -111,7 +111,7 @@ impl ReducePlanner {
             .type_usage(elem)
             .contains(TypeUsage::Buffer)
         {
-            return Err(Decline::Unserved {
+            return Err(Decline::DeviceLacks {
                 why: "the device does not support this operand element in buffers",
             });
         }
@@ -433,7 +433,7 @@ fn require_extra_alignments(
 
 fn check_numeric(elem: ElemType) -> Result<(), Decline> {
     match elem {
-        ElemType::Bool | ElemType::Complex(_) => Err(Decline::Unserved {
+        ElemType::Bool | ElemType::Complex(_) => Err(Decline::FormatUnserved {
             why: "reduce operands must be numeric elements (not bool or complex)",
         }),
         _ => Ok(()),
@@ -456,7 +456,7 @@ fn check_numeric_arithmetic(hw: &Hardware, elem: ElemType) -> Result<(), Decline
         .type_usage(elem)
         .contains(TypeUsage::Arithmetic)
     {
-        return Err(Decline::Unserved {
+        return Err(Decline::DeviceLacks {
             why: "the device does not support arithmetic on this element",
         });
     }
@@ -478,7 +478,7 @@ fn check_integer_mean_divisor(acc: ElemType, extent: u128) -> Result<(), Decline
     if let Some(max_count) = integer_max_value(acc)
         && extent > max_count
     {
-        return Err(Decline::Unserved {
+        return Err(Decline::ShapeUnserved {
             why: "the reduced axis length overflows the integer mean accumulator divisor",
         });
     }
@@ -500,7 +500,7 @@ fn check_indexed_range(hw: &Hardware, problem: &ReduceRoutineProblem) -> Result<
     check_numeric_arithmetic(hw, ElemType::UInt(UIntKind::U32))?;
     let extent = problem.reduced_extent();
     if u32::try_from(extent).is_err() {
-        return Err(Decline::Unserved {
+        return Err(Decline::ShapeUnserved {
             why: "an indexed reduction cannot address more than u32::MAX elements along one row",
         });
     }
@@ -515,7 +515,7 @@ fn check_index_output_capacity(
         && let Some(max_index) = integer_max_value(elem)
         && last_index > max_index
     {
-        return Err(Decline::Unserved {
+        return Err(Decline::ShapeUnserved {
             why: "the reduced axis length exceeds the maximum value representable by the index output type",
         });
     }
@@ -802,20 +802,14 @@ mod tests {
         devices::features(&mut hw).types.elem.remove(&F16);
         let mut problem = ReduceRoutineProblem::dense(&[4, 64], 1, ReduceOperation::Sum);
         problem.elements = ReduceElements::for_operation(ReduceOperation::Sum, F16, None);
-        assert!(matches!(
-            ReducePlanner::plan_admission(&hw, &problem),
-            Err(Decline::Unserved { .. })
-        ));
+        assert!(ReducePlanner::plan_admission(&hw, &problem).is_err_and(|why| why.why().is_some()));
     }
 
     #[test]
     fn admission_declines_indexed_row_past_32_bits() {
         let hw = devices::m2_pro();
         let problem = ReduceRoutineProblem::dense(&[1, 1usize << 32], 1, ReduceOperation::ArgMax);
-        assert!(matches!(
-            ReducePlanner::plan_admission(&hw, &problem),
-            Err(Decline::Unserved { .. })
-        ));
+        assert!(ReducePlanner::plan_admission(&hw, &problem).is_err_and(|why| why.why().is_some()));
     }
 
     #[test]
@@ -823,10 +817,7 @@ mod tests {
         let hw = devices::m2_pro();
         let mut problem = ReduceRoutineProblem::dense(&[2, 300], 1, ReduceOperation::ArgMax);
         problem.elements.out = U8;
-        assert!(matches!(
-            ReducePlanner::plan_admission(&hw, &problem),
-            Err(Decline::Unserved { .. })
-        ));
+        assert!(ReducePlanner::plan_admission(&hw, &problem).is_err_and(|why| why.why().is_some()));
     }
 
     #[test]
@@ -835,10 +826,7 @@ mod tests {
         let mut problem =
             ReduceRoutineProblem::dense(&[1, (i32::MAX as usize) + 1], 1, ReduceOperation::Mean);
         problem.elements = ReduceElements::for_operation(ReduceOperation::Mean, I32, None);
-        assert!(matches!(
-            ReducePlanner::plan_admission(&hw, &problem),
-            Err(Decline::Unserved { .. })
-        ));
+        assert!(ReducePlanner::plan_admission(&hw, &problem).is_err_and(|why| why.why().is_some()));
     }
 
     #[test]

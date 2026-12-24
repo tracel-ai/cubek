@@ -324,7 +324,7 @@ mod tests {
     fn an_fp8_cache_declines() {
         let hw = offering_fp8();
         for settings in UnitAttentionRoutine::settings(&hw) {
-            let unread = Decline::Unserved {
+            let unread = Decline::FormatUnserved {
                 why: UnitAttentionMicrokernel::decline(&settings.microkernel),
             };
             for (key, value) in FP8_CACHES {

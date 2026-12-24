@@ -36,6 +36,6 @@ impl From<&PlainTensor> for Placement {
 
 /// What a launch declines on a device whose runtime does not compute in the operands' element and
 /// store it in a buffer, as WGSL does not bf16: the kernel would fail to compile there.
-pub const ELEMENT_NOT_ON_DEVICE: Decline = Decline::Unserved {
+pub const ELEMENT_NOT_ON_DEVICE: Decline = Decline::DeviceLacks {
     why: "the device's runtime does not compute in this element and store it in a buffer",
 };

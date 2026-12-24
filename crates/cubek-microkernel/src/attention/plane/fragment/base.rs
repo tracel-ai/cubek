@@ -199,12 +199,15 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     type Operand = AttentionOperand;
     type CubeSpace = Space;
 
-    const DECLINE: &'static str = "the plane microkernel runs on a cmma instruction, or a 16-bit or \
-         e4m3 manual mma whose accumulator the device lays out as its A operand, beside one a whole \
-         number of its fragments deep that the plane's keys divide into, of the operands' element \
-         summing in f32, \
-         whose k divides the head dim and whose n divides the value dim and the stage's keys, on a \
-         device that commits to one plane width";
+    const DECLINE: &'static str =
+        "the device offers no matrix instruction the plane attention runs at these extents";
+
+    /// A plane width, and a matrix instruction for both products under one of `item`'s readings.
+    fn runs_on(hw: &Hardware, item: &AttentionWorkItem, _: &Self::Settings) -> bool {
+        let offers = |element| hw.offers_instruction_for(element, element, item.sum);
+        hw.plane_dim().is_ok()
+            && (item.readings_iter()).any(|read| offers(read.score) && offers(read.value))
+    }
 
     /// A star off the default: each other tile shape, the whole grid bounced at once, the score
     /// read through the windows, and the query held in registers.
@@ -427,9 +430,8 @@ impl PlaneFragmentAttentionMicrokernel {
     }
 
     /// Why planes whose rows merge with another holder's decline a score kept in fragments.
-    pub(crate) const MERGED_ROWS_UNSERVED: &'static str = "planes whose rows merge with another \
-         holder's read the score through their windows: a score kept in fragments leaves each unit \
-         its own rows' state";
+    pub(crate) const MERGED_ROWS_UNSERVED: &'static str =
+        "a score kept in fragments does not let rows merge across holders";
 
     /// How much of its output's fragments a correction bounces through at once.
     pub(crate) fn scratch(&self) -> Scratch {
@@ -921,20 +923,7 @@ mod tests {
             devices::offering_cmma(devices::bare_h100(), [shape(16, 16, 16)]),
             [shape(16, 8, 16), shape(16, 8, 8)],
         );
-        let item = AttentionWorkItem {
-            elements: AttentionOperands {
-                query: F16,
-                key: F16,
-                value: F16,
-                out: F16,
-            },
-            sum: F32,
-            reading: AttentionReading::Rounded,
-            cache: AttentionCacheKind::Sequences,
-            group: 4,
-            head_dim: 128,
-            val_dim: 128,
-        };
+        let item = item_in(F16, F32);
         let held = |score| {
             PlaneFragmentAttentionMicrokernel::best(
                 &hw,
@@ -949,6 +938,49 @@ mod tests {
         let window = held(ScoreHolder::Window);
         let cells = window.seq_q() * window.seq_kv();
         assert!(window.window_bytes(&item) >= cells * (F32.size() + F16.size()));
+    }
+
+    /// Every operand in `element`, summed in `sum`.
+    fn item_in(element: ElemType, sum: ElemType) -> AttentionWorkItem {
+        AttentionWorkItem {
+            elements: AttentionOperands {
+                query: element,
+                key: element,
+                value: element,
+                out: element,
+            },
+            sum,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Sequences,
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        }
+    }
+
+    /// A card lacks an instruction for elements none of its own takes, and lacks nothing where one
+    /// takes them.
+    #[test]
+    fn a_refusal_blames_the_card_only_for_elements_it_has_no_instruction_for() {
+        let shape = MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: F32,
+            m: 16,
+            n: 16,
+            k: 16,
+        };
+        let hw = devices::offering_cmma(devices::bare_h100(), [shape]);
+        let f64 = ElemType::Float(FloatKind::F64);
+        let settings = PlaneFragmentAttentionMicrokernelSettings::DEFAULT;
+        let why = PlaneFragmentAttentionMicrokernel::decline(&settings);
+
+        let lacking = PlaneFragmentAttentionMicrokernel::best(&hw, &item_in(f64, f64), &settings);
+        let offered =
+            PlaneFragmentAttentionMicrokernel::refusal(&hw, &item_in(F16, F32), &settings);
+
+        assert_eq!(lacking.err(), Some(Decline::DeviceLacks { why }));
+        assert_eq!(offered, Decline::Unserved { why });
     }
 
     /// A device whose maximum vector width is narrower than one `u32` word of `e4m3` declines

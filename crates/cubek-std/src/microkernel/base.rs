@@ -39,8 +39,8 @@ pub trait Microkernel: Debug + Clone + PartialEq + Sized {
     ) -> impl Iterator<Item = Self>;
 
     /// Whether this microkernel serves `item` on any device, and why not where it does not: what
-    /// [`best`](Self::best) reports before [`DECLINE`](Self::DECLINE), which then names what a
-    /// device lacks. Every item, where it can say nothing finer.
+    /// [`best`](Self::best) reports before [`refusal`](Self::refusal). Every item, where it can
+    /// say nothing finer.
     ///
     /// # Errors
     ///
@@ -55,11 +55,28 @@ pub trait Microkernel: Debug + Clone + PartialEq + Sized {
         Self::DECLINE
     }
 
+    /// Whether `hw` has the plane width and the instructions this microkernel needs for `item` at
+    /// `settings`, whatever their extents.
+    fn runs_on(_hw: &Hardware, _item: &Self::WorkItem, _settings: &Self::Settings) -> bool {
+        true
+    }
+
+    /// Why [`candidates`](Self::candidates) comes back empty for `item` at `settings` on `hw`:
+    /// [`decline`](Self::decline)'s sentence, as the device's lack where it does not
+    /// [`runs_on`](Self::runs_on) it.
+    fn refusal(hw: &Hardware, item: &Self::WorkItem, settings: &Self::Settings) -> Decline {
+        let why = Self::decline(settings);
+        match Self::runs_on(hw, item, settings) {
+            true => Decline::Unserved { why },
+            false => Decline::DeviceLacks { why },
+        }
+    }
+
     /// The best candidate.
     ///
     /// # Errors
     ///
-    /// [`admits`](Self::admits)'s reason, then [`decline`](Self::decline)'s where this device runs
+    /// [`admits`](Self::admits)'s reason, then [`refusal`](Self::refusal)'s where this device runs
     /// none.
     fn best(
         hw: &Hardware,
@@ -69,9 +86,7 @@ pub trait Microkernel: Debug + Clone + PartialEq + Sized {
         Self::admits(item)?;
         Self::candidates(hw, item, settings)
             .next()
-            .ok_or(Decline::Unserved {
-                why: Self::decline(settings),
-            })
+            .ok_or_else(|| Self::refusal(hw, item, settings))
     }
 
     /// Enqueue what the accesses this microkernel's own code makes to the tiles it is handed

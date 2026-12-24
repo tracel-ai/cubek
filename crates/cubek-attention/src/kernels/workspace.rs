@@ -22,7 +22,7 @@ pub const ATTENTION_WORKSPACE_SHORT: Decline = Decline::Unserved {
 
 /// What a routine that keeps partials, counters or a converted query in the caller's workspace
 /// declines where one of its buffers exceeds the device's largest single allocation.
-pub const ATTENTION_WORKSPACE_PAST_DEVICE: Decline = Decline::Unserved {
+pub const ATTENTION_WORKSPACE_PAST_DEVICE: Decline = Decline::DeviceLacks {
     why: "this launch's partials, counters or converted query exceed the device's largest single \
           allocation",
 };

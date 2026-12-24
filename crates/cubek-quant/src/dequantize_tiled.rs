@@ -54,7 +54,7 @@ pub const DEQUANTIZE_TILED_SCALES_NOT_ONE: Decline = Decline::Unserved {
 };
 
 /// A word of values wider than the device's widest line.
-pub const DEQUANTIZE_TILED_WORD_PAST_LINE: Decline = Decline::Unserved {
+pub const DEQUANTIZE_TILED_WORD_PAST_LINE: Decline = Decline::DeviceLacks {
     why: "the tiled dequantize reads a word of values as one line, wider than this device's lines",
 };
 

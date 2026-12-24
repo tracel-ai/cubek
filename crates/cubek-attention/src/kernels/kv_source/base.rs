@@ -18,41 +18,41 @@ pub const INDEXED_VISIBILITY_UNREAD: Decline = Decline::Unserved {
 
 /// What an attention routine declines where a listed block of keys would straddle two pages, or
 /// the key and value buffers would place the blocks apart.
-pub const KEY_BLOCK_SPLITS_A_PAGE: Decline = Decline::Unserved {
+pub const KEY_BLOCK_SPLITS_A_PAGE: Decline = Decline::ShapeUnserved {
     why: "a block of listed keys lies in one page, and at the same place of the key and value \
           buffers",
 };
 
 /// What an attention routine declines where listed blocks of keys have no place of their own: a
 /// buffer of no page or sequence, or one whose positions lie at stride zero.
-pub const KEY_BLOCKS_UNPLACED: Decline = Decline::Unserved {
+pub const KEY_BLOCKS_UNPLACED: Decline = Decline::ShapeUnserved {
     why: "listed blocks of keys lie in a buffer of at least one page or sequence, its positions \
           apart",
 };
 
 /// What an attention declines before preparing anything: float keys and values that are no
 /// `[b, kv, s, ·]`, or `[pages, kv, page_size, ·]`, agreeing on all but their last dim.
-pub const CACHE_SHAPES_DISAGREE: Decline = Decline::Unserved {
+pub const CACHE_SHAPES_DISAGREE: Decline = Decline::ShapeUnserved {
     why: "keys and values are of rank four, and agree on their sequences or pages, key heads and \
           positions",
 };
 
 /// What an attention declines before preparing anything: a table of pages or of listed blocks that
 /// is no `u32` row a sequence, none empty.
-pub const PAGE_TABLE_UNREAD: Decline = Decline::Unserved {
+pub const PAGE_TABLE_UNREAD: Decline = Decline::FormatUnserved {
     why: "a page or block table is u32 of rank two, one non-empty row a sequence, over a pool of \
           non-empty pages",
 };
 
 /// What an attention declines before preparing anything: a cache of other sequences than the
 /// query's.
-pub const CACHE_SEQUENCES_DISAGREE: Decline = Decline::Unserved {
+pub const CACHE_SEQUENCES_DISAGREE: Decline = Decline::ShapeUnserved {
     why: "a cache laid out as sequences holds one row a sequence of the query",
 };
 
 /// What an attention declines before preparing anything: a cache scale that is not one `f32` over
 /// its whole side.
-pub const CACHE_SCALE_UNREAD: Decline = Decline::Unserved {
+pub const CACHE_SCALE_UNREAD: Decline = Decline::FormatUnserved {
     why: "a cache's scale is one f32 over its whole side",
 };
 

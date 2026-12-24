@@ -24,9 +24,8 @@ pub struct HypercubeSplitKeysMergeMicrokernel {
 impl HypercubeSplitKeysMergeMicrokernel {
     /// What the merge declines on a device where one cube's stores do not reach another within a
     /// launch: the last cube of a box reads what the others stored.
-    pub const CUBES_UNMET: Decline = Decline::Unserved {
-        why: "the hypercube split-keys merge needs one cube's stores to reach another within a \
-              launch (`device_memory_scope`)",
+    pub const CUBES_UNMET: Decline = Decline::DeviceLacks {
+        why: "the device's cubes do not see each other's stores within a launch",
     };
 
     /// The merge of the cubes' slots by `plane`, its splits the cubes sharing a box and its

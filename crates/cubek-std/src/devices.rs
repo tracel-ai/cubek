@@ -18,24 +18,246 @@ use cubecl::ir::{
 };
 use cubecl::profile::TimingMethod;
 use cubecl_ir::devices::{
-    Codegen, cuda::CudaDeviceReport, hip::HipDeviceReport, metal::MetalDeviceReport,
+    Codegen, card::CardReport, cuda::CudaDeviceReport, hip::HipDeviceReport,
+    metal::MetalDeviceReport,
 };
 
 use crate::Hardware;
 
-/// AMD Radeon 8060S (Strix Halo). Its multiprocessors are the 20 work group processors the driver
-/// counts for 40 compute units; its memory is whatever the host sets aside, 32 GiB here.
-///
-/// Unverified. Source: <https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html>
+/// A card described here, by the figures its driver would report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DescribedCard {
+    /// AMD Radeon 8060S (Strix Halo). Its multiprocessors are the 20 work group processors the
+    /// driver counts for 40 compute units; its memory is whatever the host sets aside, 32 GiB here.
+    ///
+    /// Unverified. Source: <https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html>
+    StrixHalo,
+    /// AMD Radeon RX 7600 (RDNA3), as its driver reports it.
+    Rx7600,
+    /// AMD Radeon AI PRO R9700 (RDNA4), as its driver reports it.
+    R9700,
+    /// AMD Instinct MI300X (CDNA3) as the one device its default partition mode presents.
+    ///
+    /// Unverified. Source: <https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html>
+    Mi300x,
+    /// Apple M2 Pro, 19 cores and 16 GiB.
+    ///
+    /// Unverified. Source: <https://support.apple.com/en-us/111340>
+    M2Pro,
+    /// Apple M4 Max, 40 cores and 128 GiB.
+    ///
+    /// Unverified. Sources: <https://support.apple.com/en-us/122211>, and for the working set
+    /// <https://ithelp.ithome.com.tw/articles/10403674>
+    M4Max,
+    /// NVIDIA H100 SXM (Hopper).
+    ///
+    /// Unverified. Source: <https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/>
+    H100,
+    /// NVIDIA H200 SXM (Hopper). NVIDIA does not publish its L2.
+    ///
+    /// Unverified. Source: <https://www.nvidia.com/en-us/data-center/h200/>
+    H200,
+    /// NVIDIA B200 (Blackwell). NVIDIA does not publish its L2.
+    ///
+    /// Unverified. Source: <https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html>
+    B200,
+    /// NVIDIA B300 (Blackwell Ultra), at the most multiprocessors it is sold with. NVIDIA does not
+    /// publish its L2.
+    ///
+    /// Unverified. Source: <https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era>
+    B300,
+    /// NVIDIA GeForce RTX 3070 Laptop (Ampere), 128 cores to a multiprocessor.
+    ///
+    /// Unverified. Source: <https://www.nvidia.com/en-us/geforce/laptops/compare/30-series/>
+    Rtx3070Laptop,
+    /// NVIDIA RTX PRO 6000 (Blackwell).
+    ///
+    /// Unverified. Source: NVIDIA RTX Blackwell PRO GPU architecture paper, v1.0.
+    RtxPro6000,
+}
+
+impl DescribedCard {
+    /// Every card, each once.
+    pub const ALL: [Self; 12] = [
+        Self::StrixHalo,
+        Self::Rx7600,
+        Self::R9700,
+        Self::Mi300x,
+        Self::M2Pro,
+        Self::M4Max,
+        Self::H100,
+        Self::H200,
+        Self::B200,
+        Self::B300,
+        Self::Rtx3070Laptop,
+        Self::RtxPro6000,
+    ];
+
+    /// The card of that [`name`](Self::name).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|card| card.name() == name)
+    }
+
+    /// The name a caller states the card by, which never changes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::StrixHalo => "strix-halo",
+            Self::Rx7600 => "rx-7600",
+            Self::R9700 => "r9700",
+            Self::Mi300x => "mi300x",
+            Self::M2Pro => "m2-pro",
+            Self::M4Max => "m4-max",
+            Self::H100 => "h100",
+            Self::H200 => "h200",
+            Self::B200 => "b200",
+            Self::B300 => "b300",
+            Self::Rtx3070Laptop => "rtx-3070-laptop",
+            Self::RtxPro6000 => "rtx-pro-6000",
+        }
+    }
+
+    /// Whether the figures are those a driver reported, rather than published ones.
+    pub fn is_verified(self) -> bool {
+        matches!(self, Self::Rx7600 | Self::R9700)
+    }
+
+    /// What the card's driver would report. Only the RX 7600 and R9700 are read whole from theirs.
+    pub fn to_report(self) -> CardReport {
+        match self {
+            Self::StrixHalo => Self::hip(HipDeviceReport {
+                arch_name: "gfx1151".into(),
+                name: "AMD Radeon 8060S".into(),
+                memory_bytes: 32 << 30,
+                multiprocessor_count: Some(20),
+                integrated: true,
+                ..amd_limits()
+            }),
+            Self::Rx7600 => Self::hip(HipDeviceReport {
+                arch_name: "gfx1102".into(),
+                name: "AMD Radeon RX 7600".into(),
+                memory_bytes: 8_573_157_376,
+                multiprocessor_count: Some(16),
+                ..amd_limits()
+            }),
+            Self::R9700 => Self::hip(HipDeviceReport {
+                arch_name: "gfx1201".into(),
+                name: "AMD Radeon AI PRO R9700".into(),
+                memory_bytes: 34_208_743_424,
+                max_cube_count: (2_147_483_647, 65536, 65536),
+                multiprocessor_count: Some(32),
+                ..amd_limits()
+            }),
+            Self::Mi300x => Self::hip(HipDeviceReport {
+                arch_name: "gfx942".into(),
+                name: "AMD Instinct MI300X".into(),
+                memory_bytes: 192 << 30,
+                plane_lane_count: 64,
+                multiprocessor_count: Some(304),
+                ..amd_limits()
+            }),
+            Self::M2Pro => Self::metal(MetalDeviceReport {
+                name: "Apple M2 Pro".into(),
+                core_count: Some(19),
+                recommended_max_working_set_bytes: 12_713_000_000,
+                ..apple_limits(16 << 30)
+            }),
+            Self::M4Max => Self::metal(MetalDeviceReport {
+                name: "Apple M4 Max".into(),
+                core_count: Some(40),
+                recommended_max_working_set_bytes: 115_448_730_000,
+                ..apple_limits(128 << 30)
+            }),
+            Self::H100 => Self::cuda(CudaDeviceReport {
+                name: "NVIDIA H100".into(),
+                compute_capability: 90,
+                memory_bytes: 81_559 << 20,
+                max_shared_memory_bytes: 227 << 10,
+                multiprocessor_count: Some(132),
+                last_level_cache_bytes: Some(50 << 20),
+                ..nvidia_limits()
+            }),
+            Self::H200 => Self::cuda(CudaDeviceReport {
+                name: "NVIDIA H200".into(),
+                compute_capability: 90,
+                memory_bytes: 143_771 << 20,
+                max_shared_memory_bytes: 227 << 10,
+                multiprocessor_count: Some(132),
+                ..nvidia_limits()
+            }),
+            Self::B200 => Self::cuda(CudaDeviceReport {
+                name: "NVIDIA B200".into(),
+                compute_capability: 100,
+                memory_bytes: 183_359 << 20,
+                max_shared_memory_bytes: 227 << 10,
+                multiprocessor_count: Some(148),
+                ..nvidia_limits()
+            }),
+            Self::B300 => Self::cuda(CudaDeviceReport {
+                name: "NVIDIA B300".into(),
+                compute_capability: 103,
+                memory_bytes: 275_040 << 20,
+                max_shared_memory_bytes: 227 << 10,
+                multiprocessor_count: Some(160),
+                ..nvidia_limits()
+            }),
+            Self::Rtx3070Laptop => Self::cuda(CudaDeviceReport {
+                name: "NVIDIA GeForce RTX 3070 Laptop GPU".into(),
+                compute_capability: 86,
+                memory_bytes: 8 << 30,
+                max_shared_memory_bytes: 99 << 10,
+                multiprocessor_count: Some(40),
+                ..nvidia_limits()
+            }),
+            Self::RtxPro6000 => Self::cuda(CudaDeviceReport {
+                name: "NVIDIA RTX PRO 6000 Blackwell".into(),
+                compute_capability: 120,
+                memory_bytes: 96 << 30,
+                max_shared_memory_bytes: 99 << 10,
+                multiprocessor_count: Some(188),
+                last_level_cache_bytes: Some(128 << 20),
+                ..nvidia_limits()
+            }),
+        }
+    }
+
+    /// The device cubecl opens on [`to_report`](Self::to_report).
+    pub fn to_hardware(self) -> Hardware {
+        let report = self.to_report();
+        let device = report
+            .to_device_properties()
+            .expect("cubecl should know the architecture of a described card");
+        on(device, report.to_target_properties())
+    }
+}
+
+impl DescribedCard {
+    /// What a build compiles HIP and CUDA kernels with unless it turns their C++ backends on.
+    const CODEGEN: Codegen = Codegen::Llvm;
+
+    fn hip(report: HipDeviceReport) -> CardReport {
+        CardReport::Hip {
+            report,
+            codegen: Self::CODEGEN,
+        }
+    }
+
+    /// Under the oldest toolkit that offers every instruction described here.
+    fn cuda(report: CudaDeviceReport) -> CardReport {
+        CardReport::Cuda {
+            report,
+            codegen: Self::CODEGEN,
+            toolkit: CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1,
+        }
+    }
+
+    fn metal(report: MetalDeviceReport) -> CardReport {
+        CardReport::Metal { report }
+    }
+}
+
+/// The device of [`DescribedCard::StrixHalo`].
 pub fn strix_halo() -> Hardware {
-    amd(HipDeviceReport {
-        arch_name: "gfx1151".into(),
-        name: "AMD Radeon 8060S".into(),
-        memory_bytes: 32 << 30,
-        multiprocessor_count: Some(20),
-        integrated: true,
-        ..amd_limits()
-    })
+    DescribedCard::StrixHalo.to_hardware()
 }
 
 /// A WebGPU adapter with no subgroup support, reporting the plane width the wgpu runtime
@@ -67,151 +289,59 @@ pub fn rdna_range() -> Hardware {
     hardware(device)
 }
 
-/// AMD Radeon RX 7600 (RDNA3), as its driver reports it.
+/// The device of [`DescribedCard::Rx7600`].
 pub fn rdna3() -> Hardware {
-    amd(HipDeviceReport {
-        arch_name: "gfx1102".into(),
-        name: "AMD Radeon RX 7600".into(),
-        memory_bytes: 8_573_157_376,
-        multiprocessor_count: Some(16),
-        ..amd_limits()
-    })
+    DescribedCard::Rx7600.to_hardware()
 }
 
-/// AMD Radeon AI PRO R9700 (RDNA4), two compute units to a multiprocessor.
-///
-/// Unverified. Source: <https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html>
+/// The device of [`DescribedCard::R9700`].
 pub fn rdna4() -> Hardware {
-    amd(HipDeviceReport {
-        arch_name: "gfx1201".into(),
-        name: "AMD Radeon AI PRO R9700".into(),
-        memory_bytes: 32 << 30,
-        multiprocessor_count: Some(32),
-        ..amd_limits()
-    })
+    DescribedCard::R9700.to_hardware()
 }
 
-/// AMD Instinct MI300X (CDNA3) as the one device its default partition mode presents.
-///
-/// Unverified. Source: <https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html>
+/// The device of [`DescribedCard::Mi300x`].
 pub fn cdna_wave64() -> Hardware {
-    amd(HipDeviceReport {
-        arch_name: "gfx942".into(),
-        name: "AMD Instinct MI300X".into(),
-        memory_bytes: 192 << 30,
-        plane_lane_count: 64,
-        multiprocessor_count: Some(304),
-        ..amd_limits()
-    })
+    DescribedCard::Mi300x.to_hardware()
 }
 
-/// Apple M2 Pro, 19 cores and 16 GiB.
-///
-/// Unverified. Source: <https://support.apple.com/en-us/111340>
+/// The device of [`DescribedCard::M2Pro`].
 pub fn m2_pro() -> Hardware {
-    apple(MetalDeviceReport {
-        name: "Apple M2 Pro".into(),
-        core_count: Some(19),
-        ..apple_limits(16 << 30)
-    })
+    DescribedCard::M2Pro.to_hardware()
 }
 
-/// Apple M4 Max, 40 cores and 128 GiB.
-///
-/// Unverified. Sources: <https://support.apple.com/en-us/122211>, and for the working set
-/// <https://ithelp.ithome.com.tw/articles/10403674>
+/// The device of [`DescribedCard::M4Max`].
 pub fn m4_max() -> Hardware {
-    apple(MetalDeviceReport {
-        name: "Apple M4 Max".into(),
-        core_count: Some(40),
-        recommended_max_working_set_bytes: 115_448_730_000,
-        ..apple_limits(128 << 30)
-    })
+    DescribedCard::M4Max.to_hardware()
 }
 
-/// NVIDIA H100 SXM (Hopper).
-///
-/// Unverified. Source: <https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/>
+/// The device of [`DescribedCard::H100`].
 pub fn h100() -> Hardware {
-    nvidia(CudaDeviceReport {
-        name: "NVIDIA H100".into(),
-        compute_capability: 90,
-        memory_bytes: 80 << 30,
-        max_shared_memory_bytes: 227 << 10,
-        multiprocessor_count: Some(132),
-        last_level_cache_bytes: Some(50 << 20),
-        ..nvidia_limits()
-    })
+    DescribedCard::H100.to_hardware()
 }
 
-/// NVIDIA H200 SXM (Hopper). NVIDIA publishes neither its multiprocessors nor its L2.
-///
-/// Unverified. Source: <https://www.nvidia.com/en-us/data-center/h200/>
+/// The device of [`DescribedCard::H200`].
 pub fn h200() -> Hardware {
-    nvidia(CudaDeviceReport {
-        name: "NVIDIA H200".into(),
-        compute_capability: 90,
-        memory_bytes: 141 << 30,
-        max_shared_memory_bytes: 227 << 10,
-        ..nvidia_limits()
-    })
+    DescribedCard::H200.to_hardware()
 }
 
-/// NVIDIA B200 (Blackwell). NVIDIA publishes neither its multiprocessors nor its L2.
-///
-/// Unverified. Source: <https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html>
+/// The device of [`DescribedCard::B200`].
 pub fn b200() -> Hardware {
-    nvidia(CudaDeviceReport {
-        name: "NVIDIA B200".into(),
-        compute_capability: 100,
-        memory_bytes: 180 << 30,
-        max_shared_memory_bytes: 227 << 10,
-        ..nvidia_limits()
-    })
+    DescribedCard::B200.to_hardware()
 }
 
-/// NVIDIA B300 (Blackwell Ultra), at the most multiprocessors it is sold with. NVIDIA does not
-/// publish its L2.
-///
-/// Unverified. Source: <https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era>
+/// The device of [`DescribedCard::B300`].
 pub fn b300() -> Hardware {
-    nvidia(CudaDeviceReport {
-        name: "NVIDIA B300".into(),
-        compute_capability: 103,
-        memory_bytes: 288 << 30,
-        max_shared_memory_bytes: 227 << 10,
-        multiprocessor_count: Some(160),
-        ..nvidia_limits()
-    })
+    DescribedCard::B300.to_hardware()
 }
 
-/// NVIDIA GeForce RTX 3070 Laptop (Ampere), 128 cores to a multiprocessor.
-///
-/// Unverified. Source: <https://www.nvidia.com/en-us/geforce/laptops/compare/30-series/>
+/// The device of [`DescribedCard::Rtx3070Laptop`].
 pub fn rtx_3070_laptop() -> Hardware {
-    nvidia(CudaDeviceReport {
-        name: "NVIDIA GeForce RTX 3070 Laptop GPU".into(),
-        compute_capability: 86,
-        memory_bytes: 8 << 30,
-        max_shared_memory_bytes: 99 << 10,
-        multiprocessor_count: Some(40),
-        ..nvidia_limits()
-    })
+    DescribedCard::Rtx3070Laptop.to_hardware()
 }
 
-/// NVIDIA RTX PRO 6000 (Blackwell).
-///
-/// Unverified. Source: NVIDIA RTX Blackwell PRO GPU architecture paper, v1.0.
+/// The device of [`DescribedCard::RtxPro6000`].
 pub fn rtx_pro_6000() -> Hardware {
-    nvidia(CudaDeviceReport {
-        name: "NVIDIA RTX PRO 6000 Blackwell".into(),
-        compute_capability: 120,
-        memory_bytes: 96 << 30,
-        max_shared_memory_bytes: 99 << 10,
-        multiprocessor_count: Some(188),
-        last_level_cache_bytes: Some(128 << 20),
-        ..nvidia_limits()
-    })
+    DescribedCard::RtxPro6000.to_hardware()
 }
 
 /// A 12-core CPU runtime, as cubecl's `CpuRuntime` reports it: single-unit planes with no
@@ -425,31 +555,6 @@ pub(crate) fn hardware(device: DeviceProperties) -> Hardware {
     on(device, accumulator_not_a_target())
 }
 
-/// The device cubecl's CUDA runtime would open on `report`, under the oldest toolkit that offers
-/// every instruction described here.
-fn nvidia(report: CudaDeviceReport) -> Hardware {
-    on(
-        report.device_properties(Codegen::Llvm, CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1),
-        CudaDeviceReport::target_properties(),
-    )
-}
-
-/// The device cubecl's HIP runtime would open on `report`.
-fn amd(report: HipDeviceReport) -> Hardware {
-    let device = report
-        .device_properties(Codegen::Llvm)
-        .expect("cubecl should know the architecture of a described card");
-    on(device, report.target_properties(Codegen::Llvm))
-}
-
-/// The device cubecl's Metal runtime would open on `report`.
-fn apple(report: MetalDeviceReport) -> Hardware {
-    on(
-        report.device_properties(),
-        MetalDeviceReport::target_properties(),
-    )
-}
-
 /// The limits every CUDA device shares, for a card to fill in the rest.
 ///
 /// Source: <https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html>
@@ -470,7 +575,8 @@ fn nvidia_limits() -> CudaDeviceReport {
     }
 }
 
-/// The limits the driver reports for an RX 7600, which the other cards are taken to share.
+/// The limits the driver reports for an RX 7600, for a card to override. The R9700's driver reports
+/// the same ones but those its card states; Strix Halo and the MI300X are taken to share them.
 fn amd_limits() -> HipDeviceReport {
     HipDeviceReport {
         arch_name: String::new(),
@@ -561,4 +667,25 @@ fn shared_f32_atomic_add(device: &mut DeviceProperties) {
         Type::atomic(ElemType::Float(FloatKind::F32)),
         AtomicUsage::Add,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_card_name_parses_back_to_its_card() {
+        for card in DescribedCard::ALL {
+            assert_eq!(DescribedCard::from_name(card.name()), Some(card));
+        }
+    }
+
+    #[test]
+    fn every_cuda_card_states_its_multiprocessor_count() {
+        for card in DescribedCard::ALL {
+            if let CardReport::Cuda { report, .. } = card.to_report() {
+                assert!(report.multiprocessor_count.is_some(), "{}", card.name());
+            }
+        }
+    }
 }

@@ -345,6 +345,13 @@ impl Hardware {
         !matmul.cmma.is_empty() || !matmul.mma.is_empty()
     }
 
+    /// Whether a cmma or a manual MMA multiplies `lhs` by `rhs` into `sum`, at any shape.
+    pub fn offers_instruction_for(&self, lhs: ElemType, rhs: ElemType, sum: ElemType) -> bool {
+        let matmul = &self.properties.features.matmul;
+        (matmul.cmma.iter().chain(&matmul.mma))
+            .any(|shape| [shape.a_type, shape.b_type, shape.cd_type] == [lhs, rhs, sum])
+    }
+
     /// Whether a stage may be filled by the TMA engine: the bulk tensor copy, and the barriers its
     /// copies land on, as the tile DSL asks ([`CopyEngine::runs_on`]).
     pub fn bulk_tensor_copy(&self) -> bool {

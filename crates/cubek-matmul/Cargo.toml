@@ -21,6 +21,9 @@ std = ["cubecl/std", "cubek-std/std", "cubek-compose?/std"]
 tiled = ["cubecl/tile", "dep:cubek-microkernel", "dep:cubek-compose"]
 multi-level = []
 
+# Builds the test that compares the described R9700 with the real card, over HIP.
+test-hip = ["cubecl/hip"]
+
 heavy = []
 extended = ["heavy"]
 full = ["extended", "benchmarks"]

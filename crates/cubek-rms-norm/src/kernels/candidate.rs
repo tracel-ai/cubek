@@ -4,10 +4,11 @@
 use crate::kernels::{
     CubeGroupsRmsNormRoutine, CubeGroupsRmsNormRoutineSettings, CubeRmsNormRoutine,
     CubeRmsNormRoutineSettings, PlaneRmsNormRoutine, PlaneRmsNormRoutineSettings, RmsNormCall,
-    RmsNormRoutineCandidate,
+    RmsNormKey, RmsNormRoutineCandidate,
 };
 use cubecl::tile::launch::{Decline, SinkLaunchVisitor};
 use cubek_matmul::kernels::tensor::StoredTensor;
+use cubek_std::Hardware;
 
 /// A routine of this kind at one of its settings, as a value: what a fused tail's election hashes,
 /// and what names a candidate ([`RmsNormCandidate::settings`]).
@@ -35,6 +36,32 @@ pub enum RmsNormCandidate {
 }
 
 impl RmsNormCandidate {
+    /// Every setting of every routine `hw` lists, routine by routine: the cube groups, plane and
+    /// cube routines, each in the order it lists its settings.
+    pub fn list(hw: &Hardware) -> Vec<Self> {
+        let groups = RmsNormRoutineCandidate::list(CubeGroupsRmsNormRoutine, hw);
+        let plane = RmsNormRoutineCandidate::list(PlaneRmsNormRoutine, hw);
+        let cube = RmsNormRoutineCandidate::list(CubeRmsNormRoutine, hw);
+        (groups.into_iter().map(Self::from))
+            .chain(plane.into_iter().map(Self::from))
+            .chain(cube.into_iter().map(Self::from))
+            .collect()
+    }
+
+    /// Whether this candidate's routine takes the problem `key` describes on the device it was
+    /// listed for.
+    ///
+    /// # Errors
+    ///
+    /// Why it does not.
+    pub fn admit(&self, key: &RmsNormKey) -> Result<(), Decline> {
+        match self {
+            Self::CubeGroups(candidate) => candidate.admit(key).map(|_| ()),
+            Self::Plane(candidate) => candidate.admit(key).map(|_| ()),
+            Self::Cube(candidate) => candidate.admit(key).map(|_| ()),
+        }
+    }
+
     /// The routine this candidate launches, at its setting.
     pub fn settings(&self) -> RmsNormRoutineSettings {
         match self {

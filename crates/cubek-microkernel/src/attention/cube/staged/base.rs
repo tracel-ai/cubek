@@ -9,7 +9,7 @@ use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{CopyEngine, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::stage::{FragmentLoads, Pipelining, RingRoom, RingShape};
 use cubecl::tile::{Levels, Partitioning, Region, Space, StageStorage, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -283,6 +283,22 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
     /// fragments' reason.
     fn decline(settings: &Self::Settings) -> &'static str {
         settings.decline()
+    }
+
+    /// Its planes', on a device that holds the query and splits the values where `settings` name it.
+    fn runs_on(hw: &Hardware, item: &Self::WorkItem, settings: &Self::Settings) -> bool {
+        settings.held_as_named(hw)
+            && settings.splits_values_as_named(hw)
+            && PlaneFragmentAttentionMicrokernel::runs_on(hw, item, &settings.plane)
+    }
+
+    /// Why the planes cannot merge at `settings`, else the plane fragments' own.
+    fn refusal(hw: &Hardware, item: &Self::WorkItem, settings: &Self::Settings) -> Decline {
+        let why = Self::decline(settings);
+        (settings.merge_refusal()).unwrap_or(match Self::runs_on(hw, item, settings) {
+            true => Decline::Unserved { why },
+            false => Decline::DeviceLacks { why },
+        })
     }
 
     /// Its planes', whose reads its ring copies. Fragment-ahead pipelining loads single fragments
@@ -809,7 +825,6 @@ mod tests {
     use crate::attention::{AttentionCacheKind, AttentionReading, G, Q};
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::tile::launch::Decline;
     use cubecl::tile::stage::Pipelining;
     use cubek_std::devices;
     use cubek_std::microkernel::CubeFootprint;
@@ -1021,7 +1036,7 @@ mod tests {
         };
         assert_eq!(
             CubeStagedAttentionMicrokernel::best(&hw, &f16_item(), &settings).err(),
-            Some(Decline::Unserved {
+            Some(Decline::ShapeUnserved {
                 why: CubeStagedAttentionMicrokernelSettings::SPLIT_KEYS_ON_ONE_HEAD
             })
         );

@@ -65,9 +65,8 @@ use cubek_std::{Hardware, UNIT_REGISTERS, block_scaled_for, block_scaled_mma};
 /// ([`block_scaled_step`](CubeStagedMatmulRoutine::block_scaled_step)): a stage would then end
 /// inside a load of an input or inside a word of its scales, which the kernel reads whole, past
 /// the stage.
-pub const MATMUL_BLOCK_SCALED_STEP_UNWHOLE: Decline = Decline::Unserved {
-    why: "a block-scaled product read as stored is staged in whole steps of its instruction's \
-          region, a word of scales and a load of each input, and this plane's step is not",
+pub const MATMUL_BLOCK_SCALED_STEP_UNWHOLE: Decline = Decline::ShapeUnserved {
+    why: "the plane's step is not whole steps of the block-scaled instruction",
 };
 
 /// The shape of a setting a block-scaled list races, counted in steps of the product
@@ -100,7 +99,7 @@ const ADDRESSING_REGISTERS: u32 = 64;
 ///
 /// Resource-limit declines (`SharedMemoryPastDevice`, `CubeUnitsPastDevice`, `PlanesUnavailable`)
 /// and [`Decline::Broken`] are never bypassed by the unit-fill fallback: only engine-specific
-/// `Decline::Unserved` refusals (from the synthetic probe problem lacking tile-order buffers)
+/// refusals that carry a sentence (from the synthetic probe problem lacking tile-order buffers)
 /// fall back to sizing the same box and `store` under unit fills.
 pub(crate) fn block_scaled_settings<S: PartialEq>(
     hw: &Hardware,
@@ -183,7 +182,7 @@ fn probe_cube_staged_setting<S>(
             | Decline::CubePastDevice { .. }
             | Decline::PlanesUnavailable,
         ) => None,
-        Err(Decline::Unserved { .. }) => {
+        Err(declined) if declined.why().is_some() => {
             let (read, picked) =
                 CubeStagedPlacement::planned(hw, problem, microkernel, fill, store).ok()?;
             let placement = CubeStagedPlacement::taken_by(

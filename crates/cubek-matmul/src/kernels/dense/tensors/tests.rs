@@ -339,7 +339,7 @@ fn each_stored_kind_states_its_pinned_problem() {
         (
             "fp8 per row x float",
             stated(fp8_lhs_per_row(), float_rhs()),
-            r#"declined Unserved { why: "8-bit floats under scales are multiplied with a packed input, as one matrix" }"#,
+            r#"declined FormatUnserved { why: "8-bit floats under scales are multiplied with a packed input, as one matrix" }"#,
         ),
     ];
     for (case, stated, pinned) in cases {
@@ -592,10 +592,6 @@ fn a_half_of_another_shape_is_unserved() {
     };
 
     assert_eq!(declined([rows, n]), Some(MATMUL_REGION_OUTPUT_MISSHAPEN));
-    assert!(matches!(
-        MATMUL_REGION_OUTPUT_MISSHAPEN,
-        Decline::Unserved { .. }
-    ));
     assert_ne!(
         declined([rows, n / 2]),
         Some(MATMUL_REGION_OUTPUT_MISSHAPEN)

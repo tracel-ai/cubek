@@ -83,6 +83,10 @@ impl Microkernel for PlaneDeltaMicrokernel {
     const DECLINE: &'static str = "the plane dot product runs a query a unit, on a device that \
          offers plane operations and commits to one plane width";
 
+    fn runs_on(hw: &Hardware, _: &AttentionBackwardWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok()
+    }
+
     /// Its one setting.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![Self::Settings::DEFAULT]

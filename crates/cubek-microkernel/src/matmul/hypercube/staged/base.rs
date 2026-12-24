@@ -255,15 +255,55 @@ impl core::fmt::Display for HypercubeStagedMatmulMicrokernelSettings {
     }
 }
 
+impl HypercubeStagedMatmulMicrokernel {
+    /// What a device where one cube's stores do not reach another is declined with.
+    pub const CUBES_UNMET: Decline = Decline::DeviceLacks {
+        why: "the device's cubes do not see each other's stores within a launch",
+    };
+
+    /// What a cube whose planes do not each drain their own tile is declined with.
+    pub const PLANES_MERGE: Decline = Decline::Unserved {
+        why: "these settings merge planes, and a hypercube's planes each drain their own tile",
+    };
+
+    /// [`CubeStagedMatmulMicrokernel::first_candidate`] over the cubes that can meet.
+    ///
+    /// # Errors
+    ///
+    /// [`CUBES_UNMET`](Self::CUBES_UNMET), else the cube's cause, else
+    /// [`PLANES_MERGE`](Self::PLANES_MERGE) where its cubes stand and every one of them merges.
+    pub fn first_candidate<T>(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &HypercubeStagedMatmulMicrokernelSettings,
+        mut take: impl FnMut(Self) -> Option<T>,
+    ) -> Result<T, Decline> {
+        if !hw.properties.features.device_memory_scope {
+            return Err(Self::CUBES_UNMET);
+        }
+        let mut drains_each_plane = false;
+        CubeStagedMatmulMicrokernel::first_candidate(hw, item, &settings.cube, |cube| {
+            let each_plane = cube.drain() == CubeStagedDrain::EachPlane;
+            drains_each_plane |= each_plane;
+            each_plane.then(|| take(Self { cube })).flatten()
+        })
+        .map_err(|why| {
+            match why == CubeStagedMatmulMicrokernel::LANDED_UNSUMMED && !drains_each_plane {
+                true => Self::PLANES_MERGE,
+                false => why,
+            }
+        })
+    }
+}
+
 impl Microkernel for HypercubeStagedMatmulMicrokernel {
     type WorkItem = MatmulWorkItem;
     type Settings = HypercubeStagedMatmulMicrokernelSettings;
     type Operand = MatmulOperand;
     type CubeSpace = MatmulCubeSpace;
 
-    const DECLINE: &'static str = "the hypercube's cubes meet at their box, which needs a device where one cube's \
-         stores reach another within a launch, and planes that each drain their own tile with \
-         none set aside to fill";
+    const DECLINE: &'static str =
+        "the hypercube needs cubes that meet and planes that each drain their own tile";
 
     /// The boxes worth sharing between cubes: the default, the staged cube's box, the default's
     /// box with its whole partition resident in the scratch, a second stage in flight; the square and deep boxes of four planes; the default's grid
@@ -293,6 +333,15 @@ impl Microkernel for HypercubeStagedMatmulMicrokernel {
         CubeStagedMatmulMicrokernel::candidates(hw, item, &settings.cube)
             .filter(move |cube| meets && cube.drain() == CubeStagedDrain::EachPlane)
             .map(|cube| Self { cube })
+    }
+
+    fn best(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        settings: &Self::Settings,
+    ) -> Result<Self, Decline> {
+        Self::admits(item)?;
+        Self::first_candidate(hw, item, settings, Some)
     }
 
     /// Its cubes' microkernel's: each plane drains its tile in lines to where its box meets the
@@ -492,5 +541,13 @@ mod tests {
             statement.block_scales,
             hypercube.cube.statement().block_scales
         );
+
+        let refused = HypercubeStagedMatmulMicrokernel::first_candidate(
+            &hw,
+            &item,
+            &HypercubeStagedMatmulMicrokernelSettings::DEFAULT,
+            |_| None::<()>,
+        );
+        assert_eq!(refused, Err(CubeStagedMatmulMicrokernel::LANDED_UNSUMMED));
     }
 }

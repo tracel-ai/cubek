@@ -20,8 +20,8 @@ use std::sync::Arc;
 ///
 /// # Guarantees
 ///
-/// - [`prepare`](Self::prepare) and [`estimate`](Self::estimate) read nothing off the device, and
-///   answer the same for the same key.
+/// - [`admit`](Self::admit), [`prepare`](Self::prepare) and [`estimate`](Self::estimate) read
+///   nothing off the device, and answer the same for the same key.
 /// - [`launch`](Self::launch) allocates nothing, and launched again on the same tensors writes the
 ///   same output and leaves the workspace's counters at zero.
 /// - A launch whose workspace is absent or too small declines it as unsupported while preparing,
@@ -53,6 +53,18 @@ impl AttentionCandidate {
         &self.settings
     }
 
+    /// The launches this candidate prepares for the problem `key` describes, or the first reason
+    /// it refuses the key.
+    ///
+    /// # Errors
+    ///
+    /// Why the key describes no problem, else why the launches do not serve it, a
+    /// [`Decline::Broken`] met while preparing included.
+    pub fn admit(&self, key: &AttentionKey) -> Result<AttentionPrepared, Decline> {
+        AttentionExecutor::admit_keyed(&self.hw, &self.settings, &self.preparer, key)
+            .map(|(_, prepared)| prepared)
+    }
+
     /// The launches this candidate prepares for the problem `key` describes: `None` where they do
     /// not serve it.
     ///
@@ -60,12 +72,7 @@ impl AttentionCandidate {
     ///
     /// A [`Decline::Broken`] met while preparing.
     pub fn prepare(&self, key: &AttentionKey) -> Result<Option<AttentionPrepared>, Decline> {
-        let Some((_, prepared)) =
-            AttentionExecutor::prepare_keyed(&self.hw, &self.settings, &self.preparer, key)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(prepared))
+        AttentionExecutor::served(self.admit(key))
     }
 
     /// What the launches this candidate prepares for the problem `key` describes are estimated to
@@ -75,12 +82,10 @@ impl AttentionCandidate {
     ///
     /// A [`Decline::Broken`] met while preparing.
     pub fn estimate(&self, key: &AttentionKey) -> Result<Option<AttentionEstimate>, Decline> {
-        let Some((problem, prepared)) =
-            AttentionExecutor::prepare_keyed(&self.hw, &self.settings, &self.preparer, key)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(AttentionExecutor::estimated(&problem, &prepared)))
+        let admitted =
+            AttentionExecutor::admit_keyed(&self.hw, &self.settings, &self.preparer, key);
+        Ok(AttentionExecutor::served(admitted)?
+            .map(|(problem, prepared)| AttentionExecutor::estimated(&problem, &prepared)))
     }
 
     /// The workspace this candidate's launches keep on `tensors`, as prepared on a workspace of
@@ -127,11 +132,11 @@ mod tests {
     use super::*;
     use crate::kernels::test_support::{offering, qwen_key};
     use crate::kernels::{
-        AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility,
+        ATTENTION_GROUP_UNEVEN, AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility,
         CubeStagedAttentionRoutine, QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
     };
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_std::devices;
+    use cubek_std::devices::{self, DescribedCard};
     use cubek_std::routine::{EstimatedProblem, Routine};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -311,6 +316,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn admit_names_an_uneven_group() {
+        let uneven = key(6, 4, 2048);
+        let candidates = AttentionCandidate::list(&devices::m2_pro());
+        assert!(!candidates.is_empty());
+        for candidate in candidates {
+            assert_eq!(candidate.admit(&uneven), Err(ATTENTION_GROUP_UNEVEN));
+        }
+    }
+
     /// Preparing a key twice prepares the same launches.
     #[test]
     fn preparing_twice_prepares_the_same_launch() {
@@ -325,6 +340,22 @@ mod tests {
                 "{}",
                 candidate.settings()
             );
+        }
+    }
+
+    /// Every case a candidate takes on a described card says how it computes.
+    #[test]
+    fn every_accepted_candidate_on_a_described_card_says_its_instruction() {
+        let keys = [qwen_key(1, 2048), qwen_key(256, 256)];
+        for card in DescribedCard::ALL {
+            for candidate in AttentionCandidate::list(&card.to_hardware()) {
+                for key in &keys {
+                    let accepted = candidate.admit(key).is_ok();
+                    let estimate = candidate.estimate(key).expect("nothing breaks");
+                    let says = estimate.is_some_and(|estimate| estimate.attention.work.is_some());
+                    assert_eq!(says, accepted, "{card:?} {key:?}");
+                }
+            }
         }
     }
 }

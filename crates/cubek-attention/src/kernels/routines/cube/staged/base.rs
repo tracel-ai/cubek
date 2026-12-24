@@ -22,13 +22,13 @@ use cubek_std::scope::Scope;
 
 /// What the staged cube declines on a packed cache whose keys carry the QJL fix-up: its stage
 /// holds the keys decoded from one tile, and the fix-up is a second.
-pub const STAGED_FIXUP_UNREAD: Decline = Decline::Unserved {
+pub const STAGED_FIXUP_UNREAD: Decline = Decline::FormatUnserved {
     why: "the staged cube stages a packed cache's keys from one tile, and a QJL fix-up is a second",
 };
 
 /// What the staged cube declines on a packed cache when its planes read the keys transposed: a
 /// packed cache is bound as its words lie, a key a row.
-pub const STAGED_PACKED_TRANSPOSED: Decline = Decline::Unserved {
+pub const STAGED_PACKED_TRANSPOSED: Decline = Decline::FormatUnserved {
     why: "a packed cache is bound as it is stored, and these planes read a side along its keys",
 };
 
@@ -643,7 +643,7 @@ mod tests {
         let declined = CubeStagedAttentionRoutine::prepare(&hw, &problem, &in_registers);
 
         let why = CubeStagedAttentionMicrokernel::decline(&in_registers.microkernel);
-        assert_eq!(declined.err(), Some(Decline::Unserved { why }));
+        assert_eq!(declined.err(), Some(Decline::DeviceLacks { why }));
     }
 
     /// A swizzled stage is one a cmma fragment cannot read, which takes its tiles off a pointer
@@ -975,7 +975,7 @@ mod tests {
 
         let declined = CubeStagedAttentionRoutine::prepare(&hw, &problem, &Settings::DEFAULT);
 
-        let unserved = Decline::Unserved {
+        let unserved = Decline::DeviceLacks {
             why: CubeStagedAttentionMicrokernel::decline(&Settings::DEFAULT.microkernel),
         };
         assert_eq!(declined.err(), Some(unserved));

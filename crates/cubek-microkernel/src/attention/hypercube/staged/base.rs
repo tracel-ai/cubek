@@ -292,6 +292,12 @@ impl Microkernel for HypercubeStagedAttentionMicrokernel {
         HypercubeStagedAttentionMicrokernelSettings::DEFAULT.listed(hw)
     }
 
+    /// Its cube's; planes that split the keys are refused on every device.
+    fn runs_on(hw: &Hardware, item: &AttentionWorkItem, settings: &Self::Settings) -> bool {
+        settings.cube.planes_along_keys.get() > 1
+            || CubeStagedAttentionMicrokernel::runs_on(hw, item, &settings.cube)
+    }
+
     /// Its staged cube's candidates at its cube's settings, where they hold one plane along the
     /// keys: a staging cube's planes drain their slots in turns through one single-plane window,
     /// with multiple value planes draining disjoint `DV` slices.

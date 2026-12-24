@@ -196,12 +196,19 @@ where
         RmsNormRoutineSinkLaunch::new(self.routine, tensors, prepared, call.epsilon)
     }
 
-    /// The launch this candidate prepares for the problem `key` describes, or `None` where the
-    /// routine declines it on the device it was listed for.
-    pub fn prepared(&self, key: &RmsNormKey) -> Option<RmsNormRoutinePrepared<M>> {
+    /// The launch this candidate prepares for the problem `key` describes.
+    ///
+    /// # Errors
+    ///
+    /// Why the routine declines it on the device it was listed for.
+    pub fn admit(&self, key: &RmsNormKey) -> Result<RmsNormRoutinePrepared<M>, Decline> {
         self.prepare(&RmsNormRoutineProblem::from(key))
-            .ok()
             .map(|(blueprint, grid)| RmsNormRoutinePrepared::new(blueprint, grid))
+    }
+
+    /// [`admit`](Self::admit) without its reason.
+    pub fn prepared(&self, key: &RmsNormKey) -> Option<RmsNormRoutinePrepared<M>> {
+        self.admit(key).ok()
     }
 }
 
@@ -253,9 +260,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::CubeRmsNormRoutine;
+    use crate::kernels::{CubeRmsNormRoutine, RmsNormCandidate};
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_std::devices;
+    use cubecl::tile::launch::DeclineClass;
+    use cubek_std::devices::{self, DescribedCard};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
 
@@ -280,6 +288,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A described card lists every routine's settings, and a refused one says what the card lacks.
+    #[test]
+    fn a_described_card_names_what_it_refuses() {
+        let key = RmsNormKey::new(F16, 2560, 1);
+        for card in DescribedCard::ALL {
+            let hw = card.to_hardware();
+            for candidate in RmsNormCandidate::list(&hw) {
+                let declined = candidate.admit(&key).err();
+                assert!(!declined.is_some_and(|why| why.is_broken()), "{candidate}");
+            }
+        }
+        let bare = devices::lacking_every_feature(DescribedCard::R9700.to_hardware());
+        let refused: Vec<_> = RmsNormCandidate::list(&bare)
+            .iter()
+            .filter_map(|candidate| candidate.admit(&key).err())
+            .map(|why| why.class())
+            .collect();
+        assert!(!refused.is_empty());
+        assert!(
+            refused
+                .iter()
+                .all(|class| *class == DeclineClass::DeviceLacks),
+            "{refused:?}"
+        );
     }
 
     /// Settings that snap to one launch prepare one launch, so a round measures it once: a

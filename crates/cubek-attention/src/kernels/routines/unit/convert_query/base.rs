@@ -34,7 +34,7 @@ use cubek_std::routine::{EstimatedProblem, Grid, Routine};
 use cubek_std::tensor::PlainTensor;
 
 /// What the conversion declines of a query whose elements a `u32` does not count.
-pub const CONVERTED_QUERY_UNCOUNTED: Decline = Decline::Unserved {
+pub const CONVERTED_QUERY_UNCOUNTED: Decline = Decline::ShapeUnserved {
     why: "a converted query's elements are counted in a u32",
 };
 

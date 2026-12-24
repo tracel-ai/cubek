@@ -49,7 +49,8 @@ const TMA_IN_BUFFER_ORDER_IS_COL_MAJOR: &str =
 const TMA_OUTPUT_IS_ONE_UNTILED_MATRIX: &str = "a TMA output holds one untiled matrix";
 
 /// What should hold of a float lhs filled by TMA beside a packed rhs.
-const TMA_FLOAT_LHS_DENSE_BLOCKS: &str = "a TMA float lhs beside a packed rhs must be unbatched, untiled, row-dense, and have KB > 1 dividing its swizzle span";
+const TMA_FLOAT_LHS_DENSE_BLOCKS: &str = "a TMA float lhs beside a packed rhs must be unbatched, \
+     untiled, row-dense, and have its blocks of K dividing its swizzle span";
 
 /// Where a descriptor lands its box.
 struct TmaLanding {

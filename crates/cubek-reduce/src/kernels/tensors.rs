@@ -18,7 +18,7 @@ use crate::kernels::testing::zeros;
 
 /// Why an unbound reduction declines where its microkernel reads narrower lines than the caller's
 /// input is stated at ([`ReduceTensors::unbound`]): the caller computes its lines whole.
-pub const UNBOUND_LINES_NARROWER: Decline = Decline::Unserved {
+pub const UNBOUND_LINES_NARROWER: Decline = Decline::FormatUnserved {
     why: "the microkernel reads narrower lines than the caller's input is stated at",
 };
 

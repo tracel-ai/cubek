@@ -228,9 +228,7 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> ScopeChecker for RmsNorm<R, M>
         };
         let out = match (case.candidate.launch(&call), self.declines) {
             (Ok(out), _) => out,
-            (Err(why), Declines::AsItsMicrokernelStates)
-                if why == (Decline::Unserved { why: M::DECLINE }) =>
-            {
+            (Err(why), Declines::AsItsMicrokernelStates) if why.why() == Some(M::DECLINE) => {
                 return Err(why);
             }
             (Err(why), _) => panic!("{case:?} refused: {why:?}"),

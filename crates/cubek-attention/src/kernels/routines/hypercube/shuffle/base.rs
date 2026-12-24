@@ -517,7 +517,7 @@ mod tests {
         fn declines<M: HypercubeShuffleMerge>() {
             let hw = devices::rdna_range();
             for settings in HypercubeShuffleAttentionRoutine::<M>::settings(&devices::m2_pro()) {
-                let unserved = Decline::Unserved {
+                let unserved = Decline::DeviceLacks {
                     why: HypercubeUnstagedAttentionMicrokernel::decline(&settings.microkernel),
                 };
                 for problem in problems() {
@@ -691,7 +691,7 @@ mod tests {
 
         let declined = HypercubeShufflePartialAttentionRoutine::prepare(&hw, &decode, &settings);
 
-        let unserved = Decline::Unserved {
+        let unserved = Decline::DeviceLacks {
             why: HypercubeUnstagedAttentionMicrokernel::decline(&settings.microkernel),
         };
         assert_eq!(declined.err(), Some(unserved));

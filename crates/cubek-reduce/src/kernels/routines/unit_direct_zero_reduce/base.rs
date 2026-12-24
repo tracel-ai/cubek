@@ -221,10 +221,10 @@ mod tests {
         devices::features(&mut hw).types.elem.remove(&f16);
         let mut problem = ReduceRoutineProblem::dense(&[16, 256], 1, ReduceOperation::Sum);
         problem.elements.out = f16;
-        assert!(matches!(
-            UnitDirectZeroReduceRoutine::prepare_first_served(&hw, &problem),
-            Err(Decline::Unserved { .. })
-        ));
+        assert!(
+            UnitDirectZeroReduceRoutine::prepare_first_served(&hw, &problem)
+                .is_err_and(|why| why.why().is_some())
+        );
     }
 
     struct ZeroScopeChecker;

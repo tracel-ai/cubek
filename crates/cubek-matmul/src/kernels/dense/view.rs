@@ -19,20 +19,20 @@ use cubek_std::microkernel::OperandSource;
 
 /// What a launch holding every row whole declines whatever the device: an lhs or an output
 /// that does not hold every batch, whose batches no merge makes rows of one matrix.
-pub const MATMUL_WHOLE_ROWS_BATCHES_UNMERGED: Decline = Decline::Unserved {
-    why: "a matmul holding every row whole merges an lhs's batches into rows, so it reads an lhs and an output holding every batch",
+pub const MATMUL_WHOLE_ROWS_BATCHES_UNMERGED: Decline = Decline::ShapeUnserved {
+    why: "holding every row whole needs an lhs and an output with every batch",
 };
 
 /// What a launch holding every row whole declines whatever the device: an rhs held per batch,
 /// since such a launch reads one rhs matrix against every row, and none has a batch dimension to
 /// step through several.
-pub const MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH: Decline = Decline::Unserved {
-    why: "a launch holding every row whole reads one rhs matrix against every row, so it reads no rhs held per batch",
+pub const MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH: Decline = Decline::ShapeUnserved {
+    why: "holding every row whole reads no rhs held per batch",
 };
 
 /// What a launch declines whatever the device: two packed operands whose scales group `K` in
 /// blocks of two lengths, so no one block-split space has both their blocks whole.
-pub const MATMUL_PACKED_BLOCKS_DISAGREE: Decline = Decline::Unserved {
+pub const MATMUL_PACKED_BLOCKS_DISAGREE: Decline = Decline::FormatUnserved {
     why: "two packed operands are read in one block-split space, so their scales group k alike",
 };
 

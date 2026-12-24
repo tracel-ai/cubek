@@ -1048,9 +1048,9 @@ mod tests {
 
     /// On RTX PRO 6000 over wide paired NVFP4 shapes (`n_half = 32768`, `k = 5120`, W4A16 and
     /// W4A4), every `CubeStagedGatedProductRoutine` setting either prepares cleanly or declines
-    /// with `Decline::Unserved`, never `Decline::Broken`.
+    /// without breaking.
     #[test]
-    fn paired_nvfp4_gated_settings_prepare_or_decline_unserved_on_rtx_pro_6000() {
+    fn paired_nvfp4_gated_settings_prepare_or_decline_on_rtx_pro_6000() {
         let hw = devices::rtx_pro_6000();
         let bf16 = ElemType::Float(FloatKind::BF16);
         let settings = CubeStagedGatedProductRoutine::settings(&hw);

@@ -312,7 +312,7 @@ mod tests {
             for settings in CubeShuffleAttentionRoutine::settings(&devices::m2_pro()) {
                 for problem in problems() {
                     let declined = CubeShuffleAttentionRoutine::prepare(&hw, &problem, &settings);
-                    let unserved = Decline::Unserved {
+                    let unserved = Decline::DeviceLacks {
                         why: CubeUnstagedAttentionMicrokernel::decline(&settings.microkernel),
                     };
                     assert_eq!(declined.err(), Some(unserved), "{settings} on {hw:?}");
@@ -412,7 +412,7 @@ mod tests {
 
         let declined = CubeShuffleAttentionRoutine::prepare(&hw, &decode, &settings);
 
-        let unserved = Decline::Unserved {
+        let unserved = Decline::DeviceLacks {
             why: CubeUnstagedAttentionMicrokernel::decline(&settings.microkernel),
         };
         assert_eq!(declined.err(), Some(unserved));

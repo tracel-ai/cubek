@@ -62,10 +62,18 @@ impl ReduceCandidate {
         self.launcher.launch(tensors)
     }
 
-    /// The launch and analytical estimate this candidate prepares for the problem `key` describes,
-    /// or `None` where its routine declines it on the device it was listed for.
+    /// The launch and analytical estimate this candidate prepares for the problem `key` describes.
+    ///
+    /// # Errors
+    ///
+    /// Why its routine declines it on the device it was listed for.
+    pub fn admit(&self, key: &ReduceKey) -> Result<ReducePrepared, Decline> {
+        self.launcher.admit(key)
+    }
+
+    /// [`admit`](Self::admit) without its reason.
     pub fn prepared(&self, key: &ReduceKey) -> Option<ReducePrepared> {
-        self.launcher.prepared(key)
+        self.admit(key).ok()
     }
 
     /// `tensors`, whose input the caller binds, reduced at this candidate's setting.
@@ -150,22 +158,22 @@ impl ReduceCandidateLauncher {
         }
     }
 
-    fn prepared(&self, key: &ReduceKey) -> Option<ReducePrepared> {
+    fn admit(&self, key: &ReduceKey) -> Result<ReducePrepared, Decline> {
         match &self.dispatch {
             ReduceCandidateLauncherDispatch::UnitDirect(c) => {
-                prepared_from(c.plan(key), ReduceRoutineBlueprint::UnitDirect)
+                prepared_from(c.admit(key), ReduceRoutineBlueprint::UnitDirect)
             }
             ReduceCandidateLauncherDispatch::PlaneShuffle(c) => {
-                prepared_from(c.plan(key), ReduceRoutineBlueprint::PlaneShuffle)
+                prepared_from(c.admit(key), ReduceRoutineBlueprint::PlaneShuffle)
             }
             ReduceCandidateLauncherDispatch::CubeStaged(c) => {
-                prepared_from(c.plan(key), ReduceRoutineBlueprint::CubeStaged)
+                prepared_from(c.admit(key), ReduceRoutineBlueprint::CubeStaged)
             }
             ReduceCandidateLauncherDispatch::HypercubeLastArrival(c) => {
-                prepared_from(c.plan(key), ReduceRoutineBlueprint::HypercubeLastArrival)
+                prepared_from(c.admit(key), ReduceRoutineBlueprint::HypercubeLastArrival)
             }
             ReduceCandidateLauncherDispatch::HypercubeAtomic(c) => {
-                prepared_from(c.plan_zeroed(key), ReduceRoutineBlueprint::HypercubeAtomic)
+                prepared_from(c.admit_zeroed(key), ReduceRoutineBlueprint::HypercubeAtomic)
             }
         }
     }
@@ -215,9 +223,9 @@ impl ReduceCandidateLauncher {
 }
 
 fn prepared_from<M>(
-    plan: Option<ReduceSettingPlan<M>>,
+    plan: Result<ReduceSettingPlan<M>, Decline>,
     tag: fn(crate::kernels::ReduceBlueprint<M>) -> ReduceRoutineBlueprint,
-) -> Option<ReducePrepared> {
+) -> Result<ReducePrepared, Decline> {
     plan.map(|plan| ReducePrepared::new(tag, plan.blueprint, plan.grid, plan.estimate))
 }
 
@@ -285,9 +293,9 @@ mod tests {
     use crate::kernels::{ReduceRoutine, ReduceRoutineProblem};
     use cubecl::client::Client;
     use cubecl::prelude::TensorBinding;
-    use cubecl::tile::launch::StoredTileOperand;
+    use cubecl::tile::launch::{DeclineClass, StoredTileOperand};
     use cubek_microkernel::reduce::ReduceOperation;
-    use cubek_std::devices;
+    use cubek_std::devices::{self, DescribedCard};
     use cubek_std::routine::Routine;
     use cubek_test_utils::ScopeChecker;
 
@@ -360,6 +368,33 @@ mod tests {
             ReduceSettingLauncher::<CubeStagedReduceRoutine>::list(&hw).remove(0),
         );
         assert!(candidate.prepared(&key).is_none());
+    }
+
+    /// A card without a feature a kernel needs says so, and every setting it takes says how it
+    /// computes.
+    #[test]
+    fn a_described_card_names_what_it_refuses() {
+        let key = ReduceKey::from(&ReduceRoutineProblem::dense(
+            &[8, 64],
+            1,
+            ReduceOperation::Sum,
+        ));
+        for card in DescribedCard::ALL {
+            for candidate in ReduceCandidate::list(&card.to_hardware()) {
+                match candidate.admit(&key) {
+                    Ok(prepared) => assert!(prepared.estimate().work.is_some(), "{candidate}"),
+                    Err(declined) => assert!(!declined.is_broken(), "{candidate}: {declined:?}"),
+                }
+            }
+        }
+        let bare = devices::lacking_every_feature(DescribedCard::R9700.to_hardware());
+        let cube = ReduceCandidate::from(
+            ReduceSettingLauncher::<CubeStagedReduceRoutine>::list(&bare).remove(0),
+        );
+        assert_eq!(
+            cube.admit(&key).map(|_| ()).map_err(|why| why.class()),
+            Err(DeclineClass::DeviceLacks)
+        );
     }
 
     #[test]

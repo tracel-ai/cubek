@@ -80,7 +80,7 @@ pub type HypercubeStreamFragmentAttentionRoutineBlueprint =
 impl HypercubeStreamFragmentAttentionRoutine {
     /// What it declines on a device that does not say how many workers it has, the count its grid
     /// is sized by.
-    pub const UNSIZED: Decline = Decline::Unserved {
+    pub const UNSIZED: Decline = Decline::DeviceLacks {
         why: "the stream routine sizes its grid by the device's workers, which this device does \
               not report",
     };
@@ -90,8 +90,7 @@ impl HypercubeStreamFragmentAttentionRoutine {
     /// worker does not finish its launch, while the same box over one cube a worker, the cube
     /// routine and the second-launch routine match the reference with it.
     pub const SCORE_RUNS: Decline = Decline::Unserved {
-        why: "the stream routine keeps a plane's score in fragments only where the value \
-              contracts a stage's keys in one call",
+        why: "the value does not contract a stage's keys in one call",
     };
 }
 

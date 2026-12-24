@@ -234,13 +234,13 @@ impl CubeStagedRegionMatmulRoutine {
 impl CubeStagedRegionMatmulRoutine {
     /// Declined when a non-TMA paired region launch reads a weight whose block scales are not
     /// stored in tiles (so the `S` role axis cannot be indexed directly).
-    pub(crate) const SCALES_NOT_IN_TILES: Decline = Decline::Unserved {
+    pub(crate) const SCALES_NOT_IN_TILES: Decline = Decline::FormatUnserved {
         why: "a non-TMA region launch over paired column roles requires block scales stored in tiles",
     };
 
     /// Declined when a non-TMA paired region launch reads a weight whose outer scales vary by
     /// column (so the `S` role axis is not carried across the outer-scale projection).
-    pub(crate) const OUTER_SCALES_BY_COLUMN: Decline = Decline::Unserved {
+    pub(crate) const OUTER_SCALES_BY_COLUMN: Decline = Decline::FormatUnserved {
         why: "a non-TMA region launch over paired column roles does not support per-column outer scales",
     };
 
@@ -630,7 +630,7 @@ impl Routine for CubeStagedRegionMatmulRoutine {
         if hw.bulk_tensor_copy() {
             match Self::prepare_filled(hw, problem, settings, CubeStagedFill::BY_TMA) {
                 Ok(prepared) => return Ok(prepared),
-                Err(Decline::Unserved { .. }) => {}
+                Err(declined) if declined.why().is_some() => {}
                 Err(decline) => return Err(decline),
             }
         }

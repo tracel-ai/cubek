@@ -28,13 +28,13 @@ use std::borrow::Cow;
 /// What a launch writing into its caller's output declines: an output of another shape than the
 /// product's, of an element the routines do not write, stored in tiles, overlapping, or, read for
 /// every row whole, whose leading dims do not merge into rows.
-pub const MATMUL_OUTPUT_UNREAD: Decline = Decline::Unserved {
-    why: "the output handed in is not the product's shape, in an element the routines write, laid in non-overlapping rows",
+pub const MATMUL_OUTPUT_UNREAD: Decline = Decline::FormatUnserved {
+    why: "the output's shape, element or layout is not one the routines write",
 };
 
 /// What a launch beside a packed input declines before preparing anything: a float operand of an
 /// element it is not verified at.
-pub const MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
+pub const MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED: Decline = Decline::FormatUnserved {
     why: "the packed routines are verified at f32, f16 or bf16 float operands",
 };
 
@@ -46,86 +46,84 @@ pub const MATMUL_TENSORS_READ_FOR_OTHER_ROWS: Decline = Decline::Unserved {
 
 /// What a product of 8-bit floats under scales declines: another input that is not packed, or a
 /// stack read slab by slab.
-pub const MATMUL_SCALED_BESIDE_FLOAT: Decline = Decline::Unserved {
+pub const MATMUL_SCALED_BESIDE_FLOAT: Decline = Decline::FormatUnserved {
     why: "8-bit floats under scales are multiplied with a packed input, as one matrix",
 };
 
 /// What a product reading a table declines of 8-bit floats under scales whose rows it does not
 /// group.
-pub const MATMUL_SCALED_ROWS_UNGROUPED: Decline = Decline::Unserved {
+pub const MATMUL_SCALED_ROWS_UNGROUPED: Decline = Decline::FormatUnserved {
     why: "a product reading a table multiplies 8-bit floats under scales as groups of rows",
 };
 
 /// What a product reading a table declines of packed rows beside a float stack.
-pub const MATMUL_PACKED_ROWS_BESIDE_FLOAT: Decline = Decline::Unserved {
+pub const MATMUL_PACKED_ROWS_BESIDE_FLOAT: Decline = Decline::FormatUnserved {
     why: "a product reading a table multiplies packed rows with a packed stack",
 };
 
 /// What a routine streaming the `[k, n]` input packed declines: a float one.
-pub const MATMUL_STREAMED_INPUT_FLOAT: Decline = Decline::Unserved {
+pub const MATMUL_STREAMED_INPUT_FLOAT: Decline = Decline::FormatUnserved {
     why: "the packed placement walks the block-split space of the [k, n] input it streams, and this one is float",
 };
 
 /// What a launch declines before preparing anything: operands of two elements, or of one the
 /// routines do not take.
-pub const MATMUL_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
+pub const MATMUL_ELEMENT_UNVERIFIED: Decline = Decline::FormatUnserved {
     why: "the microkernel matmul takes f64, f32, f16, bf16 and i32 operands of one element",
 };
 
 /// A table of entries other than untiled `u32`.
-pub const MATMUL_TABLE_NOT_U32: Decline = Decline::Unserved {
+pub const MATMUL_TABLE_NOT_U32: Decline = Decline::FormatUnserved {
     why: "a product reading a table reads untiled u32 entries",
 };
 
 /// A stack a table does not fit.
-pub const MATMUL_STACK_NOT_THE_TABLES: Decline = Decline::Unserved {
-    why: "a product reading a table reads the stack its index names: the table's slabs, their dim \
-          stored as one dim of its buffer, or one matrix it reads runs of",
+pub const MATMUL_STACK_NOT_THE_TABLES: Decline = Decline::ShapeUnserved {
+    why: "the stack is not the one the table's index names",
 };
 
 /// Row group ends that are not one untiled `u32` end per row group.
-pub const MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP: Decline = Decline::Unserved {
-    why: "grouped rows read one `u32` end per row group, in a table shaped as the entries",
+pub const MATMUL_GROUP_ENDS_NOT_ONE_PER_GROUP: Decline = Decline::ShapeUnserved {
+    why: "the group ends are not one u32 per row group",
 };
 
 /// Inputs of a product that are no two matrices sharing their contraction.
-pub const MATMUL_CONTRACTIONS_DISAGREE: Decline = Decline::Unserved {
+pub const MATMUL_CONTRACTIONS_DISAGREE: Decline = Decline::ShapeUnserved {
     why: "a product's inputs are matrices sharing their contraction",
 };
 
 /// Inputs of a product tiling its rows whose batch dims do not broadcast against each other.
-pub const MATMUL_BATCHES_DO_NOT_BROADCAST: Decline = Decline::Unserved {
+pub const MATMUL_BATCHES_DO_NOT_BROADCAST: Decline = Decline::ShapeUnserved {
     why: "a product's inputs have batch dims that agree, or where they differ, one of them is one",
 };
 
 /// An operand stored in tiles that each step down a column first.
-pub const MATMUL_COLUMN_FIRST_TILES: Decline = Decline::Unserved {
-    why: "the matmul kernels read storage tiles stored a row at a time; this operand's are \
-              stored a column at a time",
+pub const MATMUL_COLUMN_FIRST_TILES: Decline = Decline::FormatUnserved {
+    why: "the matmul kernels read no storage tiles stored a column at a time",
 };
 
 /// What a launch tiling the rows declines before preparing anything: operands of two ranks.
-pub const MATMUL_TILED_ROWS_RANKS_DIFFER: Decline = Decline::Unserved {
+pub const MATMUL_TILED_ROWS_RANKS_DIFFER: Decline = Decline::ShapeUnserved {
     why: "a matmul tiling its rows reads operands of one rank",
 };
 
 /// What a launch holding every row whole declines before preparing anything: an rhs contiguous
 /// along neither of its dimensions, or one stored in tiles.
-pub const MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED: Decline = Decline::Unserved {
-    why: "a matmul holding every row whole reads one rhs matrix contiguous along `k` or `n`",
+pub const MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED: Decline = Decline::FormatUnserved {
+    why: "the rhs of a matmul holding every row whole is not contiguous along k or n",
 };
 
 /// What a launch handing whole Regions to a destination declines of a weight its tile order does
 /// not lay in the roles the launch reads it in, or of one whose roles do not divide its columns.
-pub const MATMUL_REGION_ROLES_UNLAID: Decline = Decline::Unserved {
+pub const MATMUL_REGION_ROLES_UNLAID: Decline = Decline::FormatUnserved {
     why: "the weight is not laid in tile order in the roles its Regions are read in",
 };
 
 /// What a launch handing whole Regions to a destination declines of an output it writes other
 /// than the product's rows by one role's columns, untiled, nonoverlapping and in a verified
 /// element.
-pub const MATMUL_REGION_OUTPUT_MISSHAPEN: Decline = Decline::Unserved {
-    why: "a region output is the product's rows by one role's columns, untiled, nonoverlapping, in a verified element",
+pub const MATMUL_REGION_OUTPUT_MISSHAPEN: Decline = Decline::ShapeUnserved {
+    why: "the region output is not the product's rows by one role's columns",
 };
 
 /// The gated product's name for [`MATMUL_REGION_OUTPUT_MISSHAPEN`]: the half it writes is the

@@ -172,6 +172,10 @@ impl Microkernel for CubeUnstagedAttentionMicrokernel {
 
     const DECLINE: &'static str = PlaneShuffleAttentionMicrokernel::DECLINE;
 
+    fn runs_on(hw: &Hardware, _: &AttentionWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok()
+    }
+
     /// Its lead's list ([`CubeUnstagedAttentionMicrokernelSettings::listed`]).
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         CubeUnstagedAttentionMicrokernelSettings::DEFAULT.listed()

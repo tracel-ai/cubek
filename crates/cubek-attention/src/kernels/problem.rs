@@ -29,14 +29,14 @@ const UNEXPECTED_COMPOSITION_SHAPE: &str =
 
 /// What every attention routine declines of an empty problem: no sequence, head, query or feature,
 /// whose output holds nothing to write.
-pub const ATTENTION_EXTENT_EMPTY: Decline = Decline::Unserved {
+pub const ATTENTION_EXTENT_EMPTY: Decline = Decline::ShapeUnserved {
     why: "an attention routine computes at least one sequence, head, query and feature",
 };
 
 /// What an attention routine declines when a float operand decoded from `u32` words settles on a
 /// vector width that does not cover a whole number of 32-bit words (for example due to unaligned
 /// strides, start offset, or a narrow device vector limit).
-pub const ATTENTION_WORD_ALIGNMENT_UNMET: Decline = Decline::Unserved {
+pub const ATTENTION_WORD_ALIGNMENT_UNMET: Decline = Decline::ShapeUnserved {
     why: "a float operand decoded from u32 words must bind at a positive multiple of the values \
           packed per u32 word",
 };
@@ -563,7 +563,7 @@ impl EstimatedProblem for AttentionRoutineProblem {
 }
 
 /// What a routine that reads float keys and values declines on a packed cache.
-pub const ATTENTION_PACKED_UNREAD: Decline = Decline::Unserved {
+pub const ATTENTION_PACKED_UNREAD: Decline = Decline::FormatUnserved {
     why: "this attention routine reads float keys and values, not a packed cache",
 };
 
