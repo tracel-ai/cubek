@@ -47,6 +47,9 @@ const ODD_ROW_SCALES: [f32; 5] = [1.7, 0.3, 2.9, 0.65, 1.1];
 /// a `ue8m0` byte holds only the first.
 const MANTISSAS: [f32; 4] = [1., 1.5, 2., 3.];
 
+/// Values of `k` a word of NVFP4's block scales covers.
+const LAST_SCALE_WORD: usize = 64;
+
 /// The block-scaled formats a packed test matrix is built in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PackedFormat {
@@ -71,6 +74,9 @@ pub(crate) enum PackedFormat {
     /// [`Nvfp4WideBlockScales`](Self::Nvfp4WideBlockScales) under one more scale a row in place of
     /// its one over the matrix.
     Nvfp4WideBlockScalesRowFactored,
+    /// NVFP4 whose rows are zero but in their last word of block scales, the last
+    /// [`LAST_SCALE_WORD`] of `k`: a product that drops it answers zero.
+    Nvfp4LastScaleWord,
     Mxfp8,
     Mxfp8E5M2,
 }
@@ -96,7 +102,7 @@ impl PackedFormat {
             Self::Q8F => blocks_of_32(QuantValue::Q8F),
             Self::Q4 => blocks_of_32(QuantValue::Q4S),
             Self::Q4F => blocks_of_32(QuantValue::Q4F),
-            Self::Nvfp4 | Self::Nvfp4WideBlockScales => nvfp4_scheme(),
+            Self::Nvfp4 | Self::Nvfp4WideBlockScales | Self::Nvfp4LastScaleWord => nvfp4_scheme(),
             Self::Mxfp4 => QuantScheme::default()
                 .with_value(QuantValue::E2M1)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
@@ -372,6 +378,7 @@ impl PackedSlabs {
     /// from.
     fn assert_distinct(&self, scheme: &QuantScheme) {
         let PackedSlabsSpec { rows, k, .. } = self.spec;
+        let zeros = self.spec.leading_zeros();
         let slabs: Vec<&[f32]> = self.host.values.chunks(rows * k).collect();
         for (i, a) in slabs.iter().enumerate() {
             for b in &slabs[i + 1..] {
@@ -380,10 +387,13 @@ impl PackedSlabs {
         }
         assert!(
             self.host.values.len() < 2 * k
-                || mostly_differ(&self.host.values[..k], &self.host.values[k..2 * k]),
+                || mostly_differ(
+                    &self.host.values[zeros..k],
+                    &self.host.values[k + zeros..2 * k]
+                ),
             "two rows hold the same values"
         );
-        let words: Vec<&[f32]> = self.host.values[..block_of(scheme)]
+        let words: Vec<&[f32]> = self.host.values[zeros..zeros + block_of(scheme)]
             .chunks(scheme.num_quants())
             .collect();
         for (i, a) in words.iter().enumerate() {
@@ -415,6 +425,14 @@ impl PackedSlabsSpec {
             rows: self.rows,
             k: self.k,
             values,
+        }
+    }
+
+    /// Values of `k` each row starts with zeros over.
+    fn leading_zeros(&self) -> usize {
+        match self.format {
+            PackedFormat::Nvfp4LastScaleWord => self.k - LAST_SCALE_WORD,
+            _ => 0,
         }
     }
 
@@ -451,6 +469,7 @@ impl PackedSlabsSpec {
                 let scale = mantissa * 2f32.powi(exponent);
                 let pick = hashed(i, self.seed) % (2 * codes.len());
                 let code = match within {
+                    _ if i % self.k < self.leading_zeros() => 0.,
                     0 => anchor,
                     _ if pick < codes.len() => codes[pick],
                     _ => -codes[pick - codes.len()],

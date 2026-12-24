@@ -6,9 +6,8 @@
 
 use crate::kernels::{
     CubeStagedMatmulRoutine, MATMUL_INDEX_UNREAD_BY_TMA, MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA,
-    MATMUL_PACKED_WALK_PAST_K, MATMUL_TILE_LANDS_NO_TMA_BOX, MatmulBinding, MatmulBlueprint,
-    MatmulLanding, MatmulOutput, MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem,
-    MatmulTensors, MatmulView,
+    MATMUL_TILE_LANDS_NO_TMA_BOX, MatmulBinding, MatmulBlueprint, MatmulLanding, MatmulOutput,
+    MatmulPartitioning, MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulView,
 };
 use cubecl::cmma::MatrixLayout;
 use cubecl::ir::{ElemType, UIntKind};
@@ -35,7 +34,7 @@ use cubek_microkernel::matmul::{
 use cubek_std::layout::stored::{BlockScales, Packing};
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
-use cubek_std::matmul_dimensions::{K, KB, KI, N};
+use cubek_std::matmul_dimensions::{K, KI, N};
 use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::scope::Scope;
@@ -340,16 +339,7 @@ impl<'a> CubeStagedPlacement<'a> {
             MatmulView::ONE_CUBE_A_BOX,
         );
         partitioning.check_groups_boxed(&inside)?;
-        // Only a block-split space has `KB` and `KI` to ask about: a float product's has `K`, and
-        // masks its reads past it.
-        let past_k = || {
-            [KB, KI]
-                .into_iter()
-                .any(|dimension| partitioning.as_tile().overhangs(dimension))
-        };
-        if item.blocks.is_some() && past_k() {
-            return Err(MATMUL_PACKED_WALK_PAST_K);
-        }
+        partitioning.check_walk_past_k(problem, &microkernel)?;
         let storage = resolved.storage;
         check_decoded_widths(&microkernel, problem, &item, &storage)?;
         let cube = CubeResources {

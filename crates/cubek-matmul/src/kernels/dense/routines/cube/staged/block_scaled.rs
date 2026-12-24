@@ -36,8 +36,8 @@
 use super::base::{CubeStagedBoxTaker, CubeStagedMatmulRoutineBlueprint, CubeStagedPlacement};
 use crate::kernels::{
     CubeStagedMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutineSettings, MATMUL_SCALE_WORDS_IN_TILES, MatmulRoutine,
-    MatmulRoutineProblem, MatmulView, MatmulWorkspaceCapacity,
+    HypercubeLastArrivalMatmulRoutineSettings, MATMUL_SCALE_WORDS_IN_TILES, MatmulPartitioning,
+    MatmulRoutine, MatmulRoutineProblem, MatmulView, MatmulWorkspaceCapacity,
 };
 use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind};
@@ -170,7 +170,9 @@ fn probe_cube_staged_setting<S>(
     ) -> Result<(CubeStagedMatmulRoutineBlueprint, Grid), Decline>,
 ) -> Option<(PlaneFragmentMatmulMicrokernel, Grid)> {
     match prepare(problem, setting) {
-        Ok((blueprint, grid)) => Some((*blueprint.microkernel.plane(), grid)),
+        Ok((blueprint, grid)) => {
+            closing_k(&blueprint.partitioning, blueprint.microkernel.plane(), grid)
+        }
         Err(decline) if decline.is_broken() => {
             debug_assert!(
                 !decline.is_broken(),
@@ -198,7 +200,7 @@ fn probe_cube_staged_setting<S>(
             )
             .ok()?;
             let (blueprint, grid) = placement.prepare(hw).ok()?;
-            Some((*blueprint.microkernel.plane(), grid))
+            closing_k(&blueprint.partitioning, blueprint.microkernel.plane(), grid)
         }
         Err(_) => None,
     }
@@ -267,7 +269,23 @@ fn probe_hypercube_setting(
         .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
     HypercubeLastArrivalMatmulRoutine::prepare(hw, &probed, setting)
         .ok()
-        .map(|(blueprint, grid)| (*blueprint.microkernel.cube().plane(), grid))
+        .and_then(|(blueprint, grid)| {
+            closing_k(
+                &blueprint.partitioning,
+                blueprint.microkernel.cube().plane(),
+                grid,
+            )
+        })
+}
+
+/// The `plane` and `grid` a setting prepared its probe with, `None` where its stages reach past
+/// the probe's `K`: a stage deeper than its own probe is no box a listing measured.
+fn closing_k(
+    partitioning: &MatmulPartitioning,
+    plane: &PlaneFragmentMatmulMicrokernel,
+    grid: Grid,
+) -> Option<(PlaneFragmentMatmulMicrokernel, Grid)> {
+    (!partitioning.overhangs_blocked_k()).then_some((*plane, grid))
 }
 
 /// Shared block-scaled settings enumeration and register/shared-memory fitting across cube-staged

@@ -5,7 +5,8 @@ use cubek_matmul::kernels::{
     CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
     CubeStagedTmaStoredMatmulRoutine, HypercubeLastArrivalMatmulRoutine, PlaneShuffleMatmulRoutine,
 };
-use cubek_test_utils::ScopeChecker;
+use cubek_std::block_scaled_nvfp4;
+use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
 use crate::matmul::Declines;
 use crate::tiled::ByRoutine;
@@ -88,6 +89,50 @@ fn a_packed_activation_against_a_packed_weight_answers_at_every_setting() {
         HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hypercube.hw()),
         products,
     ));
+}
+
+/// An NVFP4 pair answers where `K` holds an odd number of its scale words, so its last stage
+/// reaches past the end of `K`: whole matrices, and an activation that is zero but in its last
+/// word, which a dropped last stage answers with zeros. A refused setting is passed over, so each
+/// family must launch at least one.
+#[test]
+fn a_packed_pair_answers_where_k_ends_inside_a_stage() {
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    if !block_scaled_nvfp4(staged.hw()) {
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "needs an NVFP4 matrix instruction; the device offers none".to_string(),
+        ))
+        .enforce();
+        return;
+    }
+    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+    let staged_settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
+    let hypercube_settings =
+        HypercubeLastArrivalMatmulRoutine::block_scaled_settings(hypercube.hw());
+
+    for k in [2112, 8256] {
+        for activation in [PackedFormat::Nvfp4, PackedFormat::Nvfp4LastScaleWord] {
+            let product = [PackedProduct::of(
+                Stored::Packed {
+                    format: activation,
+                    seed: 1,
+                },
+                Stored::Packed {
+                    format: PackedFormat::Nvfp4,
+                    seed: 2,
+                },
+            )
+            .m(64)
+            .n(128)
+            .k(k)];
+            let (launched, refused) =
+                staged.attempt_all(staged.at(staged_settings.clone(), &product));
+            assert!(launched > 0, "staged, {product:?}: {refused:?}");
+            let (launched, refused) =
+                hypercube.attempt_all(hypercube.at(hypercube_settings.clone(), &product));
+            assert!(launched > 0, "last arrival, {product:?}: {refused:?}");
+        }
+    }
 }
 
 /// Packed activations against a packed weight of another width, as a decode step mixing formats

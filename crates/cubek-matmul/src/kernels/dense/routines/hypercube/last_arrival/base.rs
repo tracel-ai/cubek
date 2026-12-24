@@ -4,11 +4,10 @@ use crate::kernels::dense::routines::cube::{
     check_tma_fill, first_served_block_scaled_hypercube_settings,
 };
 use crate::kernels::{
-    CubeStagedMatmulRoutine, MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_PACKED_WALK_PAST_K,
-    MATMUL_WORKSPACE_REQUIRED, MATMUL_WORKSPACE_TOO_SMALL, MATMUL_ZERO_EXTENT_UNSUPPORTED,
-    MatmulBinding, MatmulBlueprint, MatmulLastArrivalBinding, MatmulOutput, MatmulPartitioning,
-    MatmulRoutine, MatmulRoutineProblem, MatmulTensors, MatmulView, MatmulWorkspaceBytes,
-    MatmulWorkspaceCapacity,
+    CubeStagedMatmulRoutine, MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_WORKSPACE_REQUIRED,
+    MATMUL_WORKSPACE_TOO_SMALL, MATMUL_ZERO_EXTENT_UNSUPPORTED, MatmulBinding, MatmulBlueprint,
+    MatmulLastArrivalBinding, MatmulOutput, MatmulPartitioning, MatmulRoutine,
+    MatmulRoutineProblem, MatmulTensors, MatmulView, MatmulWorkspaceBytes, MatmulWorkspaceCapacity,
 };
 use core::num::NonZeroUsize;
 use cubecl::features::AtomicUsage;
@@ -30,7 +29,7 @@ use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRowsKind,
 };
 use cubek_std::Hardware;
-use cubek_std::matmul_dimensions::{KB, KI, M, N};
+use cubek_std::matmul_dimensions::{M, N};
 use cubek_std::microkernel::{CubeStaging, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 use cubek_std::scope::Scope;
@@ -672,14 +671,7 @@ impl HypercubeLastArrivalMatmulRoutine {
             &dimensions,
             target,
         );
-        let past_k = || {
-            [KB, KI]
-                .into_iter()
-                .any(|dimension| partitioning.as_tile().overhangs(dimension))
-        };
-        if item.blocks.is_some() && past_k() {
-            return Err(MATMUL_PACKED_WALK_PAST_K);
-        }
+        partitioning.check_walk_past_k(problem, resolved.microkernel.cube())?;
         check_decoded_widths(
             resolved.microkernel.cube(),
             problem,

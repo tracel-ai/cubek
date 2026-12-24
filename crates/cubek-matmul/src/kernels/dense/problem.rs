@@ -1227,7 +1227,8 @@ pub const MATMUL_TILE_LANDS_NO_TMA_BOX: Decline = Decline::Unserved {
 };
 
 /// What a launch over a packed input declines where its levels reach past the end of `K`: the
-/// input is bound a whole read wide along `K`, and no mask checks a vector line of its words.
+/// input is bound a whole read wide along `K`, and a mask checks its lines only for an NVFP4 pair
+/// in rows whose planes store their own fragments.
 pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {
     why: "a packed input is read a whole read wide along k, which no mask checks, and this \
           launch's levels reach past the end of k",
