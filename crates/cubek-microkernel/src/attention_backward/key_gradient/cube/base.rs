@@ -259,6 +259,14 @@ impl Microkernel for CubeKeyGradientMicrokernel {
 
     const DECLINE: &'static str = PlaneKeyGradientMicrokernel::DECLINE;
 
+    fn refusal(
+        hw: &Hardware,
+        _item: &AttentionBackwardWorkItem,
+        settings: &Self::Settings,
+    ) -> Decline {
+        Self::matrix_refusal(hw, settings)
+    }
+
     /// The list its Settings keep.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::listed()

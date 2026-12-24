@@ -309,4 +309,4 @@ fn paged(operand: TileTensorLaunch, source: &KvSource) -> Result<TileTensorLaunc
 /// What every packed binding rests on, checked by
 /// [`AttentionTensors::attention`](crate::kernels::AttentionTensors::attention).
 const CHECKED_BY_ATTENTION: &str =
-    "the packed cache and its table are not as the tensors were checked";
+    "a packed cache and its table are as AttentionTensors::attention checks them";

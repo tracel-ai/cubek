@@ -285,8 +285,16 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
         settings.decline()
     }
 
-    fn refusal(_hw: &Hardware, _item: &Self::WorkItem, settings: &Self::Settings) -> Decline {
-        settings.refusal()
+    /// Why the planes cannot merge at `settings`, else a device that cannot hold the query or
+    /// split the values where they name it, else the plane fragments' own.
+    fn refusal(hw: &Hardware, _item: &Self::WorkItem, settings: &Self::Settings) -> Decline {
+        let named = settings.held_as_named(hw) && settings.splits_values_as_named(hw);
+        settings.merge_refusal().unwrap_or_else(|| match named {
+            true => PlaneFragmentAttentionMicrokernel::matrix_refusal(hw, &settings.plane),
+            false => Decline::DeviceLacks {
+                why: PlaneFragmentAttentionMicrokernel::DECLINE,
+            },
+        })
     }
 
     /// Its planes', whose reads its ring copies. Fragment-ahead pipelining loads single fragments

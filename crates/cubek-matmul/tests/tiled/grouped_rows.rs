@@ -230,7 +230,7 @@ fn cube_staged_writes_only_the_rows_of_each_row_group_a_box_holds() {
     attempt_and_settle(
         &staged,
         staged.at(settings, &products),
-        staged_cube_declines,
+        staged_cube_decoding_declines,
         |why| *why == MATMUL_BOX_OTHER_THAN_ROW_GROUP,
     );
 }
@@ -267,7 +267,7 @@ fn cube_staged_row_groups_read_their_slabs_row_scales() {
     attempt_and_settle(
         &staged,
         staged.at(settings, &products),
-        staged_cube_declines,
+        staged_cube_decoding_declines,
         over_stack_of(
             PackedFormat::Nvfp4RowFactoredWide,
             staged_row_group_declines,
@@ -446,7 +446,7 @@ fn cube_staged_routed_batches_read_their_slabs_scales() {
         attempt_and_settle(
             &staged,
             staged.at(cube_staged_packed_settings(), &routed_products(format)),
-            staged_cube_declines,
+            staged_cube_decoding_declines,
             over_stack_of(format, staged_routed_declines),
         );
     }
@@ -859,7 +859,7 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds() {
     attempt_and_settle(
         &staged,
         staged.at(settings, &products),
-        staged_cube_declines,
+        staged_cube_float_declines,
         |why| *why == MATMUL_BOX_OTHER_THAN_ROW_GROUP,
     );
 }
@@ -912,7 +912,7 @@ fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds_over_a_packed_stac
         attempt_and_settle(
             &staged,
             staged.at(cube_staged_packed_settings(), &products),
-            staged_cube_declines,
+            staged_cube_decoding_declines,
             over_stack_of(format, staged_row_group_declines),
         );
     }
@@ -989,34 +989,55 @@ fn hypercube_last_arrival_grouped_rows_answer_or_decline() {
     hypercube.check(hypercube.at(settings, &products));
 }
 
-/// Whether `why` is what a routine declines where the device runs none of `M`'s planes.
+/// Whether `why` is what a routine declines where the device runs none of `M`'s planes: it commits
+/// to no plane width, or the settings do not close the product's extents at its own.
 fn microkernel_declines<M: Microkernel>(why: &Decline) -> bool {
-    why.why() == Some(M::DECLINE)
+    matches!(
+        why,
+        Decline::DeviceLacks { why } | Decline::ShapeUnserved { why } if *why == M::DECLINE
+    )
 }
 
-/// Whether `why` is why a staged cube found no plane.
+/// Whether `why` is why a staged cube found no plane, whatever it reads.
 fn staged_cube_declines(why: &Decline) -> bool {
     [
         CubeStagedMatmulMicrokernel::NO_PLANE_WIDTH,
         CubeStagedMatmulMicrokernel::NO_MATRIX_INSTRUCTION,
-        CubeStagedMatmulMicrokernel::NO_FRAGMENT,
         CubeStagedMatmulMicrokernel::UNSTAGED_UNREAD,
-        CubeStagedMatmulMicrokernel::NO_BLOCK_SCALED_INSTRUCTION,
-        CubeStagedMatmulMicrokernel::PACKED_PAIR_STAGES_ONE_STEP,
-        CubeStagedMatmulMicrokernel::NO_DECODED_INSTRUCTION,
-        CubeStagedMatmulMicrokernel::DECODED_STEP_UNWHOLE,
         CubeStagedMatmulMicrokernel::LANDED_UNSUMMED,
     ]
     .contains(why)
 }
 
+/// [`staged_cube_declines`] for a float product.
+fn staged_cube_float_declines(why: &Decline) -> bool {
+    staged_cube_declines(why) || *why == CubeStagedMatmulMicrokernel::NO_FRAGMENT
+}
+
+/// [`staged_cube_declines`] for a float activation against a packed stack.
+fn staged_cube_decoding_declines(why: &Decline) -> bool {
+    staged_cube_declines(why)
+        || *why == CubeStagedMatmulMicrokernel::NO_DECODED_INSTRUCTION
+        || *why == CubeStagedMatmulMicrokernel::DECODED_STEP_UNWHOLE
+}
+
+/// [`staged_cube_declines`] for packed rows against a packed stack.
+fn staged_cube_pair_declines(why: &Decline) -> bool {
+    staged_cube_declines(why)
+        || *why == CubeStagedMatmulMicrokernel::NO_BLOCK_SCALED_INSTRUCTION
+        || *why == CubeStagedMatmulMicrokernel::PACKED_PAIR_STAGES_ONE_STEP
+}
+
 /// Whether `why` is a microkernel decline for the plane shuffle, for plain or packed settings.
 fn plane_shuffle_declines(why: &Decline) -> bool {
+    let by_block = PlaneShuffleMatmulMicrokernel::decline(
+        &PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK.microkernel,
+    );
     microkernel_declines::<PlaneShuffleMatmulMicrokernel>(why)
-        || why.why()
-            == Some(PlaneShuffleMatmulMicrokernel::decline(
-                &PlaneShuffleMatmulRoutineSettings::PACKED_BY_BLOCK.microkernel,
-            ))
+        || matches!(
+            why,
+            Decline::DeviceLacks { why } | Decline::ShapeUnserved { why } if *why == by_block
+        )
 }
 
 /// Whether `why` names something the device lacks rather than something the product breaks.
@@ -1128,7 +1149,7 @@ fn cube_staged_reads_fp8_rows(stack: impl Fn(PackedFormat) -> GatheredStack) {
         settle(
             launched,
             &refused,
-            staged_cube_declines,
+            staged_cube_decoding_declines,
             over_stack_of(format, |why| {
                 staged_row_group_declines(why) || *why == MATMUL_READS_UNCLOSED
             }),
@@ -1148,7 +1169,7 @@ fn cube_staged_reads_packed_rows(stack: impl Fn(PackedFormat) -> GatheredStack) 
         attempt_and_settle(
             &staged,
             staged.at(settings, &packed_rows_products(stack(format))),
-            staged_cube_declines,
+            staged_cube_pair_declines,
             over_stack_of(format, staged_row_group_declines),
         );
     }

@@ -165,6 +165,10 @@ impl Microkernel for PlaneRowReduceMicrokernel {
     const DECLINE: &'static str =
         "the plane microkernel reduces across a plane, and the device commits to no plane width";
 
+    fn refusal(hw: &Hardware, _item: &RowReduceWorkItem, settings: &Self::Settings) -> Decline {
+        Self::plane_refusal(hw, settings)
+    }
+
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![PlaneRowReduceMicrokernelSettings]
     }

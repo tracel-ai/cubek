@@ -39,8 +39,8 @@ pub trait Microkernel: Debug + Clone + PartialEq + Sized {
     ) -> impl Iterator<Item = Self>;
 
     /// Whether this microkernel serves `item` on any device, and why not where it does not: what
-    /// [`best`](Self::best) reports before [`DECLINE`](Self::DECLINE), which then names what a
-    /// device lacks. Every item, where it can say nothing finer.
+    /// [`best`](Self::best) reports before [`refusal`](Self::refusal). Every item, where it can
+    /// say nothing finer.
     ///
     /// # Errors
     ///
@@ -55,12 +55,33 @@ pub trait Microkernel: Debug + Clone + PartialEq + Sized {
         Self::DECLINE
     }
 
-    /// Why [`candidates`](Self::candidates) comes back empty for `item` at `settings` on `hw`: a
-    /// device lacking what [`decline`](Self::decline) names, where a microkernel tells no causes
+    /// Why [`candidates`](Self::candidates) comes back empty for `item` at `settings` on `hw`:
+    /// [`decline`](Self::decline)'s sentence, blaming nothing, where a microkernel tells no causes
     /// apart.
     fn refusal(_hw: &Hardware, _item: &Self::WorkItem, settings: &Self::Settings) -> Decline {
-        Decline::DeviceLacks {
+        Decline::Unserved {
             why: Self::decline(settings),
+        }
+    }
+
+    /// [`decline`](Self::decline)'s sentence, as the device's lack where it commits to no plane
+    /// width.
+    fn plane_refusal(hw: &Hardware, settings: &Self::Settings) -> Decline {
+        let why = Self::decline(settings);
+        match hw.plane_dim() {
+            Err(_) => Decline::DeviceLacks { why },
+            Ok(_) => Decline::Unserved { why },
+        }
+    }
+
+    /// [`plane_refusal`](Self::plane_refusal), as the device's lack also where it offers no matrix
+    /// instruction.
+    fn matrix_refusal(hw: &Hardware, settings: &Self::Settings) -> Decline {
+        match hw.offers_matrix_instruction() {
+            true => Self::plane_refusal(hw, settings),
+            false => Decline::DeviceLacks {
+                why: Self::decline(settings),
+            },
         }
     }
 

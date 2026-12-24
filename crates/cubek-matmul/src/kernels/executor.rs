@@ -29,13 +29,13 @@ use cubek_std::{Hardware, InputBinding};
 
 /// Declined when a storage-tiled packed input cannot be decoded by [`PlaneDequantizeMatmulRoutine`]
 /// (external framework dequantizers only read plain row-major buffers).
-const TILED_INPUT_UNDECODED: Decline = Decline::DeviceLacks {
+const TILED_INPUT_UNDECODED: Decline = Decline::Unserved {
     why: "storage-tiled packed input could not be decoded on this device",
 };
 
 /// Declined when [`MatmulKernel::BlockScaledTensorCores`] is requested for inputs or hardware that
 /// do not support a block-scaled tensor-core instruction.
-pub const BLOCK_SCALED_TENSOR_CORES_UNSERVED: Decline = Decline::DeviceLacks {
+pub const BLOCK_SCALED_TENSOR_CORES_UNSERVED: Decline = Decline::Unserved {
     why: "no block-scaled tensor-core instruction takes these two packed inputs",
 };
 
@@ -400,6 +400,20 @@ fn stored_from_input_binding(
             let scales = PlainTensor::new(scale, scale_elem);
             StoredTensor::of_quantized(client, hw, data, scheme, scales, None, dimensions)
                 .map_err(MatmulSetupError::from)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::tile::launch::DeclineClass;
+
+    /// Both stand for a format, a shape or a device, so neither may be read as the device's lack.
+    #[test]
+    fn a_refusal_of_any_cause_blames_no_lack() {
+        for refusal in [TILED_INPUT_UNDECODED, BLOCK_SCALED_TENSOR_CORES_UNSERVED] {
+            assert_eq!(refusal.class(), DeclineClass::Other, "{refusal:?}");
         }
     }
 }

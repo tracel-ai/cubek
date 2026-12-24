@@ -249,6 +249,14 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
          and the head dim evenly; and a whole grid of scratch asked only where the sums' or the \
          share's instruction drains through shared memory";
 
+    fn refusal(
+        hw: &Hardware,
+        _item: &AttentionBackwardWorkItem,
+        settings: &Self::Settings,
+    ) -> Decline {
+        Self::matrix_refusal(hw, settings)
+    }
+
     /// The list its Settings keep.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::listed()

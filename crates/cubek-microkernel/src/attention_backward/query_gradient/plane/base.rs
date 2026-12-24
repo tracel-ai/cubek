@@ -325,6 +325,14 @@ impl Microkernel for PlaneQueryGradientMicrokernel {
          keys and whose n divides the head dim, on a device that commits to one plane width, its \
          scratch bouncing the sum through shared memory only where the instruction drains so";
 
+    fn refusal(
+        hw: &Hardware,
+        _item: &AttentionBackwardWorkItem,
+        settings: &Self::Settings,
+    ) -> Decline {
+        Self::matrix_refusal(hw, settings)
+    }
+
     /// Its listed settings ([`PlaneQueryGradientMicrokernelSettings::LISTED`]).
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         Self::Settings::LISTED.into()

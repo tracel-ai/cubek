@@ -202,6 +202,10 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     const DECLINE: &'static str =
         "the device offers no matrix instruction the plane attention runs at these extents";
 
+    fn refusal(hw: &Hardware, _item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
+        Self::matrix_refusal(hw, settings)
+    }
+
     /// A star off the default: each other tile shape, the whole grid bounced at once, the score
     /// read through the windows, and the query held in registers.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
@@ -944,6 +948,41 @@ mod tests {
         let window = held(ScoreHolder::Window);
         let cells = window.seq_q() * window.seq_kv();
         assert!(window.window_bytes(&item) >= cells * (F32.size() + F16.size()));
+    }
+
+    /// A card with matrix instructions and a plane width is not blamed for elements none takes.
+    #[test]
+    fn a_refusal_on_a_capable_card_blames_no_lack() {
+        let shape = MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: F32,
+            m: 16,
+            n: 16,
+            k: 16,
+        };
+        let hw = devices::offering_cmma(devices::bare_h100(), [shape]);
+        let f64 = ElemType::Float(FloatKind::F64);
+        let item = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: f64,
+                key: f64,
+                value: f64,
+                out: f64,
+            },
+            sum: f64,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Sequences,
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        };
+        let settings = PlaneFragmentAttentionMicrokernelSettings::DEFAULT;
+
+        let refused = PlaneFragmentAttentionMicrokernel::best(&hw, &item, &settings);
+
+        let why = PlaneFragmentAttentionMicrokernel::decline(&settings);
+        assert_eq!(refused.err(), Some(Decline::Unserved { why }));
     }
 
     /// A device whose maximum vector width is narrower than one `u32` word of `e4m3` declines

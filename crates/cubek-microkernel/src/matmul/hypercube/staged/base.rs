@@ -271,7 +271,7 @@ impl HypercubeStagedMatmulMicrokernel {
     /// # Errors
     ///
     /// [`CUBES_UNMET`](Self::CUBES_UNMET), else the cube's cause, else
-    /// [`PLANES_MERGE`](Self::PLANES_MERGE) where its cubes stand and `take` took none.
+    /// [`PLANES_MERGE`](Self::PLANES_MERGE) where its cubes stand and every one of them merges.
     pub fn first_candidate<T>(
         hw: &Hardware,
         item: &MatmulWorkItem,
@@ -281,17 +281,18 @@ impl HypercubeStagedMatmulMicrokernel {
         if !hw.properties.features.device_memory_scope {
             return Err(Self::CUBES_UNMET);
         }
+        let mut drains_each_plane = false;
         CubeStagedMatmulMicrokernel::first_candidate(hw, item, &settings.cube, |cube| {
-            (cube.drain() == CubeStagedDrain::EachPlane)
-                .then(|| take(Self { cube }))
-                .flatten()
+            let each_plane = cube.drain() == CubeStagedDrain::EachPlane;
+            drains_each_plane |= each_plane;
+            each_plane.then(|| take(Self { cube })).flatten()
         })
-        .map_err(
-            |why| match why == CubeStagedMatmulMicrokernel::LANDED_UNSUMMED {
+        .map_err(|why| {
+            match why == CubeStagedMatmulMicrokernel::LANDED_UNSUMMED && !drains_each_plane {
                 true => Self::PLANES_MERGE,
                 false => why,
-            },
-        )
+            }
+        })
     }
 }
 
@@ -540,5 +541,13 @@ mod tests {
             statement.block_scales,
             hypercube.cube.statement().block_scales
         );
+
+        let refused = HypercubeStagedMatmulMicrokernel::first_candidate(
+            &hw,
+            &item,
+            &HypercubeStagedMatmulMicrokernelSettings::DEFAULT,
+            |_| None::<()>,
+        );
+        assert_eq!(refused, Err(CubeStagedMatmulMicrokernel::LANDED_UNSUMMED));
     }
 }

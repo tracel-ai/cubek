@@ -83,6 +83,14 @@ impl Microkernel for PlaneDeltaMicrokernel {
     const DECLINE: &'static str = "the plane dot product runs a query a unit, on a device that \
          offers plane operations and commits to one plane width";
 
+    fn refusal(
+        hw: &Hardware,
+        _item: &AttentionBackwardWorkItem,
+        settings: &Self::Settings,
+    ) -> Decline {
+        Self::plane_refusal(hw, settings)
+    }
+
     /// Its one setting.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![Self::Settings::DEFAULT]

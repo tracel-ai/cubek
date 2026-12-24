@@ -158,6 +158,10 @@ impl Microkernel for PlaneShuffleReduceMicrokernel {
 
     const DECLINE: &'static str = "the plane reduce needs a plane width the device commits to";
 
+    fn refusal(hw: &Hardware, _item: &ReduceWorkItem, settings: &Self::Settings) -> Decline {
+        Self::plane_refusal(hw, settings)
+    }
+
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
         vec![PlaneShuffleReduceMicrokernelSettings]
     }

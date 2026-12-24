@@ -101,21 +101,21 @@ impl CubeStagedAttentionMicrokernelSettings {
 
     /// Why a cube at these settings may find no candidate.
     pub(crate) fn decline(&self) -> &'static str {
-        self.refusal()
-            .why()
+        self.merge_refusal()
+            .and_then(|declined| declined.why())
             .unwrap_or(PlaneFragmentAttentionMicrokernel::DECLINE)
     }
 
-    /// The planes that split the keys, where they cannot merge whatever the item; both causes where
-    /// the item's group decides whether their heads share slots; else the plane fragments' reason.
-    pub(crate) fn refusal(&self) -> Decline {
+    /// Why planes that split the keys cannot merge at these settings: whatever the item, or, with
+    /// several heads, for an item's group that makes them share slots. None for other planes.
+    pub(crate) fn merge_refusal(&self) -> Option<Decline> {
         let merges = self.planes_along_keys.get() > 1;
         let splits_values = self.planes_along_values.get() > 1;
         let along_queries = self.planes_along_queries.get() > 1;
         if merges && splits_values {
-            return Decline::Unserved {
+            return Some(Decline::Unserved {
                 why: Self::SPLIT_KEYS_AND_VALUES,
-            };
+            });
         }
         match (
             merges,
@@ -123,18 +123,16 @@ impl CubeStagedAttentionMicrokernelSettings {
             self.plane.score,
             self.heads.get() > 1,
         ) {
-            (true, true, _, _) => Decline::Unserved {
+            (true, true, _, _) => Some(Decline::Unserved {
                 why: Self::ROW_GROUPS_SHARE_SLOTS,
-            },
-            (true, false, ScoreHolder::Fragments, _) => Decline::Unserved {
+            }),
+            (true, false, ScoreHolder::Fragments, _) => Some(Decline::Unserved {
                 why: PlaneFragmentAttentionMicrokernel::MERGED_ROWS_UNSERVED,
-            },
-            (true, false, ScoreHolder::Window, true) => Decline::ShapeUnserved {
+            }),
+            (true, false, ScoreHolder::Window, true) => Some(Decline::ShapeUnserved {
                 why: Self::SPLIT_KEYS_ON_ONE_HEAD,
-            },
-            _ => Decline::DeviceLacks {
-                why: PlaneFragmentAttentionMicrokernel::DECLINE,
-            },
+            }),
+            _ => None,
         }
     }
 

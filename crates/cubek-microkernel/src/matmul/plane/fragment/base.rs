@@ -1580,6 +1580,19 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
         settings.decline()
     }
 
+    /// A device without the plane group MMA the settings deal tiles to, else one without a plane
+    /// width or any matrix instruction.
+    fn refusal(hw: &Hardware, _item: &MatmulWorkItem, settings: &Self::Settings) -> Decline {
+        let group_lacking = settings.holder == ComputeScope::MMA_PLANE_GROUP
+            && hw.properties.features.matmul.wgmma.is_empty();
+        match group_lacking {
+            true => Decline::DeviceLacks {
+                why: Self::decline(settings),
+            },
+            false => Self::matrix_refusal(hw, settings),
+        }
+    }
+
     /// Its [`RACED`](PlaneFragmentMatmulMicrokernelSettings::RACED) grids, the same on every
     /// device.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {

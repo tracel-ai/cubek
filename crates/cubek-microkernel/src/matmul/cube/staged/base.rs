@@ -921,8 +921,10 @@ impl CubeStagedMatmulMicrokernel {
         opens: bool,
     ) -> Decline {
         if settings.plane.holder == ComputeScope::MMA_PLANE_GROUP {
-            return Decline::DeviceLacks {
-                why: settings.decline(),
+            let why = settings.decline();
+            return match hw.properties.features.matmul.wgmma.is_empty() {
+                true => Decline::DeviceLacks { why },
+                false => Decline::Unserved { why },
             };
         }
         if hw.plane_dim().is_err() {
@@ -967,9 +969,9 @@ impl CubeStagedMatmulMicrokernel {
         space: MatmulBlocks,
     ) -> Decline {
         if space.packings.lhs.is_some() && space.packings.rhs.is_some() {
-            return match settings.stage_steps.get() {
-                1 => Self::NO_BLOCK_SCALED_INSTRUCTION,
-                _ => Self::PACKED_PAIR_STAGES_ONE_STEP,
+            return match Self::opened(hw, item, &settings.stage_steps(1)).next() {
+                Some(_) => Self::PACKED_PAIR_STAGES_ONE_STEP,
+                None => Self::NO_BLOCK_SCALED_INSTRUCTION,
             };
         }
         let item = &item.with_blocks(space.finest());
@@ -1887,7 +1889,7 @@ impl From<CubeStagedWgmmaDecline> for Decline {
 mod tests {
     use super::*;
     use crate::matmul::{MatmulBlocks, MatmulLayout, MatmulReading, MatmulRows};
-    use cubecl::features::MmaConfig;
+    use cubecl::features::{MmaConfig, WgmmaConfig, WgmmaElems};
     use cubecl::ir::FloatKind;
     use cubecl::tile::Instruction;
     use cubek_std::devices;
@@ -2026,6 +2028,74 @@ mod tests {
         assert_eq!(one.statement().decoded_stage, Some(f16));
         let both = CubeStagedMatmulMicrokernel::best(&hw, &item(nvfp4), &settings);
         assert!(both.is_err(), "{both:?}");
+    }
+
+    /// A card with no block-scaled instruction lacks it however many steps the settings stage.
+    #[test]
+    fn a_packed_pair_on_a_card_without_its_instruction_names_the_instruction() {
+        let (f16, f32) = (
+            ElemType::Float(FloatKind::F16),
+            ElemType::Float(FloatKind::F32),
+        );
+        let hw = devices::offering_cmma(
+            devices::bare_h100(),
+            [MmaConfig {
+                a_type: f16,
+                b_type: f16,
+                cd_type: f32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let two_steps = CubeStagedMatmulMicrokernelSettings::DEFAULT.stage_steps(2);
+
+        let refused =
+            CubeStagedMatmulMicrokernel::best(&hw, &decoding_nvfp4(nvfp4(), f16, f32), &two_steps);
+
+        assert_eq!(
+            refused.err(),
+            Some(CubeStagedMatmulMicrokernel::NO_BLOCK_SCALED_INSTRUCTION)
+        );
+    }
+
+    /// A card with the plane group MMA is not blamed for a product it does not take.
+    #[test]
+    fn a_plane_group_refusal_on_a_card_with_the_mma_blames_no_lack() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f64 = ElemType::Float(FloatKind::F64);
+        let hw = devices::offering_wgmma(
+            devices::bare_h100(),
+            [WgmmaConfig {
+                elems: WgmmaElems {
+                    a: f16,
+                    b: f16,
+                    cd: ElemType::Float(FloatKind::F32),
+                },
+                m: 64,
+                n_granularity: 8,
+                n_max: 256,
+                k: 16,
+            }],
+        );
+        let item = MatmulWorkItem {
+            elements: MatmulOperands::all(f64),
+            sum: f64,
+            blocks: None,
+            dimensions: MatmulDimensions::MNK,
+            ..decoding_nvfp4(None, f16, f64)
+        };
+        let grouped =
+            CubeStagedMatmulMicrokernelSettings::DEFAULT.held_by(ComputeScope::MMA_PLANE_GROUP);
+
+        let refused = CubeStagedMatmulMicrokernel::best(&hw, &item, &grouped);
+
+        assert_eq!(
+            refused.err(),
+            Some(Decline::Unserved {
+                why: grouped.decline()
+            })
+        );
     }
 
     /// A device whose deepest 16-bit instruction is deeper than an NVFP4 scale block, as RDNA's
