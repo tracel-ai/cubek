@@ -2896,20 +2896,14 @@ mod base {
         assert!(estimated > 0, "no packed setting prepared");
     }
 
-    /// A stage decoding an MXFP4 weight holds the steps its settings count, each one 32-wide
-    /// block of `K`, the weight's finest read: four are a word of its scales, 128 of `K`, which
-    /// on an RTX PRO 6000 the box with a second stage in flight that leads NVFP4 at a prompt's
-    /// rows outgrows; two fit, 64 of `K` as four of NVFP4's 16-wide blocks hold.
+    /// Each MXFP4 step spans 32 values of K. With padded decoded rows, the RTX PRO 6000
+    /// fits four steps in one stage or two in each of two stages on a 2 × 2 plane grid.
     #[test]
     fn a_decoded_stage_holds_the_steps_its_settings_count() {
         use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
         use cubek_microkernel::matmul::cube::CubeStagedDepth;
 
-        let mut hw = offering(devices::rtx_pro_6000());
-        // Decoded MXFP4 padded stages budget row padding for full packed `u32` vector loads, so a
-        // 4-block single-buffered stage takes 112 KiB; give the device 128 KiB so one 4-block
-        // stage (and two 2-block stages) fit while two 4-block stages outgrow it.
-        devices::topology(&mut hw).max_shared_memory_size = 128 * 1024;
+        let hw = offering(devices::rtx_pro_6000());
         let scheme = QuantScheme::default()
             .with_value(QuantValue::E2M1)
             .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)])
@@ -2943,16 +2937,27 @@ mod base {
             ))
         };
         let single =
-            CubeStagedMatmulMicrokernelSettings::in_steps((4, 2), (2, 4), Pipelining::SINGLE);
+            CubeStagedMatmulMicrokernelSettings::in_steps((4, 2), (2, 2), Pipelining::SINGLE);
         let double = single.pipelined(Pipelining::DOUBLE);
 
         assert_eq!(depth(single.stage_steps(4)), blocks(4));
         assert_eq!(depth(single), blocks(1));
-        assert!(
-            depth(double.stage_steps(4)).is_err(),
-            "two stages of four blocks fit"
-        );
         assert_eq!(depth(double.stage_steps(2)), blocks(2));
+        assert!(matches!(
+            depth(double.stage_steps(4)),
+            Err(Decline::SharedMemoryPastDevice { .. })
+        ));
+
+        // Doubling the column planes makes even a single four-step stage too wide.
+        let wide =
+            CubeStagedMatmulMicrokernelSettings::in_steps((4, 2), (2, 4), Pipelining::SINGLE);
+        assert_eq!(
+            depth(wide.stage_steps(4)),
+            Err(Decline::SharedMemoryPastDevice {
+                bytes: 112 * 1024,
+                most: hw.shared_memory_budget(),
+            })
+        );
     }
 
     /// Against an NVFP4 weight the units decode into its stages, the float input of a box two
