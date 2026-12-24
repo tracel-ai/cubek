@@ -183,36 +183,24 @@ fn probe_cube_staged_setting<S>(
             | Decline::PlanesUnavailable,
         ) => None,
         Err(declined) if declined.why().is_some() => {
-            probe_under_unit_fills(hw, fill, store, microkernel, problem)
+            let (read, picked) =
+                CubeStagedPlacement::planned(hw, problem, microkernel, fill, store).ok()?;
+            let placement = CubeStagedPlacement::taken_by(
+                hw,
+                &read,
+                microkernel,
+                CubeOrder::RowMajor,
+                fill,
+                store,
+                picked,
+                CubeStagedBoxTaker::Destination,
+            )
+            .ok()?;
+            let (blueprint, grid) = placement.prepare(hw).ok()?;
+            Some((*blueprint.microkernel.plane(), grid))
         }
         Err(_) => None,
     }
-}
-
-/// The box and `store` sized under unit fills, for a synthetic problem lacking the tile-order
-/// buffers another engine asks for.
-fn probe_under_unit_fills(
-    hw: &Hardware,
-    fill: CubeStagedFill,
-    store: CubeStagedStore,
-    microkernel: &CubeStagedMatmulMicrokernelSettings,
-    problem: &MatmulRoutineProblem,
-) -> Option<(PlaneFragmentMatmulMicrokernel, Grid)> {
-    let (read, picked) =
-        CubeStagedPlacement::planned(hw, problem, microkernel, fill, store).ok()?;
-    let placement = CubeStagedPlacement::taken_by(
-        hw,
-        &read,
-        microkernel,
-        CubeOrder::RowMajor,
-        fill,
-        store,
-        picked,
-        CubeStagedBoxTaker::Destination,
-    )
-    .ok()?;
-    let (blueprint, grid) = placement.prepare(hw).ok()?;
-    Some((*blueprint.microkernel.plane(), grid))
 }
 
 /// The settings of `shapes` [`HypercubeLastArrivalMatmulRoutine`] races against a block-scaled
