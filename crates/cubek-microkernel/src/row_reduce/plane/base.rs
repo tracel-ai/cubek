@@ -6,7 +6,7 @@ use crate::row_reduce::held_row::HeldRow;
 use crate::row_reduce::{RowReduceOperand, RowReduceProgram, RowReduceWorkItem};
 use crate::row_store::{OwnerLines, RunShare};
 use cubecl::tile::Tile;
-use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::tile::launch::Vectorization;
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
@@ -165,8 +165,8 @@ impl Microkernel for PlaneRowReduceMicrokernel {
     const DECLINE: &'static str =
         "the plane microkernel reduces across a plane, and the device commits to no plane width";
 
-    fn refusal(hw: &Hardware, _item: &RowReduceWorkItem, settings: &Self::Settings) -> Decline {
-        Self::plane_refusal(hw, settings)
+    fn runs_on(hw: &Hardware, _: &RowReduceWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok()
     }
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
@@ -214,6 +214,7 @@ mod tests {
     use crate::row_store::RowStore;
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::Monoid;
+    use cubecl::tile::launch::Decline;
     use cubek_std::devices;
 
     const F32: ElemType = ElemType::Float(FloatKind::F32);

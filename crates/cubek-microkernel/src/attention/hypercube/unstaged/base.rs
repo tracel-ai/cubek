@@ -7,7 +7,7 @@ use crate::attention::{
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::tile::launch::Vectorization;
 use cubecl::tile::{Space, Tile, Walk};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
@@ -143,9 +143,8 @@ impl Microkernel for HypercubeUnstagedAttentionMicrokernel {
 
     const DECLINE: &'static str = "the unstaged hypercube splits one head's keys across cubes, on planes of one precise width";
 
-    /// A device committing to no plane width, else settings its cubes do not take.
-    fn refusal(hw: &Hardware, _item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
-        Self::plane_refusal(hw, settings)
+    fn runs_on(hw: &Hardware, _: &AttentionWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok()
     }
 
     /// Its lead's list ([`HypercubeUnstagedAttentionMicrokernelSettings::listed`]).
@@ -217,6 +216,7 @@ mod tests {
     use crate::attention::cube::CubeUnstagedAttentionMicrokernelSettings;
     use crate::attention::{AttentionCacheKind, AttentionOperands, AttentionReading};
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::launch::Decline;
     use cubek_std::devices;
 
     /// Its partial task names one head in its slot box, so a setting holding more than one head

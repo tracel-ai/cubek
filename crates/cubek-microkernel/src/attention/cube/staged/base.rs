@@ -285,19 +285,19 @@ impl Microkernel for CubeStagedAttentionMicrokernel {
         settings.decline()
     }
 
-    /// Why the planes cannot merge at `settings`, else a device that cannot hold the query or
-    /// split the values where they name it, else the plane fragments' own.
+    /// Its planes', on a device that holds the query and splits the values where `settings` name it.
+    fn runs_on(hw: &Hardware, item: &Self::WorkItem, settings: &Self::Settings) -> bool {
+        settings.held_as_named(hw)
+            && settings.splits_values_as_named(hw)
+            && PlaneFragmentAttentionMicrokernel::runs_on(hw, item, &settings.plane)
+    }
+
+    /// Why the planes cannot merge at `settings`, else the plane fragments' own.
     fn refusal(hw: &Hardware, item: &Self::WorkItem, settings: &Self::Settings) -> Decline {
-        let named = settings.held_as_named(hw) && settings.splits_values_as_named(hw);
-        settings.merge_refusal().unwrap_or_else(|| match named {
-            true => PlaneFragmentAttentionMicrokernel::matrix_refusal(
-                hw,
-                &settings.plane,
-                PlaneFragmentAttentionMicrokernel::offered_for(hw, item),
-            ),
-            false => Decline::DeviceLacks {
-                why: PlaneFragmentAttentionMicrokernel::DECLINE,
-            },
+        let why = Self::decline(settings);
+        (settings.merge_refusal()).unwrap_or(match Self::runs_on(hw, item, settings) {
+            true => Decline::Unserved { why },
+            false => Decline::DeviceLacks { why },
         })
     }
 

@@ -7,7 +7,7 @@ use crate::attention::{
 use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::tile::launch::Vectorization;
 use cubecl::tile::{Partitioning, Region, Space, StageStorage, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
@@ -292,15 +292,10 @@ impl Microkernel for HypercubeStagedAttentionMicrokernel {
         HypercubeStagedAttentionMicrokernelSettings::DEFAULT.listed(hw)
     }
 
-    /// The device's lack where it is why the cube finds none and the settings keep one plane
-    /// along the keys.
-    fn refusal(hw: &Hardware, item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
-        let why = Self::decline(settings);
-        let one_along_keys = settings.cube.planes_along_keys.get() == 1;
-        match CubeStagedAttentionMicrokernel::refusal(hw, item, &settings.cube) {
-            Decline::DeviceLacks { .. } if one_along_keys => Decline::DeviceLacks { why },
-            _ => Decline::Unserved { why },
-        }
+    /// Its cube's; planes that split the keys are refused on every device.
+    fn runs_on(hw: &Hardware, item: &AttentionWorkItem, settings: &Self::Settings) -> bool {
+        settings.cube.planes_along_keys.get() > 1
+            || CubeStagedAttentionMicrokernel::runs_on(hw, item, &settings.cube)
     }
 
     /// Its staged cube's candidates at its cube's settings, where they hold one plane along the

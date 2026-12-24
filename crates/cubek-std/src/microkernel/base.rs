@@ -55,33 +55,20 @@ pub trait Microkernel: Debug + Clone + PartialEq + Sized {
         Self::DECLINE
     }
 
+    /// Whether `hw` has the plane width and the instructions this microkernel needs for `item` at
+    /// `settings`, whatever their extents.
+    fn runs_on(_hw: &Hardware, _item: &Self::WorkItem, _settings: &Self::Settings) -> bool {
+        true
+    }
+
     /// Why [`candidates`](Self::candidates) comes back empty for `item` at `settings` on `hw`:
-    /// [`decline`](Self::decline)'s sentence, blaming nothing, where a microkernel tells no causes
-    /// apart.
-    fn refusal(_hw: &Hardware, _item: &Self::WorkItem, settings: &Self::Settings) -> Decline {
-        Decline::Unserved {
-            why: Self::decline(settings),
-        }
-    }
-
-    /// [`decline`](Self::decline)'s sentence, as the device's lack where it commits to no plane
-    /// width.
-    fn plane_refusal(hw: &Hardware, settings: &Self::Settings) -> Decline {
+    /// [`decline`](Self::decline)'s sentence, as the device's lack where it does not
+    /// [`runs_on`](Self::runs_on) it.
+    fn refusal(hw: &Hardware, item: &Self::WorkItem, settings: &Self::Settings) -> Decline {
         let why = Self::decline(settings);
-        match hw.plane_dim() {
-            Err(_) => Decline::DeviceLacks { why },
-            Ok(_) => Decline::Unserved { why },
-        }
-    }
-
-    /// [`plane_refusal`](Self::plane_refusal), as the device's lack also where `offered` says it
-    /// has no matrix instruction for the item's elements.
-    fn matrix_refusal(hw: &Hardware, settings: &Self::Settings, offered: bool) -> Decline {
-        match offered {
-            true => Self::plane_refusal(hw, settings),
-            false => Decline::DeviceLacks {
-                why: Self::decline(settings),
-            },
+        match Self::runs_on(hw, item, settings) {
+            true => Decline::Unserved { why },
+            false => Decline::DeviceLacks { why },
         }
     }
 

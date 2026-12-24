@@ -1602,11 +1602,8 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
         settings.decline()
     }
 
-    /// A device with no instruction of the settings' kind for the elements
-    /// ([`offered_for`](Self::offered_for)), else one without a plane width.
-    fn refusal(hw: &Hardware, item: &MatmulWorkItem, settings: &Self::Settings) -> Decline {
-        let offered = Self::offered_for(hw, item, settings.holder);
-        Self::matrix_refusal(hw, settings, offered)
+    fn runs_on(hw: &Hardware, item: &MatmulWorkItem, settings: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok() && Self::offered_for(hw, item, settings.holder)
     }
 
     /// Its [`RACED`](PlaneFragmentMatmulMicrokernelSettings::RACED) grids, the same on every

@@ -1,7 +1,7 @@
 use crate::reduce::columns::RowColumns;
 use crate::reduce::plane::{PlaneColumnsReduceMicrokernel, PlaneLineReduceMicrokernel};
 use crate::reduce::{Accumulable, ReduceOperand, ReduceWorkItem};
-use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::tile::launch::Vectorization;
 use cubecl::tile::{Dimension, Levels, Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
@@ -158,8 +158,8 @@ impl Microkernel for PlaneShuffleReduceMicrokernel {
 
     const DECLINE: &'static str = "the plane reduce needs a plane width the device commits to";
 
-    fn refusal(hw: &Hardware, _item: &ReduceWorkItem, settings: &Self::Settings) -> Decline {
-        Self::plane_refusal(hw, settings)
+    fn runs_on(hw: &Hardware, _: &ReduceWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok()
     }
 
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {

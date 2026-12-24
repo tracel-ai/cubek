@@ -187,13 +187,8 @@ impl Microkernel for CubeQueryGradientMicrokernel {
          scratch bouncing the sum through shared memory only where the instruction drains so; \
          and a cube's heads divide the group";
 
-    fn refusal(
-        hw: &Hardware,
-        item: &AttentionBackwardWorkItem,
-        settings: &Self::Settings,
-    ) -> Decline {
-        let offered = hw.offers_instruction_for(item.element, item.element, item.sum);
-        Self::matrix_refusal(hw, settings, offered)
+    fn runs_on(hw: &Hardware, item: &AttentionBackwardWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok() && hw.offers_instruction_for(item.element, item.element, item.sum)
     }
 
     /// The list its Settings keep.

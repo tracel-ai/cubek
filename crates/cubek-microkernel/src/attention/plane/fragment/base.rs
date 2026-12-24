@@ -202,8 +202,11 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     const DECLINE: &'static str =
         "the device offers no matrix instruction the plane attention runs at these extents";
 
-    fn refusal(hw: &Hardware, item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
-        Self::matrix_refusal(hw, settings, Self::offered_for(hw, item))
+    /// A plane width, and a matrix instruction for both products under one of `item`'s readings.
+    fn runs_on(hw: &Hardware, item: &AttentionWorkItem, _: &Self::Settings) -> bool {
+        let offers = |element| hw.offers_instruction_for(element, element, item.sum);
+        hw.plane_dim().is_ok()
+            && (item.readings_iter()).any(|read| offers(read.score) && offers(read.value))
     }
 
     /// A star off the default: each other tile shape, the whole grid bounced at once, the score
@@ -438,16 +441,6 @@ impl PlaneFragmentAttentionMicrokernel {
     /// The power of two its softmax stores the probabilities times before it casts them.
     pub(crate) fn probability_scale_exponent(&self) -> u32 {
         self.probability_scale_exponent
-    }
-
-    /// Whether `hw` has a matrix instruction for both products' elements under one of `item`'s
-    /// readings.
-    pub(crate) fn offered_for(hw: &Hardware, item: &AttentionWorkItem) -> bool {
-        item.readings_iter().any(|read| {
-            [read.score, read.value]
-                .into_iter()
-                .all(|element| hw.offers_instruction_for(element, element, item.sum))
-        })
     }
 
     /// The score as the shared microkernel is handed it: summed into the plane's window.

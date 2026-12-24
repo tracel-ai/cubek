@@ -249,13 +249,8 @@ impl Microkernel for HypercubeKeyGradientMicrokernel {
          and the head dim evenly; and a whole grid of scratch asked only where the sums' or the \
          share's instruction drains through shared memory";
 
-    fn refusal(
-        hw: &Hardware,
-        item: &AttentionBackwardWorkItem,
-        settings: &Self::Settings,
-    ) -> Decline {
-        let offered = hw.offers_instruction_for(item.element, item.element, item.sum);
-        Self::matrix_refusal(hw, settings, offered)
+    fn runs_on(hw: &Hardware, item: &AttentionBackwardWorkItem, _: &Self::Settings) -> bool {
+        hw.plane_dim().is_ok() && hw.offers_instruction_for(item.element, item.element, item.sum)
     }
 
     /// The list its Settings keep.
