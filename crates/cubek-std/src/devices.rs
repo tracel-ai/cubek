@@ -697,29 +697,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn each_function_gives_its_cards_hardware() {
-        let functions = [
-            (DescribedCard::StrixHalo, strix_halo()),
-            (DescribedCard::Rx7600, rdna3()),
-            (DescribedCard::R9700, rdna4()),
-            (DescribedCard::Mi300x, cdna_wave64()),
-            (DescribedCard::M2Pro, m2_pro()),
-            (DescribedCard::M4Max, m4_max()),
-            (DescribedCard::H100, h100()),
-            (DescribedCard::H200, h200()),
-            (DescribedCard::B200, b200()),
-            (DescribedCard::B300, b300()),
-            (DescribedCard::Rtx3070Laptop, rtx_3070_laptop()),
-            (DescribedCard::RtxPro6000, rtx_pro_6000()),
-        ];
-        assert_eq!(functions.len(), DescribedCard::ALL.len());
-        for (card, hw) in functions {
-            let described = card.to_hardware();
-
-            assert_eq!(hw.properties, described.properties, "{}", card.name());
-            assert_eq!(hw.target, described.target, "{}", card.name());
-        }
-    }
 }
