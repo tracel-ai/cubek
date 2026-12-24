@@ -22,6 +22,7 @@ pub use base::{
 };
 pub(crate) use base::{
     bind_tma_inputs_for, check_decoded_widths, check_tma_fill, widths_in_blocks,
+    widths_in_blocks_staged_out,
 };
 pub use block_scaled::MATMUL_BLOCK_SCALED_STEP_UNWHOLE;
 pub(crate) use block_scaled::{StagedShape, block_scaled_hypercube_settings};

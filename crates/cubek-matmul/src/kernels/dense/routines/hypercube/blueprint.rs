@@ -1,5 +1,5 @@
 use super::last_arrival::HypercubeLastArrivalMatmulRoutineWalk;
-use crate::kernels::dense::routines::cube::widths_in_blocks;
+use crate::kernels::dense::routines::cube::{widths_in_blocks, widths_in_blocks_staged_out};
 use crate::kernels::{MatmulBlueprint, MatmulPartitioning, MatmulRoutineProblem};
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
@@ -29,6 +29,8 @@ pub(super) fn hypercube_blueprint(
     let sum = problem.sum();
     let partials_start = ElemAlignment::at_start(partials_start_bytes, sum.size());
     let sum_ceiling = hw.vector_ceiling(sum);
+    let mut microkernel = microkernel;
+    let mut walk = walk;
     match item.blocks {
         None => {
             assert_eq!(
@@ -36,27 +38,36 @@ pub(super) fn hypercube_blueprint(
                 microkernel.cube().fill().filling_planes,
                 "a cube is launched over its launch tiling, beside the planes its fill sets aside"
             );
-            let mut vectorization = Vectorization::new();
-            microkernel.vectorize(&partitioning.cube_space(), &mut vectorization);
-            vectorization.require(VectorRequirement::Access {
-                operand: MatmulOperand::Out,
-                elements: sum_ceiling,
-            });
-            vectorization.require(VectorRequirement::Aligned {
-                operand: MatmulOperand::Out,
-                alignment: partials_start,
-            });
-            MatmulBlueprint::new(hw, problem, microkernel, partitioning, vectorization, walk)
+            let build = |mk: HypercubeStagedMatmulMicrokernel,
+                         w: HypercubeLastArrivalMatmulRoutineWalk| {
+                let mut vectorization = Vectorization::new();
+                mk.vectorize(&partitioning.cube_space(), &mut vectorization);
+                vectorization.require(VectorRequirement::Access {
+                    operand: MatmulOperand::Out,
+                    elements: sum_ceiling,
+                });
+                vectorization.require(VectorRequirement::Aligned {
+                    operand: MatmulOperand::Out,
+                    alignment: partials_start,
+                });
+                MatmulBlueprint::new(hw, problem, mk, partitioning.clone(), vectorization, w)
+            };
+            let blueprint = build(microkernel, walk.clone());
+            if let Some(widened) = microkernel.staged_drain_width()
+                && blueprint.widths.out != widened
+            {
+                microkernel = microkernel.without_staged_drain();
+                walk.walk = walk.walk.without_staged_drain();
+                build(microkernel, walk)
+            } else {
+                blueprint
+            }
         }
-        Some(_) => MatmulBlueprint {
-            widths: widths_in_blocks(
-                hw,
-                problem,
-                item,
-                microkernel.cube(),
-                &partitioning,
-                &walk.storage,
-                |vectorization| {
+        Some(_) => {
+            let cube = *microkernel.cube();
+            let storage = walk.storage.clone();
+            let build_widths = |include_plane_line: bool| {
+                let extra = |vectorization: &mut Vectorization<MatmulOperand>| {
                     vectorization.require(VectorRequirement::Access {
                         operand: MatmulOperand::Out,
                         elements: sum_ceiling,
@@ -65,12 +76,36 @@ pub(super) fn hypercube_blueprint(
                         operand: MatmulOperand::Out,
                         alignment: partials_start,
                     });
-                },
-            ),
-            block_scales,
-            microkernel,
-            partitioning,
-            shared_memory: walk,
-        },
+                };
+                if include_plane_line {
+                    widths_in_blocks(hw, problem, item, &cube, &partitioning, &storage, extra)
+                } else {
+                    widths_in_blocks_staged_out(
+                        hw,
+                        problem,
+                        item,
+                        &cube,
+                        &partitioning,
+                        &storage,
+                        extra,
+                    )
+                }
+            };
+            let mut widths = build_widths(microkernel.staged_drain_width().is_none());
+            if let Some(widened) = microkernel.staged_drain_width()
+                && widths.out != widened
+            {
+                microkernel = microkernel.without_staged_drain();
+                walk.walk = walk.walk.without_staged_drain();
+                widths = build_widths(true);
+            }
+            MatmulBlueprint {
+                widths,
+                block_scales,
+                microkernel,
+                partitioning,
+                shared_memory: walk,
+            }
+        }
     }
 }

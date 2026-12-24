@@ -10,6 +10,10 @@ pub struct HypercubeStagedMatmulResolved {
     /// What each cube walks.
     #[cube(comptime)]
     cube: CubeStagedMatmulResolved,
+    /// Whether the finished sum drains into a reused scalar shared-memory box and hands widened
+    /// vectorized lines on to `merge` so slot writes, merge reads, and output stores coalesce.
+    #[cube(comptime)]
+    staged_drain: bool,
 }
 
 #[cube]
@@ -42,14 +46,45 @@ impl HypercubeStagedMatmulResolved {
         let cube = comptime!(self.cube);
         let slot = merge.tile();
         let sum = cube.runtime().matmul_sum::<EA>(run, a, b, &slot, storage);
-        merge.hand_on::<D>(&sum, dest);
+        if comptime!(self.staged_drain) {
+            // Wait for every plane to finish reading the freed stage ring before reusing its
+            // shared-memory bytes for the scalar drain box.
+            sync_cube();
+            let staged = slot.smem_box();
+            sum.drained_into(&staged);
+            sync_cube();
+            let widened = staged.widened();
+            let widened_width = widened.vector_size();
+            let slot_width = slot.vector_size();
+            comptime!(assert_eq!(
+                widened_width, slot_width,
+                "HypercubeStagedMatmulResolved: widened smem box width should match slot width"
+            ));
+            merge.hand_on::<D>(&widened, dest);
+        } else {
+            merge.hand_on::<D>(&sum, dest);
+        }
         sync_cube();
     }
 }
 
 impl HypercubeStagedMatmulResolved {
     /// The walk of a hypercube whose cubes each walk `cube`.
-    pub(crate) fn new(cube: CubeStagedMatmulResolved) -> Self {
-        Self { cube }
+    pub(crate) fn new(cube: CubeStagedMatmulResolved, staged_drain: bool) -> Self {
+        Self { cube, staged_drain }
+    }
+
+    /// This walk draining fragments directly into `merge` without a shared-memory staging box.
+    pub fn without_staged_drain(self) -> Self {
+        Self {
+            staged_drain: false,
+            ..self
+        }
+    }
+
+    /// Whether this walk drains fragments through a reused shared-memory box for coalesced
+    /// vectorized `LastArrival` handoff.
+    pub fn uses_staged_drain(&self) -> bool {
+        self.staged_drain
     }
 }

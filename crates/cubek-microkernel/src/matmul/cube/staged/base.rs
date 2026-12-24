@@ -747,7 +747,7 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
         cube_space: &MatmulCubeSpace,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
-        require_vectors(&self.plan, cube_space, vectorization)
+        require_vectors(&self.plan, cube_space, vectorization, true)
     }
 
     /// Its ring, staging a step of `K` at a time for all its planes: rows of the lhs contiguous
@@ -774,6 +774,19 @@ impl Microkernel for CubeStagedMatmulMicrokernel {
         estimate: &mut KernelEstimate,
     ) {
         estimate_into(&self.plan, item, cube_space, planes, estimate)
+    }
+}
+
+impl CubeStagedMatmulMicrokernel {
+    /// As [`Microkernel::vectorize`], omitting the plane fragment's direct-store line
+    /// requirement on the output for callers that drain fragments into a scalar shared-memory box
+    /// and hand off widened lines.
+    pub fn vectorize_staged_out(
+        &self,
+        cube_space: &MatmulCubeSpace,
+        vectorization: &mut Vectorization<MatmulOperand>,
+    ) {
+        require_vectors(&self.plan, cube_space, vectorization, false)
     }
 }
 
@@ -1422,6 +1435,7 @@ fn require_vectors(
     plan: &CubeStagedMatmulPlan,
     cube_space: &MatmulCubeSpace,
     vectorization: &mut Vectorization<MatmulOperand>,
+    include_plane_line: bool,
 ) {
     let stage = plan.stage(cube_space);
     let orders = plan.plane.statement().orders;
@@ -1437,18 +1451,20 @@ fn require_vectors(
         operand: MatmulOperand::Out,
         elements: cube_space.leaf.extent(MatmulDimensions::MNK.of(innermost)),
     });
-    // A plane drains its tile, into the output or into its slot, in lines as wide as the tile
-    // writes it: a leaf's run where its sum bounces through shared memory, the lines its
-    // units hold where they write their cells out of their registers.
-    let lines = match innermost {
-        MatmulDim::N => MatrixLayout::RowMajor,
-        MatmulDim::M | MatmulDim::K => MatrixLayout::ColMajor,
-    };
-    vectorization.require(
-        plan.plane
-            .cost()
-            .line_requirement(MatmulOperand::Out, lines),
-    );
+    if include_plane_line {
+        // A plane drains its tile, into the output or into its slot, in lines as wide as the tile
+        // writes it: a leaf's run where its sum bounces through shared memory, the lines its
+        // units hold where they write their cells out of their registers.
+        let lines = match innermost {
+            MatmulDim::N => MatrixLayout::RowMajor,
+            MatmulDim::M | MatmulDim::K => MatrixLayout::ColMajor,
+        };
+        vectorization.require(
+            plan.plane
+                .cost()
+                .line_requirement(MatmulOperand::Out, lines),
+        );
+    }
     plan.plane.vectorize(&(), vectorization);
 }
 

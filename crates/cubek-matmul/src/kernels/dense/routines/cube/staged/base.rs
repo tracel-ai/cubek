@@ -850,6 +850,67 @@ pub(crate) fn widths_in_blocks(
     storage: &StageStorage,
     out_extra: impl FnOnce(&mut Vectorization<MatmulOperand>),
 ) -> MatmulOperands<usize> {
+    widths_in_blocks_with_drain(
+        BlockWidthContext {
+            hw,
+            problem,
+            item,
+            microkernel,
+            partitioning,
+            storage,
+        },
+        true,
+        out_extra,
+    )
+}
+
+/// As [`widths_in_blocks`], omitting the plane fragment's direct-store line requirement on the
+/// output for hypercube routines that drain fragments through a reused shared-memory box.
+pub(crate) fn widths_in_blocks_staged_out(
+    hw: &Hardware,
+    problem: &MatmulRoutineProblem,
+    item: &MatmulWorkItem,
+    microkernel: &CubeStagedMatmulMicrokernel,
+    partitioning: &MatmulPartitioning,
+    storage: &StageStorage,
+    out_extra: impl FnOnce(&mut Vectorization<MatmulOperand>),
+) -> MatmulOperands<usize> {
+    widths_in_blocks_with_drain(
+        BlockWidthContext {
+            hw,
+            problem,
+            item,
+            microkernel,
+            partitioning,
+            storage,
+        },
+        false,
+        out_extra,
+    )
+}
+
+struct BlockWidthContext<'a> {
+    hw: &'a Hardware,
+    problem: &'a MatmulRoutineProblem,
+    item: &'a MatmulWorkItem,
+    microkernel: &'a CubeStagedMatmulMicrokernel,
+    partitioning: &'a MatmulPartitioning,
+    storage: &'a StageStorage,
+}
+
+fn widths_in_blocks_with_drain(
+    ctx: BlockWidthContext<'_>,
+    include_plane_line: bool,
+    out_extra: impl FnOnce(&mut Vectorization<MatmulOperand>),
+) -> MatmulOperands<usize> {
+    let BlockWidthContext {
+        hw,
+        problem,
+        item,
+        microkernel,
+        partitioning,
+        storage,
+    } = ctx;
     let block = partitioning.cube_space().extent(KI);
     let blocks = item
         .blocks
@@ -882,13 +943,21 @@ pub(crate) fn widths_in_blocks(
     MatmulOperands {
         lhs: width(MatmulOperand::Lhs),
         rhs: width(MatmulOperand::Rhs),
-        out: out_width_in_blocks(hw, problem, &blocks, microkernel, partitioning, out_extra),
+        out: out_width_in_blocks(
+            hw,
+            problem,
+            &blocks,
+            microkernel,
+            partitioning,
+            include_plane_line,
+            out_extra,
+        ),
     }
 }
 
 /// The output vector width over a block-split space: honors `store.vectorize`, the fragment leaf
-/// extent along `N`, the inner `NI` block extent, the plane store line requirement, the output's
-/// buffer and start alignments, overhang masking on `NI`, and any caller-specific `extra`
+/// extent along `N`, the inner `NI` block extent, optionally the plane store line requirement, the
+/// output's buffer and start alignments, overhang masking on `NI`, and any caller-specific `extra`
 /// constraints (such as last-arrival sum-element and partials-start alignment).
 fn out_width_in_blocks(
     hw: &Hardware,
@@ -896,6 +965,7 @@ fn out_width_in_blocks(
     blocks: &MatmulBlocks,
     microkernel: &CubeStagedMatmulMicrokernel,
     partitioning: &MatmulPartitioning,
+    include_plane_line: bool,
     extra: impl FnOnce(&mut Vectorization<MatmulOperand>),
 ) -> usize {
     let operand = MatmulOperand::Out;
@@ -912,12 +982,14 @@ fn out_width_in_blocks(
         operand,
         elements: inside_extent,
     });
-    vectorization.require(
-        microkernel
-            .plane()
-            .cost()
-            .line_requirement(operand, MatrixLayout::RowMajor),
-    );
+    if include_plane_line {
+        vectorization.require(
+            microkernel
+                .plane()
+                .cost()
+                .line_requirement(operand, MatrixLayout::RowMajor),
+        );
+    }
     vectorization.require(VectorRequirement::Aligned {
         operand,
         alignment: problem.alignment(operand, BindingOrder::Stated),

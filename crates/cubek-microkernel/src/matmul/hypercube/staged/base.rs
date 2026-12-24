@@ -5,16 +5,20 @@ use crate::matmul::cube::{
 };
 use crate::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
 use crate::matmul::{
-    MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite,
-    MatmulStatement, MatmulWorkItem,
+    MatmulDim, MatmulDimensions, MatmulDimensionsKind, MatmulLayout, MatmulMicrokernel,
+    MatmulOperand, MatmulOperands, MatmulOutputWrite, MatmulStatement, MatmulWorkItem,
 };
-use cubecl::tile::launch::{CopyEngine, Decline, Vectorization};
+use cubecl::cmma::MatrixLayout;
+use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Scratch, StageStorage};
 use cubek_std::Hardware;
 use cubek_std::layout::stored::Packing;
 use cubek_std::matmul_dimensions::{M, MB, MI, N, NB, NI};
 use cubek_std::microkernel::{CubePlanes, GlobalStream, KernelEstimate, Microkernel, StageLayout};
+
+/// Alignment of a shared-memory allocation following a routine's arrival word.
+const ROUTINE_ALIGNMENT_BYTES: usize = 16;
 
 /// A box of the output several cubes own together: each cube runs a [`CubeStagedMatmulMicrokernel`]
 /// over its own run of `K`, and the parts reach the output once, as the routine's
@@ -29,6 +33,10 @@ use cubek_std::microkernel::{CubePlanes, GlobalStream, KernelEstimate, Microkern
 pub struct HypercubeStagedMatmulMicrokernel {
     /// What each of its cubes runs.
     cube: CubeStagedMatmulMicrokernel,
+    /// When `Some(width)`, each cube drains its fragments into a reused scalar shared-memory box
+    /// and re-views it in place at `width` for coalesced vectorized `LastArrival` slot writes,
+    /// merge reads, and output stores.
+    staged_drain_width: Option<usize>,
 }
 
 /// The knobs of a [`HypercubeStagedMatmulMicrokernel`]: its cubes'.
@@ -68,22 +76,109 @@ impl HypercubeStagedMatmulResolution {
         let cube = microkernel
             .cube
             .resolve(hw, item, packings, cube_space, neighbours)?;
+        let (staged_drain_width, shared_memory_bytes) =
+            staged_drain_plan(hw, item, &cube, cube_space, neighbours);
         Ok(Self {
             microkernel: HypercubeStagedMatmulMicrokernel {
                 cube: cube.microkernel,
+                staged_drain_width,
             },
-            walk: HypercubeStagedMatmulResolved::new(cube.walk),
+            walk: HypercubeStagedMatmulResolved::new(cube.walk, staged_drain_width.is_some()),
             storage: cube.storage,
             plane_width: cube.plane_width,
-            shared_memory_bytes: cube.shared_memory_bytes,
+            shared_memory_bytes,
         })
     }
+}
+
+/// Decides whether draining each cube's fragments through a reused scalar shared-memory box and
+/// re-viewing in place widens global `LastArrival` slot and output accesses past what the plane's
+/// instruction writes directly from registers, returning `(Some(widened_width), peak_smem_bytes)`
+/// when eligible and within the device's shared-memory budget, or `(None, cube_smem_bytes)`.
+fn staged_drain_plan(
+    hw: &Hardware,
+    item: &MatmulWorkItem,
+    cube: &crate::matmul::cube::CubeStagedMatmulResolution,
+    cube_space: &MatmulCubeSpace,
+    neighbours: CubeStagedNeighbours,
+) -> (Option<usize>, usize) {
+    if cube.microkernel.scratch() != Scratch::None {
+        return (None, cube.shared_memory_bytes);
+    }
+    let can_reinterpret = hw.properties.features.memory_reinterpret
+        && (hw.properties.features.alignment || hw.properties.features.unaligned_io);
+    if !can_reinterpret {
+        return (None, cube.shared_memory_bytes);
+    }
+    let innermost = cube
+        .microkernel
+        .plane()
+        .statement()
+        .orders
+        .innermost(MatmulOperand::Out);
+    let out_layout = match innermost {
+        MatmulDim::N => MatrixLayout::RowMajor,
+        MatmulDim::M | MatmulDim::K => MatrixLayout::ColMajor,
+    };
+    let direct_width = match cube
+        .microkernel
+        .plane()
+        .cost()
+        .line_requirement(MatmulOperand::Out, out_layout)
+    {
+        VectorRequirement::Elementwise { .. } => 1,
+        VectorRequirement::Access { elements, .. } => elements,
+        _ => usize::MAX,
+    };
+    let inner_extent = match cube_space.dimensions_kind {
+        MatmulDimensionsKind::Plain => cube_space.space.extent(MatmulDimensions::MNK.of(innermost)),
+        MatmulDimensionsKind::BlockSplit => match innermost {
+            MatmulDim::N if cube_space.space.contains(NI) => cube_space.space.extent(NI),
+            MatmulDim::M if cube_space.space.contains(MI) => cube_space.space.extent(MI),
+            _ => cube_space.space.extent(MatmulDimensions::MNK.of(innermost)),
+        },
+    };
+    let Some(widened_width) = hw
+        .properties
+        .io_optimized_vector_sizes(item.sum.size())
+        .find(|&width| width > 1 && inner_extent.is_multiple_of(width))
+    else {
+        return (None, cube.shared_memory_bytes);
+    };
+    if widened_width <= direct_width {
+        return (None, cube.shared_memory_bytes);
+    }
+    let box_cells = cube.microkernel.stage(cube_space).output_cells();
+    let staged_bytes = box_cells * item.sum.size() + CopyEngine::TMA_STAGE_ALIGNMENT;
+    let routine_bytes = neighbours
+        .routine_bytes
+        .next_multiple_of(ROUTINE_ALIGNMENT_BYTES);
+    let peak_bytes = cube.shared_memory_bytes.max(staged_bytes + routine_bytes);
+    if peak_bytes > hw.shared_memory_budget() {
+        return (None, cube.shared_memory_bytes);
+    }
+    (Some(widened_width), peak_bytes)
 }
 
 impl HypercubeStagedMatmulMicrokernel {
     /// What each of its cubes runs.
     pub fn cube(&self) -> &CubeStagedMatmulMicrokernel {
         &self.cube
+    }
+
+    /// The widened vector width this microkernel drains through a reused shared-memory box at, or
+    /// `None` when fragments drain directly.
+    pub fn staged_drain_width(&self) -> Option<usize> {
+        self.staged_drain_width
+    }
+
+    /// This microkernel with shared-memory staged draining disabled (used when output alignment
+    /// narrows the launch vector width below the in-place widened width).
+    pub fn without_staged_drain(self) -> Self {
+        Self {
+            staged_drain_width: None,
+            ..self
+        }
     }
 
     /// This microkernel with its cubes' stages filled by `engine`, every plane contracting: each
@@ -94,6 +189,7 @@ impl HypercubeStagedMatmulMicrokernel {
                 engine,
                 filling_planes: 0,
             }),
+            staged_drain_width: self.staged_drain_width,
         }
     }
 
@@ -102,6 +198,7 @@ impl HypercubeStagedMatmulMicrokernel {
     pub fn summed(self, hw: &Hardware, item: &MatmulWorkItem) -> Option<Self> {
         Some(Self {
             cube: self.cube.summed(hw, item)?,
+            staged_drain_width: self.staged_drain_width,
         })
     }
 
@@ -292,17 +389,25 @@ impl Microkernel for HypercubeStagedMatmulMicrokernel {
         let meets = hw.properties.features.device_memory_scope;
         CubeStagedMatmulMicrokernel::candidates(hw, item, &settings.cube)
             .filter(move |cube| meets && cube.drain() == CubeStagedDrain::EachPlane)
-            .map(|cube| Self { cube })
+            .map(|cube| Self {
+                cube,
+                staged_drain_width: None,
+            })
     }
 
     /// Its cubes' microkernel's: each plane drains its tile in lines to where its box meets the
-    /// others, as into an output it alone writes.
+    /// others, as into an output it alone writes (or widened through a reused shared-memory box
+    /// when `staged_drain_width` is set).
     fn vectorize(
         &self,
         cube_space: &MatmulCubeSpace,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
-        self.cube.vectorize(cube_space, vectorization);
+        if self.staged_drain_width.is_some() {
+            self.cube.vectorize_staged_out(cube_space, vectorization);
+        } else {
+            self.cube.vectorize(cube_space, vectorization);
+        }
     }
 
     /// Its cubes' microkernel's, each walking its run of `K` as a staged cube walks a whole box,

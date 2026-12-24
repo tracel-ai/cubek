@@ -1381,6 +1381,55 @@ mod tests {
     }
 
     #[test]
+    fn staged_drain_widens_block_scaled_output_and_falls_back_on_unaligned_n() {
+        let mut hw = devices::offering_nvfp4(devices::rtx_pro_6000());
+        let settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw);
+        assert!(!settings.is_empty());
+
+        let aligned = nvfp4_tiled_rhs_problem(&hw, 64, 5120, 32768);
+        // Without `memory_reinterpret`, staged drain stays inactive and output remains scalar.
+        let (no_reinterpret, _) =
+            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &aligned, &settings[0])
+                .expect("prepares without memory_reinterpret");
+        assert_eq!(no_reinterpret.microkernel.staged_drain_width(), None);
+        assert_eq!(no_reinterpret.widths.out, 1);
+        assert!(!no_reinterpret.shared_memory.walk.uses_staged_drain());
+
+        // With `memory_reinterpret` + `alignment` (as CUDA reports), every block-scaled setting
+        // widens global slot/output accesses to `f32x4` through the reused shared-memory box.
+        devices::features(&mut hw).memory_reinterpret = true;
+        devices::features(&mut hw).alignment = true;
+        for setting in &settings {
+            let (blueprint, _) = HypercubeLastArrivalMatmulRoutine::prepare(&hw, &aligned, setting)
+                .unwrap_or_else(|decline| panic!("{setting}: {decline:?}"));
+            assert_eq!(
+                blueprint.microkernel.staged_drain_width(),
+                Some(4),
+                "{setting}"
+            );
+            assert_eq!(blueprint.widths.out, 4, "{setting}");
+            assert!(
+                blueprint.shared_memory.walk.uses_staged_drain(),
+                "{setting}"
+            );
+        }
+
+        let unaligned_start = MatmulRoutineProblem {
+            start_bytes: MatmulOperands {
+                out: 2,
+                ..aligned.start_bytes
+            },
+            ..aligned
+        };
+        let (fallback, _) =
+            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &unaligned_start, &settings[0])
+                .expect("unaligned output start prepares via direct fragment drain");
+        assert_eq!(fallback.microkernel.staged_drain_width(), None);
+        assert_eq!(fallback.widths.out, 1);
+        assert!(!fallback.shared_memory.walk.uses_staged_drain());
+    }
+
+    #[test]
     fn empty_dimensions_decline_as_unserved() {
         let hw = devices::offering_nvfp4(devices::rtx_pro_6000());
         let settings = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw)[0];
