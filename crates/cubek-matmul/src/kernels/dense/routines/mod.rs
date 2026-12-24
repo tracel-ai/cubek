@@ -8,6 +8,11 @@ mod unit;
 
 #[cfg(test)]
 mod composition;
+#[cfg(all(
+    test,
+    any(feature = "test-hip", feature = "test-cuda", feature = "test-metal")
+))]
+mod described_cards;
 #[cfg(test)]
 mod estimates;
 #[cfg(test)]

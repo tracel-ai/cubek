@@ -420,52 +420,56 @@ fn packed<T>(any_packed: bool, list: Vec<T>) -> Vec<T> {
     }
 }
 
-/// Every product on every device: a heading per product, the routines that serve it, then each
-/// refusal of a routine that serves it at no setting, once, with the routines that gave it.
 fn render_all() -> String {
     let mut out = String::new();
     for (device, hw) in machines() {
-        let [float_routines, packed_routines] =
-            [false, true].map(|any_packed| every_routine(&hw, any_packed));
-        for rows in ROWS {
-            for (activation, weight) in pairings() {
-                let (problem, layout) = product(&hw, rows, activation, weight, K_EXTENT, N_EXTENT);
-                out.push_str(&format!(
-                    "# {device} · {rows} rows · {} × {} ({layout})\n",
-                    activation.to_name(),
-                    weight.to_name()
-                ));
-                let lists = match problem.packings() != MatmulOperands::all(None) {
-                    true => &packed_routines,
-                    false => &float_routines,
-                };
-                let routines: Vec<(&str, Served)> = lists
-                    .iter()
-                    .map(|(name, settings)| (*name, served(&problem, settings)))
-                    .collect();
-                let serving: Vec<String> = routines
-                    .iter()
-                    .filter(|(_, served)| served.prepared > 0)
-                    .map(|(name, served)| format!("{name} {}/{}", served.prepared, served.settings))
-                    .collect();
-                match serving.is_empty() {
-                    true => out.push_str("served by: none\n"),
-                    false => out.push_str(&format!("served by: {}\n", serving.join(", "))),
-                }
-                let mut refused: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-                for (name, served) in &routines {
-                    if served.prepared == 0 {
-                        for refusal in &served.refusals {
-                            refused.entry(refusal).or_default().push(name);
-                        }
-                    }
-                }
-                for (refusal, names) in refused {
-                    out.push_str(&format!("  refused ({}): {refusal}\n", names.join(", ")));
-                }
-                out.push('\n');
-            }
-        }
+        render(device, &hw, &mut out);
     }
     out
+}
+
+/// Every product on `hw`, named `device`: a heading per product, the routines that serve it, then
+/// each refusal of a routine that serves it at no setting, once, with the routines that gave it.
+pub(super) fn render(device: &str, hw: &Hardware, out: &mut String) {
+    let [float_routines, packed_routines] =
+        [false, true].map(|any_packed| every_routine(hw, any_packed));
+    for rows in ROWS {
+        for (activation, weight) in pairings() {
+            let (problem, layout) = product(hw, rows, activation, weight, K_EXTENT, N_EXTENT);
+            out.push_str(&format!(
+                "# {device} · {rows} rows · {} × {} ({layout})\n",
+                activation.to_name(),
+                weight.to_name()
+            ));
+            let lists = match problem.packings() != MatmulOperands::all(None) {
+                true => &packed_routines,
+                false => &float_routines,
+            };
+            let routines: Vec<(&str, Served)> = lists
+                .iter()
+                .map(|(name, settings)| (*name, served(&problem, settings)))
+                .collect();
+            let serving: Vec<String> = routines
+                .iter()
+                .filter(|(_, served)| served.prepared > 0)
+                .map(|(name, served)| format!("{name} {}/{}", served.prepared, served.settings))
+                .collect();
+            match serving.is_empty() {
+                true => out.push_str("served by: none\n"),
+                false => out.push_str(&format!("served by: {}\n", serving.join(", "))),
+            }
+            let mut refused: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for (name, served) in &routines {
+                if served.prepared == 0 {
+                    for refusal in &served.refusals {
+                        refused.entry(refusal).or_default().push(name);
+                    }
+                }
+            }
+            for (refusal, names) in refused {
+                out.push_str(&format!("  refused ({}): {refusal}\n", names.join(", ")));
+            }
+            out.push('\n');
+        }
+    }
 }
