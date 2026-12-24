@@ -106,7 +106,7 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::space::CubeOrder;
     use cubecl::tile::{Dimension, Geometry, Launcher, Levels, Partitioning, Space, StageStorage};
-    use cubek_std::devices;
+    use cubek_std::Hardware;
     use cubek_std::routine::{CubeResources, Grid};
     use cubek_std::scope::Scope;
     use cubek_std::sink::{SinkContract, SinkOutputShape};
@@ -123,7 +123,7 @@ mod tests {
         contract: SinkContract,
     ) -> PreparedSink {
         let client = client();
-        let hw = devices::h100();
+        let hw = Hardware::from_client(&client);
         let space = Space::new(&[(M, 16), (N, 16), (K, 16)]);
         let levels = Levels::leaf(&[(M, 16), (N, 16)]).cubes(&[M, N]).build();
         let partitioning = Partitioning::new(space.clone(), levels);
@@ -131,7 +131,7 @@ mod tests {
             &hw,
             &partitioning,
             CubeResources {
-                plane_width: 32,
+                plane_width: hw.dispatch_plane_size(),
                 shared_memory: 0,
             },
         )
