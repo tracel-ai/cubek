@@ -488,7 +488,7 @@ fn add_distance_bias<EA: Float>(
 /// Update `after` with `score` if `key` is visible to `(head, query)` (or unconditionally on the
 /// unchecked hot path).
 #[cube]
-fn step_max<EA: Float>(
+pub fn step_max<EA: Float>(
     after: EA,
     score: EA,
     visible: &VisibleKeys,
@@ -508,7 +508,7 @@ fn step_max<EA: Float>(
 /// Softmax weight `2^(score - after)` if `key` is visible to `(head, query)` (or unconditionally
 /// on the unchecked hot path).
 #[cube]
-fn step_weight<EA: Float>(
+pub fn step_weight<EA: Float>(
     score: EA,
     after: EA,
     visible: &VisibleKeys,
@@ -535,7 +535,7 @@ fn step_weight<EA: Float>(
 /// Assumes `region` spans `S`, `step_width > 0`, `len > 0`, and
 /// `region.origin(S) + len <= usize::MAX`.
 #[cube]
-fn is_region_unmasked(
+pub fn is_region_unmasked(
     visible: &VisibleKeys,
     seen_by_all: &KeySpan,
     region: &Region,

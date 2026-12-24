@@ -16,6 +16,11 @@ pub fn strategies() -> Vec<CatalogEntry<AttentionStrategy>> {
             AttentionStrategy::Specific(AttentionKernel::CubeStaged),
         ),
         CatalogEntry::new(
+            "cube_staged_registers",
+            "CubeStagedRegisters",
+            AttentionStrategy::Specific(AttentionKernel::CubeStagedRegisters),
+        ),
+        CatalogEntry::new(
             "cube_shuffle",
             "CubeShuffle",
             AttentionStrategy::Specific(AttentionKernel::CubeShuffle),
