@@ -34,6 +34,16 @@ pub trait PlainTensorMatmulExt: Sized {
         page_axis: Dimension,
     ) -> (Self, Vec<Dimension>);
 
+    /// This `[.., rows, values]` buffer stated as `[.., blocks, values / blocks, rows]`, the blocks
+    /// left out where there is one: the same bytes, a line of `run_value_count` values lying along
+    /// the values while the rows are the innermost coordinate.
+    ///
+    /// # Assumptions
+    ///
+    /// - It is not storage-tiled, has rank at least two and steps its values one by one.
+    /// - `run_value_count` divides the values one block holds.
+    fn across_runs(&self, block_count: usize, run_value_count: usize) -> Self;
+
     /// This operand where it lies when storage tiles split evenly into `block`, or a contiguous
     /// row-major copy otherwise.
     fn readable_in_blocks(self, client: &Client, block: Option<usize>) -> Self;
@@ -94,6 +104,31 @@ impl PlainTensorMatmulExt for PlainTensor {
             .pool_of_rows()
             .restated(&one_row, rows, columns, &[page_axis]);
         (pool, [page_axis].into_iter().chain(axes).collect())
+    }
+
+    fn across_runs(&self, block_count: usize, run_value_count: usize) -> Self {
+        let (shape, strides) = (&self.binding().shape, &self.binding().strides);
+        let leading = shape.len() - 2;
+        let (row_count, row_step) = (shape[leading], strides[leading]);
+        let block_value_count = shape[leading + 1] / block_count;
+        let blocks = (block_count > 1).then_some((block_count, block_value_count));
+        let axes: Vec<(usize, usize)> = (0..leading)
+            .map(|axis| (shape[axis], strides[axis]))
+            .chain(blocks)
+            .chain([
+                (block_value_count / run_value_count, run_value_count),
+                (row_count, row_step),
+                (run_value_count, 1),
+            ])
+            .collect();
+        let whole = axes.len() - 3;
+        let fragments: Vec<usize> = (0..whole).map(|_| 1).chain([2, 1]).collect();
+        let (shape, strides): (Vec<usize>, Vec<usize>) = axes.into_iter().unzip();
+        self.viewed(
+            Metadata::new(shape, strides)
+                .with_tiling(Tiling::new(&fragments).expect("a matrix has few dims"))
+                .expect("the tiling lists the axes"),
+        )
     }
 
     fn readable_in_blocks(self, client: &Client, block: Option<usize>) -> Self {

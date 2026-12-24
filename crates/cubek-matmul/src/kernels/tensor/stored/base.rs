@@ -348,6 +348,23 @@ impl StoredTensor {
         bind::bind(self, launcher, operand, width, scales, outer)
     }
 
+    /// The matrix as one tile under `launcher`, packed along `K` and bound with the dimension across
+    /// it innermost: each line `width` values of `K`, under their block scales, each read alone.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared, or on a matrix
+    /// in tiles, one packed across `K` or one read through a window of its rows.
+    pub fn bind_along_k(
+        &self,
+        launcher: &Launcher,
+        operand: Operand,
+        width: usize,
+        outer: OuterScale,
+    ) -> Result<TileTensorLaunch, Decline> {
+        bind::bind_along_k(self, launcher, operand, width, outer)
+    }
+
     /// `values`, its values bound as a tile, under its scales: one operand the kernel factors them
     /// out of.
     ///

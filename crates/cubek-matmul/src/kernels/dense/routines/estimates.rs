@@ -3,10 +3,11 @@
 
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulRoutine,
-    MatmulRoutineProblem, MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine,
-    PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    CubeStagedRegistersMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
+    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
+    HypercubeShuffleLastArrivalMatmulRoutine, MatmulRoutine, MatmulRoutineProblem,
+    MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
+    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
 };
 use cubecl::features::{MmaConfig, WgmmaConfig, WgmmaElems};
 use cubecl::ir::{ElemType, FloatKind};
@@ -133,6 +134,11 @@ fn many_rows_routines_estimate_every_setting_whole() {
         &CubeStagedMatmulRoutine::settings(&hw),
         &problems,
     );
+    assert_estimates_whole::<_, _, CubeStagedRegistersMatmulRoutine>(
+        &hw,
+        &CubeStagedRegistersMatmulRoutine::settings(&hw),
+        &problems,
+    );
     assert_estimates_whole::<_, _, HypercubeLastArrivalMatmulRoutine>(
         &hw,
         &HypercubeLastArrivalMatmulRoutine::settings(&hw),
@@ -239,6 +245,11 @@ fn packed_routines_estimate_every_setting_whole() {
     assert_estimates_whole::<_, _, CubeStagedMatmulRoutine>(
         &hw,
         &CubeStagedMatmulRoutine::packed_settings(&hw),
+        &many_rows,
+    );
+    assert_estimates_whole::<_, _, CubeStagedRegistersMatmulRoutine>(
+        &hw,
+        &CubeStagedRegistersMatmulRoutine::packed_settings(&hw),
         &many_rows,
     );
     assert_estimates_whole::<_, _, HypercubeLastArrivalMatmulRoutine>(

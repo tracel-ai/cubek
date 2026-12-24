@@ -743,10 +743,11 @@ mod storage_tiled_binds {
     use crate::kernels::tensor::{PlainTensor, StoredTensor, StoredTiles};
     use crate::kernels::{
         CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-        CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-        HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine,
-        MatmulDequantizeBinding, MatmulRoutine, MatmulTensors, MatmulWorkspaceCapacity,
-        PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
+        CubeStagedRegistersMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
+        CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
+        HypercubeShuffleLastArrivalMatmulRoutine, MatmulDequantizeBinding, MatmulRoutine,
+        MatmulTensors, MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine,
+        PlaneShuffleMatmulRoutine,
     };
     use crate::tiled::storage::{StoredValues, stored_tile, tile_order_on};
     use cubecl::std::tensor::TensorHandle;
@@ -1009,6 +1010,11 @@ mod storage_tiled_binds {
                                 "cube-staged-tma-stored",
                                 CubeStagedTmaStoredMatmulRoutine,
                                 CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(hw)
+                            );
+                            check_routine!(
+                                "cube-staged-registers",
+                                CubeStagedRegistersMatmulRoutine,
+                                CubeStagedRegistersMatmulRoutine::packed_settings(hw)
                             );
                             check_routine!(
                                 "cube-shuffle",

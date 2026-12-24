@@ -5,10 +5,11 @@ use crate::kernels::prepared::MatmulSettingLauncher;
 use crate::kernels::tensor::{StoredRead, StoredTensor};
 use crate::kernels::{
     CandidateGroup, CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine,
-    CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey,
-    MatmulPrepared, MatmulRace, MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors,
-    MatmulWorkspace, PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutine,
+    CubeStagedMatmulRoutine, CubeStagedRegistersMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
+    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
+    HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey, MatmulPrepared, MatmulRace,
+    MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors, MatmulWorkspace,
+    PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutine,
     UnitWholeKMatmulRoutine,
 };
 use cubecl::tile::launch::Decline;
@@ -93,6 +94,11 @@ impl MatmulCandidate {
                 .map(MatmulRoutineSettings::from),
         );
         float.extend(
+            CubeStagedRegistersMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        float.extend(
             HypercubeLastArrivalMatmulRoutine::settings(hw)
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
@@ -121,6 +127,11 @@ impl MatmulCandidate {
         );
         packed.extend(
             CubeStagedFillerMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            CubeStagedRegistersMatmulRoutine::packed_settings(hw)
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
         );
@@ -358,6 +369,11 @@ impl MatmulCandidate {
                 .map(MatmulRoutineSettings::from),
         );
         float.extend(
+            CubeStagedRegistersMatmulRoutine::settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        float.extend(
             HypercubeLastArrivalMatmulRoutine::settings(hw)
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
@@ -376,6 +392,11 @@ impl MatmulCandidate {
         );
         packed.extend(
             CubeStagedFillerMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            CubeStagedRegistersMatmulRoutine::packed_settings(hw)
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
         );

@@ -2,12 +2,13 @@
 
 use crate::kernels::{
     CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutine,
-    CubeStagedMatmulRoutine, CubeStagedMatmulRoutineWalk, CubeStagedTmaBinding,
-    CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings,
-    HypercubeShuffleLastArrivalMatmulRoutine, MatmulRoutine, MatmulRoutineSettings,
-    MatmulSinkLaunch, MatmulSinkOutput, MatmulTensors, PlaneShuffleMatmulRoutine,
-    PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    CubeStagedMatmulRoutine, CubeStagedMatmulRoutineWalk, CubeStagedRegistersMatmulRoutine,
+    CubeStagedRegistersMatmulRoutineWalk, CubeStagedTmaBinding, CubeStagedTmaStoredMatmulRoutine,
+    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutine,
+    MatmulRoutine, MatmulRoutineSettings, MatmulSinkLaunch, MatmulSinkOutput, MatmulTensors,
+    PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutine,
+    UnitWholeKMatmulRoutine,
 };
 use cubecl::tile::launch::{Decline, DestinationLaunch, SinkLaunch, Unbound};
 use cubecl::tile::space::ComputeScope;
@@ -16,7 +17,9 @@ use cubek_compose::{
     PartitioningArg, PreparedSink, SinkBinding,
 };
 use cubek_microkernel::matmul::MatmulMicrokernel;
-use cubek_microkernel::matmul::cube::{CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel};
+use cubek_microkernel::matmul::cube::{
+    CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel, CubeStagedRegistersMatmulMicrokernel,
+};
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::routine::{Grid, Routine};
@@ -32,6 +35,15 @@ pub struct MatmulSink {
 
 enum SinkInner {
     Composed(Box<PreparedSink>),
+    CubeStagedRegisters(
+        Box<
+            MatmulSinkLaunch<
+                CubeStagedRegistersMatmulRoutine,
+                CubeStagedRegistersMatmulMicrokernel,
+                CubeStagedRegistersMatmulRoutineWalk,
+            >,
+        >,
+    ),
     HypercubeShuffleLastArrival(
         Box<
             MatmulSinkLaunch<
@@ -88,6 +100,10 @@ impl MatmulSink {
                     CubeStagedWgmmaMatmulRoutine,
                 >(hw, tensors, &s)?))
             }
+            MatmulRoutineSettings::CubeStagedRegisters(s) => {
+                prepare_sink::<CubeStagedRegistersMatmulRoutine, _, _>(hw, tensors, &s)
+                    .map(|launch| SinkInner::CubeStagedRegisters(Box::new(launch)))?
+            }
             MatmulRoutineSettings::HypercubeLastArrival(s) => {
                 SinkInner::Composed(Box::new(prepare_composed_hypercube_sink(hw, tensors, &s)?))
             }
@@ -104,6 +120,7 @@ impl SinkLaunch for MatmulSink {
     fn width(&self) -> usize {
         match &self.inner {
             SinkInner::Composed(s) => s.width(),
+            SinkInner::CubeStagedRegisters(s) => s.width(),
             SinkInner::HypercubeShuffleLastArrival(s) => s.width(),
         }
     }
@@ -111,6 +128,7 @@ impl SinkLaunch for MatmulSink {
     fn elements(&self) -> usize {
         match &self.inner {
             SinkInner::Composed(s) => s.elements(),
+            SinkInner::CubeStagedRegisters(s) => s.elements(),
             SinkInner::HypercubeShuffleLastArrival(s) => s.elements(),
         }
     }
@@ -118,6 +136,7 @@ impl SinkLaunch for MatmulSink {
     fn launch<O: DestinationLaunch>(self, sink: impl FnOnce(Unbound) -> O::Operand) {
         match self.inner {
             SinkInner::Composed(s) => s.launch::<O>(sink),
+            SinkInner::CubeStagedRegisters(s) => s.launch::<O>(sink),
             SinkInner::HypercubeShuffleLastArrival(s) => s.launch::<O>(sink),
         }
     }

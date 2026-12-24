@@ -1,4 +1,6 @@
-use crate::matmul::{MatmulBlocks, MatmulLayout, MatmulOperand, MatmulOperands, MatmulWorkItem};
+use crate::matmul::{
+    MatmulBlocks, MatmulLayout, MatmulLines, MatmulOperand, MatmulOperands, MatmulWorkItem,
+};
 use cubecl::ir::ElemType;
 use cubecl::tile::Levels;
 use cubecl::tile::launch::CopyEngine;
@@ -42,6 +44,8 @@ pub struct MatmulStatement {
     pub tiling: Levels,
     /// The order it reads each operand's tiles in, which the launch binds the operand in.
     pub orders: MatmulOperands<BindingOrder>,
+    /// What one line of each input holds, which the launch binds its buffer to serve.
+    pub lines: MatmulOperands<MatmulLines>,
     /// The engine that fills its stages: [`Tma`](CopyEngine::Tma) where its routine binds tensor
     /// maps in place of the operands the launcher binds.
     pub fill_engine: CopyEngine,
@@ -63,8 +67,8 @@ pub struct MatmulStatement {
 impl MatmulStatement {
     /// The statement of a microkernel that tiles as `tiling` says and binds its operands in
     /// `orders`, its units filling what it stages, decoding a packed input's block scales as
-    /// fields, multiplying a whole input's scale after the sum, reading its inputs as stated and
-    /// staging them as they lie.
+    /// fields, multiplying a whole input's scale after the sum, reading its inputs as stated in
+    /// lines of what they are stored as, and staging them as they lie.
     ///
     /// # Assumptions
     ///
@@ -74,6 +78,7 @@ impl MatmulStatement {
         Self {
             tiling,
             orders,
+            lines: MatmulOperands::all(MatmulLines::AsStored),
             fill_engine: CopyEngine::Units,
             block_scales: BlockScales::Fields,
             outer_scale: OuterScale::Factored,

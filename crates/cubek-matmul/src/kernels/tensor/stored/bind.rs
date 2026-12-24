@@ -1,7 +1,7 @@
 //! Non-TMA tile binding for [`StoredTensor`]: packed words, block scales, outer scales, and
 //! contraction-constant scales.
 
-use super::super::PlainTensor;
+use super::super::{PlainTensor, PlainTensorMatmulExt};
 use super::base::{
     PackedStack, StoredRead, StoredTensor, WORD, block_scale_tensor, block_scales_meta, packed_ref,
 };
@@ -23,6 +23,10 @@ use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 /// What should hold of a matrix bound with its block scales as words.
 const SCALE_WORDS_OF_WHOLE_ROWS: &str =
     "block scales bound as words lie in rows, and no window of rows reads them";
+
+/// What should hold of a matrix bound in runs of `K`.
+const RUNS_OF_WHOLE_ROWS: &str =
+    "a matrix bound in runs of K lies in rows along K, and no window of rows reads it";
 
 /// What should hold of a block-scale row pitch bound as whole `u32` words.
 const SCALE_WORDS_PITCH_ALIGNED: &str =
@@ -183,6 +187,64 @@ pub fn bind(
         }),
     }
     .or_broken(ADMITTED_PLAN_RUNS)
+}
+
+/// Binds a [`StoredTensor`] packed along `K` with the dimension across it innermost, each line a
+/// run of `width` values of `K` and each block scale read alone.
+///
+/// # Assumptions
+///
+/// - `tensor` lies in rows along `K`, whole, and `width` divides its scale block along `K`.
+///
+/// # Errors
+///
+/// [`Decline::Broken`] where the first does not hold, or where the tile engine refuses what the
+/// routine prepared.
+pub fn bind_along_k(
+    tensor: &StoredTensor,
+    launcher: &Launcher,
+    operand: Operand,
+    width: usize,
+    outer: OuterScale,
+) -> Result<TileTensorLaunch, Decline> {
+    let packed = packed_ref(tensor);
+    let across = view::other_dimension(tensor, K);
+    if packed.lined != K || packed.window.is_some() || operand.tile_order().is_some() {
+        return Breakable::broken(RUNS_OF_WHOLE_ROWS);
+    }
+    let (rows, k) = (view::stored_rows(tensor), tensor.matrix_extent(K));
+    let [(blocks_dimension, block_count), (inside, _)] = operand.dimensions(K, k);
+    let row = blocked(across).1;
+    let blocks = (block_count > 1).then_some(blocks_dimension);
+    let dimensions: Vec<Dimension> = blocks.into_iter().chain([inside, row]).collect();
+    let bound: Vec<Dimension> = view::stacked_dimensions(tensor, &dimensions).collect();
+    let values = packed
+        .words
+        .rows_unpacked(rows, k, packed.scheme.num_quants());
+    let runs =
+        PlainTensor::new(view::per_slab(tensor, values), WORD).across_runs(block_count, width);
+    let words = launcher
+        .arg(runs.binding().clone(), WORD)
+        .dimensions(&bound)
+        .packed(packed.scheme.value)
+        .vectorize(width)
+        .build()
+        .or_broken(ADMITTED_PLAN_RUNS)?
+        .arg();
+    let block_scales = scales_alone(
+        tensor,
+        launcher,
+        (rows, block_count),
+        view::rows_dim(tensor, across),
+        blocks_dimension,
+        &[],
+        false,
+    )
+    .build()
+    .or_broken(ADMITTED_PLAN_RUNS)?
+    .arg();
+    let outer_scales = outer_scales(tensor, launcher, &dimensions, K)?;
+    Ok(under_scales(words, block_scales, outer_scales, outer))
 }
 
 fn bind_tiled_words<'l>(

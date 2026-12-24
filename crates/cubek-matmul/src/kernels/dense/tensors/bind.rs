@@ -16,7 +16,7 @@ use cubecl::tile::{Dimension, Geometry, Indexing, Launcher, TileSpec, TileTensor
 use cubecl::zspace::Tiling;
 use cubecl::zspace::striding::row_major_contiguous_strides;
 use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulMicrokernel, MatmulOperand, MatmulOutputWrite, MatmulStatement,
+    MatmulBlocks, MatmulLines, MatmulMicrokernel, MatmulOperand, MatmulOutputWrite, MatmulStatement,
 };
 use cubek_std::matmul_dimensions::{K, M, N, S};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable, Grid};
@@ -384,9 +384,11 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
         let batches = batches_of(tensors, operand, table_batches(tensors));
         let (tensor, dimensions) =
             restated_input(tensors, operand, tensor, blks, [rows, columns], &batches);
-        launcher
-            .arg(tensor.binding().clone(), tensor.elem())
-            .dimensions(&dimensions)
+        let lines = match statement.lines.get(operand) {
+            MatmulLines::Words => FloatLines::Words,
+            MatmulLines::AsStored | MatmulLines::WordsAlongK => FloatLines::Elements,
+        };
+        float_arg(&launcher, &tensor, &dimensions, lines)
             .batches(&batches)
             .vectorize(width)
             .build()
@@ -402,6 +404,9 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
                 .clone()
                 .batched(operand.matrix_extent(M), TablePlacement::page_group())?
                 .bind(&launcher, planned, width, scales, outer),
+            _ if statement.lines.get(which) == MatmulLines::WordsAlongK => {
+                operand.bind_along_k(&launcher, planned, width, outer)
+            }
             _ => operand.bind(&launcher, planned, width, scales, outer),
         }
     };
@@ -463,27 +468,35 @@ fn bind_operands<Out: MatmulLanding, Mk: MatmulMicrokernel, SM>(
     let MatmulStatement {
         decoded_stage: decoded,
         orders,
+        lines,
         ..
     } = blueprint.microkernel.statement();
-    let source = |tensor: &PlainTensor, dimensions: &'static [Dimension]| {
-        float_arg(&launcher, tensor, dimensions, decoded)
-    };
     let stack_dimensions = tensors
         .table
         .as_ref()
         .and_then(|table| table.index().dimension())
         .map(|(stacked, _)| [stacked, K, N]);
-    let rhs_source = match &stack_dimensions {
-        Some(dimensions) => float_arg(&launcher, rhs, dimensions, decoded),
-        None => source(rhs, &[K, N]).batches(&batch_dims),
+    let rhs_lines = FloatLines::new(lines.rhs, rhs.elem(), decoded);
+    let rhs = match lines.rhs {
+        MatmulLines::WordsAlongK => &rhs.transposed().across_runs(WHOLE_K, widths.rhs),
+        MatmulLines::AsStored | MatmulLines::Words => rhs,
     };
+    let rhs_source = match &stack_dimensions {
+        Some(dimensions) => float_arg(&launcher, rhs, dimensions, rhs_lines),
+        None => float_arg(&launcher, rhs, &[K, N], rhs_lines).batches(&batch_dims),
+    };
+    let lhs_lines = FloatLines::new(lines.lhs, lhs.elem(), decoded);
     let lhs = match placement(tensors, MatmulOperand::Lhs) {
         Some(TablePlacement::RowPages { rows }) => {
-            pool_of_rows_arg(&launcher, lhs, rows, blueprint)?
+            let dimensions = [TablePlacement::page_group(), rows, K];
+            float_arg(&launcher, &lhs.pool_of_rows(), &dimensions, lhs_lines)
+                .vectorize(widths.lhs)
+                .build()?
+                .arg()
         }
         _ => orders
             .lhs
-            .applied(source(lhs, &[M, K]).batches(&lhs_batches))
+            .applied(float_arg(&launcher, lhs, &[M, K], lhs_lines).batches(&lhs_batches))
             .vectorize(widths.lhs)
             .build()?
             .arg(),
@@ -498,30 +511,37 @@ fn bind_operands<Out: MatmulLanding, Mk: MatmulMicrokernel, SM>(
     Ok((launcher, [lhs, rhs]))
 }
 
-fn pool_of_rows_arg<Mk: MatmulMicrokernel, SM>(
-    launcher: &Launcher,
-    lhs: &PlainTensor,
-    rows: Dimension,
-    blueprint: &MatmulBlueprint<Mk, SM>,
-) -> Result<TileTensorLaunch, Decline> {
-    let dimensions = [TablePlacement::page_group(), rows, K];
-    let decoded = blueprint.microkernel.statement().decoded_stage;
-    Ok(
-        float_arg(launcher, &lhs.pool_of_rows(), &dimensions, decoded)
-            .vectorize(blueprint.widths.lhs)
-            .build()?
-            .arg(),
-    )
+/// The blocks of a `K` no scale splits.
+const WHOLE_K: usize = 1;
+
+/// What the lines a float operand is bound in hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FloatLines {
+    /// Its elements.
+    Elements,
+    /// The words its elements lie in, which the kernel decodes them out of.
+    Words,
+}
+
+impl FloatLines {
+    /// The lines `stated` asks of an operand of `element` whose stage holds `decoded`.
+    fn new(stated: MatmulLines, element: ElemType, decoded: Option<ElemType>) -> Self {
+        let converted = decoded.is_some_and(|decoded| decoded != element);
+        match (stated, converted) {
+            (MatmulLines::AsStored, false) => Self::Elements,
+            _ => Self::Words,
+        }
+    }
 }
 
 fn float_arg<'a>(
     launcher: &'a Launcher,
     tensor: &PlainTensor,
     dimensions: &'a [Dimension],
-    decoded: Option<ElemType>,
+    lines: FloatLines,
 ) -> Arg<'a, Labelled> {
-    match (tensor.elem(), decoded) {
-        (ElemType::Float(kind), Some(decoded)) if decoded != tensor.elem() => launcher
+    match (tensor.elem(), lines) {
+        (ElemType::Float(kind), FloatLines::Words) => launcher
             .arg(tensor.binding().clone(), ElemType::UInt(UIntKind::U32))
             .dimensions(dimensions)
             .packed(kind),
