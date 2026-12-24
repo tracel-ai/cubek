@@ -66,7 +66,8 @@ use cubek_std::{Hardware, UNIT_REGISTERS, block_scaled_for, block_scaled_mma};
 /// inside a load of an input or inside a word of its scales, which the kernel reads whole, past
 /// the stage.
 pub const MATMUL_BLOCK_SCALED_STEP_UNWHOLE: Decline = Decline::ShapeUnserved {
-    why: "the plane's step is not whole steps of the block-scaled instruction",
+    why: "a block-scaled product read as stored is staged in whole steps of its instruction's \
+          region, a word of scales and a load of each input, and this plane's step is not",
 };
 
 /// The shape of a setting a block-scaled list races, counted in steps of the product

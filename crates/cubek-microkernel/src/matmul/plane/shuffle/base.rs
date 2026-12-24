@@ -102,7 +102,8 @@ impl PlaneShuffleMatmulMicrokernel {
 
     /// What a product of no rows, or of more than [`MAX_ROWS`](Self::MAX_ROWS), is declined with.
     pub const ROWS_OUT_OF_RANGE: Decline = Decline::ShapeUnserved {
-        why: "the plane shuffle holds from 1 to 8 rows",
+        why: "the plane shuffle holds from one row to `PlaneShuffleMatmulMicrokernel::MAX_ROWS`, \
+              every one against one read of the rhs",
     };
 
     /// Elements of the output's columns one unit reads a step: its block's columns, each a vector
@@ -168,7 +169,8 @@ impl PlaneShuffleMatmulMicrokernel {
     /// plane lines the lhs at the values the rhs serves a step, which would split a word of the
     /// lhs. A `q4` activation's word of eight against a `q8` weight's of four, say.
     pub(crate) const PACKED_LHS_READ_PAST_RHS: Decline = Decline::FormatUnserved {
-        why: "a packed lhs's read along K is longer than the rhs's",
+        why: "the plane shuffle lines a packed lhs at the values the rhs serves a step, and a read \
+              of the lhs along K is longer than the rhs's",
     };
 
     /// What an rhs lined along neither of its dimensions is declined with.
@@ -215,8 +217,10 @@ impl Microkernel for PlaneShuffleMatmulMicrokernel {
     type Operand = MatmulOperand;
     type CubeSpace = ();
 
-    const DECLINE: &'static str =
-        "the plane shuffle needs a fixed plane width, and a packed rhs's K and n to divide whole";
+    const DECLINE: &'static str = concat!(
+        "the plane shuffle needs a plane width the device commits to, and against a packed rhs ",
+        "settings one read deep, a split of K its scale words close and unit columns that close n",
+    );
 
     /// [`DECLINE`](Self::DECLINE), and for settings reading in stored tiles or by block that
     /// they read a packed rhs alone.
