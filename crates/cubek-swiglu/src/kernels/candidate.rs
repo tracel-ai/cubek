@@ -8,11 +8,12 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::kind::Write;
 use cubecl::tile::launch::{Buffered, Decline, DestinationLaunch};
 use cubek_compose::settings::{CubeCompositionSettings, ScopeSettings};
-use cubek_compose::{KernelOperandsLaunch, LaunchOperands, PreparedLaunch};
+use cubek_compose::{KernelOperandsLaunch, LaunchOperands, PreparedLaunch, WorkspacePolicy};
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
 use cubek_microkernel::map::cube::CubeMapMicrokernelSettings;
 use cubek_microkernel::row_store::EncodedDestination;
 use cubek_std::Hardware;
+use cubek_std::routine::EstimatedProblem;
 
 use crate::kernels::{
     SwigluBinding, SwigluCall, SwigluKey, SwigluPrepared, SwigluRoutineProblem, SwigluTensors,
@@ -186,11 +187,21 @@ impl SwigluCandidate {
         }
     }
 
-    /// Returns the prepared launch metadata for tuning `key`, or `None` if declined.
+    /// Returns the prepared launch metadata and analytical estimate for tuning `key`, or `None`
+    /// if declined.
     pub fn prepared(&self, key: &SwigluKey) -> Option<SwigluPrepared> {
-        self.prepare(&SwigluRoutineProblem::from(key))
-            .ok()
-            .map(SwigluPrepared::new)
+        let problem = SwigluRoutineProblem::from(key);
+        let prepared = PreparedLaunch::prepare_composable_estimated(
+            &self.hw,
+            &problem,
+            &self.settings.scope_settings(),
+            WorkspacePolicy::Absent,
+            None,
+        )
+        .ok()?;
+        let mut estimate = prepared.estimate().cloned()?;
+        estimate.demand = Some(problem.demand());
+        Some(SwigluPrepared::new(prepared, estimate))
     }
 }
 
@@ -265,5 +276,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prepared_populates_estimate_with_demand_staging_and_work() {
+        let hw = devices::h100();
+        let key = SwigluKey::new(F16, 2816, 512);
+        let prepared = SwigluCandidate::floor(&hw)
+            .prepared(&key)
+            .expect("floor prepares");
+        assert!(prepared.estimate().demand.is_some());
+        assert!(prepared.estimate().staging.is_some());
+        assert!(prepared.estimate().work.is_some());
     }
 }

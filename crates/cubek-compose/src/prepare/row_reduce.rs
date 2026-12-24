@@ -46,7 +46,8 @@ const OUTPUT_ELEMENT_MISMATCH: &str =
     "plain row-reduce output element must match the input floating-point element";
 const EMPTY_ROW_DIM: &str = "row-reduce requires a non-empty reduced dimension";
 const TOO_MANY_STEPS: &str = "row-reduce stage exceeds MapProgram step capacity";
-const ENCODED_STORE_NEEDS_CUBE: &str =
+/// Decline reason when a plane-scope row reduction is asked to write through an encoded store.
+pub const ENCODED_STORE_NEEDS_CUBE: &str =
     "plane row reduction requires a plain output store; encoded stores require cube scope";
 
 const PROLOGUE_INPUT_COUNT: usize = 1;

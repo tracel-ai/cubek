@@ -10,13 +10,16 @@ use cubecl::tile::launch::{Bound, Buffered, Decline, DestinationLaunch, SinkLaun
 use cubek_compose::settings::{
     CubeCompositionSettings, CubeRowReduceMode, PlaneCompositionSettings, ScopeSettings,
 };
-use cubek_compose::{KernelOperandsLaunch, LaunchOperands, PreparedLaunch};
+use cubek_compose::{
+    ENCODED_STORE_NEEDS_CUBE, KernelOperandsLaunch, LaunchOperands, PreparedLaunch, WorkspacePolicy,
+};
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
 use cubek_microkernel::row_reduce::cube::{
     CubeGroupsRowReduceMicrokernelSettings, CubeRowReduceMicrokernelSettings,
 };
 use cubek_microkernel::row_store::EncodedDestination;
 use cubek_std::Hardware;
+use cubek_std::routine::EstimatedProblem;
 
 use crate::kernels::{
     RmsNormBinding, RmsNormCall, RmsNormKey, RmsNormPrepared, RmsNormRoutineProblem,
@@ -26,6 +29,11 @@ use crate::kernels::{
 /// What a sink launch declines: zero rows, which no grid spawns and no sink takes.
 pub const RMS_NORM_SINK_TAKES_NO_ROWS: Decline = Decline::Unserved {
     why: "a sink takes the norm of at least one row",
+};
+
+/// What a plane-scope launch declines when asked to write an encoded output store.
+pub const ENCODED_STORE_NEEDS_A_CUBE: Decline = Decline::Unserved {
+    why: ENCODED_STORE_NEEDS_CUBE,
 };
 
 /// Hardware-independent RMS-norm schedule setting identifying a scope configuration for tuning and
@@ -332,11 +340,21 @@ impl RmsNormCandidate {
         visitor.visit(self.sink_launch(call))
     }
 
-    /// Returns the prepared launch metadata for tuning `key`, or `None` if declined.
+    /// Returns the prepared launch metadata and analytical estimate for tuning `key`, or `None`
+    /// if declined.
     pub fn prepared(&self, key: &RmsNormKey) -> Option<RmsNormPrepared> {
-        self.prepare(&RmsNormRoutineProblem::from(key))
-            .ok()
-            .map(RmsNormPrepared::new)
+        let problem = RmsNormRoutineProblem::from(key);
+        let prepared = PreparedLaunch::prepare_composable_estimated(
+            &self.hw,
+            &problem,
+            &self.settings.scope_settings(),
+            WorkspacePolicy::Absent,
+            None,
+        )
+        .ok()?;
+        let mut estimate = prepared.estimate().cloned()?;
+        estimate.demand = Some(problem.demand());
+        Some(RmsNormPrepared::new(prepared, estimate))
     }
 }
 
@@ -492,5 +510,17 @@ mod tests {
             groups < listed,
             "{groups} launches of {listed} cube-groups settings"
         );
+    }
+
+    #[test]
+    fn prepared_populates_estimate_with_demand_staging_and_work() {
+        let hw = devices::h100();
+        let key = RmsNormKey::new(F16, 4096, 512);
+        let prepared = RmsNormCandidate::floor(&hw)
+            .prepared(&key)
+            .expect("floor prepares");
+        assert!(prepared.estimate().demand.is_some());
+        assert!(prepared.estimate().staging.is_some());
+        assert!(prepared.estimate().work.is_some());
     }
 }
