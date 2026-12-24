@@ -24,7 +24,7 @@ use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::matmul::{MATMUL_READS_UNCLOSED, MatmulMicrokernel, MatmulOperand};
 use cubek_std::microkernel::Microkernel;
-use cubek_std::{Hardware, NVFP4_BLOCK};
+use cubek_std::{Hardware, NVFP4_BLOCK, block_scaled_nvfp4};
 use cubek_test_utils::{
     HostData, HostDataVec, HostMatmul, ScopeChecker, TestOutcome, ValidationResult,
 };
@@ -1206,4 +1206,31 @@ fn cube_staged_reads_mxfp4_rows_through_the_table_over_scales_padded_to_128_byte
         K_OF_WHOLE_WORDS_OF_SCALES,
         PADDED_ROW_BYTES,
     );
+}
+
+/// NVFP4 rows beside an NVFP4 stack answer where `K` ends inside a stage, in group order and
+/// through the table: each launches some block-scaled setting, its reads past `K` masked beside
+/// the ones past a row group.
+#[test]
+fn cube_staged_reads_nvfp4_rows_where_k_ends_inside_a_stage() {
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    if !block_scaled_nvfp4(staged.hw()) {
+        TestOutcome::Validated(ValidationResult::Skipped(
+            "needs an NVFP4 matrix instruction; the device offers none".to_string(),
+        ))
+        .enforce();
+        return;
+    }
+    let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
+    for stack in [GatheredStack::PackedRows, GatheredStack::PackedPool] {
+        let product = [GatheredRowsProduct {
+            stack: stack(PackedFormat::Nvfp4),
+            k: 2112,
+            max_rows: 32,
+            padding: SourcePadding::PastSources,
+            scale_pitch_bytes: None,
+        }];
+        let (launched, refused) = staged.attempt_all(staged.at(settings.clone(), &product));
+        assert!(launched > 0, "{product:?}: {refused:?}");
+    }
 }

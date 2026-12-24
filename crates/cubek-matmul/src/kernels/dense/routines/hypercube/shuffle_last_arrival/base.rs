@@ -19,7 +19,7 @@ use cubek_microkernel::matmul::plane::{
 };
 use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
 use cubek_std::Hardware;
-use cubek_std::matmul_dimensions::{KB, KI, M, N};
+use cubek_std::matmul_dimensions::{M, N};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
 use std::borrow::Cow;
@@ -329,10 +329,7 @@ impl HypercubeShuffleLastArrivalMatmulRoutine {
         let target = workers.saturating_mul(settings.cubes_per_worker);
         let cubes = NonZeroUsize::new(target.get().min(line)).expect("line is at least one");
         let partitioning = view.shared_partitioning(statement.tiling, &dimensions, cubes);
-        if [KB, KI]
-            .into_iter()
-            .any(|dimension| partitioning.as_tile().overhangs(dimension))
-        {
+        if partitioning.overhangs_blocked_k() {
             return Err(MATMUL_PACKED_WALK_PAST_K);
         }
 

@@ -3150,6 +3150,157 @@ mod base {
         );
     }
 
+    /// Every block-scaled setting listed closes `K` on the probe it is listed by, its own box two
+    /// steps of its planes deep: one that only prepares by reaching past it would change the raced
+    /// list, and with it every stored tune table.
+    #[test]
+    fn every_listed_block_scaled_setting_closes_k_on_its_probe() {
+        use crate::kernels::{HypercubeLastArrivalMatmulRoutine, MatmulWorkspaceCapacity};
+        use cubek_std::NVFP4_FORM;
+
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
+        let inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
+            .expect("NVFP4 is a packed input");
+        // NVFP4's instruction contracts `16 x 8 x 64`.
+        let probe = |cube: &CubeStagedMatmulMicrokernelSettings| {
+            MatmulRoutineProblem::packed(
+                16 * cube.plane.along_m.get() * cube.planes.along_m.get(),
+                8 * cube.plane.along_n.get() * cube.planes.along_n.get(),
+                2 * 64 * cube.plane.depth.get(),
+                F16,
+                inputs,
+            )
+            .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED)
+        };
+
+        let staged = CubeStagedMatmulRoutine::block_scaled_settings(&hw);
+        assert!(!staged.is_empty());
+        for settings in staged {
+            let problem = probe(&settings.microkernel);
+            let (blueprint, _) = CubeStagedMatmulRoutine::prepare(&hw, &problem, &settings)
+                .unwrap_or_else(|why| panic!("{settings}: {why:?}"));
+            assert!(!blueprint.partitioning.overhangs_blocked_k(), "{settings}");
+        }
+        let shared = HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw);
+        assert!(!shared.is_empty());
+        for settings in shared {
+            let problem = probe(&settings.microkernel.cube);
+            let (blueprint, _) =
+                HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings)
+                    .unwrap_or_else(|why| panic!("{settings}: {why:?}"));
+            assert!(!blueprint.partitioning.overhangs_blocked_k(), "{settings}");
+        }
+    }
+
+    /// An NVFP4 pair in rows prepares where `K` ends inside a stage, bound as it is where `K`
+    /// closes every stage: its reads past `K` are masked a whole line at a time. An NVFP4 or MX
+    /// pair whose `K` ends inside a word of its scales and a weight in tiles stay refused, since
+    /// that mask would cut a line of them, and so does a region launch.
+    #[test]
+    fn a_block_scaled_pair_prepares_past_k_in_rows() {
+        use crate::kernels::{HypercubeLastArrivalMatmulRoutine, MatmulWorkspaceCapacity};
+        use cubecl::tile::BlockScaledOperands;
+        use cubek_std::NVFP4_FORM;
+        use cubek_std::matmul_dimensions::KB;
+
+        const CLOSED: usize = 2048;
+        const UNEVEN: usize = 2112;
+        const INSIDE_A_SCALE_WORD: usize = 2096;
+
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
+        let inputs = CubeStagedMatmulRoutine::block_scaled_inputs(&NVFP4_FORM)
+            .expect("NVFP4 is a packed input");
+        let pair = |k, inputs| MatmulRoutineProblem::packed(512, 4096, k, F16, inputs);
+
+        let closed = block_scaled_prepared(&hw, &pair(CLOSED, inputs));
+        assert!(closed.iter().any(|(_, prepared)| prepared.is_ok()));
+        for k in [UNEVEN, 8256] {
+            let mut past_k = 0;
+            let uneven = block_scaled_prepared(&hw, &pair(k, inputs));
+            for ((settings, closed), (_, uneven)) in closed.iter().zip(uneven) {
+                let Ok((closed, _)) = closed else {
+                    continue;
+                };
+                let (uneven, _) =
+                    uneven.unwrap_or_else(|why| panic!("{settings} at k = {k}: {why:?}"));
+                assert!(!closed.partitioning.overhangs(KB), "{settings}");
+                assert_eq!(uneven.widths, closed.widths, "{settings} at k = {k}");
+                assert_eq!(
+                    uneven.block_scales, closed.block_scales,
+                    "{settings} at k = {k}"
+                );
+                past_k += usize::from(uneven.partitioning.overhangs(KB));
+            }
+            assert!(past_k > 0, "no stage reaches past a k of {k}");
+
+            let mut past_k = 0;
+            for settings in HypercubeLastArrivalMatmulRoutine::block_scaled_settings(&hw) {
+                let shared = |k| {
+                    let problem =
+                        pair(k, inputs).with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+                    HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings)
+                };
+                if shared(CLOSED).is_err() {
+                    continue;
+                }
+                let (uneven, _) =
+                    shared(k).unwrap_or_else(|why| panic!("{settings} at k = {k}: {why:?}"));
+                past_k += usize::from(uneven.partitioning.overhangs(KB));
+            }
+            assert!(past_k > 0, "no last-arrival run reaches past a k of {k}");
+        }
+
+        let refused = |hw: &Hardware, problem: &MatmulRoutineProblem| {
+            let declines: Vec<_> = block_scaled_prepared(hw, problem)
+                .into_iter()
+                .map(|(settings, prepared)| match prepared {
+                    Ok(_) => panic!("{settings} prepares"),
+                    Err(decline) => decline,
+                })
+                .collect();
+            assert!(declines.contains(&MATMUL_PACKED_WALK_PAST_K));
+        };
+        refused(&hw, &pair(INSIDE_A_SCALE_WORD, inputs));
+        let every_format = devices::offering_block_scaled(devices::without_matrix_instructions(
+            devices::rtx_pro_6000(),
+        ));
+        for code in [FloatKind::E2M1x2, FloatKind::E4M3] {
+            let mx = CubeStagedMatmulRoutine::block_scaled_inputs(&BlockScaledOperands {
+                lhs: code,
+                rhs: code,
+                scales: FloatKind::UE8M0,
+                block_value_count: 32,
+            })
+            .expect("an MX format is a packed input");
+            refused(&every_format, &pair(UNEVEN, mx));
+        }
+
+        let order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 lays a 128 x 8 tile");
+        let mut in_tiles = inputs;
+        in_tiles.rhs = inputs.rhs.map(|rhs| Packing {
+            operand: rhs
+                .operand
+                .in_tile_order(order, N, 4)
+                .expect("NVFP4 reads in tile order"),
+            ..rhs
+        });
+        refused(&hw, &pair(UNEVEN, in_tiles));
+
+        let region = CubeStagedRegionProblem {
+            product: pair(UNEVEN, inputs),
+            spec: MatmulRegionSpec::default(),
+        };
+        let declines: Vec<_> = CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw)
+            .iter()
+            .map(|settings| CubeStagedRegionMatmulRoutine::prepare(&hw, &region, settings).err())
+            .collect();
+        assert!(!declines.contains(&None), "a region launch prepares");
+        assert!(declines.contains(&Some(MATMUL_PACKED_WALK_PAST_K)));
+    }
+
     /// A W4A4 product, both inputs NVFP4 and the weight in tile order, lands by TMA on a GPU with
     /// `sm_120`'s block-scaled instruction: the activation's words through a descriptor over its
     /// rows, the weight's through one over its tiles, each one's scales by the copy engine. A

@@ -1,6 +1,6 @@
 use crate::kernels::{
     CubeBlock, MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED,
-    MATMUL_STORAGE_TILE_OVERHANGS, MatmulIndex, MatmulRoutineProblem,
+    MATMUL_PACKED_WALK_PAST_K, MATMUL_STORAGE_TILE_OVERHANGS, MatmulIndex, MatmulRoutineProblem,
 };
 use cubecl::CubeCount;
 use cubecl::tile::launch::Decline;
@@ -9,10 +9,14 @@ use cubecl::tile::{
     space::{ComputeScope, Coverage, CubeOrder, PlaneOrder},
 };
 use cubecl::zspace::metadata::Metadata;
-use cubek_microkernel::matmul::cube::MatmulCubeSpace;
+use cubek_microkernel::matmul::cube::{
+    CubeStagedMatmulMicrokernel, CubeStagedStore, MatmulCubeSpace,
+};
+use cubek_microkernel::matmul::plane::PlaneFragmentInstruction;
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulDimensionsKind, MatmulOperand, MatmulOperands, MatmulRowsKind, MatmulStage,
 };
+use cubek_std::NVFP4_FORM;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::BlockScales;
 use cubek_std::layout::tile_order::{self, TileOrder};
@@ -406,6 +410,34 @@ impl MatmulPartitioning {
 }
 
 impl MatmulPartitioning {
+    /// Whether the tiles reach past the end of a block-split `K`: a float product's space has
+    /// neither of its dimensions, and masks its reads past `K`.
+    pub(crate) fn overhangs_blocked_k(&self) -> bool {
+        self.dimensions_kind == MatmulDimensionsKind::BlockSplit
+            && [KB, KI]
+                .into_iter()
+                .any(|dimension| self.overhangs(dimension))
+    }
+
+    /// Checks that no packed input of `problem` is read unmasked past the end of `K`, the cubes
+    /// running `microkernel`.
+    ///
+    /// # Errors
+    ///
+    /// [`MATMUL_PACKED_WALK_PAST_K`].
+    pub(crate) fn check_walk_past_k(
+        &self,
+        problem: &MatmulRoutineProblem,
+        microkernel: &CubeStagedMatmulMicrokernel,
+    ) -> Result<(), Decline> {
+        match self.overhangs_blocked_k() && !self.masks_past_k(problem, microkernel) {
+            true => Err(MATMUL_PACKED_WALK_PAST_K),
+            false => Ok(()),
+        }
+    }
+}
+
+impl MatmulPartitioning {
     /// The dimensions a plain space frees, but those `compiled` compiles in and the grouped rows,
     /// which stay compiled in.
     fn dynamic_plain(&self, compiled: &[Dimension]) -> Vec<Dimension> {
@@ -439,6 +471,30 @@ impl MatmulPartitioning {
                 )
             }
         }
+    }
+
+    /// Whether `microkernel`'s stages read zeros past the end of `K`: an NVFP4 pair in rows, whose
+    /// `K` ends on a whole word of block scales, so a mask over the blocks alone never cuts a
+    /// line. A box drained whole for the TMA engine or a destination to take stays refused. The
+    /// TMA engine fills no stage here: it lands a weight in tiles alone.
+    fn masks_past_k(
+        &self,
+        problem: &MatmulRoutineProblem,
+        microkernel: &CubeStagedMatmulMicrokernel,
+    ) -> bool {
+        let in_rows = |input: MatmulOperand| {
+            problem
+                .inputs
+                .get(input)
+                .packing()
+                .is_some_and(|packing| packing.operand.tile_order().is_none())
+        };
+        let scale_word = PlaneFragmentInstruction::scale_word_values(NVFP4_FORM);
+        microkernel.plane().instruction().form() == Some(NVFP4_FORM)
+            && microkernel.store() == CubeStagedStore::Fragments
+            && MatmulOperand::INPUTS.into_iter().all(in_rows)
+            && problem.k.is_multiple_of(scale_word)
+            && !self.overhangs(KI)
     }
 
     /// Whether `out`'s writes are masked only where the tiles overhang it, or the launch holds
