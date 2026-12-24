@@ -22,13 +22,13 @@ use cubecl::tile::stage::{Pipelining, RingFill, RingRoom, RingShape, StagedOpera
 use cubecl::tile::{
     BaseRegion, Dimension, FragmentSource, LaneMap, Levels, Scratch, Space, StageStorage,
 };
-use cubek_std::Hardware;
 use cubek_std::layout::stored::{BlockScales, Packing};
 use cubek_std::matmul_dimensions::{K, KB, KI, M, MB, MI, N, NB, NI};
 use cubek_std::microkernel::{
     CubePlanes, CubeStaging, FillRegisters, GlobalStream, KernelEstimate, Microkernel,
     OperandSource, RingLayout, StageLayout, StagedOperand,
 };
+use cubek_std::{Hardware, block_scaled_mma};
 
 /// A box of the output one cube owns: it stages the box's rows of the lhs and columns of the rhs
 /// a step of `K` at a time, and its planes each run a [`PlaneFragmentMatmulMicrokernel`] out of every
@@ -118,6 +118,12 @@ pub enum CubeStagedDrain {
     },
 }
 
+const NO_FRAGMENT_WHY: &str = "the device offers no matrix instruction for the product's elements \
+                               and sum at these settings' grid";
+
+const NO_BLOCK_SCALED_INSTRUCTION_WHY: &str =
+    "no block-scaled matrix instruction takes the two packed inputs' formats";
+
 impl CubeStagedMatmulMicrokernel {
     /// What a device committing to no plane width is declined with.
     pub const NO_PLANE_WIDTH: Decline = Decline::DeviceLacks {
@@ -132,8 +138,7 @@ impl CubeStagedMatmulMicrokernel {
 
     /// What a float product no matrix instruction opens a sum for is declined with.
     pub const NO_FRAGMENT: Decline = Decline::DeviceLacks {
-        why: "the device offers no matrix instruction for the product's elements and sum at these \
-              settings' grid",
+        why: NO_FRAGMENT_WHY,
     };
 
     /// What a setting leaving an input unstaged that no plane reads in place is declined with.
@@ -141,9 +146,9 @@ impl CubeStagedMatmulMicrokernel {
         why: "a plane cannot read the unstaged input where it lies",
     };
 
-    /// What two packed inputs no instruction multiplies as stored are declined with.
+    /// What two packed inputs are declined with on a device with no block-scaled instruction.
     pub const NO_BLOCK_SCALED_INSTRUCTION: Decline = Decline::DeviceLacks {
-        why: "no block-scaled matrix instruction takes the two packed inputs' formats",
+        why: NO_BLOCK_SCALED_INSTRUCTION_WHY,
     };
 
     /// What two packed inputs are declined with at settings staging more than one step.
@@ -921,15 +926,7 @@ impl CubeStagedMatmulMicrokernel {
         opens: bool,
     ) -> Decline {
         if settings.plane.holder == ComputeScope::MMA_PLANE_GROUP {
-            let why = settings.decline();
-            return match PlaneFragmentMatmulMicrokernel::offered_for(
-                hw,
-                item,
-                settings.plane.holder,
-            ) {
-                false => Decline::DeviceLacks { why },
-                true => Decline::Unserved { why },
-            };
+            return Self::elements_refusal(hw, item, settings.plane.holder, settings.decline());
         }
         if hw.plane_dim().is_err() {
             return Self::NO_PLANE_WIDTH;
@@ -941,8 +938,28 @@ impl CubeStagedMatmulMicrokernel {
             return Self::UNSTAGED_UNREAD;
         }
         match item.blocks {
-            None => Self::NO_FRAGMENT,
+            None => Self::elements_refusal(hw, item, settings.plane.holder, NO_FRAGMENT_WHY),
             Some(space) => Self::refusal_in_blocks(hw, item, settings, space),
+        }
+    }
+
+    /// `why`, as the device's lack where it has no matrix instruction for the item's elements,
+    /// as bound or rounded.
+    fn elements_refusal(
+        hw: &Hardware,
+        item: &MatmulWorkItem,
+        holder: ComputeScope,
+        why: &'static str,
+    ) -> Decline {
+        let offered =
+            |item: &MatmulWorkItem| PlaneFragmentMatmulMicrokernel::offered_for(hw, item, holder);
+        match offered(item)
+            || item
+                .rounded()
+                .is_some_and(|read| offered(&item.read_as(read)))
+        {
+            true => Decline::Unserved { why },
+            false => Decline::DeviceLacks { why },
         }
     }
 
@@ -973,9 +990,17 @@ impl CubeStagedMatmulMicrokernel {
         space: MatmulBlocks,
     ) -> Decline {
         if space.packings.lhs.is_some() && space.packings.rhs.is_some() {
-            return match Self::opened(hw, item, &settings.stage_steps(1)).next() {
-                Some(_) => Self::PACKED_PAIR_STAGES_ONE_STEP,
-                None => Self::NO_BLOCK_SCALED_INSTRUCTION,
+            // At one step a stage, the listing that came back empty is the one to ask.
+            let opens_at_one_step = settings.stage_steps.get() > 1
+                && Self::opened(hw, item, &settings.stage_steps(1))
+                    .next()
+                    .is_some();
+            return match (opens_at_one_step, block_scaled_mma(hw).next()) {
+                (true, _) => Self::PACKED_PAIR_STAGES_ONE_STEP,
+                (false, Some(_)) => Decline::FormatUnserved {
+                    why: NO_BLOCK_SCALED_INSTRUCTION_WHY,
+                },
+                (false, None) => Self::NO_BLOCK_SCALED_INSTRUCTION,
             };
         }
         let item = &item.with_blocks(space.finest());
@@ -1893,7 +1918,7 @@ impl From<CubeStagedWgmmaDecline> for Decline {
 mod tests {
     use super::*;
     use crate::matmul::{MatmulBlocks, MatmulLayout, MatmulReading, MatmulRows};
-    use cubecl::features::{MmaConfig, WgmmaConfig, WgmmaElems};
+    use cubecl::features::{MmaConfig, ScaledMmaConfig, WgmmaConfig, WgmmaElems};
     use cubecl::ir::FloatKind;
     use cubecl::tile::Instruction;
     use cubek_std::devices;
@@ -2034,7 +2059,8 @@ mod tests {
         assert!(both.is_err(), "{both:?}");
     }
 
-    /// A card with no block-scaled instruction lacks it however many steps the settings stage.
+    /// A card with no block-scaled instruction lacks it however many steps the settings stage;
+    /// one whose instructions take other formats does not serve these.
     #[test]
     fn a_packed_pair_on_a_card_without_its_instruction_names_the_instruction() {
         let (f16, f32) = (
@@ -2061,12 +2087,36 @@ mod tests {
             refused.err(),
             Some(CubeStagedMatmulMicrokernel::NO_BLOCK_SCALED_INSTRUCTION)
         );
+
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let hw = devices::offering_scaled_mma(
+            hw,
+            [ScaledMmaConfig {
+                a_type: e4m3,
+                b_type: e4m3,
+                cd_type: f32,
+                scales_type: ElemType::Float(FloatKind::UE8M0),
+                m: 16,
+                n: 8,
+                k: 32,
+                scales_factor: 1,
+            }],
+        );
+        let refused =
+            CubeStagedMatmulMicrokernel::best(&hw, &decoding_nvfp4(nvfp4(), f16, f32), &two_steps);
+
+        assert_eq!(
+            refused.err(),
+            Some(Decline::FormatUnserved {
+                why: NO_BLOCK_SCALED_INSTRUCTION_WHY
+            })
+        );
     }
 
-    /// A card lacks the plane group MMA for elements none of its forms takes, and lacks nothing
-    /// where one takes them.
+    /// A card lacks an instruction for elements none of its own takes, and lacks nothing where
+    /// one takes them.
     #[test]
-    fn a_plane_group_refusal_blames_the_card_only_for_elements_its_mma_does_not_take() {
+    fn a_refusal_blames_the_card_only_for_elements_no_instruction_takes() {
         let f16 = ElemType::Float(FloatKind::F16);
         let f64 = ElemType::Float(FloatKind::F64);
         let hw = devices::offering_wgmma(
@@ -2100,6 +2150,20 @@ mod tests {
 
         assert_eq!(lacking.err(), Some(Decline::DeviceLacks { why }));
         assert_eq!(offered, Decline::Unserved { why });
+
+        let settings = CubeStagedMatmulMicrokernelSettings::DEFAULT;
+        let ungridded = CubeStagedMatmulMicrokernel::emptied(
+            &offering_f16(),
+            &item(f16, f32),
+            &settings,
+            false,
+        );
+        assert_eq!(
+            ungridded,
+            Decline::Unserved {
+                why: NO_FRAGMENT_WHY
+            }
+        );
     }
 
     /// A device whose deepest 16-bit instruction is deeper than an NVFP4 scale block, as RDNA's

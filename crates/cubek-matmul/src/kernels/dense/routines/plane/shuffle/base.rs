@@ -120,8 +120,8 @@ impl PlaneShuffleMatmulRoutine {
     /// What a rhs packed along `N` declines where the output is not written in vectors as wide as
     /// a stored word holds values: the plane sums the decoded words in place, which nothing
     /// narrows before the write.
-    pub const PACKED_ROWS_WIDER_THAN_OUTPUT: Decline = Decline::DeviceLacks {
-        why: "a word of the packed rhs holds more values than one vector takes",
+    pub const PACKED_ROWS_WIDER_THAN_OUTPUT: Decline = Decline::Unserved {
+        why: "a word of the packed rhs holds more values than one vector of the output takes",
     };
 
     /// What a device that does not say how many compute units it has declines a capped launch

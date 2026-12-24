@@ -28,13 +28,13 @@ pub const GATED_NVFP4_OUT_ELEMENT_UNSERVED: Decline = Decline::Unserved {
 
 /// Declined on a device that does not convert to `e2m1x2`, which the NVFP4 sink stores its values
 /// in.
-pub const GATED_NVFP4_NEEDS_E2M1_CONVERSION: Decline = Decline::Unserved {
+pub const GATED_NVFP4_NEEDS_E2M1_CONVERSION: Decline = Decline::DeviceLacks {
     why: "fused gated SwiGLU + NVFP4 converts its values to e2m1x2, and this device has no such conversion",
 };
 
 /// Declined on a device that does not convert to `e4m3`, which the NVFP4 sink stores its block
 /// scales in.
-pub const GATED_NVFP4_NEEDS_E4M3_CONVERSION: Decline = Decline::Unserved {
+pub const GATED_NVFP4_NEEDS_E4M3_CONVERSION: Decline = Decline::DeviceLacks {
     why: "fused gated SwiGLU + NVFP4 converts its block scales to e4m3, and this device has no such conversion",
 };
 

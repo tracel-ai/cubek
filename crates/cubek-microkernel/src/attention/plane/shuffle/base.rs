@@ -118,13 +118,9 @@ impl Microkernel for PlaneShuffleAttentionMicrokernel {
     const DECLINE: &'static str =
         "the plane shuffle needs a fixed plane width its units per key divide, and at most 8 rows";
 
-    /// A device committing to no plane width, else rows or units the settings do not fit.
+    /// A device committing to no plane width, else settings its width or rows do not fit.
     fn refusal(hw: &Hardware, _item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
-        let why = Self::decline(settings);
-        match hw.plane_dim() {
-            Err(_) => Decline::DeviceLacks { why },
-            Ok(_) => Decline::ShapeUnserved { why },
-        }
+        Self::plane_refusal(hw, settings)
     }
 
     /// A star off the default: eight rows a plane, thirty-two units on a key, four keys in flight.

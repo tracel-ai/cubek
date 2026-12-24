@@ -1011,7 +1011,7 @@ fn staged_cube_declines(why: &Decline) -> bool {
 
 /// [`staged_cube_declines`] for a float product.
 fn staged_cube_float_declines(why: &Decline) -> bool {
-    staged_cube_declines(why) || *why == CubeStagedMatmulMicrokernel::NO_FRAGMENT
+    staged_cube_declines(why) || why.why() == CubeStagedMatmulMicrokernel::NO_FRAGMENT.why()
 }
 
 /// [`staged_cube_declines`] for a float activation against a packed stack.
@@ -1024,7 +1024,7 @@ fn staged_cube_decoding_declines(why: &Decline) -> bool {
 /// [`staged_cube_declines`] for packed rows against a packed stack.
 fn staged_cube_pair_declines(why: &Decline) -> bool {
     staged_cube_declines(why)
-        || *why == CubeStagedMatmulMicrokernel::NO_BLOCK_SCALED_INSTRUCTION
+        || why.why() == CubeStagedMatmulMicrokernel::NO_BLOCK_SCALED_INSTRUCTION.why()
         || *why == CubeStagedMatmulMicrokernel::PACKED_PAIR_STAGES_ONE_STEP
 }
 

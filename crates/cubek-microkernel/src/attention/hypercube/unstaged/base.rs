@@ -143,13 +143,9 @@ impl Microkernel for HypercubeUnstagedAttentionMicrokernel {
 
     const DECLINE: &'static str = "the unstaged hypercube splits one head's keys across cubes, on planes of one precise width";
 
-    /// A device committing to no plane width, else a shape its cubes do not take.
+    /// A device committing to no plane width, else settings its cubes do not take.
     fn refusal(hw: &Hardware, _item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
-        let why = Self::decline(settings);
-        match hw.plane_dim() {
-            Err(_) => Decline::DeviceLacks { why },
-            Ok(_) => Decline::ShapeUnserved { why },
-        }
+        Self::plane_refusal(hw, settings)
     }
 
     /// Its lead's list ([`HypercubeUnstagedAttentionMicrokernelSettings::listed`]).
@@ -252,6 +248,12 @@ mod tests {
         assert!(
             HypercubeUnstagedAttentionMicrokernel::best(&devices::m2_pro(), &item, &multi_head)
                 .is_err()
+        );
+        assert_eq!(
+            HypercubeUnstagedAttentionMicrokernel::best(&devices::h100(), &item, &multi_head).err(),
+            Some(Decline::Unserved {
+                why: HypercubeUnstagedAttentionMicrokernel::DECLINE
+            })
         );
     }
 }
