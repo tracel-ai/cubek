@@ -6,10 +6,11 @@ use crate::kernels::tensor::{StoredRead, StoredTensor};
 use crate::kernels::{
     CandidateGroup, CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine,
     CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey,
-    MatmulPrepared, MatmulRace, MatmulRoutineProblem, MatmulRoutineSettings, MatmulSink,
-    MatmulSinkOutput, MatmulTensors, MatmulWorkspace, OperandKey, PlaneShuffleMatmulRoutine,
-    TensorDequantizer, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine,
+    MATMUL_SCALED_BESIDE_FLOAT, MatmulKey, MatmulPrepared, MatmulRace, MatmulRoutineProblem,
+    MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors, MatmulWorkspace,
+    OperandKey, PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutine,
+    UnitWholeKMatmulRoutine,
 };
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::MatmulOperand;
@@ -188,6 +189,7 @@ impl MatmulCandidate {
     /// # Errors
     ///
     /// The [`CandidateGroup`]'s refusal of the key's operand kinds, else
+    /// [`MATMUL_SCALED_BESIDE_FLOAT`] as a launch's tensors are refused, else
     /// [`MATMUL_KEY_UNREAD`], else the routine's [`Decline`].
     pub fn admit(&self, key: &MatmulKey) -> Result<MatmulPrepared, Decline> {
         self.admit_problem(key).map(|(_, prepared)| prepared)
@@ -321,6 +323,9 @@ impl MatmulCandidate {
         key: &MatmulKey,
     ) -> Result<(MatmulRoutineProblem, MatmulPrepared), Decline> {
         self.group.admits(key.is_packed())?;
+        if key.is_packed() && !key.may_hold_packing(&self.hw) {
+            return Err(MATMUL_SCALED_BESIDE_FLOAT);
+        }
         let problem = key.to_problem(&self.hw).ok_or(MATMUL_KEY_UNREAD)?;
         let prepared = MatmulSettingLauncher::prepare(&self.hw, &problem, self.settings)?;
         Ok((problem, prepared))
@@ -603,6 +608,32 @@ mod tests {
         assert_eq!(
             floor.admit(&float_key(256)),
             Err(crate::kernels::PACKED_SETTING_FLOAT_INPUTS)
+        );
+    }
+
+    #[test]
+    fn admit_refuses_scaled_8_bit_floats_no_packed_input_stands_beside() {
+        use cubecl::quant::scheme::QuantScheme;
+
+        let scaled = OperandKey {
+            kind: OperandKind::Quantized(QuantScheme::fp8_per_row()),
+            ..OperandKey::float(Some(K), MatmulBatching::Shared)
+        };
+        let float = OperandKey::float(Some(K), MatmulBatching::Shared);
+        let packed = unit_registers(devices::rtx_pro_6000(), CandidateGroup::Packed);
+        let beside = |rhs| MatmulKey {
+            lhs: scaled,
+            rhs,
+            ..nvfp4_key(1024)
+        };
+
+        assert_eq!(
+            packed.admit(&beside(float)),
+            Err(MATMUL_SCALED_BESIDE_FLOAT)
+        );
+        assert_ne!(
+            packed.admit(&beside(nvfp4_key(1024).rhs)),
+            Err(MATMUL_SCALED_BESIDE_FLOAT)
         );
     }
 

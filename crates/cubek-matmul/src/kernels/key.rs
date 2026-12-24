@@ -1090,6 +1090,14 @@ impl MatmulKey {
         problem
     }
 
+    /// Whether either input is packed on `hw`, or laid out as no packing `hw` reads: `false` where
+    /// both are floats, under scales or not.
+    pub(crate) fn may_hold_packing(&self, hw: &Hardware) -> bool {
+        let lhs = self.lhs.packing([M, K], hw);
+        let rhs = self.rhs.packing([K, N], hw);
+        !matches!((lhs, rhs), (Some(None), Some(None)))
+    }
+
     fn to_packed_problem(&self, hw: &Hardware) -> Option<MatmulRoutineProblem> {
         let packings = MatmulOperands {
             lhs: self.lhs.packing([M, K], hw)?,
