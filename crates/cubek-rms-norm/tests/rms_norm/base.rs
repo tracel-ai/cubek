@@ -1,17 +1,11 @@
-//! What every RMS-norm routine computes: each row divided by its root mean square and scaled by a
-//! weight row, `out = x / sqrt(mean(x²) + ε) · γ`, at shapes chosen to be awkward: a decode step's
-//! model row, a prompt's head rows, a short row, a prime row that binds one element at a time, a
-//! row one line past a power of two, a row longer than a plane's registers hold, and a weight with
-//! a row for each row.
+//! Shared RMS-norm integration test cases and checker against `f64` host reference.
 
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
 use cubek_matmul::kernels::tensor::PlainTensor;
-use cubek_rms_norm::kernels::{RmsNormCall, RmsNormRoutine, RmsNormRoutineCandidate};
-use cubek_std::Hardware;
-use cubek_std::microkernel::Microkernel;
+use cubek_rms_norm::kernels::{RmsNormCall, RmsNormCandidate};
 use cubek_test_utils::{HostData, HostDataType, HostDataVec, ScopeChecker, TestInput, Written};
 use half::f16;
 
@@ -21,13 +15,13 @@ pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 /// The `ε` every case adds to the mean of squares.
 pub const EPSILON: f32 = 1e-6;
 
-/// Which declines a routine may answer a case with.
+/// Which declines a candidate family may answer a case with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Declines {
-    /// None: the family's floor, which a decline would leave with nothing to fall back on.
+    /// None: the family's floor, which must serve every case.
     Never,
-    /// Its microkernel's own, where the device runs none at the case.
-    AsItsMicrokernelStates,
+    /// Unserved declines matching `expected_reason` when the device lacks committed plane width.
+    Expected(&'static str),
 }
 
 /// `rows` rows of `dim`, scaled by one weight row, or by a weight row for each row.
@@ -61,24 +55,17 @@ impl Rows {
         }
     }
 
-    /// Every case a routine is held to.
+    /// Every case a candidate is held to.
     pub fn awkward() -> [Self; 9] {
         [
-            // Decode steps: the model's row, and a head norm's rows.
             Self::new(1, 2560),
             Self::new(16, 128),
-            // A prompt's rows of the model and of its heads.
             Self::new(37, 1024),
             Self::new(300, 128),
-            // A short row, a prime one that binds one element at a time, and one a line past a
-            // power of two.
             Self::new(3, 96),
             Self::new(2, 111),
             Self::new(1, 4100),
-            // A row longer than a plane's registers hold, which only the cube and the floor take.
             Self::new(2, 8192),
-            // A weight a row, as the query and key heads of a decode step share their norms'
-            // weights.
             Self::new(6, 128).weight_a_row(),
         ]
     }
@@ -125,22 +112,20 @@ impl Rows {
         HostData::row_major(HostDataVec::F32(out), shape![self.rows, self.dim])
     }
 
-    /// Values in `[-2, 2)`, not periodic in any extent a case uses.
     fn wobble(i: usize, salt: usize) -> f32 {
         ((i.wrapping_mul(2654435761) + salt * 40503) % 2048) as f32 / 512.0 - 2.0
     }
 }
 
-/// A routine at one of its settings, on one case, in one element.
+/// One RMS-norm candidate, on one case, in one element.
 #[derive(Clone)]
-pub struct RmsNormCase<R: RmsNormRoutine<M>, M: Microkernel> {
-    candidate: RmsNormRoutineCandidate<R>,
+pub struct RmsNormCase {
+    candidate: RmsNormCandidate,
     element: ElemType,
     rows: Rows,
-    microkernel: core::marker::PhantomData<M>,
 }
 
-impl<R: RmsNormRoutine<M>, M: Microkernel> core::fmt::Debug for RmsNormCase<R, M> {
+impl core::fmt::Debug for RmsNormCase {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
@@ -152,26 +137,19 @@ impl<R: RmsNormRoutine<M>, M: Microkernel> core::fmt::Debug for RmsNormCase<R, M
     }
 }
 
-/// An RMS-norm routine against the reference, refusing only as `declines` allows.
-pub struct RmsNorm<R, M> {
-    routine: R,
+/// An RMS-norm checker verifying candidates against the reference.
+pub struct RmsNorm {
     declines: Declines,
-    microkernel: core::marker::PhantomData<M>,
 }
 
-impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> RmsNorm<R, M> {
-    pub fn new(routine: R, declines: Declines) -> Self {
-        Self {
-            routine,
-            declines,
-            microkernel: core::marker::PhantomData,
-        }
+impl RmsNorm {
+    pub fn new(declines: Declines) -> Self {
+        Self { declines }
     }
 
-    /// Every setting the routine lists on the test device, in `f32` and `f16`, on every case.
-    pub fn every_case(&self) -> Vec<RmsNormCase<R, M>> {
-        let hw = Hardware::from_client(&cubecl::test_device().client());
-        RmsNormRoutineCandidate::list(self.routine, &hw)
+    /// Expands `candidates` across `f32` and `f16` and every awkward row shape.
+    pub fn cases(candidates: Vec<RmsNormCandidate>) -> Vec<RmsNormCase> {
+        candidates
             .into_iter()
             .flat_map(|candidate| {
                 [F32, F16].into_iter().flat_map(move |element| {
@@ -180,7 +158,6 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> RmsNorm<R, M> {
                         candidate: candidate.clone(),
                         element,
                         rows,
-                        microkernel: core::marker::PhantomData,
                     })
                 })
             })
@@ -202,12 +179,9 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> RmsNorm<R, M> {
     }
 }
 
-impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> ScopeChecker for RmsNorm<R, M> {
-    type Case = RmsNormCase<R, M>;
+impl ScopeChecker for RmsNorm {
+    type Case = RmsNormCase;
 
-    /// # Panics
-    ///
-    /// Where the routine refuses a case it may not.
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
         let rows = case.rows;
         let call = RmsNormCall {
@@ -228,8 +202,8 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> ScopeChecker for RmsNorm<R, M>
         };
         let out = match (case.candidate.launch(&call), self.declines) {
             (Ok(out), _) => out,
-            (Err(why), Declines::AsItsMicrokernelStates)
-                if why == (Decline::Unserved { why: M::DECLINE }) =>
+            (Err(why), Declines::Expected(expected))
+                if why == (Decline::Unserved { why: expected }) =>
             {
                 return Err(why);
             }
@@ -246,7 +220,6 @@ impl<R: RmsNormRoutine<M> + Copy, M: Microkernel> ScopeChecker for RmsNorm<R, M>
         vec![case.rows.reference(case.element)]
     }
 
-    /// `f16` keeps ten bits of each value it reads and writes.
     fn tolerance(&self, case: &Self::Case) -> f32 {
         match case.element {
             F16 => 4e-3,

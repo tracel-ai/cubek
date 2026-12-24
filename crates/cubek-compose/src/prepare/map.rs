@@ -20,9 +20,9 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use crate::planning::{MapMicrokernel, MicrokernelNode, ProblemNode, StagePlan};
-use crate::prepare::extract::StageExtractor;
-use crate::prepare::preparer::PreparedStage;
-use crate::prepare::row_store::{RowStoreLaunch, RowStorePreparer};
+use crate::prepare::extract::{StageExtractor, StageLaunch};
+use crate::prepare::row_store::RowStorePreparer;
+use crate::prepare::stage::PreparedStage;
 use crate::problem::{ElementaryProblem, MapOp};
 use crate::settings::CubeCompositionSettings;
 
@@ -31,6 +31,8 @@ const UNSUPPORTED_POINTWISE: &str =
 const NON_FLOAT_ELEMENT: &str = "pointwise map microkernel requires floating-point elements";
 const INPUT_ELEMENT_MISMATCH: &str =
     "pointwise map inputs must share a single floating-point storage element";
+const OUTPUT_ELEMENT_MISMATCH: &str =
+    "plain pointwise map output element must match the input floating-point element";
 const EMPTY_ROW_DIM: &str = "pointwise map requires a non-empty innermost dimension";
 const TOO_MANY_INPUT_VIEWS: &str = "pointwise map exceeds CubeMapMicrokernel input view capacity";
 const TOO_MANY_STEPS: &str = "pointwise map exceeds CubeMapMicrokernel step capacity";
@@ -77,7 +79,8 @@ impl MapSpecs {
                 why: UNSUPPORTED_POINTWISE,
             });
         };
-        let out = extractor.operand(out_id, UNSUPPORTED_POINTWISE)?;
+        let out_operand = extractor.extract_operand(out_id, UNSUPPORTED_POINTWISE)?;
+        let out = out_operand.spec;
         if out.is_scalar {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_POINTWISE,
@@ -92,12 +95,17 @@ impl MapSpecs {
             .iter()
             .fold(1usize, |acc, &d| acc.saturating_mul(space.extent(d)));
 
-        let out_binding = extractor.binding(out_id).ok_or(Decline::Unserved {
-            why: UNSUPPORTED_POINTWISE,
-        })?;
+        let out_binding = out_operand.binding_or(UNSUPPORTED_POINTWISE)?;
         let store = RowStorePreparer::row_store_of_scheme(&out_binding.scheme, dim_count)?;
-        let element = extract_float_element(stage, &extractor, out_binding.storage_elem)?;
-        let (program, restricted_dims) = compile_program(stage, &extractor, &out.dims, out_id)?;
+        let (element, scalar_id) =
+            extract_float_element(stage, &extractor, out_binding.storage_elem)?;
+        if store == RowStore::Plain && out_binding.storage_elem != element {
+            return Err(Decline::Unserved {
+                why: OUTPUT_ELEMENT_MISMATCH,
+            });
+        }
+        let (program, restricted_dims) =
+            compile_program(stage, &extractor, &out.dims, out_id, scalar_id, store)?;
 
         Ok(Self {
             program,
@@ -148,10 +156,10 @@ impl MapSpecs {
         partitioning: &Partitioning,
         vectorize: impl FnOnce(&mut Vectorization<MapTileOperand>),
     ) -> usize {
-        let mut operands = Vec::with_capacity(self.program.distinct_operand_count() + 1);
-        operands.push(MapTileOperand::Out);
-        for idx in 0..self.program.distinct_operand_count() {
-            operands.push(MapTileOperand::Input(idx as u8));
+        let count = self.program.distinct_operand_count();
+        let mut operands = [MapTileOperand::Out; MAX_MAP_INPUT_COUNT + 1];
+        for idx in 0..count {
+            operands[idx + 1] = MapTileOperand::Input(idx as u8);
         }
         RowStorePreparer::settle_row_width(
             hw,
@@ -159,7 +167,7 @@ impl MapSpecs {
             self.element,
             self.store,
             partitioning,
-            &operands,
+            &operands[..=count],
             vectorize,
         )
     }
@@ -176,11 +184,7 @@ impl MapSpecs {
         let ops = self.program.operation_count();
         let stream = || GlobalStream::new((rows * run * size) as u64, run * size);
         let reads = (0..self.program.input_count).map(|_| stream()).collect();
-        RowStorePreparer::single_stage_cube_staging(
-            (ops * rows * run) as f64,
-            reads,
-            vec![stream()],
-        )
+        RowStorePreparer::cube_staging_plain((ops * rows * run) as f64, reads, vec![stream()])
     }
 }
 
@@ -208,14 +212,14 @@ impl MapPreparer {
         let max_units = hw.properties.hardware.max_units_per_cube as usize;
         let target_units = settings
             .units_per_group_count
-            .unwrap_or(CubeMapMicrokernelSettings::DEFAULT.units)
+            .unwrap_or(CubeMapMicrokernelSettings::DEFAULT.unit_count)
             .get();
         let capped_units = (max_units / groups_to_fit).max(1).min(target_units);
         let mk_settings = CubeMapMicrokernelSettings {
-            units: NonZeroUsize::new(capped_units).unwrap_or(NonZeroUsize::MIN),
-            lines: settings
+            unit_count: NonZeroUsize::new(capped_units).unwrap_or(NonZeroUsize::MIN),
+            line_count: settings
                 .lines_per_unit_count
-                .unwrap_or(CubeMapMicrokernelSettings::DEFAULT.lines),
+                .unwrap_or(CubeMapMicrokernelSettings::DEFAULT.line_count),
         };
         let microkernel = CubeMapMicrokernel::best(hw, &item, &mk_settings)?;
         let store = specs.store;
@@ -231,7 +235,7 @@ impl MapPreparer {
         );
         let groups = (settings.planes_per_cube_count as usize)
             .max(groups_to_fit)
-            .min((max_units / microkernel.units().max(1)).max(1))
+            .min((max_units / microkernel.unit_count().max(1)).max(1))
             .min(staged)
             .max(1);
         let run_box = [
@@ -260,19 +264,21 @@ impl MapPreparer {
             stage,
             contract,
             include_estimate,
-            RowStoreLaunch {
+            StageLaunch {
                 scope: Scope::Cube,
                 partitioning,
                 resources: CubeResources {
-                    plane_width: microkernel.units() as u32,
+                    plane_width: microkernel.unit_count() as u32,
                     shared_memory: stage_bytes,
                 },
                 lane_count: width,
-                element_count,
+                output_element_count: element_count,
                 out_elem_size_bytes: specs.out_elem_size_bytes,
-                include_batch: false,
-                store,
+                supports_sink: true,
+                workspace_layout: None,
             },
+            false,
+            store,
             MicrokernelNode::Map(MapMicrokernel::Cube {
                 microkernel: Box::new(microkernel),
                 store,
@@ -289,53 +295,66 @@ fn extract_float_element(
     stage: &StagePlan,
     extractor: &StageExtractor<'_>,
     out_elem: ElemType,
-) -> Result<ElemType, Decline> {
-    let inputs = stage.problem.inputs();
-    if inputs.len() > MAX_MAP_INPUT_COUNT {
+) -> Result<(ElemType, Option<TensorId>), Decline> {
+    let mut tensor_count = 0usize;
+    let mut scalar_id: Option<TensorId> = None;
+    let mut shared: Option<ElemType> = None;
+    for &id in stage.problem.inputs() {
+        classify_map_input(
+            extractor,
+            id,
+            &mut tensor_count,
+            &mut scalar_id,
+            &mut shared,
+        )?;
+    }
+    let elem = match shared {
+        Some(elem) => elem,
+        None => RowStorePreparer::require_float(out_elem, NON_FLOAT_ELEMENT)?,
+    };
+    Ok((elem, scalar_id))
+}
+
+fn classify_map_input(
+    extractor: &StageExtractor<'_>,
+    id: TensorId,
+    tensor_count: &mut usize,
+    scalar_id: &mut Option<TensorId>,
+    shared: &mut Option<ElemType>,
+) -> Result<(), Decline> {
+    let operand = extractor.extract_operand(id, UNSUPPORTED_POINTWISE)?;
+    if operand.spec.is_scalar {
+        return match scalar_id.replace(id) {
+            Some(_) => Err(Decline::Unserved {
+                why: UNSUPPORTED_POINTWISE,
+            }),
+            None => Ok(()),
+        };
+    }
+    *tensor_count += 1;
+    if *tensor_count > MAX_MAP_INPUT_COUNT {
         return Err(Decline::Unserved {
             why: TOO_MANY_INPUT_VIEWS,
         });
     }
-    if inputs.is_empty() {
-        return require_float(out_elem);
+    let binding = operand.binding_or(UNSUPPORTED_POINTWISE)?;
+    let elem = RowStorePreparer::require_float(binding.storage_elem, NON_FLOAT_ELEMENT)?;
+    if shared.is_some_and(|prev| prev != elem) {
+        return Err(Decline::Unserved {
+            why: INPUT_ELEMENT_MISMATCH,
+        });
     }
-    let mut shared: Option<ElemType> = None;
-    for &id in inputs {
-        let spec = extractor.operand(id, UNSUPPORTED_POINTWISE)?;
-        if spec.is_scalar {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_POINTWISE,
-            });
-        }
-        let binding = extractor.binding(id).ok_or(Decline::Unserved {
-            why: UNSUPPORTED_POINTWISE,
-        })?;
-        let elem = require_float(binding.storage_elem)?;
-        if shared.is_some_and(|prev| prev != elem) {
-            return Err(Decline::Unserved {
-                why: INPUT_ELEMENT_MISMATCH,
-            });
-        }
-        shared = Some(elem);
-    }
-    shared.ok_or(Decline::Unserved {
-        why: UNSUPPORTED_POINTWISE,
-    })
-}
-
-fn require_float(elem: ElemType) -> Result<ElemType, Decline> {
-    match elem {
-        ElemType::Float(_) => Ok(elem),
-        _ => Err(Decline::Unserved {
-            why: NON_FLOAT_ELEMENT,
-        }),
-    }
+    *shared = Some(elem);
+    Ok(())
 }
 
 struct ProgramCompiler<'a> {
     stage: &'a StagePlan,
     extractor: &'a StageExtractor<'a>,
     out_dims: &'a [Dimension],
+    scalar_id: Option<TensorId>,
+    store: RowStore,
+    used_scalar: bool,
     inputs: [MapInputView; MAX_MAP_INPUT_COUNT],
     input_count: usize,
     steps: [MapStep; MAX_MAP_STEP_COUNT],
@@ -349,24 +368,6 @@ struct ProgramCompiler<'a> {
 }
 
 impl<'a> ProgramCompiler<'a> {
-    fn new(
-        stage: &'a StagePlan,
-        extractor: &'a StageExtractor<'a>,
-        out_dims: &'a [Dimension],
-    ) -> Self {
-        Self {
-            stage,
-            extractor,
-            out_dims,
-            inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
-            input_count: 0,
-            steps: [MapStep::UNUSED; MAX_MAP_STEP_COUNT],
-            step_count: 0,
-            restricted_dims: Vec::new(),
-            values: Vec::new(),
-        }
-    }
-
     fn compile_node(&mut self, node: &ProblemNode) -> Result<(), Decline> {
         let ElementaryProblem::Map(op) = node.problem else {
             return Err(Decline::Unserved {
@@ -378,16 +379,23 @@ impl<'a> ProgramCompiler<'a> {
                 why: UNSUPPORTED_POINTWISE,
             });
         };
-        let dst = self.extractor.operand(dst_id, UNSUPPORTED_POINTWISE)?;
-        if dst.dims != self.out_dims {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_POINTWISE,
-            });
-        }
+        self.extractor
+            .operand_with_dims(dst_id, self.out_dims, UNSUPPORTED_POINTWISE)?;
         if let MapOp::Restrict { dim, index } = op {
             return self.compile_restrict(node, dim, index, dst_id);
         }
-        self.compile_compute(node, dst_id)
+        let step =
+            RowStorePreparer::compile_map_step(op, &node.inputs, UNSUPPORTED_POINTWISE, |id| {
+                self.resolve_operand(id)
+            })?;
+        let step_idx = RowStorePreparer::push_map_step(
+            &mut self.steps,
+            &mut self.step_count,
+            step,
+            TOO_MANY_STEPS,
+        )?;
+        self.values.push((dst_id, MapOperand::Step(step_idx)));
+        Ok(())
     }
 
     fn compile_restrict(
@@ -402,21 +410,30 @@ impl<'a> ProgramCompiler<'a> {
                 why: INVALID_RESTRICT,
             });
         };
-        let operand_index = self.external_input_index(src_id)?;
-        let src = self.extractor.operand(src_id, INVALID_RESTRICT)?;
+        let operand_index = self.external_tensor_input_index(src_id)?;
+        let src = self
+            .extractor
+            .extract_operand(src_id, INVALID_RESTRICT)?
+            .spec;
         let extent = self.stage.problem.space().extent(dim);
-        if self.out_dims.contains(&dim) || !src.dims.contains(&dim) || index >= extent {
+        if self.out_dims.contains(&dim)
+            || collides_with_row_store(self.store, dim)
+            || !src.dims.contains(&dim)
+            || index >= extent
+            || !src
+                .dims
+                .iter()
+                .copied()
+                .filter(|&d| d != dim)
+                .eq(self.out_dims.iter().copied())
+        {
             return Err(Decline::Unserved {
                 why: INVALID_RESTRICT,
             });
         }
-        let without_dim: Vec<Dimension> = src.dims.iter().copied().filter(|&d| d != dim).collect();
-        if without_dim != self.out_dims {
-            return Err(Decline::Unserved {
-                why: INVALID_RESTRICT,
-            });
+        if !self.restricted_dims.iter().any(|&(d, _)| d == dim) {
+            self.restricted_dims.push((dim, extent));
         }
-        self.record_restricted_dim(dim, extent);
         let view_idx = self.register_view(MapInputView {
             operand_index,
             restricted_dim: Some((dim, index)),
@@ -425,55 +442,19 @@ impl<'a> ProgramCompiler<'a> {
         Ok(())
     }
 
-    fn compile_compute(&mut self, node: &ProblemNode, dst_id: TensorId) -> Result<(), Decline> {
-        let step = RowStorePreparer::compile_map_step(node, UNSUPPORTED_POINTWISE, |id| {
-            self.resolve_operand(id)
-        })?;
-        let step_idx = RowStorePreparer::push_map_step(
-            &mut self.steps,
-            &mut self.step_count,
-            step,
-            TOO_MANY_STEPS,
-        )?;
-        self.values.push((dst_id, MapOperand::Step(step_idx)));
-        Ok(())
-    }
-
-    fn finish(
-        mut self,
-        out_id: TensorId,
-    ) -> Result<(MapProgram, Vec<(Dimension, usize)>), Decline> {
-        let out_operand = self.resolve_operand(out_id)?;
-        let output_step = RowStorePreparer::ensure_map_output_step(
-            &mut self.steps,
-            &mut self.step_count,
-            out_operand,
-            TOO_MANY_STEPS,
-            UNSUPPORTED_POINTWISE,
-        )?;
-        Ok((
-            MapProgram {
-                input_count: self.input_count,
-                inputs: self.inputs,
-                step_count: self.step_count,
-                steps: self.steps,
-                output_step,
-            },
-            self.restricted_dims,
-        ))
-    }
-
     fn resolve_operand(&mut self, id: TensorId) -> Result<MapOperand, Decline> {
-        if let Some(&(_, operand)) = self.values.iter().find(|&&(tid, _)| tid == id) {
+        if let Ok(operand) =
+            RowStorePreparer::lookup_map_operand(&self.values, id, UNSUPPORTED_POINTWISE)
+        {
             return Ok(operand);
         }
-        let operand_index = self.external_input_index(id)?;
-        let spec = self.extractor.operand(id, UNSUPPORTED_POINTWISE)?;
-        if spec.dims != self.out_dims {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_POINTWISE,
-            });
+        if self.scalar_id == Some(id) {
+            self.used_scalar = true;
+            return Ok(MapOperand::Scalar0);
         }
+        let operand_index = self.external_tensor_input_index(id)?;
+        self.extractor
+            .operand_with_dims(id, self.out_dims, UNSUPPORTED_POINTWISE)?;
         let view_idx = self.register_view(MapInputView {
             operand_index,
             restricted_dim: None,
@@ -483,13 +464,15 @@ impl<'a> ProgramCompiler<'a> {
         Ok(operand)
     }
 
-    fn external_input_index(&self, id: TensorId) -> Result<u8, Decline> {
+    fn external_tensor_input_index(&self, id: TensorId) -> Result<u8, Decline> {
         self.stage
             .problem
             .inputs()
             .iter()
-            .position(|&candidate| candidate == id)
-            .and_then(|idx| u8::try_from(idx).ok())
+            .copied()
+            .filter(|&candidate| self.scalar_id != Some(candidate))
+            .position(|candidate| candidate == id)
+            .and_then(|index| u8::try_from(index).ok())
             .ok_or(Decline::Unserved {
                 why: UNSUPPORTED_POINTWISE,
             })
@@ -512,12 +495,14 @@ impl<'a> ProgramCompiler<'a> {
         self.input_count += 1;
         Ok(idx)
     }
+}
 
-    fn record_restricted_dim(&mut self, dim: Dimension, extent: usize) {
-        if !self.restricted_dims.iter().any(|&(d, _)| d == dim) {
-            self.restricted_dims.push((dim, extent));
-        }
-    }
+fn collides_with_row_store(store: RowStore, dim: Dimension) -> bool {
+    store.rows_dimensions(1).iter().any(|&(d, _)| d == dim)
+        || store
+            .width_dimensions(store.owner_run_step())
+            .iter()
+            .any(|&(d, _)| d == dim)
 }
 
 fn compile_program(
@@ -525,12 +510,38 @@ fn compile_program(
     extractor: &StageExtractor<'_>,
     out_dims: &[Dimension],
     out_id: TensorId,
+    scalar_id: Option<TensorId>,
+    store: RowStore,
 ) -> Result<(MapProgram, Vec<(Dimension, usize)>), Decline> {
-    let mut compiler = ProgramCompiler::new(stage, extractor, out_dims);
+    let mut compiler = ProgramCompiler {
+        stage,
+        extractor,
+        out_dims,
+        scalar_id,
+        store,
+        used_scalar: false,
+        inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
+        input_count: 0,
+        steps: [MapStep::UNUSED; MAX_MAP_STEP_COUNT],
+        step_count: 0,
+        restricted_dims: Vec::new(),
+        values: Vec::new(),
+    };
     for node in stage.problem.nodes() {
         compiler.compile_node(node)?;
     }
-    compiler.finish(out_id)
+    let target = compiler.resolve_operand(out_id)?;
+    let program = RowStorePreparer::finish_map_program(
+        compiler.input_count,
+        compiler.inputs,
+        compiler.steps,
+        compiler.step_count,
+        target,
+        compiler.used_scalar,
+        TOO_MANY_STEPS,
+        UNSUPPORTED_POINTWISE,
+    )?;
+    Ok((program, compiler.restricted_dims))
 }
 
 #[cfg(test)]
@@ -545,10 +556,9 @@ mod tests {
 
     use crate::plan::ExecutionPlan;
     use crate::planning::{MapMicrokernel, MicrokernelNode};
-    use crate::prepare::cube::CubeLaunchPreparer;
-    use crate::prepare::preparer::LaunchPreparer;
     use crate::problem::{MapOp, ProblemComposition};
-    use crate::settings::{CubeCompositionSettings, ScopeSettings};
+    use crate::routines::CubeRoutine;
+    use crate::settings::CubeCompositionSettings;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -574,16 +584,10 @@ mod tests {
         let stage = &plan.stages()[0];
         assert!(stage.problem.is_pointwise());
 
-        let prep = CubeLaunchPreparer::new();
-        assert!(!prep.prepare_settings(&h100, stage).is_empty());
-        let prepared = prep
-            .prepare(
-                &h100,
-                stage,
-                &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
-                None,
-            )
-            .expect("multi-op map prepares");
+        assert!(!CubeRoutine::settings(&h100, stage).is_empty());
+        let prepared =
+            CubeRoutine::prepare(&h100, stage, &CubeCompositionSettings::DEFAULT, None, true)
+                .expect("multi-op map prepares");
 
         let Some(MicrokernelNode::Map(MapMicrokernel::Cube { microkernel, store })) =
             prepared.blueprint.node_at(0)
@@ -600,7 +604,7 @@ mod tests {
         assert_eq!(program.steps[2].op, MapStepOp::Mul);
         assert_eq!(program.steps[2].lhs, MapOperand::Step(1));
         assert_eq!(program.steps[2].rhs, MapOperand::Input(1));
-        assert_eq!(program.output_step, 2);
+        assert_eq!(program.output_step_index, 2);
         assert!(
             prepared
                 .estimate
@@ -625,14 +629,9 @@ mod tests {
         ];
         let plan = ExecutionPlan::plan(&h100, pc, &bindings).expect("relu_mul compiles");
         let stage = &plan.stages()[0];
-        let prepared = CubeLaunchPreparer::new()
-            .prepare(
-                &h100,
-                stage,
-                &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
-                None,
-            )
-            .expect("relu_mul prepares");
+        let prepared =
+            CubeRoutine::prepare(&h100, stage, &CubeCompositionSettings::DEFAULT, None, true)
+                .expect("relu_mul prepares");
         let Some(MicrokernelNode::Map(MapMicrokernel::Cube { microkernel, .. })) =
             prepared.blueprint.node_at(0)
         else {
@@ -677,12 +676,10 @@ mod tests {
         let stage = &plan.stages()[0];
         assert!(stage.problem.is_pointwise());
 
-        let cube_prep = CubeLaunchPreparer::new();
-        let cube_settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
-        assert!(!cube_prep.prepare_settings(&h100, stage).is_empty());
-        let prepared = cube_prep
-            .prepare(&h100, stage, &cube_settings, None)
-            .expect("cube restricted map prepares");
+        assert!(!CubeRoutine::settings(&h100, stage).is_empty());
+        let prepared =
+            CubeRoutine::prepare(&h100, stage, &CubeCompositionSettings::DEFAULT, None, true)
+                .expect("cube restricted map prepares");
         assert!(matches!(
             prepared.blueprint.node_at(0),
             Some(MicrokernelNode::Map(MapMicrokernel::Cube {
@@ -703,45 +700,68 @@ mod tests {
             .expect("compiles")
             .stages()[0]
             .clone();
-        let err = cube_prep
-            .prepare(&no_sub, &stage_scaled, &cube_settings, None)
-            .expect_err("encoded map declines without plane ops");
+        let err = CubeRoutine::prepare(
+            &no_sub,
+            &stage_scaled,
+            &CubeCompositionSettings::DEFAULT,
+            None,
+            true,
+        )
+        .expect_err("encoded map declines without plane ops");
         assert!(!err.is_broken());
     }
 
     #[test]
-    fn gated_contraction_compiles_with_and_without_amax_reduction() {
-        use cubecl::tile::Semiring;
-        use cubek_std::algebra::Algebra;
-        use cubek_std::matmul_dimensions::{N, S};
+    fn plain_output_element_mismatch_declines_unserved() {
+        let h100 = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[(M, 8), (K, 128)]));
+        let x = pc.input(&[M, K]);
+        let out = pc.map(MapOp::Silu, &[x]);
+        pc.output(out);
+        let stage = ExecutionPlan::plan(
+            &h100,
+            pc,
+            &[
+                OperandBindingSpec::plain(x, F16),
+                OperandBindingSpec::plain(out, F32),
+            ],
+        )
+        .expect("compiles")
+        .stages()[0]
+            .clone();
+        let err = super::MapSpecs::extract(&stage).expect_err("mismatched plain output declines");
+        assert!(!err.is_broken());
+    }
+
+    #[test]
+    fn restricted_dim_colliding_with_row_store_declines_unserved() {
+        use cubecl::tile::Dimension;
+        use cubek_microkernel::row_store::WIDTH;
+
+        const R: Dimension = Dimension(0);
+        const D: Dimension = Dimension(1);
+        const H: Dimension = WIDTH;
 
         let h100 = devices::h100();
-        let build = |with_amax: bool| {
-            let mut pc = ProblemComposition::new(Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]));
-            let lhs = pc.input(&[M, K]);
-            let rhs = pc.input(&[K, S, N]);
-            let proj = pc.contract(lhs, rhs, Semiring::SumProd, &[K]);
-            let gate = pc.restrict(proj, S, 0);
-            let up = pc.restrict(proj, S, 1);
-            let silu = pc.map(MapOp::Silu, &[gate]);
-            let gated = pc.map(MapOp::Mul, &[silu, up]);
-            pc.output(gated);
-            if with_amax {
-                let amax = pc.reduce(gated, Algebra::MaxAbs, &[M, N]);
-                pc.output(amax);
-            }
-            pc.dynamic(&[M]);
-            pc
-        };
-
-        let plain = ExecutionPlan::plan(&h100, build(false), &[]).expect("gated map compiles");
-        assert_eq!(plain.stages().len(), 1);
-        assert!(plain.stages()[0].problem.has_contraction());
-
-        let with_amax =
-            ExecutionPlan::plan(&h100, build(true), &[]).expect("gated map + amax compiles");
-        assert_eq!(with_amax.stages().len(), 2);
-        assert!(with_amax.stages()[0].problem.has_contraction());
-        assert!(with_amax.stages()[1].problem.has_reduction());
+        let mut pc = ProblemComposition::new(Space::new(&[(R, 4), (H, 2), (D, 128)]));
+        let input = pc.input(&[R, H, D]);
+        let gate = pc.restrict(input, H, 0);
+        let up = pc.restrict(input, H, 1);
+        let out = pc.map(MapOp::Mul, &[gate, up]);
+        pc.output(out);
+        let stage = ExecutionPlan::plan(
+            &h100,
+            pc,
+            &[
+                OperandBindingSpec::plain(input, F16),
+                OperandBindingSpec::plain(out, F16),
+            ],
+        )
+        .expect("compiles")
+        .stages()[0]
+            .clone();
+        let err = super::MapSpecs::extract(&stage)
+            .expect_err("restricted dim colliding with RowStore WIDTH must decline");
+        assert!(!err.is_broken());
     }
 }

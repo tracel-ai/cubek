@@ -1,26 +1,24 @@
-//! The cube groups routine, the family's floor: a row a group of a cube's units.
+//! Cube-groups RMS-norm floor candidates: a row per unit group.
 
 use cubecl::zspace::shape;
 use cubek_matmul::kernels::tensor::PlainTensor;
-use cubek_rms_norm::kernels::{CubeGroupsRmsNormRoutine, RmsNormCall, RmsNormRoutineCandidate};
+use cubek_rms_norm::kernels::{RmsNormCall, RmsNormCandidate};
 use cubek_std::Hardware;
 use cubek_test_utils::{ScopeChecker, TestInput};
 
 use crate::rms_norm::{Declines, EPSILON, F32, RmsNorm};
 
-/// The floor serves every case at every setting: a decline would be a family with nothing to fall
-/// back on.
 #[test]
 fn cube_groups_routine_matches_the_reference() {
-    let rms_norm = RmsNorm::new(CubeGroupsRmsNormRoutine, Declines::Never);
-    rms_norm.check(rms_norm.every_case());
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let rms_norm = RmsNorm::new(Declines::Never);
+    rms_norm.check(RmsNorm::cases(RmsNormCandidate::list_cube_groups(&hw)));
 }
 
-/// No rows is no launch: the floor hands back an empty norm.
 #[test]
 fn no_rows_launch_nothing() {
     let client = cubecl::test_device().client();
-    let candidate = RmsNormRoutineCandidate::floor(&Hardware::from_client(&client));
+    let candidate = RmsNormCandidate::floor(&Hardware::from_client(&client));
     let tensor = |values: Vec<f32>, shape| {
         PlainTensor::from_handle(
             TestInput::builder(client.clone(), shape)

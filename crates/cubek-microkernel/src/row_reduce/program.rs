@@ -43,44 +43,39 @@ impl RowReduceProgram {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::map::{
-        MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapStep, MapStepOp,
-    };
+impl RowReduceProgram {
+    pub(crate) fn max_center_fixture() -> Self {
+        use crate::map::{
+            MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapStep, MapStepOp,
+        };
 
-    fn single_step(input_count: usize, step: MapStep) -> MapProgram {
-        let mut steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
-        steps[0] = step;
-        MapProgram {
-            input_count,
-            inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
-            step_count: 1,
-            steps,
-            output_step: 0,
-        }
-    }
-
-    #[test]
-    fn max_center_program_counts_two_ops_per_element() {
-        let program = RowReduceProgram {
+        let single_step = |input_count: usize, step: MapStep| {
+            let mut steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
+            steps[0] = step;
+            MapProgram {
+                input_count,
+                inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
+                step_count: 1,
+                steps,
+                output_step_index: 0,
+                has_scalar_input: false,
+            }
+        };
+        let identity = single_step(
+            1,
+            MapStep {
+                op: MapStepOp::Identity,
+                lhs: MapOperand::Input(0),
+                rhs: MapOperand::Unused,
+            },
+        );
+        Self {
             monoid: Monoid::Max,
-            prologue: single_step(
-                1,
-                MapStep {
-                    op: MapStepOp::Identity,
-                    lhs: MapOperand::Input(0),
-                    rhs: MapOperand::Unused,
-                },
-            ),
-            scalar_post: single_step(
-                3,
-                MapStep {
-                    op: MapStepOp::Identity,
-                    lhs: MapOperand::Input(0),
-                    rhs: MapOperand::Unused,
-                },
-            ),
+            prologue: identity,
+            scalar_post: MapProgram {
+                input_count: 3,
+                ..identity
+            },
             epilogue: single_step(
                 2,
                 MapStep {
@@ -91,7 +86,19 @@ mod tests {
             ),
             has_aux_input: false,
             has_scalar_input: false,
-        };
-        assert_eq!(program.per_element_operation_count(), 2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_center_program_counts_two_ops_per_element() {
+        assert_eq!(
+            RowReduceProgram::max_center_fixture().per_element_operation_count(),
+            2
+        );
     }
 }

@@ -1,5 +1,5 @@
-//! Cube-scope windowed reduction: one block of a cube's walk, each plane taking its rows and
-//! each unit its positions and channels.
+//! Cube-scope generic windowed reduction microkernel: every output cell combines its gathered
+//! window's taps under a compile-time [`Monoid`](cubecl::tile::Monoid).
 
 mod base;
 mod microkernel;

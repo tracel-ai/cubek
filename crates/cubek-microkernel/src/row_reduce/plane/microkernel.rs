@@ -14,14 +14,14 @@ pub fn plane_row_reduce_microkernel<E: Float, N: Size>(
     input: &Tile,
     aux: &ComptimeOption<Tile>,
     out: &mut OwnerLines,
-    scalar0: f32,
-    dim: usize,
+    scalar0: ComptimeOption<f32>,
+    dim_count: usize,
     #[comptime] share: RunShare,
     #[comptime] program: RowReduceProgram,
 ) {
     let mut row = HeldRow::<E, N>::new(share);
     let reduced = plane_row_reduce_partial::<E, N>(&mut row, input, program);
-    plane_row_reduce_write::<E, N>(&row, aux, out, reduced, scalar0, dim, program);
+    plane_row_reduce_write::<E, N>(&row, aux, out, reduced, scalar0, dim_count, program);
 }
 
 /// Loads each lane's share of `input` into `row`, evaluates `program.prologue`, and reduces across
@@ -38,18 +38,23 @@ pub fn plane_row_reduce_partial<E: Float, N: Size>(
     )
 }
 
-/// Evaluates `program.scalar_post` on `(reduced, scalar0, dim)` and writes each lane's lines of
-/// `row` through `program.epilogue` into `out`.
+/// Evaluates `program.scalar_post` on `(reduced, scalar0, dim_count)` and writes each lane's lines
+/// of `row` through `program.epilogue` into `out`.
 #[cube]
 pub fn plane_row_reduce_write<E: Float, N: Size>(
     row: &HeldRow<E, N>,
     aux: &ComptimeOption<Tile>,
     out: &mut OwnerLines,
     reduced: f32,
-    scalar0: f32,
-    dim: usize,
+    scalar0: ComptimeOption<f32>,
+    dim_count: usize,
     #[comptime] program: RowReduceProgram,
 ) {
-    let post_scalar = eval_scalar_map(reduced, scalar0, f32::cast_from(dim), program.scalar_post);
+    let post_scalar = eval_scalar_map(
+        reduced,
+        scalar0,
+        f32::cast_from(dim_count),
+        program.scalar_post,
+    );
     row.write(aux, out, UNIT_POS_PLANE as usize, post_scalar, program);
 }

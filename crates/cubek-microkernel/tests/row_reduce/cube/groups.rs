@@ -1,0 +1,19 @@
+//! Component tests for [`CubeGroupsRowReduceMicrokernel`].
+
+use crate::launch::row_reduce::RowReduceSettings;
+use crate::row_reduce::{RowReduceCase, RowReduceChecker};
+use cubek_microkernel::row_reduce::cube::CubeGroupsRowReduceMicrokernel;
+use cubek_std::Hardware;
+use cubek_std::microkernel::Microkernel;
+use cubek_test_utils::ScopeChecker;
+
+#[test]
+fn a_cube_of_groups_row_reduces_every_row_like_the_host() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let settings = CubeGroupsRowReduceMicrokernel::settings(&hw)
+        .into_iter()
+        .flat_map(|group| {
+            [1, 4].map(move |group_count| RowReduceSettings::CubeGroups { group, group_count })
+        });
+    RowReduceChecker { hw }.check(RowReduceCase::every_shape(settings));
+}

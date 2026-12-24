@@ -8,7 +8,7 @@ pub struct CubeRowReduceMicrokernelSettings {
     pub plane: PlaneRowReduceMicrokernelSettings,
     /// Target number of planes splitting a row; snapped to a divisor of the row's lines leaving
     /// every lane at least one line.
-    pub planes: NonZeroUsize,
+    pub plane_count: NonZeroUsize,
 }
 
 impl CubeRowReduceMicrokernelSettings {
@@ -22,9 +22,7 @@ impl CubeRowReduceMicrokernelSettings {
         Self::with_plane_count(8),
         Self::with_plane_count(16),
     ];
-}
 
-impl CubeRowReduceMicrokernelSettings {
     /// Builds settings targeting `plane_count` planes per row.
     ///
     /// # Assumptions
@@ -34,16 +32,16 @@ impl CubeRowReduceMicrokernelSettings {
     /// # Panics
     ///
     /// Panics if `plane_count` is zero.
-    const fn with_plane_count(plane_count: usize) -> Self {
+    pub const fn with_plane_count(plane_count: usize) -> Self {
         Self {
             plane: PlaneRowReduceMicrokernelSettings,
-            planes: NonZeroUsize::new(plane_count).unwrap(),
+            plane_count: NonZeroUsize::new(plane_count).unwrap(),
         }
     }
 }
 
 impl core::fmt::Display for CubeRowReduceMicrokernelSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "planes={}", self.planes)
+        write!(f, "planes={}", self.plane_count)
     }
 }

@@ -15,8 +15,8 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
 ///
 /// # Assumptions
 ///
-/// - The launch cube arranges [`planes`](Self::planes) planes along `y`, each
-///   [`lanes`](Self::lanes) wide.
+/// - The launch cube arranges [`plane_count`](Self::plane_count) planes along `y`, each
+///   [`lane_count`](Self::lane_count) wide.
 ///
 /// # Guarantees
 ///
@@ -27,7 +27,7 @@ pub struct CubeRowReduceMicrokernel {
     #[cube(comptime)]
     plane: PlaneRowReduceMicrokernel,
     #[cube(comptime)]
-    planes: usize,
+    plane_count: usize,
 }
 
 impl CubeRowReduceMicrokernel {
@@ -36,13 +36,13 @@ impl CubeRowReduceMicrokernel {
     /// # Guarantees
     ///
     /// - At least one, dividing the row's lines at its work item's width.
-    pub fn planes(&self) -> usize {
-        self.planes
+    pub fn plane_count(&self) -> usize {
+        self.plane_count
     }
 
-    /// Units per plane ([`PlaneRowReduceMicrokernel::lanes`]).
-    pub fn lanes(&self) -> usize {
-        self.plane.lanes()
+    /// Units per plane ([`PlaneRowReduceMicrokernel::lane_count`]).
+    pub fn lane_count(&self) -> usize {
+        self.plane.lane_count()
     }
 
     /// Elements of the row held by each plane ([`PlaneRowReduceMicrokernel::run_element_count`]).
@@ -55,14 +55,14 @@ impl CubeRowReduceMicrokernel {
         self.plane.program()
     }
 
-    /// Bytes of shared memory holding per-plane reduction slots (`planes * size_of::<f32>()`).
+    /// Bytes of shared memory holding per-plane reduction slots (`plane_count * size_of::<f32>()`).
     ///
     /// # Guarantees
     ///
     /// - Matches the reduction scratch allocated by the kernel, excluding any encoded-output
     ///   stage.
-    pub fn shared_memory(&self) -> usize {
-        self.planes * size_of::<f32>()
+    pub fn shared_memory_bytes(&self) -> usize {
+        self.plane_count * size_of::<f32>()
     }
 }
 
@@ -76,14 +76,15 @@ impl CubeRowReduceMicrokernel {
     /// - Active operands (`aux` when `Some`, and `out` under [`CubeStage::Direct`]) bind at
     ///   `input`'s vector width, which divides [`run_element_count`](Self::run_element_count).
     /// - `aux` is `ComptimeOption::Some` if and only if `self.program().has_aux_input`.
+    /// - `scalar0` is `ComptimeOption::Some` if and only if `self.program().has_scalar_input`.
     /// - Every unit of the cube calls this once in uniform control flow.
-    pub fn run<E: Float>(
+    pub fn row_reduce<E: Float>(
         &self,
         cube: &Region,
         input: &Tile,
         aux: &ComptimeOption<Tile>,
         out: &Tile,
-        scalar0: f32,
+        scalar0: ComptimeOption<f32>,
         #[comptime] stage: CubeStage,
     ) {
         let size!(N) = input.vector_size();
@@ -94,7 +95,7 @@ impl CubeRowReduceMicrokernel {
             out,
             scalar0,
             self.plane,
-            self.planes,
+            self.plane_count,
             stage,
         );
     }
@@ -102,7 +103,7 @@ impl CubeRowReduceMicrokernel {
 
 impl core::fmt::Display for CubeRowReduceMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "planes={} {}", self.planes, self.plane)
+        write!(f, "planes={} {}", self.plane_count, self.plane)
     }
 }
 
@@ -149,79 +150,36 @@ fn pick_candidate(
 ) -> Option<CubeRowReduceMicrokernel> {
     let (width, lines) = (item.lane_count, item.lines());
     let max_units = hw.properties.hardware.max_units_per_cube as usize;
-    let lanes = hw.plane_dim().ok()? as usize;
+    let lane_count = hw.plane_dim().ok()? as usize;
     let ceiling = settings
-        .planes
+        .plane_count
         .get()
-        .min((lines / lanes).max(1))
-        .min((max_units / lanes).max(1));
-    let planes = (1..=ceiling).rev().find(|&planes| {
+        .min((lines / lane_count).max(1))
+        .min((max_units / lane_count).max(1));
+    let plane_count = (1..=ceiling).rev().find(|&planes| {
         lines.is_multiple_of(planes)
             && (lines / planes * width).is_multiple_of(item.store.owner_run_step())
     })?;
-    let plane = PlaneRowReduceMicrokernel::over_run(lanes, lines / planes * width, item.program);
-    Some(CubeRowReduceMicrokernel { plane, planes })
+    let plane =
+        PlaneRowReduceMicrokernel::over_run(lane_count, lines / plane_count * width, item.program);
+    Some(CubeRowReduceMicrokernel { plane, plane_count })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::{
-        MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
-        MapStepOp,
-    };
     use crate::row_store::RowStore;
     use core::num::NonZeroUsize;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::tile::Monoid;
     use cubecl::tile::launch::Decline;
     use cubek_std::devices;
 
     const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-    fn max_center_program() -> RowReduceProgram {
-        let mut id_steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
-        id_steps[0] = MapStep {
-            op: MapStepOp::Identity,
-            lhs: MapOperand::Input(0),
-            rhs: MapOperand::Unused,
-        };
-        let identity = MapProgram {
-            input_count: 1,
-            inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
-            step_count: 1,
-            steps: id_steps,
-            output_step: 0,
-        };
-        let mut epi_steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
-        epi_steps[0] = MapStep {
-            op: MapStepOp::Sub,
-            lhs: MapOperand::Input(0),
-            rhs: MapOperand::Input(1),
-        };
-        RowReduceProgram {
-            monoid: Monoid::Max,
-            prologue: identity,
-            scalar_post: MapProgram {
-                input_count: 3,
-                ..identity
-            },
-            epilogue: MapProgram {
-                input_count: 2,
-                inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
-                step_count: 1,
-                steps: epi_steps,
-                output_step: 0,
-            },
-            has_aux_input: false,
-            has_scalar_input: false,
-        }
-    }
-
     #[test]
     fn a_device_without_a_committed_plane_width_runs_no_cube_of_planes() {
         let item = RowReduceWorkItem {
-            program: max_center_program(),
+            program: RowReduceProgram::max_center_fixture(),
             element: F32,
             dim_count: 1024,
             store: RowStore::Plain,
@@ -239,7 +197,7 @@ mod tests {
     #[test]
     fn a_cube_takes_the_most_planes_dividing_its_row() {
         let item = RowReduceWorkItem {
-            program: max_center_program(),
+            program: RowReduceProgram::max_center_fixture(),
             element: F32,
             dim_count: 1000,
             store: RowStore::Plain,
@@ -247,13 +205,13 @@ mod tests {
         };
         let settings = CubeRowReduceMicrokernelSettings::DEFAULT;
         let cube = CubeRowReduceMicrokernel::best(&devices::m2_pro(), &item, &settings).unwrap();
-        assert_eq!((cube.planes(), cube.run_element_count()), (2, 500));
+        assert_eq!((cube.plane_count(), cube.run_element_count()), (2, 500));
     }
 
     #[test]
     fn a_packed_cube_splits_its_row_in_whole_blocks() {
         let item = RowReduceWorkItem {
-            program: max_center_program(),
+            program: RowReduceProgram::max_center_fixture(),
             element: F32,
             dim_count: 192,
             store: RowStore::Packed {
@@ -264,6 +222,6 @@ mod tests {
         };
         let settings = CubeRowReduceMicrokernelSettings::DEFAULT;
         let cube = CubeRowReduceMicrokernel::best(&devices::m2_pro(), &item, &settings).unwrap();
-        assert_eq!((cube.planes(), cube.run_element_count()), (3, 64));
+        assert_eq!((cube.plane_count(), cube.run_element_count()), (3, 64));
     }
 }

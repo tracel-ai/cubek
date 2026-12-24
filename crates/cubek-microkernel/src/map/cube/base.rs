@@ -12,16 +12,17 @@ use cubek_std::microkernel::{
 };
 
 /// Cube-scope generic pointwise map microkernel over row-wise runs: each unit group takes one run
-/// of a row, unit `u` processing lines `u + i * units` in `f32` SSA registers through a
+/// of a row, unit `u` processing lines `u + i * unit_count` in `f32` SSA registers through a
 /// compile-time [`MapProgram`], writing straight or staged-encoded via
 /// [`CubeStore`](crate::row_store::CubeStore).
 ///
 /// # Assumptions
 ///
-/// - The launch cube arranges groups of [`units`](Self::units) units along `x` and groups along
-///   `y`.
-/// - Every active operand index in [`program`](Self::program) is present in the `inputs` sequence
-///   passed to [`run`](Self::run).
+/// - The launch cube arranges groups of [`unit_count`](Self::unit_count) units along `x` and
+///   groups along `y`.
+/// - Input slots `in0..in3` passed to [`map`](Self::map) are `ComptimeOption::Some` if and only if
+///   their index lies in `0..self.program().distinct_operand_count()`.
+/// - `scalar0` is `ComptimeOption::Some` if and only if `self.program().has_scalar_input`.
 ///
 /// # Guarantees
 ///
@@ -30,9 +31,9 @@ use cubek_std::microkernel::{
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeMapMicrokernel {
     #[cube(comptime)]
-    run: usize,
+    run_element_count: usize,
     #[cube(comptime)]
-    units: usize,
+    unit_count: usize,
     #[cube(comptime)]
     program: MapProgram,
 }
@@ -45,7 +46,7 @@ impl CubeMapMicrokernel {
     /// - Whole lines at the work item's width, dividing the row and satisfying the row store's
     ///   cube run granularity.
     pub fn run_element_count(&self) -> usize {
-        self.run
+        self.run_element_count
     }
 
     /// Units sharing a single run.
@@ -53,8 +54,8 @@ impl CubeMapMicrokernel {
     /// # Guarantees
     ///
     /// - A power of two at most the device's cube unit limit and the run's line count.
-    pub fn units(&self) -> usize {
-        self.units
+    pub fn unit_count(&self) -> usize {
+        self.unit_count
     }
 
     /// Compile-time bytecode executed over each line.
@@ -65,63 +66,57 @@ impl CubeMapMicrokernel {
 
 #[cube]
 impl CubeMapMicrokernel {
-    /// Evaluates `self.program` over `cube`'s runs, reading `inputs` and writing `out` through one
+    /// Evaluates [`program`](Self::program) over `cube`'s runs, reading active tiles from
+    /// `(in0, in1, in2, in3)` and optional `scalar0`, and writing `out` through one
     /// [`CubeStore`](crate::row_store::CubeStore) configured by `stage`.
     ///
     /// # Assumptions
     ///
-    /// - Every input tile in `inputs` (and `out` under [`CubeStage::Direct`]) binds at one shared
+    /// - Every present input tile (and `out` under [`CubeStage::Direct`]) binds at one shared
     ///   vector width dividing [`run_element_count`](Self::run_element_count).
     /// - Every unit of the cube calls this once in uniform control flow.
-    pub fn run<E: Float>(
+    #[allow(clippy::too_many_arguments)]
+    pub fn map<E: Float>(
         &self,
         cube: &Region,
-        inputs: &Sequence<Tile>,
+        in0: &ComptimeOption<Tile>,
+        in1: &ComptimeOption<Tile>,
+        in2: &ComptimeOption<Tile>,
+        in3: &ComptimeOption<Tile>,
         out: &Tile,
+        scalar0: ComptimeOption<f32>,
         #[comptime] stage: CubeStage,
     ) {
         let share = comptime!(RunShare {
-            elements: self.run,
-            units: self.units,
+            elements: self.run_element_count,
+            units: self.unit_count,
         });
         let program = comptime!(self.program);
-        if comptime!(self.program.input_count > 0) {
-            run_from_input_width::<E>(cube, inputs, out, share, program, stage);
-        } else {
-            run_from_output_width::<E>(cube, inputs, out, share, program, stage);
+        #[comptime]
+        match in0 {
+            ComptimeOption::Some(first) => {
+                let size!(N) = first.vector_size();
+                cube_map_microkernel::<E, N>(
+                    cube, in0, in1, in2, in3, out, scalar0, share, program, stage,
+                );
+            }
+            ComptimeOption::None => {
+                let size!(N) = out.vector_size();
+                cube_map_microkernel::<E, N>(
+                    cube, in0, in1, in2, in3, out, scalar0, share, program, stage,
+                );
+            }
         }
     }
 }
 
-#[cube]
-fn run_from_input_width<E: Float>(
-    cube: &Region,
-    inputs: &Sequence<Tile>,
-    out: &Tile,
-    #[comptime] share: RunShare,
-    #[comptime] program: MapProgram,
-    #[comptime] stage: CubeStage,
-) {
-    let size!(N) = inputs.index(0usize).vector_size();
-    cube_map_microkernel::<E, N>(cube, inputs, out, share, program, stage);
-}
-
-#[cube]
-fn run_from_output_width<E: Float>(
-    cube: &Region,
-    inputs: &Sequence<Tile>,
-    out: &Tile,
-    #[comptime] share: RunShare,
-    #[comptime] program: MapProgram,
-    #[comptime] stage: CubeStage,
-) {
-    let size!(N) = out.vector_size();
-    cube_map_microkernel::<E, N>(cube, inputs, out, share, program, stage);
-}
-
 impl core::fmt::Display for CubeMapMicrokernel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "run={} units={}", self.run, self.units)
+        write!(
+            f,
+            "run={} units={}",
+            self.run_element_count, self.unit_count
+        )
     }
 }
 
@@ -147,7 +142,7 @@ impl Microkernel for CubeMapMicrokernel {
     }
 
     fn vectorize(&self, _: &(), vectorization: &mut Vectorization<MapTileOperand>) {
-        require_vectorization(self.program, self.run, vectorization);
+        require_vectorization(self.program, self.run_element_count, vectorization);
     }
 
     fn estimate(
@@ -169,8 +164,8 @@ fn pick_candidate(
 ) -> CubeMapMicrokernel {
     let (width, row_lines) = (item.lane_count, item.lines());
     let max_units = hw.properties.hardware.max_units_per_cube as usize;
-    let units = RunShare::units_within(settings.units.get().min(max_units));
-    let lines = settings.lines.get().min(RunShare::MAX_UNROLLED_LINES);
+    let units = RunShare::units_within(settings.unit_count.get().min(max_units));
+    let lines = settings.line_count.get().min(RunShare::MAX_UNROLLED_LINES);
     let cube_step = item.store.cube_run_step_of_row(item.dim_count);
     let divisor = (1..=(units * lines).min(row_lines))
         .rev()
@@ -181,18 +176,20 @@ fn pick_candidate(
         false => divisor,
     };
     CubeMapMicrokernel {
-        run: run_lines * width,
-        units: units.min(RunShare::units_within(run_lines)),
+        run_element_count: run_lines * width,
+        unit_count: units.min(RunShare::units_within(run_lines)),
         program: item.program,
     }
 }
 
 fn require_vectorization(
     program: MapProgram,
-    run: usize,
+    run_element_count: usize,
     vectorization: &mut Vectorization<MapTileOperand>,
 ) {
-    for requirement in MapTileOperand::along_run(program.distinct_operand_count(), run) {
+    for requirement in
+        MapTileOperand::along_run(program.distinct_operand_count(), run_element_count)
+    {
         vectorization.require(requirement);
     }
 }
@@ -247,7 +244,8 @@ mod tests {
             inputs,
             step_count: 2,
             steps,
-            output_step: 1,
+            output_step_index: 1,
+            has_scalar_input: false,
         }
     }
 
@@ -266,7 +264,7 @@ mod tests {
             &CubeMapMicrokernelSettings::DEFAULT,
         )
         .unwrap();
-        assert_eq!((cube.run_element_count(), cube.units()), (8192, 256));
+        assert_eq!((cube.run_element_count(), cube.unit_count()), (8192, 256));
     }
 
     #[test]
@@ -284,7 +282,7 @@ mod tests {
             &CubeMapMicrokernelSettings::DEFAULT,
         )
         .unwrap();
-        assert_eq!((cube.run_element_count(), cube.units()), (128, 16));
+        assert_eq!((cube.run_element_count(), cube.unit_count()), (128, 16));
     }
 
     #[test]

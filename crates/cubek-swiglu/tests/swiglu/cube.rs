@@ -1,21 +1,19 @@
-//! The cube routine at every setting it lists: the family's floor.
+//! Standalone SwiGLU candidates at every listed setting.
 
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
-use cubek_swiglu::kernels::{CubeSwigluRoutine, SwigluRoutineCandidate};
+use cubek_swiglu::kernels::SwigluCandidate;
 use cubek_test_utils::{HostData, HostDataType, ScopeChecker, Written};
 
 use crate::swiglu::{ELEMENTS, F32, FusedRows};
 
-/// The cube routine on the test device.
 struct CubeSwiglu;
 
-/// The routine at one of its settings, on one case, in one element.
 #[derive(Clone)]
 struct CubeSwigluCase {
-    candidate: SwigluRoutineCandidate<CubeSwigluRoutine>,
+    candidate: SwigluCandidate,
     element: ElemType,
     rows: FusedRows,
 }
@@ -35,9 +33,6 @@ impl core::fmt::Debug for CubeSwigluCase {
 impl ScopeChecker for CubeSwiglu {
     type Case = CubeSwigluCase;
 
-    /// # Panics
-    ///
-    /// Where the routine refuses a case: it is the floor, which serves every one.
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
         let out = case
             .candidate
@@ -59,11 +54,10 @@ impl ScopeChecker for CubeSwiglu {
     }
 }
 
-/// Every setting serves every case: the routine is the family's floor.
 #[test]
 fn cube_routine_matches_the_reference() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
-    let cases: Vec<_> = SwigluRoutineCandidate::list(CubeSwigluRoutine, &hw)
+    let cases: Vec<_> = SwigluCandidate::list(&hw)
         .into_iter()
         .flat_map(|candidate| {
             ELEMENTS.into_iter().flat_map(move |element| {
@@ -79,12 +73,10 @@ fn cube_routine_matches_the_reference() {
     CubeSwiglu.check(cases);
 }
 
-/// No rows, and rows of no width: the floor launches nothing, and hands back an empty output of the
-/// asked shape.
 #[test]
 fn empty_rows_launch_nothing() {
     let client = cubecl::test_device().client();
-    let floor = SwigluRoutineCandidate::floor(&Hardware::from_client(&client));
+    let floor = SwigluCandidate::floor(&Hardware::from_client(&client));
     for rows in [
         FusedRows { rows: 0, dim: 128 },
         FusedRows { rows: 3, dim: 0 },

@@ -12,26 +12,40 @@ pub mod attention;
 pub mod attention_backward;
 #[cfg(feature = "interpolate")]
 pub mod interpolate;
-#[cfg(any(feature = "matmul", feature = "rms-norm"))]
+#[cfg(any(
+    feature = "matmul",
+    feature = "map",
+    feature = "row-reduce",
+    feature = "swiglu"
+))]
 mod lines;
+#[cfg(feature = "map")]
+pub mod map;
 #[cfg(feature = "matmul")]
 pub mod matmul;
 #[cfg(feature = "random")]
 pub mod random;
-#[cfg(feature = "rms-norm")]
-pub mod rms_norm;
-#[cfg(any(feature = "rms-norm", feature = "swiglu"))]
+#[cfg(any(feature = "map", feature = "row-reduce", feature = "swiglu"))]
 mod row_batch;
+#[cfg(feature = "row-reduce")]
+pub mod row_reduce;
 #[cfg(feature = "split-keys-merge")]
 pub mod split_keys_merge;
 #[cfg(feature = "swiglu")]
 pub mod swiglu;
-#[cfg(feature = "interpolate")]
+#[cfg(any(feature = "window-reduce", feature = "interpolate"))]
 mod window;
+#[cfg(feature = "window-reduce")]
+pub mod window_reduce;
 
-#[cfg(any(feature = "matmul", feature = "rms-norm"))]
+#[cfg(any(
+    feature = "matmul",
+    feature = "map",
+    feature = "row-reduce",
+    feature = "swiglu"
+))]
 pub use lines::Lines;
-#[cfg(any(feature = "rms-norm", feature = "swiglu"))]
+#[cfg(any(feature = "map", feature = "row-reduce", feature = "swiglu"))]
 pub use row_batch::RowBatch;
-#[cfg(feature = "interpolate")]
+#[cfg(any(feature = "window-reduce", feature = "interpolate"))]
 pub use window::{Channels, WindowDimension};

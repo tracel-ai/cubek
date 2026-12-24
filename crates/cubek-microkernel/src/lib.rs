@@ -38,15 +38,14 @@
 //!   `ReduceCarrierFamily` (`ValuesReduceCarrierFamily`, `IndexedReduceCarrierFamily`,
 //!   `TopKReduceCarrierFamily`, `TopValuesReduceCarrierFamily`).
 //! - `zero`: `UnitDirectZeroMicrokernel`.
-//! - `rms_norm`: `CubeGroupsRmsNormMicrokernel`.
-//! - `swiglu`: `CubeRegionSwigluMicrokernel` and
-//!   `CubeRegionNvfp4SwigluMicrokernel` (quantizing to `Nvfp4Packing`).
 //! - `map`: `CubeMapMicrokernel`.
 //! - `row_reduce`: `PlaneRowReduceMicrokernel`, `CubeRowReduceMicrokernel`, and
 //!   `CubeGroupsRowReduceMicrokernel`.
+//! - `window_reduce`: `CubeWindowReduceMicrokernel`.
+//! - `swiglu`: `CubeRegionSwigluMicrokernel` and `CubeRegionNvfp4SwigluMicrokernel` (quantizing
+//!   to `Nvfp4Packing`).
 //! - `row_store`: `CubeStore` and `OwnerLines`.
 //! - `interpolate`: `CubeInterpolateMicrokernel`.
-//! - `window_reduce`: `CubeWindowReduceMicrokernel`.
 //! - `random`: `Distribution`, `PrngState`, `UnitRandomMicrokernel`, and `PlaneRandomMicrokernel`.
 //!
 //! A folder per problem, behind its family's feature: what the problem is in its `base`, beside a
@@ -70,8 +69,6 @@ pub mod matmul;
 pub mod random;
 #[cfg(feature = "reduce")]
 pub mod reduce;
-#[cfg(feature = "rms-norm")]
-pub mod rms_norm;
 #[cfg(feature = "row-reduce")]
 pub mod row_reduce;
 #[cfg(feature = "row-store")]

@@ -24,5 +24,5 @@ pub use encoded_destination::EncodedDestination;
 pub use nvfp4_packing::Nvfp4Packing;
 pub use owner_lines::OwnerLines;
 pub use run_share::RunShare;
-#[cfg(any(feature = "rms-norm", feature = "swiglu", feature = "map"))]
+#[cfg(any(feature = "map", feature = "row-reduce"))]
 pub(crate) use run_share::run_holds_line;

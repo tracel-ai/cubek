@@ -1,111 +1,72 @@
-//! Generic row-store launch finalization and vector-width helpers shared by row-wise map and
-//! row-reduce launch preparers.
+//! Generic row-store launch finalization, map-program assembly, and vector-width helpers shared by
+//! row-wise map and row-reduce launch preparers.
 
 use cubecl::ir::ElemType;
-use cubecl::quant::scheme::{BlockExtent, QuantScheme, QuantStore, QuantValue};
+use cubecl::quant::scheme::{BlockSize, QuantScheme, QuantStore, QuantValue};
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::map::{MAX_MAP_STEP_COUNT, MapOperand, MapStep, MapStepOp};
+use cubek_microkernel::map::{
+    MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
+    MapStepOp,
+};
 use cubek_microkernel::row_reduce::B;
 use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
 use cubek_std::operand::TensorId;
-use cubek_std::routine::{CubeResources, Grid};
-use cubek_std::scope::Scope;
+use cubek_std::routine::Grid;
 use cubek_std::sink::SinkContract;
 
-use crate::blueprint::CompositionBlueprint;
-use crate::planning::{MicrokernelNode, ProblemNode, StagePlan};
-use crate::prepare::extract::{StageExtractor, StageSinkCheck};
-use crate::prepare::preparer::PreparedStage;
-use crate::problem::{ElementaryProblem, MapOp};
+use crate::planning::{MicrokernelNode, StagePlan};
+use crate::prepare::extract::{StageExtractor, StageLaunch};
+use crate::prepare::stage::PreparedStage;
+use crate::problem::MapOp;
 
 const UNSUPPORTED_OUTPUT_SCHEME: &str = "row output quantization scheme is not served by RowStore";
+const NO_SHARED_BYTES: u64 = 0;
+const NO_DRAIN_ATOMICS: u64 = 0;
 
-/// Dispatch geometry passed to [`RowStorePreparer::prepare_stage`].
-pub struct RowStoreLaunch {
-    /// Execution scope hosting the row kernel.
-    pub scope: Scope,
-    /// Full partitioning before marking runtime-dynamic dimensions.
-    pub partitioning: Partitioning,
-    /// Cube resource footprint for the launch grid.
-    pub resources: CubeResources,
-    /// Vector lane count of the row operand.
-    pub lane_count: usize,
-    /// Total logical output elements.
-    pub element_count: usize,
-    /// Size in bytes of one output storage element.
-    pub out_elem_size_bytes: usize,
-    /// Whether the leading batch axis `B` is dynamic.
-    pub include_batch: bool,
-    /// Output row storage layout.
-    pub store: RowStore,
-}
-
-/// Shared finalizer and width-settlement helper for row-store stages.
+/// Shared finalizer, map-program builder, and width-settlement helper for row-store stages.
 pub struct RowStorePreparer;
 
 impl RowStorePreparer {
-    /// Marks the runtime-dynamic dimensions on a row-store kernel partitioning.
-    pub fn with_dynamic_dims(
-        partitioning: &Partitioning,
-        include_batch: bool,
-        store: RowStore,
-    ) -> Partitioning {
-        let store_dims = store.dynamic_dimensions();
-        let mut buf = [B; 4];
-        let mut len = 0usize;
-        if include_batch {
-            buf[len] = B;
-            len += 1;
-        }
-        let copy_len = store_dims.len().min(buf.len() - len);
-        buf[len..len + copy_len].copy_from_slice(&store_dims[..copy_len]);
-        len += copy_len;
-        StageExtractor::with_dynamic_dims(partitioning, &buf[..len])
-    }
-
-    /// Builds the launch grid, checks `contract`, optionally populates the estimate, and wraps
-    /// `node` into a [`PreparedStage`].
+    /// Builds the launch grid, checks `contract`, optionally populates the estimate, marks
+    /// row-store dynamic dimensions, and wraps `node` into a [`PreparedStage`].
     ///
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] when `Grid::new` or `contract` validation declines on `hw`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards row-store stage parameters to StageExtractor::finalize_stage"
+    )]
     pub fn prepare_stage(
         hw: &Hardware,
         stage: &StagePlan,
         contract: Option<&SinkContract>,
         include_estimate: bool,
-        launch: RowStoreLaunch,
+        launch: StageLaunch,
+        include_batch: bool,
+        store: RowStore,
         node: MicrokernelNode,
         estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
     ) -> Result<PreparedStage, Decline> {
-        let grid = Grid::new(hw, &launch.partitioning, launch.resources)?;
-        let output_shape = StageSinkCheck::row_major(
-            launch.scope,
-            launch.lane_count,
-            launch.element_count,
-            launch.out_elem_size_bytes,
-            true,
+        let store_dims = store.dynamic_dimensions();
+        let mut buf = [B; 4];
+        let mut len = usize::from(include_batch);
+        let copy_len = store_dims.len().min(buf.len() - len);
+        buf[len..len + copy_len].copy_from_slice(&store_dims[..copy_len]);
+        len += copy_len;
+        StageExtractor::new(stage).finalize_stage(
+            hw,
+            contract,
+            include_estimate,
+            launch,
+            &buf[..len],
+            node,
+            estimate_fn,
         )
-        .validate(hw, &grid, contract)?;
-        let estimate = include_estimate.then(|| {
-            let mut est = KernelEstimate::from(&grid);
-            estimate_fn(&grid, &mut est);
-            est
-        });
-        let kernel_partitioning =
-            Self::with_dynamic_dims(&launch.partitioning, launch.include_batch, launch.store);
-        let blueprint = CompositionBlueprint::single(launch.scope, kernel_partitioning, node);
-        Ok(PreparedStage {
-            blueprint,
-            grid,
-            output_shape,
-            workspace_bytes: StageExtractor::new(stage).workspace_bytes(),
-            estimate,
-        })
     }
 
     /// Resolves `scheme` into the [`RowStore`] serving a row of `dim_count` elements.
@@ -117,18 +78,8 @@ impl RowStorePreparer {
         scheme: &QuantScheme,
         dim_count: usize,
     ) -> Result<RowStore, Decline> {
-        if scheme.levels().next().is_none() && scheme.store == QuantStore::Native {
-            return Ok(RowStore::Plain);
-        }
-        if scheme.store == QuantStore::Native
-            && matches!(scheme.value, QuantValue::E4M3 | QuantValue::E5M2)
-            && scheme.levels().count() == 1
-            && matches!(
-                scheme.levels().next().map(|l| l.size.extents[0]),
-                Some(BlockExtent::WholeAxis)
-            )
-        {
-            return Ok(RowStore::Scaled);
+        if let Some(store) = unblocked_row_store(scheme) {
+            return Ok(store);
         }
         RowStore::packed(scheme, dim_count).map_err(|_| Decline::Unserved {
             why: UNSUPPORTED_OUTPUT_SCHEME,
@@ -177,15 +128,28 @@ impl RowStorePreparer {
         vectorization.width(primary, |_| hw.vector_ceiling(element))
     }
 
-    /// Builds a single-stage direct-global-memory [`CubeStaging`] estimate.
-    pub fn single_stage_cube_staging(
+    /// Builds a single-stage [`CubeStaging`] estimate with zero shared-memory traffic and zero
+    /// drain atomics.
+    pub fn cube_staging_plain(
         operations: f64,
         reads: Vec<GlobalStream>,
         writes: Vec<GlobalStream>,
     ) -> CubeStaging {
+        Self::cube_staging(operations, reads, writes, NO_SHARED_BYTES, NO_DRAIN_ATOMICS)
+    }
+
+    /// Builds a single-stage [`CubeStaging`] estimate with explicit shared-memory traffic and
+    /// drain-atomic counts.
+    pub fn cube_staging(
+        operations: f64,
+        reads: Vec<GlobalStream>,
+        writes: Vec<GlobalStream>,
+        shared_bytes: u64,
+        drain_atomics: u64,
+    ) -> CubeStaging {
         CubeStaging {
-            shared_reads: 0,
-            shared_writes: 0,
+            shared_reads: shared_bytes,
+            shared_writes: shared_bytes,
             operations,
             reads,
             writes,
@@ -194,29 +158,47 @@ impl RowStorePreparer {
             pipelining: Pipelining::SINGLE,
             engine: CopyEngine::Units,
             fill: MoveFill::AsStored,
-            drain_atomics: 0,
+            drain_atomics,
         }
     }
 
-    /// Compiles a pointwise [`ProblemNode`] into one [`MapStep`], resolving input tensor ids with
-    /// `resolve`.
+    /// Checks that `elem` is a floating-point [`ElemType`], returning [`Decline::Unserved`] with
+    /// `why` otherwise.
+    pub fn require_float(elem: ElemType, why: &'static str) -> Result<ElemType, Decline> {
+        match elem.is_float() {
+            true => Ok(elem),
+            false => Err(Decline::Unserved { why }),
+        }
+    }
+
+    /// Looks up a previously compiled [`MapOperand`] for `id` in `values`.
+    pub fn lookup_map_operand(
+        values: &[(TensorId, MapOperand)],
+        id: TensorId,
+        why: &'static str,
+    ) -> Result<MapOperand, Decline> {
+        values
+            .iter()
+            .find(|&&(tid, _)| tid == id)
+            .map(|&(_, operand)| operand)
+            .ok_or(Decline::Unserved { why })
+    }
+
+    /// Compiles a pointwise [`MapOp`] and its input tensor ids into one [`MapStep`], resolving
+    /// operands with `resolve`.
     ///
     /// # Errors
     ///
-    /// Returns [`Decline::Unserved`] with `unsupported_why` if `node` is not a supported pointwise
-    /// operation or its input arity mismatches the operation.
+    /// Returns [`Decline::Unserved`] with `unsupported_why` if `op` is unsupported or `inputs`'s
+    /// arity mismatches `op`.
     pub fn compile_map_step(
-        node: &ProblemNode,
+        op: MapOp,
+        inputs: &[TensorId],
         unsupported_why: &'static str,
         mut resolve: impl FnMut(TensorId) -> Result<MapOperand, Decline>,
     ) -> Result<MapStep, Decline> {
-        let ElementaryProblem::Map(op) = node.problem else {
-            return Err(Decline::Unserved {
-                why: unsupported_why,
-            });
-        };
         let step_op = map_step_op(op, unsupported_why)?;
-        let (lhs, rhs) = match (step_op, node.inputs.as_slice()) {
+        let (lhs, rhs) = match (step_op, inputs) {
             (MapStepOp::Zero, []) => (MapOperand::Unused, MapOperand::Unused),
             (MapStepOp::Identity | MapStepOp::Silu | MapStepOp::Exp2, [a]) => {
                 (resolve(*a)?, MapOperand::Unused)
@@ -263,37 +245,62 @@ impl RowStorePreparer {
         Ok(idx)
     }
 
-    /// Returns the output step index for `operand`, emitting an identity step when `operand`
-    /// references an input view directly.
+    /// Ensures `target` yields an output step index and assembles the resulting [`MapProgram`].
     ///
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] with `capacity_why` when emitting an identity step exceeds
-    /// [`MAX_MAP_STEP_COUNT`], or with `unsupported_why` when `operand` is [`MapOperand::Unused`].
-    pub fn ensure_map_output_step(
-        steps: &mut [MapStep; MAX_MAP_STEP_COUNT],
-        step_count: &mut usize,
-        operand: MapOperand,
+    /// [`MAX_MAP_STEP_COUNT`], or with `unsupported_why` when `target` is [`MapOperand::Unused`].
+    #[allow(clippy::too_many_arguments, reason = "internal map-program builder")]
+    pub fn finish_map_program(
+        input_count: usize,
+        inputs: [MapInputView; MAX_MAP_INPUT_COUNT],
+        mut steps: [MapStep; MAX_MAP_STEP_COUNT],
+        mut step_count: usize,
+        target: MapOperand,
+        has_scalar_input: bool,
         capacity_why: &'static str,
         unsupported_why: &'static str,
-    ) -> Result<u8, Decline> {
-        match operand {
-            MapOperand::Step(idx) => Ok(idx),
-            MapOperand::Input(input_idx) => Self::push_map_step(
-                steps,
-                step_count,
+    ) -> Result<MapProgram, Decline> {
+        let output_step_index = match target {
+            MapOperand::Step(idx) => idx,
+            MapOperand::Input(_) | MapOperand::Scalar0 => Self::push_map_step(
+                &mut steps,
+                &mut step_count,
                 MapStep {
                     op: MapStepOp::Identity,
-                    lhs: MapOperand::Input(input_idx),
+                    lhs: target,
                     rhs: MapOperand::Unused,
                 },
                 capacity_why,
-            ),
-            MapOperand::Unused => Err(Decline::Unserved {
-                why: unsupported_why,
-            }),
-        }
+            )?,
+            MapOperand::Unused => {
+                return Err(Decline::Unserved {
+                    why: unsupported_why,
+                });
+            }
+        };
+        Ok(MapProgram {
+            input_count,
+            inputs,
+            step_count,
+            steps,
+            output_step_index,
+            has_scalar_input,
+        })
     }
+}
+
+fn unblocked_row_store(scheme: &QuantScheme) -> Option<RowStore> {
+    let mut levels = scheme.levels();
+    let Some(first) = levels.next() else {
+        return (scheme.store == QuantStore::Native).then_some(RowStore::Plain);
+    };
+    let is_per_row_fp8 = levels.next().is_none()
+        && matches!(scheme.store, QuantStore::Native | QuantStore::PackedU32(0))
+        && matches!(scheme.value, QuantValue::E4M3 | QuantValue::E5M2)
+        && first.size == BlockSize::ROW;
+    is_per_row_fp8.then_some(RowStore::Scaled)
 }
 
 fn map_step_op(op: MapOp, unsupported_why: &'static str) -> Result<MapStepOp, Decline> {
@@ -311,5 +318,39 @@ fn map_step_op(op: MapOp, unsupported_why: &'static str) -> Result<MapStepOp, De
         _ => Err(Decline::Unserved {
             why: unsupported_why,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RowStorePreparer;
+    use cubecl::quant::scheme::{
+        BlockScale, BlockSize, QuantScheme, QuantStore, QuantValue, ScaleDtype,
+    };
+    use cubek_microkernel::row_store::RowStore;
+
+    #[test]
+    fn fp8_per_tensor_declines_and_per_row_maps_to_scaled() {
+        let per_tensor = QuantScheme::new(QuantValue::E4M3, QuantStore::Native)
+            .with_levels([BlockScale::per_tensor(ScaleDtype::F32)]);
+        let err = RowStorePreparer::row_store_of_scheme(&per_tensor, 256)
+            .expect_err("per-tensor FP8 must not map to per-row RowStore::Scaled");
+        assert!(!err.is_broken());
+
+        let per_row = QuantScheme::new(QuantValue::E4M3, QuantStore::Native)
+            .with_levels([BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32)]);
+        assert_eq!(
+            RowStorePreparer::row_store_of_scheme(&per_row, 256),
+            Ok(RowStore::Scaled)
+        );
+
+        let (_, fp8_per_row) = RowStore::Scaled
+            .try_into_quant_scheme()
+            .expect("RowStore::Scaled converts to a QuantScheme")
+            .expect("RowStore::Scaled is quantified");
+        assert_eq!(
+            RowStorePreparer::row_store_of_scheme(&fp8_per_row, 256),
+            Ok(RowStore::Scaled)
+        );
     }
 }

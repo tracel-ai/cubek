@@ -31,6 +31,7 @@ const UNOFFSET_START_BYTES: u64 = 0;
 const UNIT_ELEM_SIZE_BYTES: usize = 1;
 
 /// Returns the unquantized ([`QuantStore::Native`]) [`QuantScheme`] matching `elem`.
+#[inline]
 fn native_scheme(elem: ElemType) -> QuantScheme {
     let value = match elem {
         ElemType::Float(FloatKind::F16) => QuantValue::F16,
@@ -59,9 +60,6 @@ pub struct OperandBindingSpec {
     pub id: TensorId,
     /// Storage element type held by the primary values buffer.
     pub storage_elem: ElemType,
-    /// Optional accumulation element type overriding the default widened accumulator for an output
-    /// produced by a reduction or contraction.
-    pub accumulator_elem: Option<ElemType>,
     /// Quantization scheme under which the operand is stored (zero levels when unquantized).
     pub scheme: QuantScheme,
     /// Codebook descriptor for index-quantized operands, when applicable.
@@ -77,22 +75,28 @@ pub struct OperandBindingSpec {
     /// Dimensions whose extents remain statically specialized for binding (for example,
     /// block-factored quantized dimensions). Membership Usage and Arrival Usage.
     pub static_dims: Vec<Dimension>,
+    /// Explicit accumulation element type overriding the default storage element when present
+    /// (for example, accumulating an `f16` reduction in `f32`).
+    pub accumulator_elem: Option<ElemType>,
+    /// Whether the underlying buffer uses hardware storage tiling rather than a plain layout.
+    pub is_tiled: bool,
 }
 
 impl OperandBindingSpec {
     /// Constructs a binding for an unquantized operand stored natively as `storage_elem` at its
     /// buffer start with unconstrained element alignment.
+    #[inline]
     pub fn plain(id: TensorId, storage_elem: ElemType) -> Self {
         Self::stored(id, storage_elem, native_scheme(storage_elem))
     }
 
     /// Constructs a binding with explicit `storage_elem` and quantization `scheme` at its buffer
     /// start with unconstrained element alignment.
+    #[inline]
     pub fn stored(id: TensorId, storage_elem: ElemType, scheme: QuantScheme) -> Self {
         Self {
             id,
             storage_elem,
-            accumulator_elem: None,
             scheme,
             codebook: None,
             alignment_bytes: 0,
@@ -103,15 +107,19 @@ impl OperandBindingSpec {
             },
             outer_scale_spread: OuterScaleSpread::Absent,
             static_dims: Vec::new(),
+            accumulator_elem: None,
+            is_tiled: false,
         }
     }
 
     /// Sets the line alignment and byte-offset [`Placement`] of the bound buffer.
+    #[inline]
     pub fn with_placement(self, placement: Placement) -> Self {
         Self { placement, ..self }
     }
 
     /// Sets the guaranteed starting alignment of the bound buffer, in bytes.
+    #[inline]
     pub fn with_alignment_bytes(self, alignment_bytes: u32) -> Self {
         Self {
             alignment_bytes,
@@ -120,6 +128,7 @@ impl OperandBindingSpec {
     }
 
     /// Sets the pre-arranged tile storage order of the bound buffer.
+    #[inline]
     pub fn with_tile_order(self, tile_order: TileOrder) -> Self {
         Self {
             tile_order: Some(tile_order),
@@ -128,6 +137,7 @@ impl OperandBindingSpec {
     }
 
     /// Sets how outer scale factors vary across the operand when block-scaled.
+    #[inline]
     pub fn with_outer_scale_spread(self, spread: OuterScaleSpread) -> Self {
         Self {
             outer_scale_spread: spread,
@@ -136,6 +146,7 @@ impl OperandBindingSpec {
     }
 
     /// Sets the dimensions whose extents remain statically specialized for binding.
+    #[inline]
     pub fn with_static_dims(self, static_dims: Vec<Dimension>) -> Self {
         Self {
             static_dims,
@@ -144,6 +155,7 @@ impl OperandBindingSpec {
     }
 
     /// Attaches an index-quantization [`CodebookSpec`] descriptor to this binding.
+    #[inline]
     pub fn with_codebook(self, codebook: CodebookSpec) -> Self {
         Self {
             codebook: Some(codebook),
@@ -151,11 +163,18 @@ impl OperandBindingSpec {
         }
     }
 
-    /// Sets an explicit accumulation element type overriding the default accumulator for an output.
+    /// Sets the explicit accumulation element type overriding the storage element.
+    #[inline]
     pub fn with_accumulator_elem(self, accumulator_elem: ElemType) -> Self {
         Self {
             accumulator_elem: Some(accumulator_elem),
             ..self
         }
+    }
+
+    /// Records whether the bound buffer uses hardware storage tiling.
+    #[inline]
+    pub fn with_tiled(self, is_tiled: bool) -> Self {
+        Self { is_tiled, ..self }
     }
 }

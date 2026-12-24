@@ -111,18 +111,10 @@ impl ProblemComposition {
     /// capacity assumption (`u16::MAX`) is exceeded.
     pub fn map(&mut self, op: MapOp, inputs: &[TensorId]) -> TensorId {
         let (subspace_dims, out_dims) = map_dims(&self.operands, op, inputs);
-        let out = self.alloc_operand(out_dims);
-        self.push_node(
-            ElementaryProblem::Map(op),
-            inputs.to_vec(),
-            vec![out],
-            subspace_dims,
-        );
-        out
+        self.push_map(op, inputs, out_dims, subspace_dims)
     }
 
-    /// Appends a role restriction selecting coordinate `index` along `dim` of `input`, dropping
-    /// `dim` from the output subspace.
+    /// Appends a [`MapOp::Restrict`] node fixing `dim` at `index` on `input`.
     ///
     /// # Panics
     ///
@@ -141,14 +133,7 @@ impl ProblemComposition {
     /// capacity assumption (`u16::MAX`) is exceeded.
     pub fn map_into(&mut self, op: MapOp, inputs: &[TensorId], out_dims: &[Dimension]) -> TensorId {
         let subspace_dims = union_dims(&self.operands, inputs, out_dims);
-        let out = self.alloc_operand(out_dims.to_vec());
-        self.push_node(
-            ElementaryProblem::Map(op),
-            inputs.to_vec(),
-            vec![out],
-            subspace_dims,
-        );
-        out
+        self.push_map(op, inputs, out_dims.to_vec(), subspace_dims)
     }
 
     /// Appends a reduction of `input` along `dims` under `algebra`.
@@ -186,18 +171,8 @@ impl ProblemComposition {
         out_dims: &[Dimension],
         runtime_k: Option<TensorId>,
     ) -> TensorId {
-        let subspace_dims = union_dims(&self.operands, &[input], out_dims);
         let out = self.alloc_operand(out_dims.to_vec());
-        self.push_node(
-            ElementaryProblem::Reduce {
-                algebra: algebra.into(),
-                dims: dims.to_vec(),
-                runtime_k_input: runtime_k,
-            },
-            vec![input],
-            vec![out],
-            subspace_dims,
-        );
+        self.push_reduce(input, algebra.into(), dims, out_dims, vec![out], runtime_k);
         out
     }
 
@@ -216,18 +191,15 @@ impl ProblemComposition {
         out_dims: &[Dimension],
         runtime_k: Option<TensorId>,
     ) -> (TensorId, TensorId) {
-        let subspace_dims = union_dims(&self.operands, &[input], out_dims);
         let values = self.alloc_operand(out_dims.to_vec());
         let indices = self.alloc_operand(out_dims.to_vec());
-        self.push_node(
-            ElementaryProblem::Reduce {
-                algebra: algebra.into(),
-                dims: dims.to_vec(),
-                runtime_k_input: runtime_k,
-            },
-            vec![input],
+        self.push_reduce(
+            input,
+            algebra.into(),
+            dims,
+            out_dims,
             vec![values, indices],
-            subspace_dims,
+            runtime_k,
         );
         (values, indices)
     }
@@ -342,6 +314,45 @@ impl ProblemComposition {
         id
     }
 
+    fn push_map(
+        &mut self,
+        op: MapOp,
+        inputs: &[TensorId],
+        out_dims: Vec<Dimension>,
+        subspace_dims: Vec<Dimension>,
+    ) -> TensorId {
+        let out = self.alloc_operand(out_dims);
+        self.push_node(
+            ElementaryProblem::Map(op),
+            inputs.to_vec(),
+            vec![out],
+            subspace_dims,
+        );
+        out
+    }
+
+    fn push_reduce(
+        &mut self,
+        input: TensorId,
+        algebra: Algebra,
+        dims: &[Dimension],
+        out_dims: &[Dimension],
+        outputs: Vec<TensorId>,
+        runtime_k: Option<TensorId>,
+    ) {
+        let subspace_dims = union_dims(&self.operands, &[input], out_dims);
+        self.push_node(
+            ElementaryProblem::Reduce {
+                algebra,
+                dims: dims.to_vec(),
+                runtime_k_input: runtime_k,
+            },
+            vec![input],
+            outputs,
+            subspace_dims,
+        );
+    }
+
     fn push_node(
         &mut self,
         problem: ElementaryProblem,
@@ -434,7 +445,7 @@ fn map_dims(
     let subspace_dims = union_dims(operands, inputs, &[]);
     let mut out_dims = subspace_dims.clone();
     if let MapOp::Restrict { dim, .. } = op {
-        out_dims.retain(|&d| d != dim);
+        out_dims.retain(|&candidate| candidate != dim);
     }
     (subspace_dims, out_dims)
 }
@@ -525,9 +536,8 @@ mod tests {
         pc.output(vals).output(idx);
 
         assert_eq!(pc.operands[gate.index()].dims, vec![M, N]);
-        assert_eq!(pc.operands[up.index()].dims, vec![M, N]);
-        assert_eq!(pc.operands[gated.index()].dims, vec![M, N]);
         assert_eq!(pc.nodes[0].subspace_dims, vec![M, S, N]);
+        assert_eq!(pc.operands[gated.index()].dims, vec![M, N]);
         assert_eq!(pc.operands[vals.index()].dims, vec![M, S]);
         assert_eq!(pc.operands[idx.index()].dims, vec![M, S]);
         assert_eq!(pc.nodes[4].subspace_dims, vec![M, N, S]);

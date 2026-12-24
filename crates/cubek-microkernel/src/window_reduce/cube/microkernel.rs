@@ -6,7 +6,7 @@ use cubecl::{self as cubecl, cube};
 /// each output cell combining its window's taps of `input` under `monoid`. Masked reads past the
 /// input's edge return `monoid`'s identity element.
 ///
-/// Assumes what [`CubeWindowReduceMicrokernel::reduce`](super::CubeWindowReduceMicrokernel::reduce)
+/// Assumes what [`CubeWindowReduceMicrokernel::window_reduce`](super::CubeWindowReduceMicrokernel::window_reduce)
 /// assumes.
 #[cube]
 pub fn cube_window_reduce_microkernel(
