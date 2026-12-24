@@ -242,7 +242,9 @@ fn finish_cache_digest(
         ^ (u64::from(hw.accumulator_as_a) << 62)
         ^ (u64::from(include_estimate) << 63);
     hasher.hash_u64(hw_flags);
-    hasher.hash_u64(Arc::as_ptr(&hw.target) as usize as u64);
+    let target_flags = u64::from(hw.target.mma.const_plane_lane_count)
+        ^ ((hw.target.mma.register_size_bits as u64) << 32);
+    hasher.hash_u64(target_flags);
     match settings {
         ScopeSettings::Unit(u) => hasher.hash_u64(1 | (u64::from(u.units_per_cube_count) << 8)),
         ScopeSettings::Plane(p) => hasher.hash_u64(2 | (u64::from(p.planes_per_cube_count) << 8)),
@@ -334,8 +336,9 @@ mod tests {
     use crate::settings::{CubeCompositionSettings, PlaneCompositionSettings, ScopeSettings};
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Dimension, Monoid};
-    use cubek_std::devices;
     use cubek_std::operand::OperandBindingSpec;
+    use cubek_std::{Hardware, devices};
+    use std::sync::Arc;
 
     const R: Dimension = Dimension(0);
     const D: Dimension = Dimension(1);
@@ -513,5 +516,37 @@ mod tests {
                 .is_err(),
             "row-factored nvfp4 must decline rather than hitting nvfp4's cache entry"
         );
+    }
+
+    #[test]
+    fn cache_hits_across_fresh_target_arcs_with_equal_target_properties() {
+        let resolver = StageCacheResolver::new();
+        let hw_a = devices::h100();
+        let hw_b = Hardware::new(Arc::clone(&hw_a.properties), &hw_a.target);
+        assert!(!Arc::ptr_eq(&hw_a.target, &hw_b.target));
+
+        let problem = RmsFixture { rows: 8, dim: 256 };
+        let settings = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
+        let first = resolver
+            .resolve(
+                &hw_a,
+                &problem,
+                &settings,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect("prepares on hw_a");
+        let second = resolver
+            .resolve(
+                &hw_b,
+                &problem,
+                &settings,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect("hits cache on hw_b despite fresh target Arc");
+        assert!(first.ptr_eq(&second));
     }
 }
