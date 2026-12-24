@@ -6,7 +6,7 @@ use crate::row_reduce::held_row::HeldRow;
 use crate::row_reduce::{RowReduceOperand, RowReduceProgram, RowReduceWorkItem};
 use crate::row_store::{OwnerLines, RunShare};
 use cubecl::tile::Tile;
-use cubecl::tile::launch::Vectorization;
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel};
@@ -214,7 +214,6 @@ mod tests {
     use crate::row_store::RowStore;
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::Monoid;
-    use cubecl::tile::launch::Decline;
     use cubek_std::devices;
 
     const F32: ElemType = ElemType::Float(FloatKind::F32);

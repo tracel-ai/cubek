@@ -1,7 +1,7 @@
 use crate::reduce::columns::RowColumns;
 use crate::reduce::plane::{PlaneColumnsReduceMicrokernel, PlaneLineReduceMicrokernel};
 use crate::reduce::{Accumulable, ReduceOperand, ReduceWorkItem};
-use cubecl::tile::launch::Vectorization;
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::{Dimension, Levels, Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
