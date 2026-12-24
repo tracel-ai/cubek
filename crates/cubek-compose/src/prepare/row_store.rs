@@ -78,8 +78,8 @@ impl RowStorePreparer {
         scheme: &QuantScheme,
         dim_count: usize,
     ) -> Result<RowStore, Decline> {
-        if let Some(native_store) = native_row_store(scheme) {
-            return Ok(native_store);
+        if let Some(store) = unblocked_row_store(scheme) {
+            return Ok(store);
         }
         RowStore::packed(scheme, dim_count).map_err(|_| Decline::Unserved {
             why: UNSUPPORTED_OUTPUT_SCHEME,
@@ -291,15 +291,13 @@ impl RowStorePreparer {
     }
 }
 
-fn native_row_store(scheme: &QuantScheme) -> Option<RowStore> {
-    if scheme.store != QuantStore::Native {
-        return None;
-    }
+fn unblocked_row_store(scheme: &QuantScheme) -> Option<RowStore> {
     let mut levels = scheme.levels();
     let Some(first) = levels.next() else {
-        return Some(RowStore::Plain);
+        return (scheme.store == QuantStore::Native).then_some(RowStore::Plain);
     };
     let is_per_row_fp8 = levels.next().is_none()
+        && matches!(scheme.store, QuantStore::Native | QuantStore::PackedU32(0))
         && matches!(scheme.value, QuantValue::E4M3 | QuantValue::E5M2)
         && first.size == BlockSize::ROW;
     is_per_row_fp8.then_some(RowStore::Scaled)
@@ -343,6 +341,15 @@ mod tests {
             .with_levels([BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32)]);
         assert_eq!(
             RowStorePreparer::row_store_of_scheme(&per_row, 256),
+            Ok(RowStore::Scaled)
+        );
+
+        let (_, fp8_per_row) = RowStore::Scaled
+            .try_into_quant_scheme()
+            .expect("RowStore::Scaled converts to a QuantScheme")
+            .expect("RowStore::Scaled is quantified");
+        assert_eq!(
+            RowStorePreparer::row_store_of_scheme(&fp8_per_row, 256),
             Ok(RowStore::Scaled)
         );
     }
