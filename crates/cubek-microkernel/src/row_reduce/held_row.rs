@@ -128,7 +128,7 @@ fn load_lines<E: Float, N: Size>(
     let (run_lines, per_unit) =
         comptime!((shape.lines_at_width(width), shape.per_unit_at_width(width)));
     let unrolled = comptime!(shape.unrolled_at_width(width));
-    let monoid = comptime!(program.monoid);
+    let monoid = program.monoid;
     let read = input.flat::<E, N>();
     let identity = Vector::<f32, N>::new(Monoid::identity::<f32>(monoid));
 

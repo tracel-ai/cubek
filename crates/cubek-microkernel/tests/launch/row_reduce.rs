@@ -220,7 +220,6 @@ impl RowReduceLaunch {
 /// - `out`: output rows `[1, rows, dim]`.
 /// - `scalar0`: optional runtime `f32` scalar.
 /// - `partitioning`: launch planes and rows.
-#[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
 fn plane_row_reduce_kernel<E: Float>(
     input: &TileTensor<'_>,
@@ -255,7 +254,6 @@ fn plane_row_reduce_kernel<E: Float>(
 /// - `out`: output rows `[1, rows, dim]`.
 /// - `scalar0`: optional runtime `f32` scalar.
 /// - `partitioning`: launch cubes and plane runs.
-#[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
 fn cube_row_reduce_kernel<E: Float>(
     input: &TileTensor<'_>,
@@ -289,7 +287,6 @@ fn cube_row_reduce_kernel<E: Float>(
 /// - `out`: output rows `[1, rows, dim]`.
 /// - `scalar0`: optional runtime `f32` scalar.
 /// - `partitioning`: launch cubes and unit groups.
-#[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
 fn cube_groups_row_reduce_kernel<E: Float>(
     input: &TileTensor<'_>,

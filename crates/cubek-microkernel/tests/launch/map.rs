@@ -196,7 +196,6 @@ impl MapLaunch {
 /// - `out`: output tile tensor.
 /// - `scalar0`: optional runtime `f32` scalar.
 /// - `partitioning`: cube and group partitioning.
-#[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
 fn cube_map_kernel<E: Float>(
     in0: &ComptimeOption<TileTensor<'_>>,
