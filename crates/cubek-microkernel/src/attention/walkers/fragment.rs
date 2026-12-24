@@ -8,29 +8,32 @@ use cubecl::tile::stage::FragmentLoads;
 use cubecl::tile::{Dimension, Level, Region, Scratch, Semiring, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// The keys and values a plane fragment attention stages: the keys without the scale they are
-/// multiplied by whole, factored out of them ([`Tile::factor`]) for the softmax to read the score
-/// under, and the values under every scale they carry.
+/// The keys and values a plane fragment attention stages, each without the scale it is multiplied
+/// by whole, factored out of it ([`Tile::factor`]): a stage of values under a scale would round
+/// them scaled, and its fill is one the units cannot hold in registers.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct StagedCache {
     pub key: Tile,
-    /// The values under every scale they are stored under, which the output's sum and their
-    /// decode split between them as they are contracted.
     pub value: Tile,
     /// The keys' scale, which the softmax reads the score under.
     pub key_scale: Tile,
+    /// The values' scale, which the output's sum drains under.
+    pub value_scale: Tile,
 }
 
 #[cube]
 impl StagedCache {
-    /// `key` factored, its scale left to the softmax, and `value` as it is.
+    /// `key` and `value` factored, their scales left to the softmax and to the output's sum. The
+    /// outermost scale of `value`, where it has one, is one element.
     pub fn new(key: &Tile, value: &Tile) -> StagedCache {
         let (key, key_scale) = key.factor();
+        let (value, value_scale) = value.factor();
         StagedCache {
             key,
-            value: value.clone(),
+            value,
             key_scale,
+            value_scale,
         }
     }
 }
@@ -85,8 +88,8 @@ pub struct PlaneFragmentAttention<EA: Float, EV: Float> {
 impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     /// Every plane's rows over `walk` before any key: its score placed by the walk, and its sum
     /// opened at zero on `out`, the output it is shaped by, against `value` and the score's
-    /// probabilities, and `key` without the scale the softmax takes out of it, and `value`, which
-    /// its stages are filled from ([`StagedCache`]). `query` is staged, or where the
+    /// probabilities, and `key` and `value` without their scales, which its stages are filled
+    /// from ([`StagedCache`]). `query` is staged, or where the
     /// microkernel holds it in registers the cube's own window of it, which each plane loads here
     /// ([`QueryHolder`]), and `planes` the planes its walker lays it over along each dimension.
     #[allow(clippy::too_many_arguments)]
@@ -153,10 +156,10 @@ impl<EA: Float, EV: Float> PlaneFragmentAttention<EA, EV> {
     pub fn cache(&self) -> StagedCache {
         self.cache.clone()
     }
-    /// `plane`'s rows of the sum its stages' products add into, undivided, under the part of the
-    /// values' scale their decode leaves it, which it is multiplied by as it drains.
+    /// `plane`'s rows of the sum its stages' products add into, undivided, under the values'
+    /// scale, which it is multiplied by as it drains.
     pub fn sum_at(&self, plane: &Region) -> Tile {
-        self.sum.at(plane)
+        self.sum.at(plane).mul(&self.cache.value_scale)
     }
 
     /// `plane`'s rows of the sum, divided by their softmax's normalizer, merged with the planes
