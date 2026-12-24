@@ -166,6 +166,24 @@ fn spatial_bounds_required(
     })
 }
 
+/// Spatial dimensionality of an operation
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Dimensionality {
+    Dim1,
+    Dim2,
+    Dim3,
+}
+
+impl Dimensionality {
+    pub fn num_dims(&self) -> usize {
+        match self {
+            Dimensionality::Dim1 => 1,
+            Dimensionality::Dim2 => 2,
+            Dimensionality::Dim3 => 3,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ConvolutionOperation, spatial_bounds_required};
@@ -233,23 +251,5 @@ mod tests {
             &[5],
             &[3],
         ));
-    }
-}
-
-/// Spatial dimensionality of an operation
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub enum Dimensionality {
-    Dim1,
-    Dim2,
-    Dim3,
-}
-
-impl Dimensionality {
-    pub fn num_dims(&self) -> usize {
-        match self {
-            Dimensionality::Dim1 => 1,
-            Dimensionality::Dim2 => 2,
-            Dimensionality::Dim3 => 3,
-        }
     }
 }
