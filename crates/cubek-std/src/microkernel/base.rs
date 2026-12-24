@@ -74,10 +74,10 @@ pub trait Microkernel: Debug + Clone + PartialEq + Sized {
         }
     }
 
-    /// [`plane_refusal`](Self::plane_refusal), as the device's lack also where it offers no matrix
-    /// instruction.
-    fn matrix_refusal(hw: &Hardware, settings: &Self::Settings) -> Decline {
-        match hw.offers_matrix_instruction() {
+    /// [`plane_refusal`](Self::plane_refusal), as the device's lack also where `offered` says it
+    /// has no matrix instruction for the item's elements.
+    fn matrix_refusal(hw: &Hardware, settings: &Self::Settings, offered: bool) -> Decline {
+        match offered {
             true => Self::plane_refusal(hw, settings),
             false => Decline::DeviceLacks {
                 why: Self::decline(settings),

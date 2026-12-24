@@ -24,7 +24,7 @@ use cubek_std::layout::BindingOrder;
 use cubek_std::layout::stored::OuterScale;
 use cubek_std::matmul_dimensions::{K, N, blocked};
 use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, StageLayout, UnitWork};
-use cubek_std::{Hardware, Instructions, block_scaled_for, manual_mma};
+use cubek_std::{Hardware, Instructions, block_scaled_for, block_scaled_mma, manual_mma};
 
 /// A tile of the output one plane owns: a grid of instructions its units hold between them,
 /// contracted a stage of `K` at a time out of shared memory, as its settings size it. The
@@ -587,6 +587,28 @@ impl PlaneFragmentMatmulMicrokernel {
         let offered = Self::decoding_instruction(hw, lhs, sum)
             .is_some_and(|decoding| manual_mma(hw).any(|shape| shape == decoding));
         offered && hw.plane_size() == Ok(LaneMap::PLANE_UNITS as u32)
+    }
+
+    /// Whether `hw` has a matrix instruction, the plane group MMA for a tile `holder` deals to
+    /// plane groups, for the elements `item`'s planes contract: a packed rhs decoded into its
+    /// lhs's, two packed inputs by a block-scaled one.
+    pub(crate) fn offered_for(hw: &Hardware, item: &MatmulWorkItem, holder: ComputeScope) -> bool {
+        let (MatmulOperands { lhs, rhs, .. }, sum) = (item.elements, item.sum);
+        let pair = item
+            .blocks
+            .is_some_and(|space| space.packings.lhs.is_some() && space.packings.rhs.is_some());
+        if pair {
+            return block_scaled_mma(hw).next().is_some();
+        }
+        let rhs = match item.blocks {
+            Some(_) => lhs,
+            None => rhs,
+        };
+        match holder == ComputeScope::MMA_PLANE_GROUP {
+            true => (hw.properties.features.matmul.wgmma.iter())
+                .any(|form| [form.elems.a, form.elems.b, form.elems.cd] == [lhs, rhs, sum]),
+            false => hw.offers_instruction_for(lhs, rhs, sum),
+        }
     }
 
     /// Whether a packed `item`'s operands are what the fragments contract: a 16-bit lhs, and a
@@ -1580,17 +1602,11 @@ impl Microkernel for PlaneFragmentMatmulMicrokernel {
         settings.decline()
     }
 
-    /// A device without the plane group MMA the settings deal tiles to, else one without a plane
-    /// width or any matrix instruction.
-    fn refusal(hw: &Hardware, _item: &MatmulWorkItem, settings: &Self::Settings) -> Decline {
-        let group_lacking = settings.holder == ComputeScope::MMA_PLANE_GROUP
-            && hw.properties.features.matmul.wgmma.is_empty();
-        match group_lacking {
-            true => Decline::DeviceLacks {
-                why: Self::decline(settings),
-            },
-            false => Self::matrix_refusal(hw, settings),
-        }
+    /// A device with no instruction of the settings' kind for the elements
+    /// ([`offered_for`](Self::offered_for)), else one without a plane width.
+    fn refusal(hw: &Hardware, item: &MatmulWorkItem, settings: &Self::Settings) -> Decline {
+        let offered = Self::offered_for(hw, item, settings.holder);
+        Self::matrix_refusal(hw, settings, offered)
     }
 
     /// Its [`RACED`](PlaneFragmentMatmulMicrokernelSettings::RACED) grids, the same on every

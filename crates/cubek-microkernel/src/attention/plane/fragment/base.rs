@@ -202,8 +202,8 @@ impl Microkernel for PlaneFragmentAttentionMicrokernel {
     const DECLINE: &'static str =
         "the device offers no matrix instruction the plane attention runs at these extents";
 
-    fn refusal(hw: &Hardware, _item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
-        Self::matrix_refusal(hw, settings)
+    fn refusal(hw: &Hardware, item: &AttentionWorkItem, settings: &Self::Settings) -> Decline {
+        Self::matrix_refusal(hw, settings, Self::offered_for(hw, item))
     }
 
     /// A star off the default: each other tile shape, the whole grid bounced at once, the score
@@ -438,6 +438,16 @@ impl PlaneFragmentAttentionMicrokernel {
     /// The power of two its softmax stores the probabilities times before it casts them.
     pub(crate) fn probability_scale_exponent(&self) -> u32 {
         self.probability_scale_exponent
+    }
+
+    /// Whether `hw` has a matrix instruction for both products' elements under one of `item`'s
+    /// readings.
+    pub(crate) fn offered_for(hw: &Hardware, item: &AttentionWorkItem) -> bool {
+        item.readings_iter().any(|read| {
+            [read.score, read.value]
+                .into_iter()
+                .all(|element| hw.offers_instruction_for(element, element, item.sum))
+        })
     }
 
     /// The score as the shared microkernel is handed it: summed into the plane's window.
@@ -950,9 +960,10 @@ mod tests {
         assert!(window.window_bytes(&item) >= cells * (F32.size() + F16.size()));
     }
 
-    /// A card with matrix instructions and a plane width is not blamed for elements none takes.
+    /// A card lacks an instruction for elements none of its own takes, and lacks nothing where one
+    /// takes them.
     #[test]
-    fn a_refusal_on_a_capable_card_blames_no_lack() {
+    fn a_refusal_blames_the_card_only_for_elements_it_has_no_instruction_for() {
         let shape = MmaConfig {
             a_type: F16,
             b_type: F16,
@@ -962,27 +973,29 @@ mod tests {
             k: 16,
         };
         let hw = devices::offering_cmma(devices::bare_h100(), [shape]);
-        let f64 = ElemType::Float(FloatKind::F64);
-        let item = AttentionWorkItem {
+        let item = |element, sum| AttentionWorkItem {
             elements: AttentionOperands {
-                query: f64,
-                key: f64,
-                value: f64,
-                out: f64,
+                query: element,
+                key: element,
+                value: element,
+                out: element,
             },
-            sum: f64,
+            sum,
             reading: AttentionReading::Rounded,
             cache: AttentionCacheKind::Sequences,
             group: 4,
             head_dim: 128,
             val_dim: 128,
         };
+        let f64 = ElemType::Float(FloatKind::F64);
         let settings = PlaneFragmentAttentionMicrokernelSettings::DEFAULT;
-
-        let refused = PlaneFragmentAttentionMicrokernel::best(&hw, &item, &settings);
-
         let why = PlaneFragmentAttentionMicrokernel::decline(&settings);
-        assert_eq!(refused.err(), Some(Decline::Unserved { why }));
+
+        let lacking = PlaneFragmentAttentionMicrokernel::best(&hw, &item(f64, f64), &settings);
+        let offered = PlaneFragmentAttentionMicrokernel::refusal(&hw, &item(F16, F32), &settings);
+
+        assert_eq!(lacking.err(), Some(Decline::DeviceLacks { why }));
+        assert_eq!(offered, Decline::Unserved { why });
     }
 
     /// A device whose maximum vector width is narrower than one `u32` word of `e4m3` declines

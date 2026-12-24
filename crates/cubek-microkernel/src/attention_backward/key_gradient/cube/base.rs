@@ -261,10 +261,11 @@ impl Microkernel for CubeKeyGradientMicrokernel {
 
     fn refusal(
         hw: &Hardware,
-        _item: &AttentionBackwardWorkItem,
+        item: &AttentionBackwardWorkItem,
         settings: &Self::Settings,
     ) -> Decline {
-        Self::matrix_refusal(hw, settings)
+        let offered = hw.offers_instruction_for(item.element, item.element, item.sum);
+        Self::matrix_refusal(hw, settings, offered)
     }
 
     /// The list its Settings keep.
