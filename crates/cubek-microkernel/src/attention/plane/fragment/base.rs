@@ -923,20 +923,7 @@ mod tests {
             devices::offering_cmma(devices::bare_h100(), [shape(16, 16, 16)]),
             [shape(16, 8, 16), shape(16, 8, 8)],
         );
-        let item = AttentionWorkItem {
-            elements: AttentionOperands {
-                query: F16,
-                key: F16,
-                value: F16,
-                out: F16,
-            },
-            sum: F32,
-            reading: AttentionReading::Rounded,
-            cache: AttentionCacheKind::Sequences,
-            group: 4,
-            head_dim: 128,
-            val_dim: 128,
-        };
+        let item = item_in(F16, F32);
         let held = |score| {
             PlaneFragmentAttentionMicrokernel::best(
                 &hw,
@@ -953,6 +940,24 @@ mod tests {
         assert!(window.window_bytes(&item) >= cells * (F32.size() + F16.size()));
     }
 
+    /// Every operand in `element`, summed in `sum`.
+    fn item_in(element: ElemType, sum: ElemType) -> AttentionWorkItem {
+        AttentionWorkItem {
+            elements: AttentionOperands {
+                query: element,
+                key: element,
+                value: element,
+                out: element,
+            },
+            sum,
+            reading: AttentionReading::Rounded,
+            cache: AttentionCacheKind::Sequences,
+            group: 4,
+            head_dim: 128,
+            val_dim: 128,
+        }
+    }
+
     /// A card lacks an instruction for elements none of its own takes, and lacks nothing where one
     /// takes them.
     #[test]
@@ -966,26 +971,13 @@ mod tests {
             k: 16,
         };
         let hw = devices::offering_cmma(devices::bare_h100(), [shape]);
-        let item = |element, sum| AttentionWorkItem {
-            elements: AttentionOperands {
-                query: element,
-                key: element,
-                value: element,
-                out: element,
-            },
-            sum,
-            reading: AttentionReading::Rounded,
-            cache: AttentionCacheKind::Sequences,
-            group: 4,
-            head_dim: 128,
-            val_dim: 128,
-        };
         let f64 = ElemType::Float(FloatKind::F64);
         let settings = PlaneFragmentAttentionMicrokernelSettings::DEFAULT;
         let why = PlaneFragmentAttentionMicrokernel::decline(&settings);
 
-        let lacking = PlaneFragmentAttentionMicrokernel::best(&hw, &item(f64, f64), &settings);
-        let offered = PlaneFragmentAttentionMicrokernel::refusal(&hw, &item(F16, F32), &settings);
+        let lacking = PlaneFragmentAttentionMicrokernel::best(&hw, &item_in(f64, f64), &settings);
+        let offered =
+            PlaneFragmentAttentionMicrokernel::refusal(&hw, &item_in(F16, F32), &settings);
 
         assert_eq!(lacking.err(), Some(Decline::DeviceLacks { why }));
         assert_eq!(offered, Decline::Unserved { why });

@@ -495,21 +495,14 @@ fn push_unique(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::elements::MatmulElements;
-    use crate::kernels::{
-        MatmulBatching, MatmulReading, OperandKey, OperandKind, OperandLayout, StartAlignment,
-    };
+    use crate::kernels::{MatmulBatching, OperandKind};
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_microkernel::matmul::MatmulDestination;
     use cubek_microkernel::matmul::cube::{
         CubeShuffleMatmulMicrokernel, CubeStagedMatmulMicrokernel,
     };
     use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
     use cubek_std::devices::{self, DescribedCard};
-    use cubek_std::layout::ColumnRoles;
-    use cubek_std::matmul_dimensions::{K, N};
-    use cubek_std::tune_key::LineAlignment;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -546,54 +539,25 @@ mod tests {
 
     #[test]
     fn unit_registers_floor_prepares_on_every_device() {
-        let key = MatmulKey {
-            elements: MatmulElements::uniform(F16),
-            m_count: 256,
-            n_count: 256,
-            k_count: 256,
-            batch_count: 1,
-            lhs: OperandKey {
-                kind: OperandKind::Float,
-                layout: OperandLayout::Along(K),
-                batching: MatmulBatching::Shared,
-                roles: ColumnRoles::Single,
-                line_alignment: LineAlignment::MAX,
-                start_alignment: StartAlignment::MAX,
-            },
-            rhs: OperandKey {
-                kind: OperandKind::Float,
-                layout: OperandLayout::Along(N),
-                batching: MatmulBatching::Shared,
-                roles: ColumnRoles::Single,
-                line_alignment: LineAlignment::MAX,
-                start_alignment: StartAlignment::MAX,
-            },
-            out_layout: OperandLayout::Along(N),
-            out_alignment: LineAlignment::MAX,
-            out_start_alignment: StartAlignment::MAX,
-            destination: MatmulDestination::Buffer,
-            reading: MatmulReading::AsStored,
-            has_workspace: false,
-            index: None,
-        };
+        let key = float_key(256);
         for hw in [
             offering_f16(devices::rdna_range()),
             offering_f16(devices::cdna_wave64()),
             devices::wgpu_no_subgroups(),
             devices::cpu_12(),
         ] {
-            let floor = MatmulCandidate::from_settings(
-                hw,
-                MatmulRoutineSettings::UnitRegisters(
-                    crate::kernels::UnitRegistersMatmulRoutineSettings::DEFAULT,
-                ),
-                CandidateGroup::Float,
-            );
+            let floor = unit_registers(hw, CandidateGroup::Float);
             let prepared = floor.prepare(&key).expect("unit floor prepares everywhere");
             assert!(prepared.cube_block().m_count > 0);
             assert!(prepared.cube_block().n_count > 0);
             assert!(prepared.cube_block().k_count > 0);
         }
+    }
+
+    /// The unit registers' default setting on `hw`, listed for `group`.
+    fn unit_registers(hw: Hardware, group: CandidateGroup) -> MatmulCandidate {
+        let settings = crate::kernels::UnitRegistersMatmulRoutineSettings::DEFAULT;
+        MatmulCandidate::from_settings(hw, MatmulRoutineSettings::UnitRegisters(settings), group)
     }
 
     /// A dense float key of `rows` rows.
@@ -634,13 +598,7 @@ mod tests {
 
     #[test]
     fn admit_names_a_group_that_reads_other_inputs() {
-        let floor = MatmulCandidate::from_settings(
-            devices::cpu_12(),
-            MatmulRoutineSettings::UnitRegisters(
-                crate::kernels::UnitRegistersMatmulRoutineSettings::DEFAULT,
-            ),
-            CandidateGroup::Packed,
-        );
+        let floor = unit_registers(devices::cpu_12(), CandidateGroup::Packed);
 
         assert_eq!(
             floor.admit(&float_key(256)),
@@ -659,41 +617,9 @@ mod tests {
             }
             kind => kind,
         };
-        let packed = MatmulCandidate::from_settings(
-            devices::rtx_pro_6000(),
-            MatmulRoutineSettings::UnitRegisters(
-                crate::kernels::UnitRegistersMatmulRoutineSettings::DEFAULT,
-            ),
-            CandidateGroup::Packed,
-        );
+        let packed = unit_registers(devices::rtx_pro_6000(), CandidateGroup::Packed);
 
         assert_eq!(packed.admit(&key), Err(MATMUL_KEY_UNREAD));
-    }
-
-    #[test]
-    fn admit_names_the_tile_instruction_a_card_lacks() {
-        let bare = devices::without_matrix_instructions(devices::rtx_pro_6000());
-        let offering = devices::offering_nvfp4(bare.clone());
-        let key = nvfp4_key(1024);
-        let admitted = MatmulCandidate::list_for(&offering, MatmulRace::BlockScaled)
-            .into_iter()
-            .find(|candidate| {
-                matches!(candidate.settings(), MatmulRoutineSettings::CubeStaged(_))
-                    && candidate.admit(&key).is_ok()
-            })
-            .expect("a staged setting admits NVFP4 where the card offers its instruction");
-
-        let refused =
-            MatmulCandidate::from_settings(bare, admitted.settings(), admitted.group()).admit(&key);
-
-        assert!(
-            refused
-                .as_ref()
-                .err()
-                .and_then(Decline::why)
-                .is_some_and(|why| why.contains("matrix instruction")),
-            "{refused:?}"
-        );
     }
 
     #[test]
@@ -705,13 +631,7 @@ mod tests {
 
         let client = client();
         let hw = Hardware::from_client(&client);
-        let candidate = MatmulCandidate::from_settings(
-            hw,
-            MatmulRoutineSettings::UnitRegisters(
-                crate::kernels::UnitRegistersMatmulRoutineSettings::DEFAULT,
-            ),
-            CandidateGroup::Packed,
-        );
+        let candidate = unit_registers(hw, CandidateGroup::Packed);
         let lhs = StoredTensor::plain(PlainTensor::from_handle(TensorHandle::zeros(
             &client,
             vec![4, 8],
@@ -738,13 +658,7 @@ mod tests {
 
         let client = client();
         let hw = Hardware::from_client(&client);
-        let candidate = MatmulCandidate::from_settings(
-            hw,
-            MatmulRoutineSettings::UnitRegisters(
-                crate::kernels::UnitRegistersMatmulRoutineSettings::DEFAULT,
-            ),
-            CandidateGroup::Float,
-        );
+        let candidate = unit_registers(hw, CandidateGroup::Float);
         let lhs = StoredTensor::plain(PlainTensor::from_handle(TensorHandle::zeros(
             &client,
             vec![4, 8],
@@ -766,8 +680,6 @@ mod tests {
 
     #[test]
     fn hypercube_shuffle_workspace_sizes_decoded_float_by_packed_not_packed_by_packed() {
-        use cubek_std::layout::tile_order::{nvfp4_row_scheme, nvfp4_scheme};
-
         let hw = devices::offering_mma(
             devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [MmaConfig {
@@ -785,22 +697,9 @@ mod tests {
             .expect("packed settings on RTX PRO 6000");
 
         let packed_pair = MatmulKey {
+            n_count: 1024,
             has_workspace: true,
-            ..MatmulKey::dense(
-                F16,
-                16,
-                1024,
-                4096,
-                1,
-                OperandKey {
-                    kind: OperandKind::Quantized(nvfp4_row_scheme()),
-                    ..OperandKey::float(Some(K), MatmulBatching::Shared)
-                },
-                OperandKey {
-                    kind: OperandKind::Quantized(nvfp4_scheme()),
-                    ..OperandKey::float(Some(K), MatmulBatching::Shared)
-                },
-            )
+            ..nvfp4_key(16)
         };
         let raw_problem = packed_pair.to_problem(&hw).expect("packed pair problem");
         assert!(

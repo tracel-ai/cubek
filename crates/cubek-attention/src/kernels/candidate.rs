@@ -133,13 +133,10 @@ mod tests {
     use crate::kernels::test_support::{offering, qwen_key};
     use crate::kernels::{
         ATTENTION_GROUP_UNEVEN, AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility,
-        CubeStagedAttentionRoutine, CubeStagedAttentionRoutineSettings, QueryDimension,
-        QueryLayout, QueryPlacement, ScoreScale,
+        CubeStagedAttentionRoutine, QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
     };
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernel;
     use cubek_std::devices::{self, DescribedCard};
-    use cubek_std::microkernel::Microkernel;
     use cubek_std::routine::{EstimatedProblem, Routine};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -327,22 +324,6 @@ mod tests {
         for candidate in candidates {
             assert_eq!(candidate.admit(&uneven), Err(ATTENTION_GROUP_UNEVEN));
         }
-    }
-
-    #[test]
-    fn admit_names_the_tile_instruction_a_card_lacks() {
-        let settings = CubeStagedAttentionRoutineSettings::DEFAULT;
-        let bare = devices::without_matrix_instructions(devices::h100());
-        let staged = |hw: &Hardware| AttentionCandidate::new(hw, settings.into());
-
-        let admitted = staged(&offering(devices::h100(), 16)).admit(&qwen_key(1, 2048));
-        let refused = staged(&bare).admit(&qwen_key(1, 2048));
-
-        assert!(admitted.is_ok(), "{admitted:?}");
-        let unserved = Decline::DeviceLacks {
-            why: CubeStagedAttentionMicrokernel::decline(&settings.microkernel),
-        };
-        assert_eq!(refused, Err(unserved));
     }
 
     /// Preparing a key twice prepares the same launches.

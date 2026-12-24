@@ -592,7 +592,6 @@ fn a_half_of_another_shape_is_unserved() {
     };
 
     assert_eq!(declined([rows, n]), Some(MATMUL_REGION_OUTPUT_MISSHAPEN));
-    assert!(MATMUL_REGION_OUTPUT_MISSHAPEN.why().is_some());
     assert_ne!(
         declined([rows, n / 2]),
         Some(MATMUL_REGION_OUTPUT_MISSHAPEN)

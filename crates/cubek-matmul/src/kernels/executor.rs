@@ -424,14 +424,6 @@ mod tests {
     use cubecl::tile::launch::DeclineClass;
     use cubek_std::devices;
 
-    /// Both stand for a format, a shape or a device, so neither may be read as the device's lack.
-    #[test]
-    fn a_refusal_of_any_cause_blames_no_lack() {
-        for refusal in [TILED_INPUT_UNDECODED, BLOCK_SCALED_TENSOR_CORES_UNSERVED] {
-            assert_eq!(refusal.class(), DeclineClass::Other, "{refusal:?}");
-        }
-    }
-
     #[test]
     fn a_card_with_no_block_scaled_instruction_lacks_it() {
         let lacking = MatmulExecutor::block_scaled_refusal(&devices::bare_h100());

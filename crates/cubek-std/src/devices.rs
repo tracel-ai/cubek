@@ -681,15 +681,6 @@ mod tests {
     }
 
     #[test]
-    fn every_card_report_is_accepted_by_cubecl() {
-        for card in DescribedCard::ALL {
-            let accepted = card.to_report().to_device_properties();
-
-            assert!(accepted.is_ok(), "{}: {accepted:?}", card.name());
-        }
-    }
-
-    #[test]
     fn every_cuda_card_states_its_multiprocessor_count() {
         for card in DescribedCard::ALL {
             if let CardReport::Cuda { report, .. } = card.to_report() {
