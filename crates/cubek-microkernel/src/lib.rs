@@ -19,6 +19,7 @@
 //!   `HypercubeStagedMatmulResolved`, and `MatmulMicrokernel`.
 //! - `attention`: `UnitAttentionMicrokernel`, `PlaneFragmentAttentionMicrokernel`,
 //!   `PlaneShuffleAttentionMicrokernel`, `CubeStagedAttentionMicrokernel`,
+//!   `CubeStagedRegistersAttentionMicrokernel`, `CubeStagedIntegerAttentionMicrokernel`,
 //!   `CubeUnstagedAttentionMicrokernel`, `HypercubeStagedAttentionMicrokernel`,
 //!   `HypercubeUnstagedAttentionMicrokernel`, `VisibleKeys`, `StepBias`, and `AttentionMicrokernel`.
 //! - `split_keys_merge`: `PlaneSplitKeysMergeMicrokernel` and

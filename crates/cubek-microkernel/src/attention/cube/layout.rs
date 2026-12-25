@@ -98,6 +98,22 @@ impl CubePlaneLayout {
         }
     }
 
+    /// `planes` planes on a group of `group` heads: a plane a head, as many heads as let whole cubes
+    /// share the group, and each head's planes along its queries where the group has fewer.
+    ///
+    /// # Assumptions
+    ///
+    /// - `planes` is a power of two.
+    pub(crate) fn sharing_group(planes: usize, group: usize) -> Self {
+        let heads = planes.min(1 << group.trailing_zeros());
+        Self {
+            heads,
+            planes_along_queries: planes / heads,
+            planes_along_keys: 1,
+            planes_along_values: 1,
+        }
+    }
+
     /// This layout on an item whose group holds `group` heads: no more heads than the group has.
     pub(crate) fn within_group(self, group: usize) -> Self {
         Self {

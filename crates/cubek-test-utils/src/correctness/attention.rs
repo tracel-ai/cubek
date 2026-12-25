@@ -105,6 +105,47 @@ impl HostAttention {
     }
 }
 
+/// Values rounded to 8-bit integers under one scale, as a kernel rounds a block of a query or of a
+/// key it scores: the integers nearest them under that scale, ties to the even one.
+///
+/// Zeros are rounded to zeros. A block that holds a NaN or an infinity has a NaN for its scale.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostRoundedBlock {
+    pub codes: Vec<i32>,
+    /// What the integers are multiplied by to be read back: the largest magnitude over 127.
+    pub scale: f64,
+}
+
+impl HostRoundedBlock {
+    const LARGEST_CODE: f32 = 127.0;
+
+    /// `values` rounded, brought to integers by a factor held in `f32`, as a device's is.
+    pub fn new(values: impl IntoIterator<Item = f64>) -> Self {
+        let values: Vec<f64> = values.into_iter().collect();
+        let largest = values
+            .iter()
+            .fold(0.0, |largest, x| f64::max(largest, x.abs()));
+        let inverse = match largest > 0.0 {
+            true => Self::LARGEST_CODE / largest as f32,
+            false => 0.0,
+        };
+        let scale = match values.iter().all(|x| x.is_finite()) {
+            true => largest / f64::from(Self::LARGEST_CODE),
+            false => f64::NAN,
+        };
+        let codes = values
+            .iter()
+            .map(|x| (x * f64::from(inverse)).round_ties_even() as i32)
+            .collect();
+        Self { codes, scale }
+    }
+
+    /// The values the integers stand for.
+    pub fn read_back(&self) -> impl Iterator<Item = f64> {
+        self.codes.iter().map(|&code| f64::from(code) * self.scale)
+    }
+}
+
 /// Where a sequence's queries lie among its keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostQueryPlacement {

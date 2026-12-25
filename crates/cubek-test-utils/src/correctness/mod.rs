@@ -5,7 +5,9 @@ mod matmul;
 mod print_tensor;
 pub(crate) mod render;
 
-pub use attention::{HostAttended, HostAttention, HostQueries, HostQueryPlacement, PackedVectors};
+pub use attention::{
+    HostAttended, HostAttention, HostQueries, HostQueryPlacement, HostRoundedBlock, PackedVectors,
+};
 pub use base::*;
 pub(crate) use color_printer::parse_tensor_filter;
 pub use color_printer::{DimFilter, TensorFilter};
