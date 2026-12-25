@@ -42,15 +42,20 @@ const RUN_QUERIES: [usize; SEQUENCES_COUNT] = [4, 3, 1];
 const TOLERANCE: f32 = 5e-3;
 
 const STAGED_CUBE: AttentionKernel = AttentionKernel::CubeStaged;
+const STAGED_REGISTERS_CUBE: AttentionKernel = AttentionKernel::CubeStagedRegisters;
 const LAST_ARRIVAL_SHUFFLE: AttentionKernel = AttentionKernel::HypercubeLastArrivalShuffle;
 const SECOND_LAUNCH_SHUFFLE: AttentionKernel = AttentionKernel::HypercubeShufflePartial;
 /// The kernels that read round-only keys at a decode step.
-const ROUND_ONLY_DECODE_READERS: [AttentionKernel; 3] =
-    [STAGED_CUBE, LAST_ARRIVAL_SHUFFLE, SECOND_LAUNCH_SHUFFLE];
+const ROUND_ONLY_DECODE_READERS: [AttentionKernel; 4] = [
+    STAGED_CUBE,
+    STAGED_REGISTERS_CUBE,
+    LAST_ARRIVAL_SHUFFLE,
+    SECOND_LAUNCH_SHUFFLE,
+];
 /// The kernels that read keys under the QJL fix-up at a decode step.
 const QJL_DECODE_READERS: [AttentionKernel; 2] = [LAST_ARRIVAL_SHUFFLE, SECOND_LAUNCH_SHUFFLE];
 /// The kernels that read round-only keys under queries that lie end to end.
-const QUERY_RUN_READERS: [AttentionKernel; 1] = [STAGED_CUBE];
+const QUERY_RUN_READERS: [AttentionKernel; 2] = [STAGED_CUBE, STAGED_REGISTERS_CUBE];
 
 /// What a paged case reads: its keys' fix-up and how its queries are stated.
 #[derive(Clone, Copy, Debug)]
@@ -387,6 +392,11 @@ fn the_staged_cube_reads_round_only_pages_at_a_decode_step() {
 }
 
 #[test]
+fn the_staged_registers_cube_reads_round_only_pages_at_a_decode_step() {
+    check_paged_read(PagedCaseKind::RoundOnlyDecode, STAGED_REGISTERS_CUBE);
+}
+
+#[test]
 fn the_last_arrival_shuffle_reads_round_only_pages_at_a_decode_step() {
     check_paged_read(PagedCaseKind::RoundOnlyDecode, LAST_ARRIVAL_SHUFFLE);
 }
@@ -411,8 +421,13 @@ fn the_staged_cube_reads_round_only_pages_under_query_runs() {
     check_paged_read(PagedCaseKind::RoundOnlyRuns, STAGED_CUBE);
 }
 
+#[test]
+fn the_staged_registers_cube_reads_round_only_pages_under_query_runs() {
+    check_paged_read(PagedCaseKind::RoundOnlyRuns, STAGED_REGISTERS_CUBE);
+}
+
 /// A length past the keys a sequence's row of the table reaches attends as a length of those
-/// keys, for every reader of every case: the staged cube, and both hypercube shuffles decoding
+/// keys, for every reader of every case: both staged cubes, and both hypercube shuffles decoding
 /// their keys at a decode step, round-only and under the QJL fix-up, and causal runs of
 /// queries end to end.
 #[test]

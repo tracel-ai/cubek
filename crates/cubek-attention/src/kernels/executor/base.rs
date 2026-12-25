@@ -7,11 +7,12 @@ use crate::kernels::{
     AttentionPreparedBlueprint, AttentionRace, AttentionRoutine, AttentionRoutineProblem,
     AttentionRoutineSettings, AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceBytes,
     AttentionWorkspaceView, CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
-    HypercubeFragmentPartialAttentionRoutine, HypercubeLastArrivalFragmentAttentionRoutine,
-    HypercubeLastArrivalShuffleAttentionRoutine, HypercubeShufflePartialAttentionRoutine,
-    HypercubeStreamFragmentAttentionRoutine, OperandBinding, PartialAttentionRoutine,
-    PlaneSplitKeysMergeAttentionRoutine, PreparedQueryRead, PreparedSplitKeys,
-    UnitAttentionRoutine, UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
+    CubeStagedRegistersAttentionRoutine, HypercubeFragmentPartialAttentionRoutine,
+    HypercubeLastArrivalFragmentAttentionRoutine, HypercubeLastArrivalShuffleAttentionRoutine,
+    HypercubeShufflePartialAttentionRoutine, HypercubeStreamFragmentAttentionRoutine,
+    OperandBinding, PartialAttentionRoutine, PlaneSplitKeysMergeAttentionRoutine,
+    PreparedQueryRead, PreparedSplitKeys, UnitAttentionRoutine, UnitConvertQueryAttentionProblem,
+    UnitConvertQueryAttentionRoutine,
 };
 use crate::strategy::AttentionStrategy;
 use core::fmt::{Display, Formatter};
@@ -24,7 +25,7 @@ use cubek_std::routine::{EstimatedProblem, Grid, ROUTINE_LISTS_NO_SETTING, Routi
 /// A strategy naming a kernel that reads no packed cache, over a packed cache.
 pub const PACKED_PIN_UNREAD: Decline = Decline::Unserved {
     why: "of the attention kernels, only the hypercube last-arrival shuffle, the hypercube \
-          shuffle partial and the cube staged read a packed cache",
+          shuffle partial, the cube staged and the cube staged registers read a packed cache",
 };
 
 /// What a strategy tries for a call: a kernel at its lead, or a kernel at one setting.
@@ -172,6 +173,9 @@ impl AttentionExecutor {
             AttentionKernel::CubeStaged => {
                 Self::listed::<CubeStagedAttentionRoutine>(hw, Into::into)
             }
+            AttentionKernel::CubeStagedRegisters => {
+                Self::listed::<CubeStagedRegistersAttentionRoutine>(hw, Into::into)
+            }
             AttentionKernel::CubeShuffle => {
                 Self::listed::<CubeShuffleAttentionRoutine>(hw, Into::into)
             }
@@ -226,6 +230,14 @@ impl AttentionExecutor {
                     problem,
                     settings,
                     AttentionPreparedBlueprint::CubeStaged,
+                )
+            }
+            AttentionRoutineSettings::CubeStagedRegisters(settings) => {
+                Self::prepare_one::<CubeStagedRegistersAttentionRoutine, _, _>(
+                    hw,
+                    problem,
+                    settings,
+                    AttentionPreparedBlueprint::CubeStagedRegisters,
                 )
             }
             AttentionRoutineSettings::CubeShuffle(settings) => {
@@ -363,6 +375,11 @@ impl AttentionExecutor {
             AttentionPreparedBlueprint::CubeStaged(launch) => {
                 Self::launch_one::<CubeStagedAttentionRoutine, _, _>(&binder, query, launch)
             }
+            AttentionPreparedBlueprint::CubeStagedRegisters(launch) => {
+                Self::launch_one::<CubeStagedRegistersAttentionRoutine, _, _>(
+                    &binder, query, launch,
+                )
+            }
             AttentionPreparedBlueprint::CubeShuffle(launch) => {
                 Self::launch_one::<CubeShuffleAttentionRoutine, _, _>(&binder, query, launch)
             }
@@ -406,6 +423,9 @@ impl AttentionExecutor {
             }
             AttentionPreparedBlueprint::CubeStaged(launch) => {
                 Self::estimate_one::<CubeStagedAttentionRoutine>(problem, query, launch)
+            }
+            AttentionPreparedBlueprint::CubeStagedRegisters(launch) => {
+                Self::estimate_one::<CubeStagedRegistersAttentionRoutine>(problem, query, launch)
             }
             AttentionPreparedBlueprint::CubeShuffle(launch) => {
                 Self::estimate_one::<CubeShuffleAttentionRoutine>(problem, query, launch)
@@ -746,6 +766,7 @@ mod tests {
     use crate::kernels::{
         ATTENTION_EXTENT_EMPTY, ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT,
         CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings,
+        CubeStagedRegistersAttentionRoutineSettings,
         HypercubeFragmentPartialAttentionRoutineSettings,
         HypercubeLastArrivalFragmentAttentionRoutineSettings,
         HypercubeShuffleAttentionRoutineSettings, HypercubeStreamFragmentAttentionRoutineSettings,
@@ -757,10 +778,11 @@ mod tests {
     const RACES: [AttentionRace; 2] = [AttentionRace::OneQuery, AttentionRace::ManyQueries];
 
     /// One setting of every kernel: its default.
-    fn defaults() -> [AttentionRoutineSettings; 8] {
+    fn defaults() -> [AttentionRoutineSettings; 9] {
         [
             UnitAttentionRoutineSettings::DEFAULT.into(),
             CubeStagedAttentionRoutineSettings::DEFAULT.into(),
+            CubeStagedRegistersAttentionRoutineSettings::DEFAULT.into(),
             CubeShuffleAttentionRoutineSettings::DEFAULT.into(),
             AttentionRoutineSettings::HypercubeLastArrivalShuffle(
                 HypercubeShuffleAttentionRoutineSettings::DEFAULT,

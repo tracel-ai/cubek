@@ -3,7 +3,8 @@
 use crate::kernels::{
     AttentionEstimate, AttentionExecutor, AttentionRoutineProblem, AttentionTensors,
     AttentionWorkspaceBytes, CubeShuffleAttentionRoutineBlueprint,
-    CubeStagedAttentionRoutineBlueprint, HypercubeFragmentPartialAttentionRoutineBlueprint,
+    CubeStagedAttentionRoutineBlueprint, CubeStagedRegistersAttentionRoutineBlueprint,
+    HypercubeFragmentPartialAttentionRoutineBlueprint,
     HypercubeLastArrivalFragmentAttentionRoutineBlueprint,
     HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
     HypercubeShufflePartialAttentionRoutineBlueprint,
@@ -143,6 +144,7 @@ impl PartialEq for PreparedQueryRead {
 pub enum AttentionPreparedBlueprint {
     Unit(Box<(UnitAttentionRoutineBlueprint, Grid)>),
     CubeStaged(Box<(CubeStagedAttentionRoutineBlueprint, Grid)>),
+    CubeStagedRegisters(Box<(CubeStagedRegistersAttentionRoutineBlueprint, Grid)>),
     CubeShuffle(Box<(CubeShuffleAttentionRoutineBlueprint, Grid)>),
     HypercubeLastArrivalShuffle(Box<(HypercubeLastArrivalShuffleAttentionRoutineBlueprint, Grid)>),
     HypercubeShufflePartial(
@@ -173,6 +175,7 @@ impl PartialEq for AttentionPreparedBlueprint {
         match (self, other) {
             (Self::Unit(this), Self::Unit(that)) => alike(this, that),
             (Self::CubeStaged(this), Self::CubeStaged(that)) => alike(this, that),
+            (Self::CubeStagedRegisters(this), Self::CubeStagedRegisters(that)) => alike(this, that),
             (Self::CubeShuffle(this), Self::CubeShuffle(that)) => alike(this, that),
             (Self::HypercubeLastArrivalShuffle(this), Self::HypercubeLastArrivalShuffle(that)) => {
                 alike(this, that)

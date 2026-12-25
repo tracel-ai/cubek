@@ -1,5 +1,5 @@
-//! A packed cache read as it lies by the staged cube: each step of keys and values decoded into
-//! its stage once, for every query of the cube. Its output is the host's attention over the
+//! A packed cache read as it lies by the cubes that stage it: each step of keys and values decoded
+//! into its stage once, for every query of the cube. Its output is the host's attention over the
 //! decoded rows.
 
 use cubecl::client::Client;
@@ -103,9 +103,9 @@ impl PackedSide {
     }
 }
 
-/// Every setting of the staged cube on `case` over a packed cache, against the host's attention
+/// Every setting of `kernel` on `case` over a packed cache, against the host's attention
 /// over the decoded rows: a broken setting fails, and one this device declines reports a skip.
-fn check_packed(case: AttentionCase) {
+fn check_packed(kernel: AttentionKernel, case: AttentionCase) {
     let client: Client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     let AttentionCase {
@@ -160,11 +160,11 @@ fn check_packed(case: AttentionCase) {
         }
     }
 
-    let staged = AttentionCandidate::list(&hw)
+    let listed = AttentionCandidate::list(&hw)
         .into_iter()
         .map(|candidate| *candidate.settings())
-        .filter(|settings| settings.kernel() == AttentionKernel::CubeStaged);
-    for settings in staged {
+        .filter(|settings| settings.kernel() == kernel);
+    for settings in listed {
         let lengths = TestInput::builder(client.clone(), Shape::new([1]))
             .dtype(u32::elem_type_native())
             .custom(vec![seq_kv as f32])
@@ -224,10 +224,17 @@ fn check_packed(case: AttentionCase) {
 
 #[test]
 fn the_staged_cube_reads_a_packed_cache_as_the_host_decodes_it() {
-    check_packed(PROMPT);
+    check_packed(AttentionKernel::CubeStaged, PROMPT);
 }
 
 #[test]
 fn every_staged_cube_setting_reads_a_packed_cache_at_a_head_dim_of_128() {
-    check_packed(PROMPT_WIDE);
+    check_packed(AttentionKernel::CubeStaged, PROMPT_WIDE);
+}
+
+#[test]
+fn every_cube_staged_registers_setting_reads_a_packed_cache_as_the_host_decodes_it() {
+    for case in [PROMPT, PROMPT_WIDE] {
+        check_packed(AttentionKernel::CubeStagedRegisters, case);
+    }
 }
