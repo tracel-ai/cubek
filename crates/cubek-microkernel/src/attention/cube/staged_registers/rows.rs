@@ -1,5 +1,5 @@
-use super::cells::{window_cells, write_window_cells, zeroed};
 use super::plan::CubeStagedRegistersAttentionPlan;
+use crate::attention::cube::cells::{window_cells, write_window_cells, zeroed};
 use crate::attention::walkers::{is_region_unmasked, step_max, step_weight};
 use crate::attention::{D, DV, G, KeySpan, Q, S, VisibleKeys};
 use cubecl::tile::procedural::Procedural;
@@ -245,7 +245,7 @@ impl<EA: Float> CubeRegistersAttention<EA> {
                 scores[s] = weight;
                 added += weight;
             }
-            write_window_cells::<EA>(&mut cells, &scores, keys);
+            write_window_cells::<EA, EA>(&mut cells, &scores, keys);
 
             let correction = (before - after).exp2();
             self.max[0] = after;

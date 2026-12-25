@@ -1,12 +1,6 @@
+use crate::small_integer::{INTEGER_ORIGIN_BITS, small_integer_to_float};
 use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-
-/// The bits of `1.5 · 2^23` as an `f32`: added to an integer below `2^22` in magnitude, they are
-/// the bits of `1.5 · 2^23` plus that integer.
-const INTEGER_ORIGIN_BITS: i32 = 0x4B40_0000;
-
-/// The `f32` whose bits are [`INTEGER_ORIGIN_BITS`].
-const INTEGER_ORIGIN: f32 = 12_582_912.0;
 
 /// What one unit contracts at once: a run of words of `K`, inside one scale block, of its rows by
 /// its columns.
@@ -113,17 +107,6 @@ impl IntegerUnitSums {
     }
 }
 
-/// The integer `from_origin` holds past [`INTEGER_ORIGIN_BITS`], as a float: one addition, where a
-/// conversion runs at a fraction of the rate on many devices.
-///
-/// # Assumptions
-///
-/// - The integer is below `2^22` in magnitude.
-#[cube(harness)]
-fn small_integer_to_float(from_origin: i32) -> f32 {
-    f32::reinterpret(from_origin) - INTEGER_ORIGIN
-}
-
 /// The `count` words of `window` in `words`, from `first` on, a line at a time.
 #[cube]
 fn read_words(
@@ -151,22 +134,4 @@ fn read_scale(window: &Tile, #[comptime] element: ElemType) -> f32 {
     let define!(Stored) = element;
     let scale = window.flat::<Stored, Const<1>>().read(0usize);
     f32::cast_from(scale.extract(0usize))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cubecl::TestRuntime;
-
-    /// The integers a run of [`IntegerUnitBlock::MOST_WORDS`] words reaches at both ends, the ones
-    /// around zero, and a negative one with every low bit set come back as they are.
-    #[test]
-    fn an_integer_past_the_origin_is_itself_as_a_float() {
-        let farthest = IntegerUnitBlock::MOST_WORDS as i32 * 4 * i32::from(i8::MIN).pow(2);
-        for integer in [-farthest, -262_143, -1, 0, 1, 262_143, farthest] {
-            let from_origin = INTEGER_ORIGIN_BITS + integer;
-            let float = small_integer_to_float::harness::<TestRuntime>(from_origin);
-            assert_eq!(float, integer as f32);
-        }
-    }
 }

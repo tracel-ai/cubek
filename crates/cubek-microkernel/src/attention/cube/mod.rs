@@ -1,3 +1,4 @@
+mod cells;
 mod layout;
 mod staged;
 mod staged_registers;

@@ -55,7 +55,7 @@ pub fn window_cells<EA: Float, Stored: Numeric>(
 ///
 /// As the kernel expands, where `window`'s lines do not make up `count`.
 #[cube]
-pub fn write_window_cells<EA: Float>(
+pub fn write_window_cells<EA: Float, Stored: Numeric>(
     window: &mut Tile,
     cells: &Array<EA>,
     #[comptime] count: usize,
@@ -63,7 +63,7 @@ pub fn write_window_cells<EA: Float>(
     let width = window.vector_size();
     let line_count = comptime!(whole_lines(count, width));
     let size!(W) = width;
-    let mut lines = window.flat_mut::<EA, W>();
+    let mut lines = window.flat_mut::<Stored, W>();
 
     #[unroll]
     for line in 0..line_count {
@@ -72,7 +72,7 @@ pub fn write_window_cells<EA: Float>(
         for lane in 0..width {
             written.insert(lane, cells[line * width + lane]);
         }
-        lines.write(line, written);
+        lines.write(line, Vector::cast_from(written));
     }
 }
 

@@ -2,7 +2,6 @@
 //! walk of a device with no matrix instruction, or of an element none takes.
 
 mod base;
-mod cells;
 mod microkernel;
 mod plan;
 mod rows;
