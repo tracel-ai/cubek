@@ -69,6 +69,8 @@ impl AttentionRace {
             Self::ManyQueries => &[
                 AttentionKernel::Unit,
                 AttentionKernel::CubeStaged,
+                AttentionKernel::CubeStagedInteger,
+                AttentionKernel::CubeStagedRegisters,
                 AttentionKernel::CubeShuffle,
             ],
         }
@@ -78,16 +80,13 @@ impl AttentionRace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{AttentionScoring, AttentionVisibility, ScoreScale};
+    use crate::kernels::{AttentionScoring, AttentionVisibility};
     use cubecl::ir::{ElemType, FloatKind};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
 
     fn scoring() -> AttentionScoring {
-        AttentionScoring {
-            visibility: AttentionVisibility::Attended,
-            scale: ScoreScale::Standard,
-        }
+        AttentionScoring::standard(AttentionVisibility::Attended)
     }
 
     /// Queries end to end race as many, one a sequence or not, read off the key or the problem.

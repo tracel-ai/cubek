@@ -1,8 +1,8 @@
 //! The problem a routine computes, and the dimension its queries are read along.
 
 use crate::kernels::{
-    AttentionBlueprint, AttentionVisibility, AttentionWorkspaceBytes, KeyFixup, PackedLayout,
-    QueryPlacement,
+    AllowedScoreRounding, AttentionBlueprint, AttentionVisibility, AttentionWorkspaceBytes,
+    KeyFixup, PackedLayout, QueryPlacement,
 };
 use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
@@ -61,6 +61,8 @@ pub struct AttentionRoutineProblem {
     pub value_dim_count: usize,
     /// Which of the attended keys a query sees.
     pub visibility: AttentionVisibility,
+    /// How far the caller lets a kernel round the rows it scores.
+    pub allowed_rounding: AllowedScoreRounding,
     /// The element each operand is stored in.
     pub elements: AttentionOperands<ElemType>,
     /// The alignment of each operand's buffer in elements, over the dimensions this kind names.
@@ -517,6 +519,7 @@ impl AttentionRoutineProblem {
             head_dim_count: head,
             value_dim_count: value,
             visibility: AttentionVisibility::Attended,
+            allowed_rounding: AllowedScoreRounding::None,
             elements: AttentionOperands {
                 query: element,
                 key: element,

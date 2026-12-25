@@ -39,13 +39,7 @@ impl TimePredictor {
         let cubes = estimate.cubes? as f64;
         let staging = estimate.staging.as_ref()?;
         let work = estimate.work.as_ref()?;
-        let compute_rate = positive_rate(match work.instruction {
-            ArithmeticInstruction::Vector => rates.vector_ops_per_s,
-            ArithmeticInstruction::PackedDot => {
-                positive_rate(rates.packed_dot_ops_per_s).or(rates.vector_ops_per_s)
-            }
-            ArithmeticInstruction::Matrix => rates.matrix_ops_per_s,
-        })?;
+        let compute_rate = positive_rate(compute_rate(work.instruction, rates))?;
         let memory_rate = positive_rate(rates.memory_bytes_per_s)?;
         let compute_ns = (staging.operations * cubes) / compute_rate * NANOS_PER_SECOND;
         let memory_bytes = total_global_bytes(staging) as f64;
@@ -62,6 +56,33 @@ impl TimePredictor {
             shared_memory_ns,
         })
     }
+}
+
+/// The operations a second `instruction` runs at.
+fn compute_rate(instruction: ArithmeticInstruction, rates: &HardwareRates) -> Option<f64> {
+    let packed_dot = positive_rate(rates.packed_dot_ops_per_s).or(rates.vector_ops_per_s);
+    match instruction {
+        ArithmeticInstruction::Vector => rates.vector_ops_per_s,
+        ArithmeticInstruction::PackedDot => packed_dot,
+        ArithmeticInstruction::PackedDotAndVector {
+            packed_dot_count,
+            vector_count,
+        } => mean_rate([
+            (packed_dot_count, packed_dot?),
+            (vector_count, rates.vector_ops_per_s?),
+        ]),
+        ArithmeticInstruction::Matrix => rates.matrix_ops_per_s,
+    }
+}
+
+/// The rate of operations run one after another, each count of them at its own rate.
+fn mean_rate(parts: [(u32, f64); 2]) -> Option<f64> {
+    let count: f64 = parts.iter().map(|(count, _)| f64::from(*count)).sum();
+    let seconds: f64 = parts
+        .iter()
+        .map(|(count, rate)| f64::from(*count) / rate)
+        .sum();
+    Some(count / seconds)
 }
 
 fn positive_rate(rate: Option<f64>) -> Option<f64> {
@@ -201,6 +222,33 @@ mod tests {
         };
         assert_eq!(compute_ns(&unmeasured), 16_000.0);
         assert_eq!(compute_ns(&measured), 4_000.0);
+    }
+
+    /// Operations run on two instructions take the time each takes at its own rate, one after the
+    /// other.
+    #[test]
+    fn packed_dots_beside_vector_arithmetic_are_each_timed_at_their_own_rate() {
+        let predictor = TimePredictor::new(coefficients());
+        let mut estimate = estimate(4, 4.0e6, 512);
+        estimate.work = Some(UnitWork {
+            instruction: ArithmeticInstruction::PackedDotAndVector {
+                packed_dot_count: 3,
+                vector_count: 1,
+            },
+            registers: 16,
+        });
+        let rates = HardwareRates {
+            vector_ops_per_s: Some(1.0e12),
+            packed_dot_ops_per_s: Some(4.0e12),
+            memory_bytes_per_s: Some(1.0e12),
+            ..HardwareRates::default()
+        };
+
+        let predicted = predictor
+            .predict_with_rates(&estimate, &rates)
+            .expect("complete estimate and rates");
+
+        assert_eq!(predicted.compute_ns, 3_000.0 + 4_000.0);
     }
 
     #[test]

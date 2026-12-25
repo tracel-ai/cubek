@@ -209,6 +209,13 @@ pub enum ArithmeticInstruction {
     Vector,
     /// Packed dot products of 8-bit integers, one unit at a time.
     PackedDot,
+    /// Packed dot products of 8-bit integers for `packed_dot_count` of every
+    /// `packed_dot_count + vector_count` operations, and vector arithmetic for the others, one unit
+    /// at a time: a kernel of two products, the first of which alone is rounded.
+    PackedDotAndVector {
+        packed_dot_count: u32,
+        vector_count: u32,
+    },
     /// A matrix instruction a plane issues together.
     Matrix,
 }

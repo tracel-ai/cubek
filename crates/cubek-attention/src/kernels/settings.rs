@@ -2,6 +2,7 @@
 
 use crate::kernels::{
     AttentionKernel, CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings,
+    CubeStagedIntegerAttentionRoutineSettings, CubeStagedRegistersAttentionRoutineSettings,
     HypercubeFragmentPartialAttentionRoutineSettings,
     HypercubeLastArrivalFragmentAttentionRoutineSettings,
     HypercubeLastArrivalShuffleAttentionRoutineSettings,
@@ -22,6 +23,8 @@ use core::fmt::{Display, Formatter};
 pub enum AttentionRoutineSettings {
     Unit(UnitAttentionRoutineSettings),
     CubeStaged(CubeStagedAttentionRoutineSettings),
+    CubeStagedInteger(CubeStagedIntegerAttentionRoutineSettings),
+    CubeStagedRegisters(CubeStagedRegistersAttentionRoutineSettings),
     CubeShuffle(CubeShuffleAttentionRoutineSettings),
     HypercubeLastArrivalShuffle(HypercubeLastArrivalShuffleAttentionRoutineSettings),
     HypercubeShufflePartial(HypercubeShufflePartialAttentionRoutineSettings),
@@ -36,6 +39,8 @@ impl AttentionRoutineSettings {
         match self {
             Self::Unit(_) => AttentionKernel::Unit,
             Self::CubeStaged(_) => AttentionKernel::CubeStaged,
+            Self::CubeStagedInteger(_) => AttentionKernel::CubeStagedInteger,
+            Self::CubeStagedRegisters(_) => AttentionKernel::CubeStagedRegisters,
             Self::CubeShuffle(_) => AttentionKernel::CubeShuffle,
             Self::HypercubeLastArrivalShuffle(_) => AttentionKernel::HypercubeLastArrivalShuffle,
             Self::HypercubeShufflePartial(_) => AttentionKernel::HypercubeShufflePartial,
@@ -52,6 +57,8 @@ impl Display for AttentionRoutineSettings {
         let knobs: &dyn Display = match self {
             Self::Unit(settings) => settings,
             Self::CubeStaged(settings) => settings,
+            Self::CubeStagedInteger(settings) => settings,
+            Self::CubeStagedRegisters(settings) => settings,
             Self::CubeShuffle(settings) => settings,
             Self::HypercubeLastArrivalShuffle(settings)
             | Self::HypercubeShufflePartial(settings) => settings,
@@ -72,6 +79,18 @@ impl From<UnitAttentionRoutineSettings> for AttentionRoutineSettings {
 impl From<CubeStagedAttentionRoutineSettings> for AttentionRoutineSettings {
     fn from(settings: CubeStagedAttentionRoutineSettings) -> Self {
         Self::CubeStaged(settings)
+    }
+}
+
+impl From<CubeStagedIntegerAttentionRoutineSettings> for AttentionRoutineSettings {
+    fn from(settings: CubeStagedIntegerAttentionRoutineSettings) -> Self {
+        Self::CubeStagedInteger(settings)
+    }
+}
+
+impl From<CubeStagedRegistersAttentionRoutineSettings> for AttentionRoutineSettings {
+    fn from(settings: CubeStagedRegistersAttentionRoutineSettings) -> Self {
+        Self::CubeStagedRegisters(settings)
     }
 }
 

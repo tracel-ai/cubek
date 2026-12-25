@@ -19,6 +19,7 @@
 //!   `HypercubeStagedMatmulResolved`, and `MatmulMicrokernel`.
 //! - `attention`: `UnitAttentionMicrokernel`, `PlaneFragmentAttentionMicrokernel`,
 //!   `PlaneShuffleAttentionMicrokernel`, `CubeStagedAttentionMicrokernel`,
+//!   `CubeStagedRegistersAttentionMicrokernel`, `CubeStagedIntegerAttentionMicrokernel`,
 //!   `CubeUnstagedAttentionMicrokernel`, `HypercubeStagedAttentionMicrokernel`,
 //!   `HypercubeUnstagedAttentionMicrokernel`, `VisibleKeys`, `StepBias`, and `AttentionMicrokernel`.
 //! - `split_keys_merge`: `PlaneSplitKeysMergeMicrokernel` and
@@ -77,6 +78,8 @@ pub mod rms_norm;
 pub mod row_reduce;
 #[cfg(feature = "row-store")]
 pub mod row_store;
+#[cfg(feature = "matmul")]
+mod small_integer;
 #[cfg(feature = "split-keys-merge")]
 pub mod split_keys_merge;
 #[cfg(feature = "swiglu")]

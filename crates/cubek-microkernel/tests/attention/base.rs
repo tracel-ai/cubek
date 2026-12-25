@@ -14,8 +14,8 @@ use cubecl::zspace::shape;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 use cubek_test_utils::{
-    HostData, HostDataType, HostDataVec, HostQueries, HostQueryPlacement, ScopeChecker, TestInput,
-    Written,
+    HostData, HostDataType, HostDataVec, HostQueries, HostQueryPlacement, HostRoundedBlock,
+    ScopeChecker, TestInput, Written,
 };
 
 use crate::matmul::{F16, F32};
@@ -60,6 +60,36 @@ pub const HIDING: [AttentionVisibility; 6] = [
     },
 ];
 
+/// How a microkernel takes the dots its scores are of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostDots {
+    /// Of the rows as they are.
+    Exact,
+    /// Of the rows rounded to 8-bit integers, every `values_per_scale` values of one under their
+    /// largest magnitude over 127.
+    Rounded { values_per_scale: usize },
+}
+
+impl HostDots {
+    /// The dot of `query` and `key`.
+    fn of(self, query: &[f32], key: &[f32]) -> f32 {
+        match self {
+            Self::Exact => query.iter().zip(key).map(|(q, k)| q * k).sum(),
+            Self::Rounded { values_per_scale } => {
+                let [query, key] = [query, key].map(|row| {
+                    row.chunks_exact(values_per_scale)
+                        .map(|block| HostRoundedBlock::new(block.iter().map(|&x| x.into())))
+                });
+                let dots = query.zip(key).map(|(query, key)| {
+                    let dot: i32 = query.codes.iter().zip(&key.codes).map(|(q, k)| q * k).sum();
+                    f64::from(dot) * key.scale * query.scale
+                });
+                dots.sum::<f64>() as f32
+            }
+        }
+    }
+}
+
 /// An attention on the host: its query, keys and values, small values so the scores stay in a
 /// range `f16` holds and the softmax spreads, and what it writes.
 pub(crate) struct HostAttention {
@@ -70,6 +100,9 @@ pub(crate) struct HostAttention {
     seq: [usize; 2],
     /// The rows of the query and key, and of the value.
     dims: [usize; 2],
+    dots: HostDots,
+    /// What every score is multiplied by.
+    pub scale: f32,
 }
 
 impl HostAttention {
@@ -89,12 +122,36 @@ impl HostAttention {
             value: values(keys * val, 11, 5.0),
             seq,
             dims,
+            dots: HostDots::Exact,
+            scale: 1.0 / (head as f32).sqrt(),
         }
     }
 
-    /// The scale every score is multiplied by: one over the root of the head.
-    pub(crate) fn scale(&self) -> f32 {
-        1.0 / (self.dims[0] as f32).sqrt()
+    /// [`new`](Self::new) with rows that rounding moves: one value of each query and key, its first
+    /// or its last, is ten times the others, which leaves them few integers. None lies near the
+    /// middle of two, where a device's division would decide.
+    pub(crate) fn uneven(seq: [usize; 2], dims: [usize; 2], dots: HostDots) -> Self {
+        let [queries, keys] = seq;
+        let head = dims[0];
+        let rows = |count: usize, step: f32, largest: f32| -> Vec<f32> {
+            (0..count * head)
+                .map(|i| {
+                    let (row, position) = (i / head, i % head);
+                    let sign = if row % 4 < 2 { 1.0 } else { -1.0 };
+                    match position == (row % 2) * (head - 1) {
+                        true => sign * largest,
+                        false => (((7 * row + 5 * position) % 13) as f32 - 6.0) * step,
+                    }
+                })
+                .collect()
+        };
+        Self {
+            query: rows(queries, 0.137, 9.0),
+            key: rows(keys, 0.131, 11.0),
+            dots,
+            scale: 0.5,
+            ..Self::new(seq, dims)
+        }
     }
 
     /// The queries of `seq` among its keys under `visibility`.
@@ -171,7 +228,7 @@ impl HostAttention {
     ) -> [HostData; 2] {
         let [queries, keys] = self.seq;
         let [head, val] = self.dims;
-        let scale = self.scale();
+        let scale = self.scale;
         let mut out = vec![0.0; queries * val];
         let mut logsumexp = vec![0.0; queries];
         for i in 0..queries {
@@ -186,9 +243,10 @@ impl HostAttention {
                         false => 0.0,
                     };
                     scale
-                        * (0..head)
-                            .map(|d| self.query[i * head + d] * self.key[j * head + d])
-                            .sum::<f32>()
+                        * self.dots.of(
+                            &self.query[i * head..][..head],
+                            &self.key[j * head..][..head],
+                        )
                         + bias
                 })
                 .collect();
@@ -218,6 +276,21 @@ pub(crate) trait AttentionSettings: Debug + Copy {
     fn listed(hw: &Hardware) -> Vec<Self>;
 
     type Launch: AttentionLaunch;
+
+    /// The steps of a case that hides keys: enough for a cube to walk at least as many keys as it
+    /// holds queries, so that a causal one leaves every query a key.
+    const HIDING_STEPS: usize = 3;
+
+    /// The attention its microkernels are checked against, over `seq` queries and keys.
+    fn host(seq: [usize; 2]) -> HostAttention {
+        HostAttention::new(seq, DIMS)
+    }
+
+    /// How far from the host's an output of `elements` may lie: `f16` inputs, and a softmax the
+    /// device's `exp` takes.
+    fn tolerance(_elements: &AttentionElements) -> f32 {
+        2e-2
+    }
 
     /// # Errors
     ///
@@ -260,8 +333,9 @@ impl<S: AttentionSettings> Attention<S> {
 
     /// Every setting the device lists: for `f16` and `f32` inputs summed in `f32` and written in
     /// their own element, one step of keys and three, the operands one value a line and as wide
-    /// as a routine binds them, every key attended; then, at each setting, `f32` over three steps
-    /// under each visibility that hides keys ([`HIDING`]).
+    /// as a routine binds them, every key attended; then, at each setting, `f32` over
+    /// [`HIDING_STEPS`](AttentionSettings::HIDING_STEPS) under each visibility that hides keys
+    /// ([`HIDING`]) and leaves every query one.
     pub(crate) fn every_setting(&self) -> Vec<AttentionCase<S>> {
         S::listed(&self.hw)
             .into_iter()
@@ -292,8 +366,21 @@ impl<S: AttentionSettings> Attention<S> {
                     settings,
                     lines: Lines::One,
                     visibility,
-                    steps: 3,
+                    steps: S::HIDING_STEPS,
                     distance_bias: false,
+                });
+                let hiding = hiding.into_iter().filter(|case| {
+                    match case
+                        .settings
+                        .launch(&self.hw, case.elements, case.lines, case.steps)
+                    {
+                        Ok(launch) => !HostAttention::hides_every_key_from_a_query(
+                            launch.seq(),
+                            case.visibility,
+                        ),
+                        // The decline shows when the case runs.
+                        Err(_) => true,
+                    }
                 });
                 attended.chain(hiding)
             })
@@ -301,8 +388,8 @@ impl<S: AttentionSettings> Attention<S> {
     }
 
     /// The first setting the device lists that `runs`, at `f32` throughout, one value a line, over
-    /// three steps of keys under the causal visibility with its queries last, each score summed
-    /// with a distance bias.
+    /// [`HIDING_STEPS`](AttentionSettings::HIDING_STEPS) under the causal visibility with its
+    /// queries last, each score summed with a distance bias.
     pub(crate) fn with_distance_bias(&self, runs: impl Fn(&S) -> bool) -> Vec<AttentionCase<S>> {
         S::listed(&self.hw)
             .into_iter()
@@ -319,7 +406,7 @@ impl<S: AttentionSettings> Attention<S> {
                 visibility: AttentionVisibility::Causal {
                     queries: QueryPlacement::Last,
                 },
-                steps: 3,
+                steps: S::HIDING_STEPS,
                 distance_bias: true,
             })
             .collect()
@@ -335,7 +422,7 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
             .launch(&self.hw, case.elements, case.lines, case.steps)?;
         let [queries, keys] = launch.seq();
         let [head, val] = DIMS;
-        let attention = HostAttention::new(launch.seq(), DIMS);
+        let attention = S::host(launch.seq());
         if HostAttention::hides_every_key_from_a_query(launch.seq(), case.visibility) {
             return Err(Decline::Unserved {
                 why: "a query sees no key, so no attention defines its output",
@@ -356,7 +443,7 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
         );
         let logsumexp = tensor(vec![-1e4; queries], shape![1, 1, 1, queries], item.sum);
         let lengths = tensor(vec![keys as f32], shape![1], ElemType::UInt(UIntKind::U32));
-        let scale = attention.scale();
+        let scale = attention.scale;
         let distance_bias = case.distance_bias.then(|| {
             tensor(
                 attention.distance_table(),
@@ -396,13 +483,12 @@ impl<S: AttentionSettings> ScopeChecker for Attention<S> {
             .settings
             .launch(&self.hw, case.elements, case.lines, case.steps)
             .unwrap_or_else(|why| panic!("{case:?} launched: {why:?}"));
-        HostAttention::new(launch.seq(), DIMS)
+        S::host(launch.seq())
             .out(case.visibility, case.distance_bias)
             .into()
     }
 
-    /// `f16` inputs, and a softmax the device's `exp` takes.
-    fn tolerance(&self, _case: &Self::Case) -> f32 {
-        2e-2
+    fn tolerance(&self, case: &Self::Case) -> f32 {
+        S::tolerance(&case.elements)
     }
 }

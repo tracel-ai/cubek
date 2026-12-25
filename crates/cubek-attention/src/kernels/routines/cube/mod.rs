@@ -5,6 +5,10 @@
 mod packed;
 mod shuffle;
 mod staged;
+mod staged_integer;
+mod staged_registers;
 
 pub use shuffle::*;
 pub use staged::*;
+pub use staged_integer::*;
+pub use staged_registers::*;

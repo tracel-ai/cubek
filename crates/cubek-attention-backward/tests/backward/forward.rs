@@ -60,8 +60,8 @@ fn the_backward_pass_reads_the_forward_it_follows() {
         value.clone(),
         PlainTensor::from_handle(lengths),
         AttentionScoring {
-            visibility: case.visibility,
             scale: ScoreScale::Custom(case.scale() as f32),
+            ..AttentionScoring::standard(case.visibility)
         },
         out.clone(),
     )

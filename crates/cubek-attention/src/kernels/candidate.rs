@@ -127,7 +127,7 @@ mod tests {
     use super::*;
     use crate::kernels::test_support::{offering, qwen_key};
     use crate::kernels::{
-        AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility,
+        AllowedScoreRounding, AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility,
         CubeStagedAttentionRoutine, QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
     };
     use cubecl::ir::{ElemType, FloatKind};
@@ -154,6 +154,7 @@ mod tests {
             1,
             visibility,
             ScoreScale::Standard,
+            AllowedScoreRounding::None,
             None,
             false,
             biased,
@@ -285,11 +286,15 @@ mod tests {
         }
     }
 
-    /// Every kernel listed estimates a prompt or a decode step.
+    /// Every kernel listed estimates a prompt whose rows may be rounded, or a decode step.
     #[test]
     fn every_listed_kernel_estimates_a_prompt_or_a_decode_step() {
         let hw = offering(devices::m2_pro(), 8);
-        let keys = [key(32, 8, 512), decode(4096)];
+        let prompt = AttentionKey {
+            allowed_rounding: AllowedScoreRounding::EightBits,
+            ..key(32, 8, 512)
+        };
+        let keys = [prompt, decode(4096)];
         let candidates = AttentionCandidate::list(&hw);
         let estimates = |candidate: &AttentionCandidate| {
             keys.iter().any(|key| {

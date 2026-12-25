@@ -11,6 +11,13 @@ pub enum AttentionKernel {
     Unit,
     /// A cube a box of queries, its planes of fragments contracting the stages it fills.
     CubeStaged,
+    /// A cube a box of queries, its units scoring rows rounded to 8-bit integers in packed dot
+    /// products: it serves a call that allows the rounding
+    /// ([`AllowedScoreRounding`](crate::AllowedScoreRounding)), and is in no rule.
+    CubeStagedInteger,
+    /// A cube a box of queries, its units contracting the stages it fills in their registers: it
+    /// asks for no matrix instruction and no plane operation.
+    CubeStagedRegisters,
     /// A cube a box of queries, its planes of shuffles reading the keys where they lie.
     CubeShuffle,
     /// Several cubes a box of queries, the last to arrive merging their partials.
@@ -28,9 +35,11 @@ pub enum AttentionKernel {
 
 impl AttentionKernel {
     /// Every kernel, in declaration order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Unit,
         Self::CubeStaged,
+        Self::CubeStagedInteger,
+        Self::CubeStagedRegisters,
         Self::CubeShuffle,
         Self::HypercubeLastArrivalShuffle,
         Self::HypercubeShufflePartial,
@@ -40,27 +49,30 @@ impl AttentionKernel {
     ];
 
     /// The kernels that read a packed cache as it lies, decoding it as they read it.
-    pub const PACKED_READERS: [Self; 3] = [
+    pub const PACKED_READERS: [Self; 4] = [
         Self::HypercubeLastArrivalShuffle,
         Self::HypercubeShufflePartial,
         Self::CubeStaged,
+        Self::CubeStagedRegisters,
     ];
 
     /// What a rule that named this kernel runs where it declines: the next kernel of its scope,
-    /// down to the unit routine, after which nothing. The stream routine is in no rule.
+    /// down to the unit routine, after which nothing. The staged integer and the stream routines are
+    /// in no rule.
     ///
     /// # Guarantees
     ///
     /// Followed from any kernel a rule names, it reaches the unit routine, every kernel once.
     pub fn instead_by_rule(self) -> Option<Self> {
         match self {
-            Self::CubeStaged => Some(Self::CubeShuffle),
+            Self::CubeStaged => Some(Self::CubeStagedRegisters),
+            Self::CubeStagedRegisters => Some(Self::CubeShuffle),
             Self::HypercubeLastArrivalShuffle => Some(Self::HypercubeShufflePartial),
             Self::HypercubeLastArrivalFragment => Some(Self::HypercubeFragmentPartial),
             Self::CubeShuffle | Self::HypercubeShufflePartial | Self::HypercubeFragmentPartial => {
                 Some(Self::Unit)
             }
-            Self::Unit | Self::HypercubeStreamFragment => None,
+            Self::Unit | Self::CubeStagedInteger | Self::HypercubeStreamFragment => None,
         }
     }
 }
@@ -70,6 +82,8 @@ impl Display for AttentionKernel {
         f.write_str(match self {
             Self::Unit => "unit-attention",
             Self::CubeStaged => "cube-staged-attention",
+            Self::CubeStagedInteger => "cube-staged-integer-attention",
+            Self::CubeStagedRegisters => "cube-staged-registers-attention",
             Self::CubeShuffle => "cube-shuffle-attention",
             Self::HypercubeLastArrivalShuffle => "hypercube-last-arrival-shuffle-attention",
             Self::HypercubeShufflePartial => "hypercube-shuffle-partial-attention",
@@ -84,11 +98,12 @@ impl Display for AttentionKernel {
 mod tests {
     use super::*;
 
-    /// Nothing follows the unit routine, nor the stream routine, which no rule names.
+    /// Nothing follows the unit routine, nor the routines no rule names.
     #[test]
-    fn nothing_follows_the_unit_or_the_stream_routine() {
+    fn nothing_follows_the_unit_routine_or_one_in_no_rule() {
         for kernel in [
             AttentionKernel::Unit,
+            AttentionKernel::CubeStagedInteger,
             AttentionKernel::HypercubeStreamFragment,
         ] {
             assert_eq!(kernel.instead_by_rule(), None, "{kernel}");

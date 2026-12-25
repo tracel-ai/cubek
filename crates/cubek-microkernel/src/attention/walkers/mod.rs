@@ -8,7 +8,10 @@ mod slots;
 pub use fragment::{
     FragmentPartialScratch, PlaneFragmentAttention, StageScore, StagedCache, query_for_planes,
 };
-pub use shuffle::{PlaneShuffleAttention, walk_pages, walk_reading_ahead};
+pub use shuffle::{
+    PlaneShuffleAttention, is_region_unmasked, step_max, step_weight, walk_pages,
+    walk_reading_ahead,
+};
 pub use slots::{
     plane_dv_origin_and_is_first, plane_slot_box, row_group, split_planes_in_slots,
     store_fragment_plane_partials, store_shuffle_plane_partials,
