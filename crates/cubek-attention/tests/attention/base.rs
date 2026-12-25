@@ -14,16 +14,18 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, Strides, shape};
 use cubek_attention::{
-    Attention, AttentionCache, AttentionCandidate, AttentionKernel, AttentionQueries,
-    AttentionRoutineSettings, AttentionScoring, AttentionStrategy, AttentionTensors,
-    AttentionWorkspace, CacheScales, KvSource, ScoreScale,
+    AllowedScoreRounding, Attention, AttentionCache, AttentionCandidate, AttentionKernel,
+    AttentionQueries, AttentionRoutineSettings, AttentionScoring, AttentionStrategy,
+    AttentionTensors, AttentionWorkspace, CacheScales, KvSource, ScoreScale,
 };
+use cubek_microkernel::attention::cube::CubeStagedIntegerAttentionMicrokernel;
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     Distribution, HostAttention, HostData, HostDataType, HostDataVec, HostQueries,
-    HostQueryPlacement, ScopeChecker, TestInput, TestOutcome, ValidationResult, Written,
+    HostQueryPlacement, HostRoundedBlock, ScopeChecker, TestInput, TestOutcome, ValidationResult,
+    Written,
 };
 use half::{bf16, f16};
 use std::collections::HashMap;
@@ -62,9 +64,57 @@ pub(crate) struct AttentionCase {
     pub sink_exponent: Option<u32>,
     /// A distance bias, where the case has one.
     pub distance_bias: Option<DistanceTable>,
+    /// How far a kernel may round the rows it scores. The host's rows are rounded as far as it
+    /// allows, so a case that allows it checks the kernels that do.
+    pub allowed_rounding: AllowedScoreRounding,
+    /// What stands among the rows of the query and the keys.
+    pub rows: RowKind,
     /// The keys each sequence attends, fewer than `seq_kv` where the cache is longer than its
     /// sequences. `None` where every sequence attends all `seq_kv`.
     pub lengths: Option<&'static [usize]>,
+}
+
+/// The rows of a case's query and keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowKind {
+    /// Every value as it is drawn, in `[-1, 1)`.
+    Even,
+    /// The first value of a row or its last, in turns, 32 in magnitude, and every seventh row zeros:
+    /// the values between are left few integers where a row is rounded under its largest.
+    Uneven,
+    /// The rows of [`Uneven`](Self::Uneven), a NaN in the third query, and an infinity in the fifth
+    /// and in the thirty-first key.
+    NotFinite,
+}
+
+impl RowKind {
+    /// What stands at `dim` of the row at `position` of a side of `dims`, where `value` was drawn.
+    fn value(self, position: usize, dim: usize, dims: usize, value: f32) -> f32 {
+        let end = position % 2 * (dims - 1);
+        match self {
+            Self::Even => value,
+            Self::Uneven | Self::NotFinite if position % 7 == 6 => 0.0,
+            Self::Uneven | Self::NotFinite if dim == end => 32f32.copysign(value),
+            Self::Uneven | Self::NotFinite => value,
+        }
+    }
+
+    /// [`value`](Self::value) of a query.
+    fn query_value(self, position: usize, dim: usize, dims: usize, value: f32) -> f32 {
+        match (self, position, dim) {
+            (Self::NotFinite, 2, 1) => f32::NAN,
+            (Self::NotFinite, 4, 1) => f32::NEG_INFINITY,
+            _ => self.value(position, dim, dims, value),
+        }
+    }
+
+    /// [`value`](Self::value) of a key.
+    fn key_value(self, position: usize, dim: usize, dims: usize, value: f32) -> f32 {
+        match (self, position, dim) {
+            (Self::NotFinite, 30, 1) => f32::INFINITY,
+            _ => self.value(position, dim, dims, value),
+        }
+    }
 }
 
 /// A distance bias's table: query `i` of head `h` in sequence `b` adds `cell([b, h, i, d])` to its
@@ -123,6 +173,8 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
     page_size: None,
     sink_exponent: None,
     distance_bias: None,
+    allowed_rounding: AllowedScoreRounding::None,
+    rows: RowKind::Even,
     lengths: None,
 };
 
@@ -728,9 +780,9 @@ impl AttentionCase {
                 [self.batch, self.heads, self.seq_q, self.head_dim],
                 1,
                 self.query,
-                &|_, dim, value| match (sink, dim) {
+                &|position, dim, value| match (sink, dim) {
                     (Some(_), 0) => 1.,
-                    _ => value,
+                    _ => self.rows.query_value(position, dim, self.head_dim, value),
                 },
             ),
             input(
@@ -739,7 +791,7 @@ impl AttentionCase {
                 self.keys,
                 &|position, dim, value| match (sink, position, dim) {
                     (Some(sink), 0, 0) => sink,
-                    _ => value,
+                    _ => self.rows.key_value(position, dim, self.head_dim, value),
                 },
             ),
             input(
@@ -802,10 +854,27 @@ impl AttentionCase {
         cells
     }
 
+    /// `rows` of the query or the keys as a kernel scores them: every block of each rounded where the
+    /// case allows it.
+    fn scored(&self, rows: &[f32]) -> Vec<f64> {
+        const BLOCK: usize = CubeStagedIntegerAttentionMicrokernel::VALUES_PER_SCALE;
+        let rows: Vec<f64> = rows.iter().map(|&x| f64::from(x)).collect();
+        match self.allowed_rounding {
+            AllowedScoreRounding::None => rows,
+            AllowedScoreRounding::EightBits => {
+                let (blocks, _) = rows.as_chunks::<BLOCK>();
+                let rounded = blocks.iter().map(|&block| HostRoundedBlock::new(block));
+                rounded
+                    .flat_map(|block| block.read_back().collect::<Vec<_>>())
+                    .collect()
+            }
+        }
+    }
+
     /// The output `[b, q, h, dv]` and the logsumexp `[b, h, q]` on the host, in `f64`, from the
     /// inputs as the device holds them, the keys and values times their side's scale. A query
     /// that sees no key writes zeros.
-    fn reference(&self) -> [HostData; 2] {
+    pub(crate) fn reference(&self) -> [HostData; 2] {
         let Self {
             batch,
             heads,
@@ -818,6 +887,7 @@ impl AttentionCase {
         } = *self;
         let group = heads / kv_heads;
         let [(q, _), (k, _), (v, _)] = self.inputs();
+        let [q, k] = [q, k].map(|rows| self.scored(&rows));
         let scale = self.scale();
         let KvScales {
             key: key_scale,
@@ -833,14 +903,14 @@ impl AttentionCase {
         for b in 0..batch {
             for h in 0..heads {
                 let kv = h / group;
-                let key = |j, d| k[((b * kv_heads + kv) * seq_kv + j) * head_dim + d] as f64;
+                let key = |j, d| k[((b * kv_heads + kv) * seq_kv + j) * head_dim + d];
                 let value = |j, c| v[((b * kv_heads + kv) * seq_kv + j) * val_dim + c] as f64;
                 for i in 0..seq_q {
                     let at = ((b * heads + h) * seq_q + i) * head_dim;
-                    let query: Vec<f64> = q[at..at + head_dim].iter().map(|&x| x as f64).collect();
+                    let query = &q[at..at + head_dim];
                     let seen: Vec<usize> = (0..seq_kv).filter(|&j| self.sees(b, h, i, j)).collect();
                     let attended = host.attend_biased(
-                        &query,
+                        query,
                         &seen,
                         |j, d| key(j, d) * key_scale,
                         |j| self.score_bias(b, h, i, j),
@@ -946,6 +1016,7 @@ impl AttentionCase {
             AttentionScoring {
                 visibility: self.visibility,
                 scale: ScoreScale::Custom(self.scale() as f32),
+                allowed_rounding: self.allowed_rounding,
             },
             out,
         )
@@ -1084,6 +1155,24 @@ impl Forward {
             .collect()
     }
 
+    /// The output the kernel's lead writes for `case`.
+    ///
+    /// # Errors
+    ///
+    /// Why the device runs no such kernel.
+    pub(crate) fn lead_output(
+        &self,
+        client: &Client,
+        case: AttentionCase,
+    ) -> Result<Vec<f32>, Decline> {
+        let [lead] = <[_; 1]>::try_from(self.at_its_lead(&[case])).expect("one case");
+        let out = self.launch(client, &lead)?.swap_remove(0);
+        match HostData::from_tensor_handle(client, out.tensor, out.host).data {
+            HostDataVec::F32(out) => Ok(out),
+            _ => unreachable!("the output is read in f32"),
+        }
+    }
+
     /// The settings the kernel lists on the test device, its lead first.
     pub(crate) fn settings(&self) -> Vec<AttentionRoutineSettings> {
         AttentionCandidate::list(&self.hw)
@@ -1150,9 +1239,18 @@ impl ScopeChecker for Forward {
     /// `f16` inputs, and a softmax the device's `exp` takes. Over `e4m3` values the probabilities
     /// are cast to `e4m3` beside them, where the device multiplies them on its FP8 instruction:
     /// three bits of mantissa, a relative step of 2⁻⁴ on each weight, which the output carries
-    /// times the values, so under the values' scale where they have one.
+    /// times the values, so under the values' scale where they have one. A kernel that rounds the
+    /// rows it scores multiplies nothing in FP8, and is held to under what exact scores, or ones
+    /// rounded another way, would give.
     fn tolerance(&self, case: &Self::Case) -> f32 {
         let scale = case.case.scales.map_or(1.0, |scales| scales.value.max(1.0));
+        if case.case.allowed_rounding == AllowedScoreRounding::EightBits {
+            return scale
+                * match case.case.query {
+                    FloatKind::BF16 => 3e-3,
+                    _ => 2e-3,
+                };
+        }
         match (case.case.query, case.case.values) {
             (_, FloatKind::E4M3) => 2e-2 * scale,
             (FloatKind::BF16, _) => 2e-2 * scale,

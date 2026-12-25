@@ -7,12 +7,12 @@ use crate::kernels::{
     AttentionPreparedBlueprint, AttentionRace, AttentionRoutine, AttentionRoutineProblem,
     AttentionRoutineSettings, AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceBytes,
     AttentionWorkspaceView, CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
-    CubeStagedRegistersAttentionRoutine, HypercubeFragmentPartialAttentionRoutine,
-    HypercubeLastArrivalFragmentAttentionRoutine, HypercubeLastArrivalShuffleAttentionRoutine,
-    HypercubeShufflePartialAttentionRoutine, HypercubeStreamFragmentAttentionRoutine,
-    OperandBinding, PartialAttentionRoutine, PlaneSplitKeysMergeAttentionRoutine,
-    PreparedQueryRead, PreparedSplitKeys, UnitAttentionRoutine, UnitConvertQueryAttentionProblem,
-    UnitConvertQueryAttentionRoutine,
+    CubeStagedIntegerAttentionRoutine, CubeStagedRegistersAttentionRoutine,
+    HypercubeFragmentPartialAttentionRoutine, HypercubeLastArrivalFragmentAttentionRoutine,
+    HypercubeLastArrivalShuffleAttentionRoutine, HypercubeShufflePartialAttentionRoutine,
+    HypercubeStreamFragmentAttentionRoutine, OperandBinding, PartialAttentionRoutine,
+    PlaneSplitKeysMergeAttentionRoutine, PreparedQueryRead, PreparedSplitKeys,
+    UnitAttentionRoutine, UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
 };
 use crate::strategy::AttentionStrategy;
 use core::fmt::{Display, Formatter};
@@ -173,6 +173,9 @@ impl AttentionExecutor {
             AttentionKernel::CubeStaged => {
                 Self::listed::<CubeStagedAttentionRoutine>(hw, Into::into)
             }
+            AttentionKernel::CubeStagedInteger => {
+                Self::listed::<CubeStagedIntegerAttentionRoutine>(hw, Into::into)
+            }
             AttentionKernel::CubeStagedRegisters => {
                 Self::listed::<CubeStagedRegistersAttentionRoutine>(hw, Into::into)
             }
@@ -230,6 +233,14 @@ impl AttentionExecutor {
                     problem,
                     settings,
                     AttentionPreparedBlueprint::CubeStaged,
+                )
+            }
+            AttentionRoutineSettings::CubeStagedInteger(settings) => {
+                Self::prepare_one::<CubeStagedIntegerAttentionRoutine, _, _>(
+                    hw,
+                    problem,
+                    settings,
+                    AttentionPreparedBlueprint::CubeStagedInteger,
                 )
             }
             AttentionRoutineSettings::CubeStagedRegisters(settings) => {
@@ -375,6 +386,9 @@ impl AttentionExecutor {
             AttentionPreparedBlueprint::CubeStaged(launch) => {
                 Self::launch_one::<CubeStagedAttentionRoutine, _, _>(&binder, query, launch)
             }
+            AttentionPreparedBlueprint::CubeStagedInteger(launch) => {
+                Self::launch_one::<CubeStagedIntegerAttentionRoutine, _, _>(&binder, query, launch)
+            }
             AttentionPreparedBlueprint::CubeStagedRegisters(launch) => {
                 Self::launch_one::<CubeStagedRegistersAttentionRoutine, _, _>(
                     &binder, query, launch,
@@ -423,6 +437,9 @@ impl AttentionExecutor {
             }
             AttentionPreparedBlueprint::CubeStaged(launch) => {
                 Self::estimate_one::<CubeStagedAttentionRoutine>(problem, query, launch)
+            }
+            AttentionPreparedBlueprint::CubeStagedInteger(launch) => {
+                Self::estimate_one::<CubeStagedIntegerAttentionRoutine>(problem, query, launch)
             }
             AttentionPreparedBlueprint::CubeStagedRegisters(launch) => {
                 Self::estimate_one::<CubeStagedRegistersAttentionRoutine>(problem, query, launch)
@@ -766,7 +783,7 @@ mod tests {
     use crate::kernels::{
         ATTENTION_EXTENT_EMPTY, ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT,
         CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings,
-        CubeStagedRegistersAttentionRoutineSettings,
+        CubeStagedIntegerAttentionRoutineSettings, CubeStagedRegistersAttentionRoutineSettings,
         HypercubeFragmentPartialAttentionRoutineSettings,
         HypercubeLastArrivalFragmentAttentionRoutineSettings,
         HypercubeShuffleAttentionRoutineSettings, HypercubeStreamFragmentAttentionRoutineSettings,
@@ -778,10 +795,11 @@ mod tests {
     const RACES: [AttentionRace; 2] = [AttentionRace::OneQuery, AttentionRace::ManyQueries];
 
     /// One setting of every kernel: its default.
-    fn defaults() -> [AttentionRoutineSettings; 9] {
+    fn defaults() -> [AttentionRoutineSettings; 10] {
         [
             UnitAttentionRoutineSettings::DEFAULT.into(),
             CubeStagedAttentionRoutineSettings::DEFAULT.into(),
+            CubeStagedIntegerAttentionRoutineSettings::DEFAULT.into(),
             CubeStagedRegistersAttentionRoutineSettings::DEFAULT.into(),
             CubeShuffleAttentionRoutineSettings::DEFAULT.into(),
             AttentionRoutineSettings::HypercubeLastArrivalShuffle(

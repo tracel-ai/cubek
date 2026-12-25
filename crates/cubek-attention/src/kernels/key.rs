@@ -7,8 +7,8 @@
 //! alone, because the key is the whole of what cubecl hands a priority function.
 
 use crate::kernels::{
-    ATTENTION_GROUP_UNEVEN, AttentionCacheLayout, AttentionRoutineProblem, AttentionScoring,
-    AttentionVisibility, AttentionWorkspaceBytes, QueryLayout, ScoreScale,
+    ATTENTION_GROUP_UNEVEN, AllowedScoreRounding, AttentionCacheLayout, AttentionRoutineProblem,
+    AttentionScoring, AttentionVisibility, AttentionWorkspaceBytes, QueryLayout, ScoreScale,
 };
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
@@ -86,6 +86,9 @@ pub struct AttentionKey {
     pub visibility: AttentionVisibility,
     /// Which scale the scores take.
     pub scale: ScoreScale,
+    /// How far a kernel may round the rows it scores: a winner that rounds them does not serve a
+    /// call that does not allow it.
+    pub allowed_rounding: AllowedScoreRounding,
     /// Positions a page holds where the keys and values are read through a page table: a paged
     /// read costs what a dense one does not, so a winner measured on one does not serve the other.
     pub page_size: Option<usize>,
@@ -142,6 +145,7 @@ impl AttentionKey {
             problem.batch_count,
             scoring.visibility,
             scoring.scale,
+            scoring.allowed_rounding,
             page_size,
             masked,
             false,
@@ -200,6 +204,7 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
             head_dim_count: key.head_dim_count,
             value_dim_count: key.value_dim_count,
             visibility,
+            allowed_rounding: key.allowed_rounding,
             elements: AttentionOperands {
                 query: elements.query,
                 key: elements.key,

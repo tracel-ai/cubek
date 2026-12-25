@@ -1,7 +1,7 @@
 //! The devices, problems and buffers the crate's tests run against.
 
 use crate::kernels::{
-    AttentionKey, AttentionKeyElements, AttentionQueries, AttentionRoutine,
+    AllowedScoreRounding, AttentionKey, AttentionKeyElements, AttentionQueries, AttentionRoutine,
     AttentionRoutineProblem, AttentionScoring, AttentionTensors, AttentionVisibility,
     AttentionWorkspace, KvSource, QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
 };
@@ -183,6 +183,7 @@ pub fn qwen_key(queries: usize, keys: usize) -> AttentionKey {
         1,
         visibility,
         ScoreScale::Standard,
+        AllowedScoreRounding::None,
         None,
         false,
         biased,

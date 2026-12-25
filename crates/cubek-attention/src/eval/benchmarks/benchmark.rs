@@ -10,8 +10,9 @@ use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{RunSamples, TestInput};
 
 use crate::{
-    Attention, AttentionScoring, AttentionStrategy, AttentionTensors, AttentionWorkspace,
-    KvBitWidths, PackedAttentionCache, PackedAttentionOperand, QjlFixup, ScoreScale,
+    AllowedScoreRounding, Attention, AttentionScoring, AttentionStrategy, AttentionTensors,
+    AttentionWorkspace, KvBitWidths, PackedAttentionCache, PackedAttentionOperand, QjlFixup,
+    ScoreScale,
 };
 
 use super::{AttentionCacheKind, AttentionSpec};
@@ -207,8 +208,9 @@ impl Benchmark for AttentionBench {
         let elem = s.dtype.as_elem();
         let u32_elem = ElemType::UInt(UIntKind::U32);
         let scoring = AttentionScoring {
-            visibility: s.visibility,
             scale: ScoreScale::Custom((s.head_dim as f32).sqrt().recip()),
+            allowed_rounding: AllowedScoreRounding::EightBits,
+            ..AttentionScoring::standard(s.visibility)
         };
 
         let query = PlainTensor::from_handle(self.uniform(

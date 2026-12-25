@@ -426,6 +426,7 @@ impl AttentionAdmitter {
             head_dim_count: head,
             value_dim_count: value,
             visibility,
+            allowed_rounding: scoring.allowed_rounding,
             elements: AttentionOperands {
                 query: query_elem,
                 key: key_elem,

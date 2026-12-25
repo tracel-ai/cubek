@@ -45,8 +45,8 @@ pub use problem::*;
 pub use race::*;
 pub use routines::{
     CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings,
-    CubeStagedRegistersAttentionRoutineSettings, HYPERCUBE_CUBES_UNMET,
-    HypercubeFragmentPartialAttentionRoutineSettings,
+    CubeStagedIntegerAttentionRoutineSettings, CubeStagedRegistersAttentionRoutineSettings,
+    HYPERCUBE_CUBES_UNMET, HypercubeFragmentPartialAttentionRoutineSettings,
     HypercubeLastArrivalFragmentAttentionRoutineSettings,
     HypercubeLastArrivalShuffleAttentionRoutineSettings, HypercubeShuffleAttentionRoutineSettings,
     HypercubeShufflePartialAttentionRoutineSettings,

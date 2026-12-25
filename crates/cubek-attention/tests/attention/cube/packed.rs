@@ -189,8 +189,8 @@ fn check_packed(kernel: AttentionKernel, case: AttentionCase) {
             cache,
             PlainTensor::from_handle(lengths),
             AttentionScoring {
-                visibility: case.visibility,
                 scale: ScoreScale::Custom(case.scale() as f32),
+                ..AttentionScoring::standard(case.visibility)
             },
             out_buffer,
         )
