@@ -261,7 +261,7 @@ impl<S: AttentionSettings> Attention<S> {
     /// Every setting the device lists: for `f16` and `f32` inputs summed in `f32` and written in
     /// their own element, one step of keys and three, the operands one value a line and as wide
     /// as a routine binds them, every key attended; then, at each setting, `f32` over three steps
-    /// under each visibility that hides keys ([`HIDING`]).
+    /// under each visibility that hides keys ([`HIDING`]) and leaves every query one.
     pub(crate) fn every_setting(&self) -> Vec<AttentionCase<S>> {
         S::listed(&self.hw)
             .into_iter()
@@ -294,6 +294,19 @@ impl<S: AttentionSettings> Attention<S> {
                     visibility,
                     steps: 3,
                     distance_bias: false,
+                });
+                let hiding = hiding.into_iter().filter(|case| {
+                    match case
+                        .settings
+                        .launch(&self.hw, case.elements, case.lines, case.steps)
+                    {
+                        Ok(launch) => !HostAttention::hides_every_key_from_a_query(
+                            launch.seq(),
+                            case.visibility,
+                        ),
+                        // The decline shows when the case runs.
+                        Err(_) => true,
+                    }
                 });
                 attended.chain(hiding)
             })
