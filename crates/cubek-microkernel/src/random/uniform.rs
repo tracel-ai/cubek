@@ -4,8 +4,8 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 
 /// Values spread evenly over `[lower_bound, upper_bound)` of its [`UniformArgs`], each draw
-/// clamped to the largest value of the output's element below `upper_bound`, then converted as the
-/// device casts: to the nearest value for a float, toward zero for an integer.
+/// clamped to the largest value of the output's element below `upper_bound`, then converted: to the
+/// nearest value for a float, as the device casts, and down to a whole number for an integer.
 ///
 /// # Assumptions
 ///
@@ -17,8 +17,8 @@ use cubecl::prelude::*;
 /// # Guarantees
 ///
 /// - Every value written is below `upper_bound`.
-/// - Every value written is at least the smaller of `lower_bound` as the element casts it and the
-///   largest value of the element below `upper_bound`.
+/// - Every value written is at least the smaller of `lower_bound` as the element holds it, rounded
+///   down for an integer, and the largest value of the element below `upper_bound`.
 #[derive(Debug, Clone, Copy)]
 pub struct Uniform;
 
@@ -92,9 +92,16 @@ impl Distribution for Uniform {
         #[comptime] _form: TranscendentalForm,
     ) -> Sequence<Vector<E, N>> {
         let unit = to_unit_interval_closed_open(state.advance());
-        let uniform = fma(unit, params.scale, params.offset);
+        let uniform = fma(unit, params.scale, params.offset).min(params.largest);
+        // A cast truncates toward zero, which would draw zero twice as often as the integers around
+        // it and a negative lower bound almost never.
+        let element = elem_type_of::<E>();
+        let uniform = match comptime!(matches!(element, ElemType::Int(_))) {
+            true => uniform.floor(),
+            false => uniform,
+        };
         let mut drawn = Sequence::new();
-        drawn.push(Vector::<E, N>::cast_from(uniform.min(params.largest)));
+        drawn.push(Vector::<E, N>::cast_from(uniform));
         drawn
     }
 }
