@@ -96,10 +96,10 @@ pub fn execute_interpolate_nearest_backward<F: Float, N: Size>(
     let (rem, out_x) = input_grad_shape[2].div_mod(rem);
     let (b, out_y) = input_grad_shape[1].div_mod(rem);
 
-    let grad_y_start = start_index::<F>(out_y, grad_h, out_h, nearest_mode);
-    let grad_y_end = end_index::<F>(out_y, grad_h, out_h, nearest_mode);
-    let grad_x_start = start_index::<F>(out_x, grad_w, out_w, nearest_mode);
-    let grad_x_end = end_index::<F>(out_x, grad_w, out_w, nearest_mode);
+    let grad_y_start = start_index(out_y, grad_h, out_h, nearest_mode);
+    let grad_y_end = end_index(out_y, grad_h, out_h, nearest_mode);
+    let grad_x_start = start_index(out_x, grad_w, out_w, nearest_mode);
+    let grad_x_end = end_index(out_x, grad_w, out_w, nearest_mode);
 
     let index_grad_base = b * grad.stride(0) + c * grad.stride(3);
 
@@ -116,36 +116,32 @@ pub fn execute_interpolate_nearest_backward<F: Float, N: Size>(
     input_grad[input_grad_idx] = sum;
 }
 
+/// The first output cell sampling `input_index`, in integers: the tensor's own float type may not
+/// hold the product of an index and a size.
 #[cube]
-fn start_index<F: Float>(
+fn start_index(
     input_index: usize,
     output_size: usize,
     input_size: usize,
     #[comptime] nearest_mode: NearestMode,
 ) -> usize {
     match nearest_mode {
-        NearestMode::Floor => {
-            let numerator = F::cast_from(input_index * output_size);
-            let div = (numerator / F::cast_from(input_size)).ceil();
-            usize::cast_from(div)
-        }
+        NearestMode::Floor => (input_index * output_size).div_ceil(input_size),
         NearestMode::Exact => {
-            let num = F::cast_from(input_index * output_size);
-            let den = F::cast_from(input_size);
-            let div = num / den - F::new(0.5);
-
-            let mask = F::cast_from((div >= F::zero()) as usize);
-            usize::cast_from(div.ceil() * mask)
+            // The quotient rounded to nearest, a half rounding down. Only the remainder is doubled:
+            // twice the product could overflow a 32-bit address.
+            let scaled = input_index * output_size;
+            scaled / input_size + (2 * (scaled % input_size) > input_size) as usize
         }
     }
 }
 
 #[cube]
-fn end_index<F: Float>(
+fn end_index(
     input_index: usize,
     output_size: usize,
     input_size: usize,
     #[comptime] nearest_mode: NearestMode,
 ) -> usize {
-    start_index::<F>(input_index + 1, output_size, input_size, nearest_mode)
+    start_index(input_index + 1, output_size, input_size, nearest_mode)
 }
