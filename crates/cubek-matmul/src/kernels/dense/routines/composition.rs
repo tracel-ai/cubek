@@ -10,8 +10,8 @@
 //! diff.
 
 use crate::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedRegistersMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
+    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedIntegerMatmulRoutine,
+    CubeStagedMatmulRoutine, CubeStagedRegistersMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
     CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
     HypercubeShuffleLastArrivalMatmulRoutine, MatmulRoutineProblem, MatmulWorkspaceCapacity,
     PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine,
@@ -388,6 +388,16 @@ pub fn every_routine(
                     true => CubeStagedRegistersMatmulRoutine::packed_settings(hw),
                     false => CubeStagedRegistersMatmulRoutine::settings(hw),
                 }],
+            ),
+        ),
+        (
+            "cube-staged-integer",
+            settings_of::<CubeStagedIntegerMatmulRoutine>(
+                hw,
+                [packed(
+                    any_packed,
+                    CubeStagedIntegerMatmulRoutine::packed_settings(hw),
+                )],
             ),
         ),
         (

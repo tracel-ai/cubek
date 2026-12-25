@@ -1,8 +1,9 @@
 use cubecl::{
     client::Client,
     features::Features,
-    std::throughput::{device_peak_key, measure_peak_throughput},
-    throughput::{CmmaDims, ThroughputKey},
+    ir::{ElemType, IntKind},
+    std::throughput::{device_peak_key, faster_peak_key, measure_peak_throughput},
+    throughput::{CmmaDims, ThroughputKey, ThroughputMode},
     tune::Work,
 };
 
@@ -17,10 +18,29 @@ const UNCONSTRAINED: CmmaDims = CmmaDims {
 };
 
 fn compute_key(client: &Client, elems: &MatmulElems) -> ThroughputKey {
-    device_peak_key(
-        client,
-        compute_key_for_features(&client.properties().features, elems),
-    )
+    let features = &client.properties().features;
+    let key = compute_key_for_features(features, elems);
+    match packed_dot_key_for_features(features, elems) {
+        Some(packed_dot) => faster_peak_key(client, key, packed_dot),
+        None => device_peak_key(client, key),
+    }
+}
+
+/// The key of the packed dot products two 8-bit integer inputs can contract in beside plain
+/// arithmetic, where no matrix instruction serves them.
+fn packed_dot_key_for_features(features: &Features, elems: &MatmulElems) -> Option<ThroughputKey> {
+    const INTEGER: ElemType = ElemType::Int(IntKind::I8);
+    let integers = [elems.lhs_register, elems.rhs_register] == [INTEGER; 2];
+    let matrix = CmmaDims::largest_supported(
+        features,
+        INTEGER,
+        INTEGER,
+        elems.acc_register,
+        UNCONSTRAINED,
+    );
+    (integers && matrix.is_none()).then_some(ThroughputKey {
+        mode: ThroughputMode::ComputePackedDot,
+    })
 }
 
 fn compute_key_for_features(features: &Features, elems: &MatmulElems) -> ThroughputKey {
@@ -129,6 +149,11 @@ impl MatmulCost {
     }
 
     /// Generates a throughput key for compute probes representing peak hardware instruction throughput.
+    ///
+    /// # Guarantees
+    ///
+    /// - Two 8-bit integer inputs that no matrix instruction serves are priced at packed dot
+    ///   products only where the device measured them faster than plain arithmetic.
     pub fn compute_key(&self, client: &Client) -> ThroughputKey {
         compute_key(client, &MatmulElems::from_globals(&self.elems))
     }
@@ -160,7 +185,7 @@ impl From<&MatmulProblem> for MatmulCost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::ir::FloatKind;
 
     fn f32_elems() -> MatmulGlobalElems {
         let f32 = ElemType::Float(FloatKind::F32);
@@ -246,8 +271,6 @@ mod tests {
 
     #[test]
     fn compute_key_falls_back_to_direct_without_matrix_support() {
-        use cubecl::throughput::ThroughputMode;
-
         assert_eq!(
             compute_key_for_features(&Features::default(), &e4m3_elems()),
             ThroughputKey {
@@ -258,10 +281,75 @@ mod tests {
         );
     }
 
+    fn i8_elems() -> MatmulElems {
+        MatmulElems::from_globals(&MatmulGlobalElems {
+            lhs: ElemType::Int(IntKind::I8),
+            rhs: ElemType::Int(IntKind::I8),
+            out: ElemType::Float(FloatKind::BF16),
+        })
+    }
+
+    #[test]
+    fn integers_without_a_matrix_instruction_may_contract_in_packed_dots() {
+        assert_eq!(
+            packed_dot_key_for_features(&Features::default(), &i8_elems()),
+            Some(ThroughputKey {
+                mode: ThroughputMode::ComputePackedDot,
+            })
+        );
+    }
+
+    #[test]
+    fn floats_contract_in_no_packed_dots() {
+        let mixed = MatmulElems {
+            rhs_register: ElemType::Float(FloatKind::BF16),
+            ..i8_elems()
+        };
+        for elems in [e4m3_elems(), mixed] {
+            assert_eq!(
+                packed_dot_key_for_features(&Features::default(), &elems),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn integers_a_matrix_instruction_serves_contract_in_it() {
+        use cubecl::features::MmaConfig;
+        use cubecl::throughput::ComputeCmmaConfig;
+
+        let elems = i8_elems();
+        let mut features = Features::default();
+        features.matmul.cmma.insert(MmaConfig {
+            a_type: elems.lhs_register,
+            b_type: elems.rhs_register,
+            cd_type: elems.acc_register,
+            m: 16,
+            n: 16,
+            k: 16,
+        });
+
+        assert_eq!(packed_dot_key_for_features(&features, &elems), None);
+        assert_eq!(
+            compute_key_for_features(&features, &elems).mode,
+            ThroughputMode::ComputeCmma {
+                dtype: elems.lhs_register,
+                config: ComputeCmmaConfig {
+                    accumulator_type: elems.acc_register,
+                    cmma_dims: CmmaDims {
+                        m: 16,
+                        n: 16,
+                        k: 16,
+                    },
+                },
+            }
+        );
+    }
+
     #[test]
     fn compute_key_selects_mma_for_e4m3() {
         use cubecl::features::MmaConfig;
-        use cubecl::throughput::{ComputeCmmaConfig, ThroughputMode};
+        use cubecl::throughput::ComputeCmmaConfig;
 
         let e4m3 = ElemType::Float(FloatKind::E4M3);
         let f32_elem = ElemType::Float(FloatKind::F32);
@@ -292,7 +380,7 @@ mod tests {
     #[test]
     fn compute_key_maps_asymmetric_mma_commutatively_to_wider_operand() {
         use cubecl::features::MmaConfig;
-        use cubecl::throughput::{ComputeCmmaConfig, ThroughputMode};
+        use cubecl::throughput::ComputeCmmaConfig;
 
         let e2m1 = ElemType::Float(FloatKind::E2M1);
         let e4m3 = ElemType::Float(FloatKind::E4M3);
@@ -346,7 +434,6 @@ mod tests {
     #[test]
     fn compute_key_falls_back_to_direct_for_asymmetric_only_mma() {
         use cubecl::features::MmaConfig;
-        use cubecl::throughput::ThroughputMode;
 
         let f16 = ElemType::Float(FloatKind::F16);
         let bf16 = ElemType::Float(FloatKind::BF16);
@@ -377,7 +464,7 @@ mod tests {
     #[test]
     fn compute_key_selects_scaled_mma_for_e2m1_and_e2m1x2() {
         use cubecl::features::ScaledMmaConfig;
-        use cubecl::throughput::{ComputeCmmaConfig, ThroughputMode};
+        use cubecl::throughput::ComputeCmmaConfig;
 
         let e2m1 = ElemType::Float(FloatKind::E2M1);
         let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);

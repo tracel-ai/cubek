@@ -4,21 +4,23 @@
 use cubecl::features::AtomicUsage;
 use cubecl::ir::{ElemType, FloatKind, Type, UIntKind};
 use cubecl::prelude::*;
+use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 use cubecl::tile::launch::{
     Bound, Destination, DestinationLaunch, Output, ServedDestination, ServedDestinationExpand,
 };
-use cubecl::tile::{Partitioning, Region, Tile};
+use cubecl::tile::{Dimension, Partitioning, Region, Tile};
 use cubecl::zspace::shape;
 use cubek_matmul::Matmul;
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedRegistersMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
+    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedIntegerMatmulRoutine,
+    CubeStagedMatmulRoutine, CubeStagedRegistersMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
     HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulTensors, MatmulWorkspace,
     PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
     tensor::{PlainTensor, StoredTensor},
 };
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::cube::MatmulCubeWrite;
+use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::{Hardware, routine::Routine};
 use cubek_test_utils::{StridedLayout, TestInput, TestOutcome, ValidationResult};
 
@@ -84,14 +86,93 @@ impl DestinationLaunch for Counted {
     }
 }
 
-/// A product of `[rows, 64] x [64, 32]`: many rows for the routines that tile them, and for the
-/// ones that hold at most eight rows whole and sum a float rhs in cols, four against a col rhs.
-const MANY_ROWS: (usize, StridedLayout) = (32, StridedLayout::RowMajor);
-const FEW_ROWS: (usize, StridedLayout) = (4, StridedLayout::ColMajor);
+/// The inputs of a product of `[rows, 64] x [64, 32]`.
+enum Inputs {
+    /// Floats, the rhs laid so.
+    Float(StridedLayout),
+    /// 8-bit integers under a scale a block of 32 of `k`.
+    Integer,
+}
+
+/// Many rows for the routines that tile them, of floats and of 8-bit integers for the one that
+/// multiplies nothing else, and for the ones that hold at most eight rows whole and sum a float rhs
+/// in cols, four against a col rhs.
+const MANY_ROWS: (usize, Inputs) = (32, Inputs::Float(StridedLayout::RowMajor));
+const MANY_INTEGER_ROWS: (usize, Inputs) = (32, Inputs::Integer);
+const FEW_ROWS: (usize, Inputs) = (4, Inputs::Float(StridedLayout::ColMajor));
+
+impl Inputs {
+    /// Both inputs on `client`'s device, all zeros.
+    fn zeros(self, client: &Client, rows: usize) -> [StoredTensor; 2] {
+        match self {
+            Self::Float(rhs) => [
+                StoredTensor::plain(zeros(client, [rows, 64], StridedLayout::RowMajor, F32)),
+                StoredTensor::plain(zeros(client, [64, 32], rhs, F32)),
+            ],
+            Self::Integer => [
+                Self::integers(
+                    client,
+                    QuantStore::PackedU32(0),
+                    &[32],
+                    [(M, rows), (K, 64)],
+                ),
+                Self::integers(
+                    client,
+                    QuantStore::PackedU32(1),
+                    &[32, 1],
+                    [(K, 64), (N, 32)],
+                ),
+            ],
+        }
+    }
+
+    /// A matrix over `dimensions`, its words and its blocks along `K`.
+    fn integers(
+        client: &Client,
+        store: QuantStore,
+        block: &[u8],
+        dimensions: [(Dimension, usize); 2],
+    ) -> StoredTensor {
+        let rows = dimensions
+            .iter()
+            .find(|(dimension, _)| *dimension != K)
+            .map(|&(_, rows)| rows)
+            .expect("a matrix has rows beside K");
+        let row_major =
+            |lines, element| zeros(client, [rows, lines], StridedLayout::RowMajor, element);
+        StoredTensor::new(
+            row_major(64 / 4, ElemType::UInt(UIntKind::U32)),
+            row_major(64 / 32, ElemType::Float(FloatKind::F16)),
+            None,
+            QuantScheme::new(QuantValue::Q8S, store)
+                .with_levels([BlockScale::per_block(block, ScaleDtype::F16)]),
+            K,
+            None,
+            dimensions,
+        )
+    }
+}
+
+const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+/// `dims` zeros of `element`, laid as `layout` says.
+fn zeros(
+    client: &Client,
+    dims: [usize; 2],
+    layout: StridedLayout,
+    element: ElemType,
+) -> PlainTensor {
+    let tensor = TestInput::builder(client.clone(), shape![dims[0], dims[1]])
+        .dtype(element)
+        .layout(layout)
+        .zeros()
+        .generate_without_host_data();
+    PlainTensor::from_handle(tensor)
+}
 
 /// Launch `routine`'s first served setting on `product` through [`Counted`], asserting every unit
 /// it launched reached `finish`. A routine declining the product is the error, named.
-fn finishes<R, M, SM>(routine: R, (rows, rhs): (usize, StridedLayout)) -> Result<(), String>
+fn finishes<R, M, SM>(routine: R, (rows, inputs): (usize, Inputs)) -> Result<(), String>
 where
     R: MatmulRoutine<M, SM>,
     M: MatmulMicrokernel,
@@ -101,24 +182,10 @@ where
         .next()
         .unwrap_or_default();
     let client = cubecl::test_device().client();
-    let zeros = |dims, layout| {
-        TestInput::builder(client.clone(), dims)
-            .dtype(ElemType::Float(FloatKind::F32))
-            .layout(layout)
-            .zeros()
-            .generate_without_host_data()
-    };
-    let lhs = zeros(shape![rows, 64], StridedLayout::RowMajor);
-    let rhs = zeros(shape![64, 32], rhs);
-    let out = zeros(shape![rows, 32], StridedLayout::RowMajor);
-    let tensors = MatmulTensors::writing_into(
-        &client,
-        StoredTensor::plain(PlainTensor::from_handle(lhs)),
-        StoredTensor::plain(PlainTensor::from_handle(rhs)),
-        PlainTensor::from_handle(out),
-        R::ROWS_KIND,
-    )
-    .expect("dense float operands bind");
+    let [lhs, rhs] = inputs.zeros(&client, rows);
+    let out = zeros(&client, [rows, 32], StridedLayout::RowMajor, F32);
+    let tensors = MatmulTensors::writing_into(&client, lhs, rhs, out, R::ROWS_KIND)
+        .expect("dense operands bind");
     let hw = Hardware::from_client(&client);
     let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
         match Matmul::workspace_bytes_for_problem(&hw, &tensors.problem()) {
@@ -176,6 +243,7 @@ fn every_routine_finishes_every_unit() {
         finishes(CubeStagedFillerMatmulRoutine, MANY_ROWS),
         finishes(CubeStagedWgmmaMatmulRoutine, MANY_ROWS),
         finishes(CubeStagedRegistersMatmulRoutine, MANY_ROWS),
+        finishes(CubeStagedIntegerMatmulRoutine, MANY_INTEGER_ROWS),
         finishes(HypercubeLastArrivalMatmulRoutine, MANY_ROWS),
     ];
     assert!(

@@ -37,6 +37,11 @@ pub fn strategies() -> Vec<CatalogEntry<MatmulStrategy>> {
             MatmulKernel::CubeStagedRegisters.into(),
         ),
         CatalogEntry::new(
+            "cube_staged_integer",
+            "CubeStagedInteger",
+            MatmulKernel::CubeStagedInteger.into(),
+        ),
+        CatalogEntry::new(
             "hypercube_last_arrival",
             "HypercubeLastArrival",
             MatmulKernel::HypercubeLastArrival.into(),

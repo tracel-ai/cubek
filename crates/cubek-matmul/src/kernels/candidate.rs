@@ -5,11 +5,11 @@ use crate::kernels::prepared::MatmulSettingLauncher;
 use crate::kernels::tensor::{StoredRead, StoredTensor};
 use crate::kernels::{
     CandidateGroup, CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine,
-    CubeStagedMatmulRoutine, CubeStagedRegistersMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
-    HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey, MatmulPrepared, MatmulRace,
-    MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors, MatmulWorkspace,
-    PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutine,
+    CubeStagedIntegerMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedRegistersMatmulRoutine,
+    CubeStagedTmaStoredMatmulRoutine, CubeStagedWgmmaMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey,
+    MatmulPrepared, MatmulRace, MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors,
+    MatmulWorkspace, PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutine,
     UnitWholeKMatmulRoutine,
 };
 use cubecl::tile::launch::Decline;
@@ -132,6 +132,11 @@ impl MatmulCandidate {
         );
         packed.extend(
             CubeStagedRegistersMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            CubeStagedIntegerMatmulRoutine::packed_settings(hw)
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
         );
@@ -343,6 +348,11 @@ impl MatmulCandidate {
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
         );
+        packed.extend(
+            CubeStagedIntegerMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
         Self::merge_groups(hw, float, packed)
     }
 
@@ -397,6 +407,11 @@ impl MatmulCandidate {
         );
         packed.extend(
             CubeStagedRegistersMatmulRoutine::packed_settings(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from),
+        );
+        packed.extend(
+            CubeStagedIntegerMatmulRoutine::packed_settings(hw)
                 .into_iter()
                 .map(MatmulRoutineSettings::from),
         );
@@ -479,10 +494,12 @@ mod tests {
     };
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubek_microkernel::matmul::MatmulDestination;
     use cubek_std::devices;
     use cubek_std::layout::ColumnRoles;
     use cubek_std::matmul_dimensions::{K, N};
+    use cubek_std::microkernel::ArithmeticInstruction;
     use cubek_std::tune_key::LineAlignment;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -516,6 +533,31 @@ mod tests {
                 candidate.name()
             );
         }
+    }
+
+    /// On a device without a matrix instruction, past the rows its shuffles hold, two inputs in
+    /// 8-bit integers are still multiplied as they are stored.
+    #[test]
+    fn integers_contract_in_packed_dots_at_few_rows() {
+        let hw = devices::bare_h100();
+        let integers = |block, axis| {
+            let scales = BlockScale::per_block(block, ScaleDtype::F16);
+            let scheme = QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(axis))
+                .with_levels([scales]);
+            OperandKey {
+                kind: OperandKind::Quantized(scheme),
+                ..OperandKey::float(Some(K), MatmulBatching::Shared)
+            }
+        };
+        let (lhs, rhs) = (integers([1, 32], 0), integers([32, 1], 1));
+        let key = MatmulKey::dense(F16, 16, 2048, 2048, 1, lhs, rhs);
+        assert_eq!(MatmulRace::from_key(&hw, &key), Some(MatmulRace::FewRows));
+        assert!(
+            MatmulCandidate::list_for(&hw, MatmulRace::FewRows)
+                .iter()
+                .filter_map(|candidate| candidate.estimate(&key)?.work)
+                .any(|work| work.instruction == ArithmeticInstruction::PackedDot)
+        );
     }
 
     #[test]

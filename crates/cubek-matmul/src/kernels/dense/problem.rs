@@ -292,8 +292,8 @@ impl MatmulRoutineProblem {
         }
     }
 
-    /// This problem with its packed inputs read as `planned` states: the problem a microkernel
-    /// that re-read them plans and is bound on
+    /// This problem with its packed inputs read as `planned` states, and `k` counted as it counts
+    /// it: the problem a microkernel that re-read them plans and is bound on
     /// ([`MatmulStatement::planned_space`](cubek_microkernel::matmul::MatmulStatement::planned_space)).
     /// Itself where `planned` is `None` or reads every input as it is.
     pub fn read_as(&self, planned: Option<MatmulBlocks>) -> Cow<'_, Self> {
@@ -309,10 +309,11 @@ impl MatmulRoutineProblem {
                 },
                 None => input,
             });
-        match inputs == self.inputs {
+        match inputs == self.inputs && planned.k == self.k {
             true => Cow::Borrowed(self),
             false => Cow::Owned(Self {
                 inputs,
+                k: planned.k,
                 ..self.clone()
             }),
         }

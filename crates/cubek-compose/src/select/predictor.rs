@@ -29,7 +29,8 @@ impl TimePredictor {
     }
 
     /// Predicts execution time using explicit `rates`, returning `None` when `estimate` is
-    /// incomplete or any required rate is absent, non-finite, or non-positive.
+    /// incomplete or any required rate is absent, non-finite, or non-positive. Packed dot products
+    /// are timed as vector arithmetic where their own rate is none of the reported ones.
     pub fn predict_with_rates(
         &self,
         estimate: &KernelEstimate,
@@ -40,6 +41,9 @@ impl TimePredictor {
         let work = estimate.work.as_ref()?;
         let compute_rate = positive_rate(match work.instruction {
             ArithmeticInstruction::Vector => rates.vector_ops_per_s,
+            ArithmeticInstruction::PackedDot => {
+                positive_rate(rates.packed_dot_ops_per_s).or(rates.vector_ops_per_s)
+            }
             ArithmeticInstruction::Matrix => rates.matrix_ops_per_s,
         })?;
         let memory_rate = positive_rate(rates.memory_bytes_per_s)?;
@@ -153,6 +157,7 @@ mod tests {
         let predictor = TimePredictor::new(coefficients());
         let rates = HardwareRates {
             vector_ops_per_s: Some(1.0e12),
+            packed_dot_ops_per_s: None,
             matrix_ops_per_s: None,
             memory_bytes_per_s: Some(1.0e12),
             shared_memory_bytes_per_s: Some(1.0e13),
@@ -172,10 +177,38 @@ mod tests {
     }
 
     #[test]
+    fn packed_dots_are_timed_at_their_own_rate_where_it_is_reported() {
+        let predictor = TimePredictor::new(coefficients());
+        let mut estimate = estimate(4, 4.0e6, 512);
+        estimate.work = Some(UnitWork {
+            instruction: ArithmeticInstruction::PackedDot,
+            registers: 16,
+        });
+        let unmeasured = HardwareRates {
+            vector_ops_per_s: Some(1.0e12),
+            memory_bytes_per_s: Some(1.0e12),
+            ..HardwareRates::default()
+        };
+        let measured = HardwareRates {
+            packed_dot_ops_per_s: Some(4.0e12),
+            ..unmeasured
+        };
+        let compute_ns = |rates| {
+            predictor
+                .predict_with_rates(&estimate, rates)
+                .expect("complete estimate and rates")
+                .compute_ns
+        };
+        assert_eq!(compute_ns(&unmeasured), 16_000.0);
+        assert_eq!(compute_ns(&measured), 4_000.0);
+    }
+
+    #[test]
     fn predicted_time_is_monotone_in_work() {
         let predictor = TimePredictor::new(coefficients());
         let rates = HardwareRates {
             vector_ops_per_s: Some(1.0e12),
+            packed_dot_ops_per_s: Some(4.0e12),
             matrix_ops_per_s: Some(1.0e13),
             memory_bytes_per_s: Some(1.0e12),
             shared_memory_bytes_per_s: Some(1.0e13),

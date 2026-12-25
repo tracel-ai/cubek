@@ -13,8 +13,9 @@
 //! - `arrival`: `HypercubeArrivalGate`.
 //! - `matmul`: `UnitRegistersMatmulMicrokernel`, `PlaneFragmentMatmulMicrokernel`,
 //!   `PlaneShuffleMatmulMicrokernel`, `PlaneWindowMatmulMicrokernel`,
-//!   `CubeStagedMatmulMicrokernel`, `CubeShuffleMatmulMicrokernel`,
-//!   `HypercubeStagedMatmulMicrokernel`, `CubeStagedMatmulResolved`, `CubeShuffleMatmulResolved`,
+//!   `CubeStagedMatmulMicrokernel`, `CubeStagedIntegerMatmulMicrokernel`,
+//!   `CubeShuffleMatmulMicrokernel`, `HypercubeStagedMatmulMicrokernel`,
+//!   `CubeStagedMatmulResolved`, `CubeStagedIntegerMatmulResolved`, `CubeShuffleMatmulResolved`,
 //!   `HypercubeStagedMatmulResolved`, and `MatmulMicrokernel`.
 //! - `attention`: `UnitAttentionMicrokernel`, `PlaneFragmentAttentionMicrokernel`,
 //!   `PlaneShuffleAttentionMicrokernel`, `CubeStagedAttentionMicrokernel`,

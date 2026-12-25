@@ -1,12 +1,12 @@
-//! Pure data enum identifying any of the 11 matmul routines and its settings.
+//! Pure data enum identifying any of the matmul routines and its settings.
 
 use crate::kernels::{
     CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
-    CubeStagedMatmulRoutineSettings, CubeStagedRegistersMatmulRoutineSettings,
-    CubeStagedTmaStoredMatmulRoutineSettings, CubeStagedWgmmaMatmulRoutineSettings,
-    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
-    PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings,
-    UnitWholeKMatmulRoutineSettings,
+    CubeStagedIntegerMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
+    CubeStagedRegistersMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
+    CubeStagedWgmmaMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
+    HypercubeShuffleLastArrivalMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings,
+    UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
 };
 
 /// A matmul routine paired with its configuration settings.
@@ -24,6 +24,7 @@ pub enum MatmulRoutineSettings {
     CubeStagedTmaStored(CubeStagedTmaStoredMatmulRoutineSettings),
     CubeStagedWgmma(CubeStagedWgmmaMatmulRoutineSettings),
     CubeStagedRegisters(CubeStagedRegistersMatmulRoutineSettings),
+    CubeStagedInteger(CubeStagedIntegerMatmulRoutineSettings),
     HypercubeLastArrival(HypercubeLastArrivalMatmulRoutineSettings),
     HypercubeShuffleLastArrival(HypercubeShuffleLastArrivalMatmulRoutineSettings),
 }
@@ -66,6 +67,7 @@ impl core::fmt::Display for MatmulRoutineSettings {
             Self::CubeStagedTmaStored(settings) => settings.fmt(f),
             Self::CubeStagedWgmma(settings) => settings.fmt(f),
             Self::CubeStagedRegisters(settings) => settings.fmt(f),
+            Self::CubeStagedInteger(settings) => settings.fmt(f),
             Self::HypercubeLastArrival(settings) => settings.fmt(f),
             Self::HypercubeShuffleLastArrival(settings) => settings.fmt(f),
         }
@@ -123,6 +125,12 @@ impl From<CubeStagedWgmmaMatmulRoutineSettings> for MatmulRoutineSettings {
 impl From<CubeStagedRegistersMatmulRoutineSettings> for MatmulRoutineSettings {
     fn from(settings: CubeStagedRegistersMatmulRoutineSettings) -> Self {
         Self::CubeStagedRegisters(settings)
+    }
+}
+
+impl From<CubeStagedIntegerMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: CubeStagedIntegerMatmulRoutineSettings) -> Self {
+        Self::CubeStagedInteger(settings)
     }
 }
 
