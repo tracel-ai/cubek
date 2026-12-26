@@ -1,9 +1,9 @@
 //! The tensors of one attention ([`AttentionTensors`]).
 
 use crate::kernels::{
-    ATTENTION_PACKED_UNREAD, AttentionCache, AttentionKey, AttentionPagePool, AttentionQueries,
-    AttentionRoutineProblem, AttentionScoring, AttentionWorkspace, KvSource, PackedAttentionCache,
-    QueryDimension, QueryLayout,
+    AttentionCache, AttentionKey, AttentionPagePool, AttentionQueries, AttentionRoutineProblem,
+    AttentionScoring, AttentionWorkspace, KvSource, PackedAttentionCache, QueryDimension,
+    QueryLayout,
 };
 #[cfg(doc)]
 use crate::kernels::{
@@ -574,19 +574,9 @@ impl AttentionTensors {
     }
 
     /// The key of this call over the first `depth_count` keys, as its caller buckets its depth
-    /// ([`AttentionKey::at_depth`]): what a caller measuring the kernels races a float call under.
-    ///
-    /// # Guarantees
-    ///
-    /// Only a float call is keyed: a packed call is no call a caller races, and runs
-    /// [`AttentionStrategy::Heuristic`](crate::AttentionStrategy::Heuristic).
-    ///
-    /// # Errors
-    ///
-    /// [`ATTENTION_PACKED_UNREAD`] over a packed cache.
-    pub fn key_at_depth(&self, depth_count: usize) -> Result<AttentionKey, Decline> {
-        self.float_cache()?;
-        Ok(AttentionKey {
+    /// ([`AttentionKey::at_depth`]): what a caller measuring the kernels races this call under.
+    pub fn key_at_depth(&self, depth_count: usize) -> AttentionKey {
+        AttentionKey {
             biased: self.distance_bias.is_some(),
             ..AttentionKey::at_depth(
                 &self.problem,
@@ -594,24 +584,19 @@ impl AttentionTensors {
                 self.mask.is_some(),
                 depth_count,
             )
-        })
+        }
     }
 
     /// What one query of each head costs over the first `depth_count` keys
-    /// ([`AttentionRoutineProblem::one_query_work_at_depth`]), as a caller racing a float call
-    /// weighs it.
+    /// ([`AttentionRoutineProblem::one_query_work_at_depth`]), as a caller racing this call weighs
+    /// it.
     ///
     /// # Guarantees
     ///
     /// Counts the problem's work alone, whichever kernel serves it, as
     /// [`key_at_depth`](Self::key_at_depth) keys the same call.
-    ///
-    /// # Errors
-    ///
-    /// [`ATTENTION_PACKED_UNREAD`] over a packed cache, which no caller races.
-    pub fn one_query_work_at_depth(&self, depth_count: usize) -> Result<Work, Decline> {
-        self.float_cache()?;
-        Ok(self.problem.one_query_work_at_depth(depth_count))
+    pub fn one_query_work_at_depth(&self, depth_count: usize) -> Work {
+        self.problem.one_query_work_at_depth(depth_count)
     }
 
     /// The client the operands live on, which a launch submits to.
@@ -653,17 +638,5 @@ impl AttentionTensors {
             .as_slice()
             .split_last()
             .is_some_and(|(&extent, leading)| leading == rows && extent > 0)
-    }
-
-    /// Nothing, where the keys and values are a float cache.
-    ///
-    /// # Errors
-    ///
-    /// [`ATTENTION_PACKED_UNREAD`] over a packed cache.
-    fn float_cache(&self) -> Result<(), Decline> {
-        match self.kv.cache {
-            AttentionCache::Packed(_) => Err(ATTENTION_PACKED_UNREAD),
-            AttentionCache::Float { .. } => Ok(()),
-        }
     }
 }

@@ -186,7 +186,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         problem.admit_extents()?;
         problem.admit_on(hw)?;
-        if let AttentionCacheLayout::Packed(_) = problem.cache {
+        if let AttentionCacheLayout::Packed { .. } = problem.cache {
             return Err(ATTENTION_PACKED_UNREAD);
         }
         if let QueryLayout::EndToEnd { .. } = problem.queries {
@@ -345,11 +345,10 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
 mod tests {
     use super::*;
     use crate::kernels::test_support::{
-        featureless, fp8_verify_head_dim_256, manual_mma, manual_mma_64k_lds, offering, qwen,
+        featureless, fp8_verify_head_dim_256, manual_mma, manual_mma_64k_lds, offering,
+        packed_layout, qwen,
     };
-    use crate::kernels::{
-        ATTENTION_WORKSPACE_ABSENT, HYPERCUBE_CUBES_UNMET, KeyFixup, KvBitWidths, PackedLayout,
-    };
+    use crate::kernels::{ATTENTION_WORKSPACE_ABSENT, HYPERCUBE_CUBES_UNMET, KeyFixup};
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::attention::G;
     use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings;
@@ -406,13 +405,10 @@ mod tests {
     #[test]
     fn a_packed_cache_declines() {
         let packed = AttentionRoutineProblem {
-            cache: AttentionCacheLayout::Packed(PackedLayout {
-                bits: KvBitWidths {
-                    key_bits: 4,
-                    value_bits: 4,
-                },
-                fixup: KeyFixup::RoundOnly,
-            }),
+            cache: AttentionCacheLayout::Packed {
+                layout: packed_layout(4, 4, KeyFixup::RoundOnly),
+                page_size: None,
+            },
             ..prompt()
         };
 

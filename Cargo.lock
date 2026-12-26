@@ -1380,6 +1380,7 @@ name = "cubek-attention"
 version = "0.4.0-pre.4"
 dependencies = [
  "bytemuck",
+ "ciborium",
  "cubecl",
  "cubecl-common",
  "cubek-compose",
@@ -1500,7 +1501,6 @@ dependencies = [
  "cubecl",
  "cubecl-common",
  "cubek-compose",
- "cubek-microkernel",
  "cubek-pool",
  "cubek-std",
  "cubek-test-utils",

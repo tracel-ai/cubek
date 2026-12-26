@@ -10,6 +10,7 @@ use cubecl::zspace::metadata::Metadata;
 use cubek_microkernel::attention::{B, D, DV, KV, S};
 use cubek_std::routine::Breakable;
 use cubek_std::tensor::PlainTensor;
+use serde::{Deserialize, Serialize};
 
 /// What a packed launch declines before preparing anything: a packed cache whose buffers are not as
 /// [`PackedAttentionCache`] says.
@@ -59,15 +60,35 @@ pub struct QjlFixup<T = PlainTensor> {
 
 /// What a launch compiles about a packed cache: each operand's bit width, and whether the keys
 /// carry the QJL fix-up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PackedLayout {
     pub bits: KvBitWidths,
     pub fixup: KeyFixup,
 }
 
+impl PackedLayout {
+    /// Bytes a key of `coords` coordinates is stored in: its codes, its norm, and its residual
+    /// length where the keys carry the fix-up.
+    pub fn key_row_bytes(self, coords: usize) -> usize {
+        let residual = self.fixup.bits() as usize * TABLE.size();
+        Self::codes_bytes(coords, self.bits.key_bits) + TABLE.size() + residual
+    }
+
+    /// Bytes a value of `coords` coordinates is stored in: its codes and its norm.
+    pub fn value_row_bytes(self, coords: usize) -> usize {
+        Self::codes_bytes(coords, self.bits.value_bits) + TABLE.size()
+    }
+}
+
+impl PackedLayout {
+    fn codes_bytes(coords: usize, bits: u32) -> usize {
+        (coords * bits as usize).div_ceil(u8::BITS as usize)
+    }
+}
+
 /// The per-coordinate widths a packed cache's codes are stored at: `32 / bits` coordinates share
 /// each `u32` word. Keys and values need not agree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KvBitWidths {
     /// Per-coordinate width of the packed keys.
     pub key_bits: u32,
@@ -81,7 +102,7 @@ pub struct KvBitWidths {
 /// Two different algorithms rather than a flag: [`Qjl`](Self::Qjl) emits three extra `O(d²)`
 /// passes, writes a second scalar buffer, and shifts every packed index up by one bit. Naming them
 /// keeps the choice legible at a call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KeyFixup {
     /// Round-only (Q_mse): the packed field is entirely the centroid index.
     RoundOnly,

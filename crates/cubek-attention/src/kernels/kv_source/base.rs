@@ -324,16 +324,19 @@ impl KvSource {
         }
     }
 
-    /// How the keys and values lie, for a source the routines read, listing no blocks. A packed
-    /// cache is packed wherever it lies: its pages are its binding's, which reads them through the
-    /// table as it decodes ([`PackedAttentionCache::bind`]).
+    /// How the keys and values lie, for a source the routines read, listing no blocks.
     pub(crate) fn layout(&self) -> AttentionCacheLayout {
-        match (&self.cache, &self.pages) {
-            (AttentionCache::Packed(cache), _) => AttentionCacheLayout::Packed(cache.layout()),
-            (AttentionCache::Float { .. }, None) => AttentionCacheLayout::Sequences,
-            (AttentionCache::Float { key, .. }, Some(_)) => AttentionCacheLayout::Pages {
-                page_size: key.shape()[2],
+        let [_, positions] = self.rows();
+        let page_size = self.pages.as_ref().map(|_| positions);
+        match (&self.cache, page_size) {
+            (AttentionCache::Packed(cache), page_size) => AttentionCacheLayout::Packed {
+                layout: cache.layout(),
+                page_size,
             },
+            (AttentionCache::Float { .. }, None) => AttentionCacheLayout::Sequences,
+            (AttentionCache::Float { .. }, Some(page_size)) => {
+                AttentionCacheLayout::Pages { page_size }
+            }
         }
     }
 }

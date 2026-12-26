@@ -111,7 +111,7 @@ impl Routine for CubeShuffleAttentionRoutine {
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         problem.admit_extents()?;
         problem.admit_on(hw)?;
-        if let AttentionCacheLayout::Packed(_) = problem.cache {
+        if let AttentionCacheLayout::Packed { .. } = problem.cache {
             return Err(ATTENTION_PACKED_UNREAD);
         }
         let item = problem.work_item();

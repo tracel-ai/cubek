@@ -3,7 +3,8 @@
 use crate::kernels::{
     AttentionKey, AttentionKeyElements, AttentionQueries, AttentionRoutine,
     AttentionRoutineProblem, AttentionScoring, AttentionTensors, AttentionVisibility,
-    AttentionWorkspace, KvSource, QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
+    AttentionWorkspace, KeyFixup, KvBitWidths, KvSource, PackedLayout, QueryDimension, QueryLayout,
+    QueryPlacement, ScoreScale,
 };
 use crate::{Attention, AttentionStrategy};
 use cubecl::client::Client;
@@ -190,7 +191,19 @@ pub fn qwen_key(queries: usize, keys: usize) -> AttentionKey {
             dimension: QueryDimension::new(queries, visibility),
         },
         false,
+        None,
     )
+}
+
+/// `key_bits`-wide keys and `value_bits`-wide values, the keys under `fixup`.
+pub const fn packed_layout(key_bits: u32, value_bits: u32, fixup: KeyFixup) -> PackedLayout {
+    PackedLayout {
+        bits: KvBitWidths {
+            key_bits,
+            value_bits,
+        },
+        fixup,
+    }
 }
 
 /// A buffer for the output of `queries` over values of `value_dim` elements, at the query's

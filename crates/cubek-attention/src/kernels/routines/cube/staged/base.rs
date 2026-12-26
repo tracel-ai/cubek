@@ -129,11 +129,15 @@ impl Routine for CubeStagedAttentionRoutine {
         problem.admit_extents()?;
         problem.admit_on(hw)?;
         let packed = match problem.cache {
-            AttentionCacheLayout::Packed(PackedLayout {
-                fixup: KeyFixup::Qjl,
+            AttentionCacheLayout::Packed {
+                layout:
+                    PackedLayout {
+                        fixup: KeyFixup::Qjl,
+                        ..
+                    },
                 ..
-            }) => return Err(STAGED_FIXUP_UNREAD),
-            AttentionCacheLayout::Packed(_) => true,
+            } => return Err(STAGED_FIXUP_UNREAD),
+            AttentionCacheLayout::Packed { .. } => true,
             AttentionCacheLayout::Sequences | AttentionCacheLayout::Pages { .. } => false,
         };
         let item = problem.work_item();
@@ -705,17 +709,15 @@ mod tests {
     /// A packed cache is bound as it is stored, so values staged along the keys decline it.
     #[test]
     fn values_along_the_keys_decline_a_packed_cache() {
-        use crate::kernels::{AttentionCacheLayout, KeyFixup, KvBitWidths, PackedLayout};
+        use crate::kernels::test_support::packed_layout;
+        use crate::kernels::{AttentionCacheLayout, KeyFixup};
         let hw = offering(devices::h100(), 16);
         let [_, _, problem, _] = problems();
         let packed = AttentionRoutineProblem {
-            cache: AttentionCacheLayout::Packed(PackedLayout {
-                bits: KvBitWidths {
-                    key_bits: 4,
-                    value_bits: 4,
-                },
-                fixup: KeyFixup::RoundOnly,
-            }),
+            cache: AttentionCacheLayout::Packed {
+                layout: packed_layout(4, 4, KeyFixup::RoundOnly),
+                page_size: None,
+            },
             ..problem
         };
         let prepared = |value_lines| {
@@ -816,16 +818,14 @@ mod tests {
     /// it as it does over a float one.
     #[test]
     fn a_packed_cache_keeps_its_score_in_fragments() {
-        use crate::kernels::{AttentionCacheLayout, KeyFixup, KvBitWidths, PackedLayout};
+        use crate::kernels::test_support::packed_layout;
+        use crate::kernels::{AttentionCacheLayout, KeyFixup};
         let [_, _, float, _] = problems();
         let packed = AttentionRoutineProblem {
-            cache: AttentionCacheLayout::Packed(PackedLayout {
-                bits: KvBitWidths {
-                    key_bits: 4,
-                    value_bits: 4,
-                },
-                fixup: KeyFixup::RoundOnly,
-            }),
+            cache: AttentionCacheLayout::Packed {
+                layout: packed_layout(4, 4, KeyFixup::RoundOnly),
+                page_size: None,
+            },
             ..float.clone()
         };
         assert_eq!(lead_over(&float).1, ScoreHolder::Fragments);

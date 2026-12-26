@@ -55,7 +55,7 @@ impl CacheKind {
     /// The cache `problem` reads.
     pub fn from_problem(problem: &AttentionRoutineProblem) -> Self {
         match problem.cache {
-            AttentionCacheLayout::Packed(_) => Self::Packed,
+            AttentionCacheLayout::Packed { .. } => Self::Packed,
             AttentionCacheLayout::Sequences | AttentionCacheLayout::Pages { .. } => Self::Float,
         }
     }
@@ -130,6 +130,29 @@ impl AttentionExecutor {
             }),
             ROUTINE_LISTS_NO_SETTING,
         )
+    }
+
+    /// Nothing, where a step `strategy` tries on `problem` prepares on `hw`, as on a workspace of
+    /// any size.
+    ///
+    /// # Errors
+    ///
+    /// The first [`Decline::Broken`], else the last step's decline, or the steps' own.
+    pub fn admit(
+        hw: &Hardware,
+        strategy: &AttentionStrategy,
+        problem: &AttentionRoutineProblem,
+    ) -> Result<(), Decline> {
+        let problem = problem.unbounded();
+        let steps = Self::steps(
+            strategy,
+            AttentionRace::from_problem(&problem),
+            CacheKind::from_problem(&problem),
+        )?;
+        let prepared = steps
+            .into_iter()
+            .map(|step| Self::prepare_step(hw, step, &problem));
+        first_served(prepared, ROUTINE_LISTS_NO_SETTING).map(drop)
     }
 
     /// The workspace covering every step `strategy` can run on `problem` on `hw`, each prepared as
@@ -742,14 +765,14 @@ impl AttentionExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::test_support::{cached, offering, offering_fp8, qwen};
+    use crate::kernels::test_support::{cached, offering, offering_fp8, packed_layout, qwen};
     use crate::kernels::{
         ATTENTION_EXTENT_EMPTY, ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT,
         CubeShuffleAttentionRoutineSettings, CubeStagedAttentionRoutineSettings,
         HypercubeFragmentPartialAttentionRoutineSettings,
         HypercubeLastArrivalFragmentAttentionRoutineSettings,
         HypercubeShuffleAttentionRoutineSettings, HypercubeStreamFragmentAttentionRoutineSettings,
-        KeyFixup, KvBitWidths, PackedLayout, UnitAttentionRoutineSettings,
+        KeyFixup, UnitAttentionRoutineSettings,
     };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
@@ -876,6 +899,34 @@ mod tests {
         );
     }
 
+    /// A strategy is admitted where a kernel it names serves, a workspace attached or not: the
+    /// readers of a packed cache on a device of planes, and none on a device without them.
+    #[test]
+    fn a_packed_cache_is_admitted_where_a_reader_serves_it() {
+        let packed = AttentionRoutineProblem {
+            cache: AttentionCacheLayout::Packed {
+                layout: packed_layout(4, 4, KeyFixup::RoundOnly),
+                page_size: Some(64),
+            },
+            ..qwen(1, 4096)
+        };
+        let admitted = |hw: &Hardware, kernel| {
+            AttentionExecutor::admit(hw, &AttentionStrategy::Specific(kernel), &packed)
+        };
+
+        let h100 = offering(devices::h100(), 16);
+        let planeless = devices::wgpu_no_subgroups();
+        for kernel in AttentionKernel::PACKED_READERS {
+            assert_eq!(admitted(&h100, kernel), Ok(()), "{kernel}");
+            let declined = admitted(&planeless, kernel).expect_err("no reader runs there");
+            assert!(!declined.is_broken(), "{kernel}: {declined}");
+        }
+        assert_eq!(
+            admitted(&h100, AttentionKernel::Unit),
+            Err(PACKED_PIN_UNREAD)
+        );
+    }
+
     /// The unit routine, pinned, keeps nothing in the workspace.
     #[test]
     fn a_pinned_unit_routine_keeps_nothing() {
@@ -916,13 +967,10 @@ mod tests {
     fn the_packed_heuristic_workspace_lets_every_reader_prepare() {
         let hw = offering(devices::h100(), 16);
         let packed = AttentionRoutineProblem {
-            cache: AttentionCacheLayout::Packed(PackedLayout {
-                bits: KvBitWidths {
-                    key_bits: 4,
-                    value_bits: 4,
-                },
-                fixup: KeyFixup::RoundOnly,
-            }),
+            cache: AttentionCacheLayout::Packed {
+                layout: packed_layout(4, 4, KeyFixup::RoundOnly),
+                page_size: None,
+            },
             ..qwen(1, 4096)
         };
 

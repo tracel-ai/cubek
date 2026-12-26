@@ -124,7 +124,7 @@ impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
     ) -> Result<(Self::Blueprint, Grid), Decline> {
         problem.admit_extents()?;
         problem.admit_on(hw)?;
-        if let AttentionCacheLayout::Packed(_) = problem.cache {
+        if let AttentionCacheLayout::Packed { .. } = problem.cache {
             return Err(ATTENTION_PACKED_UNREAD);
         }
         if let QueryLayout::EndToEnd { .. } = problem.queries {
@@ -261,14 +261,14 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
 mod tests {
     use super::*;
     use crate::kernels::binder::AttentionQueryArg;
-    use crate::kernels::test_support::{cached, featureless, offering_fp8};
+    use crate::kernels::test_support::{cached, featureless, offering_fp8, packed_layout};
     use crate::kernels::{
         ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT, AttentionCache, AttentionExecutor,
         AttentionKernel, AttentionQueries, AttentionScoring, AttentionTensors, AttentionVisibility,
         AttentionWorkspace, CubeStagedAttentionRoutine, CubeStagedAttentionRoutineSettings,
         HYPERCUBE_CUBES_UNMET, HypercubeFragmentPartialAttentionRoutine,
-        HypercubeFragmentPartialAttentionRoutineSettings, KeyFixup, KvBitWidths, KvSource,
-        PackedLayout, PreparedQueryRead, QueryPlacement, ScoreTables,
+        HypercubeFragmentPartialAttentionRoutineSettings, KeyFixup, KvSource, PreparedQueryRead,
+        QueryPlacement, ScoreTables,
     };
     use cubecl::cmma::LdMatrixForm;
     use cubecl::frontend::{DynamicScalar, GenericSlot};
@@ -456,13 +456,10 @@ mod tests {
         );
 
         let packed = AttentionRoutineProblem {
-            cache: AttentionCacheLayout::Packed(PackedLayout {
-                bits: KvBitWidths {
-                    key_bits: 4,
-                    value_bits: 4,
-                },
-                fixup: KeyFixup::RoundOnly,
-            }),
+            cache: AttentionCacheLayout::Packed {
+                layout: packed_layout(4, 4, KeyFixup::RoundOnly),
+                page_size: None,
+            },
             ..decode.unbounded()
         };
         assert_eq!(

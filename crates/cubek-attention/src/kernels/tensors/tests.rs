@@ -1,6 +1,6 @@
 //! Admission checks that read the caller's buffers on a device.
 
-use crate::kernels::test_support::{attention_into, zeros};
+use crate::kernels::test_support::{attention_into, packed_layout, zeros};
 use crate::kernels::*;
 use core::num::NonZeroUsize;
 use cubecl::client::Client;
@@ -605,17 +605,20 @@ fn a_packed_caches_logsumexp_declines() {
     assert_eq!(declined, Some(ATTENTION_LOGSUMEXP_UNWRITTEN));
 }
 
-/// A packed call is no call a caller races: neither its key nor its work is stated.
+/// A packed call is keyed by how its cache is packed and by its pages, where it lies in some.
 #[test]
-fn a_packed_call_is_not_keyed() {
-    let kv = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})));
-    let tensors = attend_over(kv, AttentionVisibility::Attended).expect("an attention");
+fn a_packed_call_is_keyed_by_its_layout_and_its_pages() {
+    let dense = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})));
+    let paged = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})))
+        .paged(zeros(&[1, 1], u32::elem_type_native()));
+    for (kv, page_size) in [(dense, None), (paged, Some(4))] {
+        let tensors = attend_over(kv, AttentionVisibility::Attended).expect("an attention");
 
-    assert_eq!(tensors.key_at_depth(3).err(), Some(ATTENTION_PACKED_UNREAD));
-    assert_eq!(
-        tensors.one_query_work_at_depth(3).err(),
-        Some(ATTENTION_PACKED_UNREAD)
-    );
+        let key = tensors.key_at_depth(3);
+
+        assert_eq!(key.packed, Some(packed_layout(4, 4, KeyFixup::RoundOnly)));
+        assert_eq!(key.page_size, page_size);
+    }
 }
 
 /// Queries of `2^32` elements, views of one: a head dim at stride zero counts each.
@@ -725,8 +728,7 @@ fn listed_blocks_are_keyed_as_the_pages_read() {
     let (tensors, _) = attention_into(&client, queries, kv, scoring)
         .expect("listed blocks within a page, attended whole");
 
-    let key = tensors.key_at_depth(12).expect("a float cache is keyed");
-    assert_eq!(key.page_size, Some(4));
+    assert_eq!(tensors.key_at_depth(12).page_size, Some(4));
 }
 
 fn paged_float_attention(
@@ -998,14 +1000,14 @@ fn with_pages_replaces_page_table_and_preserves_attachments() {
     let base = base.with_workspace(workspace);
     let expected_problem = base.problem().clone();
     let expected_pool = base.page_pool();
-    let expected_key = base.key_at_depth(2).expect("keyed");
+    let expected_key = base.key_at_depth(2);
 
     let updated = base
         .with_pages(PlainTensor::from_u32s(&client, &[1, 1], &[1]))
         .expect("replacement page table is admitted");
     assert_eq!(updated.problem(), &expected_problem);
     assert_eq!(updated.page_pool(), expected_pool);
-    assert_eq!(updated.key_at_depth(2).expect("keyed"), expected_key);
+    assert_eq!(updated.key_at_depth(2), expected_key);
 
     Attention::new(AttentionStrategy::Specific(AttentionKernel::Unit))
         .execute(&updated)
