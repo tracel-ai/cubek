@@ -1,5 +1,7 @@
 //! Hypercube-scope composition settings ([`HypercubeCompositionSettings`]).
 
+use cubek_std::algebra::{NanOrder, TopKOrder};
+
 use super::CubeTopKMethod;
 
 /// Hypercube-scope reduction merge variant selected by [`HypercubeCompositionSettings`].
@@ -25,6 +27,10 @@ pub struct HypercubeCompositionSettings {
     pub reduce_mode: HypercubeReduceMode,
     /// Selection algorithm used for top-`k` reductions in hypercube scope.
     pub top_k_method: CubeTopKMethod,
+    /// Output ordering applied by radix top-`k` selections in hypercube scope.
+    pub top_k_order: TopKOrder,
+    /// Total ordering convention applied to IEEE floating-point NaN inputs in radix top-`k`.
+    pub top_k_nan_order: NanOrder,
 }
 
 impl HypercubeCompositionSettings {
@@ -35,6 +41,8 @@ impl HypercubeCompositionSettings {
         unit_line_count: 32,
         reduce_mode: HypercubeReduceMode::Auto,
         top_k_method: CubeTopKMethod::Auto,
+        top_k_order: TopKOrder::Score,
+        top_k_nan_order: NanOrder::Highest,
     };
 }
 

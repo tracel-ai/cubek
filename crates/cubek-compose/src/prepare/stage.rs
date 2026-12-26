@@ -7,6 +7,7 @@ use cubek_microkernel::arrival::HypercubeArrivalGate;
 use cubek_microkernel::reduce::{ReduceOperation, ReduceWrites};
 use cubek_microkernel::row_store::RowStore;
 use cubek_std::Hardware;
+use cubek_std::algebra::{NanOrder, TopKOrder};
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::Grid;
 use cubek_std::sink::{SinkContract, SinkOutputShape};
@@ -16,6 +17,7 @@ use crate::planning::StagePlan;
 use crate::prepare::contract::{ContractPreparer, ContractSpecs};
 use crate::prepare::domain_transform::{DomainTransformPreparer, DomainTransformSpecs};
 use crate::prepare::map::{GenerateSpecs, MapPreparer, MapSpecs, TileCastSpecs, UnitCodecSpecs};
+use crate::prepare::radix_top_k::{MAX_REGISTER_TOP_K_COUNT, RadixTopKPreparer, RadixTopKSpecs};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
 use crate::prepare::resampled::{ResampledReducePreparer, ResampledReduceSpecs};
 use crate::prepare::row_reduce::{RowReducePreparer, RowReduceSpecs};
@@ -23,8 +25,8 @@ use crate::prepare::window_reduce::{WindowReducePreparer, WindowReduceSpecs};
 use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
 use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
 use crate::settings::{
-    CubeCompositionSettings, HypercubeCompositionSettings, PlaneCompositionSettings, ScopeSettings,
-    UnitCompositionSettings,
+    CubeCompositionSettings, CubeTopKMethod, HypercubeCompositionSettings,
+    PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
 };
 
 const DEFAULT_UNIT_COUNTS: [u32; 3] = [128, 64, 256];
@@ -33,12 +35,15 @@ const ZERO_UNITS: &str = "unit composition requires at least one unit per cube";
 const ZERO_PLANES: &str = "composition requires at least one plane per cube";
 const ZERO_CUBE_PLANES: &str = "cube composition requires at least one compute plane";
 const UNSUPPORTED_STAGE: &str = "stage is not served by this composition scope routine";
+const REGISTER_TOP_K_UNSUPPORTED: &str =
+    "register top-k does not support runtime k, index order, or lowest-NaN order";
 
 enum StageKind {
     Contract(ContractSpecs),
     WindowReduce(WindowReduceSpecs),
     ResampledReduce(ResampledReduceSpecs),
     DomainTransform(DomainTransformSpecs),
+    Selection,
     Reduce,
     RowReduce,
     ZeroFill,
@@ -65,7 +70,7 @@ impl StageKind {
             };
         }
         if problem.has_selection() {
-            return Self::Reduce;
+            return Self::Selection;
         }
         if problem.has_reduction() {
             if let Ok(specs) = WindowReduceSpecs::extract(stage) {
@@ -189,6 +194,14 @@ impl PreparedStage {
         }
         let effective_contract = contract.or(stage.sink_contract.as_ref());
         match (StageKind::classify(stage), settings) {
+            (StageKind::Selection, ScopeSettings::Unit(unit)) => {
+                if RadixTopKSpecs::has_runtime_k(stage) {
+                    return Err(Decline::Unserved {
+                        why: REGISTER_TOP_K_UNSUPPORTED,
+                    });
+                }
+                ReducePreparer::prepare_unit(hw, stage, unit, effective_contract, include_estimate)
+            }
             (StageKind::Reduce, ScopeSettings::Unit(unit)) => {
                 ReducePreparer::prepare_unit(hw, stage, unit, effective_contract, include_estimate)
             }
@@ -247,6 +260,20 @@ impl PreparedStage {
                     include_estimate,
                 )
             }
+            (StageKind::Selection, ScopeSettings::Plane(plane)) => {
+                if RadixTopKSpecs::has_runtime_k(stage) {
+                    return Err(Decline::Unserved {
+                        why: REGISTER_TOP_K_UNSUPPORTED,
+                    });
+                }
+                ReducePreparer::prepare_plane(
+                    hw,
+                    stage,
+                    plane,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (StageKind::Reduce, ScopeSettings::Plane(plane)) => ReducePreparer::prepare_plane(
                 hw,
                 stage,
@@ -293,6 +320,9 @@ impl PreparedStage {
                     include_estimate,
                 )
             }
+            (StageKind::Selection, ScopeSettings::Cube(cube)) => {
+                prepare_cube_selection(hw, stage, cube, effective_contract, include_estimate)
+            }
             (StageKind::Reduce, ScopeSettings::Cube(cube)) => {
                 ReducePreparer::prepare_cube(hw, stage, cube, effective_contract, include_estimate)
             }
@@ -326,6 +356,14 @@ impl PreparedStage {
                     include_estimate,
                 )
             }
+            (StageKind::Selection, ScopeSettings::Hypercube(hc)) => prepare_hypercube_selection(
+                hw,
+                stage,
+                hc,
+                workspace,
+                effective_contract,
+                include_estimate,
+            ),
             (StageKind::Reduce, ScopeSettings::Hypercube(hc)) => ReducePreparer::prepare_hypercube(
                 hw,
                 stage,
@@ -346,6 +384,9 @@ impl PreparedStage {
             StageKind::Generate(_) => return GenerateSpecs::unit_settings(hw),
             StageKind::ZeroFill | StageKind::UnitCodec(_) => true,
             StageKind::DomainTransform(specs) => specs.is_unit_stage(),
+            StageKind::Selection => {
+                !RadixTopKSpecs::has_runtime_k(stage) && ReduceSpecs::extract(stage).is_ok()
+            }
             StageKind::Reduce => ReduceSpecs::extract(stage).is_ok(),
             _ => false,
         };
@@ -375,6 +416,9 @@ impl PreparedStage {
         let supported = match StageKind::classify(stage) {
             StageKind::Contract(_) => return ContractSpecs::plane_settings(hw),
             StageKind::Generate(_) => return GenerateSpecs::plane_settings(hw),
+            StageKind::Selection => {
+                !RadixTopKSpecs::has_runtime_k(stage) && supports_plane_reduce(hw, stage)
+            }
             StageKind::Reduce => supports_plane_reduce(hw, stage),
             StageKind::RowReduce => {
                 hw.plane_dim().is_ok()
@@ -400,6 +444,7 @@ impl PreparedStage {
             StageKind::Contract(_) => ContractSpecs::cube_settings(hw),
             StageKind::WindowReduce(_) => WindowReduceSpecs::default_settings(),
             StageKind::ResampledReduce(_) => ResampledReduceSpecs::default_settings(),
+            StageKind::Selection => selection_cube_settings(hw, stage),
             StageKind::Reduce if supports_plane_reduce(hw, stage) => {
                 cube_settings_for(&DEFAULT_PLANE_COUNTS)
             }
@@ -426,11 +471,165 @@ impl PreparedStage {
         hw: &Hardware,
         stage: &StagePlan,
     ) -> Vec<HypercubeCompositionSettings> {
-        match supports_hypercube_reduce(hw, stage) {
-            true => vec![HypercubeCompositionSettings::DEFAULT],
-            false => Vec::new(),
+        match StageKind::classify(stage) {
+            StageKind::Selection => selection_hypercube_settings(hw, stage),
+            StageKind::Reduce if supports_hypercube_reduce(hw, stage) => {
+                vec![HypercubeCompositionSettings::DEFAULT]
+            }
+            _ => Vec::new(),
         }
     }
+}
+
+fn prepare_cube_selection(
+    hw: &Hardware,
+    stage: &StagePlan,
+    cube: &CubeCompositionSettings,
+    contract: Option<&SinkContract>,
+    include_estimate: bool,
+) -> Result<PreparedStage, Decline> {
+    let specs = RadixTopKSpecs::extract(stage)?;
+    let requires_radix = specs.has_runtime_k
+        || specs.slot_count > MAX_REGISTER_TOP_K_COUNT
+        || cube.top_k_order != TopKOrder::Score
+        || cube.top_k_nan_order != NanOrder::Highest;
+    match cube.top_k_method {
+        CubeTopKMethod::Radix => {
+            RadixTopKPreparer::prepare_cube(hw, stage, &specs, cube, contract, include_estimate)
+        }
+        CubeTopKMethod::Register => {
+            if requires_radix {
+                return Err(Decline::Unserved {
+                    why: REGISTER_TOP_K_UNSUPPORTED,
+                });
+            }
+            ReducePreparer::prepare_cube(hw, stage, cube, contract, include_estimate)
+        }
+        CubeTopKMethod::Auto => {
+            if requires_radix {
+                RadixTopKPreparer::prepare_cube(hw, stage, &specs, cube, contract, include_estimate)
+            } else {
+                ReducePreparer::prepare_cube(hw, stage, cube, contract, include_estimate).or_else(
+                    |_| {
+                        RadixTopKPreparer::prepare_cube(
+                            hw,
+                            stage,
+                            &specs,
+                            cube,
+                            contract,
+                            include_estimate,
+                        )
+                    },
+                )
+            }
+        }
+    }
+}
+
+fn prepare_hypercube_selection(
+    hw: &Hardware,
+    stage: &StagePlan,
+    hc: &HypercubeCompositionSettings,
+    workspace: WorkspacePolicy,
+    contract: Option<&SinkContract>,
+    include_estimate: bool,
+) -> Result<PreparedStage, Decline> {
+    let specs = RadixTopKSpecs::extract(stage)?;
+    let requires_radix = specs.has_runtime_k
+        || specs.slot_count > MAX_REGISTER_TOP_K_COUNT
+        || hc.top_k_order != TopKOrder::Score
+        || hc.top_k_nan_order != NanOrder::Highest;
+    match hc.top_k_method {
+        CubeTopKMethod::Radix => RadixTopKPreparer::prepare_hypercube(
+            hw,
+            stage,
+            &specs,
+            hc,
+            workspace,
+            contract,
+            include_estimate,
+        ),
+        CubeTopKMethod::Register => {
+            if requires_radix {
+                return Err(Decline::Unserved {
+                    why: REGISTER_TOP_K_UNSUPPORTED,
+                });
+            }
+            ReducePreparer::prepare_hypercube(hw, stage, hc, workspace, contract, include_estimate)
+        }
+        CubeTopKMethod::Auto => {
+            if requires_radix {
+                RadixTopKPreparer::prepare_hypercube(
+                    hw,
+                    stage,
+                    &specs,
+                    hc,
+                    workspace,
+                    contract,
+                    include_estimate,
+                )
+            } else {
+                ReducePreparer::prepare_hypercube(
+                    hw,
+                    stage,
+                    hc,
+                    workspace,
+                    contract,
+                    include_estimate,
+                )
+                .or_else(|_| {
+                    RadixTopKPreparer::prepare_hypercube(
+                        hw,
+                        stage,
+                        &specs,
+                        hc,
+                        workspace,
+                        contract,
+                        include_estimate,
+                    )
+                })
+            }
+        }
+    }
+}
+
+fn selection_cube_settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
+    let mut listed = Vec::new();
+    let can_register = !RadixTopKSpecs::has_runtime_k(stage)
+        && RadixTopKSpecs::extract(stage)
+            .is_ok_and(|specs| specs.slot_count <= MAX_REGISTER_TOP_K_COUNT)
+        && supports_plane_reduce(hw, stage);
+    if can_register {
+        listed.extend(cube_settings_for(&DEFAULT_PLANE_COUNTS));
+    }
+    if RadixTopKPreparer::supports_cube(hw, stage) {
+        listed.push(CubeCompositionSettings {
+            top_k_method: CubeTopKMethod::Radix,
+            ..CubeCompositionSettings::DEFAULT
+        });
+    }
+    listed
+}
+
+fn selection_hypercube_settings(
+    hw: &Hardware,
+    stage: &StagePlan,
+) -> Vec<HypercubeCompositionSettings> {
+    let mut listed = Vec::new();
+    let can_register = !RadixTopKSpecs::has_runtime_k(stage)
+        && RadixTopKSpecs::extract(stage)
+            .is_ok_and(|specs| specs.slot_count <= MAX_REGISTER_TOP_K_COUNT)
+        && supports_hypercube_reduce_inner(hw, stage);
+    if can_register {
+        listed.push(HypercubeCompositionSettings::DEFAULT);
+    }
+    if RadixTopKPreparer::supports_hypercube(hw, stage) {
+        listed.push(HypercubeCompositionSettings {
+            top_k_method: CubeTopKMethod::Radix,
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+    }
+    listed
 }
 
 fn supports_plane_reduce(hw: &Hardware, stage: &StagePlan) -> bool {
@@ -438,7 +637,12 @@ fn supports_plane_reduce(hw: &Hardware, stage: &StagePlan) -> bool {
 }
 
 fn supports_hypercube_reduce(hw: &Hardware, stage: &StagePlan) -> bool {
-    if !matches!(StageKind::classify(stage), StageKind::Reduce) || hw.plane_size().is_err() {
+    matches!(StageKind::classify(stage), StageKind::Reduce)
+        && supports_hypercube_reduce_inner(hw, stage)
+}
+
+fn supports_hypercube_reduce_inner(hw: &Hardware, stage: &StagePlan) -> bool {
+    if hw.plane_size().is_err() {
         return false;
     }
     let Ok(specs) = ReduceSpecs::extract(stage) else {
@@ -1026,6 +1230,30 @@ mod tests {
             assert!(
                 PreparedLaunch::prepare_composable(&hw, &conv_f32, &rand_plane).is_ok(),
                 "{name}: plane window tiled conv should prepare"
+            );
+            struct RadixTopKFixture;
+            impl Composable for RadixTopKFixture {
+                fn describe(&self, recorder: &mut CompositionRecorder) {
+                    use cubecl::ir::UIntKind;
+                    use cubek_std::algebra::Algebra;
+                    const B: Dimension = Dimension(0);
+                    const R: Dimension = Dimension(1);
+                    const S: Dimension = Dimension(2);
+                    recorder.dims(&[(B, 4), (R, 512), (S, 32)]);
+                    let x = recorder.input(&[B, R]);
+                    let k = recorder.scalar();
+                    let (vals, idxs) =
+                        recorder.reduce_indexed(x, Algebra::TopK, &[R], &[B, S], Some(k));
+                    recorder.output(vals).output(idxs).dynamic(&[B, R, S]);
+                    recorder.bind_plain(x, F32);
+                    recorder.bind_plain(k, ElemType::UInt(UIntKind::U32));
+                    recorder.bind_plain(vals, F32);
+                    recorder.bind_plain(idxs, ElemType::UInt(UIntKind::U32));
+                }
+            }
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &RadixTopKFixture, &rms_cube).is_ok(),
+                "{name}: cube radix top-k with runtime k should prepare"
             );
         }
     }

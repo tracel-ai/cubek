@@ -38,6 +38,7 @@
 //!   `UnitGroupColumnWriteMicrokernel`, `UnitPartialStoreMicrokernel`, and
 //!   `ReduceCarrierFamily` (`ValuesReduceCarrierFamily`, `IndexedReduceCarrierFamily`,
 //!   `TopKReduceCarrierFamily`, `TopValuesReduceCarrierFamily`).
+//! - `radix_top_k`: `CubeRadixTopKMicrokernel`, `HypercubeRadixTopKMicrokernel`, and `OrderKey`.
 //! - `zero`: `UnitDirectZeroMicrokernel`.
 //! - `map`: `UnitMapMicrokernel`, `PlaneMapMicrokernel`, `CubeMapMicrokernel`,
 //!   `CubeTileCastMicrokernel`, `PrngState`, `LinearFilter`, `CubicFilter`, and `LanczosFilter`.
@@ -66,6 +67,8 @@ pub mod fft;
 pub mod map;
 #[cfg(feature = "matmul")]
 pub mod matmul;
+#[cfg(feature = "radix-top-k")]
+pub mod radix_top_k;
 #[cfg(feature = "reduce")]
 pub mod reduce;
 #[cfg(feature = "row-reduce")]

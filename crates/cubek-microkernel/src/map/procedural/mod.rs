@@ -1,5 +1,5 @@
 //! Procedural reconstruction filter recipes ([`LinearFilter`], [`CubicFilter`], [`LanczosFilter`])
-//! and separable resampling weights ([`separable_weights`]).
+//! and separable resampling weights ([`separable_weights()`]).
 
 mod base;
 mod cubic;

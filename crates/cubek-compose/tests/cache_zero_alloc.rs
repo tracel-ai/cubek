@@ -10,10 +10,11 @@ use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, Sca
 use cubecl::tile::{Dimension, Monoid, Semiring};
 use cubek_compose::problem::{DomainTransformKind, MapOp};
 use cubek_compose::settings::{
-    CubeCompositionSettings, HypercubeCompositionSettings, HypercubeReduceMode,
+    CubeCompositionSettings, CubeTopKMethod, HypercubeCompositionSettings, HypercubeReduceMode,
     PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
 };
 use cubek_compose::{Composable, CompositionRecorder, PreparedLaunch, WorkspacePolicy};
+use cubek_std::algebra::Algebra;
 use cubek_std::devices;
 use cubek_std::operand::{
     FftLayout, FftStageKind, OperandBindingSpec, PrngDistribution, ResampleAxis, ResampleMode,
@@ -415,6 +416,29 @@ impl Composable for TiledConvFixture {
     }
 }
 
+struct RadixTopKFixture {
+    rows: usize,
+    cols: usize,
+    slots: usize,
+}
+
+impl Composable for RadixTopKFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const B: Dimension = Dimension(0);
+        const R: Dimension = Dimension(1);
+        const S: Dimension = Dimension(2);
+        recorder.dims(&[(B, self.rows), (R, self.cols), (S, self.slots)]);
+        let x = recorder.input(&[B, R]);
+        let k = recorder.scalar();
+        let (vals, idxs) = recorder.reduce_indexed(x, Algebra::TopK, &[R], &[B, S], Some(k));
+        recorder.output(vals).output(idxs).dynamic(&[B, R, S]);
+        recorder.bind_plain(x, F32);
+        recorder.bind_plain(k, ElemType::UInt(UIntKind::U32));
+        recorder.bind_plain(vals, F32);
+        recorder.bind_plain(idxs, ElemType::UInt(UIntKind::U32));
+    }
+}
+
 #[test]
 fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
     let hw = devices::h100();
@@ -698,4 +722,50 @@ fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
         );
         assert!(plane_warm.ptr_eq(&plane_hit.expect("tiled conv plane hits")));
     }
+
+    let radix_topk = RadixTopKFixture {
+        rows: 8,
+        cols: 8192,
+        slots: 64,
+    };
+    let cube_radix_settings = ScopeSettings::Cube(CubeCompositionSettings {
+        top_k_method: CubeTopKMethod::Radix,
+        ..CubeCompositionSettings::DEFAULT
+    });
+    let cube_radix_warm =
+        PreparedLaunch::prepare_composable(&hw, &radix_topk, &cube_radix_settings)
+            .expect("CubeRadixTopK warms");
+    let (cube_radix_hit, cube_radix_allocs) = count_allocations(|| {
+        PreparedLaunch::prepare_composable(&hw, &radix_topk, &cube_radix_settings)
+    });
+    assert_eq!(
+        cube_radix_allocs, 0,
+        "CubeRadixTopK cache hit must perform 0 heap allocs"
+    );
+    assert!(cube_radix_warm.ptr_eq(&cube_radix_hit.expect("CubeRadixTopK hits")));
+
+    let hc_radix_settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+        top_k_method: CubeTopKMethod::Radix,
+        ..HypercubeCompositionSettings::DEFAULT
+    });
+    let hc_radix_warm = PreparedLaunch::prepare_composable_with_workspace(
+        &hw,
+        &radix_topk,
+        &hc_radix_settings,
+        WorkspacePolicy::Unbounded,
+    )
+    .expect("HypercubeRadixTopK warms");
+    let (hc_radix_hit, hc_radix_allocs) = count_allocations(|| {
+        PreparedLaunch::prepare_composable_with_workspace(
+            &hw,
+            &radix_topk,
+            &hc_radix_settings,
+            WorkspacePolicy::Unbounded,
+        )
+    });
+    assert_eq!(
+        hc_radix_allocs, 0,
+        "HypercubeRadixTopK cache hit must perform 0 heap allocs"
+    );
+    assert!(hc_radix_warm.ptr_eq(&hc_radix_hit.expect("HypercubeRadixTopK hits")));
 }

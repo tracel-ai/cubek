@@ -290,7 +290,9 @@ fn hash_hypercube_settings(hasher: &mut DigestHasher, h: &HypercubeCompositionSe
     hasher.hash_u64(
         4 | ((h.reduce_mode as u64) << 4)
             | ((h.top_k_method as u64) << 6)
-            | (u64::from(h.planes_per_cube_count) << 8),
+            | ((h.top_k_order as u64) << 8)
+            | ((h.top_k_nan_order as u64) << 9)
+            | (u64::from(h.planes_per_cube_count) << 16),
     );
     hasher.hash_u64(h.unit_line_count as u64);
 }
@@ -309,6 +311,8 @@ fn hash_cube_settings(hasher: &mut DigestHasher, c: &CubeCompositionSettings) {
             | (u64::from(c.stage_input) << 8)
             | (u64::from(c.contract.is_some()) << 9)
             | (u64::from(c.channel_block_count.is_some()) << 10)
+            | ((c.top_k_order as u64) << 11)
+            | ((c.top_k_nan_order as u64) << 12)
             | (u64::from(c.planes_per_cube_count) << 16),
     );
     let lo = c.units_per_group_count.map_or(0, |n| n.get() as u64)
@@ -681,17 +685,37 @@ mod tests {
             channel_block_count: Some(4),
             ..CubeCompositionSettings::DEFAULT
         });
+        let c5 = ScopeSettings::Cube(CubeCompositionSettings {
+            top_k_order: cubek_std::algebra::TopKOrder::Index,
+            ..CubeCompositionSettings::DEFAULT
+        });
+        let c6 = ScopeSettings::Cube(CubeCompositionSettings {
+            top_k_nan_order: cubek_std::algebra::NanOrder::Lowest,
+            ..CubeCompositionSettings::DEFAULT
+        });
         assert_ne!(digest_of(&c0), digest_of(&c1));
         assert_ne!(digest_of(&c0), digest_of(&c2));
         assert_ne!(digest_of(&c0), digest_of(&c3));
         assert_ne!(digest_of(&c0), digest_of(&c4));
+        assert_ne!(digest_of(&c0), digest_of(&c5));
+        assert_ne!(digest_of(&c0), digest_of(&c6));
 
-        // Hypercube settings: top_k_method
+        // Hypercube settings: top_k_method, top_k_order, top_k_nan_order
         let h0 = ScopeSettings::Hypercube(HypercubeCompositionSettings::DEFAULT);
         let h1 = ScopeSettings::Hypercube(HypercubeCompositionSettings {
             top_k_method: CubeTopKMethod::Radix,
             ..HypercubeCompositionSettings::DEFAULT
         });
+        let h2 = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            top_k_order: cubek_std::algebra::TopKOrder::Index,
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+        let h3 = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            top_k_nan_order: cubek_std::algebra::NanOrder::Lowest,
+            ..HypercubeCompositionSettings::DEFAULT
+        });
         assert_ne!(digest_of(&h0), digest_of(&h1));
+        assert_ne!(digest_of(&h0), digest_of(&h2));
+        assert_ne!(digest_of(&h0), digest_of(&h3));
     }
 }

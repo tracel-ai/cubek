@@ -4,12 +4,13 @@ use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpa
 use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
+use cubek_microkernel::radix_top_k::hypercube::HypercubeRadixTopKMicrokernel;
 use cubek_microkernel::reduce::hypercube::{
     HypercubeAtomicReduceMicrokernel, HypercubeLastArrivalReduceMicrokernel,
 };
 use cubek_microkernel::reduce::{
-    IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
-    TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
+    BATCH, IndexedReduceCarrierFamily, REDUCED, ReduceCarrier, ReduceCarrierFamily,
+    TopKReduceCarrierFamily, TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
 };
 use cubek_microkernel::row_reduce::window_optional;
 
@@ -127,6 +128,21 @@ pub fn hypercube_composition_kernel<
                     &served,
                     &partitioning,
                     microkernel,
+                );
+            }
+            MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeRadixTopK(microkernel)) => {
+                let slot_tensor = slots.as_mut().unwrap();
+                let arrival_slice = arrivals.unwrap();
+                run_hypercube_radix_top_k::<EL, E, ER, O::Served<E>, I>(
+                    operands,
+                    unbound_in,
+                    &served,
+                    &aux0,
+                    &aux1,
+                    slot_tensor,
+                    arrival_slice,
+                    &partitioning,
+                    *microkernel,
                 );
             }
             MicrokernelNode::Attention(attention) => match *attention {
@@ -403,6 +419,49 @@ fn run_hypercube_last_arrival_carrier<
                 place.first_line,
                 value_count as usize,
             );
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn run_hypercube_radix_top_k<
+    In: Numeric,
+    Out: Numeric,
+    Idx: Numeric,
+    D: ServedDestination,
+    I: TileOperand,
+>(
+    operands: &KernelOperands,
+    unbound_in: &ComptimeOption<I::Arg>,
+    served: &D,
+    indices: &ComptimeOption<Tile>,
+    partial_indices: &ComptimeOption<Tile>,
+    partials: &mut TileTensor<'_>,
+    arrivals: &[Atomic<u32>],
+    partitioning: &Partitioning,
+    #[comptime] microkernel: HypercubeRadixTopKMicrokernel,
+) {
+    let x = serve_reduce_input::<In, I>(operands, unbound_in, partitioning);
+    let o = served.tile();
+    let p = partials.tile_mut(partitioning);
+    let pi = partial_indices.as_ref().unwrap();
+    let part_count = operands.u32_scalar0() as usize;
+    let k = operands.u32_scalar1();
+
+    for cube in partitioning {
+        microkernel.runtime().top_k::<In, Out, Idx>(
+            &x.at(&cube),
+            &mut o.at(&cube),
+            &window_optional(indices, &cube),
+            &mut p.at(&cube),
+            &mut pi.at(&cube),
+            arrivals,
+            cube.coord(BATCH),
+            cube.coord(REDUCED),
+            part_count,
+            cube.origin(REDUCED),
+            k,
+        );
     }
 }
 

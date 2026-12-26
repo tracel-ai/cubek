@@ -93,6 +93,16 @@ impl KernelOperandsLaunch {
         }
     }
 
+    /// Builds launch operands carrying one input tensor (`in0`) and one inline runtime `u32`
+    /// scalar leaf (`u32_scalar0`) with zero heap allocation.
+    pub fn one_input_with_u32_scalar(in0: TileTensorLaunch, scalar: u32) -> Self {
+        Self {
+            in0: ComptimeOptionArgs::Some(in0),
+            u32_scalar0: ComptimeOptionArgs::Some(scalar),
+            ..Self::empty()
+        }
+    }
+
     /// Builds launch operands carrying two runtime `u32` scalar leaves (`u32_scalar0`,
     /// `u32_scalar1`) with zero heap allocation.
     pub fn two_u32_scalars(first: u32, second: u32) -> Self {
@@ -595,6 +605,11 @@ impl KernelOperands {
     /// - `u32_scalar0` is `ComptimeOption::Some` for this launch.
     pub fn u32_scalar0(&self) -> u32 {
         self.u32_scalar0.unwrap()
+    }
+
+    /// Returns optional inline runtime `u32` scalar leaf 0.
+    pub fn optional_u32_scalar0(&self) -> ComptimeOption<u32> {
+        self.u32_scalar0
     }
 
     /// Reads inline runtime `u32` scalar leaf 1.

@@ -12,6 +12,7 @@ use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmu
 use cubek_microkernel::matmul::{
     BiasEpilogueApplier, ContractEpilogue, MatmulOperands, MatmulRead,
 };
+use cubek_microkernel::radix_top_k::cube::CubeRadixTopKMicrokernel;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
@@ -202,6 +203,16 @@ pub fn cube_composition_kernel<
                     &served,
                     &partitioning,
                     microkernel,
+                );
+            }
+            MicrokernelNode::Reduce(ReduceMicrokernel::CubeRadixTopK(microkernel)) => {
+                run_cube_radix_top_k::<EL, E, ER, O::Served<E>, I>(
+                    operands,
+                    unbound_in,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    *microkernel,
                 );
             }
             MicrokernelNode::Attention(attention) => match *attention {
@@ -600,6 +611,41 @@ fn run_cube_window_reduce<S: ServedDestination>(
                 .runtime()
                 .window_reduce(&block, &o.at(&block), &x.at(&block));
         }
+    }
+}
+
+#[cube]
+fn run_cube_radix_top_k<
+    In: Numeric,
+    Out: Numeric,
+    Idx: Numeric,
+    D: ServedDestination,
+    I: TileOperand,
+>(
+    operands: &KernelOperands,
+    unbound_in: &ComptimeOption<I::Arg>,
+    served: &D,
+    indices: &ComptimeOption<Tile>,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: CubeRadixTopKMicrokernel,
+) {
+    let x = serve_reduce_input::<In, I>(operands, unbound_in, partitioning);
+    let o = served.tile();
+    let runtime_k = operands.optional_u32_scalar0();
+
+    for cube in partitioning {
+        let mut o_cube = o.at(&cube);
+        let k = if comptime!(runtime_k.is_some()) {
+            runtime_k.unwrap()
+        } else {
+            o_cube.flat::<Out, Const<1>>().shape() as u32
+        };
+        microkernel.runtime().top_k::<In, Out, Idx>(
+            &x.at(&cube),
+            &mut o_cube,
+            &window_optional(indices, &cube),
+            k,
+        );
     }
 }
 

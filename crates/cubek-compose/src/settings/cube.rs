@@ -5,6 +5,7 @@
 use core::num::NonZeroUsize;
 
 use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
+use cubek_std::algebra::{NanOrder, TopKOrder};
 
 /// Cube-scope fused row-reduction variant selected by [`CubeCompositionSettings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -72,6 +73,10 @@ pub struct CubeCompositionSettings {
     pub stage_input: bool,
     /// Selection algorithm used for top-`k` reductions in cube scope.
     pub top_k_method: CubeTopKMethod,
+    /// Output ordering applied by radix top-`k` selections in cube scope.
+    pub top_k_order: TopKOrder,
+    /// Total ordering convention applied to IEEE floating-point NaN inputs in radix top-`k`.
+    pub top_k_nan_order: NanOrder,
     /// Contraction layout settings for cube-staged contractions, when applicable.
     pub contract: Option<CubeContractSettings>,
 }
@@ -89,6 +94,8 @@ impl CubeCompositionSettings {
         channel_block_count: None,
         stage_input: false,
         top_k_method: CubeTopKMethod::Auto,
+        top_k_order: TopKOrder::Score,
+        top_k_nan_order: NanOrder::Highest,
         contract: None,
     };
 }

@@ -33,6 +33,8 @@ use cubek_microkernel::matmul::plane::{
 };
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{ContractEpilogue, MatmulOperands, MatmulRead};
+use cubek_microkernel::radix_top_k::cube::CubeRadixTopKMicrokernel;
+use cubek_microkernel::radix_top_k::hypercube::HypercubeRadixTopKMicrokernel;
 use cubek_microkernel::reduce::ReduceWrites;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
 use cubek_microkernel::reduce::hypercube::{
@@ -163,6 +165,10 @@ pub enum ReduceMicrokernel {
     HypercubeAtomic(HypercubeAtomicReduceMicrokernel),
     /// Cube-scope 2-D windowed reduction across gathered window taps under a compile-time monoid.
     CubeWindow(CubeWindowReduceMicrokernel),
+    /// Cube-scope 256-bin shared-memory radix-histogram top-`k` selection (supports runtime `k`).
+    CubeRadixTopK(Box<CubeRadixTopKMicrokernel>),
+    /// Hypercube-scope multi-cube split radix-histogram top-`k` selection merged by last arrival.
+    HypercubeRadixTopK(Box<HypercubeRadixTopKMicrokernel>),
 }
 
 impl ReduceMicrokernel {
