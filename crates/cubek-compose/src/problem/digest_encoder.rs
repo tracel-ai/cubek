@@ -11,11 +11,14 @@ use cubecl::tile::{Dimension, Monoid, Semiring};
 use cubek_std::algebra::Algebra;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::OuterScaleSpread;
-use cubek_std::operand::{OperandBindingSpec, ProjectionKind, TensorId};
+use cubek_std::operand::{
+    NearestResampleMode, OperandBindingSpec, ProjectionKind, ResampleAxis, ResampleMode, TensorId,
+    WindowDirection,
+};
 use cubek_std::tensor::Placement;
 
 use crate::digest::DigestHasher;
-use crate::problem::MapOp;
+use crate::problem::{DomainTransformKind, MapOp};
 
 const TAG_DIM: u64 = 1;
 const TAG_DYNAMIC: u64 = 2;
@@ -38,6 +41,8 @@ const TAG_CONTRACT: u64 = 18;
 const TAG_OUTPUT: u64 = 19;
 const TAG_BINDING_PLAIN: u64 = 20;
 const TAG_BINDING_FULL: u64 = 21;
+const TAG_DOMAIN_TRANSFORM: u64 = 22;
+const TAG_DOMAIN_TRANSFORM_PAIR: u64 = 23;
 
 const MAP_OP_QUANTIZE_TO: u64 = 14;
 const NO_START_OFFSET: u64 = 0;
@@ -53,7 +58,7 @@ pub struct EncodedDigest {
     /// Number of canonical tokens streamed into the digest.
     pub word_count: u32,
     /// `true` when the description contained a feature that bypasses inline caching (such as a
-    /// `TileOrder`, `CodebookSpec`, or non-empty `static_dims`).
+    /// `TileOrder` or `CodebookSpec`).
     pub uncacheable: bool,
     /// Early decline recorded directly during [`Composable::describe`](super::Composable::describe).
     pub early_decline: Option<Decline>,
@@ -156,10 +161,19 @@ impl DigestEncoder {
                 stride_counts,
                 dilation_counts,
                 padding_counts,
-            } => {
-                self.record_windowed_projection(id, stride_counts, dilation_counts, padding_counts)
+                direction,
+                is_phased,
+            } => self.record_windowed_projection(
+                id,
+                stride_counts,
+                dilation_counts,
+                padding_counts,
+                *direction,
+                *is_phased,
+            ),
+            ProjectionKind::Resampled { mode, axes } => {
+                self.record_resampled_projection(id, *mode, axes)
             }
-            ProjectionKind::Resampled { .. } => self.mark_uncacheable_tag(TAG_PROJ_RESAMPLED, tid),
         }
     }
 
@@ -171,14 +185,22 @@ impl DigestEncoder {
         stride_counts: &[usize],
         dilation_counts: &[usize],
         padding_counts: &[usize],
+        direction: WindowDirection,
+        is_phased: bool,
     ) {
+        let dir_bit = match direction {
+            WindowDirection::Forward => 0u64,
+            WindowDirection::Gradient => 1u64,
+        };
+        let flags = dir_bit | (u64::from(is_phased) << 1);
         self.push_word(
             pack_tag_u16_u16(
                 TAG_PROJ_WINDOWED,
                 id.index() as u16,
                 stride_counts.len() as u16,
             ) | ((dilation_counts.len() as u64) << 40)
-                | ((padding_counts.len() as u64) << 52),
+                | ((padding_counts.len() as u64) << 50)
+                | (flags << 60),
         );
         for &value in stride_counts
             .iter()
@@ -186,6 +208,27 @@ impl DigestEncoder {
             .chain(padding_counts)
         {
             self.push_word(value as u64);
+        }
+    }
+
+    /// Records a resampled projection without allocating a `Vec`.
+    #[inline(always)]
+    pub fn record_resampled_projection(
+        &mut self,
+        id: TensorId,
+        mode: ResampleMode,
+        axes: &[ResampleAxis],
+    ) {
+        let mode_code = encode_resample_mode(mode);
+        self.push_word(
+            pack_tag_u16_u16(TAG_PROJ_RESAMPLED, id.index() as u16, axes.len() as u16)
+                | (mode_code << 40),
+        );
+        for axis in axes {
+            self.push_word(axis.rational.scale as u64);
+            self.push_word(axis.rational.offset as u64);
+            self.push_word(axis.rational.divisor as u64);
+            self.push_word(axis.source_extent_count as u64);
         }
     }
 
@@ -297,6 +340,30 @@ impl DigestEncoder {
         self.alloc_id()
     }
 
+    /// Records a single-output irreducible domain transform node and allocates its output id.
+    #[inline(always)]
+    pub fn record_domain_transform(
+        &mut self,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+    ) -> TensorId {
+        self.push_domain_transform(TAG_DOMAIN_TRANSFORM, kind, inputs, out_dims);
+        self.alloc_id()
+    }
+
+    /// Records a two-output irreducible domain transform node and allocates both output ids.
+    #[inline(always)]
+    pub fn record_domain_transform_pair(
+        &mut self,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+    ) -> (TensorId, TensorId) {
+        self.push_domain_transform(TAG_DOMAIN_TRANSFORM_PAIR, kind, inputs, out_dims);
+        (self.alloc_id(), self.alloc_id())
+    }
+
     /// Records an external output tensor id.
     #[inline(always)]
     pub fn record_output(&mut self, id: TensorId) {
@@ -329,10 +396,7 @@ impl DigestEncoder {
     /// Records physical binding metadata for one operand.
     #[inline(always)]
     pub fn record_binding(&mut self, binding: &OperandBindingSpec) {
-        if binding.tile_order.is_some()
-            || binding.codebook.is_some()
-            || !binding.static_dims.is_empty()
-        {
+        if binding.tile_order.is_some() || binding.codebook.is_some() {
             self.uncacheable = true;
             return;
         }
@@ -398,15 +462,39 @@ impl DigestEncoder {
     }
 
     #[inline(always)]
-    fn mark_uncacheable_tag(&mut self, tag: u64, tid: u16) {
-        self.push_word(pack_tag_u16(tag, tid));
-        self.uncacheable = true;
-    }
-
-    #[inline(always)]
     fn mark_uncacheable_code(&mut self) -> u64 {
         self.uncacheable = true;
         u64::from(u16::MAX)
+    }
+
+    #[inline(always)]
+    fn push_domain_transform(
+        &mut self,
+        tag: u64,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+    ) {
+        self.push_tag_pair(tag, inputs.len() as u16, out_dims.len() as u16);
+        match kind {
+            DomainTransformKind::Fft {
+                inverse,
+                real,
+                stage,
+                layout,
+                dim,
+            } => {
+                let word = 1u64
+                    | (u64::from(inverse) << 8)
+                    | (u64::from(real) << 9)
+                    | ((stage as u64) << 16)
+                    | ((layout as u64) << 24)
+                    | (u64::from(dim.0) << 32);
+                self.push_word(word);
+            }
+        }
+        self.push_packed_u16(inputs, |id| id.index() as u64);
+        self.push_packed_u16(out_dims, |dim| u64::from(dim.0));
     }
 
     #[inline(always)]
@@ -487,6 +575,7 @@ impl DigestEncoder {
             .accumulator_elem
             .map_or(0u64, |elem| encode_elem_and_native_qv(elem).0 + 1);
         let spread_code = binding.outer_scale_spread as u64;
+        let inner_dim_code = binding.inner_dim.map_or(0u64, |d| u64::from(d.0) + 1);
         self.push_tag_pair(
             TAG_BINDING_FULL,
             binding.id.index() as u16,
@@ -496,8 +585,13 @@ impl DigestEncoder {
             u64::from(binding.alignment_bytes)
                 | (acc_code << 32)
                 | (spread_code << 48)
-                | (u64::from(binding.is_tiled) << 56),
+                | (u64::from(binding.is_tiled) << 56)
+                | (u64::from(binding.rounded_tf32) << 57),
         );
+        self.push_word(inner_dim_code | ((binding.static_dims.len() as u64) << 16));
+        if !binding.static_dims.is_empty() {
+            self.push_packed_u16(&binding.static_dims, |dim| u64::from(dim.0));
+        }
         self.push_scheme(&binding.scheme);
         self.hasher.hash_value(&binding.placement.elem_alignment);
         self.push_word(binding.placement.start_bytes);
@@ -548,9 +642,23 @@ fn is_plain_native_binding(binding: &OperandBindingSpec) -> bool {
     binding.alignment_bytes == 0
         && binding.accumulator_elem.is_none()
         && !binding.is_tiled
+        && binding.inner_dim.is_none()
+        && !binding.rounded_tf32
+        && binding.static_dims.is_empty()
         && matches!(binding.outer_scale_spread, OuterScaleSpread::Absent)
         && binding.scheme.store == QuantStore::Native
         && binding.scheme.levels().next().is_none()
+}
+
+#[inline(always)]
+const fn encode_resample_mode(mode: ResampleMode) -> u64 {
+    match mode {
+        ResampleMode::Nearest(NearestResampleMode::Exact) => 1,
+        ResampleMode::Nearest(NearestResampleMode::Floor) => 2,
+        ResampleMode::Bilinear => 3,
+        ResampleMode::Bicubic => 4,
+        ResampleMode::Lanczos3 => 5,
+    }
 }
 
 #[inline(always)]
@@ -567,6 +675,7 @@ const fn compact_map_op(op: MapOp) -> Option<u64> {
         MapOp::Exp2 => Some(11),
         MapOp::ReluMul => Some(17),
         MapOp::Zero => Some(18),
+        MapOp::RoundScaleUp => Some(19),
         _ => None,
     }
 }
@@ -597,6 +706,8 @@ fn encode_non_quant_map_op(op: MapOp) -> (u64, u64, Option<u64>) {
         MapOp::QuantizeTo { .. } => (MAP_OP_QUANTIZE_TO, 0, None),
         MapOp::ReluMul => (17, 0, None),
         MapOp::Zero => (18, 0, None),
+        MapOp::RoundScaleUp => (19, 0, None),
+        MapOp::Generate(dist) => (20, dist as u64, None),
     }
 }
 
@@ -808,5 +919,142 @@ mod tests {
             ElemType::Complex(ComplexKind::C64),
         ));
         assert_ne!(c32, c64);
+    }
+
+    #[test]
+    fn resampled_windowed_generate_domain_and_binding_metadata_encode_cacheably() {
+        use crate::problem::DomainTransformKind;
+        use cubek_std::operand::{
+            FftLayout, FftStageKind, PrngDistribution, ResampleAxis, ResampleMode,
+            ResampleRational, WindowDirection,
+        };
+
+        let finish_cacheable = |enc: DigestEncoder| -> u128 {
+            let encoded = enc.encode_finish();
+            assert!(!encoded.uncacheable, "expected cacheable encoding");
+            DigestHasher::from_state(encoded.state_lo, encoded.state_hi).finish_u128()
+        };
+
+        // Resampled projections are cacheable and distinguish mode, rational, and source extent.
+        let axis_a = ResampleAxis {
+            rational: ResampleRational {
+                scale: 1,
+                offset: 0,
+                divisor: 2,
+            },
+            source_extent_count: 16,
+        };
+        let axis_b = ResampleAxis {
+            rational: ResampleRational {
+                scale: 1,
+                offset: 1,
+                divisor: 2,
+            },
+            source_extent_count: 16,
+        };
+        let resampled_digest = |mode: ResampleMode, axis: ResampleAxis| {
+            let mut enc = DigestEncoder::new();
+            enc.record_dim(R, 32);
+            let x = enc.record_input(&[R]);
+            enc.record_resampled_projection(x, mode, &[axis]);
+            enc.record_output(x);
+            finish_cacheable(enc)
+        };
+        assert_ne!(
+            resampled_digest(ResampleMode::Bilinear, axis_a),
+            resampled_digest(ResampleMode::Bicubic, axis_a),
+        );
+        assert_ne!(
+            resampled_digest(ResampleMode::Bilinear, axis_a),
+            resampled_digest(ResampleMode::Bilinear, axis_b),
+        );
+
+        // Windowed projections distinguish direction and is_phased.
+        let windowed_digest = |direction: WindowDirection, is_phased: bool| {
+            let mut enc = DigestEncoder::new();
+            enc.record_dim(R, 16);
+            let x = enc.record_input(&[R]);
+            enc.record_windowed_projection(x, &[2, 2], &[1, 1], &[0, 0], direction, is_phased);
+            enc.record_output(x);
+            finish_cacheable(enc)
+        };
+        let fwd = windowed_digest(WindowDirection::Forward, false);
+        let grad = windowed_digest(WindowDirection::Gradient, false);
+        let phased = windowed_digest(WindowDirection::Gradient, true);
+        assert_ne!(fwd, grad);
+        assert_ne!(grad, phased);
+
+        // Generate and RoundScaleUp map ops encode distinctly and cacheably.
+        let gen_digest = |op: MapOp| {
+            let mut enc = DigestEncoder::new();
+            enc.record_dim(R, 64);
+            let out = enc.record_map_into(op, &[], &[R]);
+            enc.record_output(out);
+            finish_cacheable(enc)
+        };
+        assert_ne!(
+            gen_digest(MapOp::Generate(PrngDistribution::Uniform)),
+            gen_digest(MapOp::Generate(PrngDistribution::Normal)),
+        );
+        assert_ne!(
+            gen_digest(MapOp::Generate(PrngDistribution::Bernoulli)),
+            gen_digest(MapOp::RoundScaleUp),
+        );
+
+        // DomainTransform(Fft) distinguishes stage, layout, inverse, and single vs pair output.
+        let fft_digest = |stage: FftStageKind, layout: FftLayout, pair: bool| {
+            let mut enc = DigestEncoder::new();
+            enc.record_dim(R, 128);
+            let x = enc.record_input(&[R]);
+            let kind = DomainTransformKind::Fft {
+                inverse: false,
+                real: false,
+                stage,
+                layout,
+                dim: R,
+            };
+            if pair {
+                let (re, im) = enc.record_domain_transform_pair(kind, &[x], &[R]);
+                enc.record_output(re);
+                enc.record_output(im);
+            } else {
+                let out = enc.record_domain_transform(kind, &[x], &[R]);
+                enc.record_output(out);
+            }
+            finish_cacheable(enc)
+        };
+        assert_ne!(
+            fft_digest(FftStageKind::Direct, FftLayout::Planar, true),
+            fft_digest(FftStageKind::FourStepRadix1, FftLayout::Planar, true),
+        );
+        assert_ne!(
+            fft_digest(FftStageKind::Direct, FftLayout::Planar, false),
+            fft_digest(FftStageKind::Direct, FftLayout::Interleaved, false),
+        );
+        assert_ne!(
+            fft_digest(FftStageKind::Direct, FftLayout::Planar, false),
+            fft_digest(FftStageKind::Direct, FftLayout::Planar, true),
+        );
+
+        // Binding inner_dim, rounded_tf32, and static_dims are cacheable and distinct.
+        let id = cubek_std::operand::TensorId::new(0);
+        let binding_digest = |binding: OperandBindingSpec| {
+            let mut enc = DigestEncoder::new();
+            enc.record_dim(R, 8);
+            enc.record_dim(D, 16);
+            let x = enc.record_input(&[R, D]);
+            enc.record_output(x);
+            enc.record_binding(&binding);
+            finish_cacheable(enc)
+        };
+        let plain = binding_digest(OperandBindingSpec::plain(id, U32));
+        let with_inner = binding_digest(OperandBindingSpec::plain(id, U32).with_inner_dim(D));
+        let with_tf32 = binding_digest(OperandBindingSpec::plain(id, U32).with_rounded_tf32(true));
+        let with_static =
+            binding_digest(OperandBindingSpec::plain(id, U32).with_static_dims(vec![D]));
+        assert_ne!(plain, with_inner);
+        assert_ne!(plain, with_tf32);
+        assert_ne!(plain, with_static);
+        assert_ne!(with_inner, with_static);
     }
 }

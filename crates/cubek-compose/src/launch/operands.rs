@@ -179,14 +179,103 @@ impl KernelOperandsLaunch {
         raw_in1: Option<RawTensorLaunch>,
         scalars: &[u32],
     ) -> Self {
+        Self::raw_inputs_with_f32_scalars(raw_in0, raw_in1, scalars, &[])
+    }
+
+    /// Builds launch operands carrying read-only raw tensors together with runtime `u32` and `f32`
+    /// scalar sequences.
+    pub fn raw_inputs_with_f32_scalars(
+        raw_in0: RawTensorLaunch,
+        raw_in1: Option<RawTensorLaunch>,
+        u32_values: &[u32],
+        f32_values: &[f32],
+    ) -> Self {
         let mut u32_scalars = SequenceArg::new();
-        for &value in scalars {
+        for &value in u32_values {
             u32_scalars.push(value);
+        }
+        let mut f32_scalars = SequenceArg::new();
+        for &value in f32_values {
+            f32_scalars.push(value);
         }
         Self {
             extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
                 raw_in0: ComptimeOptionArgs::Some(raw_in0),
                 raw_in1: raw_in1.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
+                u32_scalars,
+                f32_scalars,
+                ..ExtraOperandsInnerLaunch::empty()
+            })),
+            ..Self::empty()
+        }
+    }
+
+    /// Builds launch operands carrying only runtime `f32` and `u32` scalars (for example,
+    /// distribution parameters and PRNG seeds), staying inline with zero heap allocation when at
+    /// most one `f32` and two `u32` scalars are supplied.
+    pub fn scalars_only(f32_values: &[f32], u32_values: &[u32]) -> Self {
+        if f32_values.len() <= 1 && u32_values.len() <= 2 {
+            return Self {
+                f32_scalar: ComptimeOptionArgs::from(f32_values.first().copied()),
+                u32_scalar0: ComptimeOptionArgs::from(u32_values.first().copied()),
+                u32_scalar1: ComptimeOptionArgs::from(u32_values.get(1).copied()),
+                ..Self::empty()
+            };
+        }
+        let mut f32_scalars = SequenceArg::new();
+        for &value in f32_values {
+            f32_scalars.push(value);
+        }
+        let mut u32_scalars = SequenceArg::new();
+        for &value in u32_values {
+            u32_scalars.push(value);
+        }
+        Self {
+            extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
+                u32_scalars,
+                f32_scalars,
+                ..ExtraOperandsInnerLaunch::empty()
+            })),
+            ..Self::empty()
+        }
+    }
+
+    /// Builds launch operands carrying two required input tensors (`in0`, `in1`) and one optional
+    /// third input tensor (`in2`, such as a per-channel bias), allocating [`ExtraOperands`] only
+    /// when `in2` is present.
+    pub fn three_inputs(
+        in0: TileTensorLaunch,
+        in1: TileTensorLaunch,
+        in2: Option<TileTensorLaunch>,
+    ) -> Self {
+        Self::three_inputs_with_u32_scalars(in0, in1, in2, &[])
+    }
+
+    /// Builds launch operands carrying `in0`, `in1`, optional `in2`, and runtime `u32` scalars.
+    pub fn three_inputs_with_u32_scalars(
+        in0: TileTensorLaunch,
+        in1: TileTensorLaunch,
+        in2: Option<TileTensorLaunch>,
+        u32_values: &[u32],
+    ) -> Self {
+        if in2.is_none() && u32_values.len() <= 2 {
+            return Self {
+                in0: ComptimeOptionArgs::Some(in0),
+                in1: ComptimeOptionArgs::Some(in1),
+                u32_scalar0: ComptimeOptionArgs::from(u32_values.first().copied()),
+                u32_scalar1: ComptimeOptionArgs::from(u32_values.get(1).copied()),
+                ..Self::empty()
+            };
+        }
+        let mut u32_scalars = SequenceArg::new();
+        for &value in u32_values {
+            u32_scalars.push(value);
+        }
+        Self {
+            in0: ComptimeOptionArgs::Some(in0),
+            in1: ComptimeOptionArgs::Some(in1),
+            extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
+                in2: ComptimeOptionArgs::from(in2),
                 u32_scalars,
                 ..ExtraOperandsInnerLaunch::empty()
             })),
@@ -229,6 +318,7 @@ impl KernelOperandsLaunch {
                 raw_in0: ComptimeOptionArgs::Some(lengths),
                 raw_in1: query_ends.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
                 u32_scalars,
+                f32_scalars: SequenceArg::new(),
             })),
         }
     }
@@ -449,6 +539,21 @@ impl KernelOperands {
     /// Returns the optional runtime `f32` scalar leaf.
     pub fn optional_f32_scalar(&self) -> ComptimeOption<f32> {
         self.f32_scalar
+    }
+
+    /// Reads the runtime `f32` scalar leaf at compile-time `index`, preferring inline
+    /// `f32_scalar` when `index == 0` and present, and falling back to `extra.f32_scalars`.
+    ///
+    /// # Assumptions
+    ///
+    /// - Either `index == 0 && self.f32_scalar.is_some()`, or `extra` is `ComptimeOption::Some`
+    ///   and `index < extra.f32_scalars.len()`.
+    pub fn f32_scalar_at(&self, #[comptime] index: usize) -> f32 {
+        if comptime!(index == 0 && self.f32_scalar.is_some()) {
+            self.f32_scalar.unwrap()
+        } else {
+            *self.extra.as_ref().unwrap().f32_scalars.index(index)
+        }
     }
 
     /// Reads inline runtime `u32` scalar leaf 0.

@@ -1,5 +1,7 @@
 //! Hypercube-scope composition settings ([`HypercubeCompositionSettings`]).
 
+use super::CubeTopKMethod;
+
 /// Hypercube-scope reduction merge variant selected by [`HypercubeCompositionSettings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HypercubeReduceMode {
@@ -21,6 +23,8 @@ pub struct HypercubeCompositionSettings {
     pub unit_line_count: usize,
     /// Merge variant used when preparing a hypercube-scope reduction stage.
     pub reduce_mode: HypercubeReduceMode,
+    /// Selection algorithm used for top-`k` reductions in hypercube scope.
+    pub top_k_method: CubeTopKMethod,
 }
 
 impl HypercubeCompositionSettings {
@@ -30,6 +34,7 @@ impl HypercubeCompositionSettings {
         planes_per_cube_count: 4,
         unit_line_count: 32,
         reduce_mode: HypercubeReduceMode::Auto,
+        top_k_method: CubeTopKMethod::Auto,
     };
 }
 

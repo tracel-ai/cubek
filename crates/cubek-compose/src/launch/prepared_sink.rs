@@ -132,7 +132,12 @@ mod tests {
             &hw,
             &partitioning,
             CubeResources {
-                plane_width: 32,
+                plane_width: client
+                    .properties()
+                    .hardware
+                    .max_units_per_cube
+                    .min(32)
+                    .max(1),
                 shared_memory: 0,
             },
         )

@@ -1,9 +1,11 @@
-//! Cube-scope generic pointwise map microkernel: each unit group owns a run of a row, reading
-//! hoisted flat input views and writing through [`CubeStore`](crate::row_store::CubeStore).
+//! Cube-scope pointwise map microkernels: [`CubeMapMicrokernel`] for row-wise bytecode runs and
+//! [`CubeTileCastMicrokernel`] for tile-level scaled dequantization casts.
 
 mod base;
+mod cast;
 mod microkernel;
 mod settings;
 
 pub use base::CubeMapMicrokernel;
+pub use cast::CubeTileCastMicrokernel;
 pub use settings::CubeMapMicrokernelSettings;

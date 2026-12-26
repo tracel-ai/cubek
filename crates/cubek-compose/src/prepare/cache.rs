@@ -17,7 +17,10 @@ use crate::plan::ExecutionPlan;
 use crate::prepare::stage::PreparedStage;
 use crate::prepare::workspace::WorkspacePolicy;
 use crate::problem::{Composable, CompositionRecorder};
-use crate::settings::{CubeCompositionSettings, ScopeSettings};
+use crate::settings::{
+    CubeCompositionSettings, HypercubeCompositionSettings, PlaneCompositionSettings, ScopeSettings,
+    UnitCompositionSettings,
+};
 
 const L1_SLOTS: usize = 64;
 const L2_SHARDS: usize = 16;
@@ -246,8 +249,8 @@ fn finish_cache_digest(
         ^ ((hw.target.mma.register_size_bits as u64) << 32);
     hasher.hash_u64(target_flags);
     match settings {
-        ScopeSettings::Unit(u) => hasher.hash_u64(1 | (u64::from(u.units_per_cube_count) << 8)),
-        ScopeSettings::Plane(p) => hasher.hash_u64(2 | (u64::from(p.planes_per_cube_count) << 8)),
+        ScopeSettings::Unit(u) => hash_unit_settings(hasher, u),
+        ScopeSettings::Plane(p) => hash_plane_settings(hasher, p),
         ScopeSettings::Cube(c) => hash_cube_settings(hasher, c),
         ScopeSettings::Hypercube(h) => hash_hypercube_settings(hasher, h),
     }
@@ -259,11 +262,36 @@ fn finish_cache_digest(
 }
 
 #[inline(always)]
-fn hash_hypercube_settings(
-    hasher: &mut DigestHasher,
-    h: &crate::settings::HypercubeCompositionSettings,
-) {
-    hasher.hash_u64(4 | ((h.reduce_mode as u64) << 4) | (u64::from(h.planes_per_cube_count) << 8));
+fn hash_unit_settings(hasher: &mut DigestHasher, u: &UnitCompositionSettings) {
+    let form_code = u.transcendental_form.map_or(0u64, |f| (f as u64) + 1);
+    hasher.hash_u64(1 | (form_code << 4) | (u64::from(u.units_per_cube_count) << 8));
+    if let Some(draws) = u.draws_per_unit_count {
+        hasher.hash_u64(draws.get() as u64);
+    }
+}
+
+#[inline(always)]
+fn hash_plane_settings(hasher: &mut DigestHasher, p: &PlaneCompositionSettings) {
+    let form_code = p.transcendental_form.map_or(0u64, |f| (f as u64) + 1);
+    let has_contract = u64::from(p.contract.is_some());
+    hasher.hash_u64(
+        2 | (form_code << 4) | (has_contract << 7) | (u64::from(p.planes_per_cube_count) << 8),
+    );
+    if let Some(steps) = p.steps_per_plane_count {
+        hasher.hash_u64(steps.get() as u64);
+    }
+    if let Some(contract) = &p.contract {
+        hasher.hash_value(contract);
+    }
+}
+
+#[inline(always)]
+fn hash_hypercube_settings(hasher: &mut DigestHasher, h: &HypercubeCompositionSettings) {
+    hasher.hash_u64(
+        4 | ((h.reduce_mode as u64) << 4)
+            | ((h.top_k_method as u64) << 6)
+            | (u64::from(h.planes_per_cube_count) << 8),
+    );
     hasher.hash_u64(h.unit_line_count as u64);
 }
 
@@ -275,13 +303,22 @@ fn hash_pair(hasher: &mut DigestHasher, first: u64, second: u64) {
 
 #[inline(always)]
 fn hash_cube_settings(hasher: &mut DigestHasher, c: &CubeCompositionSettings) {
-    hasher.hash_u64(3 | ((c.row_reduce as u64) << 4) | (u64::from(c.planes_per_cube_count) << 8));
+    hasher.hash_u64(
+        3 | ((c.row_reduce as u64) << 4)
+            | ((c.top_k_method as u64) << 6)
+            | (u64::from(c.stage_input) << 8)
+            | (u64::from(c.contract.is_some()) << 9)
+            | (u64::from(c.planes_per_cube_count) << 16),
+    );
     let lo = c.units_per_group_count.map_or(0, |n| n.get() as u64)
         | (c.lines_per_unit_count.map_or(0, |n| n.get() as u64) << 32);
     let hi = c.rows_per_plane_count.map_or(0, |n| (n as u64) + 1)
         | (c.cols_per_unit_count.map_or(0, |n| (n as u64) + 1) << 32);
     if (lo | hi) != 0 {
         hash_pair(hasher, lo, hi);
+    }
+    if let Some(contract) = &c.contract {
+        hasher.hash_value(contract);
     }
 }
 
@@ -548,5 +585,104 @@ mod tests {
             )
             .expect("hits cache on hw_b despite fresh target Arc");
         assert!(first.ptr_eq(&second));
+    }
+
+    #[test]
+    fn cache_digest_distinguishes_all_extended_scope_settings_fields() {
+        use super::finish_cache_digest;
+        use crate::digest::DigestHasher;
+        use crate::settings::{
+            CubeContractSettings, CubeTopKMethod, HypercubeCompositionSettings,
+            PlaneContractSettings, UnitCompositionSettings,
+        };
+        use core::num::NonZeroUsize;
+        use cubecl::tile::space::CubeOrder;
+        use cubek_microkernel::map::TranscendentalForm;
+        use cubek_microkernel::matmul::cube::{
+            CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout,
+        };
+
+        let hw = devices::h100();
+        let digest_of = |settings: &ScopeSettings| {
+            let mut hasher = DigestHasher::new();
+            finish_cache_digest(
+                &mut hasher,
+                1,
+                &hw,
+                settings,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+        };
+
+        // Unit settings: draws_per_unit_count & transcendental_form
+        let u0 = ScopeSettings::Unit(UnitCompositionSettings::DEFAULT);
+        let u1 = ScopeSettings::Unit(UnitCompositionSettings {
+            draws_per_unit_count: NonZeroUsize::new(4),
+            ..UnitCompositionSettings::DEFAULT
+        });
+        let u2 = ScopeSettings::Unit(UnitCompositionSettings {
+            transcendental_form: Some(TranscendentalForm::Polynomial),
+            ..UnitCompositionSettings::DEFAULT
+        });
+        assert_ne!(digest_of(&u0), digest_of(&u1));
+        assert_ne!(digest_of(&u0), digest_of(&u2));
+
+        // Plane settings: steps_per_plane_count, transcendental_form, contract
+        let p0 = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
+        let p1 = ScopeSettings::Plane(PlaneCompositionSettings {
+            steps_per_plane_count: NonZeroUsize::new(8),
+            ..PlaneCompositionSettings::DEFAULT
+        });
+        let p2 = ScopeSettings::Plane(PlaneCompositionSettings {
+            transcendental_form: Some(TranscendentalForm::Polynomial),
+            ..PlaneCompositionSettings::DEFAULT
+        });
+        let p3 = ScopeSettings::Plane(PlaneCompositionSettings {
+            contract: Some(PlaneContractSettings {
+                one_cell_block: false,
+                planes: MatmulPlaneLayout::new(2, 2),
+                blocks_per_plane_count: NonZeroUsize::new(4).unwrap(),
+                cube_order: CubeOrder::RowMajor,
+            }),
+            ..PlaneCompositionSettings::DEFAULT
+        });
+        assert_ne!(digest_of(&p0), digest_of(&p1));
+        assert_ne!(digest_of(&p0), digest_of(&p2));
+        assert_ne!(digest_of(&p0), digest_of(&p3));
+
+        // Cube settings: stage_input, top_k_method, contract
+        let c0 = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+        let c1 = ScopeSettings::Cube(CubeCompositionSettings {
+            stage_input: true,
+            ..CubeCompositionSettings::DEFAULT
+        });
+        let c2 = ScopeSettings::Cube(CubeCompositionSettings {
+            top_k_method: CubeTopKMethod::Radix,
+            ..CubeCompositionSettings::DEFAULT
+        });
+        let c3 = ScopeSettings::Cube(CubeCompositionSettings {
+            contract: Some(CubeContractSettings {
+                microkernel: CubeStagedMatmulMicrokernelSettings::DEFAULT,
+                instruction_row_count: NonZeroUsize::new(16).unwrap(),
+                across_plane_count: NonZeroUsize::MIN,
+                stage_step_count: NonZeroUsize::new(4).unwrap(),
+                vector_width_one: false,
+                flatten_spatial: false,
+            }),
+            ..CubeCompositionSettings::DEFAULT
+        });
+        assert_ne!(digest_of(&c0), digest_of(&c1));
+        assert_ne!(digest_of(&c0), digest_of(&c2));
+        assert_ne!(digest_of(&c0), digest_of(&c3));
+
+        // Hypercube settings: top_k_method
+        let h0 = ScopeSettings::Hypercube(HypercubeCompositionSettings::DEFAULT);
+        let h1 = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            top_k_method: CubeTopKMethod::Radix,
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+        assert_ne!(digest_of(&h0), digest_of(&h1));
     }
 }

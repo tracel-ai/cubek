@@ -2,7 +2,7 @@
 
 use cubecl::quant::scheme::QuantScheme;
 use cubecl::tile::Dimension;
-use cubek_std::operand::TensorId;
+use cubek_std::operand::{PrngDistribution, TensorId};
 
 /// Pointwise operation whose output at each point depends only on input values at that point and
 /// its coordinates.
@@ -58,4 +58,9 @@ pub enum MapOp {
     ReluMul,
     /// Writes zero to every coordinate of the output operand.
     Zero,
+    /// Coordinate-seeded pseudorandom draw from the given [`PrngDistribution`].
+    Generate(PrngDistribution),
+    /// Rounds a floating-point scale upward to the next representable value of the target scale
+    /// dtype.
+    RoundScaleUp,
 }

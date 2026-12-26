@@ -45,6 +45,7 @@ testing = []
 cubek-std = { workspace = true }
 
 cubecl = { workspace = true, features = ["stdlib", "tile"] }
+cubecl-common = { workspace = true }
 half = { workspace = true, optional = true }
 serde = { workspace = true }
 

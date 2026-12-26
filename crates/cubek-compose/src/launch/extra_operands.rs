@@ -10,7 +10,7 @@ use cubecl::{self as cubecl, CubeType};
 use crate::launch::raw_tensor::RawTensor;
 
 /// Launch-time payload for [`ExtraOperands`] (inputs 2..5, read-only raw tensors, and runtime
-/// `u32` scalars).
+/// `u32` and `f32` scalars).
 pub struct ExtraOperandsInnerLaunch {
     /// Input operand slot 2.
     pub in2: ComptimeOptionArgs<TileTensor<'static>>,
@@ -26,6 +26,8 @@ pub struct ExtraOperandsInnerLaunch {
     pub raw_in1: ComptimeOptionArgs<RawTensor>,
     /// Optional runtime `u32` scalar leaves.
     pub u32_scalars: SequenceArg<u32>,
+    /// Optional runtime `f32` scalar leaves.
+    pub f32_scalars: SequenceArg<f32>,
 }
 
 impl ExtraOperandsInnerLaunch {
@@ -39,6 +41,7 @@ impl ExtraOperandsInnerLaunch {
             raw_in0: ComptimeOptionArgs::None,
             raw_in1: ComptimeOptionArgs::None,
             u32_scalars: SequenceArg::new(),
+            f32_scalars: SequenceArg::new(),
         }
     }
 
@@ -69,10 +72,13 @@ pub struct ExtraOperandsInnerCompilationArg {
     pub raw_in1: ComptimeOptionCompilationArg<RawTensor>,
     /// Compilation key for `u32_scalars`.
     pub u32_scalars: SequenceCompilationArg<u32>,
+    /// Compilation key for `f32_scalars`.
+    pub f32_scalars: SequenceCompilationArg<f32>,
 }
 
 /// Heap-boxed extended operand bundle holding inputs 2..5, read-only raw tensors, and runtime
-/// `u32` scalars so simple launches keep [`ComptimeOption<ExtraOperands>`] to a single pointer.
+/// `u32` / `f32` scalars so simple launches keep [`ComptimeOption<ExtraOperands>`] to a single
+/// pointer.
 #[derive(CubeType)]
 pub struct ExtraOperands {
     /// Input operand slot 2.
@@ -89,6 +95,8 @@ pub struct ExtraOperands {
     pub raw_in1: ComptimeOption<RawTensor>,
     /// Optional runtime `u32` scalar leaves.
     pub u32_scalars: Sequence<u32>,
+    /// Optional runtime `f32` scalar leaves.
+    pub f32_scalars: Sequence<f32>,
 }
 
 impl LaunchArg for ExtraOperands {
@@ -105,6 +113,7 @@ impl LaunchArg for ExtraOperands {
             raw_in0: ComptimeOption::<RawTensor>::register(inner.raw_in0, launcher),
             raw_in1: ComptimeOption::<RawTensor>::register(inner.raw_in1, launcher),
             u32_scalars: Sequence::<u32>::register(inner.u32_scalars, launcher),
+            f32_scalars: Sequence::<f32>::register(inner.f32_scalars, launcher),
         })
     }
 
@@ -117,6 +126,7 @@ impl LaunchArg for ExtraOperands {
             raw_in0: ComptimeOption::<RawTensor>::expand(&arg.raw_in0, builder),
             raw_in1: ComptimeOption::<RawTensor>::expand(&arg.raw_in1, builder),
             u32_scalars: Sequence::<u32>::expand(&arg.u32_scalars, builder),
+            f32_scalars: Sequence::<f32>::expand(&arg.f32_scalars, builder),
         }
     }
 }

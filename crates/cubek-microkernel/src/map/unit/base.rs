@@ -1,0 +1,192 @@
+use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::tile::{Dimension, Region, Tile};
+use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
+use cubek_std::Hardware;
+use cubek_std::microkernel::{
+    ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
+};
+use cubek_std::operand::PrngDistribution;
+
+use super::microkernel::unit_generate_microkernel;
+use super::{UnitMapMicrokernelSettings, UnitMapMode, UnitMapWorkItem};
+use crate::map::{MapGenerator, TranscendentalForm, admits_uniform_element};
+
+/// Lower bound on live registers per component (four generator states plus the written line).
+const DRAW_REGISTER_COUNT: u32 = 5;
+
+/// Unit-scope pointwise map microkernel for coordinate-seeded pseudorandom draws and symmetric
+/// quantization codecs.
+///
+/// Requires no subgroup features and no shared memory, so it runs on every device including
+/// devices lacking all optional hardware features.
+///
+/// # Assumptions
+///
+/// - When running [`map_generate`](Self::map_generate), `out` is this unit's disjoint window of
+///   the output along `dim` and `E` matches the element `out` is bound in.
+///
+/// # Guarantees
+///
+/// - Never references `ABSOLUTE_POS`; streams are seeded solely from `unit.origin(dim)` and the
+///   four runtime `u32` seeds.
+/// - Issues no barriers and writes no cell past `out`'s bounds.
+#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnitMapMicrokernel {
+    #[cube(comptime)]
+    mode: UnitMapMode,
+    #[cube(comptime)]
+    form: TranscendentalForm,
+}
+
+impl UnitMapMicrokernel {
+    /// Constructs a unit map microkernel directly for `mode` and `form`.
+    pub const fn new(mode: UnitMapMode, form: TranscendentalForm) -> Self {
+        Self { mode, form }
+    }
+
+    /// Returns the mode executed by this microkernel.
+    pub const fn mode(&self) -> UnitMapMode {
+        self.mode
+    }
+
+    /// Returns the transcendental evaluation form selected for Box-Muller draws.
+    pub const fn transcendental_form(&self) -> TranscendentalForm {
+        self.form
+    }
+
+    /// Returns the number of output vector lines written per draw iteration.
+    pub const fn lines_per_draw_count(&self) -> usize {
+        self.mode.lines_per_draw_count()
+    }
+}
+
+#[cube]
+impl UnitMapMicrokernel {
+    /// Generates pseudorandom values into `out` across `unit`'s contiguous run along `dim`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `self.mode` is [`UnitMapMode::Generate`].
+    /// - `E` matches the element type `out` is bound in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_generate<E: Numeric>(
+        &self,
+        unit: &Region,
+        out: &mut Tile,
+        #[comptime] dim: Dimension,
+        param0: f32,
+        param1: f32,
+        seed0: u32,
+        seed1: u32,
+        seed2: u32,
+        seed3: u32,
+    ) {
+        let generator = comptime!(match self.mode {
+            UnitMapMode::Generate(distribution) => {
+                MapGenerator::from_distribution(distribution, self.form)
+            }
+            UnitMapMode::Codec(_) => {
+                panic!("UnitMapMicrokernel::map_generate requires UnitMapMode::Generate")
+            }
+        });
+        let size!(N) = out.vector_size();
+        unit_generate_microkernel::<E, N>(
+            unit, out, dim, param0, param1, seed0, seed1, seed2, seed3, generator,
+        );
+    }
+}
+
+impl Microkernel for UnitMapMicrokernel {
+    type WorkItem = UnitMapWorkItem;
+    type Settings = UnitMapMicrokernelSettings;
+    type Operand = ();
+    type CubeSpace = ();
+
+    const DECLINE: &'static str = "unit map runs on every device";
+
+    fn admits(item: &UnitMapWorkItem) -> Result<(), Decline> {
+        match item.mode {
+            UnitMapMode::Generate(PrngDistribution::Uniform) => {
+                admits_uniform_element(item.element)
+            }
+            UnitMapMode::Generate(PrngDistribution::Normal | PrngDistribution::Bernoulli)
+            | UnitMapMode::Codec(_) => Ok(()),
+        }
+    }
+
+    fn settings(hw: &Hardware) -> Vec<Self::Settings> {
+        TranscendentalForm::from_hardware(hw)
+            .map(|form| UnitMapMicrokernelSettings { form })
+            .to_vec()
+    }
+
+    fn candidates(
+        _hw: &Hardware,
+        item: &UnitMapWorkItem,
+        settings: &Self::Settings,
+    ) -> impl Iterator<Item = Self> {
+        core::iter::once(Self {
+            mode: item.mode,
+            form: settings.form,
+        })
+    }
+
+    fn vectorize(&self, _: &(), _vectorization: &mut Vectorization<()>) {}
+
+    fn estimate(
+        &self,
+        _item: &UnitMapWorkItem,
+        _: &(),
+        _planes: CubePlanes,
+        estimate: &mut KernelEstimate,
+    ) {
+        estimate.work = Some(UnitWork {
+            instruction: ArithmeticInstruction::Vector,
+            registers: DRAW_REGISTER_COUNT,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubek_std::devices;
+
+    #[test]
+    fn unit_map_runs_on_lacking_every_feature() {
+        let hw = devices::lacking_every_feature(devices::h100());
+        let item = UnitMapWorkItem {
+            mode: UnitMapMode::Generate(PrngDistribution::Normal),
+            element: ElemType::Float(FloatKind::F32),
+        };
+        let settings = UnitMapMicrokernel::settings(&hw);
+        assert_eq!(settings.len(), 2);
+        let mk = UnitMapMicrokernel::best(&hw, &item, &settings[0])
+            .expect("unit map runs without device features");
+        assert_eq!(mk.lines_per_draw_count(), 2);
+    }
+
+    #[test]
+    fn unit_map_declines_bool_and_narrow_floats_for_uniform() {
+        let hw = devices::h100();
+        let settings = UnitMapMicrokernelSettings::default();
+        for elem in [
+            ElemType::Bool,
+            ElemType::Float(FloatKind::E4M3),
+            ElemType::Float(FloatKind::E5M2),
+            ElemType::Float(FloatKind::E2M1),
+        ] {
+            let item = UnitMapWorkItem {
+                mode: UnitMapMode::Generate(PrngDistribution::Uniform),
+                element: elem,
+            };
+            assert!(UnitMapMicrokernel::best(&hw, &item, &settings).is_err());
+        }
+        let ok_item = UnitMapWorkItem {
+            mode: UnitMapMode::Generate(PrngDistribution::Uniform),
+            element: ElemType::Float(FloatKind::F16),
+        };
+        assert!(UnitMapMicrokernel::best(&hw, &ok_item, &settings).is_ok());
+    }
+}

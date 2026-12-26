@@ -80,6 +80,10 @@ pub struct PreparedStage {
     pub grid: Grid,
     /// Output shape and dispatch metadata exposed to sink callers.
     pub output_shape: SinkOutputShape,
+    /// Settled `[in0, in1, out]` operand vector widths for multi-operand contraction launches.
+    pub operand_widths: Option<[usize; 3]>,
+    /// Whether the prepared launch forces output overhang masking regardless of extent.
+    pub masks_out: bool,
     /// Total non-retained scratch workspace required by the stage, in bytes.
     pub workspace_bytes: usize,
     /// Structured scratch buffer layout for multi-cube split stages, when required.
@@ -234,11 +238,13 @@ impl PreparedStage {
             .filter(|&count| count <= max_units)
             .map(|units_per_cube_count| UnitCompositionSettings {
                 units_per_cube_count,
+                ..UnitCompositionSettings::DEFAULT
             })
             .collect();
         if listed.is_empty() {
             listed.push(UnitCompositionSettings {
                 units_per_cube_count: max_units,
+                ..UnitCompositionSettings::DEFAULT
             });
         }
         listed
@@ -261,6 +267,7 @@ impl PreparedStage {
             .into_iter()
             .map(|planes_per_cube_count| PlaneCompositionSettings {
                 planes_per_cube_count,
+                ..PlaneCompositionSettings::DEFAULT
             })
             .collect()
     }
@@ -485,6 +492,7 @@ mod tests {
                 .min(hw.properties.hardware.max_units_per_cube.max(1));
             let reduce_unit = ScopeSettings::Unit(UnitCompositionSettings {
                 units_per_cube_count: unit_count,
+                ..UnitCompositionSettings::DEFAULT
             });
             assert!(
                 PreparedLaunch::prepare_composable(&hw, &reduce, &reduce_unit).is_ok(),

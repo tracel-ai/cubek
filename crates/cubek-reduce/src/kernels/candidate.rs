@@ -134,6 +134,7 @@ impl ReduceCandidate {
                     (
                         ScopeSettings::Plane(PlaneCompositionSettings {
                             planes_per_cube_count: plane_count as u32,
+                            ..PlaneCompositionSettings::DEFAULT
                         }),
                         format!("plane-shuffle-reduce {mk} planes={plane_count}"),
                     )
@@ -297,6 +298,7 @@ fn list_unit_candidates(hw: &Hardware) -> Vec<ReduceCandidate> {
             (
                 ScopeSettings::Unit(UnitCompositionSettings {
                     units_per_cube_count: plane_width.saturating_mul(plane_count as u32),
+                    ..UnitCompositionSettings::DEFAULT
                 }),
                 format!("unit-direct-reduce {mk} planes={plane_count}"),
             )
@@ -329,6 +331,7 @@ fn prepare_zero_with(
     first_prepared(ReduceCandidate::ZERO_PLANE_COUNTS, |plane_count| {
         let settings = ScopeSettings::Unit(UnitCompositionSettings {
             units_per_cube_count: plane_width.saturating_mul(plane_count as u32),
+            ..UnitCompositionSettings::DEFAULT
         });
         match include_estimate {
             true => PreparedLaunch::prepare_composable_estimated(
@@ -352,6 +355,7 @@ fn hypercube_settings(
         planes_per_cube_count: plane_count as u32,
         unit_line_count,
         reduce_mode,
+        ..HypercubeCompositionSettings::DEFAULT
     })
 }
 

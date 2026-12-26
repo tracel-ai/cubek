@@ -255,6 +255,8 @@ impl<'a> StageExtractor<'a> {
             concrete_space,
             grid,
             output_shape,
+            operand_widths: None,
+            masks_out: false,
             workspace_bytes: self.workspace_bytes().saturating_add(extra_bytes),
             workspace_layout: launch.workspace_layout,
             estimate,

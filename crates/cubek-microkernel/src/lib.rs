@@ -15,7 +15,8 @@
 //!   `PlaneShuffleMatmulMicrokernel`, `PlaneWindowMatmulMicrokernel`,
 //!   `CubeStagedMatmulMicrokernel`, `CubeShuffleMatmulMicrokernel`,
 //!   `HypercubeStagedMatmulMicrokernel`, `CubeStagedMatmulResolved`, `CubeShuffleMatmulResolved`,
-//!   `HypercubeStagedMatmulResolved`, and `MatmulMicrokernel`.
+//!   `CubeStagedMatmulResolved`, `CubeShuffleMatmulResolved`, `HypercubeStagedMatmulResolved`,
+//!   `BiasEpilogueApplier`, and `MatmulMicrokernel`.
 //! - `attention`: `UnitAttentionMicrokernel`, `PlaneFragmentAttentionMicrokernel`,
 //!   `PlaneShuffleAttentionMicrokernel`, `CubeStagedAttentionMicrokernel`,
 //!   `CubeUnstagedAttentionMicrokernel`, `HypercubeStagedAttentionMicrokernel`,
@@ -38,7 +39,8 @@
 //!   `ReduceCarrierFamily` (`ValuesReduceCarrierFamily`, `IndexedReduceCarrierFamily`,
 //!   `TopKReduceCarrierFamily`, `TopValuesReduceCarrierFamily`).
 //! - `zero`: `UnitDirectZeroMicrokernel`.
-//! - `map`: `CubeMapMicrokernel`.
+//! - `map`: `UnitMapMicrokernel`, `PlaneMapMicrokernel`, `CubeMapMicrokernel`,
+//!   `CubeTileCastMicrokernel`, `PrngState`, `LinearFilter`, `CubicFilter`, and `LanczosFilter`.
 //! - `row_reduce`: `PlaneRowReduceMicrokernel`, `CubeRowReduceMicrokernel`, and
 //!   `CubeGroupsRowReduceMicrokernel`.
 //! - `window_reduce`: `CubeWindowReduceMicrokernel`.

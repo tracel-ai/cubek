@@ -1,16 +1,31 @@
-//! Generic pointwise map microkernels over row-wise runs ([`cube`]), parameterized by a
-//! compile-time [`MapProgram`] bytecode evaluated in `f32` SSA registers.
+//! Generic pointwise map microkernels across unit ([`unit`](mod@unit)), plane ([`plane`]), and
+//! cube ([`cube`]) scopes, together with bytecode programs ([`MapProgram`]), coordinate-seeded
+//! pseudorandom state ([`PrngState`]), symmetric quantization codecs ([`QuantCodecKind`]), and
+//! procedural resampling filters ([`procedural`]).
 
+mod codec;
 pub mod cube;
 mod eval;
 mod operand;
+pub mod plane;
+mod prng;
+pub mod procedural;
 mod program;
+mod transcendental;
+pub mod unit;
 mod work_item;
 
+pub use codec::{
+    QuantCodecKind, block_scale_address, coarser_scale_level, dequantize_symmetric_values,
+    inner_scale_level, pack_quantized_word, quantize_symmetric_values, round_scale_up,
+    rounds_to_integers, unpack_quantized_word,
+};
 pub use eval::{cast_to_f32, eval_program, eval_program_f32, eval_scalar_map};
 pub use operand::MapTileOperand;
+pub use prng::{GeneratorParams, MapGenerator, PrngState, admits_uniform_element};
 pub use program::{
     MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
     MapStepOp,
 };
+pub use transcendental::TranscendentalForm;
 pub use work_item::MapWorkItem;

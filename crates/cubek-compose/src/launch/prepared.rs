@@ -17,6 +17,7 @@ use cubek_std::tensor::PlainTensor;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
+use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::launch::sink_launcher::SinkLauncher;
 use crate::prepare::PreparedStage;
 use crate::prepare::cache::StageCacheResolver;
@@ -83,6 +84,8 @@ struct PreparedLaunchInner {
     concrete_space: Space,
     grid: Grid,
     output_shape: SinkOutputShape,
+    operand_widths: Option<[usize; 3]>,
+    masks_out: bool,
     workspace_bytes: usize,
     workspace_layout: Option<WorkspaceLayout>,
     estimate: Option<KernelEstimate>,
@@ -233,6 +236,18 @@ impl PreparedLaunch {
         self.inner.output_shape.width_count
     }
 
+    /// Returns settled `[in0, in1, out]` operand vector widths when prepared by a multi-operand
+    /// contraction stage.
+    pub fn operand_widths(&self) -> Option<[usize; 3]> {
+        self.inner.operand_widths
+    }
+
+    /// Returns whether the prepared launch requires the output operand to be bound with an
+    /// overhang mask regardless of spatial extent.
+    pub fn masks_out(&self) -> bool {
+        self.inner.masks_out
+    }
+
     /// Returns the sum of non-retained scratch buffer bytes required by this launch.
     pub fn workspace_bytes(&self) -> usize {
         self.inner.workspace_bytes
@@ -288,6 +303,31 @@ impl PreparedLaunch {
         aux_out: Option<TileTensorLaunch>,
         workspace: Option<&PlainTensor>,
     ) -> Result<(), Decline> {
+        self.execute_raw::<O, I>(client, operands, unbound_in, out, aux_out, None, workspace)
+    }
+
+    /// Validates launch preconditions and dispatches a unit, plane, or cube composition kernel
+    /// with optional caller-bound [`TileOperand`] input, auxiliary tile output, and writable
+    /// [`RawOutputsLaunch`] bundle into `out` on `client`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Broken`] before launching when preconditions fail or the blueprint's
+    /// scope requires [`execute_hypercube`](Self::execute_hypercube).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards runtime operand bundle, optional unbound input, destination, auxiliary output, raw outputs, and workspace"
+    )]
+    pub fn execute_raw<O: DestinationLaunch, I: TileOperand>(
+        &self,
+        client: &Client,
+        operands: LaunchOperands,
+        unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
+        out: O::Operand,
+        aux_out: Option<TileTensorLaunch>,
+        raw_outputs: Option<RawOutputsLaunch>,
+        workspace: Option<&PlainTensor>,
+    ) -> Result<(), Decline> {
         check_execute_preconditions(
             self.inner.workspace_bytes,
             workspace,
@@ -307,6 +347,7 @@ impl PreparedLaunch {
                 unbound_in,
                 out,
                 aux_out,
+                raw_outputs,
                 operands.partitioning,
                 self.inner.blueprint.clone(),
                 operands.elements,
@@ -358,6 +399,8 @@ impl PreparedLaunch {
                 concrete_space: stage.concrete_space,
                 grid: stage.grid,
                 output_shape: stage.output_shape,
+                operand_widths: stage.operand_widths,
+                masks_out: stage.masks_out,
                 workspace_bytes: stage.workspace_bytes,
                 workspace_layout: stage.workspace_layout,
                 estimate: stage.estimate,
