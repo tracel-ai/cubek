@@ -10,7 +10,6 @@ use cubek_std::operand::FftLayout;
 
 use super::microkernel::cube_fft_microkernel;
 use super::{CubeFftMicrokernelSettings, CubeFftWorkItem};
-use crate::fft::base::floor_power_of_two;
 use crate::fft::{FftCubeStage, FftKind, FftOperand};
 
 const NON_FLOAT_ELEMENT: &str = "cube FFT microkernel requires a floating-point element";
@@ -55,8 +54,6 @@ pub struct CubeFftMicrokernel {
     threads_per_cube_count: usize,
     #[cube(comptime)]
     axis_dim: usize,
-    #[cube(comptime)]
-    element: ElemType,
 }
 
 impl CubeFftMicrokernel {
@@ -72,11 +69,6 @@ impl CubeFftMicrokernel {
     /// `elem`.
     pub fn shared_memory_bytes_for(fft_len_count: usize, elem: ElemType) -> usize {
         fft_len_count.saturating_mul(2 * elem.size())
-    }
-
-    /// Bytes of per-cube shared memory required by this resolved microkernel.
-    pub fn shared_memory_bytes(&self) -> usize {
-        Self::shared_memory_bytes_for(self.fft_len_count, self.element)
     }
 
     /// Number of units spawned per cube (`(fft_len / 2).clamp(1, max_units)`).
@@ -279,6 +271,13 @@ impl Microkernel for CubeFftMicrokernel {
     }
 }
 
+fn floor_power_of_two(n: usize) -> usize {
+    match n == 0 {
+        true => 0,
+        false => 1usize << (usize::BITS - 1 - n.leading_zeros()),
+    }
+}
+
 fn build_cube_fft(hw: &Hardware, item: &CubeFftWorkItem) -> CubeFftMicrokernel {
     let limits = &hw.properties.hardware;
     let max_units = limits.max_units_per_cube.min(limits.max_cube_dim.0).max(1) as usize;
@@ -291,7 +290,6 @@ fn build_cube_fft(hw: &Hardware, item: &CubeFftWorkItem) -> CubeFftMicrokernel {
         fft_len_count: item.fft_len_count,
         threads_per_cube_count,
         axis_dim: item.axis_dim,
-        element: item.element,
     }
 }
 
@@ -303,10 +301,23 @@ mod tests {
     use cubek_std::microkernel::Microkernel;
     use cubek_std::operand::FftLayout;
 
-    use super::{CubeFftMicrokernel, CubeFftMicrokernelSettings, CubeFftWorkItem};
+    use super::{
+        CubeFftMicrokernel, CubeFftMicrokernelSettings, CubeFftWorkItem, floor_power_of_two,
+    };
     use crate::fft::{FftCubeStage, FftKind};
 
     const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    #[test]
+    fn floor_power_of_two_rounds_down_and_handles_zero() {
+        assert_eq!(floor_power_of_two(0), 0);
+        assert_eq!(floor_power_of_two(1), 1);
+        assert_eq!(floor_power_of_two(2), 2);
+        assert_eq!(floor_power_of_two(3), 2);
+        assert_eq!(floor_power_of_two(6144), 4096);
+        assert_eq!(floor_power_of_two(8192), 8192);
+        assert_eq!(floor_power_of_two(12672), 8192);
+    }
 
     fn direct_item(fft_len_count: usize) -> CubeFftWorkItem {
         CubeFftWorkItem {
@@ -342,7 +353,10 @@ mod tests {
             );
             let mk = CubeFftMicrokernel::best(&hw, &direct_item(max_len), &settings)
                 .unwrap_or_else(|e| panic!("{name}: expected max_len={max_len} to prepare: {e:?}"));
-            assert!(mk.shared_memory_bytes() <= hw.shared_memory_budget());
+            assert!(
+                CubeFftMicrokernel::shared_memory_bytes_for(mk.fft_len_count(), F32)
+                    <= hw.shared_memory_budget()
+            );
             assert!(
                 mk.threads_per_cube_count() <= hw.properties.hardware.max_units_per_cube as usize
             );

@@ -70,7 +70,7 @@ fn fft_butterfly_parallel<F: Float>(
 /// Executes a cube-scope shared-memory radix-2 FFT stage over every cube work item in
 /// `partitioning`.
 #[cube]
-pub(crate) fn cube_fft_microkernel<F: Float>(
+pub fn cube_fft_microkernel<F: Float>(
     partitioning: &Partitioning,
     in0: &ComptimeOption<&Tensor<F>>,
     in1: &ComptimeOption<&Tensor<F>>,

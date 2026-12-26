@@ -6,7 +6,8 @@ use cubecl::std::tensor::View;
 use cubecl::{prelude::*, tensor_vector_size_parallel};
 use cubek_compose::{RawOutputsLaunch, RawTensorLaunch};
 
-use crate::problem::{DequantizeProblem, UnitCodecLauncher};
+use crate::launcher::UnitCodecLauncher;
+use crate::problem::DequantizeProblem;
 use crate::scale::{Scales, inner_level, split_levels};
 use crate::scheme::{QuantScheme, QuantStore, QuantValue};
 use crate::utils::packed_storage_elem;
@@ -109,7 +110,7 @@ pub fn launch_ref(
 
     let (input_elem, in_vec, out_vec) = match scheme {
         QuantScheme {
-            store: QuantStore::PackedU32(_),
+            store: QuantStore::PackedU32(dim),
             ..
         } => {
             assert!(
@@ -121,16 +122,36 @@ pub fn launch_ref(
                 return Ok(());
             }
             let input_elem = packed_storage_elem(scheme);
-            let out_vec = scheme.num_quants();
-            let in_vec = if output.shape[output.shape.len() - 1].is_multiple_of(out_vec) {
-                tensor_vector_size_parallel(
-                    client.io_optimized_vector_sizes(input_elem.size()),
-                    &input.shape,
-                    &input.strides,
-                    input.shape.len() - 1,
-                )
-            } else {
-                1
+            let num_quants = scheme.num_quants();
+            assert_eq!(
+                input.shape.len(),
+                output.shape.len(),
+                "packed dequantization requires input and output to share rank"
+            );
+            let last = output.shape.len() - 1;
+            assert_eq!(
+                output.shape[last],
+                input.shape[last] * num_quants,
+                "packed dequantization requires output.shape[last] == input.shape[last] * num_quants"
+            );
+            let pack_axis = output.shape.len() - 1 - *dim;
+            let aligned_out = tensor_vector_size_parallel(
+                [num_quants, 1].into_iter(),
+                &output.shape,
+                &output.strides,
+                pack_axis,
+            ) == num_quants;
+            let (in_vec, out_vec) = match aligned_out {
+                true => (
+                    tensor_vector_size_parallel(
+                        client.io_optimized_vector_sizes(input_elem.size()),
+                        &input.shape,
+                        &input.strides,
+                        input.shape.len() - 1,
+                    ),
+                    num_quants,
+                ),
+                false => (1, 1),
             };
             (input_elem, in_vec, out_vec)
         }
@@ -177,7 +198,7 @@ pub fn launch_ref(
     };
 
     let problem = DequantizeProblem {
-        work_items: num_elems / in_vec,
+        work_item_count: num_elems / in_vec,
         input_elem,
         scale_elem,
         output_elem: output_dtype,

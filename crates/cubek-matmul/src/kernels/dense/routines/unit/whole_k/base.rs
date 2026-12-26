@@ -293,6 +293,7 @@ impl MatmulRoutine<UnitRegistersMatmulMicrokernel> for UnitWholeKMatmulRoutine {
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
+                cubecl::ir::AddressType::U32,
                 blueprint.widths.out,
                 operands,
                 cubecl::prelude::ComptimeOptionArgs::None,

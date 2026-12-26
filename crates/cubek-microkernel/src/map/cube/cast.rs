@@ -13,28 +13,20 @@ use cubecl::{self as cubecl, CubeType, IntoRuntime, cube};
 /// # Guarantees
 ///
 /// - Every cell of `output` holds the dequantized value of the corresponding cell of `input`.
-#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeTileCastMicrokernel {
-    #[cube(comptime)]
-    per_word_count: usize,
-}
+#[derive(CubeType, IntoRuntime, Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CubeTileCastMicrokernel {}
 
 impl CubeTileCastMicrokernel {
-    /// Creates a tile cast microkernel unpacking `per_word_count` values per word.
-    pub const fn new(per_word_count: usize) -> Self {
-        Self { per_word_count }
-    }
-
-    /// Returns the number of packed fields decoded per 32-bit word.
-    pub const fn per_word_count(&self) -> usize {
-        self.per_word_count
+    /// Creates a tile cast microkernel.
+    pub const fn new() -> Self {
+        Self {}
     }
 }
 
 #[cube]
 impl CubeTileCastMicrokernel {
     /// Decodes `input` into `output` through [`Tile::dequantize_from`].
-    pub fn map(&self, input: &Tile, output: &mut Tile) {
+    pub fn tile_cast(&self, input: &Tile, output: &mut Tile) {
         output.dequantize_from(input);
     }
 }

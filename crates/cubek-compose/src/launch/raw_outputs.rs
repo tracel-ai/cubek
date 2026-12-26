@@ -142,6 +142,22 @@ impl RawOutputsLaunch {
             }),
         }
     }
+
+    /// Returns the widest [`AddressType`] required by any writable raw tensor in this bundle.
+    pub fn required_address_type(&self) -> AddressType {
+        [
+            &self.inner.raw0,
+            &self.inner.raw1,
+            &self.inner.raw2,
+            &self.inner.raw3,
+            &self.inner.raw4,
+        ]
+        .into_iter()
+        .fold(AddressType::U32, |acc, slot| match slot {
+            ComptimeOptionArgs::Some(raw) => acc.max(raw.required_address_type()),
+            ComptimeOptionArgs::None => acc,
+        })
+    }
 }
 
 /// Compile-time specialization key for [`RawOutputs`].

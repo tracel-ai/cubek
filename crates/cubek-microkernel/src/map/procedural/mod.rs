@@ -6,7 +6,7 @@ mod cubic;
 mod lanczos;
 mod linear;
 
-pub use base::{ResampleProperties, TapDistance, resample_properties, separable_weights};
+pub use base::{ResampleProperties, TapDistance, separable_weights};
 pub use cubic::{CubicDimension, CubicFilter, cubic_along};
 pub use lanczos::{LanczosDimension, LanczosFilter, lanczos_along};
 pub use linear::{LinearDimension, LinearFilter, linear_along};

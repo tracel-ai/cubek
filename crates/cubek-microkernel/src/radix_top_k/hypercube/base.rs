@@ -208,7 +208,6 @@ mod tests {
             writes: ReduceWrites::Both,
             order: TopKOrder::Score,
             nan_order: NanOrder::Highest,
-            row_len_count: 16_384,
         }
     }
 

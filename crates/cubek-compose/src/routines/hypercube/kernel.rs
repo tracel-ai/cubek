@@ -446,12 +446,18 @@ fn run_hypercube_radix_top_k<
     let p = partials.tile_mut(partitioning);
     let pi = partial_indices.as_ref().unwrap();
     let part_count = operands.u32_scalar0() as usize;
-    let k = operands.u32_scalar1();
+    let runtime_k = operands.optional_u32_scalar1();
 
     for cube in partitioning {
+        let mut o_cube = o.at(&cube);
+        let k = if comptime!(runtime_k.is_some()) {
+            runtime_k.unwrap()
+        } else {
+            o_cube.flat::<Out, Const<1>>().shape() as u32
+        };
         microkernel.runtime().top_k::<In, Out, Idx>(
             &x.at(&cube),
-            &mut o.at(&cube),
+            &mut o_cube,
             &window_optional(indices, &cube),
             &mut p.at(&cube),
             &mut pi.at(&cube),

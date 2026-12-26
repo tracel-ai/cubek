@@ -125,7 +125,7 @@ impl DomainTransformSpecs {
 
 /// Pure launch preparer lowering [`DomainTransformKind::Fft`] stages into
 /// [`CubeFftMicrokernel`] or [`UnitFftMicrokernel`] purely from graph structure.
-pub(crate) struct DomainTransformPreparer;
+pub struct DomainTransformPreparer;
 
 impl DomainTransformPreparer {
     /// Prepares a cube-scope radix-2 FFT stage (`Direct`, `FourStepRadix1`, `FourStepRadix2`) on
@@ -136,7 +136,7 @@ impl DomainTransformPreparer {
     /// Returns [`Decline`] when `specs` is not a cube FFT stage, when [`CubeFftMicrokernel`]
     /// declines the transform (including [`Decline::SharedMemoryPastDevice`]), or when the launch
     /// grid or `contract` cannot fit on `hw`.
-    pub(crate) fn prepare_cube(
+    pub fn prepare_cube(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &DomainTransformSpecs,
@@ -171,7 +171,10 @@ impl DomainTransformPreparer {
         );
         let resources = CubeResources {
             plane_width: microkernel.threads_per_cube_count() as u32,
-            shared_memory: microkernel.shared_memory_bytes(),
+            shared_memory: CubeFftMicrokernel::shared_memory_bytes_for(
+                microkernel.fft_len_count(),
+                specs.element,
+            ),
         };
         extractor.finalize_stage(
             hw,
@@ -204,7 +207,7 @@ impl DomainTransformPreparer {
     ///
     /// Returns [`Decline`] when `specs` is not a unit FFT stage, when [`UnitFftMicrokernel`]
     /// declines the work item, or when the launch grid or `contract` cannot fit on `hw`.
-    pub(crate) fn prepare_unit(
+    pub fn prepare_unit(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &DomainTransformSpecs,

@@ -11,7 +11,7 @@ use crate::{
         cfft_interleaved::ensure_non_overlapping_output_layout, limits::max_shared_fft_n,
         real_interleaved_large::irfft_interleaved_large_launch,
     },
-    problem::{CubeFftLaunchArgs, FftProblem, launch_cube_fft},
+    problem::{CubeFftLaunchArgs, FftProblem},
 };
 
 /// Launch an inverse real FFT, treating spectrum bins at `spec_bins..n_fft/2+1`
@@ -96,26 +96,24 @@ pub fn irfft_interleaved_launch_padded(
             packed,
         );
     }
-    launch_cube_fft(
-        client,
-        CubeFftLaunchArgs {
-            problem: FftProblem {
-                inverse: true,
-                real: true,
-                stage: FftStageKind::Direct,
-                layout: FftLayout::Interleaved,
-                dim,
-                work_count: count,
-                fft_len_count: n_fft,
-                element: f32::elem_type_native(),
-            },
-            in0: Some(spectrum.tensor()),
-            in1: None,
-            out0: signal.clone().binding(),
-            out1: None,
-            runtime_param: spec_bins_u32,
-            scale,
+    CubeFftLaunchArgs {
+        problem: FftProblem {
+            inverse: true,
+            real: true,
+            stage: FftStageKind::Direct,
+            layout: FftLayout::Interleaved,
+            dim,
+            work_count: count,
+            fft_len_count: n_fft,
+            element: f32::elem_type_native(),
         },
-    )?;
+        in0: Some(spectrum.tensor()),
+        in1: None,
+        out0: signal.clone().binding(),
+        out1: None,
+        runtime_param: spec_bins_u32,
+        scale,
+    }
+    .launch(client)?;
     Ok(())
 }

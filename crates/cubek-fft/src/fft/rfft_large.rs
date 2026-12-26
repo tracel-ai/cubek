@@ -8,7 +8,7 @@ use crate::fft::{
     FftMode,
     cfft::{CfftBindings, cfft_launch_any_size},
 };
-use crate::problem::{FftProblem, UnitFftLaunchArgs, launch_unit_fft};
+use crate::problem::{FftProblem, UnitFftLaunchArgs};
 
 /// Forward large-`n_fft` RFFT. Shapes:
 /// * `signal`: (..., <= n_fft) real.
@@ -52,28 +52,26 @@ pub(crate) fn rfft_large_launch(
     );
 
     // Step 1: pack x -> y.
-    launch_unit_fft(
-        client,
-        UnitFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: false,
-                stage: FftStageKind::RealPack,
-                layout: FftLayout::Planar,
-                dim,
-                work_count: count * m,
-                fft_len_count: 1,
-                element: dtype,
-            },
-            in0: signal,
-            in1: None,
-            out0: packed_re.clone().binding(),
-            out1: Some(packed_im.clone().binding()),
-            param0: m as u32,
-            param1: signal_len as u32,
-            scale: 1.0,
+    UnitFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: false,
+            stage: FftStageKind::RealPack,
+            layout: FftLayout::Planar,
+            dim,
+            work_count: count * m,
+            fft_len_count: 1,
+            element: dtype,
         },
-    )?;
+        in0: signal,
+        in1: None,
+        out0: packed_re.clone().binding(),
+        out1: Some(packed_im.clone().binding()),
+        param0: m as u32,
+        param1: signal_len as u32,
+        scale: 1.0,
+    }
+    .launch(client)?;
 
     // Step 2: Y = FFT_M(y).
     cfft_launch_any_size(
@@ -91,28 +89,26 @@ pub(crate) fn rfft_large_launch(
 
     // Step 3: recover half-spectrum X from Y.
     let n_freq = m + 1;
-    launch_unit_fft(
-        client,
-        UnitFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: false,
-                stage: FftStageKind::RealPost,
-                layout: FftLayout::Planar,
-                dim,
-                work_count: count * n_freq,
-                fft_len_count: 1,
-                element: dtype,
-            },
-            in0: packed_re.binding(),
-            in1: Some(packed_im.binding()),
-            out0: spectrum_re,
-            out1: Some(spectrum_im),
-            param0: m as u32,
-            param1: 0,
-            scale: 1.0,
+    UnitFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: false,
+            stage: FftStageKind::RealPost,
+            layout: FftLayout::Planar,
+            dim,
+            work_count: count * n_freq,
+            fft_len_count: 1,
+            element: dtype,
         },
-    )
+        in0: packed_re.binding(),
+        in1: Some(packed_im.binding()),
+        out0: spectrum_re,
+        out1: Some(spectrum_im),
+        param0: m as u32,
+        param1: 0,
+        scale: 1.0,
+    }
+    .launch(client)
 }
 
 /// Inverse large-`n_fft` IRFFT. Shapes:
@@ -167,28 +163,26 @@ pub(crate) fn irfft_large_launch(
     );
 
     // Step 1: build packed Y from half-spectrum X.
-    launch_unit_fft(
-        client,
-        UnitFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: false,
-                stage: FftStageKind::RealPre,
-                layout: FftLayout::Planar,
-                dim,
-                work_count: count * m,
-                fft_len_count: 1,
-                element: dtype,
-            },
-            in0: spectrum_re,
-            in1: Some(spectrum_im),
-            out0: packed_in_re.clone().binding(),
-            out1: Some(packed_in_im.clone().binding()),
-            param0: m as u32,
-            param1: spec_bins as u32,
-            scale: 1.0,
+    UnitFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: false,
+            stage: FftStageKind::RealPre,
+            layout: FftLayout::Planar,
+            dim,
+            work_count: count * m,
+            fft_len_count: 1,
+            element: dtype,
         },
-    )?;
+        in0: spectrum_re,
+        in1: Some(spectrum_im),
+        out0: packed_in_re.clone().binding(),
+        out1: Some(packed_in_im.clone().binding()),
+        param0: m as u32,
+        param1: spec_bins as u32,
+        scale: 1.0,
+    }
+    .launch(client)?;
 
     // Step 2: y = IFFT_M(Y).
     cfft_launch_any_size(
@@ -205,26 +199,24 @@ pub(crate) fn irfft_large_launch(
     )?;
 
     // Step 3: unpack y into real x with 1/M normalization.
-    launch_unit_fft(
-        client,
-        UnitFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: false,
-                stage: FftStageKind::RealUnpack,
-                layout: FftLayout::Planar,
-                dim,
-                work_count: count * m,
-                fft_len_count: 1,
-                element: dtype,
-            },
-            in0: packed_out_re.binding(),
-            in1: Some(packed_out_im.binding()),
-            out0: signal,
-            out1: None,
-            param0: m as u32,
-            param1: 0,
-            scale: 1.0 / m as f32,
+    UnitFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: false,
+            stage: FftStageKind::RealUnpack,
+            layout: FftLayout::Planar,
+            dim,
+            work_count: count * m,
+            fft_len_count: 1,
+            element: dtype,
         },
-    )
+        in0: packed_out_re.binding(),
+        in1: Some(packed_out_im.binding()),
+        out0: signal,
+        out1: None,
+        param0: m as u32,
+        param1: 0,
+        scale: 1.0 / m as f32,
+    }
+    .launch(client)
 }

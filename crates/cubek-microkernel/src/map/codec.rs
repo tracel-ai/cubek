@@ -5,12 +5,22 @@
 use cubecl::ir::types::Fp8Format;
 use cubecl::post_processing::minifloat::f32_to_fp8_bits;
 use cubecl::quant::scheme::{
-    BlockExtent, BlockScale, BlockSize, QuantScheme, QuantValue, ScaleDtype,
+    BlockExtent, BlockScale, BlockSize, QuantScheme, QuantStore, QuantValue, ScaleDtype,
 };
 use cubecl::std::quant::fp4::float_to_e2m1_bits;
 use cubecl::std::quant::round::round_up_to_dtype;
 use cubecl::std::quant::unpack_cast_u32;
+use cubecl::tile::launch::Decline;
 use cubecl::{self as cubecl, cube, prelude::*};
+
+const PACKED_NATIVE_UNSUPPORTED: &str =
+    "unit quantization codec does not serve QuantStore::PackedNative";
+const UNSUPPORTED_CODEC_SCHEME: &str =
+    "unit quantization codec does not serve this (store, value) combination";
+const UNSUPPORTED_CODEC_LEVELS: &str =
+    "unit quantization codec requires 1 or 2 scale levels matching has_coarser";
+const NON_FLOAT_CODEC_ELEMENT: &str =
+    "unit quantization codec requires a floating-point primary element";
 
 /// Symmetric quantization or dequantization codec selected on a map microkernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,6 +56,63 @@ impl QuantCodecKind {
                 has_coarser
             }
         }
+    }
+
+    /// Validates that `scheme`'s `(store, value)` pair is served by the unit codec microkernels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] for [`QuantStore::PackedNative`] or unsupported
+    /// `(QuantStore, QuantValue)` combinations.
+    pub const fn admits_scheme(scheme: QuantScheme) -> Result<(), Decline> {
+        match (scheme.store, scheme.value) {
+            (QuantStore::PackedNative(_), _) => Err(Decline::Unserved {
+                why: PACKED_NATIVE_UNSUPPORTED,
+            }),
+            (
+                QuantStore::Native,
+                QuantValue::Q8F | QuantValue::Q8S | QuantValue::E4M3 | QuantValue::E5M2,
+            )
+            | (
+                QuantStore::PackedU32(_),
+                QuantValue::Q8F
+                | QuantValue::Q8S
+                | QuantValue::Q4F
+                | QuantValue::Q4S
+                | QuantValue::Q2F
+                | QuantValue::Q2S
+                | QuantValue::E4M3
+                | QuantValue::E5M2
+                | QuantValue::E2M1,
+            ) => Ok(()),
+            _ => Err(Decline::Unserved {
+                why: UNSUPPORTED_CODEC_SCHEME,
+            }),
+        }
+    }
+
+    /// Validates that this codec configuration and floating-point `element` are served by the
+    /// unit codec microkernels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if `element` is non-float, `scheme` uses an unsupported
+    /// `(store, value)` pair, or the scale level count disagrees with `has_coarser`.
+    pub fn admits(self, element: ElemType) -> Result<(), Decline> {
+        if !element.is_float() {
+            return Err(Decline::Unserved {
+                why: NON_FLOAT_CODEC_ELEMENT,
+            });
+        }
+        let scheme = self.scheme();
+        Self::admits_scheme(scheme)?;
+        let expected_levels = usize::from(self.has_coarser()) + 1;
+        if scheme.levels().count() != expected_levels {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_CODEC_LEVELS,
+            });
+        }
+        Ok(())
     }
 }
 

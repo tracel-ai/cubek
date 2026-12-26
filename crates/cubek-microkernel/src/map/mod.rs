@@ -22,7 +22,7 @@ pub use codec::{
 };
 pub use eval::{cast_to_f32, eval_program, eval_program_f32, eval_scalar_map};
 pub use operand::MapTileOperand;
-pub use prng::{GeneratorParams, MapGenerator, PrngState, admits_uniform_element};
+pub use prng::{GeneratorParams, MapGenerator, PrngState};
 pub use program::{
     MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
     MapStepOp,

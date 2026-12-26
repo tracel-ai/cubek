@@ -1,3 +1,5 @@
+use cubecl::features::AtomicUsage;
+use cubecl::ir::{ElemType, Type, UIntKind};
 use cubecl::tile::Tile;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -9,11 +11,13 @@ use cubek_std::microkernel::{
 
 use super::microkernel::cube_radix_top_k_microkernel;
 use super::settings::CubeRadixTopKMicrokernelSettings;
-use crate::radix_top_k::base::{check_shared_u32_atomics, resolve_units_count};
+use crate::radix_top_k::base::MAX_RADIX_UNITS_COUNT;
 use crate::radix_top_k::selector::RadixSelector;
 use crate::radix_top_k::{RadixTopKOperand, RadixTopKWorkItem, SelectScan};
 
 const ZERO_UNITS: &str = "cube radix top-k requires at least one unit per cube";
+const SHARED_U32_ATOMICS_UNSUPPORTED: &str =
+    "radix top-k microkernel requires shared u32 atomic add and load/store";
 const REGISTER_COUNT: u32 = 16;
 
 /// Cube-scope 256-bin radix-histogram top-`k` selection microkernel supporting runtime `k`.
@@ -61,7 +65,7 @@ impl CubeRadixTopKMicrokernel {
     ///
     /// Returns [`Decline::Unserved`] when `hw` lacks shared `Atomic<u32>` `Add | LoadStore`.
     pub fn runs_on(hw: &Hardware) -> Result<(), Decline> {
-        check_shared_u32_atomics(hw)
+        Self::check_shared_u32_atomics(hw)
     }
 
     /// Returns the work item this microkernel was resolved for.
@@ -93,6 +97,31 @@ impl CubeRadixTopKMicrokernel {
             self.scan,
             self.shared_rank_cap_count,
         )
+    }
+}
+
+impl CubeRadixTopKMicrokernel {
+    fn check_shared_u32_atomics(hw: &Hardware) -> Result<(), Decline> {
+        let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
+        if !hw
+            .properties
+            .shared_atomic_type_usage(u32_atomic)
+            .is_superset(AtomicUsage::Add | AtomicUsage::LoadStore)
+        {
+            return Err(Decline::Unserved {
+                why: SHARED_U32_ATOMICS_UNSUPPORTED,
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve_units_count(hw: &Hardware, requested_units_count: u32) -> u32 {
+        let limits = &hw.properties.hardware;
+        let cap = requested_units_count
+            .min(limits.max_units_per_cube)
+            .min(limits.max_cube_dim.0)
+            .clamp(1, MAX_RADIX_UNITS_COUNT);
+        1u32 << cap.ilog2()
     }
 }
 
@@ -155,7 +184,7 @@ impl Microkernel for CubeRadixTopKMicrokernel {
         if settings.units_per_cube_count == 0 {
             return Err(Decline::Unserved { why: ZERO_UNITS });
         }
-        let units_count = resolve_units_count(hw, settings.units_per_cube_count);
+        let units_count = Self::resolve_units_count(hw, settings.units_per_cube_count);
         let scan = SelectScan::choose(hw, units_count);
         let required =
             shared_memory_bytes_for(*item, units_count, scan, settings.shared_rank_cap_count);
@@ -240,7 +269,6 @@ mod tests {
             writes: ReduceWrites::Both,
             order,
             nan_order: NanOrder::Highest,
-            row_len_count: 1024,
         }
     }
 

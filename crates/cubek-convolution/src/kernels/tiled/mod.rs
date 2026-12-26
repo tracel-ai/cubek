@@ -33,7 +33,7 @@ pub use routines::{ConvRoutineKind, CubeStagedConvSettings};
 pub use spatial::SpatialDim;
 pub use tensors::ConvTensors;
 
-pub(crate) use binding::{ConvBinding, execute_conv_launch};
+pub(crate) use binding::ConvBinding;
 pub(crate) use launcher::ConvLauncher;
 pub(crate) use partitioning::InstructionShape;
 pub(crate) use preparer::CubeStagedConvPreparer;

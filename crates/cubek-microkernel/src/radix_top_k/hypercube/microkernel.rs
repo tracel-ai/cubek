@@ -17,7 +17,7 @@ use crate::reduce::ReduceWrites;
 /// `HypercubeArrivalGate`, and the last-arriving cube merges all `part_count` slices into `out`
 /// (and `indices`) and resets `arrivals[counter]` to zero.
 #[cube]
-pub(crate) fn hypercube_radix_top_k_microkernel<In: Numeric, Out: Numeric, Idx: Numeric>(
+pub fn hypercube_radix_top_k_microkernel<In: Numeric, Out: Numeric, Idx: Numeric>(
     input: &Tile,
     out: &mut Tile,
     indices: &ComptimeOption<Tile>,
@@ -121,7 +121,7 @@ fn select_slice_to_partials<In: Numeric>(
     let outcome = selector
         .runtime()
         .select_tile::<In>(input, target_k, hist, buf_a, buf_b, meta);
-    let k_part = outcome.effective_k as usize;
+    let k_part = outcome.effective_k_count as usize;
     let part_base = part * slot_cap;
 
     let mut part_vals = partials.flat_mut::<In, Const<1>>();
@@ -168,7 +168,7 @@ fn select_slice_to_partials<In: Numeric>(
         part_vals.write(part_base + slot, Vector::new(value_sentinel::<In>()));
         part_idxs.write(part_base + slot, Vector::new(u32::MAX));
     }
-    sync_cube();
+    sync_storage();
 }
 
 /// Merges all `part_count` slices' partial pools (already in strictly ascending original-index
@@ -207,7 +207,7 @@ fn merge_partials_to_output<In: Numeric, Out: Numeric, Idx: Numeric>(
         meta,
     );
 
-    let k_eff = outcome.effective_k as usize;
+    let k_eff = outcome.effective_k_count as usize;
     if k_eff > 0usize {
         match item.order {
             TopKOrder::Index => {
@@ -466,8 +466,9 @@ fn gather_pool_to_shared<In: Numeric>(
 }
 
 /// Compacts selected winners from `partials`/`partial_indices` in-place into indices `0..k_eff`.
-/// Safe because `dst = out_cursor + keep_before <= flat_idx <= tile_pos`, and all reads for a
-/// chunk complete before `sync_cube()` precedes any writes for that chunk.
+/// Safe because `dst = out_cursor + keep_before <= flat_idx <= tile_pos`, all reads for a chunk
+/// complete before `scan_units`'s `sync_cube()` precedes any writes for that chunk, and
+/// `sync_storage()` makes global writes visible before the next chunk or sort pass reads them.
 #[cube]
 fn compact_pool_in_place<In: Numeric>(
     partials: &mut Tile,
@@ -509,7 +510,7 @@ fn compact_pool_in_place<In: Numeric>(
             write_cast::<In, In>(partials, dst, val);
             write_cast::<u32, u32>(partial_indices, dst, orig);
         }
-        sync_cube();
+        sync_storage();
 
         ties_taken = next_ties;
         out_cursor = next_cursor;
@@ -545,7 +546,7 @@ fn sort_partials_descending<In: Numeric>(
                     }
                 }
             }
-            sync_cube();
+            sync_storage();
             k_step >>= 1usize;
         }
         p <<= 1usize;

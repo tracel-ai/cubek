@@ -56,59 +56,6 @@ impl core::fmt::Debug for ConvBinding {
     }
 }
 
-/// Whether `prepared`'s stage fill converts both inputs on the fly (e.g. `f32` to `tf32`).
-pub(crate) fn converts_inputs(prepared: &PreparedLaunch) -> bool {
-    match prepared.blueprint().node_at(0) {
-        Some(MicrokernelNode::Contract(ContractMicrokernel::CubeStagedEpilogue(node))) => {
-            node.walk.reads() != MatmulOperands::AS_BOUND
-        }
-        _ => false,
-    }
-}
-
-/// Binds `tensors` against `prepared` for `problem` and executes the composed contraction kernel.
-///
-/// # Errors
-///
-/// Returns [`Decline`] if the launcher refuses `tensors`' client, if operand binding refuses a
-/// settled width, or if execution preconditions fail.
-pub(crate) fn execute_conv_launch(
-    prepared: &PreparedLaunch,
-    problem: &ConvProblem,
-    tensors: ConvTensors,
-) -> Result<(), Decline> {
-    let operands = tensors.into_operands();
-    let client = operands.client.clone();
-    let launcher = prepared.launcher(&client)?;
-    let binding = ConvBinding::bind(launcher, operands, problem, prepared)?;
-    let widths = prepared
-        .operand_widths()
-        .expect("contraction launch states operand widths");
-    let bounded_extents = bounded_extents_for(prepared);
-    let kernel_operands = KernelOperandsLaunch::three_inputs_with_u32_scalars(
-        binding.input,
-        binding.rhs,
-        binding.bias,
-        &bounded_extents,
-    );
-    prepared.execute::<Buffered>(
-        &client,
-        LaunchOperands {
-            partitioning: binding.launcher.partitioning_arg(),
-            operands: kernel_operands,
-            elements: [
-                problem.sum,
-                problem.elements.lhs,
-                problem.elements.rhs,
-                problem.elements.out,
-            ],
-            output_width_count: widths[2],
-        },
-        (binding.out, Write::Replace),
-        None,
-    )
-}
-
 fn bounded_extents_for(prepared: &PreparedLaunch) -> Vec<u32> {
     let Some(MicrokernelNode::Contract(ContractMicrokernel::PlaneWindow(node))) =
         prepared.blueprint().node_at(0)
@@ -123,6 +70,60 @@ fn bounded_extents_for(prepared: &PreparedLaunch) -> Vec<u32> {
 }
 
 impl ConvBinding {
+    /// Whether `prepared`'s stage fill converts both inputs on the fly (e.g. `f32` to `tf32`).
+    pub fn converts_inputs(prepared: &PreparedLaunch) -> bool {
+        match prepared.blueprint().node_at(0) {
+            Some(MicrokernelNode::Contract(ContractMicrokernel::CubeStagedEpilogue(node))) => {
+                node.walk.reads() != MatmulOperands::AS_BOUND
+            }
+            _ => false,
+        }
+    }
+
+    /// Binds `tensors` against `prepared` for `problem` and executes the composed contraction
+    /// kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] if the launcher refuses `tensors`' client, if operand binding refuses a
+    /// settled width, or if execution preconditions fail.
+    pub fn execute_conv_launch(
+        prepared: &PreparedLaunch,
+        problem: &ConvProblem,
+        tensors: ConvTensors,
+    ) -> Result<(), Decline> {
+        let operands = tensors.into_operands();
+        let client = operands.client.clone();
+        let launcher = prepared.launcher(&client)?;
+        let binding = Self::bind(launcher, operands, problem, prepared)?;
+        let widths = prepared
+            .operand_widths()
+            .expect("contraction launch states operand widths");
+        let bounded_extents = bounded_extents_for(prepared);
+        let kernel_operands = KernelOperandsLaunch::three_inputs_with_u32_scalars(
+            binding.input,
+            binding.rhs,
+            binding.bias,
+            &bounded_extents,
+        );
+        prepared.execute::<Buffered>(
+            &client,
+            LaunchOperands {
+                partitioning: binding.launcher.partitioning_arg(),
+                operands: kernel_operands,
+                elements: [
+                    problem.sum,
+                    problem.elements.lhs,
+                    problem.elements.rhs,
+                    problem.elements.out,
+                ],
+                output_width_count: widths[2],
+            },
+            (binding.out, Write::Replace),
+            None,
+        )
+    }
+
     /// The `operands` of `problem` bound under `launcher` for `prepared`, each masked where a box
     /// overhangs it, both inputs as words when `prepared` converts inputs on stage fill.
     ///
@@ -148,7 +149,7 @@ impl ConvBinding {
         let [lhs_width, rhs_width, out_width] = prepared
             .operand_widths()
             .expect("contraction launch states operand widths");
-        let converts = converts_inputs(prepared);
+        let converts = Self::converts_inputs(prepared);
         let [lhs, rhs] = [problem.elements.lhs, problem.elements.rhs]
             .map(|stored| InputElement::of(stored, converts));
         let input = launcher

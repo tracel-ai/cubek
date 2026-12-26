@@ -4,7 +4,7 @@ use cubecl::ir::ElemType;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::{Compaction, PhysicalAxisMap};
 use cubecl::tile::{Dimension, Levels, Monoid, Partitioning, Projection};
-use cubek_microkernel::map::procedural::resample_properties;
+use cubek_microkernel::map::procedural::ResampleProperties;
 use cubek_microkernel::matmul::plane::PlaneWindowMatmulMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
@@ -136,7 +136,7 @@ impl ResampledReduceSpecs {
             });
         }
         let space = stage.problem.space();
-        let props = resample_properties(*mode);
+        let props = ResampleProperties::of(*mode);
         if space.extent(*tap_h) != props.tap_count || space.extent(*tap_w) != props.tap_count {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_RESAMPLED,
@@ -380,7 +380,7 @@ fn stage_window_bytes(
     channels_per_cube: usize,
     vector_size: usize,
 ) -> usize {
-    let props = resample_properties(specs.mode);
+    let props = ResampleProperties::of(specs.mode);
     let taps = props.tap_count;
     let radius = props.radius_count();
     let projection = Projection::new(
@@ -409,11 +409,9 @@ fn stage_window_bytes(
             panic!("stage_window_bytes: {other:?} is not a dimension of the resampled space")
         }
     };
-    let window_vectors: usize = Compaction::new(&projection, vector_size, extent_of)
-        .extents()
-        .iter()
-        .product();
-    window_vectors * vector_size * specs.element.size().max(1)
+    Compaction::new(&projection, vector_size, extent_of).cells_in_lines_of(vector_size)
+        * vector_size
+        * specs.element.size().max(1)
 }
 
 fn tap_axis_map(
@@ -482,7 +480,7 @@ mod tests {
 
     impl Composable for ResampledFixture {
         fn describe(&self, recorder: &mut CompositionRecorder) {
-            let taps = resample_properties(self.mode).tap_count;
+            let taps = ResampleProperties::of(self.mode).tap_count;
             recorder.dims(&[
                 (BATCH, self.batch),
                 (OH, self.out_hw[0]),
@@ -617,5 +615,38 @@ mod tests {
             matches!(declined, Err(Decline::SharedMemoryPastDevice { .. })),
             "expected SharedMemoryPastDevice, got {declined:?}"
         );
+    }
+
+    #[test]
+    fn steep_lanczos3_window_fits_inside_48_kib_budget() {
+        let mut hw = devices::h100();
+        devices::topology(&mut hw).max_shared_memory_size = 48 * 1024;
+        let steep = ResampledFixture {
+            batch: 1,
+            in_hw: [64, 64],
+            out_hw: [2, 2],
+            channels: 64,
+            mode: ResampleMode::Lanczos3,
+            row: ResampleRational {
+                scale: 32,
+                offset: 31,
+                divisor: 2,
+            },
+            col: ResampleRational {
+                scale: 32,
+                offset: 31,
+                divisor: 2,
+            },
+        };
+        let settings = ScopeSettings::Cube(CubeCompositionSettings {
+            planes_per_cube_count: 1,
+            rows_per_plane_count: Some(1),
+            cols_per_unit_count: Some(1),
+            stage_input: true,
+            ..CubeCompositionSettings::DEFAULT
+        });
+        let prepared = PreparedLaunch::prepare_composable(&hw, &steep, &settings)
+            .expect("64x64 -> 2x2, C=64, Lanczos3, f32 window fits inside 48 KiB");
+        assert!(prepared.grid().shared_memory <= 48 * 1024);
     }
 }

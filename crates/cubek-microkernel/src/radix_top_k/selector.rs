@@ -7,28 +7,29 @@ use crate::radix_top_k::{OrderKey, SelectScan, Threshold};
 /// Selection outcome produced by [`RadixSelector`], pairing the threshold key and tie budget with
 /// the observed valid element count and effective `k`.
 #[derive(CubeType, Clone, Copy, Debug)]
-pub(crate) struct SelectOutcome {
-    /// Threshold key and tie budget for `effective_k` elements (all zero when `effective_k == 0`).
+pub struct SelectOutcome {
+    /// Threshold key and tie budget for `effective_k_count` elements (all zero when
+    /// `effective_k_count == 0`).
     pub threshold: Threshold,
     /// Total valid in-bounds elements counted on pass 0.
     pub valid_count: u32,
     /// Effective selection count `min(target_k, valid_count)`.
-    pub effective_k: u32,
+    pub effective_k_count: u32,
 }
 
 /// Exclusive prefix-scan result for one unit across a cube-wide chunk of `units` elements.
 #[derive(CubeType, Clone, Copy, Debug)]
-pub(crate) struct UnitScan {
+pub struct UnitScan {
     /// Sum of values from units `0..UNIT_POS`.
     pub exclusive: u32,
     /// Total sum across all units `0..units`.
     pub total: u32,
 }
 
-/// Crate-private Behavior Struct performing 256-bin MSB-first radix selection and cube-wide
-/// exclusive prefix scans over shared memory.
+/// Behavior struct performing 256-bin MSB-first radix selection and cube-wide exclusive prefix
+/// scans over shared memory.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct RadixSelector {
+pub struct RadixSelector {
     #[cube(comptime)]
     units_count: u32,
     #[cube(comptime)]
@@ -40,7 +41,7 @@ pub(crate) struct RadixSelector {
 impl RadixSelector {
     /// Creates a radix selector configured for `units_count` units per cube, `scan`, and
     /// `nan_order`.
-    pub(crate) const fn new(units_count: u32, scan: SelectScan, nan_order: NanOrder) -> Self {
+    pub const fn new(units_count: u32, scan: SelectScan, nan_order: NanOrder) -> Self {
         Self {
             units_count,
             scan,
@@ -49,7 +50,7 @@ impl RadixSelector {
     }
 
     /// Bytes of shared memory required by the histogram, scan buffers, and broadcast metadata.
-    pub(crate) const fn shared_memory_bytes(&self) -> usize {
+    pub const fn shared_memory_bytes(&self) -> usize {
         // `hist` (256 u32) + `buf_a` (256 u32) + `buf_b` (256 u32 for Shared, or 16 u32 for
         // Planes) + `meta` (4 u32).
         (256 + 256 + self.scan.aux_words_count() + 4) * size_of::<u32>()
@@ -61,7 +62,7 @@ impl RadixSelector {
     /// Selects the `k`-th largest threshold over all in-bounds elements of `input` (a flat 1-D row
     /// or slice window), returning both the threshold and the observed valid element count.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn select_tile<In: Numeric>(
+    pub fn select_tile<In: Numeric>(
         &self,
         input: &Tile,
         target_k: u32,
@@ -128,11 +129,11 @@ impl RadixSelector {
         SelectOutcome {
             threshold: Threshold {
                 key: prefix,
-                kept: kept_above,
-                ties: remaining,
+                kept_count: kept_above,
+                ties_count: remaining,
             },
             valid_count,
-            effective_k,
+            effective_k_count: effective_k,
         }
     }
 
@@ -140,7 +141,7 @@ impl RadixSelector {
     /// `part_count` slices of `slot_cap` entries (`partials[p * slot_cap + s]`, valid iff
     /// `partial_indices[p * slot_cap + s] != u32::MAX`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn select_pool<In: Numeric>(
+    pub fn select_pool<In: Numeric>(
         &self,
         partials: &Tile,
         partial_indices: &Tile,
@@ -215,18 +216,18 @@ impl RadixSelector {
         SelectOutcome {
             threshold: Threshold {
                 key: prefix,
-                kept: kept_above,
-                ties: remaining,
+                kept_count: kept_above,
+                ties_count: remaining,
             },
             valid_count,
-            effective_k,
+            effective_k_count: effective_k,
         }
     }
 
     /// Classifies one unit's candidate against `threshold` and runs the cube-wide tie and keep
     /// compaction scans, returning `(keep, dst_slot, next_ties_taken, next_out_cursor)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn compact_chunk(
+    pub fn compact_chunk(
         &self,
         valid: bool,
         key: u32,
@@ -240,7 +241,7 @@ impl RadixSelector {
         let is_gt = select(valid && key > threshold.key, 1u32, 0u32);
         let is_eq = select(valid && key == threshold.key, 1u32, 0u32);
         let eq_scan = self.scan_units(is_eq, buf_a, buf_b, meta);
-        let take_eq = is_eq == 1u32 && (ties_taken + eq_scan.exclusive < threshold.ties);
+        let take_eq = is_eq == 1u32 && (ties_taken + eq_scan.exclusive < threshold.ties_count);
         let keep = select(is_gt == 1u32 || take_eq, 1u32, 0u32);
         let keep_scan = self.scan_units(keep, buf_a, buf_b, meta);
         (
@@ -254,7 +255,7 @@ impl RadixSelector {
     /// Computes a cube-wide exclusive prefix scan of `value` across all `units_count` units using
     /// `self.scan` (`Planes` or `Shared`), returning each unit's exclusive prefix and the cube
     /// total.
-    pub(crate) fn scan_units(
+    pub fn scan_units(
         &self,
         value: u32,
         buf_a: &mut Shared<[u32]>,

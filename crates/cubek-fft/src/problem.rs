@@ -17,7 +17,7 @@ const DEFAULT_UNIT_STAGE_THREADS: u32 = 256;
 
 /// Single-stage composable description of a direct, four-step, or packed-real FFT launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FftProblem {
+pub struct FftProblem {
     /// Whether this stage runs the inverse transform (`+2pi` twiddle sign).
     pub inverse: bool,
     /// Whether the stage is a direct real-valued forward or inverse transform.
@@ -64,7 +64,7 @@ impl Composable for FftProblem {
 }
 
 /// Parameters for dispatching one cube-scope FFT stage through `cubek-compose`.
-pub(crate) struct CubeFftLaunchArgs {
+pub struct CubeFftLaunchArgs {
     pub problem: FftProblem,
     pub in0: Option<TensorBinding>,
     pub in1: Option<TensorBinding>,
@@ -74,8 +74,59 @@ pub(crate) struct CubeFftLaunchArgs {
     pub scale: f32,
 }
 
+impl CubeFftLaunchArgs {
+    /// Prepares and executes this cube-scope FFT stage through [`PreparedLaunch`].
+    #[allow(clippy::result_large_err)]
+    pub fn launch(self, client: &Client) -> Result<(), LaunchError> {
+        let total_work =
+            u32::try_from(self.problem.work_count).map_err(|_| overflow_launch_error())?;
+        let dtype = self.problem.element;
+        let hw = Hardware::from_client(client);
+        let settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+        let prepared = PreparedLaunch::prepare_composable(&hw, &self.problem, &settings)
+            .map_err(decline_to_launch_error)?;
+        let launcher = prepared.launcher(client).map_err(decline_to_launch_error)?;
+
+        let u32_scalars = [total_work, self.runtime_param];
+        let f32_scalars = [self.scale];
+        let operands = match self.in0 {
+            Some(in0) => KernelOperandsLaunch::raw_inputs_with_f32_scalars(
+                RawTensorLaunch::scalar(in0.into_tensor_arg(), dtype),
+                self.in1
+                    .map(|b| RawTensorLaunch::scalar(b.into_tensor_arg(), dtype)),
+                &u32_scalars,
+                &f32_scalars,
+            ),
+            None => KernelOperandsLaunch::scalars_only(&f32_scalars, &u32_scalars),
+        };
+        let raw_outputs = RawOutputsLaunch::three_raw(
+            RawTensorLaunch::scalar(self.out0.into_tensor_arg(), dtype),
+            self.out1
+                .map(|b| RawTensorLaunch::scalar(b.into_tensor_arg(), dtype)),
+            None,
+        );
+
+        prepared
+            .execute_raw::<VoidDestination, StoredTileOperand>(
+                client,
+                LaunchOperands {
+                    partitioning: launcher.partitioning_arg(),
+                    operands,
+                    elements: [dtype; 4],
+                    output_width_count: 1,
+                },
+                None,
+                (),
+                None,
+                Some(raw_outputs),
+                None,
+            )
+            .map_err(decline_to_launch_error)
+    }
+}
+
 /// Parameters for dispatching one unit-scope FFT stage through `cubek-compose`.
-pub(crate) struct UnitFftLaunchArgs {
+pub struct UnitFftLaunchArgs {
     pub problem: FftProblem,
     pub in0: TensorBinding,
     pub in1: Option<TensorBinding>,
@@ -86,100 +137,54 @@ pub(crate) struct UnitFftLaunchArgs {
     pub scale: f32,
 }
 
-/// Prepares and executes a cube-scope FFT stage through [`PreparedLaunch`].
-#[allow(clippy::result_large_err)]
-pub(crate) fn launch_cube_fft(client: &Client, args: CubeFftLaunchArgs) -> Result<(), LaunchError> {
-    let total_work = u32::try_from(args.problem.work_count).map_err(|_| overflow_launch_error())?;
-    let dtype = args.problem.element;
-    let hw = Hardware::from_client(client);
-    let settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
-    let prepared = PreparedLaunch::prepare_composable(&hw, &args.problem, &settings)
-        .map_err(decline_to_launch_error)?;
-    let launcher = prepared.launcher(client).map_err(decline_to_launch_error)?;
+impl UnitFftLaunchArgs {
+    /// Prepares and executes this unit-scope FFT stage through [`PreparedLaunch`].
+    #[allow(clippy::result_large_err)]
+    pub fn launch(self, client: &Client) -> Result<(), LaunchError> {
+        let total = u32::try_from(self.problem.work_count).map_err(|_| overflow_launch_error())?;
+        let dtype = self.problem.element;
+        let hw = Hardware::from_client(client);
+        let units_per_cube_count =
+            DEFAULT_UNIT_STAGE_THREADS.min(hw.properties.hardware.max_units_per_cube.max(1));
+        let settings = ScopeSettings::Unit(UnitCompositionSettings {
+            units_per_cube_count,
+            ..UnitCompositionSettings::DEFAULT
+        });
+        let prepared = PreparedLaunch::prepare_composable(&hw, &self.problem, &settings)
+            .map_err(decline_to_launch_error)?;
+        let launcher = prepared.launcher(client).map_err(decline_to_launch_error)?;
 
-    let u32_scalars = [total_work, args.runtime_param];
-    let f32_scalars = [args.scale];
-    let operands = match args.in0 {
-        Some(in0) => KernelOperandsLaunch::raw_inputs_with_f32_scalars(
-            RawTensorLaunch::scalar(in0.into_tensor_arg(), dtype),
-            args.in1
+        let operands = KernelOperandsLaunch::raw_inputs_with_f32_scalars(
+            RawTensorLaunch::scalar(self.in0.into_tensor_arg(), dtype),
+            self.in1
                 .map(|b| RawTensorLaunch::scalar(b.into_tensor_arg(), dtype)),
-            &u32_scalars,
-            &f32_scalars,
-        ),
-        None => KernelOperandsLaunch::scalars_only(&f32_scalars, &u32_scalars),
-    };
-    let raw_outputs = RawOutputsLaunch::three_raw(
-        RawTensorLaunch::scalar(args.out0.into_tensor_arg(), dtype),
-        args.out1
-            .map(|b| RawTensorLaunch::scalar(b.into_tensor_arg(), dtype)),
-        None,
-    );
+            &[total, self.param0, self.param1],
+            &[self.scale],
+        );
+        let raw_outputs = RawOutputsLaunch::three_raw(
+            RawTensorLaunch::scalar(self.out0.into_tensor_arg(), dtype),
+            self.out1
+                .map(|b| RawTensorLaunch::scalar(b.into_tensor_arg(), dtype)),
+            None,
+        );
 
-    prepared
-        .execute_raw::<VoidDestination, StoredTileOperand>(
-            client,
-            LaunchOperands {
-                partitioning: launcher.partitioning_arg(),
-                operands,
-                elements: [dtype; 4],
-                output_width_count: 1,
-            },
-            None,
-            (),
-            None,
-            Some(raw_outputs),
-            None,
-        )
-        .map_err(decline_to_launch_error)
-}
-
-/// Prepares and executes a unit-scope FFT stage through [`PreparedLaunch`].
-#[allow(clippy::result_large_err)]
-pub(crate) fn launch_unit_fft(client: &Client, args: UnitFftLaunchArgs) -> Result<(), LaunchError> {
-    let total = u32::try_from(args.problem.work_count).map_err(|_| overflow_launch_error())?;
-    let dtype = args.problem.element;
-    let hw = Hardware::from_client(client);
-    let units_per_cube_count =
-        DEFAULT_UNIT_STAGE_THREADS.min(hw.properties.hardware.max_units_per_cube.max(1));
-    let settings = ScopeSettings::Unit(UnitCompositionSettings {
-        units_per_cube_count,
-        ..UnitCompositionSettings::DEFAULT
-    });
-    let prepared = PreparedLaunch::prepare_composable(&hw, &args.problem, &settings)
-        .map_err(decline_to_launch_error)?;
-    let launcher = prepared.launcher(client).map_err(decline_to_launch_error)?;
-
-    let operands = KernelOperandsLaunch::raw_inputs_with_f32_scalars(
-        RawTensorLaunch::scalar(args.in0.into_tensor_arg(), dtype),
-        args.in1
-            .map(|b| RawTensorLaunch::scalar(b.into_tensor_arg(), dtype)),
-        &[total, args.param0, args.param1],
-        &[args.scale],
-    );
-    let raw_outputs = RawOutputsLaunch::three_raw(
-        RawTensorLaunch::scalar(args.out0.into_tensor_arg(), dtype),
-        args.out1
-            .map(|b| RawTensorLaunch::scalar(b.into_tensor_arg(), dtype)),
-        None,
-    );
-
-    prepared
-        .execute_raw::<VoidDestination, StoredTileOperand>(
-            client,
-            LaunchOperands {
-                partitioning: launcher.partitioning_arg(),
-                operands,
-                elements: [dtype; 4],
-                output_width_count: 1,
-            },
-            None,
-            (),
-            None,
-            Some(raw_outputs),
-            None,
-        )
-        .map_err(decline_to_launch_error)
+        prepared
+            .execute_raw::<VoidDestination, StoredTileOperand>(
+                client,
+                LaunchOperands {
+                    partitioning: launcher.partitioning_arg(),
+                    operands,
+                    elements: [dtype; 4],
+                    output_width_count: 1,
+                },
+                None,
+                (),
+                None,
+                Some(raw_outputs),
+                None,
+            )
+            .map_err(decline_to_launch_error)
+    }
 }
 
 fn decline_to_launch_error(decline: Decline) -> LaunchError {

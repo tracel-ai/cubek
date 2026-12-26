@@ -5,7 +5,7 @@ use cubecl::std::tensor::TensorHandle;
 use cubek_std::operand::{FftLayout, FftStageKind};
 
 use crate::fft::{limits::max_shared_fft_n, rfft_large::rfft_large_launch};
-use crate::problem::{CubeFftLaunchArgs, FftProblem, launch_cube_fft};
+use crate::problem::{CubeFftLaunchArgs, FftProblem};
 
 /// Real-valued Fast Fourier Transform.
 pub fn rfft(
@@ -130,25 +130,23 @@ pub fn rfft_launch_padded(
         );
     }
 
-    launch_cube_fft(
-        client,
-        CubeFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: true,
-                stage: FftStageKind::Direct,
-                layout: FftLayout::Planar,
-                dim,
-                work_count: count,
-                fft_len_count: n_fft,
-                element: dtype,
-            },
-            in0: Some(signal),
-            in1: None,
-            out0: spectrum_re,
-            out1: Some(spectrum_im),
-            runtime_param: signal_len as u32,
-            scale: 1.0,
+    CubeFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: true,
+            stage: FftStageKind::Direct,
+            layout: FftLayout::Planar,
+            dim,
+            work_count: count,
+            fft_len_count: n_fft,
+            element: dtype,
         },
-    )
+        in0: Some(signal),
+        in1: None,
+        out0: spectrum_re,
+        out1: Some(spectrum_im),
+        runtime_param: signal_len as u32,
+        scale: 1.0,
+    }
+    .launch(client)
 }

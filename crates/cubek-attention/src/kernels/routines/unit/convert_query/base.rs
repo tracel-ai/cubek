@@ -272,11 +272,15 @@ impl UnitConvertQueryAttentionRoutine {
         ));
         // SAFETY: every unit past the problem's elements writes nothing; each reads `query` at its
         // own coordinate through its strides and writes its own element of `converted`.
+        let address_type = operands
+            .required_address_type()
+            .max(raw_out.required_address_type());
         Ok(move || unsafe {
             unit_composition_kernel::launch_unchecked::<VoidDestination, StoredTileOperand>(
                 client,
                 cube_count,
                 cube_dim,
+                address_type,
                 1,
                 operands,
                 ComptimeOptionArgs::None,

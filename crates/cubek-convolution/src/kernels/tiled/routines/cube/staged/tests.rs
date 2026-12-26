@@ -4,13 +4,13 @@
 use super::*;
 use crate::components::ConvolutionOperation;
 use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, settings};
-use crate::kernels::tiled::binding::converts_inputs;
-use crate::kernels::tiled::launcher::prepare_first_cube_staged;
 use crate::kernels::tiled::routines::test_support::{
     cell_stating_cmma, cmma_8x32_only, cmma_f32_only, cmma_only, cmma_tf32_and_f32, cpu, dense,
     mma_only, nvidia, nvidia_tf32, problems,
 };
-use crate::kernels::tiled::{CI, ConvBias, ConvDecline, ConvProblem, CubeStagedConvSettings, P};
+use crate::kernels::tiled::{
+    CI, ConvBias, ConvBinding, ConvDecline, ConvLauncher, ConvProblem, CubeStagedConvSettings, P,
+};
 use crate::launch::ConvolutionArgs;
 use core::num::NonZeroUsize;
 use cubecl::prelude::CubeCount;
@@ -339,7 +339,7 @@ fn some_setting_serves_each_problem() {
     for hw in [nvidia(), cmma_only(), mma_only()] {
         for (name, problem) in staged_problems() {
             assert!(
-                prepare_first_cube_staged(&hw, &problem).is_ok(),
+                ConvLauncher::prepare_first_cube_staged(&hw, &problem).is_ok(),
                 "no setting serves {name}"
             );
         }
@@ -537,7 +537,7 @@ fn a_problem_that_may_be_rounded_runs_exactly_without_tf32() {
             ..settings::F2X2_P2X2_T16
         };
         let prepared = prepare(&hw, &problem, &settings).expect("the setting prepares");
-        converts_inputs(&prepared)
+        ConvBinding::converts_inputs(&prepared)
     };
     assert!(converts(nvidia_tf32(), 16));
     assert!(!converts(cmma_f32_only(), 16));

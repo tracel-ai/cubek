@@ -57,6 +57,21 @@ impl RawTensorLaunch {
     pub fn f32(tensor: TensorArg) -> Self {
         Self::scalar(tensor, ElemType::Float(cubecl::ir::FloatKind::F32))
     }
+
+    /// Returns the [`AddressType`] required to address every element of this tensor without 32-bit
+    /// overflow.
+    pub fn required_address_type(&self) -> AddressType {
+        let max_offset = self
+            .tensor
+            .shape()
+            .iter()
+            .zip(self.tensor.strides().iter())
+            .fold(1usize, |acc, (&dim, &stride)| {
+                acc.saturating_add(dim.saturating_sub(1).saturating_mul(stride))
+            });
+        let span = max_offset.max(self.tensor.size());
+        AddressType::from_len(span.saturating_mul(self.elem.size().max(1)))
+    }
 }
 
 /// Compile-time specialization key for a [`RawTensor`].

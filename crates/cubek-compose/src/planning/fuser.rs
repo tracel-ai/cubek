@@ -193,7 +193,7 @@ fn build_stage_plans(
             dynamic_dims,
         )],
         Err(groups) => {
-            let consumers = collect_later_consumers(&groups);
+            let consumers = collect_later_consumers(&groups, &operands);
             groups
                 .into_iter()
                 .enumerate()
@@ -227,7 +227,7 @@ fn build_single_stage(
         .iter()
         .flat_map(|node| node.outputs.iter().map(TensorId::index))
         .collect();
-    let inputs = collect_stage_inputs(&group.nodes, &produced);
+    let inputs = collect_stage_inputs(&group.nodes, &produced, &operands);
     let outputs = collect_stage_outputs(&group.nodes, external_outputs, None);
     retain_stage_operands(&group.nodes, &inputs, &outputs, &mut operands);
     let stage_bindings = collect_stage_bindings(&operands, bindings);
@@ -272,15 +272,40 @@ fn retain_stage_operands(
     operands.retain(|spec| used.contains(spec.id.index()));
 }
 
-fn collect_later_consumers(groups: &[StageGroup]) -> Vec<IdSet> {
+fn collect_later_consumers(groups: &[StageGroup], operands: &[OperandSpec]) -> Vec<IdSet> {
     let mut read_by_stage: Vec<IdSet> = groups
         .iter()
         .map(|group| {
-            group
-                .nodes
-                .iter()
-                .flat_map(|node| node.inputs.iter().map(TensorId::index))
-                .collect()
+            let mut reads = IdSet::new();
+            let mut touched = IdSet::new();
+            for node in &group.nodes {
+                for &input in &node.inputs {
+                    reads.insert(input.index());
+                    touched.insert(input.index());
+                }
+                for &output in &node.outputs {
+                    touched.insert(output.index());
+                }
+                if let Some(aux) = problem_auxiliary_id(&node.problem) {
+                    reads.insert(aux.index());
+                    touched.insert(aux.index());
+                }
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for spec in operands {
+                    if touched.contains(spec.id.index())
+                        && let Some(aux) = projection_auxiliary_id(&spec.projection)
+                    {
+                        reads.insert(aux.index());
+                        if touched.insert(aux.index()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            reads
         })
         .collect();
     for index in (0..read_by_stage.len().saturating_sub(1)).rev() {
@@ -309,7 +334,7 @@ fn build_one_stage(
         .iter()
         .flat_map(|node| node.outputs.iter().map(TensorId::index))
         .collect();
-    let inputs = collect_stage_inputs(&group.nodes, &produced);
+    let inputs = collect_stage_inputs(&group.nodes, &produced, operands);
     let reads_after = later_reads.get(stage_index + 1);
     let outputs = collect_stage_outputs(&group.nodes, external_outputs, reads_after);
     let scratch = if reads_after.is_some() {
@@ -416,14 +441,47 @@ fn projection_auxiliary_id(projection: &ProjectionKind) -> Option<TensorId> {
     }
 }
 
-fn collect_stage_inputs(nodes: &[ProblemNode], produced: &IdSet) -> Vec<TensorId> {
+fn collect_stage_inputs(
+    nodes: &[ProblemNode],
+    produced: &IdSet,
+    operands: &[OperandSpec],
+) -> Vec<TensorId> {
     let mut seen = IdSet::new();
+    let mut touched = IdSet::new();
     let mut inputs = Vec::new();
     for node in nodes {
         for &input in &node.inputs {
             let index = input.index();
+            touched.insert(index);
             if !produced.contains(index) && seen.insert(index) {
                 inputs.push(input);
+            }
+        }
+        for &output in &node.outputs {
+            touched.insert(output.index());
+        }
+        if let Some(aux) = problem_auxiliary_id(&node.problem) {
+            let index = aux.index();
+            touched.insert(index);
+            if !produced.contains(index) && seen.insert(index) {
+                inputs.push(aux);
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for spec in operands {
+            if touched.contains(spec.id.index())
+                && let Some(aux) = projection_auxiliary_id(&spec.projection)
+            {
+                let index = aux.index();
+                if touched.insert(index) {
+                    changed = true;
+                }
+                if !produced.contains(index) && seen.insert(index) {
+                    inputs.push(aux);
+                }
             }
         }
     }

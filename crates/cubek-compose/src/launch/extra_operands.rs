@@ -56,6 +56,16 @@ impl ExtraOperandsInnerLaunch {
             ..Self::empty()
         }
     }
+
+    /// Returns the widest [`AddressType`] required by any raw tensor carried in this bundle.
+    pub fn required_address_type(&self) -> AddressType {
+        [&self.raw_in0, &self.raw_in1, &self.raw_in2]
+            .into_iter()
+            .fold(AddressType::U32, |acc, slot| match slot {
+                ComptimeOptionArgs::Some(raw) => acc.max(raw.required_address_type()),
+                ComptimeOptionArgs::None => acc,
+            })
+    }
 }
 
 /// Compilation-time key for [`ExtraOperands`].

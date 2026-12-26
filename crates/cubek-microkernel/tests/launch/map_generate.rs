@@ -95,7 +95,7 @@ impl MapGenerateLaunch {
             element,
         };
         let microkernel = PlaneMapMicrokernel::best(hw, &item, settings)?;
-        let plane_width = microkernel.dispatch_plane_size_count() as usize;
+        let plane_width = hw.dispatch_plane_size().max(1) as usize;
         let lines_per_draw = microkernel.lines_per_draw_count();
         let run_line_count = plane_width * steps * lines_per_draw;
         Ok(Self {

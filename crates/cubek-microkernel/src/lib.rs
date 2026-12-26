@@ -15,8 +15,7 @@
 //!   `PlaneShuffleMatmulMicrokernel`, `PlaneWindowMatmulMicrokernel`,
 //!   `CubeStagedMatmulMicrokernel`, `CubeShuffleMatmulMicrokernel`,
 //!   `HypercubeStagedMatmulMicrokernel`, `CubeStagedMatmulResolved`, `CubeShuffleMatmulResolved`,
-//!   `CubeStagedMatmulResolved`, `CubeShuffleMatmulResolved`, `HypercubeStagedMatmulResolved`,
-//!   `BiasEpilogueApplier`, and `MatmulMicrokernel`.
+//!   `HypercubeStagedMatmulResolved`, `BiasEpilogue`, and `MatmulMicrokernel`.
 //! - `attention`: `UnitAttentionMicrokernel`, `PlaneFragmentAttentionMicrokernel`,
 //!   `PlaneShuffleAttentionMicrokernel`, `CubeStagedAttentionMicrokernel`,
 //!   `CubeUnstagedAttentionMicrokernel`, `HypercubeStagedAttentionMicrokernel`,

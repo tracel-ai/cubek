@@ -1,5 +1,4 @@
-use cubecl::features::AtomicUsage;
-use cubecl::ir::{ElemType, FloatKind, IntKind, Type, UIntKind};
+use cubecl::ir::{ElemType, FloatKind, IntKind, UIntKind};
 use cubecl::tile::Tile;
 use cubecl::tile::launch::Decline;
 use cubecl::{self as cubecl, CubeType, cube, prelude::*};
@@ -9,9 +8,9 @@ use cubek_std::algebra::{NanOrder, TopKOrder};
 use crate::reduce::ReduceWrites;
 
 /// Number of histogram bins per 8-bit radix pass.
-pub(crate) const RADIX_BIN_COUNT: usize = 256;
+pub const RADIX_BIN_COUNT: usize = 256;
 /// Maximum units per cube supported by the 256-bin radix top-`k` microkernels.
-pub(crate) const MAX_RADIX_UNITS_COUNT: u32 = 256;
+pub const MAX_RADIX_UNITS_COUNT: u32 = 256;
 /// Minimum committed plane width needed for the two-level plane prefix scan over 256 bins
 /// (`256 / width <= width`).
 const MIN_PLANE_SCAN_WIDTH_COUNT: u32 = 16;
@@ -22,8 +21,6 @@ const NON_NUMERIC_OUTPUT_ELEM: &str =
     "radix top-k output and index elements must be numeric (not bool or complex)";
 const UNSUPPORTED_VALUE_OUT_ELEM: &str =
     "radix top-k value output element must be supported by OrderKey";
-const SHARED_U32_ATOMICS_UNSUPPORTED: &str =
-    "radix top-k microkernel requires shared u32 atomic add and load/store";
 
 /// Operands bound by a radix top-`k` microkernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,8 +54,6 @@ pub struct RadixTopKWorkItem {
     pub order: TopKOrder,
     /// Total ordering convention applied to IEEE floating-point NaN inputs.
     pub nan_order: NanOrder,
-    /// Nominal row length along the reduced dimension, in elements.
-    pub row_len_count: usize,
 }
 
 impl RadixTopKWorkItem {
@@ -137,7 +132,9 @@ impl SelectScan {
             _ => Self::Shared,
         }
     }
+}
 
+impl SelectScan {
     /// Number of auxiliary `u32` words needed in shared memory for `buf_b`.
     pub(crate) const fn aux_words_count(self) -> usize {
         match self {
@@ -153,40 +150,14 @@ pub struct Threshold {
     /// Full 32-bit [`OrderKey`](crate::radix_top_k::OrderKey) of the `k`-th largest element.
     pub key: u32,
     /// Number of valid elements strictly greater than `key`.
-    pub kept: u32,
-    /// Number of valid elements equal to `key` required to reach `k` (`k - kept`).
-    pub ties: u32,
-}
-
-/// Checks whether `hw` supports shared-memory `Atomic<u32>` add and load/store operations required
-/// by the 256-bin radix histogram.
-pub(crate) fn check_shared_u32_atomics(hw: &Hardware) -> Result<(), Decline> {
-    let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
-    if !hw
-        .properties
-        .shared_atomic_type_usage(u32_atomic)
-        .is_superset(AtomicUsage::Add | AtomicUsage::LoadStore)
-    {
-        return Err(Decline::Unserved {
-            why: SHARED_U32_ATOMICS_UNSUPPORTED,
-        });
-    }
-    Ok(())
-}
-
-/// Resolves the power-of-two cube unit count `<= 256` admitted by `hw` for `requested_units_count`.
-pub(crate) fn resolve_units_count(hw: &Hardware, requested_units_count: u32) -> u32 {
-    let limits = &hw.properties.hardware;
-    let cap = requested_units_count
-        .min(limits.max_units_per_cube)
-        .min(limits.max_cube_dim.0)
-        .clamp(1, MAX_RADIX_UNITS_COUNT);
-    1u32 << cap.ilog2()
+    pub kept_count: u32,
+    /// Number of valid elements equal to `key` required to reach `k` (`k - kept_count`).
+    pub ties_count: u32,
 }
 
 /// Smallest power of two `>= n` (for `n >= 1`).
 #[cube]
-pub(crate) fn next_power_of_two_usize(n: usize) -> usize {
+pub fn next_power_of_two_usize(n: usize) -> usize {
     let mut m = 1usize;
     while m < n {
         m <<= 1usize;
@@ -197,7 +168,7 @@ pub(crate) fn next_power_of_two_usize(n: usize) -> usize {
 /// Deterministic sentinel written to unfilled value slots when `k > row_len`: `-inf` for floats,
 /// `MIN` for signed integers, and `0` for unsigned integers.
 #[cube]
-pub(crate) fn value_sentinel<E: Numeric>() -> E {
+pub fn value_sentinel<E: Numeric>() -> E {
     let elem = elem_type_of::<E>();
     if comptime!(elem.is_float()) {
         E::cast_from(f32::reinterpret(0xFF80_0000u32))
@@ -208,20 +179,20 @@ pub(crate) fn value_sentinel<E: Numeric>() -> E {
 
 /// Writes `Dst::cast_from(val)` to flat 1-D tile `tile` at `slot`.
 #[cube]
-pub(crate) fn write_cast<Src: Numeric, Dst: Numeric>(tile: &mut Tile, slot: usize, val: Src) {
+pub fn write_cast<Src: Numeric, Dst: Numeric>(tile: &mut Tile, slot: usize, val: Src) {
     tile.flat_mut::<Dst, Const<1>>()
         .write(slot, Vector::new(Dst::cast_from(val)));
 }
 
 /// Reads scalar entry `pos` from flat 1-D tile `tile` cast to `u32`.
 #[cube]
-pub(crate) fn read_u32_at<E: Numeric>(tile: &Tile, pos: usize) -> u32 {
+pub fn read_u32_at<E: Numeric>(tile: &Tile, pos: usize) -> u32 {
     u32::cast_from(tile.flat::<E, Const<1>>().read(pos).extract(0usize))
 }
 
 /// Reads scalar entry `pos` from flat 1-D tile `tile` and encodes its 32-bit [`OrderKey`].
 #[cube]
-pub(crate) fn encode_tile_at<E: Numeric>(
+pub fn encode_tile_at<E: Numeric>(
     tile: &Tile,
     pos: usize,
     #[comptime] key_codec: crate::radix_top_k::OrderKey,
@@ -233,7 +204,7 @@ pub(crate) fn encode_tile_at<E: Numeric>(
 
 /// Swaps scalar entries at `a` and `b` in a flat 1-D tile.
 #[cube]
-pub(crate) fn swap_flat_entries<E: Numeric>(tile: &mut Tile, a: usize, b: usize) {
+pub fn swap_flat_entries<E: Numeric>(tile: &mut Tile, a: usize, b: usize) {
     let mut view = tile.flat_mut::<E, Const<1>>();
     let va = view.read(a).extract(0usize);
     let vb = view.read(b).extract(0usize);
@@ -243,7 +214,7 @@ pub(crate) fn swap_flat_entries<E: Numeric>(tile: &mut Tile, a: usize, b: usize)
 
 /// Reads element `pos` of `input` when in bounds, returning `(in_bounds, value, encoded_key)`.
 #[cube]
-pub(crate) fn read_tile_candidate<In: Numeric>(
+pub fn read_tile_candidate<In: Numeric>(
     input: &Tile,
     pos: usize,
     window_len: usize,
@@ -263,14 +234,14 @@ pub(crate) fn read_tile_candidate<In: Numeric>(
 /// Returns whether `(ka, ia)` ranks strictly ahead of `(kb, ib)` in descending-score, lowest-index
 /// order.
 #[cube]
-pub(crate) fn comes_before(ka: u32, ia: u32, kb: u32, ib: u32) -> bool {
+pub fn comes_before(ka: u32, ia: u32, kb: u32, ib: u32) -> bool {
     ka > kb || (ka == kb && ia < ib)
 }
 
 /// Returns whether `(a, a + k_step)` is an active in-bounds comparator pair in Batcher's odd-even
 /// merge sort for block size `p`, stride `k_step`, and active prefix `k_eff`.
 #[cube]
-pub(crate) fn is_batcher_pair(a: usize, b: usize, p: usize, k_step: usize, k_eff: usize) -> bool {
+pub fn is_batcher_pair(a: usize, b: usize, p: usize, k_step: usize, k_eff: usize) -> bool {
     let same_block = (a / (p * 2usize)) == (b / (p * 2usize));
     let is_pair_start = select(
         k_step == p,
@@ -283,7 +254,7 @@ pub(crate) fn is_batcher_pair(a: usize, b: usize, p: usize, k_step: usize, k_eff
 /// Ranks `k_eff` entries staged in shared memory descending by `(key, lowest position)` and writes
 /// each entry directly to its final output slot.
 #[cube]
-pub(crate) fn write_ranked_shared<In: Numeric, Out: Numeric, Idx: Numeric>(
+pub fn write_ranked_shared<In: Numeric, Out: Numeric, Idx: Numeric>(
     out: &mut Tile,
     indices: &ComptimeOption<Tile>,
     gathered_keys: &Shared<[u32]>,
@@ -316,7 +287,7 @@ pub(crate) fn write_ranked_shared<In: Numeric, Out: Numeric, Idx: Numeric>(
 /// Writes one selected `(value, orig_idx)` pair to `out` (and `indices` when `ReduceWrites::Both`)
 /// at output slot `slot`.
 #[cube]
-pub(crate) fn write_selected_slot<In: Numeric, Out: Numeric, Idx: Numeric>(
+pub fn write_selected_slot<In: Numeric, Out: Numeric, Idx: Numeric>(
     out: &mut Tile,
     indices: &ComptimeOption<Tile>,
     slot: usize,
@@ -340,7 +311,7 @@ pub(crate) fn write_selected_slot<In: Numeric, Out: Numeric, Idx: Numeric>(
 /// Fills output slots `[start_slot .. slot_cap)` in parallel across the cube with deterministic
 /// sentinels (`-inf` / `MIN` / `0` for values, `u32::MAX` for indices).
 #[cube]
-pub(crate) fn fill_sentinel_slots<Out: Numeric, Idx: Numeric>(
+pub fn fill_sentinel_slots<Out: Numeric, Idx: Numeric>(
     out: &mut Tile,
     indices: &ComptimeOption<Tile>,
     start_slot: usize,

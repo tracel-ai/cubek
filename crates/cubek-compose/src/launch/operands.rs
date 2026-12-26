@@ -346,6 +346,14 @@ impl KernelOperandsLaunch {
             })),
         }
     }
+
+    /// Returns the widest [`AddressType`] required by any raw input tensor in this bundle.
+    pub fn required_address_type(&self) -> AddressType {
+        match &self.extra {
+            ComptimeOptionArgs::Some(extra) => extra.required_address_type(),
+            ComptimeOptionArgs::None => AddressType::U32,
+        }
+    }
 }
 
 #[cube]
@@ -619,6 +627,11 @@ impl KernelOperands {
     /// - `u32_scalar1` is `ComptimeOption::Some` for this launch.
     pub fn u32_scalar1(&self) -> u32 {
         self.u32_scalar1.unwrap()
+    }
+
+    /// Returns optional inline runtime `u32` scalar leaf 1.
+    pub fn optional_u32_scalar1(&self) -> ComptimeOption<u32> {
+        self.u32_scalar1
     }
 
     /// Reads the runtime `u32` scalar leaf at compile-time `index`, preferring inline

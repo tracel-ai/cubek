@@ -607,7 +607,7 @@ impl MapPreparer {
             .min(limits.max_units_per_cube)
             .min(limits.max_cube_dim.0)
             .max(1);
-        let microkernel = CubeTileCastMicrokernel::new(specs.per_word_count);
+        let microkernel = CubeTileCastMicrokernel::new();
         extractor.finalize_stage(
             hw,
             contract,
@@ -665,7 +665,7 @@ impl MapPreparer {
             elem_bytes,
         );
         let width = vectorization.width((), |_| hw.vector_ceiling(specs.element));
-        let lanes = microkernel.dispatch_plane_size_count() as usize;
+        let lanes = hw.dispatch_plane_size().max(1) as usize;
         let lines_per_draw = microkernel.lines_per_draw_count();
         let default_steps = DEFAULT_VALUES_PER_LANE_COUNT
             .div_ceil(width * lines_per_draw)
@@ -892,6 +892,7 @@ fn extract_unit_quantize(stage: &StagePlan) -> Result<UnitCodecSpecs, Decline> {
         });
     }
     let (q_node, scheme, s_node, coarser_node) = classify_quantize_nodes(nodes)?;
+    QuantCodecKind::admits_scheme(scheme)?;
     let level_count = scheme.levels().count();
     let has_coarser = level_count == 2;
     if (level_count != 1 && !has_coarser)
@@ -1015,6 +1016,7 @@ fn extract_unit_dequantize(stage: &StagePlan) -> Result<UnitCodecSpecs, Decline>
         });
     }
     let q_binding = q_op.binding_or(UNSUPPORTED_UNIT_CODEC)?;
+    QuantCodecKind::admits_scheme(q_binding.scheme)?;
     let expected_levels = node.inputs.len() - 1;
     if q_binding.scheme.levels().count() != expected_levels {
         return Err(Decline::Unserved {
@@ -1496,5 +1498,72 @@ mod tests {
         let err = super::MapSpecs::extract(&stage)
             .expect_err("restricted dim colliding with RowStore WIDTH must decline");
         assert!(!err.is_broken());
+    }
+
+    #[test]
+    fn unit_codec_extract_declines_packed_native_and_unsupported_values() {
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+        use cubecl::tile::launch::Decline;
+
+        let h100 = devices::h100();
+        let one_level = |value, store| {
+            QuantScheme::new(value, store).with_levels([BlockScale::per_tensor(ScaleDtype::F32)])
+        };
+        for scheme in [
+            one_level(QuantValue::Q8S, QuantStore::PackedNative(0)),
+            one_level(QuantValue::Q4S, QuantStore::Native),
+            one_level(QuantValue::F32, QuantStore::PackedU32(0)),
+        ] {
+            let mut pc = ProblemComposition::new(Space::new(&[(M, 16)]));
+            let x = pc.input(&[M]);
+            let s = pc.input(&[M]);
+            let q = pc.map(
+                MapOp::QuantizeTo {
+                    target_scheme: scheme,
+                },
+                &[x, s],
+            );
+            let so = pc.map(MapOp::RoundScaleUp, &[s]);
+            pc.output(q).output(so);
+            let stage = ExecutionPlan::plan(
+                &h100,
+                pc,
+                &[
+                    OperandBindingSpec::plain(x, F32),
+                    OperandBindingSpec::plain(s, F32),
+                    OperandBindingSpec::stored(q, F32, scheme),
+                    OperandBindingSpec::plain(so, F32),
+                ],
+            )
+            .expect("plans")
+            .stages()[0]
+                .clone();
+            assert!(matches!(
+                super::UnitCodecSpecs::extract(&stage),
+                Err(Decline::Unserved { .. })
+            ));
+
+            let mut dpc = ProblemComposition::new(Space::new(&[(M, 16)]));
+            let dq_in = dpc.input(&[M]);
+            let ds = dpc.input(&[M]);
+            let dq_out = dpc.map(MapOp::Cast, &[dq_in, ds]);
+            dpc.output(dq_out);
+            let dstage = ExecutionPlan::plan(
+                &h100,
+                dpc,
+                &[
+                    OperandBindingSpec::stored(dq_in, F32, scheme),
+                    OperandBindingSpec::plain(ds, F32),
+                    OperandBindingSpec::plain(dq_out, F32),
+                ],
+            )
+            .expect("plans")
+            .stages()[0]
+                .clone();
+            assert!(matches!(
+                super::UnitCodecSpecs::extract(&dstage),
+                Err(Decline::Unserved { .. })
+            ));
+        }
     }
 }

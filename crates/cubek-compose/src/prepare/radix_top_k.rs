@@ -31,12 +31,13 @@ use crate::settings::{CubeCompositionSettings, HypercubeCompositionSettings};
 
 /// Largest static `k` served by register-resident top-`k` carriers before `Auto` routes to radix
 /// histogram selection.
-pub(crate) const MAX_REGISTER_TOP_K_COUNT: usize = 64;
+pub const MAX_REGISTER_TOP_K_COUNT: usize = 64;
 
 const UNSUPPORTED_SELECTION: &str = "stage does not match a standalone single-axis top-k selection";
 const TILED_OPERAND_UNSUPPORTED: &str = "radix top-k kernels do not serve storage-tiled operands";
 const NON_NUMERIC_OPERAND: &str =
     "radix top-k operands must be numeric elements (not bool or complex)";
+const NON_INTEGER_INDEX_OUTPUT: &str = "radix top-k index outputs must use an integer element type";
 const NO_BUFFER_USAGE: &str = "the device does not support this operand element in buffers";
 const NO_ARITHMETIC_USAGE: &str = "the device does not support arithmetic on this element";
 const INVALID_RUNTIME_K: &str = "top-k runtime_k_input must reference a scalar integer operand";
@@ -54,7 +55,7 @@ const PARTIALS_TOO_SHORT: &str =
 /// Extracted dimensions, element types, and runtime-`k` metadata of a standalone top-`k` selection
 /// stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RadixTopKSpecs {
+pub struct RadixTopKSpecs {
     /// Number of independent rows selected.
     pub row_count: usize,
     /// Nominal number of elements along the reduced dimension.
@@ -78,7 +79,7 @@ pub(crate) struct RadixTopKSpecs {
 
 impl RadixTopKSpecs {
     /// Returns whether `stage` declares a standalone selection node with `runtime_k_input`.
-    pub(crate) fn has_runtime_k(stage: &StagePlan) -> bool {
+    pub fn has_runtime_k(stage: &StagePlan) -> bool {
         matches!(
             stage.problem.nodes(),
             [node]
@@ -99,7 +100,7 @@ impl RadixTopKSpecs {
     ///
     /// Returns [`Decline::Unserved`] if `stage` is not a single `TopK` or `ArgTopK` reduction node,
     /// its outputs or optional `runtime_k_input` are invalid, or its slot capacity is zero.
-    pub(crate) fn extract(stage: &StagePlan) -> Result<Self, Decline> {
+    pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
         let node = extractor.single_node(UNSUPPORTED_SELECTION)?;
         let ElementaryProblem::Reduce {
@@ -202,7 +203,6 @@ impl RadixTopKSpecs {
             writes: self.writes,
             order,
             nan_order,
-            row_len_count: self.reduced_count,
         }
     }
 
@@ -211,14 +211,14 @@ impl RadixTopKSpecs {
     }
 }
 
-/// Crate-private Behavior Struct preparing cube- and hypercube-scope radix top-`k` selection
-/// stages directly from graph structure.
-pub(crate) struct RadixTopKPreparer;
+/// Behavior struct preparing cube- and hypercube-scope radix top-`k` selection stages directly
+/// from graph structure.
+pub struct RadixTopKPreparer;
 
 impl RadixTopKPreparer {
     /// Returns whether `stage` can be served by [`CubeRadixTopKMicrokernel`] on `hw` with default
     /// cube settings.
-    pub(crate) fn supports_cube(hw: &Hardware, stage: &StagePlan) -> bool {
+    pub fn supports_cube(hw: &Hardware, stage: &StagePlan) -> bool {
         admitted_default_item(hw, stage).is_some_and(|item| {
             CubeRadixTopKMicrokernel::best(hw, &item, &CubeRadixTopKMicrokernelSettings::DEFAULT)
                 .is_ok()
@@ -227,7 +227,7 @@ impl RadixTopKPreparer {
 
     /// Returns whether `stage` can be served by [`HypercubeRadixTopKMicrokernel`] on `hw` with
     /// default hypercube settings.
-    pub(crate) fn supports_hypercube(hw: &Hardware, stage: &StagePlan) -> bool {
+    pub fn supports_hypercube(hw: &Hardware, stage: &StagePlan) -> bool {
         admitted_default_item(hw, stage).is_some_and(|item| {
             HypercubeRadixTopKMicrokernel::best(
                 hw,
@@ -244,7 +244,7 @@ impl RadixTopKPreparer {
     ///
     /// Returns [`Decline`] when operand admission fails, `hw` lacks shared `u32` atomics or
     /// sufficient shared memory, or the launch grid or `contract` is declined.
-    pub(crate) fn prepare_cube(
+    pub fn prepare_cube(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &RadixTopKSpecs,
@@ -309,7 +309,7 @@ impl RadixTopKPreparer {
     /// Returns [`Decline`] when `unit_line_count == 0`, operand admission fails, `hw` lacks
     /// shared/global `u32` atomics or cube-meeting scope, `workspace` is absent or too small, or
     /// the launch grid or `contract` is declined.
-    pub(crate) fn prepare_hypercube(
+    pub fn prepare_hypercube(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &RadixTopKSpecs,
@@ -440,6 +440,11 @@ fn check_admission(hw: &Hardware, specs: &RadixTopKSpecs) -> Result<(), Decline>
         });
     }
     if matches!(specs.writes, ReduceWrites::Indices | ReduceWrites::Both) {
+        if specs.index_elem.is_float() {
+            return Err(Decline::Unserved {
+                why: NON_INTEGER_INDEX_OUTPUT,
+            });
+        }
         let last_index = specs.reduced_count.saturating_sub(1) as u128;
         if let Some(max_index) = ReduceMicrokernel::integer_max_value(specs.index_elem)
             && last_index > max_index

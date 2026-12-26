@@ -6,9 +6,7 @@ use cubecl::std::tensor::TensorHandle;
 use cubek_std::operand::{FftLayout, FftStageKind};
 
 use crate::fft::{FftMode, limits::max_shared_fft_n};
-use crate::problem::{
-    CubeFftLaunchArgs, FftProblem, UnitFftLaunchArgs, launch_cube_fft, launch_unit_fft,
-};
+use crate::problem::{CubeFftLaunchArgs, FftProblem, UnitFftLaunchArgs};
 
 /// Pre-allocated input/output buffers for [`cfft_launch_any_size`]. All four
 /// tensors must be contiguous and share the same shape.
@@ -154,27 +152,25 @@ fn cfft_shared_launch(
     dtype: ElemType,
     plan: CfftPlan,
 ) -> Result<(), LaunchError> {
-    launch_cube_fft(
-        client,
-        CubeFftLaunchArgs {
-            problem: FftProblem {
-                inverse: plan.fft_mode.is_inverse(),
-                real: false,
-                stage: FftStageKind::Direct,
-                layout: FftLayout::Planar,
-                dim: plan.dim,
-                work_count: plan.count,
-                fft_len_count: plan.n_fft,
-                element: dtype,
-            },
-            in0: Some(bindings.input_re),
-            in1: Some(bindings.input_im),
-            out0: bindings.output_re,
-            out1: Some(bindings.output_im),
-            runtime_param: 0,
-            scale: 1.0,
+    CubeFftLaunchArgs {
+        problem: FftProblem {
+            inverse: plan.fft_mode.is_inverse(),
+            real: false,
+            stage: FftStageKind::Direct,
+            layout: FftLayout::Planar,
+            dim: plan.dim,
+            work_count: plan.count,
+            fft_len_count: plan.n_fft,
+            element: dtype,
         },
-    )
+        in0: Some(bindings.input_re),
+        in1: Some(bindings.input_im),
+        out0: bindings.output_re,
+        out1: Some(bindings.output_im),
+        runtime_param: 0,
+        scale: 1.0,
+    }
+    .launch(client)
 }
 
 #[allow(clippy::result_large_err)]
@@ -198,72 +194,66 @@ fn cfft_four_step_launch(
         TensorHandle::new_contiguous(scratch_shape, client.empty(elems * dtype.size()), dtype);
 
     // Step 1: strided FFT_{N1} with fused Cooley-Tukey twiddle.
-    launch_cube_fft(
-        client,
-        CubeFftLaunchArgs {
-            problem: FftProblem {
-                inverse: plan.fft_mode.is_inverse(),
-                real: false,
-                stage: FftStageKind::FourStepRadix1,
-                layout: FftLayout::Planar,
-                dim: plan.dim,
-                work_count: plan.count * n2,
-                fft_len_count: n1,
-                element: dtype,
-            },
-            in0: Some(bindings.input_re),
-            in1: Some(bindings.input_im),
-            out0: scratch_re.clone().binding(),
-            out1: Some(scratch_im.clone().binding()),
-            runtime_param: n2 as u32,
-            scale: 1.0,
+    CubeFftLaunchArgs {
+        problem: FftProblem {
+            inverse: plan.fft_mode.is_inverse(),
+            real: false,
+            stage: FftStageKind::FourStepRadix1,
+            layout: FftLayout::Planar,
+            dim: plan.dim,
+            work_count: plan.count * n2,
+            fft_len_count: n1,
+            element: dtype,
         },
-    )?;
+        in0: Some(bindings.input_re),
+        in1: Some(bindings.input_im),
+        out0: scratch_re.clone().binding(),
+        out1: Some(scratch_im.clone().binding()),
+        runtime_param: n2 as u32,
+        scale: 1.0,
+    }
+    .launch(client)?;
 
     // Step 2: contiguous in-place FFT_{N2}.
-    launch_cube_fft(
-        client,
-        CubeFftLaunchArgs {
-            problem: FftProblem {
-                inverse: plan.fft_mode.is_inverse(),
-                real: false,
-                stage: FftStageKind::FourStepRadix2,
-                layout: FftLayout::Planar,
-                dim: plan.dim,
-                work_count: plan.count * n1,
-                fft_len_count: n2,
-                element: dtype,
-            },
-            in0: None,
-            in1: None,
-            out0: scratch_re.clone().binding(),
-            out1: Some(scratch_im.clone().binding()),
-            runtime_param: n1 as u32,
-            scale: 1.0,
+    CubeFftLaunchArgs {
+        problem: FftProblem {
+            inverse: plan.fft_mode.is_inverse(),
+            real: false,
+            stage: FftStageKind::FourStepRadix2,
+            layout: FftLayout::Planar,
+            dim: plan.dim,
+            work_count: plan.count * n1,
+            fft_len_count: n2,
+            element: dtype,
         },
-    )?;
+        in0: None,
+        in1: None,
+        out0: scratch_re.clone().binding(),
+        out1: Some(scratch_im.clone().binding()),
+        runtime_param: n1 as u32,
+        scale: 1.0,
+    }
+    .launch(client)?;
 
     // Step 3: transpose (N1, N2) -> (N2, N1) into natural output order.
-    launch_unit_fft(
-        client,
-        UnitFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: false,
-                stage: FftStageKind::FourStepTranspose,
-                layout: FftLayout::Planar,
-                dim: plan.dim,
-                work_count: plan.count * plan.n_fft,
-                fft_len_count: 1,
-                element: dtype,
-            },
-            in0: scratch_re.binding(),
-            in1: Some(scratch_im.binding()),
-            out0: bindings.output_re,
-            out1: Some(bindings.output_im),
-            param0: n1 as u32,
-            param1: n2 as u32,
-            scale: 1.0,
+    UnitFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: false,
+            stage: FftStageKind::FourStepTranspose,
+            layout: FftLayout::Planar,
+            dim: plan.dim,
+            work_count: plan.count * plan.n_fft,
+            fft_len_count: 1,
+            element: dtype,
         },
-    )
+        in0: scratch_re.binding(),
+        in1: Some(scratch_im.binding()),
+        out0: bindings.output_re,
+        out1: Some(bindings.output_im),
+        param0: n1 as u32,
+        param1: n2 as u32,
+        scale: 1.0,
+    }
+    .launch(client)
 }

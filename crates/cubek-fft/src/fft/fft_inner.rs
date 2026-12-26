@@ -12,7 +12,9 @@ impl FftMode {
             FftMode::Inverse => 1.,
         }
     }
+}
 
+impl FftMode {
     pub(crate) const fn is_inverse(self) -> bool {
         matches!(self, Self::Inverse)
     }

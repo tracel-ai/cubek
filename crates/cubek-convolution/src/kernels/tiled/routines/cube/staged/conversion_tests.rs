@@ -3,9 +3,8 @@
 
 use crate::components::ConvolutionOperation::{self, BackwardData, BackwardWeight, Forward};
 use crate::eval::benchmarks::settings;
-use crate::kernels::tiled::binding::converts_inputs;
 use crate::kernels::tiled::{
-    ConvDecline, ConvProblem, ConvTensors, CubeStagedConvSettings, execute_conv_launch,
+    ConvBinding, ConvDecline, ConvProblem, ConvTensors, CubeStagedConvSettings,
 };
 use crate::launch::SpatialWindow;
 use cubecl::client::Client;
@@ -153,8 +152,9 @@ impl Shapes {
                 PreparedLaunch::prepare_composable(&hw, &converting, &scope)
             }
         }?;
-        assert_eq!(converts_inputs(&prepared), converted.is_some());
-        execute_conv_launch(&prepared, &problem, tensors).expect("a prepared launch binds");
+        assert_eq!(ConvBinding::converts_inputs(&prepared), converted.is_some());
+        ConvBinding::execute_conv_launch(&prepared, &problem, tensors)
+            .expect("a prepared launch binds");
         let host = HostData::from_tensor_handle(&client, written, HostDataType::F32);
         Ok(host)
     }

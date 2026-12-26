@@ -10,7 +10,7 @@ use crate::{
         FftMode,
         cfft::{CfftBindings, cfft_launch_any_size},
     },
-    problem::{FftProblem, UnitFftLaunchArgs, launch_unit_fft},
+    problem::{FftProblem, UnitFftLaunchArgs},
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -40,28 +40,26 @@ pub(crate) fn rfft_interleaved_large_launch(
     let packed_im = TensorHandle::new_contiguous(packed_shape, client.empty(bytes), dtype);
     let scale = normalization.scale_f32(n_fft)?;
 
-    launch_unit_fft(
-        client,
-        UnitFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: false,
-                stage: FftStageKind::RealPack,
-                layout: FftLayout::Planar,
-                dim,
-                work_count: packed,
-                fft_len_count: 1,
-                element: dtype,
-            },
-            in0: signal.clone().binding(),
-            in1: None,
-            out0: packed_re.clone().binding(),
-            out1: Some(packed_im.clone().binding()),
-            param0: m as u32,
-            param1: signal_len,
-            scale: 1.0,
+    UnitFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: false,
+            stage: FftStageKind::RealPack,
+            layout: FftLayout::Planar,
+            dim,
+            work_count: packed,
+            fft_len_count: 1,
+            element: dtype,
         },
-    )?;
+        in0: signal.clone().binding(),
+        in1: None,
+        out0: packed_re.clone().binding(),
+        out1: Some(packed_im.clone().binding()),
+        param0: m as u32,
+        param1: signal_len,
+        scale: 1.0,
+    }
+    .launch(client)?;
 
     cfft_launch_any_size(
         client,
@@ -76,28 +74,26 @@ pub(crate) fn rfft_interleaved_large_launch(
         FftMode::Forward,
     )?;
 
-    launch_unit_fft(
-        client,
-        UnitFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: false,
-                stage: FftStageKind::RealPost,
-                layout: FftLayout::Interleaved,
-                dim,
-                work_count: post,
-                fft_len_count: 1,
-                element: dtype,
-            },
-            in0: packed_re.binding(),
-            in1: Some(packed_im.binding()),
-            out0: spectrum.tensor(),
-            out1: None,
-            param0: m as u32,
-            param1: 0,
-            scale,
+    UnitFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: false,
+            stage: FftStageKind::RealPost,
+            layout: FftLayout::Interleaved,
+            dim,
+            work_count: post,
+            fft_len_count: 1,
+            element: dtype,
         },
-    )?;
+        in0: packed_re.binding(),
+        in1: Some(packed_im.binding()),
+        out0: spectrum.tensor(),
+        out1: None,
+        param0: m as u32,
+        param1: 0,
+        scale,
+    }
+    .launch(client)?;
     Ok(())
 }
 
@@ -126,28 +122,26 @@ pub(crate) fn irfft_interleaved_large_launch(
     let packed_re = TensorHandle::new_contiguous(packed_shape.clone(), client.empty(bytes), dtype);
     let packed_im = TensorHandle::new_contiguous(packed_shape, client.empty(bytes), dtype);
 
-    launch_unit_fft(
-        client,
-        UnitFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: false,
-                stage: FftStageKind::RealPre,
-                layout: FftLayout::Interleaved,
-                dim,
-                work_count: packed,
-                fft_len_count: 1,
-                element: dtype,
-            },
-            in0: spectrum.tensor(),
-            in1: None,
-            out0: packed_re.clone().binding(),
-            out1: Some(packed_im.clone().binding()),
-            param0: m as u32,
-            param1: spec_bins,
-            scale: 1.0,
+    UnitFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: false,
+            stage: FftStageKind::RealPre,
+            layout: FftLayout::Interleaved,
+            dim,
+            work_count: packed,
+            fft_len_count: 1,
+            element: dtype,
         },
-    )?;
+        in0: spectrum.tensor(),
+        in1: None,
+        out0: packed_re.clone().binding(),
+        out1: Some(packed_im.clone().binding()),
+        param0: m as u32,
+        param1: spec_bins,
+        scale: 1.0,
+    }
+    .launch(client)?;
 
     cfft_launch_any_size(
         client,
@@ -169,27 +163,25 @@ pub(crate) fn irfft_interleaved_large_launch(
     };
     let scale = adjustment / m as f32;
 
-    launch_unit_fft(
-        client,
-        UnitFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: false,
-                stage: FftStageKind::RealUnpack,
-                layout: FftLayout::Planar,
-                dim,
-                work_count: packed,
-                fft_len_count: 1,
-                element: dtype,
-            },
-            in0: packed_re.binding(),
-            in1: Some(packed_im.binding()),
-            out0: signal.clone().binding(),
-            out1: None,
-            param0: m as u32,
-            param1: 0,
-            scale,
+    UnitFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: false,
+            stage: FftStageKind::RealUnpack,
+            layout: FftLayout::Planar,
+            dim,
+            work_count: packed,
+            fft_len_count: 1,
+            element: dtype,
         },
-    )?;
+        in0: packed_re.binding(),
+        in1: Some(packed_im.binding()),
+        out0: signal.clone().binding(),
+        out1: None,
+        param0: m as u32,
+        param1: 0,
+        scale,
+    }
+    .launch(client)?;
     Ok(())
 }

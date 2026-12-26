@@ -204,11 +204,15 @@ impl UnitBlockPagesAttentionRoutine {
         let u32_elem = ElemType::UInt(UIntKind::U32);
         // SAFETY: every unit past `block_pages.len()` writes nothing; each writes its own entry
         // and clamps its page column and pool page index.
+        let address_type = operands
+            .required_address_type()
+            .max(raw_out.required_address_type());
         unsafe {
             unit_composition_kernel::launch_unchecked::<VoidDestination, StoredTileOperand>(
                 client,
                 grid.launch.cube_count.clone(),
                 grid.launch.cube_dim,
+                address_type,
                 1,
                 operands,
                 ComptimeOptionArgs::None,

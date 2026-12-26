@@ -222,7 +222,13 @@ impl ContractSpecs {
         let underflows =
             *direction == WindowDirection::Gradient || padding_counts.iter().any(|&p| p > 0);
         let rhs_across = across.filter(|d| rhs_dims.contains(d));
-        let (epilogue, bias_dims) = extract_bias_epilogue(&extractor, bias_id)?;
+        let (epilogue, bias_dims) = extract_bias_epilogue(
+            &extractor,
+            bias_id,
+            dimensions,
+            &free_dims,
+            out_binding.storage_elem,
+        )?;
 
         let inner_lhs = inner_dim_or_last(lhs_binding.inner_dim, &lhs_dims)?;
         let inner_rhs = inner_dim_or_last(rhs_binding.inner_dim, &rhs_dims)?;
@@ -374,7 +380,7 @@ impl ContractSpecs {
 
 /// Pure launch preparer lowering windowed contractions with optional bias epilogue into
 /// [`CubeStagedContractNode`] (cube scope) or [`PlaneWindowContractNode`] (plane scope).
-pub(crate) struct ContractPreparer;
+pub struct ContractPreparer;
 
 impl ContractPreparer {
     /// Prepares a cube-scope staged contraction launch for `stage` on `hw` under `settings`.
@@ -383,7 +389,7 @@ impl ContractPreparer {
     ///
     /// Returns [`Decline`] when flattening, depthwise grouping, across-plane layout, stage layout,
     /// instruction availability, shared memory, grid limits, or `contract` refuse the launch.
-    pub(crate) fn prepare_cube(
+    pub fn prepare_cube(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &ContractSpecs,
@@ -544,7 +550,7 @@ impl ContractPreparer {
     ///
     /// Returns [`Decline`] when depthwise+bias or wide accumulation is requested, or when the
     /// microkernel, grid, or `contract` decline on `hw`.
-    pub(crate) fn prepare_plane(
+    pub fn prepare_plane(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &ContractSpecs,
@@ -753,16 +759,28 @@ fn extract_contract_nodes(
 fn extract_bias_epilogue(
     extractor: &StageExtractor<'_>,
     bias_id: Option<cubek_std::operand::TensorId>,
+    dimensions: MatmulDimensions,
+    free_dims: &[Dimension],
+    out_elem: ElemType,
 ) -> Result<(ContractEpilogue, Vec<Dimension>), Decline> {
     let Some(id) = bias_id else {
         return Ok((ContractEpilogue::None, Vec::new()));
     };
     let bias_op = extractor.extract_operand(id, UNSUPPORTED_CONTRACT)?;
+    let bias_binding = bias_op.binding_or(UNSUPPORTED_CONTRACT)?;
     let Some(&channel_dim) = bias_op.spec.dims.last() else {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_CONTRACT,
         });
     };
+    if channel_dim != dimensions.n
+        || !bias_op.spec.dims.iter().all(|dim| free_dims.contains(dim))
+        || bias_binding.storage_elem != out_elem
+    {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_CONTRACT,
+        });
+    }
     Ok((
         ContractEpilogue::BiasAdd { dim: channel_dim },
         bias_op.spec.dims.clone(),
@@ -1415,6 +1433,10 @@ fn plane_window_vectorization(
             operand: MatmulOperand::Lhs,
             with: MatmulOperand::Out,
         }),
+        (lhs_dim == Some(MatmulDim::N)).then_some(VectorRequirement::Together {
+            operand: MatmulOperand::Rhs,
+            with: MatmulOperand::Lhs,
+        }),
     ];
     for requirement in requirements.into_iter().flatten() {
         vectorization.require(requirement);
@@ -1597,6 +1619,128 @@ mod tests {
                 panic!("expected PlaneWindow");
             };
             assert_eq!(pnode.bounded_dims, vec![OW, CO, OH, B]);
+        }
+    }
+
+    #[test]
+    fn plane_window_depthwise_forward_nchw_settles_rhs_width_to_lhs_width_one() {
+        struct DepthwiseNchwFixture;
+
+        impl Composable for DepthwiseNchwFixture {
+            fn describe(&self, recorder: &mut CompositionRecorder) {
+                recorder.dims(&[(B, 1), (OH, 8), (OW, 8), (CO, 16), (TH, 3), (TW, 3)]);
+                let lhs = recorder.input(&[B, OH, OW, TH, TW, CO]);
+                recorder.set_windowed_projection_with(
+                    lhs,
+                    &[1, 1],
+                    &[1, 1],
+                    &[0, 0],
+                    WindowDirection::Forward,
+                    false,
+                );
+                let rhs = recorder.input(&[TH, TW, CO]);
+                let out = recorder.contract(lhs, rhs, Semiring::SumProd, &[TH, TW]);
+                recorder.output(out).dynamic(&[B]);
+                let dense_co = Placement {
+                    elem_alignment: ElemAlignment::dense_rows(16),
+                    start_bytes: 0,
+                };
+                recorder.bind(
+                    OperandBindingSpec::plain(lhs, F32)
+                        .with_placement(dense_co)
+                        .with_inner_dim(CO),
+                );
+                recorder.bind(
+                    OperandBindingSpec::plain(rhs, F32)
+                        .with_placement(dense_co)
+                        .with_inner_dim(CO),
+                );
+                recorder.bind(
+                    OperandBindingSpec::plain(out, F32)
+                        .with_placement(Placement {
+                            elem_alignment: ElemAlignment::dense_rows(8),
+                            start_bytes: 0,
+                        })
+                        .with_inner_dim(OW)
+                        .with_accumulator_elem(F32),
+                );
+            }
+        }
+
+        let cpu = devices::cpu_12();
+        let launch = PreparedLaunch::prepare_composable(
+            &cpu,
+            &DepthwiseNchwFixture,
+            &ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
+        )
+        .expect("depthwise NCHW forward prepares on plane window");
+        let [lhs_w, rhs_w, out_w] = launch.operand_widths().expect("widths populated");
+        assert_eq!(lhs_w, 1);
+        assert_eq!(rhs_w, 1);
+        assert_eq!(out_w, 1);
+    }
+
+    #[test]
+    fn extract_bias_epilogue_rejects_wrong_dim_non_free_dim_and_mismatched_elem() {
+        struct BadBiasFixture {
+            bias_dims: &'static [Dimension],
+            bias_elem: ElemType,
+        }
+
+        impl Composable for BadBiasFixture {
+            fn describe(&self, recorder: &mut CompositionRecorder) {
+                recorder.dims(&[
+                    (B, 1),
+                    (OH, 8),
+                    (OW, 8),
+                    (CO, 16),
+                    (TH, 3),
+                    (TW, 3),
+                    (CI, 16),
+                ]);
+                let lhs = recorder.input(&[B, OH, OW, TH, TW, CI]);
+                recorder.set_windowed_projection_with(
+                    lhs,
+                    &[1, 1],
+                    &[1, 1],
+                    &[0, 0],
+                    WindowDirection::Forward,
+                    false,
+                );
+                let rhs = recorder.input(&[CO, TH, TW, CI]);
+                let prod = recorder.contract(lhs, rhs, Semiring::SumProd, &[TH, TW, CI]);
+                let bias = recorder.input(self.bias_dims);
+                let out = recorder.map(MapOp::Add, &[prod, bias]);
+                recorder.output(out);
+                recorder.bind(OperandBindingSpec::plain(lhs, F32).with_inner_dim(CI));
+                recorder.bind(OperandBindingSpec::plain(rhs, F32).with_inner_dim(CI));
+                recorder.bind_plain(bias, self.bias_elem);
+                recorder.bind(OperandBindingSpec::plain(out, F32).with_inner_dim(CO));
+            }
+        }
+
+        let cpu = devices::cpu_12();
+        for fixture in [
+            BadBiasFixture {
+                bias_dims: &[OW],
+                bias_elem: F32,
+            },
+            BadBiasFixture {
+                bias_dims: &[CI, CO],
+                bias_elem: F32,
+            },
+            BadBiasFixture {
+                bias_dims: &[CO],
+                bias_elem: F16,
+            },
+        ] {
+            let err = PreparedLaunch::prepare_composable(
+                &cpu,
+                &fixture,
+                &ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
+            )
+            .expect_err("invalid bias epilogue must decline");
+            assert!(matches!(err, Decline::Unserved { .. }), "{err:?}");
         }
     }
 }

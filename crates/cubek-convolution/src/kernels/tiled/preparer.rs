@@ -1,6 +1,6 @@
 use crate::kernels::tiled::{
     ConvBinding, ConvProblem, ConvTensors, CubeStagedConvPrepared, CubeStagedConvSettings,
-    CubeStagedConvTuneKey, execute_conv_launch, routines::CubeStagedConvSettingsLister,
+    CubeStagedConvTuneKey, routines::CubeStagedConvSettingsLister,
 };
 use cubecl::tile::launch::Decline;
 use cubek_compose::settings::ScopeSettings;
@@ -57,7 +57,7 @@ impl CubeStagedConvPreparer {
         let problem = tensors.problem().with_flatten(self.settings.flatten);
         let prepared =
             PreparedLaunch::prepare_composable(&self.hw, &problem, &self.scope_settings)?;
-        execute_conv_launch(&prepared, &problem, tensors)
+        ConvBinding::execute_conv_launch(&prepared, &problem, tensors)
     }
 
     /// Whether the device runs `tensors` at these settings: prepared and bound, nothing launched.

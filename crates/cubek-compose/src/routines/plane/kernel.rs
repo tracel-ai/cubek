@@ -5,7 +5,7 @@ use cubecl::tile::{Partitioning, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::map::plane::PlaneMapMicrokernel;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
-use cubek_microkernel::matmul::{BiasEpilogueApplier, ContractEpilogue, MatmulOperands};
+use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue, MatmulOperands};
 use cubek_microkernel::reduce::plane::PlaneShuffleReduceMicrokernel;
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
@@ -215,8 +215,8 @@ fn run_plane_window_contract<E: Numeric, D: ServedDestination>(
     let out = served.tile();
     let bias: ComptimeOption<Tile> = match comptime!(node.epilogue) {
         ContractEpilogue::BiasAdd { dim } => {
-            let applier = comptime!(BiasEpilogueApplier::new(dim));
-            ComptimeOption::new_Some(applier.runtime().bias_tile::<EO>(
+            let epilogue = comptime!(BiasEpilogue::new(dim));
+            ComptimeOption::new_Some(epilogue.runtime().bias_tile::<EO>(
                 operands.input2_tensor(),
                 partitioning,
                 node.bias_dims.clone(),
@@ -241,8 +241,8 @@ fn run_plane_window_contract<E: Numeric, D: ServedDestination>(
         #[comptime]
         match node.epilogue {
             ContractEpilogue::BiasAdd { dim } => {
-                let applier = comptime!(BiasEpilogueApplier::new(dim));
-                applier
+                let epilogue = comptime!(BiasEpilogue::new(dim));
+                epilogue
                     .runtime()
                     .apply_plane_bias_in_registers::<EO>(&bias, &out, &plane, inside);
             }

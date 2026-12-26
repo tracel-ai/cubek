@@ -5,7 +5,7 @@ pub mod contract;
 pub mod domain_transform;
 pub mod extract;
 pub mod map;
-pub(crate) mod radix_top_k;
+pub mod radix_top_k;
 pub mod reduce;
 pub mod resampled;
 pub mod row_reduce;

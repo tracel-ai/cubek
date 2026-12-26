@@ -577,18 +577,35 @@ fn dequantize_packed_at<F: Float, NF: Size, FS: Numeric, QS: Int, NQ: Size>(
     #[unroll]
     for i in 0..nq_val {
         let pos = base_pos + i * num_quants;
-        let floats = unpack_quantized_word::<F, NF, QS>(packed_words.extract(i), scheme);
         let (inner_scale, coarser_val) = read_dequantize_scales::<Vector<F, NF>, FS>(
             pos, &*output, scale, coarser, scheme, out_rank,
         );
-        let out_idx = linear_line_offset::<Vector<F, NF>>(
-            work_idx * nq_val + i,
-            &*output,
-            out_rank,
-            output_contiguous,
-            nf_val,
-        );
-        output[out_idx] =
-            dequantize_symmetric_values::<F, NF, FS>(floats, inner_scale, coarser_val);
+        if comptime!(nf_val == num_quants) {
+            let floats = unpack_quantized_word::<F, NF, QS>(packed_words.extract(i), scheme);
+            let out_idx = linear_line_offset::<Vector<F, NF>>(
+                work_idx * nq_val + i,
+                &*output,
+                out_rank,
+                output_contiguous,
+                nf_val,
+            );
+            output[out_idx] =
+                dequantize_symmetric_values::<F, NF, FS>(floats, inner_scale, coarser_val);
+        } else {
+            let size!(NU) = num_quants;
+            let floats = unpack_quantized_word::<F, NU, QS>(packed_words.extract(i), scheme);
+            let deq = dequantize_symmetric_values::<F, NU, FS>(floats, inner_scale, coarser_val);
+            #[unroll]
+            for j in 0..num_quants {
+                let elem_idx = linear_line_offset::<Vector<F, NF>>(
+                    pos + j,
+                    &*output,
+                    out_rank,
+                    output_contiguous,
+                    1usize,
+                );
+                output[elem_idx] = Vector::new(deq.extract(j));
+            }
+        }
     }
 }

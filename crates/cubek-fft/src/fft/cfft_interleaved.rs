@@ -25,7 +25,7 @@ use cubek_std::operand::{FftLayout, FftStageKind};
 use crate::{
     ComplexTensorBinding, ComplexTensorHandle, FftError, FftNormalization,
     fft::{FftMode, cfft::factor_four_step, limits::max_shared_fft_n},
-    problem::{CubeFftLaunchArgs, FftProblem, UnitFftLaunchArgs, launch_cube_fft, launch_unit_fft},
+    problem::{CubeFftLaunchArgs, FftProblem, UnitFftLaunchArgs},
 };
 
 /// Runs a C32 FFT over an interleaved complex tensor along `dim`.
@@ -134,27 +134,25 @@ fn cfft_interleaved_shared_launch(
     plan: CfftPlan,
 ) -> Result<(), FftError> {
     let scale = normalization.scale_f32(plan.n_fft)?;
-    launch_cube_fft(
-        client,
-        CubeFftLaunchArgs {
-            problem: FftProblem {
-                inverse: mode.is_inverse(),
-                real: false,
-                stage: FftStageKind::Direct,
-                layout: FftLayout::Interleaved,
-                dim,
-                work_count: plan.count,
-                fft_len_count: plan.n_fft,
-                element: f32::elem_type_native(),
-            },
-            in0: Some(input.tensor()),
-            in1: None,
-            out0: output.tensor(),
-            out1: None,
-            runtime_param: 0,
-            scale,
+    CubeFftLaunchArgs {
+        problem: FftProblem {
+            inverse: mode.is_inverse(),
+            real: false,
+            stage: FftStageKind::Direct,
+            layout: FftLayout::Interleaved,
+            dim,
+            work_count: plan.count,
+            fft_len_count: plan.n_fft,
+            element: f32::elem_type_native(),
         },
-    )?;
+        in0: Some(input.tensor()),
+        in1: None,
+        out0: output.tensor(),
+        out1: None,
+        runtime_param: 0,
+        scale,
+    }
+    .launch(client)?;
     Ok(())
 }
 
@@ -187,72 +185,66 @@ fn cfft_interleaved_four_step_launch(
     let scratch_im = TensorHandle::new_contiguous(shape, client.empty(byte_len), dtype);
     let scale = normalization.scale_f32(plan.n_fft)?;
 
-    launch_cube_fft(
-        client,
-        CubeFftLaunchArgs {
-            problem: FftProblem {
-                inverse: mode.is_inverse(),
-                real: false,
-                stage: FftStageKind::FourStepRadix1,
-                layout: FftLayout::Interleaved,
-                dim,
-                work_count: num_radix1_cubes,
-                fft_len_count: n1,
-                element: dtype,
-            },
-            in0: Some(input.tensor()),
-            in1: None,
-            out0: scratch_re.clone().binding(),
-            out1: Some(scratch_im.clone().binding()),
-            runtime_param: n2 as u32,
-            scale: 1.0,
+    CubeFftLaunchArgs {
+        problem: FftProblem {
+            inverse: mode.is_inverse(),
+            real: false,
+            stage: FftStageKind::FourStepRadix1,
+            layout: FftLayout::Interleaved,
+            dim,
+            work_count: num_radix1_cubes,
+            fft_len_count: n1,
+            element: dtype,
         },
-    )?;
+        in0: Some(input.tensor()),
+        in1: None,
+        out0: scratch_re.clone().binding(),
+        out1: Some(scratch_im.clone().binding()),
+        runtime_param: n2 as u32,
+        scale: 1.0,
+    }
+    .launch(client)?;
 
-    launch_cube_fft(
-        client,
-        CubeFftLaunchArgs {
-            problem: FftProblem {
-                inverse: mode.is_inverse(),
-                real: false,
-                stage: FftStageKind::FourStepRadix2,
-                layout: FftLayout::Planar,
-                dim,
-                work_count: num_radix2_cubes,
-                fft_len_count: n2,
-                element: dtype,
-            },
-            in0: None,
-            in1: None,
-            out0: scratch_re.clone().binding(),
-            out1: Some(scratch_im.clone().binding()),
-            runtime_param: n1 as u32,
-            scale: 1.0,
+    CubeFftLaunchArgs {
+        problem: FftProblem {
+            inverse: mode.is_inverse(),
+            real: false,
+            stage: FftStageKind::FourStepRadix2,
+            layout: FftLayout::Planar,
+            dim,
+            work_count: num_radix2_cubes,
+            fft_len_count: n2,
+            element: dtype,
         },
-    )?;
+        in0: None,
+        in1: None,
+        out0: scratch_re.clone().binding(),
+        out1: Some(scratch_im.clone().binding()),
+        runtime_param: n1 as u32,
+        scale: 1.0,
+    }
+    .launch(client)?;
 
-    launch_unit_fft(
-        client,
-        UnitFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: false,
-                stage: FftStageKind::FourStepTranspose,
-                layout: FftLayout::Interleaved,
-                dim,
-                work_count: total,
-                fft_len_count: 1,
-                element: dtype,
-            },
-            in0: scratch_re.binding(),
-            in1: Some(scratch_im.binding()),
-            out0: output.tensor(),
-            out1: None,
-            param0: n1 as u32,
-            param1: n2 as u32,
-            scale,
+    UnitFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: false,
+            stage: FftStageKind::FourStepTranspose,
+            layout: FftLayout::Interleaved,
+            dim,
+            work_count: total,
+            fft_len_count: 1,
+            element: dtype,
         },
-    )?;
+        in0: scratch_re.binding(),
+        in1: Some(scratch_im.binding()),
+        out0: output.tensor(),
+        out1: None,
+        param0: n1 as u32,
+        param1: n2 as u32,
+        scale,
+    }
+    .launch(client)?;
     Ok(())
 }
 

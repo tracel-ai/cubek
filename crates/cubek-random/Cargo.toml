@@ -34,7 +34,6 @@ cubecl = { workspace = true, features = ["tile"] }
 cubecl-common = { workspace = true }
 cubecl-environment = { workspace = true }
 
-num-traits = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 half = { workspace = true }

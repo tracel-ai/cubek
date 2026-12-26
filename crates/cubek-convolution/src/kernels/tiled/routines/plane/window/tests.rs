@@ -2,10 +2,10 @@
 
 use crate::components::ConvolutionOperation;
 use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem, problems};
-use crate::kernels::tiled::launcher::prepare_first_plane_window;
-use crate::kernels::tiled::routines::plane_window_scope_settings;
 use crate::kernels::tiled::routines::test_support::{cpu, dense, nvidia};
-use crate::kernels::tiled::{B, CO, ConvBias, ConvDecline, ConvDimension, ConvProblem};
+use crate::kernels::tiled::{
+    B, CO, ConvBias, ConvDecline, ConvDimension, ConvLauncher, ConvProblem, ConvRoutineKind,
+};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::ops::matmul::LhsVectorDimension;
 use cubecl::tile::space::PlaneOrder;
@@ -53,7 +53,7 @@ fn depthwise(bias: ConvBias) -> ConvProblem {
 }
 
 fn first_served(hw: &Hardware, problem: &ConvProblem) -> PreparedLaunch {
-    prepare_first_plane_window(hw, problem).expect("a setting serves the problem")
+    ConvLauncher::prepare_first_plane_window(hw, problem).expect("a setting serves the problem")
 }
 
 /// The order of the planes of a cube of the prepared launch.
@@ -95,7 +95,7 @@ fn units_of(prepared: &PreparedLaunch, problem: &ConvProblem) -> usize {
 #[test]
 fn every_operation_prepares_at_each_block_setting_on_a_cpu_runtime() {
     let hw = cpu(THREAD_COUNT, CORE_COUNT);
-    let settings = plane_window_scope_settings(&hw);
+    let settings = ConvRoutineKind::plane_window_scope_settings(&hw);
     assert_eq!(settings.len(), 2);
     for operation in [
         ConvolutionOperation::Forward,
@@ -133,7 +133,7 @@ fn a_sum_wider_than_the_output_is_declined() {
         },
         ..on(ConvolutionOperation::BackwardData)
     };
-    let refusal = prepare_first_plane_window(&hw, &problem).err();
+    let refusal = ConvLauncher::prepare_first_plane_window(&hw, &problem).err();
     assert_eq!(refusal, Some(ConvDecline::SumWiderThanOutput.into()));
 }
 
@@ -141,7 +141,7 @@ fn a_sum_wider_than_the_output_is_declined() {
 fn a_depthwise_forward_prepares_at_each_block_setting_on_a_cpu_runtime() {
     let hw = cpu(THREAD_COUNT, CORE_COUNT);
     let problem = depthwise(ConvBias::Absent);
-    for scope in plane_window_scope_settings(&hw) {
+    for scope in ConvRoutineKind::plane_window_scope_settings(&hw) {
         let prepared = PreparedLaunch::prepare_composable(&hw, &problem, &scope);
         assert!(prepared.is_ok(), "{:?}", prepared.err());
     }
@@ -152,7 +152,7 @@ fn a_depthwise_forward_prepares_at_each_block_setting_on_a_cpu_runtime() {
 fn a_depthwise_forward_with_a_bias_is_declined() {
     let problem = depthwise(ConvBias::PerChannel);
     let hw = cpu(THREAD_COUNT, CORE_COUNT);
-    let refusal = prepare_first_plane_window(&hw, &problem).err();
+    let refusal = ConvLauncher::prepare_first_plane_window(&hw, &problem).err();
     assert_eq!(refusal, Some(ConvDecline::Depthwise.into()));
 }
 
@@ -175,7 +175,7 @@ fn an_input_vector_not_dividing_the_rows_is_narrowed_not_declined() {
     let problem = layer(ConvolutionOperation::BackwardWeight, ODD_CHANNEL_COUNT);
     let roles = problem.roles();
     let space = problem.space();
-    for scope in plane_window_scope_settings(&hw) {
+    for scope in ConvRoutineKind::plane_window_scope_settings(&hw) {
         let prepared = PreparedLaunch::prepare_composable(&hw, &problem, &scope)
             .expect("the setting prepares");
         let [lhs_w, ..] = prepared.operand_widths().expect("widths");
@@ -254,7 +254,7 @@ fn the_plane_window_routine_serves_a_ranged_plane_width() {
         element: Conv2dElement::F32,
         ..dense()
     };
-    assert!(prepare_first_plane_window(&hw, &ConvProblem::from(&problem)).is_ok());
+    assert!(ConvLauncher::prepare_first_plane_window(&hw, &ConvProblem::from(&problem)).is_ok());
 }
 
 /// An element the device has no matrix instruction for is served by the plane window routine.
@@ -264,14 +264,16 @@ fn the_plane_window_routine_serves_an_f32_problem_without_f32_instructions() {
         element: Conv2dElement::F32,
         ..dense()
     };
-    assert!(prepare_first_plane_window(&nvidia(), &ConvProblem::from(&problem)).is_ok());
+    assert!(
+        ConvLauncher::prepare_first_plane_window(&nvidia(), &ConvProblem::from(&problem)).is_ok()
+    );
 }
 
 /// A depthwise forward needs no matrix instruction either.
 #[test]
 fn the_plane_window_routine_serves_a_depthwise_forward_without_f32_instructions() {
     let problem = depthwise(ConvBias::Absent);
-    assert!(prepare_first_plane_window(&nvidia(), &problem).is_ok());
+    assert!(ConvLauncher::prepare_first_plane_window(&nvidia(), &problem).is_ok());
 }
 
 /// The planes are bounded on the rows, the columns, the dimension across and the outer ones, in

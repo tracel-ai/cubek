@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use cubecl::client::Client;
-use cubecl::ir::ElemType;
+use cubecl::ir::{AddressType, ElemType};
 use cubecl::prelude::{BufferArg, ComptimeOptionArgs, LaunchArg};
 use cubecl::tile::launch::{Decline, DestinationLaunch, StoredTileOperand, TileOperand};
 use cubecl::tile::{Launcher, Space, TileTensorLaunch};
@@ -334,6 +334,24 @@ impl PreparedLaunch {
             operands.output_width_count,
             self.inner.blueprint.step_count() == 0,
         )?;
+        let max_elem_bytes = operands
+            .elements
+            .iter()
+            .map(|e| e.size().max(1))
+            .max()
+            .unwrap_or(1);
+        let address_type = AddressType::from_len(
+            self.inner
+                .concrete_space
+                .cells()
+                .saturating_mul(max_elem_bytes),
+        )
+        .max(operands.operands.required_address_type())
+        .max(
+            raw_outputs
+                .as_ref()
+                .map_or(AddressType::U32, RawOutputsLaunch::required_address_type),
+        );
         // SAFETY: `self.inner.grid` and `self.inner.blueprint` were produced by preparation,
         // `check_execute_preconditions` validated width/workspace/steps, and `PreparedLaunch`'s
         // Assumptions guarantee operands match the prepared partitioning and blueprint.
@@ -342,6 +360,7 @@ impl PreparedLaunch {
                 self.inner.blueprint.scope(),
                 client,
                 &self.inner.grid,
+                address_type,
                 operands.output_width_count,
                 operands.operands,
                 unbound_in,
@@ -488,8 +507,14 @@ fn check_hypercube_preconditions(
             cause: None,
         });
     }
+    let is_radix_top_k = matches!(
+        inner.blueprint.node_at(0),
+        Some(crate::planning::MicrokernelNode::Reduce(
+            crate::planning::ReduceMicrokernel::HypercubeRadixTopK(_)
+        ))
+    );
     if matches!(operands.operands.u32_scalar0, ComptimeOptionArgs::None)
-        || matches!(operands.operands.u32_scalar1, ComptimeOptionArgs::None)
+        || (!is_radix_top_k && matches!(operands.operands.u32_scalar1, ComptimeOptionArgs::None))
     {
         return Err(Decline::Broken {
             condition: HYPERCUBE_MISSING_SPLIT_SCALARS,

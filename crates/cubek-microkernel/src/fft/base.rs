@@ -46,18 +46,10 @@ pub enum FftOperand {
     Output,
 }
 
-/// Largest power of two at most `n`, or `0` when `n == 0`.
-pub(crate) const fn floor_power_of_two(n: usize) -> usize {
-    match n == 0 {
-        true => 0,
-        false => 1usize << (usize::BITS - 1 - n.leading_zeros()),
-    }
-}
-
 /// Computes the flat buffer offset of batch window `window_index` along every axis of `tensor`
 /// other than `axis_dim`.
 #[cube]
-pub(crate) fn window_base_offset<F: Numeric>(
+pub fn window_base_offset<F: Numeric>(
     tensor: &Tensor<F>,
     window_index: usize,
     #[comptime] axis_dim: usize,
@@ -84,7 +76,7 @@ pub(crate) fn window_base_offset<F: Numeric>(
 /// The component offset is applied strictly in scalar index arithmetic rather than shifting the
 /// underlying buffer binding by 4 bytes, preserving alignment on WebGPU backends.
 #[cube]
-pub(crate) fn read_axis_checked<F: Float>(
+pub fn read_axis_checked<F: Float>(
     tensor: &Tensor<F>,
     base: usize,
     stride: usize,
@@ -102,7 +94,7 @@ pub(crate) fn read_axis_checked<F: Float>(
 /// Writes `value` to element `idx` (with interleaved scalar `component` offset `0` or `1`) along
 /// the transform axis when `idx < limit`.
 #[cube]
-pub(crate) fn write_axis_checked<F: Float>(
+pub fn write_axis_checked<F: Float>(
     tensor: &mut Tensor<F>,
     base: usize,
     stride: usize,
@@ -118,18 +110,7 @@ pub(crate) fn write_axis_checked<F: Float>(
 
 #[cfg(test)]
 mod tests {
-    use super::{FftCubeStage, FftKind, FftOperand, FftUnitStage, floor_power_of_two};
-
-    #[test]
-    fn floor_power_of_two_rounds_down_and_handles_zero() {
-        assert_eq!(floor_power_of_two(0), 0);
-        assert_eq!(floor_power_of_two(1), 1);
-        assert_eq!(floor_power_of_two(2), 2);
-        assert_eq!(floor_power_of_two(3), 2);
-        assert_eq!(floor_power_of_two(6144), 4096);
-        assert_eq!(floor_power_of_two(8192), 8192);
-        assert_eq!(floor_power_of_two(12672), 8192);
-    }
+    use super::{FftCubeStage, FftKind, FftOperand, FftUnitStage};
 
     #[test]
     fn fft_descriptor_enums_have_distinct_variants() {

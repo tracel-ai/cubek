@@ -13,7 +13,7 @@ use crate::reduce::ReduceWrites;
 /// Executes cube-scope 256-bin radix-histogram top-`k` selection on one row window `input`,
 /// writing the selected top-`k` elements to `out` (and `indices` when `ReduceWrites::Both`).
 #[cube]
-pub(crate) fn cube_radix_top_k_microkernel<In: Numeric, Out: Numeric, Idx: Numeric>(
+pub fn cube_radix_top_k_microkernel<In: Numeric, Out: Numeric, Idx: Numeric>(
     input: &Tile,
     out: &mut Tile,
     indices: &ComptimeOption<Tile>,
@@ -39,7 +39,7 @@ pub(crate) fn cube_radix_top_k_microkernel<In: Numeric, Out: Numeric, Idx: Numer
             .runtime()
             .select_tile::<In>(input, target_k, &hist, &mut buf_a, &mut buf_b, &mut meta);
 
-        let k_eff = outcome.effective_k as usize;
+        let k_eff = outcome.effective_k_count as usize;
         if k_eff > 0usize {
             match item.order {
                 TopKOrder::Index => {
@@ -120,7 +120,7 @@ fn gather_index_order<In: Numeric, Out: Numeric, Idx: Numeric>(
         ties_taken = next_ties;
         out_cursor = next_cursor;
     }
-    sync_cube();
+    sync_storage();
 }
 
 /// Gathers winners and orders them descending by `(score, lowest index)`, using shared-memory
@@ -247,7 +247,7 @@ fn sort_global_descending<In: Numeric, Out: Numeric, Idx: Numeric>(
                     );
                 }
             }
-            sync_cube();
+            sync_storage();
             k_step >>= 1usize;
         }
         p <<= 1usize;

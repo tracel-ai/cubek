@@ -9,7 +9,7 @@ use crate::fft::base::{read_axis_checked, window_base_offset, write_axis_checked
 
 /// Executes a unit-scope elementwise FFT stage across every unit coordinate in `partitioning`.
 #[cube]
-pub(crate) fn unit_fft_microkernel<F: Float>(
+pub fn unit_fft_microkernel<F: Float>(
     partitioning: &Partitioning,
     in0: &Tensor<F>,
     in1: &ComptimeOption<&Tensor<F>>,
@@ -402,16 +402,9 @@ fn compute_real_pre<F: Float>(
     if k == 0 {
         let in0_base = window_base_offset(in0, window, axis_dim, rank);
         let in0_stride = in0.stride(axis_dim);
-        let in0_limit = in0.shape(axis_dim);
+        let in0_limit = in0.shape(axis_dim).min(spec_bins);
         let x0_re = read_axis_checked(in0, in0_base, in0_stride, in0_limit, 0usize, 0usize);
-        let xm_re = read_axis_checked(
-            in0,
-            in0_base,
-            in0_stride,
-            in0_limit.min(spec_bins),
-            m,
-            0usize,
-        );
+        let xm_re = read_axis_checked(in0, in0_base, in0_stride, in0_limit, m, 0usize);
         (F::new(0.5) * (x0_re + xm_re), F::new(0.5) * (x0_re - xm_re))
     } else {
         let mirror = m - k;

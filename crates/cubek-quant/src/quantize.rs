@@ -2,10 +2,12 @@ use cubecl::{
     ir::ElemType,
     prelude::*,
     std::{quant::check_scale_bindings, tensor::into_contiguous},
+    tensor_vector_size_parallel,
 };
 use cubek_compose::{RawOutputsLaunch, RawTensorLaunch};
 
-use crate::problem::{QuantizeProblem, UnitCodecLauncher};
+use crate::launcher::UnitCodecLauncher;
+use crate::problem::QuantizeProblem;
 use crate::scale::{inner_level, split_levels};
 use crate::scheme::{QuantScheme, QuantStore, QuantValue};
 use crate::utils::{check_block_size_compat, packed_storage_elem};
@@ -45,8 +47,25 @@ pub fn launch_ref(
             if num_elems == 0 || work_items == 0 {
                 return Ok(());
             }
-            let contiguous_pack = input.strides[input.shape.len() - 1 - *dim] == 1;
-            let (input, vector_size) = match (contiguous_pack, num_elems >= 2048) {
+            assert_eq!(
+                input.shape.len(),
+                output.shape.len(),
+                "packed quantization requires input and output to share rank"
+            );
+            let last = input.shape.len() - 1;
+            assert_eq!(
+                input.shape[last],
+                output.shape[last] * num_quants,
+                "packed quantization requires input.shape[last] == output.shape[last] * num_quants"
+            );
+            let pack_axis = input.shape.len() - 1 - *dim;
+            let aligned_pack = tensor_vector_size_parallel(
+                [num_quants, 1].into_iter(),
+                &input.shape,
+                &input.strides,
+                pack_axis,
+            ) == num_quants;
+            let (input, vector_size) = match (aligned_pack, num_elems >= 2048) {
                 (true, _) => (input, num_quants),
                 (false, true) => (
                     into_contiguous(client, input, input_elem).binding(),
@@ -113,7 +132,7 @@ pub fn launch_ref(
 
     let (range_min, range_max) = scheme.value.range();
     let problem = QuantizeProblem {
-        work_items,
+        work_item_count: work_items,
         input_elem,
         scale_elem,
         output_elem,
@@ -140,4 +159,87 @@ pub fn launch_ref(
         &[range_min, range_max],
         raw_outputs,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use cubecl::{
+        prelude::*,
+        std::tensor::TensorHandle,
+        zspace::{shape, strides},
+    };
+
+    use crate::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+
+    #[test]
+    fn packed_u32_row_padded_quantize_and_dequantize_round_trip() {
+        let client = cubecl::test_device().client();
+        let f32_elem = f32::elem_type_native();
+        let u32_elem = u32::elem_type_native();
+        let scheme = QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0))
+            .with_levels([BlockScale::per_tensor(ScaleDtype::F32)]);
+
+        // Backing buffer of 4 rows with row stride 10 (misaligned for num_quants=4).
+        let mut backing = vec![-99.0f32; 4 * 10];
+        for r in 0..4 {
+            for c in 0..8 {
+                backing[r * 10 + c] = (r * 8 + c) as f32 - 15.0;
+            }
+        }
+        let in_handle = TensorHandle::new(
+            client.create_from_slice(f32::as_bytes(&backing)),
+            shape![4, 8],
+            strides![10, 1],
+            f32_elem,
+        );
+        let scale_in = TensorHandle::new_contiguous(
+            shape![1],
+            client.create_from_slice(f32::as_bytes(&[1.0f32])),
+            f32_elem,
+        );
+        let packed_out = TensorHandle::zeros(&client, shape![4, 2], u32_elem);
+        let scale_out = TensorHandle::zeros(&client, shape![1], f32_elem);
+
+        super::launch_ref(
+            &client,
+            in_handle.binding(),
+            packed_out.clone().binding(),
+            &[scale_in.binding()],
+            &[scale_out.clone().binding()],
+            &scheme,
+            f32_elem,
+        )
+        .expect("row-padded packed quantize succeeds");
+
+        // Row-padded output buffer `[4, 8]` with strides `[10, 1]` poisoned with sentinels.
+        let out_backing = vec![777.0f32; 4 * 10];
+        let out_handle = TensorHandle::new(
+            client.create_from_slice(f32::as_bytes(&out_backing)),
+            shape![4, 8],
+            strides![10, 1],
+            f32_elem,
+        );
+        crate::dequantize::launch_ref(
+            &client,
+            packed_out.binding(),
+            out_handle.clone().binding(),
+            &[scale_out.binding()],
+            &scheme,
+            f32_elem,
+        )
+        .expect("row-padded packed dequantize succeeds");
+
+        let bytes = client.read_one(out_handle.handle).expect("reads back");
+        let actual = f32::from_bytes(&bytes);
+        for r in 0..4 {
+            for c in 0..8 {
+                let expected = (r * 8 + c) as f32 - 15.0;
+                assert_eq!(actual[r * 10 + c], expected, "mismatch at ({r}, {c})");
+            }
+            // Padding columns must remain untouched.
+            assert_eq!(actual[r * 10 + 8], 777.0, "padding overwritten at ({r}, 8)");
+            assert_eq!(actual[r * 10 + 9], 777.0, "padding overwritten at ({r}, 9)");
+        }
+    }
 }

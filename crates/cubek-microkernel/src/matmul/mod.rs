@@ -20,4 +20,4 @@ pub use base::{
     MatmulRows, MatmulRowsKind, MatmulStage, MatmulStagingCount, MatmulStatement, MatmulStoredTile,
     MatmulWorkItem,
 };
-pub use epilogue::{BiasEpilogueApplier, ContractEpilogue};
+pub use epilogue::{BiasEpilogue, ContractEpilogue};

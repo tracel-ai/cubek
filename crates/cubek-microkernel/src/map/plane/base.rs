@@ -38,8 +38,6 @@ pub struct PlaneMapMicrokernel {
     distribution: PrngDistribution,
     #[cube(comptime)]
     form: TranscendentalForm,
-    #[cube(comptime)]
-    dispatch_plane_size_count: u32,
 }
 
 impl PlaneMapMicrokernel {
@@ -51,11 +49,6 @@ impl PlaneMapMicrokernel {
     /// Returns the transcendental evaluation form selected for Box-Muller draws.
     pub const fn transcendental_form(&self) -> TranscendentalForm {
         self.form
-    }
-
-    /// Returns the feature-free dispatch plane width settled from hardware.
-    pub const fn dispatch_plane_size_count(&self) -> u32 {
-        self.dispatch_plane_size_count
     }
 
     /// Returns the number of output vector lines written per draw step.
@@ -116,15 +109,13 @@ impl Microkernel for PlaneMapMicrokernel {
     }
 
     fn candidates(
-        hw: &Hardware,
+        _hw: &Hardware,
         item: &PlaneMapWorkItem,
         settings: &Self::Settings,
     ) -> impl Iterator<Item = Self> {
-        let dispatch_plane_size_count = hw.dispatch_plane_size().max(1);
         core::iter::once(Self {
             distribution: item.distribution,
             form: settings.form,
-            dispatch_plane_size_count,
         })
     }
 
@@ -165,10 +156,8 @@ mod tests {
             let settings = PlaneMapMicrokernel::settings(&hw);
             let mk = PlaneMapMicrokernel::best(&hw, &item, &settings[0])
                 .expect("feature-free plane map runs on every device");
-            assert_eq!(
-                mk.dispatch_plane_size_count(),
-                hw.dispatch_plane_size().max(1)
-            );
+            assert_eq!(mk.distribution(), PrngDistribution::Uniform);
+            assert!(hw.dispatch_plane_size().max(1) >= 1);
         }
     }
 

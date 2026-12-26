@@ -135,6 +135,7 @@ impl UnitQueryGradientRoutine {
                 tensors.client(),
                 walk.grid.launch.cube_count.clone(),
                 walk.grid.launch.cube_dim,
+                cubecl::ir::AddressType::U32,
                 1,
                 kb_operands,
                 ComptimeOptionArgs::None,

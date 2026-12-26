@@ -1,7 +1,7 @@
 //! Unit-scope canonical routine ([`UnitRoutine`]).
 
 use cubecl::client::Client;
-use cubecl::ir::ElemType;
+use cubecl::ir::{AddressType, ElemType};
 use cubecl::prelude::{ComptimeOptionArgs, LaunchArg};
 use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::launch::{Decline, DestinationLaunch, TileOperand};
@@ -79,11 +79,13 @@ impl UnitRoutine {
         blueprint: CompositionBlueprint,
         elements: [ElemType; 4],
     ) {
+        let address_type = operands.required_address_type();
         // SAFETY: caller upholds this function's `# Safety` contract.
         unsafe {
             Self::launch_with_raw::<O, I>(
                 client,
                 grid,
+                address_type,
                 output_width_count,
                 operands,
                 unbound_in,
@@ -111,6 +113,7 @@ impl UnitRoutine {
     pub unsafe fn launch_with_raw<O: DestinationLaunch, I: TileOperand>(
         client: &Client,
         grid: &Grid,
+        address_type: AddressType,
         output_width_count: usize,
         operands: KernelOperandsLaunch,
         unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
@@ -121,12 +124,18 @@ impl UnitRoutine {
         blueprint: CompositionBlueprint,
         elements: [ElemType; 4],
     ) {
+        let address_type = address_type.max(operands.required_address_type()).max(
+            raw_outputs
+                .as_ref()
+                .map_or(AddressType::U32, RawOutputsLaunch::required_address_type),
+        );
         // SAFETY: caller upholds this function's `# Safety` contract.
         unsafe {
             unit_composition_kernel::launch_unchecked::<O, I>(
                 client,
                 grid.launch.cube_count.clone(),
                 grid.launch.cube_dim,
+                address_type,
                 output_width_count,
                 operands,
                 ComptimeOptionArgs::from(unbound_in),

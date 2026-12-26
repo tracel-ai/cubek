@@ -25,35 +25,35 @@ pub struct ResampleProperties {
 }
 
 impl ResampleProperties {
+    /// Returns the filter support, renormalization, and boundary properties of `mode`.
+    pub const fn of(mode: ResampleMode) -> Self {
+        match mode {
+            ResampleMode::Nearest(_) => Self {
+                tap_count: 1,
+                renormalizes: false,
+                boundary: Boundary::Clamp,
+            },
+            ResampleMode::Bilinear => Self {
+                tap_count: 2,
+                renormalizes: false,
+                boundary: Boundary::Clamp,
+            },
+            ResampleMode::Bicubic => Self {
+                tap_count: 4,
+                renormalizes: false,
+                boundary: Boundary::Clamp,
+            },
+            ResampleMode::Lanczos3 => Self {
+                tap_count: 6,
+                renormalizes: true,
+                boundary: Boundary::Zero,
+            },
+        }
+    }
+
     /// Half-width radius of the filter window in taps (`(tap_count - 1) / 2`).
     pub const fn radius_count(self) -> usize {
         (self.tap_count - 1) / 2
-    }
-}
-
-/// Returns the filter support, renormalization, and boundary properties of `mode`.
-pub const fn resample_properties(mode: ResampleMode) -> ResampleProperties {
-    match mode {
-        ResampleMode::Nearest(_) => ResampleProperties {
-            tap_count: 1,
-            renormalizes: false,
-            boundary: Boundary::Clamp,
-        },
-        ResampleMode::Bilinear => ResampleProperties {
-            tap_count: 2,
-            renormalizes: false,
-            boundary: Boundary::Clamp,
-        },
-        ResampleMode::Bicubic => ResampleProperties {
-            tap_count: 4,
-            renormalizes: false,
-            boundary: Boundary::Clamp,
-        },
-        ResampleMode::Lanczos3 => ResampleProperties {
-            tap_count: 6,
-            renormalizes: true,
-            boundary: Boundary::Zero,
-        },
     }
 }
 
@@ -137,7 +137,7 @@ fn separable_weights_family<E: Float, F: SeparableFilter<E>>(
 where
     <F::Dimension as CubeType>::ExpandType: Reads,
 {
-    let props = comptime!(resample_properties(mode));
+    let props = comptime!(ResampleProperties::of(mode));
     let radius = props.radius_count();
     let mut factors = Sequence::new();
     let axis_count = axes.len();
@@ -188,22 +188,25 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::resample_properties;
+    use super::ResampleProperties;
     use cubecl::tile::kind::Boundary;
     use cubek_std::operand::{NearestResampleMode, ResampleMode};
 
     #[test]
     fn resample_properties_match_filter_support_and_boundaries() {
         assert_eq!(
-            resample_properties(ResampleMode::Nearest(NearestResampleMode::Exact)).tap_count,
+            ResampleProperties::of(ResampleMode::Nearest(NearestResampleMode::Exact)).tap_count,
             1
         );
         assert_eq!(
-            resample_properties(ResampleMode::Bilinear).radius_count(),
+            ResampleProperties::of(ResampleMode::Bilinear).radius_count(),
             0
         );
-        assert_eq!(resample_properties(ResampleMode::Bicubic).radius_count(), 1);
-        let lanczos = resample_properties(ResampleMode::Lanczos3);
+        assert_eq!(
+            ResampleProperties::of(ResampleMode::Bicubic).radius_count(),
+            1
+        );
+        let lanczos = ResampleProperties::of(ResampleMode::Lanczos3);
         assert_eq!(lanczos.tap_count, 6);
         assert_eq!(lanczos.radius_count(), 2);
         assert!(lanczos.renormalizes);

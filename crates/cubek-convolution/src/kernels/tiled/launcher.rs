@@ -1,6 +1,6 @@
 use crate::kernels::tiled::{
-    ConvProblem, ConvRoutineKind, ConvTensors, CubeStagedConvSettings, execute_conv_launch,
-    routines::{CubeStagedConvSettingsLister, plane_window_scope_settings},
+    ConvBinding, ConvProblem, ConvRoutineKind, ConvTensors, CubeStagedConvSettings,
+    routines::CubeStagedConvSettingsLister,
 };
 use cubecl::tile::launch::Decline;
 use cubek_compose::PreparedLaunch;
@@ -37,49 +37,49 @@ impl ConvLauncher {
                 let problem = tensors.problem().with_flatten(pinned.flatten);
                 let scope_settings = pinned.to_scope_settings();
                 let prepared = PreparedLaunch::prepare_composable(hw, &problem, &scope_settings)?;
-                execute_conv_launch(&prepared, &problem, tensors)
+                ConvBinding::execute_conv_launch(&prepared, &problem, tensors)
             }
             ConvRoutineKind::CubeStaged(None) => {
                 let problem = tensors.problem();
-                let prepared = prepare_first_cube_staged(hw, &problem)?;
-                execute_conv_launch(&prepared, &problem, tensors)
+                let prepared = Self::prepare_first_cube_staged(hw, &problem)?;
+                ConvBinding::execute_conv_launch(&prepared, &problem, tensors)
             }
             ConvRoutineKind::PlaneWindow => {
                 let problem = tensors.problem();
-                let prepared = prepare_first_plane_window(hw, &problem)?;
-                execute_conv_launch(&prepared, &problem, tensors)
+                let prepared = Self::prepare_first_plane_window(hw, &problem)?;
+                ConvBinding::execute_conv_launch(&prepared, &problem, tensors)
             }
         }
     }
-}
 
-/// Lists cube-staged settings for `hw` and returns the first that prepares `problem`.
-pub(crate) fn prepare_first_cube_staged(
-    hw: &Hardware,
-    problem: &ConvProblem,
-) -> Result<PreparedLaunch, Decline> {
-    let settings: Vec<CubeStagedConvSettings> = CubeStagedConvSettingsLister::on(hw)
-        .map(|lister| lister.list())
-        .unwrap_or_default();
-    first_served(
-        settings.iter().map(|s| {
-            let scope = s.to_scope_settings();
-            PreparedLaunch::prepare_composable(hw, problem, &scope)
-        }),
-        ROUTINE_LISTS_NO_SETTING,
-    )
-}
+    /// Lists cube-staged settings for `hw` and returns the first that prepares `problem`.
+    pub fn prepare_first_cube_staged(
+        hw: &Hardware,
+        problem: &ConvProblem,
+    ) -> Result<PreparedLaunch, Decline> {
+        let settings: Vec<CubeStagedConvSettings> = CubeStagedConvSettingsLister::on(hw)
+            .map(|lister| lister.list())
+            .unwrap_or_default();
+        first_served(
+            settings.iter().map(|s| {
+                let scope = s.to_scope_settings();
+                PreparedLaunch::prepare_composable(hw, problem, &scope)
+            }),
+            ROUTINE_LISTS_NO_SETTING,
+        )
+    }
 
-/// Lists plane-window settings for `hw` and returns the first that prepares `problem`.
-pub(crate) fn prepare_first_plane_window(
-    hw: &Hardware,
-    problem: &ConvProblem,
-) -> Result<PreparedLaunch, Decline> {
-    let settings = plane_window_scope_settings(hw);
-    first_served(
-        settings
-            .iter()
-            .map(|scope| PreparedLaunch::prepare_composable(hw, problem, scope)),
-        ROUTINE_LISTS_NO_SETTING,
-    )
+    /// Lists plane-window settings for `hw` and returns the first that prepares `problem`.
+    pub fn prepare_first_plane_window(
+        hw: &Hardware,
+        problem: &ConvProblem,
+    ) -> Result<PreparedLaunch, Decline> {
+        let settings = ConvRoutineKind::plane_window_scope_settings(hw);
+        first_served(
+            settings
+                .iter()
+                .map(|scope| PreparedLaunch::prepare_composable(hw, problem, scope)),
+            ROUTINE_LISTS_NO_SETTING,
+        )
+    }
 }

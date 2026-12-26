@@ -1,7 +1,7 @@
 //! Unified sink launcher ([`SinkLauncher`]) and composable arrival-counter zeroing helper.
 
 use cubecl::client::Client;
-use cubecl::ir::{ElemType, UIntKind};
+use cubecl::ir::{AddressType, ElemType, UIntKind};
 use cubecl::prelude::{BufferArg, LaunchArg};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::TileTensorLaunch;
@@ -212,6 +212,7 @@ impl SinkLauncher {
         scope: Scope,
         client: &Client,
         grid: &Grid,
+        address_type: AddressType,
         output_width_count: usize,
         operands: KernelOperandsLaunch,
         unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
@@ -228,6 +229,7 @@ impl SinkLauncher {
                 Scope::Unit => UnitRoutine::launch_with_raw::<O, I>(
                     client,
                     grid,
+                    address_type,
                     output_width_count,
                     operands,
                     unbound_in,

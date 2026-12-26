@@ -12,7 +12,7 @@ use super::microkernel::{
     unit_generate_microkernel, unit_quantize_native_microkernel, unit_quantize_packed_microkernel,
 };
 use super::{UnitMapMicrokernelSettings, UnitMapMode, UnitMapWorkItem};
-use crate::map::{MapGenerator, QuantCodecKind, TranscendentalForm, admits_uniform_element};
+use crate::map::{MapGenerator, QuantCodecKind, TranscendentalForm};
 
 /// Lower bound on live registers per component (four generator states plus the written line).
 const DRAW_REGISTER_COUNT: u32 = 5;
@@ -293,10 +293,10 @@ impl Microkernel for UnitMapMicrokernel {
     fn admits(item: &UnitMapWorkItem) -> Result<(), Decline> {
         match item.mode {
             UnitMapMode::Generate(PrngDistribution::Uniform) => {
-                admits_uniform_element(item.element)
+                MapGenerator::Uniform.admits_element(item.element)
             }
-            UnitMapMode::Generate(PrngDistribution::Normal | PrngDistribution::Bernoulli)
-            | UnitMapMode::Codec(_) => Ok(()),
+            UnitMapMode::Generate(PrngDistribution::Normal | PrngDistribution::Bernoulli) => Ok(()),
+            UnitMapMode::Codec(codec) => codec.admits(item.element),
         }
     }
 
@@ -374,5 +374,46 @@ mod tests {
             element: ElemType::Float(FloatKind::F16),
         };
         assert!(UnitMapMicrokernel::best(&hw, &ok_item, &settings).is_ok());
+    }
+
+    #[test]
+    fn unit_map_declines_packed_native_and_unsupported_codec_values() {
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+
+        let hw = devices::h100();
+        let settings = UnitMapMicrokernelSettings::default();
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let one_level = |value, store| {
+            QuantScheme::new(value, store).with_levels([BlockScale::per_tensor(ScaleDtype::F32)])
+        };
+        for scheme in [
+            one_level(QuantValue::Q8S, QuantStore::PackedNative(0)),
+            one_level(QuantValue::Q4S, QuantStore::Native),
+            one_level(QuantValue::F32, QuantStore::PackedU32(0)),
+            one_level(QuantValue::Index4, QuantStore::PackedU32(0)),
+        ] {
+            for codec in [
+                QuantCodecKind::Quantize {
+                    scheme,
+                    has_coarser: false,
+                },
+                QuantCodecKind::Dequantize {
+                    scheme,
+                    has_coarser: false,
+                },
+            ] {
+                let item = UnitMapWorkItem {
+                    mode: UnitMapMode::Codec(codec),
+                    element: f32_elem,
+                };
+                assert!(
+                    matches!(
+                        UnitMapMicrokernel::best(&hw, &item, &settings),
+                        Err(Decline::Unserved { .. })
+                    ),
+                    "expected Decline::Unserved for {scheme:?}"
+                );
+            }
+        }
     }
 }

@@ -213,11 +213,13 @@ impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
         // attended length, capped at the keys the launch is given, the problem's positions the
         // buffers or their table reach, and the kernel indexes no buffer but through its tiles and
         // each sequence's entry of the lengths.
+        let address_type = operands.required_address_type();
         Ok(move || unsafe {
             unit_composition_kernel::launch_unchecked::<Buffered, StoredTileOperand>(
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
+                address_type,
                 1,
                 operands,
                 ComptimeOptionArgs::None,

@@ -10,7 +10,7 @@ use crate::{
         cfft_interleaved::ensure_non_overlapping_output_layout, limits::max_shared_fft_n,
         real_interleaved_large::rfft_interleaved_large_launch,
     },
-    problem::{CubeFftLaunchArgs, FftProblem, launch_cube_fft},
+    problem::{CubeFftLaunchArgs, FftProblem},
 };
 
 /// Launch a real F32 FFT, treating samples at `signal_len..n_fft` as zero.
@@ -98,26 +98,24 @@ pub fn rfft_interleaved_launch_padded(
             post,
         );
     }
-    launch_cube_fft(
-        client,
-        CubeFftLaunchArgs {
-            problem: FftProblem {
-                inverse: false,
-                real: true,
-                stage: FftStageKind::Direct,
-                layout: FftLayout::Interleaved,
-                dim,
-                work_count: count,
-                fft_len_count: n_fft,
-                element: f32::elem_type_native(),
-            },
-            in0: Some(signal.clone().binding()),
-            in1: None,
-            out0: spectrum.tensor(),
-            out1: None,
-            runtime_param: signal_len_u32,
-            scale,
+    CubeFftLaunchArgs {
+        problem: FftProblem {
+            inverse: false,
+            real: true,
+            stage: FftStageKind::Direct,
+            layout: FftLayout::Interleaved,
+            dim,
+            work_count: count,
+            fft_len_count: n_fft,
+            element: f32::elem_type_native(),
         },
-    )?;
+        in0: Some(signal.clone().binding()),
+        in1: None,
+        out0: spectrum.tensor(),
+        out1: None,
+        runtime_param: signal_len_u32,
+        scale,
+    }
+    .launch(client)?;
     Ok(())
 }

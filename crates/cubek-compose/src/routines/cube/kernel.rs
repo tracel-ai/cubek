@@ -9,9 +9,7 @@ use cubek_microkernel::fft::cube::CubeFftMicrokernel;
 use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeTileCastMicrokernel};
 use cubek_microkernel::map::procedural::separable_weights;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
-use cubek_microkernel::matmul::{
-    BiasEpilogueApplier, ContractEpilogue, MatmulOperands, MatmulRead,
-};
+use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue, MatmulOperands, MatmulRead};
 use cubek_microkernel::radix_top_k::cube::CubeRadixTopKMicrokernel;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
 use cubek_microkernel::reduce::{
@@ -306,8 +304,8 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
     let out = served.tile();
     let bias: ComptimeOption<Tile> = match comptime!(node.epilogue) {
         ContractEpilogue::BiasAdd { dim } => {
-            let applier = comptime!(BiasEpilogueApplier::new(dim));
-            ComptimeOption::new_Some(applier.runtime().bias_tile::<EO>(
+            let epilogue = comptime!(BiasEpilogue::new(dim));
+            ComptimeOption::new_Some(epilogue.runtime().bias_tile::<EO>(
                 operands.input2_tensor(),
                 partitioning,
                 node.bias_dims.clone(),
@@ -328,8 +326,8 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
         #[comptime]
         match node.epilogue {
             ContractEpilogue::BiasAdd { dim } => {
-                let applier = comptime!(BiasEpilogueApplier::new(dim));
-                applier
+                let epilogue = comptime!(BiasEpilogue::new(dim));
+                epilogue
                     .runtime()
                     .apply_cube_bias::<EO>(&bias, &out, &cube, node.walk.drain());
             }
@@ -529,7 +527,7 @@ fn run_cube_tile_cast<S: ServedDestination>(
 ) {
     let input = operands.input0_tile(partitioning);
     let mut output = served.tile();
-    microkernel.runtime().map(&input, &mut output);
+    microkernel.runtime().tile_cast(&input, &mut output);
 }
 
 #[cube]

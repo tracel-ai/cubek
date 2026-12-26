@@ -93,9 +93,10 @@ impl InterpolateTensors {
                 if node.padded_width_count.is_some()
         );
         let checked = !problem.taps_in_bounds() || padded;
+        let mode_boundary = mode_properties(problem.forward.options.mode).boundary;
         let boundary = match checked {
-            true => BoundaryPolicy::Every(mode_properties(problem.forward.options.mode).boundary),
-            false => BoundaryPolicy::Unchecked,
+            true => BoundaryPolicy::Every(mode_boundary),
+            false => BoundaryPolicy::Overhanging(mode_boundary),
         };
         let input = launcher
             .arg(self.input.clone(), problem.element)

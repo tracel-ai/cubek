@@ -64,7 +64,7 @@ impl MapGenerator {
 /// # Errors
 ///
 /// Returns [`Decline::Unserved`] for `bool` and `<= 8`-bit floating-point elements.
-pub const fn admits_uniform_element(element: ElemType) -> Result<(), Decline> {
+const fn admits_uniform_element(element: ElemType) -> Result<(), Decline> {
     match element {
         ElemType::Bool => Err(Decline::Unserved {
             why: "a uniform draw writes no bool",

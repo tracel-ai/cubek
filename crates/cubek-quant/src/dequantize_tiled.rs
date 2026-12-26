@@ -122,8 +122,8 @@ pub fn launch_ref(
 
     let hw = Hardware::from_client(client);
     let problem = DequantizeTiledProblem {
-        rows,
-        cols,
+        row_count: rows,
+        col_count: cols,
         scheme: *scheme,
         output_elem: output_dtype,
     };

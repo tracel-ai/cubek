@@ -1,15 +1,12 @@
 use crate::kernels::tiled::ConvFlatten;
 use core::num::NonZeroUsize;
-use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
-use cubek_compose::settings::{
-    CubeCompositionSettings, CubeContractSettings, PlaneCompositionSettings, PlaneContractSettings,
-    ScopeSettings,
-};
+use cubek_compose::settings::{CubeCompositionSettings, CubeContractSettings, ScopeSettings};
 use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
 use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
-use cubek_std::Hardware;
 use cubek_std::microkernel::StageLayout;
+
+const STAGE_STEPS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 /// The width the input and the rhs are read at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,8 +41,6 @@ pub struct CubeStagedConvSettings {
 }
 
 impl CubeStagedConvSettings {
-    const STAGE_STEPS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
-
     /// An instruction of `rows` rows over the grid of `fragments` a plane and `planes`
     /// planes a cube, reading vectors.
     ///
@@ -65,7 +60,7 @@ impl CubeStagedConvSettings {
             microkernel: CubeStagedMatmulMicrokernelSettings::boxed(fragments, planes),
             rows: NonZeroUsize::new(rows).expect("an instruction has a row"),
             across: NonZeroUsize::MIN,
-            stage_steps: Self::STAGE_STEPS,
+            stage_steps: STAGE_STEPS,
             vectors: CubeStagedConvVectors::Widest,
             flatten: ConvFlatten::Unflattened,
         }
@@ -121,7 +116,9 @@ impl CubeStagedConvSettings {
     pub fn planes(&self) -> usize {
         self.microkernel.planes.count() * self.across.get()
     }
+}
 
+impl CubeStagedConvSettings {
     /// Converts these cube-staged convolution settings into `cubek-compose` [`ScopeSettings`].
     pub(crate) fn to_scope_settings(self) -> ScopeSettings {
         ScopeSettings::Cube(CubeCompositionSettings {
@@ -139,28 +136,6 @@ impl CubeStagedConvSettings {
     }
 }
 
-/// Default plane-window convolution [`ScopeSettings`] for `hw` (largest register block, then
-/// one-cell fallback).
-pub(crate) fn plane_window_scope_settings(hw: &Hardware) -> Vec<ScopeSettings> {
-    let planes = MatmulPlaneLayout::new(hw.full_cube_planes(), 1);
-    let blocks_per_plane_count = NonZeroUsize::new(32).unwrap();
-    [false, true]
-        .into_iter()
-        .map(|one_cell_block| {
-            ScopeSettings::Plane(PlaneCompositionSettings {
-                planes_per_cube_count: planes.count() as u32,
-                contract: Some(PlaneContractSettings {
-                    one_cell_block,
-                    planes,
-                    blocks_per_plane_count,
-                    cube_order: CubeOrder::SwizzleRow(4),
-                }),
-                ..PlaneCompositionSettings::DEFAULT
-            })
-        })
-        .collect()
-}
-
 impl core::fmt::Display for CubeStagedConvSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let (fragments, planes) = (&self.microkernel.plane, &self.microkernel.planes);
@@ -174,7 +149,7 @@ impl core::fmt::Display for CubeStagedConvSettings {
             across => write!(f, "_A{across}")?,
         }
         match self.stage_steps {
-            Self::STAGE_STEPS => {}
+            STAGE_STEPS => {}
             stage_steps => write!(f, "_S{stage_steps}")?,
         }
         match self.microkernel.pipelining.in_flight_stage_count.get() {

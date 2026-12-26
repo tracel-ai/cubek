@@ -1,5 +1,5 @@
 //! Post-contraction epilogue descriptors ([`ContractEpilogue`]) and per-channel bias epilogue
-//! applier ([`BiasEpilogueApplier`]).
+//! ([`BiasEpilogue`]).
 
 use cubecl::tile::procedural::{MemoryValues, Procedural};
 use cubecl::tile::{Dimension, Partitioning, Region, Tile, TileTensor};
@@ -20,7 +20,7 @@ pub enum ContractEpilogue {
     },
 }
 
-/// Per-channel bias epilogue applier operating over drained cube-staged and plane-window
+/// Per-channel bias epilogue operating over drained cube-staged and plane-window
 /// contraction tiles.
 ///
 /// # Assumptions
@@ -36,25 +36,25 @@ pub enum ContractEpilogue {
 /// - Issues no barrier when `bias` is `ComptimeOption::None`.
 /// - Adds each channel's bias value to every cell of `out` along the configured channel dimension.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BiasEpilogueApplier {
+pub struct BiasEpilogue {
     #[cube(comptime)]
     channel_dim: Dimension,
 }
 
-impl BiasEpilogueApplier {
-    /// Creates a bias epilogue applier adding per-channel bias along `channel_dim`.
+impl BiasEpilogue {
+    /// Creates a bias epilogue adding per-channel bias along `channel_dim`.
     pub const fn new(channel_dim: Dimension) -> Self {
         Self { channel_dim }
     }
 
-    /// Returns the output channel dimension addressed by this applier.
+    /// Returns the output channel dimension addressed by this epilogue.
     pub const fn channel_dim(&self) -> Dimension {
         self.channel_dim
     }
 }
 
 #[cube]
-impl BiasEpilogueApplier {
+impl BiasEpilogue {
     /// Builds the procedural broadcast [`Tile`] for a 1-D per-channel bias tensor over
     /// `dimensions` within `partitioning`.
     pub fn bias_tile<EO: Float>(
@@ -172,14 +172,14 @@ fn apply_plane_bias_inner<EO: Float>(
 
 #[cfg(test)]
 mod tests {
-    use super::{BiasEpilogueApplier, ContractEpilogue};
+    use super::{BiasEpilogue, ContractEpilogue};
     use cubecl::tile::Dimension;
 
     #[test]
-    fn epilogue_variants_and_applier_preserve_channel_dim() {
+    fn epilogue_variants_and_bias_epilogue_preserve_channel_dim() {
         const CO: Dimension = Dimension(3);
-        let applier = BiasEpilogueApplier::new(CO);
-        assert_eq!(applier.channel_dim(), CO);
+        let epilogue = BiasEpilogue::new(CO);
+        assert_eq!(epilogue.channel_dim(), CO);
         assert_eq!(ContractEpilogue::default(), ContractEpilogue::None);
         assert_ne!(
             ContractEpilogue::None,

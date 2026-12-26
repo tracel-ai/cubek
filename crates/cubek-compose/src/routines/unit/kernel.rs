@@ -57,7 +57,7 @@ use crate::routines::reduce_input::serve_reduce_input;
     clippy::needless_range_loop,
     reason = "each element is defined from its operand at launch, and the cube macro unrolls indexed node loops"
 )]
-#[cube(launch_unchecked)]
+#[cube(launch_unchecked, address_type = "dynamic")]
 pub fn unit_composition_kernel<
     EA: Numeric,
     EL: Numeric,
@@ -543,13 +543,15 @@ fn run_unit_dequantize(
     let raw_scale = operands.raw_input1();
     let raw = raw_outputs.as_mut().unwrap();
     let define!(Q) = raw_in.element();
-    let size!(NQ) = raw_in.vector_size();
+    let in_vec = raw_in.vector_size();
+    let size!(NQ) = in_vec;
     let in_rank = raw_in.rank();
     let in_contiguous = raw_in.is_contiguous();
 
     let define!(FS) = raw_scale.element();
     let define!(F) = raw.raw0.as_ref().unwrap().element();
-    let size!(NF) = raw.raw0.as_ref().unwrap().vector_size();
+    let out_vec = raw.raw0.as_ref().unwrap().vector_size();
+    let size!(NF) = out_vec;
     let out_rank = raw.raw0.as_ref().unwrap().rank();
     let out_contiguous = raw.raw0.as_ref().unwrap().is_contiguous();
 
@@ -562,6 +564,10 @@ fn run_unit_dequantize(
 
     match comptime!(scheme.store) {
         QuantStore::Native => {
+            comptime!(assert_eq!(
+                in_vec, out_vec,
+                "native unit dequantize requires matching input and output vector widths"
+            ));
             let input = raw_in.as_tensor::<Vector<Q, NF>>();
             let mut output = raw.raw0.as_mut().unwrap().as_owned::<Vector<F, NF>>();
             microkernel.runtime().map_dequantize_native::<F, NF, FS, Q>(
