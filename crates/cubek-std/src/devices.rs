@@ -74,11 +74,28 @@ pub enum DescribedCard {
     ///
     /// Unverified. Source: NVIDIA RTX Blackwell PRO GPU architecture paper, v1.0.
     RtxPro6000,
+    /// NVIDIA GeForce GTX 1660 SUPER (TU116, Turing without tensor cores).
+    ///
+    /// Unverified. Sources: <https://docs.nvidia.com/cuda/archive/13.3.0/turing-tuning-guide/index.html>
+    /// and <https://sysrqmts.com/gpus/compare/nvidia-geforce-gtx-1660-super-vs-nvidia-geforce-rtx-2060>
+    Gtx1660Super,
+    /// NVIDIA GeForce RTX 2060 (TU106), the 6 GB card of 30 multiprocessors.
+    ///
+    /// Unverified. Sources: as [`Gtx1660Super`](Self::Gtx1660Super).
+    Rtx2060,
+    /// AMD Radeon RX 5600 XT (RDNA1), its 36 compute units being 18 work group processors.
+    ///
+    /// Unverified. Source: <https://www.amd.com/en/support/graphics/amd-radeon-5600-series/amd-radeon-rx-5600-series/amd-radeon-rx-5600-xt>
+    Rx5600Xt,
+    /// Apple M1 with 8 GiB. Its core count is left unstated: it is sold with 7 and with 8.
+    ///
+    /// Unverified. Source: <https://support.apple.com/en-us/111883>
+    M1,
 }
 
 impl DescribedCard {
     /// Every card, each once.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::StrixHalo,
         Self::Rx7600,
         Self::R9700,
@@ -91,6 +108,10 @@ impl DescribedCard {
         Self::B300,
         Self::Rtx3070Laptop,
         Self::RtxPro6000,
+        Self::Gtx1660Super,
+        Self::Rtx2060,
+        Self::Rx5600Xt,
+        Self::M1,
     ];
 
     /// The card of that [`name`](Self::name).
@@ -113,6 +134,10 @@ impl DescribedCard {
             Self::B300 => "b300",
             Self::Rtx3070Laptop => "rtx-3070-laptop",
             Self::RtxPro6000 => "rtx-pro-6000",
+            Self::Gtx1660Super => "gtx-1660-super",
+            Self::Rtx2060 => "rtx-2060",
+            Self::Rx5600Xt => "rx-5600-xt",
+            Self::M1 => "m1",
         }
     }
 
@@ -216,6 +241,36 @@ impl DescribedCard {
                 multiprocessor_count: Some(188),
                 last_level_cache_bytes: Some(128 << 20),
                 ..nvidia_limits()
+            }),
+            // The name is what tells a Turing card without tensor cores from one with them.
+            Self::Gtx1660Super => Self::cuda(CudaDeviceReport {
+                name: "NVIDIA GeForce GTX 1660 SUPER".into(),
+                compute_capability: 75,
+                memory_bytes: 6 << 30,
+                max_shared_memory_bytes: 64 << 10,
+                multiprocessor_count: Some(22),
+                last_level_cache_bytes: Some(1536 << 10),
+                ..nvidia_limits()
+            }),
+            Self::Rtx2060 => Self::cuda(CudaDeviceReport {
+                name: "NVIDIA GeForce RTX 2060".into(),
+                compute_capability: 75,
+                memory_bytes: 6 << 30,
+                max_shared_memory_bytes: 64 << 10,
+                multiprocessor_count: Some(30),
+                last_level_cache_bytes: Some(3 << 20),
+                ..nvidia_limits()
+            }),
+            Self::Rx5600Xt => Self::hip(HipDeviceReport {
+                arch_name: "gfx1010".into(),
+                name: "AMD Radeon RX 5600 XT".into(),
+                memory_bytes: 6 << 30,
+                multiprocessor_count: Some(18),
+                ..amd_limits()
+            }),
+            Self::M1 => Self::metal(MetalDeviceReport {
+                name: "Apple M1".into(),
+                ..apple_limits(8 << 30)
             }),
         }
     }
@@ -342,6 +397,26 @@ pub fn rtx_3070_laptop() -> Hardware {
 /// The device of [`DescribedCard::RtxPro6000`].
 pub fn rtx_pro_6000() -> Hardware {
     DescribedCard::RtxPro6000.to_hardware()
+}
+
+/// The device of [`DescribedCard::Gtx1660Super`].
+pub fn gtx_1660_super() -> Hardware {
+    DescribedCard::Gtx1660Super.to_hardware()
+}
+
+/// The device of [`DescribedCard::Rtx2060`].
+pub fn rtx_2060() -> Hardware {
+    DescribedCard::Rtx2060.to_hardware()
+}
+
+/// The device of [`DescribedCard::Rx5600Xt`].
+pub fn rdna1() -> Hardware {
+    DescribedCard::Rx5600Xt.to_hardware()
+}
+
+/// The device of [`DescribedCard::M1`].
+pub fn m1() -> Hardware {
+    DescribedCard::M1.to_hardware()
 }
 
 /// A 12-core CPU runtime, as cubecl's `CpuRuntime` reports it: single-unit planes with no
@@ -576,7 +651,7 @@ fn nvidia_limits() -> CudaDeviceReport {
 }
 
 /// The limits the driver reports for an RX 7600, for a card to override. The R9700's driver reports
-/// the same ones but those its card states; Strix Halo and the MI300X are taken to share them.
+/// the same ones but those its card states; Strix Halo, the MI300X and the RX 5600 XT are taken to share them.
 fn amd_limits() -> HipDeviceReport {
     HipDeviceReport {
         arch_name: String::new(),
@@ -595,7 +670,7 @@ fn amd_limits() -> HipDeviceReport {
     }
 }
 
-/// The limits of an M2 to M4 with `memory_bytes` of unified memory. Metal lets a buffer hold half
+/// The limits of an M1 to M4 with `memory_bytes` of unified memory. Metal lets a buffer hold half
 /// of it and recommends staying under two thirds, as an M1 reports.
 ///
 /// Source: <https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf>
