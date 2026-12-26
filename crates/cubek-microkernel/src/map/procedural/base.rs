@@ -66,22 +66,7 @@ where
     fn along(distance: TapDistance<E>) -> Self::Dimension;
 }
 
-trait SeparableFilterFamily: Send + core::marker::Sync + 'static {
-    type Filter<E: Float>: SeparableFilter<E>;
-    const MODE: ResampleMode;
-    const NORMALIZATION: Option<(TapSupport, DivGuard)> = None;
-
-    fn radius() -> usize {
-        resample_properties(Self::MODE).radius_count()
-    }
-}
-
 struct NearestFamily;
-impl SeparableFilterFamily for NearestFamily {
-    type Filter<E: Float> = Self;
-    const MODE: ResampleMode =
-        ResampleMode::Nearest(cubek_std::operand::NearestResampleMode::Exact);
-}
 #[cube]
 impl<E: Float> SeparableFilter<E> for NearestFamily {
     type Dimension = Constant<E>;
@@ -91,10 +76,6 @@ impl<E: Float> SeparableFilter<E> for NearestFamily {
 }
 
 struct BilinearFamily;
-impl SeparableFilterFamily for BilinearFamily {
-    type Filter<E: Float> = Self;
-    const MODE: ResampleMode = ResampleMode::Bilinear;
-}
 #[cube]
 impl<E: Float> SeparableFilter<E> for BilinearFamily {
     type Dimension = LinearFilter<TapDistance<E>>;
@@ -104,10 +85,6 @@ impl<E: Float> SeparableFilter<E> for BilinearFamily {
 }
 
 struct BicubicFamily;
-impl SeparableFilterFamily for BicubicFamily {
-    type Filter<E: Float> = Self;
-    const MODE: ResampleMode = ResampleMode::Bicubic;
-}
 #[cube]
 impl<E: Float> SeparableFilter<E> for BicubicFamily {
     type Dimension = CubicFilter<TapDistance<E>>;
@@ -117,17 +94,6 @@ impl<E: Float> SeparableFilter<E> for BicubicFamily {
 }
 
 struct Lanczos3Family;
-impl SeparableFilterFamily for Lanczos3Family {
-    type Filter<E: Float> = Self;
-    const MODE: ResampleMode = ResampleMode::Lanczos3;
-    const NORMALIZATION: Option<(TapSupport, DivGuard)> = Some((
-        TapSupport::InBounds,
-        DivGuard {
-            epsilon: 1e-7,
-            fallback: 0.0,
-        },
-    ));
-}
 #[cube]
 impl<E: Float> SeparableFilter<E> for Lanczos3Family {
     type Dimension = LanczosFilter<TapDistance<E>>;
@@ -147,29 +113,34 @@ pub fn separable_weights<E: Float>(
 ) -> Tile {
     match mode {
         ResampleMode::Nearest(_) => {
-            separable_weights_family::<E, NearestFamily>(partitioning, fixed_dims, axes)
+            separable_weights_family::<E, NearestFamily>(partitioning, mode, fixed_dims, axes)
         }
         ResampleMode::Bilinear => {
-            separable_weights_family::<E, BilinearFamily>(partitioning, fixed_dims, axes)
+            separable_weights_family::<E, BilinearFamily>(partitioning, mode, fixed_dims, axes)
         }
         ResampleMode::Bicubic => {
-            separable_weights_family::<E, BicubicFamily>(partitioning, fixed_dims, axes)
+            separable_weights_family::<E, BicubicFamily>(partitioning, mode, fixed_dims, axes)
         }
         ResampleMode::Lanczos3 => {
-            separable_weights_family::<E, Lanczos3Family>(partitioning, fixed_dims, axes)
+            separable_weights_family::<E, Lanczos3Family>(partitioning, mode, fixed_dims, axes)
         }
     }
 }
 
 #[cube]
-fn separable_weights_family<E: Float, F: SeparableFilterFamily>(
+fn separable_weights_family<E: Float, F: SeparableFilter<E>>(
     partitioning: &Partitioning,
+    #[comptime] mode: ResampleMode,
     #[comptime] fixed_dims: Vec<Dimension>,
     #[comptime] axes: Vec<(Dimension, Dimension, ResampleRational)>,
-) -> Tile {
-    let radius = comptime!(F::radius());
+) -> Tile
+where
+    <F::Dimension as CubeType>::ExpandType: Reads,
+{
+    let props = comptime!(resample_properties(mode));
+    let radius = props.radius_count();
     let mut factors = Sequence::new();
-    let axis_count = comptime!(axes.len());
+    let axis_count = axes.len();
     #[allow(
         clippy::needless_range_loop,
         reason = "CubeCL #[unroll] loops require an integer range"
@@ -177,55 +148,42 @@ fn separable_weights_family<E: Float, F: SeparableFilterFamily>(
     #[unroll]
     for i in 0..axis_count {
         let (output_dim, tap_dim, rational) = comptime!(axes[i]);
-        factors.push(F::Filter::<E>::along(tap_distance(
-            tap_dim, output_dim, rational, radius,
-        )));
-    }
-    let subspace_dims = comptime!(collect_subspace_dims(&fixed_dims, &axes));
-    let weights =
-        Procedural::separable::<E, Factors<<F::Filter<E> as SeparableFilter<E>>::Dimension>>(
-            comptime!(partitioning.space().subspace(&subspace_dims)),
-            Factors::new(factors),
+        let distance = Sum::of(
+            AffineCoordinate::along(tap_dim, E::new(-(radius as f64)), E::new(1.0)),
+            Phase::<E> {
+                coefficient: E::new(-1.0),
+                numerator_scale: comptime!(rational.scale as u32),
+                numerator_offset: comptime!(rational.offset as i32),
+                divisor: comptime!(rational.divisor as u32),
+                dimension: output_dim,
+            },
         );
-    match comptime!(F::NORMALIZATION) {
-        Some((taps, guard)) => weights.normalized(comptime!(taps), comptime!(guard)),
-        None => weights,
+        factors.push(F::along(distance));
+    }
+    let subspace_dims = comptime!(
+        fixed_dims
+            .iter()
+            .copied()
+            .chain(axes.iter().map(|&(output_dim, _, _)| output_dim))
+            .chain(axes.iter().map(|&(_, tap_dim, _)| tap_dim))
+            .collect::<Vec<_>>()
+    );
+    let weights = Procedural::separable::<E, Factors<F::Dimension>>(
+        comptime!(partitioning.space().subspace(&subspace_dims)),
+        Factors::new(factors),
+    );
+    if props.renormalizes {
+        weights.normalized(
+            comptime!(TapSupport::InBounds),
+            comptime!(DivGuard {
+                epsilon: 1e-7,
+                fallback: 0.0,
+            }),
+        )
+    } else {
+        weights
     }
     .tile::<E>()
-}
-
-fn collect_subspace_dims(
-    fixed_dims: &[Dimension],
-    axes: &[(Dimension, Dimension, ResampleRational)],
-) -> Vec<Dimension> {
-    let mut dims = Vec::with_capacity(fixed_dims.len() + axes.len() * 2);
-    dims.extend_from_slice(fixed_dims);
-    for &(output_dim, _, _) in axes {
-        dims.push(output_dim);
-    }
-    for &(_, tap_dim, _) in axes {
-        dims.push(tap_dim);
-    }
-    dims
-}
-
-#[cube]
-fn tap_distance<E: Float>(
-    #[comptime] tap: Dimension,
-    #[comptime] output: Dimension,
-    #[comptime] source: ResampleRational,
-    #[comptime] radius: usize,
-) -> TapDistance<E> {
-    Sum::of(
-        AffineCoordinate::along(tap, E::new(-(radius as f64)), E::new(1.0)),
-        Phase::<E> {
-            coefficient: E::new(-1.0),
-            numerator_scale: comptime!(source.scale as u32),
-            numerator_offset: comptime!(source.offset as i32),
-            divisor: comptime!(source.divisor as u32),
-            dimension: output,
-        },
-    )
 }
 
 #[cfg(test)]

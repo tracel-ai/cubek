@@ -28,7 +28,7 @@ pub fn unit_generate_microkernel<E: Numeric, N: Size>(
     let stream_line = unit.origin(dim) / N::value();
     let mut state = PrngState::<N>::seeded(stream_line, seed0, seed1, seed2, seed3);
     let params = PrngState::<N>::prepare_params::<E>(param0, param1, generator);
-    let lines_per_draw = comptime!(generator.lines_per_draw_count());
+    let lines_per_draw = generator.lines_per_draw_count();
     let line_count = out.flat::<E, N>().shape();
     let draws = line_count.div_ceil(lines_per_draw);
     let mut lines = out.flat_mut::<E, N>();
@@ -47,10 +47,6 @@ pub fn unit_generate_microkernel<E: Numeric, N: Size>(
 /// Quantizes floating-point values into a natively stored quantization scheme and writes rounded
 /// inner (and optional coarser) scales across every unit of `partitioning`.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "device codec microkernel takes input/output tensors, scale levels, clamp bounds, and comptime layout flags"
-)]
 pub fn unit_quantize_native_microkernel<F: Float, N: Size, FS: Numeric, Q: Numeric>(
     partitioning: &Partitioning,
     input: &Tensor<Vector<F, N>>,
@@ -77,10 +73,12 @@ pub fn unit_quantize_native_microkernel<F: Float, N: Size, FS: Numeric, Q: Numer
         ComptimeOption::Some(coarser_out) => {
             for unit in partitioning {
                 let base = unit.origin(dim);
-                if comptime!(items_per_unit == 1) {
-                    if base < total {
+                #[unroll(items_per_unit == 1)]
+                for step in 0..items_per_unit {
+                    let work_idx = base + step;
+                    if work_idx < total {
                         quantize_native_at::<F, N, FS, Q>(
-                            base,
+                            work_idx,
                             input,
                             scale,
                             coarser,
@@ -95,37 +93,18 @@ pub fn unit_quantize_native_microkernel<F: Float, N: Size, FS: Numeric, Q: Numer
                             output_contiguous,
                         );
                     }
-                } else {
-                    for step in 0..items_per_unit {
-                        let work_idx = base + step;
-                        if work_idx < total {
-                            quantize_native_at::<F, N, FS, Q>(
-                                work_idx,
-                                input,
-                                scale,
-                                coarser,
-                                output,
-                                out_scale,
-                                ComptimeOption::new_Some(coarser_out),
-                                rmin,
-                                rmax,
-                                scheme,
-                                rank,
-                                input_contiguous,
-                                output_contiguous,
-                            );
-                        }
-                    }
                 }
             }
         }
         ComptimeOption::None => {
             for unit in partitioning {
                 let base = unit.origin(dim);
-                if comptime!(items_per_unit == 1) {
-                    if base < total {
+                #[unroll(items_per_unit == 1)]
+                for step in 0..items_per_unit {
+                    let work_idx = base + step;
+                    if work_idx < total {
                         quantize_native_at::<F, N, FS, Q>(
-                            base,
+                            work_idx,
                             input,
                             scale,
                             coarser,
@@ -140,27 +119,6 @@ pub fn unit_quantize_native_microkernel<F: Float, N: Size, FS: Numeric, Q: Numer
                             output_contiguous,
                         );
                     }
-                } else {
-                    for step in 0..items_per_unit {
-                        let work_idx = base + step;
-                        if work_idx < total {
-                            quantize_native_at::<F, N, FS, Q>(
-                                work_idx,
-                                input,
-                                scale,
-                                coarser,
-                                output,
-                                out_scale,
-                                ComptimeOption::new_None(),
-                                rmin,
-                                rmax,
-                                scheme,
-                                rank,
-                                input_contiguous,
-                                output_contiguous,
-                            );
-                        }
-                    }
                 }
             }
         }
@@ -170,10 +128,6 @@ pub fn unit_quantize_native_microkernel<F: Float, N: Size, FS: Numeric, Q: Numer
 /// Quantizes floating-point values into `u32`-packed words (`QS`) and writes rounded inner (and
 /// optional coarser) scales across every unit of `partitioning`.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "device codec microkernel takes input/output tensors, scale levels, clamp bounds, and comptime layout flags"
-)]
 pub fn unit_quantize_packed_microkernel<F: Float, N: Size, FS: Numeric, QS: Int>(
     partitioning: &Partitioning,
     input: &Tensor<Vector<F, N>>,
@@ -201,10 +155,12 @@ pub fn unit_quantize_packed_microkernel<F: Float, N: Size, FS: Numeric, QS: Int>
         ComptimeOption::Some(coarser_out) => {
             for unit in partitioning {
                 let base = unit.origin(dim);
-                if comptime!(items_per_unit == 1) {
-                    if base < total {
+                #[unroll(items_per_unit == 1)]
+                for step in 0..items_per_unit {
+                    let work_idx = base + step;
+                    if work_idx < total {
                         quantize_packed_at::<F, N, FS, QS>(
-                            base,
+                            work_idx,
                             input,
                             scale,
                             coarser,
@@ -220,38 +176,18 @@ pub fn unit_quantize_packed_microkernel<F: Float, N: Size, FS: Numeric, QS: Int>
                             output_contiguous,
                         );
                     }
-                } else {
-                    for step in 0..items_per_unit {
-                        let work_idx = base + step;
-                        if work_idx < total {
-                            quantize_packed_at::<F, N, FS, QS>(
-                                work_idx,
-                                input,
-                                scale,
-                                coarser,
-                                output,
-                                out_scale,
-                                ComptimeOption::new_Some(coarser_out),
-                                rmin,
-                                rmax,
-                                scheme,
-                                in_rank,
-                                input_contiguous,
-                                out_rank,
-                                output_contiguous,
-                            );
-                        }
-                    }
                 }
             }
         }
         ComptimeOption::None => {
             for unit in partitioning {
                 let base = unit.origin(dim);
-                if comptime!(items_per_unit == 1) {
-                    if base < total {
+                #[unroll(items_per_unit == 1)]
+                for step in 0..items_per_unit {
+                    let work_idx = base + step;
+                    if work_idx < total {
                         quantize_packed_at::<F, N, FS, QS>(
-                            base,
+                            work_idx,
                             input,
                             scale,
                             coarser,
@@ -267,28 +203,6 @@ pub fn unit_quantize_packed_microkernel<F: Float, N: Size, FS: Numeric, QS: Int>
                             output_contiguous,
                         );
                     }
-                } else {
-                    for step in 0..items_per_unit {
-                        let work_idx = base + step;
-                        if work_idx < total {
-                            quantize_packed_at::<F, N, FS, QS>(
-                                work_idx,
-                                input,
-                                scale,
-                                coarser,
-                                output,
-                                out_scale,
-                                ComptimeOption::new_None(),
-                                rmin,
-                                rmax,
-                                scheme,
-                                in_rank,
-                                input_contiguous,
-                                out_rank,
-                                output_contiguous,
-                            );
-                        }
-                    }
                 }
             }
         }
@@ -298,10 +212,6 @@ pub fn unit_quantize_packed_microkernel<F: Float, N: Size, FS: Numeric, QS: Int>
 /// Dequantizes natively stored quantized values into floating-point output vectors across every
 /// unit of `partitioning`.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "device codec microkernel takes input/output tensors, scale levels, and comptime layout flags"
-)]
 pub fn unit_dequantize_native_microkernel<F: Float, N: Size, FS: Numeric, Q: Numeric>(
     partitioning: &Partitioning,
     input: &Tensor<Vector<Q, N>>,
@@ -316,39 +226,41 @@ pub fn unit_dequantize_native_microkernel<F: Float, N: Size, FS: Numeric, Q: Num
     #[comptime] output_contiguous: bool,
 ) {
     let total = input.len();
+    let n_val = N::value();
+    let native_packing = Q::packing_factor();
 
     for unit in partitioning {
         let base = unit.origin(dim);
-        if comptime!(items_per_unit == 1) {
-            if base < total {
-                dequantize_native_at::<F, N, FS, Q>(
-                    base,
-                    input,
+        #[unroll(items_per_unit == 1)]
+        for step in 0..items_per_unit {
+            let work_idx = base + step;
+            if work_idx < total {
+                let logical_pos = work_idx * n_val * native_packing;
+                let (inner_scale, coarser_val) = read_dequantize_scales::<Vector<F, N>, FS>(
+                    logical_pos,
+                    &*output,
                     scale,
                     coarser,
-                    output,
                     scheme,
                     rank,
-                    input_contiguous,
-                    output_contiguous,
                 );
-            }
-        } else {
-            for step in 0..items_per_unit {
-                let work_idx = base + step;
-                if work_idx < total {
-                    dequantize_native_at::<F, N, FS, Q>(
-                        work_idx,
-                        input,
-                        scale,
-                        coarser,
-                        output,
-                        scheme,
-                        rank,
-                        input_contiguous,
-                        output_contiguous,
-                    );
-                }
+                let in_idx = linear_line_offset::<Vector<Q, N>>(
+                    work_idx,
+                    input,
+                    rank,
+                    input_contiguous,
+                    n_val,
+                );
+                let out_idx = linear_line_offset::<Vector<F, N>>(
+                    work_idx,
+                    &*output,
+                    rank,
+                    output_contiguous,
+                    n_val,
+                );
+                let values = Vector::<F, N>::cast_from(input[in_idx]);
+                output[out_idx] =
+                    dequantize_symmetric_values::<F, N, FS>(values, inner_scale, coarser_val);
             }
         }
     }
@@ -357,10 +269,6 @@ pub fn unit_dequantize_native_microkernel<F: Float, N: Size, FS: Numeric, Q: Num
 /// Dequantizes `u32`-packed words (`QS`) into floating-point output vectors across every unit of
 /// `partitioning`.
 #[cube]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "device codec microkernel takes input/output tensors, scale levels, and comptime layout flags"
-)]
 pub fn unit_dequantize_packed_microkernel<F: Float, NF: Size, FS: Numeric, QS: Int, NQ: Size>(
     partitioning: &Partitioning,
     input: &Tensor<Vector<QS, NQ>>,
@@ -376,13 +284,14 @@ pub fn unit_dequantize_packed_microkernel<F: Float, NF: Size, FS: Numeric, QS: I
     #[comptime] output_contiguous: bool,
 ) {
     let total = input.len();
-
     for unit in partitioning {
         let base = unit.origin(dim);
-        if comptime!(items_per_unit == 1) {
-            if base < total {
+        #[unroll(items_per_unit == 1)]
+        for step in 0..items_per_unit {
+            let work_idx = base + step;
+            if work_idx < total {
                 dequantize_packed_at::<F, NF, FS, QS, NQ>(
-                    base,
+                    work_idx,
                     input,
                     scale,
                     coarser,
@@ -394,31 +303,40 @@ pub fn unit_dequantize_packed_microkernel<F: Float, NF: Size, FS: Numeric, QS: I
                     output_contiguous,
                 );
             }
-        } else {
-            for step in 0..items_per_unit {
-                let work_idx = base + step;
-                if work_idx < total {
-                    dequantize_packed_at::<F, NF, FS, QS, NQ>(
-                        work_idx,
-                        input,
-                        scale,
-                        coarser,
-                        output,
-                        scheme,
-                        in_rank,
-                        input_contiguous,
-                        out_rank,
-                        output_contiguous,
-                    );
-                }
-            }
         }
     }
 }
 
 #[cube]
+fn write_coarser_scale<TL: CubePrimitive>(
+    logical_pos: usize,
+    logical_tensor: &Tensor<TL>,
+    out_coarser: ComptimeOption<&mut Tensor<f32>>,
+    val: f32,
+    is_start: bool,
+    #[comptime] rank: usize,
+    #[comptime] coarser_block: cubecl::quant::scheme::BlockSize,
+) {
+    #[comptime]
+    match out_coarser {
+        ComptimeOption::Some(coarser_out) => {
+            if is_start {
+                let (c_out_offs, _) = block_scale_address(
+                    logical_pos,
+                    logical_tensor,
+                    &*coarser_out,
+                    rank,
+                    coarser_block,
+                );
+                coarser_out[c_out_offs] = val;
+            }
+        }
+        ComptimeOption::None => {}
+    }
+}
+
+#[cube]
 #[allow(
-    clippy::too_many_arguments,
     clippy::clone_on_copy,
     reason = "the cube macro expands no dereference of a comptime option, only its clone"
 )]
@@ -443,22 +361,15 @@ fn read_and_write_quantize_scales<TL: CubePrimitive, F: Float, FS: Numeric>(
             let (c_in_offs, c_is_start) =
                 block_scale_address(logical_pos, logical_tensor, coarser_in, rank, coarser_block);
             let val = coarser_in[c_in_offs];
-            #[comptime]
-            match out_coarser {
-                ComptimeOption::Some(coarser_out) => {
-                    if c_is_start {
-                        let (c_out_offs, _) = block_scale_address(
-                            logical_pos,
-                            logical_tensor,
-                            &*coarser_out,
-                            rank,
-                            coarser_block,
-                        );
-                        coarser_out[c_out_offs] = val;
-                    }
-                }
-                ComptimeOption::None => {}
-            }
+            write_coarser_scale(
+                logical_pos,
+                logical_tensor,
+                out_coarser,
+                val,
+                c_is_start,
+                rank,
+                coarser_block,
+            );
             ComptimeOption::new_Some(val)
         }
         ComptimeOption::None => ComptimeOption::new_None(),
@@ -512,7 +423,6 @@ fn read_dequantize_scales<TL: CubePrimitive, FS: Numeric>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn quantize_native_at<F: Float, N: Size, FS: Numeric, Q: Numeric>(
     work_idx: usize,
     input: &Tensor<Vector<F, N>>,
@@ -550,13 +460,32 @@ fn quantize_native_at<F: Float, N: Size, FS: Numeric, Q: Numeric>(
         coarser_val,
         range_min,
         range_max,
-        comptime!(scheme.value),
+        scheme.value,
     );
     output[out_idx] = Vector::cast_from(quantized);
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
+fn quantize_and_pack_word<F: Float, NW: Size, FS: Numeric, QS: Int>(
+    values: Vector<F, NW>,
+    inner_scale: FS,
+    coarser_val: ComptimeOption<f32>,
+    range_min: F,
+    range_max: F,
+    #[comptime] quant: cubecl::quant::scheme::QuantValue,
+) -> QS {
+    let quantized = quantize_symmetric_values::<F, NW, FS>(
+        values,
+        inner_scale,
+        coarser_val,
+        range_min,
+        range_max,
+        quant,
+    );
+    pack_quantized_word::<F, NW, QS>(quantized, quant)
+}
+
+#[cube]
 fn quantize_packed_at<F: Float, N: Size, FS: Numeric, QS: Int>(
     work_idx: usize,
     input: &Tensor<Vector<F, N>>,
@@ -573,7 +502,7 @@ fn quantize_packed_at<F: Float, N: Size, FS: Numeric, QS: Int>(
     #[comptime] out_rank: usize,
     #[comptime] output_contiguous: bool,
 ) {
-    let num_quants = comptime!(scheme.num_quants());
+    let num_quants = scheme.num_quants();
     let packed_pos = work_idx * num_quants;
     let (inner_scale, coarser_val) = read_and_write_quantize_scales::<Vector<F, N>, F, FS>(
         packed_pos,
@@ -591,15 +520,14 @@ fn quantize_packed_at<F: Float, N: Size, FS: Numeric, QS: Int>(
     if comptime!(n_val == num_quants) {
         let in_idx =
             linear_line_offset::<Vector<F, N>>(work_idx, input, in_rank, input_contiguous, n_val);
-        let quantized = quantize_symmetric_values::<F, N, FS>(
+        output[out_idx] = quantize_and_pack_word::<F, N, FS, QS>(
             input[in_idx],
             inner_scale,
             coarser_val,
             range_min,
             range_max,
-            comptime!(scheme.value),
+            scheme.value,
         );
-        output[out_idx] = pack_quantized_word::<F, N, QS>(quantized, comptime!(scheme.value));
     } else {
         let size!(NQ) = num_quants;
         let mut values = Vector::<F, NQ>::empty();
@@ -614,51 +542,18 @@ fn quantize_packed_at<F: Float, N: Size, FS: Numeric, QS: Int>(
             );
             values.insert(i, input[elem_idx].extract(0usize));
         }
-        let quantized = quantize_symmetric_values::<F, NQ, FS>(
+        output[out_idx] = quantize_and_pack_word::<F, NQ, FS, QS>(
             values,
             inner_scale,
             coarser_val,
             range_min,
             range_max,
-            comptime!(scheme.value),
+            scheme.value,
         );
-        output[out_idx] = pack_quantized_word::<F, NQ, QS>(quantized, comptime!(scheme.value));
     }
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
-fn dequantize_native_at<F: Float, N: Size, FS: Numeric, Q: Numeric>(
-    work_idx: usize,
-    input: &Tensor<Vector<Q, N>>,
-    scale: &Tensor<FS>,
-    coarser: &ComptimeOption<&Tensor<f32>>,
-    output: &mut Tensor<Vector<F, N>>,
-    #[comptime] scheme: QuantScheme,
-    #[comptime] rank: usize,
-    #[comptime] input_contiguous: bool,
-    #[comptime] output_contiguous: bool,
-) {
-    let native_packing = Q::packing_factor();
-    let logical_pos = work_idx * N::value() * native_packing;
-    let (inner_scale, coarser_val) = read_dequantize_scales::<Vector<F, N>, FS>(
-        logical_pos,
-        &*output,
-        scale,
-        coarser,
-        scheme,
-        rank,
-    );
-    let n_val = N::value();
-    let in_idx = linear_line_offset::<Vector<Q, N>>(work_idx, input, rank, input_contiguous, n_val);
-    let out_idx =
-        linear_line_offset::<Vector<F, N>>(work_idx, &*output, rank, output_contiguous, n_val);
-    let values = Vector::<F, N>::cast_from(input[in_idx]);
-    output[out_idx] = dequantize_symmetric_values::<F, N, FS>(values, inner_scale, coarser_val);
-}
-
-#[cube]
-#[allow(clippy::too_many_arguments)]
 fn dequantize_packed_at<F: Float, NF: Size, FS: Numeric, QS: Int, NQ: Size>(
     work_idx: usize,
     input: &Tensor<Vector<QS, NQ>>,
@@ -671,7 +566,7 @@ fn dequantize_packed_at<F: Float, NF: Size, FS: Numeric, QS: Int, NQ: Size>(
     #[comptime] out_rank: usize,
     #[comptime] output_contiguous: bool,
 ) {
-    let num_quants = comptime!(scheme.num_quants());
+    let num_quants = scheme.num_quants();
     let nq_val = NQ::value();
     let nf_val = NF::value();
     let in_idx =
@@ -686,9 +581,8 @@ fn dequantize_packed_at<F: Float, NF: Size, FS: Numeric, QS: Int, NQ: Size>(
         let (inner_scale, coarser_val) = read_dequantize_scales::<Vector<F, NF>, FS>(
             pos, &*output, scale, coarser, scheme, out_rank,
         );
-        let out_word_idx = work_idx * nq_val + i;
         let out_idx = linear_line_offset::<Vector<F, NF>>(
-            out_word_idx,
+            work_idx * nq_val + i,
             &*output,
             out_rank,
             output_contiguous,

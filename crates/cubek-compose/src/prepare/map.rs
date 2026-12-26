@@ -178,10 +178,13 @@ impl MapSpecs {
         vectorize: impl FnOnce(&mut Vectorization<MapTileOperand>),
     ) -> usize {
         let count = self.program.distinct_operand_count();
-        let mut operands = [MapTileOperand::Out; MAX_MAP_INPUT_COUNT + 1];
-        for idx in 0..count {
-            operands[idx + 1] = MapTileOperand::Input(idx as u8);
-        }
+        let operands: [MapTileOperand; MAX_MAP_INPUT_COUNT + 1] = core::array::from_fn(|idx| {
+            if idx == 0 {
+                MapTileOperand::Out
+            } else {
+                MapTileOperand::Input((idx - 1) as u8)
+            }
+        });
         RowStorePreparer::settle_row_width(
             hw,
             stage,
@@ -281,14 +284,13 @@ impl GenerateSpecs {
     /// Lists hardware-admitted plane-scope settings for this generator stage.
     pub fn plane_settings(hw: &Hardware) -> Vec<PlaneCompositionSettings> {
         let fit = hw.full_cube_planes().max(1) as u32;
-        let held: Vec<u32> = DEFAULT_GENERATE_PLANE_COUNTS
+        let mut counts: Vec<u32> = DEFAULT_GENERATE_PLANE_COUNTS
             .into_iter()
             .filter(|&planes| planes <= fit)
             .collect();
-        let counts = match held.is_empty() {
-            true => vec![fit],
-            false => held,
-        };
+        if counts.is_empty() {
+            counts.push(fit);
+        }
         PlaneMapMicrokernel::settings(hw)
             .into_iter()
             .flat_map(|mk| {
@@ -402,17 +404,17 @@ impl TileCastSpecs {
             });
         }
         let scheme = in_binding.scheme;
-        if scheme.store != QuantStore::Native || scheme.levels().count() != 1 {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_TILE_CAST,
-            });
-        }
-        let Some(level) = scheme.levels().next() else {
+        let mut levels = scheme.levels();
+        let Some(level) = levels.next() else {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_TILE_CAST,
             });
         };
-        if level.size != BlockSize::TENSOR || level.dtype != ScaleDtype::F32 {
+        if scheme.store != QuantStore::Native
+            || levels.next().is_some()
+            || level.size != BlockSize::TENSOR
+            || level.dtype != ScaleDtype::F32
+        {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_TILE_CAST,
             });
@@ -494,22 +496,12 @@ impl MapPreparer {
         let draws = settings
             .draws_per_unit_count
             .map_or(default_draws, NonZeroUsize::get);
-        let plane_width = UnitCompositionSettings::clamped_dispatch_plane(hw) as usize;
-        let max_planes = hw.full_cube_planes().max(1);
-        let plane_count = (settings.units_per_cube_count as usize)
-            .div_ceil(plane_width)
-            .clamp(1, max_planes);
-        let partitioning = Partitioning::new(
-            Space::new(&[(specs.values_dim, specs.value_count)]),
-            Levels::leaf(&[(specs.values_dim, draws * lines_per_draw * width)])
-                .launch_units(
-                    &[specs.values_dim],
-                    UnitCube {
-                        plane_unit_count: plane_width,
-                        plane_count,
-                    },
-                )
-                .build(),
+        let (plane_width, partitioning) = unit_1d_partitioning(
+            hw,
+            settings,
+            specs.values_dim,
+            specs.value_count,
+            Some(draws * lines_per_draw * width),
         );
         extractor.finalize_stage(
             hw,
@@ -558,27 +550,8 @@ impl MapPreparer {
         let microkernel =
             UnitMapMicrokernel::best(hw, &item, &UnitMapMicrokernelSettings::default())?;
         let extractor = StageExtractor::new(stage);
-        let plane_width = UnitCompositionSettings::clamped_dispatch_plane(hw) as usize;
-        let max_planes = hw.full_cube_planes().max(1);
-        let plane_count = (settings.units_per_cube_count as usize)
-            .div_ceil(plane_width)
-            .clamp(1, max_planes);
-        let units_per_cube = plane_width.saturating_mul(plane_count).max(1);
-        let max_cubes_x = hw.properties.hardware.max_cube_count.0.max(1) as usize;
-        let max_units_x = max_cubes_x.saturating_mul(units_per_cube).max(1);
-        let items_per_unit = specs.work_items.div_ceil(max_units_x).max(1);
-        let partitioning = Partitioning::new(
-            Space::new(&[(specs.work_dim, specs.work_items)]),
-            Levels::leaf(&[(specs.work_dim, items_per_unit)])
-                .launch_units(
-                    &[specs.work_dim],
-                    UnitCube {
-                        plane_unit_count: plane_width,
-                        plane_count,
-                    },
-                )
-                .build(),
-        );
+        let (plane_width, partitioning) =
+            unit_1d_partitioning(hw, settings, specs.work_dim, specs.work_items, None);
         extractor.finalize_stage(
             hw,
             contract,
@@ -837,17 +810,53 @@ impl MapPreparer {
     }
 }
 
-fn extract_unit_quantize(stage: &StagePlan) -> Result<UnitCodecSpecs, Decline> {
-    let extractor = StageExtractor::new(stage);
-    let nodes = stage.problem.nodes();
-    if nodes.len() != 2 && nodes.len() != 3 {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_UNIT_CODEC,
-        });
-    }
-    let mut quant_node: Option<(&ProblemNode, cubecl::quant::scheme::QuantScheme)> = None;
-    let mut scale_node: Option<&ProblemNode> = None;
-    let mut coarser_node: Option<&ProblemNode> = None;
+fn unit_1d_partitioning(
+    hw: &Hardware,
+    settings: &UnitCompositionSettings,
+    dim: Dimension,
+    extent: usize,
+    explicit_leaf: Option<usize>,
+) -> (usize, Partitioning) {
+    let plane_width = UnitCompositionSettings::clamped_dispatch_plane(hw) as usize;
+    let max_planes = hw.full_cube_planes().max(1);
+    let plane_count = (settings.units_per_cube_count as usize)
+        .div_ceil(plane_width)
+        .clamp(1, max_planes);
+    let leaf_len = explicit_leaf.unwrap_or_else(|| {
+        let units_per_cube = plane_width.saturating_mul(plane_count).max(1);
+        let max_cubes_x = hw.properties.hardware.max_cube_count.0.max(1) as usize;
+        let max_units_x = max_cubes_x.saturating_mul(units_per_cube).max(1);
+        extent.div_ceil(max_units_x).max(1)
+    });
+    let partitioning = Partitioning::new(
+        Space::new(&[(dim, extent)]),
+        Levels::leaf(&[(dim, leaf_len)])
+            .launch_units(
+                &[dim],
+                UnitCube {
+                    plane_unit_count: plane_width,
+                    plane_count,
+                },
+            )
+            .build(),
+    );
+    (plane_width, partitioning)
+}
+
+fn classify_quantize_nodes(
+    nodes: &[ProblemNode],
+) -> Result<
+    (
+        &ProblemNode,
+        cubecl::quant::scheme::QuantScheme,
+        &ProblemNode,
+        Option<&ProblemNode>,
+    ),
+    Decline,
+> {
+    let mut quant_node = None;
+    let mut scale_node = None;
+    let mut coarser_node = None;
     for node in nodes {
         match node.problem {
             ElementaryProblem::Map(MapOp::QuantizeTo { target_scheme }) if quant_node.is_none() => {
@@ -871,18 +880,22 @@ fn extract_unit_quantize(stage: &StagePlan) -> Result<UnitCodecSpecs, Decline> {
             why: UNSUPPORTED_UNIT_CODEC,
         });
     };
-    let level_count = scheme.levels().count();
-    if level_count != 1 && level_count != 2 {
+    Ok((q_node, scheme, s_node, coarser_node))
+}
+
+fn extract_unit_quantize(stage: &StagePlan) -> Result<UnitCodecSpecs, Decline> {
+    let extractor = StageExtractor::new(stage);
+    let nodes = stage.problem.nodes();
+    if nodes.len() != 2 && nodes.len() != 3 {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_UNIT_CODEC,
         });
     }
+    let (q_node, scheme, s_node, coarser_node) = classify_quantize_nodes(nodes)?;
+    let level_count = scheme.levels().count();
     let has_coarser = level_count == 2;
-    let expected_inputs = match has_coarser {
-        true => 3,
-        false => 2,
-    };
-    if q_node.inputs.len() != expected_inputs
+    if (level_count != 1 && !has_coarser)
+        || q_node.inputs.len() != usize::from(has_coarser) + 2
         || coarser_node.is_some() != has_coarser
         || stage.problem.outputs().len() != nodes.len()
     {
@@ -928,20 +941,7 @@ fn extract_unit_quantize(stage: &StagePlan) -> Result<UnitCodecSpecs, Decline> {
         });
     }
     if let Some(c_node) = coarser_node {
-        let coarser_in_id = q_node.inputs[2];
-        let [c_out] = *c_node.outputs.as_slice() else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_UNIT_CODEC,
-            });
-        };
-        if c_node.inputs.as_slice() != [coarser_in_id] || !stage.problem.outputs().contains(&c_out)
-        {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_UNIT_CODEC,
-            });
-        }
-        extractor.operand_with_dims(coarser_in_id, &[work_dim], UNSUPPORTED_UNIT_CODEC)?;
-        extractor.operand_with_dims(c_out, &[work_dim], UNSUPPORTED_UNIT_CODEC)?;
+        validate_coarser_node(stage, &extractor, c_node, q_node.inputs[2], work_dim)?;
     }
     let work_items = stage.problem.space().extent(work_dim);
     Ok(UnitCodecSpecs {
@@ -954,6 +954,28 @@ fn extract_unit_quantize(stage: &StagePlan) -> Result<UnitCodecSpecs, Decline> {
         element: x_binding.storage_elem,
         out_elem_size_bytes: q_binding.storage_elem.size().max(1),
     })
+}
+
+fn validate_coarser_node(
+    stage: &StagePlan,
+    extractor: &StageExtractor<'_>,
+    c_node: &ProblemNode,
+    coarser_in_id: TensorId,
+    work_dim: Dimension,
+) -> Result<(), Decline> {
+    let [c_out] = *c_node.outputs.as_slice() else {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    };
+    if c_node.inputs.as_slice() != [coarser_in_id] || !stage.problem.outputs().contains(&c_out) {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    extractor.operand_with_dims(coarser_in_id, &[work_dim], UNSUPPORTED_UNIT_CODEC)?;
+    extractor.operand_with_dims(c_out, &[work_dim], UNSUPPORTED_UNIT_CODEC)?;
+    Ok(())
 }
 
 fn extract_unit_dequantize(stage: &StagePlan) -> Result<UnitCodecSpecs, Decline> {
@@ -993,27 +1015,26 @@ fn extract_unit_dequantize(stage: &StagePlan) -> Result<UnitCodecSpecs, Decline>
         });
     }
     let q_binding = q_op.binding_or(UNSUPPORTED_UNIT_CODEC)?;
-    let has_coarser = node.inputs.len() == 3;
-    let expected_levels = match has_coarser {
-        true => 2,
-        false => 1,
-    };
+    let expected_levels = node.inputs.len() - 1;
     if q_binding.scheme.levels().count() != expected_levels {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_UNIT_CODEC,
         });
     }
     for &scale_id in &node.inputs[1..] {
-        extractor.operand_with_dims(scale_id, &[work_dim], UNSUPPORTED_UNIT_CODEC)?;
-        extractor
-            .extract_operand(scale_id, UNSUPPORTED_UNIT_CODEC)?
-            .binding_or(UNSUPPORTED_UNIT_CODEC)?;
+        let scale_op = extractor.extract_operand(scale_id, UNSUPPORTED_UNIT_CODEC)?;
+        if scale_op.spec.dims.as_slice() != [work_dim] {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_UNIT_CODEC,
+            });
+        }
+        scale_op.binding_or(UNSUPPORTED_UNIT_CODEC)?;
     }
     let work_items = stage.problem.space().extent(work_dim);
     Ok(UnitCodecSpecs {
         codec: QuantCodecKind::Dequantize {
             scheme: q_binding.scheme,
-            has_coarser,
+            has_coarser: expected_levels == 2,
         },
         work_dim,
         work_items,
@@ -1031,52 +1052,35 @@ fn extract_float_element(
     let mut scalar_id: Option<TensorId> = None;
     let mut shared: Option<ElemType> = None;
     for &id in stage.problem.inputs() {
-        classify_map_input(
-            extractor,
-            id,
-            &mut tensor_count,
-            &mut scalar_id,
-            &mut shared,
-        )?;
+        let operand = extractor.extract_operand(id, UNSUPPORTED_POINTWISE)?;
+        if operand.spec.is_scalar {
+            if scalar_id.replace(id).is_some() {
+                return Err(Decline::Unserved {
+                    why: UNSUPPORTED_POINTWISE,
+                });
+            }
+            continue;
+        }
+        tensor_count += 1;
+        if tensor_count > MAX_MAP_INPUT_COUNT {
+            return Err(Decline::Unserved {
+                why: TOO_MANY_INPUT_VIEWS,
+            });
+        }
+        let binding = operand.binding_or(UNSUPPORTED_POINTWISE)?;
+        let elem = RowStorePreparer::require_float(binding.storage_elem, NON_FLOAT_ELEMENT)?;
+        if shared.is_some_and(|prev| prev != elem) {
+            return Err(Decline::Unserved {
+                why: INPUT_ELEMENT_MISMATCH,
+            });
+        }
+        shared = Some(elem);
     }
     let elem = match shared {
         Some(elem) => elem,
         None => RowStorePreparer::require_float(out_elem, NON_FLOAT_ELEMENT)?,
     };
     Ok((elem, scalar_id))
-}
-
-fn classify_map_input(
-    extractor: &StageExtractor<'_>,
-    id: TensorId,
-    tensor_count: &mut usize,
-    scalar_id: &mut Option<TensorId>,
-    shared: &mut Option<ElemType>,
-) -> Result<(), Decline> {
-    let operand = extractor.extract_operand(id, UNSUPPORTED_POINTWISE)?;
-    if operand.spec.is_scalar {
-        return match scalar_id.replace(id) {
-            Some(_) => Err(Decline::Unserved {
-                why: UNSUPPORTED_POINTWISE,
-            }),
-            None => Ok(()),
-        };
-    }
-    *tensor_count += 1;
-    if *tensor_count > MAX_MAP_INPUT_COUNT {
-        return Err(Decline::Unserved {
-            why: TOO_MANY_INPUT_VIEWS,
-        });
-    }
-    let binding = operand.binding_or(UNSUPPORTED_POINTWISE)?;
-    let elem = RowStorePreparer::require_float(binding.storage_elem, NON_FLOAT_ELEMENT)?;
-    if shared.is_some_and(|prev| prev != elem) {
-        return Err(Decline::Unserved {
-            why: INPUT_ELEMENT_MISMATCH,
-        });
-    }
-    *shared = Some(elem);
-    Ok(())
 }
 
 struct ProgramCompiler<'a> {
@@ -1147,8 +1151,14 @@ impl<'a> ProgramCompiler<'a> {
             .extract_operand(src_id, INVALID_RESTRICT)?
             .spec;
         let extent = self.stage.problem.space().extent(dim);
+        let collides = self.store.rows_dimensions(1).iter().any(|&(d, _)| d == dim)
+            || self
+                .store
+                .width_dimensions(self.store.owner_run_step())
+                .iter()
+                .any(|&(d, _)| d == dim);
         if self.out_dims.contains(&dim)
-            || collides_with_row_store(self.store, dim)
+            || collides
             || !src.dims.contains(&dim)
             || index >= extent
             || !src
@@ -1226,14 +1236,6 @@ impl<'a> ProgramCompiler<'a> {
         self.input_count += 1;
         Ok(idx)
     }
-}
-
-fn collides_with_row_store(store: RowStore, dim: Dimension) -> bool {
-    store.rows_dimensions(1).iter().any(|&(d, _)| d == dim)
-        || store
-            .width_dimensions(store.owner_run_step())
-            .iter()
-            .any(|&(d, _)| d == dim)
 }
 
 fn compile_program(

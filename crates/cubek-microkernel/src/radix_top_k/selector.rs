@@ -52,11 +52,7 @@ impl RadixSelector {
     pub(crate) const fn shared_memory_bytes(&self) -> usize {
         // `hist` (256 u32) + `buf_a` (256 u32) + `buf_b` (256 u32 for Shared, or 16 u32 for
         // Planes) + `meta` (4 u32).
-        let aux_words = match self.scan {
-            SelectScan::Planes { .. } => 16usize,
-            SelectScan::Shared => 256usize,
-        };
-        (256 + 256 + aux_words + 4) * size_of::<u32>()
+        (256 + 256 + self.scan.aux_words_count() + 4) * size_of::<u32>()
     }
 }
 
@@ -89,55 +85,44 @@ impl RadixSelector {
 
         #[unroll]
         for pass in 0..passes {
-            let shift = comptime!(24u32 - pass * 8u32);
+            let shift = 24u32 - pass * 8u32;
             clear_histogram(hist, self.units_count);
             sync_cube();
 
-            let mut idx = UNIT_POS as usize;
-            while idx < window_len {
+            for idx in range_stepped(UNIT_POS as usize, window_len, self.units_count as usize) {
                 if view.is_in_bounds(idx) {
-                    let val = view.read_unchecked(idx).extract(0usize);
-                    let key = key_codec.runtime().encode::<In>(val);
-                    if (key & prefix_mask) == prefix {
-                        let bin = ((key >> shift) & 0xFFu32) as usize;
-                        hist[bin].fetch_add(1u32);
-                    }
+                    let key = key_codec
+                        .runtime()
+                        .encode::<In>(view.read_unchecked(idx).extract(0usize));
+                    accumulate_key_bin(hist, key, prefix, prefix_mask, shift);
                 }
-                idx += self.units_count as usize;
             }
             sync_cube();
 
-            let total_in_pass =
-                scan_histogram_descending(hist, buf_a, buf_b, meta, self.units_count, self.scan);
-
-            if comptime!(pass == 0) {
-                valid_count = total_in_pass;
-                effective_k = select(target_k < total_in_pass, target_k, total_in_pass);
-                remaining = effective_k;
-            }
-
-            if remaining > 0u32 {
-                pick_winning_bin(
+            let (next_prefix, next_mask, next_kept, next_valid, next_eff, next_rem) =
+                resolve_radix_pass(
                     hist,
                     buf_a,
                     buf_b,
                     meta,
+                    target_k,
+                    prefix,
+                    prefix_mask,
+                    kept_above,
+                    valid_count,
+                    effective_k,
                     remaining,
+                    pass,
+                    shift,
                     self.units_count,
                     self.scan,
                 );
-            }
-            sync_cube();
-
-            if remaining > 0u32 {
-                let chosen_bin = meta[0usize];
-                let above_in_pass = meta[1usize];
-                prefix |= chosen_bin << shift;
-                prefix_mask |= 0xFFu32 << shift;
-                kept_above += above_in_pass;
-                remaining -= above_in_pass;
-            }
-            sync_cube();
+            prefix = next_prefix;
+            prefix_mask = next_mask;
+            kept_above = next_kept;
+            valid_count = next_valid;
+            effective_k = next_eff;
+            remaining = next_rem;
         }
 
         SelectOutcome {
@@ -184,59 +169,47 @@ impl RadixSelector {
 
         #[unroll]
         for pass in 0..passes {
-            let shift = comptime!(24u32 - pass * 8u32);
+            let shift = 24u32 - pass * 8u32;
             clear_histogram(hist, self.units_count);
             sync_cube();
 
-            let mut flat_idx = UNIT_POS as usize;
-            while flat_idx < pool_len {
+            for flat_idx in range_stepped(UNIT_POS as usize, pool_len, self.units_count as usize) {
                 let p = flat_idx / per_part_slots;
                 let s = flat_idx - p * per_part_slots;
                 let tile_pos = p * slot_cap + s;
-                let orig = idx_view.read(tile_pos).extract(0usize);
-                if orig != u32::MAX {
-                    let val = val_view.read(tile_pos).extract(0usize);
-                    let key = key_codec.runtime().encode::<In>(val);
-                    if (key & prefix_mask) == prefix {
-                        let bin = ((key >> shift) & 0xFFu32) as usize;
-                        hist[bin].fetch_add(1u32);
-                    }
+                if idx_view.read(tile_pos).extract(0usize) != u32::MAX {
+                    let key = key_codec
+                        .runtime()
+                        .encode::<In>(val_view.read(tile_pos).extract(0usize));
+                    accumulate_key_bin(hist, key, prefix, prefix_mask, shift);
                 }
-                flat_idx += self.units_count as usize;
             }
             sync_cube();
 
-            let total_in_pass =
-                scan_histogram_descending(hist, buf_a, buf_b, meta, self.units_count, self.scan);
-
-            if comptime!(pass == 0) {
-                valid_count = total_in_pass;
-                effective_k = select(target_k < total_in_pass, target_k, total_in_pass);
-                remaining = effective_k;
-            }
-
-            if remaining > 0u32 {
-                pick_winning_bin(
+            let (next_prefix, next_mask, next_kept, next_valid, next_eff, next_rem) =
+                resolve_radix_pass(
                     hist,
                     buf_a,
                     buf_b,
                     meta,
+                    target_k,
+                    prefix,
+                    prefix_mask,
+                    kept_above,
+                    valid_count,
+                    effective_k,
                     remaining,
+                    pass,
+                    shift,
                     self.units_count,
                     self.scan,
                 );
-            }
-            sync_cube();
-
-            if remaining > 0u32 {
-                let chosen_bin = meta[0usize];
-                let above_in_pass = meta[1usize];
-                prefix |= chosen_bin << shift;
-                prefix_mask |= 0xFFu32 << shift;
-                kept_above += above_in_pass;
-                remaining -= above_in_pass;
-            }
-            sync_cube();
+            prefix = next_prefix;
+            prefix_mask = next_mask;
+            kept_above = next_kept;
+            valid_count = next_valid;
+            effective_k = next_eff;
+            remaining = next_rem;
         }
 
         SelectOutcome {
@@ -248,6 +221,34 @@ impl RadixSelector {
             valid_count,
             effective_k,
         }
+    }
+
+    /// Classifies one unit's candidate against `threshold` and runs the cube-wide tie and keep
+    /// compaction scans, returning `(keep, dst_slot, next_ties_taken, next_out_cursor)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compact_chunk(
+        &self,
+        valid: bool,
+        key: u32,
+        threshold: &Threshold,
+        ties_taken: u32,
+        out_cursor: u32,
+        buf_a: &mut Shared<[u32]>,
+        buf_b: &mut Shared<[u32]>,
+        meta: &mut Shared<[u32]>,
+    ) -> (bool, usize, u32, u32) {
+        let is_gt = select(valid && key > threshold.key, 1u32, 0u32);
+        let is_eq = select(valid && key == threshold.key, 1u32, 0u32);
+        let eq_scan = self.scan_units(is_eq, buf_a, buf_b, meta);
+        let take_eq = is_eq == 1u32 && (ties_taken + eq_scan.exclusive < threshold.ties);
+        let keep = select(is_gt == 1u32 || take_eq, 1u32, 0u32);
+        let keep_scan = self.scan_units(keep, buf_a, buf_b, meta);
+        (
+            keep == 1u32,
+            (out_cursor + keep_scan.exclusive) as usize,
+            ties_taken + eq_scan.total,
+            out_cursor + keep_scan.total,
+        )
     }
 
     /// Computes a cube-wide exclusive prefix scan of `value` across all `units_count` units using
@@ -265,11 +266,116 @@ impl RadixSelector {
 }
 
 #[cube]
+fn accumulate_key_bin(
+    hist: &Shared<[Atomic<u32>]>,
+    key: u32,
+    prefix: u32,
+    prefix_mask: u32,
+    #[comptime] shift: u32,
+) {
+    if (key & prefix_mask) == prefix {
+        let bin = ((key >> shift) & 0xFFu32) as usize;
+        hist[bin].fetch_add(1u32);
+    }
+}
+
+#[cube]
+fn resolve_radix_pass(
+    hist: &Shared<[Atomic<u32>]>,
+    buf_a: &mut Shared<[u32]>,
+    buf_b: &mut Shared<[u32]>,
+    meta: &mut Shared<[u32]>,
+    target_k: u32,
+    prefix: u32,
+    prefix_mask: u32,
+    kept_above: u32,
+    valid_count: u32,
+    effective_k: u32,
+    remaining: u32,
+    #[comptime] pass: u32,
+    #[comptime] shift: u32,
+    #[comptime] units: u32,
+    #[comptime] scan: SelectScan,
+) -> (u32, u32, u32, u32, u32, u32) {
+    let total_in_pass = scan_histogram_descending(hist, buf_a, buf_b, meta, units, scan);
+    let (valid_count, effective_k, remaining) = if pass == 0 {
+        let eff = select(target_k < total_in_pass, target_k, total_in_pass);
+        (total_in_pass, eff, eff)
+    } else {
+        (valid_count, effective_k, remaining)
+    };
+
+    let has_rem = remaining > 0u32;
+    if has_rem {
+        pick_winning_bin(hist, buf_a, buf_b, meta, remaining, units, scan);
+    }
+    sync_cube();
+
+    let chosen_bin = select(has_rem, meta[0usize], 0u32);
+    let above_in_pass = select(has_rem, meta[1usize], 0u32);
+    let next_prefix = select(has_rem, prefix | (chosen_bin << shift), prefix);
+    let next_mask = select(has_rem, prefix_mask | (0xFFu32 << shift), prefix_mask);
+    sync_cube();
+
+    (
+        next_prefix,
+        next_mask,
+        kept_above + above_in_pass,
+        valid_count,
+        effective_k,
+        remaining - above_in_pass,
+    )
+}
+
+#[cube]
 fn clear_histogram(hist: &Shared<[Atomic<u32>]>, #[comptime] units: u32) {
-    let mut b = UNIT_POS as usize;
-    while b < 256usize {
+    for b in range_stepped(UNIT_POS as usize, 256usize, units as usize) {
         hist[b].store(0u32);
-        b += units as usize;
+    }
+}
+
+#[cube]
+fn scan_plane_totals(
+    buf_b: &mut Shared<[u32]>,
+    meta: &mut Shared<[u32]>,
+    #[comptime] count: usize,
+    #[comptime] total_slot: usize,
+) {
+    if PLANE_POS == 0u32 {
+        let lane = UNIT_POS_PLANE as usize;
+        let val = if lane < count { buf_b[lane] } else { 0u32 };
+        let excl = plane_exclusive_sum(val);
+        if lane < count {
+            buf_b[lane] = excl;
+        }
+        if lane == count - 1usize {
+            meta[total_slot] = excl + val;
+        }
+    }
+    sync_cube();
+}
+
+#[cube]
+fn doubling_scan_step(
+    src: &Shared<[u32]>,
+    dst: &mut Shared<[u32]>,
+    #[comptime] offset: usize,
+    #[comptime] len: usize,
+    #[comptime] units: u32,
+) {
+    for i in range_stepped(UNIT_POS as usize, len, units as usize) {
+        let prev = if i >= offset { src[i - offset] } else { 0u32 };
+        dst[i] = src[i] + prev;
+    }
+    sync_cube();
+}
+
+#[cube]
+fn read_shared_scan(buf: &Shared<[u32]>, u: usize, #[comptime] n: usize) -> UnitScan {
+    let exclusive = if u > 0usize { buf[u - 1usize] } else { 0u32 };
+    UnitScan {
+        exclusive,
+        total: buf[n - 1usize],
     }
 }
 
@@ -288,12 +394,12 @@ fn scan_histogram_descending(
     #[comptime] units: u32,
     #[comptime] scan: SelectScan,
 ) -> u32 {
-    match comptime!(scan) {
+    match scan {
         SelectScan::Planes { width_count } => {
             let width = comptime!(width_count as usize);
-            let chunks = comptime!(256usize / width);
+            let chunks = 256usize / width;
             let num_planes = comptime!(units as usize / width);
-            let iters = comptime!(chunks / num_planes);
+            let iters = chunks / num_planes;
 
             #[unroll]
             for iter in 0..iters {
@@ -307,49 +413,23 @@ fn scan_histogram_descending(
                 }
             }
             sync_cube();
-
-            if PLANE_POS == 0u32 {
-                let lane = UNIT_POS_PLANE as usize;
-                let ct = if lane < chunks { buf_b[lane] } else { 0u32 };
-                let ct_excl = plane_exclusive_sum(ct);
-                if lane < chunks {
-                    buf_b[lane] = ct_excl;
-                }
-                if lane == chunks - 1usize {
-                    meta[2usize] = ct_excl + ct;
-                }
-            }
-            sync_cube();
+            scan_plane_totals(buf_b, meta, chunks, 2usize);
             meta[2usize]
         }
         SelectScan::Shared => {
-            let mut r = UNIT_POS as usize;
-            while r < 256usize {
+            for r in range_stepped(UNIT_POS as usize, 256usize, units as usize) {
                 buf_a[r] = hist[255usize - r].load();
-                r += units as usize;
             }
             sync_cube();
 
             #[unroll]
             for step in 0..8usize {
-                let offset = comptime!(1usize << step);
-                let mut i = UNIT_POS as usize;
-                if comptime!(step % 2 == 0) {
-                    while i < 256usize {
-                        let cur = buf_a[i];
-                        let prev = if i >= offset { buf_a[i - offset] } else { 0u32 };
-                        buf_b[i] = cur + prev;
-                        i += units as usize;
-                    }
+                let offset = 1usize << step;
+                if step % 2 == 0 {
+                    doubling_scan_step(&*buf_a, buf_b, offset, 256usize, units);
                 } else {
-                    while i < 256usize {
-                        let cur = buf_b[i];
-                        let prev = if i >= offset { buf_b[i - offset] } else { 0u32 };
-                        buf_a[i] = cur + prev;
-                        i += units as usize;
-                    }
+                    doubling_scan_step(&*buf_b, buf_a, offset, 256usize, units);
                 }
-                sync_cube();
             }
             buf_a[255usize]
         }
@@ -366,33 +446,20 @@ fn pick_winning_bin(
     #[comptime] units: u32,
     #[comptime] scan: SelectScan,
 ) {
-    match comptime!(scan) {
-        SelectScan::Planes { width_count } => {
-            let width = comptime!(width_count as usize);
-            let mut r = UNIT_POS as usize;
-            while r < 256usize {
-                let chunk = r / width;
-                let excl = buf_a[r] + buf_b[chunk];
-                let count = hist[255usize - r].load();
-                let incl = excl + count;
-                if excl < remaining && remaining <= incl {
-                    meta[0usize] = (255usize - r) as u32;
-                    meta[1usize] = excl;
-                }
-                r += units as usize;
+    for r in range_stepped(UNIT_POS as usize, 256usize, units as usize) {
+        let (excl, incl) = match scan {
+            SelectScan::Planes { width_count } => {
+                let excl = buf_a[r] + buf_b[r / comptime!(width_count as usize)];
+                (excl, excl + hist[255usize - r].load())
             }
-        }
-        SelectScan::Shared => {
-            let mut r = UNIT_POS as usize;
-            while r < 256usize {
+            SelectScan::Shared => {
                 let excl = if r > 0usize { buf_a[r - 1usize] } else { 0u32 };
-                let incl = buf_a[r];
-                if excl < remaining && remaining <= incl {
-                    meta[0usize] = (255usize - r) as u32;
-                    meta[1usize] = excl;
-                }
-                r += units as usize;
+                (excl, buf_a[r])
             }
+        };
+        if excl < remaining && remaining <= incl {
+            meta[0usize] = (255usize - r) as u32;
+            meta[1usize] = excl;
         }
     }
 }
@@ -406,7 +473,7 @@ fn scan_units_impl(
     #[comptime] units: u32,
     #[comptime] scan: SelectScan,
 ) -> UnitScan {
-    match comptime!(scan) {
+    match scan {
         SelectScan::Planes { width_count } => {
             let width = comptime!(width_count as usize);
             let num_planes = comptime!(units as usize / width);
@@ -415,19 +482,7 @@ fn scan_units_impl(
                 buf_b[PLANE_POS as usize] = excl_in_plane + value;
             }
             sync_cube();
-
-            if PLANE_POS == 0u32 {
-                let lane = UNIT_POS_PLANE as usize;
-                let pt = if lane < num_planes { buf_b[lane] } else { 0u32 };
-                let pt_excl = plane_exclusive_sum(pt);
-                if lane < num_planes {
-                    buf_b[lane] = pt_excl;
-                }
-                if lane == num_planes - 1usize {
-                    meta[3usize] = pt_excl + pt;
-                }
-            }
-            sync_cube();
+            scan_plane_totals(buf_b, meta, num_planes, 3usize);
             let exclusive = excl_in_plane + buf_b[PLANE_POS as usize];
             let total = meta[3usize];
             sync_cube();
@@ -442,33 +497,21 @@ fn scan_units_impl(
 
             #[unroll]
             for s in 0..steps {
-                let offset = comptime!(1usize << s);
-                if comptime!(s % 2 == 0) {
-                    let cur = buf_a[u];
-                    let prev = if u >= offset { buf_a[u - offset] } else { 0u32 };
-                    buf_b[u] = cur + prev;
+                let offset = 1usize << s;
+                if s % 2 == 0 {
+                    doubling_scan_step(&*buf_a, buf_b, offset, n, units);
                 } else {
-                    let cur = buf_b[u];
-                    let prev = if u >= offset { buf_b[u - offset] } else { 0u32 };
-                    buf_a[u] = cur + prev;
+                    doubling_scan_step(&*buf_b, buf_a, offset, n, units);
                 }
-                sync_cube();
             }
 
-            let exclusive = if comptime!(steps % 2 == 0) {
-                if u > 0usize { buf_a[u - 1usize] } else { 0u32 }
-            } else if u > 0usize {
-                buf_b[u - 1usize]
+            let result = if steps % 2 == 0 {
+                read_shared_scan(&*buf_a, u, n)
             } else {
-                0u32
-            };
-            let total = if comptime!(steps % 2 == 0) {
-                buf_a[n - 1usize]
-            } else {
-                buf_b[n - 1usize]
+                read_shared_scan(&*buf_b, u, n)
             };
             sync_cube();
-            UnitScan { exclusive, total }
+            result
         }
     }
 }

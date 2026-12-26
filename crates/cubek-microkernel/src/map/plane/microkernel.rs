@@ -25,7 +25,7 @@ pub fn plane_generate_microkernel<E: Numeric, N: Size>(
     let stream_line = (plane.origin(dim) / N::value()) + (UNIT_POS_X as usize);
     let mut state = PrngState::<N>::seeded(stream_line, seed0, seed1, seed2, seed3);
     let params = PrngState::<N>::prepare_params::<E>(param0, param1, generator);
-    let lines_per_draw = comptime!(generator.lines_per_draw_count());
+    let lines_per_draw = generator.lines_per_draw_count();
     let steps = plane.walk();
     let unrolled = unrolls_steps(steps.total());
     #[unroll(unrolled)]

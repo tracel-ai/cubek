@@ -4,19 +4,19 @@
 use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::tile::launch::Decline;
-use cubecl::tile::{Dimension, Levels, Partitioning, Space};
+use cubecl::tile::{Levels, Partitioning, Space};
+use cubek_microkernel::radix_top_k::RadixTopKWorkItem;
 use cubek_microkernel::radix_top_k::cube::{
     CubeRadixTopKMicrokernel, CubeRadixTopKMicrokernelSettings,
 };
 use cubek_microkernel::radix_top_k::hypercube::{
     HypercubeRadixTopKMicrokernel, HypercubeRadixTopKMicrokernelSettings,
 };
-use cubek_microkernel::radix_top_k::{RadixTopKWorkItem, SelectScan};
 use cubek_microkernel::reduce::{BATCH, PARTIALS, REDUCED, ReduceWrites, SLOTS};
 use cubek_std::Hardware;
 use cubek_std::algebra::{Algebra, NanOrder, TopKOrder};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, Microkernel};
-use cubek_std::operand::{OperandSpec, TensorId};
+use cubek_std::operand::TensorId;
 use cubek_std::routine::CubeResources;
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
@@ -164,7 +164,15 @@ impl RadixTopKSpecs {
         };
 
         let space = stage.problem.space();
-        let slot_count = extract_slot_count(space, &input_op.spec.dims, out_op.spec, reduce_dim)?;
+        let slot_count = out_op
+            .spec
+            .dims
+            .iter()
+            .find(|&&d| d == reduce_dim || !input_op.spec.dims.contains(&d))
+            .map_or(1, |&d| space.extent(d));
+        if slot_count == 0 {
+            return Err(Decline::Unserved { why: EMPTY_TOP_K });
+        }
         let row_count = input_op
             .spec
             .dims
@@ -211,33 +219,23 @@ impl RadixTopKPreparer {
     /// Returns whether `stage` can be served by [`CubeRadixTopKMicrokernel`] on `hw` with default
     /// cube settings.
     pub(crate) fn supports_cube(hw: &Hardware, stage: &StagePlan) -> bool {
-        let Ok(specs) = RadixTopKSpecs::extract(stage) else {
-            return false;
-        };
-        if check_admission(hw, &specs).is_err() {
-            return false;
-        }
-        let item = specs.work_item(TopKOrder::Score, NanOrder::Highest);
-        CubeRadixTopKMicrokernel::best(hw, &item, &CubeRadixTopKMicrokernelSettings::DEFAULT)
-            .is_ok()
+        admitted_default_item(hw, stage).is_some_and(|item| {
+            CubeRadixTopKMicrokernel::best(hw, &item, &CubeRadixTopKMicrokernelSettings::DEFAULT)
+                .is_ok()
+        })
     }
 
     /// Returns whether `stage` can be served by [`HypercubeRadixTopKMicrokernel`] on `hw` with
     /// default hypercube settings.
     pub(crate) fn supports_hypercube(hw: &Hardware, stage: &StagePlan) -> bool {
-        let Ok(specs) = RadixTopKSpecs::extract(stage) else {
-            return false;
-        };
-        if check_admission(hw, &specs).is_err() {
-            return false;
-        }
-        let item = specs.work_item(TopKOrder::Score, NanOrder::Highest);
-        HypercubeRadixTopKMicrokernel::best(
-            hw,
-            &item,
-            &HypercubeRadixTopKMicrokernelSettings::DEFAULT,
-        )
-        .is_ok()
+        admitted_default_item(hw, stage).is_some_and(|item| {
+            HypercubeRadixTopKMicrokernel::best(
+                hw,
+                &item,
+                &HypercubeRadixTopKMicrokernelSettings::DEFAULT,
+            )
+            .is_ok()
+        })
     }
 
     /// Prepares a cube-scope 256-bin radix-histogram top-`k` stage on `hw`.
@@ -271,7 +269,6 @@ impl RadixTopKPreparer {
         ]);
         let levels = Levels::leaf(&[(BATCH, 1)]).cubes(&[BATCH]).build();
         let shared_memory = microkernel.shared_memory_bytes();
-        let scan = microkernel.scan();
         StageExtractor::new(stage).finalize_stage(
             hw,
             contract,
@@ -293,11 +290,13 @@ impl RadixTopKPreparer {
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeRadixTopK(Box::new(microkernel))),
             |grid, estimate| {
                 microkernel.estimate(&item, &(), grid.planes(), estimate);
-                estimate.staging = Some(cube_radix_staging(
+                estimate.staging = Some(radix_staging(
                     specs,
+                    specs.reduced_count,
+                    1,
                     shared_memory as u64,
-                    scan,
                     microkernel.units_count() as usize,
+                    false,
                 ));
             },
         )
@@ -376,17 +375,26 @@ impl RadixTopKPreparer {
             MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeRadixTopK(Box::new(microkernel))),
             |grid, estimate| {
                 microkernel.estimate(&item, &(), grid.planes(), estimate);
-                estimate.staging = Some(hypercube_radix_staging(
+                estimate.staging = Some(radix_staging(
                     specs,
-                    part,
-                    part_count,
+                    part.min(specs.reduced_count),
+                    part_count.max(1),
                     shared_memory as u64,
                     units_count as usize,
+                    true,
                 ));
             },
         )?;
-        check_workspace_policy(workspace, &layout)?;
-        Ok(prepared)
+        match workspace {
+            WorkspacePolicy::Absent => Err(Decline::Unserved {
+                why: WRITES_NO_PARTIALS,
+            }),
+            WorkspacePolicy::Unbounded => Ok(prepared),
+            WorkspacePolicy::Bounded(budget) if budget.holds(&layout) => Ok(prepared),
+            WorkspacePolicy::Bounded(_) => Err(Decline::Unserved {
+                why: PARTIALS_TOO_SHORT,
+            }),
+        }
     }
 }
 
@@ -407,23 +415,6 @@ fn validate_runtime_k(
         });
     }
     Ok(())
-}
-
-fn extract_slot_count(
-    space: &Space,
-    input_dims: &[Dimension],
-    out: &OperandSpec,
-    reduce_dim: Dimension,
-) -> Result<usize, Decline> {
-    let k = out
-        .dims
-        .iter()
-        .find(|&&d| d == reduce_dim || !input_dims.contains(&d))
-        .map_or(1, |&d| space.extent(d));
-    if k == 0 {
-        return Err(Decline::Unserved { why: EMPTY_TOP_K });
-    }
-    Ok(k)
 }
 
 fn check_admission(hw: &Hardware, specs: &RadixTopKSpecs) -> Result<(), Decline> {
@@ -478,109 +469,50 @@ fn check_numeric_usage(
     Ok(())
 }
 
-fn check_workspace_policy(
-    workspace: WorkspacePolicy,
-    layout: &WorkspaceLayout,
-) -> Result<(), Decline> {
-    match workspace {
-        WorkspacePolicy::Absent => Err(Decline::Unserved {
-            why: WRITES_NO_PARTIALS,
-        }),
-        WorkspacePolicy::Unbounded => Ok(()),
-        WorkspacePolicy::Bounded(budget) if budget.holds(layout) => Ok(()),
-        WorkspacePolicy::Bounded(_) => Err(Decline::Unserved {
-            why: PARTIALS_TOO_SHORT,
-        }),
-    }
+fn admitted_default_item(hw: &Hardware, stage: &StagePlan) -> Option<RadixTopKWorkItem> {
+    let specs = RadixTopKSpecs::extract(stage).ok()?;
+    check_admission(hw, &specs).ok()?;
+    Some(specs.work_item(TopKOrder::Score, NanOrder::Highest))
 }
 
-fn cube_radix_staging(
+fn radix_staging(
     specs: &RadixTopKSpecs,
+    slice_elems: usize,
+    divisor: usize,
     shared_bytes: u64,
-    _scan: SelectScan,
     units_count: usize,
+    is_hypercube: bool,
 ) -> CubeStaging {
     let passes = cubek_microkernel::radix_top_k::OrderKey::pass_count(specs.input_elem) as usize;
     let input_size = specs.input_elem.size().max(1);
-    let out_size = specs.out_elem.size().max(1);
-    // Radix passes + gather pass read the row `(passes + 1)` times.
-    let read_elems = specs.reduced_count.saturating_mul(passes + 1);
-    let run = units_count.min(specs.reduced_count.max(1)).max(1);
-    let mut writes = vec![GlobalStream::new(
-        (specs.slot_count * out_size) as u64,
-        specs.slot_count.min(units_count).max(1) * out_size,
-    )];
-    if specs.writes == ReduceWrites::Both {
-        let idx_size = specs.index_elem.size().max(1);
-        writes.push(GlobalStream::new(
-            (specs.slot_count * idx_size) as u64,
-            specs.slot_count.min(units_count).max(1) * idx_size,
-        ));
-    }
-    RowStorePreparer::cube_staging(
-        read_elems as f64,
-        vec![GlobalStream::new(
-            (read_elems * input_size) as u64,
-            run * input_size,
-        )],
-        writes,
-        shared_bytes,
-        0,
-    )
-}
-
-fn hypercube_radix_staging(
-    specs: &RadixTopKSpecs,
-    part: usize,
-    part_count: usize,
-    shared_bytes: u64,
-    units_count: usize,
-) -> CubeStaging {
-    let passes = cubek_microkernel::radix_top_k::OrderKey::pass_count(specs.input_elem) as usize;
-    let input_size = specs.input_elem.size().max(1);
-    let out_size = specs.out_elem.size().max(1);
-    let slice_elems = part.min(specs.reduced_count);
     let read_elems = slice_elems.saturating_mul(passes + 1);
     let run = units_count.min(slice_elems.max(1)).max(1);
-    let partial_elems = specs.slot_count;
-    let reads = vec![
-        GlobalStream::new((read_elems * input_size) as u64, run * input_size),
-        GlobalStream::new(
-            (partial_elems * input_size) as u64,
-            partial_elems.min(units_count).max(1) * input_size,
-        ),
-        GlobalStream::new(
-            (partial_elems * size_of::<u32>()) as u64,
-            partial_elems.min(units_count).max(1) * size_of::<u32>(),
-        ),
-    ];
-    let mut writes = vec![
-        GlobalStream::new(
-            (partial_elems * input_size) as u64,
-            partial_elems.min(units_count).max(1) * input_size,
-        ),
-        GlobalStream::new(
-            (partial_elems * size_of::<u32>()) as u64,
-            partial_elems.min(units_count).max(1) * size_of::<u32>(),
-        ),
-        GlobalStream::new(
-            ((specs.slot_count * out_size) / part_count.max(1)).max(1) as u64,
-            specs.slot_count.min(units_count).max(1) * out_size,
-        ),
-    ];
-    if specs.writes == ReduceWrites::Both {
-        let idx_size = specs.index_elem.size().max(1);
-        writes.push(GlobalStream::new(
-            ((specs.slot_count * idx_size) / part_count.max(1)).max(1) as u64,
-            specs.slot_count.min(units_count).max(1) * idx_size,
-        ));
+    let slot_run = specs.slot_count.min(units_count).max(1);
+    let slot_stream = |elem_size: usize, scale: usize| {
+        let bytes = ((specs.slot_count * elem_size) / scale).max(usize::from(scale > 1));
+        GlobalStream::new(bytes as u64, slot_run * elem_size)
+    };
+    let mut reads = vec![GlobalStream::new(
+        (read_elems * input_size) as u64,
+        run * input_size,
+    )];
+    let mut writes = Vec::with_capacity(4);
+    if is_hypercube {
+        let partials = [slot_stream(input_size, 1), slot_stream(size_of::<u32>(), 1)];
+        reads.extend_from_slice(&partials);
+        writes.extend_from_slice(&partials);
     }
+    writes.push(slot_stream(specs.out_elem.size().max(1), divisor));
+    if specs.writes == ReduceWrites::Both {
+        writes.push(slot_stream(specs.index_elem.size().max(1), divisor));
+    }
+    let ops = read_elems + usize::from(is_hypercube) * specs.slot_count;
     RowStorePreparer::cube_staging(
-        (read_elems + partial_elems) as f64,
+        ops as f64,
         reads,
         writes,
         shared_bytes,
-        1,
+        u64::from(is_hypercube),
     )
 }
 

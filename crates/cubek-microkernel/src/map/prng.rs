@@ -107,33 +107,6 @@ pub struct PrngState<N: Size> {
     lcg: Vector<u32, N>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct TausComponent {
-    shift_in: u32,
-    shift_out: u32,
-    shift_back: u32,
-    mask: u32,
-}
-
-const TAUS_0: TausComponent = TausComponent {
-    shift_in: 13,
-    shift_out: 19,
-    shift_back: 12,
-    mask: 4_294_967_294,
-};
-const TAUS_1: TausComponent = TausComponent {
-    shift_in: 2,
-    shift_out: 25,
-    shift_back: 4,
-    mask: 4_294_967_288,
-};
-const TAUS_2: TausComponent = TausComponent {
-    shift_in: 3,
-    shift_out: 11,
-    shift_back: 17,
-    mask: 4_294_967_280,
-};
-
 const LCG_MULTIPLIER: u32 = 1_664_525;
 const LCG_INCREMENT: u32 = 1_013_904_223;
 const STREAM_SPREAD: u32 = 1_000_000_007;
@@ -147,79 +120,27 @@ const SEVEN_BIT_MANTISSA_DROPPED_BITS: u32 = 16;
 const HALF_SMALLEST_NORMAL: f32 = 6.103_515_6e-5;
 const HALF_SUBNORMAL_STEP: f32 = 5.960_464_5e-8;
 
-const fn factorial(n: u32) -> f64 {
-    let mut result = 1.0;
-    let mut i = 2u32;
-    while i <= n {
-        result *= i as f64;
-        i += 1;
-    }
-    result
-}
+const HALF_PI: f64 = core::f64::consts::FRAC_PI_2;
+const HALF_PI_2: f64 = HALF_PI * HALF_PI;
+const HALF_PI_4: f64 = HALF_PI_2 * HALF_PI_2;
+const HALF_PI_6: f64 = HALF_PI_4 * HALF_PI_2;
+const HALF_PI_8: f64 = HALF_PI_4 * HALF_PI_4;
 
-const fn powi(base: f64, exponent: u32) -> f64 {
-    let mut result = 1.0;
-    let mut i = 0u32;
-    while i < exponent {
-        result *= base;
-        i += 1;
-    }
-    result
-}
+const SIN_1: f32 = HALF_PI as f32;
+const SIN_3: f32 = -(HALF_PI * HALF_PI_2 / 6.0) as f32;
+const SIN_5: f32 = (HALF_PI * HALF_PI_4 / 120.0) as f32;
+const SIN_7: f32 = -(HALF_PI * HALF_PI_6 / 5_040.0) as f32;
+const SIN_9: f32 = (HALF_PI * HALF_PI_8 / 362_880.0) as f32;
 
-const fn taylor_half_pi(power: u32) -> f32 {
-    let sign = if (power / 2).is_multiple_of(2) {
-        1.0
-    } else {
-        -1.0
-    };
-    (sign * powi(core::f64::consts::PI / 2.0, power) / factorial(power)) as f32
-}
+const COS_2: f32 = -(HALF_PI_2 / 2.0) as f32;
+const COS_4: f32 = (HALF_PI_4 / 24.0) as f32;
+const COS_6: f32 = -(HALF_PI_6 / 720.0) as f32;
+const COS_8: f32 = (HALF_PI_8 / 40_320.0) as f32;
 
-const SIN_1: f32 = taylor_half_pi(1);
-const SIN_3: f32 = taylor_half_pi(3);
-const SIN_5: f32 = taylor_half_pi(5);
-const SIN_7: f32 = taylor_half_pi(7);
-const SIN_9: f32 = taylor_half_pi(9);
-
-const COS_2: f32 = taylor_half_pi(2);
-const COS_4: f32 = taylor_half_pi(4);
-const COS_6: f32 = taylor_half_pi(6);
-const COS_8: f32 = taylor_half_pi(8);
-
-const fn atanh_term(power: u32) -> f32 {
-    (2.0 / power as f64) as f32
-}
-
-const ATANH_1: f32 = atanh_term(1);
-const ATANH_3: f32 = atanh_term(3);
-const ATANH_5: f32 = atanh_term(5);
-const ATANH_7: f32 = atanh_term(7);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ValueGrid {
-    Integers,
-    Floats { dropped_bits: u32 },
-    Halves,
-}
-
-impl ValueGrid {
-    const fn from_element(element: ElemType) -> Self {
-        match element {
-            ElemType::Float(FloatKind::F16) => Self::Halves,
-            ElemType::Float(FloatKind::BF16) => Self::Floats {
-                dropped_bits: SEVEN_BIT_MANTISSA_DROPPED_BITS,
-            },
-            ElemType::Float(FloatKind::TF32) => Self::Floats {
-                dropped_bits: TEN_BIT_MANTISSA_DROPPED_BITS,
-            },
-            ElemType::Float(_) | ElemType::Complex(_) => Self::Floats { dropped_bits: 0 },
-            ElemType::Index | ElemType::Int(_) | ElemType::UInt(_) | ElemType::Bool => {
-                Self::Integers
-            }
-        }
-    }
-}
+const ATANH_1: f32 = 2.0;
+const ATANH_3: f32 = (2.0 / 3.0) as f32;
+const ATANH_5: f32 = (2.0 / 5.0) as f32;
+const ATANH_7: f32 = (2.0 / 7.0) as f32;
 
 /// Precomputed line-splatted parameters for a [`MapGenerator`] draw loop.
 #[derive(CubeType)]
@@ -251,12 +172,24 @@ impl<N: Size> PrngState<N> {
         seed2: u32,
         seed3: u32,
     ) -> PrngState<N> {
-        seed_state::<N>(stream_line, seed0, seed1, seed2, seed3)
+        #[allow(arithmetic_overflow)]
+        let stream = Vector::new(STREAM_SPREAD)
+            * (Vector::new(stream_line as u32 * N::value() as u32) + component_indices::<N>());
+        PrngState::<N> {
+            taus_0: stream + Vector::new(seed0),
+            taus_1: stream + Vector::new(seed1),
+            taus_2: stream + Vector::new(seed2),
+            lcg: stream + Vector::new(seed3),
+        }
     }
 
     /// Advances all four sub-generators once and returns their XOR combination.
     pub fn advance(&mut self) -> Vector<u32, N> {
-        advance_state(self)
+        self.taus_0 = taus_step(self.taus_0, 13u32, 19u32, 12u32, 4_294_967_294u32);
+        self.taus_1 = taus_step(self.taus_1, 2u32, 25u32, 4u32, 4_294_967_288u32);
+        self.taus_2 = taus_step(self.taus_2, 3u32, 11u32, 17u32, 4_294_967_280u32);
+        self.lcg = self.lcg * Vector::new(LCG_MULTIPLIER) + Vector::new(LCG_INCREMENT);
+        self.taus_0 ^ self.taus_1 ^ self.taus_2 ^ self.lcg
     }
 
     /// Precomputes loop-invariant [`GeneratorParams`] for `generator` and element `E`.
@@ -265,7 +198,23 @@ impl<N: Size> PrngState<N> {
         param1: f32,
         #[comptime] generator: MapGenerator,
     ) -> GeneratorParams<N> {
-        prepare_generator_params::<E, N>(param0, param1, generator)
+        match generator {
+            MapGenerator::Uniform => GeneratorParams::<N> {
+                primary: Vector::new(param1 - param0),
+                secondary: Vector::new(param0),
+                uniform_largest: largest_below::<E, N>(Vector::new(param1)),
+            },
+            MapGenerator::Normal { .. } => GeneratorParams::<N> {
+                primary: Vector::new(param1),
+                secondary: Vector::new(param0),
+                uniform_largest: Vector::new(0.0f32),
+            },
+            MapGenerator::Bernoulli => GeneratorParams::<N> {
+                primary: Vector::new(param0),
+                secondary: Vector::new(0.0f32),
+                uniform_largest: Vector::new(0.0f32),
+            },
+        }
     }
 
     /// Draws `generator.lines_per_draw_count()` lines of `E` using precomputed `params`.
@@ -274,128 +223,55 @@ impl<N: Size> PrngState<N> {
         params: &GeneratorParams<N>,
         #[comptime] generator: MapGenerator,
     ) -> Sequence<Vector<E, N>> {
-        draw_generator_lines::<E, N>(self, params, generator)
+        let mut drawn = Sequence::new();
+        match generator {
+            MapGenerator::Uniform => {
+                let unit = to_unit_interval_closed_open(self.advance());
+                let uniform = fma(unit, params.primary, params.secondary);
+                drawn.push(Vector::<E, N>::cast_from(
+                    uniform.min(params.uniform_largest),
+                ));
+            }
+            MapGenerator::Normal { form } => {
+                let unit_0 = to_unit_interval_open(self.advance());
+                let unit_1 = to_unit_interval_open(self.advance());
+                let (log, cosine, sine) = match form {
+                    TranscendentalForm::Instructions => {
+                        let angle = Vector::new(TAU) * unit_1;
+                        (unit_0.ln(), angle.cos(), angle.sin())
+                    }
+                    TranscendentalForm::Polynomial => {
+                        let (cosine, sine) = poly_cos_sin_turns(unit_1);
+                        (poly_ln(unit_0), cosine, sine)
+                    }
+                };
+                let radius = (log * Vector::new(-2.0f32)).sqrt() * params.primary;
+                drawn.push(affine_cast::<E, N>(cosine, radius, params.secondary));
+                drawn.push(affine_cast::<E, N>(sine, radius, params.secondary));
+            }
+            MapGenerator::Bernoulli => {
+                let uniform = to_unit_interval_closed_open(self.advance());
+                drawn.push(Vector::<E, N>::cast_from(
+                    uniform.less_than(&params.primary),
+                ));
+            }
+        }
+        drawn
     }
 }
 
 #[cube]
-fn seed_state<N: Size>(
-    stream_line: usize,
-    seed0: u32,
-    seed1: u32,
-    seed2: u32,
-    seed3: u32,
-) -> PrngState<N> {
-    #[allow(arithmetic_overflow)]
-    let stream = Vector::new(STREAM_SPREAD)
-        * (Vector::new(stream_line as u32 * N::value() as u32) + component_indices::<N>());
-    PrngState::<N> {
-        taus_0: stream + Vector::new(seed0),
-        taus_1: stream + Vector::new(seed1),
-        taus_2: stream + Vector::new(seed2),
-        lcg: stream + Vector::new(seed3),
-    }
+fn affine_cast<E: Numeric, N: Size>(
+    value: Vector<f32, N>,
+    scale: Vector<f32, N>,
+    offset: Vector<f32, N>,
+) -> Vector<E, N> {
+    Vector::<E, N>::cast_from(fma(value, scale, offset))
 }
 
 #[cube]
-fn advance_state<N: Size>(state: &mut PrngState<N>) -> Vector<u32, N> {
-    state.taus_0 = taus_step(state.taus_0, TAUS_0);
-    state.taus_1 = taus_step(state.taus_1, TAUS_1);
-    state.taus_2 = taus_step(state.taus_2, TAUS_2);
-    state.lcg = lcg_step(state.lcg);
-    state.taus_0 ^ state.taus_1 ^ state.taus_2 ^ state.lcg
-}
-
-#[cube]
-fn prepare_generator_params<E: Numeric, N: Size>(
-    param0: f32,
-    param1: f32,
-    #[comptime] generator: MapGenerator,
-) -> GeneratorParams<N> {
-    match generator {
-        MapGenerator::Uniform => GeneratorParams::<N> {
-            primary: Vector::new(param1 - param0),
-            secondary: Vector::new(param0),
-            uniform_largest: largest_below::<E, N>(Vector::new(param1)),
-        },
-        MapGenerator::Normal { .. } => GeneratorParams::<N> {
-            primary: Vector::new(param1),
-            secondary: Vector::new(param0),
-            uniform_largest: Vector::new(0.0f32),
-        },
-        MapGenerator::Bernoulli => GeneratorParams::<N> {
-            primary: Vector::new(param0),
-            secondary: Vector::new(0.0f32),
-            uniform_largest: Vector::new(0.0f32),
-        },
-    }
-}
-
-#[cube]
-fn draw_generator_lines<E: Numeric, N: Size>(
-    state: &mut PrngState<N>,
-    params: &GeneratorParams<N>,
-    #[comptime] generator: MapGenerator,
-) -> Sequence<Vector<E, N>> {
-    match generator {
-        MapGenerator::Uniform => draw_uniform_line::<E, N>(state, params),
-        MapGenerator::Normal { form } => draw_normal_lines::<E, N>(state, params, form),
-        MapGenerator::Bernoulli => draw_bernoulli_line::<E, N>(state, params),
-    }
-}
-
-#[cube]
-fn draw_uniform_line<E: Numeric, N: Size>(
-    state: &mut PrngState<N>,
-    params: &GeneratorParams<N>,
-) -> Sequence<Vector<E, N>> {
-    let unit = to_unit_interval_closed_open(advance_state(state));
-    let uniform = fma(unit, params.primary, params.secondary);
-    let mut drawn = Sequence::new();
-    drawn.push(Vector::<E, N>::cast_from(
-        uniform.min(params.uniform_largest),
-    ));
-    drawn
-}
-
-#[cube]
-fn draw_normal_lines<E: Numeric, N: Size>(
-    state: &mut PrngState<N>,
-    params: &GeneratorParams<N>,
-    #[comptime] form: TranscendentalForm,
-) -> Sequence<Vector<E, N>> {
-    let unit_0 = to_unit_interval_open(advance_state(state));
-    let unit_1 = to_unit_interval_open(advance_state(state));
-    let (log, cosine, sine) = match form {
-        TranscendentalForm::Instructions => instruction_transcendentals(unit_0, unit_1),
-        TranscendentalForm::Polynomial => polynomial_transcendentals(unit_0, unit_1),
-    };
-    let radius = (log * Vector::new(-2.0f32)).sqrt() * params.primary;
-    let mut drawn = Sequence::new();
-    drawn.push(Vector::<E, N>::cast_from(fma(
-        cosine,
-        radius,
-        params.secondary,
-    )));
-    drawn.push(Vector::<E, N>::cast_from(fma(
-        sine,
-        radius,
-        params.secondary,
-    )));
-    drawn
-}
-
-#[cube]
-fn draw_bernoulli_line<E: Numeric, N: Size>(
-    state: &mut PrngState<N>,
-    params: &GeneratorParams<N>,
-) -> Sequence<Vector<E, N>> {
-    let uniform = to_unit_interval_closed_open(advance_state(state));
-    let mut drawn = Sequence::new();
-    drawn.push(Vector::<E, N>::cast_from(
-        uniform.less_than(&params.primary),
-    ));
-    drawn
+fn bit_set<N: Size>(value: Vector<i32, N>, #[comptime] bit: i32) -> Vector<bool, N> {
+    (value & Vector::new(bit)).equal(&Vector::new(bit))
 }
 
 #[cube]
@@ -409,14 +285,15 @@ fn component_indices<N: Size>() -> Vector<u32, N> {
 }
 
 #[cube]
-fn taus_step<N: Size>(z: Vector<u32, N>, #[comptime] component: TausComponent) -> Vector<u32, N> {
-    let b = ((z << Vector::new(component.shift_in)) ^ z) >> Vector::new(component.shift_out);
-    ((z & Vector::new(component.mask)) << Vector::new(component.shift_back)) ^ b
-}
-
-#[cube]
-fn lcg_step<N: Size>(z: Vector<u32, N>) -> Vector<u32, N> {
-    z * Vector::new(LCG_MULTIPLIER) + Vector::new(LCG_INCREMENT)
+fn taus_step<N: Size>(
+    z: Vector<u32, N>,
+    #[comptime] shift_in: u32,
+    #[comptime] shift_out: u32,
+    #[comptime] shift_back: u32,
+    #[comptime] mask: u32,
+) -> Vector<u32, N> {
+    let b = ((z << Vector::new(shift_in)) ^ z) >> Vector::new(shift_out);
+    ((z & Vector::new(mask)) << Vector::new(shift_back)) ^ b
 }
 
 #[cube]
@@ -429,24 +306,6 @@ fn to_unit_interval_closed_open<N: Size>(int_random: Vector<u32, N>) -> Vector<f
 fn to_unit_interval_open<N: Size>(int_random: Vector<u32, N>) -> Vector<f32, N> {
     let shifted = int_random >> Vector::new(9u32);
     (Vector::cast_from(shifted) + Vector::new(1.0f32)) / Vector::new(VALUES_OF_23_BITS_AND_ONE)
-}
-
-#[cube]
-fn instruction_transcendentals<N: Size>(
-    log_of: Vector<f32, N>,
-    turns: Vector<f32, N>,
-) -> (Vector<f32, N>, Vector<f32, N>, Vector<f32, N>) {
-    let angle = Vector::new(TAU) * turns;
-    (log_of.ln(), angle.cos(), angle.sin())
-}
-
-#[cube]
-fn polynomial_transcendentals<N: Size>(
-    log_of: Vector<f32, N>,
-    turns: Vector<f32, N>,
-) -> (Vector<f32, N>, Vector<f32, N>, Vector<f32, N>) {
-    let (cosine, sine) = poly_cos_sin_turns(turns);
-    (poly_ln(log_of), cosine, sine)
 }
 
 #[cube]
@@ -484,13 +343,12 @@ fn poly_cos_sin_turns<N: Size>(turns: Vector<f32, N>) -> (Vector<f32, N>, Vector
     );
 
     let quadrant = quadrant & Vector::new(3i32);
-    let swapped = (quadrant & Vector::new(1i32)).equal(&Vector::new(1i32));
+    let swapped = bit_set(quadrant, 1i32);
     let cosine_magnitude = select_many(swapped, sine, cosine);
     let sine_magnitude = select_many(swapped, cosine, sine);
 
-    let cosine_negative =
-        ((quadrant + Vector::new(1i32)) & Vector::new(2i32)).equal(&Vector::new(2i32));
-    let sine_negative = (quadrant & Vector::new(2i32)).equal(&Vector::new(2i32));
+    let cosine_negative = bit_set(quadrant + Vector::new(1i32), 2i32);
+    let sine_negative = bit_set(quadrant, 2i32);
 
     (
         select_many(cosine_negative, -cosine_magnitude, cosine_magnitude),
@@ -533,10 +391,24 @@ fn poly_ln<N: Size>(x: Vector<f32, N>) -> Vector<f32, N> {
 fn largest_below<E: Numeric, N: Size>(upper: Vector<f32, N>) -> Vector<f32, N> {
     let nearest = Vector::<f32, N>::cast_from(Vector::<E, N>::cast_from(upper));
     let element = elem_type_of::<E>();
-    let before = match comptime!(ValueGrid::from_element(element)) {
-        ValueGrid::Integers => (nearest - Vector::new(1.0f32)).min(float_before(nearest, 0u32)),
-        ValueGrid::Floats { dropped_bits } => float_before(nearest, dropped_bits),
-        ValueGrid::Halves => half_before(nearest),
+    let before = match comptime!(element) {
+        ElemType::Float(FloatKind::F16) => {
+            let normal = float_before(nearest, TEN_BIT_MANTISSA_DROPPED_BITS);
+            let subnormal = nearest - Vector::new(HALF_SUBNORMAL_STEP);
+            select_many(
+                nearest
+                    .abs()
+                    .greater_than(&Vector::new(HALF_SMALLEST_NORMAL)),
+                normal,
+                subnormal,
+            )
+        }
+        ElemType::Float(FloatKind::BF16) => float_before(nearest, SEVEN_BIT_MANTISSA_DROPPED_BITS),
+        ElemType::Float(FloatKind::TF32) => float_before(nearest, TEN_BIT_MANTISSA_DROPPED_BITS),
+        ElemType::Float(_) | ElemType::Complex(_) => float_before(nearest, 0u32),
+        ElemType::Index | ElemType::Int(_) | ElemType::UInt(_) | ElemType::Bool => {
+            (nearest - Vector::new(1.0f32)).min(float_before(nearest, 0u32))
+        }
     };
     select_many(nearest.less_than(&upper), nearest, before)
 }
@@ -553,18 +425,6 @@ fn float_before<N: Size>(value: Vector<f32, N>, #[comptime] dropped_bits: u32) -
         bits - step,
         negative,
     ))
-}
-
-#[cube]
-fn half_before<N: Size>(value: Vector<f32, N>) -> Vector<f32, N> {
-    let normal = float_before(value, TEN_BIT_MANTISSA_DROPPED_BITS);
-    let subnormal = value - Vector::new(HALF_SUBNORMAL_STEP);
-    let smallest_normal = Vector::new(HALF_SMALLEST_NORMAL);
-    select_many(
-        value.abs().greater_than(&smallest_normal),
-        normal,
-        subnormal,
-    )
 }
 
 #[cfg(test)]

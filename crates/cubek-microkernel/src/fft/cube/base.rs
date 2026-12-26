@@ -249,7 +249,7 @@ impl Microkernel for CubeFftMicrokernel {
     fn best(
         hw: &Hardware,
         item: &CubeFftWorkItem,
-        settings: &Self::Settings,
+        _settings: &Self::Settings,
     ) -> Result<Self, Decline> {
         Self::admits(item)?;
         let required = Self::shared_memory_bytes_for(item.fft_len_count, item.element);
@@ -260,11 +260,7 @@ impl Microkernel for CubeFftMicrokernel {
                 most: budget,
             });
         }
-        Self::candidates(hw, item, settings)
-            .next()
-            .ok_or(Decline::Unserved {
-                why: Self::decline(settings),
-            })
+        Ok(build_cube_fft(hw, item))
     }
 
     fn vectorize(&self, _: &(), _vectorization: &mut Vectorization<FftOperand>) {}

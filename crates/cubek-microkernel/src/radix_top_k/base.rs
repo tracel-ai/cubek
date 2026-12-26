@@ -137,6 +137,14 @@ impl SelectScan {
             _ => Self::Shared,
         }
     }
+
+    /// Number of auxiliary `u32` words needed in shared memory for `buf_b`.
+    pub(crate) const fn aux_words_count(self) -> usize {
+        match self {
+            Self::Planes { .. } => 16usize,
+            Self::Shared => 256usize,
+        }
+    }
 }
 
 /// Threshold key and tie budget produced by MSB-first radix selection.
@@ -198,6 +206,113 @@ pub(crate) fn value_sentinel<E: Numeric>() -> E {
     }
 }
 
+/// Writes `Dst::cast_from(val)` to flat 1-D tile `tile` at `slot`.
+#[cube]
+pub(crate) fn write_cast<Src: Numeric, Dst: Numeric>(tile: &mut Tile, slot: usize, val: Src) {
+    tile.flat_mut::<Dst, Const<1>>()
+        .write(slot, Vector::new(Dst::cast_from(val)));
+}
+
+/// Reads scalar entry `pos` from flat 1-D tile `tile` cast to `u32`.
+#[cube]
+pub(crate) fn read_u32_at<E: Numeric>(tile: &Tile, pos: usize) -> u32 {
+    u32::cast_from(tile.flat::<E, Const<1>>().read(pos).extract(0usize))
+}
+
+/// Reads scalar entry `pos` from flat 1-D tile `tile` and encodes its 32-bit [`OrderKey`].
+#[cube]
+pub(crate) fn encode_tile_at<E: Numeric>(
+    tile: &Tile,
+    pos: usize,
+    #[comptime] key_codec: crate::radix_top_k::OrderKey,
+) -> u32 {
+    key_codec
+        .runtime()
+        .encode::<E>(tile.flat::<E, Const<1>>().read(pos).extract(0usize))
+}
+
+/// Swaps scalar entries at `a` and `b` in a flat 1-D tile.
+#[cube]
+pub(crate) fn swap_flat_entries<E: Numeric>(tile: &mut Tile, a: usize, b: usize) {
+    let mut view = tile.flat_mut::<E, Const<1>>();
+    let va = view.read(a).extract(0usize);
+    let vb = view.read(b).extract(0usize);
+    view.write(a, Vector::new(vb));
+    view.write(b, Vector::new(va));
+}
+
+/// Reads element `pos` of `input` when in bounds, returning `(in_bounds, value, encoded_key)`.
+#[cube]
+pub(crate) fn read_tile_candidate<In: Numeric>(
+    input: &Tile,
+    pos: usize,
+    window_len: usize,
+    #[comptime] key_codec: crate::radix_top_k::OrderKey,
+) -> (bool, In, u32) {
+    let view = input.flat::<In, Const<1>>();
+    let in_bounds = pos < window_len && view.is_in_bounds(pos);
+    let mut val = In::from_int(0);
+    let mut key = 0u32;
+    if in_bounds {
+        val = view.read_unchecked(pos).extract(0usize);
+        key = key_codec.runtime().encode::<In>(val);
+    }
+    (in_bounds, val, key)
+}
+
+/// Returns whether `(ka, ia)` ranks strictly ahead of `(kb, ib)` in descending-score, lowest-index
+/// order.
+#[cube]
+pub(crate) fn comes_before(ka: u32, ia: u32, kb: u32, ib: u32) -> bool {
+    ka > kb || (ka == kb && ia < ib)
+}
+
+/// Returns whether `(a, a + k_step)` is an active in-bounds comparator pair in Batcher's odd-even
+/// merge sort for block size `p`, stride `k_step`, and active prefix `k_eff`.
+#[cube]
+pub(crate) fn is_batcher_pair(a: usize, b: usize, p: usize, k_step: usize, k_eff: usize) -> bool {
+    let same_block = (a / (p * 2usize)) == (b / (p * 2usize));
+    let is_pair_start = select(
+        k_step == p,
+        (a & p) == 0usize,
+        ((a / k_step) & 1usize) == 1usize,
+    );
+    is_pair_start && same_block && b < k_eff
+}
+
+/// Ranks `k_eff` entries staged in shared memory descending by `(key, lowest position)` and writes
+/// each entry directly to its final output slot.
+#[cube]
+pub(crate) fn write_ranked_shared<In: Numeric, Out: Numeric, Idx: Numeric>(
+    out: &mut Tile,
+    indices: &ComptimeOption<Tile>,
+    gathered_keys: &Shared<[u32]>,
+    gathered_vals: &Shared<[In]>,
+    gathered_idxs: &Shared<[u32]>,
+    k_eff: usize,
+    #[comptime] units: u32,
+    #[comptime] writes: ReduceWrites,
+) {
+    for i in range_stepped(UNIT_POS as usize, k_eff, units as usize) {
+        let ki = gathered_keys[i];
+        let mut rank = 0usize;
+        for j in 0..k_eff {
+            if comes_before(gathered_keys[j], j as u32, ki, i as u32) {
+                rank += 1usize;
+            }
+        }
+        write_selected_slot::<In, Out, Idx>(
+            out,
+            indices,
+            rank,
+            gathered_vals[i],
+            gathered_idxs[i],
+            writes,
+        );
+    }
+    sync_cube();
+}
+
 /// Writes one selected `(value, orig_idx)` pair to `out` (and `indices` when `ReduceWrites::Both`)
 /// at output slot `slot`.
 #[cube]
@@ -209,23 +324,14 @@ pub(crate) fn write_selected_slot<In: Numeric, Out: Numeric, Idx: Numeric>(
     orig_idx: u32,
     #[comptime] writes: ReduceWrites,
 ) {
-    match comptime!(writes) {
-        ReduceWrites::Values => {
-            out.flat_mut::<Out, Const<1>>()
-                .write(slot, Vector::new(Out::cast_from(value)));
-        }
-        ReduceWrites::Indices => {
-            out.flat_mut::<Out, Const<1>>()
-                .write(slot, Vector::new(Out::cast_from(orig_idx)));
-        }
+    match writes {
+        ReduceWrites::Values => write_cast::<In, Out>(out, slot, value),
+        ReduceWrites::Indices => write_cast::<u32, Out>(out, slot, orig_idx),
         ReduceWrites::Both => {
-            out.flat_mut::<Out, Const<1>>()
-                .write(slot, Vector::new(Out::cast_from(value)));
+            write_cast::<In, Out>(out, slot, value);
             #[comptime]
             if let ComptimeOption::Some(mut idx_tile) = indices.clone() {
-                idx_tile
-                    .flat_mut::<Idx, Const<1>>()
-                    .write(slot, Vector::new(Idx::cast_from(orig_idx)));
+                write_cast::<u32, Idx>(&mut idx_tile, slot, orig_idx);
             }
         }
     }
@@ -242,28 +348,14 @@ pub(crate) fn fill_sentinel_slots<Out: Numeric, Idx: Numeric>(
     #[comptime] units: u32,
     #[comptime] writes: ReduceWrites,
 ) {
-    let mut slot = start_slot + UNIT_POS as usize;
-    while slot < slot_cap {
-        match comptime!(writes) {
-            ReduceWrites::Values => {
-                out.flat_mut::<Out, Const<1>>()
-                    .write(slot, Vector::new(value_sentinel::<Out>()));
-            }
-            ReduceWrites::Indices => {
-                out.flat_mut::<Out, Const<1>>()
-                    .write(slot, Vector::new(Out::cast_from(u32::MAX)));
-            }
-            ReduceWrites::Both => {
-                out.flat_mut::<Out, Const<1>>()
-                    .write(slot, Vector::new(value_sentinel::<Out>()));
-                #[comptime]
-                if let ComptimeOption::Some(mut idx_tile) = indices.clone() {
-                    idx_tile
-                        .flat_mut::<Idx, Const<1>>()
-                        .write(slot, Vector::new(Idx::cast_from(u32::MAX)));
-                }
-            }
-        }
-        slot += units as usize;
+    for slot in range_stepped(start_slot + UNIT_POS as usize, slot_cap, units as usize) {
+        write_selected_slot::<Out, Out, Idx>(
+            out,
+            indices,
+            slot,
+            value_sentinel::<Out>(),
+            u32::MAX,
+            writes,
+        );
     }
 }

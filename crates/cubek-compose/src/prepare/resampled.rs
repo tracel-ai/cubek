@@ -161,27 +161,20 @@ impl ResampledReduceSpecs {
     /// Default cube-scope settings for 2-D resampled windowed contractions (both unstaged and
     /// staged variants).
     pub fn default_settings() -> Vec<CubeCompositionSettings> {
-        let mut settings =
-            Vec::with_capacity(UNSTAGED_PLANE_COUNTS.len() + STAGED_PLANE_COUNTS.len());
-        for planes_per_cube_count in UNSTAGED_PLANE_COUNTS {
-            settings.push(CubeCompositionSettings {
-                planes_per_cube_count,
-                rows_per_plane_count: Some(DEFAULT_ROWS_PER_PLANE_COUNT),
-                cols_per_unit_count: Some(DEFAULT_COLS_PER_UNIT_COUNT),
-                stage_input: false,
-                ..CubeCompositionSettings::DEFAULT
-            });
-        }
-        for planes_per_cube_count in STAGED_PLANE_COUNTS {
-            settings.push(CubeCompositionSettings {
-                planes_per_cube_count,
-                rows_per_plane_count: Some(DEFAULT_ROWS_PER_PLANE_COUNT),
-                cols_per_unit_count: Some(DEFAULT_COLS_PER_UNIT_COUNT),
-                stage_input: true,
-                ..CubeCompositionSettings::DEFAULT
-            });
-        }
-        settings
+        [(UNSTAGED_PLANE_COUNTS, false), (STAGED_PLANE_COUNTS, true)]
+            .into_iter()
+            .flat_map(|(counts, stage_input)| {
+                counts
+                    .into_iter()
+                    .map(move |planes_per_cube_count| CubeCompositionSettings {
+                        planes_per_cube_count,
+                        rows_per_plane_count: Some(DEFAULT_ROWS_PER_PLANE_COUNT),
+                        cols_per_unit_count: Some(DEFAULT_COLS_PER_UNIT_COUNT),
+                        stage_input,
+                        ..CubeCompositionSettings::DEFAULT
+                    })
+            })
+            .collect()
     }
 }
 
@@ -224,17 +217,21 @@ impl ResampledReducePreparer {
         let channels = space.extent(specs.channel);
         let (unit_cols, unit_channels, channel_block) =
             unit_split(channels, plane_width, settings.channel_block_count);
-        let plane_units: Vec<(Dimension, usize)> =
-            [(specs.output_w, unit_cols), (specs.channel, unit_channels)]
-                .into_iter()
-                .filter(|&(_, count)| count > 1)
-                .collect();
+        let (plane_units_buf, plane_units_len) = match (unit_cols > 1, unit_channels > 1) {
+            (true, true) => (
+                [(specs.output_w, unit_cols), (specs.channel, unit_channels)],
+                2,
+            ),
+            (true, false) => ([(specs.output_w, unit_cols), (specs.channel, 1)], 1),
+            (false, true) => ([(specs.channel, unit_channels), (specs.output_w, 1)], 1),
+            (false, false) => ([(specs.output_w, 1), (specs.channel, 1)], 0),
+        };
         let levels = Levels::leaf(&[
             (specs.output_w, cols_per_unit),
             (specs.channel, channel_block),
             (specs.output_h, rows_per_plane),
         ])
-        .units(&plane_units)
+        .units(&plane_units_buf[..plane_units_len])
         .planes(&[(specs.output_h, planes_per_cube)])
         .walk_every(&[specs.channel])
         .cubes(&[specs.output_w, specs.output_h])
@@ -248,30 +245,16 @@ impl ResampledReducePreparer {
         let microkernel = PlaneWindowMatmulMicrokernel::for_box(hw, &leaf, specs.channel);
         let extractor = StageExtractor::new(stage);
         let width = settled_width(hw, extractor, specs, leaf_channels, &partitioning);
-        let (shared_memory, padded_width_count) = match settings.stage_input {
-            true => {
-                let padded = (channel_block != width
-                    && channel_block.is_power_of_two()
-                    && channel_block <= hw.vector_ceiling(specs.element))
-                .then_some(channel_block);
-                let stage_bytes = stage_window_bytes(
-                    specs,
-                    planes_per_cube * rows_per_plane,
-                    unit_cols * cols_per_unit,
-                    unit_channels * channel_block,
-                    padded.unwrap_or(width),
-                );
-                let budget = hw.shared_memory_budget();
-                if stage_bytes > budget {
-                    return Err(Decline::SharedMemoryPastDevice {
-                        bytes: stage_bytes,
-                        most: budget,
-                    });
-                }
-                (stage_bytes, padded)
-            }
-            false => (0, None),
-        };
+        let (shared_memory, padded_width_count) = stage_input_budget(
+            hw,
+            specs,
+            settings.stage_input,
+            planes_per_cube * rows_per_plane,
+            unit_cols * cols_per_unit,
+            unit_channels * channel_block,
+            channel_block,
+            width,
+        )?;
         let output_element_count = space
             .extent(specs.batch)
             .saturating_mul(space.extent(specs.output_h))
@@ -319,6 +302,41 @@ impl ResampledReducePreparer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stage_input_budget(
+    hw: &Hardware,
+    specs: &ResampledReduceSpecs,
+    stage_input: bool,
+    rows_per_cube: usize,
+    cols_per_cube: usize,
+    channels_per_cube: usize,
+    channel_block: usize,
+    width: usize,
+) -> Result<(usize, Option<usize>), Decline> {
+    if !stage_input {
+        return Ok((0, None));
+    }
+    let padded = (channel_block != width
+        && channel_block.is_power_of_two()
+        && channel_block <= hw.vector_ceiling(specs.element))
+    .then_some(channel_block);
+    let stage_bytes = stage_window_bytes(
+        specs,
+        rows_per_cube,
+        cols_per_cube,
+        channels_per_cube,
+        padded.unwrap_or(width),
+    );
+    let budget = hw.shared_memory_budget();
+    if stage_bytes > budget {
+        return Err(Decline::SharedMemoryPastDevice {
+            bytes: stage_bytes,
+            most: budget,
+        });
+    }
+    Ok((stage_bytes, padded))
+}
+
 fn settled_width(
     hw: &Hardware,
     extractor: StageExtractor<'_>,
@@ -327,22 +345,18 @@ fn settled_width(
     partitioning: &Partitioning,
 ) -> usize {
     let mut vectorization = Vectorization::new();
-    for requirement in [
-        VectorRequirement::Access {
-            operand: ResampledOperand::Input,
-            elements: leaf_channels,
-        },
-        VectorRequirement::Access {
-            operand: ResampledOperand::Output,
-            elements: leaf_channels,
-        },
-        VectorRequirement::Together {
-            operand: ResampledOperand::Input,
-            with: ResampledOperand::Output,
-        },
-    ] {
-        vectorization.require(requirement);
-    }
+    vectorization.require(VectorRequirement::Access {
+        operand: ResampledOperand::Input,
+        elements: leaf_channels,
+    });
+    vectorization.require(VectorRequirement::Access {
+        operand: ResampledOperand::Output,
+        elements: leaf_channels,
+    });
+    vectorization.require(VectorRequirement::Together {
+        operand: ResampledOperand::Input,
+        with: ResampledOperand::Output,
+    });
     let elem_bytes = specs.element.size().max(1);
     let overhangs_channel = partitioning.overhangs(specs.channel);
     for (operand, id) in [

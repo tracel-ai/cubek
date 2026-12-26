@@ -45,30 +45,21 @@ impl<C: CubeType> CubicFilter<C> {
 #[cube]
 impl<T: Float, C: Recipe<T>> Recipe<T> for CubicFilter<C> {
     fn evaluate(&self, coordinates: &RecipeCoords) -> T {
-        evaluate_cubic::<T, C>(&self.coordinate, coordinates, comptime!(self.a))
+        let a = comptime!(self.a.as_f64());
+        let x = self.coordinate.evaluate(coordinates).abs();
+        let x2 = x * x;
+        let first = fma(fma(T::new(a + 2.0), x, T::new(-(a + 3.0))), x2, T::new(1.0));
+        let second = fma(
+            fma(fma(T::new(a), x, T::new(-5.0 * a)), x, T::new(8.0 * a)),
+            x,
+            T::new(-4.0 * a),
+        );
+        select(
+            x <= T::new(1.0),
+            first,
+            select(x <= T::new(2.0), second, T::new(0.0)),
+        )
     }
-}
-
-#[cube]
-fn evaluate_cubic<T: Float, C: Recipe<T>>(
-    coordinate: &C,
-    coordinates: &RecipeCoords,
-    #[comptime] ratio: Ratio,
-) -> T {
-    let a = comptime!(ratio.as_f64());
-    let x = coordinate.evaluate(coordinates).abs();
-    let x2 = x * x;
-    let first = fma(fma(T::new(a + 2.0), x, T::new(-(a + 3.0))), x2, T::new(1.0));
-    let second = fma(
-        fma(fma(T::new(a), x, T::new(-5.0 * a)), x, T::new(8.0 * a)),
-        x,
-        T::new(-4.0 * a),
-    );
-    select(
-        x <= T::new(1.0),
-        first,
-        select(x <= T::new(2.0), second, T::new(0.0)),
-    )
 }
 
 impl<C: CubeType> Reads for CubicFilterExpand<C>

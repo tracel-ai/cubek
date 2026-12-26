@@ -111,31 +111,42 @@ pub fn block_scale_address<TL: CubePrimitive, TS: CubePrimitive>(
     if comptime!(block_size == BlockSize::TENSOR) {
         (0usize.runtime(), pos == 0)
     } else {
-        let block_extents: Vec<BlockExtent> = comptime!(block_size.extents_in_rank(rank).collect());
-        let mut offs = pos;
-        let mut scale_offs = 0usize.runtime();
-        let mut is_start = true.runtime();
+        block_scale_grid_address(pos, logical_tensor, scale_tensor, rank, block_size)
+    }
+}
 
-        #[unroll]
-        for i in 0..rank {
-            let dim = comptime!(rank - i - 1);
-            let dim_extent = logical_tensor.shape(dim);
-            let offs_local = offs % dim_extent;
-            offs /= dim_extent;
-            match comptime!(block_extents[dim]) {
-                BlockExtent::Values(values) => {
-                    let block_len = comptime!(values.get() as usize);
-                    scale_offs += (offs_local / block_len) * scale_tensor.stride(dim);
-                    is_start = is_start && offs_local.is_multiple_of(block_len);
-                }
-                BlockExtent::WholeAxis => {
-                    is_start = is_start && (offs_local == 0);
-                }
+#[cube]
+fn block_scale_grid_address<TL: CubePrimitive, TS: CubePrimitive>(
+    pos: usize,
+    logical_tensor: &Tensor<TL>,
+    scale_tensor: &Tensor<TS>,
+    #[comptime] rank: usize,
+    #[comptime] block_size: BlockSize,
+) -> (usize, bool) {
+    let block_extents: Vec<BlockExtent> = block_size.extents_in_rank(rank).collect();
+    let mut offs = pos;
+    let mut scale_offs = 0usize.runtime();
+    let mut is_start = true.runtime();
+
+    #[unroll]
+    for i in 0..rank {
+        let dim = rank - i - 1;
+        let dim_extent = logical_tensor.shape(dim);
+        let offs_local = offs % dim_extent;
+        offs /= dim_extent;
+        match comptime!(block_extents[dim]) {
+            BlockExtent::Values(values) => {
+                let block_len = comptime!(values.get() as usize);
+                scale_offs += (offs_local / block_len) * scale_tensor.stride(dim);
+                is_start = is_start && offs_local.is_multiple_of(block_len);
+            }
+            BlockExtent::WholeAxis => {
+                is_start = is_start && (offs_local == 0);
             }
         }
-
-        (scale_offs, is_start)
     }
+
+    (scale_offs, is_start)
 }
 
 /// Maps a linear vector-line index `line_idx` into a physical buffer line offset for `tensor`
@@ -151,14 +162,14 @@ pub fn linear_line_offset<C: CubePrimitive>(
     #[comptime] is_contiguous: bool,
     #[comptime] vector_size: usize,
 ) -> usize {
-    if comptime!(is_contiguous) {
+    if is_contiguous {
         line_idx
     } else {
         let mut rem = line_idx * vector_size;
         let mut elem_offs = 0usize.runtime();
         #[unroll]
         for i in 0..rank {
-            let dim = comptime!(rank - i - 1);
+            let dim = rank - i - 1;
             let ext = tensor.shape(dim);
             let coord = rem % ext;
             rem /= ext;
@@ -185,7 +196,7 @@ pub fn quantize_symmetric_values<F: Float, N: Size, FS: CubePrimitive>(
     range_max: F,
     #[comptime] quant: QuantValue,
 ) -> Vector<F, N> {
-    let scaled = apply_quantize_scale::<F, N, FS>(values, inner, coarser);
+    let scaled = scale_symmetric_values::<F, N, FS>(values, inner, coarser, true);
     let snapped = if comptime!(rounds_to_integers(quant)) {
         Vector::round(scaled)
     } else {
@@ -204,14 +215,7 @@ pub fn dequantize_symmetric_values<F: Float, N: Size, FS: CubePrimitive>(
     inner: FS,
     coarser: ComptimeOption<f32>,
 ) -> Vector<F, N> {
-    #[comptime]
-    match coarser {
-        ComptimeOption::Some(coarser_val) => {
-            let effective = coarser_val * f32::cast_from(inner);
-            Vector::cast_from(Vector::<f32, N>::cast_from(values) * Vector::new(effective))
-        }
-        ComptimeOption::None => values * Vector::cast_from(inner),
-    }
+    scale_symmetric_values::<F, N, FS>(values, inner, coarser, false)
 }
 
 /// Packs `num_quants` scaled and clamped values into a single integer word `QS`.
@@ -220,16 +224,16 @@ pub fn pack_quantized_word<F: Float, N: Size, QS: Int>(
     value: Vector<F, N>,
     #[comptime] quant: QuantValue,
 ) -> QS {
-    let size_quant = comptime!(quant.size_bits());
+    let size_quant = quant.size_bits();
     let size_store = QS::size_bits().comptime();
-    let num_quants = comptime!(size_store / size_quant);
-    let mask = comptime!((1i32 << size_quant) - 1);
+    let num_quants = size_store / size_quant;
+    let mask = (1i32 << size_quant) - 1;
     let mut packed = QS::from_int(0);
 
     let fields = match quant {
-        QuantValue::E2M1 | QuantValue::E4M3 | QuantValue::E5M2 => {
-            encode_minifloat::<F, N>(value, quant)
-        }
+        QuantValue::E2M1 => float_to_e2m1_bits::<F, N>(value),
+        QuantValue::E4M3 => f32_to_fp8_bits::<N>(Vector::cast_from(value), Fp8Format::E4M3),
+        QuantValue::E5M2 => f32_to_fp8_bits::<N>(Vector::cast_from(value), Fp8Format::E5M2),
         QuantValue::Q8F
         | QuantValue::Q8S
         | QuantValue::Q4F
@@ -250,7 +254,7 @@ pub fn pack_quantized_word<F: Float, N: Size, QS: Int>(
 
     #[unroll]
     for position in 0..num_quants {
-        let offset = QS::cast_from(comptime!(position * size_quant));
+        let offset = QS::cast_from(position * size_quant);
         let shifted = QS::cast_from(i32::cast_from(fields.extract(position)) & mask) << offset;
         packed |= shifted;
     }
@@ -268,31 +272,32 @@ pub fn unpack_quantized_word<F: Float, NF: Size, QS: Int>(
 }
 
 #[cube]
-fn apply_quantize_scale<F: Float, N: Size, FS: CubePrimitive>(
+fn scale_symmetric_values<F: Float, N: Size, FS: CubePrimitive>(
     values: Vector<F, N>,
     inner: FS,
     coarser: ComptimeOption<f32>,
+    #[comptime] divide: bool,
 ) -> Vector<F, N> {
     #[comptime]
     match coarser {
         ComptimeOption::Some(coarser_val) => {
-            let effective = coarser_val * f32::cast_from(inner);
-            Vector::cast_from(Vector::<f32, N>::cast_from(values) / Vector::new(effective))
+            let effective = Vector::new(coarser_val * f32::cast_from(inner));
+            let wide = Vector::<f32, N>::cast_from(values);
+            let scaled = if divide {
+                wide / effective
+            } else {
+                wide * effective
+            };
+            Vector::cast_from(scaled)
         }
-        ComptimeOption::None => values / Vector::cast_from(inner),
-    }
-}
-
-#[cube]
-fn encode_minifloat<F: Float, N: Size>(
-    value: Vector<F, N>,
-    #[comptime] quant: QuantValue,
-) -> Vector<u32, N> {
-    match quant {
-        QuantValue::E2M1 => float_to_e2m1_bits::<F, N>(value),
-        QuantValue::E4M3 => f32_to_fp8_bits::<N>(Vector::cast_from(value), Fp8Format::E4M3),
-        QuantValue::E5M2 => f32_to_fp8_bits::<N>(Vector::cast_from(value), Fp8Format::E5M2),
-        _ => comptime!(unreachable!("{quant:?} is not a minifloat")),
+        ComptimeOption::None => {
+            let scale = Vector::cast_from(inner);
+            if divide {
+                values / scale
+            } else {
+                values * scale
+            }
+        }
     }
 }
 

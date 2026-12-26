@@ -2,14 +2,24 @@
 //! dequantization ([`DequantizeProblem`]), and tiled 2-D dequantization
 //! ([`DequantizeTiledProblem`]).
 
+use alloc::format;
+
+use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
+use cubecl::prelude::*;
 use cubecl::tile::Dimension;
+use cubecl::tile::launch::{Decline, StoredTileOperand};
 use cubek_compose::problem::MapOp;
-use cubek_compose::{Composable, CompositionRecorder};
+use cubek_compose::settings::{ScopeSettings, UnitCompositionSettings};
+use cubek_compose::{
+    Composable, CompositionRecorder, KernelOperandsLaunch, LaunchOperands, PreparedLaunch,
+    RawOutputsLaunch, RawTensorLaunch, VoidDestination,
+};
+use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{M, N};
 use cubek_std::operand::OperandBindingSpec;
 
-use crate::scheme::QuantScheme;
+use crate::scheme::{BlockSize, QuantScheme};
 
 /// Logical 1-D work-item dimension shared by unit-scope quantization and dequantization stages.
 pub const WORK: Dimension = Dimension(0);
@@ -38,31 +48,26 @@ impl Composable for QuantizeProblem {
         recorder.dims(&[(WORK, self.work_items)]);
         let x = recorder.input(&[WORK]);
         let scale_in = recorder.input(&[WORK]);
-        let coarser_in = self.has_coarser.then(|| recorder.input(&[WORK]));
-        let q_out = match coarser_in {
-            Some(c_in) => recorder.map(
-                MapOp::QuantizeTo {
-                    target_scheme: self.scheme,
-                },
-                &[x, scale_in, c_in],
-            ),
-            None => recorder.map(
-                MapOp::QuantizeTo {
-                    target_scheme: self.scheme,
-                },
-                &[x, scale_in],
-            ),
+        let op = MapOp::QuantizeTo {
+            target_scheme: self.scheme,
         };
-        let scale_out = recorder.map(MapOp::RoundScaleUp, &[scale_in]);
-        let coarser_out = coarser_in.map(|c_in| recorder.map(MapOp::Identity, &[c_in]));
-
-        recorder.output(q_out);
-        recorder.output(scale_out);
-        if let Some(c_out) = coarser_out {
-            recorder.output(c_out);
-        }
+        let (q_out, scale_out) = if self.has_coarser {
+            let c_in = recorder.input(&[WORK]);
+            let q_out = recorder.map(op, &[x, scale_in, c_in]);
+            let scale_out = recorder.map(MapOp::RoundScaleUp, &[scale_in]);
+            let c_out = recorder.map(MapOp::Identity, &[c_in]);
+            recorder.output(q_out).output(scale_out).output(c_out);
+            let f32_elem = ElemType::Float(FloatKind::F32);
+            recorder.bind_plain(c_in, f32_elem);
+            recorder.bind_plain(c_out, f32_elem);
+            (q_out, scale_out)
+        } else {
+            let q_out = recorder.map(op, &[x, scale_in]);
+            let scale_out = recorder.map(MapOp::RoundScaleUp, &[scale_in]);
+            recorder.output(q_out).output(scale_out);
+            (q_out, scale_out)
+        };
         recorder.dynamic(&[WORK]);
-
         recorder.bind_plain(x, self.input_elem);
         recorder.bind_plain(scale_in, self.input_elem);
         recorder.bind(OperandBindingSpec::stored(
@@ -71,11 +76,6 @@ impl Composable for QuantizeProblem {
             self.scheme,
         ));
         recorder.bind_plain(scale_out, self.scale_elem);
-        if let (Some(c_in), Some(c_out)) = (coarser_in, coarser_out) {
-            let f32_elem = ElemType::Float(FloatKind::F32);
-            recorder.bind_plain(c_in, f32_elem);
-            recorder.bind_plain(c_out, f32_elem);
-        }
     }
 }
 
@@ -103,23 +103,21 @@ impl Composable for DequantizeProblem {
         recorder.dims(&[(WORK, self.work_items)]);
         let q_in = recorder.input(&[WORK]);
         let scale_in = recorder.input(&[WORK]);
-        let coarser_in = self.has_coarser.then(|| recorder.input(&[WORK]));
-        let out = match coarser_in {
-            Some(c_in) => recorder.map(MapOp::Cast, &[q_in, scale_in, c_in]),
-            None => recorder.map(MapOp::Cast, &[q_in, scale_in]),
+        let out = if self.has_coarser {
+            let c_in = recorder.input(&[WORK]);
+            recorder.bind_plain(c_in, ElemType::Float(FloatKind::F32));
+            recorder.map(MapOp::Cast, &[q_in, scale_in, c_in])
+        } else {
+            recorder.map(MapOp::Cast, &[q_in, scale_in])
         };
 
         recorder.output(out).dynamic(&[WORK]);
-
         recorder.bind(OperandBindingSpec::stored(
             q_in,
             self.input_elem,
             self.scheme,
         ));
         recorder.bind_plain(scale_in, self.scale_elem);
-        if let Some(c_in) = coarser_in {
-            recorder.bind_plain(c_in, ElemType::Float(FloatKind::F32));
-        }
         recorder.bind_plain(out, self.output_elem);
     }
 }
@@ -151,5 +149,109 @@ impl Composable for DequantizeTiledProblem {
             self.scheme,
         ));
         recorder.bind_plain(out, self.output_elem);
+    }
+}
+
+/// Crate-private launcher unifying unit-scope quantization and dequantization validation and
+/// composable dispatch.
+pub(crate) struct UnitCodecLauncher;
+
+impl UnitCodecLauncher {
+    pub(crate) fn check_native_i8_conversion(client: &Client, scheme: &QuantScheme) {
+        assert!(
+            i8::supported_uses(client).contains(TypeUsage::Conversion),
+            "{:?} is not supported for native quantization",
+            scheme.value
+        );
+    }
+
+    pub(crate) fn check_scale_ranks(
+        values: &TensorBinding,
+        scale: &TensorBinding,
+        coarser: Option<&TensorBinding>,
+        scheme: &QuantScheme,
+    ) {
+        for (level, binding) in scheme.levels().zip([Some(scale), coarser]) {
+            if let Some(binding) = binding
+                && level.size != BlockSize::TENSOR
+            {
+                assert_eq!(
+                    binding.strides.len(),
+                    values.shape.len(),
+                    "a grid of scales should be bound on the values' axes"
+                );
+            }
+        }
+    }
+
+    pub(crate) fn native_vector_size(
+        client: &Client,
+        scheme: &QuantScheme,
+        input_elem: ElemType,
+        output_elem: ElemType,
+        input: &TensorBinding,
+        output: &TensorBinding,
+    ) -> usize {
+        let candidates =
+            client.io_optimized_vector_sizes(input_elem.size().max(output_elem.size()));
+        crate::native_vector_size(
+            candidates,
+            scheme,
+            &input.shape,
+            &input.strides,
+            &output.strides,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    pub(crate) fn launch<P: Composable>(
+        client: &Client,
+        problem: &P,
+        input: TensorBinding,
+        input_elem: ElemType,
+        in_vec: usize,
+        scale: TensorBinding,
+        scale_elem: ElemType,
+        coarser: Option<TensorBinding>,
+        f32_scalars: &[f32],
+        raw_outputs: RawOutputsLaunch,
+    ) -> Result<(), LaunchError> {
+        let hw = Hardware::from_client(client);
+        let settings = ScopeSettings::Unit(UnitCompositionSettings {
+            units_per_cube_count: UnitCompositionSettings::DEFAULT
+                .units_per_cube_count
+                .min(hw.properties.hardware.max_units_per_cube.max(1)),
+            ..UnitCompositionSettings::DEFAULT
+        });
+        let to_launch_error = |decline: Decline| LaunchError::Unknown {
+            reason: format!("{decline:?}"),
+            backtrace: cubecl_common::backtrace::BackTrace::capture(),
+        };
+        let prepared =
+            PreparedLaunch::prepare_composable(&hw, problem, &settings).map_err(to_launch_error)?;
+        let launcher = prepared.launcher(client).map_err(to_launch_error)?;
+        let operands = KernelOperandsLaunch::three_raw_inputs_with_scalars(
+            RawTensorLaunch::vectorized(input.into_tensor_arg(), input_elem, in_vec),
+            Some(RawTensorLaunch::scalar(scale.into_tensor_arg(), scale_elem)),
+            coarser.map(|c| RawTensorLaunch::f32(c.into_tensor_arg())),
+            &[],
+            f32_scalars,
+        );
+        prepared
+            .execute_raw::<VoidDestination, StoredTileOperand>(
+                client,
+                LaunchOperands {
+                    partitioning: launcher.partitioning_arg(),
+                    operands,
+                    elements: [f32::elem_type_native(); 4],
+                    output_width_count: 1,
+                },
+                None,
+                (),
+                None,
+                Some(raw_outputs),
+                None,
+            )
+            .map_err(to_launch_error)
     }
 }

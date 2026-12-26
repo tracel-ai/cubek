@@ -94,7 +94,11 @@ impl DomainTransformSpecs {
             });
         }
         let fft_len_count = space.extent(axis_dim);
-        let kind = classify_fft_kind(real, inverse);
+        let kind = match (real, inverse) {
+            (false, _) => FftKind::Complex,
+            (true, false) => FftKind::RealForward,
+            (true, true) => FftKind::RealInverse,
+        };
         Ok(Self {
             kind,
             stage: fft_stage,
@@ -278,14 +282,6 @@ fn extract_work_dim(dims: &[Dimension], axis_dim: Dimension) -> Result<Dimension
         _ => Err(Decline::Unserved {
             why: UNSUPPORTED_DOMAIN_TRANSFORM,
         }),
-    }
-}
-
-const fn classify_fft_kind(real: bool, inverse: bool) -> FftKind {
-    match (real, inverse) {
-        (false, _) => FftKind::Complex,
-        (true, false) => FftKind::RealForward,
-        (true, true) => FftKind::RealInverse,
     }
 }
 

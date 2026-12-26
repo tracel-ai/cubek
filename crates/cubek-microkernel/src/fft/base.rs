@@ -67,7 +67,7 @@ pub(crate) fn window_base_offset<F: Numeric>(
     let mut temp_idx = window_index;
     #[unroll]
     for axis in 0..rank {
-        if comptime!(axis != axis_dim) {
+        if axis != axis_dim {
             let size = tensor.shape(axis);
             let stride = tensor.stride(axis);
             let coord = temp_idx % size;

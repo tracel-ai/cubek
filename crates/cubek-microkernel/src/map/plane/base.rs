@@ -9,7 +9,7 @@ use cubek_std::operand::PrngDistribution;
 
 use super::microkernel::plane_generate_microkernel;
 use super::{PlaneMapMicrokernelSettings, PlaneMapWorkItem};
-use crate::map::{MapGenerator, TranscendentalForm, admits_uniform_element};
+use crate::map::{MapGenerator, TranscendentalForm};
 
 /// Lower bound on live registers per component (four generator states plus the written line).
 const DRAW_REGISTER_COUNT: u32 = 5;
@@ -105,10 +105,8 @@ impl Microkernel for PlaneMapMicrokernel {
     const DECLINE: &'static str = "plane map runs on every device via dispatch_plane_size";
 
     fn admits(item: &PlaneMapWorkItem) -> Result<(), Decline> {
-        match item.distribution {
-            PrngDistribution::Uniform => admits_uniform_element(item.element),
-            PrngDistribution::Normal | PrngDistribution::Bernoulli => Ok(()),
-        }
+        MapGenerator::from_distribution(item.distribution, TranscendentalForm::Instructions)
+            .admits_element(item.element)
     }
 
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {

@@ -48,39 +48,31 @@ impl<C: CubeType> LanczosFilter<C> {
 #[cube]
 impl<T: Float, C: Recipe<T>> Recipe<T> for LanczosFilter<C> {
     fn evaluate(&self, coordinates: &RecipeCoords) -> T {
-        evaluate_lanczos::<T, C>(&self.coordinate, coordinates, comptime!(self.lobes))
-    }
-}
-
-#[cube]
-fn evaluate_lanczos<T: Float, C: Recipe<T>>(
-    coordinate: &C,
-    coordinates: &RecipeCoords,
-    #[comptime] lobes_u8: u8,
-) -> T {
-    comptime!(assert!(lobes_u8 > 0, "Lanczos: lobes must be non-zero"));
-    let lobes = comptime!(lobes_u8 as f64);
-    let x = coordinate.evaluate(coordinates);
-    let abs_x = x.abs();
-    let u = T::new(core::f64::consts::PI / lobes) * x;
-    let numerator = if comptime!(lobes_u8 == 3) {
-        let s = u.sin();
-        let s2 = s * s;
-        s2 * fma(T::new(-4.0), s2, T::new(3.0))
-    } else {
-        (T::new(lobes) * u).sin() * u.sin()
-    };
-    let denominator = T::new(lobes) * (u * u);
-    let safe_denominator = select(abs_x < T::new(1e-7), T::new(1.0), denominator);
-    select(
-        abs_x < T::new(1e-7),
-        T::new(1.0),
+        let lobes_u8 = comptime!(self.lobes);
+        comptime!(assert!(lobes_u8 > 0, "Lanczos: lobes must be non-zero"));
+        let lobes = comptime!(lobes_u8 as f64);
+        let x = self.coordinate.evaluate(coordinates);
+        let abs_x = x.abs();
+        let u = T::new(core::f64::consts::PI / lobes) * x;
+        let numerator = if lobes_u8 == 3 {
+            let s = u.sin();
+            let s2 = s * s;
+            s2 * fma(T::new(-4.0), s2, T::new(3.0))
+        } else {
+            (T::new(lobes) * u).sin() * u.sin()
+        };
+        let denominator = T::new(lobes) * (u * u);
+        let safe_denominator = select(abs_x < T::new(1e-7), T::new(1.0), denominator);
         select(
-            abs_x < T::new(lobes),
-            numerator / safe_denominator,
-            T::new(0.0),
-        ),
-    )
+            abs_x < T::new(1e-7),
+            T::new(1.0),
+            select(
+                abs_x < T::new(lobes),
+                numerator / safe_denominator,
+                T::new(0.0),
+            ),
+        )
+    }
 }
 
 impl<C: CubeType> Reads for LanczosFilterExpand<C>

@@ -52,9 +52,6 @@ impl OrderKey {
             | ElemType::Int(IntKind::I16)
             | ElemType::UInt(UIntKind::U16) => 2,
             ElemType::Float(FloatKind::F16) => 3,
-            ElemType::Float(FloatKind::F32 | FloatKind::Flex32)
-            | ElemType::Int(IntKind::I32)
-            | ElemType::UInt(UIntKind::U32) => 4,
             _ => 4,
         }
     }
@@ -116,6 +113,11 @@ fn encode_f32_device(value: f32, #[comptime] nan_order: NanOrder) -> u32 {
 }
 
 #[cube]
+fn encode_signed_small<E: Numeric>(value: E, #[comptime] bias: i32, #[comptime] shift: u32) -> u32 {
+    u32::cast_from(i32::cast_from(value) + bias) << shift
+}
+
+#[cube]
 fn encode_device<E: Numeric>(value: E, #[comptime] nan_order: NanOrder) -> u32 {
     let elem = elem_type_of::<E>();
     match comptime!(elem) {
@@ -128,8 +130,8 @@ fn encode_device<E: Numeric>(value: E, #[comptime] nan_order: NanOrder) -> u32 {
         ElemType::Float(FloatKind::BF16) => {
             encode_f32_device(f32::cast_from(value), nan_order) & BF16_KEY_MASK
         }
-        ElemType::Int(IntKind::I8) => u32::cast_from(i32::cast_from(value) + 128i32) << 24u32,
-        ElemType::Int(IntKind::I16) => u32::cast_from(i32::cast_from(value) + 32768i32) << 16u32,
+        ElemType::Int(IntKind::I8) => encode_signed_small::<E>(value, 128i32, 24u32),
+        ElemType::Int(IntKind::I16) => encode_signed_small::<E>(value, 32768i32, 16u32),
         ElemType::Int(IntKind::I32) => u32::reinterpret(i32::cast_from(value)) ^ F32_SIGN_BIT,
         ElemType::UInt(UIntKind::U8) => u32::cast_from(value) << 24u32,
         ElemType::UInt(UIntKind::U16) => u32::cast_from(value) << 16u32,

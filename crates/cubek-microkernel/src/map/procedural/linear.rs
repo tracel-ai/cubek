@@ -38,14 +38,9 @@ impl<C: CubeType> LinearFilter<C> {
 #[cube]
 impl<T: Float, C: Recipe<T>> Recipe<T> for LinearFilter<C> {
     fn evaluate(&self, coordinates: &RecipeCoords) -> T {
-        evaluate_linear::<T, C>(&self.coordinate, coordinates)
+        let x = self.coordinate.evaluate(coordinates).abs();
+        select(x < T::new(1.0), T::new(1.0) - x, T::new(0.0))
     }
-}
-
-#[cube]
-fn evaluate_linear<T: Float, C: Recipe<T>>(coordinate: &C, coordinates: &RecipeCoords) -> T {
-    let x = coordinate.evaluate(coordinates).abs();
-    select(x < T::new(1.0), T::new(1.0) - x, T::new(0.0))
 }
 
 impl<C: CubeType> Reads for LinearFilterExpand<C>
