@@ -76,20 +76,20 @@ pub enum DescribedCard {
     RtxPro6000,
     /// NVIDIA GeForce GTX 1660 SUPER (TU116, Turing without tensor cores).
     ///
-    /// Unverified. Sources: <https://docs.nvidia.com/cuda/archive/13.3.0/turing-tuning-guide/index.html>
-    /// and <https://sysrqmts.com/gpus/compare/nvidia-geforce-gtx-1660-super-vs-nvidia-geforce-rtx-2060>
+    /// Limits read on the card, 2026-12-26.
     Gtx1660Super,
     /// NVIDIA GeForce RTX 2060 (TU106), the 6 GB card of 30 multiprocessors.
     ///
-    /// Unverified. Sources: as [`Gtx1660Super`](Self::Gtx1660Super).
+    /// Limits read on the card, 2026-12-26.
     Rtx2060,
-    /// AMD Radeon RX 5600 XT (RDNA1), its 36 compute units being 18 work group processors.
+    /// AMD Radeon RX 5600 XT (RDNA1), its 36 compute units being 18 work group processors. The ones
+    /// at hand run on Vulkan alone, so this ROCm description of it cannot be checked.
     ///
     /// Unverified. Source: <https://www.amd.com/en/support/graphics/amd-radeon-5600-series/amd-radeon-rx-5600-series/amd-radeon-rx-5600-xt>
     Rx5600Xt,
-    /// Apple M1 with 8 GiB. Its core count is left unstated: it is sold with 7 and with 8.
+    /// Apple M1 with 8 GiB and 7 GPU cores; it is also sold with 8.
     ///
-    /// Unverified. Source: <https://support.apple.com/en-us/111883>
+    /// Limits read on the card, 2026-12-26.
     M1,
 }
 
@@ -143,10 +143,13 @@ impl DescribedCard {
 
     /// Whether the figures are those a driver reported, rather than published ones.
     pub fn is_verified(self) -> bool {
-        matches!(self, Self::Rx7600 | Self::R9700)
+        matches!(
+            self,
+            Self::Rx7600 | Self::R9700 | Self::Gtx1660Super | Self::Rtx2060 | Self::M1
+        )
     }
 
-    /// What the card's driver would report. Only the RX 7600 and R9700 are read whole from theirs.
+    /// What the card's driver would report.
     pub fn to_report(self) -> CardReport {
         match self {
             Self::StrixHalo => Self::hip(HipDeviceReport {
@@ -246,7 +249,7 @@ impl DescribedCard {
             Self::Gtx1660Super => Self::cuda(CudaDeviceReport {
                 name: "NVIDIA GeForce GTX 1660 SUPER".into(),
                 compute_capability: 75,
-                memory_bytes: 6 << 30,
+                memory_bytes: 6_033_047_552,
                 max_shared_memory_bytes: 64 << 10,
                 multiprocessor_count: Some(22),
                 last_level_cache_bytes: Some(1536 << 10),
@@ -255,7 +258,7 @@ impl DescribedCard {
             Self::Rtx2060 => Self::cuda(CudaDeviceReport {
                 name: "NVIDIA GeForce RTX 2060".into(),
                 compute_capability: 75,
-                memory_bytes: 6 << 30,
+                memory_bytes: 6_031_605_760,
                 max_shared_memory_bytes: 64 << 10,
                 multiprocessor_count: Some(30),
                 last_level_cache_bytes: Some(3 << 20),
@@ -270,6 +273,8 @@ impl DescribedCard {
             }),
             Self::M1 => Self::metal(MetalDeviceReport {
                 name: "Apple M1".into(),
+                recommended_max_working_set_bytes: 5_726_633_984,
+                core_count: Some(7),
                 ..apple_limits(8 << 30)
             }),
         }
@@ -651,7 +656,8 @@ fn nvidia_limits() -> CudaDeviceReport {
 }
 
 /// The limits the driver reports for an RX 7600, for a card to override. The R9700's driver reports
-/// the same ones but those its card states; Strix Halo, the MI300X and the RX 5600 XT are taken to share them.
+/// the same ones but those its card states; Strix Halo, the MI300X and the RX 5600 XT are taken to
+/// share them.
 fn amd_limits() -> HipDeviceReport {
     HipDeviceReport {
         arch_name: String::new(),
