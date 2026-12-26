@@ -92,6 +92,10 @@ pub struct CubeWindowContractNode {
     pub axes: Vec<(Dimension, Dimension, ResampleRational)>,
     /// Whether the gathered input tile is staged in shared memory before contraction.
     pub stage_input: bool,
+    /// Power-of-two vector width the shared-memory stage pads each channel run to when the tensor
+    /// binding cannot vectorize as wide as the unit's channel block (for example `C = 3` padded to
+    /// `4`).
+    pub padded_width_count: Option<usize>,
 }
 
 /// Resolved contraction microkernel selected during launch preparation.

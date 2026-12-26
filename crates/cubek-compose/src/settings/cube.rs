@@ -65,6 +65,9 @@ pub struct CubeCompositionSettings {
     pub rows_per_plane_count: Option<usize>,
     /// Output columns walked per unit for 2-D windowed reductions; uses the default when `None`.
     pub cols_per_unit_count: Option<usize>,
+    /// Unit channel run for 2-D resampled windowed contractions; solved from channel count and
+    /// plane width when `None`.
+    pub channel_block_count: Option<usize>,
     /// Whether resampled windowed contractions stage their gathered input through shared memory.
     pub stage_input: bool,
     /// Selection algorithm used for top-`k` reductions in cube scope.
@@ -83,6 +86,7 @@ impl CubeCompositionSettings {
         lines_per_unit_count: None,
         rows_per_plane_count: None,
         cols_per_unit_count: None,
+        channel_block_count: None,
         stage_input: false,
         top_k_method: CubeTopKMethod::Auto,
         contract: None,

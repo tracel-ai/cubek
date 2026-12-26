@@ -308,6 +308,7 @@ fn hash_cube_settings(hasher: &mut DigestHasher, c: &CubeCompositionSettings) {
             | ((c.top_k_method as u64) << 6)
             | (u64::from(c.stage_input) << 8)
             | (u64::from(c.contract.is_some()) << 9)
+            | (u64::from(c.channel_block_count.is_some()) << 10)
             | (u64::from(c.planes_per_cube_count) << 16),
     );
     let lo = c.units_per_group_count.map_or(0, |n| n.get() as u64)
@@ -316,6 +317,9 @@ fn hash_cube_settings(hasher: &mut DigestHasher, c: &CubeCompositionSettings) {
         | (c.cols_per_unit_count.map_or(0, |n| (n as u64) + 1) << 32);
     if (lo | hi) != 0 {
         hash_pair(hasher, lo, hi);
+    }
+    if let Some(channel_block) = c.channel_block_count {
+        hasher.hash_u64(channel_block as u64);
     }
     if let Some(contract) = &c.contract {
         hasher.hash_value(contract);
@@ -673,9 +677,14 @@ mod tests {
             }),
             ..CubeCompositionSettings::DEFAULT
         });
+        let c4 = ScopeSettings::Cube(CubeCompositionSettings {
+            channel_block_count: Some(4),
+            ..CubeCompositionSettings::DEFAULT
+        });
         assert_ne!(digest_of(&c0), digest_of(&c1));
         assert_ne!(digest_of(&c0), digest_of(&c2));
         assert_ne!(digest_of(&c0), digest_of(&c3));
+        assert_ne!(digest_of(&c0), digest_of(&c4));
 
         // Hypercube settings: top_k_method
         let h0 = ScopeSettings::Hypercube(HypercubeCompositionSettings::DEFAULT);

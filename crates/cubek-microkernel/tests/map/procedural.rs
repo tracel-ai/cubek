@@ -1,23 +1,18 @@
-//! The resampling filters, each evaluated as a procedural tile against its closed form: a
-//! triangle, the Keys cubic at both presets' `a`, and the Lanczos windowed sinc, plus one filter
-//! over a recipe that is not an affine coordinate.
+//! Component tests for procedural resampling filters (`LinearFilter`, `CubicFilter`,
+//! `LanczosFilter`) evaluated as procedural tiles against their closed forms.
 
 use core::f32::consts::PI;
 
 use cubecl::tile::launch::Grid;
-use cubecl::tile::procedural::Procedural;
-use cubecl::tile::procedural::Recipe;
-use cubecl::tile::procedural::RecipeCoords;
-use cubecl::tile::procedural::RecipeExpand;
+use cubecl::tile::procedural::{Procedural, Recipe, RecipeCoords, RecipeExpand};
 use cubecl::tile::*;
 use cubecl::{prelude::*, std::tensor::TensorHandle, zspace::shape};
 use cubecl_common::{ComptimeFloat, Ratio};
-use cubek_test_utils::{HostData, HostDataType, TestInput};
-
-use super::{
-    CubicDimension, LanczosDimension, Linear, LinearDimension, cubic_along, lanczos_along,
+use cubek_microkernel::map::procedural::{
+    CubicDimension, LanczosDimension, LinearDimension, LinearFilter, cubic_along, lanczos_along,
     linear_along,
 };
+use cubek_test_utils::{HostData, HostDataType, TestInput};
 
 const ROW: Dimension = Dimension(0);
 const COL: Dimension = Dimension(1);
@@ -38,8 +33,6 @@ impl<T: Float> Recipe<T> for DimensionValue {
     }
 }
 
-/// Walk the whole space and copy each region of `source`, evaluated where it is read, into
-/// `output`.
 #[cube]
 fn materialize(
     source: &Tile,
@@ -54,8 +47,6 @@ fn materialize(
     }
 }
 
-/// Forces a scalar value into a runtime GPU variable by adding a runtime zero,
-/// preventing the expander from folding it away at compile time.
 #[cube]
 fn runtime_scalar<E: Numeric>(value: E) -> E {
     value + E::cast_from(0u32.runtime())
@@ -98,7 +89,6 @@ impl Harness {
         HostData::from_tensor_handle(&self.client, output, HostDataType::F32)
     }
 
-    /// The output launch argument.
     fn output_arg(&self, output: &TensorHandle) -> TileTensorLaunch {
         TileTensorLaunch::new(
             output.clone().binding().into_tensor_arg(),
@@ -109,7 +99,6 @@ impl Harness {
     }
 }
 
-/// Assert every cell equals `expected(row, col)`, tolerating float rounding.
 fn assert_grid(got: &HostData, expected: impl Fn(usize, usize) -> f32) {
     for row in 0..ROWS {
         for col in 0..COLS {
@@ -123,12 +112,11 @@ fn assert_grid(got: &HostData, expected: impl Fn(usize, usize) -> f32) {
     }
 }
 
-/// A finite comptime offset for a filter's coordinate.
 fn offset(value: f32) -> ComptimeFloat<f32> {
     ComptimeFloat::new(value).unwrap()
 }
 
-type LinearScaled = Linear<DimensionValue>;
+type LinearScaled = LinearFilter<DimensionValue>;
 
 #[cube(launch)]
 fn linear_kernel<E: Float>(
@@ -194,8 +182,6 @@ fn lanczos_kernel<E: Float>(
     materialize(&source, output, &space, level.clone());
 }
 
-/// A filter over a recipe that is not an [`AffineCoordinate`], which is what the filters being
-/// generic over their inner recipe buys.
 #[cube(launch)]
 fn linear_over_dimension_value_kernel<E: Float>(
     output: &mut TileTensor<'_>,
@@ -205,18 +191,15 @@ fn linear_over_dimension_value_kernel<E: Float>(
 ) {
     let source = Procedural::new::<E, LinearScaled>(
         comptime!(space.space().clone()),
-        LinearScaled {
-            coordinate: DimensionValue {
-                dimension: ROW,
-                scale: 0.5,
-            },
-        },
+        LinearScaled::new(DimensionValue {
+            dimension: ROW,
+            scale: 0.5,
+        }),
     )
     .tile::<E>();
     materialize(&source, output, &space, level.clone());
 }
 
-/// `sin(pi t) / (pi t)`, the definition [`Lanczos`] is derived from.
 fn sinc(t: f32) -> f32 {
     if t.abs() < 1e-7 {
         1.0
@@ -239,7 +222,6 @@ fn linear_is_a_triangle_with_unit_support() {
         offset(-2.5),
         h.dtype,
     );
-    // x runs -2.5 ..= 2.5, so both the support and the cutoff are sampled.
     assert_grid(&h.read(output), |_, col| {
         let x = (-2.5 + col as f32).abs();
         if x < 1.0 { 1.0 - x } else { 0.0 }
@@ -259,7 +241,6 @@ fn a_filter_wraps_any_recipe_not_only_affine_coordinates() {
         h.launcher.partitioning().level(0),
         h.dtype,
     );
-    // x = row / 2, so the triangle falls to zero at row 2 and stays there.
     assert_grid(&h.read(output), |row, _| {
         let x = row as f32 / 2.0;
         if x < 1.0 { 1.0 - x } else { 0.0 }
@@ -268,7 +249,6 @@ fn a_filter_wraps_any_recipe_not_only_affine_coordinates() {
 
 #[test]
 fn cubic_matches_the_keys_convolution() {
-    // Both `a` values the presets pick: catmull_rom is -1/2, sharp is -3/4.
     for ratio in [Ratio::new(-1, 2), Ratio::new(-3, 4)] {
         let a = ratio.as_f32();
         let h = Harness::new();
@@ -284,7 +264,6 @@ fn cubic_matches_the_keys_convolution() {
             ratio,
             h.dtype,
         );
-        // x runs -2.5 ..= 2.5, covering all three pieces of the kernel.
         assert_grid(&h.read(output), |_, col| {
             let x = (-2.5 + col as f32).abs();
             if x <= 1.0 {
@@ -300,8 +279,6 @@ fn cubic_matches_the_keys_convolution() {
 
 #[test]
 fn lanczos_matches_the_windowed_sinc() {
-    // The first case samples half-integers and the |x| = lobes cutoff; the second lands a sample
-    // on the x = 0 singularity and on the sinc zeros.
     for (start, lobes) in [(-2.5f32, 2u8), (-2.0f32, 3u8)] {
         let h = Harness::new();
         let output = h.output();

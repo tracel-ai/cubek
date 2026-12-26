@@ -13,8 +13,9 @@ use cubek_std::sink::{SinkContract, SinkOutputShape};
 
 use crate::blueprint::CompositionBlueprint;
 use crate::planning::StagePlan;
-use crate::prepare::map::{MapPreparer, MapSpecs};
+use crate::prepare::map::{GenerateSpecs, MapPreparer, MapSpecs};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
+use crate::prepare::resampled::{ResampledReducePreparer, ResampledReduceSpecs};
 use crate::prepare::row_reduce::{RowReducePreparer, RowReduceSpecs};
 use crate::prepare::window_reduce::{WindowReducePreparer, WindowReduceSpecs};
 use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
@@ -33,9 +34,11 @@ const UNSUPPORTED_STAGE: &str = "stage is not served by this composition scope r
 
 enum StageKind {
     WindowReduce(WindowReduceSpecs),
+    ResampledReduce(ResampledReduceSpecs),
     Reduce,
     RowReduce,
     ZeroFill,
+    Generate(GenerateSpecs),
     PointwiseMap,
     Unsupported,
 }
@@ -53,15 +56,21 @@ impl StageKind {
             if let Ok(specs) = WindowReduceSpecs::extract(stage) {
                 return Self::WindowReduce(specs);
             }
+            if let Ok(specs) = ResampledReduceSpecs::extract(stage) {
+                return Self::ResampledReduce(specs);
+            }
             return match ReduceSpecs::is_standalone(stage) {
                 true => Self::Reduce,
                 false => Self::RowReduce,
             };
         }
         if problem.is_pointwise() {
-            return match ReduceSpecs::is_zero(stage) {
-                true => Self::ZeroFill,
-                false => Self::PointwiseMap,
+            if ReduceSpecs::is_zero(stage) {
+                return Self::ZeroFill;
+            }
+            return match GenerateSpecs::extract(stage) {
+                Ok(specs) => Self::Generate(specs),
+                Err(_) => Self::PointwiseMap,
             };
         }
         Self::Unsupported
@@ -169,6 +178,24 @@ impl PreparedStage {
                 effective_contract,
                 include_estimate,
             ),
+            (StageKind::Generate(specs), ScopeSettings::Unit(unit)) => MapPreparer::prepare_unit(
+                hw,
+                stage,
+                &specs,
+                unit,
+                effective_contract,
+                include_estimate,
+            ),
+            (StageKind::Generate(specs), ScopeSettings::Plane(plane)) => {
+                MapPreparer::prepare_plane(
+                    hw,
+                    stage,
+                    &specs,
+                    plane,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (StageKind::Reduce, ScopeSettings::Plane(plane)) => ReducePreparer::prepare_plane(
                 hw,
                 stage,
@@ -187,6 +214,16 @@ impl PreparedStage {
             }
             (StageKind::WindowReduce(specs), ScopeSettings::Cube(cube)) => {
                 WindowReducePreparer::prepare_cube(
+                    hw,
+                    stage,
+                    &specs,
+                    cube,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::ResampledReduce(specs), ScopeSettings::Cube(cube)) => {
+                ResampledReducePreparer::prepare_cube(
                     hw,
                     stage,
                     &specs,
@@ -225,6 +262,7 @@ impl PreparedStage {
     /// Lists hardware-admitted unit-scope settings for `stage`.
     pub fn unit_settings(hw: &Hardware, stage: &StagePlan) -> Vec<UnitCompositionSettings> {
         let supported = match StageKind::classify(stage) {
+            StageKind::Generate(_) => return GenerateSpecs::unit_settings(hw),
             StageKind::ZeroFill => true,
             StageKind::Reduce => ReduceSpecs::extract(stage).is_ok(),
             _ => false,
@@ -253,6 +291,7 @@ impl PreparedStage {
     /// Lists hardware-admitted plane-scope settings for `stage`.
     pub fn plane_settings(hw: &Hardware, stage: &StagePlan) -> Vec<PlaneCompositionSettings> {
         let supported = match StageKind::classify(stage) {
+            StageKind::Generate(_) => return GenerateSpecs::plane_settings(hw),
             StageKind::Reduce => supports_plane_reduce(hw, stage),
             StageKind::RowReduce => {
                 hw.plane_dim().is_ok()
@@ -276,6 +315,7 @@ impl PreparedStage {
     pub fn cube_settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
         match StageKind::classify(stage) {
             StageKind::WindowReduce(_) => WindowReduceSpecs::default_settings(),
+            StageKind::ResampledReduce(_) => ResampledReduceSpecs::default_settings(),
             StageKind::Reduce if supports_plane_reduce(hw, stage) => {
                 cube_settings_for(&DEFAULT_PLANE_COUNTS)
             }
@@ -441,8 +481,63 @@ mod tests {
         }
     }
 
+    struct ResampledFixture {
+        batch: usize,
+        oh: usize,
+        ow: usize,
+        channels: usize,
+    }
+    impl Composable for ResampledFixture {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            use cubek_std::operand::{ResampleAxis, ResampleMode, ResampleRational};
+            const BATCH: Dimension = Dimension(0);
+            const OH: Dimension = Dimension(1);
+            const OW: Dimension = Dimension(2);
+            const TH: Dimension = Dimension(3);
+            const TW: Dimension = Dimension(4);
+            const CH: Dimension = Dimension(5);
+            recorder.dims(&[
+                (BATCH, self.batch),
+                (OH, self.oh),
+                (OW, self.ow),
+                (TH, 2),
+                (TW, 2),
+                (CH, self.channels),
+            ]);
+            let input = recorder.input(&[BATCH, OH, OW, TH, TW, CH]);
+            let axis = ResampleAxis {
+                rational: ResampleRational {
+                    scale: 1,
+                    offset: 0,
+                    divisor: 2,
+                },
+                source_extent_count: 8,
+            };
+            recorder.set_resampled_projection(input, ResampleMode::Bilinear, &[axis, axis]);
+            let out = recorder.reduce(input, Monoid::Sum, &[TH, TW]);
+            recorder.output(out).dynamic(&[BATCH]);
+            recorder.bind(OperandBindingSpec::plain(input, F32));
+            recorder.bind(OperandBindingSpec::plain(out, F32));
+        }
+    }
+
+    struct RandomFixture {
+        values: usize,
+    }
+    impl Composable for RandomFixture {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            use cubek_std::operand::PrngDistribution;
+            const V: Dimension = Dimension(0);
+            recorder.dims(&[(V, self.values)]);
+            let out = recorder.map_into(MapOp::Generate(PrngDistribution::Normal), &[], &[V]);
+            recorder.output(out).dynamic(&[V]);
+            recorder.bind(OperandBindingSpec::plain(out, F32));
+        }
+    }
+
     #[test]
     fn all_seven_synthetic_hardware_profiles_prepare_supported_scopes() {
+        use crate::settings::PlaneCompositionSettings;
         let profiles = [
             ("h100", devices::h100()),
             ("strix_halo", devices::strix_halo()),
@@ -464,6 +559,13 @@ mod tests {
             rows: 8,
             reduced: 256,
         };
+        let resampled = ResampledFixture {
+            batch: 2,
+            oh: 16,
+            ow: 16,
+            channels: 16,
+        };
+        let random = RandomFixture { values: 1024 };
 
         for (name, hw) in profiles {
             let rms_cube = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
@@ -487,6 +589,10 @@ mod tests {
                 PreparedLaunch::prepare_composable(&hw, &pool, &pool_cube).is_ok(),
                 "{name}: cube window reduce should prepare"
             );
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &resampled, &pool_cube).is_ok(),
+                "{name}: cube resampled contraction should prepare"
+            );
             let unit_count = UnitCompositionSettings::DEFAULT
                 .units_per_cube_count
                 .min(hw.properties.hardware.max_units_per_cube.max(1));
@@ -497,6 +603,18 @@ mod tests {
             assert!(
                 PreparedLaunch::prepare_composable(&hw, &reduce, &reduce_unit).is_ok(),
                 "{name}: unit reduce should prepare"
+            );
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &random, &reduce_unit).is_ok(),
+                "{name}: unit random generator should prepare"
+            );
+            let rand_plane = ScopeSettings::Plane(PlaneCompositionSettings {
+                planes_per_cube_count: pool_planes,
+                ..PlaneCompositionSettings::DEFAULT
+            });
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &random, &rand_plane).is_ok(),
+                "{name}: feature-free plane random generator should prepare"
             );
         }
     }

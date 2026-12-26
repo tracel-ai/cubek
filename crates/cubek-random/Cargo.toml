@@ -15,7 +15,7 @@ workspace = true
 
 [features]
 default = ["std", "cubecl/default"]
-std = ["cubecl/std"]
+std = ["cubecl/std", "cubek-compose/std"]
 
 heavy = []
 extended = ["heavy"]
@@ -26,7 +26,7 @@ full = ["extended", "benchmarks"]
 benchmarks = ["dep:cubek-test-utils", "cubecl/test-runtime"]
 
 [dependencies]
-cubek-microkernel = { workspace = true, features = ["random"] }
+cubek-compose = { workspace = true }
 cubek-std = { workspace = true }
 cubek-test-utils = { workspace = true, optional = true }
 

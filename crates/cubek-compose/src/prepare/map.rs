@@ -2,19 +2,25 @@
 
 use core::num::NonZeroUsize;
 
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, UIntKind};
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubecl::tile::space::ComputeScope;
+use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder, UnitCube};
 use cubecl::tile::{Dimension, Levels, Partitioning, Space};
 use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeMapMicrokernelSettings};
+use cubek_microkernel::map::plane::{
+    PlaneMapMicrokernel, PlaneMapMicrokernelSettings, PlaneMapWorkItem,
+};
+use cubek_microkernel::map::unit::{
+    UnitMapMicrokernel, UnitMapMicrokernelSettings, UnitMapMode, UnitMapWorkItem,
+};
 use cubek_microkernel::map::{
     MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
-    MapTileOperand, MapWorkItem,
+    MapTileOperand, MapWorkItem, TranscendentalForm,
 };
 use cubek_microkernel::row_store::{OwnerMemory, ROWS, RowStore};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, Microkernel};
-use cubek_std::operand::TensorId;
+use cubek_std::operand::{PrngDistribution, TensorId};
 use cubek_std::routine::CubeResources;
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
@@ -24,7 +30,12 @@ use crate::prepare::extract::{StageExtractor, StageLaunch};
 use crate::prepare::row_store::RowStorePreparer;
 use crate::prepare::stage::PreparedStage;
 use crate::problem::{ElementaryProblem, MapOp};
-use crate::settings::CubeCompositionSettings;
+use crate::settings::{CubeCompositionSettings, PlaneCompositionSettings, UnitCompositionSettings};
+
+const DEFAULT_VALUES_PER_LANE_COUNT: usize = 128;
+const DEFAULT_GENERATE_PLANE_COUNTS: [u32; 3] = [8, 4, 16];
+const UNSUPPORTED_GENERATE: &str =
+    "stage does not match a single-output 1-D coordinate-seeded generator map";
 
 const UNSUPPORTED_POINTWISE: &str =
     "stage does not match a float row-wise pointwise map program supported by CubeMapMicrokernel";
@@ -188,10 +199,275 @@ impl MapSpecs {
     }
 }
 
-/// Pure cube-scope launch preparer for generic pointwise map stages.
+/// Extracted distribution, dimension, value count, and output element of a coordinate-seeded
+/// pseudorandom map stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenerateSpecs {
+    /// Probability distribution sampled by each draw.
+    pub distribution: PrngDistribution,
+    /// Sole output dimension over which streams are seeded.
+    pub values_dim: Dimension,
+    /// Total number of output values to draw.
+    pub value_count: usize,
+    /// Storage element type of the output tensor.
+    pub element: ElemType,
+    /// Output operand id.
+    pub out_id: TensorId,
+}
+
+impl GenerateSpecs {
+    /// Structurally extracts a single-node 1-D [`MapOp::Generate`] stage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if `stage` is not a single nullary [`MapOp::Generate`] node
+    /// writing one non-scalar 1-D output tensor.
+    pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
+        let extractor = StageExtractor::new(stage);
+        let node = extractor.single_node(UNSUPPORTED_GENERATE)?;
+        let ElementaryProblem::Map(MapOp::Generate(distribution)) = node.problem else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_GENERATE,
+            });
+        };
+        let ([], [out_id]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_GENERATE,
+            });
+        };
+        let out_op = extractor.extract_operand(*out_id, UNSUPPORTED_GENERATE)?;
+        let out_binding = out_op.binding_or(UNSUPPORTED_GENERATE)?;
+        let [values_dim] = *out_op.spec.dims.as_slice() else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_GENERATE,
+            });
+        };
+        let value_count = stage.problem.space().extent(values_dim);
+        Ok(Self {
+            distribution,
+            values_dim,
+            value_count,
+            element: out_binding.storage_elem,
+            out_id: *out_id,
+        })
+    }
+
+    /// Lists hardware-admitted unit-scope settings for this generator stage.
+    pub fn unit_settings(hw: &Hardware) -> Vec<UnitCompositionSettings> {
+        let units_per_cube_count = UnitCompositionSettings::clamped_dispatch_plane(hw)
+            .saturating_mul(hw.full_cube_planes().max(1) as u32)
+            .min(hw.properties.hardware.max_units_per_cube.max(1))
+            .max(1);
+        UnitMapMicrokernel::settings(hw)
+            .into_iter()
+            .map(|mk| UnitCompositionSettings {
+                units_per_cube_count,
+                draws_per_unit_count: None,
+                transcendental_form: Some(mk.form),
+            })
+            .collect()
+    }
+
+    /// Lists hardware-admitted plane-scope settings for this generator stage.
+    pub fn plane_settings(hw: &Hardware) -> Vec<PlaneCompositionSettings> {
+        let fit = hw.full_cube_planes().max(1) as u32;
+        let held: Vec<u32> = DEFAULT_GENERATE_PLANE_COUNTS
+            .into_iter()
+            .filter(|&planes| planes <= fit)
+            .collect();
+        let counts = match held.is_empty() {
+            true => vec![fit],
+            false => held,
+        };
+        PlaneMapMicrokernel::settings(hw)
+            .into_iter()
+            .flat_map(|mk| {
+                counts
+                    .iter()
+                    .map(move |&planes_per_cube_count| PlaneCompositionSettings {
+                        planes_per_cube_count,
+                        steps_per_plane_count: None,
+                        transcendental_form: Some(mk.form),
+                        ..PlaneCompositionSettings::DEFAULT
+                    })
+            })
+            .collect()
+    }
+}
+
+/// Pure launch preparer for pointwise map and coordinate-seeded generator stages across unit,
+/// plane, and cube scopes.
 pub struct MapPreparer;
 
 impl MapPreparer {
+    /// Prepares a coordinate-seeded generator `stage` on `hw` under unit `settings`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when [`UnitMapMicrokernel`] declines the element or the launch grid or
+    /// `contract` cannot fit on `hw`.
+    pub fn prepare_unit(
+        hw: &Hardware,
+        stage: &StagePlan,
+        specs: &GenerateSpecs,
+        settings: &UnitCompositionSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        let form = settings
+            .transcendental_form
+            .unwrap_or_else(|| TranscendentalForm::preferred(hw));
+        let item = UnitMapWorkItem {
+            mode: UnitMapMode::Generate(specs.distribution),
+            element: specs.element,
+        };
+        let microkernel =
+            UnitMapMicrokernel::best(hw, &item, &UnitMapMicrokernelSettings { form })?;
+        let extractor = StageExtractor::new(stage);
+        let mut vectorization = Vectorization::new();
+        microkernel.vectorize(&(), &mut vectorization);
+        let elem_bytes = specs.element.size().max(1);
+        extractor.apply_optional_binding_alignment(
+            &mut vectorization,
+            (),
+            specs.out_id,
+            elem_bytes,
+        );
+        let widest = hw
+            .vector_ceiling(ElemType::UInt(UIntKind::U32))
+            .min(hw.vector_ceiling(specs.element))
+            .max(1);
+        let width = vectorization.width((), |_| widest);
+        let lines_per_draw = microkernel.lines_per_draw_count();
+        let run_bytes = hw.properties.hardware.max_shared_memory_size / 2;
+        let default_draws = run_bytes
+            .div_ceil(width * elem_bytes * lines_per_draw)
+            .max(1);
+        let draws = settings
+            .draws_per_unit_count
+            .map_or(default_draws, NonZeroUsize::get);
+        let plane_width = UnitCompositionSettings::clamped_dispatch_plane(hw) as usize;
+        let max_planes = hw.full_cube_planes().max(1);
+        let plane_count = (settings.units_per_cube_count as usize)
+            .div_ceil(plane_width)
+            .clamp(1, max_planes);
+        let partitioning = Partitioning::new(
+            Space::new(&[(specs.values_dim, specs.value_count)]),
+            Levels::leaf(&[(specs.values_dim, draws * lines_per_draw * width)])
+                .launch_units(
+                    &[specs.values_dim],
+                    UnitCube {
+                        plane_unit_count: plane_width,
+                        plane_count,
+                    },
+                )
+                .build(),
+        );
+        extractor.finalize_stage(
+            hw,
+            contract,
+            include_estimate,
+            StageLaunch {
+                scope: Scope::Unit,
+                partitioning,
+                resources: CubeResources {
+                    plane_width: plane_width as u32,
+                    shared_memory: 0,
+                },
+                lane_count: width,
+                output_element_count: specs.value_count,
+                out_elem_size_bytes: elem_bytes,
+                supports_sink: false,
+                workspace_layout: None,
+            },
+            &[specs.values_dim],
+            MicrokernelNode::Map(MapMicrokernel::Unit(Box::new(microkernel))),
+            |grid, estimate| {
+                microkernel.estimate(&item, &(), grid.planes(), estimate);
+            },
+        )
+    }
+
+    /// Prepares a coordinate-seeded generator `stage` on `hw` under feature-free plane `settings`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when [`PlaneMapMicrokernel`] declines the element or the launch grid or
+    /// `contract` cannot fit on `hw`.
+    pub fn prepare_plane(
+        hw: &Hardware,
+        stage: &StagePlan,
+        specs: &GenerateSpecs,
+        settings: &PlaneCompositionSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        let form = settings
+            .transcendental_form
+            .unwrap_or_else(|| TranscendentalForm::preferred(hw));
+        let item = PlaneMapWorkItem {
+            distribution: specs.distribution,
+            element: specs.element,
+        };
+        let microkernel =
+            PlaneMapMicrokernel::best(hw, &item, &PlaneMapMicrokernelSettings { form })?;
+        let extractor = StageExtractor::new(stage);
+        let mut vectorization = Vectorization::new();
+        microkernel.vectorize(&(), &mut vectorization);
+        let elem_bytes = specs.element.size().max(1);
+        extractor.apply_optional_binding_alignment(
+            &mut vectorization,
+            (),
+            specs.out_id,
+            elem_bytes,
+        );
+        let width = vectorization.width((), |_| hw.vector_ceiling(specs.element));
+        let lanes = microkernel.dispatch_plane_size_count() as usize;
+        let lines_per_draw = microkernel.lines_per_draw_count();
+        let default_steps = DEFAULT_VALUES_PER_LANE_COUNT
+            .div_ceil(width * lines_per_draw)
+            .max(1);
+        let steps = settings
+            .steps_per_plane_count
+            .map_or(default_steps, NonZeroUsize::get);
+        let planes = settings.planes_per_cube_count as usize;
+        let partitioning = Partitioning::new(
+            Space::new(&[(specs.values_dim, specs.value_count)]),
+            Levels::leaf(&[(specs.values_dim, width)])
+                .units(&[(specs.values_dim, lanes)])
+                .walk(&[(specs.values_dim, lines_per_draw)])
+                .walk(&[(specs.values_dim, steps)])
+                .launch_planes(
+                    &[specs.values_dim],
+                    PlaneOrder::new(&[(specs.values_dim, planes)], CubeOrder::RowMajor),
+                )
+                .build(),
+        );
+        extractor.finalize_stage(
+            hw,
+            contract,
+            include_estimate,
+            StageLaunch {
+                scope: Scope::Plane,
+                partitioning,
+                resources: CubeResources {
+                    plane_width: lanes as u32,
+                    shared_memory: 0,
+                },
+                lane_count: width,
+                output_element_count: specs.value_count,
+                out_elem_size_bytes: elem_bytes,
+                supports_sink: false,
+                workspace_layout: None,
+            },
+            &[specs.values_dim],
+            MicrokernelNode::Map(MapMicrokernel::Plane(Box::new(microkernel))),
+            |grid, estimate| {
+                microkernel.estimate(&item, &(), grid.planes(), estimate);
+            },
+        )
+    }
+
     /// Prepares a pointwise `stage` on `hw` under cube `settings`.
     ///
     /// # Errors

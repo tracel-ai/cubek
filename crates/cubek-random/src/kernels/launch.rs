@@ -1,109 +1,54 @@
-//! The random routine trait, the tensor a launch binds, and the launch of one routine.
+//! Operands ([`RandomTensor`], [`RandomBinding`]) and composable launch for coordinate-seeded
+//! pseudorandom draws.
 
-use crate::kernels::{RandomRoutineProblem, VALUES};
-use core::marker::PhantomData;
+use crate::kernels::{RandomProblem, VALUES};
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
-use cubecl::prelude::{LaunchArg, TensorBinding};
-use cubecl::tile::launch::{Bound, Decline};
+use cubecl::prelude::TensorBinding;
+use cubecl::tile::Launcher;
+use cubecl::tile::kind::Write;
+use cubecl::tile::launch::{Bound, Buffered, Decline};
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Launcher, Partitioning};
 use cubecl::zspace::{Shape, Strides, Tiling};
-use cubek_microkernel::random::{Distribution, SeedsLaunch};
+use cubek_compose::settings::ScopeSettings;
+use cubek_compose::{KernelOperandsLaunch, LaunchOperands, PreparedLaunch};
 use cubek_std::Hardware;
-use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable, Grid, Routine};
+use cubek_std::operand::PrngDistribution;
+use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 
-/// A routine of this kind: it prepares a launch of any distribution and launches it on an output,
-/// its kernel compiled for distribution `D`.
-///
-/// # Assumptions
-///
-/// [`dispatch`](Self::dispatch) is handed the binding [`bind`](Self::bind) returned for the same
-/// tensor, blueprint and grid.
-///
-/// # Guarantees
-///
-/// [`dispatch`](Self::dispatch) launches whatever it is handed: every refusal of a launch is met
-/// while binding, before its kernel launches.
-pub trait RandomRoutine: Routine<Problem = RandomRoutineProblem> {
-    /// `tensor` bound as `blueprint` states it, on `grid`.
-    ///
-    /// # Errors
-    ///
-    /// As [`RandomTensor::bind`].
-    fn bind<D: Distribution>(
-        &self,
-        tensor: &RandomTensor<D>,
-        blueprint: &Self::Blueprint,
-        grid: &Grid,
-    ) -> Result<RandomBinding, Decline>;
-
-    /// Launch the kernel `blueprint` compiles for `D`, on `grid`, filling `binding`, `tensor` as
-    /// [`bind`](Self::bind) bound it, with draws at `args` off `seeds`.
-    fn dispatch<D: Distribution>(
-        &self,
-        tensor: &RandomTensor<D>,
-        binding: RandomBinding,
-        args: <D::Args as LaunchArg>::RuntimeArg,
-        seeds: SeedsLaunch,
-        blueprint: Self::Blueprint,
-        grid: Grid,
-    );
-}
-
-/// `tensor` filled by `routine` at `settings` on `hw` with draws of `D` at `args` off `seeds`.
-///
-/// # Errors
-///
-/// Why the routine cannot run the problem here.
-pub fn launch_random_routine<R: RandomRoutine, D: Distribution>(
-    routine: &R,
-    hw: &Hardware,
-    tensor: &RandomTensor<D>,
-    settings: &R::Settings,
-    args: <D::Args as LaunchArg>::RuntimeArg,
-    seeds: SeedsLaunch,
-) -> Result<(), Decline> {
-    let (blueprint, grid) = R::prepare(hw, tensor.problem(), settings)?;
-    let binding = routine.bind(tensor, &blueprint, &grid)?;
-    routine.dispatch::<D>(tensor, binding, args, seeds, blueprint, grid);
-    Ok(())
-}
-
-/// The output of draws of `D`, and the problem it states: the problem counts `D`'s lines per
-/// draw, so only a launch of `D` takes it.
+/// The output of pseudorandom draws and the [`RandomProblem`] it states.
 #[derive(Clone)]
-pub struct RandomTensor<D: Distribution> {
+pub struct RandomTensor {
     client: Client,
     output: TensorBinding,
-    problem: RandomRoutineProblem,
-    distribution: PhantomData<D>,
+    problem: RandomProblem,
 }
 
-impl<D: Distribution> RandomTensor<D> {
-    /// `output`, stored in `element`, filled with draws of `D`, `D::LINES_PER_DRAW` lines at a
-    /// time; the problem records why `D` writes no value of `element`, where it writes none.
-    pub fn new(client: &Client, output: TensorBinding, element: ElemType) -> Self {
+impl RandomTensor {
+    /// `output`, stored in `element`, filled with draws from `distribution`.
+    pub fn new(
+        client: &Client,
+        output: TensorBinding,
+        element: ElemType,
+        distribution: PrngDistribution,
+    ) -> Self {
         let output = flattened(output);
-        let problem = RandomRoutineProblem {
+        let start_bytes = output.handle.offset_start.unwrap_or(0);
+        let problem = RandomProblem {
             values: output.shape.iter().product(),
             element,
-            lines_per_draw: D::LINES_PER_DRAW,
-            unserved: D::UNSERVED_ELEMENTS
-                .iter()
-                .find(|&&(unserved, _)| unserved == element)
-                .map(|&(_, why)| why),
+            distribution,
             alignment: ElemAlignment::new(&output.shape, &output.strides),
+            start_bytes,
         };
         Self {
             client: client.clone(),
             output,
             problem,
-            distribution: PhantomData,
         }
     }
 
-    pub fn problem(&self) -> &RandomRoutineProblem {
+    pub fn problem(&self) -> &RandomProblem {
         &self.problem
     }
 
@@ -111,24 +56,14 @@ impl<D: Distribution> RandomTensor<D> {
         &self.client
     }
 
-    /// The output bound on `grid` at `width`, every dim of it projected onto the values, placed
-    /// by `partitioning`, which the kernel compiles with the values left to the launch.
+    /// The output bound on `prepared`, every dim of it projected onto `VALUES`.
     ///
     /// # Errors
     ///
-    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
-    pub fn bind(
-        &self,
-        partitioning: &Partitioning,
-        width: usize,
-        grid: &Grid,
-    ) -> Result<RandomBinding, Decline> {
-        let launcher = grid.launcher(&self.client, || {
-            (
-                partitioning.clone().all_dynamic(),
-                partitioning.space().clone(),
-            )
-        })?;
+    /// [`Decline::Broken`] where the tile engine refuses what preparation admitted.
+    pub fn bind(&self, prepared: &PreparedLaunch) -> Result<RandomBinding, Decline> {
+        let launcher = prepared.launcher(&self.client)?;
+        let width = prepared.width();
         let output = launcher
             .arg(self.output.clone(), self.problem.element)
             .dimensions(&vec![VALUES; self.output.shape.len()])
@@ -136,6 +71,36 @@ impl<D: Distribution> RandomTensor<D> {
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?;
         Ok(RandomBinding { launcher, output })
+    }
+
+    /// Prepares, binds, and launches pseudorandom generation on `hw` at `settings` through
+    /// `cubek-compose`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when preparation declines on `hw` or the tile engine refuses the bound
+    /// output.
+    pub fn launch(
+        &self,
+        hw: &Hardware,
+        settings: &ScopeSettings,
+        params: [f32; 2],
+        seeds: [u32; 4],
+    ) -> Result<(), Decline> {
+        let prepared = PreparedLaunch::prepare_composable(hw, &self.problem, settings)?;
+        let binding = self.bind(&prepared)?;
+        let elem = self.problem.element;
+        prepared.execute::<Buffered>(
+            &self.client,
+            LaunchOperands {
+                partitioning: binding.launcher.partitioning_arg(),
+                operands: KernelOperandsLaunch::scalars_only(&params, &seeds),
+                elements: [elem, elem, elem, elem],
+                output_width_count: prepared.width(),
+            },
+            (binding.output, Write::Replace),
+            None,
+        )
     }
 }
 

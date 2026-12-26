@@ -3,6 +3,7 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
 use cubecl::tile::{Partitioning, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::map::unit::{UnitMapMicrokernel, UnitMapMode};
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
 use cubek_microkernel::reduce::{
@@ -100,6 +101,9 @@ pub fn unit_composition_kernel<
             }
             MicrokernelNode::Map(MapMicrokernel::UnitZero(microkernel)) => {
                 run_unit_zero::<O::Served<E>>(&served, &partitioning, microkernel);
+            }
+            MicrokernelNode::Map(MapMicrokernel::Unit(microkernel)) => {
+                run_unit_map::<E, O::Served<E>>(operands, &served, &partitioning, *microkernel);
             }
             MicrokernelNode::Attention(attention) => match *attention {
                 AttentionMicrokernel::Unit {
@@ -301,5 +305,33 @@ fn run_unit_zero<D: ServedDestination>(
     for unit in partitioning {
         let mut cells = o.at(&unit);
         microkernel.runtime().zero(&mut cells);
+    }
+}
+
+#[cube]
+fn run_unit_map<E: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: UnitMapMicrokernel,
+) {
+    match comptime!(microkernel.mode()) {
+        UnitMapMode::Generate(_) => {
+            let dim = comptime!(partitioning.space().dimension_at(0));
+            let param0 = operands.f32_scalar_at(0usize);
+            let param1 = operands.f32_scalar_at(1usize);
+            let seed0 = operands.u32_scalar(0usize);
+            let seed1 = operands.u32_scalar(1usize);
+            let seed2 = operands.u32_scalar(2usize);
+            let seed3 = operands.u32_scalar(3usize);
+            let o = served.tile();
+            for unit in partitioning {
+                let mut run = o.at(&unit);
+                microkernel.runtime().map_generate::<E>(
+                    &unit, &mut run, dim, param0, param1, seed0, seed1, seed2, seed3,
+                );
+            }
+        }
+        UnitMapMode::Codec(_) => {}
     }
 }

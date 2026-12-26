@@ -10,8 +10,6 @@
 pub mod attention;
 #[cfg(feature = "attention-backward")]
 pub mod attention_backward;
-#[cfg(feature = "interpolate")]
-pub mod interpolate;
 #[cfg(any(
     feature = "matmul",
     feature = "map",
@@ -21,10 +19,10 @@ pub mod interpolate;
 mod lines;
 #[cfg(feature = "map")]
 pub mod map;
+#[cfg(feature = "map")]
+pub mod map_generate;
 #[cfg(feature = "matmul")]
 pub mod matmul;
-#[cfg(feature = "random")]
-pub mod random;
 #[cfg(any(feature = "map", feature = "row-reduce", feature = "swiglu"))]
 mod row_batch;
 #[cfg(feature = "row-reduce")]
@@ -33,7 +31,7 @@ pub mod row_reduce;
 pub mod split_keys_merge;
 #[cfg(feature = "swiglu")]
 pub mod swiglu;
-#[cfg(any(feature = "window-reduce", feature = "interpolate"))]
+#[cfg(feature = "window-reduce")]
 mod window;
 #[cfg(feature = "window-reduce")]
 pub mod window_reduce;
@@ -47,5 +45,5 @@ pub mod window_reduce;
 pub use lines::Lines;
 #[cfg(any(feature = "map", feature = "row-reduce", feature = "swiglu"))]
 pub use row_batch::RowBatch;
-#[cfg(any(feature = "window-reduce", feature = "interpolate"))]
+#[cfg(feature = "window-reduce")]
 pub use window::{Channels, WindowDimension};

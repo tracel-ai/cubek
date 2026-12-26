@@ -2,9 +2,11 @@
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
 use cubecl::tile::space::ComputeScope;
-use cubecl::tile::{Partitioning, StageStorage, Tile};
+use cubecl::tile::stage::Pipelining;
+use cubecl::tile::{Partitioning, StageStorage, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::map::cube::CubeMapMicrokernel;
+use cubek_microkernel::map::procedural::separable_weights;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
@@ -24,7 +26,8 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, MapMicrokernel, MicrokernelNode, ReduceMicrokernel,
+    AttentionMicrokernel, ContractMicrokernel, CubeWindowContractNode, MapMicrokernel,
+    MicrokernelNode, ReduceMicrokernel,
 };
 use crate::routines::attention::{run_cube_shuffle_attention, run_cube_staged_attention};
 use crate::routines::attention_backward::run_cube_attention_backward;
@@ -103,6 +106,9 @@ pub fn cube_composition_kernel<
                     reads,
                     persistent,
                 );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeWindow(node)) => {
+                run_cube_window_contract::<O::Served<E>>(operands, &served, &partitioning, *node);
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, store }) => {
                 let stage = comptime!(
@@ -264,6 +270,68 @@ fn run_cube_shuffle<E: Numeric, EA: Numeric, D: ServedDestination>(
             reads,
             persistent,
         );
+    }
+}
+
+#[cube]
+fn run_cube_window_contract<S: ServedDestination>(
+    operands: &KernelOperands,
+    served: &S,
+    partitioning: &Partitioning,
+    #[comptime] node: CubeWindowContractNode,
+) {
+    let define!(EF) = operands.input0_element();
+    let input = operands.input0_tile(partitioning);
+    let weights = separable_weights::<EF>(
+        partitioning,
+        node.mode,
+        node.fixed_dims.clone(),
+        node.axes.clone(),
+    );
+    let output = served.tile();
+    if comptime!(node.stage_input) {
+        for cube in partitioning {
+            let input_cube = input.at(&cube);
+            let blocks = cube.walk();
+            let mut stages = Stages::smem_single_at(
+                &blocks,
+                &input_cube,
+                StageStorage::STRIDED,
+                comptime!(node.padded_width_count),
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(blocks, |slot, block| {
+                let output_block = output.at(block);
+                let weights_block = weights.at(block);
+                slot.consume(|input_block| {
+                    for plane in block {
+                        node.microkernel.runtime().matmul(
+                            &plane,
+                            &weights_block.at(&plane),
+                            &input_block.at(&plane),
+                            &output_block.at(&plane),
+                        );
+                    }
+                });
+            });
+        }
+    } else {
+        for cube in partitioning {
+            for block in cube.walk() {
+                let output_block = output.at(&block);
+                let weights_block = weights.at(&block);
+                let input_block = input.at(&block);
+                for plane in block {
+                    node.microkernel.runtime().matmul(
+                        &plane,
+                        &weights_block.at(&plane),
+                        &input_block.at(&plane),
+                        &output_block.at(&plane),
+                    );
+                }
+            }
+        }
     }
 }
 

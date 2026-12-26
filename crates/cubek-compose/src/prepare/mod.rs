@@ -4,6 +4,7 @@ pub mod cache;
 pub mod extract;
 pub mod map;
 pub mod reduce;
+pub mod resampled;
 pub mod row_reduce;
 pub mod row_store;
 pub mod stage;

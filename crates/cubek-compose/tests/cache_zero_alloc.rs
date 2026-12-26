@@ -10,11 +10,13 @@ use cubecl::tile::{Dimension, Monoid};
 use cubek_compose::problem::MapOp;
 use cubek_compose::settings::{
     CubeCompositionSettings, HypercubeCompositionSettings, HypercubeReduceMode,
-    PlaneCompositionSettings, ScopeSettings,
+    PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
 };
 use cubek_compose::{Composable, CompositionRecorder, PreparedLaunch, WorkspacePolicy};
 use cubek_std::devices;
-use cubek_std::operand::OperandBindingSpec;
+use cubek_std::operand::{
+    OperandBindingSpec, PrngDistribution, ResampleAxis, ResampleMode, ResampleRational,
+};
 
 struct CountingAllocator;
 
@@ -164,6 +166,60 @@ impl Composable for ReduceFixture {
     }
 }
 
+struct ResampledFixture {
+    batch: usize,
+    oh: usize,
+    ow: usize,
+    channels: usize,
+}
+
+impl Composable for ResampledFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const BATCH: Dimension = Dimension(0);
+        const OH: Dimension = Dimension(1);
+        const OW: Dimension = Dimension(2);
+        const TH: Dimension = Dimension(3);
+        const TW: Dimension = Dimension(4);
+        const CH: Dimension = Dimension(5);
+        recorder.dims(&[
+            (BATCH, self.batch),
+            (OH, self.oh),
+            (OW, self.ow),
+            (TH, 2),
+            (TW, 2),
+            (CH, self.channels),
+        ]);
+        let input = recorder.input(&[BATCH, OH, OW, TH, TW, CH]);
+        let axis = ResampleAxis {
+            rational: ResampleRational {
+                scale: 1,
+                offset: 0,
+                divisor: 2,
+            },
+            source_extent_count: 8,
+        };
+        recorder.set_resampled_projection(input, ResampleMode::Bilinear, &[axis, axis]);
+        let out = recorder.reduce(input, Monoid::Sum, &[TH, TW]);
+        recorder.output(out).dynamic(&[BATCH]);
+        recorder.bind(OperandBindingSpec::plain(input, F32));
+        recorder.bind(OperandBindingSpec::plain(out, F32));
+    }
+}
+
+struct RandomFixture {
+    values: usize,
+}
+
+impl Composable for RandomFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const VALUES: Dimension = Dimension(0);
+        recorder.dims(&[(VALUES, self.values)]);
+        let out = recorder.map_into(MapOp::Generate(PrngDistribution::Normal), &[], &[VALUES]);
+        recorder.output(out).dynamic(&[VALUES]);
+        recorder.bind(OperandBindingSpec::plain(out, F32));
+    }
+}
+
 #[test]
 fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
     let hw = devices::h100();
@@ -239,4 +295,45 @@ fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
         "Reduce cache hit must perform 0 heap allocs"
     );
     assert!(reduce_warm.ptr_eq(&reduce_hit.expect("reduce hits")));
+
+    let resampled = ResampledFixture {
+        batch: 2,
+        oh: 16,
+        ow: 16,
+        channels: 16,
+    };
+    let resampled_settings = ScopeSettings::Cube(CubeCompositionSettings {
+        planes_per_cube_count: 4,
+        rows_per_plane_count: Some(2),
+        cols_per_unit_count: Some(1),
+        stage_input: true,
+        ..CubeCompositionSettings::DEFAULT
+    });
+    let resampled_warm = PreparedLaunch::prepare_composable(&hw, &resampled, &resampled_settings)
+        .expect("resampled warms");
+    let (resampled_hit, resampled_allocs) = count_allocations(|| {
+        PreparedLaunch::prepare_composable(&hw, &resampled, &resampled_settings)
+    });
+    assert_eq!(
+        resampled_allocs, 0,
+        "Resampled cache hit must perform 0 heap allocs"
+    );
+    assert!(resampled_warm.ptr_eq(&resampled_hit.expect("resampled hits")));
+
+    let random = RandomFixture { values: 4096 };
+    for random_settings in [
+        ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
+        ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
+    ] {
+        let random_warm = PreparedLaunch::prepare_composable(&hw, &random, &random_settings)
+            .expect("random warms");
+        let (random_hit, random_allocs) = count_allocations(|| {
+            PreparedLaunch::prepare_composable(&hw, &random, &random_settings)
+        });
+        assert_eq!(
+            random_allocs, 0,
+            "Random cache hit must perform 0 heap allocs"
+        );
+        assert!(random_warm.ptr_eq(&random_hit.expect("random hits")));
+    }
 }

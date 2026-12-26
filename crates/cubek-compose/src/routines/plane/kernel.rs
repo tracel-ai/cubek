@@ -3,6 +3,7 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
 use cubecl::tile::{Partitioning, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::map::plane::PlaneMapMicrokernel;
 use cubek_microkernel::matmul::MatmulOperands;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::reduce::plane::PlaneShuffleReduceMicrokernel;
@@ -19,7 +20,7 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, MicrokernelNode, ReduceMicrokernel,
+    AttentionMicrokernel, ContractMicrokernel, MapMicrokernel, MicrokernelNode, ReduceMicrokernel,
 };
 use crate::routines::attention::run_plane_split_keys_merge;
 use crate::routines::attention_backward::run_plane_attention_backward;
@@ -85,6 +86,9 @@ pub fn plane_composition_kernel<
                     *microkernel,
                 );
             }
+            MicrokernelNode::Map(MapMicrokernel::Plane(microkernel)) => {
+                run_plane_map::<E, O::Served<E>>(operands, &served, &partitioning, *microkernel);
+            }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)) => {
                 run_plane_row_reduce::<O::Served<E>>(
                     operands,
@@ -122,6 +126,36 @@ pub fn plane_composition_kernel<
     }
 
     served.finish();
+}
+
+#[cube]
+fn run_plane_map<E: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: PlaneMapMicrokernel,
+) {
+    let dim = comptime!(partitioning.space().dimension_at(0));
+    let param0 = operands.f32_scalar_at(0usize);
+    let param1 = operands.f32_scalar_at(1usize);
+    let seed0 = operands.u32_scalar(0usize);
+    let seed1 = operands.u32_scalar(1usize);
+    let seed2 = operands.u32_scalar(2usize);
+    let seed3 = operands.u32_scalar(3usize);
+    let o = served.tile();
+    for plane in partitioning {
+        microkernel.runtime().map_generate::<E>(
+            &plane,
+            &o.at(&plane),
+            dim,
+            param0,
+            param1,
+            seed0,
+            seed1,
+            seed2,
+            seed3,
+        );
+    }
 }
 
 #[cube]

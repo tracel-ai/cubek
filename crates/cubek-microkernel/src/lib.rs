@@ -47,8 +47,6 @@
 //! - `swiglu`: `CubeRegionSwigluMicrokernel` and `CubeRegionNvfp4SwigluMicrokernel` (quantizing
 //!   to `Nvfp4Packing`).
 //! - `row_store`: `CubeStore` and `OwnerLines`.
-//! - `interpolate`: `CubeInterpolateMicrokernel`.
-//! - `random`: `Distribution`, `PrngState`, `UnitRandomMicrokernel`, and `PlaneRandomMicrokernel`.
 //!
 //! A folder per problem, behind its family's feature: what the problem is in its `base`, beside a
 //! folder per scope. What every family shares, as the ring a staged walk holds its stages in, is
@@ -61,14 +59,10 @@ pub mod arrival;
 pub mod attention;
 #[cfg(feature = "attention-backward")]
 pub mod attention_backward;
-#[cfg(feature = "interpolate")]
-pub mod interpolate;
 #[cfg(feature = "map")]
 pub mod map;
 #[cfg(feature = "matmul")]
 pub mod matmul;
-#[cfg(feature = "random")]
-pub mod random;
 #[cfg(feature = "reduce")]
 pub mod reduce;
 #[cfg(feature = "row-reduce")]
