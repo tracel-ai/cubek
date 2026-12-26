@@ -1,6 +1,7 @@
 //! Pure stage preparation, extraction, workspace policies, and structural caching.
 
 pub mod cache;
+pub mod contract;
 pub mod domain_transform;
 pub mod extract;
 pub mod map;

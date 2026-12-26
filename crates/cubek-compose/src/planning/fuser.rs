@@ -2,7 +2,7 @@
 //! into one or more [`StagePlan`]s strictly from DAG structure.
 
 use cubecl::ir::{ElemType, FloatKind};
-use cubecl::tile::Space;
+use cubecl::tile::{Dimension, Space};
 use cubek_std::algebra::Algebra;
 use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 use cubek_std::routine::ScratchSpec;
@@ -57,6 +57,7 @@ impl CompositionFuser {
                 &external_set,
                 parts.operands,
                 bindings,
+                parts.dynamic_dims,
             )];
         }
         let ordered = topological_nodes(parts.nodes);
@@ -67,6 +68,7 @@ impl CompositionFuser {
             &parts.outputs,
             groups,
             bindings,
+            parts.dynamic_dims,
         )
     }
 }
@@ -178,6 +180,7 @@ fn build_stage_plans(
     external_outputs: &[TensorId],
     groups: Vec<StageGroup>,
     bindings: &[OperandBindingSpec],
+    dynamic_dims: Vec<Dimension>,
 ) -> Vec<StagePlan> {
     let external_set = id_set_from_tensors(external_outputs);
     match <[StageGroup; 1]>::try_from(groups) {
@@ -187,6 +190,7 @@ fn build_stage_plans(
             &external_set,
             operands,
             bindings,
+            dynamic_dims,
         )],
         Err(groups) => {
             let consumers = collect_later_consumers(&groups);
@@ -202,6 +206,7 @@ fn build_stage_plans(
                         &consumers,
                         &operands,
                         bindings,
+                        dynamic_dims.clone(),
                     )
                 })
                 .collect()
@@ -215,6 +220,7 @@ fn build_single_stage(
     external_outputs: &IdSet,
     mut operands: Vec<OperandSpec>,
     bindings: &[OperandBindingSpec],
+    dynamic_dims: Vec<Dimension>,
 ) -> StagePlan {
     let produced: IdSet = group
         .nodes
@@ -226,7 +232,7 @@ fn build_single_stage(
     retain_stage_operands(&group.nodes, &inputs, &outputs, &mut operands);
     let stage_bindings = collect_stage_bindings(&operands, bindings);
     StagePlan {
-        problem: StageProblem::new(space, operands, group.nodes, inputs, outputs),
+        problem: StageProblem::new(space, operands, group.nodes, inputs, outputs, dynamic_dims),
         scratch: Vec::new(),
         bindings: stage_bindings,
         sink_contract: None,
@@ -284,6 +290,10 @@ fn collect_later_consumers(groups: &[StageGroup]) -> Vec<IdSet> {
     read_by_stage
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single-stage builder taking shared space, group, boundary sets, operands, bindings, and dynamic dims"
+)]
 fn build_one_stage(
     space: Space,
     group: StageGroup,
@@ -292,6 +302,7 @@ fn build_one_stage(
     later_reads: &[IdSet],
     operands: &[OperandSpec],
     bindings: &[OperandBindingSpec],
+    dynamic_dims: Vec<Dimension>,
 ) -> StagePlan {
     let produced: IdSet = group
         .nodes
@@ -316,7 +327,14 @@ fn build_one_stage(
     let stage_operands = collect_stage_operands(&group.nodes, &inputs, &outputs, operands);
     let stage_bindings = collect_stage_bindings(&stage_operands, bindings);
     StagePlan {
-        problem: StageProblem::new(space, stage_operands, group.nodes, inputs, outputs),
+        problem: StageProblem::new(
+            space,
+            stage_operands,
+            group.nodes,
+            inputs,
+            outputs,
+            dynamic_dims,
+        ),
         scratch,
         bindings: stage_bindings,
         sink_contract: None,

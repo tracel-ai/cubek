@@ -214,12 +214,6 @@ impl ConvRoles {
         }
     }
 
-    /// The dimension across where the rhs lies along it too, as a flattened grouped
-    /// convolution's groups: each position across then holds a block of the rhs of its own.
-    pub fn rhs_across(&self) -> Option<Dimension> {
-        (self.free.across).filter(|across| self.rhs.contains(across))
-    }
-
     /// The dimensions of the instruction's rows, columns and contracted cells.
     pub fn dimensions(&self) -> MatmulDimensions {
         MatmulDimensions {
@@ -231,6 +225,7 @@ impl ConvRoles {
 
     /// The dimensions a plane window launch lays its planes over: the rows, the columns, the one
     /// across and the outer ones.
+    #[cfg(test)]
     pub fn plane_dimensions(&self) -> impl Iterator<Item = Dimension> + '_ {
         let free = &self.free;
         [free.m, free.n]

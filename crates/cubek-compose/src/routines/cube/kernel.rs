@@ -9,7 +9,9 @@ use cubek_microkernel::fft::cube::CubeFftMicrokernel;
 use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeTileCastMicrokernel};
 use cubek_microkernel::map::procedural::separable_weights;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
-use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
+use cubek_microkernel::matmul::{
+    BiasEpilogueApplier, ContractEpilogue, MatmulOperands, MatmulRead,
+};
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
@@ -27,10 +29,10 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, CubeWindowContractNode, DomainTransformMicrokernel,
-    MapMicrokernel, MicrokernelNode, ReduceMicrokernel,
+    AttentionMicrokernel, ContractMicrokernel, CubeStagedContractNode, CubeWindowContractNode,
+    DomainTransformMicrokernel, MapMicrokernel, MicrokernelNode, ReduceMicrokernel,
 };
-use crate::routines::attention::{run_cube_shuffle_attention, run_cube_staged_attention};
+use crate::routines::attention::{elem_of, run_cube_shuffle_attention, run_cube_staged_attention};
 use crate::routines::attention_backward::run_cube_attention_backward;
 use crate::routines::reduce_input::serve_reduce_input;
 
@@ -91,6 +93,15 @@ pub fn cube_composition_kernel<
                     &served,
                     &partitioning,
                     *walk,
+                    blueprint.storage().clone(),
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeStagedEpilogue(node)) => {
+                run_cube_staged_epilogue::<EA, E, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    *node,
                     blueprint.storage().clone(),
                 );
             }
@@ -267,6 +278,52 @@ fn run_cube_staged<EA: Numeric, D: ServedDestination>(
             &cube,
             storage.clone(),
         );
+    }
+}
+
+#[cube]
+fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] node: CubeStagedContractNode,
+    #[comptime] storage: StageStorage,
+) {
+    let define!(EO) = elem_of::<E>();
+    let input = operands.input0_tile(partitioning);
+    let rhs = operands.input1_tile(partitioning);
+    let out = served.tile();
+    let bias: ComptimeOption<Tile> = match comptime!(node.epilogue) {
+        ContractEpilogue::BiasAdd { dim } => {
+            let applier = comptime!(BiasEpilogueApplier::new(dim));
+            ComptimeOption::new_Some(applier.runtime().bias_tile::<EO>(
+                operands.input2_tensor(),
+                partitioning,
+                node.bias_dims.clone(),
+            ))
+        }
+        ContractEpilogue::None => ComptimeOption::new_None(),
+    };
+
+    for cube in partitioning {
+        node.walk.runtime().matmul::<EA, D>(
+            cube.walk(),
+            &input.at(&cube),
+            &rhs.at(&cube),
+            served,
+            &cube,
+            storage.clone(),
+        );
+        #[comptime]
+        match node.epilogue {
+            ContractEpilogue::BiasAdd { dim } => {
+                let applier = comptime!(BiasEpilogueApplier::new(dim));
+                applier
+                    .runtime()
+                    .apply_cube_bias::<EO>(&bias, &out, &cube, node.walk.drain());
+            }
+            ContractEpilogue::None => {}
+        }
     }
 }
 

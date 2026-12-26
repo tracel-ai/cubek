@@ -60,7 +60,7 @@ attention = ["cubek-attention"]
 attention-backward = ["cubek-attention-backward", "compose"]
 interpolate = ["cubek-interpolate", "compose"]
 pool = ["cubek-pool", "compose"]
-convolution = ["cubek-convolution"]
+convolution = ["cubek-convolution", "compose"]
 compose = ["cubek-compose", "stdlib"]
 matmul = ["cubek-matmul", "stdlib"]
 # The two matmul kernel architectures, each usable without the other. Both ride

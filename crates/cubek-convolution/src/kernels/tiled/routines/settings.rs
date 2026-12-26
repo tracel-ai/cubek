@@ -1,15 +1,15 @@
-use crate::kernels::tiled::{ConvDecline, ConvFlatten, ConvProblem};
+use crate::kernels::tiled::ConvFlatten;
 use core::num::NonZeroUsize;
-use cubecl::tile::launch::Decline;
-use cubecl::tile::space::ComputeScope;
+use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
-use cubek_microkernel::matmul::plane::{
-    PlaneFragmentMatmulMicrokernel, PlaneFragmentMatmulMicrokernelSettings,
+use cubek_compose::settings::{
+    CubeCompositionSettings, CubeContractSettings, PlaneCompositionSettings, PlaneContractSettings,
+    ScopeSettings,
 };
-use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
+use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
+use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
 use cubek_std::Hardware;
-use cubek_std::microkernel::{Microkernel, StageLayout};
+use cubek_std::microkernel::StageLayout;
 
 /// The width the input and the rhs are read at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,16 +17,6 @@ pub enum CubeStagedConvVectors {
     One,
     /// The widest the layout, the instruction's steps and the padding admit.
     Widest,
-}
-
-impl CubeStagedConvVectors {
-    /// The elements one read may bring where a stage tile holds `run` along the innermost axis.
-    pub fn cells(self, run: usize) -> usize {
-        match self {
-            Self::One => 1,
-            Self::Widest => run,
-        }
-    }
 }
 
 /// How the output is cut over the planes of a cube and the instructions of a plane, and how the
@@ -131,51 +121,44 @@ impl CubeStagedConvSettings {
     pub fn planes(&self) -> usize {
         self.microkernel.planes.count() * self.across.get()
     }
+
+    /// Converts these cube-staged convolution settings into `cubek-compose` [`ScopeSettings`].
+    pub(crate) fn to_scope_settings(self) -> ScopeSettings {
+        ScopeSettings::Cube(CubeCompositionSettings {
+            planes_per_cube_count: self.planes() as u32,
+            contract: Some(CubeContractSettings {
+                microkernel: self.microkernel,
+                instruction_row_count: self.rows,
+                across_plane_count: self.across,
+                stage_step_count: self.stage_steps,
+                vector_width_one: matches!(self.vectors, CubeStagedConvVectors::One),
+                flatten_spatial: self.flatten == ConvFlatten::Flattened,
+            }),
+            ..CubeCompositionSettings::DEFAULT
+        })
+    }
 }
 
-impl CubeStagedConvSettings {
-    /// The instruction of `rows` rows the tile picks for `problem`, with the grid of fragments a
-    /// plane holds, and how it reads the inputs: rounded where the problem allows it and the device
-    /// offers an instruction of these rows over tf32, as bound otherwise.
-    ///
-    /// # Errors
-    ///
-    /// [`ConvDecline::WgmmaUnserved`], [`ConvDecline::InstructionUnoffered`] and
-    /// [`ConvDecline::RowsNotPicked`].
-    pub(crate) fn plane(
-        &self,
-        hw: &Hardware,
-        problem: &ConvProblem,
-    ) -> Result<(PlaneFragmentMatmulMicrokernel, MatmulOperands<MatmulRead>), Decline> {
-        let grid = self.microkernel.plane;
-        if grid.holder != ComputeScope::Plane {
-            return Err(ConvDecline::WgmmaUnserved.into());
-        }
-        let exact = problem.work_item();
-        let rounded = exact
-            .rounded()
-            .map(|tf32| (exact.read_as(tf32), MatmulOperands::inputs_at(tf32)));
-        let readings: Vec<_> = rounded
-            .into_iter()
-            .chain([(exact, MatmulOperands::AS_BOUND)])
-            .collect();
-        let mut candidates = readings
-            .iter()
-            .flat_map(|(item, reads)| {
-                PlaneFragmentMatmulMicrokernel::candidates(hw, item, &grid)
-                    .map(move |plane| (plane, *reads))
+/// Default plane-window convolution [`ScopeSettings`] for `hw` (largest register block, then
+/// one-cell fallback).
+pub(crate) fn plane_window_scope_settings(hw: &Hardware) -> Vec<ScopeSettings> {
+    let planes = MatmulPlaneLayout::new(hw.full_cube_planes(), 1);
+    let blocks_per_plane_count = NonZeroUsize::new(32).unwrap();
+    [false, true]
+        .into_iter()
+        .map(|one_cell_block| {
+            ScopeSettings::Plane(PlaneCompositionSettings {
+                planes_per_cube_count: planes.count() as u32,
+                contract: Some(PlaneContractSettings {
+                    one_cell_block,
+                    planes,
+                    blocks_per_plane_count,
+                    cube_order: CubeOrder::SwizzleRow(4),
+                }),
+                ..PlaneCompositionSettings::DEFAULT
             })
-            .peekable();
-        if candidates.peek().is_none() {
-            return Err(ConvDecline::InstructionUnoffered.into());
-        }
-        candidates
-            .find(|(plane, _)| {
-                let [(_, rows), ..] = plane.instruction().shape();
-                rows == self.rows.get()
-            })
-            .ok_or(ConvDecline::RowsNotPicked.into())
-    }
+        })
+        .collect()
 }
 
 impl core::fmt::Display for CubeStagedConvSettings {

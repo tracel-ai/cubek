@@ -13,6 +13,7 @@ use cubek_std::sink::{SinkContract, SinkOutputShape};
 
 use crate::blueprint::CompositionBlueprint;
 use crate::planning::StagePlan;
+use crate::prepare::contract::{ContractPreparer, ContractSpecs};
 use crate::prepare::domain_transform::{DomainTransformPreparer, DomainTransformSpecs};
 use crate::prepare::map::{GenerateSpecs, MapPreparer, MapSpecs, TileCastSpecs, UnitCodecSpecs};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
@@ -34,6 +35,7 @@ const ZERO_CUBE_PLANES: &str = "cube composition requires at least one compute p
 const UNSUPPORTED_STAGE: &str = "stage is not served by this composition scope routine";
 
 enum StageKind {
+    Contract(ContractSpecs),
     WindowReduce(WindowReduceSpecs),
     ResampledReduce(ResampledReduceSpecs),
     DomainTransform(DomainTransformSpecs),
@@ -51,7 +53,10 @@ impl StageKind {
     fn classify(stage: &StagePlan) -> Self {
         let problem = &stage.problem;
         if problem.has_contraction() {
-            return Self::Unsupported;
+            return match ContractSpecs::extract(stage) {
+                Ok(specs) => Self::Contract(specs),
+                Err(_) => Self::Unsupported,
+            };
         }
         if problem.has_domain_transform() {
             return match DomainTransformSpecs::extract(stage) {
@@ -232,6 +237,16 @@ impl PreparedStage {
                     include_estimate,
                 )
             }
+            (StageKind::Contract(specs), ScopeSettings::Plane(plane)) => {
+                ContractPreparer::prepare_plane(
+                    hw,
+                    stage,
+                    &specs,
+                    plane,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (StageKind::Reduce, ScopeSettings::Plane(plane)) => ReducePreparer::prepare_plane(
                 hw,
                 stage,
@@ -244,6 +259,16 @@ impl PreparedStage {
                     hw,
                     stage,
                     plane,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::Contract(specs), ScopeSettings::Cube(cube)) => {
+                ContractPreparer::prepare_cube(
+                    hw,
+                    stage,
+                    &specs,
+                    cube,
                     effective_contract,
                     include_estimate,
                 )
@@ -348,6 +373,7 @@ impl PreparedStage {
     /// Lists hardware-admitted plane-scope settings for `stage`.
     pub fn plane_settings(hw: &Hardware, stage: &StagePlan) -> Vec<PlaneCompositionSettings> {
         let supported = match StageKind::classify(stage) {
+            StageKind::Contract(_) => return ContractSpecs::plane_settings(hw),
             StageKind::Generate(_) => return GenerateSpecs::plane_settings(hw),
             StageKind::Reduce => supports_plane_reduce(hw, stage),
             StageKind::RowReduce => {
@@ -371,6 +397,7 @@ impl PreparedStage {
     /// Lists hardware-admitted cube-scope settings for `stage`.
     pub fn cube_settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
         match StageKind::classify(stage) {
+            StageKind::Contract(_) => ContractSpecs::cube_settings(hw),
             StageKind::WindowReduce(_) => WindowReduceSpecs::default_settings(),
             StageKind::ResampledReduce(_) => ResampledReduceSpecs::default_settings(),
             StageKind::Reduce if supports_plane_reduce(hw, stage) => {
@@ -944,6 +971,62 @@ mod tests {
                     fixture.stage
                 );
             }
+            struct TiledConvFixture {
+                elem: ElemType,
+                sum: ElemType,
+            }
+            impl Composable for TiledConvFixture {
+                fn describe(&self, recorder: &mut CompositionRecorder) {
+                    use cubecl::tile::Semiring;
+                    use cubek_std::operand::WindowDirection;
+                    const B: Dimension = Dimension(0);
+                    const CO: Dimension = Dimension(1);
+                    const CI: Dimension = Dimension(2);
+                    const OH: Dimension = Dimension(5);
+                    const TH: Dimension = Dimension(6);
+                    const OW: Dimension = Dimension(8);
+                    const TW: Dimension = Dimension(9);
+                    recorder.dims(&[
+                        (B, 2),
+                        (OH, 8),
+                        (OW, 8),
+                        (CO, 32),
+                        (TH, 3),
+                        (TW, 3),
+                        (CI, 32),
+                    ]);
+                    let lhs = recorder.input(&[B, OH, OW, TH, TW, CI]);
+                    recorder.set_windowed_projection_with(
+                        lhs,
+                        &[1, 1],
+                        &[1, 1],
+                        &[0, 0],
+                        WindowDirection::Forward,
+                        false,
+                    );
+                    let rhs = recorder.input(&[CO, TH, TW, CI]);
+                    let prod = recorder.contract(lhs, rhs, Semiring::SumProd, &[TH, TW, CI]);
+                    let bias = recorder.input(&[CO]);
+                    let out = recorder.map(MapOp::Add, &[prod, bias]);
+                    recorder.output(out).dynamic(&[B]);
+                    recorder.bind(OperandBindingSpec::plain(lhs, self.elem).with_inner_dim(CI));
+                    recorder.bind(OperandBindingSpec::plain(rhs, self.elem).with_inner_dim(CI));
+                    recorder.bind_plain(bias, self.elem);
+                    recorder.bind(
+                        OperandBindingSpec::plain(out, self.elem)
+                            .with_inner_dim(CO)
+                            .with_accumulator_elem(self.sum),
+                    );
+                }
+            }
+            let conv_f32 = TiledConvFixture {
+                elem: F32,
+                sum: F32,
+            };
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &conv_f32, &rand_plane).is_ok(),
+                "{name}: plane window tiled conv should prepare"
+            );
         }
     }
 

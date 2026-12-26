@@ -396,6 +396,15 @@ impl KernelOperands {
         self.extra.as_ref().unwrap().in2.as_ref().unwrap().element()
     }
 
+    /// Borrows `extra.in2` directly as a [`TileTensor`] (for procedural epilogue builders).
+    ///
+    /// # Assumptions
+    ///
+    /// - `extra` and `extra.in2` are `ComptimeOption::Some` for this launch.
+    pub fn input2_tensor(&self) -> &TileTensor<'static> {
+        self.extra.as_ref().unwrap().in2.as_ref().unwrap()
+    }
+
     /// Serves `extra.in2` as a [`Tile`] under `partitioning`.
     ///
     /// # Assumptions

@@ -327,7 +327,7 @@ fn collect_protected_dims(
         .map(|dim| usize::from(dim.0))
         .collect();
     for node in &composition.nodes {
-        collect_node_special_dims(&node.problem, &mut protected);
+        collect_node_special_dims(&node.problem, &node.subspace_dims, &mut protected);
     }
     for operand in &composition.operands {
         let is_quantized = find_binding(bindings, operand.id)
@@ -339,15 +339,20 @@ fn collect_protected_dims(
     protected
 }
 
-fn collect_node_special_dims(problem: &ElementaryProblem, protected: &mut IdSet) {
+fn collect_node_special_dims(
+    problem: &ElementaryProblem,
+    subspace_dims: &[Dimension],
+    protected: &mut IdSet,
+) {
     match problem {
         ElementaryProblem::Map(MapOp::Restrict { dim, .. }) => {
             protected.insert(usize::from(dim.0));
         }
         ElementaryProblem::Map(_) => {}
-        ElementaryProblem::Reduce { dims, .. }
-        | ElementaryProblem::Contract { dims, .. }
-        | ElementaryProblem::Scatter { dims, .. } => {
+        ElementaryProblem::Contract { .. } => {
+            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
+        }
+        ElementaryProblem::Reduce { dims, .. } | ElementaryProblem::Scatter { dims, .. } => {
             protected.extend(dims.iter().map(|dim| usize::from(dim.0)));
         }
         ElementaryProblem::Scan { dim, .. } => {

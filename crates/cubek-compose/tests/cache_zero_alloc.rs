@@ -7,7 +7,7 @@ use std::alloc::System;
 
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
-use cubecl::tile::{Dimension, Monoid};
+use cubecl::tile::{Dimension, Monoid, Semiring};
 use cubek_compose::problem::{DomainTransformKind, MapOp};
 use cubek_compose::settings::{
     CubeCompositionSettings, HypercubeCompositionSettings, HypercubeReduceMode,
@@ -17,7 +17,7 @@ use cubek_compose::{Composable, CompositionRecorder, PreparedLaunch, WorkspacePo
 use cubek_std::devices;
 use cubek_std::operand::{
     FftLayout, FftStageKind, OperandBindingSpec, PrngDistribution, ResampleAxis, ResampleMode,
-    ResampleRational,
+    ResampleRational, WindowDirection,
 };
 
 struct CountingAllocator;
@@ -357,6 +357,64 @@ impl Composable for FftFixture {
     }
 }
 
+struct TiledConvFixture {
+    elem: ElemType,
+    sum: ElemType,
+    batch: usize,
+    oh: usize,
+    ow: usize,
+    ci: usize,
+    co: usize,
+    bias: bool,
+}
+
+impl Composable for TiledConvFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const B: Dimension = Dimension(0);
+        const CO: Dimension = Dimension(1);
+        const CI: Dimension = Dimension(2);
+        const OH: Dimension = Dimension(5);
+        const TH: Dimension = Dimension(6);
+        const OW: Dimension = Dimension(8);
+        const TW: Dimension = Dimension(9);
+        recorder.dims(&[
+            (B, self.batch),
+            (OH, self.oh),
+            (OW, self.ow),
+            (CO, self.co),
+            (TH, 3),
+            (TW, 3),
+            (CI, self.ci),
+        ]);
+        let lhs = recorder.input(&[B, OH, OW, TH, TW, CI]);
+        recorder.set_windowed_projection_with(
+            lhs,
+            &[1, 1],
+            &[1, 1],
+            &[1, 1],
+            WindowDirection::Forward,
+            false,
+        );
+        let rhs = recorder.input(&[CO, TH, TW, CI]);
+        let prod = recorder.contract(lhs, rhs, Semiring::SumProd, &[TH, TW, CI]);
+        let out = if self.bias {
+            let bias = recorder.input(&[CO]);
+            recorder.bind_plain(bias, self.elem);
+            recorder.map(MapOp::Add, &[prod, bias])
+        } else {
+            prod
+        };
+        recorder.output(out).dynamic(&[B]);
+        recorder.bind(OperandBindingSpec::plain(lhs, self.elem).with_inner_dim(CI));
+        recorder.bind(OperandBindingSpec::plain(rhs, self.elem).with_inner_dim(CI));
+        recorder.bind(
+            OperandBindingSpec::plain(out, self.elem)
+                .with_inner_dim(CO)
+                .with_accumulator_elem(self.sum),
+        );
+    }
+}
+
 #[test]
 fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
     let hw = devices::h100();
@@ -599,5 +657,45 @@ fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
             "FFT {stage:?} cache hit must perform 0 heap allocs"
         );
         assert!(fft_warm.ptr_eq(&fft_hit.expect("FFT hits")));
+    }
+
+    let plane_settings = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
+    for bias in [false, true] {
+        let conv_f16 = TiledConvFixture {
+            elem: F16,
+            sum: F32,
+            batch: 4,
+            oh: 16,
+            ow: 16,
+            ci: 64,
+            co: 64,
+            bias,
+        };
+        let cube_warm = PreparedLaunch::prepare_composable(&hw, &conv_f16, &cube_settings)
+            .expect("tiled conv cube warms");
+        let (cube_hit, cube_allocs) = count_allocations(|| {
+            PreparedLaunch::prepare_composable(&hw, &conv_f16, &cube_settings)
+        });
+        assert_eq!(
+            cube_allocs, 0,
+            "TiledConv CubeStaged (bias={bias}) cache hit must perform 0 heap allocs"
+        );
+        assert!(cube_warm.ptr_eq(&cube_hit.expect("tiled conv cube hits")));
+
+        let conv_f32 = TiledConvFixture {
+            elem: F32,
+            sum: F32,
+            ..conv_f16
+        };
+        let plane_warm = PreparedLaunch::prepare_composable(&hw, &conv_f32, &plane_settings)
+            .expect("tiled conv plane warms");
+        let (plane_hit, plane_allocs) = count_allocations(|| {
+            PreparedLaunch::prepare_composable(&hw, &conv_f32, &plane_settings)
+        });
+        assert_eq!(
+            plane_allocs, 0,
+            "TiledConv PlaneWindow (bias={bias}) cache hit must perform 0 heap allocs"
+        );
+        assert!(plane_warm.ptr_eq(&plane_hit.expect("tiled conv plane hits")));
     }
 }
