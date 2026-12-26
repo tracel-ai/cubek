@@ -29,3 +29,7 @@ cubecl = { workspace = true, features = ["test-runtime"] }
 cubecl-common = { workspace = true }
 cubecl-environment = { workspace = true }
 cubek-test-utils = { workspace = true }
+
+[[bench]]
+name = "planner_cache"
+harness = false

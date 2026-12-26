@@ -7,11 +7,10 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Geometry;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Dimension, Indexing, Semiring, Space};
+use cubecl::tile::{Dimension, Indexing, Semiring};
 use cubecl::tune::Work;
 use cubecl::zspace::metadata::Metadata;
-use cubek_compose::Composable;
-use cubek_compose::problem::ProblemComposition;
+use cubek_compose::{Composable, CompositionRecorder};
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulBuffers, MatmulDestination, MatmulDim, MatmulDimensions, MatmulLayout,
     MatmulOperand, MatmulOperands, MatmulStoredTile,
@@ -20,11 +19,7 @@ use cubek_std::layout::stored::{BlockScales, OuterScale, OuterScaleSpread, Packi
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{EXPERT, K, M, N, batch_dimension};
-use cubek_std::operand::OperandBindingSpec;
 use cubek_std::routine::EstimatedProblem;
-
-const UNEXPECTED_COMPOSITION_SHAPE: &str =
-    "matmul composition did not match expected operand arity";
 
 /// `out[b] = lhs[b] · rhs[b]` for every batch `b`, as the host describes it, each input as it is
 /// stored ([`inputs`](Self::inputs)).
@@ -1021,17 +1016,14 @@ impl MatmulRoutineProblem {
 }
 
 impl Composable for MatmulRoutineProblem {
-    fn to_composition(&self) -> ProblemComposition {
-        let mut extents = Vec::with_capacity(self.batches.len() + 3);
+    fn describe(&self, recorder: &mut CompositionRecorder) {
         let mut batch_dims = Vec::with_capacity(self.batches.len());
         for (index, &extent) in self.batches.iter().enumerate() {
             let dim = batch_dimension(index);
             batch_dims.push(dim);
-            extents.push((dim, extent));
+            recorder.dim(dim, extent);
         }
-        extents.push((M, self.stated_rows));
-        extents.push((N, self.n));
-        extents.push((K, self.k));
+        recorder.dims(&[(M, self.stated_rows), (N, self.n), (K, self.k)]);
 
         let lhs_inner = match self.layouts.lhs {
             MatmulLayout::Col => [K, M],
@@ -1041,34 +1033,16 @@ impl Composable for MatmulRoutineProblem {
             MatmulLayout::Col => [N, K],
             MatmulLayout::Row | MatmulLayout::Strided => [K, N],
         };
-        let with_batches =
-            |inner: [Dimension; 2]| batch_dims.iter().copied().chain(inner).collect::<Vec<_>>();
-        let mut composition = ProblemComposition::new(Space::new(&extents));
-        let lhs = composition.input(&with_batches(lhs_inner));
-        let rhs = composition.input(&with_batches(rhs_inner));
-        composition.set_roles(rhs, self.roles);
-        let out = composition.contract(lhs, rhs, Semiring::SumProd, &[K]);
-        composition.output(out);
-        composition
-    }
-
-    fn to_bindings(
-        &self,
-        composition: &ProblemComposition,
-    ) -> Result<Vec<OperandBindingSpec>, Decline> {
-        let [_, _] = *composition.inputs() else {
-            return Err(Decline::Broken {
-                condition: UNEXPECTED_COMPOSITION_SHAPE,
-                cause: None,
-            });
-        };
-        let [_] = *composition.outputs() else {
-            return Err(Decline::Broken {
-                condition: UNEXPECTED_COMPOSITION_SHAPE,
-                cause: None,
-            });
-        };
-        Ok(Vec::new())
+        let mut operand_dims = Vec::with_capacity(batch_dims.len() + 2);
+        operand_dims.extend_from_slice(&batch_dims);
+        operand_dims.extend_from_slice(&lhs_inner);
+        let lhs = recorder.input(&operand_dims);
+        operand_dims.truncate(batch_dims.len());
+        operand_dims.extend_from_slice(&rhs_inner);
+        let rhs = recorder.input(&operand_dims);
+        recorder.set_roles(rhs, self.roles);
+        let out = recorder.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        recorder.output(out);
     }
 }
 

@@ -16,6 +16,7 @@ mod program;
 mod work_item;
 
 pub use dimensions::{B, D, R};
+pub use held_row::window_optional;
 pub use operand::{RowReduceOperand, RowReduceOperands};
 pub use program::RowReduceProgram;
 pub use work_item::RowReduceWorkItem;

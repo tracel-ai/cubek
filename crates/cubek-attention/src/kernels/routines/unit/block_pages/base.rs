@@ -6,8 +6,8 @@ use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::StoredTileOperand;
 use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MapMicrokernel, RawOutputsLaunch, RawTensorLaunch,
-    VoidDestination, unit_composition_kernel,
+    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
+    RawTensorLaunch, VoidDestination, unit_composition_kernel,
 };
 use cubek_std::scope::Scope;
 
@@ -184,7 +184,8 @@ impl UnitBlockPagesAttentionRoutine {
                 partitioning.space().clone(),
             )
         })?;
-        let composed = CompositionBlueprint::for_map(Scope::Unit, MapMicrokernel::UnitBlockPages);
+        let composed =
+            CompositionBlueprint::for_attention(Scope::Unit, AttentionMicrokernel::UnitBlockPages);
         let operands = KernelOperandsLaunch::raw_inputs(
             RawTensorLaunch::u32(args.blocks.binding().clone().into_tensor_arg()),
             Some(RawTensorLaunch::u32(

@@ -30,22 +30,19 @@ mod tests {
     fn scope_settings_wrap_each_scope_struct() {
         let cube = CubeCompositionSettings {
             planes_per_cube_count: 4,
-            reduction_unroll_count: 2,
             ..CubeCompositionSettings::DEFAULT
         };
         let variants = [
             ScopeSettings::Unit(UnitCompositionSettings {
                 units_per_cube_count: 128,
-                reduction_unroll_count: 1,
             }),
             ScopeSettings::Plane(PlaneCompositionSettings {
                 planes_per_cube_count: 4,
-                reduction_unroll_count: 2,
             }),
             ScopeSettings::Cube(cube),
             ScopeSettings::Hypercube(HypercubeCompositionSettings {
-                split_count: 4,
-                cube,
+                planes_per_cube_count: 4,
+                unit_line_count: 8,
                 ..HypercubeCompositionSettings::DEFAULT
             }),
         ];

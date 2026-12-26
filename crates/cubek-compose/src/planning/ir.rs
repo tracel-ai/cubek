@@ -2,6 +2,7 @@
 //! [`ReduceMicrokernel`], [`MapMicrokernel`], [`AttentionMicrokernel`],
 //! [`AttentionBackwardMicrokernel`], [`MicrokernelNode`], [`MicrokernelComposition`]).
 
+use cubecl::ir::{ElemType, IntKind, UIntKind};
 use cubecl::tile::stage::Pipelining;
 use cubek_microkernel::attention::AttentionVisibility;
 use cubek_microkernel::attention::cube::{
@@ -24,6 +25,7 @@ use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
+use cubek_microkernel::reduce::ReduceWrites;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
 use cubek_microkernel::reduce::hypercube::{
     HypercubeAtomicReduceMicrokernel, HypercubeLastArrivalReduceMicrokernel,
@@ -99,6 +101,38 @@ pub enum ReduceMicrokernel {
     CubeWindow(CubeWindowReduceMicrokernel),
 }
 
+impl ReduceMicrokernel {
+    /// Returns the storage element written for reduction indices, or `None` when no indices are
+    /// written.
+    pub fn index_output_element(
+        writes: ReduceWrites,
+        out_elem: ElemType,
+        indices_elem: Option<ElemType>,
+    ) -> Option<ElemType> {
+        match (indices_elem, writes) {
+            (Some(elem), _) => Some(elem),
+            (None, ReduceWrites::Indices) => Some(out_elem),
+            (None, ReduceWrites::Values | ReduceWrites::Both) => None,
+        }
+    }
+
+    /// Returns the maximum value representable by an integer [`ElemType`], or `None` for
+    /// non-integer elements.
+    pub fn integer_max_value(elem: ElemType) -> Option<u128> {
+        match elem {
+            ElemType::Int(IntKind::I8) => Some(i8::MAX as u128),
+            ElemType::Int(IntKind::I16) => Some(i16::MAX as u128),
+            ElemType::Int(IntKind::I32) => Some(i32::MAX as u128),
+            ElemType::Int(IntKind::I64) => Some(i64::MAX as u128),
+            ElemType::UInt(UIntKind::U8) => Some(u8::MAX as u128),
+            ElemType::UInt(UIntKind::U16) => Some(u16::MAX as u128),
+            ElemType::UInt(UIntKind::U32) => Some(u32::MAX as u128),
+            ElemType::UInt(UIntKind::U64) => Some(u64::MAX as u128),
+            _ => None,
+        }
+    }
+}
+
 /// Resolved pointwise map microkernel selected during launch preparation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MapMicrokernel {
@@ -111,19 +145,20 @@ pub enum MapMicrokernel {
         /// Row storage layout selecting direct writes or staged encoding.
         store: RowStore,
     },
-    /// Unit-scope composition of listed block indices with a cache page table.
-    UnitBlockPages,
-    /// Unit-scope strided-to-contiguous query element conversion.
-    UnitConvertQuery,
 }
 
-/// Resolved forward attention or split-keys merge microkernel selected during launch preparation.
+/// Resolved forward attention, split-keys merge, or attention helper microkernel selected during
+/// launch preparation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(
     clippy::large_enum_variant,
     reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
 )]
 pub enum AttentionMicrokernel {
+    /// Unit-scope composition of listed block indices with a cache page table.
+    UnitBlockPages,
+    /// Unit-scope strided-to-contiguous query element conversion.
+    UnitConvertQuery,
     /// Unit-scope attention where each unit owns whole query rows.
     Unit {
         /// Resolved unit attention microkernel.

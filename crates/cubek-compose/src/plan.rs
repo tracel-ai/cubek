@@ -6,7 +6,7 @@ use cubek_std::operand::OperandBindingSpec;
 
 use crate::planning::StagePlan;
 use crate::planning::planner::CompositionPlanner;
-use crate::problem::{Composable, ProblemComposition};
+use crate::problem::{Composable, CompositionRecorder, ProblemComposition};
 
 /// Planned, deterministic sequence of one or more [`StagePlan`]s for a [`ProblemComposition`].
 ///
@@ -40,15 +40,16 @@ impl ExecutionPlan {
         Ok(Self { stages })
     }
 
-    /// Lowers `problem` through [`Composable`] and plans the resulting composition and bindings
-    /// for `hw`.
+    /// Lowers `problem` through [`Composable::describe`] and plans the resulting composition and
+    /// bindings for `hw`.
     ///
     /// # Errors
     ///
-    /// Returns any [`Decline`] reported by [`Composable::to_bindings`] or [`Self::plan`].
+    /// Returns any [`Decline`] recorded during description or reported by [`Self::plan`].
     pub fn plan_composable(hw: &Hardware, problem: &impl Composable) -> Result<Self, Decline> {
-        let composition = problem.to_composition();
-        let bindings = problem.to_bindings(&composition)?;
+        let mut recorder = CompositionRecorder::new_materializer();
+        problem.describe(&mut recorder);
+        let (composition, bindings) = recorder.into_materialized()?;
         Self::plan(hw, composition, &bindings)
     }
 
@@ -62,7 +63,9 @@ impl ExecutionPlan {
 mod tests {
     use super::ExecutionPlan;
     use crate::planning::{ProblemCompositionParts, ProblemNode};
-    use crate::problem::{Composable, ElementaryProblem, MapOp, ProblemComposition};
+    use crate::problem::{
+        Composable, CompositionRecorder, ElementaryProblem, MapOp, ProblemComposition,
+    };
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::launch::Decline;
     use cubecl::tile::{Dimension, Space};
@@ -76,40 +79,26 @@ mod tests {
     }
 
     impl Composable for SiluProblem {
-        fn to_composition(&self) -> ProblemComposition {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
             const M: Dimension = Dimension(0);
-            let mut comp = ProblemComposition::new(Space::new(&[(M, self.len)]));
-            let input = comp.input(&[M]);
-            let out = comp.map(MapOp::Silu, &[input]);
-            comp.output(out);
-            comp
-        }
-
-        fn to_bindings(
-            &self,
-            composition: &ProblemComposition,
-        ) -> Result<Vec<OperandBindingSpec>, Decline> {
             if self.fail_bindings {
-                return Err(Decline::Unserved {
+                recorder.decline(Decline::Unserved {
                     why: "binding rejected",
                 });
+                return;
             }
-            let [input] = composition.inputs() else {
-                return Err(Decline::Broken {
-                    condition: "expected one input operand",
-                    cause: None,
-                });
-            };
-            let [out] = composition.outputs() else {
-                return Err(Decline::Broken {
-                    condition: "expected one output operand",
-                    cause: None,
-                });
-            };
-            Ok(vec![
-                OperandBindingSpec::plain(*input, ElemType::Float(FloatKind::F32)),
-                OperandBindingSpec::plain(*out, ElemType::Float(FloatKind::F32)),
-            ])
+            recorder.dim(M, self.len);
+            let input = recorder.input(&[M]);
+            let out = recorder.map(MapOp::Silu, &[input]);
+            recorder.output(out);
+            recorder.bind(OperandBindingSpec::plain(
+                input,
+                ElemType::Float(FloatKind::F32),
+            ));
+            recorder.bind(OperandBindingSpec::plain(
+                out,
+                ElemType::Float(FloatKind::F32),
+            ));
         }
     }
 

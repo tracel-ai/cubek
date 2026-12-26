@@ -517,4 +517,24 @@ mod tests {
         assert_eq!(rewritten.nodes()[0].inputs, vec![TensorId::new(0)]);
         assert_eq!(rewritten.operands().len(), 2);
     }
+
+    #[test]
+    fn protects_restrict_and_div_extent_dims_from_batch_folding() {
+        let mut comp = ProblemComposition::new(Space::new(&[(B0, 2), (B1, 3), (K, 8)]));
+        let x = comp.input(&[B0, B1, K]);
+        let restricted = comp.restrict(x, B1, 0);
+        let scaled = comp.map(MapOp::DivExtent { dim: K }, &[restricted]);
+        comp.output(scaled);
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let bindings = [
+            OperandBindingSpec::plain(x, f32_elem),
+            OperandBindingSpec::plain(scaled, f32_elem),
+        ];
+        let rewritten = CompositionRewriter::new().rewrite(comp, &bindings);
+        assert!(rewritten.space().contains(B0));
+        assert!(rewritten.space().contains(B1));
+        assert!(rewritten.space().contains(K));
+        assert_eq!(rewritten.space().extent(B1), 3);
+        assert_eq!(rewritten.space().extent(K), 8);
+    }
 }
