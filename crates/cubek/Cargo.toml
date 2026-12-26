@@ -78,7 +78,7 @@ swiglu = ["cubek-swiglu", "compose"]
 stdlib = ["cubek-std"]
 # The cards a test plans kernels for without having them: for dev-dependencies alone.
 devices = ["cubek-std?/devices"]
-fft = ["cubek-fft"]
+fft = ["cubek-fft", "compose"]
 
 
 [dependencies]

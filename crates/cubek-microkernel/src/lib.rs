@@ -44,6 +44,7 @@
 //! - `row_reduce`: `PlaneRowReduceMicrokernel`, `CubeRowReduceMicrokernel`, and
 //!   `CubeGroupsRowReduceMicrokernel`.
 //! - `window_reduce`: `CubeWindowReduceMicrokernel`.
+//! - `fft`: `CubeFftMicrokernel` and `UnitFftMicrokernel`.
 //! - `swiglu`: `CubeRegionSwigluMicrokernel` and `CubeRegionNvfp4SwigluMicrokernel` (quantizing
 //!   to `Nvfp4Packing`).
 //! - `row_store`: `CubeStore` and `OwnerLines`.
@@ -59,6 +60,8 @@ pub mod arrival;
 pub mod attention;
 #[cfg(feature = "attention-backward")]
 pub mod attention_backward;
+#[cfg(feature = "fft")]
+pub mod fft;
 #[cfg(feature = "map")]
 pub mod map;
 #[cfg(feature = "matmul")]

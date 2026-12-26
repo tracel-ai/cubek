@@ -1,6 +1,7 @@
 //! Closed compile-time microkernel composition IR ([`ContractMicrokernel`],
-//! [`ReduceMicrokernel`], [`MapMicrokernel`], [`AttentionMicrokernel`],
-//! [`AttentionBackwardMicrokernel`], [`MicrokernelNode`], [`MicrokernelComposition`]).
+//! [`ReduceMicrokernel`], [`MapMicrokernel`], [`DomainTransformMicrokernel`],
+//! [`AttentionMicrokernel`], [`AttentionBackwardMicrokernel`], [`MicrokernelNode`],
+//! [`MicrokernelComposition`]).
 
 use cubecl::ir::{ElemType, IntKind, UIntKind};
 use cubecl::tile::Dimension;
@@ -20,6 +21,8 @@ use cubek_microkernel::attention_backward::key_gradient::unit::UnitKeyGradientMi
 use cubek_microkernel::attention_backward::query_gradient::cube::CubeQueryGradientMicrokernel;
 use cubek_microkernel::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
 use cubek_microkernel::attention_backward::query_gradient::unit::UnitQueryGradientMicrokernel;
+use cubek_microkernel::fft::cube::CubeFftMicrokernel;
+use cubek_microkernel::fft::unit::UnitFftMicrokernel;
 use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeTileCastMicrokernel};
 use cubek_microkernel::map::plane::PlaneMapMicrokernel;
 use cubek_microkernel::map::unit::UnitMapMicrokernel;
@@ -381,6 +384,15 @@ pub enum AttentionBackwardMicrokernel {
     },
 }
 
+/// Resolved domain-transform microkernel selected during launch preparation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DomainTransformMicrokernel {
+    /// Cube-scope portable shared-memory radix-2 FFT stage.
+    CubeFft(CubeFftMicrokernel),
+    /// Unit-scope elementwise FFT stage (four-step transpose or packed-real pack/post/pre/unpack).
+    UnitFft(UnitFftMicrokernel),
+}
+
 /// Closed compile-time step expanding directly into a microkernel invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MicrokernelNode {
@@ -390,6 +402,8 @@ pub enum MicrokernelNode {
     Reduce(ReduceMicrokernel),
     /// Runs a resolved contraction microkernel.
     Contract(ContractMicrokernel),
+    /// Runs a resolved domain-transform microkernel.
+    DomainTransform(Box<DomainTransformMicrokernel>),
     /// Runs a resolved forward attention or split-keys merge microkernel.
     Attention(Box<AttentionMicrokernel>),
     /// Runs a resolved attention backward-pass microkernel.

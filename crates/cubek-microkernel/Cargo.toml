@@ -33,6 +33,7 @@ swiglu = ["row-store", "dep:half"]
 map = ["row-store"]
 row-reduce = ["map", "row-store"]
 window-reduce = []
+fft = []
 # Where a producer of rows writes them, as computed or packed for a product's lhs.
 row-store = []
 # Items only tests outside the crate reach: the queries a consumer's tests read off a microkernel

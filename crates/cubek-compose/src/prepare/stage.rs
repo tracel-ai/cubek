@@ -13,6 +13,7 @@ use cubek_std::sink::{SinkContract, SinkOutputShape};
 
 use crate::blueprint::CompositionBlueprint;
 use crate::planning::StagePlan;
+use crate::prepare::domain_transform::{DomainTransformPreparer, DomainTransformSpecs};
 use crate::prepare::map::{GenerateSpecs, MapPreparer, MapSpecs, TileCastSpecs, UnitCodecSpecs};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
 use crate::prepare::resampled::{ResampledReducePreparer, ResampledReduceSpecs};
@@ -35,6 +36,7 @@ const UNSUPPORTED_STAGE: &str = "stage is not served by this composition scope r
 enum StageKind {
     WindowReduce(WindowReduceSpecs),
     ResampledReduce(ResampledReduceSpecs),
+    DomainTransform(DomainTransformSpecs),
     Reduce,
     RowReduce,
     ZeroFill,
@@ -50,6 +52,12 @@ impl StageKind {
         let problem = &stage.problem;
         if problem.has_contraction() {
             return Self::Unsupported;
+        }
+        if problem.has_domain_transform() {
+            return match DomainTransformSpecs::extract(stage) {
+                Ok(specs) => Self::DomainTransform(specs),
+                Err(_) => Self::Unsupported,
+            };
         }
         if problem.has_selection() {
             return Self::Reduce;
@@ -204,6 +212,16 @@ impl PreparedStage {
                     include_estimate,
                 )
             }
+            (StageKind::DomainTransform(specs), ScopeSettings::Unit(unit)) => {
+                DomainTransformPreparer::prepare_unit(
+                    hw,
+                    stage,
+                    &specs,
+                    unit,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (StageKind::Generate(specs), ScopeSettings::Plane(plane)) => {
                 MapPreparer::prepare_plane(
                     hw,
@@ -273,6 +291,16 @@ impl PreparedStage {
             (StageKind::PointwiseMap | StageKind::ZeroFill, ScopeSettings::Cube(cube)) => {
                 MapPreparer::prepare_cube(hw, stage, cube, effective_contract, include_estimate)
             }
+            (StageKind::DomainTransform(specs), ScopeSettings::Cube(cube)) => {
+                DomainTransformPreparer::prepare_cube(
+                    hw,
+                    stage,
+                    &specs,
+                    cube,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (StageKind::Reduce, ScopeSettings::Hypercube(hc)) => ReducePreparer::prepare_hypercube(
                 hw,
                 stage,
@@ -292,6 +320,7 @@ impl PreparedStage {
         let supported = match StageKind::classify(stage) {
             StageKind::Generate(_) => return GenerateSpecs::unit_settings(hw),
             StageKind::ZeroFill | StageKind::UnitCodec(_) => true,
+            StageKind::DomainTransform(specs) => specs.is_unit_stage(),
             StageKind::Reduce => ReduceSpecs::extract(stage).is_ok(),
             _ => false,
         };
@@ -357,6 +386,9 @@ impl PreparedStage {
             }
             StageKind::PointwiseMap | StageKind::ZeroFill if MapSpecs::extract(stage).is_ok() => {
                 cube_settings_for(&[1, 4])
+            }
+            StageKind::DomainTransform(specs) if specs.is_cube_stage() => {
+                vec![CubeCompositionSettings::DEFAULT]
             }
             _ => Vec::new(),
         }
@@ -698,6 +730,36 @@ mod tests {
         }
     }
 
+    struct FftFixture {
+        stage: cubek_std::operand::FftStageKind,
+        layout: cubek_std::operand::FftLayout,
+        work_count: usize,
+        fft_len: usize,
+    }
+    impl Composable for FftFixture {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            use crate::problem::DomainTransformKind;
+            const WORK: Dimension = Dimension(255);
+            const AXIS: Dimension = Dimension(1);
+            recorder.dims(&[(WORK, self.work_count), (AXIS, self.fft_len)]);
+            let x = recorder.input(&[WORK, AXIS]);
+            let y = recorder.domain_transform(
+                DomainTransformKind::Fft {
+                    inverse: false,
+                    real: false,
+                    stage: self.stage,
+                    layout: self.layout,
+                    dim: AXIS,
+                },
+                &[x],
+                &[WORK, AXIS],
+            );
+            recorder.output(y).dynamic(&[WORK]);
+            recorder.bind_plain(x, F32);
+            recorder.bind_plain(y, F32);
+        }
+    }
+
     #[test]
     fn all_seven_synthetic_hardware_profiles_prepare_supported_scopes() {
         use crate::settings::PlaneCompositionSettings;
@@ -746,6 +808,58 @@ mod tests {
             has_coarser: true,
         };
         let dequant_tiled = DequantizeTiledFixture { rows: 16, cols: 16 };
+        let fft_cube_stages = [
+            FftFixture {
+                stage: cubek_std::operand::FftStageKind::Direct,
+                layout: cubek_std::operand::FftLayout::Planar,
+                work_count: 8,
+                fft_len: 256,
+            },
+            FftFixture {
+                stage: cubek_std::operand::FftStageKind::FourStepRadix1,
+                layout: cubek_std::operand::FftLayout::Interleaved,
+                work_count: 32,
+                fft_len: 64,
+            },
+            FftFixture {
+                stage: cubek_std::operand::FftStageKind::FourStepRadix2,
+                layout: cubek_std::operand::FftLayout::Planar,
+                work_count: 32,
+                fft_len: 64,
+            },
+        ];
+        let fft_unit_stages = [
+            FftFixture {
+                stage: cubek_std::operand::FftStageKind::FourStepTranspose,
+                layout: cubek_std::operand::FftLayout::Interleaved,
+                work_count: 4096,
+                fft_len: 1,
+            },
+            FftFixture {
+                stage: cubek_std::operand::FftStageKind::RealPack,
+                layout: cubek_std::operand::FftLayout::Planar,
+                work_count: 2048,
+                fft_len: 1,
+            },
+            FftFixture {
+                stage: cubek_std::operand::FftStageKind::RealPost,
+                layout: cubek_std::operand::FftLayout::Interleaved,
+                work_count: 2056,
+                fft_len: 1,
+            },
+            FftFixture {
+                stage: cubek_std::operand::FftStageKind::RealPre,
+                layout: cubek_std::operand::FftLayout::Interleaved,
+                work_count: 2048,
+                fft_len: 1,
+            },
+            FftFixture {
+                stage: cubek_std::operand::FftStageKind::RealUnpack,
+                layout: cubek_std::operand::FftLayout::Planar,
+                work_count: 2048,
+                fft_len: 1,
+            },
+        ];
 
         for (name, hw) in profiles {
             let rms_cube = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
@@ -816,6 +930,20 @@ mod tests {
                 PreparedLaunch::prepare_composable(&hw, &dequant_tiled, &rms_cube).is_ok(),
                 "{name}: cube tiled dequantize should prepare"
             );
+            for fixture in &fft_cube_stages {
+                assert!(
+                    PreparedLaunch::prepare_composable(&hw, fixture, &rms_cube).is_ok(),
+                    "{name}: cube FFT {:?} should prepare",
+                    fixture.stage
+                );
+            }
+            for fixture in &fft_unit_stages {
+                assert!(
+                    PreparedLaunch::prepare_composable(&hw, fixture, &reduce_unit).is_ok(),
+                    "{name}: unit FFT {:?} should prepare",
+                    fixture.stage
+                );
+            }
         }
     }
 

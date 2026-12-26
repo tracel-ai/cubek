@@ -77,6 +77,11 @@ impl StageProblem {
     pub fn has_dual_contraction(&self) -> bool {
         nodes_have_dual_contraction(&self.nodes)
     }
+
+    /// Returns `true` when the stage contains an irreducible domain-transform node.
+    pub fn has_domain_transform(&self) -> bool {
+        any_node(&self.nodes, is_domain_transform)
+    }
 }
 
 impl StageProblem {
@@ -144,6 +149,10 @@ fn is_reduction(problem: &ElementaryProblem) -> bool {
 
 fn is_contraction(problem: &ElementaryProblem) -> bool {
     matches!(problem, ElementaryProblem::Contract { .. })
+}
+
+fn is_domain_transform(problem: &ElementaryProblem) -> bool {
+    matches!(problem, ElementaryProblem::DomainTransform(_))
 }
 
 fn nodes_have_dual_contraction(nodes: &[ProblemNode]) -> bool {

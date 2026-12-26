@@ -5,6 +5,7 @@ use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpa
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::{Dimension, Partitioning, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::fft::unit::UnitFftMicrokernel;
 use cubek_microkernel::map::QuantCodecKind;
 use cubek_microkernel::map::unit::{UnitMapMicrokernel, UnitMapMode};
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
@@ -21,7 +22,8 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, MapMicrokernel, MicrokernelNode, ReduceMicrokernel,
+    AttentionMicrokernel, ContractMicrokernel, DomainTransformMicrokernel, MapMicrokernel,
+    MicrokernelNode, ReduceMicrokernel,
 };
 use crate::routines::attention::{
     run_unit_attention, run_unit_block_pages, run_unit_convert_query,
@@ -120,6 +122,28 @@ pub fn unit_composition_kernel<
                     dim,
                     items_per_unit,
                 );
+            }
+            MicrokernelNode::DomainTransform(domain) =>
+            {
+                #[allow(clippy::single_match)]
+                match *domain {
+                    DomainTransformMicrokernel::UnitFft(microkernel) => {
+                        let (work_dim, items_per_unit) = comptime!({
+                            let p = blueprint.partitioning();
+                            let d = p.space().dimension_at(0);
+                            (d, p.box_of(ComputeScope::Unit).extent(d))
+                        });
+                        run_unit_fft(
+                            operands,
+                            raw_outputs,
+                            &partitioning,
+                            microkernel,
+                            work_dim,
+                            items_per_unit,
+                        );
+                    }
+                    DomainTransformMicrokernel::CubeFft(_) => {}
+                }
             }
             MicrokernelNode::Attention(attention) => match *attention {
                 AttentionMicrokernel::Unit {
@@ -573,5 +597,66 @@ fn run_unit_dequantize(
                 );
         }
         QuantStore::PackedNative(_) => {}
+    }
+}
+
+#[cube]
+fn run_unit_fft(
+    operands: &KernelOperands,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: UnitFftMicrokernel,
+    #[comptime] work_dim: Dimension,
+    #[comptime] items_per_unit: usize,
+) {
+    let raw = raw_outputs.as_mut().unwrap();
+    let define!(F) = raw.raw0.as_ref().unwrap().element();
+    let rank = raw.raw0.as_ref().unwrap().rank();
+    let has_in1 = comptime!(microkernel.has_input1());
+    let has_out1 = comptime!(microkernel.has_output1());
+
+    let in0 = operands.raw_input0().as_tensor::<F>();
+    let in1: ComptimeOption<&Tensor<F>> = if comptime!(has_in1) {
+        ComptimeOption::new_Some(operands.raw_input1().as_tensor::<F>())
+    } else {
+        ComptimeOption::new_None()
+    };
+    let total = operands.u32_scalar(0usize);
+    let param0 = operands.u32_scalar(1usize);
+    let param1 = operands.u32_scalar(2usize);
+    let scale = operands.f32_scalar_at(0usize);
+
+    let mut out0 = raw.raw0.as_mut().unwrap().as_owned::<F>();
+    if comptime!(has_out1) {
+        let mut out1 = raw.raw1.as_mut().unwrap().as_owned::<F>();
+        microkernel.runtime().fft::<F>(
+            partitioning,
+            in0,
+            &in1,
+            &mut out0,
+            ComptimeOption::new_Some(&mut out1),
+            total,
+            param0,
+            param1,
+            scale,
+            work_dim,
+            items_per_unit,
+            rank,
+        );
+    } else {
+        microkernel.runtime().fft::<F>(
+            partitioning,
+            in0,
+            &in1,
+            &mut out0,
+            ComptimeOption::new_None(),
+            total,
+            param0,
+            param1,
+            scale,
+            work_dim,
+            items_per_unit,
+            rank,
+        );
     }
 }

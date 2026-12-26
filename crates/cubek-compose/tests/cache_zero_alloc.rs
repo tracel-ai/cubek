@@ -8,7 +8,7 @@ use std::alloc::System;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 use cubecl::tile::{Dimension, Monoid};
-use cubek_compose::problem::MapOp;
+use cubek_compose::problem::{DomainTransformKind, MapOp};
 use cubek_compose::settings::{
     CubeCompositionSettings, HypercubeCompositionSettings, HypercubeReduceMode,
     PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
@@ -16,7 +16,8 @@ use cubek_compose::settings::{
 use cubek_compose::{Composable, CompositionRecorder, PreparedLaunch, WorkspacePolicy};
 use cubek_std::devices;
 use cubek_std::operand::{
-    OperandBindingSpec, PrngDistribution, ResampleAxis, ResampleMode, ResampleRational,
+    FftLayout, FftStageKind, OperandBindingSpec, PrngDistribution, ResampleAxis, ResampleMode,
+    ResampleRational,
 };
 
 struct CountingAllocator;
@@ -326,6 +327,36 @@ impl Composable for DequantizeTiledFixture {
     }
 }
 
+struct FftFixture {
+    stage: FftStageKind,
+    layout: FftLayout,
+    work_count: usize,
+    fft_len: usize,
+}
+
+impl Composable for FftFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const WORK: Dimension = Dimension(255);
+        const AXIS: Dimension = Dimension(1);
+        recorder.dims(&[(WORK, self.work_count), (AXIS, self.fft_len)]);
+        let x = recorder.input(&[WORK, AXIS]);
+        let y = recorder.domain_transform(
+            DomainTransformKind::Fft {
+                inverse: false,
+                real: false,
+                stage: self.stage,
+                layout: self.layout,
+                dim: AXIS,
+            },
+            &[x],
+            &[WORK, AXIS],
+        );
+        recorder.output(y).dynamic(&[WORK]);
+        recorder.bind_plain(x, F32);
+        recorder.bind_plain(y, F32);
+    }
+}
+
 #[test]
 fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
     let hw = devices::h100();
@@ -494,4 +525,79 @@ fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
         "DequantizeTiled cache hit must perform 0 heap allocs"
     );
     assert!(dq_tiled_warm.ptr_eq(&dq_tiled_hit.expect("dequantize_tiled hits")));
+
+    for (stage, layout, settings, work_count, fft_len) in [
+        (
+            FftStageKind::Direct,
+            FftLayout::Planar,
+            cube_settings,
+            16,
+            512,
+        ),
+        (
+            FftStageKind::FourStepRadix1,
+            FftLayout::Interleaved,
+            cube_settings,
+            64,
+            128,
+        ),
+        (
+            FftStageKind::FourStepRadix2,
+            FftLayout::Planar,
+            cube_settings,
+            64,
+            128,
+        ),
+        (
+            FftStageKind::FourStepTranspose,
+            FftLayout::Interleaved,
+            unit_settings,
+            8192,
+            1,
+        ),
+        (
+            FftStageKind::RealPack,
+            FftLayout::Planar,
+            unit_settings,
+            4096,
+            1,
+        ),
+        (
+            FftStageKind::RealPost,
+            FftLayout::Interleaved,
+            unit_settings,
+            4112,
+            1,
+        ),
+        (
+            FftStageKind::RealPre,
+            FftLayout::Interleaved,
+            unit_settings,
+            4096,
+            1,
+        ),
+        (
+            FftStageKind::RealUnpack,
+            FftLayout::Planar,
+            unit_settings,
+            4096,
+            1,
+        ),
+    ] {
+        let fft = FftFixture {
+            stage,
+            layout,
+            work_count,
+            fft_len,
+        };
+        let fft_warm = PreparedLaunch::prepare_composable(&hw, &fft, &settings)
+            .unwrap_or_else(|e| panic!("FFT {stage:?} warms: {e:?}"));
+        let (fft_hit, fft_allocs) =
+            count_allocations(|| PreparedLaunch::prepare_composable(&hw, &fft, &settings));
+        assert_eq!(
+            fft_allocs, 0,
+            "FFT {stage:?} cache hit must perform 0 heap allocs"
+        );
+        assert!(fft_warm.ptr_eq(&fft_hit.expect("FFT hits")));
+    }
 }
