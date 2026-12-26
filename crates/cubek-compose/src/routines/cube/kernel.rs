@@ -5,7 +5,7 @@ use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, StageStorage, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::map::cube::CubeMapMicrokernel;
+use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeTileCastMicrokernel};
 use cubek_microkernel::map::procedural::separable_weights;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
 use cubek_microkernel::matmul::{MatmulOperands, MatmulRead};
@@ -148,6 +148,9 @@ pub fn cube_composition_kernel<
                     stage,
                     comptime!(elements[1]),
                 );
+            }
+            MicrokernelNode::Map(MapMicrokernel::CubeTileCast(microkernel)) => {
+                run_cube_tile_cast::<O::Served<E>>(operands, &served, &partitioning, microkernel);
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeStaged(microkernel)) => {
                 run_cube_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
@@ -424,6 +427,18 @@ fn run_cube_map<S: ServedDestination>(
             stage.clone(),
         );
     }
+}
+
+#[cube]
+fn run_cube_tile_cast<S: ServedDestination>(
+    operands: &KernelOperands,
+    served: &S,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: CubeTileCastMicrokernel,
+) {
+    let input = operands.input0_tile(partitioning);
+    let mut output = served.tile();
+    microkernel.runtime().map(&input, &mut output);
 }
 
 #[cube]

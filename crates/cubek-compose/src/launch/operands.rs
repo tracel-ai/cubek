@@ -190,6 +190,18 @@ impl KernelOperandsLaunch {
         u32_values: &[u32],
         f32_values: &[f32],
     ) -> Self {
+        Self::three_raw_inputs_with_scalars(raw_in0, raw_in1, None, u32_values, f32_values)
+    }
+
+    /// Builds launch operands carrying up to three read-only raw tensors (`raw_in0..raw_in2`)
+    /// together with runtime `u32` and `f32` scalar sequences.
+    pub fn three_raw_inputs_with_scalars(
+        raw_in0: RawTensorLaunch,
+        raw_in1: Option<RawTensorLaunch>,
+        raw_in2: Option<RawTensorLaunch>,
+        u32_values: &[u32],
+        f32_values: &[f32],
+    ) -> Self {
         let mut u32_scalars = SequenceArg::new();
         for &value in u32_values {
             u32_scalars.push(value);
@@ -202,6 +214,7 @@ impl KernelOperandsLaunch {
             extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
                 raw_in0: ComptimeOptionArgs::Some(raw_in0),
                 raw_in1: raw_in1.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
+                raw_in2: raw_in2.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
                 u32_scalars,
                 f32_scalars,
                 ..ExtraOperandsInnerLaunch::empty()
@@ -317,6 +330,7 @@ impl KernelOperandsLaunch {
                 in5: distance_bias,
                 raw_in0: ComptimeOptionArgs::Some(lengths),
                 raw_in1: query_ends.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
+                raw_in2: ComptimeOptionArgs::None,
                 u32_scalars,
                 f32_scalars: SequenceArg::new(),
             })),
@@ -502,6 +516,15 @@ impl KernelOperands {
     /// - `extra` and `extra.raw_in1` are `ComptimeOption::Some` for this launch.
     pub fn raw_input1(&self) -> &RawTensor {
         self.extra.as_ref().unwrap().raw_in1.as_ref().unwrap()
+    }
+
+    /// Borrows the read-only raw tensor in slot 2.
+    ///
+    /// # Assumptions
+    ///
+    /// - `extra` and `extra.raw_in2` are `ComptimeOption::Some` for this launch.
+    pub fn raw_input2(&self) -> &RawTensor {
+        self.extra.as_ref().unwrap().raw_in2.as_ref().unwrap()
     }
 
     /// Returns whether read-only raw tensor slot 1 is present at compile time.

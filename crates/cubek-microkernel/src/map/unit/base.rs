@@ -1,5 +1,5 @@
 use cubecl::tile::launch::{Decline, Vectorization};
-use cubecl::tile::{Dimension, Region, Tile};
+use cubecl::tile::{Dimension, Partitioning, Region, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -7,9 +7,12 @@ use cubek_std::microkernel::{
 };
 use cubek_std::operand::PrngDistribution;
 
-use super::microkernel::unit_generate_microkernel;
+use super::microkernel::{
+    unit_dequantize_native_microkernel, unit_dequantize_packed_microkernel,
+    unit_generate_microkernel, unit_quantize_native_microkernel, unit_quantize_packed_microkernel,
+};
 use super::{UnitMapMicrokernelSettings, UnitMapMode, UnitMapWorkItem};
-use crate::map::{MapGenerator, TranscendentalForm, admits_uniform_element};
+use crate::map::{MapGenerator, QuantCodecKind, TranscendentalForm, admits_uniform_element};
 
 /// Lower bound on live registers per component (four generator states plus the written line).
 const DRAW_REGISTER_COUNT: u32 = 5;
@@ -92,6 +95,189 @@ impl UnitMapMicrokernel {
         let size!(N) = out.vector_size();
         unit_generate_microkernel::<E, N>(
             unit, out, dim, param0, param1, seed0, seed1, seed2, seed3, generator,
+        );
+    }
+
+    /// Quantizes floating-point values into natively stored quantized elements and writes rounded
+    /// scales across `partitioning`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `self.mode` is [`UnitMapMode::Codec`] with [`QuantCodecKind::Quantize`] and native store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_quantize_native<F: Float, N: Size, FS: Numeric, Q: Numeric>(
+        &self,
+        partitioning: &Partitioning,
+        input: &Tensor<Vector<F, N>>,
+        scale: &Tensor<F>,
+        coarser: &ComptimeOption<&Tensor<f32>>,
+        output: &mut Tensor<Vector<Q, N>>,
+        out_scale: &mut Tensor<FS>,
+        out_coarser: ComptimeOption<&mut Tensor<f32>>,
+        range_min: f32,
+        range_max: f32,
+        #[comptime] dim: Dimension,
+        #[comptime] items_per_unit: usize,
+        #[comptime] rank: usize,
+        #[comptime] input_contiguous: bool,
+        #[comptime] output_contiguous: bool,
+    ) {
+        let scheme = comptime!(match self.mode {
+            UnitMapMode::Codec(QuantCodecKind::Quantize { scheme, .. }) => scheme,
+            _ =>
+                panic!("UnitMapMicrokernel::map_quantize_native requires QuantCodecKind::Quantize"),
+        });
+        unit_quantize_native_microkernel::<F, N, FS, Q>(
+            partitioning,
+            input,
+            scale,
+            coarser,
+            output,
+            out_scale,
+            out_coarser,
+            range_min,
+            range_max,
+            scheme,
+            dim,
+            items_per_unit,
+            rank,
+            input_contiguous,
+            output_contiguous,
+        );
+    }
+
+    /// Quantizes floating-point values into packed integer words (`QS`) and writes rounded scales
+    /// across `partitioning`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `self.mode` is [`UnitMapMode::Codec`] with [`QuantCodecKind::Quantize`] and packed store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_quantize_packed<F: Float, N: Size, FS: Numeric, QS: Int>(
+        &self,
+        partitioning: &Partitioning,
+        input: &Tensor<Vector<F, N>>,
+        scale: &Tensor<F>,
+        coarser: &ComptimeOption<&Tensor<f32>>,
+        output: &mut Tensor<QS>,
+        out_scale: &mut Tensor<FS>,
+        out_coarser: ComptimeOption<&mut Tensor<f32>>,
+        range_min: f32,
+        range_max: f32,
+        #[comptime] dim: Dimension,
+        #[comptime] items_per_unit: usize,
+        #[comptime] in_rank: usize,
+        #[comptime] input_contiguous: bool,
+        #[comptime] out_rank: usize,
+        #[comptime] output_contiguous: bool,
+    ) {
+        let scheme = comptime!(match self.mode {
+            UnitMapMode::Codec(QuantCodecKind::Quantize { scheme, .. }) => scheme,
+            _ =>
+                panic!("UnitMapMicrokernel::map_quantize_packed requires QuantCodecKind::Quantize"),
+        });
+        unit_quantize_packed_microkernel::<F, N, FS, QS>(
+            partitioning,
+            input,
+            scale,
+            coarser,
+            output,
+            out_scale,
+            out_coarser,
+            range_min,
+            range_max,
+            scheme,
+            dim,
+            items_per_unit,
+            in_rank,
+            input_contiguous,
+            out_rank,
+            output_contiguous,
+        );
+    }
+
+    /// Dequantizes natively stored quantized elements into floating-point vectors across
+    /// `partitioning`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `self.mode` is [`UnitMapMode::Codec`] with [`QuantCodecKind::Dequantize`] and native
+    ///   store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_dequantize_native<F: Float, N: Size, FS: Numeric, Q: Numeric>(
+        &self,
+        partitioning: &Partitioning,
+        input: &Tensor<Vector<Q, N>>,
+        scale: &Tensor<FS>,
+        coarser: &ComptimeOption<&Tensor<f32>>,
+        output: &mut Tensor<Vector<F, N>>,
+        #[comptime] dim: Dimension,
+        #[comptime] items_per_unit: usize,
+        #[comptime] rank: usize,
+        #[comptime] input_contiguous: bool,
+        #[comptime] output_contiguous: bool,
+    ) {
+        let scheme = comptime!(match self.mode {
+            UnitMapMode::Codec(QuantCodecKind::Dequantize { scheme, .. }) => scheme,
+            _ => panic!(
+                "UnitMapMicrokernel::map_dequantize_native requires QuantCodecKind::Dequantize"
+            ),
+        });
+        unit_dequantize_native_microkernel::<F, N, FS, Q>(
+            partitioning,
+            input,
+            scale,
+            coarser,
+            output,
+            scheme,
+            dim,
+            items_per_unit,
+            rank,
+            input_contiguous,
+            output_contiguous,
+        );
+    }
+
+    /// Dequantizes packed integer words (`QS`) into floating-point vectors across `partitioning`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `self.mode` is [`UnitMapMode::Codec`] with [`QuantCodecKind::Dequantize`] and packed
+    ///   store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_dequantize_packed<F: Float, NF: Size, FS: Numeric, QS: Int, NQ: Size>(
+        &self,
+        partitioning: &Partitioning,
+        input: &Tensor<Vector<QS, NQ>>,
+        scale: &Tensor<FS>,
+        coarser: &ComptimeOption<&Tensor<f32>>,
+        output: &mut Tensor<Vector<F, NF>>,
+        #[comptime] dim: Dimension,
+        #[comptime] items_per_unit: usize,
+        #[comptime] in_rank: usize,
+        #[comptime] input_contiguous: bool,
+        #[comptime] out_rank: usize,
+        #[comptime] output_contiguous: bool,
+    ) {
+        let scheme = comptime!(match self.mode {
+            UnitMapMode::Codec(QuantCodecKind::Dequantize { scheme, .. }) => scheme,
+            _ => panic!(
+                "UnitMapMicrokernel::map_dequantize_packed requires QuantCodecKind::Dequantize"
+            ),
+        });
+        unit_dequantize_packed_microkernel::<F, NF, FS, QS, NQ>(
+            partitioning,
+            input,
+            scale,
+            coarser,
+            output,
+            scheme,
+            dim,
+            items_per_unit,
+            in_rank,
+            input_contiguous,
+            out_rank,
+            output_contiguous,
         );
     }
 }

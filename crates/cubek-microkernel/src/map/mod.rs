@@ -17,8 +17,8 @@ mod work_item;
 
 pub use codec::{
     QuantCodecKind, block_scale_address, coarser_scale_level, dequantize_symmetric_values,
-    inner_scale_level, pack_quantized_word, quantize_symmetric_values, round_scale_up,
-    rounds_to_integers, unpack_quantized_word,
+    inner_scale_level, linear_line_offset, pack_quantized_word, quantize_symmetric_values,
+    round_scale_up, rounds_to_integers, unpack_quantized_word,
 };
 pub use eval::{cast_to_f32, eval_program, eval_program_f32, eval_scalar_map};
 pub use operand::MapTileOperand;

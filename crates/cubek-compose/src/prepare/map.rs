@@ -3,10 +3,14 @@
 use core::num::NonZeroUsize;
 
 use cubecl::ir::{ElemType, UIntKind};
+use cubecl::quant::scheme::{BlockSize, QuantStore, ScaleDtype};
+use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder, UnitCube};
 use cubecl::tile::{Dimension, Levels, Partitioning, Space};
-use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeMapMicrokernelSettings};
+use cubek_microkernel::map::cube::{
+    CubeMapMicrokernel, CubeMapMicrokernelSettings, CubeTileCastMicrokernel,
+};
 use cubek_microkernel::map::plane::{
     PlaneMapMicrokernel, PlaneMapMicrokernelSettings, PlaneMapWorkItem,
 };
@@ -15,7 +19,7 @@ use cubek_microkernel::map::unit::{
 };
 use cubek_microkernel::map::{
     MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
-    MapTileOperand, MapWorkItem, TranscendentalForm,
+    MapTileOperand, MapWorkItem, QuantCodecKind, TranscendentalForm,
 };
 use cubek_microkernel::row_store::{OwnerMemory, ROWS, RowStore};
 use cubek_std::Hardware;
@@ -36,6 +40,12 @@ const DEFAULT_VALUES_PER_LANE_COUNT: usize = 128;
 const DEFAULT_GENERATE_PLANE_COUNTS: [u32; 3] = [8, 4, 16];
 const UNSUPPORTED_GENERATE: &str =
     "stage does not match a single-output 1-D coordinate-seeded generator map";
+const UNSUPPORTED_UNIT_CODEC: &str =
+    "stage does not match a 1-D symmetric quantization or dequantization codec map";
+const UNSUPPORTED_TILE_CAST: &str =
+    "stage does not match a 2-D native per-tensor f32-scaled byte tile cast";
+const TILE_CAST_WORD_PAST_LINE: &str =
+    "tile cast reads a word of values as one line, wider than this device's lines";
 
 const UNSUPPORTED_POINTWISE: &str =
     "stage does not match a float row-wise pointwise map program supported by CubeMapMicrokernel";
@@ -295,8 +305,146 @@ impl GenerateSpecs {
     }
 }
 
-/// Pure launch preparer for pointwise map and coordinate-seeded generator stages across unit,
-/// plane, and cube scopes.
+/// Extracted codec, work dimension, extent, and element metadata of a 1-D unit-scope symmetric
+/// quantization or dequantization stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitCodecSpecs {
+    /// Selected quantization or dequantization codec.
+    pub codec: QuantCodecKind,
+    /// Sole 1-D work dimension over which units iterate.
+    pub work_dim: Dimension,
+    /// Total logical work items along `work_dim`.
+    pub work_items: usize,
+    /// Primary floating-point element type of the stage.
+    pub element: ElemType,
+    /// Size in bytes of one primary output storage element.
+    pub out_elem_size_bytes: usize,
+}
+
+impl UnitCodecSpecs {
+    /// Structurally extracts a 1-D symmetric quantization (`QuantizeTo` + `RoundScaleUp` + optional
+    /// coarser `Identity`) or dequantization (`Cast` from a stored quantized operand + scale +
+    /// optional coarser scale) stage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if `stage` does not match either codec graph pattern.
+    pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
+        if !stage.problem.is_pointwise() {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_UNIT_CODEC,
+            });
+        }
+        extract_unit_quantize(stage).or_else(|_| extract_unit_dequantize(stage))
+    }
+}
+
+/// Extracted 2-D matrix geometry, word packing width, and output element of a cube-scope
+/// native byte per-tensor `f32`-scaled tile cast stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileCastSpecs {
+    /// Outer row dimension of the 2-D matrix.
+    pub row_dim: Dimension,
+    /// Inner column dimension of the 2-D matrix.
+    pub col_dim: Dimension,
+    /// Matrix row count.
+    pub rows: usize,
+    /// Matrix column count.
+    pub cols: usize,
+    /// Number of 8-bit fields decoded per 32-bit word.
+    pub per_word_count: usize,
+    /// Output floating-point element type.
+    pub out_elem: ElemType,
+}
+
+impl TileCastSpecs {
+    /// Structurally extracts a 2-D `[ROW, COL]` `MapOp::Cast` stage whose single input is a
+    /// natively stored 8-bit per-tensor `f32`-scaled quantized tensor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if `stage` does not match a supported 2-D tile cast.
+    pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
+        let extractor = StageExtractor::new(stage);
+        let node = extractor.single_node(UNSUPPORTED_TILE_CAST)?;
+        if node.problem != ElementaryProblem::Map(MapOp::Cast) {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_TILE_CAST,
+            });
+        }
+        let ([in_id], [out_id]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_TILE_CAST,
+            });
+        };
+        if stage.problem.outputs() != [*out_id] {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_TILE_CAST,
+            });
+        }
+        let in_op = extractor.extract_operand(*in_id, UNSUPPORTED_TILE_CAST)?;
+        let out_op = extractor.extract_operand(*out_id, UNSUPPORTED_TILE_CAST)?;
+        let [row_dim, col_dim] = *out_op.spec.dims.as_slice() else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_TILE_CAST,
+            });
+        };
+        if in_op.spec.dims.as_slice() != [row_dim, col_dim] {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_TILE_CAST,
+            });
+        }
+        let in_binding = in_op.binding_or(UNSUPPORTED_TILE_CAST)?;
+        let out_binding = out_op.binding_or(UNSUPPORTED_TILE_CAST)?;
+        if !out_binding.storage_elem.is_float() {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_TILE_CAST,
+            });
+        }
+        let scheme = in_binding.scheme;
+        if scheme.store != QuantStore::Native || scheme.levels().count() != 1 {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_TILE_CAST,
+            });
+        }
+        let Some(level) = scheme.levels().next() else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_TILE_CAST,
+            });
+        };
+        if level.size != BlockSize::TENSOR || level.dtype != ScaleDtype::F32 {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_TILE_CAST,
+            });
+        }
+        let field = Field::Quant(scheme.value);
+        if field.size_bits() != 8 {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_TILE_CAST,
+            });
+        }
+        let per_word_count = field.per_word();
+        let space = stage.problem.space();
+        let rows = space.extent(row_dim);
+        let cols = space.extent(col_dim);
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(per_word_count) {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_TILE_CAST,
+            });
+        }
+        Ok(Self {
+            row_dim,
+            col_dim,
+            rows,
+            cols,
+            per_word_count,
+            out_elem: out_binding.storage_elem,
+        })
+    }
+}
+
+/// Pure launch preparer for pointwise map, codec, tile-cast, and coordinate-seeded generator stages
+/// across unit, plane, and cube scopes.
 pub struct MapPreparer;
 
 impl MapPreparer {
@@ -385,6 +533,128 @@ impl MapPreparer {
             |grid, estimate| {
                 microkernel.estimate(&item, &(), grid.planes(), estimate);
             },
+        )
+    }
+
+    /// Prepares a 1-D symmetric quantization or dequantization codec `stage` on `hw` under unit
+    /// `settings`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when [`UnitMapMicrokernel`] declines the work item or the launch grid
+    /// or `contract` cannot fit on `hw`.
+    pub fn prepare_unit_codec(
+        hw: &Hardware,
+        stage: &StagePlan,
+        specs: &UnitCodecSpecs,
+        settings: &UnitCompositionSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        let item = UnitMapWorkItem {
+            mode: UnitMapMode::Codec(specs.codec),
+            element: specs.element,
+        };
+        let microkernel =
+            UnitMapMicrokernel::best(hw, &item, &UnitMapMicrokernelSettings::default())?;
+        let extractor = StageExtractor::new(stage);
+        let plane_width = UnitCompositionSettings::clamped_dispatch_plane(hw) as usize;
+        let max_planes = hw.full_cube_planes().max(1);
+        let plane_count = (settings.units_per_cube_count as usize)
+            .div_ceil(plane_width)
+            .clamp(1, max_planes);
+        let units_per_cube = plane_width.saturating_mul(plane_count).max(1);
+        let max_cubes_x = hw.properties.hardware.max_cube_count.0.max(1) as usize;
+        let max_units_x = max_cubes_x.saturating_mul(units_per_cube).max(1);
+        let items_per_unit = specs.work_items.div_ceil(max_units_x).max(1);
+        let partitioning = Partitioning::new(
+            Space::new(&[(specs.work_dim, specs.work_items)]),
+            Levels::leaf(&[(specs.work_dim, items_per_unit)])
+                .launch_units(
+                    &[specs.work_dim],
+                    UnitCube {
+                        plane_unit_count: plane_width,
+                        plane_count,
+                    },
+                )
+                .build(),
+        );
+        extractor.finalize_stage(
+            hw,
+            contract,
+            include_estimate,
+            StageLaunch {
+                scope: Scope::Unit,
+                partitioning,
+                resources: CubeResources {
+                    plane_width: plane_width as u32,
+                    shared_memory: 0,
+                },
+                lane_count: 1,
+                output_element_count: specs.work_items,
+                out_elem_size_bytes: specs.out_elem_size_bytes,
+                supports_sink: false,
+                workspace_layout: None,
+            },
+            &[specs.work_dim],
+            MicrokernelNode::Map(MapMicrokernel::Unit(Box::new(microkernel))),
+            |grid, estimate| {
+                microkernel.estimate(&item, &(), grid.planes(), estimate);
+            },
+        )
+    }
+
+    /// Prepares a 2-D native byte per-tensor `f32`-scaled tile cast `stage` on `hw` under cube
+    /// `settings`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when the word packing width exceeds `hw`'s maximum vector size or the
+    /// launch grid or `contract` cannot fit on `hw`.
+    pub fn prepare_cube_tile_cast(
+        hw: &Hardware,
+        stage: &StagePlan,
+        specs: &TileCastSpecs,
+        _settings: &CubeCompositionSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        if specs.per_word_count > hw.properties.hardware.max_vector_size {
+            return Err(Decline::Unserved {
+                why: TILE_CAST_WORD_PAST_LINE,
+            });
+        }
+        let extractor = StageExtractor::new(stage);
+        let space = Space::new(&[(specs.row_dim, specs.rows), (specs.col_dim, specs.cols)]);
+        // Static: `Tile::dequantize_from` reads through the values' dimensions at expansion time.
+        let partitioning = Partitioning::new(space, vec![]);
+        let limits = &hw.properties.hardware;
+        let plane_width = limits
+            .plane_size_max
+            .min(limits.max_units_per_cube)
+            .min(limits.max_cube_dim.0)
+            .max(1);
+        let microkernel = CubeTileCastMicrokernel::new(specs.per_word_count);
+        extractor.finalize_stage(
+            hw,
+            contract,
+            include_estimate,
+            StageLaunch {
+                scope: Scope::Cube,
+                partitioning,
+                resources: CubeResources {
+                    plane_width,
+                    shared_memory: 0,
+                },
+                lane_count: specs.per_word_count,
+                output_element_count: specs.rows.saturating_mul(specs.cols),
+                out_elem_size_bytes: specs.out_elem.size().max(1),
+                supports_sink: false,
+                workspace_layout: None,
+            },
+            &[],
+            MicrokernelNode::Map(MapMicrokernel::CubeTileCast(microkernel)),
+            |_grid, _estimate| {},
         )
     }
 
@@ -565,6 +835,191 @@ impl MapPreparer {
             },
         )
     }
+}
+
+fn extract_unit_quantize(stage: &StagePlan) -> Result<UnitCodecSpecs, Decline> {
+    let extractor = StageExtractor::new(stage);
+    let nodes = stage.problem.nodes();
+    if nodes.len() != 2 && nodes.len() != 3 {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    let mut quant_node: Option<(&ProblemNode, cubecl::quant::scheme::QuantScheme)> = None;
+    let mut scale_node: Option<&ProblemNode> = None;
+    let mut coarser_node: Option<&ProblemNode> = None;
+    for node in nodes {
+        match node.problem {
+            ElementaryProblem::Map(MapOp::QuantizeTo { target_scheme }) if quant_node.is_none() => {
+                quant_node = Some((node, target_scheme));
+            }
+            ElementaryProblem::Map(MapOp::RoundScaleUp) if scale_node.is_none() => {
+                scale_node = Some(node);
+            }
+            ElementaryProblem::Map(MapOp::Identity) if coarser_node.is_none() => {
+                coarser_node = Some(node);
+            }
+            _ => {
+                return Err(Decline::Unserved {
+                    why: UNSUPPORTED_UNIT_CODEC,
+                });
+            }
+        }
+    }
+    let (Some((q_node, scheme)), Some(s_node)) = (quant_node, scale_node) else {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    };
+    let level_count = scheme.levels().count();
+    if level_count != 1 && level_count != 2 {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    let has_coarser = level_count == 2;
+    let expected_inputs = match has_coarser {
+        true => 3,
+        false => 2,
+    };
+    if q_node.inputs.len() != expected_inputs
+        || coarser_node.is_some() != has_coarser
+        || stage.problem.outputs().len() != nodes.len()
+    {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    let ([q_out], [s_out]) = (q_node.outputs.as_slice(), s_node.outputs.as_slice()) else {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    };
+    let (x_id, scale_in_id) = (q_node.inputs[0], q_node.inputs[1]);
+    if s_node.inputs.as_slice() != [scale_in_id] {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    let q_op = extractor.extract_operand(*q_out, UNSUPPORTED_UNIT_CODEC)?;
+    let [work_dim] = *q_op.spec.dims.as_slice() else {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    };
+    let q_binding = q_op.binding_or(UNSUPPORTED_UNIT_CODEC)?;
+    if q_binding.scheme != scheme {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    let x_op = extractor.extract_operand(x_id, UNSUPPORTED_UNIT_CODEC)?;
+    let x_binding = x_op.binding_or(UNSUPPORTED_UNIT_CODEC)?;
+    if x_op.spec.dims.as_slice() != [work_dim] || !x_binding.storage_elem.is_float() {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    extractor.operand_with_dims(scale_in_id, &[work_dim], UNSUPPORTED_UNIT_CODEC)?;
+    extractor.operand_with_dims(*s_out, &[work_dim], UNSUPPORTED_UNIT_CODEC)?;
+    if !stage.problem.outputs().contains(q_out) || !stage.problem.outputs().contains(s_out) {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    if let Some(c_node) = coarser_node {
+        let coarser_in_id = q_node.inputs[2];
+        let [c_out] = *c_node.outputs.as_slice() else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_UNIT_CODEC,
+            });
+        };
+        if c_node.inputs.as_slice() != [coarser_in_id] || !stage.problem.outputs().contains(&c_out)
+        {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_UNIT_CODEC,
+            });
+        }
+        extractor.operand_with_dims(coarser_in_id, &[work_dim], UNSUPPORTED_UNIT_CODEC)?;
+        extractor.operand_with_dims(c_out, &[work_dim], UNSUPPORTED_UNIT_CODEC)?;
+    }
+    let work_items = stage.problem.space().extent(work_dim);
+    Ok(UnitCodecSpecs {
+        codec: QuantCodecKind::Quantize {
+            scheme,
+            has_coarser,
+        },
+        work_dim,
+        work_items,
+        element: x_binding.storage_elem,
+        out_elem_size_bytes: q_binding.storage_elem.size().max(1),
+    })
+}
+
+fn extract_unit_dequantize(stage: &StagePlan) -> Result<UnitCodecSpecs, Decline> {
+    let extractor = StageExtractor::new(stage);
+    let node = extractor.single_node(UNSUPPORTED_UNIT_CODEC)?;
+    if node.problem != ElementaryProblem::Map(MapOp::Cast) {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    let [out_id] = *node.outputs.as_slice() else {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    };
+    if stage.problem.outputs() != [out_id] || (node.inputs.len() != 2 && node.inputs.len() != 3) {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    let out_op = extractor.extract_operand(out_id, UNSUPPORTED_UNIT_CODEC)?;
+    let [work_dim] = *out_op.spec.dims.as_slice() else {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    };
+    let out_binding = out_op.binding_or(UNSUPPORTED_UNIT_CODEC)?;
+    if !out_binding.storage_elem.is_float() {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    let q_op = extractor.extract_operand(node.inputs[0], UNSUPPORTED_UNIT_CODEC)?;
+    if q_op.spec.dims.as_slice() != [work_dim] {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    let q_binding = q_op.binding_or(UNSUPPORTED_UNIT_CODEC)?;
+    let has_coarser = node.inputs.len() == 3;
+    let expected_levels = match has_coarser {
+        true => 2,
+        false => 1,
+    };
+    if q_binding.scheme.levels().count() != expected_levels {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_UNIT_CODEC,
+        });
+    }
+    for &scale_id in &node.inputs[1..] {
+        extractor.operand_with_dims(scale_id, &[work_dim], UNSUPPORTED_UNIT_CODEC)?;
+        extractor
+            .extract_operand(scale_id, UNSUPPORTED_UNIT_CODEC)?
+            .binding_or(UNSUPPORTED_UNIT_CODEC)?;
+    }
+    let work_items = stage.problem.space().extent(work_dim);
+    Ok(UnitCodecSpecs {
+        codec: QuantCodecKind::Dequantize {
+            scheme: q_binding.scheme,
+            has_coarser,
+        },
+        work_dim,
+        work_items,
+        element: out_binding.storage_elem,
+        out_elem_size_bytes: out_binding.storage_elem.size().max(1),
+    })
 }
 
 fn extract_float_element(

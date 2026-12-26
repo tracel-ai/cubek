@@ -138,6 +138,36 @@ pub fn block_scale_address<TL: CubePrimitive, TS: CubePrimitive>(
     }
 }
 
+/// Maps a linear vector-line index `line_idx` into a physical buffer line offset for `tensor`
+/// with compile-time `rank`, contiguity flag `is_contiguous`, and scalar vector width
+/// `vector_size`.
+///
+/// When `is_contiguous` is true at compile time, returns `line_idx` directly with zero divisions.
+#[cube]
+pub fn linear_line_offset<C: CubePrimitive>(
+    line_idx: usize,
+    tensor: &Tensor<C>,
+    #[comptime] rank: usize,
+    #[comptime] is_contiguous: bool,
+    #[comptime] vector_size: usize,
+) -> usize {
+    if comptime!(is_contiguous) {
+        line_idx
+    } else {
+        let mut rem = line_idx * vector_size;
+        let mut elem_offs = 0usize.runtime();
+        #[unroll]
+        for i in 0..rank {
+            let dim = comptime!(rank - i - 1);
+            let ext = tensor.shape(dim);
+            let coord = rem % ext;
+            rem /= ext;
+            elem_offs += coord * tensor.stride(dim);
+        }
+        elem_offs / vector_size
+    }
+}
+
 /// Rounds `scale` upward to the next representable value of `dtype` and casts it to `FS`.
 #[cube]
 pub fn round_scale_up<F: Float, FS: CubePrimitive>(scale: F, #[comptime] dtype: ScaleDtype) -> FS {

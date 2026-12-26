@@ -12,6 +12,9 @@ pub mod dequantize;
 pub mod dequantize_tiled;
 
 #[cfg(feature = "kernels")]
+pub mod problem;
+
+#[cfg(feature = "kernels")]
 pub mod quantize;
 
 #[cfg(feature = "kernels")]

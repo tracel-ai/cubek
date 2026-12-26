@@ -5,7 +5,8 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
 use std::alloc::System;
 
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
+use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 use cubecl::tile::{Dimension, Monoid};
 use cubek_compose::problem::MapOp;
 use cubek_compose::settings::{
@@ -220,6 +221,111 @@ impl Composable for RandomFixture {
     }
 }
 
+struct QuantizeFixture {
+    work_items: usize,
+    scheme: QuantScheme,
+    has_coarser: bool,
+}
+
+impl Composable for QuantizeFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const WORK: Dimension = Dimension(0);
+        recorder.dims(&[(WORK, self.work_items)]);
+        let x = recorder.input(&[WORK]);
+        let s = recorder.input(&[WORK]);
+        let c = self.has_coarser.then(|| recorder.input(&[WORK]));
+        let q = match c {
+            Some(c_in) => recorder.map(
+                MapOp::QuantizeTo {
+                    target_scheme: self.scheme,
+                },
+                &[x, s, c_in],
+            ),
+            None => recorder.map(
+                MapOp::QuantizeTo {
+                    target_scheme: self.scheme,
+                },
+                &[x, s],
+            ),
+        };
+        let s_out = recorder.map(MapOp::RoundScaleUp, &[s]);
+        let c_out = c.map(|c_in| recorder.map(MapOp::Identity, &[c_in]));
+        recorder.output(q);
+        recorder.output(s_out);
+        if let Some(co) = c_out {
+            recorder.output(co);
+        }
+        recorder.dynamic(&[WORK]);
+        recorder.bind_plain(x, F32);
+        recorder.bind_plain(s, F32);
+        recorder.bind(OperandBindingSpec::stored(
+            q,
+            ElemType::UInt(UIntKind::U32),
+            self.scheme,
+        ));
+        recorder.bind_plain(s_out, F32);
+        if let (Some(ci), Some(co)) = (c, c_out) {
+            recorder.bind_plain(ci, F32);
+            recorder.bind_plain(co, F32);
+        }
+    }
+}
+
+struct DequantizeFixture {
+    work_items: usize,
+    scheme: QuantScheme,
+    has_coarser: bool,
+}
+
+impl Composable for DequantizeFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const WORK: Dimension = Dimension(0);
+        recorder.dims(&[(WORK, self.work_items)]);
+        let q = recorder.input(&[WORK]);
+        let s = recorder.input(&[WORK]);
+        let c = self.has_coarser.then(|| recorder.input(&[WORK]));
+        let out = match c {
+            Some(c_in) => recorder.map(MapOp::Cast, &[q, s, c_in]),
+            None => recorder.map(MapOp::Cast, &[q, s]),
+        };
+        recorder.output(out).dynamic(&[WORK]);
+        recorder.bind(OperandBindingSpec::stored(
+            q,
+            ElemType::UInt(UIntKind::U32),
+            self.scheme,
+        ));
+        recorder.bind_plain(s, F32);
+        if let Some(ci) = c {
+            recorder.bind_plain(ci, F32);
+        }
+        recorder.bind_plain(out, F32);
+    }
+}
+
+struct DequantizeTiledFixture {
+    rows: usize,
+    cols: usize,
+}
+
+impl Composable for DequantizeTiledFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const ROW: Dimension = Dimension(0);
+        const COL: Dimension = Dimension(1);
+        let scheme = QuantScheme::new(QuantValue::Q8S, QuantStore::Native)
+            .with_levels([BlockScale::per_tensor(ScaleDtype::F32)]);
+        recorder.dims(&[(ROW, self.rows), (COL, self.cols)]);
+        let q = recorder.input(&[ROW, COL]);
+        let out = recorder.map(MapOp::Cast, &[q]);
+        recorder.output(out);
+        recorder.bind(OperandBindingSpec::stored(
+            q,
+            ElemType::UInt(UIntKind::U32),
+            scheme,
+        ));
+        recorder.bind_plain(out, F32);
+    }
+}
+
 #[test]
 fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
     let hw = devices::h100();
@@ -336,4 +442,56 @@ fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
         );
         assert!(random_warm.ptr_eq(&random_hit.expect("random hits")));
     }
+
+    let one_level = QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0))
+        .with_levels([BlockScale::per_tensor(ScaleDtype::F32)]);
+    let two_level = QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0)).with_levels([
+        BlockScale::per_block([32], ScaleDtype::F32),
+        BlockScale::per_tensor(ScaleDtype::F32),
+    ]);
+    let unit_settings = ScopeSettings::Unit(UnitCompositionSettings::DEFAULT);
+
+    for (scheme, has_coarser) in [(one_level, false), (two_level, true)] {
+        let q = QuantizeFixture {
+            work_items: 1024,
+            scheme,
+            has_coarser,
+        };
+        let q_warm =
+            PreparedLaunch::prepare_composable(&hw, &q, &unit_settings).expect("quantize warms");
+        let (q_hit, q_allocs) =
+            count_allocations(|| PreparedLaunch::prepare_composable(&hw, &q, &unit_settings));
+        assert_eq!(q_allocs, 0, "Quantize cache hit must perform 0 heap allocs");
+        assert!(q_warm.ptr_eq(&q_hit.expect("quantize hits")));
+
+        let dq = DequantizeFixture {
+            work_items: 1024,
+            scheme,
+            has_coarser,
+        };
+        let dq_warm =
+            PreparedLaunch::prepare_composable(&hw, &dq, &unit_settings).expect("dequantize warms");
+        let (dq_hit, dq_allocs) =
+            count_allocations(|| PreparedLaunch::prepare_composable(&hw, &dq, &unit_settings));
+        assert_eq!(
+            dq_allocs, 0,
+            "Dequantize cache hit must perform 0 heap allocs"
+        );
+        assert!(dq_warm.ptr_eq(&dq_hit.expect("dequantize hits")));
+    }
+
+    let dq_tiled = DequantizeTiledFixture {
+        rows: 128,
+        cols: 128,
+    };
+    let cube_settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+    let dq_tiled_warm = PreparedLaunch::prepare_composable(&hw, &dq_tiled, &cube_settings)
+        .expect("dequantize_tiled warms");
+    let (dq_tiled_hit, dq_tiled_allocs) =
+        count_allocations(|| PreparedLaunch::prepare_composable(&hw, &dq_tiled, &cube_settings));
+    assert_eq!(
+        dq_tiled_allocs, 0,
+        "DequantizeTiled cache hit must perform 0 heap allocs"
+    );
+    assert!(dq_tiled_warm.ptr_eq(&dq_tiled_hit.expect("dequantize_tiled hits")));
 }

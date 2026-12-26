@@ -13,7 +13,7 @@ use cubek_std::sink::{SinkContract, SinkOutputShape};
 
 use crate::blueprint::CompositionBlueprint;
 use crate::planning::StagePlan;
-use crate::prepare::map::{GenerateSpecs, MapPreparer, MapSpecs};
+use crate::prepare::map::{GenerateSpecs, MapPreparer, MapSpecs, TileCastSpecs, UnitCodecSpecs};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
 use crate::prepare::resampled::{ResampledReducePreparer, ResampledReduceSpecs};
 use crate::prepare::row_reduce::{RowReducePreparer, RowReduceSpecs};
@@ -39,6 +39,8 @@ enum StageKind {
     RowReduce,
     ZeroFill,
     Generate(GenerateSpecs),
+    UnitCodec(UnitCodecSpecs),
+    TileCast(TileCastSpecs),
     PointwiseMap,
     Unsupported,
 }
@@ -68,10 +70,16 @@ impl StageKind {
             if ReduceSpecs::is_zero(stage) {
                 return Self::ZeroFill;
             }
-            return match GenerateSpecs::extract(stage) {
-                Ok(specs) => Self::Generate(specs),
-                Err(_) => Self::PointwiseMap,
-            };
+            if let Ok(specs) = GenerateSpecs::extract(stage) {
+                return Self::Generate(specs);
+            }
+            if let Ok(specs) = UnitCodecSpecs::extract(stage) {
+                return Self::UnitCodec(specs);
+            }
+            if let Ok(specs) = TileCastSpecs::extract(stage) {
+                return Self::TileCast(specs);
+            }
+            return Self::PointwiseMap;
         }
         Self::Unsupported
     }
@@ -186,6 +194,16 @@ impl PreparedStage {
                 effective_contract,
                 include_estimate,
             ),
+            (StageKind::UnitCodec(specs), ScopeSettings::Unit(unit)) => {
+                MapPreparer::prepare_unit_codec(
+                    hw,
+                    stage,
+                    &specs,
+                    unit,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (StageKind::Generate(specs), ScopeSettings::Plane(plane)) => {
                 MapPreparer::prepare_plane(
                     hw,
@@ -242,6 +260,16 @@ impl PreparedStage {
                 effective_contract,
                 include_estimate,
             ),
+            (StageKind::TileCast(specs), ScopeSettings::Cube(cube)) => {
+                MapPreparer::prepare_cube_tile_cast(
+                    hw,
+                    stage,
+                    &specs,
+                    cube,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (StageKind::PointwiseMap | StageKind::ZeroFill, ScopeSettings::Cube(cube)) => {
                 MapPreparer::prepare_cube(hw, stage, cube, effective_contract, include_estimate)
             }
@@ -263,7 +291,7 @@ impl PreparedStage {
     pub fn unit_settings(hw: &Hardware, stage: &StagePlan) -> Vec<UnitCompositionSettings> {
         let supported = match StageKind::classify(stage) {
             StageKind::Generate(_) => return GenerateSpecs::unit_settings(hw),
-            StageKind::ZeroFill => true,
+            StageKind::ZeroFill | StageKind::UnitCodec(_) => true,
             StageKind::Reduce => ReduceSpecs::extract(stage).is_ok(),
             _ => false,
         };
@@ -321,6 +349,11 @@ impl PreparedStage {
             }
             StageKind::RowReduce if RowReduceSpecs::extract(stage).is_ok() => {
                 cube_settings_for(&DEFAULT_PLANE_COUNTS)
+            }
+            StageKind::TileCast(specs)
+                if specs.per_word_count <= hw.properties.hardware.max_vector_size =>
+            {
+                vec![CubeCompositionSettings::DEFAULT]
             }
             StageKind::PointwiseMap | StageKind::ZeroFill if MapSpecs::extract(stage).is_ok() => {
                 cube_settings_for(&[1, 4])
@@ -535,6 +568,136 @@ mod tests {
         }
     }
 
+    struct QuantizeFixture {
+        work_items: usize,
+        has_coarser: bool,
+    }
+    impl Composable for QuantizeFixture {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            use cubecl::ir::UIntKind;
+            use cubecl::quant::scheme::{
+                BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype,
+            };
+            const W: Dimension = Dimension(0);
+            let scheme = if self.has_coarser {
+                QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0)).with_levels([
+                    BlockScale::per_block([32], ScaleDtype::F32),
+                    BlockScale::per_tensor(ScaleDtype::F32),
+                ])
+            } else {
+                QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0))
+                    .with_levels([BlockScale::per_tensor(ScaleDtype::F32)])
+            };
+            recorder.dims(&[(W, self.work_items)]);
+            let x = recorder.input(&[W]);
+            let s = recorder.input(&[W]);
+            let c = self.has_coarser.then(|| recorder.input(&[W]));
+            let q = match c {
+                Some(c_in) => recorder.map(
+                    MapOp::QuantizeTo {
+                        target_scheme: scheme,
+                    },
+                    &[x, s, c_in],
+                ),
+                None => recorder.map(
+                    MapOp::QuantizeTo {
+                        target_scheme: scheme,
+                    },
+                    &[x, s],
+                ),
+            };
+            let s_out = recorder.map(MapOp::RoundScaleUp, &[s]);
+            let c_out = c.map(|c_in| recorder.map(MapOp::Identity, &[c_in]));
+            recorder.output(q);
+            recorder.output(s_out);
+            if let Some(co) = c_out {
+                recorder.output(co);
+            }
+            recorder.dynamic(&[W]);
+            recorder.bind_plain(x, F32);
+            recorder.bind_plain(s, F32);
+            recorder.bind(OperandBindingSpec::stored(
+                q,
+                ElemType::UInt(UIntKind::U32),
+                scheme,
+            ));
+            recorder.bind_plain(s_out, F32);
+            if let (Some(ci), Some(co)) = (c, c_out) {
+                recorder.bind_plain(ci, F32);
+                recorder.bind_plain(co, F32);
+            }
+        }
+    }
+
+    struct DequantizeFixture {
+        work_items: usize,
+        has_coarser: bool,
+    }
+    impl Composable for DequantizeFixture {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            use cubecl::ir::UIntKind;
+            use cubecl::quant::scheme::{
+                BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype,
+            };
+            const W: Dimension = Dimension(0);
+            let scheme = if self.has_coarser {
+                QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0)).with_levels([
+                    BlockScale::per_block([32], ScaleDtype::F32),
+                    BlockScale::per_tensor(ScaleDtype::F32),
+                ])
+            } else {
+                QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0))
+                    .with_levels([BlockScale::per_tensor(ScaleDtype::F32)])
+            };
+            recorder.dims(&[(W, self.work_items)]);
+            let q = recorder.input(&[W]);
+            let s = recorder.input(&[W]);
+            let c = self.has_coarser.then(|| recorder.input(&[W]));
+            let out = match c {
+                Some(c_in) => recorder.map(MapOp::Cast, &[q, s, c_in]),
+                None => recorder.map(MapOp::Cast, &[q, s]),
+            };
+            recorder.output(out).dynamic(&[W]);
+            recorder.bind(OperandBindingSpec::stored(
+                q,
+                ElemType::UInt(UIntKind::U32),
+                scheme,
+            ));
+            recorder.bind_plain(s, F32);
+            if let Some(ci) = c {
+                recorder.bind_plain(ci, F32);
+            }
+            recorder.bind_plain(out, F32);
+        }
+    }
+
+    struct DequantizeTiledFixture {
+        rows: usize,
+        cols: usize,
+    }
+    impl Composable for DequantizeTiledFixture {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            use cubecl::ir::UIntKind;
+            use cubecl::quant::scheme::{
+                BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype,
+            };
+            const ROW: Dimension = Dimension(0);
+            const COL: Dimension = Dimension(1);
+            let scheme = QuantScheme::new(QuantValue::Q8S, QuantStore::Native)
+                .with_levels([BlockScale::per_tensor(ScaleDtype::F32)]);
+            recorder.dims(&[(ROW, self.rows), (COL, self.cols)]);
+            let q = recorder.input(&[ROW, COL]);
+            let out = recorder.map(MapOp::Cast, &[q]);
+            recorder.output(out);
+            recorder.bind(OperandBindingSpec::stored(
+                q,
+                ElemType::UInt(UIntKind::U32),
+                scheme,
+            ));
+            recorder.bind_plain(out, F32);
+        }
+    }
+
     #[test]
     fn all_seven_synthetic_hardware_profiles_prepare_supported_scopes() {
         use crate::settings::PlaneCompositionSettings;
@@ -566,6 +729,23 @@ mod tests {
             channels: 16,
         };
         let random = RandomFixture { values: 1024 };
+        let quant1 = QuantizeFixture {
+            work_items: 256,
+            has_coarser: false,
+        };
+        let quant2 = QuantizeFixture {
+            work_items: 256,
+            has_coarser: true,
+        };
+        let dequant1 = DequantizeFixture {
+            work_items: 256,
+            has_coarser: false,
+        };
+        let dequant2 = DequantizeFixture {
+            work_items: 256,
+            has_coarser: true,
+        };
+        let dequant_tiled = DequantizeTiledFixture { rows: 16, cols: 16 };
 
         for (name, hw) in profiles {
             let rms_cube = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
@@ -615,6 +795,26 @@ mod tests {
             assert!(
                 PreparedLaunch::prepare_composable(&hw, &random, &rand_plane).is_ok(),
                 "{name}: feature-free plane random generator should prepare"
+            );
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &quant1, &reduce_unit).is_ok(),
+                "{name}: unit 1-level quantize codec should prepare"
+            );
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &quant2, &reduce_unit).is_ok(),
+                "{name}: unit 2-level quantize codec should prepare"
+            );
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &dequant1, &reduce_unit).is_ok(),
+                "{name}: unit 1-level dequantize codec should prepare"
+            );
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &dequant2, &reduce_unit).is_ok(),
+                "{name}: unit 2-level dequantize codec should prepare"
+            );
+            assert!(
+                PreparedLaunch::prepare_composable(&hw, &dequant_tiled, &rms_cube).is_ok(),
+                "{name}: cube tiled dequantize should prepare"
             );
         }
     }

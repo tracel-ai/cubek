@@ -79,9 +79,20 @@ impl RawOutputsLaunch {
 
     /// Builds a bundle containing a single writable raw tensor in `raw0`.
     pub fn one_raw(raw0: RawTensorLaunch) -> Self {
+        Self::three_raw(raw0, None, None)
+    }
+
+    /// Builds a bundle containing up to three writable raw tensors (`raw0..raw2`).
+    pub fn three_raw(
+        raw0: RawTensorLaunch,
+        raw1: Option<RawTensorLaunch>,
+        raw2: Option<RawTensorLaunch>,
+    ) -> Self {
         Self {
             inner: Box::new(RawOutputsInnerLaunch {
                 raw0: ComptimeOptionArgs::Some(raw0),
+                raw1: raw1.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
+                raw2: raw2.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
                 ..RawOutputsInnerLaunch::empty()
             }),
         }
