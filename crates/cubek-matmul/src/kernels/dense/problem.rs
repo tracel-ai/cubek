@@ -14,7 +14,7 @@ use cubek_compose::Composable;
 use cubek_compose::problem::ProblemComposition;
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulBuffers, MatmulDestination, MatmulDim, MatmulDimensions, MatmulLayout,
-    MatmulOperand, MatmulOperands, MatmulStoredTile,
+    MatmulOperand, MatmulOperands, MatmulStoredTile, MatmulWorkItem,
 };
 use cubek_std::layout::stored::{BlockScales, OuterScale, OuterScaleSpread, Packing, StoredInput};
 use cubek_std::layout::tile_order::TileOrder;
@@ -937,13 +937,10 @@ impl MatmulRoutineProblem {
         )
     }
 
-    /// The element its packed inputs are decoded in: the float input's, the output's where both
-    /// are packed.
+    /// The element its packed inputs are decoded in
+    /// ([`MatmulWorkItem::decoded_element_of`]).
     fn decoded_element(&self) -> ElemType {
-        [MatmulOperand::Lhs, MatmulOperand::Rhs]
-            .into_iter()
-            .find(|&input| self.inputs.get(input).packing().is_none())
-            .map_or(self.elements.out, |input| self.elements.get(input))
+        MatmulWorkItem::decoded_element_of(self.elements, self.packings())
     }
 
     fn with_output(lhs: &PlainTensor, rhs: &PlainTensor, out: OutputLayout<'_>) -> Self {

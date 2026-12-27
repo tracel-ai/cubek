@@ -274,14 +274,22 @@ impl MatmulWorkItem {
         }
     }
 
-    /// The element this item's packed inputs are decoded into to be contracted: a float input's,
-    /// the output's where both are packed.
-    pub fn decoded_element(&self) -> ElemType {
-        let packings = self.packings();
+    /// The element packed inputs are decoded into to be contracted: a float input's, the output's
+    /// where both are packed.
+    pub fn decoded_element_of(
+        elements: MatmulOperands<ElemType>,
+        packings: MatmulOperands<Option<Packing>>,
+    ) -> ElemType {
         MatmulOperand::INPUTS
             .into_iter()
             .find(|&input| packings.get(input).is_none())
-            .map_or(self.elements.out, |input| self.elements.get(input))
+            .map_or(elements.out, |input| elements.get(input))
+    }
+
+    /// The element this item's packed inputs are decoded into to be contracted
+    /// ([`decoded_element_of`](Self::decoded_element_of)).
+    pub fn decoded_element(&self) -> ElemType {
+        Self::decoded_element_of(self.elements, self.packings())
     }
 
     /// How a microkernel that decodes this item's packed inputs reads each: a packed one
