@@ -31,6 +31,8 @@ impl PartialEq for MatmulRegionPrepared {
     fn eq(&self, other: &Self) -> bool {
         self.prepared.blueprint() == other.prepared.blueprint()
             && self.prepared.grid().launch.cube_dim == other.prepared.grid().launch.cube_dim
+            && self.prepared.width() == other.prepared.width()
+            && self.prepared.operand_widths() == other.prepared.operand_widths()
     }
 }
 

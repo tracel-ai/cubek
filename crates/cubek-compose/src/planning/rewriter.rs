@@ -311,6 +311,11 @@ fn collect_protected_dims(
         {
             protected.extend(operand.dims.iter().map(|dim| usize::from(dim.0)));
         }
+        if let Some(aux_id) = operand.projection.auxiliary_tensor()
+            && let Some(aux) = composition.operands.iter().find(|op| op.id == aux_id)
+        {
+            protected.extend(aux.dims.iter().map(|dim| usize::from(dim.0)));
+        }
         if let Some(binding) = binding {
             if let Some(inner_dim) = binding.inner_dim {
                 protected.insert(usize::from(inner_dim.0));
@@ -546,5 +551,45 @@ mod tests {
             assert_eq!(rewritten.space().extent(K), 8);
             assert_eq!(rewritten.space().extent(B0), 2);
         }
+    }
+
+    #[test]
+    fn protects_auxiliary_projection_table_dims_from_batch_folding() {
+        use cubek_std::matmul_dimensions::{EXPERT, M, N};
+        use cubek_std::operand::ProjectionKind;
+
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let u32_elem = ElemType::UInt(cubecl::ir::UIntKind::U32);
+        let mut comp = ProblemComposition::new(Space::new(&[
+            (B0, 2),
+            (B1, 3),
+            (M, 4),
+            (N, 8),
+            (K, 16),
+            (EXPERT, 4),
+        ]));
+        let lhs = comp.input(&[B0, B1, M, K]);
+        let routes = comp.input(&[B0, B1]);
+        let rhs = comp.input(&[EXPERT, K, N]);
+        comp.set_projection(
+            rhs,
+            ProjectionKind::Slabbed {
+                table_input: routes,
+                slab_dim: EXPERT,
+            },
+        );
+        let out = comp.contract(lhs, rhs, cubecl::tile::Semiring::SumProd, &[K]);
+        comp.output(out);
+        let bindings = [
+            OperandBindingSpec::plain(lhs, f32_elem),
+            OperandBindingSpec::plain(routes, u32_elem),
+            OperandBindingSpec::plain(rhs, f32_elem),
+            OperandBindingSpec::plain(out, f32_elem),
+        ];
+        let rewritten = CompositionRewriter::new().rewrite(comp, &bindings);
+        assert!(rewritten.space().contains(B0));
+        assert!(rewritten.space().contains(B1));
+        assert_eq!(rewritten.space().extent(B0), 2);
+        assert_eq!(rewritten.space().extent(B1), 3);
     }
 }

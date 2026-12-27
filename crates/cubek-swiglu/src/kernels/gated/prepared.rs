@@ -11,7 +11,7 @@ use cubek_std::routine::LaunchSettings;
 /// # Guarantees
 ///
 /// - Two prepared launches compare equal if and only if they compile the same kernel: the same
-///   blueprint and the same `cube_dim`.
+///   blueprint, `cube_dim`, and settled vector widths.
 #[derive(Clone, Debug)]
 pub struct GatedPrepared {
     prepared: PreparedLaunch,
@@ -73,4 +73,6 @@ impl Eq for GatedPrepared {}
 fn prepared_eq(left: &PreparedLaunch, right: &PreparedLaunch) -> bool {
     left.blueprint() == right.blueprint()
         && left.grid().launch.cube_dim == right.grid().launch.cube_dim
+        && left.width() == right.width()
+        && left.operand_widths() == right.operand_widths()
 }
