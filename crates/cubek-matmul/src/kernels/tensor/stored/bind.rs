@@ -731,6 +731,7 @@ mod tests {
                 blueprint.widths.rhs,
                 BlockScales::Fields,
                 OuterScale::Factored,
+                None,
             )
             .is_ok()
         );
@@ -749,6 +750,7 @@ mod tests {
             blueprint.widths.rhs,
             BlockScales::Fields,
             OuterScale::Factored,
+            None,
         )
         .err()
         .expect("by-role bind rejects scales not stored in tiles");
@@ -816,6 +818,7 @@ mod tests {
             32,
             BlockScales::Fields,
             OuterScale::Factored,
+            None,
         )
         .expect("32-value (4-word) NVFP4 tile-order binding should succeed");
 

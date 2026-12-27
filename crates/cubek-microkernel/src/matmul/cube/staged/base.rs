@@ -2644,4 +2644,97 @@ mod tests {
                 .is_some()
         );
     }
+
+    fn packed_fp8_work_item(value: cubecl::quant::scheme::QuantValue, k: usize) -> MatmulWorkItem {
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, ScaleDtype};
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let scheme = QuantScheme::default()
+            .with_value(value)
+            .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+            .with_store(QuantStore::PackedU32(0));
+        let values_per_word = scheme.num_quants();
+        let packings = MatmulOperands {
+            rhs: Some(Packing {
+                operand: Operand::packed(K, values_per_word, K, 32, 4),
+                scheme,
+            }),
+            ..MatmulOperands::all(None)
+        };
+        MatmulWorkItem {
+            elements: MatmulOperands {
+                lhs: e4m3,
+                rhs: e4m3,
+                out: ElemType::Float(FloatKind::BF16),
+            },
+            sum: ElemType::Float(FloatKind::F32),
+            layouts: MatmulOperands {
+                lhs: MatmulLayout::Row,
+                rhs: MatmulLayout::Col,
+                out: MatmulLayout::Row,
+            },
+            blocks: Some(MatmulBlocks {
+                packings,
+                m: 128,
+                n: 128,
+                k,
+            }),
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::INSIDE_BLOCKS,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        }
+    }
+
+    /// 8-bit decoded stages admit packed formats whose raw codes fit in the stage element
+    /// without rounding (keeping 4-wide `ue8m0` scale word reads at 4 blocks per stage), and
+    /// decline formats whose codes would round or shapes where `K` is not a multiple of the
+    /// scale block.
+    #[test]
+    fn fp8_decoded_stage_admits_exact_codes_and_declines_inexact_or_non_multiple_k() {
+        use cubecl::quant::scheme::QuantValue;
+        let hw = devices::rtx_pro_6000();
+        let settings = CubeStagedMatmulMicrokernelSettings::DEFAULT;
+
+        for exact in [QuantValue::E4M3, QuantValue::E2M1] {
+            let item = packed_fp8_work_item(exact, 512);
+            let candidate = CubeStagedMatmulMicrokernel::candidates(&hw, &item, &settings)
+                .find(|c| c.decoded().is_some());
+            assert!(
+                candidate.is_some(),
+                "{exact:?} should be admitted into e4m3"
+            );
+        }
+
+        let four_blocks = settings.stage_steps(4);
+        let mxfp8 = packed_fp8_work_item(QuantValue::E4M3, 512);
+        let candidate = CubeStagedMatmulMicrokernel::candidates(&hw, &mxfp8, &four_blocks)
+            .find(|c| c.decoded() == Some(ElemType::Float(FloatKind::E4M3)))
+            .expect("mxfp8 into e4m3 should admit 4 blocks per stage");
+        let rhs = candidate
+            .plan
+            .planned
+            .expect("planned blocks")
+            .packings
+            .rhs
+            .expect("rhs packing");
+        assert!(
+            !rhs.reads_scales_alone(),
+            "shifted mxfp8 at 4 blocks should keep 4-wide ue8m0 scale word reads"
+        );
+
+        for inexact in [QuantValue::E5M2, QuantValue::Q8S] {
+            let item = packed_fp8_work_item(inexact, 512);
+            let candidate = CubeStagedMatmulMicrokernel::candidates(&hw, &item, &settings)
+                .find(|c| c.decoded().is_some());
+            assert!(candidate.is_none(), "{inexact:?} should decline into e4m3");
+        }
+
+        let unaligned_k = packed_fp8_work_item(QuantValue::E4M3, 48);
+        assert_eq!(
+            CubeStagedMatmulMicrokernel::candidates(&hw, &unaligned_k, &settings).count(),
+            0,
+            "k not a multiple of 32 should decline for fp8 stages"
+        );
+    }
 }

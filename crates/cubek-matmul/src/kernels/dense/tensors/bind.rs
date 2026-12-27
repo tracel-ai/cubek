@@ -870,4 +870,120 @@ mod tests {
             "got {err:?}"
         );
     }
+
+    fn mxfp8_scheme() -> cubecl::quant::scheme::QuantScheme {
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore};
+        QuantScheme::default()
+            .with_value(QuantValue::E4M3)
+            .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+            .with_store(QuantStore::PackedU32(0))
+    }
+
+    fn fp8_rows_and_mxfp8(max_exp: Option<i8>) -> MatmulTensors {
+        use cubecl::quant::scheme::{QuantScheme, QuantStore};
+        use cubek_std::devices;
+        let client = client();
+        let hw = devices::rdna4();
+        let (m, n, k) = (128, 128, 512);
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        let lhs_values = PlainTensor::zeros(&client, &[m, k], [k, 1], e4m3);
+        let lhs_scales = PlainTensor::zeros(&client, &[m, 1], [1, 1], f32_elem);
+        let lhs = StoredTensor::of_quantized(
+            &client,
+            &hw,
+            lhs_values.into_binding(),
+            QuantScheme::fp8_per_row().with_store(QuantStore::Native),
+            lhs_scales,
+            None,
+            [M, K],
+        )
+        .expect("fp8 per-row lhs");
+        let scheme = mxfp8_scheme();
+        let words = PlainTensor::zeros(&client, &[n, k / 4], [k / 4, 1], u32_elem);
+        let scales = PlainTensor::zeros(
+            &client,
+            &[n, k / 32],
+            [k / 32, 1],
+            ElemType::from_scale_dtype(ScaleDtype::UE8M0),
+        );
+        let rhs = StoredTensor::new(words, scales, None, scheme, K, None, [(N, n), (K, k)])
+            .with_max_block_scale_exp(max_exp);
+        MatmulTensors::new(&client, lhs, rhs, MatmulRowsKind::Tiled)
+            .expect("fp8 x mxfp8 matmul tensors")
+    }
+
+    fn prepare_staged_fp8(
+        tensors: &MatmulTensors,
+    ) -> (crate::kernels::CubeStagedMatmulRoutineBlueprint, Grid) {
+        use crate::kernels::CubeStagedMatmulRoutine;
+        use cubek_std::devices;
+        let hw = devices::rdna4();
+        let (blueprint, mut grid) = CubeStagedMatmulRoutine::packed_settings(&hw)
+            .into_iter()
+            .find_map(|settings| {
+                CubeStagedMatmulRoutine::prepare(&hw, &tensors.problem(), &settings).ok()
+            })
+            .expect("rdna4 admits a staged fp8 setting for mxfp8");
+        assert_eq!(
+            blueprint.microkernel.statement().decoded_stage,
+            Some(ElemType::Float(FloatKind::E4M3))
+        );
+        grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+        grid.shared_memory = 0;
+        (blueprint, grid)
+    }
+
+    #[test]
+    fn fp8_decoded_stage_declines_without_certified_scale_exp() {
+        use crate::kernels::tensor::max_block_scale_exp;
+        let scheme = mxfp8_scheme();
+        for exp in [
+            None,
+            Some(127),
+            Some(-127),
+            max_block_scale_exp(&scheme, &[116, 255]),
+        ] {
+            let tensors = fp8_rows_and_mxfp8(exp);
+            let (blueprint, grid) = prepare_staged_fp8(&tensors);
+            assert_eq!(
+                MatmulBinder::bind_buffer(&tensors, &blueprint, &grid).err(),
+                Some(MATMUL_FP8_SCALE_SHIFT_UNKNOWN),
+                "uncertified exponent {exp:?} must decline"
+            );
+        }
+    }
+
+    #[test]
+    fn fp8_decoded_stage_accepts_certified_shift_and_shares_one_key() {
+        use crate::kernels::MatmulKey;
+        use cubecl::ir::{AddressType, settings};
+        use cubecl::prelude::{KernelLauncher, KernelSettings, LaunchArg};
+        use cubecl::tile::TileTensor;
+
+        let low = fp8_rows_and_mxfp8(Some(-11));
+        let high = fp8_rows_and_mxfp8(Some(118));
+        assert_eq!(MatmulKey::from_tensors(&low), MatmulKey::from_tensors(&high));
+
+        let (blueprint, grid) = prepare_staged_fp8(&low);
+        let low_bound = MatmulBinder::bind_buffer(&low, &blueprint, &grid)
+            .expect("certified e_max=-11 binds cleanly");
+        let high_bound = MatmulBinder::bind_buffer(&high, &blueprint, &grid)
+            .expect("certified e_max=118 binds cleanly");
+
+        let ks = KernelSettings::new(
+            settings::Dim3::new_single(),
+            settings::ExecutionMode::Checked,
+            AddressType::U32,
+        );
+        let mut l1 = KernelLauncher::new(ks.clone());
+        let mut l2 = KernelLauncher::new(ks);
+        let low_arg = TileTensor::register(low_bound.rhs, &mut l1);
+        let high_arg = TileTensor::register(high_bound.rhs, &mut l2);
+        assert_eq!(
+            low_arg, high_arg,
+            "different matrix shifts must compile to one kernel argument"
+        );
+    }
 }
