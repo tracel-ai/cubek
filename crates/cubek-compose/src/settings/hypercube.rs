@@ -21,7 +21,8 @@ pub enum HypercubeReduceMode {
 pub struct HypercubeCompositionSettings {
     /// Number of compute planes spawned per cooperating cube.
     pub planes_per_cube_count: u32,
-    /// Number of vector lines each unit reads per split part along the reduced dimension.
+    /// The most vector lines each unit reads per split part along the reduced dimension: fewer
+    /// where the whole row takes fewer.
     pub unit_line_count: usize,
     /// Merge variant used when preparing a hypercube-scope reduction stage.
     pub reduce_mode: HypercubeReduceMode,
