@@ -436,7 +436,7 @@ fn fp8_rows_keep_mxfp8_at_odd_block_count_and_decline_k_not_multiple_of_32() {
 
 /// Runs `(lhs, rhs)` at each row count in `rows_list` and depth `k`, asserting that stages of one,
 /// two and four blocks, alone and several in flight, and hypercube-last-arrival each launch and
-/// match the host reference.
+/// match the host reference. Every ring is tried, since the largest pass a device's shared memory.
 fn assert_staged_depths_and_ring_kept(lhs: Stored, rhs: Stored, rows_list: &[usize], k: usize) {
     if skip_unless_matrix_instruction() {
         return;
@@ -446,7 +446,7 @@ fn assert_staged_depths_and_ring_kept(lhs: Stored, rhs: Stored, rows_list: &[usi
         let staged = [1, 2, 4].into_iter().flat_map(|blocks| {
             [false, true].map(|in_ring| {
                 let label = format!("cube-staged {blocks}-block, in a ring: {in_ring}");
-                let first_setting = |hw: &Hardware| {
+                let settings_of = |hw: &Hardware| {
                     CubeStagedMatmulRoutine::packed_settings(hw)
                         .into_iter()
                         .filter(|settings| {
@@ -455,10 +455,10 @@ fn assert_staged_depths_and_ring_kept(lhs: Stored, rhs: Stored, rows_list: &[usi
                                 && (microkernel.pipelining.in_flight_stage_count.get() > 1)
                                     == in_ring
                         })
-                        .take(1)
+                        .take(if in_ring { usize::MAX } else { 1 })
                         .collect()
                 };
-                let answers = timed(&label, CubeStagedMatmulRoutine, first_setting, &product);
+                let answers = timed(&label, CubeStagedMatmulRoutine, settings_of, &product);
                 (label, answers)
             })
         });
