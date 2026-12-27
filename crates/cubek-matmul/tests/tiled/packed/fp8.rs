@@ -321,17 +321,17 @@ fn rows_of_fp8_answer_a_decode_step() {
 /// seventh. The same weights on `e4m3`'s steps are the control: that rounding leaves them whole.
 #[test]
 fn fp8_rows_keep_small_mxfp8_weights_at_4_rows() {
-    assert_small_weights_kept(4, shuffle_leads);
+    assert_small_weights_kept(4, 1024, shuffle_leads);
 }
 
 #[test]
 fn fp8_rows_keep_small_mxfp8_weights_at_33_rows() {
-    assert_small_weights_kept(33, staged_leads);
+    assert_small_weights_kept(33, 512, staged_leads);
 }
 
 #[test]
 fn fp8_rows_keep_small_mxfp8_weights_at_128_rows() {
-    assert_small_weights_kept(128, staged_leads);
+    assert_small_weights_kept(128, 512, staged_leads);
 }
 
 /// Non-periodic row and block scales spanning 6 binades (`2^-13..=2^-7`) stay exact under one
@@ -747,6 +747,7 @@ fn staged_leads(product: &PackedProduct) -> [(&'static str, Answers); 2] {
 /// Runs the control, then the finer weights, `rows` rows deep through every routine `launch` names.
 fn assert_small_weights_kept(
     rows: usize,
+    k: usize,
     launch: fn(&PackedProduct) -> [(&'static str, Answers); 2],
 ) {
     if skip_unless_matrix_instruction() {
@@ -762,7 +763,7 @@ fn assert_small_weights_kept(
         )
         .m(rows)
         .n(96)
-        .k(512);
+        .k(k);
         for (name, answers) in launch(&product) {
             assert_matched(&format!("{format:?} {name}"), &answers);
         }
