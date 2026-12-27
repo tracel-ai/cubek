@@ -1003,4 +1003,32 @@ mod tests {
             "different matrix shifts must compile to one kernel argument"
         );
     }
+
+    #[test]
+    fn fp8_decoded_stage_declines_filler_planes_on_tma_hardware() {
+        use crate::kernels::CubeStagedFillerMatmulRoutine;
+        use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
+        use cubek_std::devices;
+
+        let hw = devices::rtx_pro_6000();
+        let settings = CubeStagedFillerMatmulRoutine::packed_settings(&hw);
+        assert!(
+            !settings.is_empty(),
+            "rtx_pro_6000 should list filler-plane packed settings"
+        );
+        let uncertified = fp8_rows_and_mxfp8(None);
+        for setting in &settings {
+            assert_eq!(
+                CubeStagedFillerMatmulRoutine::prepare(&hw, &uncertified.problem(), setting).err(),
+                Some(CubeStagedMatmulMicrokernel::UNSHIFTED_FP8_SCALES)
+            );
+        }
+        let certified = fp8_rows_and_mxfp8(Some(-11));
+        for setting in &settings {
+            let err = CubeStagedFillerMatmulRoutine::prepare(&hw, &certified.problem(), setting)
+                .err()
+                .expect("TMA filler planes decline decoded fp8 stages");
+            assert!(!err.is_broken(), "expected clean decline, got {err:?}");
+        }
+    }
 }

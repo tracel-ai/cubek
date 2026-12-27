@@ -1,25 +1,24 @@
 //! 8-bit floats under one scale a row against MXFP4 under one scale a column, as an MXFP8 activation
 //! meets an MXFP4 weight: both outer scales factored out of the sum.
 
-use std::io::Write;
-use std::time::Instant;
-
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
-use cubecl::quant::scheme::{QuantScheme, QuantStore};
+use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+use cubecl::tile::stage::StagedOperands;
 use cubecl::zspace::Tiling;
 use cubecl::zspace::metadata::Metadata;
 use cubecl_common::e4m3;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, CubeStagedMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, MatmulRoutine, PlaneShuffleMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, MATMUL_PACKED_WALK_PAST_K, PlaneShuffleMatmulRoutine,
     PlaneShuffleMatmulRoutineSettings,
 };
 use cubek_matmul::tiled::storage::{matrix_storage, tile};
 use cubek_microkernel::matmul::MatmulMicrokernel;
+use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
 use cubek_std::Hardware;
-use cubek_std::matmul_dimensions::{K, M};
+use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_test_utils::ScopeChecker;
 
 use crate::matmul::{Declines, skip_unless_matrix_instruction};
@@ -167,6 +166,50 @@ impl Fp8Rows {
     }
 }
 
+/// `[k, n]` matrix of `e4m3` values under one per-tensor `f32` scale, for testing a packed
+/// left-hand side beside an 8-bit float right-hand side.
+pub(crate) struct Fp8PerTensor {
+    k: usize,
+    n: usize,
+}
+
+impl Fp8PerTensor {
+    const SCALE: f32 = 0.75;
+
+    pub(crate) fn of([k, n]: [usize; 2]) -> Self {
+        Self { k, n }
+    }
+
+    pub(crate) fn stored(&self, client: &Client) -> StoredTensor {
+        let values = upload(client, &[self.k, self.n], &self.values());
+        let scheme = QuantScheme::default()
+            .with_value(QuantValue::E4M3)
+            .with_store(QuantStore::Native)
+            .with_levels([BlockScale::per_tensor(ScaleDtype::F32)]);
+        StoredTensor::of_quantized(
+            client,
+            &Hardware::from_client(client),
+            values.into_binding(),
+            scheme,
+            upload(client, &[1, 1], &[Self::SCALE]),
+            None,
+            [K, N],
+        )
+        .expect("one per-tensor scale over 8-bit floats")
+    }
+
+    pub(crate) fn dequantized(&self) -> Vec<f32> {
+        self.values()
+            .into_iter()
+            .map(|value| value.to_f32() * Self::SCALE)
+            .collect()
+    }
+
+    fn values(&self) -> Vec<e4m3> {
+        (0..self.k * self.n).map(Fp8Rows::mixed).collect()
+    }
+}
+
 /// `m` rows of 8-bit floats laid as `layout` says, against MXFP4 columns under a scale each.
 fn projection(layout: Fp8Layout) -> PackedProduct {
     beside(layout, PackedFormat::Mxfp4RowFactored)
@@ -236,23 +279,25 @@ fn rows_of_fp8_answer_beside_mxfp8_e5m2() {
         .m(128)
         .n(128)
         .k(256);
-    let declined = timed(
-        "cube-staged e5m2",
+    let declined = answered(
         CubeStagedMatmulRoutine,
         CubeStagedMatmulRoutine::packed_settings,
-        &staged_product,
+        core::slice::from_ref(&staged_product),
     );
-    assert_all_declined("cube-staged e5m2", &declined);
+    assert_declined_with(
+        "cube-staged e5m2",
+        &declined,
+        <CubeStagedMatmulMicrokernel as MatmulMicrokernel>::DECLINE,
+    );
 
     let decode_product = beside(Fp8Layout::Rows, PackedFormat::Mxfp8E5M2)
         .m(4)
         .n(96)
         .k(512);
-    let served = timed(
-        "plane-shuffle e5m2",
+    let served = answered(
         PlaneShuffleMatmulRoutine,
         |_| vec![PlaneShuffleMatmulRoutineSettings::PACKED],
-        &decode_product,
+        core::slice::from_ref(&decode_product),
     );
     assert_matched("plane-shuffle e5m2", &served);
 }
@@ -290,7 +335,8 @@ fn fp8_rows_keep_small_mxfp8_weights_at_128_rows() {
 }
 
 /// Non-periodic row and block scales spanning 6 binades (`2^-13..=2^-7`) stay exact under one
-/// matrix shift across 1, 2 and 4 scale blocks per stage, plus hypercube last-arrival.
+/// matrix shift across 1, 2 and 4 scale blocks per stage, multi-stage rings, and hypercube
+/// last-arrival.
 #[test]
 fn fp8_rows_keep_mxfp8_spread_scales_across_block_steps() {
     if skip_unless_matrix_instruction() {
@@ -302,33 +348,88 @@ fn fp8_rows_keep_mxfp8_spread_scales_across_block_steps() {
         .k(512);
     for steps in [1usize, 2, 4] {
         let label = format!("cube-staged spread steps={steps}");
-        let answers = timed(
-            &label,
+        let answers = answered(
             CubeStagedMatmulRoutine,
             |hw| single_stage_setting(hw, steps),
-            &product,
+            core::slice::from_ref(&product),
         );
         assert_matched(&label, &answers);
     }
-    let ring = timed(
-        "cube-staged spread ring steps=2",
+    let ring = answered(
         CubeStagedMatmulRoutine,
         |hw| ring_settings(hw, 2),
-        &product,
+        core::slice::from_ref(&product),
     );
     assert_matched("cube-staged spread ring steps=2", &ring);
-    let hypercube = timed(
-        "hypercube-last-arrival spread lead",
+    let hypercube = answered(
         HypercubeLastArrivalMatmulRoutine,
-        |hw| {
-            HypercubeLastArrivalMatmulRoutine::packed_settings(hw)
-                .into_iter()
-                .take(1)
-                .collect()
-        },
-        &product,
+        lead_hypercube_setting,
+        core::slice::from_ref(&product),
     );
     assert_matched("hypercube-last-arrival spread lead", &hypercube);
+}
+
+/// Two-level MXFP8 (`ue8m0` block scales plus a per-tensor `f32` outer scale) composes its outer
+/// scale with the inverse matrix shift on both staged cube and hypercube last-arrival.
+#[test]
+fn fp8_rows_keep_two_level_mxfp8_spread_scales() {
+    if skip_unless_matrix_instruction() {
+        return;
+    }
+    let product = beside(Fp8Layout::Rows, PackedFormat::Mxfp8SpreadTensorFactored)
+        .m(128)
+        .n(128)
+        .k(512);
+    for (label, answers) in staged_leads(&product) {
+        assert_matched(label, &answers);
+    }
+}
+
+/// A packed MXFP8 left-hand side beside an 8-bit float right-hand side shifts and matches on
+/// staged cube when certified, and declines in `prepare` with `UNSHIFTED_FP8_SCALES` when not.
+#[test]
+fn fp8_packed_lhs_keeps_mxfp8_spread_scales() {
+    if skip_unless_matrix_instruction() {
+        return;
+    }
+    let certified = PackedProduct::of(
+        Stored::Packed {
+            format: PackedFormat::Mxfp8SpreadWithinBound,
+            seed: 5,
+        },
+        Stored::Fp8PerTensor,
+    )
+    .m(128)
+    .n(128)
+    .k(512);
+    let served = answered(
+        CubeStagedMatmulRoutine,
+        lead_both_staged_setting,
+        core::slice::from_ref(&certified),
+    );
+    assert_matched("cube-staged packed lhs", &served);
+
+    let uncertified = PackedProduct::of(
+        Stored::PackedWithExp {
+            format: PackedFormat::Mxfp8SpreadWithinBound,
+            seed: 5,
+            max_exp: None,
+        },
+        Stored::Fp8PerTensor,
+    )
+    .m(128)
+    .n(128)
+    .k(512);
+    let declined = answered(
+        CubeStagedMatmulRoutine,
+        lead_both_staged_setting,
+        core::slice::from_ref(&uncertified),
+    );
+    assert_declined_with(
+        "cube-staged uncertified packed lhs",
+        &declined,
+        &CubeStagedMatmulMicrokernel::UNSHIFTED_FP8_SCALES.to_string(),
+    );
 }
 
 /// Large non-periodic row and block scales (`2^104..=2^110`) stay finite and match the host
@@ -348,9 +449,9 @@ fn fp8_rows_keep_mxfp8_largest_scales() {
     .m(128)
     .n(96)
     .k(512);
-    let answers = staged_leads(&product);
-    assert_matched("cube-staged largest", &answers[0]);
-    assert_matched("hypercube largest", &answers[1]);
+    for (label, answers) in staged_leads(&product) {
+        assert_matched(label, &answers);
+    }
 }
 
 /// Tile-ordered MXFP8 weights carry the same permutation-invariant matrix shift and match on
@@ -375,9 +476,9 @@ fn fp8_rows_keep_mxfp8_in_tile_order() {
     .m(128)
     .n(128)
     .k(512);
-    let answers = staged_leads(&product);
-    assert_matched("cube-staged tiled mxfp8", &answers[0]);
-    assert_matched("hypercube tiled mxfp8", &answers[1]);
+    for (label, answers) in staged_leads(&product) {
+        assert_matched(label, &answers);
+    }
 }
 
 /// Understating `max_block_scale_exp` by 1 pushes peak `448` blocks past `e4m3`'s ceiling to
@@ -392,11 +493,10 @@ fn fp8_rows_fail_when_mxfp8_exponent_is_understated_by_one() {
         .m(128)
         .n(128)
         .k(512);
-    let ok = timed(
-        "cube-staged certified e_max=-7",
+    let ok = answered(
         CubeStagedMatmulRoutine,
         lead_staged_setting,
-        &certified,
+        core::slice::from_ref(&certified),
     );
     assert_matched("cube-staged certified e_max=-7", &ok);
 
@@ -413,11 +513,10 @@ fn fp8_rows_fail_when_mxfp8_exponent_is_understated_by_one() {
     .m(128)
     .n(128)
     .k(512);
-    let bad = timed(
-        "cube-staged understated e_max=-8",
+    let bad = answered(
         CubeStagedMatmulRoutine,
         lead_staged_setting,
-        &understated,
+        core::slice::from_ref(&understated),
     );
     assert_eq!(
         bad.matched, 0,
@@ -431,9 +530,9 @@ fn fp8_rows_fail_when_mxfp8_exponent_is_understated_by_one() {
 }
 
 /// Odd multiples of 32 along `K` (`k = 480`, 15 blocks) run on 1-block staged settings, while
-/// shapes where `K` does not divide 32 (`k = 48`) decline every staged setting cleanly.
+/// 2-block settings decline with `MATMUL_PACKED_WALK_PAST_K`.
 #[test]
-fn fp8_rows_keep_mxfp8_at_odd_multiple_of_block_and_decline_unaligned_k() {
+fn fp8_rows_keep_mxfp8_at_odd_multiple_of_block() {
     if skip_unless_matrix_instruction() {
         return;
     }
@@ -441,34 +540,33 @@ fn fp8_rows_keep_mxfp8_at_odd_multiple_of_block_and_decline_unaligned_k() {
         .m(128)
         .n(128)
         .k(480);
-    let one_block = timed(
-        "cube-staged k=480 steps=1",
+    let one_block = answered(
         CubeStagedMatmulRoutine,
         |hw| single_stage_setting(hw, 1),
-        &odd_blocks,
+        core::slice::from_ref(&odd_blocks),
     );
     assert_matched("cube-staged k=480 steps=1", &one_block);
 
-    let unaligned = beside(Fp8Layout::Rows, PackedFormat::Mxfp8SpreadWithinBound)
-        .m(128)
-        .n(128)
-        .k(48);
-    let declined = timed(
-        "cube-staged k=48",
+    let two_blocks = answered(
         CubeStagedMatmulRoutine,
-        CubeStagedMatmulRoutine::packed_settings,
-        &unaligned,
+        |hw| single_stage_setting(hw, 2),
+        core::slice::from_ref(&odd_blocks),
     );
-    assert_all_declined("cube-staged k=48", &declined);
+    assert_declined_with(
+        "cube-staged k=480 steps=2",
+        &two_blocks,
+        &MATMUL_PACKED_WALK_PAST_K.to_string(),
+    );
 }
 
 /// MXFP8 weights with no certified exponent (`None`, `127`, `-127`) decline every staged cube
-/// and hypercube last-arrival packed setting cleanly rather than rounding silently.
+/// and hypercube last-arrival packed setting in `prepare` with `UNSHIFTED_FP8_SCALES`.
 #[test]
 fn fp8_rows_decline_uncertified_mxfp8_on_staged_cube() {
     if skip_unless_matrix_instruction() {
         return;
     }
+    let expected = CubeStagedMatmulMicrokernel::UNSHIFTED_FP8_SCALES.to_string();
     for exp in [None, Some(127), Some(-127)] {
         let product = PackedProduct::of(
             Stored::Fp8RowsBetweenPeaks,
@@ -481,20 +579,22 @@ fn fp8_rows_decline_uncertified_mxfp8_on_staged_cube() {
         .m(128)
         .n(96)
         .k(512);
-        let staged = timed(
-            &format!("cube-staged uncertified {exp:?}"),
+        let staged = answered(
             CubeStagedMatmulRoutine,
             CubeStagedMatmulRoutine::packed_settings,
-            &product,
+            core::slice::from_ref(&product),
         );
-        assert_all_declined(&format!("cube-staged uncertified {exp:?}"), &staged);
-        let hypercube = timed(
-            &format!("hypercube uncertified {exp:?}"),
+        assert_declined_with(&format!("cube-staged uncertified {exp:?}"), &staged, &expected);
+        let hypercube = answered(
             HypercubeLastArrivalMatmulRoutine,
             HypercubeLastArrivalMatmulRoutine::packed_settings,
-            &product,
+            core::slice::from_ref(&product),
         );
-        assert_all_declined(&format!("hypercube uncertified {exp:?}"), &hypercube);
+        assert_declined_with(
+            &format!("hypercube uncertified {exp:?}"),
+            &hypercube,
+            &expected,
+        );
     }
 }
 
@@ -502,6 +602,25 @@ fn lead_staged_setting(
     hw: &Hardware,
 ) -> Vec<cubek_matmul::kernels::CubeStagedMatmulRoutineSettings> {
     CubeStagedMatmulRoutine::packed_settings(hw)
+        .into_iter()
+        .take(1)
+        .collect()
+}
+
+fn lead_both_staged_setting(
+    hw: &Hardware,
+) -> Vec<cubek_matmul::kernels::CubeStagedMatmulRoutineSettings> {
+    CubeStagedMatmulRoutine::packed_settings(hw)
+        .into_iter()
+        .filter(|s| s.microkernel.staged == StagedOperands::Both)
+        .take(1)
+        .collect()
+}
+
+fn lead_hypercube_setting(
+    hw: &Hardware,
+) -> Vec<cubek_matmul::kernels::HypercubeLastArrivalMatmulRoutineSettings> {
+    HypercubeLastArrivalMatmulRoutine::packed_settings(hw)
         .into_iter()
         .take(1)
         .collect()
@@ -555,7 +674,7 @@ fn assert_matched(label: &str, answers: &Answers) {
     );
 }
 
-fn assert_all_declined(label: &str, answers: &Answers) {
+fn assert_declined_with(label: &str, answers: &Answers, expected_why: &str) {
     assert_eq!(
         answers.matched, 0,
         "{label}: expected every setting to decline, but {} matched",
@@ -563,59 +682,66 @@ fn assert_all_declined(label: &str, answers: &Answers) {
     );
     assert!(
         answers.wrong.is_empty(),
-        "{label}: expected clean declines, got {:?}",
+        "{label}: expected clean declines (no panics or broken), got {:?}",
         answers.wrong
     );
+    assert!(answers.refused > 0, "{label}: no settings were evaluated");
     assert!(
-        answers.refused > 0,
-        "{label}: no settings were evaluated"
+        answers.reasons.iter().any(|reason| reason.contains(expected_why)),
+        "{label}: expected decline containing {expected_why:?}, got {:?}",
+        answers.reasons
     );
 }
 
 /// The plane shuffle and the cube shuffle, each at its lead against a packed rhs.
-fn shuffle_leads(product: &PackedProduct) -> [Answers; 2] {
+fn shuffle_leads(product: &PackedProduct) -> [(&'static str, Answers); 2] {
     [
-        timed(
+        (
             "plane-shuffle PACKED",
-            PlaneShuffleMatmulRoutine,
-            |_| vec![PlaneShuffleMatmulRoutineSettings::PACKED],
-            product,
+            answered(
+                PlaneShuffleMatmulRoutine,
+                |_| vec![PlaneShuffleMatmulRoutineSettings::PACKED],
+                core::slice::from_ref(product),
+            ),
         ),
-        timed(
+        (
             "cube-shuffle PACKED",
-            CubeShuffleMatmulRoutine,
-            |_| vec![CubeShuffleMatmulRoutineSettings::PACKED],
-            product,
+            answered(
+                CubeShuffleMatmulRoutine,
+                |_| vec![CubeShuffleMatmulRoutineSettings::PACKED],
+                core::slice::from_ref(product),
+            ),
         ),
     ]
 }
 
 /// The staged cube and the hypercube, each at the first packed setting it lists.
-fn staged_leads(product: &PackedProduct) -> [Answers; 2] {
+fn staged_leads(product: &PackedProduct) -> [(&'static str, Answers); 2] {
     [
-        timed(
+        (
             "cube-staged lead",
-            CubeStagedMatmulRoutine,
-            |hw| {
-                let listed = CubeStagedMatmulRoutine::packed_settings(hw);
-                listed.into_iter().take(1).collect()
-            },
-            product,
+            answered(
+                CubeStagedMatmulRoutine,
+                lead_staged_setting,
+                core::slice::from_ref(product),
+            ),
         ),
-        timed(
+        (
             "hypercube-last-arrival lead",
-            HypercubeLastArrivalMatmulRoutine,
-            |hw| {
-                let listed = HypercubeLastArrivalMatmulRoutine::packed_settings(hw);
-                listed.into_iter().take(1).collect()
-            },
-            product,
+            answered(
+                HypercubeLastArrivalMatmulRoutine,
+                lead_hypercube_setting,
+                core::slice::from_ref(product),
+            ),
         ),
     ]
 }
 
-/// Runs the control, then the finer weights, `rows` rows deep through `launch`.
-fn assert_small_weights_kept(rows: usize, launch: fn(&PackedProduct) -> [Answers; 2]) {
+/// Runs the control, then the finer weights, `rows` rows deep through every routine `launch` names.
+fn assert_small_weights_kept(
+    rows: usize,
+    launch: fn(&PackedProduct) -> [(&'static str, Answers); 2],
+) {
     if skip_unless_matrix_instruction() {
         return;
     }
@@ -630,54 +756,10 @@ fn assert_small_weights_kept(rows: usize, launch: fn(&PackedProduct) -> [Answers
         .m(rows)
         .n(96)
         .k(512);
-        let answers = launch(&product);
-        let launched: usize = answers.iter().map(|a| a.matched + a.wrong.len()).sum();
-        let wrong: Vec<String> = answers.into_iter().flat_map(|a| a.wrong).collect();
-        let first: String = wrong
-            .iter()
-            .flat_map(|case| case.chars())
-            .take(2000)
-            .collect();
-        assert!(
-            wrong.is_empty(),
-            "{format:?}: {} misread, the first:\n{first}",
-            wrong.len()
-        );
-        assert!(launched > 0, "{format:?}: no routine launched");
+        for (name, answers) in launch(&product) {
+            assert_matched(&format!("{format:?} {name}"), &answers);
+        }
     }
-}
-
-/// [`answered`] for one product, a line before and after it. Written to `stderr` itself, which the
-/// test harness does not capture, so a run cut short still shows where it was.
-fn timed<R, M, SM>(
-    name: &str,
-    routine: R,
-    settings: impl FnOnce(&Hardware) -> Vec<R::Settings>,
-    product: &PackedProduct,
-) -> Answers
-where
-    R: MatmulRoutine<M, SM>,
-    M: MatmulMicrokernel,
-    R::Settings: Clone,
-{
-    log(format_args!("{name}: launching {product:?}"));
-    let start = Instant::now();
-    let answers = answered(routine, settings, core::slice::from_ref(product));
-    log(format_args!(
-        "{name}: {} matched, {} wrong, {} refused {:?}, in {:.1?}",
-        answers.matched,
-        answers.wrong.len(),
-        answers.refused,
-        answers.reasons,
-        start.elapsed()
-    ));
-    answers
-}
-
-fn log(line: core::fmt::Arguments<'_>) {
-    let mut stderr = std::io::stderr().lock();
-    // A line lost to a closed stream changes no verdict.
-    let _ = writeln!(stderr, "{line}").and_then(|()| stderr.flush());
 }
 
 /// `products` at every packed setting of the staged cube: every setting that admits a product must

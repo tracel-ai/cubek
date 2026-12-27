@@ -208,3 +208,102 @@ fn matmul_region_prepares_and_dispatches_or_skips() {
         }
     }
 }
+
+#[test]
+fn matmul_region_serves_shifted_mxfp8_and_declines_uncertified() {
+    use crate::matmul::skip_unless_matrix_instruction;
+    use crate::tiled::RoutineProduct;
+    use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
+    use crate::tiled::packed::{PackedProduct, Stored};
+    use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
+    use cubek_std::layout::tile_order::TileWords;
+    use cubek_test_utils::{HostData, HostDataType, assert_equals_approx};
+
+    if skip_unless_matrix_instruction() {
+        return;
+    }
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
+    assert!(
+        client
+            .properties()
+            .atomic_type_usage(u32_atomic)
+            .contains(AtomicUsage::Add),
+        "device with matrix instructions must support u32 atomic add"
+    );
+
+    let (rows, k, n) = (128, 512, 128);
+    let bf16_elem = ElemType::Float(FloatKind::BF16);
+    let lhs = Fp8Rows::of([rows, k]).stored(&client, Fp8Layout::Rows);
+    let rhs = PackedSlabs::new(
+        &client,
+        PackedSlabsSpec {
+            format: PackedFormat::Mxfp8SpreadWithinBound,
+            operand: MatmulOperand::Rhs,
+            slabs: 1,
+            rows: n,
+            k,
+            seed: 5,
+        },
+    )
+    .in_tile_order_as(&client, TileWords::RowByRow, (128, 8), ColumnRoles::Single);
+
+    let (half_handle, half) = PlainTensor::empty_contiguous(&client, shape![rows, n], bf16_elem);
+    let uncertified = MatmulTensors::for_region(
+        &client,
+        lhs.clone(),
+        rhs.clone().with_max_block_scale_exp(None),
+        ColumnRoles::Single,
+        half.clone(),
+    )
+    .expect("uncertified mxfp8 region tensors admit");
+    let region = MatmulRegion::new(MatmulRegionStrategy::Heuristic);
+    let spec = MatmulRegionSpec::default();
+    assert_eq!(
+        region.prepare(&hw, &uncertified.problem(), spec).err(),
+        Some(CubeStagedMatmulMicrokernel::UNSHIFTED_FP8_SCALES),
+        "uncertified mxfp8 region must decline in prepare"
+    );
+
+    let tensors = MatmulTensors::for_region(&client, lhs, rhs, ColumnRoles::Single, half)
+        .expect("certified mxfp8 region tensors admit");
+    let prepared = region
+        .prepare(&hw, &tensors.problem(), spec)
+        .expect("certified mxfp8 region prepares");
+    let CubeCount::Static(x, y, z) = prepared.grid().launch.cube_count.clone() else {
+        panic!("prepared grid is static");
+    };
+    let expected_units = x * y * z * prepared.grid().launch.units_per_cube();
+    let counter = client.create_from_slice(u32::as_bytes(&[0]));
+    let counter_clone = counter.clone();
+
+    prepared
+        .dispatch::<RegionCounter>(&tensors, |binding: MatmulRegionBinding| {
+            RegionCounterOperand {
+                half: binding.half.expect("for_region binds half"),
+                // SAFETY: one `u32` the kernel only adds into.
+                units: unsafe { BufferArg::from_raw_parts(counter_clone, 1) },
+            }
+        })
+        .expect("certified mxfp8 region dispatches cleanly");
+
+    let finished = u32::from_bytes(&client.read_one_unchecked(counter))[0];
+    assert_eq!(finished, expected_units, "units reaching region finish");
+
+    let actual = HostData::from_tensor_handle(&client, half_handle, HostDataType::F32);
+    let expected = PackedProduct::of(
+        Stored::Fp8Rows {
+            layout: Fp8Layout::Rows,
+        },
+        Stored::Packed {
+            format: PackedFormat::Mxfp8SpreadWithinBound,
+            seed: 5,
+        },
+    )
+    .m(rows)
+    .n(n)
+    .k(k)
+    .reference();
+    TestOutcome::Validated(assert_equals_approx(&actual, &expected, 1e-2)).enforce();
+}

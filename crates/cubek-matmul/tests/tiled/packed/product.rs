@@ -23,7 +23,7 @@ use cubek_std::matmul_dimensions::{K, N};
 use cubek_test_utils::{HostData, HostDataVec, HostMatmul};
 use half::{bf16, f16};
 
-use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
+use crate::tiled::packed::fp8::{Fp8Layout, Fp8PerTensor, Fp8Rows};
 use crate::tiled::packed::{HostSlabs, PackedFormat, PackedSlabs, PackedSlabsSpec};
 use crate::tiled::{RoutineProduct, upload, used_workspace};
 
@@ -54,6 +54,8 @@ pub(crate) enum Stored {
     Fp8Rows { layout: Fp8Layout },
     /// An lhs of [`Fp8Rows::between_peaks`], row after row.
     Fp8RowsBetweenPeaks,
+    /// A rhs `[k, n]` of `e4m3` values under one per-tensor `f32` scale.
+    Fp8PerTensor,
     /// A rhs `[k, n]` packed along `k` in `format`, laid in the tile order the device's writer
     /// lays, its columns read as `roles` says.
     PackedInTiles {
@@ -241,6 +243,7 @@ impl PackedProduct {
             Stored::Fp8RowsBetweenPeaks => {
                 Fp8Rows::between_peaks(dims).stored(client, Fp8Layout::Rows)
             }
+            Stored::Fp8PerTensor => Fp8PerTensor::of(dims).stored(client),
             Stored::PackedInTiles {
                 format,
                 seed,
@@ -317,6 +320,11 @@ impl PackedProduct {
                 values: Fp8Rows::between_peaks([self.m, self.k]).dequantized(),
                 row_stride: self.k,
                 k_stride: 1,
+            },
+            (Stored::Fp8PerTensor, _) => HostOperand::Dense {
+                values: Fp8PerTensor::of([self.k, self.n]).dequantized(),
+                row_stride: 1,
+                k_stride: self.n,
             },
             (Stored::Bf16, _) => HostOperand::Dense {
                 values: Self::floats(self.k * self.n),

@@ -82,6 +82,9 @@ pub(crate) enum PackedFormat {
     /// every value stays exact in `e4m3` under a single matrix shift (`+7`), while unshifted
     /// decoding loses the small blocks and understating `e_max` by 1 overflows the `2^-7` peaks.
     Mxfp8SpreadWithinBound,
+    /// [`Mxfp8SpreadWithinBound`](Self::Mxfp8SpreadWithinBound) under a second per-tensor `f32`
+    /// outer scale, proving two-level outer scales compose cleanly with the inverse shift.
+    Mxfp8SpreadTensorFactored,
     /// MXFP8 `e4m3` with large non-periodic row and block scales (`2^104..=2^110`), far past
     /// `e4m3`'s 448 ceiling without a shift while keeping shifted stages and `bf16` sums finite.
     Mxfp8LargestScales,
@@ -128,6 +131,13 @@ impl PackedFormat {
             | Self::Mxfp8LargestScales => QuantScheme::default()
                 .with_value(QuantValue::E4M3)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+                .with_store(QuantStore::PackedU32(0)),
+            Self::Mxfp8SpreadTensorFactored => QuantScheme::default()
+                .with_value(QuantValue::E4M3)
+                .with_levels([
+                    BlockScale::per_block([32], ScaleDtype::UE8M0),
+                    BlockScale::per_tensor(ScaleDtype::F32),
+                ])
                 .with_store(QuantStore::PackedU32(0)),
             Self::Mxfp8E5M2 => QuantScheme::default()
                 .with_value(QuantValue::E5M2)
@@ -448,9 +458,9 @@ impl PackedSlabsSpec {
         };
         // Under a block scale of `2^-11`, a code of 4 is `2^-9`, `e4m3`'s smallest step.
         let small = match self.format {
-            PackedFormat::Mxfp8FinerThanE4M3 | PackedFormat::Mxfp8SpreadWithinBound => {
-                Some([1., 5., 9., 13.])
-            }
+            PackedFormat::Mxfp8FinerThanE4M3
+            | PackedFormat::Mxfp8SpreadWithinBound
+            | PackedFormat::Mxfp8SpreadTensorFactored => Some([1., 5., 9., 13.]),
             PackedFormat::Mxfp8OnE4M3Steps => Some([4., 8., 12., 16.]),
             PackedFormat::Mxfp8LargestScales => Some([1., 2., 3., 4.]),
             _ => None,
@@ -478,7 +488,8 @@ impl PackedSlabsSpec {
                     PackedFormat::Nvfp4WideBlockScales
                     | PackedFormat::Nvfp4WideBlockScalesRowFactored => 7 - (row % 12) as i32,
                     PackedFormat::Mxfp8FinerThanE4M3 | PackedFormat::Mxfp8OnE4M3Steps => -11,
-                    PackedFormat::Mxfp8SpreadWithinBound => -13 + (h_rb % 7) as i32,
+                    PackedFormat::Mxfp8SpreadWithinBound
+                    | PackedFormat::Mxfp8SpreadTensorFactored => -13 + (h_rb % 7) as i32,
                     PackedFormat::Mxfp8LargestScales => 104 + (h_rb % 7) as i32,
                     _ => -headroom - ((h / 4) % 3) as i32,
                 };
