@@ -918,7 +918,9 @@ impl CubeStagedMatmulPlan {
         let finest = space.finest();
         let item = &item.with_blocks(finest);
         let (block, read) = (CubeStagedMatmulPlan::block(item)?, item.decoded_element());
-        if is_fp8_element(read) && !codes_exact_in(space, read) {
+        if is_fp8_element(read)
+            && (!space.k.is_multiple_of(block) || !codes_exact_in(space, read))
+        {
             return None;
         }
         let vectors = finest
