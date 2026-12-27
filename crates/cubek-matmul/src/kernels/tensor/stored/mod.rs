@@ -10,4 +10,5 @@ mod view;
 pub use base::{
     PACKED_BATCH_UNREAD, PACKED_NOT_ONE_MATRIX_IN_ROWS, PACKED_STACK_UNREAD,
     SCALES_NOT_ALONG_WORDS, STORED_TILES_UNREAD, StoredRead, StoredTensor, StoredTiles,
+    max_block_scale_exp,
 };

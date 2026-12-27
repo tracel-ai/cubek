@@ -66,6 +66,7 @@ pub use cubek_std::storage::{Relayout, RelayoutStrategy, StoredLayout};
 #[cfg(feature = "tiled")]
 pub use kernels::tensor::{
     EncodedRows, Placement, PlainTensor, StoredRead, StoredTensor, StoredTiles, TiledRows,
+    max_block_scale_exp,
 };
 #[cfg(feature = "tiled")]
 pub use kernels::{

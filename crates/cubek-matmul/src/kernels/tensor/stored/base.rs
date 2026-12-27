@@ -7,7 +7,7 @@ use crate::kernels::tensor::scaled;
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::{TensorBinding, TensorMapSwizzle};
-use cubecl::quant::scheme::{BlockScale, QuantScheme};
+use cubecl::quant::scheme::{BlockScale, QuantScheme, ScaleDtype};
 use cubecl::server::BufferBinding;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::Stagger;
@@ -22,6 +22,37 @@ use cubek_std::layout::tile_order::{TileOrder, TileWords};
 use cubek_std::matmul_dimensions::K;
 use cubek_std::storage::{StorageLevels, StoragePartitioning, StoredValues};
 use cubek_std::value_element;
+
+/// Minimum and maximum block-scale exponents whose power-of-two shift and inverse are both normal
+/// `f32` values (avoiding flush-to-zero on `2^-127` and NaN on `0xFF`).
+pub(crate) const MIN_CERTIFIED_SCALE_EXP: i8 = -126;
+pub(crate) const MAX_CERTIFIED_SCALE_EXP: i8 = 126;
+
+/// Largest power-of-two block-scale exponent in `-126..=126` from raw host `scale_bytes`, when
+/// `scheme` uses `ue8m0` block scales and no scale byte is `0xFF` (NaN) or outside `-126..=126`.
+///
+/// Callers pass the slice holding the valid block-scale bytes (one byte per scale block, without
+/// uninitialized trailing padding). Returns `None` for empty slices, non-`ue8m0` block scales, any
+/// `0xFF` NaN byte, or a maximum exponent outside `-126..=126`.
+pub fn max_block_scale_exp(scheme: &QuantScheme, scale_bytes: &[u8]) -> Option<i8> {
+    scheme
+        .levels()
+        .next()
+        .filter(|level| level.dtype == ScaleDtype::UE8M0)?;
+    let max_byte = scale_bytes
+        .iter()
+        .copied()
+        .max()
+        .filter(|&byte| byte != u8::MAX)?;
+    certified_scale_exp((i32::from(max_byte) - 127) as i8)
+}
+
+/// Filters a block-scale exponent to the normal `f32` shift range `-126..=126`.
+pub(crate) fn certified_scale_exp(exp: i8) -> Option<i8> {
+    (MIN_CERTIFIED_SCALE_EXP..=MAX_CERTIFIED_SCALE_EXP)
+        .contains(&exp)
+        .then_some(exp)
+}
 
 /// The element a packed matrix's words and scales are bound in: whole `u32` words.
 pub const WORD: ElemType = ElemType::UInt(UIntKind::U32);
@@ -1065,7 +1096,6 @@ mod tests {
     #[test]
     fn a_stack_under_one_outer_scale_has_it_whole() {
         use cubecl::ir::FloatKind;
-        use cubecl::quant::scheme::ScaleDtype;
         use cubek_std::layout::tile_order::nvfp4_row_scheme;
         use cubek_std::matmul_dimensions::N;
 
@@ -1095,5 +1125,33 @@ mod tests {
     fn a_stack_along_the_words_shares_its_row_scales() {
         let stack = scaled_by_row().stacked(2, K).expect("whole slabs");
         assert_eq!(stack.outer_spread(), OuterScaleSpread::PerRow);
+    }
+
+    fn mxfp8_scheme() -> QuantScheme {
+        use cubecl::quant::scheme::{QuantStore, QuantValue};
+        QuantScheme::default()
+            .with_value(QuantValue::E4M3)
+            .with_store(QuantStore::PackedU32(0))
+            .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)])
+    }
+
+    #[test]
+    fn max_block_scale_exp_reads_largest_ue8m0_exponent_within_bounds() {
+        let scheme = mxfp8_scheme();
+        assert_eq!(max_block_scale_exp(&scheme, &[110, 116, 113]), Some(-11));
+        assert_eq!(max_block_scale_exp(&scheme, &[1]), Some(-126));
+        assert_eq!(max_block_scale_exp(&scheme, &[253]), Some(126));
+        assert_eq!(max_block_scale_exp(&scheme, &[0, 116]), Some(-11));
+    }
+
+    #[test]
+    fn max_block_scale_exp_rejects_nan_out_of_range_empty_and_non_ue8m0() {
+        use cubek_std::layout::tile_order::nvfp4_row_scheme;
+        let scheme = mxfp8_scheme();
+        assert_eq!(max_block_scale_exp(&scheme, &[]), None);
+        assert_eq!(max_block_scale_exp(&scheme, &[0]), None);
+        assert_eq!(max_block_scale_exp(&scheme, &[254]), None);
+        assert_eq!(max_block_scale_exp(&scheme, &[116, 255, 110]), None);
+        assert_eq!(max_block_scale_exp(&nvfp4_row_scheme(), &[116]), None);
     }
 }
