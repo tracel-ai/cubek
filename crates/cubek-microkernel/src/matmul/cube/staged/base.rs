@@ -2749,7 +2749,55 @@ mod tests {
         assert_eq!(
             CubeStagedMatmulMicrokernel::candidates(&hw, &unaligned_k, &settings).count(),
             0,
-            "k not a multiple of 32 should decline"
+            "k not a multiple of 32 should decline for fp8 stages"
+        );
+    }
+
+    /// Staging raw `e4m3` codes beside their `ue8m0` block scales binds scales one apiece at 1, 2
+    /// and 4 scale blocks per stage (so 4-block stages never cut a 4-wide scale word to 1) and
+    /// picks a `k = 32` instruction on RDNA4 and RTX Pro 6000 so each 32-element block is scaled
+    /// once. MXFP4 into `e4m3` keeps its existing 4-wide scale read at 4 blocks.
+    #[test]
+    fn fp8_decoded_stage_binds_scales_alone_at_1_2_and_4_blocks_and_picks_k32() {
+        use cubecl::quant::scheme::QuantValue;
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let item = packed_fp8_work_item(QuantValue::E4M3, 512);
+        for hw in [devices::rdna4(), devices::rtx_pro_6000()] {
+            for steps in [1, 2, 4] {
+                let settings = CubeStagedMatmulMicrokernelSettings::DEFAULT.stage_steps(steps);
+                let candidate = CubeStagedMatmulMicrokernel::candidates(&hw, &item, &settings)
+                    .find(|c| c.decoded() == Some(e4m3))
+                    .expect("device should admit e4m3 decoded stage");
+                let planned = candidate
+                    .plan
+                    .planned
+                    .expect("decoded candidate should record planned blocks");
+                let rhs = planned.packings.rhs.expect("rhs packing");
+                assert!(
+                    rhs.reads_scales_alone(),
+                    "stage_steps={steps} on {hw:?} should bind ue8m0 scales one apiece"
+                );
+                let [_, _, (_, k)] = candidate.plane().instruction().shape();
+                assert_eq!(k, 32, "device should contract a whole 32-block in one step");
+            }
+        }
+
+        let mxfp4 = packed_fp8_work_item(QuantValue::E2M1, 512);
+        let settings = CubeStagedMatmulMicrokernelSettings::DEFAULT.stage_steps(4);
+        let candidate =
+            CubeStagedMatmulMicrokernel::candidates(&devices::rtx_pro_6000(), &mxfp4, &settings)
+                .find(|c| c.decoded() == Some(e4m3))
+                .expect("mxfp4 into e4m3 should remain admitted");
+        let rhs = candidate
+            .plan
+            .planned
+            .expect("planned blocks")
+            .packings
+            .rhs
+            .expect("rhs packing");
+        assert!(
+            !rhs.reads_scales_alone(),
+            "mxfp4 at 4 blocks should stay on its existing 4-wide scale read"
         );
     }
 

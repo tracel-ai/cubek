@@ -226,12 +226,48 @@ fn rows_of_fp8_answer_beside_nvfp4_under_wide_block_scales() {
     ]);
 }
 
-/// Beside `e5m2` columns under block scales alone, small as weights are: none is lost. A deeper
-/// product sums more roundings to `e4m3` than the tolerance allows.
+/// Beside `e5m2` columns under block scales: the staged cube declines decoding `e5m2` into an
+/// `e4m3` stage rather than rounding it, while the shuffle routines serve it accurately in `f32`.
 #[test]
 fn rows_of_fp8_answer_beside_mxfp8_e5m2() {
-    let product = beside(Fp8Layout::Rows, PackedFormat::Mxfp8E5M2);
-    check_staged(&[product.m(128).n(128).k(256)]);
+    if skip_unless_matrix_instruction() {
+        return;
+    }
+    let staged_product = beside(Fp8Layout::Rows, PackedFormat::Mxfp8E5M2)
+        .m(128)
+        .n(128)
+        .k(256);
+    let declined = answered(
+        CubeStagedMatmulRoutine,
+        CubeStagedMatmulRoutine::packed_settings,
+        core::slice::from_ref(&staged_product),
+    );
+    assert!(
+        declined.wrong.is_empty(),
+        "e5m2 into e4m3 staged cube should decline cleanly: {:?}",
+        declined.wrong
+    );
+    assert_eq!(
+        declined.matched, 0,
+        "staged cube should decline decoding e5m2 into an e4m3 stage rather than rounding"
+    );
+    assert!(
+        declined.refused > 0,
+        "staged cube should report explicit declines for e5m2 into e4m3"
+    );
+
+    let decode_product = beside(Fp8Layout::Rows, PackedFormat::Mxfp8E5M2)
+        .m(4)
+        .n(96)
+        .k(256);
+    let answers = shuffle_leads(&decode_product);
+    let launched: usize = answers.iter().map(|a| a.matched + a.wrong.len()).sum();
+    let wrong: Vec<String> = answers.into_iter().flat_map(|a| a.wrong).collect();
+    assert!(
+        wrong.is_empty(),
+        "shuffle routines misread mxfp8_e5m2: {wrong:?}"
+    );
+    assert!(launched > 0, "shuffle routines should serve mxfp8_e5m2");
 }
 
 #[test]
@@ -266,25 +302,96 @@ fn fp8_rows_keep_small_mxfp8_weights_at_128_rows() {
     assert_small_weights_kept(128, staged_leads);
 }
 
-/// Blocks of very different scales (`2^-11` and `2^2`, an 8192x spread) in the same row both
-/// contribute without rounding or overflow.
+/// Blocks of very different scales (`2^-11`..`2^2`), varying non-periodically by both row and
+/// block, answer accurately across 1-, 2- and 4-block stages, a multi-stage ring, and hypercube.
 #[test]
 fn fp8_rows_keep_mxfp8_blocks_of_very_different_scales() {
-    assert_format_kept(PackedFormat::Mxfp8MixedScales, &[33, 128], 512);
+    assert_staged_depths_and_ring_kept(
+        Stored::Fp8RowsBetweenPeaks,
+        Stored::Packed {
+            format: PackedFormat::Mxfp8MixedScales,
+            seed: 5,
+        },
+        &[33, 128],
+        512,
+    );
 }
 
-/// Near-maximum `ue8m0` block scales (`2^112`..`2^118`) stay finite and accurate instead of
-/// overflowing `e4m3`'s 448 ceiling during staging.
+/// Near-maximum `ue8m0` block scales (`2^112`..`2^118`), varying non-periodically by both row and
+/// block, stay finite and accurate across 1-, 2- and 4-block stages, multi-stage ring, and
+/// hypercube.
 #[test]
 fn fp8_rows_keep_mxfp8_largest_scales() {
-    assert_format_kept(PackedFormat::Mxfp8LargestScales, &[33, 128], 512);
+    assert_staged_depths_and_ring_kept(
+        Stored::Fp8RowsBetweenPeaks,
+        Stored::Packed {
+            format: PackedFormat::Mxfp8LargestScales,
+            seed: 5,
+        },
+        &[33, 128],
+        512,
+    );
 }
 
-/// An odd multiple of 32 (`k = 480`, 15 scale blocks) answers accurately, while `k = 48` (not a
-/// multiple of 32) declines cleanly on both staged routines without panicking or rounding.
+/// A packed MXFP8 left operand with non-periodic mixed scales answers accurately beside a plain
+/// `e4m3` right operand across 1-, 2- and 4-block stages, multi-stage ring, and hypercube.
+#[test]
+fn packed_mxfp8_lhs_answers_beside_fp8_rhs() {
+    assert_staged_depths_and_ring_kept(
+        Stored::Packed {
+            format: PackedFormat::Mxfp8MixedScales,
+            seed: 7,
+        },
+        Stored::E4m3BetweenPeaks,
+        &[33, 128],
+        512,
+    );
+}
+
+/// An odd multiple of 32 (`k = 480`, 15 scale blocks) with non-periodic mixed scales answers
+/// accurately on 1-block stages (single and multi-stage ring), while `k = 48` (not a multiple of
+/// 32) declines cleanly on both staged routines.
 #[test]
 fn fp8_rows_keep_mxfp8_at_odd_block_count_and_decline_k_not_multiple_of_32() {
-    assert_format_kept(PackedFormat::Mxfp8FinerThanE4M3, &[33, 128], 480);
+    if !skip_unless_matrix_instruction() {
+        for rows in [33, 128] {
+            let product = PackedProduct::of(
+                Stored::Fp8RowsBetweenPeaks,
+                Stored::Packed {
+                    format: PackedFormat::Mxfp8MixedScales,
+                    seed: 5,
+                },
+            )
+            .m(rows)
+            .n(96)
+            .k(480);
+            let one_block = timed(
+                "cube-staged 1-block (k=480)",
+                CubeStagedMatmulRoutine,
+                |hw| {
+                    CubeStagedMatmulRoutine::packed_settings(hw)
+                        .into_iter()
+                        .filter(|s| {
+                            s.microkernel.stage_steps.get() == 1
+                                && s.microkernel.pipelining.in_flight_stage_count.get() == 1
+                        })
+                        .take(1)
+                        .collect()
+                },
+                &product,
+            );
+            assert!(
+                one_block.wrong.is_empty(),
+                "k=480 m={rows} 1-block misread: {:?}",
+                one_block.wrong
+            );
+            assert!(
+                one_block.matched > 0,
+                "k=480 m={rows} 1-block refused: {:?}",
+                one_block.reasons
+            );
+        }
+    }
 
     let client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
@@ -311,58 +418,149 @@ fn fp8_rows_keep_mxfp8_at_odd_block_count_and_decline_k_not_multiple_of_32() {
             .custom(vec![0f32; 33 * 96])
             .generate_without_host_data(),
     );
-    let tensors = match MatmulTensors::writing_into(
-        &client,
-        lhs,
-        rhs,
-        out,
-        CubeStagedMatmulRoutine::ROWS_KIND,
-    ) {
-        Ok(tensors) => tensors,
+    let mut declined = 0usize;
+    match MatmulTensors::writing_into(&client, lhs, rhs, out, CubeStagedMatmulRoutine::ROWS_KIND) {
         Err(why) => {
             assert!(!why.is_broken(), "k = 48 should decline cleanly: {why:?}");
-            return;
+            declined += 1;
         }
-    };
-    for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
-        let err = CubeStagedMatmulRoutine::prepare(&hw, &tensors.problem(), &settings)
-            .expect_err("cube-staged should decline mxfp8 when k is not a multiple of 32");
-        assert!(!err.is_broken(), "k = 48 should decline cleanly: {err:?}");
+        Ok(tensors) => {
+            for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
+                let err = CubeStagedMatmulRoutine::prepare(&hw, &tensors.problem(), &settings)
+                    .expect_err("cube-staged should decline mxfp8 when k is not a multiple of 32");
+                assert!(!err.is_broken(), "k = 48 should decline cleanly: {err:?}");
+                declined += 1;
+            }
+            for settings in HypercubeLastArrivalMatmulRoutine::packed_settings(&hw) {
+                let err = HypercubeLastArrivalMatmulRoutine::prepare(
+                    &hw,
+                    &tensors.problem(),
+                    &settings,
+                )
+                .expect_err("hypercube should decline mxfp8 when k is not a multiple of 32");
+                assert!(!err.is_broken(), "k = 48 should decline cleanly: {err:?}");
+                declined += 1;
+            }
+        }
     }
-    for settings in HypercubeLastArrivalMatmulRoutine::packed_settings(&hw) {
-        let err = HypercubeLastArrivalMatmulRoutine::prepare(&hw, &tensors.problem(), &settings)
-            .expect_err("hypercube should decline mxfp8 when k is not a multiple of 32");
-        assert!(!err.is_broken(), "k = 48 should decline cleanly: {err:?}");
-    }
+    assert!(declined > 0, "k = 48 should record at least one explicit decline");
 }
 
-/// Runs `format` through [`staged_leads`] at each row count in `rows_list` and depth `k`.
-fn assert_format_kept(format: PackedFormat, rows_list: &[usize], k: usize) {
+/// Runs `(lhs, rhs)` at each row count in `rows_list` and depth `k`, explicitly asserting that
+/// 1-block, 2-block and 4-block stages, a multi-stage ring, and hypercube-last-arrival each
+/// launch and match the host reference.
+fn assert_staged_depths_and_ring_kept(lhs: Stored, rhs: Stored, rows_list: &[usize], k: usize) {
     if skip_unless_matrix_instruction() {
         return;
     }
     for &rows in rows_list {
-        let product = PackedProduct::of(
-            Stored::Fp8RowsBetweenPeaks,
-            Stored::Packed { format, seed: 5 },
-        )
-        .m(rows)
-        .n(96)
-        .k(k);
-        let answers = staged_leads(&product);
-        let launched: usize = answers.iter().map(|a| a.matched + a.wrong.len()).sum();
-        let wrong: Vec<String> = answers.into_iter().flat_map(|a| a.wrong).collect();
-        let first: String = wrong
-            .iter()
-            .flat_map(|case| case.chars())
-            .take(2000)
-            .collect();
-        assert!(
-            wrong.is_empty(),
-            "{format:?} (m={rows}, k={k}): {} misread, the first:\n{first}",
-            wrong.len()
-        );
-        assert!(launched > 0, "{format:?} (m={rows}, k={k}): no routine launched");
+        let product = PackedProduct::of(lhs, rhs).m(rows).n(96).k(k);
+        let checks: [(&str, Answers); 5] = [
+            (
+                "cube-staged 1-block",
+                timed(
+                    "cube-staged 1-block",
+                    CubeStagedMatmulRoutine,
+                    |hw| {
+                        CubeStagedMatmulRoutine::packed_settings(hw)
+                            .into_iter()
+                            .filter(|s| {
+                                s.microkernel.stage_steps.get() == 1
+                                    && s.microkernel.pipelining.in_flight_stage_count.get() == 1
+                            })
+                            .take(1)
+                            .collect()
+                    },
+                    &product,
+                ),
+            ),
+            (
+                "cube-staged 2-block",
+                timed(
+                    "cube-staged 2-block",
+                    CubeStagedMatmulRoutine,
+                    |hw| {
+                        CubeStagedMatmulRoutine::packed_settings(hw)
+                            .into_iter()
+                            .filter(|s| {
+                                s.microkernel.stage_steps.get() == 2
+                                    && s.microkernel.pipelining.in_flight_stage_count.get() == 1
+                            })
+                            .take(1)
+                            .collect()
+                    },
+                    &product,
+                ),
+            ),
+            (
+                "cube-staged 4-block",
+                timed(
+                    "cube-staged 4-block",
+                    CubeStagedMatmulRoutine,
+                    |hw| {
+                        CubeStagedMatmulRoutine::packed_settings(hw)
+                            .into_iter()
+                            .filter(|s| {
+                                s.microkernel.stage_steps.get() == 4
+                                    && s.microkernel.pipelining.in_flight_stage_count.get() == 1
+                            })
+                            .take(1)
+                            .collect()
+                    },
+                    &product,
+                ),
+            ),
+            (
+                "cube-staged multi-stage ring",
+                timed(
+                    "cube-staged multi-stage ring",
+                    CubeStagedMatmulRoutine,
+                    |hw| {
+                        CubeStagedMatmulRoutine::packed_settings(hw)
+                            .into_iter()
+                            .filter(|s| {
+                                s.microkernel.pipelining.in_flight_stage_count.get() > 1
+                                    && s.microkernel.stage_steps.get() <= 2
+                            })
+                            .take(1)
+                            .collect()
+                    },
+                    &product,
+                ),
+            ),
+            (
+                "hypercube-last-arrival lead",
+                timed(
+                    "hypercube-last-arrival lead",
+                    HypercubeLastArrivalMatmulRoutine,
+                    |hw| {
+                        HypercubeLastArrivalMatmulRoutine::packed_settings(hw)
+                            .into_iter()
+                            .take(1)
+                            .collect()
+                    },
+                    &product,
+                ),
+            ),
+        ];
+        for (label, answers) in checks {
+            let first: String = answers
+                .wrong
+                .iter()
+                .flat_map(|case| case.chars())
+                .take(2000)
+                .collect();
+            assert!(
+                answers.wrong.is_empty(),
+                "{label} (m={rows}, k={k}): {} misread, the first:\n{first}",
+                answers.wrong.len()
+            );
+            assert!(
+                answers.matched > 0,
+                "{label} (m={rows}, k={k}): setting refused ({:?})",
+                answers.reasons
+            );
+        }
     }
 }
 

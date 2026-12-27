@@ -11,6 +11,7 @@ use cubecl::quant::scheme::QuantStore;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
+use cubecl_common::e4m3;
 use cubek_matmul::Matmul;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{MatmulRoutine, MatmulTensors};
@@ -47,6 +48,9 @@ pub(crate) enum Stored {
     Fp8Rows { layout: Fp8Layout },
     /// An lhs of [`Fp8Rows::between_peaks`], row after row.
     Fp8RowsBetweenPeaks,
+    /// A plain `e4m3` rhs `[k, n]` holding `0` at every 32nd `k` and `4` elsewhere, so a packed
+    /// `lhs`'s peak anchors add nothing and positive weights never cancel.
+    E4m3BetweenPeaks,
     /// A rhs `[k, n]` packed along `k` in `format`, laid in the tile order the device's writer
     /// lays, its columns read as `roles` says.
     PackedInTiles {
@@ -172,6 +176,16 @@ impl PackedProduct {
             .collect()
     }
 
+    /// `[k, n]` `e4m3` values holding `0` where `k` is a multiple of 32 and `4` elsewhere.
+    fn e4m3_between_peaks(k: usize, n: usize) -> Vec<e4m3> {
+        (0..k)
+            .flat_map(|kk| {
+                let value = e4m3::from_f32(if kk.is_multiple_of(32) { 0. } else { 4. });
+                core::iter::repeat_n(value, n)
+            })
+            .collect()
+    }
+
     /// The tensors a routine reading rows as `rows_kind` says binds this product from on
     /// `client`'s device, the output left to the routine.
     ///
@@ -226,6 +240,10 @@ impl PackedProduct {
             Stored::Fp8Rows { layout } => Fp8Rows::of(dims).stored(client, layout),
             Stored::Fp8RowsBetweenPeaks => {
                 Fp8Rows::between_peaks(dims).stored(client, Fp8Layout::Rows)
+            }
+            Stored::E4m3BetweenPeaks => {
+                let values = Self::e4m3_between_peaks(dims[0], dims[1]);
+                StoredTensor::plain(upload(client, &dims, &values))
             }
             Stored::PackedInTiles {
                 format,
@@ -302,6 +320,14 @@ impl PackedProduct {
                 values: Fp8Rows::between_peaks([self.m, self.k]).dequantized(),
                 row_stride: self.k,
                 k_stride: 1,
+            },
+            (Stored::E4m3BetweenPeaks, _) => HostOperand::Dense {
+                values: Self::e4m3_between_peaks(self.k, self.n)
+                    .into_iter()
+                    .map(e4m3::to_f32)
+                    .collect(),
+                row_stride: 1,
+                k_stride: self.n,
             },
             (Stored::Bf16, _) => HostOperand::Dense {
                 values: Self::floats(self.k * self.n),

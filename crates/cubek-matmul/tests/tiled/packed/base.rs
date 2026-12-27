@@ -78,12 +78,12 @@ pub(crate) enum PackedFormat {
     Mxfp8FinerThanE4M3,
     /// [`Mxfp8FinerThanE4M3`](Self::Mxfp8FinerThanE4M3) with every value on a step of `e4m3`.
     Mxfp8OnE4M3Steps,
-    /// MXFP8 `e4m3` whose blocks alternate `2^-11` and `2^2` (an 8192x scale spread) within each
-    /// row, with codes sized so both small-scale and large-scale blocks contribute to every dot
-    /// product.
+    /// MXFP8 `e4m3` whose blocks mix small scales (`2^-11`, `2^-10`, finer than `e4m3`'s steps)
+    /// and large scales (`2^1`, `2^2`, past `e4m3`'s 448 ceiling), varying non-periodically by
+    /// both row and block with codes sized so both contribute to every dot product.
     Mxfp8MixedScales,
-    /// MXFP8 `e4m3` with near-maximum `ue8m0` block scales (`2^112`..`2^118`), far past `e4m3`'s
-    /// 448 ceiling while keeping each block and `bf16` dot product finite.
+    /// MXFP8 `e4m3` with near-maximum `ue8m0` block scales (`2^112`..`2^118`), varying
+    /// non-periodically by both row and block while keeping each block and `bf16` sum finite.
     Mxfp8LargestScales,
 }
 
@@ -462,24 +462,28 @@ impl PackedSlabsSpec {
         (0..self.slabs * self.rows * self.k)
             .map(|i| {
                 let (block_at, within) = (i / block, i % block);
+                let row = i / self.k;
                 let block_in_row = (i % self.k) / block;
                 let h = hashed(block_at, self.seed);
+                let h_rb = hashed(row * 1009 + block_in_row, self.seed);
+                let mixed_small = (h_rb & 1) == 0;
                 let mantissa = match block_scales(scheme).dtype {
                     ScaleDtype::UE8M0 => MANTISSAS[0],
                     _ => MANTISSAS[h % 4],
                 };
                 let exponent = match self.format {
                     PackedFormat::Nvfp4WideBlockScales
-                    | PackedFormat::Nvfp4WideBlockScalesRowFactored => 7 - (i / self.k % 12) as i32,
+                    | PackedFormat::Nvfp4WideBlockScalesRowFactored => 7 - (row % 12) as i32,
                     PackedFormat::Mxfp8FinerThanE4M3 | PackedFormat::Mxfp8OnE4M3Steps => -11,
-                    PackedFormat::Mxfp8MixedScales => [-11, 2][block_in_row % 2],
-                    PackedFormat::Mxfp8LargestScales => [112, 114, 116, 118][block_in_row % 4],
+                    PackedFormat::Mxfp8MixedScales if mixed_small => [-11, -10][(h_rb >> 1) & 1],
+                    PackedFormat::Mxfp8MixedScales => [1, 2][(h_rb >> 1) & 1],
+                    PackedFormat::Mxfp8LargestScales => 112 + (h_rb % 7) as i32,
                     _ => -headroom - ((h / 4) % 3) as i32,
                 };
                 let scale = mantissa * 2f32.powi(exponent);
                 let code = match (self.format, within) {
                     (_, 0) => anchor,
-                    (PackedFormat::Mxfp8MixedScales, _) if block_in_row % 2 == 0 => {
+                    (PackedFormat::Mxfp8MixedScales, _) if mixed_small => {
                         [1., 5., 9., 13.][hashed(i, self.seed) % 4]
                     }
                     (PackedFormat::Mxfp8MixedScales, _) => {
