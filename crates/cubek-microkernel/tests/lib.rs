@@ -15,7 +15,5 @@ mod matmul;
 mod row_reduce;
 #[cfg(feature = "split-keys-merge")]
 mod split_keys_merge;
-#[cfg(feature = "swiglu")]
-mod swiglu;
 #[cfg(feature = "window-reduce")]
 mod window_reduce;

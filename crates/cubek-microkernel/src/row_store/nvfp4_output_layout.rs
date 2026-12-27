@@ -8,7 +8,9 @@ use cubecl::{self as cubecl, CubeLaunch, CubeType, cube, prelude::*};
 #[derive(CubeType, CubeLaunch, Clone)]
 #[expand(derive(Clone))]
 pub struct RowsNvfp4Layout {
+    /// Stride between consecutive rows in `u32` packed-value words.
     pub row_words: u32,
+    /// Stride between consecutive rows in `u32` packed block-scale words.
     pub row_scale_words: u32,
 }
 
@@ -42,11 +44,15 @@ impl RowsNvfp4Layout {
 #[derive(CubeType, CubeLaunch, Clone)]
 #[expand(derive(Clone))]
 pub struct TileOrderNvfp4Layout {
+    /// Number of columns per stored tile (a positive multiple of 64).
     #[cube(comptime)]
     pub tile_k: usize,
+    /// Number of rows per stored tile strip.
     #[cube(comptime)]
     pub tile_rows: usize,
+    /// Stride between consecutive row strips in `u32` packed-value words.
     pub strip_words: u32,
+    /// Stride between consecutive row strips in `u32` packed block-scale words.
     pub strip_scale_words: u32,
 }
 
@@ -117,5 +123,72 @@ impl Nvfp4OutputLayout {
             Nvfp4OutputLayout::Rows(layout) => layout.indices(r, k_start, lane_in_group),
             Nvfp4OutputLayout::TileOrder(layout) => layout.indices(r, k_start, lane_in_group),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::TestRuntime;
+
+    #[cube(harness)]
+    fn eval_rows_indices(
+        row_words: u32,
+        row_scale_words: u32,
+        r: u32,
+        k_start: u32,
+        lane: u32,
+    ) -> (u32, u32) {
+        let layout = Nvfp4OutputLayout::new_Rows(RowsNvfp4Layout {
+            row_words,
+            row_scale_words,
+        });
+        layout.indices(r, k_start, lane)
+    }
+
+    #[cube(harness)]
+    fn eval_tile_order_indices(
+        #[comptime] tile_k: usize,
+        #[comptime] tile_rows: usize,
+        strip_words: u32,
+        strip_scale_words: u32,
+        r: u32,
+        k_start: u32,
+        lane: u32,
+    ) -> (u32, u32) {
+        let layout = Nvfp4OutputLayout::new_TileOrder(TileOrderNvfp4Layout {
+            tile_k,
+            tile_rows,
+            strip_words,
+            strip_scale_words,
+        });
+        layout.indices(r, k_start, lane)
+    }
+
+    #[test]
+    fn rows_layout_computes_row_major_word_and_scale_indices() {
+        let (word_idx, scale_idx) = eval_rows_indices::harness::<TestRuntime>(32, 4, 3, 128, 5);
+        assert_eq!(word_idx, 3 * 32 + 128 / 8 + 5);
+        assert_eq!(scale_idx, 3 * 4 + 128 / 64);
+    }
+
+    #[test]
+    fn tile_order_layout_computes_tiled_word_and_scale_indices() {
+        let strip_words = 2 * 16 * 16;
+        let strip_scale_words = 2 * 16 * 2;
+        let (word_idx, scale_idx) = eval_tile_order_indices::harness::<TestRuntime>(
+            128,
+            16,
+            strip_words,
+            strip_scale_words,
+            19,
+            192,
+            6,
+        );
+        // strip = 1, r_in = 3, k_tile = 1, k_group = 1
+        let expected_word = strip_words + 16 * 16 + 3 * 16 + 8 + 6;
+        let expected_scale = strip_scale_words + 16 * 2 + 3 * 2 + 1;
+        assert_eq!(word_idx, expected_word);
+        assert_eq!(scale_idx, expected_scale);
     }
 }

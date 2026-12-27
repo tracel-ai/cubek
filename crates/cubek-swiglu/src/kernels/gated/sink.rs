@@ -17,10 +17,14 @@ use cubecl::tile::layout::ElemAlignment;
 use cubek_matmul::kernels::{
     MatmulRegionBinding, MatmulRegionOutput, MatmulRegionSpec, MatmulTensors,
 };
-use cubek_microkernel::swiglu::cube::{
-    CubeRegionNvfp4SwigluMicrokernel, CubeRegionSwigluMicrokernel, Nvfp4Packing,
+use cubek_microkernel::map::cube::{CubeRegionMapMicrokernel, CubeRegionNvfp4MapMicrokernel};
+use cubek_microkernel::map::{
+    MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
+    MapStepOp,
 };
+use cubek_microkernel::row_store::Nvfp4Packing;
 use cubek_std::Hardware;
+use cubek_std::matmul_dimensions::S;
 use cubek_std::microkernel::GlobalStream;
 use cubek_std::routine::{Breakable, Grid};
 
@@ -34,9 +38,9 @@ pub const GATED_PRODUCT_PAST_32_BITS: Decline = Decline::Unserved {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GatedSinkMicrokernel {
     /// Float-half gating (with optional `amax` reduction).
-    Half(CubeRegionSwigluMicrokernel),
+    Half(CubeRegionMapMicrokernel),
     /// Direct in-register SwiGLU + NVFP4 quantization.
-    Nvfp4(CubeRegionNvfp4SwigluMicrokernel),
+    Nvfp4(CubeRegionNvfp4MapMicrokernel),
 }
 
 impl GatedSinkMicrokernel {
@@ -51,14 +55,48 @@ impl GatedSinkMicrokernel {
         why: "fused SwiGLU amax requires shared and global u32 atomic max",
     };
 
+    /// Returns the compile-time SwiGLU [`MapProgram`] reading gate (`S = 0`) and up (`S = 1`)
+    /// from input operand `0`.
+    pub(crate) const fn swiglu_program() -> MapProgram {
+        let mut inputs = [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT];
+        inputs[0] = MapInputView {
+            operand_index: 0,
+            restricted_dim: Some((S, 0)),
+        };
+        inputs[1] = MapInputView {
+            operand_index: 0,
+            restricted_dim: Some((S, 1)),
+        };
+        let mut steps = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
+        steps[0] = MapStep {
+            op: MapStepOp::Silu,
+            lhs: MapOperand::Input(0),
+            rhs: MapOperand::Unused,
+        };
+        steps[1] = MapStep {
+            op: MapStepOp::Mul,
+            lhs: MapOperand::Step(0),
+            rhs: MapOperand::Input(1),
+        };
+        MapProgram {
+            input_count: 2,
+            inputs,
+            step_count: 2,
+            steps,
+            output_step_index: 1,
+            has_scalar_input: false,
+        }
+    }
+
     /// Constructs the gating microkernel matching `output` and the product's `element`.
     pub(crate) fn for_output(output: &GatedOutputFormat, element: ElemType) -> Self {
+        let program = Self::swiglu_program();
         match output {
             GatedOutputFormat::Float { .. } => {
-                Self::Half(CubeRegionSwigluMicrokernel::new(element))
+                Self::Half(CubeRegionMapMicrokernel::new(element, program))
             }
             GatedOutputFormat::Quantized { .. } => {
-                Self::Nvfp4(CubeRegionNvfp4SwigluMicrokernel::new(element))
+                Self::Nvfp4(CubeRegionNvfp4MapMicrokernel::new(element, program))
             }
         }
     }
@@ -76,7 +114,7 @@ impl GatedSinkMicrokernel {
                 output_start_bytes: start_bytes,
                 extra_shared_memory_bytes: match problem.epilogue.amax {
                     false => 0,
-                    true => CubeRegionSwigluMicrokernel::AMAX_SHARED_BYTES,
+                    true => CubeRegionMapMicrokernel::AMAX_SHARED_BYTES,
                 },
             },
             GatedOutputFormat::Quantized { .. } => MatmulRegionSpec {
@@ -315,7 +353,7 @@ impl GatedSinkMicrokernel {
 fn half_sink_operand(
     half: cubecl::tile::TileTensorLaunch,
     amax: Option<&cubecl::std::tensor::TensorHandle>,
-    microkernel: CubeRegionSwigluMicrokernel,
+    microkernel: CubeRegionMapMicrokernel,
 ) -> GatedSwigluSinkOperand {
     let amax = amax.map(|handle| {
         // SAFETY: the launch's `call.served_tensors()` ran `validate_amax_handle()`, verifying

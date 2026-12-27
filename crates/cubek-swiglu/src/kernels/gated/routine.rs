@@ -10,11 +10,9 @@ use cubek_matmul::kernels::{
     CubeStagedRegionMatmulRoutine, CubeStagedRegionMatmulRoutineSettings, CubeStagedRegionProblem,
     MatmulPartitioning, MatmulRegion, MatmulRegionPrepared, MatmulRegionStrategy,
 };
+use cubek_microkernel::map::cube::{CubeRegionMapMicrokernel, CubeRegionNvfp4MapMicrokernel};
 use cubek_microkernel::matmul::MatmulOperand;
 use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
-use cubek_microkernel::swiglu::cube::{
-    CubeRegionNvfp4SwigluMicrokernel, CubeRegionSwigluMicrokernel,
-};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{GlobalStream, KernelEstimate};
 use cubek_std::routine::{Grid, Routine};
@@ -186,9 +184,12 @@ impl Routine for CubeStagedGatedProductRoutine {
             &grid,
         )?;
         let element = problem.product.elements.out;
+        let program = GatedSinkMicrokernel::swiglu_program();
         let sink = match has_quantize {
-            false => GatedSinkMicrokernel::Half(CubeRegionSwigluMicrokernel::new(element)),
-            true => GatedSinkMicrokernel::Nvfp4(CubeRegionNvfp4SwigluMicrokernel::new(element)),
+            false => GatedSinkMicrokernel::Half(CubeRegionMapMicrokernel::new(element, program)),
+            true => {
+                GatedSinkMicrokernel::Nvfp4(CubeRegionNvfp4MapMicrokernel::new(element, program))
+            }
         };
         Ok((
             CubeStagedGatedProductRoutineBlueprint {
@@ -270,7 +271,7 @@ mod tests {
     use cubecl::quant::scheme::QuantScheme;
     use cubecl::tile::layout::ElemAlignment;
     use cubek_matmul::kernels::{MatmulRegionSpec, MatmulRoutineProblem};
-    use cubek_microkernel::swiglu::cube::CubeRegionSwigluMicrokernel;
+    use cubek_microkernel::map::cube::CubeRegionMapMicrokernel;
     use cubek_std::devices;
     use cubek_std::layout::ColumnRoles;
     use cubek_std::layout::tile_order;
@@ -573,7 +574,7 @@ mod tests {
     }
 
     /// `prepare` accounts for the amax reduction's shared memory
-    /// ([`CubeRegionSwigluMicrokernel::AMAX_SHARED_BYTES`]) in `grid.shared_memory` and declines
+    /// ([`CubeRegionMapMicrokernel::AMAX_SHARED_BYTES`]) in `grid.shared_memory` and declines
     /// with `SharedMemoryPastDevice` when that addition exceeds the device budget.
     #[test]
     fn fused_amax_reserves_shared_memory_and_declines_past_budget() {
@@ -594,7 +595,7 @@ mod tests {
             .expect("SwigluAmax should prepare on RTX PRO 6000");
         assert_eq!(
             amax_grid.shared_memory,
-            plain_grid.shared_memory + CubeRegionSwigluMicrokernel::AMAX_SHARED_BYTES
+            plain_grid.shared_memory + CubeRegionMapMicrokernel::AMAX_SHARED_BYTES
         );
 
         let mut tight_hw = hw.clone();

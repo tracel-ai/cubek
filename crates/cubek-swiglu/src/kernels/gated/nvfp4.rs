@@ -5,7 +5,7 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::QuantScheme;
 use cubecl::server::Handle;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::swiglu::cube::{
+use cubek_microkernel::row_store::{
     Nvfp4OutputLayoutArgs, RowsNvfp4LayoutLaunch, TileOrderNvfp4LayoutLaunch,
 };
 
@@ -291,7 +291,7 @@ impl Nvfp4LayoutSpec {
 }
 
 /// The float element an NVFP4 sink's calibration bound holds, which picks the
-/// [`BoundScalar`](cubek_microkernel::swiglu::cube::BoundScalar) its launch binds.
+/// [`BoundScalar`](cubek_microkernel::row_store::BoundScalar) its launch binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundElement {
     F32,

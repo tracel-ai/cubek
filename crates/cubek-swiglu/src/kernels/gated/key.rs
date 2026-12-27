@@ -6,7 +6,7 @@ use cubecl::quant::scheme::QuantScheme;
 use cubecl::tile::launch::Decline;
 use cubecl::{self as cubecl, AutotuneKey};
 use cubek_matmul::kernels::MatmulKey;
-use cubek_microkernel::swiglu::cube::Nvfp4Packing;
+use cubek_microkernel::row_store::Nvfp4Packing;
 use serde::{Deserialize, Serialize};
 
 /// Declined when a gated product's output is quantized under a scheme other than NVFP4, the one

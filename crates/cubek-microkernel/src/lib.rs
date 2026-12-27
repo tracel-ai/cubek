@@ -40,14 +40,13 @@
 //! - `radix_top_k`: `CubeRadixTopKMicrokernel`, `HypercubeRadixTopKMicrokernel`, and `OrderKey`.
 //! - `zero`: `UnitDirectZeroMicrokernel`.
 //! - `map`: `UnitMapMicrokernel`, `PlaneMapMicrokernel`, `CubeMapMicrokernel`,
-//!   `CubeTileCastMicrokernel`, `PrngState`, `LinearFilter`, `CubicFilter`, and `LanczosFilter`.
+//!   `CubeRegionMapMicrokernel`, `CubeRegionNvfp4MapMicrokernel`, `CubeTileCastMicrokernel`,
+//!   `PrngState`, `LinearFilter`, `CubicFilter`, and `LanczosFilter`.
 //! - `row_reduce`: `PlaneRowReduceMicrokernel`, `CubeRowReduceMicrokernel`, and
 //!   `CubeGroupsRowReduceMicrokernel`.
 //! - `window_reduce`: `CubeWindowReduceMicrokernel`.
 //! - `fft`: `CubeFftMicrokernel` and `UnitFftMicrokernel`.
-//! - `swiglu`: `CubeRegionSwigluMicrokernel` and `CubeRegionNvfp4SwigluMicrokernel` (quantizing
-//!   to `Nvfp4Packing`).
-//! - `row_store`: `CubeStore` and `OwnerLines`.
+//! - `row_store`: `CubeStore`, `OwnerLines`, and `Nvfp4Packing`.
 //!
 //! A folder per problem, behind its family's feature: what the problem is in its `base`, beside a
 //! folder per scope. What every family shares, as the ring a staged walk holds its stages in, is
@@ -76,8 +75,6 @@ pub mod row_reduce;
 pub mod row_store;
 #[cfg(feature = "split-keys-merge")]
 pub mod split_keys_merge;
-#[cfg(feature = "swiglu")]
-pub mod swiglu;
 #[cfg(feature = "window-reduce")]
 pub mod window_reduce;
 #[cfg(feature = "zero")]

@@ -216,8 +216,8 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind, Type, UIntKind};
     use cubecl::tile::layout::ElemAlignment;
     use cubek_matmul::kernels::MatmulRoutineProblem;
+    use cubek_microkernel::map::cube::CubeRegionMapMicrokernel;
     use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
-    use cubek_microkernel::swiglu::cube::CubeRegionSwigluMicrokernel;
     use cubek_std::devices;
     use cubek_std::layout::ColumnRoles;
     use cubek_std::layout::stored::{Operand, Packing};
@@ -404,7 +404,7 @@ mod tests {
         assert_eq!(bp.mode, GatedSink::SwigluAmax);
         assert_eq!(
             amax_grid.shared_memory,
-            plain_grid.shared_memory + CubeRegionSwigluMicrokernel::AMAX_SHARED_BYTES
+            plain_grid.shared_memory + CubeRegionMapMicrokernel::AMAX_SHARED_BYTES
         );
 
         let mut tight = hw.clone();
