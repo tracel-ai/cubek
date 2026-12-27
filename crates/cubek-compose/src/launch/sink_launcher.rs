@@ -7,7 +7,7 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::kind::Write;
 use cubecl::tile::launch::{
-    Buffered, Decline, DestinationLaunch, StoredTileOperand, TileOperand, TmaStored, Unbound,
+    Buffered, Decline, DestinationLaunch, StoredTileOperand, TileOperand, Unbound,
 };
 use cubecl::tile::layout::ElemAlignment;
 use cubek_microkernel::arrival::HypercubeArrivalGate;
@@ -41,7 +41,6 @@ enum SinkTarget {
     Unit,
     Plane,
     Cube,
-    CubeTma(Box<TileTensorLaunch>),
     Hypercube(Box<HypercubeExchange>),
 }
 
@@ -73,10 +72,7 @@ impl SinkLauncher {
         let target = match binding.scope {
             Scope::Unit => SinkTarget::Unit,
             Scope::Plane => SinkTarget::Plane,
-            Scope::Cube | Scope::PlaneGroup(_) => match binding.tma_output {
-                Some(tma) => SinkTarget::CubeTma(Box::new(tma)),
-                None => SinkTarget::Cube,
-            },
+            Scope::Cube | Scope::PlaneGroup(_) => SinkTarget::Cube,
             Scope::Hypercube => validate_hypercube_exchange(hw, binding.hypercube)?,
             Scope::UnitGroup(_) | Scope::CubeGroup(_) => {
                 return Err(Decline::Broken {
@@ -160,20 +156,6 @@ impl SinkLauncher {
                     self.blueprint,
                     self.elements,
                 ),
-                SinkTarget::CubeTma(tma_out) => {
-                    CubeRoutine::launch::<TmaStored, StoredTileOperand>(
-                        &self.client,
-                        &self.grid,
-                        width,
-                        self.operands,
-                        None,
-                        *tma_out,
-                        None,
-                        self.partitioning,
-                        self.blueprint,
-                        self.elements,
-                    )
-                }
                 SinkTarget::Hypercube(exchange) => launch_hypercube_sink::<O>(
                     &self.client,
                     &self.grid,

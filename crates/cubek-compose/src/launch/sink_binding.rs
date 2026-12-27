@@ -50,9 +50,8 @@ pub struct SinkOperands {
 ///
 /// # Assumptions
 ///
-/// - Every tensor or descriptor in `operands`, `tma_output`, and `hypercube.slots` was bound
-///   through the same launcher that produced `partitioning` and `unbound`, matching `blueprint`
-///   and `grid`.
+/// - Every tensor or descriptor in `operands` and `hypercube.slots` was bound through the same
+///   launcher that produced `partitioning` and `unbound`, matching `blueprint` and `grid`.
 /// - When `scope` is [`Scope::Hypercube`], `hypercube` is `Some`, its `slots` hold at least the
 ///   partitioning's arrival slots in `elements[0]`, and its `arrivals` hold at least the
 ///   partitioning's arrival counters.
@@ -68,8 +67,6 @@ pub struct SinkBinding {
     pub operands: KernelOperandsLaunch,
     /// Unbound output specification handed to the caller's destination constructor.
     pub unbound: Unbound,
-    /// Optional TMA output descriptor used when a cube-scope stage stores via TMA.
-    pub tma_output: Option<TileTensorLaunch>,
     /// Optional cross-cube exchange state required when `scope` is [`Scope::Hypercube`].
     pub hypercube: Option<HypercubeExchange>,
     /// Element types `[accum, lhs, rhs, out]` defining the kernel's numeric type parameters.
