@@ -2,6 +2,7 @@
 
 pub mod atomic_destination;
 pub mod boxed_tile;
+pub mod contract_meta;
 pub mod extra_operands;
 pub mod operands;
 pub mod prepared;
@@ -15,6 +16,7 @@ pub mod void_destination;
 
 pub use atomic_destination::AtomicDestination;
 pub use boxed_tile::BoxedTileTensor;
+pub use contract_meta::ContractBindMeta;
 pub use extra_operands::{
     ExtraOperands, ExtraOperandsInnerCompilationArg, ExtraOperandsInnerLaunch,
 };

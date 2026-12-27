@@ -472,10 +472,17 @@ impl TiledContractSpecs {
             rhs: self.rhs_binding.placement.start_bytes,
             out: self.out_binding.placement.start_bytes,
         };
+        let out_stored_tile = match self.epilogue.is_some() {
+            true => self
+                .prod_binding
+                .and_then(|binding| binding.stored_tile)
+                .map(to_matmul_stored_tile),
+            false => self.out_binding.stored_tile.map(to_matmul_stored_tile),
+        };
         let stored_tiles = MatmulOperands {
             lhs: self.lhs_binding.stored_tile.map(to_matmul_stored_tile),
             rhs: self.rhs_binding.stored_tile.map(to_matmul_stored_tile),
-            out: self.out_binding.stored_tile.map(to_matmul_stored_tile),
+            out: out_stored_tile,
         };
         let reading = match self.lhs_binding.rounded_tf32 || self.rhs_binding.rounded_tf32 {
             true => MatmulReading::Rounded,
@@ -1659,9 +1666,7 @@ fn resolve_product_out_elem(
     out: &OperandBindingSpec,
     prod: Option<&OperandBindingSpec>,
 ) -> ElemType {
-    if let Some(prod_spec) = prod
-        && prod_spec.storage_elem.is_float()
-    {
+    if let Some(prod_spec) = prod {
         return prod_spec.storage_elem;
     }
     if out.scheme.store == QuantStore::Native || out.storage_elem.is_float() {

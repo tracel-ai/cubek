@@ -157,10 +157,16 @@ impl RegionEpilogueSpec {
         }
     }
 
-    /// Whether this epilogue writes float outputs through the served destination (rather than
-    /// writing packed NVFP4 words directly to `raw_outputs`).
+    /// Whether this epilogue writes float outputs through the served destination without side-band
+    /// raw outputs (so an external sink can consume its output).
     pub const fn supports_served_sink(&self) -> bool {
-        matches!(self.output, RegionEpilogueOutput::Float { .. })
+        matches!(
+            self.output,
+            RegionEpilogueOutput::Float {
+                with_amax: false,
+                ..
+            }
+        )
     }
 
     /// Validates hardware capabilities and problem geometry before preparing the underlying
@@ -189,13 +195,17 @@ impl RegionEpilogueSpec {
                 with_amax: true, ..
             } => check_amax_support(hw),
             RegionEpilogueOutput::Nvfp4 {
-                with_amax: true, ..
-            } => Err(REGION_QUANTIZED_AMAX_UNSERVED),
-            RegionEpilogueOutput::Nvfp4 {
                 scheme,
                 layout,
-                with_amax: false,
-            } => check_nvfp4_support(hw, rows, cols, out_elem, &scheme, layout),
+                with_amax,
+            } => {
+                let packing =
+                    Nvfp4Packing::try_from_scheme(&scheme).ok_or(REGION_SCHEME_UNSERVED)?;
+                if with_amax {
+                    return Err(REGION_QUANTIZED_AMAX_UNSERVED);
+                }
+                check_nvfp4_support(hw, rows, cols, out_elem, packing, layout)
+            }
         }
     }
 
@@ -594,7 +604,7 @@ fn check_nvfp4_support(
     rows: usize,
     n_half: usize,
     out_elem: ElemType,
-    scheme: &QuantScheme,
+    packing: Nvfp4Packing,
     layout: Nvfp4OutputLayoutKind,
 ) -> Result<(), Decline> {
     let valid_out = matches!(
@@ -621,7 +631,6 @@ fn check_nvfp4_support(
     if !has_e4m3 {
         return Err(REGION_NVFP4_NEEDS_E4M3_CONVERSION);
     }
-    let packing = Nvfp4Packing::try_from_scheme(scheme).ok_or(REGION_SCHEME_UNSERVED)?;
     let group = packing.group_value_count();
     if n_half == 0 || !n_half.is_multiple_of(group) {
         return Err(REGION_NVFP4_LAYOUT_UNSERVED);

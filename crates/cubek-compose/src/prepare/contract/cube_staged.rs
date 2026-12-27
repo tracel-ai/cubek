@@ -39,6 +39,7 @@ use super::specs::{
     MATMUL_PACKED_WALK_PAST_K, PACKED_WORD, TILED_CONTRACT_UNSUPPORTED, TiledContractProblem,
     TiledContractSpecs, TiledPartitioning, TiledView,
 };
+use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{
     ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode, MicrokernelNode, StagePlan,
 };
@@ -412,6 +413,21 @@ impl CubeStagedContractPreparer {
         let compiled =
             partitioning.kernel_compiling(&read.compiled_dims(placed.item.blocks.as_ref()));
         let est_cube_space = partitioning.cube_space();
+        let contract_meta = Box::new(ContractBindMeta {
+            fill_engine: statement.fill_engine,
+            orders: statement.orders,
+            block_scales,
+            tma_block_scales: statement.block_scales,
+            outer_scale: statement.outer_scale,
+            planned_space: statement.planned_space,
+            stage: Some(partitioning.stage()),
+            kernel_elements: placed.contracted.kernel_elements(),
+            is_block_scaled: microkernel.plane().instruction().block_scaled(),
+            streaming_rhs: false,
+            roles: read.roles,
+            box_row_count,
+            box_col_count,
+        });
         let node = match read.epilogue {
             Some(epilogue) => MicrokernelNode::Contract(ContractMicrokernel::CubeRegionContract(
                 Box::new(CubeRegionContractNode {
@@ -449,6 +465,7 @@ impl CubeStagedContractPreparer {
             uses_tma_store: is_tma_store,
             supports_region_handoff: is_region,
             compiled_partitioning: Some(compiled),
+            contract_meta: Some(contract_meta),
         };
         StageExtractor::new(stage).finalize_prepared_grid(
             hw,

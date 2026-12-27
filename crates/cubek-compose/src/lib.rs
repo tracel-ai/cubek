@@ -36,11 +36,11 @@ mod select;
 pub use blueprint::{CompositionBlueprint, SharedBlueprint};
 pub use candidate::Candidate;
 pub use launch::{
-    AtomicDestination, BoxedTileTensor, ExtraOperands, ExtraOperandsInnerCompilationArg,
-    ExtraOperandsInnerLaunch, HypercubeExchange, HypercubeMergeArgs, KernelOperands,
-    KernelOperandsLaunch, LaunchOperands, PartitioningArg, PreparedLaunch, PreparedSink,
-    RawOutputs, RawOutputsInnerCompilationArg, RawOutputsLaunch, RawTensor, RawTensorLaunch,
-    SinkBinding, SinkOperands, SinkValidationInput, VoidDestination,
+    AtomicDestination, BoxedTileTensor, ContractBindMeta, ExtraOperands,
+    ExtraOperandsInnerCompilationArg, ExtraOperandsInnerLaunch, HypercubeExchange,
+    HypercubeMergeArgs, KernelOperands, KernelOperandsLaunch, LaunchOperands, PartitioningArg,
+    PreparedLaunch, PreparedSink, RawOutputs, RawOutputsInnerCompilationArg, RawOutputsLaunch,
+    RawTensor, RawTensorLaunch, SinkBinding, SinkOperands, SinkValidationInput, VoidDestination,
 };
 pub use plan::ExecutionPlan;
 pub use planning::{
@@ -49,6 +49,13 @@ pub use planning::{
     DomainTransformMicrokernel, HypercubeShuffleContractNode, MapMicrokernel,
     MicrokernelComposition, MicrokernelNode, Nvfp4OutputLayoutKind, PlaneWindowContractNode,
     ReduceMicrokernel, RegionEpilogue, StagePlan, StageProblem,
+};
+pub use prepare::contract::cube_shuffle::CUBE_SHUFFLE_REGION_PACKED_RHS_ONLY;
+pub use prepare::contract::epilogue::{
+    REGION_AMAX_ATOMIC_UNSUPPORTED, REGION_NVFP4_BOX_N_UNALIGNED, REGION_NVFP4_LAYOUT_UNSERVED,
+    REGION_NVFP4_NEEDS_E2M1_CONVERSION, REGION_NVFP4_NEEDS_E4M3_CONVERSION,
+    REGION_NVFP4_OUT_ELEMENT_UNSERVED, REGION_NVFP4_PLANE_WIDTH_UNALIGNED,
+    REGION_PRODUCT_PAST_32_BITS, REGION_QUANTIZED_AMAX_UNSERVED, REGION_SCHEME_UNSERVED,
 };
 pub use prepare::row_reduce::ENCODED_STORE_NEEDS_CUBE;
 pub use prepare::{WorkspaceBudget, WorkspaceLayout, WorkspacePolicy};

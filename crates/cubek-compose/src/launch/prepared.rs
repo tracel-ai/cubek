@@ -16,6 +16,7 @@ use cubek_std::sink::{SinkContract, SinkOutputShape};
 use cubek_std::tensor::PlainTensor;
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::contract_meta::ContractBindMeta;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::launch::sink_launcher::SinkLauncher;
@@ -87,7 +88,9 @@ struct PreparedLaunchInner {
     operand_widths: Option<[usize; 3]>,
     masks_out: bool,
     uses_tma_store: bool,
+    supports_sink: bool,
     supports_region_handoff: bool,
+    contract_meta: Option<Box<ContractBindMeta>>,
     workspace_bytes: usize,
     workspace_layout: Option<WorkspaceLayout>,
     estimate: Option<KernelEstimate>,
@@ -256,9 +259,20 @@ impl PreparedLaunch {
         self.inner.uses_tma_store
     }
 
+    /// Returns whether the prepared launch can write directly into a caller-supplied external sink.
+    pub fn supports_sink(&self) -> bool {
+        self.inner.supports_sink
+    }
+
     /// Returns whether the prepared launch drains each cube's whole output box for region handoff.
     pub fn supports_region_handoff(&self) -> bool {
         self.inner.supports_region_handoff
+    }
+
+    /// Borrows the pure tiled-contraction binding metadata settled during preparation, when
+    /// applicable.
+    pub fn contract_meta(&self) -> Option<&ContractBindMeta> {
+        self.inner.contract_meta.as_deref()
     }
 
     /// Returns the sum of non-retained scratch buffer bytes required by this launch.
@@ -434,7 +448,9 @@ impl PreparedLaunch {
                 operand_widths: stage.operand_widths,
                 masks_out: stage.masks_out,
                 uses_tma_store: stage.uses_tma_store,
+                supports_sink: stage.supports_sink,
                 supports_region_handoff: stage.supports_region_handoff,
+                contract_meta: stage.contract_meta,
                 workspace_bytes: stage.workspace_bytes,
                 workspace_layout: stage.workspace_layout,
                 estimate: stage.estimate,

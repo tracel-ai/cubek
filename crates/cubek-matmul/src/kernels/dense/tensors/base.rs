@@ -16,6 +16,7 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::{Bound, Decline, Unbound};
 use cubecl::tile::{Dimension, Launcher, StageStorage, TileTensorLaunch};
 use cubecl_environment::sync::{Arc, SyncOnceCell};
+use cubek_compose::PreparedLaunch;
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulMicrokernel, MatmulOperands, MatmulRowsKind, MatmulStage, MatmulWorkItem,
 };
@@ -341,6 +342,43 @@ impl MatmulTensors<MatmulRegionOutput> {
         elem: ElemType,
     ) -> Result<Self, Decline> {
         MatmulAdmitter::admit_for_region_unbound(client, lhs, rhs, roles, elem)
+    }
+
+    /// Binds `lhs`, `rhs`, and any `half` float output under `prepared`'s cached tile launcher.
+    ///
+    /// # Assumptions
+    ///
+    /// - `prepared` was prepared for `self.problem()` on `self.client()`'s hardware with region
+    ///   handoff enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Broken`] if `prepared` lacks tiled-contraction metadata, was prepared
+    /// for different column roles, or fails descriptor or operand binding.
+    pub fn bind_region_prepared(
+        &self,
+        prepared: &PreparedLaunch,
+    ) -> Result<(Launcher, TileTensorLaunch, TileTensorLaunch, Option<Bound>), Decline> {
+        MatmulBinder::bind_region_prepared(self, prepared)
+    }
+
+    /// Binds `lhs`, `rhs`, and an [`Unbound`] half-output specification under `prepared`'s cached
+    /// tile launcher for an external sink launch.
+    ///
+    /// # Assumptions
+    ///
+    /// - `prepared` was prepared for `self.problem()` on `self.client()`'s hardware with region
+    ///   handoff and external sink support enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Broken`] if `prepared` lacks tiled-contraction metadata, was prepared
+    /// for different column roles, or fails descriptor or operand binding.
+    pub fn bind_region_sink_prepared(
+        &self,
+        prepared: &PreparedLaunch,
+    ) -> Result<(Launcher, TileTensorLaunch, TileTensorLaunch, Unbound), Decline> {
+        MatmulBinder::bind_region_sink_prepared(self, prepared)
     }
 }
 

@@ -13,6 +13,7 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::{SinkContract, SinkError, SinkOutputShape};
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::contract_meta::ContractBindMeta;
 use crate::launch::sink_validator::{SinkValidationInput, SinkValidator};
 use crate::planning::{MicrokernelNode, ProblemNode, StagePlan};
 use crate::prepare::stage::PreparedStage;
@@ -37,6 +38,8 @@ pub struct StageBlueprintMeta {
     /// Optional compiled partitioning placed in the blueprint when its extents differ from
     /// `launch.partitioning` (for example whole-rows padding).
     pub compiled_partitioning: Option<Partitioning>,
+    /// Optional tiled-contraction runtime binding metadata settled during preparation.
+    pub contract_meta: Option<Box<ContractBindMeta>>,
 }
 
 impl Default for StageBlueprintMeta {
@@ -50,6 +53,7 @@ impl Default for StageBlueprintMeta {
             uses_tma_store: false,
             supports_region_handoff: false,
             compiled_partitioning: None,
+            contract_meta: None,
         }
     }
 }
@@ -414,7 +418,9 @@ impl<'a> StageExtractor<'a> {
             operand_widths: meta.operand_widths,
             masks_out: meta.masks_out,
             uses_tma_store: meta.uses_tma_store,
+            supports_sink: launch.supports_sink && !meta.uses_tma_store,
             supports_region_handoff: meta.supports_region_handoff,
+            contract_meta: meta.contract_meta,
             workspace_bytes: self.workspace_bytes().saturating_add(extra_bytes),
             workspace_layout: launch.workspace_layout,
             estimate,

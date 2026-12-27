@@ -13,6 +13,7 @@ use cubek_std::routine::Grid;
 use cubek_std::sink::{SinkContract, SinkOutputShape};
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::StagePlan;
 use crate::prepare::contract::{
     ContractPreparer, ContractSpecs, CubeShuffleContractPreparer, CubeStagedContractPreparer,
@@ -135,8 +136,12 @@ pub struct PreparedStage {
     /// Whether the prepared launch stores its output through TMA bulk tensor copies rather than a
     /// general buffer or external sink.
     pub uses_tma_store: bool,
+    /// Whether the prepared launch can write directly into a caller-supplied external sink.
+    pub supports_sink: bool,
     /// Whether the prepared launch drains each cube's region whole for region handoff.
     pub supports_region_handoff: bool,
+    /// Settled binding metadata for tiled-contraction launches, when applicable.
+    pub contract_meta: Option<Box<ContractBindMeta>>,
     /// Total non-retained scratch workspace required by the stage, in bytes.
     pub workspace_bytes: usize,
     /// Structured scratch buffer layout for multi-cube split stages, when required.

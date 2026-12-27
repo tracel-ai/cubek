@@ -31,6 +31,7 @@ use super::specs::{
     TILED_CONTRACT_UNSUPPORTED, TiledContractProblem, TiledContractSpecs, TiledPartitioning,
     TiledView,
 };
+use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{
     ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode, MicrokernelNode, StagePlan,
 };
@@ -182,6 +183,22 @@ impl CubeShuffleContractPreparer {
         let compiled = partitioning.kernel_compiling(&problem.compiled_dims(None));
         let persistent = partitioning.shares_boxes();
         let reads = microkernel.reads(&item);
+        let statement = microkernel.statement();
+        let contract_meta = Box::new(ContractBindMeta {
+            fill_engine: CopyEngine::Units,
+            orders: statement.orders,
+            block_scales: MatmulOperands::all(BlockScales::Fields),
+            tma_block_scales: statement.block_scales,
+            outer_scale: statement.outer_scale,
+            planned_space: statement.planned_space,
+            stage: None,
+            kernel_elements: item.kernel_elements(),
+            is_block_scaled: false,
+            streaming_rhs: false,
+            roles: problem.roles,
+            box_row_count: partitioning.rows() as usize,
+            box_col_count: partitioning.columns() as usize,
+        });
         let est_cube = partitioning.cube_space().space;
         let est_leaf = partitioning.leaf();
         let launch = StageLaunch {
@@ -198,6 +215,7 @@ impl CubeShuffleContractPreparer {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
             cube_order: CubeOrder::RowMajor,
             compiled_partitioning: Some(compiled),
+            contract_meta: Some(contract_meta),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(
@@ -297,6 +315,22 @@ impl CubeShuffleContractPreparer {
         let compiled = partitioning.kernel_compiling(&problem.compiled_dims(item.blocks.as_ref()));
         let persistent = partitioning.shares_boxes();
         let reads = microkernel.reads(&item);
+        let statement = microkernel.statement();
+        let contract_meta = Box::new(ContractBindMeta {
+            fill_engine: CopyEngine::Units,
+            orders: statement.orders,
+            block_scales: MatmulOperands::all(BlockScales::Fields),
+            tma_block_scales: statement.block_scales,
+            outer_scale: statement.outer_scale,
+            planned_space: statement.planned_space,
+            stage: None,
+            kernel_elements: item.kernel_elements(),
+            is_block_scaled: false,
+            streaming_rhs: true,
+            roles: problem.roles,
+            box_row_count: partitioning.rows() as usize,
+            box_col_count: partitioning.columns() as usize,
+        });
         let est_rows = view.rows();
         let est_leaf = partitioning.leaf();
         let est_box_columns = partitioning.columns();
@@ -314,6 +348,7 @@ impl CubeShuffleContractPreparer {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
             cube_order: CubeOrder::RowMajor,
             compiled_partitioning: Some(compiled),
+            contract_meta: Some(contract_meta),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(
@@ -446,6 +481,22 @@ impl CubeShuffleContractPreparer {
         let compiled = partitioning.kernel_compiling(&problem.compiled_dims(item.blocks.as_ref()));
         let persistent = partitioning.shares_boxes();
         let reads = microkernel.reads(&item);
+        let statement = microkernel.statement();
+        let contract_meta = Box::new(ContractBindMeta {
+            fill_engine: CopyEngine::Units,
+            orders: statement.orders,
+            block_scales: MatmulOperands::all(BlockScales::Fields),
+            tma_block_scales: statement.block_scales,
+            outer_scale: statement.outer_scale,
+            planned_space: statement.planned_space,
+            stage: None,
+            kernel_elements: item.kernel_elements(),
+            is_block_scaled: false,
+            streaming_rhs: true,
+            roles: problem.roles,
+            box_row_count,
+            box_col_count,
+        });
         let resolved = microkernel.resolved_for_roles(roles);
         let est_rows = view.rows();
         let est_leaf = partitioning.leaf();
@@ -487,6 +538,7 @@ impl CubeShuffleContractPreparer {
             cube_order: CubeOrder::RowMajor,
             supports_region_handoff: true,
             compiled_partitioning: Some(compiled),
+            contract_meta: Some(contract_meta),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(

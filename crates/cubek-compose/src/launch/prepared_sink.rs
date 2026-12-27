@@ -62,7 +62,7 @@ impl PreparedSink {
             contract,
             blueprint: prepared.blueprint().clone(),
             grid: prepared.grid().clone(),
-            supports_sink: !prepared.uses_tma_store(),
+            supports_sink: prepared.supports_sink(),
             supports_region_handoff: prepared.supports_region_handoff(),
         };
         Self::try_new(hw, binding)
@@ -346,12 +346,15 @@ mod tests {
             operand_widths: None,
             masks_out: false,
             uses_tma_store: true,
+            supports_sink: false,
             supports_region_handoff: false,
+            contract_meta: None,
             workspace_bytes: 0,
             workspace_layout: None,
             estimate: None,
         });
         assert!(prepared.uses_tma_store());
+        assert!(!prepared.supports_sink());
         let err = PreparedSink::from_prepared(
             &hw,
             &prepared,
@@ -367,6 +370,100 @@ mod tests {
         )
         .err()
         .expect("TMA store launch must decline external sink");
+        assert!(!err.is_broken());
+    }
+
+    #[test]
+    fn from_prepared_declines_non_sink_launch_without_tma_store() {
+        use crate::launch::prepared::PreparedLaunch;
+        use crate::launch::sink_binding::SinkOperands;
+        use crate::prepare::PreparedStage;
+
+        let client = client();
+        let hw = devices::h100();
+        let space = Space::new(&[(M, 16), (N, 16), (K, 16)]);
+        let levels = Levels::leaf(&[(M, 16), (N, 16)]).cubes(&[M, N]).build();
+        let partitioning = Partitioning::new(space.clone(), levels);
+        let grid = Grid::new(
+            &hw,
+            &partitioning,
+            CubeResources {
+                plane_width: client.properties().hardware.max_units_per_cube.clamp(1, 32),
+                shared_memory: 0,
+            },
+        )
+        .expect("grid fits");
+        let launcher = Launcher::new(
+            &client,
+            partitioning.clone(),
+            &space,
+            cubecl::tile::launch::Grid::Stated {
+                cube_count: grid.launch.cube_count.clone(),
+                cube_dim: grid.launch.cube_dim,
+            },
+        )
+        .expect("launcher builds");
+        let elem = ElemType::Float(FloatKind::F32);
+        let geom = Geometry::row_major(&[16, 16]);
+        let unbound = launcher
+            .unbound(&geom)
+            .dimensions(&[M, N])
+            .vectorize(4)
+            .build_spec()
+            .expect("unbound builds");
+        let output_shape = SinkOutputShape {
+            width_count: 4,
+            element_count: 256,
+            elem_size_bytes: 4,
+            cube_dim: grid.launch.cube_dim,
+            cube_count: grid.launch.cube_count.clone(),
+            cube_order: CubeOrder::RowMajor,
+        };
+        let blueprint = CompositionBlueprint::new(
+            partitioning,
+            MicrokernelComposition {
+                scope: Scope::Cube,
+                steps: vec![MicrokernelNode::Map(MapMicrokernel::UnitZero(
+                    UnitDirectZeroMicrokernel {},
+                ))],
+                tile_slot_count: 1,
+                max_unroll_count: 1,
+            },
+            StageStorage::STRIDED,
+            1,
+        );
+        let prepared = PreparedLaunch::from_stage(PreparedStage {
+            blueprint,
+            concrete_space: space,
+            grid,
+            output_shape,
+            operand_widths: None,
+            masks_out: false,
+            uses_tma_store: false,
+            supports_sink: false,
+            supports_region_handoff: true,
+            contract_meta: None,
+            workspace_bytes: 0,
+            workspace_layout: None,
+            estimate: None,
+        });
+        assert!(!prepared.uses_tma_store());
+        assert!(!prepared.supports_sink());
+        let err = PreparedSink::from_prepared(
+            &hw,
+            &prepared,
+            SinkContract::default(),
+            SinkOperands {
+                client,
+                partitioning: launcher.partitioning_arg(),
+                operands: KernelOperandsLaunch::empty(),
+                unbound,
+                hypercube: None,
+                elements: [elem; 4],
+            },
+        )
+        .err()
+        .expect("non-sink launch must decline external sink");
         assert!(!err.is_broken());
     }
 }

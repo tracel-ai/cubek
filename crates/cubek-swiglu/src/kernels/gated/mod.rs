@@ -2,27 +2,26 @@
 //! hold a gate and an up in pairs ([`ColumnRoles::Pairs`](cubek_std::layout::ColumnRoles)).
 //!
 //! Each cube drains its Region of the product, every role of its columns, whole into shared
-//! memory, and gates it there into the half-width output: the gate|up product never reaches
-//! global memory. The routine is the TMA-stored staged matmul's with the box taken by a
-//! destination (`GatedSwigluDestination`) rather than stored by the TMA engine.
+//! memory, and gates it there into the half-width float or NVFP4 output through `cubek-compose`'s
+//! canonical cube routine: the gate|up product never reaches global memory.
 //!
-//! cubek measures nothing: a caller races the routine's settings
-//! ([`CubeStagedGatedProductRoutine`]) on a call, keyed by [`GatedProductKey`].
+//! cubek measures nothing: a caller races [`GatedCandidate`] schedules ([`GatedRoutineSettings`])
+//! on a [`GatedProductCall`], keyed by [`GatedProductKey`].
 
 mod call;
-mod destination;
+mod candidate;
 mod key;
 mod nvfp4;
+mod prepared;
 mod problem;
-mod routine;
-mod shuffle;
+mod settings;
 mod sink;
 
 pub use call::*;
-pub(crate) use destination::{GatedSwigluDestination, GatedSwigluOperand, GatedSwigluSinkOperand};
+pub use candidate::*;
 pub use key::*;
 pub use nvfp4::*;
+pub use prepared::*;
 pub use problem::*;
-pub use routine::*;
-pub use shuffle::*;
+pub use settings::*;
 pub use sink::*;
