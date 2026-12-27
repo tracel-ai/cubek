@@ -73,6 +73,11 @@ pub(crate) enum PackedFormat {
     Nvfp4WideBlockScalesRowFactored,
     Mxfp8,
     Mxfp8E5M2,
+    /// MXFP8 `e4m3`, one scale a block: the block's peak, then positive values a quarter of
+    /// `e4m3`'s smallest step past one of its steps, which `e4m3` alone cannot hold.
+    Mxfp8FinerThanE4M3,
+    /// [`Mxfp8FinerThanE4M3`](Self::Mxfp8FinerThanE4M3) with every value on a step of `e4m3`.
+    Mxfp8OnE4M3Steps,
 }
 
 impl PackedFormat {
@@ -109,10 +114,12 @@ impl PackedFormat {
                 block_scales(&nvfp4_scheme()),
                 BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
             ]),
-            Self::Mxfp8 => QuantScheme::default()
-                .with_value(QuantValue::E4M3)
-                .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
-                .with_store(QuantStore::PackedU32(0)),
+            Self::Mxfp8 | Self::Mxfp8FinerThanE4M3 | Self::Mxfp8OnE4M3Steps => {
+                QuantScheme::default()
+                    .with_value(QuantValue::E4M3)
+                    .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+                    .with_store(QuantStore::PackedU32(0))
+            }
             Self::Mxfp8E5M2 => QuantScheme::default()
                 .with_value(QuantValue::E5M2)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
@@ -428,7 +435,14 @@ impl PackedSlabsSpec {
         } else {
             peak
         };
+        // Under a block scale of `2^-11`, a code of 4 is `2^-9`, `e4m3`'s smallest step.
+        let small = match self.format {
+            PackedFormat::Mxfp8FinerThanE4M3 => Some([1., 5., 9., 13.]),
+            PackedFormat::Mxfp8OnE4M3Steps => Some([4., 8., 12., 16.]),
+            _ => None,
+        };
         let codes: Vec<f32> = match scheme.value {
+            _ if small.is_some() => small.into_iter().flatten().collect(),
             QuantValue::E2M1 => vec![0., 0.5, 1., 1.5, 2., 3., 4., 6.],
             QuantValue::E4M3 => e4m3_codes(),
             QuantValue::E5M2 => e5m2_codes(),
@@ -446,13 +460,14 @@ impl PackedSlabsSpec {
                 let exponent = match self.format {
                     PackedFormat::Nvfp4WideBlockScales
                     | PackedFormat::Nvfp4WideBlockScalesRowFactored => 7 - (i / self.k % 12) as i32,
+                    PackedFormat::Mxfp8FinerThanE4M3 | PackedFormat::Mxfp8OnE4M3Steps => -11,
                     _ => -headroom - ((h / 4) % 3) as i32,
                 };
                 let scale = mantissa * 2f32.powi(exponent);
                 let pick = hashed(i, self.seed) % (2 * codes.len());
                 let code = match within {
                     0 => anchor,
-                    _ if pick < codes.len() => codes[pick],
+                    _ if pick < codes.len() || small.is_some() => codes[pick % codes.len()],
                     _ => -codes[pick - codes.len()],
                 };
                 code * scale

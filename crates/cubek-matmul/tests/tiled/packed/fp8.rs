@@ -8,14 +8,17 @@ use cubecl::zspace::Tiling;
 use cubecl::zspace::metadata::Metadata;
 use cubecl_common::e4m3;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
-use cubek_matmul::kernels::{CubeStagedMatmulRoutine, PlaneShuffleMatmulRoutine};
+use cubek_matmul::kernels::{
+    CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
+    HypercubeShuffleLastArrivalMatmulRoutine, PlaneShuffleMatmulRoutine,
+};
 use cubek_matmul::tiled::storage::{matrix_storage, tile};
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M};
 use cubek_test_utils::ScopeChecker;
 
-use crate::matmul::Declines;
-use crate::tiled::packed::{PackedFormat, PackedProduct, Stored};
+use crate::matmul::{Declines, skip_unless_matrix_instruction};
+use crate::tiled::packed::{Answers, PackedFormat, PackedProduct, Stored, answered};
 use crate::tiled::{ByRoutine, upload};
 
 /// How [`Fp8Rows`] lie.
@@ -36,15 +39,38 @@ pub(crate) enum Fp8Layout {
     StoredForRead { tile: [usize; 2] },
 }
 
+/// Which values [`Fp8Rows`] hold.
+#[derive(Debug, Clone, Copy)]
+enum Fp8Values {
+    /// Either sign, one to four binades under one.
+    Mixed,
+    /// 4 everywhere but at the first value of every 32 of `K`, which is 0: the peak of a weight's
+    /// block scale adds nothing, and positive weights beside them never cancel.
+    FoursBetweenPeaks,
+}
+
 /// `rows` rows of `k` values of `e4m3`, each row under a scale of its own.
 pub(crate) struct Fp8Rows {
     rows: usize,
     k: usize,
+    values: Fp8Values,
 }
 
 impl Fp8Rows {
     pub(crate) fn of([rows, k]: [usize; 2]) -> Self {
-        Self { rows, k }
+        Self {
+            rows,
+            k,
+            values: Fp8Values::Mixed,
+        }
+    }
+
+    /// [`of`](Self::of) holding 4 but where a block of 32 of `K` begins, which holds 0.
+    pub(crate) fn between_peaks(dims: [usize; 2]) -> Self {
+        Self {
+            values: Fp8Values::FoursBetweenPeaks,
+            ..Self::of(dims)
+        }
     }
 
     /// The matrix as a kernel reads it, its values laid as `layout` says.
@@ -82,12 +108,20 @@ impl Fp8Rows {
 
     fn values(&self) -> Vec<e4m3> {
         (0..self.rows * self.k)
-            .map(|at| {
-                let bits = (at * 7919 % 2003) as u8;
-                // One to four binades under one, either sign.
-                e4m3::from_bits((bits & 0x87) | ((3 + (bits >> 3 & 0b11)) << 3))
+            .map(|at| match self.values {
+                Fp8Values::Mixed => Self::mixed(at),
+                Fp8Values::FoursBetweenPeaks => Self::four_between_peaks(at % self.k),
             })
             .collect()
+    }
+
+    fn mixed(at: usize) -> e4m3 {
+        let bits = (at * 7919 % 2003) as u8;
+        e4m3::from_bits((bits & 0x87) | ((3 + (bits >> 3 & 0b11)) << 3))
+    }
+
+    fn four_between_peaks(k: usize) -> e4m3 {
+        e4m3::from_f32(if k.is_multiple_of(32) { 0. } else { 4. })
     }
 
     fn scale(row: usize) -> f32 {
@@ -202,6 +236,124 @@ fn rows_of_fp8_answer_a_decode_step() {
         PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
         &products,
     ));
+}
+
+/// Small weights keep their digits: MXFP8 `e4m3` values a block scale takes under `2^-6`, where
+/// `e4m3` steps by `2^-9`, against rows of `e4m3` under a scale each, at few rows and at many.
+///
+/// Every value and partial sum is exact in `f32`, so a product differs from the host's only by its
+/// `bf16` output, at most `2^-8` of it, under the `1e-2` allowed. One that rounds each weight times
+/// its block scale to `e4m3` reads [1, 5, 9, 13] as [0, 4, 8, 12] quarter steps and loses a
+/// seventh. The same weights on `e4m3`'s steps are the control: that rounding leaves them whole.
+#[test]
+fn rows_of_fp8_keep_the_digits_of_small_mxfp8_weights() {
+    if skip_unless_matrix_instruction() {
+        return;
+    }
+    let control = answered_by_row_count(PackedFormat::Mxfp8OnE4M3Steps);
+    assert_none_wrong("weights on e4m3's steps", control);
+    let finer = answered_by_row_count(PackedFormat::Mxfp8FinerThanE4M3);
+    assert_none_wrong("weights finer than e4m3's steps", finer);
+}
+
+/// Every routine that takes a packed product, at every packed setting it lists, against weights of
+/// `format`: the few-rows routines at up to 32 rows, the many-rows ones past them.
+fn answered_by_row_count(format: PackedFormat) -> [(&'static str, Answers); 6] {
+    let product = |rows| {
+        PackedProduct::of(
+            Stored::Fp8RowsBetweenPeaks,
+            Stored::Packed { format, seed: 5 },
+        )
+        .m(rows)
+        .n(96)
+        .k(512)
+    };
+    let few = [product(4), product(32)];
+    let many = [product(33), product(128)];
+    [
+        (
+            "plane-shuffle, few rows",
+            answered(
+                PlaneShuffleMatmulRoutine,
+                PlaneShuffleMatmulRoutine::packed_settings,
+                &few,
+            ),
+        ),
+        (
+            "cube-shuffle, few rows",
+            answered(
+                CubeShuffleMatmulRoutine,
+                CubeShuffleMatmulRoutine::packed_settings,
+                &few,
+            ),
+        ),
+        (
+            "cube-staged one step, few rows",
+            answered(
+                CubeStagedMatmulRoutine,
+                |_| CubeStagedMatmulRoutine::packed_one_step_settings(),
+                &few,
+            ),
+        ),
+        (
+            "hypercube-shuffle, few rows",
+            answered(
+                HypercubeShuffleLastArrivalMatmulRoutine,
+                HypercubeShuffleLastArrivalMatmulRoutine::packed_settings,
+                &few,
+            ),
+        ),
+        (
+            "cube-staged, many rows",
+            answered(
+                CubeStagedMatmulRoutine,
+                CubeStagedMatmulRoutine::packed_settings,
+                &many,
+            ),
+        ),
+        (
+            "hypercube, many rows",
+            answered(
+                HypercubeLastArrivalMatmulRoutine,
+                HypercubeLastArrivalMatmulRoutine::packed_settings,
+                &many,
+            ),
+        ),
+    ]
+}
+
+/// Fails on the first misread of `lists`, and where no setting launched at few rows or at many.
+fn assert_none_wrong(weights: &str, lists: [(&'static str, Answers); 6]) {
+    let (mut wrong, mut few, mut many) = (Vec::new(), 0, 0);
+    for (list, answers) in lists {
+        let launched = answers.matched + answers.wrong.len();
+        println!(
+            "{weights}, {list}: {} matched, {} wrong, {} refused: {:?}",
+            answers.matched,
+            answers.wrong.len(),
+            answers.refused,
+            answers.reasons
+        );
+        match list.ends_with("few rows") {
+            true => few += launched,
+            false => many += launched,
+        }
+        wrong.extend(answers.wrong);
+    }
+    let first: String = wrong
+        .iter()
+        .take(1)
+        .flat_map(|case| case.chars().take(2000))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{weights}: {} misread, the first:\n{first}",
+        wrong.len()
+    );
+    assert!(
+        few > 0 && many > 0,
+        "{weights}: {few} launched at few rows, {many} at many"
+    );
 }
 
 /// `products` at every packed setting of the staged cube: every setting that admits a product must
