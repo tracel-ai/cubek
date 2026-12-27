@@ -12,7 +12,7 @@ use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Space};
 use cubek_microkernel::matmul::cube::{
-    CubeMeet, CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings, CubeStagedFill,
+    CubeShuffleMatmulMicrokernel, CubeShuffleMatmulMicrokernelSettings, CubeStagedFill,
     CubeStagedNeighbours, CubeStagedWindowPlacement,
 };
 use cubek_microkernel::matmul::hypercube::{
@@ -24,21 +24,23 @@ use cubek_microkernel::matmul::{
 };
 use cubek_std::Hardware;
 use cubek_std::layout::stored::{BlockScales, Packing};
-use cubek_std::matmul_dimensions::{KB, KI, M, N};
+use cubek_std::matmul_dimensions::{M, N};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use super::block_scaled::check_block_scaled_step;
-use super::cube_shuffle::{CUBE_SHUFFLE_CAPPED_BATCHED, packed_in_slots_output_width};
+use super::cube_shuffle::{
+    CUBE_SHUFFLE_CAPPED_BATCHED, CubeShuffleContractPreparer, packed_in_slots_output_width,
+};
 use super::cube_staged::{
     check_decoded_widths, check_tma_fill, prepare_landed_first, widths_in_blocks,
 };
 use super::specs::{
     MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_PACKED_WALK_PAST_K, MATMUL_WORKSPACE_REQUIRED,
-    MATMUL_WORKSPACE_TOO_SMALL, MATMUL_ZERO_EXTENT_UNSUPPORTED, TILED_CONTRACT_UNSUPPORTED,
-    TiledContractProblem, TiledContractSpecs, TiledPartitioning, TiledView,
+    MATMUL_WORKSPACE_TOO_SMALL, MATMUL_ZERO_EXTENT_UNSUPPORTED, TiledContractProblem,
+    TiledContractSpecs, TiledPartitioning, TiledView,
 };
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{
@@ -93,9 +95,7 @@ impl HypercubeContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        if specs.epilogue.is_some() {
-            return Err(TILED_CONTRACT_UNSUPPORTED);
-        }
+        specs.check_no_epilogue()?;
         let problem = specs.resolve(hw, contract)?;
         match *settings {
             HypercubeTiledContractSettings::Staged {
@@ -220,13 +220,7 @@ impl HypercubeContractPreparer {
             &dimensions,
             target,
         );
-        if item.blocks.is_some()
-            && [KB, KI]
-                .into_iter()
-                .any(|dim| partitioning.as_tile().overhangs(dim))
-        {
-            return Err(MATMUL_PACKED_WALK_PAST_K);
-        }
+        partitioning.check_packed_walk_k(item.blocks.is_some())?;
         check_decoded_widths(
             resolved.microkernel.cube(),
             problem,
@@ -257,7 +251,7 @@ impl HypercubeContractPreparer {
             block_scales,
             &grid.launch.cube_count,
         )?;
-        let compiled = partitioning.kernel_compiling(&problem.compiled_dims(item.blocks.as_ref()));
+        let compiled = partitioning.compiled_for(problem, item.blocks.as_ref());
         let est_partitioning = partitioning.clone();
         let statement = microkernel.statement();
         let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
@@ -269,35 +263,20 @@ impl HypercubeContractPreparer {
         );
         let contract_meta = Box::new(ContractBindMeta {
             fill_engine: statement.fill_engine,
-            orders: statement.orders,
             block_scales,
-            tma_block_scales: statement.block_scales,
-            outer_scale: statement.outer_scale,
-            planned_space: statement.planned_space,
-            decoded_stage: statement.decoded_stage,
             stage: Some(partitioning.stage()),
-            kernel_elements: contracted.kernel_elements(),
             is_block_scaled: microkernel.cube().plane().instruction().block_scaled(),
-            streaming_rhs: false,
-            roles: problem.roles,
-            rows_kind: MatmulRowsKind::Tiled,
-            overhangs_output: partitioning.overhangs_output(),
-            box_row_count: partitioning.rows() as usize,
-            box_col_count: partitioning.columns() as usize,
-            box_k_count: partitioning.k_run() as usize,
             registers_per_unit_count,
-            ring_held_in_registers: false,
-            distributed_batches: partitioning.batch_dimensions().to_vec(),
+            ..problem.base_bind_meta(
+                &statement,
+                contracted.kernel_elements(),
+                MatmulRowsKind::Tiled,
+                &partitioning,
+            )
         });
         let launch = StageLaunch {
-            scope: Scope::Hypercube,
-            partitioning: partitioning.into_tile(),
-            resources,
-            lane_count: widths.out,
-            output_element_count: problem.output_element_count(),
-            out_elem_size_bytes: problem.elements.out.size(),
-            supports_sink: true,
             workspace_layout: Some(layout),
+            ..problem.stage_launch(Scope::Hypercube, partitioning, resources, widths.out)
         };
         let meta = StageBlueprintMeta {
             storage: resolved.storage,
@@ -352,31 +331,20 @@ impl HypercubeContractPreparer {
         problem.check_single_role()?;
         problem.check_outer_scales()?;
         check_nonzero_extents(problem)?;
-        let Some(packing) = problem.inputs.rhs.packing() else {
+        let Some(packing) = problem.rhs_packing() else {
             return Err(HYPERCUBE_SHUFFLE_PACKED_RHS_ONLY);
         };
         if !hw.properties.features.device_memory_scope {
             return Err(HYPERCUBE_NO_DEVICE_MEMORY_SCOPE);
         }
         check_u32_atomics(hw)?;
-        let workers = hw
-            .workers()
-            .and_then(|w| NonZeroUsize::new(w as usize))
-            .ok_or(HYPERCUBE_CONTRACT_UNSIZED)?;
+        let target = hypercube_cubes(hw, cubes_per_worker_count)?;
 
-        let stated = TiledView::new(problem, MatmulRowsKind::Whole)?.work_item();
-        let planning = CubeShuffleMatmulMicrokernel::best(hw, &stated, &settings)?;
-        let read = problem.read_as(planning.statement().planned_space);
+        let (read, packing, microkernel) =
+            CubeShuffleContractPreparer::resolve_packed(hw, problem, packing, &settings, true)?;
         let problem: &TiledContractProblem = &read;
-        let packing = problem.inputs.rhs.packing().unwrap_or(packing);
         let view = TiledView::new(problem, MatmulRowsKind::Whole)?;
-        view.check_reads(hw)?;
         let item = view.work_item();
-        let microkernel = match read {
-            Cow::Borrowed(_) => planning,
-            Cow::Owned(_) => CubeShuffleMatmulMicrokernel::best(hw, &item, &settings)?,
-        };
-        let microkernel = microkernel.with_meet(CubeMeet::InSlots);
 
         let Some(statement) = microkernel.statement_for_shared_k() else {
             return Err(HYPERCUBE_SHUFFLE_FRAGMENT_PLANES_ONLY);
@@ -390,11 +358,7 @@ impl HypercubeContractPreparer {
         if !view.distributed_batch_dimensions().is_empty() {
             return Err(CUBE_SHUFFLE_CAPPED_BATCHED);
         }
-        let output: Vec<Dimension> = blocks
-            .restated_dims(M, N, 1)
-            .into_iter()
-            .map(|(dim, _, _)| dim)
-            .collect();
+        let output = output_dims_in_blocks(&blocks);
         let dimensions = [item.dimensions.m, item.dimensions.n];
         if output != dimensions {
             return Err(HYPERCUBE_SHUFFLE_FRAGMENT_PLANES_ONLY);
@@ -406,17 +370,11 @@ impl HypercubeContractPreparer {
         let boxes = problem.n.div_ceil(microkernel.box_columns()).max(1);
         let k_steps = (blocks.k / step_blocks).max(1);
         let line = boxes.saturating_mul(k_steps);
-        let target = workers.saturating_mul(cubes_per_worker_count);
         let cubes = NonZeroUsize::new(target.get().min(line)).expect("line is at least one");
         let partitioning = view.shared_partitioning(statement.tiling, &dimensions, cubes);
-        let past_k = [KB, KI]
-            .into_iter()
-            .any(|dim| partitioning.as_tile().overhangs(dim));
-        if past_k {
-            return Err(MATMUL_PACKED_WALK_PAST_K);
-        }
+        partitioning.check_packed_walk_k(true)?;
 
-        let layout = shuffle_workspace_layout(problem, &output, &partitioning)?;
+        let layout = build_workspace_layout(problem, &output, &partitioning)?;
         let partials_start_bytes = check_workspace_policy(workspace, &layout)?;
 
         let mut widths = problem.resolve_packed_widths(hw, &packing, &partitioning);
@@ -446,45 +404,25 @@ impl HypercubeContractPreparer {
             MatmulOperands::all(BlockScales::Fields),
             &grid.launch.cube_count,
         )?;
-        let compiled = partitioning.kernel_compiling(&problem.compiled_dims(item.blocks.as_ref()));
+        let compiled = partitioning.compiled_for(problem, item.blocks.as_ref());
         let reads = microkernel.reads(&item);
         let est_rows = view.rows();
         let est_box_columns = partitioning.columns();
         let est_leaf = partitioning.leaf();
         let est_cells = partitioning.cells();
-        let mk_statement = microkernel.statement();
         let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
         let contract_meta = Box::new(ContractBindMeta {
-            fill_engine: CopyEngine::Units,
-            orders: mk_statement.orders,
-            block_scales: MatmulOperands::all(BlockScales::Fields),
-            tma_block_scales: mk_statement.block_scales,
-            outer_scale: mk_statement.outer_scale,
-            planned_space: mk_statement.planned_space,
-            decoded_stage: mk_statement.decoded_stage,
-            stage: None,
-            kernel_elements: item.kernel_elements(),
-            is_block_scaled: false,
             streaming_rhs: true,
-            roles: problem.roles,
-            rows_kind: MatmulRowsKind::Whole,
-            overhangs_output: partitioning.overhangs_output(),
-            box_row_count: partitioning.rows() as usize,
-            box_col_count: partitioning.columns() as usize,
-            box_k_count: partitioning.k_run() as usize,
-            registers_per_unit_count: None,
-            ring_held_in_registers: false,
-            distributed_batches: partitioning.batch_dimensions().to_vec(),
+            ..problem.base_bind_meta(
+                &microkernel.statement(),
+                item.kernel_elements(),
+                MatmulRowsKind::Whole,
+                &partitioning,
+            )
         });
         let launch = StageLaunch {
-            scope: Scope::Hypercube,
-            partitioning: partitioning.into_tile(),
-            resources,
-            lane_count: widths.out,
-            output_element_count: problem.output_element_count(),
-            out_elem_size_bytes: problem.elements.out.size(),
-            supports_sink: true,
             workspace_layout: Some(layout),
+            ..problem.stage_launch(Scope::Hypercube, partitioning, resources, widths.out)
         };
         let meta = StageBlueprintMeta {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
@@ -595,6 +533,14 @@ fn pick_hypercube_staged(
         })
 }
 
+fn output_dims_in_blocks(blocks: &MatmulBlocks) -> Vec<Dimension> {
+    blocks
+        .restated_dims(M, N, 1)
+        .into_iter()
+        .map(|(dim, _, _)| dim)
+        .collect()
+}
+
 fn staged_workspace_layout(
     problem: &TiledContractProblem,
     blocks: Option<&MatmulBlocks>,
@@ -602,11 +548,7 @@ fn staged_workspace_layout(
 ) -> Result<WorkspaceLayout, Decline> {
     let output: Vec<Dimension> = match blocks {
         None => vec![M, N],
-        Some(blocks) => blocks
-            .restated_dims(M, N, 1)
-            .into_iter()
-            .map(|(dim, _, _)| dim)
-            .collect(),
+        Some(blocks) => output_dims_in_blocks(blocks),
     };
     let dimensions: Vec<Dimension> = partitioning
         .batch_dimensions()
@@ -615,14 +557,6 @@ fn staged_workspace_layout(
         .chain(output)
         .collect();
     build_workspace_layout(problem, &dimensions, partitioning)
-}
-
-fn shuffle_workspace_layout(
-    problem: &TiledContractProblem,
-    output: &[Dimension],
-    partitioning: &TiledPartitioning,
-) -> Result<WorkspaceLayout, Decline> {
-    build_workspace_layout(problem, output, partitioning)
 }
 
 fn build_workspace_layout(

@@ -140,17 +140,7 @@ impl MatmulBinder {
             }
             false => {
                 let dims = blocks(tensors).restated_dims(M, N, tensors.rhs.extent([K, N], N));
-                let geometry: Vec<_> = dims
-                    .iter()
-                    .map(|&(_, extent, stride)| (extent, stride))
-                    .collect();
-                let dimensions: Vec<_> = dims.iter().map(|&(dimension, _, _)| dimension).collect();
-                launcher
-                    .unbound(&Geometry::new(&geometry))
-                    .dimensions(&dimensions)
-                    .vectorize(widths.out)
-                    .build_spec()
-                    .or_broken(ADMITTED_PLAN_RUNS)?
+                build_restated_unbound(&launcher, &dims, widths.out)?
             }
         };
         Ok(MatmulBinding {
@@ -187,17 +177,7 @@ impl MatmulBinder {
         let (launcher, lhs, rhs, out_width) = bind_region_inputs_prepared(tensors, prepared)?;
         let blks = blocks(tensors);
         let dims = blks.restated_dims(M, N, blks.n);
-        let geometry: Vec<_> = dims
-            .iter()
-            .map(|&(_, extent, stride)| (extent, stride))
-            .collect();
-        let dimensions: Vec<_> = dims.iter().map(|&(dimension, _, _)| dimension).collect();
-        let unbound = launcher
-            .unbound(&Geometry::new(&geometry))
-            .dimensions(&dimensions)
-            .vectorize(out_width)
-            .build_spec()
-            .or_broken(ADMITTED_PLAN_RUNS)?;
+        let unbound = build_restated_unbound(&launcher, &dims, out_width)?;
         Ok((launcher, lhs, rhs, unbound))
     }
 
@@ -225,20 +205,7 @@ impl MatmulBinder {
             .position(|&(dimension, _, _)| column_dimensions.contains(&dimension))
             .expect("restated dims should keep the columns' inside");
         product_dims.insert(first_column, (S, roles, columns));
-        let geometry: Vec<_> = product_dims
-            .iter()
-            .map(|&(_, extent, stride)| (extent, stride))
-            .collect();
-        let product_dimensions: Vec<_> = product_dims
-            .iter()
-            .map(|&(dimension, _, _)| dimension)
-            .collect();
-        let product = launcher
-            .unbound(&Geometry::new(&geometry))
-            .dimensions(&product_dimensions)
-            .vectorize(out_width)
-            .build_spec()
-            .or_broken(ADMITTED_PLAN_RUNS)?;
+        let product = build_restated_unbound(&launcher, &product_dims, out_width)?;
         Ok(MatmulBinding {
             launcher,
             lhs,
@@ -341,6 +308,24 @@ impl MatmulBinder {
             }
         })
     }
+}
+
+fn build_restated_unbound(
+    launcher: &Launcher,
+    dims: &[(Dimension, usize, usize)],
+    width: usize,
+) -> Result<Unbound, Decline> {
+    let geometry: Vec<(usize, usize)> = dims
+        .iter()
+        .map(|&(_, extent, stride)| (extent, stride))
+        .collect();
+    let dimensions: Vec<Dimension> = dims.iter().map(|&(dimension, _, _)| dimension).collect();
+    launcher
+        .unbound(&Geometry::new(&geometry))
+        .dimensions(&dimensions)
+        .vectorize(width)
+        .build_spec()
+        .or_broken(ADMITTED_PLAN_RUNS)
 }
 
 fn extract_contract_meta(

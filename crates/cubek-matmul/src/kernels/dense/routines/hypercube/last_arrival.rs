@@ -13,7 +13,6 @@ use cubek_compose::settings::{
     HypercubeCompositionSettings, HypercubeTiledContractSettings, ScopeSettings,
 };
 use cubek_compose::{PreparedLaunch, WorkspacePolicy};
-use cubek_microkernel::matmul::MatmulOperands;
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
 use cubek_std::Hardware;
 
@@ -140,32 +139,15 @@ impl HypercubeLastArrivalMatmulRoutineSettings {
 
     /// Lists every block-scaled hypercube last-arrival setting worth racing on `hw`.
     pub fn block_scaled_list(hw: &Hardware) -> Vec<Self> {
-        if !hw.bulk_tensor_copy() || !Self::runs_on(hw) {
+        if !Self::runs_block_scaled_on(hw) {
             return Vec::new();
         }
-        let mut listed = block_scaled_hypercube_settings(
-            hw,
-            &BLOCK_SCALED_LOW_M_SHAPES,
-            &BLOCK_SCALED_CUBES_PER_WORKER,
-        );
-        for setting in block_scaled_hypercube_settings(
-            hw,
-            &BLOCK_SCALED_COMPACT_TALL_SHAPES,
-            &BLOCK_SCALED_COMPACT_TALL_CUBES_PER_WORKER,
-        )
-        .into_iter()
-        .chain(block_scaled_hypercube_settings(
-            hw,
-            &BLOCK_SCALED_TALL_SHAPES,
-            &BLOCK_SCALED_TALL_CUBES_PER_WORKER,
-        ))
-        .chain(block_scaled_hypercube_settings(
-            hw,
-            &BLOCK_SCALED_WIDE_SHAPES,
-            &BLOCK_SCALED_WIDE_CUBES_PER_WORKER,
-        )) {
-            if !listed.contains(&setting) {
-                listed.push(setting);
+        let mut listed = Vec::new();
+        for (shapes, cubes_per_worker) in BLOCK_SCALED_GROUPS {
+            for setting in block_scaled_hypercube_settings(hw, shapes, cubes_per_worker) {
+                if !listed.contains(&setting) {
+                    listed.push(setting);
+                }
             }
         }
         listed
@@ -178,27 +160,10 @@ impl HypercubeLastArrivalMatmulRoutineSettings {
         problem: &MatmulRoutineProblem,
         workspace: WorkspacePolicy,
     ) -> Result<Option<(Self, PreparedLaunch)>, Decline> {
-        if !hw.bulk_tensor_copy() || !Self::runs_on(hw) {
+        if !Self::runs_block_scaled_on(hw) {
             return Ok(None);
         }
-        for (shapes, cubes_per_worker) in [
-            (
-                BLOCK_SCALED_LOW_M_SHAPES.as_slice(),
-                BLOCK_SCALED_CUBES_PER_WORKER.as_slice(),
-            ),
-            (
-                BLOCK_SCALED_COMPACT_TALL_SHAPES.as_slice(),
-                BLOCK_SCALED_COMPACT_TALL_CUBES_PER_WORKER.as_slice(),
-            ),
-            (
-                BLOCK_SCALED_TALL_SHAPES.as_slice(),
-                BLOCK_SCALED_TALL_CUBES_PER_WORKER.as_slice(),
-            ),
-            (
-                BLOCK_SCALED_WIDE_SHAPES.as_slice(),
-                BLOCK_SCALED_WIDE_CUBES_PER_WORKER.as_slice(),
-            ),
-        ] {
+        for (shapes, cubes_per_worker) in BLOCK_SCALED_GROUPS {
             if let Some(found) = first_served_block_scaled_hypercube_settings(
                 hw,
                 shapes,
@@ -246,23 +211,23 @@ impl HypercubeLastArrivalMatmulRoutineSettings {
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
     ) -> Option<MatmulWorkspaceBytes> {
-        let mut settings = match problem.packings() != MatmulOperands::all(None) {
+        let mut settings = match problem.is_packed() {
             true => Self::packed_list(hw),
             false => Self::list(hw),
         };
-        if problem.packings().lhs.is_some() && problem.packings().rhs.is_some() {
+        if problem.is_both_packed() {
             settings.extend(Self::block_scaled_list(hw));
         }
-        let mut max: Option<MatmulWorkspaceBytes> = None;
-        for setting in &settings {
-            if let Some(bytes) = Self::workspace_bytes(hw, problem, setting) {
-                max = Some(match max {
-                    None => bytes,
-                    Some(prev) => prev.max(bytes),
-                });
-            }
-        }
-        max
+        settings
+            .iter()
+            .filter_map(|setting| Self::workspace_bytes(hw, problem, setting))
+            .reduce(MatmulWorkspaceBytes::max)
+    }
+}
+
+impl HypercubeLastArrivalMatmulRoutineSettings {
+    fn runs_block_scaled_on(hw: &Hardware) -> bool {
+        hw.bulk_tensor_copy() && Self::runs_on(hw)
     }
 }
 
@@ -438,3 +403,18 @@ const BLOCK_SCALED_CUBES_PER_WORKER: [usize; 2] = [4, 2];
 const BLOCK_SCALED_COMPACT_TALL_CUBES_PER_WORKER: [usize; 2] = [4, 2];
 const BLOCK_SCALED_TALL_CUBES_PER_WORKER: [usize; 2] = [2, 1];
 const BLOCK_SCALED_WIDE_CUBES_PER_WORKER: [usize; 1] = [1];
+const BLOCK_SCALED_GROUPS: [(&[StagedShape], &[usize]); 4] = [
+    (&BLOCK_SCALED_LOW_M_SHAPES, &BLOCK_SCALED_CUBES_PER_WORKER),
+    (
+        &BLOCK_SCALED_COMPACT_TALL_SHAPES,
+        &BLOCK_SCALED_COMPACT_TALL_CUBES_PER_WORKER,
+    ),
+    (
+        &BLOCK_SCALED_TALL_SHAPES,
+        &BLOCK_SCALED_TALL_CUBES_PER_WORKER,
+    ),
+    (
+        &BLOCK_SCALED_WIDE_SHAPES,
+        &BLOCK_SCALED_WIDE_CUBES_PER_WORKER,
+    ),
+];

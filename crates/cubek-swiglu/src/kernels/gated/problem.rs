@@ -95,52 +95,24 @@ impl Composable for GatedProductProblem {
         let batch_count = product.batches.len().min(MAX_STACK_DIM_COUNT - 4);
         let paired = product.roles == ColumnRoles::Pairs;
 
-        let mut dims = [(M, 0usize); MAX_STACK_DIM_COUNT];
-        let mut dim_len = 0usize;
+        let mut batch_dims = [M; MAX_STACK_DIM_COUNT];
         for (i, &extent) in product.batches.iter().take(batch_count).enumerate() {
-            dims[dim_len] = (batch_dimension(i), extent);
-            dim_len += 1;
+            batch_dims[i] = batch_dimension(i);
+            recorder.dim(batch_dims[i], extent);
         }
-        dims[dim_len] = (M, product.stated_rows);
-        dim_len += 1;
+        recorder.dim(M, product.stated_rows);
         if paired {
-            dims[dim_len] = (S, product.roles.count());
-            dim_len += 1;
+            recorder.dim(S, product.roles.count());
         }
-        dims[dim_len] = (N, product.n);
-        dim_len += 1;
-        dims[dim_len] = (K, product.k);
-        dim_len += 1;
-        recorder.dims(&dims[..dim_len]);
+        recorder.dims(&[(N, product.n), (K, product.k)]);
 
-        let mut lhs_dims = [M; MAX_STACK_DIM_COUNT];
-        let mut lhs_len = 0usize;
-        if product.batches_held.lhs > 1 {
-            for i in 0..batch_count {
-                lhs_dims[lhs_len] = batch_dimension(i);
-                lhs_len += 1;
-            }
-        }
-        lhs_dims[lhs_len] = M;
-        lhs_dims[lhs_len + 1] = K;
-        lhs_len += 2;
-
-        let mut rhs_dims = [K; MAX_STACK_DIM_COUNT];
-        let mut rhs_len = 0usize;
-        if product.batches_held.rhs > 1 {
-            for i in 0..batch_count {
-                rhs_dims[rhs_len] = batch_dimension(i);
-                rhs_len += 1;
-            }
-        }
-        rhs_dims[rhs_len] = K;
-        rhs_len += 1;
-        if paired {
-            rhs_dims[rhs_len] = S;
-            rhs_len += 1;
-        }
-        rhs_dims[rhs_len] = N;
-        rhs_len += 1;
+        let batches = &batch_dims[..batch_count];
+        let (lhs_dims, lhs_len) = stack_dims(batches, product.batches_held.lhs > 1, &[M, K]);
+        let rhs_tail: &[Dimension] = match paired {
+            true => &[K, S, N],
+            false => &[K, N],
+        };
+        let (rhs_dims, rhs_len) = stack_dims(batches, product.batches_held.rhs > 1, rhs_tail);
 
         let lhs = recorder.input(&lhs_dims[..lhs_len]);
         let rhs = recorder.input(&rhs_dims[..rhs_len]);
@@ -166,45 +138,9 @@ impl Composable for GatedProductProblem {
                 .with_buffer_alignment(product.buffer_alignments.out)
                 .with_accumulator_elem(product.sum()),
         );
-
-        match self.epilogue.output {
-            GatedOutputFormat::Float {
-                alignment,
-                start_bytes,
-            } => {
-                recorder.output(gated);
-                recorder.bind(
-                    OperandBindingSpec::plain(gated, product.elements.out)
-                        .with_inner_dim(N)
-                        .with_placement(Placement {
-                            elem_alignment: alignment,
-                            start_bytes,
-                        })
-                        .with_accumulator_elem(product.sum()),
-                );
-            }
-            GatedOutputFormat::Quantized { scheme, layout } => {
-                let q = recorder.map(
-                    MapOp::QuantizeTo {
-                        target_scheme: scheme,
-                    },
-                    &[gated],
-                );
-                recorder.output(q);
-                let mut q_spec =
-                    OperandBindingSpec::stored(q, ElemType::UInt(UIntKind::U32), scheme)
-                        .with_accumulator_elem(product.sum());
-                if let GatedQuantizedLayout::TileOrder { tile_k, tile_rows } = layout {
-                    q_spec = q_spec.with_stored_tile(StoredTileSpec {
-                        tile_row_count: u16::try_from(tile_rows).unwrap_or(0),
-                        tile_col_count: u16::try_from(tile_k).unwrap_or(0),
-                    });
-                }
-                recorder.bind(q_spec);
-            }
-        }
+        bind_epilogue_output(recorder, gated, self.epilogue.output, product);
         if self.epilogue.amax {
-            append_amax_output(recorder, gated, batch_count);
+            append_amax_output(recorder, gated, batches);
         }
         recorder.dynamic(&[M]);
     }
@@ -218,22 +154,76 @@ impl GatedProductProblem {
     const NVFP4_GATING_OPERATIONS: usize = 8;
 }
 
+fn stack_dims(
+    batches: &[Dimension],
+    include_batches: bool,
+    tail: &[Dimension],
+) -> ([Dimension; MAX_STACK_DIM_COUNT], usize) {
+    let mut dims = [M; MAX_STACK_DIM_COUNT];
+    let prefix = match include_batches {
+        true => {
+            dims[..batches.len()].copy_from_slice(batches);
+            batches.len()
+        }
+        false => 0,
+    };
+    dims[prefix..prefix + tail.len()].copy_from_slice(tail);
+    (dims, prefix + tail.len())
+}
+
+fn bind_epilogue_output(
+    recorder: &mut CompositionRecorder,
+    gated: TensorId,
+    output: GatedOutputFormat,
+    product: &MatmulRoutineProblem,
+) {
+    match output {
+        GatedOutputFormat::Float {
+            alignment,
+            start_bytes,
+        } => {
+            recorder.output(gated);
+            recorder.bind(
+                OperandBindingSpec::plain(gated, product.elements.out)
+                    .with_inner_dim(N)
+                    .with_placement(Placement {
+                        elem_alignment: alignment,
+                        start_bytes,
+                    })
+                    .with_accumulator_elem(product.sum()),
+            );
+        }
+        GatedOutputFormat::Quantized { scheme, layout } => {
+            let q = recorder.map(
+                MapOp::QuantizeTo {
+                    target_scheme: scheme,
+                },
+                &[gated],
+            );
+            recorder.output(q);
+            let mut q_spec = OperandBindingSpec::stored(q, ElemType::UInt(UIntKind::U32), scheme)
+                .with_accumulator_elem(product.sum());
+            if let GatedQuantizedLayout::TileOrder { tile_k, tile_rows } = layout {
+                q_spec = q_spec.with_stored_tile(StoredTileSpec {
+                    tile_row_count: u16::try_from(tile_rows).unwrap_or(0),
+                    tile_col_count: u16::try_from(tile_k).unwrap_or(0),
+                });
+            }
+            recorder.bind(q_spec);
+        }
+    }
+}
+
 fn input_binding_spec(
     id: TensorId,
     which: MatmulOperand,
     product: &MatmulRoutineProblem,
 ) -> OperandBindingSpec {
     let input = product.inputs.get(which);
-    let placement = Placement {
-        elem_alignment: product.elem_alignments.get(which),
-        start_bytes: product.start_bytes.get(which),
-    };
     let mut spec = match input.packing() {
         Some(packing) => {
             let mut stored = OperandBindingSpec::stored(id, input.element, packing.scheme)
                 .with_inner_dim(packing.operand.lined())
-                .with_placement(placement)
-                .with_buffer_alignment(product.buffer_alignments.get(which))
                 .with_outer_scale_spread(input.outer_spread);
             if let Some(order) = packing.operand.tile_order() {
                 stored = stored.with_tile_order(order);
@@ -241,15 +231,18 @@ fn input_binding_spec(
             stored
         }
         None => {
-            let mut plain = OperandBindingSpec::plain(id, product.elements.get(which))
-                .with_placement(placement)
-                .with_buffer_alignment(product.buffer_alignments.get(which));
+            let mut plain = OperandBindingSpec::plain(id, product.elements.get(which));
             if let Some(inner) = inner_dim_for_layout(which, product.layouts.get(which)) {
                 plain = plain.with_inner_dim(inner);
             }
             plain
         }
-    };
+    }
+    .with_placement(Placement {
+        elem_alignment: product.elem_alignments.get(which),
+        start_bytes: product.start_bytes.get(which),
+    })
+    .with_buffer_alignment(product.buffer_alignments.get(which));
     if let Some(tile) = product.stored_tiles.get(which)
         && let (Ok(rows), Ok(cols)) = (u16::try_from(tile.rows), u16::try_from(tile.columns))
     {
@@ -265,26 +258,18 @@ fn input_binding_spec(
 }
 
 fn inner_dim_for_layout(which: MatmulOperand, layout: MatmulLayout) -> Option<Dimension> {
-    match (which, layout) {
-        (MatmulOperand::Lhs, MatmulLayout::Row) => Some(K),
-        (MatmulOperand::Lhs, MatmulLayout::Col) => Some(M),
-        (MatmulOperand::Rhs, MatmulLayout::Row) => Some(N),
-        (MatmulOperand::Rhs, MatmulLayout::Col) => Some(K),
-        (MatmulOperand::Out, MatmulLayout::Row) => Some(N),
-        (MatmulOperand::Out, MatmulLayout::Col) => Some(M),
-        (_, MatmulLayout::Strided) => None,
+    let [first, second] = which.dimensions();
+    match layout {
+        MatmulLayout::Row => Some(second),
+        MatmulLayout::Col => Some(first),
+        MatmulLayout::Strided => None,
     }
 }
 
 /// Appends the full-tensor absolute-maximum reduction of `gated` as a composition output.
-fn append_amax_output(recorder: &mut CompositionRecorder, gated: TensorId, batch_count: usize) {
-    let mut reduce_dims = [M; MAX_STACK_DIM_COUNT];
-    for (i, slot) in reduce_dims.iter_mut().take(batch_count).enumerate() {
-        *slot = batch_dimension(i);
-    }
-    reduce_dims[batch_count] = M;
-    reduce_dims[batch_count + 1] = N;
-    let amax = recorder.reduce(gated, Algebra::MaxAbs, &reduce_dims[..batch_count + 2]);
+fn append_amax_output(recorder: &mut CompositionRecorder, gated: TensorId, batches: &[Dimension]) {
+    let (reduce_dims, len) = stack_dims(batches, true, &[M, N]);
+    let amax = recorder.reduce(gated, Algebra::MaxAbs, &reduce_dims[..len]);
     recorder.output(amax);
     recorder.bind_plain(amax, ElemType::Float(FloatKind::F32));
 }

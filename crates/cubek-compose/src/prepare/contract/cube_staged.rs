@@ -26,7 +26,7 @@ use cubek_microkernel::matmul::{
 use cubek_std::layout::stored::{OuterScaleSpread, Packing};
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
-use cubek_std::matmul_dimensions::{K, KB, KI, N};
+use cubek_std::matmul_dimensions::{K, KI, N};
 use cubek_std::microkernel::{CubeStaging, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::scope::Scope;
@@ -34,15 +34,11 @@ use cubek_std::sink::{SinkContract, SinkError};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
 use super::block_scaled::check_block_scaled_step;
-use super::epilogue::RegionEstimateShape;
 use super::specs::{
-    MATMUL_PACKED_WALK_PAST_K, PACKED_WORD, TILED_CONTRACT_UNSUPPORTED, TiledContractProblem,
-    TiledContractSpecs, TiledPartitioning, TiledView,
+    PACKED_WORD, TiledContractProblem, TiledContractSpecs, TiledPartitioning, TiledView,
 };
 use crate::launch::contract_meta::ContractBindMeta;
-use crate::planning::{
-    ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode, MicrokernelNode, StagePlan,
-};
+use crate::planning::{ContractMicrokernel, CubeRegionContractKind, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
 use crate::prepare::stage::PreparedStage;
 use crate::settings::{CubeFillEngineKind, CubeTiledStoreKind};
@@ -124,120 +120,47 @@ impl CubeStagedContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        if specs.epilogue.is_some() && store != CubeTiledStoreKind::Region {
-            return Err(TILED_CONTRACT_UNSUPPORTED);
+        if store != CubeTiledStoreKind::Region {
+            specs.check_no_epilogue()?;
         }
         if store == CubeTiledStoreKind::Tma && contract.is_some() {
             return Err(SinkError::SinkUnsupported.into_decline());
         }
         let problem = specs.resolve(hw, contract)?;
-        if let Some(epilogue) = problem.epilogue {
-            epilogue.check_support(
+        problem.check_epilogue_support(hw)?;
+        let try_fill = |fill| {
+            Self::prepare_filled(
                 hw,
-                problem.stated_rows,
-                problem.roles.count(),
-                problem.n,
-                problem.elements.out,
-            )?;
-        }
+                stage,
+                &problem,
+                microkernel,
+                cube_order,
+                fill,
+                store,
+                contract,
+                include_estimate,
+            )
+        };
+        let explicit_tma = fill_engine == CubeFillEngineKind::Tma || filling_planes_count > 0;
         match store {
-            CubeTiledStoreKind::Fragments => {
-                if fill_engine == CubeFillEngineKind::Tma || filling_planes_count > 0 {
-                    let fill = CubeStagedFill {
-                        engine: CopyEngine::Tma,
-                        filling_planes: filling_planes_count,
-                    };
-                    Self::prepare_filled(
-                        hw,
-                        stage,
-                        &problem,
-                        microkernel,
-                        cube_order,
-                        fill,
-                        store,
-                        contract,
-                        include_estimate,
-                    )
-                } else {
-                    prepare_landed_first(hw, microkernel, |fill| {
-                        Self::prepare_filled(
-                            hw,
-                            stage,
-                            &problem,
-                            microkernel,
-                            cube_order,
-                            fill,
-                            store,
-                            contract,
-                            include_estimate,
-                        )
-                    })
-                }
+            CubeTiledStoreKind::Fragments if explicit_tma => {
+                try_fill(tma_fill(filling_planes_count))
             }
-            CubeTiledStoreKind::Tma => {
-                let fill = CubeStagedFill {
-                    engine: CopyEngine::Tma,
-                    filling_planes: filling_planes_count,
-                };
-                Self::prepare_filled(
-                    hw,
-                    stage,
-                    &problem,
-                    microkernel,
-                    cube_order,
-                    fill,
-                    store,
-                    contract,
-                    include_estimate,
-                )
+            CubeTiledStoreKind::Fragments => prepare_landed_first(hw, microkernel, try_fill),
+            CubeTiledStoreKind::Tma => try_fill(tma_fill(filling_planes_count)),
+            CubeTiledStoreKind::Region if explicit_tma => {
+                CopyEngine::Tma.runs_on(&hw.properties)?;
+                try_fill(tma_fill(filling_planes_count))
             }
             CubeTiledStoreKind::Region => {
-                if filling_planes_count > 0 || fill_engine == CubeFillEngineKind::Tma {
-                    CopyEngine::Tma.runs_on(&hw.properties)?;
-                    let fill = CubeStagedFill {
-                        engine: CopyEngine::Tma,
-                        filling_planes: filling_planes_count,
-                    };
-                    return Self::prepare_filled(
-                        hw,
-                        stage,
-                        &problem,
-                        microkernel,
-                        cube_order,
-                        fill,
-                        store,
-                        contract,
-                        include_estimate,
-                    );
-                }
                 if hw.bulk_tensor_copy() {
-                    match Self::prepare_filled(
-                        hw,
-                        stage,
-                        &problem,
-                        microkernel,
-                        cube_order,
-                        CubeStagedFill::BY_TMA,
-                        store,
-                        contract,
-                        include_estimate,
-                    ) {
+                    match try_fill(CubeStagedFill::BY_TMA) {
                         Ok(prepared) => return Ok(prepared),
                         Err(Decline::Unserved { .. }) => {}
                         Err(decline) => return Err(decline),
                     }
                 }
-                Self::prepare_filled(
-                    hw,
-                    stage,
-                    &problem,
-                    microkernel,
-                    cube_order,
-                    CubeStagedFill::on(hw),
-                    store,
-                    contract,
-                    include_estimate,
-                )
+                try_fill(CubeStagedFill::on(hw))
             }
         }
     }
@@ -257,24 +180,18 @@ impl CubeStagedContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        if specs.epilogue.is_some() {
-            return Err(TILED_CONTRACT_UNSUPPORTED);
-        }
+        specs.check_no_epilogue()?;
         if microkernel.plane.holder != ComputeScope::MMA_PLANE_GROUP {
             return Err(MATMUL_WGMMA_REQUIRES_PLANE_GROUP);
         }
         let problem = specs.resolve(hw, contract)?;
-        let fill = CubeStagedFill {
-            engine: CopyEngine::Tma,
-            filling_planes: 1,
-        };
         Self::prepare_filled(
             hw,
             stage,
             &problem,
             microkernel,
             cube_order,
-            fill,
+            tma_fill(1),
             CubeTiledStoreKind::Fragments,
             contract,
             include_estimate,
@@ -293,17 +210,10 @@ impl CubeStagedContractPreparer {
         store: CubeTiledStoreKind,
     ) -> Option<u32> {
         let problem = specs.resolve(hw, None).ok()?;
-        let fill = match fill_engine {
-            CubeFillEngineKind::Tma => CubeStagedFill {
-                engine: CopyEngine::Tma,
-                filling_planes: filling_planes_count,
-            },
-            CubeFillEngineKind::Auto if filling_planes_count > 0 => CubeStagedFill {
-                engine: CopyEngine::Tma,
-                filling_planes: filling_planes_count,
-            },
-            CubeFillEngineKind::Auto if hw.bulk_tensor_copy() => CubeStagedFill::BY_TMA,
-            CubeFillEngineKind::Auto => CubeStagedFill::on(hw),
+        let fill = match (fill_engine, filling_planes_count > 0) {
+            (CubeFillEngineKind::Tma, _) | (_, true) => tma_fill(filling_planes_count),
+            (CubeFillEngineKind::Auto, false) if hw.bulk_tensor_copy() => CubeStagedFill::BY_TMA,
+            (CubeFillEngineKind::Auto, false) => CubeStagedFill::on(hw),
         };
         let mk_store = match store {
             CubeTiledStoreKind::Fragments => CubeStagedStore::Fragments,
@@ -400,10 +310,9 @@ impl CubeStagedContractPreparer {
             )?;
         }
 
-        let (region_align, region_start, extra_smem) = match (is_region, read.epilogue) {
-            (true, Some(epilogue)) => epilogue.region_requirements(),
-            (true, None) => (read.elem_alignments.out, read.start_bytes.out, 0),
-            (false, _) => (ElemAlignment::ONE, 0, 0),
+        let (region_align, region_start, extra_smem) = match is_region {
+            true => read.region_requirements(),
+            false => (ElemAlignment::ONE, 0, 0),
         };
 
         let microkernel = placed.resolved.microkernel;
@@ -419,13 +328,7 @@ impl CubeStagedContractPreparer {
             cube_order,
         );
         partitioning.check_groups_boxed(&inside)?;
-        if placed.item.blocks.is_some()
-            && [KB, KI]
-                .into_iter()
-                .any(|dim| partitioning.as_tile().overhangs(dim))
-        {
-            return Err(MATMUL_PACKED_WALK_PAST_K);
-        }
+        partitioning.check_packed_walk_k(placed.item.blocks.is_some())?;
         let storage = placed.resolved.storage;
         check_decoded_widths(&microkernel, &read, &placed.item, &storage)?;
         let resources = CubeResources {
@@ -469,12 +372,9 @@ impl CubeStagedContractPreparer {
         )?;
         let box_row_count = partitioning.rows() as usize;
         let box_col_count = partitioning.columns() as usize;
-        if let Some(epilogue) = read.epilogue {
-            epilogue.check_prepared(box_col_count, &grid)?;
-        }
+        read.check_epilogue_prepared(box_col_count, &grid)?;
 
-        let compiled =
-            partitioning.kernel_compiling(&read.compiled_dims(placed.item.blocks.as_ref()));
+        let compiled = partitioning.compiled_for(&read, placed.item.blocks.as_ref());
         let est_cube_space = partitioning.cube_space();
         let masks_out = microkernel.output_write(read.layouts.out)
             == cubek_microkernel::matmul::MatmulOutputWrite::Masked;
@@ -487,53 +387,28 @@ impl CubeStagedContractPreparer {
         let ring_held_in_registers = microkernel.estimated_ring(&placed.item, &stage_box).held;
         let contract_meta = Box::new(ContractBindMeta {
             fill_engine: statement.fill_engine,
-            orders: statement.orders,
             block_scales,
-            tma_block_scales: statement.block_scales,
-            outer_scale: statement.outer_scale,
-            planned_space: statement.planned_space,
-            decoded_stage: statement.decoded_stage,
             stage: Some(stage_box),
-            kernel_elements: placed.contracted.kernel_elements(),
             is_block_scaled: microkernel.plane().instruction().block_scaled(),
-            streaming_rhs: false,
-            roles: read.roles,
-            rows_kind: MatmulRowsKind::Tiled,
-            overhangs_output: partitioning.overhangs_output(),
-            box_row_count,
-            box_col_count,
-            box_k_count: partitioning.k_run() as usize,
             registers_per_unit_count,
             ring_held_in_registers,
-            distributed_batches: partitioning.batch_dimensions().to_vec(),
+            ..read.base_bind_meta(
+                &statement,
+                placed.contracted.kernel_elements(),
+                MatmulRowsKind::Tiled,
+                &partitioning,
+            )
         });
-        let node = match read.epilogue {
-            Some(epilogue) => MicrokernelNode::Contract(ContractMicrokernel::CubeRegionContract(
-                Box::new(CubeRegionContractNode {
-                    contract: CubeRegionContractKind::Staged(Box::new(placed.resolved.walk)),
-                    epilogue: epilogue.build_ir(read.elements.out),
-                    box_row_count,
-                    box_col_count,
-                }),
-            )),
-            None => MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(Box::new(
-                placed.resolved.walk,
-            ))),
-        };
-        let supports_sink = match (is_tma_store, read.epilogue) {
-            (true, _) => false,
-            (false, Some(epilogue)) => epilogue.supports_served_sink(),
-            (false, None) => true,
-        };
+        let node = read.contract_node(
+            placed.resolved.walk,
+            |walk| CubeRegionContractKind::Staged(Box::new(walk)),
+            |walk| ContractMicrokernel::CubeStaged(Box::new(walk)),
+            box_row_count,
+            box_col_count,
+        );
         let launch = StageLaunch {
-            scope: Scope::Cube,
-            partitioning: partitioning.into_tile(),
-            resources,
-            lane_count: widths.out,
-            output_element_count: read.output_element_count(),
-            out_elem_size_bytes: read.elements.out.size(),
-            supports_sink,
-            workspace_layout: None,
+            supports_sink: !is_tma_store && read.epilogue_supports_sink(),
+            ..read.stage_launch(Scope::Cube, partitioning, resources, widths.out)
         };
         let meta = StageBlueprintMeta {
             storage,
@@ -559,23 +434,17 @@ impl CubeStagedContractPreparer {
                 microkernel.estimate(&placed.item, &est_cube_space, grid.planes(), estimate);
                 if let Some(staging) = estimate.staging.as_mut() {
                     apply_operand_bytes(staging, read.operand_bytes());
-                    if let Some(epilogue) = read.epilogue {
-                        epilogue.adjust_staged_estimate(
-                            staging,
-                            RegionEstimateShape {
-                                roles: read.roles.count(),
-                                box_row_count: box_row_count as u64,
-                                box_col_count,
-                                out_batches_held: read.batches_held.out,
-                                stated_rows: read.stated_rows,
-                                n_role: read.n,
-                                out_elem: read.elements.out,
-                            },
-                        );
-                    }
+                    read.adjust_epilogue_staged_estimate(staging, box_row_count, box_col_count);
                 }
             },
         )
+    }
+}
+
+const fn tma_fill(filling_planes: usize) -> CubeStagedFill {
+    CubeStagedFill {
+        engine: CopyEngine::Tma,
+        filling_planes,
     }
 }
 
@@ -786,7 +655,7 @@ pub fn check_decoded_widths(
     let contracted = microkernel.contracted(item);
     for operand in MatmulOperand::INPUTS {
         if microkernel.reads().get(operand).staged().is_some()
-            && let Some(packing) = problem.inputs.get(operand).packing()
+            && let Some(packing) = problem.input_packing(operand)
         {
             let width = decoded_width(microkernel, storage, contracted.elements.get(operand));
             if width < packing.scheme.num_quants() {
@@ -815,7 +684,7 @@ pub fn widths_in_blocks(
     let contracted = microkernel.contracted(item);
     let width = |operand: MatmulOperand| match (
         microkernel.reads().get(operand).staged(),
-        problem.inputs.get(operand).packing(),
+        problem.input_packing(operand),
     ) {
         (Some(_), Some(packing)) => decoded_load_width(
             decoded_width(microkernel, storage, contracted.elements.get(operand)),
@@ -1060,21 +929,8 @@ fn out_width_in_blocks(
             .cost()
             .line_requirement(operand, MatrixLayout::RowMajor),
     );
-    vectorization.require(VectorRequirement::Aligned {
-        operand,
-        alignment: problem.alignment(operand, BindingOrder::Stated),
-    });
-    vectorization.require(VectorRequirement::Aligned {
-        operand,
-        alignment: ElemAlignment::at_start(problem.start_bytes.out, problem.elements.out.size()),
-    });
-    if partitioning.overhangs(inside) {
-        vectorization.require(VectorRequirement::masked(
-            operand,
-            partitioning.space(),
-            inside,
-        ));
-    }
+    problem.require_alignment(operand, BindingOrder::Stated, &mut vectorization);
+    partitioning.require_masked_if_overhanging(&mut vectorization, operand, inside);
     extra(&mut vectorization);
     vectorization.width(operand, |_| hw.vector_ceiling(problem.elements.out))
 }
@@ -1093,27 +949,11 @@ fn float_width_in_blocks(
     };
     let [_, (inside, _)] = blocks.dimensions(columns);
     let mut vectorization = Vectorization::new();
-    vectorization.require(VectorRequirement::Aligned {
-        operand,
-        alignment: problem.alignment(operand, BindingOrder::Stated),
-    });
-    vectorization.require(VectorRequirement::Aligned {
-        operand,
-        alignment: ElemAlignment::at_start(
-            problem.start_bytes.get(operand),
-            problem.elements.get(operand).size(),
-        ),
-    });
+    problem.require_alignment(operand, BindingOrder::Stated, &mut vectorization);
     if let Some(elements) = decoding_run {
         vectorization.require(VectorRequirement::Access { operand, elements });
     }
-    if partitioning.overhangs(inside) {
-        vectorization.require(VectorRequirement::masked(
-            operand,
-            partitioning.space(),
-            inside,
-        ));
-    }
+    partitioning.require_masked_if_overhanging(&mut vectorization, operand, inside);
     vectorization.width(operand, |_| widest)
 }
 
@@ -1127,7 +967,7 @@ fn unstaged_width_in_blocks(
     widest: usize,
 ) -> usize {
     let decoding_run = microkernel.plane().decoding_run(hw);
-    match problem.inputs.get(operand).packing() {
+    match problem.input_packing(operand) {
         Some(packing) => packed_width_in_blocks(operand, &packing, widest, decoding_run),
         None => float_width_in_blocks(problem, blocks, partitioning, operand, widest, decoding_run),
     }

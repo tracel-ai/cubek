@@ -248,25 +248,17 @@ impl RegionEpilogueSpec {
     /// Restates a single-role staged contraction `staging` estimate across `shape.roles` and
     /// replaces its write stream with the fused epilogue output bytes.
     pub fn adjust_staged_estimate(&self, staging: &mut CubeStaging, shape: RegionEstimateShape) {
-        let Some(run_bytes) = self.output_run_bytes(shape.box_col_count, shape.out_elem) else {
+        if self
+            .output_run_bytes(shape.box_col_count, shape.out_elem)
+            .is_none()
+        {
             return;
-        };
+        }
         staging.operations *= shape.roles as f64;
         if let [_, rhs] = staging.reads.as_mut_slice() {
             *rhs = scale_stream(*rhs, shape.roles as u64);
         }
-        let out_operand_bytes =
-            self.output_run_bytes(shape.n_role, shape.out_elem)
-                .map(|row_bytes| {
-                    (shape.out_batches_held as u64)
-                        .saturating_mul(shape.stated_rows as u64)
-                        .saturating_mul(row_bytes as u64)
-                });
-        staging.writes = vec![GlobalStream {
-            bytes: shape.box_row_count * run_bytes as u64,
-            run_bytes,
-            operand_bytes: out_operand_bytes,
-        }];
+        self.adjust_shuffle_write_estimate(staging, shape);
     }
 
     /// Adjusts a cube-shuffle region `staging` estimate's write stream for the fused epilogue
@@ -381,75 +373,43 @@ impl<'a> RegionEpilogueExtractor<'a> {
 
         let outputs = self.stage.problem.outputs();
         let extractor = StageExtractor::new(self.stage);
-        match (quantize_out, amax_out) {
-            (Some((q_id, scheme, q_src)), None) => {
-                if q_src != final_float_id || outputs != [q_id] {
+        let (primary_out_id, output) = match quantize_out {
+            Some((q_id, scheme, q_src)) => {
+                if q_src != final_float_id {
                     return Err(REGION_EPILOGUE_UNSUPPORTED);
                 }
+                let with_amax = check_epilogue_outputs(outputs, q_id, final_float_id, amax_out)?;
                 let layout = extractor
                     .binding(q_id)
                     .map_or(Nvfp4OutputLayoutKind::Rows, nvfp4_layout_from_binding);
-                Ok(RegionEpilogueSpec {
-                    program,
-                    primary_out_id: q_id,
-                    output: RegionEpilogueOutput::Nvfp4 {
+                (
+                    q_id,
+                    RegionEpilogueOutput::Nvfp4 {
                         scheme,
                         layout,
-                        with_amax: false,
+                        with_amax,
                     },
-                })
+                )
             }
-            (Some((q_id, scheme, q_src)), Some((a_id, a_src))) => {
-                let matches_outputs = outputs == [q_id, a_id] || outputs == [a_id, q_id];
-                if q_src != final_float_id || a_src != final_float_id || !matches_outputs {
-                    return Err(REGION_EPILOGUE_UNSUPPORTED);
-                }
-                let layout = extractor
-                    .binding(q_id)
-                    .map_or(Nvfp4OutputLayoutKind::Rows, nvfp4_layout_from_binding);
-                Ok(RegionEpilogueSpec {
-                    program,
-                    primary_out_id: q_id,
-                    output: RegionEpilogueOutput::Nvfp4 {
-                        scheme,
-                        layout,
-                        with_amax: true,
-                    },
-                })
-            }
-            (None, Some((a_id, a_src))) => {
-                let matches_outputs =
-                    outputs == [final_float_id, a_id] || outputs == [a_id, final_float_id];
-                if a_src != final_float_id || !matches_outputs {
-                    return Err(REGION_EPILOGUE_UNSUPPORTED);
-                }
+            None => {
+                let with_amax =
+                    check_epilogue_outputs(outputs, final_float_id, final_float_id, amax_out)?;
                 let (alignment, start_bytes) = float_placement(extractor.binding(final_float_id));
-                Ok(RegionEpilogueSpec {
-                    program,
-                    primary_out_id: final_float_id,
-                    output: RegionEpilogueOutput::Float {
+                (
+                    final_float_id,
+                    RegionEpilogueOutput::Float {
                         alignment,
                         start_bytes,
-                        with_amax: true,
+                        with_amax,
                     },
-                })
+                )
             }
-            (None, None) => {
-                if outputs != [final_float_id] {
-                    return Err(REGION_EPILOGUE_UNSUPPORTED);
-                }
-                let (alignment, start_bytes) = float_placement(extractor.binding(final_float_id));
-                Ok(RegionEpilogueSpec {
-                    program,
-                    primary_out_id: final_float_id,
-                    output: RegionEpilogueOutput::Float {
-                        alignment,
-                        start_bytes,
-                        with_amax: false,
-                    },
-                })
-            }
-        }
+        };
+        Ok(RegionEpilogueSpec {
+            program,
+            primary_out_id,
+            output,
+        })
     }
 }
 
@@ -542,6 +502,24 @@ impl EpilogueCompiler {
         self.inputs[self.input_count] = view;
         self.input_count += 1;
         Ok(idx)
+    }
+}
+
+fn check_epilogue_outputs(
+    outputs: &[TensorId],
+    primary: TensorId,
+    final_float_id: TensorId,
+    amax_out: Option<(TensorId, TensorId)>,
+) -> Result<bool, Decline> {
+    match amax_out {
+        Some((a_id, a_src))
+            if a_src == final_float_id
+                && (outputs == [primary, a_id] || outputs == [a_id, primary]) =>
+        {
+            Ok(true)
+        }
+        None if outputs == [primary] => Ok(false),
+        _ => Err(REGION_EPILOGUE_UNSUPPORTED),
     }
 }
 

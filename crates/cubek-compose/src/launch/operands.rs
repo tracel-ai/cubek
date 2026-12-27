@@ -155,10 +155,6 @@ impl KernelOperandsLaunch {
         u32_values: &[u32],
         f32_scalar: Option<f32>,
     ) -> Self {
-        let mut u32_scalars = SequenceArg::new();
-        for &value in u32_values {
-            u32_scalars.push(value);
-        }
         Self {
             in0: ComptimeOptionArgs::Some(lhs),
             in1: ComptimeOptionArgs::Some(rhs),
@@ -167,7 +163,7 @@ impl KernelOperandsLaunch {
             u32_scalar1: ComptimeOptionArgs::None,
             extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
                 bound: ComptimeOptionArgs::Some(bound),
-                u32_scalars,
+                u32_scalars: sequence_arg(u32_values),
                 ..ExtraOperandsInnerLaunch::empty()
             })),
         }
@@ -212,9 +208,6 @@ impl KernelOperandsLaunch {
         f32_0: f32,
     ) -> Self {
         let [in0, in1, in2, in3, in4, in5] = inputs;
-        let mut u32_scalars = SequenceArg::new();
-        u32_scalars.push(u32_0);
-        u32_scalars.push(u32_1);
         Self {
             in0: ComptimeOptionArgs::Some(in0),
             in1: ComptimeOptionArgs::Some(in1),
@@ -226,7 +219,7 @@ impl KernelOperandsLaunch {
                 in3: ComptimeOptionArgs::Some(in3),
                 in4: ComptimeOptionArgs::Some(in4),
                 in5: ComptimeOptionArgs::Some(in5),
-                u32_scalars,
+                u32_scalars: sequence_arg(&[u32_0, u32_1]),
                 ..ExtraOperandsInnerLaunch::empty()
             })),
         }
@@ -261,21 +254,13 @@ impl KernelOperandsLaunch {
         u32_values: &[u32],
         f32_values: &[f32],
     ) -> Self {
-        let mut u32_scalars = SequenceArg::new();
-        for &value in u32_values {
-            u32_scalars.push(value);
-        }
-        let mut f32_scalars = SequenceArg::new();
-        for &value in f32_values {
-            f32_scalars.push(value);
-        }
         Self {
             extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
                 raw_in0: ComptimeOptionArgs::Some(raw_in0),
-                raw_in1: raw_in1.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
-                raw_in2: raw_in2.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
-                u32_scalars,
-                f32_scalars,
+                raw_in1: ComptimeOptionArgs::from(raw_in1),
+                raw_in2: ComptimeOptionArgs::from(raw_in2),
+                u32_scalars: sequence_arg(u32_values),
+                f32_scalars: sequence_arg(f32_values),
                 ..ExtraOperandsInnerLaunch::empty()
             })),
             ..Self::empty()
@@ -294,18 +279,10 @@ impl KernelOperandsLaunch {
                 ..Self::empty()
             };
         }
-        let mut f32_scalars = SequenceArg::new();
-        for &value in f32_values {
-            f32_scalars.push(value);
-        }
-        let mut u32_scalars = SequenceArg::new();
-        for &value in u32_values {
-            u32_scalars.push(value);
-        }
         Self {
             extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
-                u32_scalars,
-                f32_scalars,
+                u32_scalars: sequence_arg(u32_values),
+                f32_scalars: sequence_arg(f32_values),
                 ..ExtraOperandsInnerLaunch::empty()
             })),
             ..Self::empty()
@@ -339,16 +316,12 @@ impl KernelOperandsLaunch {
                 ..Self::empty()
             };
         }
-        let mut u32_scalars = SequenceArg::new();
-        for &value in u32_values {
-            u32_scalars.push(value);
-        }
         Self {
             in0: ComptimeOptionArgs::Some(in0),
             in1: ComptimeOptionArgs::Some(in1),
             extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
                 in2: ComptimeOptionArgs::from(in2),
-                u32_scalars,
+                u32_scalars: sequence_arg(u32_values),
                 ..ExtraOperandsInnerLaunch::empty()
             })),
             ..Self::empty()
@@ -372,10 +345,6 @@ impl KernelOperandsLaunch {
         u32_values: &[u32],
         scale: f32,
     ) -> Self {
-        let mut u32_scalars = SequenceArg::new();
-        for &v in u32_values {
-            u32_scalars.push(v);
-        }
         Self {
             in0: ComptimeOptionArgs::Some(query),
             in1: ComptimeOptionArgs::Some(key),
@@ -384,14 +353,14 @@ impl KernelOperandsLaunch {
             u32_scalar1: ComptimeOptionArgs::None,
             extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
                 in2: ComptimeOptionArgs::Some(value),
-                in3: key_fixup.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
+                in3: ComptimeOptionArgs::from(key_fixup),
                 in4: mask,
                 in5: distance_bias,
                 raw_in0: ComptimeOptionArgs::Some(lengths),
-                raw_in1: query_ends.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
+                raw_in1: ComptimeOptionArgs::from(query_ends),
                 raw_in2: ComptimeOptionArgs::None,
                 bound: ComptimeOptionArgs::None,
-                u32_scalars,
+                u32_scalars: sequence_arg(u32_values),
                 f32_scalars: SequenceArg::new(),
             })),
         }
@@ -404,6 +373,14 @@ impl KernelOperandsLaunch {
             ComptimeOptionArgs::None => AddressType::U32,
         }
     }
+}
+
+fn sequence_arg<T: LaunchArg<RuntimeArg = T> + Copy>(values: &[T]) -> SequenceArg<T> {
+    let mut seq = SequenceArg::new();
+    for &value in values {
+        seq.push(value);
+    }
+    seq
 }
 
 #[cube]

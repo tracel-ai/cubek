@@ -3,7 +3,9 @@
 
 use super::block_scaled::{self, StagedShape};
 use super::tma_stored::{block_scaled_whole_box_settings, whole_box_settings};
-use super::units::{STORED, STORED_WIDEST, decodes_in_registers, stored_draining};
+use super::units::{
+    CubeStagedMatmulRoutineSettings, STORED, STORED_WIDEST, decodes_in_registers, stored_draining,
+};
 use crate::kernels::{CUBE_STRIPS, CubeOrderLabel};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
@@ -12,8 +14,7 @@ use cubek_compose::settings::{
     CubeCompositionSettings, CubeFillEngineKind, CubeTiledContractSettings, CubeTiledStoreKind,
     ScopeSettings,
 };
-use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
-use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
 use cubek_std::Hardware;
 
 /// Destination requirements supplied up front to [`MatmulRegion::prepare`](crate::kernels::MatmulRegion::prepare)
@@ -77,13 +78,11 @@ impl CubeStagedRegionMatmulRoutineSettings {
 
     /// Lists float region-handoff settings worth racing on `hw`.
     pub fn list(hw: &Hardware) -> Vec<Self> {
-        let boxed = |(along_m, along_n, depth), (planes_m, planes_n), pipelining| {
-            let mk = CubeStagedMatmulMicrokernelSettings::boxed(
-                PlaneFragmentMatmulMicrokernelSettings::grid(along_m, along_n, depth),
-                MatmulPlaneLayout::new(planes_m, planes_n),
+        let boxed = |grid, planes, pipelining| {
+            on_grid(
+                CubeStagedMatmulRoutineSettings::boxed_microkernel(grid, planes)
+                    .pipelined(pipelining),
             )
-            .pipelined(pipelining);
-            on_grid(mk)
         };
         if hw.bulk_tensor_copy() {
             let mut listed = whole_box_settings(hw, Self::new);

@@ -7,7 +7,6 @@ use crate::kernels::{
 };
 use cubecl::tile::launch::Decline;
 use cubek_compose::{Composable, CompositionRecorder, PreparedLaunch, WorkspacePolicy};
-use cubek_microkernel::matmul::MatmulOperands;
 use cubek_std::Hardware;
 use cubek_std::routine::{ROUTINE_LISTS_NO_SETTING, first_served};
 use cubek_std::sink::SinkContract;
@@ -101,7 +100,7 @@ impl MatmulRegion {
         let contract = region_sink_contract(spec);
         let (settings, prepared) = match self.strategy {
             MatmulRegionStrategy::Heuristic => {
-                let candidates = match product.packings() != MatmulOperands::all(None) {
+                let candidates = match product.is_packed() {
                     true => [
                         CubeStagedRegionMatmulRoutineSettings::block_scaled_list(hw),
                         CubeStagedRegionMatmulRoutineSettings::packed_list(hw),

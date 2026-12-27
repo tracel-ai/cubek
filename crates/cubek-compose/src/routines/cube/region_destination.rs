@@ -369,19 +369,8 @@ fn dim_runtime_extent(
     half_cols: u32,
 ) -> u32 {
     if !space.is_dynamic(dim) {
-        (space.extent(dim) as u32).runtime()
-    } else {
-        dynamic_dim_extent(space, dim, half_rows, half_cols)
+        return (space.extent(dim) as u32).runtime();
     }
-}
-
-#[cube]
-fn dynamic_dim_extent(
-    #[comptime] space: Space,
-    #[comptime] dim: Dimension,
-    half_rows: u32,
-    half_cols: u32,
-) -> u32 {
     match dim {
         M | MI => half_rows,
         MB => half_rows / (space.extent(MI) as u32),

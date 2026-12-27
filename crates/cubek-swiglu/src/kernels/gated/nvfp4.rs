@@ -96,9 +96,7 @@ impl Nvfp4LayoutSpec {
                 tile_rows,
                 strip_words,
                 ..
-            } => (tile_rows > 0)
-                .then(|| (rows / tile_rows).checked_mul(strip_words))
-                .flatten(),
+            } => checked_tile_words(rows, tile_rows, strip_words),
         }
     }
 
@@ -116,9 +114,7 @@ impl Nvfp4LayoutSpec {
                 tile_rows,
                 strip_scale_words,
                 ..
-            } => (tile_rows > 0)
-                .then(|| (rows / tile_rows).checked_mul(strip_scale_words))
-                .flatten(),
+            } => checked_tile_words(rows, tile_rows, strip_scale_words),
         }
     }
 
@@ -256,25 +252,29 @@ impl Nvfp4LayoutSpec {
     /// Returns `(stride_words, stride_scale_words)` encoded into runtime `u32` scalars `2` and `3`
     /// for fused region NVFP4 launches.
     pub(crate) fn stride_words_pair(self) -> (u32, u32) {
-        match self {
+        let (words, scale_words) = match self {
             Self::Rows {
                 row_words,
                 row_scale_words,
                 ..
-            } => (
-                u32::try_from(row_words).expect("validated row_words fits in u32"),
-                u32::try_from(row_scale_words).expect("validated row_scale_words fits in u32"),
-            ),
+            } => (row_words, row_scale_words),
             Self::TileOrder {
                 strip_words,
                 strip_scale_words,
                 ..
-            } => (
-                u32::try_from(strip_words).expect("validated strip_words fits in u32"),
-                u32::try_from(strip_scale_words).expect("validated strip_scale_words fits in u32"),
-            ),
-        }
+            } => (strip_words, strip_scale_words),
+        };
+        (
+            u32::try_from(words).expect("validated word stride fits in u32"),
+            u32::try_from(scale_words).expect("validated scale-word stride fits in u32"),
+        )
     }
+}
+
+fn checked_tile_words(rows: usize, tile_rows: usize, strip_words: usize) -> Option<usize> {
+    (tile_rows > 0)
+        .then(|| (rows / tile_rows).checked_mul(strip_words))
+        .flatten()
 }
 
 /// The float element an NVFP4 sink's calibration bound holds, which picks the

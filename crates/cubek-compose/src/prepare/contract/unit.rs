@@ -17,7 +17,6 @@ use cubek_microkernel::matmul::{
 };
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
-use cubek_std::layout::stored::BlockScales;
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
@@ -26,12 +25,11 @@ use cubek_std::selector::divisor_at_most;
 use cubek_std::sink::SinkContract;
 
 use super::specs::{
-    MATMUL_GROUPED_ROWS_UNREAD, TILED_CONTRACT_UNSUPPORTED, TiledContractProblem,
-    TiledContractSpecs, TiledView,
+    MATMUL_GROUPED_ROWS_UNREAD, TiledContractProblem, TiledContractSpecs, TiledPartitioning,
+    TiledView,
 };
-use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
-use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
+use crate::prepare::extract::{StageBlueprintMeta, StageExtractor};
 use crate::prepare::stage::PreparedStage;
 use crate::settings::UnitContractSettings;
 
@@ -53,9 +51,7 @@ impl UnitContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        if specs.epilogue.is_some() {
-            return Err(TILED_CONTRACT_UNSUPPORTED);
-        }
+        specs.check_no_epilogue()?;
         let problem = specs.resolve(hw, contract)?;
         match *settings {
             UnitContractSettings::Registers {
@@ -144,83 +140,19 @@ impl UnitContractPreparer {
             &[M, N],
             PlaneOrder::new(&planes.counts(), cube_order),
         );
-        let resources = CubeResources {
-            plane_width,
-            shared_memory: 0,
-        };
-        let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
-        let mut vectorization = Vectorization::new();
-        microkernel.vectorize(&(), &mut vectorization);
-        let widths = problem.resolve_float_widths(hw, &microkernel, &partitioning, vectorization);
-        let compiled = partitioning.kernel_compiling(&problem.compiled_dims(None));
-        let est_cube = partitioning.cube_space().space;
-        let est_block = partitioning.leaf();
-        let est_blocks_per_plane = partitioning
-            .distributed(N)
-            .expect("unit registers distributes blocks to a plane's units");
-        let statement = microkernel.statement();
-        let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
-        let contract_meta = Box::new(ContractBindMeta {
-            fill_engine: CopyEngine::Units,
-            orders: statement.orders,
-            block_scales: MatmulOperands::all(BlockScales::Fields),
-            tma_block_scales: statement.block_scales,
-            outer_scale: statement.outer_scale,
-            planned_space: statement.planned_space,
-            decoded_stage: statement.decoded_stage,
-            stage: None,
-            kernel_elements: item.kernel_elements(),
-            is_block_scaled: false,
-            streaming_rhs: false,
-            roles: problem.roles,
-            rows_kind: MatmulRowsKind::Tiled,
-            overhangs_output: partitioning.overhangs_output(),
-            box_row_count: partitioning.rows() as usize,
-            box_col_count: partitioning.columns() as usize,
-            box_k_count: partitioning.k_run() as usize,
-            registers_per_unit_count: None,
-            ring_held_in_registers: false,
-            distributed_batches: partitioning.batch_dimensions().to_vec(),
-        });
-        let launch = StageLaunch {
-            scope: Scope::Unit,
-            partitioning: partitioning.into_tile(),
-            resources,
-            lane_count: widths.out,
-            output_element_count: problem.output_element_count(),
-            out_elem_size_bytes: problem.elements.out.size(),
-            supports_sink: true,
-            workspace_layout: None,
-        };
-        let meta = StageBlueprintMeta {
-            operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
-            masks_out,
-            cube_order,
-            compiled_partitioning: Some(compiled),
-            contract_meta: Some(contract_meta),
-            ..StageBlueprintMeta::default()
-        };
-        StageExtractor::new(stage).finalize_prepared_grid(
+        finalize_unit_contract(
             hw,
+            stage,
+            problem,
+            &item,
+            microkernel,
+            partitioning,
+            plane_width,
+            MatmulRowsKind::Tiled,
+            cube_order,
             contract,
             include_estimate,
-            grid,
-            launch,
-            &[],
-            MicrokernelNode::Contract(ContractMicrokernel::UnitRegisters(microkernel)),
-            meta,
-            |grid, estimate| {
-                estimate_unit_registers(
-                    problem,
-                    &item,
-                    &microkernel,
-                    &est_cube,
-                    &est_block,
-                    est_blocks_per_plane,
-                    grid,
-                    estimate,
-                );
-            },
+            ContractMicrokernel::UnitRegisters(microkernel),
         )
     }
 
@@ -261,85 +193,94 @@ impl UnitContractPreparer {
             &[M, N],
             PlaneOrder::new(&[(N, planes)], CubeOrder::RowMajor),
         );
-        let mut vectorization = Vectorization::new();
-        microkernel.vectorize(&(), &mut vectorization);
-        let widths = problem.resolve_float_widths(hw, &microkernel, &partitioning, vectorization);
-        let resources = CubeResources {
-            plane_width,
-            shared_memory: 0,
-        };
-        let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
-        let compiled = partitioning.kernel_compiling(&problem.compiled_dims(None));
-        let est_cube = partitioning.cube_space().space;
-        let est_block = partitioning.leaf();
-        let est_blocks_per_plane = partitioning
-            .distributed(N)
-            .expect("unit whole-k distributes blocks to a plane's units");
-        let statement = microkernel.statement();
-        let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
-        let contract_meta = Box::new(ContractBindMeta {
-            fill_engine: CopyEngine::Units,
-            orders: statement.orders,
-            block_scales: MatmulOperands::all(BlockScales::Fields),
-            tma_block_scales: statement.block_scales,
-            outer_scale: statement.outer_scale,
-            planned_space: statement.planned_space,
-            decoded_stage: statement.decoded_stage,
-            stage: None,
-            kernel_elements: item.kernel_elements(),
-            is_block_scaled: false,
-            streaming_rhs: false,
-            roles: problem.roles,
-            rows_kind: MatmulRowsKind::Whole,
-            overhangs_output: partitioning.overhangs_output(),
-            box_row_count: partitioning.rows() as usize,
-            box_col_count: partitioning.columns() as usize,
-            box_k_count: partitioning.k_run() as usize,
-            registers_per_unit_count: None,
-            ring_held_in_registers: false,
-            distributed_batches: partitioning.batch_dimensions().to_vec(),
-        });
-        let launch = StageLaunch {
-            scope: Scope::Unit,
-            partitioning: partitioning.into_tile(),
-            resources,
-            lane_count: widths.out,
-            output_element_count: problem.output_element_count(),
-            out_elem_size_bytes: problem.elements.out.size(),
-            supports_sink: true,
-            workspace_layout: None,
-        };
-        let meta = StageBlueprintMeta {
-            operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
-            masks_out,
-            cube_order: CubeOrder::RowMajor,
-            compiled_partitioning: Some(compiled),
-            contract_meta: Some(contract_meta),
-            ..StageBlueprintMeta::default()
-        };
-        StageExtractor::new(stage).finalize_prepared_grid(
+        finalize_unit_contract(
             hw,
+            stage,
+            problem,
+            &item,
+            microkernel,
+            partitioning,
+            plane_width,
+            MatmulRowsKind::Whole,
+            CubeOrder::RowMajor,
             contract,
             include_estimate,
-            grid,
-            launch,
-            &[],
-            MicrokernelNode::Contract(ContractMicrokernel::UnitWholeK(microkernel)),
-            meta,
-            |grid, estimate| {
-                estimate_unit_whole_k(
-                    problem,
-                    &item,
-                    &microkernel,
-                    &est_cube,
-                    &est_block,
-                    est_blocks_per_plane,
-                    grid,
-                    estimate,
-                );
-            },
+            ContractMicrokernel::UnitWholeK(microkernel),
         )
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared finalization for unit-registers and unit-whole-k contraction stages"
+)]
+fn finalize_unit_contract(
+    hw: &Hardware,
+    stage: &StagePlan,
+    problem: &TiledContractProblem,
+    item: &MatmulWorkItem,
+    microkernel: UnitRegistersMatmulMicrokernel,
+    partitioning: TiledPartitioning,
+    plane_width: u32,
+    rows_kind: MatmulRowsKind,
+    cube_order: CubeOrder,
+    contract: Option<&SinkContract>,
+    include_estimate: bool,
+    contract_node: ContractMicrokernel,
+) -> Result<PreparedStage, Decline> {
+    let resources = CubeResources {
+        plane_width,
+        shared_memory: 0,
+    };
+    let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
+    let mut vectorization = Vectorization::new();
+    microkernel.vectorize(&(), &mut vectorization);
+    let widths = problem.resolve_float_widths(hw, &microkernel, &partitioning, vectorization);
+    let compiled = partitioning.compiled_for(problem, None);
+    let est_cube = partitioning.cube_space().space;
+    let est_block = partitioning.leaf();
+    let est_blocks_per_plane = partitioning
+        .distributed(N)
+        .expect("unit contraction distributes blocks to a plane's units");
+    let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
+    let contract_meta = Box::new(problem.base_bind_meta(
+        &microkernel.statement(),
+        item.kernel_elements(),
+        rows_kind,
+        &partitioning,
+    ));
+    let launch = problem.stage_launch(Scope::Unit, partitioning, resources, widths.out);
+    let meta = StageBlueprintMeta {
+        operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
+        masks_out,
+        cube_order,
+        compiled_partitioning: Some(compiled),
+        contract_meta: Some(contract_meta),
+        ..StageBlueprintMeta::default()
+    };
+    StageExtractor::new(stage).finalize_prepared_grid(
+        hw,
+        contract,
+        include_estimate,
+        grid,
+        launch,
+        &[],
+        MicrokernelNode::Contract(contract_node),
+        meta,
+        |grid, estimate| {
+            estimate_unit(
+                problem,
+                item,
+                &microkernel,
+                &est_cube,
+                &est_block,
+                est_blocks_per_plane,
+                rows_kind,
+                grid,
+                estimate,
+            );
+        },
+    )
 }
 
 fn unit_plane_width(hw: &Hardware, planes: usize) -> u32 {
@@ -400,60 +341,29 @@ fn whole_k_microkernel_settings(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "analytical unit-registers staging estimate"
+    reason = "analytical unit contraction staging estimate"
 )]
-fn estimate_unit_registers(
+fn estimate_unit(
     problem: &TiledContractProblem,
     item: &MatmulWorkItem,
     microkernel: &UnitRegistersMatmulMicrokernel,
     cube: &Space,
     block: &Space,
     blocks_per_plane: usize,
+    rows_kind: MatmulRowsKind,
     grid: &Grid,
     estimate: &mut KernelEstimate,
 ) {
     let plane_row = block.extent(N) * blocks_per_plane;
-    let staging = MatmulStagingCount {
-        depth: block.extent(K),
-        slot_count: 1,
-        pipelining: Pipelining::SINGLE,
-        engine: CopyEngine::Units,
-        fill: MoveFill::AsStored,
-        runs: MatmulOperands {
-            lhs: cube.extent(K),
-            rhs: plane_row,
-            out: plane_row,
-        },
-        readers: MatmulOperands {
-            lhs: (cube.extent(N) / block.extent(N)) as u64,
-            rhs: (cube.extent(M) / block.extent(M)) as u64,
-            out: 1,
-        },
-        drain_atomics: 0,
-        operand_bytes: problem.operand_bytes().map(|_, bytes| Some(bytes)),
-    };
-    estimate.staging = Some(staging.staging(item, cube));
-    microkernel.estimate(item, &(), grid.planes(), estimate);
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "analytical unit-whole-k staging estimate"
-)]
-fn estimate_unit_whole_k(
-    problem: &TiledContractProblem,
-    item: &MatmulWorkItem,
-    microkernel: &UnitRegistersMatmulMicrokernel,
-    cube: &Space,
-    block: &Space,
-    blocks_per_plane: usize,
-    grid: &Grid,
-    estimate: &mut KernelEstimate,
-) {
-    let plane_row = block.extent(N) * blocks_per_plane;
-    let rhs_run = match microkernel.statement().orders.rhs {
-        BindingOrder::InBufferOrder => cube.extent(K),
-        BindingOrder::Stated => plane_row,
+    let (rhs_run, rhs_readers) = match rows_kind {
+        MatmulRowsKind::Tiled => (plane_row, (cube.extent(M) / block.extent(M)) as u64),
+        MatmulRowsKind::Whole => (
+            match microkernel.statement().orders.rhs {
+                BindingOrder::InBufferOrder => cube.extent(K),
+                BindingOrder::Stated => plane_row,
+            },
+            1,
+        ),
     };
     let staging = MatmulStagingCount {
         depth: block.extent(K),
@@ -468,7 +378,7 @@ fn estimate_unit_whole_k(
         },
         readers: MatmulOperands {
             lhs: (cube.extent(N) / block.extent(N)) as u64,
-            rhs: 1,
+            rhs: rhs_readers,
             out: 1,
         },
         drain_atomics: 0,

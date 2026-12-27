@@ -5,6 +5,7 @@ use cubecl::tile::{Dimension, Space};
 use cubek_std::layout::ColumnRoles;
 use cubek_std::operand::{OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 
+use super::fuser::CompositionFuser;
 use super::id_map::IdMap;
 use super::id_set::IdSet;
 use super::{ProblemCompositionParts, ProblemNode};
@@ -70,7 +71,9 @@ fn drop_noop_intermediates(
         .map(|node| apply_replacements(node, &replacements))
         .collect();
     for operand in &mut composition.operands {
-        rewrite_projection_aux_tensor(&mut operand.projection, &replacements);
+        let projection = core::mem::replace(&mut operand.projection, ProjectionKind::Direct);
+        operand.projection =
+            projection.map_auxiliary_tensor(|id| resolve_tensor(id, &replacements));
     }
     prune_unused_operands(composition)
 }
@@ -192,80 +195,21 @@ fn prune_unused_operands(mut composition: ProblemCompositionParts) -> ProblemCom
     for node in &composition.nodes {
         used.extend(node.inputs.iter().map(TensorId::index));
         used.extend(node.outputs.iter().map(TensorId::index));
-        collect_aux_tensors(&node.problem, &mut used);
+        if let Some(aux) = CompositionFuser::problem_auxiliary_id(&node.problem) {
+            used.insert(aux.index());
+        }
     }
     for operand in &composition.operands {
-        if used.contains(operand.id.index()) {
-            collect_projection_tensor(&operand.projection, &mut used);
+        if used.contains(operand.id.index())
+            && let Some(aux) = operand.projection.auxiliary_tensor()
+        {
+            used.insert(aux.index());
         }
     }
     composition
         .operands
         .retain(|spec| used.contains(spec.id.index()));
     composition
-}
-
-fn collect_aux_tensors(problem: &ElementaryProblem, used: &mut IdSet) {
-    match problem {
-        ElementaryProblem::Map(MapOp::AttentionMask {
-            window_input: Some(id),
-            ..
-        })
-        | ElementaryProblem::Reduce {
-            runtime_k_input: Some(id),
-            ..
-        }
-        | ElementaryProblem::Scatter {
-            index_input: id, ..
-        } => {
-            used.insert(id.index());
-        }
-        _ => {}
-    }
-}
-
-fn rewrite_projection_aux_tensor(projection: &mut ProjectionKind, replacements: &IdMap<TensorId>) {
-    match projection {
-        ProjectionKind::Shifted { offset_input } => {
-            *offset_input = resolve_tensor(*offset_input, replacements);
-        }
-        ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
-            *table_input = resolve_tensor(*table_input, replacements);
-        }
-        ProjectionKind::RunDelimited { ends_input, .. } => {
-            *ends_input = resolve_tensor(*ends_input, replacements);
-        }
-        ProjectionKind::Paged {
-            page_table_input, ..
-        } => {
-            *page_table_input = resolve_tensor(*page_table_input, replacements);
-        }
-        ProjectionKind::Direct
-        | ProjectionKind::Windowed { .. }
-        | ProjectionKind::Resampled { .. } => {}
-    }
-}
-
-fn collect_projection_tensor(projection: &ProjectionKind, used: &mut IdSet) {
-    match projection {
-        ProjectionKind::Shifted { offset_input } => {
-            used.insert(offset_input.index());
-        }
-        ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
-            used.insert(table_input.index());
-        }
-        ProjectionKind::RunDelimited { ends_input, .. } => {
-            used.insert(ends_input.index());
-        }
-        ProjectionKind::Paged {
-            page_table_input, ..
-        } => {
-            used.insert(page_table_input.index());
-        }
-        ProjectionKind::Direct
-        | ProjectionKind::Windowed { .. }
-        | ProjectionKind::Resampled { .. } => {}
-    }
 }
 
 /// Folds adjacent pairs of static, non-special, directly projected, unquantized batch dimensions
@@ -403,17 +347,18 @@ fn collect_node_special_dims(
 }
 
 fn can_fold_pair(outer: Dimension, inner: Dimension, operands: &[OperandSpec]) -> bool {
-    let mut used = false;
-    for operand in operands {
-        let has_outer = operand.dims.iter().position(|&d| d == outer);
-        let has_inner = operand.dims.iter().position(|&d| d == inner);
-        match (has_outer, has_inner) {
-            (None, None) => {}
-            (Some(o), Some(i)) if o + 1 == i => used = true,
-            _ => return false,
-        }
-    }
-    used
+    operands
+        .iter()
+        .try_fold(false, |used, operand| {
+            let has_outer = operand.dims.iter().position(|&d| d == outer);
+            let has_inner = operand.dims.iter().position(|&d| d == inner);
+            match (has_outer, has_inner) {
+                (None, None) => Some(used),
+                (Some(o), Some(i)) if o + 1 == i => Some(true),
+                _ => None,
+            }
+        })
+        .unwrap_or(false)
 }
 
 fn remove_folded_dim(inner: Dimension, operands: &mut [OperandSpec], nodes: &mut [ProblemNode]) {

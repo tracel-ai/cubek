@@ -58,6 +58,16 @@ impl CubeStagedMatmulRoutineSettings {
         }
     }
 
+    pub(super) fn boxed_microkernel(
+        (along_m, along_n, depth): (usize, usize, usize),
+        (planes_m, planes_n): (usize, usize),
+    ) -> CubeStagedMatmulMicrokernelSettings {
+        CubeStagedMatmulMicrokernelSettings::boxed(
+            PlaneFragmentMatmulMicrokernelSettings::grid(along_m, along_n, depth),
+            MatmulPlaneLayout::new(planes_m, planes_n),
+        )
+    }
+
     /// Converts these settings into the [`ScopeSettings`] accepted by `cubek-compose`.
     pub const fn scope_settings(self) -> ScopeSettings {
         ScopeSettings::Cube(CubeCompositionSettings {
@@ -663,20 +673,14 @@ fn block_scaled_shapes(hw: &Hardware) -> Vec<StagedShape> {
 }
 
 fn copied_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
-    let boxed = |(along_m, along_n, depth), (planes_m, planes_n)| {
-        CubeStagedMatmulMicrokernelSettings::boxed(
-            PlaneFragmentMatmulMicrokernelSettings::grid(along_m, along_n, depth),
-            MatmulPlaneLayout::new(planes_m, planes_n),
-        )
-    };
     let lead = CubeStagedMatmulMicrokernelSettings::DEFAULT;
     [
         lead,
-        boxed((4, 4, 2), (2, 4)),
-        boxed((4, 4, 2), (2, 2)),
-        boxed((4, 4, 2), (4, 2)),
-        boxed((2, 4, 2), (2, 1)),
-        boxed((2, 4, 2), (2, 2)),
+        CubeStagedMatmulRoutineSettings::boxed_microkernel((4, 4, 2), (2, 4)),
+        CubeStagedMatmulRoutineSettings::boxed_microkernel((4, 4, 2), (2, 2)),
+        CubeStagedMatmulRoutineSettings::boxed_microkernel((4, 4, 2), (4, 2)),
+        CubeStagedMatmulRoutineSettings::boxed_microkernel((2, 4, 2), (2, 1)),
+        CubeStagedMatmulRoutineSettings::boxed_microkernel((2, 4, 2), (2, 2)),
         lead.pipelined(Pipelining::DOUBLE),
     ]
     .map(CubeStagedMatmulRoutineSettings::on_grid)
@@ -684,12 +688,6 @@ fn copied_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
 }
 
 fn landed_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
-    let boxed = |(along_m, along_n, depth), (planes_m, planes_n)| {
-        CubeStagedMatmulMicrokernelSettings::boxed(
-            PlaneFragmentMatmulMicrokernelSettings::grid(along_m, along_n, depth),
-            MatmulPlaneLayout::new(planes_m, planes_n),
-        )
-    };
     let (double, triple) = (Pipelining::DOUBLE, Pipelining::TRIPLE);
     [
         ((2, 16, 2), (4, 1), double),
@@ -698,7 +696,9 @@ fn landed_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
         ((2, 16, 2), (4, 2), triple),
     ]
     .map(|(grid, planes, pipelining)| {
-        CubeStagedMatmulRoutineSettings::on_grid(boxed(grid, planes).pipelined(pipelining))
+        CubeStagedMatmulRoutineSettings::on_grid(
+            CubeStagedMatmulRoutineSettings::boxed_microkernel(grid, planes).pipelined(pipelining),
+        )
     })
     .into()
 }

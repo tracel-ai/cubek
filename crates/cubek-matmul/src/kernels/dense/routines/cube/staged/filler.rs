@@ -1,6 +1,7 @@
 //! Settings and listing for cube-scope staged TMA filler matmul
 //! ([`CubeStagedFillerMatmulRoutineSettings`]).
 
+use super::units::CubeStagedMatmulRoutineSettings;
 use crate::kernels::CubeOrderLabel;
 use core::num::NonZeroUsize;
 use cubecl::tile::space::CubeOrder;
@@ -9,10 +10,8 @@ use cubek_compose::settings::{
     CubeCompositionSettings, CubeFillEngineKind, CubeTiledContractSettings, CubeTiledStoreKind,
     ScopeSettings,
 };
-use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
-use cubek_microkernel::matmul::plane::{
-    PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong,
-};
+use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
 use cubek_std::Hardware;
 
 /// Settings for cube-scope staged matmul with dedicated TMA filling planes.
@@ -39,18 +38,13 @@ impl CubeStagedFillerMatmulRoutineSettings {
         if !hw.bulk_tensor_copy() {
             return Vec::new();
         }
-        let boxed = |(along_m, along_n, depth), (planes_m, planes_n)| {
-            CubeStagedMatmulMicrokernelSettings::boxed(
-                PlaneFragmentMatmulMicrokernelSettings::grid(along_m, along_n, depth),
-                MatmulPlaneLayout::new(planes_m, planes_n),
-            )
-        };
         [
             ((2, 8, 2), (2, 2), Pipelining::DOUBLE),
             ((4, 4, 4), (2, 4), Pipelining::TRIPLE),
         ]
         .map(|(grid, planes, ring)| Self {
-            microkernel: boxed(grid, planes).pipelined(ring),
+            microkernel: CubeStagedMatmulRoutineSettings::boxed_microkernel(grid, planes)
+                .pipelined(ring),
             filling_planes: NonZeroUsize::MIN,
             cube_order: CubeOrder::RowMajor,
         })

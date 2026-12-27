@@ -422,26 +422,24 @@ fn checked_half_dims(rows: usize, cols: usize, roles: usize) -> Result<(u32, u32
 fn nvfp4_bound_arg(quantized: &GatedQuantizedOutput) -> BoundScalarArgs {
     // SAFETY: `GatedProductCall::served_tensors()` ran `validate_handles()`, verifying alignment
     // and usable byte capacity of `quantized.bound` for one element of `quantized.bound_elem`.
-    let handle = quantized.bound.clone();
+    let arg = unsafe { BufferArg::from_raw_parts(quantized.bound.clone(), 1) };
     match quantized.bound_elem {
-        BoundElement::F32 => BoundScalarArgs::F32(unsafe { BufferArg::from_raw_parts(handle, 1) }),
-        BoundElement::F16 => BoundScalarArgs::F16(unsafe { BufferArg::from_raw_parts(handle, 1) }),
-        BoundElement::Bf16 => {
-            BoundScalarArgs::Bf16(unsafe { BufferArg::from_raw_parts(handle, 1) })
-        }
+        BoundElement::F32 => BoundScalarArgs::F32(arg),
+        BoundElement::F16 => BoundScalarArgs::F16(arg),
+        BoundElement::Bf16 => BoundScalarArgs::Bf16(arg),
     }
 }
 
 fn nvfp4_raw_outputs(quantized: &GatedQuantizedOutput) -> RawOutputsLaunch {
     // SAFETY: `GatedProductCall::served_tensors()` ran `validate_handles()`, verifying alignment
     // and usable byte capacity for `out_words`, `out_scales`, and `out_global_scale`.
-    let out_words =
-        unsafe { BufferArg::from_raw_parts(quantized.out_words.clone(), quantized.out_words_len) };
-    let out_scales = unsafe {
-        BufferArg::from_raw_parts(quantized.out_scales.clone(), quantized.out_scales_len)
+    let (out_words, out_scales, out_global_scale) = unsafe {
+        (
+            BufferArg::from_raw_parts(quantized.out_words.clone(), quantized.out_words_len),
+            BufferArg::from_raw_parts(quantized.out_scales.clone(), quantized.out_scales_len),
+            BufferArg::from_raw_parts(quantized.out_global_scale.clone(), 1),
+        )
     };
-    let out_global_scale =
-        unsafe { BufferArg::from_raw_parts(quantized.out_global_scale.clone(), 1) };
     RawOutputsLaunch::nvfp4_buffers(out_words, out_scales, out_global_scale)
 }
 

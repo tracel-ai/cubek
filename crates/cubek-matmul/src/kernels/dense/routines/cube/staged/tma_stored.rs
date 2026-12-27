@@ -2,6 +2,7 @@
 //! ([`CubeStagedTmaStoredMatmulRoutineSettings`]).
 
 use super::block_scaled::{self, StagedShape};
+use super::units::CubeStagedMatmulRoutineSettings;
 use crate::kernels::{CUBE_STRIPS, CubeOrderLabel};
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::stage::Pipelining;
@@ -9,8 +10,7 @@ use cubek_compose::settings::{
     CubeCompositionSettings, CubeFillEngineKind, CubeTiledContractSettings, CubeTiledStoreKind,
     ScopeSettings,
 };
-use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
-use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
 use cubek_std::Hardware;
 
 /// Settings for cube-scope staged matmul storing each output box via TMA.
@@ -42,6 +42,9 @@ impl CubeStagedTmaStoredMatmulRoutineSettings {
 
     /// Lists every block-scaled TMA-stored configuration worth racing on `hw`.
     pub fn block_scaled_list(hw: &Hardware) -> Vec<Self> {
+        if !hw.bulk_tensor_copy() {
+            return Vec::new();
+        }
         let scope_settings = |setting: &Self| setting.scope_settings();
         let mut listed = block_scaled_whole_box_settings(hw, Self::new, scope_settings);
         for setting in block_scaled_extended_whole_box_settings(hw, Self::new, scope_settings) {
@@ -87,16 +90,11 @@ pub(crate) fn whole_box_settings<S>(
     if !hw.bulk_tensor_copy() {
         return Vec::new();
     }
-    let boxed = |(along_m, along_n, depth), (planes_m, planes_n)| {
-        CubeStagedMatmulMicrokernelSettings::boxed(
-            PlaneFragmentMatmulMicrokernelSettings::grid(along_m, along_n, depth),
-            MatmulPlaneLayout::new(planes_m, planes_n),
-        )
-    };
     [((2, 8, 4), (2, 2)), ((2, 4, 4), (2, 2))]
         .map(|(grid, planes)| {
             setting(
-                boxed(grid, planes).pipelined(Pipelining::TRIPLE),
+                CubeStagedMatmulRoutineSettings::boxed_microkernel(grid, planes)
+                    .pipelined(Pipelining::TRIPLE),
                 1,
                 CubeOrder::RowMajor,
             )
@@ -148,9 +146,6 @@ fn block_scaled_extended_whole_box_settings<S: PartialEq>(
     setting: impl Fn(CubeStagedMatmulMicrokernelSettings, usize, CubeOrder) -> S,
     scope_settings: impl Fn(&S) -> ScopeSettings,
 ) -> Vec<S> {
-    if !hw.bulk_tensor_copy() {
-        return Vec::new();
-    }
     let shape = |steps, planes, pipelining| StagedShape {
         steps,
         planes,
@@ -202,37 +197,24 @@ fn block_scaled_extended_whole_box_settings<S: PartialEq>(
         shape((2, 4, 1), (4, 2), quad),
         shape((2, 4, 1), (2, 4), quad),
     ];
-    let setting = &setting;
-    let ordered = |filling_planes: usize, cube_order: CubeOrder| {
-        move |microkernel| setting(microkernel, filling_planes, cube_order)
-    };
+    let groups: [(&[StagedShape], usize, CubeOrder); 4] = [
+        (&no_filler_shapes, 0, CubeOrder::RowMajor),
+        (&two_filler_shapes, 2, CubeOrder::RowMajor),
+        (&strip_shapes, 2, CUBE_STRIPS[0]),
+        (&strip_shapes, 2, CUBE_STRIPS[1]),
+    ];
     let mut listed = Vec::new();
-    let mut append_unique = |candidates: Vec<S>| {
-        for candidate in candidates {
+    for (shapes, filling_planes, cube_order) in groups {
+        for candidate in block_scaled::block_scaled_settings(
+            hw,
+            shapes,
+            |microkernel| setting(microkernel, filling_planes, cube_order),
+            &scope_settings,
+        ) {
             if !listed.contains(&candidate) {
                 listed.push(candidate);
             }
         }
-    };
-    append_unique(block_scaled::block_scaled_settings(
-        hw,
-        &no_filler_shapes,
-        ordered(0, CubeOrder::RowMajor),
-        &scope_settings,
-    ));
-    append_unique(block_scaled::block_scaled_settings(
-        hw,
-        &two_filler_shapes,
-        ordered(2, CubeOrder::RowMajor),
-        &scope_settings,
-    ));
-    for cube_order in CUBE_STRIPS {
-        append_unique(block_scaled::block_scaled_settings(
-            hw,
-            &strip_shapes,
-            ordered(2, cube_order),
-            &scope_settings,
-        ));
     }
     listed
 }

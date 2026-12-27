@@ -283,9 +283,9 @@ impl MatmulRoutineProblem {
     ///
     /// [`MATMUL_PACKED_UNREAD`], for a packed operand.
     pub fn check_plain(&self) -> Result<(), Decline> {
-        match self.packings() == MatmulOperands::all(None) {
-            true => Ok(()),
-            false => Err(MATMUL_PACKED_UNREAD),
+        match self.is_packed() {
+            false => Ok(()),
+            true => Err(MATMUL_PACKED_UNREAD),
         }
     }
 
@@ -572,6 +572,22 @@ impl MatmulRoutineProblem {
         self.inputs.map(|_, input| input.packing())
     }
 
+    /// Whether any operand is stored packed under block scales.
+    pub fn is_packed(&self) -> bool {
+        self.packings() != MatmulOperands::all(None)
+    }
+
+    /// Whether both `lhs` and `rhs` are stored packed under block scales.
+    pub fn is_both_packed(&self) -> bool {
+        let packings = self.packings();
+        packings.lhs.is_some() && packings.rhs.is_some()
+    }
+
+    /// Whether `rhs` is stored packed under block scales.
+    pub fn has_packed_rhs(&self) -> bool {
+        self.inputs.rhs.packing().is_some()
+    }
+
     /// The element a packed operand's words unpack into, so nothing rounds before the sum.
     pub const PACKED: ElemType = ElemType::Float(cubecl::ir::FloatKind::F32);
 
@@ -761,9 +777,9 @@ impl MatmulRoutineProblem {
     /// The dimensions the product is stated over: matmul's own, or those inside a packed input's
     /// blocks.
     pub fn dimensions(&self) -> MatmulDimensions {
-        match self.packings() == MatmulOperands::all(None) {
-            true => MatmulDimensions::MNK,
-            false => MatmulDimensions::INSIDE_BLOCKS,
+        match self.is_packed() {
+            false => MatmulDimensions::MNK,
+            true => MatmulDimensions::INSIDE_BLOCKS,
         }
     }
 
@@ -1051,103 +1067,15 @@ impl MatmulRoutineProblem {
             recorder.dim(EXPERT, slabs);
         }
 
-        let mut lhs_batches = [M; MAX_BATCH_DIMS];
-        let lhs_batch_len =
-            select_batch_dims(&self.batches, self.batches_held.lhs, &mut lhs_batches);
-        let mut lhs_dims = [M; MAX_BATCH_DIMS + 2];
-        lhs_dims[..lhs_batch_len].copy_from_slice(&lhs_batches[..lhs_batch_len]);
-        lhs_dims[lhs_batch_len] = M;
-        lhs_dims[lhs_batch_len + 1] = K;
-        let lhs = recorder.input(&lhs_dims[..lhs_batch_len + 2]);
-
-        let mut rhs_batches = [M; MAX_BATCH_DIMS];
-        let rhs_batch_len =
-            select_batch_dims(&self.batches, self.batches_held.rhs, &mut rhs_batches);
-        let mut rhs_dims = [M; MAX_BATCH_DIMS + 4];
-        let mut rhs_len = rhs_batch_len;
-        rhs_dims[..rhs_len].copy_from_slice(&rhs_batches[..rhs_len]);
-        if matches!(self.index, Some(MatmulIndex::Slab { .. })) {
-            rhs_dims[rhs_len] = EXPERT;
-            rhs_len += 1;
-        }
-        if self.roles == ColumnRoles::Pairs {
-            rhs_dims[rhs_len] = S;
-            rhs_len += 1;
-        }
-        rhs_dims[rhs_len] = K;
-        rhs_dims[rhs_len + 1] = N;
-        rhs_len += 2;
-        let rhs = recorder.input(&rhs_dims[..rhs_len]);
-        recorder.set_roles(rhs, self.roles);
-
-        let grouped_ends = match self.index {
-            Some(MatmulIndex::Slab { rows, .. }) => {
-                let entries = recorder.input(all_batches);
-                recorder.set_projection(
-                    rhs,
-                    ProjectionKind::Slabbed {
-                        table_input: entries,
-                        slab_dim: EXPERT,
-                    },
-                );
-                match rows {
-                    SlabRows::PerBatch => None,
-                    SlabRows::Grouped {
-                        lhs: GroupedLhs::Runs,
-                    } => {
-                        let ends = recorder.input(all_batches);
-                        recorder.set_projection(
-                            lhs,
-                            ProjectionKind::RunDelimited {
-                                ends_input: ends,
-                                run_dim: M,
-                            },
-                        );
-                        Some(ends)
-                    }
-                    SlabRows::Grouped {
-                        lhs: GroupedLhs::Gathered,
-                    } => {
-                        let ends = recorder.input(all_batches);
-                        let gather_dims = match all_batches.first() {
-                            Some(&first) => [first, M],
-                            None => [batch_dimension(0), M],
-                        };
-                        let gather_slice = match all_batches.is_empty() {
-                            true => &gather_dims[1..],
-                            false => &gather_dims[..],
-                        };
-                        let source_rows = recorder.input(gather_slice);
-                        recorder.set_projection(
-                            lhs,
-                            ProjectionKind::Indexed {
-                                table_input: source_rows,
-                            },
-                        );
-                        Some(ends)
-                    }
-                }
-            }
-            Some(MatmulIndex::RunOfK) => {
-                let ends = recorder.input(all_batches);
-                recorder.set_projection(
-                    lhs,
-                    ProjectionKind::RunDelimited {
-                        ends_input: ends,
-                        run_dim: K,
-                    },
-                );
-                recorder.set_projection(
-                    rhs,
-                    ProjectionKind::RunDelimited {
-                        ends_input: ends,
-                        run_dim: K,
-                    },
-                );
-                None
-            }
-            None => None,
-        };
+        let lhs = record_lhs_input(recorder, &self.batches, self.batches_held.lhs);
+        let rhs = record_rhs_input(
+            recorder,
+            &self.batches,
+            self.batches_held.rhs,
+            matches!(self.index, Some(MatmulIndex::Slab { .. })),
+            self.roles,
+        );
+        let grouped_ends = record_index_projections(recorder, self.index, all_batches, lhs, rhs);
 
         let out = recorder.contract(lhs, rhs, Semiring::SumProd, &[K]);
         if let Some(ends) = grouped_ends {
@@ -1186,46 +1114,156 @@ impl MatmulRoutineProblem {
             tile_row_count: tile.rows as u16,
             tile_col_count: tile.columns as u16,
         });
-        match input.packing() {
+        let mut spec = match input.packing() {
             Some(packing) => {
-                let mut spec =
+                let mut stored =
                     OperandBindingSpec::stored(id, self.decoded_element(), packing.scheme);
-                spec.inner_dim = Some(packing.operand.lined());
-                spec.placement = placement;
-                spec.buffer_alignment = Some(self.buffer_alignments.get(which));
-                spec.stored_tile = stored_tile;
-                spec.tile_order = packing.operand.tile_order();
-                spec.outer_scale_spread = input.outer_spread;
-                spec.rounded_tf32 = rounded_tf32;
-                spec
+                stored.inner_dim = Some(packing.operand.lined());
+                stored.tile_order = packing.operand.tile_order();
+                stored.outer_scale_spread = input.outer_spread;
+                stored
             }
             None => {
-                let inner_dim = match (which, self.layouts.get(which)) {
-                    (MatmulOperand::Lhs, MatmulLayout::Row) => Some(K),
-                    (MatmulOperand::Lhs, MatmulLayout::Col) => Some(M),
-                    (MatmulOperand::Rhs, MatmulLayout::Row) => Some(N),
-                    (MatmulOperand::Rhs, MatmulLayout::Col) => Some(K),
-                    (MatmulOperand::Out, MatmulLayout::Row) => Some(N),
-                    (MatmulOperand::Out, MatmulLayout::Col) => Some(M),
-                    (_, MatmulLayout::Strided) => None,
-                };
-                let mut spec = OperandBindingSpec::plain(id, self.elements.get(which));
-                spec.inner_dim = inner_dim;
-                spec.placement = placement;
-                spec.buffer_alignment = Some(self.buffer_alignments.get(which));
-                spec.stored_tile = stored_tile;
-                spec.rounded_tf32 = rounded_tf32;
-                spec
+                let mut plain = OperandBindingSpec::plain(id, self.elements.get(which));
+                plain.inner_dim = plain_inner_dim(which, self.layouts.get(which));
+                plain
             }
+        };
+        spec.placement = placement;
+        spec.buffer_alignment = Some(self.buffer_alignments.get(which));
+        spec.stored_tile = stored_tile;
+        spec.rounded_tf32 = rounded_tf32;
+        spec
+    }
+}
+
+fn plain_inner_dim(which: MatmulOperand, layout: MatmulLayout) -> Option<Dimension> {
+    match (which, layout) {
+        (MatmulOperand::Lhs, MatmulLayout::Row) => Some(K),
+        (MatmulOperand::Lhs, MatmulLayout::Col) => Some(M),
+        (MatmulOperand::Rhs, MatmulLayout::Row) => Some(N),
+        (MatmulOperand::Rhs, MatmulLayout::Col) => Some(K),
+        (MatmulOperand::Out, MatmulLayout::Row) => Some(N),
+        (MatmulOperand::Out, MatmulLayout::Col) => Some(M),
+        (_, MatmulLayout::Strided) => None,
+    }
+}
+
+fn record_lhs_input(
+    recorder: &mut CompositionRecorder,
+    batches: &[usize],
+    held: usize,
+) -> TensorId {
+    let mut dims = [M; MAX_BATCH_DIMS + 2];
+    let len = select_batch_dims(batches, held, &mut dims[..MAX_BATCH_DIMS]);
+    dims[len] = M;
+    dims[len + 1] = K;
+    recorder.input(&dims[..len + 2])
+}
+
+fn record_rhs_input(
+    recorder: &mut CompositionRecorder,
+    batches: &[usize],
+    held: usize,
+    is_slab: bool,
+    roles: ColumnRoles,
+) -> TensorId {
+    let mut dims = [M; MAX_BATCH_DIMS + 4];
+    let mut len = select_batch_dims(batches, held, &mut dims[..MAX_BATCH_DIMS]);
+    if is_slab {
+        dims[len] = EXPERT;
+        len += 1;
+    }
+    if roles == ColumnRoles::Pairs {
+        dims[len] = S;
+        len += 1;
+    }
+    dims[len] = K;
+    dims[len + 1] = N;
+    let rhs = recorder.input(&dims[..len + 2]);
+    recorder.set_roles(rhs, roles);
+    rhs
+}
+
+fn record_index_projections(
+    recorder: &mut CompositionRecorder,
+    index: Option<MatmulIndex>,
+    all_batches: &[Dimension],
+    lhs: TensorId,
+    rhs: TensorId,
+) -> Option<TensorId> {
+    match index {
+        Some(MatmulIndex::Slab { rows, .. }) => {
+            let entries = recorder.input(all_batches);
+            recorder.set_projection(
+                rhs,
+                ProjectionKind::Slabbed {
+                    table_input: entries,
+                    slab_dim: EXPERT,
+                },
+            );
+            record_slab_rows_projection(recorder, rows, all_batches, lhs)
+        }
+        Some(MatmulIndex::RunOfK) => {
+            let ends = recorder.input(all_batches);
+            let run_k = ProjectionKind::RunDelimited {
+                ends_input: ends,
+                run_dim: K,
+            };
+            recorder.set_projection(lhs, run_k.clone());
+            recorder.set_projection(rhs, run_k);
+            None
+        }
+        None => None,
+    }
+}
+
+fn record_slab_rows_projection(
+    recorder: &mut CompositionRecorder,
+    rows: SlabRows,
+    all_batches: &[Dimension],
+    lhs: TensorId,
+) -> Option<TensorId> {
+    match rows {
+        SlabRows::PerBatch => None,
+        SlabRows::Grouped {
+            lhs: GroupedLhs::Runs,
+        } => {
+            let ends = recorder.input(all_batches);
+            recorder.set_projection(
+                lhs,
+                ProjectionKind::RunDelimited {
+                    ends_input: ends,
+                    run_dim: M,
+                },
+            );
+            Some(ends)
+        }
+        SlabRows::Grouped {
+            lhs: GroupedLhs::Gathered,
+        } => {
+            let ends = recorder.input(all_batches);
+            let gather_dims = [
+                all_batches.first().copied().unwrap_or(batch_dimension(0)),
+                M,
+            ];
+            let gather_slice = match all_batches.is_empty() {
+                true => &gather_dims[1..],
+                false => &gather_dims[..],
+            };
+            let source_rows = recorder.input(gather_slice);
+            recorder.set_projection(
+                lhs,
+                ProjectionKind::Indexed {
+                    table_input: source_rows,
+                },
+            );
+            Some(ends)
         }
     }
 }
 
-fn select_batch_dims(
-    batches: &[usize],
-    held: usize,
-    out: &mut [Dimension; MAX_BATCH_DIMS],
-) -> usize {
+fn select_batch_dims(batches: &[usize], held: usize, out: &mut [Dimension]) -> usize {
     let total: usize = batches.iter().copied().product();
     if batches.is_empty() || (held == 1 && total != 0) {
         return 0;

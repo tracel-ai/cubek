@@ -24,12 +24,11 @@ use cubek_std::selector::divisor_at_most;
 use cubek_std::sink::SinkContract;
 
 use super::specs::{
-    MATMUL_STREAMED_INPUT_FLOAT, TILED_CONTRACT_UNSUPPORTED, TiledContractProblem,
-    TiledContractSpecs, TiledView,
+    MATMUL_STREAMED_INPUT_FLOAT, TiledContractProblem, TiledContractSpecs, TiledView,
 };
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
-use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
+use crate::prepare::extract::{StageBlueprintMeta, StageExtractor};
 use crate::prepare::stage::PreparedStage;
 use crate::settings::PlaneShuffleContractSettings;
 
@@ -81,7 +80,7 @@ impl PlaneShufflePackedPlacement {
         microkernel_settings: &PlaneShuffleMatmulMicrokernelSettings,
         planes_target: NonZeroUsize,
     ) -> Result<Self, Decline> {
-        if problem.inputs.rhs.packing().is_none() {
+        if problem.rhs_packing().is_none() {
             return Err(MATMUL_STREAMED_INPUT_FLOAT);
         }
         let view = TiledView::new(problem, MatmulRowsKind::Whole)?;
@@ -122,12 +121,10 @@ impl PlaneContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        if specs.epilogue.is_some() {
-            return Err(TILED_CONTRACT_UNSUPPORTED);
-        }
+        specs.check_no_epilogue()?;
         let problem = specs.resolve(hw, contract)?;
         problem.check_single_role()?;
-        match problem.inputs.rhs.packing() {
+        match problem.rhs_packing() {
             Some(packing) => Self::prepare_packed(
                 hw,
                 stage,
@@ -175,43 +172,20 @@ impl PlaneContractPreparer {
             shared_memory: 0,
         };
         let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
-        let compiled = partitioning.kernel_compiling(&problem.compiled_dims(None));
+        let compiled = partitioning.compiled_for(problem, None);
         let est_cube = partitioning.cube_space().space;
         let est_leaf = partitioning.leaf();
-        let statement = microkernel.statement();
         let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
         let contract_meta = Box::new(ContractBindMeta {
-            fill_engine: CopyEngine::Units,
-            orders: statement.orders,
-            block_scales: MatmulOperands::all(BlockScales::Fields),
-            tma_block_scales: statement.block_scales,
-            outer_scale: statement.outer_scale,
-            planned_space: statement.planned_space,
-            decoded_stage: statement.decoded_stage,
-            stage: None,
-            kernel_elements: item.kernel_elements(),
-            is_block_scaled: false,
             streaming_rhs: true,
-            roles: problem.roles,
-            rows_kind: MatmulRowsKind::Whole,
-            overhangs_output: partitioning.overhangs_output(),
-            box_row_count: partitioning.rows() as usize,
-            box_col_count: partitioning.columns() as usize,
-            box_k_count: partitioning.k_run() as usize,
-            registers_per_unit_count: None,
-            ring_held_in_registers: false,
-            distributed_batches: partitioning.batch_dimensions().to_vec(),
+            ..problem.base_bind_meta(
+                &microkernel.statement(),
+                item.kernel_elements(),
+                MatmulRowsKind::Whole,
+                &partitioning,
+            )
         });
-        let launch = StageLaunch {
-            scope: Scope::Plane,
-            partitioning: partitioning.into_tile(),
-            resources,
-            lane_count: widths.out,
-            output_element_count: problem.output_element_count(),
-            out_elem_size_bytes: problem.elements.out.size(),
-            supports_sink: true,
-            workspace_layout: None,
-        };
+        let launch = problem.stage_launch(Scope::Plane, partitioning, resources, widths.out);
         let meta = StageBlueprintMeta {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
             masks_out,
@@ -262,7 +236,7 @@ impl PlaneContractPreparer {
             PlaneShuffleMatmulMicrokernel::best(hw, &stated_item, &settings.microkernel)?;
         let read = problem.read_as(planning.statement().planned_space);
         let problem: &TiledContractProblem = &read;
-        let packing = problem.inputs.rhs.packing().unwrap_or(*packing);
+        let packing = problem.rhs_packing().unwrap_or(*packing);
         let PlaneShufflePackedPlacement {
             microkernel,
             columns,
@@ -306,45 +280,22 @@ impl PlaneContractPreparer {
             MatmulOperands::all(BlockScales::Fields),
             &grid.launch.cube_count,
         )?;
-        let compiled = partitioning.kernel_compiling(&problem.compiled_dims(blocks.as_ref()));
+        let compiled = partitioning.compiled_for(problem, blocks.as_ref());
         let item = view.work_item();
         let est_rows = view.rows();
         let est_leaf = partitioning.leaf();
         let est_box_columns = partitioning.columns();
-        let statement = microkernel.statement();
         let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
         let contract_meta = Box::new(ContractBindMeta {
-            fill_engine: CopyEngine::Units,
-            orders: statement.orders,
-            block_scales: MatmulOperands::all(BlockScales::Fields),
-            tma_block_scales: statement.block_scales,
-            outer_scale: statement.outer_scale,
-            planned_space: statement.planned_space,
-            decoded_stage: statement.decoded_stage,
-            stage: None,
-            kernel_elements: item.kernel_elements(),
-            is_block_scaled: false,
             streaming_rhs: true,
-            roles: problem.roles,
-            rows_kind: MatmulRowsKind::Whole,
-            overhangs_output: partitioning.overhangs_output(),
-            box_row_count: partitioning.rows() as usize,
-            box_col_count: partitioning.columns() as usize,
-            box_k_count: partitioning.k_run() as usize,
-            registers_per_unit_count: None,
-            ring_held_in_registers: false,
-            distributed_batches: partitioning.batch_dimensions().to_vec(),
+            ..problem.base_bind_meta(
+                &microkernel.statement(),
+                item.kernel_elements(),
+                MatmulRowsKind::Whole,
+                &partitioning,
+            )
         });
-        let launch = StageLaunch {
-            scope: Scope::Plane,
-            partitioning: partitioning.into_tile(),
-            resources,
-            lane_count: widths.out,
-            output_element_count: problem.output_element_count(),
-            out_elem_size_bytes: problem.elements.out.size(),
-            supports_sink: true,
-            workspace_layout: None,
-        };
+        let launch = problem.stage_launch(Scope::Plane, partitioning, resources, widths.out);
         let meta = StageBlueprintMeta {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
             masks_out,

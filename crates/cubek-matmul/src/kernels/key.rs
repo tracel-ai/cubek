@@ -766,23 +766,15 @@ impl MatmulKey {
 
         let is_packed = matches!(lhs_in.kind, OperandKind::Quantized(_))
             || matches!(rhs_in.kind, OperandKind::Quantized(_));
-        let max_k_align = match is_packed {
-            true => Self::MAX_PACKED_K_ALIGN_COUNT,
-            false => LineAlignment::MAX_LANE_COUNT,
+        let (max_k_align, max_n_align) = match is_packed {
+            true => (
+                Self::MAX_PACKED_K_ALIGN_COUNT,
+                Self::MAX_PACKED_N_ALIGN_COUNT,
+            ),
+            false => (LineAlignment::MAX_LANE_COUNT, LineAlignment::MAX_LANE_COUNT),
         };
-        let max_n_align = match is_packed {
-            true => Self::MAX_PACKED_N_ALIGN_COUNT,
-            false => LineAlignment::MAX_LANE_COUNT,
-        };
-
-        let k_count = match k {
-            0 => 0,
-            k => KeyedExtent::ceil_pow2(k, max_k_align).extent_count(),
-        };
-        let n_count = match n {
-            0 => 0,
-            n => KeyedExtent::ceil_pow2(n, max_n_align).extent_count(),
-        };
+        let k_count = anchor_extent(k, max_k_align);
+        let n_count = anchor_extent(n, max_n_align);
 
         // Preserve exact `(m, batches)` when `rhs` is shared and `m * batches` is at most
         // `MAX_EXACT_STREAMED_ROW_COUNT`, so the few-rows admission thresholds
@@ -796,21 +788,12 @@ impl MatmulKey {
             && m > 0
             && batches > 1
             && m.saturating_mul(batches) <= Self::MAX_EXACT_STREAMED_ROW_COUNT;
-        let (m_count, batch_count) = if preserve_streamed_product {
-            (m, batches)
-        } else {
-            let m_key = match m {
-                0 => 0,
-                m => KeyedExtent::ceil_pow2_capped(m, Self::MAX_M_BUCKET_COUNT, m_align)
-                    .extent_count(),
-            };
-            let b_key = match batches {
-                0 => 0,
-                b => {
-                    KeyedExtent::ceil_pow2_capped(b, Self::MAX_BATCH_BUCKET_COUNT, 1).extent_count()
-                }
-            };
-            (m_key, b_key)
+        let (m_count, batch_count) = match preserve_streamed_product {
+            true => (m, batches),
+            false => (
+                anchor_capped(m, Self::MAX_M_BUCKET_COUNT, m_align),
+                Self::anchored(batches, Self::MAX_BATCH_BUCKET_COUNT),
+            ),
         };
 
         let lhs = normalize_operand_alignment(
@@ -876,10 +859,7 @@ impl MatmulKey {
 
     /// Anchors an extent to a power-of-two bucket capped at `max`, preserving `0`.
     pub fn anchored(extent: usize, max: usize) -> usize {
-        match extent {
-            0 => 0,
-            extent => KeyedExtent::ceil_pow2_capped(extent, max, 1).extent_count(),
-        }
+        anchor_capped(extent, max, 1)
     }
 
     /// Whether either input is quantized.
@@ -1182,6 +1162,20 @@ impl MatmulKey {
         apply_line_alignment(&mut problem, MatmulOperand::Lhs, self.lhs);
         apply_line_alignment(&mut problem, MatmulOperand::Rhs, self.rhs);
         Some(problem)
+    }
+}
+
+fn anchor_extent(extent: usize, align: usize) -> usize {
+    match extent {
+        0 => 0,
+        extent => KeyedExtent::ceil_pow2(extent, align).extent_count(),
+    }
+}
+
+fn anchor_capped(extent: usize, max: usize, align: usize) -> usize {
+    match extent {
+        0 => 0,
+        extent => KeyedExtent::ceil_pow2_capped(extent, max, align).extent_count(),
     }
 }
 

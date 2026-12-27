@@ -156,17 +156,23 @@ impl SinkLauncher {
                     self.blueprint,
                     self.elements,
                 ),
-                SinkTarget::Hypercube(exchange) => launch_hypercube_sink::<O>(
-                    &self.client,
-                    &self.grid,
-                    width,
-                    self.operands,
-                    sink(self.unbound),
-                    *exchange,
-                    self.partitioning,
-                    self.blueprint,
-                    self.elements,
-                ),
+                SinkTarget::Hypercube(exchange) => {
+                    HypercubeRoutine::launch::<O, StoredTileOperand>(
+                        &self.client,
+                        &self.grid,
+                        width,
+                        self.operands,
+                        None,
+                        sink(self.unbound),
+                        None,
+                        None,
+                        Some(exchange.slots),
+                        Some(zero_arrival_counters(&self.client, exchange.arrivals)),
+                        self.partitioning,
+                        self.blueprint,
+                        self.elements,
+                    )
+                }
             }
         }
     }
@@ -276,42 +282,6 @@ fn validate_hypercube_exchange(
         cause: None,
     })?;
     Ok(SinkTarget::Hypercube(Box::new(exchange)))
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards hypercube sink launch arguments straight to HypercubeRoutine::launch"
-)]
-unsafe fn launch_hypercube_sink<O: DestinationLaunch>(
-    client: &Client,
-    grid: &Grid,
-    width: usize,
-    operands: KernelOperandsLaunch,
-    out: O::Operand,
-    exchange: HypercubeExchange,
-    partitioning: PartitioningArg,
-    blueprint: CompositionBlueprint,
-    elements: [ElemType; 4],
-) {
-    let arrivals = zero_arrival_counters(client, exchange.arrivals);
-    // SAFETY: caller validated the hypercube exchange and `zero_arrival_counters` zeroed `arrivals`.
-    unsafe {
-        HypercubeRoutine::launch::<O, StoredTileOperand>(
-            client,
-            grid,
-            width,
-            operands,
-            None,
-            out,
-            None,
-            None,
-            Some(exchange.slots),
-            Some(arrivals),
-            partitioning,
-            blueprint,
-            elements,
-        );
-    }
 }
 
 struct ArrivalZeroProblem {

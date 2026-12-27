@@ -134,6 +134,58 @@ impl ProjectionKind {
             is_phased: false,
         }
     }
+
+    /// Returns the auxiliary table or offset tensor referenced by this projection, if any.
+    pub const fn auxiliary_tensor(&self) -> Option<TensorId> {
+        match *self {
+            Self::Shifted { offset_input } => Some(offset_input),
+            Self::Indexed { table_input } | Self::Slabbed { table_input, .. } => Some(table_input),
+            Self::RunDelimited { ends_input, .. } => Some(ends_input),
+            Self::Paged {
+                page_table_input, ..
+            } => Some(page_table_input),
+            Self::Direct | Self::Windowed { .. } | Self::Resampled { .. } => None,
+        }
+    }
+
+    /// Returns whether this projection is a sliding-window projection.
+    pub const fn is_windowed(&self) -> bool {
+        matches!(self, Self::Windowed { .. })
+    }
+
+    /// Returns this projection with its auxiliary tensor identifier transformed by `map`.
+    pub fn map_auxiliary_tensor(self, map: impl FnOnce(TensorId) -> TensorId) -> Self {
+        match self {
+            Self::Shifted { offset_input } => Self::Shifted {
+                offset_input: map(offset_input),
+            },
+            Self::Indexed { table_input } => Self::Indexed {
+                table_input: map(table_input),
+            },
+            Self::Slabbed {
+                table_input,
+                slab_dim,
+            } => Self::Slabbed {
+                table_input: map(table_input),
+                slab_dim,
+            },
+            Self::RunDelimited {
+                ends_input,
+                run_dim,
+            } => Self::RunDelimited {
+                ends_input: map(ends_input),
+                run_dim,
+            },
+            Self::Paged {
+                page_table_input,
+                page_size_count,
+            } => Self::Paged {
+                page_table_input: map(page_table_input),
+                page_size_count,
+            },
+            other @ (Self::Direct | Self::Windowed { .. } | Self::Resampled { .. }) => other,
+        }
+    }
 }
 
 #[cfg(test)]

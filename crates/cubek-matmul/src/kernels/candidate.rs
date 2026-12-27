@@ -52,97 +52,58 @@ impl MatmulCandidate {
     /// that appear in both lists under [`CandidateGroup::Either`].
     pub fn list(hw: &Hardware) -> Vec<Self> {
         let mut float = Vec::new();
-        float.extend(
-            UnitRegistersMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(&mut float, UnitRegistersMatmulRoutineSettings::list(hw));
+        push_settings(&mut float, UnitWholeKMatmulRoutineSettings::list(hw));
+        push_settings(&mut float, PlaneShuffleMatmulRoutineSettings::list(hw));
+        push_settings(&mut float, CubeShuffleMatmulRoutineSettings::list(hw));
+        push_settings(&mut float, CubeStagedMatmulRoutineSettings::list(hw));
+        push_settings(&mut float, CubeStagedFillerMatmulRoutineSettings::list(hw));
+        push_settings(
+            &mut float,
+            CubeStagedTmaStoredMatmulRoutineSettings::list(hw),
         );
-        float.extend(
-            UnitWholeKMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            PlaneShuffleMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            CubeShuffleMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            CubeStagedMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            CubeStagedFillerMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            CubeStagedTmaStoredMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            CubeStagedWgmmaMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            HypercubeLastArrivalMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(&mut float, CubeStagedWgmmaMatmulRoutineSettings::list(hw));
+        push_settings(
+            &mut float,
+            HypercubeLastArrivalMatmulRoutineSettings::list(hw),
         );
 
         let mut packed = Vec::new();
-        packed.extend(
-            PlaneShuffleMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            PlaneShuffleMatmulRoutineSettings::packed_list(hw),
         );
-        packed.extend(
-            CubeShuffleMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            CubeShuffleMatmulRoutineSettings::packed_list(hw),
         );
-        packed.extend(
-            CubeStagedMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            CubeStagedMatmulRoutineSettings::packed_list(hw),
         );
-        packed.extend(
-            CubeStagedMatmulRoutineSettings::block_scaled_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            CubeStagedMatmulRoutineSettings::block_scaled_list(hw),
         );
-        packed.extend(
-            CubeStagedFillerMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            CubeStagedFillerMatmulRoutineSettings::packed_list(hw),
         );
-        packed.extend(
-            CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(hw),
         );
-        packed.extend(
-            HypercubeLastArrivalMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            HypercubeLastArrivalMatmulRoutineSettings::packed_list(hw),
         );
-        packed.extend(
-            HypercubeLastArrivalMatmulRoutineSettings::block_scaled_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            HypercubeLastArrivalMatmulRoutineSettings::block_scaled_list(hw),
         );
-        packed.extend(
-            HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list(hw),
         );
 
         Self::merge_groups(hw, float, packed)
@@ -286,124 +247,79 @@ impl MatmulCandidate {
 impl MatmulCandidate {
     fn list_few_rows(hw: &Hardware) -> Vec<Self> {
         let mut float = Vec::new();
-        float.extend(
-            PlaneShuffleMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            CubeShuffleMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            UnitWholeKMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            UnitRegistersMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
+        push_settings(&mut float, PlaneShuffleMatmulRoutineSettings::list(hw));
+        push_settings(&mut float, CubeShuffleMatmulRoutineSettings::list(hw));
+        push_settings(&mut float, UnitWholeKMatmulRoutineSettings::list(hw));
+        push_settings(&mut float, UnitRegistersMatmulRoutineSettings::list(hw));
 
         let mut packed = Vec::new();
-        packed.extend(
-            PlaneShuffleMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            PlaneShuffleMatmulRoutineSettings::packed_list(hw),
         );
-        packed.extend(
-            CubeShuffleMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            CubeShuffleMatmulRoutineSettings::packed_list(hw),
         );
-        packed.extend(
-            HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list(hw),
         );
-        packed.extend(
-            CubeStagedMatmulRoutineSettings::packed_one_step_list()
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            CubeStagedMatmulRoutineSettings::packed_one_step_list(),
         );
-        packed.extend(
-            HypercubeLastArrivalMatmulRoutineSettings::packed_one_step_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            HypercubeLastArrivalMatmulRoutineSettings::packed_one_step_list(hw),
         );
         Self::merge_groups(hw, float, packed)
     }
 
     fn list_many_rows(hw: &Hardware) -> Vec<Self> {
         let mut float = Vec::new();
-        float.extend(
-            CubeStagedMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(&mut float, CubeStagedMatmulRoutineSettings::list(hw));
+        push_settings(&mut float, CubeStagedFillerMatmulRoutineSettings::list(hw));
+        push_settings(
+            &mut float,
+            CubeStagedTmaStoredMatmulRoutineSettings::list(hw),
         );
-        float.extend(
-            CubeStagedFillerMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(&mut float, CubeStagedWgmmaMatmulRoutineSettings::list(hw));
+        push_settings(
+            &mut float,
+            HypercubeLastArrivalMatmulRoutineSettings::list(hw),
         );
-        float.extend(
-            CubeStagedTmaStoredMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            CubeStagedWgmmaMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            HypercubeLastArrivalMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
-        float.extend(
-            UnitRegistersMatmulRoutineSettings::list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
-        );
+        push_settings(&mut float, UnitRegistersMatmulRoutineSettings::list(hw));
 
         let mut packed = Vec::new();
-        packed.extend(
-            CubeStagedMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            CubeStagedMatmulRoutineSettings::packed_list(hw),
         );
-        packed.extend(
-            CubeStagedFillerMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            CubeStagedFillerMatmulRoutineSettings::packed_list(hw),
         );
-        packed.extend(
-            HypercubeLastArrivalMatmulRoutineSettings::packed_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            HypercubeLastArrivalMatmulRoutineSettings::packed_list(hw),
         );
         Self::merge_groups(hw, float, packed)
     }
 
     fn list_block_scaled(hw: &Hardware) -> Vec<Self> {
         let mut packed = Vec::new();
-        packed.extend(
-            CubeStagedMatmulRoutineSettings::block_scaled_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            CubeStagedMatmulRoutineSettings::block_scaled_list(hw),
         );
-        packed.extend(
-            CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(hw),
         );
-        packed.extend(
-            HypercubeLastArrivalMatmulRoutineSettings::block_scaled_list(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from),
+        push_settings(
+            &mut packed,
+            HypercubeLastArrivalMatmulRoutineSettings::block_scaled_list(hw),
         );
         Self::merge_groups(hw, Vec::new(), packed)
     }
@@ -411,9 +327,7 @@ impl MatmulCandidate {
     fn list_few_rows_block_scaled(hw: &Hardware) -> Vec<Self> {
         let mut candidates = Self::list_few_rows(hw);
         for candidate in Self::list_block_scaled(hw) {
-            if !candidates.iter().any(|c| c.settings == candidate.settings) {
-                candidates.push(candidate);
-            }
+            push_unique(&mut candidates, hw, candidate.settings, candidate.group);
         }
         candidates
     }
@@ -436,6 +350,13 @@ impl MatmulCandidate {
         }
         out
     }
+}
+
+fn push_settings<T: Into<MatmulRoutineSettings>>(
+    dst: &mut Vec<MatmulRoutineSettings>,
+    items: impl IntoIterator<Item = T>,
+) {
+    dst.extend(items.into_iter().map(Into::into));
 }
 
 fn push_unique(

@@ -3,9 +3,10 @@
 
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Space};
-use cubek_std::operand::{NodeId, OperandSpec, ProjectionKind, TensorId};
+use cubek_std::operand::{NodeId, OperandSpec, TensorId};
 
 use super::ProblemNode;
+use super::fuser::CompositionFuser;
 use super::id_map::IdMap;
 use super::id_set::IdSet;
 use super::topological::TopologicalOrderer;
@@ -86,14 +87,10 @@ fn collect_declared_tensors(space: &Space, operands: &[OperandSpec]) -> Result<I
     let mut declared = IdSet::new();
     for operand in operands {
         if !declared.insert(operand.id.index()) {
-            return Err(Decline::Unserved {
-                why: DUPLICATE_TENSOR_ID,
-            });
+            return unserved(DUPLICATE_TENSOR_ID).map(|()| declared);
         }
         if operand.is_scalar && !operand.dims.is_empty() {
-            return Err(Decline::Unserved {
-                why: SCALAR_HAS_DIMS,
-            });
+            return unserved(SCALAR_HAS_DIMS).map(|()| declared);
         }
         check_dims_in_space(space, &operand.dims, FOREIGN_OPERAND_DIM)?;
     }
@@ -102,27 +99,11 @@ fn collect_declared_tensors(space: &Space, operands: &[OperandSpec]) -> Result<I
 
 fn check_projection_refs(operands: &[OperandSpec], declared: &IdSet) -> Result<(), Decline> {
     for operand in operands {
-        if let Some(aux) = projection_tensor_ref(&operand.projection) {
+        if let Some(aux) = operand.projection.auxiliary_tensor() {
             check_tensor_declared(aux, declared)?;
         }
     }
     Ok(())
-}
-
-fn projection_tensor_ref(projection: &ProjectionKind) -> Option<TensorId> {
-    match projection {
-        ProjectionKind::Shifted { offset_input } => Some(*offset_input),
-        ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
-            Some(*table_input)
-        }
-        ProjectionKind::RunDelimited { ends_input, .. } => Some(*ends_input),
-        ProjectionKind::Paged {
-            page_table_input, ..
-        } => Some(*page_table_input),
-        ProjectionKind::Direct
-        | ProjectionKind::Windowed { .. }
-        | ProjectionKind::Resampled { .. } => None,
-    }
 }
 
 fn check_tensors_declared(tensors: &[TensorId], declared: &IdSet) -> Result<(), Decline> {
@@ -177,7 +158,9 @@ fn validate_node(
     check_problem_dims(&node.problem, space)?;
     check_tensors_declared(&node.inputs, declared)?;
     check_tensors_declared(&node.outputs, declared)?;
-    check_problem_aux_tensors(&node.problem, declared)?;
+    if let Some(aux) = CompositionFuser::problem_auxiliary_id(&node.problem) {
+        check_tensor_declared(aux, declared)?;
+    }
     register_node_outputs(node, inputs, producers)
 }
 
@@ -200,7 +183,9 @@ fn register_node_outputs(
 
 fn check_problem_dims(problem: &ElementaryProblem, space: &Space) -> Result<(), Decline> {
     match problem {
-        ElementaryProblem::Map(MapOp::Restrict { dim, .. } | MapOp::DivExtent { dim }) => {
+        ElementaryProblem::Map(MapOp::Restrict { dim, .. } | MapOp::DivExtent { dim })
+        | ElementaryProblem::Scan { dim, .. }
+        | ElementaryProblem::DomainTransform(DomainTransformKind::Fft { dim, .. }) => {
             check_dims_in_space(space, &[*dim], FOREIGN_NODE_DIM)
         }
         ElementaryProblem::Map(_) => Ok(()),
@@ -209,30 +194,6 @@ fn check_problem_dims(problem: &ElementaryProblem, space: &Space) -> Result<(), 
         | ElementaryProblem::Scatter { dims, .. } => {
             check_dims_in_space(space, dims, FOREIGN_NODE_DIM)
         }
-        ElementaryProblem::Scan { dim, .. } => {
-            check_dims_in_space(space, &[*dim], FOREIGN_NODE_DIM)
-        }
-        ElementaryProblem::DomainTransform(DomainTransformKind::Fft { dim, .. }) => {
-            check_dims_in_space(space, &[*dim], FOREIGN_NODE_DIM)
-        }
-    }
-}
-
-fn check_problem_aux_tensors(problem: &ElementaryProblem, declared: &IdSet) -> Result<(), Decline> {
-    match problem {
-        ElementaryProblem::Map(MapOp::AttentionMask {
-            window_input: Some(tensor),
-            ..
-        })
-        | ElementaryProblem::Reduce {
-            runtime_k_input: Some(tensor),
-            ..
-        }
-        | ElementaryProblem::Scatter {
-            index_input: tensor,
-            ..
-        } => check_tensor_declared(*tensor, declared),
-        _ => Ok(()),
     }
 }
 
@@ -275,6 +236,7 @@ mod tests {
     use super::*;
     use crate::planning::ProblemCompositionParts;
     use cubek_std::layout::ColumnRoles;
+    use cubek_std::operand::ProjectionKind;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

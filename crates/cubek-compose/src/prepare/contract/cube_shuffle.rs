@@ -26,15 +26,9 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use super::cube_staged::{check_non_tma_roles, region_output_width};
-use super::epilogue::RegionEstimateShape;
-use super::specs::{
-    TILED_CONTRACT_UNSUPPORTED, TiledContractProblem, TiledContractSpecs, TiledPartitioning,
-    TiledView,
-};
+use super::specs::{TiledContractProblem, TiledContractSpecs, TiledPartitioning, TiledView};
 use crate::launch::contract_meta::ContractBindMeta;
-use crate::planning::{
-    ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode, MicrokernelNode, StagePlan,
-};
+use crate::planning::{ContractMicrokernel, CubeRegionContractKind, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
 use crate::prepare::stage::PreparedStage;
 use crate::settings::CubeShuffleStoreKind;
@@ -84,8 +78,8 @@ impl CubeShuffleContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        if specs.epilogue.is_some() && store != CubeShuffleStoreKind::Region {
-            return Err(TILED_CONTRACT_UNSUPPORTED);
+        if store != CubeShuffleStoreKind::Region {
+            specs.check_no_epilogue()?;
         }
         let problem = specs.resolve(hw, contract)?;
         match store {
@@ -112,6 +106,39 @@ impl CubeShuffleContractPreparer {
 }
 
 impl CubeShuffleContractPreparer {
+    /// Resolves a packed cube-shuffle problem into its restated problem, view, work item,
+    /// microkernel, and rhs packing.
+    pub(super) fn resolve_packed<'p>(
+        hw: &Hardware,
+        problem: &'p TiledContractProblem,
+        fallback_packing: Packing,
+        settings: &CubeShuffleMatmulMicrokernelSettings,
+        force_in_slots: bool,
+    ) -> Result<
+        (
+            Cow<'p, TiledContractProblem>,
+            Packing,
+            CubeShuffleMatmulMicrokernel,
+        ),
+        Decline,
+    > {
+        let stated = TiledView::new(problem, MatmulRowsKind::Whole)?.work_item();
+        let planning = CubeShuffleMatmulMicrokernel::best(hw, &stated, settings)?;
+        let read = problem.read_as(planning.statement().planned_space);
+        let packing = read.rhs_packing().unwrap_or(fallback_packing);
+        let view = TiledView::new(&read, MatmulRowsKind::Whole)?;
+        view.check_reads(hw)?;
+        let microkernel = match read {
+            Cow::Borrowed(_) => planning,
+            Cow::Owned(_) => CubeShuffleMatmulMicrokernel::best(hw, &view.work_item(), settings)?,
+        };
+        let microkernel = match force_in_slots {
+            true => microkernel.with_meet(CubeMeet::InSlots),
+            false => microkernel,
+        };
+        Ok((read, packing, microkernel))
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "internal direct cube-shuffle preparer"
@@ -127,7 +154,7 @@ impl CubeShuffleContractPreparer {
     ) -> Result<PreparedStage, Decline> {
         problem.check_unindexed()?;
         problem.check_single_role()?;
-        match problem.inputs.rhs.packing() {
+        match problem.rhs_packing() {
             Some(packing) => Self::prepare_direct_packed(
                 hw,
                 stage,
@@ -180,44 +207,21 @@ impl CubeShuffleContractPreparer {
             shared_memory: microkernel.shared_memory(&item, partitioning.cells()),
         };
         let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
-        let compiled = partitioning.kernel_compiling(&problem.compiled_dims(None));
+        let compiled = partitioning.compiled_for(problem, None);
         let persistent = partitioning.shares_boxes();
         let reads = microkernel.reads(&item);
-        let statement = microkernel.statement();
         let contract_meta = Box::new(ContractBindMeta {
-            fill_engine: CopyEngine::Units,
-            orders: statement.orders,
-            block_scales: MatmulOperands::all(BlockScales::Fields),
-            tma_block_scales: statement.block_scales,
-            outer_scale: statement.outer_scale,
-            planned_space: statement.planned_space,
-            decoded_stage: statement.decoded_stage,
-            stage: None,
-            kernel_elements: item.kernel_elements(),
-            is_block_scaled: false,
             streaming_rhs: true,
-            roles: problem.roles,
-            rows_kind: MatmulRowsKind::Whole,
-            overhangs_output: partitioning.overhangs_output(),
-            box_row_count: partitioning.rows() as usize,
-            box_col_count: partitioning.columns() as usize,
-            box_k_count: partitioning.k_run() as usize,
-            registers_per_unit_count: None,
-            ring_held_in_registers: false,
-            distributed_batches: partitioning.batch_dimensions().to_vec(),
+            ..problem.base_bind_meta(
+                &microkernel.statement(),
+                item.kernel_elements(),
+                MatmulRowsKind::Whole,
+                &partitioning,
+            )
         });
         let est_cube = partitioning.cube_space().space;
         let est_leaf = partitioning.leaf();
-        let launch = StageLaunch {
-            scope: Scope::Cube,
-            partitioning: partitioning.into_tile(),
-            resources,
-            lane_count: widths.out,
-            output_element_count: problem.output_element_count(),
-            out_elem_size_bytes: problem.elements.out.size(),
-            supports_sink: true,
-            workspace_layout: None,
-        };
+        let launch = problem.stage_launch(Scope::Cube, partitioning, resources, widths.out);
         let meta = StageBlueprintMeta {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
             cube_order: CubeOrder::RowMajor,
@@ -267,22 +271,16 @@ impl CubeShuffleContractPreparer {
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         problem.check_outer_scales()?;
-        let stated = TiledView::new(problem, MatmulRowsKind::Whole)?.work_item();
-        let planning = CubeShuffleMatmulMicrokernel::best(hw, &stated, settings)?;
-        let read = problem.read_as(planning.statement().planned_space);
+        let (read, packing, microkernel) = Self::resolve_packed(
+            hw,
+            problem,
+            *packing,
+            settings,
+            cubes_per_worker_count.is_some(),
+        )?;
         let problem: &TiledContractProblem = &read;
-        let packing = problem.inputs.rhs.packing().unwrap_or(*packing);
         let view = TiledView::new(problem, MatmulRowsKind::Whole)?;
-        view.check_reads(hw)?;
         let item = view.work_item();
-        let microkernel = match read {
-            Cow::Borrowed(_) => planning,
-            Cow::Owned(_) => CubeShuffleMatmulMicrokernel::best(hw, &item, settings)?,
-        };
-        let microkernel = match cubes_per_worker_count {
-            Some(_) => microkernel.with_meet(CubeMeet::InSlots),
-            None => microkernel,
-        };
         let partitioning = place_shuffle_partitioning(
             &view,
             problem,
@@ -319,45 +317,22 @@ impl CubeShuffleContractPreparer {
             MatmulOperands::all(BlockScales::Fields),
             &grid.launch.cube_count,
         )?;
-        let compiled = partitioning.kernel_compiling(&problem.compiled_dims(item.blocks.as_ref()));
+        let compiled = partitioning.compiled_for(problem, item.blocks.as_ref());
         let persistent = partitioning.shares_boxes();
         let reads = microkernel.reads(&item);
-        let statement = microkernel.statement();
         let contract_meta = Box::new(ContractBindMeta {
-            fill_engine: CopyEngine::Units,
-            orders: statement.orders,
-            block_scales: MatmulOperands::all(BlockScales::Fields),
-            tma_block_scales: statement.block_scales,
-            outer_scale: statement.outer_scale,
-            planned_space: statement.planned_space,
-            decoded_stage: statement.decoded_stage,
-            stage: None,
-            kernel_elements: item.kernel_elements(),
-            is_block_scaled: false,
             streaming_rhs: true,
-            roles: problem.roles,
-            rows_kind: MatmulRowsKind::Whole,
-            overhangs_output: partitioning.overhangs_output(),
-            box_row_count: partitioning.rows() as usize,
-            box_col_count: partitioning.columns() as usize,
-            box_k_count: partitioning.k_run() as usize,
-            registers_per_unit_count: None,
-            ring_held_in_registers: false,
-            distributed_batches: partitioning.batch_dimensions().to_vec(),
+            ..problem.base_bind_meta(
+                &microkernel.statement(),
+                item.kernel_elements(),
+                MatmulRowsKind::Whole,
+                &partitioning,
+            )
         });
         let est_rows = view.rows();
         let est_leaf = partitioning.leaf();
         let est_box_columns = partitioning.columns();
-        let launch = StageLaunch {
-            scope: Scope::Cube,
-            partitioning: partitioning.into_tile(),
-            resources,
-            lane_count: widths.out,
-            output_element_count: problem.output_element_count(),
-            out_elem_size_bytes: problem.elements.out.size(),
-            supports_sink: true,
-            workspace_layout: None,
-        };
+        let launch = problem.stage_launch(Scope::Cube, partitioning, resources, widths.out);
         let meta = StageBlueprintMeta {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
             cube_order: CubeOrder::RowMajor,
@@ -407,18 +382,10 @@ impl CubeShuffleContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        if let Some(epilogue) = problem.epilogue {
-            epilogue.check_support(
-                hw,
-                problem.stated_rows,
-                problem.roles.count(),
-                problem.n,
-                problem.elements.out,
-            )?;
-        }
+        problem.check_epilogue_support(hw)?;
         problem.check_unindexed()?;
         problem.check_outer_scales()?;
-        let Some(packing) = problem.inputs.rhs.packing() else {
+        let Some(packing) = problem.rhs_packing() else {
             return Err(CUBE_SHUFFLE_REGION_PACKED_RHS_ONLY);
         };
         check_non_tma_roles(
@@ -427,22 +394,16 @@ impl CubeShuffleContractPreparer {
             problem.stored_tiles.rhs,
             problem.inputs.rhs.outer_spread,
         )?;
-        let stated = TiledView::new(problem, MatmulRowsKind::Whole)?.work_item();
-        let planning = CubeShuffleMatmulMicrokernel::best(hw, &stated, settings)?;
-        let read = problem.read_as(planning.statement().planned_space);
+        let (read, packing, microkernel) = Self::resolve_packed(
+            hw,
+            problem,
+            packing,
+            settings,
+            cubes_per_worker_count.is_some(),
+        )?;
         let problem: &TiledContractProblem = &read;
-        let packing = problem.inputs.rhs.packing().unwrap_or(packing);
         let view = TiledView::new(problem, MatmulRowsKind::Whole)?;
-        view.check_reads(hw)?;
         let item = view.work_item();
-        let microkernel = match read {
-            Cow::Borrowed(_) => planning,
-            Cow::Owned(_) => CubeShuffleMatmulMicrokernel::best(hw, &item, settings)?,
-        };
-        let microkernel = match cubes_per_worker_count {
-            Some(_) => microkernel.with_meet(CubeMeet::InSlots),
-            None => microkernel,
-        };
         let roles = problem.roles.count();
         let partitioning = place_shuffle_partitioning(
             &view,
@@ -452,10 +413,7 @@ impl CubeShuffleContractPreparer {
             cubes_per_worker_count,
             hw.workers(),
         )?;
-        let (region_align, region_start, extra_smem) = match problem.epilogue {
-            Some(epilogue) => epilogue.region_requirements(),
-            None => (problem.elem_alignments.out, problem.start_bytes.out, 0),
-        };
+        let (region_align, region_start, extra_smem) = problem.region_requirements();
         let mut widths = problem.resolve_packed_widths(hw, &packing, &partitioning);
         widths.out = region_output_width(
             hw,
@@ -488,71 +446,42 @@ impl CubeShuffleContractPreparer {
         )?;
         let box_row_count = partitioning.rows() as usize;
         let box_col_count = partitioning.columns() as usize;
-        if let Some(epilogue) = problem.epilogue {
-            epilogue.check_prepared(box_col_count, &grid)?;
-        }
+        problem.check_epilogue_prepared(box_col_count, &grid)?;
 
-        let compiled = partitioning.kernel_compiling(&problem.compiled_dims(item.blocks.as_ref()));
+        let compiled = partitioning.compiled_for(problem, item.blocks.as_ref());
         let persistent = partitioning.shares_boxes();
         let reads = microkernel.reads(&item);
-        let statement = microkernel.statement();
         let contract_meta = Box::new(ContractBindMeta {
-            fill_engine: CopyEngine::Units,
-            orders: statement.orders,
-            block_scales: MatmulOperands::all(BlockScales::Fields),
-            tma_block_scales: statement.block_scales,
-            outer_scale: statement.outer_scale,
-            planned_space: statement.planned_space,
-            decoded_stage: statement.decoded_stage,
-            stage: None,
-            kernel_elements: item.kernel_elements(),
-            is_block_scaled: false,
             streaming_rhs: true,
-            roles: problem.roles,
-            rows_kind: MatmulRowsKind::Whole,
-            overhangs_output: partitioning.overhangs_output(),
-            box_row_count,
-            box_col_count,
-            box_k_count: partitioning.k_run() as usize,
-            registers_per_unit_count: None,
-            ring_held_in_registers: false,
-            distributed_batches: partitioning.batch_dimensions().to_vec(),
+            ..problem.base_bind_meta(
+                &microkernel.statement(),
+                item.kernel_elements(),
+                MatmulRowsKind::Whole,
+                &partitioning,
+            )
         });
         let resolved = microkernel.resolved_for_roles(roles);
         let est_rows = view.rows();
         let est_leaf = partitioning.leaf();
         let est_box_columns = partitioning.columns();
-        let node = match problem.epilogue {
-            Some(epilogue) => MicrokernelNode::Contract(ContractMicrokernel::CubeRegionContract(
-                Box::new(CubeRegionContractNode {
-                    contract: CubeRegionContractKind::Shuffle {
-                        microkernel: resolved,
-                        reads,
-                        persistent,
-                    },
-                    epilogue: epilogue.build_ir(problem.elements.out),
-                    box_row_count,
-                    box_col_count,
-                }),
-            )),
-            None => MicrokernelNode::Contract(ContractMicrokernel::CubeShuffle {
-                microkernel: resolved,
+        let node = problem.contract_node(
+            (resolved, reads, persistent),
+            |(microkernel, reads, persistent)| CubeRegionContractKind::Shuffle {
+                microkernel,
                 reads,
                 persistent,
-            }),
-        };
-        let supports_sink = problem
-            .epilogue
-            .is_none_or(|epilogue| epilogue.supports_served_sink());
+            },
+            |(microkernel, reads, persistent)| ContractMicrokernel::CubeShuffle {
+                microkernel,
+                reads,
+                persistent,
+            },
+            box_row_count,
+            box_col_count,
+        );
         let launch = StageLaunch {
-            scope: Scope::Cube,
-            partitioning: partitioning.into_tile(),
-            resources,
-            lane_count: widths.out,
-            output_element_count: problem.output_element_count(),
-            out_elem_size_bytes: problem.elements.out.size(),
-            supports_sink,
-            workspace_layout: None,
+            supports_sink: problem.epilogue_supports_sink(),
+            ..problem.stage_launch(Scope::Cube, partitioning, resources, widths.out)
         };
         let meta = StageBlueprintMeta {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
@@ -586,40 +515,31 @@ impl CubeShuffleContractPreparer {
                 let Some(staging) = estimate.staging.as_mut() else {
                     return;
                 };
-                if roles > 1 {
-                    let fused_lhs = roles == 2 && microkernel.meet() == CubeMeet::InSlots;
-                    let roles_u64 = roles as u64;
-                    let pass_scale = match fused_lhs {
-                        true => 1,
-                        false => roles_u64,
-                    };
-                    staging.operations *= roles_u64 as f64;
-                    staging.stages *= pass_scale;
-                    staging.drain_atomics *= roles_u64;
-                    if let [lhs, rhs] = staging.reads.as_mut_slice() {
-                        lhs.bytes *= pass_scale;
-                        rhs.bytes *= roles_u64;
-                        rhs.operand_bytes = rhs
-                            .operand_bytes
-                            .map(|total| total.saturating_mul(roles_u64));
-                    }
-                }
-                if let Some(epilogue) = problem.epilogue {
-                    epilogue.adjust_shuffle_write_estimate(
-                        staging,
-                        RegionEstimateShape {
-                            roles,
-                            box_row_count: box_row_count as u64,
-                            box_col_count,
-                            out_batches_held: problem.batches_held.out,
-                            stated_rows: problem.stated_rows,
-                            n_role: problem.n,
-                            out_elem: problem.elements.out,
-                        },
-                    );
-                }
+                scale_shuffle_roles_estimate(staging, roles, microkernel.meet());
+                problem.adjust_epilogue_shuffle_estimate(staging, box_row_count, box_col_count);
             },
         )
+    }
+}
+
+fn scale_shuffle_roles_estimate(staging: &mut CubeStaging, roles: usize, meet: CubeMeet) {
+    if roles <= 1 {
+        return;
+    }
+    let roles_u64 = roles as u64;
+    let pass_scale = match roles == 2 && meet == CubeMeet::InSlots {
+        true => 1,
+        false => roles_u64,
+    };
+    staging.operations *= roles_u64 as f64;
+    staging.stages *= pass_scale;
+    staging.drain_atomics *= roles_u64;
+    if let [lhs, rhs] = staging.reads.as_mut_slice() {
+        lhs.bytes *= pass_scale;
+        rhs.bytes *= roles_u64;
+        rhs.operand_bytes = rhs
+            .operand_bytes
+            .map(|total| total.saturating_mul(roles_u64));
     }
 }
 
@@ -633,14 +553,7 @@ pub fn packed_in_slots_output_width(
 ) -> usize {
     let out = MatmulOperand::Out;
     let mut vec = Vectorization::new();
-    vec.require(VectorRequirement::Aligned {
-        operand: out,
-        alignment: problem.alignment(out, BindingOrder::Stated),
-    });
-    vec.require(VectorRequirement::Aligned {
-        operand: out,
-        alignment: ElemAlignment::at_start(problem.start_bytes.out, problem.elements.out.size()),
-    });
+    problem.require_alignment(out, BindingOrder::Stated, &mut vec);
     vec.require(VectorRequirement::Access {
         operand: out,
         elements: box_columns,
@@ -649,9 +562,7 @@ pub fn packed_in_slots_output_width(
         operand: out,
         elements: problem.n,
     });
-    if partitioning.overhangs(NI) {
-        vec.require(VectorRequirement::masked(out, partitioning.space(), NI));
-    }
+    partitioning.require_masked_if_overhanging(&mut vec, out, NI);
     let mut ceiling = hw.vector_ceiling(problem.elements.out).min(box_columns);
     if let Some((sum, partials_start_bytes)) = last_arrival {
         let sum_ceiling = hw.vector_ceiling(sum);

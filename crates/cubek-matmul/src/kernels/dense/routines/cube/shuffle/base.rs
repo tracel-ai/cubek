@@ -98,24 +98,17 @@ fn persistent_fragment_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSe
         return Vec::new();
     }
     use PlaneFragmentRowsAlong as Rows;
-    let mut settings = Vec::new();
-    for rows_along in [Rows::M, Rows::N] {
-        for along_n in [1, 2] {
-            for planes in [8, 16] {
-                for per_worker in [2, 4] {
-                    settings.push(CubeShuffleMatmulRoutineSettings {
-                        microkernel: CubeShuffleMatmulMicrokernelSettings::fragments(
-                            along_n, planes, rows_along,
-                        ),
-                        cubes_per_worker: Some(
-                            NonZeroUsize::new(per_worker).expect("cubes per worker is non-zero"),
-                        ),
-                    });
-                }
-            }
-        }
-    }
-    let multi_row_grids = [
+    const BASE_SHAPES: [(usize, usize, Rows); 8] = [
+        (1, 8, Rows::M),
+        (1, 16, Rows::M),
+        (2, 8, Rows::M),
+        (2, 16, Rows::M),
+        (1, 8, Rows::N),
+        (1, 16, Rows::N),
+        (2, 8, Rows::N),
+        (2, 16, Rows::N),
+    ];
+    const MULTI_ROW_GRIDS: [(usize, usize, usize, usize, Rows); 9] = [
         (2, 1, 8, 8, Rows::M),
         (2, 1, 8, 16, Rows::M),
         (2, 2, 8, 8, Rows::M),
@@ -126,19 +119,7 @@ fn persistent_fragment_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSe
         (4, 1, 8, 8, Rows::N),
         (4, 1, 4, 8, Rows::N),
     ];
-    for (along_m, along_n, depth, planes, rows_along) in multi_row_grids {
-        for per_worker in [2, 4] {
-            settings.push(CubeShuffleMatmulRoutineSettings {
-                microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
-                    along_m, along_n, depth, planes, rows_along,
-                ),
-                cubes_per_worker: Some(
-                    NonZeroUsize::new(per_worker).expect("cubes per worker is non-zero"),
-                ),
-            });
-        }
-    }
-    let wave_quantized = [
+    const WAVE_QUANTIZED: [(usize, usize, usize, usize, usize); 17] = [
         (1, 1, 8, 5, 1),
         (1, 1, 8, 5, 2),
         (1, 1, 8, 5, 3),
@@ -157,19 +138,28 @@ fn persistent_fragment_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRoutineSe
         (2, 2, 8, 8, 1),
         (2, 2, 8, 8, 3),
     ];
-    for (along_m, along_n, depth, planes, per_worker) in wave_quantized {
-        settings.push(CubeShuffleMatmulRoutineSettings {
-            microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
-                along_m,
-                along_n,
-                depth,
-                planes,
-                Rows::M,
-            ),
-            cubes_per_worker: Some(
-                NonZeroUsize::new(per_worker).expect("cubes per worker is non-zero"),
-            ),
-        });
+    let mut settings = Vec::with_capacity(
+        BASE_SHAPES.len() * 2 + MULTI_ROW_GRIDS.len() * 2 + WAVE_QUANTIZED.len(),
+    );
+    for (along_n, planes, rows_along) in BASE_SHAPES {
+        let mk = CubeShuffleMatmulMicrokernelSettings::fragments(along_n, planes, rows_along);
+        settings.extend([2, 4].map(|w| capped_shuffle_setting(mk, Some(w))));
+    }
+    for (along_m, along_n, depth, planes, rows_along) in MULTI_ROW_GRIDS {
+        let mk = CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+            along_m, along_n, depth, planes, rows_along,
+        );
+        settings.extend([2, 4].map(|w| capped_shuffle_setting(mk, Some(w))));
+    }
+    for (along_m, along_n, depth, planes, per_worker) in WAVE_QUANTIZED {
+        let mk = CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+            along_m,
+            along_n,
+            depth,
+            planes,
+            Rows::M,
+        );
+        settings.push(capped_shuffle_setting(mk, Some(per_worker)));
     }
     settings
 }
@@ -179,7 +169,7 @@ fn extended_wave_quantized_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRouti
         return Vec::new();
     }
     use PlaneFragmentRowsAlong as Rows;
-    let specs: &[(usize, usize, usize, usize, Option<usize>)] = &[
+    const SPECS: [(usize, usize, usize, usize, Option<usize>); 18] = [
         (1, 1, 8, 10, None),
         (1, 2, 8, 10, None),
         (1, 4, 8, 5, None),
@@ -199,20 +189,29 @@ fn extended_wave_quantized_settings(hw: &Hardware) -> Vec<CubeShuffleMatmulRouti
         (2, 4, 8, 8, Some(2)),
         (2, 4, 8, 8, Some(3)),
     ];
-    specs
-        .iter()
-        .map(
-            |&(along_m, along_n, depth, planes, per_worker)| CubeShuffleMatmulRoutineSettings {
-                microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+    SPECS
+        .into_iter()
+        .map(|(along_m, along_n, depth, planes, per_worker)| {
+            capped_shuffle_setting(
+                CubeShuffleMatmulMicrokernelSettings::fragments_grid(
                     along_m,
                     along_n,
                     depth,
                     planes,
                     Rows::M,
                 ),
-                cubes_per_worker: per_worker
-                    .map(|n| NonZeroUsize::new(n).expect("cubes per worker is non-zero")),
-            },
-        )
+                per_worker,
+            )
+        })
         .collect()
+}
+
+fn capped_shuffle_setting(
+    microkernel: CubeShuffleMatmulMicrokernelSettings,
+    per_worker: Option<usize>,
+) -> CubeShuffleMatmulRoutineSettings {
+    CubeShuffleMatmulRoutineSettings {
+        microkernel,
+        cubes_per_worker: per_worker.and_then(NonZeroUsize::new),
+    }
 }

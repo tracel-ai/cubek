@@ -4,7 +4,7 @@
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::{Dimension, Space};
 use cubek_std::algebra::Algebra;
-use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
+use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, TensorId};
 use cubek_std::routine::ScratchSpec;
 
 use crate::problem::{DomainTransformKind, ElementaryProblem, ProblemComposition};
@@ -20,7 +20,9 @@ enum StageShape {
     Reduction,
     Selection,
     Contraction,
+    BridgedContraction,
     DualContraction,
+    ClosedContraction,
     Scan,
     Scatter,
     DomainTransform(DomainTransformKind),
@@ -48,8 +50,6 @@ impl CompositionFuser {
             let group = StageGroup {
                 shape: classify_node(&parts.nodes[0].problem),
                 nodes: parts.nodes,
-                has_streaming_bridge: false,
-                has_trailing_amax: false,
             };
             let external_set = id_set_from_tensors(&parts.outputs);
             return vec![build_single_stage(
@@ -72,13 +72,29 @@ impl CompositionFuser {
             parts.dynamic_dims,
         )
     }
+
+    /// Returns the auxiliary index, runtime-`k`, or window tensor referenced by `problem`, if any.
+    pub const fn problem_auxiliary_id(problem: &ElementaryProblem) -> Option<TensorId> {
+        match *problem {
+            ElementaryProblem::Reduce {
+                runtime_k_input: Some(id),
+                ..
+            }
+            | ElementaryProblem::Scatter {
+                index_input: id, ..
+            }
+            | ElementaryProblem::Map(crate::problem::MapOp::AttentionMask {
+                window_input: Some(id),
+                ..
+            }) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 struct StageGroup {
     shape: StageShape,
     nodes: Vec<ProblemNode>,
-    has_streaming_bridge: bool,
-    has_trailing_amax: bool,
 }
 
 fn id_set_from_tensors(ids: &[TensorId]) -> IdSet {
@@ -147,52 +163,48 @@ fn group_by_structure(nodes: Vec<ProblemNode>, operands: &[OperandSpec]) -> Vec<
         let bridge = is_streaming_bridge(&node.problem);
         let full_max_abs = is_full_space_max_abs(&node, operands);
         if let Some(current) = groups.last_mut()
-            && let Some(merged) = try_merge(current, node_shape, bridge, full_max_abs)
+            && let Some(merged) = try_merge(current.shape, node_shape, bridge, full_max_abs)
         {
             current.shape = merged;
-            current.has_streaming_bridge |= bridge;
-            current.has_trailing_amax |= full_max_abs;
             current.nodes.push(node);
             continue;
         }
-        let mut stage_nodes = if groups.is_empty() {
-            Vec::with_capacity(node_count)
-        } else {
-            Vec::with_capacity(1)
+        let capacity = match groups.is_empty() {
+            true => node_count,
+            false => 1,
         };
+        let mut stage_nodes = Vec::with_capacity(capacity);
         stage_nodes.push(node);
         groups.push(StageGroup {
             shape: node_shape,
             nodes: stage_nodes,
-            has_streaming_bridge: bridge,
-            has_trailing_amax: false,
         });
     }
     groups
 }
 
 fn try_merge(
-    current: &StageGroup,
+    current: StageShape,
     incoming: StageShape,
     incoming_streaming_bridge: bool,
     incoming_full_space_max_abs: bool,
 ) -> Option<StageShape> {
-    if current.has_trailing_amax {
-        return None;
-    }
-    match (current.shape, incoming) {
+    match (current, incoming) {
         (StageShape::Pointwise, StageShape::Pointwise) => Some(StageShape::Pointwise),
         (StageShape::Pointwise, StageShape::Reduction) => Some(StageShape::Reduction),
         (StageShape::Reduction, StageShape::Pointwise) => Some(StageShape::Reduction),
         (StageShape::Contraction, StageShape::Pointwise) => Some(StageShape::Contraction),
-        (StageShape::DualContraction, StageShape::Pointwise) => Some(StageShape::DualContraction),
-        (StageShape::Contraction, StageShape::Reduction)
-            if (incoming_streaming_bridge || incoming_full_space_max_abs)
-                && !current.has_streaming_bridge =>
-        {
-            Some(StageShape::Contraction)
+        (StageShape::BridgedContraction, StageShape::Pointwise) => {
+            Some(StageShape::BridgedContraction)
         }
-        (StageShape::Contraction, StageShape::Contraction) if current.has_streaming_bridge => {
+        (StageShape::DualContraction, StageShape::Pointwise) => Some(StageShape::DualContraction),
+        (StageShape::Contraction, StageShape::Reduction) if incoming_streaming_bridge => {
+            Some(StageShape::BridgedContraction)
+        }
+        (StageShape::Contraction, StageShape::Reduction) if incoming_full_space_max_abs => {
+            Some(StageShape::ClosedContraction)
+        }
+        (StageShape::BridgedContraction, StageShape::Contraction) => {
             Some(StageShape::DualContraction)
         }
         _ => None,
@@ -264,74 +276,85 @@ fn build_single_stage(
     }
 }
 
+fn expand_projection_aux(
+    operands: &[OperandSpec],
+    touched: &mut IdSet,
+    mut on_aux: impl FnMut(TensorId),
+) {
+    loop {
+        let mut added = false;
+        for spec in operands {
+            if touched.contains(spec.id.index())
+                && let Some(aux) = spec.projection.auxiliary_tensor()
+            {
+                on_aux(aux);
+                added |= touched.insert(aux.index());
+            }
+        }
+        if !added {
+            return;
+        }
+    }
+}
+
+fn mark_node_tensors(
+    nodes: &[ProblemNode],
+    touched: &mut IdSet,
+    mut on_read: impl FnMut(TensorId),
+) {
+    for node in nodes {
+        for &input in &node.inputs {
+            touched.insert(input.index());
+            on_read(input);
+        }
+        if let Some(aux) = CompositionFuser::problem_auxiliary_id(&node.problem) {
+            touched.insert(aux.index());
+            on_read(aux);
+        }
+        for &output in &node.outputs {
+            touched.insert(output.index());
+        }
+    }
+}
+
+fn stage_used_ids(
+    nodes: &[ProblemNode],
+    inputs: &[TensorId],
+    outputs: &[TensorId],
+    operands: &[OperandSpec],
+) -> IdSet {
+    let mut used: IdSet = inputs.iter().chain(outputs).map(TensorId::index).collect();
+    mark_node_tensors(nodes, &mut used, |_| {});
+    expand_projection_aux(operands, &mut used, |_| {});
+    used
+}
+
 fn retain_stage_operands(
     nodes: &[ProblemNode],
     inputs: &[TensorId],
     outputs: &[TensorId],
     operands: &mut Vec<OperandSpec>,
 ) {
-    let mut used = IdSet::new();
-    for &id in inputs.iter().chain(outputs.iter()) {
-        used.insert(id.index());
-    }
-    for node in nodes {
-        for &id in node.inputs.iter().chain(node.outputs.iter()) {
-            used.insert(id.index());
-        }
-        if let Some(aux) = problem_auxiliary_id(&node.problem) {
-            used.insert(aux.index());
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for spec in operands.iter() {
-            if used.contains(spec.id.index())
-                && let Some(aux) = projection_auxiliary_id(&spec.projection)
-                && used.insert(aux.index())
-            {
-                changed = true;
-            }
-        }
-    }
+    let used = stage_used_ids(nodes, inputs, outputs, operands);
     operands.retain(|spec| used.contains(spec.id.index()));
+}
+
+fn stage_reads(nodes: &[ProblemNode], operands: &[OperandSpec]) -> IdSet {
+    let mut reads = IdSet::new();
+    let mut touched = IdSet::new();
+    mark_node_tensors(nodes, &mut touched, |id| {
+        reads.insert(id.index());
+    });
+    expand_projection_aux(operands, &mut touched, |aux| {
+        reads.insert(aux.index());
+    });
+    reads
 }
 
 fn collect_later_consumers(groups: &[StageGroup], operands: &[OperandSpec]) -> Vec<IdSet> {
     let mut read_by_stage: Vec<IdSet> = groups
         .iter()
-        .map(|group| {
-            let mut reads = IdSet::new();
-            let mut touched = IdSet::new();
-            for node in &group.nodes {
-                for &input in &node.inputs {
-                    reads.insert(input.index());
-                    touched.insert(input.index());
-                }
-                for &output in &node.outputs {
-                    touched.insert(output.index());
-                }
-                if let Some(aux) = problem_auxiliary_id(&node.problem) {
-                    reads.insert(aux.index());
-                    touched.insert(aux.index());
-                }
-            }
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for spec in operands {
-                    if touched.contains(spec.id.index())
-                        && let Some(aux) = projection_auxiliary_id(&spec.projection)
-                    {
-                        reads.insert(aux.index());
-                        if touched.insert(aux.index()) {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            reads
-        })
+        .map(|group| stage_reads(&group.nodes, operands))
         .collect();
     for index in (0..read_by_stage.len().saturating_sub(1)).rev() {
         let (head, tail) = read_by_stage.split_at_mut(index + 1);
@@ -397,74 +420,12 @@ fn collect_stage_operands(
     outputs: &[TensorId],
     operands: &[OperandSpec],
 ) -> Vec<OperandSpec> {
-    let mut seen = IdSet::new();
-    let mut queue: Vec<TensorId> = Vec::with_capacity(operands.len().min(32));
-    for &id in inputs.iter().chain(outputs.iter()) {
-        if seen.insert(id.index()) {
-            queue.push(id);
-        }
-    }
-    for node in nodes {
-        for &id in node.inputs.iter().chain(node.outputs.iter()) {
-            if seen.insert(id.index()) {
-                queue.push(id);
-            }
-        }
-        if let Some(aux) = problem_auxiliary_id(&node.problem)
-            && seen.insert(aux.index())
-        {
-            queue.push(aux);
-        }
-    }
-    let mut collected = Vec::with_capacity(queue.len());
-    let mut index = 0usize;
-    while index < queue.len() {
-        let id = queue[index];
-        index += 1;
-        let Some(spec) = find_spec(operands, id, |spec| spec.id) else {
-            continue;
-        };
-        if let Some(aux) = projection_auxiliary_id(&spec.projection)
-            && seen.insert(aux.index())
-        {
-            queue.push(aux);
-        }
-        collected.push(spec.clone());
-    }
-    collected
-}
-
-fn problem_auxiliary_id(problem: &ElementaryProblem) -> Option<TensorId> {
-    match problem {
-        ElementaryProblem::Reduce {
-            runtime_k_input: Some(id),
-            ..
-        }
-        | ElementaryProblem::Scatter {
-            index_input: id, ..
-        } => Some(*id),
-        ElementaryProblem::Map(crate::problem::MapOp::AttentionMask {
-            window_input: Some(id),
-            ..
-        }) => Some(*id),
-        _ => None,
-    }
-}
-
-fn projection_auxiliary_id(projection: &ProjectionKind) -> Option<TensorId> {
-    match *projection {
-        ProjectionKind::Shifted { offset_input } => Some(offset_input),
-        ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
-            Some(table_input)
-        }
-        ProjectionKind::RunDelimited { ends_input, .. } => Some(ends_input),
-        ProjectionKind::Paged {
-            page_table_input, ..
-        } => Some(page_table_input),
-        ProjectionKind::Direct
-        | ProjectionKind::Windowed { .. }
-        | ProjectionKind::Resampled { .. } => None,
-    }
+    let used = stage_used_ids(nodes, inputs, outputs, operands);
+    operands
+        .iter()
+        .filter(|spec| used.contains(spec.id.index()))
+        .cloned()
+        .collect()
 }
 
 fn collect_stage_inputs(
@@ -475,42 +436,14 @@ fn collect_stage_inputs(
     let mut seen = IdSet::new();
     let mut touched = IdSet::new();
     let mut inputs = Vec::new();
-    for node in nodes {
-        for &input in &node.inputs {
-            let index = input.index();
-            touched.insert(index);
-            if !produced.contains(index) && seen.insert(index) {
-                inputs.push(input);
-            }
+    let mut record_external = |id: TensorId| {
+        let index = id.index();
+        if !produced.contains(index) && seen.insert(index) {
+            inputs.push(id);
         }
-        for &output in &node.outputs {
-            touched.insert(output.index());
-        }
-        if let Some(aux) = problem_auxiliary_id(&node.problem) {
-            let index = aux.index();
-            touched.insert(index);
-            if !produced.contains(index) && seen.insert(index) {
-                inputs.push(aux);
-            }
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for spec in operands {
-            if touched.contains(spec.id.index())
-                && let Some(aux) = projection_auxiliary_id(&spec.projection)
-            {
-                let index = aux.index();
-                if touched.insert(index) {
-                    changed = true;
-                }
-                if !produced.contains(index) && seen.insert(index) {
-                    inputs.push(aux);
-                }
-            }
-        }
-    }
+    };
+    mark_node_tensors(nodes, &mut touched, &mut record_external);
+    expand_projection_aux(operands, &mut touched, record_external);
     inputs
 }
 

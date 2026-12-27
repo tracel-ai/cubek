@@ -710,18 +710,12 @@ const fn compact_map_op(op: MapOp) -> Option<u64> {
 
 #[inline(always)]
 fn encode_non_quant_map_op(op: MapOp) -> (u64, u64, Option<u64>) {
+    if let Some(code) = compact_map_op(op) {
+        return (code, 0, None);
+    }
     match op {
-        MapOp::Identity => (0u64, 0u64, None),
-        MapOp::Cast => (1, 0, None),
-        MapOp::Add => (2, 0, None),
-        MapOp::Sub => (3, 0, None),
-        MapOp::Mul => (4, 0, None),
-        MapOp::Div => (5, 0, None),
-        MapOp::RsqrtEps => (7, 0, None),
-        MapOp::Silu => (8, 0, None),
         MapOp::Restrict { dim, index } => (9, u64::from(dim.0), Some(index as u64)),
         MapOp::DivExtent { dim } => (10, u64::from(dim.0), None),
-        MapOp::Exp2 => (11, 0, None),
         MapOp::AttentionMask {
             causal,
             window_input,
@@ -732,10 +726,8 @@ fn encode_non_quant_map_op(op: MapOp) -> (u64, u64, Option<u64>) {
             None,
         ),
         MapOp::QuantizeTo { .. } => (MAP_OP_QUANTIZE_TO, 0, None),
-        MapOp::ReluMul => (17, 0, None),
-        MapOp::Zero => (18, 0, None),
-        MapOp::RoundScaleUp => (19, 0, None),
         MapOp::Generate(dist) => (20, dist as u64, None),
+        _ => (0, 0, None),
     }
 }
 

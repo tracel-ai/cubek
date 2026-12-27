@@ -63,13 +63,12 @@ pub fn bind(
         .axis(view::dim(tensor, lined))
         .build();
     let across = view::other_dimension(tensor, K);
+    let tile_order = operand.tile_order();
     let by_role = across == N
         && launcher.space().contains(S)
-        && operand
-            .tile_order()
-            .is_some_and(|order| order.roles() == ColumnRoles::Pairs);
+        && tile_order.is_some_and(|order| order.roles() == ColumnRoles::Pairs);
     if by_role
-        && (!operand.tile_order().is_some_and(TileOrder::scales_in_tiles)
+        && (!tile_order.is_some_and(TileOrder::scales_in_tiles)
             || scales == BlockScales::Words
             || matches!(
                 tensor.outer_spread(),
@@ -78,19 +77,21 @@ pub fn bind(
     {
         return Breakable::broken(PAIRED_ROLES_REQUIRES_TILED_SCALES);
     }
-    let values_dimensions = match (by_role, operand.tile_order()) {
-        (true, Some(order)) => order.values_dimensions(across),
-        _ => tile_order::values_dimensions(across).to_vec(),
+    let (values_dimensions, scales_dimensions) = match tile_order.filter(|_| by_role) {
+        Some(order) => (
+            order.values_dimensions(across),
+            order.scales_dimensions(across),
+        ),
+        None => (
+            tile_order::values_dimensions(across).to_vec(),
+            tile_order::scales_dimensions(across).to_vec(),
+        ),
     };
     let values_bound: Vec<Dimension> =
         view::stacked_dimensions(tensor, &values_dimensions).collect();
-    let scales_dimensions = match (by_role, operand.tile_order()) {
-        (true, Some(order)) => order.scales_dimensions(across),
-        _ => tile_order::scales_dimensions(across).to_vec(),
-    };
     let scales_bound: Vec<Dimension> =
         view::stacked_dimensions(tensor, &scales_dimensions).collect();
-    let (words_dimensions, words): (Vec<Dimension>, _) = match operand.tile_order() {
+    let (words_dimensions, words): (Vec<Dimension>, _) = match tile_order {
         None => (
             [rows_along, lined]
                 .into_iter()
@@ -121,7 +122,7 @@ pub fn bind(
         .expect("a block-scaled matrix groups one of its dimensions");
     let (blocks_dimension, inside) = blocked(tiled_along);
     let blocks = tensor.matrix_extent(tiled_along) / launcher.space().extent(inside);
-    let scale_rows = match operand.tile_order() {
+    let scale_rows = match tile_order {
         None => view::rows_dim(tensor, rows_along),
         Some(_) => PhysicalAxisMap::of(blocked(rows_along).1),
     };
@@ -164,8 +165,7 @@ pub fn bind(
             })
         }
         BlockScales::Words
-            if packed.window.is_some()
-                || operand.tile_order().is_some_and(TileOrder::scales_in_tiles) =>
+            if packed.window.is_some() || tile_order.is_some_and(TileOrder::scales_in_tiles) =>
         {
             Breakable::broken(SCALE_WORDS_OF_WHOLE_ROWS)
         }

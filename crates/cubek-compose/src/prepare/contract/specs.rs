@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use cubecl::CubeCount;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::quant::scheme::QuantStore;
-use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::{ComputeScope, Coverage, CubeOrder, PlaneOrder};
 use cubecl::tile::{Dimension, Level, Levels, Partitioning, Semiring, Space};
@@ -14,7 +14,7 @@ use cubek_microkernel::matmul::cube::MatmulCubeSpace;
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulBuffers, MatmulDestination, MatmulDimensions, MatmulDimensionsKind,
     MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulReading, MatmulRows,
-    MatmulRowsKind, MatmulStage, MatmulStoredTile, MatmulWorkItem,
+    MatmulRowsKind, MatmulStage, MatmulStatement, MatmulStoredTile, MatmulWorkItem,
 };
 use cubek_std::Hardware;
 use cubek_std::layout::stored::{
@@ -23,14 +23,19 @@ use cubek_std::layout::stored::{
 use cubek_std::layout::tile_order::{self, TileOrder};
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{EXPERT, K, KB, KI, M, MB, MI, N, NB, NI, S, blocked};
-use cubek_std::microkernel::OperandSource;
+use cubek_std::microkernel::{CubeStaging, OperandSource};
 use cubek_std::operand::{InlineDims, OperandBindingSpec, ProjectionKind};
+use cubek_std::routine::{CubeResources, Grid};
+use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use super::block_scaled::MATMUL_SCALE_WORDS_IN_TILES;
-use super::epilogue::{RegionEpilogueExtractor, RegionEpilogueSpec};
-use crate::planning::StagePlan;
-use crate::prepare::extract::StageExtractor;
+use super::epilogue::{RegionEpilogueExtractor, RegionEpilogueSpec, RegionEstimateShape};
+use crate::launch::contract_meta::ContractBindMeta;
+use crate::planning::{
+    ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode, MicrokernelNode, StagePlan,
+};
+use crate::prepare::extract::{StageExtractor, StageLaunch};
 use crate::problem::ElementaryProblem;
 
 /// Packed quantization word element type (`u32`).
@@ -314,9 +319,7 @@ impl TiledContractSpecs {
         let lhs = extractor.extract_operand(*lhs_id, "missing lhs contraction operand")?;
         let rhs = extractor.extract_operand(*rhs_id, "missing rhs contraction operand")?;
         let prod = extractor.extract_operand(*prod_id, "missing product contraction operand")?;
-        if matches!(lhs.spec.projection, ProjectionKind::Windowed { .. })
-            || matches!(rhs.spec.projection, ProjectionKind::Windowed { .. })
-        {
+        if lhs.spec.projection.is_windowed() || rhs.spec.projection.is_windowed() {
             return Err(TILED_CONTRACT_UNSUPPORTED);
         }
 
@@ -364,31 +367,7 @@ impl TiledContractSpecs {
             &out.spec.projection,
             &prod.spec.projection,
         )?;
-        let slab_dim = index.and_then(|idx| idx.dimension().map(|(dim, _)| dim));
-        let batches: Vec<(Dimension, usize)> = space
-            .extents()
-            .filter(|&(dim, _)| {
-                dim != M
-                    && dim != N
-                    && dim != K
-                    && dim != S
-                    && dim != EXPERT
-                    && Some(dim) != slab_dim
-            })
-            .collect();
-        let held_for = |op_dims: &[Dimension]| -> usize {
-            batches
-                .iter()
-                .filter(|&&(dim, _)| op_dims.contains(&dim))
-                .map(|&(_, extent)| extent)
-                .product()
-        };
-        let total_batches: usize = batches.iter().map(|&(_, extent)| extent).product();
-        let batches_held = MatmulOperands {
-            lhs: held_for(&lhs.spec.dims),
-            rhs: held_for(&rhs.spec.dims),
-            out: total_batches,
-        };
+        let (batches, batches_held) = extract_batches(space, index, &lhs.spec.dims, &rhs.spec.dims);
         let static_dims = merge_static_dims(&[
             lhs_binding.static_dims,
             rhs_binding.static_dims,
@@ -410,6 +389,18 @@ impl TiledContractSpecs {
             static_dims,
             epilogue,
         })
+    }
+
+    /// Checks that no fused region epilogue is attached to this contraction stage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TILED_CONTRACT_UNSUPPORTED`] when an epilogue is present.
+    pub fn check_no_epilogue(&self) -> Result<(), Decline> {
+        match self.epilogue {
+            None => Ok(()),
+            Some(_) => Err(TILED_CONTRACT_UNSUPPORTED),
+        }
     }
 
     /// Resolves hardware-dependent operand packings and destination mode into a
@@ -574,6 +565,178 @@ impl TiledContractProblem {
         self.inputs.map(|_, input| input.packing())
     }
 
+    /// Returns whether any input operand is packed.
+    pub fn is_packed(&self) -> bool {
+        self.packings() != MatmulOperands::all(None)
+    }
+
+    /// Returns the rhs operand's [`Packing`] when packed.
+    pub fn rhs_packing(&self) -> Option<Packing> {
+        self.inputs.rhs.packing()
+    }
+
+    /// Returns `operand`'s [`Packing`] when packed.
+    pub fn input_packing(&self, operand: MatmulOperand) -> Option<Packing> {
+        self.inputs.get(operand).packing()
+    }
+
+    /// Validates any attached region epilogue against hardware capabilities and problem geometry.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`RegionEpilogueSpec::check_support`] declines.
+    pub fn check_epilogue_support(&self, hw: &Hardware) -> Result<(), Decline> {
+        match self.epilogue {
+            Some(epilogue) => epilogue.check_support(
+                hw,
+                self.stated_rows,
+                self.roles.count(),
+                self.n,
+                self.elements.out,
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// Validates post-prepare box geometry for any attached region epilogue.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`RegionEpilogueSpec::check_prepared`] declines.
+    pub fn check_epilogue_prepared(
+        &self,
+        box_col_count: usize,
+        grid: &Grid,
+    ) -> Result<(), Decline> {
+        match self.epilogue {
+            Some(epilogue) => epilogue.check_prepared(box_col_count, grid),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns region output alignment, start offset, and extra cube shared memory reserved by an
+    /// attached region epilogue (or the output buffer's alignment/offset when none is attached).
+    pub const fn region_requirements(&self) -> (ElemAlignment, u64, usize) {
+        match self.epilogue {
+            Some(epilogue) => epilogue.region_requirements(),
+            None => (self.elem_alignments.out, self.start_bytes.out, 0),
+        }
+    }
+
+    /// Whether an external served sink can consume this problem's output (always `true` without an
+    /// epilogue, or as [`RegionEpilogueSpec::supports_served_sink`] states).
+    pub const fn epilogue_supports_sink(&self) -> bool {
+        match self.epilogue {
+            Some(epilogue) => epilogue.supports_served_sink(),
+            None => true,
+        }
+    }
+
+    /// Builds a [`MicrokernelNode::Contract`] wrapping `payload` with any attached epilogue, or
+    /// `fallback` when no epilogue is attached.
+    pub fn contract_node<T>(
+        &self,
+        payload: T,
+        contract: impl FnOnce(T) -> CubeRegionContractKind,
+        fallback: impl FnOnce(T) -> ContractMicrokernel,
+        box_row_count: usize,
+        box_col_count: usize,
+    ) -> MicrokernelNode {
+        match self.epilogue {
+            Some(epilogue) => MicrokernelNode::Contract(ContractMicrokernel::CubeRegionContract(
+                Box::new(CubeRegionContractNode {
+                    contract: contract(payload),
+                    epilogue: epilogue.build_ir(self.elements.out),
+                    box_row_count,
+                    box_col_count,
+                }),
+            )),
+            None => MicrokernelNode::Contract(fallback(payload)),
+        }
+    }
+
+    /// Adjusts a staged contraction estimate for any attached region epilogue.
+    pub fn adjust_epilogue_staged_estimate(
+        &self,
+        staging: &mut CubeStaging,
+        box_row_count: usize,
+        box_col_count: usize,
+    ) {
+        if let Some(epilogue) = self.epilogue {
+            epilogue.adjust_staged_estimate(
+                staging,
+                self.region_estimate_shape(box_row_count, box_col_count),
+            );
+        }
+    }
+
+    /// Adjusts a shuffle contraction write estimate for any attached region epilogue.
+    pub fn adjust_epilogue_shuffle_estimate(
+        &self,
+        staging: &mut CubeStaging,
+        box_row_count: usize,
+        box_col_count: usize,
+    ) {
+        if let Some(epilogue) = self.epilogue {
+            epilogue.adjust_shuffle_write_estimate(
+                staging,
+                self.region_estimate_shape(box_row_count, box_col_count),
+            );
+        }
+    }
+
+    /// Builds the common [`ContractBindMeta`] fields shared across tiled contraction preparers.
+    pub fn base_bind_meta(
+        &self,
+        statement: &MatmulStatement,
+        kernel_elements: [ElemType; 4],
+        rows_kind: MatmulRowsKind,
+        partitioning: &TiledPartitioning,
+    ) -> ContractBindMeta {
+        ContractBindMeta {
+            fill_engine: CopyEngine::Units,
+            orders: statement.orders,
+            block_scales: MatmulOperands::all(BlockScales::Fields),
+            tma_block_scales: statement.block_scales,
+            outer_scale: statement.outer_scale,
+            planned_space: statement.planned_space,
+            decoded_stage: statement.decoded_stage,
+            stage: None,
+            kernel_elements,
+            is_block_scaled: false,
+            streaming_rhs: false,
+            roles: self.roles,
+            rows_kind,
+            overhangs_output: partitioning.overhangs_output(),
+            box_row_count: partitioning.rows() as usize,
+            box_col_count: partitioning.columns() as usize,
+            box_k_count: partitioning.k_run() as usize,
+            registers_per_unit_count: None,
+            ring_held_in_registers: false,
+            distributed_batches: partitioning.batch_dimensions().to_vec(),
+        }
+    }
+
+    /// Builds a default [`StageLaunch`] for `scope`, `partitioning`, `resources`, and `lane_count`.
+    pub fn stage_launch(
+        &self,
+        scope: Scope,
+        partitioning: TiledPartitioning,
+        resources: CubeResources,
+        lane_count: usize,
+    ) -> StageLaunch {
+        StageLaunch {
+            scope,
+            partitioning: partitioning.into_tile(),
+            resources,
+            lane_count,
+            output_element_count: self.output_element_count(),
+            out_elem_size_bytes: self.elements.out.size(),
+            supports_sink: true,
+            workspace_layout: None,
+        }
+    }
+
     /// Returns the accumulation element type.
     pub const fn sum(&self) -> ElemType {
         self.sum_elem
@@ -609,9 +772,9 @@ impl TiledContractProblem {
     ///
     /// Returns [`MATMUL_PACKED_UNSUPPORTED`] if any input is packed.
     pub fn check_plain(&self) -> Result<(), Decline> {
-        match self.packings() == MatmulOperands::all(None) {
-            true => Ok(()),
-            false => Err(MATMUL_PACKED_UNSUPPORTED),
+        match self.is_packed() {
+            false => Ok(()),
+            true => Err(MATMUL_PACKED_UNSUPPORTED),
         }
     }
 
@@ -696,6 +859,26 @@ impl TiledContractProblem {
         }
     }
 
+    /// Registers alignment and start-offset vectorization requirements for `operand` under `order`.
+    pub fn require_alignment(
+        &self,
+        operand: MatmulOperand,
+        order: BindingOrder,
+        vectorization: &mut Vectorization<MatmulOperand>,
+    ) {
+        vectorization.require(VectorRequirement::Aligned {
+            operand,
+            alignment: self.alignment(operand, order),
+        });
+        vectorization.require(VectorRequirement::Aligned {
+            operand,
+            alignment: ElemAlignment::at_start(
+                self.start_bytes.get(operand),
+                self.elements.get(operand).size(),
+            ),
+        });
+    }
+
     /// Registers alignment, start-offset, and indexed-line vectorization requirements for all
     /// operands under `orders`.
     pub fn require_reads(
@@ -707,17 +890,7 @@ impl TiledContractProblem {
             .index
             .map(|idx| idx.indexed_dimensions(self.dimensions().m));
         for operand in MatmulOperand::ALL {
-            vectorization.require(VectorRequirement::Aligned {
-                operand,
-                alignment: self.alignment(operand, orders.get(operand)),
-            });
-            vectorization.require(VectorRequirement::Aligned {
-                operand,
-                alignment: ElemAlignment::at_start(
-                    self.start_bytes.get(operand),
-                    self.elements.get(operand).size(),
-                ),
-            });
+            self.require_alignment(operand, orders.get(operand), vectorization);
             let innermost = MatmulDimensions::MNK.of(orders.innermost(operand));
             if indexed.is_some_and(|dims| dims.get(operand) == Some(innermost)) {
                 vectorization.require(VectorRequirement::Elementwise { operand });
@@ -752,9 +925,9 @@ impl TiledContractProblem {
 
     /// Returns the dimensions this product is stated over (`MNK` or `INSIDE_BLOCKS`).
     pub fn dimensions(&self) -> MatmulDimensions {
-        match self.packings() == MatmulOperands::all(None) {
-            true => MatmulDimensions::MNK,
-            false => MatmulDimensions::INSIDE_BLOCKS,
+        match self.is_packed() {
+            false => MatmulDimensions::MNK,
+            true => MatmulDimensions::INSIDE_BLOCKS,
         }
     }
 
@@ -811,13 +984,7 @@ impl TiledContractProblem {
         self.require_reads(orders, &mut vectorization);
         for operand in MatmulOperand::ALL {
             let innermost = MatmulDimensions::MNK.of(orders.innermost(operand));
-            if partitioning.overhangs(innermost) {
-                vectorization.require(VectorRequirement::masked(
-                    operand,
-                    partitioning.space(),
-                    innermost,
-                ));
-            }
+            partitioning.require_masked_if_overhanging(&mut vectorization, operand, innermost);
         }
         orders.map(|operand, _| {
             vectorization.width(operand, |op| hw.vector_ceiling(self.elements.get(op)))
@@ -837,7 +1004,7 @@ impl TiledContractProblem {
             true => operand.read(dimension),
             false => 1,
         };
-        let lhs_width = match self.inputs.lhs.packing() {
+        let lhs_width = match self.input_packing(MatmulOperand::Lhs) {
             Some(lhs_packing) if lhs_packing.operand.tile_order().is_none() => {
                 let block_limit = lhs_packing.operand.scale(K).unwrap_or(along(K));
                 along(K).min(block_limit)
@@ -845,17 +1012,7 @@ impl TiledContractProblem {
             Some(_) => along(K),
             None => {
                 let mut vec = Vectorization::new();
-                vec.require(VectorRequirement::Aligned {
-                    operand: MatmulOperand::Lhs,
-                    alignment: self.alignment(MatmulOperand::Lhs, BindingOrder::Stated),
-                });
-                vec.require(VectorRequirement::Aligned {
-                    operand: MatmulOperand::Lhs,
-                    alignment: ElemAlignment::at_start(
-                        self.start_bytes.lhs,
-                        self.elements.lhs.size(),
-                    ),
-                });
+                self.require_alignment(MatmulOperand::Lhs, BindingOrder::Stated, &mut vec);
                 let block_limit = operand.scale(K).unwrap_or(along(K));
                 let ceiling = along(K)
                     .min(block_limit)
@@ -865,21 +1022,8 @@ impl TiledContractProblem {
         };
         let out_width = {
             let mut vec = Vectorization::new();
-            vec.require(VectorRequirement::Aligned {
-                operand: MatmulOperand::Out,
-                alignment: self.alignment(MatmulOperand::Out, BindingOrder::Stated),
-            });
-            vec.require(VectorRequirement::Aligned {
-                operand: MatmulOperand::Out,
-                alignment: ElemAlignment::at_start(self.start_bytes.out, self.elements.out.size()),
-            });
-            if partitioning.overhangs(NI) {
-                vec.require(VectorRequirement::masked(
-                    MatmulOperand::Out,
-                    partitioning.space(),
-                    NI,
-                ));
-            }
+            self.require_alignment(MatmulOperand::Out, BindingOrder::Stated, &mut vec);
+            partitioning.require_masked_if_overhanging(&mut vec, MatmulOperand::Out, NI);
             let ceiling = along(N).min(hw.vector_ceiling(self.elements.out));
             vec.width(MatmulOperand::Out, |_| ceiling)
         };
@@ -892,6 +1036,21 @@ impl TiledContractProblem {
 }
 
 impl TiledContractProblem {
+    fn region_estimate_shape(
+        &self,
+        box_row_count: usize,
+        box_col_count: usize,
+    ) -> RegionEstimateShape {
+        RegionEstimateShape {
+            roles: self.roles.count(),
+            box_row_count: box_row_count as u64,
+            box_col_count,
+            out_batches_held: self.batches_held.out,
+            stated_rows: self.stated_rows,
+            n_role: self.n,
+            out_elem: self.elements.out,
+        }
+    }
     fn operand_block_scales(
         &self,
         which: MatmulOperand,
@@ -970,8 +1129,7 @@ impl<'a> TiledView<'a> {
 
     /// Returns the block-split specification when any operand is packed.
     pub fn blocks(&self) -> Option<MatmulBlocks> {
-        let packed = self.problem.packings() != MatmulOperands::all(None);
-        packed.then(|| MatmulBlocks {
+        self.problem.is_packed().then(|| MatmulBlocks {
             packings: self.problem.packings(),
             m: self.rows(),
             n: self.problem.n,
@@ -1308,29 +1466,17 @@ impl TiledPartitioning {
 
     /// Returns the output rows covered by one cube.
     pub fn rows(&self) -> u64 {
-        let rows = match self.dimensions_kind {
-            MatmulDimensionsKind::Plain => self.cube.extent(M),
-            MatmulDimensionsKind::BlockSplit => self.cube.extent(MB) * self.cube.extent(MI),
-        };
-        rows as u64
+        self.cube_extent(M, MB, MI)
     }
 
     /// Returns the output columns covered by one cube (one role's columns).
     pub fn columns(&self) -> u64 {
-        let columns = match self.dimensions_kind {
-            MatmulDimensionsKind::Plain => self.cube.extent(N),
-            MatmulDimensionsKind::BlockSplit => self.cube.extent(NB) * self.cube.extent(NI),
-        };
-        columns as u64
+        self.cube_extent(N, NB, NI)
     }
 
     /// Returns the contraction run along `K` covered by one cube.
     pub fn k_run(&self) -> u64 {
-        let k = match self.dimensions_kind {
-            MatmulDimensionsKind::Plain => self.cube.extent(K),
-            MatmulDimensionsKind::BlockSplit => self.cube.extent(KB) * self.cube.extent(KI),
-        };
-        k as u64
+        self.cube_extent(K, KB, KI)
     }
 
     /// Returns output cells covered by one cube (`rows * columns`).
@@ -1384,6 +1530,40 @@ impl TiledPartitioning {
     /// Whether the partitioning overhangs `dimension`.
     pub fn overhangs(&self, dimension: Dimension) -> bool {
         self.partitioning.overhangs(dimension)
+    }
+
+    /// Adds a masked vectorization requirement for `operand` along `dimension` when this
+    /// partitioning overhangs `dimension`.
+    pub fn require_masked_if_overhanging(
+        &self,
+        vectorization: &mut Vectorization<MatmulOperand>,
+        operand: MatmulOperand,
+        dimension: Dimension,
+    ) {
+        if self.overhangs(dimension) {
+            vectorization.require(VectorRequirement::masked(operand, self.space(), dimension));
+        }
+    }
+
+    /// Checks that a block-split walk does not overhang `KB` or `KI`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MATMUL_PACKED_WALK_PAST_K`] when `has_blocks` and either `KB` or `KI` overhangs.
+    pub fn check_packed_walk_k(&self, has_blocks: bool) -> Result<(), Decline> {
+        match has_blocks && (self.overhangs(KB) || self.overhangs(KI)) {
+            true => Err(MATMUL_PACKED_WALK_PAST_K),
+            false => Ok(()),
+        }
+    }
+
+    /// Builds the compiled [`Partitioning`] for `problem` and `blocks`.
+    pub fn compiled_for(
+        &self,
+        problem: &TiledContractProblem,
+        blocks: Option<&MatmulBlocks>,
+    ) -> Partitioning {
+        self.kernel_compiling(&problem.compiled_dims(blocks))
     }
 
     /// Whether the partitioning overhangs the output (or groups rows).
@@ -1488,6 +1668,14 @@ impl TiledPartitioning {
 }
 
 impl TiledPartitioning {
+    fn cube_extent(&self, plain: Dimension, block: Dimension, inside: Dimension) -> u64 {
+        let extent = match self.dimensions_kind {
+            MatmulDimensionsKind::Plain => self.cube.extent(plain),
+            MatmulDimensionsKind::BlockSplit => self.cube.extent(block) * self.cube.extent(inside),
+        };
+        extent as u64
+    }
+
     fn compiled_space(&self) -> Space {
         let space = self.partitioning.space();
         match self.rows_kind {
@@ -1525,38 +1713,32 @@ impl TiledPartitioning {
         block_scale: BlockScales,
         cube_count: &CubeCount,
     ) -> bool {
-        let Some(packing) = problem.inputs.get(which).packing() else {
+        let Some(packing) = problem.input_packing(which) else {
             return false;
         };
         let Some(order) = packing.operand.tile_order() else {
             return false;
         };
-        let across = match which {
-            MatmulOperand::Lhs => M,
-            MatmulOperand::Rhs | MatmulOperand::Out => N,
+        let concrete = self.partitioning.space();
+        let (across, role_rows, rows, slabs) = match which {
+            MatmulOperand::Lhs => {
+                let lhs_rows = concrete.extent(MB) * concrete.extent(MI);
+                (M, lhs_rows, lhs_rows, None)
+            }
+            MatmulOperand::Rhs | MatmulOperand::Out => {
+                let slabs = match (which, problem.index) {
+                    (MatmulOperand::Rhs, Some(TiledIndex::Slab { slabs, .. })) => Some(slabs),
+                    _ => None,
+                };
+                (N, problem.n, problem.n * problem.roles.count(), slabs)
+            }
         };
-        let row_dim = blocked(across).1;
-        let row_hangs = self.dimension_overhangs(row_dim, cube_count);
+        let row_hangs = self.dimension_overhangs(blocked(across).1, cube_count);
         let kb_hangs = self.dimension_overhangs(KB, cube_count);
         let ki_hangs = self.dimension_overhangs(KI, cube_count);
-        if !row_hangs && !kb_hangs && !ki_hangs {
-            return false;
-        }
-        let concrete = self.partitioning.space();
-        let slabs = match (which, problem.index) {
-            (MatmulOperand::Rhs, Some(TiledIndex::Slab { slabs, .. })) => Some(slabs),
-            _ => None,
-        };
-        let role_rows = match which {
-            MatmulOperand::Lhs => concrete.extent(MB) * concrete.extent(MI),
-            MatmulOperand::Rhs | MatmulOperand::Out => problem.n,
-        };
-        let rows = match which {
-            MatmulOperand::Lhs => role_rows,
-            MatmulOperand::Rhs | MatmulOperand::Out => role_rows * problem.roles.count(),
-        };
         let (tile_k, tile_rows) = order.tile();
-        if problem.k == 0
+        if (!row_hangs && !kb_hangs && !ki_hangs)
+            || problem.k == 0
             || rows == 0
             || slabs == Some(0)
             || !problem.k.is_multiple_of(tile_k)
@@ -1566,17 +1748,29 @@ impl TiledPartitioning {
         }
         let total_rows = slabs.unwrap_or(1) * rows;
         let kernel = self.kernel_compiling(scaled_dimensions);
-        let words_per_load = width / packing.scheme.num_quants();
         let by_role = which == MatmulOperand::Rhs
             && problem.roles == ColumnRoles::Pairs
             && concrete.contains(S)
             && order.roles() == ColumnRoles::Pairs;
+        let matches_meta = |dims: &[Dimension], raw: Metadata| {
+            tiled_metadata(raw, slabs).is_some_and(|meta| {
+                level_matches_storage_tile(
+                    concrete,
+                    kernel.space(),
+                    kernel.levels(),
+                    &operand_dimensions(slabs.is_some(), dims),
+                    &meta,
+                )
+            })
+        };
+        let words_per_load = width / packing.scheme.num_quants();
         let values_dims = match by_role {
             true => order.values_dimensions(across),
             false => tile_order::values_dimensions(across).to_vec(),
         };
         if words_per_load > 0
-            && let Some(meta) = tiled_metadata(
+            && matches_meta(
+                &values_dims,
                 values_read_meta(
                     order,
                     by_role,
@@ -1585,14 +1779,6 @@ impl TiledPartitioning {
                     total_rows,
                     words_per_load,
                 ),
-                slabs,
-            )
-            && level_matches_storage_tile(
-                concrete,
-                kernel.space(),
-                kernel.levels(),
-                &operand_dimensions(slabs.is_some(), &values_dims),
-                &meta,
             )
         {
             return true;
@@ -1613,15 +1799,57 @@ impl TiledPartitioning {
             true => order.scales_dimensions(across),
             false => tile_order::scales_dimensions(across).to_vec(),
         };
-        tiled_metadata(raw, slabs).is_some_and(|meta| {
-            level_matches_storage_tile(
-                concrete,
-                kernel.space(),
-                kernel.levels(),
-                &operand_dimensions(slabs.is_some(), &scales_dims),
-                &meta,
-            )
+        matches_meta(&scales_dims, raw)
+    }
+}
+
+fn extract_batches(
+    space: &Space,
+    index: Option<TiledIndex>,
+    lhs_dims: &[Dimension],
+    rhs_dims: &[Dimension],
+) -> (Vec<(Dimension, usize)>, MatmulOperands<usize>) {
+    let slab_dim = index.and_then(|idx| idx.dimension().map(|(dim, _)| dim));
+    let batches: Vec<(Dimension, usize)> = space
+        .extents()
+        .filter(|&(dim, _)| {
+            dim != M && dim != N && dim != K && dim != S && dim != EXPERT && Some(dim) != slab_dim
         })
+        .collect();
+    let held_for = |op_dims: &[Dimension]| -> usize {
+        batches
+            .iter()
+            .filter(|&&(dim, _)| op_dims.contains(&dim))
+            .map(|&(_, extent)| extent)
+            .product()
+    };
+    let total_batches: usize = batches.iter().map(|&(_, extent)| extent).product();
+    let batches_held = MatmulOperands {
+        lhs: held_for(lhs_dims),
+        rhs: held_for(rhs_dims),
+        out: total_batches,
+    };
+    (batches, batches_held)
+}
+
+fn extract_slab_rows(
+    lhs_proj: &ProjectionKind,
+    out_proj: &ProjectionKind,
+    prod_proj: &ProjectionKind,
+) -> Result<TiledSlabRows, Decline> {
+    let grouped_out = matches!(out_proj, ProjectionKind::RunDelimited { .. })
+        || matches!(prod_proj, ProjectionKind::RunDelimited { .. });
+    if !grouped_out {
+        return Ok(TiledSlabRows::PerBatch);
+    }
+    match lhs_proj {
+        ProjectionKind::Indexed { .. } => Ok(TiledSlabRows::Grouped {
+            lhs: TiledGroupedLhs::Gathered,
+        }),
+        ProjectionKind::RunDelimited { .. } => Ok(TiledSlabRows::Grouped {
+            lhs: TiledGroupedLhs::Runs,
+        }),
+        _ => Err(TILED_CONTRACT_UNSUPPORTED),
     }
 }
 
@@ -1633,41 +1861,25 @@ fn extract_index(
     prod_proj: &ProjectionKind,
 ) -> Result<Option<TiledIndex>, Decline> {
     match rhs_proj {
-        ProjectionKind::Slabbed { slab_dim, .. } => {
-            if !space.contains(*slab_dim) {
-                return Err(TILED_CONTRACT_UNSUPPORTED);
-            }
-            let slabs = space.extent(*slab_dim);
-            let grouped_out = matches!(out_proj, ProjectionKind::RunDelimited { .. })
-                || matches!(prod_proj, ProjectionKind::RunDelimited { .. });
-            let rows = match grouped_out {
-                false => TiledSlabRows::PerBatch,
-                true => match lhs_proj {
-                    ProjectionKind::Indexed { .. } => TiledSlabRows::Grouped {
-                        lhs: TiledGroupedLhs::Gathered,
-                    },
-                    ProjectionKind::RunDelimited { .. } => TiledSlabRows::Grouped {
-                        lhs: TiledGroupedLhs::Runs,
-                    },
-                    _ => return Err(TILED_CONTRACT_UNSUPPORTED),
-                },
-            };
+        ProjectionKind::Slabbed { slab_dim, .. } if space.contains(*slab_dim) => {
+            let rows = extract_slab_rows(lhs_proj, out_proj, prod_proj)?;
             Ok(Some(TiledIndex::Slab {
                 slab_dim: *slab_dim,
-                slabs,
+                slabs: space.extent(*slab_dim),
                 rows,
             }))
         }
-        ProjectionKind::RunDelimited { run_dim, .. } if *run_dim == K => match lhs_proj {
-            ProjectionKind::RunDelimited {
-                run_dim: lhs_run, ..
-            } if *lhs_run == K => Ok(Some(TiledIndex::RunOfK)),
-            _ => Err(TILED_CONTRACT_UNSUPPORTED),
-        },
-        ProjectionKind::Direct => match (lhs_proj, out_proj) {
-            (ProjectionKind::Direct, ProjectionKind::Direct) => Ok(None),
-            _ => Err(TILED_CONTRACT_UNSUPPORTED),
-        },
+        ProjectionKind::RunDelimited { run_dim, .. }
+            if *run_dim == K
+                && matches!(lhs_proj, ProjectionKind::RunDelimited { run_dim: lhs_run, .. } if *lhs_run == K) =>
+        {
+            Ok(Some(TiledIndex::RunOfK))
+        }
+        ProjectionKind::Direct
+            if *lhs_proj == ProjectionKind::Direct && *out_proj == ProjectionKind::Direct =>
+        {
+            Ok(None)
+        }
         _ => Err(TILED_CONTRACT_UNSUPPORTED),
     }
 }
@@ -1684,13 +1896,14 @@ fn resolve_product_out_elem(
     if out.scheme.store == QuantStore::Native || out.storage_elem.is_float() {
         return out.storage_elem;
     }
-    if lhs.scheme.store == QuantStore::Native && lhs.storage_elem.is_float() {
-        return lhs.storage_elem;
-    }
-    if rhs.scheme.store == QuantStore::Native && rhs.storage_elem.is_float() {
-        return rhs.storage_elem;
-    }
-    ElemType::Float(FloatKind::F16)
+    [lhs, rhs]
+        .into_iter()
+        .find(|binding| {
+            binding.scheme.store == QuantStore::Native && binding.storage_elem.is_float()
+        })
+        .map_or(ElemType::Float(FloatKind::F16), |binding| {
+            binding.storage_elem
+        })
 }
 
 fn resolve_input(
@@ -1707,20 +1920,16 @@ fn resolve_input(
             layout,
         ));
     }
-    let operand_dims = match which {
-        MatmulOperand::Lhs => [M, K],
-        MatmulOperand::Rhs => [K, N],
-        MatmulOperand::Out => [M, N],
-    };
-    let across = match which {
-        MatmulOperand::Lhs => M,
-        MatmulOperand::Rhs | MatmulOperand::Out => N,
+    let (operand_dims, across) = match which {
+        MatmulOperand::Lhs => ([M, K], M),
+        MatmulOperand::Rhs => ([K, N], N),
+        MatmulOperand::Out => ([M, N], N),
     };
     let lined_dim = binding
         .inner_dim
         .or_else(|| Operand::dimension_of(&binding.scheme, operand_dims))
         .unwrap_or(K);
-    let mut operand = Operand::of_scheme(&binding.scheme, lined_dim, operand_dims)
+    let base_operand = Operand::of_scheme(&binding.scheme, lined_dim, operand_dims)
         .or_else(|| {
             Operand::of_scheme(
                 &binding.scheme,
@@ -1729,11 +1938,12 @@ fn resolve_input(
             )
         })
         .ok_or(TILED_CONTRACT_UNSUPPORTED)?;
-    if let Some(order) = binding.tile_order {
-        operand = operand
+    let operand = match binding.tile_order {
+        Some(order) => base_operand
             .in_tile_order(order, across, hw.load_values(PACKED_WORD))
-            .ok_or(TILED_CONTRACT_UNSUPPORTED)?;
-    }
+            .ok_or(TILED_CONTRACT_UNSUPPORTED)?,
+        None => base_operand,
+    };
     let packing = Packing {
         operand,
         scheme: binding.scheme,
@@ -1742,10 +1952,14 @@ fn resolve_input(
         true => binding.storage_elem,
         false => fallback_float,
     };
-    let mut stored = StoredInput::packed(packing, decoded_elem);
-    if binding.outer_scale_spread != OuterScaleSpread::Absent {
-        stored.outer_spread = binding.outer_scale_spread;
-    }
+    let base_stored = StoredInput::packed(packing, decoded_elem);
+    let stored = match binding.outer_scale_spread {
+        OuterScaleSpread::Absent => base_stored,
+        outer_spread => StoredInput {
+            outer_spread,
+            ..base_stored
+        },
+    };
     let layout = MatmulLayout::of_packing(&packing, which);
     Ok((PACKED_FLOAT_ELEM, stored, layout))
 }
@@ -1861,10 +2075,7 @@ fn operand_dimensions(stacked: bool, dimensions: &[Dimension]) -> Vec<Dimension>
         .collect()
 }
 
-fn contiguous_storage_tiles(dims: &[Dimension], meta: &Metadata) -> Vec<Vec<(Dimension, usize)>> {
-    if !meta.tiling.is_tiled() || dims.is_empty() {
-        return Vec::new();
-    }
+fn axis_dimensions(dims: &[Dimension], meta: &Metadata) -> Vec<Dimension> {
     let mut labels = vec![dims[0]; meta.shape.len()];
     for (dimension, physical) in dims
         .iter()
@@ -1875,6 +2086,14 @@ fn contiguous_storage_tiles(dims: &[Dimension], meta: &Metadata) -> Vec<Vec<(Dim
             labels[axis] = dimension;
         }
     }
+    labels
+}
+
+fn contiguous_storage_tiles(dims: &[Dimension], meta: &Metadata) -> Vec<Vec<(Dimension, usize)>> {
+    if !meta.tiling.is_tiled() || dims.is_empty() {
+        return Vec::new();
+    }
+    let labels = axis_dimensions(dims, meta);
     let mut axes: Vec<(usize, usize, Dimension)> = meta
         .shape
         .iter()
@@ -1905,6 +2124,24 @@ fn contiguous_storage_tiles(dims: &[Dimension], meta: &Metadata) -> Vec<Vec<(Dim
     tiles
 }
 
+fn tile_extent_for(tile: &[(Dimension, usize)], dimension: Dimension) -> usize {
+    tile.iter()
+        .find_map(|&(own, size)| (own == dimension).then_some(size))
+        .unwrap_or(1)
+}
+
+fn window_matches_tile(
+    dims: &[Dimension],
+    window: &[(usize, bool)],
+    tile: &[(Dimension, usize)],
+) -> bool {
+    dims.iter()
+        .zip(window)
+        .all(|(&dimension, &(extent, dynamic))| {
+            !dynamic && extent == tile_extent_for(tile, dimension)
+        })
+}
+
 fn level_matches_storage_tile(
     concrete: &Space,
     kernel_space: &Space,
@@ -1927,23 +2164,14 @@ fn level_matches_storage_tile(
         .collect();
     for level in levels {
         for (&dimension, cut) in dims.iter().zip(window.iter_mut()) {
-            let Some(tile) = level.tile(dimension) else {
-                continue;
-            };
-            *cut = (tile, false);
+            if let Some(tile) = level.tile(dimension) {
+                *cut = (tile, false);
+            }
         }
-        let matched = tiles.iter().any(|tile| {
-            dims.iter()
-                .zip(&window)
-                .all(|(&dimension, &(extent, dynamic))| {
-                    let tile_extent = tile
-                        .iter()
-                        .find_map(|&(own, size)| (own == dimension).then_some(size))
-                        .unwrap_or(1);
-                    !dynamic && extent == tile_extent
-                })
-        });
-        if matched {
+        if tiles
+            .iter()
+            .any(|tile| window_matches_tile(dims, &window, tile))
+        {
             return true;
         }
     }
