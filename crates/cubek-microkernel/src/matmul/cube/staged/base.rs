@@ -2735,7 +2735,10 @@ mod tests {
             let item = packed_fp8_work_item(exact, 512);
             let candidate = CubeStagedMatmulMicrokernel::candidates(&hw, &item, &settings)
                 .find(|c| c.decoded().is_some());
-            assert!(candidate.is_some(), "{exact:?} should be admitted into e4m3");
+            assert!(
+                candidate.is_some(),
+                "{exact:?} should be admitted into e4m3"
+            );
         }
 
         for inexact in [QuantValue::E5M2, QuantValue::Q8S] {

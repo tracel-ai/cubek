@@ -432,18 +432,20 @@ fn fp8_rows_keep_mxfp8_at_odd_block_count_and_decline_k_not_multiple_of_32() {
                 declined += 1;
             }
             for settings in HypercubeLastArrivalMatmulRoutine::packed_settings(&hw) {
-                let err = HypercubeLastArrivalMatmulRoutine::prepare(
-                    &hw,
-                    &tensors.problem(),
-                    &settings,
-                )
-                .expect_err("hypercube should decline mxfp8 when k is not a multiple of 32");
+                let err =
+                    HypercubeLastArrivalMatmulRoutine::prepare(&hw, &tensors.problem(), &settings)
+                        .expect_err(
+                            "hypercube should decline mxfp8 when k is not a multiple of 32",
+                        );
                 assert!(!err.is_broken(), "k = 48 should decline cleanly: {err:?}");
                 declined += 1;
             }
         }
     }
-    assert!(declined > 0, "k = 48 should record at least one explicit decline");
+    assert!(
+        declined > 0,
+        "k = 48 should record at least one explicit decline"
+    );
 }
 
 /// Runs `(lhs, rhs)` at each row count in `rows_list` and depth `k`, explicitly asserting that
