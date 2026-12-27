@@ -832,6 +832,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_cube_f32_both(
         client: &cubecl::client::Client,
         prepared: &PreparedLaunch,

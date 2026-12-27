@@ -302,7 +302,7 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
     let input = operands.input0_tile(partitioning);
     let rhs = operands.input1_tile(partitioning);
     let out = served.tile();
-    let bias: ComptimeOption<Tile> = match comptime!(node.epilogue) {
+    let bias: ComptimeOption<Tile> = match node.epilogue {
         ContractEpilogue::BiasAdd { dim } => {
             let epilogue = comptime!(BiasEpilogue::new(dim));
             ComptimeOption::new_Some(epilogue.runtime().bias_tile::<EO>(
@@ -381,7 +381,7 @@ fn run_cube_window_contract<S: ServedDestination>(
         node.axes.clone(),
     );
     let output = served.tile();
-    if comptime!(node.stage_input) {
+    if node.stage_input {
         for cube in partitioning {
             let input_cube = input.at(&cube);
             let blocks = cube.walk();
@@ -389,7 +389,7 @@ fn run_cube_window_contract<S: ServedDestination>(
                 &blocks,
                 &input_cube,
                 StageStorage::STRIDED,
-                comptime!(node.padded_width_count),
+                node.padded_width_count,
                 Pipelining::SINGLE,
                 None,
             );
@@ -542,16 +542,16 @@ fn run_cube_fft(
     let raw = raw_outputs.as_mut().unwrap();
     let define!(F) = raw.raw0.as_ref().unwrap().element();
     let rank = raw.raw0.as_ref().unwrap().rank();
-    let has_in0 = comptime!(microkernel.has_separate_input0());
-    let has_in1 = comptime!(microkernel.has_separate_input1());
-    let has_out1 = comptime!(microkernel.has_output1());
+    let has_in0 = microkernel.has_separate_input0();
+    let has_in1 = microkernel.has_separate_input1();
+    let has_out1 = microkernel.has_output1();
 
-    let in0: ComptimeOption<&Tensor<F>> = if comptime!(has_in0) {
+    let in0: ComptimeOption<&Tensor<F>> = if has_in0 {
         ComptimeOption::new_Some(operands.raw_input0().as_tensor::<F>())
     } else {
         ComptimeOption::new_None()
     };
-    let in1: ComptimeOption<&Tensor<F>> = if comptime!(has_in1) {
+    let in1: ComptimeOption<&Tensor<F>> = if has_in1 {
         ComptimeOption::new_Some(operands.raw_input1().as_tensor::<F>())
     } else {
         ComptimeOption::new_None()
@@ -561,7 +561,7 @@ fn run_cube_fft(
     let scale = operands.f32_scalar_at(0usize);
 
     let mut out0 = raw.raw0.as_mut().unwrap().as_owned::<F>();
-    if comptime!(has_out1) {
+    if has_out1 {
         let mut out1 = raw.raw1.as_mut().unwrap().as_owned::<F>();
         microkernel.runtime().fft::<F>(
             partitioning,

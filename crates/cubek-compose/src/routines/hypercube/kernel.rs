@@ -423,7 +423,6 @@ fn run_hypercube_last_arrival_carrier<
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn run_hypercube_radix_top_k<
     In: Numeric,
     Out: Numeric,

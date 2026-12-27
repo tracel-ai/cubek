@@ -358,7 +358,7 @@ fn run_unit_map<E: Numeric, D: ServedDestination>(
     #[comptime] dim: Dimension,
     #[comptime] items_per_unit: usize,
 ) {
-    match comptime!(microkernel.mode()) {
+    match microkernel.mode() {
         UnitMapMode::Generate(_) => {
             let param0 = operands.f32_scalar_at(0usize);
             let param1 = operands.f32_scalar_at(1usize);
@@ -437,16 +437,16 @@ fn run_unit_quantize(
     let input = raw_in.as_tensor::<Vector<F, N>>();
     let scale = raw_scale_in.as_tensor::<F>();
     let mut out_scale = raw.raw1.as_mut().unwrap().as_owned::<FS>();
-    let coarser: ComptimeOption<&Tensor<f32>> = if comptime!(has_coarser) {
+    let coarser: ComptimeOption<&Tensor<f32>> = if has_coarser {
         ComptimeOption::new_Some(operands.raw_input2().as_tensor::<f32>())
     } else {
         ComptimeOption::new_None()
     };
 
-    match comptime!(scheme.store) {
+    match scheme.store {
         QuantStore::Native => {
             let mut output = raw.raw0.as_mut().unwrap().as_owned::<Vector<Q, N>>();
-            if comptime!(has_coarser) {
+            if has_coarser {
                 let mut out_coarser = raw.raw2.as_mut().unwrap().as_owned::<f32>();
                 microkernel.runtime().map_quantize_native::<F, N, FS, Q>(
                     partitioning,
@@ -485,7 +485,7 @@ fn run_unit_quantize(
         }
         QuantStore::PackedU32(_) => {
             let mut output = raw.raw0.as_mut().unwrap().as_owned::<Q>();
-            if comptime!(has_coarser) {
+            if has_coarser {
                 let mut out_coarser = raw.raw2.as_mut().unwrap().as_owned::<f32>();
                 microkernel.runtime().map_quantize_packed::<F, N, FS, Q>(
                     partitioning,
@@ -556,13 +556,13 @@ fn run_unit_dequantize(
     let out_contiguous = raw.raw0.as_ref().unwrap().is_contiguous();
 
     let scale = raw_scale.as_tensor::<FS>();
-    let coarser: ComptimeOption<&Tensor<f32>> = if comptime!(has_coarser) {
+    let coarser: ComptimeOption<&Tensor<f32>> = if has_coarser {
         ComptimeOption::new_Some(operands.raw_input2().as_tensor::<f32>())
     } else {
         ComptimeOption::new_None()
     };
 
-    match comptime!(scheme.store) {
+    match scheme.store {
         QuantStore::Native => {
             comptime!(assert_eq!(
                 in_vec, out_vec,
@@ -618,11 +618,11 @@ fn run_unit_fft(
     let raw = raw_outputs.as_mut().unwrap();
     let define!(F) = raw.raw0.as_ref().unwrap().element();
     let rank = raw.raw0.as_ref().unwrap().rank();
-    let has_in1 = comptime!(microkernel.has_input1());
-    let has_out1 = comptime!(microkernel.has_output1());
+    let has_in1 = microkernel.has_input1();
+    let has_out1 = microkernel.has_output1();
 
     let in0 = operands.raw_input0().as_tensor::<F>();
-    let in1: ComptimeOption<&Tensor<F>> = if comptime!(has_in1) {
+    let in1: ComptimeOption<&Tensor<F>> = if has_in1 {
         ComptimeOption::new_Some(operands.raw_input1().as_tensor::<F>())
     } else {
         ComptimeOption::new_None()
@@ -633,7 +633,7 @@ fn run_unit_fft(
     let scale = operands.f32_scalar_at(0usize);
 
     let mut out0 = raw.raw0.as_mut().unwrap().as_owned::<F>();
-    if comptime!(has_out1) {
+    if has_out1 {
         let mut out1 = raw.raw1.as_mut().unwrap().as_owned::<F>();
         microkernel.runtime().fft::<F>(
             partitioning,

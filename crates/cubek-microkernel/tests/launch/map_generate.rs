@@ -198,7 +198,6 @@ impl MapGenerateLaunch {
 
 #[allow(
     clippy::extra_unused_type_parameters,
-    clippy::too_many_arguments,
     reason = "standalone component test launch kernel for UnitMapMicrokernel::map_generate"
 )]
 #[cube(launch_unchecked)]
@@ -225,7 +224,6 @@ fn unit_map_generate_kernel<E: Numeric>(
 
 #[allow(
     clippy::extra_unused_type_parameters,
-    clippy::too_many_arguments,
     reason = "standalone component test launch kernel for PlaneMapMicrokernel::map_generate"
 )]
 #[cube(launch_unchecked)]

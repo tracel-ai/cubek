@@ -213,7 +213,7 @@ fn run_plane_window_contract<E: Numeric, D: ServedDestination>(
     let input = operands.input0_tile(partitioning);
     let rhs = operands.input1_tile(partitioning);
     let out = served.tile();
-    let bias: ComptimeOption<Tile> = match comptime!(node.epilogue) {
+    let bias: ComptimeOption<Tile> = match node.epilogue {
         ContractEpilogue::BiasAdd { dim } => {
             let epilogue = comptime!(BiasEpilogue::new(dim));
             ComptimeOption::new_Some(epilogue.runtime().bias_tile::<EO>(
