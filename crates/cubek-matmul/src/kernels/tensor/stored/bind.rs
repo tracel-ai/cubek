@@ -53,6 +53,7 @@ pub fn bind(
     width: usize,
     scales: BlockScales,
     outer: OuterScale,
+    scale_shift: Option<i8>,
 ) -> Result<TileTensorLaunch, Decline> {
     let packed = packed_ref(tensor);
     let lined = packed.lined;
@@ -143,6 +144,7 @@ pub fn bind(
                     shifted(tensor, block_scales.build()?.arg()),
                     outer_scales,
                     outer,
+                    scale_shift,
                 ))
             })
         }
@@ -160,7 +162,13 @@ pub fn bind(
             shifted_words(tensor, words).and_then(|words| {
                 let field = block_scale_field(tensor);
                 let block_scales = shifted(tensor, block_scales.packed(field).build()?.arg());
-                Ok(under_scales(words, block_scales, outer_scales, outer))
+                Ok(under_scales(
+                    words,
+                    block_scales,
+                    outer_scales,
+                    outer,
+                    scale_shift,
+                ))
             })
         }
         BlockScales::Words
@@ -179,7 +187,7 @@ pub fn bind(
         )
         .and_then(|block_scales| {
             let words = words.packed(packed.scheme.value).build()?.arg();
-            Ok(under_scales(words, block_scales, outer_scales, outer))
+            Ok(under_scales(words, block_scales, outer_scales, outer, None))
         }),
     }
     .or_broken(ADMITTED_PLAN_RUNS)
@@ -260,21 +268,50 @@ pub fn bind_scales_of_rows(
     Ok(values.scales(scales.arg()))
 }
 
+/// Wraps `words` under `block_scales` and `outer_scales` according to `outer`, optionally
+/// multiplying `block_scales` by `2^scale_shift` during decoded-stage fills and multiplying back
+/// by `2^-scale_shift` outside the sum.
 pub fn under_scales(
     words: TileTensorLaunch,
     block_scales: TileTensorLaunch,
     outer_scales: Option<TileTensorLaunch>,
     outer: OuterScale,
+    scale_shift: Option<i8>,
 ) -> TileTensorLaunch {
+    let (block_scales, outer_factor) = partition_outer_scales(block_scales, outer_scales, outer);
+    let (block_scales, outer_factor) = match scale_shift {
+        Some(shift) => apply_scale_shift(block_scales, outer_factor, shift),
+        None => (block_scales, outer_factor),
+    };
+    words
+        .scales(block_scales)
+        .scales(outer_factor.unwrap_or_else(TileTensorLaunch::one))
+}
+
+fn partition_outer_scales(
+    block_scales: TileTensorLaunch,
+    outer_scales: Option<TileTensorLaunch>,
+    outer: OuterScale,
+) -> (TileTensorLaunch, Option<TileTensorLaunch>) {
     match (outer, outer_scales) {
-        (OuterScale::Factored, Some(scales)) => words.scales(block_scales).scales(scales),
-        (OuterScale::Kept, Some(scales)) => words
-            .scales(block_scales.scales(scales))
-            .scales(TileTensorLaunch::one()),
-        (OuterScale::Factored | OuterScale::Kept, None) => {
-            words.scales(block_scales).scales(TileTensorLaunch::one())
-        }
+        (OuterScale::Factored, Some(scales)) => (block_scales, Some(scales)),
+        (OuterScale::Kept, Some(scales)) => (block_scales.scales(scales), None),
+        (OuterScale::Factored | OuterScale::Kept, None) => (block_scales, None),
     }
+}
+
+fn apply_scale_shift(
+    block_scales: TileTensorLaunch,
+    outer_factor: Option<TileTensorLaunch>,
+    shift: i8,
+) -> (TileTensorLaunch, Option<TileTensorLaunch>) {
+    let up = TileTensorLaunch::scalar(2f32.powi(i32::from(shift)));
+    let down = TileTensorLaunch::scalar(2f32.powi(-i32::from(shift)));
+    let outer_factor = match outer_factor {
+        Some(scales) => scales.scales(down),
+        None => down,
+    };
+    (block_scales.scales(up), Some(outer_factor))
 }
 
 pub fn outer_scales(

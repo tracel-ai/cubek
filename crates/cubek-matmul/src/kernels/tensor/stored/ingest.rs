@@ -44,6 +44,7 @@ pub fn new_packed(
             tiles,
             stack: None,
             window: None,
+            max_block_scale_exp: None,
         })),
     }
 }

@@ -121,7 +121,13 @@ pub fn bind_by_tma(
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?
             .arg();
-            Ok(bind::under_scales(words, block_scales, outer_scales, outer))
+            Ok(bind::under_scales(
+                words,
+                block_scales,
+                outer_scales,
+                outer,
+                None,
+            ))
         }
         BlockScales::Fields => {
             let field = bind::block_scale_field(tensor);
@@ -139,7 +145,13 @@ pub fn bind_by_tma(
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?
             .arg();
-            Ok(bind::under_scales(words, block_scales, outer_scales, outer))
+            Ok(bind::under_scales(
+                words,
+                block_scales,
+                outer_scales,
+                outer,
+                None,
+            ))
         }
         BlockScales::Words if operand.tile_order().is_some_and(TileOrder::scales_in_tiles) => {
             let order = operand
@@ -154,7 +166,13 @@ pub fn bind_by_tma(
                 scale_dimensions,
                 blocks,
             )?;
-            Ok(bind::under_scales(words, block_scales, outer_scales, outer))
+            Ok(bind::under_scales(
+                words,
+                block_scales,
+                outer_scales,
+                outer,
+                None,
+            ))
         }
         BlockScales::Words => bind::scale_words(
             tensor,
@@ -164,7 +182,7 @@ pub fn bind_by_tma(
             blocks_dimension,
             blocks,
         )
-        .map(|block_scales| bind::under_scales(words, block_scales, outer_scales, outer))
+        .map(|block_scales| bind::under_scales(words, block_scales, outer_scales, outer, None))
         .or_broken(ADMITTED_PLAN_RUNS),
     }
 }

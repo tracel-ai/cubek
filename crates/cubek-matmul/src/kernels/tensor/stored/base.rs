@@ -179,6 +179,7 @@ pub struct PackedMatrix {
     pub tiles: Option<StoredTiles>,
     pub stack: Option<PackedStack>,
     pub window: Option<RowWindow>,
+    pub max_block_scale_exp: Option<i8>,
 }
 
 /// Explicit internal representation of a [`StoredTensor`], enforcing per-variant invariants at
@@ -262,6 +263,26 @@ impl StoredTensor {
             outer_scales,
             dimensions,
         )
+    }
+
+    /// Records the largest power-of-two exponent among this packed tensor's `ue8m0` block scales
+    /// (typically computed with [`max_block_scale_exp`]).
+    ///
+    /// Exponents outside `-126..=126` are ignored (treated as unknown), and non-packed tensors are
+    /// returned unchanged.
+    pub fn with_max_block_scale_exp(mut self, exp: Option<i8>) -> Self {
+        if let StoredRepr::Packed(packed) = &mut self.repr {
+            packed.max_block_scale_exp = exp.and_then(certified_scale_exp);
+        }
+        self
+    }
+
+    /// The certified largest block-scale exponent in `-126..=126`, when known on a packed tensor.
+    pub fn max_block_scale_exp(&self) -> Option<i8> {
+        match &self.repr {
+            StoredRepr::Packed(packed) => packed.max_block_scale_exp.and_then(certified_scale_exp),
+            StoredRepr::Float(_) | StoredRepr::Scaled(_) => None,
+        }
     }
 
     /// Where its outer scales vary: its packing's, one a row of a stack whose slabs each hold
@@ -376,7 +397,21 @@ impl StoredTensor {
         scales: BlockScales,
         outer: OuterScale,
     ) -> Result<TileTensorLaunch, Decline> {
-        bind::bind(self, launcher, operand, width, scales, outer)
+        bind::bind(self, launcher, operand, width, scales, outer, None)
+    }
+
+    /// As [`bind`](Self::bind), optionally multiplying block scales by `2^scale_shift` during
+    /// decoded-stage fills and multiplying back by `2^-scale_shift` outside the sum.
+    pub(crate) fn bind_with_scale_shift(
+        &self,
+        launcher: &Launcher,
+        operand: Operand,
+        width: usize,
+        scales: BlockScales,
+        outer: OuterScale,
+        scale_shift: Option<i8>,
+    ) -> Result<TileTensorLaunch, Decline> {
+        bind::bind(self, launcher, operand, width, scales, outer, scale_shift)
     }
 
     /// `values`, its values bound as a tile, under its scales: one operand the kernel factors them

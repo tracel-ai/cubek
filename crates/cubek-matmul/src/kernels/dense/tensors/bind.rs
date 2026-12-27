@@ -8,8 +8,9 @@ use crate::kernels::{
     MatmulBinding, MatmulBlueprint, MatmulLanding, MatmulOutput, MatmulRegionBinding,
     MatmulRegionOutput, MatmulSinkOutput, TablePlacement,
 };
-use cubecl::ir::{ElemType, UIntKind};
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::prelude::TensorBinding;
+use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl::tile::kind::Boundary;
 use cubecl::tile::launch::{Arg, Bound, Decline, Labelled, Unbound};
 use cubecl::tile::{Dimension, Geometry, Indexing, Launcher, TileSpec, TileTensorLaunch};
@@ -26,6 +27,13 @@ use cubek_std::tensor::ArrivalCounters;
 /// ([`MatmulRoutineProblem::check_outer_scales`]).
 const OUTER_SCALES_CHECKED: &str =
     "the element packed inputs are decoded in holds the outer scales kept in their values";
+
+/// Declined when a packed 8-bit float operand is bound for an 8-bit float decoded stage without a
+/// certified `ue8m0` block-scale exponent in `-126..=126`.
+pub const MATMUL_FP8_SCALE_SHIFT_UNKNOWN: Decline = Decline::Unserved {
+    why: "staging packed 8-bit floats into an 8-bit float stage requires a certified ue8m0 \
+          block-scale exponent in -126..=126",
+};
 
 /// Binds validated [`MatmulTensors`] operands and outputs for tile launches.
 ///
@@ -396,13 +404,16 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
     let blocks = |which: MatmulOperand, operand: &StoredTensor, planned, width: usize| {
         let scales = blueprint.block_scales.get(which);
         let outer = problem.outer_scale(which, statement.outer_scale);
+        let scale_shift = fp8_scale_shift(operand, statement.decoded_stage)?;
         match placement(tensors, which) {
             // Each row its own page, so the table picks a row where it lies.
             Some(TablePlacement::RowPages { .. }) => operand
                 .clone()
                 .batched(operand.matrix_extent(M), TablePlacement::page_group())?
-                .bind(&launcher, planned, width, scales, outer),
-            _ => operand.bind(&launcher, planned, width, scales, outer),
+                .bind_with_scale_shift(&launcher, planned, width, scales, outer, scale_shift),
+            _ => {
+                operand.bind_with_scale_shift(&launcher, planned, width, scales, outer, scale_shift)
+            }
         }
     };
     let bind = |which: MatmulOperand,
@@ -637,11 +648,48 @@ fn blocks_of<Out: MatmulLanding>(
     }
 }
 
+/// Returns the power-of-two shift applied to a packed 8-bit float operand when decoded into an
+/// 8-bit float stage, declining when no certified `ue8m0` block-scale exponent in `-126..=126` is
+/// known.
+fn fp8_scale_shift(
+    operand: &StoredTensor,
+    decoded_stage: Option<ElemType>,
+) -> Result<Option<i8>, Decline> {
+    if !is_fp8_stage(decoded_stage) || !needs_fp8_scale_shift(operand) {
+        return Ok(None);
+    }
+    certified_ue8m0_shift(operand)
+        .map(Some)
+        .ok_or(MATMUL_FP8_SCALE_SHIFT_UNKNOWN)
+}
+
+fn is_fp8_stage(decoded_stage: Option<ElemType>) -> bool {
+    matches!(
+        decoded_stage,
+        Some(ElemType::Float(FloatKind::E4M3 | FloatKind::E5M2))
+    )
+}
+
+fn needs_fp8_scale_shift(operand: &StoredTensor) -> bool {
+    operand
+        .scheme()
+        .is_some_and(|scheme| matches!(scheme.value, QuantValue::E4M3 | QuantValue::E5M2))
+}
+
+fn certified_ue8m0_shift(operand: &StoredTensor) -> Option<i8> {
+    let is_ue8m0 = operand
+        .scheme()
+        .and_then(|scheme| scheme.levels().next())
+        .is_some_and(|level| level.dtype == ScaleDtype::UE8M0);
+    is_ue8m0
+        .then(|| operand.max_block_scale_exp().map(|exp| -exp))
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::kernels::UnitRegistersMatmulRoutine;
-    use cubecl::ir::FloatKind;
     use cubecl::std::tensor::TensorHandle;
     use cubek_microkernel::matmul::MatmulRowsKind;
     use cubek_std::Hardware;
