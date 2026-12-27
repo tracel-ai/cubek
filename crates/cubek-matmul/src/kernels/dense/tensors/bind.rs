@@ -937,13 +937,12 @@ mod tests {
 
     #[test]
     fn fp8_decoded_stage_declines_without_certified_scale_exp() {
-        use crate::kernels::tensor::max_block_scale_exp;
         let scheme = mxfp8_scheme();
         for exp in [
             None,
             Some(127),
             Some(-127),
-            max_block_scale_exp(&scheme, &[116, 255]),
+            StoredTensor::max_block_scale_exp_of(&scheme, &[116, 255]),
         ] {
             let tensors = fp8_rows_and_mxfp8(exp);
             let (blueprint, grid) = prepare_staged_fp8(&tensors);

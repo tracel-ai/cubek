@@ -32,6 +32,10 @@ const SCALE_WORDS_PITCH_ALIGNED: &str =
 const PAIRED_ROLES_REQUIRES_TILED_SCALES: &str = "a paired packed tensor bound by role stores \
     block scales in tiles as fields and has no per-column outer scales";
 
+/// What should hold when block scales are bound as whole `u32` words for block-scaled MMA.
+const SCALE_SHIFT_WITH_WORD_SCALES: &str =
+    "word-bound block scales do not accept a decoded-stage scale shift";
+
 /// The extents of one scale, and the strides of a column of them.
 const ONE_SCALE: [usize; 2] = [1, 1];
 
@@ -170,6 +174,9 @@ pub fn bind(
                     scale_shift,
                 ))
             })
+        }
+        BlockScales::Words if scale_shift.is_some() => {
+            Breakable::broken(SCALE_SHIFT_WITH_WORD_SCALES)
         }
         BlockScales::Words
             if packed.window.is_some()

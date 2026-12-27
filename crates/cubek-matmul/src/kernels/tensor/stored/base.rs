@@ -25,30 +25,14 @@ use cubek_std::value_element;
 
 /// Minimum and maximum block-scale exponents whose power-of-two shift and inverse are both normal
 /// `f32` values (avoiding flush-to-zero on `2^-127` and NaN on `0xFF`).
-pub(crate) const MIN_CERTIFIED_SCALE_EXP: i8 = -126;
-pub(crate) const MAX_CERTIFIED_SCALE_EXP: i8 = 126;
+const MIN_CERTIFIED_SCALE_EXP: i8 = -126;
+const MAX_CERTIFIED_SCALE_EXP: i8 = 126;
 
-/// Largest power-of-two block-scale exponent in `-126..=126` from raw host `scale_bytes`, when
-/// `scheme` uses `ue8m0` block scales and no scale byte is `0xFF` (NaN) or outside `-126..=126`.
-///
-/// Callers pass the slice holding the valid block-scale bytes (one byte per scale block, without
-/// uninitialized trailing padding). Returns `None` for empty slices, non-`ue8m0` block scales, any
-/// `0xFF` NaN byte, or a maximum exponent outside `-126..=126`.
-pub fn max_block_scale_exp(scheme: &QuantScheme, scale_bytes: &[u8]) -> Option<i8> {
-    scheme
-        .levels()
-        .next()
-        .filter(|level| level.dtype == ScaleDtype::UE8M0)?;
-    let max_byte = scale_bytes
-        .iter()
-        .copied()
-        .max()
-        .filter(|&byte| byte != u8::MAX)?;
-    certified_scale_exp((i32::from(max_byte) - 127) as i8)
-}
+/// Exponent bias of `ue8m0` block-scale bytes (`value = 2^(byte - 127)`).
+const UE8M0_EXPONENT_BIAS: i32 = 127;
 
 /// Filters a block-scale exponent to the normal `f32` shift range `-126..=126`.
-pub(crate) fn certified_scale_exp(exp: i8) -> Option<i8> {
+fn certified_scale_exp(exp: i8) -> Option<i8> {
     (MIN_CERTIFIED_SCALE_EXP..=MAX_CERTIFIED_SCALE_EXP)
         .contains(&exp)
         .then_some(exp)
@@ -179,7 +163,7 @@ pub struct PackedMatrix {
     pub tiles: Option<StoredTiles>,
     pub stack: Option<PackedStack>,
     pub window: Option<RowWindow>,
-    pub max_block_scale_exp: Option<i8>,
+    pub(super) max_block_scale_exp: Option<i8>,
 }
 
 /// Explicit internal representation of a [`StoredTensor`], enforcing per-variant invariants at
@@ -265,11 +249,39 @@ impl StoredTensor {
         )
     }
 
+    /// Largest power-of-two block-scale exponent in `-126..=126` from raw host `scale_bytes`, when
+    /// `scheme` uses `ue8m0` block scales and no scale byte is `0xFF` (NaN) or outside
+    /// `-126..=126`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `scale_bytes` holds every valid block-scale byte of the matrix (one `ue8m0` byte per
+    ///   block), with no uninitialized trailing padding. Omitting blocks can understate the true
+    ///   maximum and cause silent overflow during shifted 8-bit float decoding.
+    pub fn max_block_scale_exp_of(scheme: &QuantScheme, scale_bytes: &[u8]) -> Option<i8> {
+        scheme
+            .levels()
+            .next()
+            .filter(|level| level.dtype == ScaleDtype::UE8M0)?;
+        let max_byte = scale_bytes
+            .iter()
+            .copied()
+            .max()
+            .filter(|&byte| byte != u8::MAX)?;
+        certified_scale_exp((i32::from(max_byte) - UE8M0_EXPONENT_BIAS) as i8)
+    }
+
     /// Records the largest power-of-two exponent among this packed tensor's `ue8m0` block scales
-    /// (typically computed with [`max_block_scale_exp`]).
+    /// (typically computed with [`max_block_scale_exp_of`](Self::max_block_scale_exp_of)).
     ///
     /// Exponents outside `-126..=126` are ignored (treated as unknown), and non-packed tensors are
     /// returned unchanged.
+    ///
+    /// # Assumptions
+    ///
+    /// - When `exp` is `Some(e)`, no block scale in this tensor has an exponent larger than `e`.
+    ///   Passing an understated exponent pushes peak block values past `e4m3`'s ceiling (`448`)
+    ///   and silently overflows to `NaN` or saturated values during decoded 8-bit float staging.
     pub fn with_max_block_scale_exp(mut self, exp: Option<i8>) -> Self {
         if let StoredRepr::Packed(packed) = &mut self.repr {
             packed.max_block_scale_exp = exp.and_then(certified_scale_exp);
@@ -382,7 +394,7 @@ impl StoredTensor {
 
     /// The matrix as one tile under `launcher`, its words `width` values wide: the words under
     /// their block scales, read as `scales` says, under the per-tensor scale where the scheme has
-    /// one, multiplied in as `outer` says.
+    /// one, multiplied in as `outer` says. Applies no block-scale shift.
     ///
     /// # Errors
     ///
@@ -1173,20 +1185,35 @@ mod tests {
     #[test]
     fn max_block_scale_exp_reads_largest_ue8m0_exponent_within_bounds() {
         let scheme = mxfp8_scheme();
-        assert_eq!(max_block_scale_exp(&scheme, &[110, 116, 113]), Some(-11));
-        assert_eq!(max_block_scale_exp(&scheme, &[1]), Some(-126));
-        assert_eq!(max_block_scale_exp(&scheme, &[253]), Some(126));
-        assert_eq!(max_block_scale_exp(&scheme, &[0, 116]), Some(-11));
+        assert_eq!(
+            StoredTensor::max_block_scale_exp_of(&scheme, &[110, 116, 113]),
+            Some(-11)
+        );
+        assert_eq!(StoredTensor::max_block_scale_exp_of(&scheme, &[1]), Some(-126));
+        assert_eq!(
+            StoredTensor::max_block_scale_exp_of(&scheme, &[253]),
+            Some(126)
+        );
+        assert_eq!(
+            StoredTensor::max_block_scale_exp_of(&scheme, &[0, 116]),
+            Some(-11)
+        );
     }
 
     #[test]
     fn max_block_scale_exp_rejects_nan_out_of_range_empty_and_non_ue8m0() {
         use cubek_std::layout::tile_order::nvfp4_row_scheme;
         let scheme = mxfp8_scheme();
-        assert_eq!(max_block_scale_exp(&scheme, &[]), None);
-        assert_eq!(max_block_scale_exp(&scheme, &[0]), None);
-        assert_eq!(max_block_scale_exp(&scheme, &[254]), None);
-        assert_eq!(max_block_scale_exp(&scheme, &[116, 255, 110]), None);
-        assert_eq!(max_block_scale_exp(&nvfp4_row_scheme(), &[116]), None);
+        assert_eq!(StoredTensor::max_block_scale_exp_of(&scheme, &[]), None);
+        assert_eq!(StoredTensor::max_block_scale_exp_of(&scheme, &[0]), None);
+        assert_eq!(StoredTensor::max_block_scale_exp_of(&scheme, &[254]), None);
+        assert_eq!(
+            StoredTensor::max_block_scale_exp_of(&scheme, &[116, 255, 110]),
+            None
+        );
+        assert_eq!(
+            StoredTensor::max_block_scale_exp_of(&nvfp4_row_scheme(), &[116]),
+            None
+        );
     }
 }

@@ -615,7 +615,7 @@ fn stored_scales(
     let bytes: Vec<u8> = (0..rows * blocks)
         .map(|i| byte(host.get_f32(&[i / blocks, i % blocks])))
         .collect();
-    let max_exp = cubek_matmul::max_block_scale_exp(scheme, &bytes);
+    let max_exp = StoredTensor::max_block_scale_exp_of(scheme, &bytes);
     let handle = upload_scale_bytes(client, &bytes, (rows, blocks), pitch_bytes, stored);
     (handle, max_exp)
 }

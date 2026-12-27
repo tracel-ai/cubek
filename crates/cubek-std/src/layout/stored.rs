@@ -9,7 +9,9 @@ use crate::TMA_ROW_BYTES;
 use crate::layout::tile_order::{TileOrder, scales_dimensions, values_dimensions};
 use crate::matmul_dimensions::{K, blocked};
 use cubecl::ir::{ElemType, FloatKind};
-use cubecl::quant::scheme::{BlockExtent, BlockScale, QuantScheme, QuantStore, QuantValue};
+use cubecl::quant::scheme::{
+    BlockExtent, BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype,
+};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::{Run, VectorTile};
 use cubecl::tile::{Dimension, Instruction, MicroTile, OperandReads, Space, kind::Field};
@@ -912,6 +914,9 @@ pub struct StoredInput {
     /// Where its outer scales vary: as its packing states them for one matrix
     /// ([`Packing::outer_spread`]), per slab row where its holder states a stack.
     pub outer_spread: OuterScaleSpread,
+    /// Whether this packed input carries a certified block-scale exponent in `-126..=126` for
+    /// shifted 8-bit float stage decoding.
+    pub scale_shifted: bool,
 }
 
 impl StoredInput {
@@ -922,6 +927,7 @@ impl StoredInput {
             element,
             operand: Operand::plain(),
             outer_spread: OuterScaleSpread::Absent,
+            scale_shifted: false,
         }
     }
 
@@ -932,6 +938,15 @@ impl StoredInput {
             element,
             operand: packing.operand,
             outer_spread: packing.outer_spread(),
+            scale_shifted: false,
+        }
+    }
+
+    /// This input with its certified block-scale shift flag set to `scale_shifted`.
+    pub fn with_scale_shifted(self, scale_shifted: bool) -> Self {
+        Self {
+            scale_shifted,
+            ..self
         }
     }
 
@@ -965,6 +980,26 @@ pub struct Packing {
 }
 
 impl Packing {
+    /// Whether `element` is an 8-bit floating-point format (`e4m3` or `e5m2`).
+    pub fn is_fp8_element(element: ElemType) -> bool {
+        matches!(element, ElemType::Float(FloatKind::E4M3 | FloatKind::E5M2))
+    }
+
+    /// Whether decoding this packed operand into a stage of `decoded` requires a certified
+    /// `ue8m0` block-scale shift to avoid second rounding.
+    pub fn requires_fp8_scale_shift(&self, decoded: ElemType) -> bool {
+        Self::is_fp8_element(decoded)
+            && matches!(self.scheme.value, QuantValue::E4M3 | QuantValue::E5M2)
+    }
+
+    /// Whether this packing's innermost block scales are `ue8m0` powers of two.
+    pub fn uses_ue8m0_block_scales(&self) -> bool {
+        self.scheme
+            .levels()
+            .next()
+            .is_some_and(|level| level.dtype == ScaleDtype::UE8M0)
+    }
+
     /// Where its outer scales vary, as its scheme's level over the block scales states them: one
     /// varying along either dimension is one a row of its words, which its reads take constant
     /// along the words ([`Operand::of_scheme`]). Whether it is a stack's is its holder's to say.
