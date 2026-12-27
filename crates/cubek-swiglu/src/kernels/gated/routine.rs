@@ -158,7 +158,9 @@ impl Routine for CubeStagedGatedProductRoutine {
         let mode = GatedSinkMicrokernel::check_support(hw, problem)?;
         let plan = ExecutionPlan::plan_composable(hw, problem)?;
         let (contraction, has_amax_stage) = match plan.stages() {
-            [contraction] if is_single_contraction(&contraction.problem) => (contraction, false),
+            [contraction] if is_single_contraction(&contraction.problem) => {
+                (contraction, contraction.problem.has_reduction())
+            }
             [contraction, reduction]
                 if is_single_contraction(&contraction.problem)
                     && reduction.problem.has_reduction() =>

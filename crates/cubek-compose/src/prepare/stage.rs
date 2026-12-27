@@ -119,6 +119,11 @@ pub struct PreparedStage {
     pub operand_widths: Option<[usize; 3]>,
     /// Whether the prepared launch forces output overhang masking regardless of extent.
     pub masks_out: bool,
+    /// Whether the prepared launch stores its output through TMA bulk tensor copies rather than a
+    /// general buffer or external sink.
+    pub uses_tma_store: bool,
+    /// Whether the prepared launch drains each cube's region whole for region handoff.
+    pub supports_region_handoff: bool,
     /// Total non-retained scratch workspace required by the stage, in bytes.
     pub workspace_bytes: usize,
     /// Structured scratch buffer layout for multi-cube split stages, when required.

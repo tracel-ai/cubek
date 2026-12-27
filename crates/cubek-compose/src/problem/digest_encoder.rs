@@ -43,6 +43,7 @@ const TAG_BINDING_PLAIN: u64 = 20;
 const TAG_BINDING_FULL: u64 = 21;
 const TAG_DOMAIN_TRANSFORM: u64 = 22;
 const TAG_DOMAIN_TRANSFORM_PAIR: u64 = 23;
+const TAG_PROJ_RUN_DELIMITED: u64 = 24;
 
 const MAP_OP_QUANTIZE_TO: u64 = 14;
 const NO_START_OFFSET: u64 = 0;
@@ -57,8 +58,7 @@ pub struct EncodedDigest {
     pub state_hi: u64,
     /// Number of canonical tokens streamed into the digest.
     pub word_count: u32,
-    /// `true` when the description contained a feature that bypasses inline caching (such as a
-    /// `TileOrder` or `CodebookSpec`).
+    /// `true` when the description contained an uncacheable semiring outside inline encoding.
     pub uncacheable: bool,
     /// Early decline recorded directly during [`Composable::describe`](super::Composable::describe).
     pub early_decline: Option<Decline>,
@@ -147,6 +147,15 @@ impl DigestEncoder {
                 id,
                 *table_input,
                 u64::from(slab_dim.0),
+            ),
+            ProjectionKind::RunDelimited {
+                ends_input,
+                run_dim,
+            } => self.push_tag_id_pair_word(
+                TAG_PROJ_RUN_DELIMITED,
+                id,
+                *ends_input,
+                u64::from(run_dim.0),
             ),
             ProjectionKind::Paged {
                 page_table_input,
@@ -396,10 +405,6 @@ impl DigestEncoder {
     /// Records physical binding metadata for one operand.
     #[inline(always)]
     pub fn record_binding(&mut self, binding: &OperandBindingSpec) {
-        if binding.tile_order.is_some() || binding.codebook.is_some() {
-            self.uncacheable = true;
-            return;
-        }
         let elem_code = encode_elem_and_native_qv(binding.storage_elem).0;
         if is_plain_native_binding(binding) {
             self.push_plain_binding(
@@ -586,15 +591,34 @@ impl DigestEncoder {
                 | (acc_code << 32)
                 | (spread_code << 48)
                 | (u64::from(binding.is_tiled) << 56)
-                | (u64::from(binding.rounded_tf32) << 57),
+                | (u64::from(binding.rounded_tf32) << 57)
+                | (u64::from(binding.tile_order.is_some()) << 58)
+                | (u64::from(binding.codebook.is_some()) << 59)
+                | (u64::from(binding.buffer_alignment.is_some()) << 60)
+                | (u64::from(binding.stored_tile.is_some()) << 61),
         );
         self.push_word(inner_dim_code | ((binding.static_dims.len() as u64) << 16));
         if !binding.static_dims.is_empty() {
-            self.push_packed_u16(&binding.static_dims, |dim| u64::from(dim.0));
+            self.push_packed_u16(binding.static_dims.as_slice(), |dim| u64::from(dim.0));
         }
         self.push_scheme(&binding.scheme);
         self.hasher.hash_value(&binding.placement.elem_alignment);
         self.push_word(binding.placement.start_bytes);
+        if let Some(tile_order) = binding.tile_order {
+            self.hasher.hash_value(&tile_order);
+        }
+        if let Some(codebook) = binding.codebook {
+            self.hasher.hash_value(&codebook);
+        }
+        if let Some(buffer_alignment) = binding.buffer_alignment {
+            self.hasher.hash_value(&buffer_alignment);
+        }
+        if let Some(stored_tile) = binding.stored_tile {
+            self.push_word(
+                u64::from(stored_tile.tile_row_count)
+                    | (u64::from(stored_tile.tile_col_count) << 16),
+            );
+        }
     }
 
     #[inline(always)]
@@ -640,6 +664,10 @@ fn pack_u16_tail<T: Copy>(rem: &[T], to_u64: impl Fn(T) -> u64) -> u64 {
 #[inline(always)]
 fn is_plain_native_binding(binding: &OperandBindingSpec) -> bool {
     binding.alignment_bytes == 0
+        && binding.codebook.is_none()
+        && binding.tile_order.is_none()
+        && binding.buffer_alignment.is_none()
+        && binding.stored_tile.is_none()
         && binding.accumulator_elem.is_none()
         && !binding.is_tiled
         && binding.inner_dim.is_none()
@@ -1036,7 +1064,8 @@ mod tests {
             fft_digest(FftStageKind::Direct, FftLayout::Planar, true),
         );
 
-        // Binding inner_dim, rounded_tf32, and static_dims are cacheable and distinct.
+        // Binding inner_dim, rounded_tf32, static_dims, tile_order, codebook, buffer_alignment,
+        // stored_tile, and RunDelimited projection are cacheable and distinct.
         let id = cubek_std::operand::TensorId::new(0);
         let binding_digest = |binding: OperandBindingSpec| {
             let mut enc = DigestEncoder::new();
@@ -1050,11 +1079,83 @@ mod tests {
         let plain = binding_digest(OperandBindingSpec::plain(id, U32));
         let with_inner = binding_digest(OperandBindingSpec::plain(id, U32).with_inner_dim(D));
         let with_tf32 = binding_digest(OperandBindingSpec::plain(id, U32).with_rounded_tf32(true));
-        let with_static =
-            binding_digest(OperandBindingSpec::plain(id, U32).with_static_dims(vec![D]));
+        let with_static = binding_digest(
+            OperandBindingSpec::plain(id, U32)
+                .with_static_dims(cubek_std::operand::InlineDims::from_slice(&[D])),
+        );
+        let order_a = cubek_std::layout::tile_order::TileOrder::laid(
+            &cubek_std::layout::tile_order::nvfp4_scheme(),
+            cubek_std::layout::tile_order::TileWords::RowByRow,
+            (128, 8),
+        )
+        .expect("NVFP4 lays a 128 x 8 tile");
+        let order_b = order_a.in_roles(cubek_std::layout::ColumnRoles::Pairs);
+        let with_order_a =
+            binding_digest(OperandBindingSpec::plain(id, U32).with_tile_order(order_a));
+        let with_order_b =
+            binding_digest(OperandBindingSpec::plain(id, U32).with_tile_order(order_b));
+        let with_codebook_a = binding_digest(OperandBindingSpec::plain(id, U32).with_codebook(
+            cubek_std::operand::CodebookSpec {
+                value_bits: 4,
+                codebook_entry_count: 16,
+                has_qjl_residual: false,
+                qjl_coord_dim: None,
+            },
+        ));
+        let with_codebook_b = binding_digest(OperandBindingSpec::plain(id, U32).with_codebook(
+            cubek_std::operand::CodebookSpec {
+                value_bits: 4,
+                codebook_entry_count: 16,
+                has_qjl_residual: true,
+                qjl_coord_dim: Some(D),
+            },
+        ));
+        let with_buf_align = binding_digest(
+            OperandBindingSpec::plain(id, U32)
+                .with_buffer_alignment(cubecl::tile::layout::ElemAlignment::dense_rows(32)),
+        );
+        let with_stored_tile_a =
+            binding_digest(OperandBindingSpec::plain(id, U32).with_stored_tile(
+                cubek_std::operand::StoredTileSpec {
+                    tile_row_count: 8,
+                    tile_col_count: 128,
+                },
+            ));
+        let with_stored_tile_b =
+            binding_digest(OperandBindingSpec::plain(id, U32).with_stored_tile(
+                cubek_std::operand::StoredTileSpec {
+                    tile_row_count: 16,
+                    tile_col_count: 128,
+                },
+            ));
         assert_ne!(plain, with_inner);
         assert_ne!(plain, with_tf32);
         assert_ne!(plain, with_static);
         assert_ne!(with_inner, with_static);
+        assert_ne!(plain, with_order_a);
+        assert_ne!(with_order_a, with_order_b);
+        assert_ne!(plain, with_codebook_a);
+        assert_ne!(with_codebook_a, with_codebook_b);
+        assert_ne!(plain, with_buf_align);
+        assert_ne!(plain, with_stored_tile_a);
+        assert_ne!(with_stored_tile_a, with_stored_tile_b);
+
+        let run_delim_digest = |run_dim: Dimension| {
+            let mut enc = DigestEncoder::new();
+            enc.record_dim(R, 8);
+            enc.record_dim(D, 16);
+            let x = enc.record_input(&[R, D]);
+            let ends = enc.record_input(&[R]);
+            enc.record_projection(
+                x,
+                &cubek_std::operand::ProjectionKind::RunDelimited {
+                    ends_input: ends,
+                    run_dim,
+                },
+            );
+            enc.record_output(x);
+            finish_cacheable(enc)
+        };
+        assert_ne!(run_delim_digest(R), run_delim_digest(D));
     }
 }

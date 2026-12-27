@@ -277,6 +277,7 @@ impl GenerateSpecs {
                 units_per_cube_count,
                 draws_per_unit_count: None,
                 transcendental_form: Some(mk.form),
+                ..UnitCompositionSettings::DEFAULT
             })
             .collect()
     }

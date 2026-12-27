@@ -86,6 +86,8 @@ struct PreparedLaunchInner {
     output_shape: SinkOutputShape,
     operand_widths: Option<[usize; 3]>,
     masks_out: bool,
+    uses_tma_store: bool,
+    supports_region_handoff: bool,
     workspace_bytes: usize,
     workspace_layout: Option<WorkspaceLayout>,
     estimate: Option<KernelEstimate>,
@@ -246,6 +248,17 @@ impl PreparedLaunch {
     /// overhang mask regardless of spatial extent.
     pub fn masks_out(&self) -> bool {
         self.inner.masks_out
+    }
+
+    /// Returns whether the prepared launch stores its output via TMA bulk tensor copies
+    /// (`execute::<TmaStored>`) rather than a general buffer or external sink.
+    pub fn uses_tma_store(&self) -> bool {
+        self.inner.uses_tma_store
+    }
+
+    /// Returns whether the prepared launch drains each cube's whole output box for region handoff.
+    pub fn supports_region_handoff(&self) -> bool {
+        self.inner.supports_region_handoff
     }
 
     /// Returns the sum of non-retained scratch buffer bytes required by this launch.
@@ -420,6 +433,8 @@ impl PreparedLaunch {
                 output_shape: stage.output_shape,
                 operand_widths: stage.operand_widths,
                 masks_out: stage.masks_out,
+                uses_tma_store: stage.uses_tma_store,
+                supports_region_handoff: stage.supports_region_handoff,
                 workspace_bytes: stage.workspace_bytes,
                 workspace_layout: stage.workspace_layout,
                 estimate: stage.estimate,
@@ -507,19 +522,26 @@ fn check_hypercube_preconditions(
             cause: None,
         });
     }
-    let is_radix_top_k = matches!(
+    let is_contract = matches!(
         inner.blueprint.node_at(0),
-        Some(crate::planning::MicrokernelNode::Reduce(
-            crate::planning::ReduceMicrokernel::HypercubeRadixTopK(_)
-        ))
+        Some(crate::planning::MicrokernelNode::Contract(_))
     );
-    if matches!(operands.operands.u32_scalar0, ComptimeOptionArgs::None)
-        || (!is_radix_top_k && matches!(operands.operands.u32_scalar1, ComptimeOptionArgs::None))
-    {
-        return Err(Decline::Broken {
-            condition: HYPERCUBE_MISSING_SPLIT_SCALARS,
-            cause: None,
-        });
+    if !is_contract {
+        let is_radix_top_k = matches!(
+            inner.blueprint.node_at(0),
+            Some(crate::planning::MicrokernelNode::Reduce(
+                crate::planning::ReduceMicrokernel::HypercubeRadixTopK(_)
+            ))
+        );
+        if matches!(operands.operands.u32_scalar0, ComptimeOptionArgs::None)
+            || (!is_radix_top_k
+                && matches!(operands.operands.u32_scalar1, ComptimeOptionArgs::None))
+        {
+            return Err(Decline::Broken {
+                condition: HYPERCUBE_MISSING_SPLIT_SCALARS,
+                cause: None,
+            });
+        }
     }
     Ok(())
 }

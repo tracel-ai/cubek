@@ -40,14 +40,15 @@ pub use launch::{
     ExtraOperandsInnerLaunch, HypercubeExchange, HypercubeMergeArgs, KernelOperands,
     KernelOperandsLaunch, LaunchOperands, PartitioningArg, PreparedLaunch, PreparedSink,
     RawOutputs, RawOutputsInnerCompilationArg, RawOutputsLaunch, RawTensor, RawTensorLaunch,
-    SinkBinding, SinkValidationInput, VoidDestination,
+    SinkBinding, SinkOperands, SinkValidationInput, VoidDestination,
 };
 pub use plan::ExecutionPlan;
 pub use planning::{
     AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel,
-    CubeStagedContractNode, CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel,
-    MicrokernelComposition, MicrokernelNode, PlaneWindowContractNode, ReduceMicrokernel, StagePlan,
-    StageProblem,
+    CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode, CubeWindowContractNode,
+    DomainTransformMicrokernel, HypercubeShuffleContractNode, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode, Nvfp4OutputLayoutKind, PlaneWindowContractNode,
+    ReduceMicrokernel, RegionEpilogue, StagePlan, StageProblem,
 };
 pub use prepare::row_reduce::ENCODED_STORE_NEEDS_CUBE;
 pub use prepare::{WorkspaceBudget, WorkspaceLayout, WorkspacePolicy};

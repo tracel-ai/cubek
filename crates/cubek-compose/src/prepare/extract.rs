@@ -303,6 +303,8 @@ impl<'a> StageExtractor<'a> {
             output_shape,
             operand_widths,
             masks_out,
+            uses_tma_store: false,
+            supports_region_handoff: false,
             workspace_bytes: self.workspace_bytes().saturating_add(extra_bytes),
             workspace_layout: launch.workspace_layout,
             estimate,

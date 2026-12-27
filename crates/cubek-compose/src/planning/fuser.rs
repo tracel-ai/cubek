@@ -49,6 +49,7 @@ impl CompositionFuser {
                 shape: classify_node(&parts.nodes[0].problem),
                 nodes: parts.nodes,
                 has_streaming_bridge: false,
+                has_trailing_amax: false,
             };
             let external_set = id_set_from_tensors(&parts.outputs);
             return vec![build_single_stage(
@@ -61,7 +62,7 @@ impl CompositionFuser {
             )];
         }
         let ordered = topological_nodes(parts.nodes);
-        let groups = group_by_structure(ordered);
+        let groups = group_by_structure(ordered, &parts.operands);
         build_stage_plans(
             parts.space,
             parts.operands,
@@ -77,6 +78,7 @@ struct StageGroup {
     shape: StageShape,
     nodes: Vec<ProblemNode>,
     has_streaming_bridge: bool,
+    has_trailing_amax: bool,
 }
 
 fn id_set_from_tensors(ids: &[TensorId]) -> IdSet {
@@ -122,17 +124,34 @@ fn is_streaming_bridge(problem: &ElementaryProblem) -> bool {
     )
 }
 
-fn group_by_structure(nodes: Vec<ProblemNode>) -> Vec<StageGroup> {
+fn is_full_space_max_abs(node: &ProblemNode, operands: &[OperandSpec]) -> bool {
+    let ElementaryProblem::Reduce {
+        algebra: Algebra::MaxAbs,
+        dims,
+        runtime_k_input: None,
+    } = &node.problem
+    else {
+        return false;
+    };
+    if dims.is_empty() || node.outputs.len() != 1 {
+        return false;
+    }
+    find_spec(operands, node.outputs[0], |spec| spec.id).is_some_and(|spec| spec.dims.is_empty())
+}
+
+fn group_by_structure(nodes: Vec<ProblemNode>, operands: &[OperandSpec]) -> Vec<StageGroup> {
     let node_count = nodes.len();
     let mut groups: Vec<StageGroup> = Vec::with_capacity(1);
     for node in nodes {
         let node_shape = classify_node(&node.problem);
         let bridge = is_streaming_bridge(&node.problem);
+        let full_max_abs = is_full_space_max_abs(&node, operands);
         if let Some(current) = groups.last_mut()
-            && let Some(merged) = try_merge(current, node_shape, bridge)
+            && let Some(merged) = try_merge(current, node_shape, bridge, full_max_abs)
         {
             current.shape = merged;
             current.has_streaming_bridge |= bridge;
+            current.has_trailing_amax |= full_max_abs;
             current.nodes.push(node);
             continue;
         }
@@ -146,6 +165,7 @@ fn group_by_structure(nodes: Vec<ProblemNode>) -> Vec<StageGroup> {
             shape: node_shape,
             nodes: stage_nodes,
             has_streaming_bridge: bridge,
+            has_trailing_amax: false,
         });
     }
     groups
@@ -155,7 +175,11 @@ fn try_merge(
     current: &StageGroup,
     incoming: StageShape,
     incoming_streaming_bridge: bool,
+    incoming_full_space_max_abs: bool,
 ) -> Option<StageShape> {
+    if current.has_trailing_amax {
+        return None;
+    }
     match (current.shape, incoming) {
         (StageShape::Pointwise, StageShape::Pointwise) => Some(StageShape::Pointwise),
         (StageShape::Pointwise, StageShape::Reduction) => Some(StageShape::Reduction),
@@ -163,7 +187,8 @@ fn try_merge(
         (StageShape::Contraction, StageShape::Pointwise) => Some(StageShape::Contraction),
         (StageShape::DualContraction, StageShape::Pointwise) => Some(StageShape::DualContraction),
         (StageShape::Contraction, StageShape::Reduction)
-            if incoming_streaming_bridge && !current.has_streaming_bridge =>
+            if (incoming_streaming_bridge || incoming_full_space_max_abs)
+                && !current.has_streaming_bridge =>
         {
             Some(StageShape::Contraction)
         }
@@ -432,6 +457,7 @@ fn projection_auxiliary_id(projection: &ProjectionKind) -> Option<TensorId> {
         ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
             Some(table_input)
         }
+        ProjectionKind::RunDelimited { ends_input, .. } => Some(ends_input),
         ProjectionKind::Paged {
             page_table_input, ..
         } => Some(page_table_input),
@@ -567,7 +593,7 @@ fn collect_stage_bindings(
         if seen.insert(operand.id.index())
             && let Some(spec) = find_spec(bindings, operand.id, |spec| spec.id)
         {
-            stage_bindings.push(spec.clone());
+            stage_bindings.push(*spec);
         }
     }
     stage_bindings
@@ -907,5 +933,114 @@ mod tests {
             .map(|n| n.id.index() as u16)
             .collect();
         assert_eq!(ids, (100..100 + count).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn fuses_contract_map_chain_into_single_contraction_stage() {
+        const S: Dimension = Dimension(3);
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]));
+        let lhs = comp.input(&[M, K]);
+        let rhs = comp.input(&[K, S, N]);
+        let proj = comp.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let gate = comp.restrict(proj, S, 0);
+        let up = comp.restrict(proj, S, 1);
+        let silu = comp.map(MapOp::Silu, &[gate]);
+        let gated = comp.map(MapOp::Mul, &[silu, up]);
+        comp.output(gated);
+
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+        assert_eq!(stages.len(), 1);
+        assert!(stages[0].problem.has_contraction());
+        assert!(!stages[0].problem.has_reduction());
+        assert!(!stages[0].problem.has_quantize());
+    }
+
+    #[test]
+    fn fuses_contract_map_and_full_space_max_abs_into_single_stage() {
+        const S: Dimension = Dimension(3);
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]));
+        let lhs = comp.input(&[M, K]);
+        let rhs = comp.input(&[K, S, N]);
+        let proj = comp.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let gate = comp.restrict(proj, S, 0);
+        let up = comp.restrict(proj, S, 1);
+        let silu = comp.map(MapOp::Silu, &[gate]);
+        let gated = comp.map(MapOp::Mul, &[silu, up]);
+        let amax = comp.reduce(gated, Algebra::MaxAbs, &[M, N]);
+        comp.output(gated);
+        comp.output(amax);
+
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+        assert_eq!(stages.len(), 1);
+        assert!(stages[0].problem.has_contraction());
+        assert!(stages[0].problem.has_reduction());
+        assert_eq!(stages[0].problem.outputs(), &[gated, amax]);
+    }
+
+    #[test]
+    fn fuses_contract_map_and_quantize_to_nvfp4_into_single_stage() {
+        use cubecl::quant::scheme::QuantScheme;
+        const S: Dimension = Dimension(3);
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]));
+        let lhs = comp.input(&[M, K]);
+        let rhs = comp.input(&[K, S, N]);
+        let proj = comp.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let gate = comp.restrict(proj, S, 0);
+        let up = comp.restrict(proj, S, 1);
+        let silu = comp.map(MapOp::Silu, &[gate]);
+        let gated = comp.map(MapOp::Mul, &[silu, up]);
+        let quant = comp.map(
+            MapOp::QuantizeTo {
+                target_scheme: QuantScheme::nvfp4(),
+            },
+            &[gated],
+        );
+        comp.output(quant);
+
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+        assert_eq!(stages.len(), 1);
+        assert!(stages[0].problem.has_contraction());
+        assert!(stages[0].problem.has_quantize());
+    }
+
+    #[test]
+    fn splits_contract_followed_by_non_amax_or_partial_max_abs_reduction() {
+        let mut comp_sum = ProblemComposition::new(Space::new(&[(M, 16), (N, 64), (K, 128)]));
+        let lhs = comp_sum.input(&[M, K]);
+        let rhs = comp_sum.input(&[K, N]);
+        let prod = comp_sum.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let sum = comp_sum.reduce(prod, Algebra::Monoid(Monoid::Sum), &[M, N]);
+        comp_sum.output(sum);
+        let stages = CompositionFuser::new().fuse(comp_sum, &[]);
+        assert_eq!(stages.len(), 2);
+        assert!(stages[0].problem.has_contraction());
+        assert!(stages[1].problem.has_reduction());
+
+        let mut comp_partial_amax =
+            ProblemComposition::new(Space::new(&[(M, 16), (N, 64), (K, 128)]));
+        let lhs = comp_partial_amax.input(&[M, K]);
+        let rhs = comp_partial_amax.input(&[K, N]);
+        let prod = comp_partial_amax.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let row_amax = comp_partial_amax.reduce(prod, Algebra::MaxAbs, &[N]);
+        comp_partial_amax.output(row_amax);
+        let stages = CompositionFuser::new().fuse(comp_partial_amax, &[]);
+        assert_eq!(stages.len(), 2);
+        assert!(stages[0].problem.has_contraction());
+        assert!(stages[1].problem.has_reduction());
+    }
+
+    #[test]
+    fn does_not_merge_trailing_ops_after_fused_full_space_max_abs() {
+        let mut comp = ProblemComposition::new(Space::new(&[(M, 16), (N, 64), (K, 128)]));
+        let lhs = comp.input(&[M, K]);
+        let rhs = comp.input(&[K, N]);
+        let prod = comp.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        let amax = comp.reduce(prod, Algebra::MaxAbs, &[M, N]);
+        let scaled = comp.map(MapOp::Silu, &[amax]);
+        comp.output(scaled);
+        let stages = CompositionFuser::new().fuse(comp, &[]);
+        assert_eq!(stages.len(), 2);
+        assert!(stages[0].problem.has_contraction());
+        assert!(stages[1].problem.is_pointwise());
     }
 }

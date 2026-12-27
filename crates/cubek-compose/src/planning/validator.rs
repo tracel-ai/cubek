@@ -115,6 +115,7 @@ fn projection_tensor_ref(projection: &ProjectionKind) -> Option<TensorId> {
         ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
             Some(*table_input)
         }
+        ProjectionKind::RunDelimited { ends_input, .. } => Some(*ends_input),
         ProjectionKind::Paged {
             page_table_input, ..
         } => Some(*page_table_input),

@@ -82,6 +82,13 @@ pub enum ProjectionKind {
         /// Dimension indexing across slabs.
         slab_dim: Dimension,
     },
+    /// Coordinates delimited into variable-length runs along `run_dim` by an exclusive-ends tensor.
+    RunDelimited {
+        /// Tensor holding exclusive end offsets for each run.
+        ends_input: TensorId,
+        /// Dimension partitioned into variable-length runs.
+        run_dim: Dimension,
+    },
     /// Coordinates resolved through a page table of fixed-size pages.
     Paged {
         /// Tensor mapping logical page numbers to physical page slots.
@@ -185,6 +192,21 @@ mod tests {
                 padding_counts: vec![1, 1],
                 direction: WindowDirection::Forward,
                 is_phased: false,
+            }
+        );
+    }
+
+    #[test]
+    fn run_delimited_projection_preserves_ends_and_dim() {
+        let proj = ProjectionKind::RunDelimited {
+            ends_input: TensorId::new(5),
+            run_dim: cubecl::tile::Dimension(2),
+        };
+        assert_eq!(
+            proj,
+            ProjectionKind::RunDelimited {
+                ends_input: TensorId::new(5),
+                run_dim: cubecl::tile::Dimension(2),
             }
         );
     }

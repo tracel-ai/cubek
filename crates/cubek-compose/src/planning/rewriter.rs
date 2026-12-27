@@ -232,6 +232,9 @@ fn rewrite_projection_aux_tensor(projection: &mut ProjectionKind, replacements: 
         ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
             *table_input = resolve_tensor(*table_input, replacements);
         }
+        ProjectionKind::RunDelimited { ends_input, .. } => {
+            *ends_input = resolve_tensor(*ends_input, replacements);
+        }
         ProjectionKind::Paged {
             page_table_input, ..
         } => {
@@ -250,6 +253,9 @@ fn collect_projection_tensor(projection: &ProjectionKind, used: &mut IdSet) {
         }
         ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
             used.insert(table_input.index());
+        }
+        ProjectionKind::RunDelimited { ends_input, .. } => {
+            used.insert(ends_input.index());
         }
         ProjectionKind::Paged {
             page_table_input, ..

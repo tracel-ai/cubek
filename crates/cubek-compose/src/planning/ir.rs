@@ -23,7 +23,10 @@ use cubek_microkernel::attention_backward::query_gradient::plane::PlaneQueryGrad
 use cubek_microkernel::attention_backward::query_gradient::unit::UnitQueryGradientMicrokernel;
 use cubek_microkernel::fft::cube::CubeFftMicrokernel;
 use cubek_microkernel::fft::unit::UnitFftMicrokernel;
-use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeTileCastMicrokernel};
+use cubek_microkernel::map::cube::{
+    CubeMapMicrokernel, CubeRegionMapMicrokernel, CubeRegionNvfp4MapMicrokernel,
+    CubeTileCastMicrokernel,
+};
 use cubek_microkernel::map::plane::PlaneMapMicrokernel;
 use cubek_microkernel::map::unit::UnitMapMicrokernel;
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
@@ -103,6 +106,80 @@ pub struct CubeWindowContractNode {
     pub padded_width_count: Option<usize>,
 }
 
+/// Output buffer ordering for fused in-register NVFP4 quantization epilogues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Nvfp4OutputLayoutKind {
+    /// Row-major packed `u32` words and block-scale words.
+    Rows,
+    /// Row-by-row tile order with `tile_k_count` columns and `tile_row_count` rows per tile.
+    TileOrder {
+        /// Number of columns per stored tile (a positive multiple of 64).
+        tile_k_count: usize,
+        /// Number of rows per stored tile strip.
+        tile_row_count: usize,
+    },
+}
+
+/// Compile-time epilogue applied to each cube's drained shared-memory contraction region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegionEpilogue {
+    /// Evaluates a float [`CubeRegionMapMicrokernel`] into the destination tile, optionally
+    /// recording finite `amax` into `RawOutputs::atomic_u32`.
+    Float {
+        /// Resolved cube region map microkernel.
+        map: CubeRegionMapMicrokernel,
+        /// Whether to reduce finite magnitudes into the atomic `u32` `amax` slot.
+        with_amax: bool,
+    },
+    /// Evaluates a fused [`CubeRegionNvfp4MapMicrokernel`] directly into packed NVFP4 words,
+    /// block-scale words, and per-tensor scale via `RawOutputs`.
+    Nvfp4 {
+        /// Resolved cube region NVFP4 map microkernel.
+        map: CubeRegionNvfp4MapMicrokernel,
+        /// Output memory layout for packed words and block scales.
+        layout: Nvfp4OutputLayoutKind,
+    },
+}
+
+/// Underlying cube-scope contraction walk feeding a [`CubeRegionContractNode`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CubeRegionContractKind {
+    /// Cube-scope staged contraction draining each cube's box whole into shared memory.
+    Staged(Box<CubeStagedMatmulResolved>),
+    /// Cube-scope shuffle contraction draining each cube's box whole into shared memory.
+    Shuffle {
+        /// Resolved cube-shuffle contraction microkernel.
+        microkernel: CubeShuffleMatmulResolved,
+        /// Per-operand read mode applied during the walk.
+        reads: MatmulOperands<MatmulRead>,
+        /// Whether cubes iterate over a persistent portion of output boxes.
+        persistent: bool,
+    },
+}
+
+/// Cube-scope contraction draining each cube's region whole into shared memory and applying a
+/// fused [`RegionEpilogue`] before writing global outputs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CubeRegionContractNode {
+    /// Underlying cube contraction walk (staged or shuffle).
+    pub contract: CubeRegionContractKind,
+    /// Fused epilogue applied to each drained shared-memory region.
+    pub epilogue: RegionEpilogue,
+    /// Number of logical output rows covered by one cube's region box.
+    pub box_row_count: usize,
+    /// Number of logical output columns (per role) covered by one cube's region box.
+    pub box_col_count: usize,
+}
+
+/// Hypercube-scope shuffle contraction payload merged across cubes via last arrival.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HypercubeShuffleContractNode {
+    /// Resolved cube-shuffle microkernel run over each cube's portion of `K`.
+    pub microkernel: CubeShuffleMatmulResolved,
+    /// Per-operand read mode applied during the walk.
+    pub reads: MatmulOperands<MatmulRead>,
+}
+
 /// Resolved contraction microkernel selected during launch preparation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ContractMicrokernel {
@@ -125,12 +202,16 @@ pub enum ContractMicrokernel {
     CubeStaged(Box<CubeStagedMatmulResolved>),
     /// Cube-scope staged contraction carrying a fused post-contraction epilogue.
     CubeStagedEpilogue(Box<CubeStagedContractNode>),
+    /// Cube-scope contraction draining a whole shared-memory region into a fused region epilogue.
+    CubeRegionContract(Box<CubeRegionContractNode>),
     /// Plane-scope windowed contraction over gathered operands with optional bias epilogue.
     PlaneWindow(Box<PlaneWindowContractNode>),
     /// Cube-scope windowed contraction over procedural separable weights and gathered samples.
     CubeWindow(Box<CubeWindowContractNode>),
     /// Hypercube-scope staged contraction merged across cubes via last arrival.
     HypercubeStaged(Box<HypercubeStagedMatmulResolved>),
+    /// Hypercube-scope shuffle contraction merged across cubes via last arrival.
+    HypercubeShuffle(Box<HypercubeShuffleContractNode>),
 }
 
 /// Resolved reduction microkernel selected during launch preparation.
@@ -212,6 +293,9 @@ pub enum MapMicrokernel {
     Unit(Box<UnitMapMicrokernel>),
     /// Feature-free plane-scope coalesced pseudorandom generator.
     Plane(Box<PlaneMapMicrokernel>),
+    /// Plane-scope packed tile cast decoding each plane's packed box directly via
+    /// `Tile::dequantize_from`.
+    PlaneTileCast,
     /// Cube-scope generic pointwise map over row-wise runs.
     Cube {
         /// Resolved cube map microkernel carrying its compile-time bytecode program.

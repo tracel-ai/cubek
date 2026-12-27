@@ -28,11 +28,13 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, CubeStagedContractNode, CubeWindowContractNode,
-    DomainTransformMicrokernel, MapMicrokernel, MicrokernelNode, ReduceMicrokernel,
+    AttentionMicrokernel, ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode,
+    CubeStagedContractNode, CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel,
+    MicrokernelNode, ReduceMicrokernel,
 };
 use crate::routines::attention::{elem_of, run_cube_shuffle_attention, run_cube_staged_attention};
 use crate::routines::attention_backward::run_cube_attention_backward;
+use crate::routines::cube::region_destination::RegionMapServedDestination;
 use crate::routines::reduce_input::serve_reduce_input;
 
 /// Runs a cube-scope [`CompositionBlueprint`] over `operands`, delivering its output through
@@ -99,6 +101,16 @@ pub fn cube_composition_kernel<
                 run_cube_staged_epilogue::<EA, E, O::Served<E>>(
                     operands,
                     &served,
+                    &partitioning,
+                    *node,
+                    blueprint.storage().clone(),
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeRegionContract(node)) => {
+                run_cube_region_contract::<E, EA, VO, O::Served<E>>(
+                    operands,
+                    &served,
+                    raw_outputs,
                     &partitioning,
                     *node,
                     blueprint.storage().clone(),
@@ -363,6 +375,52 @@ fn run_cube_shuffle<E: Numeric, EA: Numeric, D: ServedDestination>(
             persistent,
         );
     }
+}
+
+#[cube]
+fn run_cube_region_contract<E: Numeric, EA: Numeric, VO: Size, S: ServedDestination>(
+    operands: &KernelOperands,
+    served: &S,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+    partitioning: &Partitioning,
+    #[comptime] node: CubeRegionContractNode,
+    #[comptime] storage: StageStorage,
+) {
+    let region_dest = RegionMapServedDestination::<E>::new::<VO, S>(
+        operands,
+        served,
+        raw_outputs,
+        partitioning,
+        node.epilogue,
+        node.box_row_count,
+        node.box_col_count,
+    );
+    match node.contract {
+        CubeRegionContractKind::Staged(walk) => {
+            run_cube_staged::<EA, RegionMapServedDestination<E>>(
+                operands,
+                &region_dest,
+                partitioning,
+                *walk,
+                storage,
+            );
+        }
+        CubeRegionContractKind::Shuffle {
+            microkernel,
+            reads,
+            persistent,
+        } => {
+            run_cube_shuffle::<E, EA, RegionMapServedDestination<E>>(
+                operands,
+                &region_dest,
+                partitioning,
+                microkernel,
+                reads,
+                persistent,
+            );
+        }
+    }
+    region_dest.finish();
 }
 
 #[cube]

@@ -3,6 +3,7 @@
 use cubecl::prelude::*;
 use cubecl::tile::{Partitioning, Tile, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, CubeLaunch, CubeType, cube};
+use cubek_microkernel::row_store::{BoundScalar, BoundScalarArgs};
 
 use crate::launch::extra_operands::{ExtraOperands, ExtraOperandsInnerLaunch};
 use crate::launch::raw_tensor::{RawTensor, RawTensorLaunch};
@@ -121,6 +122,54 @@ impl KernelOperandsLaunch {
             u32_scalar0: ComptimeOptionArgs::Some(first),
             u32_scalar1: ComptimeOptionArgs::Some(second),
             ..Self::empty()
+        }
+    }
+
+    /// Builds launch operands carrying two input tensors (`in0`, `in1`), two inline runtime `u32`
+    /// scalar leaves (`u32_scalar0`, `u32_scalar1`), and an optional `f32` scalar leaf with zero
+    /// heap allocation.
+    pub fn two_inputs_with_two_u32_scalars(
+        lhs: TileTensorLaunch,
+        rhs: TileTensorLaunch,
+        first: u32,
+        second: u32,
+        f32_scalar: Option<f32>,
+    ) -> Self {
+        Self {
+            in0: ComptimeOptionArgs::Some(lhs),
+            in1: ComptimeOptionArgs::Some(rhs),
+            f32_scalar: ComptimeOptionArgs::from(f32_scalar),
+            u32_scalar0: ComptimeOptionArgs::Some(first),
+            u32_scalar1: ComptimeOptionArgs::Some(second),
+            extra: ComptimeOptionArgs::None,
+        }
+    }
+
+    /// Builds launch operands carrying two input tensors (`in0`, `in1`), an NVFP4 calibration
+    /// [`BoundScalarArgs`], runtime `u32` scalars (packed into `extra.u32_scalars`), and an
+    /// optional `f32` scalar leaf.
+    pub fn two_inputs_with_nvfp4_bound(
+        lhs: TileTensorLaunch,
+        rhs: TileTensorLaunch,
+        bound: BoundScalarArgs,
+        u32_values: &[u32],
+        f32_scalar: Option<f32>,
+    ) -> Self {
+        let mut u32_scalars = SequenceArg::new();
+        for &value in u32_values {
+            u32_scalars.push(value);
+        }
+        Self {
+            in0: ComptimeOptionArgs::Some(lhs),
+            in1: ComptimeOptionArgs::Some(rhs),
+            f32_scalar: ComptimeOptionArgs::from(f32_scalar),
+            u32_scalar0: ComptimeOptionArgs::None,
+            u32_scalar1: ComptimeOptionArgs::None,
+            extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
+                bound: ComptimeOptionArgs::Some(bound),
+                u32_scalars,
+                ..ExtraOperandsInnerLaunch::empty()
+            })),
         }
     }
 
@@ -341,6 +390,7 @@ impl KernelOperandsLaunch {
                 raw_in0: ComptimeOptionArgs::Some(lengths),
                 raw_in1: query_ends.map_or(ComptimeOptionArgs::None, ComptimeOptionArgs::Some),
                 raw_in2: ComptimeOptionArgs::None,
+                bound: ComptimeOptionArgs::None,
                 u32_scalars,
                 f32_scalars: SequenceArg::new(),
             })),
@@ -552,6 +602,15 @@ impl KernelOperands {
     /// - `extra` and `extra.raw_in2` are `ComptimeOption::Some` for this launch.
     pub fn raw_input2(&self) -> &RawTensor {
         self.extra.as_ref().unwrap().raw_in2.as_ref().unwrap()
+    }
+
+    /// Borrows the calibration [`BoundScalar`] driving fused NVFP4 per-tensor scaling.
+    ///
+    /// # Assumptions
+    ///
+    /// - `extra` and `extra.bound` are `ComptimeOption::Some` for this launch.
+    pub fn nvfp4_bound(&self) -> &BoundScalar {
+        self.extra.as_ref().unwrap().bound.as_ref().unwrap()
     }
 
     /// Returns whether read-only raw tensor slot 1 is present at compile time.

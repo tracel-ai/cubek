@@ -19,8 +19,8 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MicrokernelNode,
-    ReduceMicrokernel,
+    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel,
+    HypercubeShuffleContractNode, MicrokernelNode, ReduceMicrokernel,
 };
 use crate::routines::attention::{
     run_hypercube_fragment_partial_attention, run_hypercube_last_arrival_shuffle_attention,
@@ -104,6 +104,18 @@ pub fn hypercube_composition_kernel<
                     &partitioning,
                     *walk,
                     blueprint.storage().clone(),
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::HypercubeShuffle(node)) => {
+                let slot_tensor = slots.as_mut().unwrap();
+                let arrival_slice = arrivals.unwrap();
+                run_hypercube_shuffle::<EA, VO, O::Served<E>>(
+                    operands,
+                    &served,
+                    slot_tensor,
+                    arrival_slice,
+                    &partitioning,
+                    *node,
                 );
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(microkernel)) => {
@@ -279,6 +291,37 @@ fn run_hypercube_staged<EA: Numeric, VO: Size, D: ServedDestination>(
             merge,
             served,
             storage.clone(),
+        );
+    }
+}
+
+#[cube]
+fn run_hypercube_shuffle<EA: Numeric, VO: Size, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    slots: &mut TileTensor<'_>,
+    arrivals: &[Atomic<u32>],
+    partitioning: &Partitioning,
+    #[comptime] node: HypercubeShuffleContractNode,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+
+    let stages = comptime!(partitioning.levels()[1].clone());
+    let portion = partitioning.walk().portion(stages.clone());
+
+    for i in 0..portion.touched() {
+        let tile = portion.region(i);
+        let (from, steps) = portion.nth_steps(i);
+
+        let merge = slots.last_arrival::<VO>(partitioning, &portion, i, arrivals);
+        node.microkernel.runtime().matmul_portion::<EA, D>(
+            tile.over(&stages).range(from, steps),
+            &a.at(&tile),
+            &b.at(&tile),
+            merge,
+            served,
+            node.reads,
         );
     }
 }

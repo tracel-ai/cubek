@@ -293,9 +293,9 @@ mod tests {
         amax_problem.epilogue.amax = true;
         let amax_plan = ExecutionPlan::plan_composable(&hw, &amax_problem)
             .expect("float + amax gated product compiles");
-        assert_eq!(amax_plan.stages().len(), 2);
+        assert_eq!(amax_plan.stages().len(), 1);
         assert!(amax_plan.stages()[0].problem.has_contraction());
-        assert!(amax_plan.stages()[1].problem.has_reduction());
+        assert!(amax_plan.stages()[0].problem.has_reduction());
 
         let nvfp4_plan = ExecutionPlan::plan_composable(
             &hw,

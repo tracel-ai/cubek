@@ -98,6 +98,9 @@ pub fn plane_composition_kernel<
             MicrokernelNode::Map(MapMicrokernel::Plane(microkernel)) => {
                 run_plane_map::<E, O::Served<E>>(operands, &served, &partitioning, *microkernel);
             }
+            MicrokernelNode::Map(MapMicrokernel::PlaneTileCast) => {
+                run_plane_tile_cast::<O::Served<E>>(operands, &served, &partitioning);
+            }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)) => {
                 run_plane_row_reduce::<O::Served<E>>(
                     operands,
@@ -164,6 +167,20 @@ fn run_plane_map<E: Numeric, D: ServedDestination>(
             seed2,
             seed3,
         );
+    }
+}
+
+#[cube]
+fn run_plane_tile_cast<D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+) {
+    let packed = operands.input0_tile(partitioning);
+    let out = served.tile();
+    for plane in partitioning {
+        let mut dst = out.at(&plane);
+        dst.dequantize_from(&packed.at(&plane));
     }
 }
 

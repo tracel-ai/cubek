@@ -2,6 +2,7 @@
 
 mod base;
 mod kernel;
+mod region_destination;
 
 pub use base::CubeRoutine;
 pub use kernel::cube_composition_kernel;

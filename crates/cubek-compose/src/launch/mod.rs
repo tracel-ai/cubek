@@ -23,6 +23,6 @@ pub use prepared::{HypercubeMergeArgs, LaunchOperands, PreparedLaunch};
 pub use prepared_sink::PreparedSink;
 pub use raw_outputs::{RawOutputs, RawOutputsInnerCompilationArg, RawOutputsLaunch};
 pub use raw_tensor::{RawTensor, RawTensorLaunch};
-pub use sink_binding::{HypercubeExchange, SinkBinding};
+pub use sink_binding::{HypercubeExchange, SinkBinding, SinkOperands};
 pub use sink_validator::SinkValidationInput;
 pub use void_destination::VoidDestination;

@@ -1,8 +1,8 @@
 //! Operand identifiers, pure problem-level metadata, kernel-selection binding metadata, and
 //! validated stored operands: [`TensorId`], [`NodeId`], [`ProjectionKind`], [`ResampleMode`],
 //! [`NearestResampleMode`], [`ResampleRational`], [`ResampleAxis`], [`WindowDirection`],
-//! [`PrngDistribution`], [`FftLayout`], [`FftStageKind`], [`CodebookSpec`], [`OperandSpec`],
-//! [`OperandBindingSpec`], and [`StoredOperand`].
+//! [`PrngDistribution`], [`FftLayout`], [`FftStageKind`], [`InlineDims`], [`StoredTileSpec`],
+//! [`CodebookSpec`], [`OperandSpec`], [`OperandBindingSpec`], and [`StoredOperand`].
 
 mod binding;
 mod distribution;
@@ -13,7 +13,9 @@ mod spec;
 mod stored;
 mod tensor_id;
 
-pub use binding::{CodebookSpec, OperandBindingSpec};
+pub use binding::{
+    CodebookSpec, InlineDims, MAX_INLINE_DIM_COUNT, OperandBindingSpec, StoredTileSpec,
+};
 pub use distribution::PrngDistribution;
 pub use domain::{FftLayout, FftStageKind};
 pub use node_id::NodeId;
