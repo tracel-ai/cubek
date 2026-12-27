@@ -1293,6 +1293,46 @@ fn plane_tile_cast_honors_out_binding_placement() {
 }
 
 #[test]
+fn plane_tile_cast_admits_row_packed_nk_weights() {
+    use cubecl::quant::scheme::{BlockScale, BlockSize, QuantStore, QuantValue, ScaleDtype};
+    use cubek_std::layout::stored::OuterScaleSpread;
+
+    struct RowPackedTileCast;
+    impl Composable for RowPackedTileCast {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            let scheme = QuantScheme::default()
+                .with_value(QuantValue::E2M1)
+                .with_levels([
+                    BlockScale::per_block([1, 16], ScaleDtype::UE4M3),
+                    BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
+                ])
+                .with_store(QuantStore::PackedU32(8));
+            recorder.dims(&[(K, 128), (N, 96)]);
+            let packed = recorder.input(&[K, N]);
+            let out = recorder.map(MapOp::Cast, &[packed]);
+            recorder.output(out);
+            let mut in_spec = OperandBindingSpec::stored(packed, F32, scheme).with_inner_dim(K);
+            in_spec.outer_scale_spread = OuterScaleSpread::PerRow;
+            recorder.bind(in_spec);
+            recorder.bind(
+                OperandBindingSpec::plain(out, F32)
+                    .with_inner_dim(N)
+                    .with_placement(Placement {
+                        elem_alignment: ElemAlignment::dense_rows(96),
+                        start_bytes: 0,
+                    }),
+            );
+        }
+    }
+
+    let hw = devices::rtx_pro_6000();
+    let prepared =
+        PreparedLaunch::prepare_composable(&hw, &RowPackedTileCast, &plane_tile_cast_settings())
+            .expect("row-packed [N, K] weight with per-row outer scale prepares via PlaneTileCast");
+    assert!(prepared.operand_widths().is_some());
+}
+
+#[test]
 fn cube_region_contract_declines_batched_epilogue() {
     use cubek_std::matmul_dimensions::batch_dimension;
 

@@ -1031,12 +1031,13 @@ impl PlaneTileCastSpecs {
             .in_binding
             .inner_dim
             .or_else(|| Operand::dimension_of(&self.in_binding.scheme, [K, N]))
+            .or_else(|| Operand::dimension_of(&self.in_binding.scheme, [N, K]))
             .unwrap_or(K);
-        let mut operand = Operand::of_scheme(&self.in_binding.scheme, lined_dim, [K, N]).ok_or(
-            Decline::Unserved {
+        let mut operand = Operand::of_scheme(&self.in_binding.scheme, lined_dim, [K, N])
+            .or_else(|| Operand::of_scheme(&self.in_binding.scheme, lined_dim, [N, K]))
+            .ok_or(Decline::Unserved {
                 why: UNSUPPORTED_PLANE_TILE_CAST,
-            },
-        )?;
+            })?;
         if let Some(order) = self.in_binding.tile_order {
             operand = operand
                 .in_tile_order(order, N, hw.load_values(PACKED_WORD))
