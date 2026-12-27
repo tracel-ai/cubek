@@ -12,6 +12,17 @@ use cubek_std::microkernel::StageLayout;
 /// keys is a cube's
 /// ([`CubeStagedAttentionMicrokernel`](crate::attention::cube::CubeStagedAttentionMicrokernel)),
 /// with every knob a cube has.
+///
+/// # Assumptions
+///
+/// - Any `hw` passed to [`listed`](Self::listed) or
+///   [`last_arrival_listed`](Self::last_arrival_listed) accurately reports the target device's
+///   matrix-instruction capabilities and `max_shared_memory_size`.
+///
+/// # Guarantees
+///
+/// - Every returned setting appears at most once and satisfies `laid_as_named`, `held_as_named`,
+///   and `splits_values_as_named` on `hw`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeStagedAttentionMicrokernelSettings {
     pub cube: CubeStagedAttentionMicrokernelSettings,
@@ -36,40 +47,23 @@ impl HypercubeStagedAttentionMicrokernelSettings {
         },
     };
 
-    /// The hypercube's settings worth trying on `hw`, this lead first. Only the stage layouts and
-    /// query holders its cubes' planes run as named (`laid_as_named`, `held_as_named`).
-    ///
-    /// # Assumptions
-    ///
-    /// - `hw` reports the target device's matrix-instruction capabilities accurately.
-    ///
-    /// # Guarantees
-    ///
-    /// - Every returned setting appears at most once and satisfies `laid_as_named` and
-    ///   `held_as_named` on `hw`.
+    /// The hypercube's settings worth trying on `hw`, this lead first.
     pub fn listed(self, hw: &Hardware) -> Vec<Self> {
-        Self::fragments_listed(self)
+        Self::fragments_listed(self, hw)
             .into_iter()
-            .filter(|settings| settings.cube.laid_as_named(hw) && settings.cube.held_as_named(hw))
+            .filter(|settings| settings.cube.supported_as_named(hw))
             .collect()
     }
 
     /// Decode-targeted settings for last-arrival fragment attention on `hw`, `self` first: the
     /// lead, then swizzled `(1, 8)` and compact `(1, 4)` register-held-query boxes across one,
-    /// four, and eight heads and `planes_along_values ∈ {1, 2, 4}` (single- and double-buffered).
-    ///
-    /// # Assumptions
-    ///
-    /// - `hw` reports the target device's matrix-instruction capabilities accurately.
-    ///
-    /// # Guarantees
-    ///
-    /// - Every returned setting appears at most once and satisfies `laid_as_named` and
-    ///   `held_as_named` on `hw`.
+    /// four, and eight heads and `planes_along_values ∈ {1, 2, 4}` (single- and double-buffered),
+    /// plus `(1, 2)` and `(1, 1)` split-value boxes on devices whose shared memory cannot hold a
+    /// four-fragment wide-head stage.
     pub fn last_arrival_listed(self, hw: &Hardware) -> Vec<Self> {
-        Self::decode_listed(self)
+        Self::decode_listed(self, hw)
             .into_iter()
-            .filter(|settings| settings.cube.laid_as_named(hw) && settings.cube.held_as_named(hw))
+            .filter(|settings| settings.cube.supported_as_named(hw))
             .collect()
     }
 }
@@ -77,8 +71,9 @@ impl HypercubeStagedAttentionMicrokernelSettings {
 impl HypercubeStagedAttentionMicrokernelSettings {
     /// Decode-targeted settings for last-arrival fragment attention: `lead`, then single- and
     /// double-buffered swizzled `(1, 8)` and compact `(1, 4)` register-held-query boxes over one,
-    /// four, and eight heads.
-    fn decode_listed(lead: Self) -> Vec<Self> {
+    /// four, and eight heads, plus compact `(1, 2)` and `(1, 1)` split-value boxes when `hw`
+    /// requires smaller stages at wide head dims.
+    fn decode_listed(lead: Self, hw: &Hardware) -> Vec<Self> {
         let count = |count: usize| NonZeroUsize::new(count).unwrap();
         let cube = CubeStagedAttentionMicrokernelSettings::DEFAULT;
         let held_query = [
@@ -116,7 +111,11 @@ impl HypercubeStagedAttentionMicrokernelSettings {
                 ..cube
             },
         });
-        [lead].into_iter().chain(held_query).fold(
+        let compact = match CubeStagedAttentionMicrokernelSettings::needs_compact_stages(hw) {
+            true => Self::compact_decode_settings(),
+            false => Vec::new(),
+        };
+        [lead].into_iter().chain(held_query).chain(compact).fold(
             Vec::new(),
             CubeStagedAttentionMicrokernelSettings::push_unique,
         )
@@ -130,10 +129,13 @@ impl HypercubeStagedAttentionMicrokernelSettings {
     /// - single-buffered padded-row `(1, 1)` multi-head boxes over two and four heads;
     /// - register-held-query eight-head boxes over one, two, and four key fragments in padded rows
     ///   and swizzled blocks, plus single- and double-buffered swizzled `(1, 8)` boxes over one
-    ///   head (`planes_along_values ∈ {1, 2, 4}`) and four heads.
+    ///   head (`planes_along_values ∈ {1, 2, 4}`) and four heads;
+    /// - when `hw` requires compact wide-head stages, `(1, 2)` and `(1, 1)` register-held-query
+    ///   split-value boxes (`planes_along_values ∈ {2, 4}`) for single-query decode and multi-head
+    ///   prefill.
     ///
     /// Every entry holds one plane along its run of keys and is listed at most once.
-    fn fragments_listed(lead: Self) -> Vec<Self> {
+    fn fragments_listed(lead: Self, hw: &Hardware) -> Vec<Self> {
         let count = |count: usize| NonZeroUsize::new(count).unwrap();
         let cube = CubeStagedAttentionMicrokernelSettings::DEFAULT;
         let swizzled = [(1, 8), (2, 4), (2, 8)].map(|(rows, keys)| Self {
@@ -347,6 +349,10 @@ impl HypercubeStagedAttentionMicrokernelSettings {
                 },
             },
         );
+        let compact = match CubeStagedAttentionMicrokernelSettings::needs_compact_stages(hw) {
+            true => Self::compact_fragment_settings(),
+            false => Vec::new(),
+        };
         [lead]
             .into_iter()
             .chain(swizzled)
@@ -355,10 +361,50 @@ impl HypercubeStagedAttentionMicrokernelSettings {
             .chain([wide])
             .chain(padded_multi_head)
             .chain(held_query)
+            .chain(compact)
             .fold(
                 Vec::new(),
                 CubeStagedAttentionMicrokernelSettings::push_unique,
             )
+    }
+
+    /// Compact `(1, 2)` and `(1, 1)` register-held-query split-value decode settings wrapped for
+    /// the hypercube.
+    fn compact_decode_settings() -> Vec<Self> {
+        CubeStagedAttentionMicrokernelSettings::compact_decode_held_query_settings()
+            .into_iter()
+            .map(|cube| Self { cube })
+            .collect()
+    }
+
+    /// Compact `(1, 2)` and `(1, 1)` register-held-query split-value settings for single-query
+    /// decode and multi-head prefill on compact shared-memory devices.
+    fn compact_fragment_settings() -> Vec<Self> {
+        let count = |count: usize| NonZeroUsize::new(count).unwrap();
+        let multi_head = [
+            (2, 4, 2, 2, Pipelining::SINGLE),
+            (1, 4, 2, 2, Pipelining::DOUBLE),
+            (2, 4, 2, 4, Pipelining::SINGLE),
+            (1, 4, 2, 4, Pipelining::DOUBLE),
+        ]
+        .map(|(keys, heads, planes, planes_along_values, pipelining)| {
+            CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, keys)
+                    .querying(QueryHolder::Registers)
+                    .along(CacheLines::AsStored),
+                heads: count(heads),
+                planes_along_queries: count(planes),
+                planes_along_keys: NonZeroUsize::MIN,
+                planes_along_values: count(planes_along_values),
+                pipelining,
+                layout: StageLayout::SwizzledBlocks,
+            }
+        });
+        CubeStagedAttentionMicrokernelSettings::compact_decode_held_query_settings()
+            .into_iter()
+            .chain(multi_head)
+            .map(|cube| Self { cube })
+            .collect()
     }
 }
 
@@ -507,24 +553,32 @@ mod tests {
         );
     }
 
-    /// On manual-MMA hardware, `last_arrival_listed` lists the lead followed by all ten `(1, 8)`
-    /// and ten `(1, 4)` register-held-query swizzled settings without duplicates, and deduplicates
-    /// when `lead` matches one of those entries.
+    fn large_smem_manual_mma_hardware() -> Hardware {
+        devices::offering_mma(
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 8,
+                k: 16,
+            }],
+        )
+    }
+
+    /// On large shared-memory manual-MMA hardware (`99 KiB`, `16×8×16`), `last_arrival_listed`
+    /// lists the lead followed by the exact twenty `(1, 8)` and `(1, 4)` boxes without adding
+    /// compact boxes.
     #[test]
     fn last_arrival_listed_includes_one_by_eight_and_one_by_four_decode_settings_on_manual_mma() {
-        let hw = manual_mma_hardware();
+        let hw = large_smem_manual_mma_hardware();
         let listed = HypercubeStagedAttentionMicrokernelSettings::DEFAULT.last_arrival_listed(&hw);
         assert_eq!(listed.len(), 21);
         assert_eq!(
             listed[0],
             HypercubeStagedAttentionMicrokernelSettings::DEFAULT
         );
-        for (index, settings) in listed.iter().enumerate() {
-            assert!(
-                !listed[..index].contains(settings),
-                "{settings} is listed twice"
-            );
-        }
         let decode_entries: Vec<(usize, usize, usize, Pipelining)> = listed[1..]
             .iter()
             .map(|s| {
@@ -562,10 +616,95 @@ mod tests {
                 (4, 1, 4, Pipelining::DOUBLE),
             ]
         );
+    }
 
+    /// `last_arrival_listed` deduplicates when its lead already appears among the decode entries.
+    #[test]
+    fn last_arrival_listed_deduplicates_matching_lead() {
+        let hw = large_smem_manual_mma_hardware();
+        let listed = HypercubeStagedAttentionMicrokernelSettings::DEFAULT.last_arrival_listed(&hw);
         let deduped = listed[11].last_arrival_listed(&hw);
         assert_eq!(deduped.len(), 20);
         assert_eq!(deduped[0], listed[11]);
+    }
+
+    /// On compact `64 KiB` manual-MMA hardware (`16×16×16`), `last_arrival_listed` yields
+    /// exclusively unique entries.
+    #[test]
+    fn last_arrival_listed_contains_only_unique_settings_on_compact_shared_memory() {
+        let hw = manual_mma_hardware();
+        let last_arrival =
+            HypercubeStagedAttentionMicrokernelSettings::DEFAULT.last_arrival_listed(&hw);
+        for (index, settings) in last_arrival.iter().enumerate() {
+            assert!(
+                !last_arrival[..index].contains(settings),
+                "{settings} is listed twice"
+            );
+        }
+    }
+
+    /// On compact `64 KiB` manual-MMA hardware (`16×16×16`), `last_arrival_listed` appends the
+    /// eight compact `(1, 2)` and `(1, 1)` `planes_along_values ∈ {2, 4}` decode boxes.
+    #[test]
+    fn last_arrival_listed_includes_compact_split_value_boxes_on_64k_lds() {
+        let hw = manual_mma_hardware();
+        let last_arrival =
+            HypercubeStagedAttentionMicrokernelSettings::DEFAULT.last_arrival_listed(&hw);
+        assert_eq!(last_arrival.len(), 29);
+        let compact: Vec<(usize, usize, usize, Pipelining)> = last_arrival[21..]
+            .iter()
+            .map(|s| {
+                assert!(s.cube.is_decode_held_query());
+                (
+                    s.cube.plane.seq_kv.get(),
+                    s.cube.heads.get(),
+                    s.cube.planes_along_values.get(),
+                    s.cube.pipelining,
+                )
+            })
+            .collect();
+        assert_eq!(
+            compact,
+            vec![
+                (2, 1, 2, Pipelining::SINGLE),
+                (2, 1, 2, Pipelining::DOUBLE),
+                (2, 1, 4, Pipelining::SINGLE),
+                (2, 1, 4, Pipelining::DOUBLE),
+                (1, 1, 2, Pipelining::SINGLE),
+                (1, 1, 2, Pipelining::DOUBLE),
+                (1, 1, 4, Pipelining::SINGLE),
+                (1, 1, 4, Pipelining::DOUBLE),
+            ]
+        );
+    }
+
+    /// On compact `64 KiB` manual-MMA hardware (`16×16×16`), `listed` includes compact decode
+    /// split-value boxes.
+    #[test]
+    fn fragment_listed_includes_compact_decode_split_value_boxes_on_64k_lds() {
+        let hw = manual_mma_hardware();
+        let listed = HypercubeStagedAttentionMicrokernelSettings::DEFAULT.listed(&hw);
+        assert!(listed.iter().any(|s| {
+            s.cube.plane.query == QueryHolder::Registers
+                && s.cube.plane.seq_kv.get() == 2
+                && s.cube.planes_along_values.get() == 4
+                && s.cube.heads.get() == 1
+        }));
+    }
+
+    /// On compact `64 KiB` manual-MMA hardware (`16×16×16`), `listed` includes compact multi-head
+    /// prefill split-value boxes.
+    #[test]
+    fn fragment_listed_includes_compact_prefill_split_value_boxes_on_64k_lds() {
+        let hw = manual_mma_hardware();
+        let listed = HypercubeStagedAttentionMicrokernelSettings::DEFAULT.listed(&hw);
+        assert!(listed.iter().any(|s| {
+            s.cube.plane.query == QueryHolder::Registers
+                && s.cube.plane.seq_kv.get() == 1
+                && s.cube.planes_along_values.get() == 4
+                && s.cube.heads.get() == 4
+                && s.cube.planes_along_queries.get() == 2
+        }));
     }
 
     /// On CMMA-only hardware, `last_arrival_listed` filters out swizzled register-held-query

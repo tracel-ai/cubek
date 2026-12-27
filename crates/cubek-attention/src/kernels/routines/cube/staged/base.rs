@@ -1077,4 +1077,309 @@ mod tests {
             AttentionRead::all(ElemType::Float(FloatKind::TF32))
         );
     }
+
+    fn wide_head_512_problem(kv_elem: ElemType, seq_q: usize) -> AttentionRoutineProblem {
+        use crate::kernels::{AttentionVisibility, QueryDimension, QueryLayout, QueryPlacement};
+        const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+
+        let visibility = AttentionVisibility::new(seq_q > 1, None, QueryPlacement::Last);
+        let dimension = QueryDimension::new(seq_q, visibility);
+        let (group, q_count, read_vis) = dimension.read(8, seq_q, visibility);
+        let mut problem = AttentionRoutineProblem {
+            group_count: group,
+            query_count: q_count,
+            visibility: read_vis,
+            queries: QueryLayout::Dense { dimension },
+            cache: AttentionCacheLayout::Pages { page_size: 64 },
+            ..AttentionRoutineProblem::dense((1, 16, 2), (seq_q, 4096), (512, 512), BF16)
+        };
+        problem.elements.key = kv_elem;
+        problem.elements.value = kv_elem;
+        problem
+    }
+
+    fn surviving_split_value_boxes(
+        hw: &Hardware,
+        listed: &[Settings],
+        problem: &AttentionRoutineProblem,
+        decode_only: bool,
+    ) -> Vec<(Settings, CubeStagedAttentionRoutineBlueprint, Grid)> {
+        listed
+            .iter()
+            .filter(|s| s.microkernel.planes_along_values.get() > 1)
+            .filter(|s| !decode_only || s.microkernel.is_decode_held_query())
+            .filter_map(|s| {
+                CubeStagedAttentionRoutine::prepare(hw, problem, s)
+                    .ok()
+                    .map(|(bp, grid)| (*s, bp, grid))
+            })
+            .collect()
+    }
+
+    /// On 64 KiB shared-memory square-MMA hardware, `CubeStaged` lists `planes_along_values ∈
+    /// {2, 4}` decode (`seq_q = 1`, `is_decode_held_query`) boxes that prepare within 64 KiB LDS
+    /// at `head_dim = val_dim = 512` over `e4m3` and `bf16` KV caches.
+    #[test]
+    fn wide_head_512_decode_split_value_boxes_prepare_within_64k_lds() {
+        use crate::kernels::test_support::manual_mma_64k_lds_with_bf16;
+        const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+
+        let hw = manual_mma_64k_lds_with_bf16();
+        let listed = CubeStagedAttentionRoutine::settings(&hw);
+        for kv_elem in [E4M3, BF16] {
+            let problem = wide_head_512_problem(kv_elem, 1);
+            let surviving = surviving_split_value_boxes(&hw, &listed, &problem, true);
+            assert!(
+                surviving
+                    .iter()
+                    .any(|(s, _, _)| s.microkernel.planes_along_values.get() == 2),
+                "missing pv=2 decode for kv={kv_elem:?}"
+            );
+            assert!(
+                surviving
+                    .iter()
+                    .any(|(s, _, _)| s.microkernel.planes_along_values.get() == 4),
+                "missing pv=4 decode for kv={kv_elem:?}"
+            );
+            for (s, _, grid) in &surviving {
+                assert!(
+                    grid.shared_memory <= 64 * 1024,
+                    "{s} exceeded 64 KiB LDS: {}",
+                    grid.shared_memory
+                );
+            }
+        }
+    }
+
+    /// On 64 KiB shared-memory square-MMA hardware, `CubeStaged` lists `planes_along_values ∈
+    /// {2, 4}` prefill (`seq_q ∈ {64, 512}`) boxes that prepare within 64 KiB LDS at
+    /// `head_dim = val_dim = 512` over `e4m3` and `bf16` KV caches.
+    #[test]
+    fn wide_head_512_prefill_split_value_boxes_prepare_within_64k_lds() {
+        use crate::kernels::test_support::manual_mma_64k_lds_with_bf16;
+        const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+
+        let hw = manual_mma_64k_lds_with_bf16();
+        let listed = CubeStagedAttentionRoutine::settings(&hw);
+        for kv_elem in [E4M3, BF16] {
+            for seq_q in [64usize, 512] {
+                let problem = wide_head_512_problem(kv_elem, seq_q);
+                let surviving = surviving_split_value_boxes(&hw, &listed, &problem, false);
+                assert!(
+                    surviving
+                        .iter()
+                        .any(|(s, _, _)| s.microkernel.planes_along_values.get() == 2),
+                    "missing pv=2 prefill for kv={kv_elem:?} seq_q={seq_q}"
+                );
+                assert!(
+                    surviving
+                        .iter()
+                        .any(|(s, _, _)| s.microkernel.planes_along_values.get() == 4),
+                    "missing pv=4 prefill for kv={kv_elem:?} seq_q={seq_q}"
+                );
+                for (s, _, grid) in &surviving {
+                    assert!(
+                        grid.shared_memory <= 64 * 1024,
+                        "{s} exceeded 64 KiB LDS: {}",
+                        grid.shared_memory
+                    );
+                }
+            }
+        }
+    }
+
+    /// On 64 KiB shared-memory square-MMA hardware, every surviving `e4m3` `planes_along_values = 4`
+    /// box at `head_dim = val_dim = 512` stays within `256` estimated registers across decode and
+    /// prefill.
+    #[test]
+    fn wide_head_512_e4m3_four_value_planes_stay_within_256_registers() {
+        use crate::kernels::test_support::manual_mma_64k_lds_with_bf16;
+
+        let hw = manual_mma_64k_lds_with_bf16();
+        let listed = CubeStagedAttentionRoutine::settings(&hw);
+        for seq_q in [1usize, 64, 512] {
+            let problem = wide_head_512_problem(E4M3, seq_q);
+            let surviving = surviving_split_value_boxes(&hw, &listed, &problem, seq_q == 1);
+            let pv4: Vec<_> = surviving
+                .iter()
+                .filter(|(s, _, _)| s.microkernel.planes_along_values.get() == 4)
+                .collect();
+            assert!(!pv4.is_empty(), "missing pv=4 for seq_q={seq_q}");
+            for (s, bp, grid) in pv4 {
+                let mut est = KernelEstimate::from(grid);
+                CubeStagedAttentionRoutine::estimate(&problem, bp, grid, &mut est);
+                let regs = est.work.expect("work").registers;
+                assert!(
+                    regs <= 256,
+                    "{s} pv=4 exceeded 256 regs for seq_q={seq_q}: {regs}"
+                );
+            }
+        }
+    }
+
+    /// On 64 KiB shared-memory square-MMA hardware at `head_dim = val_dim = 512` (`bf16` Q,
+    /// `e4m3` paged KV), `CubeStaged` prefill (`seq_q = 64`, `planes_along_values = 4`) prepares
+    /// within 64 KiB LDS and expands cleanly into CubeCL IR for both `SwizzledBlocks` and
+    /// `AlongKeys` / `PaddedRows`.
+    #[test]
+    fn wide_head_512_prefill_expands_in_64k_lds() {
+        use crate::kernels::binder::AttentionQueryArg;
+        use crate::kernels::test_support::{expansion_scope, manual_mma_64k_lds_with_bf16};
+        use crate::kernels::{
+            AttentionBinder, AttentionCache, AttentionQueries, AttentionScoring, AttentionTensors,
+            AttentionVisibility, KvSource, QueryPlacement,
+        };
+        use cubecl::ir::UIntKind;
+        use cubecl::prelude::{
+            ComptimeOption, ComptimeOptionArgs, ComptimeOptionExpand, Const, DynamicScalar,
+            GenericSlot, LaunchArg,
+        };
+        use cubecl::std::tensor::TensorHandle;
+        use cubecl::tile::Partitioning;
+        use cubecl::tile::launch::{Buffered, Destination, OutputArgs, StoredTileOperand};
+        use cubek_compose::{
+            CompositionBlueprint, KernelOperands, KernelOperandsLaunch, RawTensorLaunch,
+            cube_composition_kernel,
+        };
+        use cubek_std::scope::Scope;
+        use cubek_std::tensor::PlainTensor;
+
+        const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+        const U32: ElemType = ElemType::UInt(UIntKind::U32);
+
+        let hw = manual_mma_64k_lds_with_bf16();
+        let (batch, heads, kv_heads, head_dim, val_dim) = (1, 16, 2, 512, 512);
+        let (page_size, pages_per_seq) = (64, 4);
+        let client = cubecl::test_device().client();
+        let zeros = |shape: &[usize], elem: ElemType| {
+            PlainTensor::from_handle(TensorHandle::zeros(&client, shape.to_vec(), elem))
+        };
+        let keys = zeros(&[pages_per_seq, kv_heads, page_size, head_dim], E4M3);
+        let values = zeros(&[pages_per_seq, kv_heads, page_size, val_dim], E4M3);
+        let page_table = zeros(&[batch, pages_per_seq], U32);
+        let kv = KvSource::new(AttentionCache::float(keys, values)).paged(page_table);
+        let lengths = zeros(&[batch], U32);
+        let prefill_queries = AttentionQueries::Dense {
+            query: zeros(&[batch, heads, 64, head_dim], BF16),
+            lengths,
+        };
+        let prefill_out = zeros(&[batch, 64, heads, val_dim], BF16);
+        let prefill_tensors = AttentionTensors::attention(
+            &client,
+            prefill_queries,
+            kv,
+            AttentionScoring::standard(AttentionVisibility::new(true, None, QueryPlacement::Last)),
+            prefill_out,
+        )
+        .expect("prefill tensors");
+        let prefill_problem = prefill_tensors.problem();
+        let prefill_binder = AttentionBinder::new(&prefill_tensors);
+        let listed_cube = CubeStagedAttentionRoutine::settings(&hw);
+
+        for (seq_kv, value_lines, layout, pipelining) in [
+            (
+                2usize,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+                Pipelining::SINGLE,
+            ),
+            (
+                1,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+                Pipelining::DOUBLE,
+            ),
+        ] {
+            let setting = listed_cube
+                .iter()
+                .copied()
+                .find(|s| {
+                    s.microkernel.planes_along_values.get() == 4
+                        && s.microkernel.heads.get() == 4
+                        && s.microkernel.planes_along_queries.get() == 2
+                        && s.microkernel.plane.seq_kv.get() == seq_kv
+                        && s.microkernel.plane.value_lines == value_lines
+                        && s.microkernel.layout == layout
+                        && s.microkernel.pipelining == pipelining
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing prefill setting seq_kv={seq_kv} {value_lines:?} {layout:?}")
+                });
+            let (bp, grid) = CubeStagedAttentionRoutine::prepare(&hw, prefill_problem, &setting)
+                .unwrap_or_else(|e| panic!("prepare prefill seq_kv={seq_kv}: {e:?}"));
+            assert!(grid.shared_memory <= 64 * 1024);
+            let mut bind_grid = grid.clone();
+            bind_grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+            bind_grid.shared_memory = 0;
+            let binding = prefill_binder
+                .bind(&bp, &bind_grid, &AttentionQueryArg::AsStored)
+                .expect("prefill binds");
+            let (key_a, val_a) = binding.cache.into_tiles().expect("float cache");
+            let [sum, _, staged, prob] = bp
+                .microkernel
+                .served(&prefill_problem.work_item())
+                .served_kernel_elements();
+            let out_elem = prefill_problem.elements.out;
+            let composed = CompositionBlueprint::for_attention_with(
+                Scope::Cube,
+                cubek_compose::AttentionMicrokernel::CubeStaged {
+                    microkernel: bp.microkernel,
+                    visibility: prefill_problem.visibility,
+                    compact: bp.compact_packed_queries,
+                },
+                bp.shared_memory.clone(),
+                1,
+                1,
+            );
+            let operands_arg = KernelOperandsLaunch::attention(
+                binding.query,
+                key_a,
+                val_a,
+                None,
+                binding.tables.mask,
+                binding.tables.distance_bias,
+                RawTensorLaunch::u32(binding.lengths),
+                None,
+                &[binding.query_count, 1, prefill_problem.key_count as u32],
+                binding.scale,
+            );
+            let (mut launcher, mut builder) = expansion_scope(&hw, grid.launch.cube_dim);
+            type Es = DynamicScalar<GenericSlot<1>>;
+            type Ev = DynamicScalar<GenericSlot<2>>;
+            type Eo = DynamicScalar<GenericSlot<3>>;
+            builder.scope.register_type::<Es>(staged);
+            builder.scope.register_type::<Ev>(prob);
+            builder.scope.register_type::<Eo>(out_elem);
+            let operands_c = KernelOperands::register(operands_arg, &mut launcher);
+            let unbound_c = <ComptimeOption<
+                <StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+            > as LaunchArg>::register(
+                ComptimeOptionArgs::None, &mut launcher
+            );
+            let o_c = <Buffered as Destination>::Arg::<Eo>::register(
+                OutputArgs::Tensor(binding.out),
+                &mut launcher,
+            );
+            let part_c = Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
+            let operands_e = KernelOperands::expand(&operands_c, &mut builder);
+            let unbound_e = <ComptimeOption<
+                <StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+            > as LaunchArg>::expand(&unbound_c, &mut builder);
+            let mut o_e = <Buffered as Destination>::Arg::<Eo>::expand(&o_c, &mut builder);
+            let part_e = Partitioning::expand(&part_c, &mut builder);
+            let mut raw_out_e = ComptimeOptionExpand::None;
+            cube_composition_kernel::expand::<f32, Es, Ev, Eo, Const<1>, Buffered, StoredTileOperand>(
+                &builder.scope,
+                1,
+                &operands_e,
+                &unbound_e,
+                &mut o_e,
+                ComptimeOptionExpand::None,
+                &mut raw_out_e,
+                part_e,
+                composed,
+                [sum, staged, prob, out_elem],
+            );
+        }
+    }
 }
