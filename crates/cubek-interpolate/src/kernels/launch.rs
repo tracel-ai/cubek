@@ -171,7 +171,7 @@ mod tests {
         let options = InterpolateOptions::new(InterpolateMode::Lanczos3).with_align_corners(false);
         let problem = InterpolateRoutineProblem {
             forward: InterpolateForwardProblem::from_input_output_shapes(
-                &[1, 64, 64, 64].into(),
+                &[1, 256, 256, 64].into(),
                 &[2, 2],
                 options,
             ),
