@@ -2,7 +2,7 @@
 
 use cubecl::{
     client::Client,
-    ir::ElemType,
+    ir::{ElemType, UIntKind},
     prelude::*,
     quant::scheme::QuantScheme,
     std::tensor::TensorHandle,
@@ -98,6 +98,105 @@ pub fn stored_tile(
             .dimensions()
             .map(|dimension| (dimension, region.along(dimension))),
     ))
+}
+
+/// The tile a load stores matmul input `input` of `k_extent` contracted values in on `hw`, over
+/// the input's two dimensions: [`stored_tile`] where it divides `k_extent`, or, for packed codes
+/// stored [`TileWords::RowByRow`], the largest power-of-two halving of its contraction edge that
+/// divides `k_extent`, stays whole scale blocks, and holds a single device word load within one
+/// row.
+///
+/// # Guarantees
+///
+/// - Returns `None` whenever [`stored_tile`] returns `None`.
+/// - Returns [`stored_tile`] unchanged for float elements, for [`TileWords::BlockByBlock`]
+///   devices, whenever [`stored_tile`]'s contraction edge already divides `k_extent`, or when no
+///   valid halving divides `k_extent`.
+/// - When a halved contraction edge is returned, it divides `k_extent`, is a multiple of the
+///   scheme's contraction scale block size, and holds at least one device `u32` load within a
+///   single row of the tile.
+pub fn stored_tile_for_k(
+    hw: &Hardware,
+    input: MatmulOperand,
+    values: StoredValues,
+    contracted: ElemType,
+    k_extent: usize,
+) -> Option<Space> {
+    let preferred = stored_tile(hw, input, values, contracted)?;
+    let StoredValues::Packed(scheme) = values else {
+        return Some(preferred);
+    };
+    Some(fit_packed_tile_to_k(
+        hw, input, &scheme, preferred, k_extent,
+    ))
+}
+
+/// Halving divisor applied to a `RowByRow` packed tile's contraction edge when the preferred
+/// tile does not divide the matrix's contraction extent.
+const TILE_K_HALVING_FACTOR: usize = 2;
+
+/// Packed storage word element type used to size one device load along `K`.
+const PACKED_WORD_ELEM: ElemType = ElemType::UInt(UIntKind::U32);
+
+/// Fits a packed operand's preferred storage tile to contraction extent `k_extent` by halving its
+/// `K` edge under [`TileWords::RowByRow`] when the preferred edge does not divide `k_extent`.
+fn fit_packed_tile_to_k(
+    hw: &Hardware,
+    input: MatmulOperand,
+    scheme: &QuantScheme,
+    preferred: Space,
+    k_extent: usize,
+) -> Space {
+    let preferred_k = preferred.extent(K);
+    let fitted_k = (!k_extent.is_multiple_of(preferred_k) && tile_words(hw) == TileWords::RowByRow)
+        .then(|| packed_k_block(scheme, input))
+        .flatten()
+        .and_then(|block| {
+            let values_per_load = hw.load_values(PACKED_WORD_ELEM) * scheme.num_quants();
+            halved_row_by_row_tile_k(preferred_k, k_extent, block, values_per_load)
+        });
+    match fitted_k {
+        Some(tile_k) => tile_with_k(input, &preferred, tile_k),
+        None => preferred,
+    }
+}
+
+/// Scale block extent of `scheme` along `K` when `input` packs down `K`.
+fn packed_k_block(scheme: &QuantScheme, input: MatmulOperand) -> Option<usize> {
+    Operand::of_scheme(scheme, K, input.dimensions())?.scale(K)
+}
+
+/// Largest power-of-two halving of `preferred_k` that divides `k_extent`, stays a multiple of
+/// `block`, and holds at least `values_per_load` values in one tile row; `None` if none fits.
+fn halved_row_by_row_tile_k(
+    preferred_k: usize,
+    k_extent: usize,
+    block: usize,
+    values_per_load: usize,
+) -> Option<usize> {
+    let min_k = block.max(values_per_load);
+    let mut tile_k = preferred_k;
+    while tile_k.is_multiple_of(TILE_K_HALVING_FACTOR) {
+        tile_k /= TILE_K_HALVING_FACTOR;
+        if tile_k < min_k || !tile_k.is_multiple_of(block) {
+            return None;
+        }
+        if k_extent.is_multiple_of(tile_k) {
+            return Some(tile_k);
+        }
+    }
+    None
+}
+
+/// Copies `tile` over `input`'s dimensions with its `K` edge replaced by `tile_k`.
+fn tile_with_k(input: MatmulOperand, tile: &Space, tile_k: usize) -> Space {
+    Space::new(&input.dimensions().map(|dimension| {
+        let extent = match dimension == K {
+            true => tile_k,
+            false => tile.extent(dimension),
+        };
+        (dimension, extent)
+    }))
 }
 
 /// How a matrix of `element` is stored on `client`'s device in `tile`, a tile over its rows and
@@ -217,8 +316,8 @@ mod tests {
     use super::tile_words;
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, EnumSet, FloatKind};
-    use cubek_std::devices;
     use cubek_std::layout::tile_order::TileWords;
+    use cubek_std::{Hardware, devices};
 
     /// The `16 × 8 × 16` mma the tensor-core plane decodes through.
     fn plane_fragment_mma() -> MmaConfig {
@@ -271,5 +370,142 @@ mod tests {
             .expect("NVFP4 lays a tile of whole blocks");
         assert_eq!(written.words(), TileWords::BlockByBlock);
         assert_eq!(tile_words(&devices::rdna4()), TileWords::RowByRow);
+    }
+
+    /// `stored_tile_for_k` halves `RowByRow` packed `tile_k` for non-128-divisible `K` extents
+    /// down to the larger of the scale block size and one device word load, while keeping
+    /// preferred tiles when `K` already divides them and leaving `BlockByBlock` devices, float
+    /// inputs, and indivisible `K` unchanged.
+    #[test]
+    fn stored_tile_for_k_halves_row_by_row_packed_tiles_for_non_preferred_k() {
+        use super::{StoredValues, stored_tile, stored_tile_for_k, tile_order_on};
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+        use cubek_microkernel::matmul::MatmulOperand;
+        use cubek_std::matmul_dimensions::{K, N};
+
+        let mxfp8 = QuantScheme::new(QuantValue::E4M3, QuantStore::PackedU32(1))
+            .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)]);
+        let mxfp4 = QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(1))
+            .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)]);
+        let nvfp4 = cubek_std::layout::tile_order::nvfp4_scheme();
+        let bf16 = ElemType::Float(FloatKind::BF16);
+
+        let rdna4 = devices::rdna4();
+        let tile_kn = |hw: &Hardware, values: StoredValues, k: usize| {
+            stored_tile_for_k(hw, MatmulOperand::Rhs, values, bf16, k)
+                .map(|tile| (tile.extent(K), tile.extent(N)))
+        };
+
+        // MXFP8 on RDNA4 (RowByRow, preferred 128x16, block=32, 128-bit load=16 values):
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Packed(mxfp8), 2816),
+            Some((128, 16))
+        );
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Packed(mxfp8), 2112),
+            Some((64, 16))
+        );
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Packed(mxfp8), 704),
+            Some((64, 16))
+        );
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Packed(mxfp8), 192),
+            Some((64, 16))
+        );
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Packed(mxfp8), 96),
+            Some((32, 16))
+        );
+        // Indivisible K returns preferred tile unchanged so callers report Undivided against it.
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Packed(mxfp8), 48),
+            Some((128, 16))
+        );
+
+        // MXFP8 (64, 16) RowByRow keeps scales in rows (scales_in_tiles == false).
+        let order_64 = tile_order_on(&rdna4, &mxfp8, (64, 16), (704, 2816))
+            .expect("MXFP8 64x16 RowByRow order");
+        assert_eq!(order_64.words(), TileWords::RowByRow);
+        assert!(!order_64.scales_in_tiles());
+        assert_eq!(order_64.rows_a_load(N, 4), 1);
+
+        // MXFP4 on RDNA4 (preferred 128x16, block=32, load=32 values):
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Packed(mxfp4), 704),
+            Some((64, 16))
+        );
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Packed(mxfp4), 96),
+            Some((32, 16))
+        );
+
+        // NVFP4 on RDNA4 (preferred 64x16, block=16, load=32 values -> min_k=32):
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Packed(nvfp4), 704),
+            Some((64, 16))
+        );
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Packed(nvfp4), 96),
+            Some((32, 16))
+        );
+        // K=48 would require tile_k=16 < 32 (below one 128-bit load), so stays preferred 64x16.
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Packed(nvfp4), 48),
+            Some((64, 16))
+        );
+
+        // NVFP4 and MXFP8 on Blackwell (RowByRow, preferred 128x8):
+        let blackwell = devices::offering_block_scaled(devices::rtx_pro_6000());
+        assert_eq!(
+            tile_kn(&blackwell, StoredValues::Packed(mxfp8), 704),
+            Some((64, 8))
+        );
+        assert_eq!(
+            tile_kn(&blackwell, StoredValues::Packed(nvfp4), 704),
+            Some((64, 8))
+        );
+        assert_eq!(
+            tile_kn(&blackwell, StoredValues::Packed(nvfp4), 96),
+            Some((32, 8))
+        );
+        assert_eq!(
+            tile_kn(&blackwell, StoredValues::Packed(nvfp4), 48),
+            Some((128, 8))
+        );
+
+        // Float inputs never halve.
+        let float_preferred = stored_tile(
+            &rdna4,
+            MatmulOperand::Rhs,
+            StoredValues::Elements(bf16),
+            bf16,
+        )
+        .map(|tile| (tile.extent(K), tile.extent(N)));
+        assert_eq!(
+            tile_kn(&rdna4, StoredValues::Elements(bf16), 16),
+            float_preferred
+        );
+
+        // BlockByBlock devices never halve.
+        for block_by_block in [devices::strix_halo(), devices::rdna3(), devices::m2_pro()] {
+            let preferred = stored_tile(
+                &block_by_block,
+                MatmulOperand::Rhs,
+                StoredValues::Packed(mxfp8),
+                bf16,
+            )
+            .map(|tile| (tile.extent(K), tile.extent(N)));
+            assert_eq!(
+                tile_kn(&block_by_block, StoredValues::Packed(mxfp8), 704),
+                preferred
+            );
+        }
+
+        // Devices without matrix instructions return None.
+        assert_eq!(
+            tile_kn(&devices::cpu_12(), StoredValues::Packed(mxfp8), 704),
+            None
+        );
     }
 }

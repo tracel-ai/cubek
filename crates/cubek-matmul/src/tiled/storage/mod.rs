@@ -7,6 +7,6 @@ mod query;
 
 pub use cubek_std::storage::{Dimension, StorageLevels, StoragePartitioning, StoredValues};
 pub use query::{
-    StoredStatement, empty, matrix_storage, stored_tile, tile, tile_order_on, tile_words, untile,
-    untile_into,
+    StoredStatement, empty, matrix_storage, stored_tile, stored_tile_for_k, tile, tile_order_on,
+    tile_words, untile, untile_into,
 };

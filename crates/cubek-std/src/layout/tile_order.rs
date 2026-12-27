@@ -1859,4 +1859,55 @@ mod tests {
             None
         );
     }
+
+    /// MXFP8 laid in `64 × 16` `RowByRow` tiles keeps its block scales in rows
+    /// (`scales_in_tiles() == false`), keeps every 128-bit load inside one row (`rows_a_load == 1`),
+    /// round-trips through `TileOrder::of_matrix` both dense and staggered on `K = 704` and
+    /// `K = 2112`, and stacks cleanly across slabs.
+    #[test]
+    fn mxfp8_64x16_row_by_row_round_trips_and_stacks_without_tiled_scales() {
+        let mxfp8 = down_k(QuantValue::E4M3, 32, ScaleDtype::UE8M0);
+        assert!(TileOrder::stores(&mxfp8));
+        let base = TileOrder::laid(&mxfp8, TileWords::RowByRow, (64, 16))
+            .expect("MXFP8 lays a 64 x 16 RowByRow tile");
+        assert_eq!(base.words(), TileWords::RowByRow);
+        assert_eq!(base.tile(), (64, 16));
+        assert!(!base.scales_in_tiles());
+        assert_eq!(base.scales_storage(N, 1), None);
+        assert_eq!(base.rows_a_load(N, 4), 1);
+
+        // Requesting BlockByBlock for a tile shorter than one scale word downgrades to RowByRow.
+        let downgraded = TileOrder::laid(&mxfp8, TileWords::BlockByBlock, (64, 16))
+            .expect("in_tile downgrades BlockByBlock below one scale word");
+        assert_eq!(downgraded.words(), TileWords::RowByRow);
+
+        for (k, n) in [(64, 32), (192, 64), (704, 2816), (2112, 2816)] {
+            for order in [base, base.staggered(transaction()).for_matrix(k, n)] {
+                let kernel = order.kernel_values_read(k, (N, n), 4);
+                let matrix = matrix_values(&kernel);
+                assert_eq!(
+                    TileOrder::of_matrix(&mxfp8, &matrix),
+                    Some(order),
+                    "k={k}, n={n}, order={order:?}"
+                );
+                assert_eq!(order.kernel_scales_read(k, (N, n), 1), None);
+                assert_eq!(
+                    order.kernel_values(&matrix),
+                    Some(kernel.clone()),
+                    "k={k}, n={n}"
+                );
+            }
+        }
+
+        // Stacked slabs: 4 slabs of [704, 2816] staggered.
+        let slabs = 4;
+        let slab_n = 2816;
+        let order = base
+            .staggered(transaction())
+            .for_matrix(704, slabs * slab_n);
+        let whole = order.kernel_values_read(704, (N, slabs * slab_n), 4);
+        let stacked = TileOrder::stacked(&whole, slabs)
+            .expect("64x16 RowByRow stacks whole 16-column strips per slab");
+        assert_eq!(stacked.shape()[0], slabs);
+    }
 }

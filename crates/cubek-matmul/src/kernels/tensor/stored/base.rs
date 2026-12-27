@@ -19,9 +19,7 @@ use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::{BlockScales, Operand, OuterScale, OuterScaleSpread, Packing};
 use cubek_std::layout::tile_order::{TileOrder, TileWords};
-use cubek_std::matmul_dimensions::K;
 use cubek_std::storage::{StorageLevels, StoragePartitioning, StoredValues};
-use cubek_std::value_element;
 
 /// The element a packed matrix's words and scales are bound in: whole `u32` words.
 pub const WORD: ElemType = ElemType::UInt(UIntKind::U32);
@@ -730,23 +728,7 @@ impl StoredTensor {
         values: StoredValues,
         contracted: ElemType,
     ) -> Option<Space> {
-        let (operand, element) = match values {
-            StoredValues::Packed(scheme) => {
-                if !TileOrder::stores(&scheme) {
-                    return None;
-                }
-                let operand = Operand::of_scheme(&scheme, K, input.dimensions())?;
-                (operand, value_element(scheme.value)?)
-            }
-            StoredValues::Elements(_) if hw.bulk_tensor_copy() => return None,
-            StoredValues::Elements(element) => (Operand::plain(), element),
-        };
-        let region = input.stored_region(hw, operand, element, contracted)?;
-        Some(Space::new(
-            &input
-                .dimensions()
-                .map(|dimension| (dimension, region.along(dimension))),
-        ))
+        crate::tiled::storage::stored_tile(hw, input, values, contracted)
     }
 
     /// How a matrix of `element` is stored on `client`'s device in `tile`.
@@ -862,6 +844,7 @@ pub fn union_bytes<Allocation: Ord + Copy>(
 mod tests {
     use super::*;
     use cubecl::ir::IntKind;
+    use cubek_std::matmul_dimensions::K;
     use cubek_test_utils::client;
 
     #[test]

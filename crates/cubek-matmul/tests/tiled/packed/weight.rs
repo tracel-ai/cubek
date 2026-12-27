@@ -470,3 +470,71 @@ fn an_mxfp8_weight_in_tile_order_answers_decode_at_every_setting() {
         &products,
     ));
 }
+
+/// An MXFP8 weight stored in `64 × 16` `RowByRow` tiles (keeping block scales in rows,
+/// `scales_in_tiles() == false`) on non-128-divisible `K` (`192` and `704`) matches the host
+/// reference for decode (`M = 1`) and prefill (`M = 16`, `M = 64`) against float (`bf16`),
+/// per-row `fp8`, and block-scaled `mxfp8` activations.
+#[test]
+fn mxfp8_64x16_row_by_row_matches_reference_for_decode_and_prefill() {
+    use crate::tiled::packed::fp8::Fp8Layout;
+    use cubek_std::layout::tile_order::TileWords;
+
+    let rhs = Stored::PackedInExplicitTiles {
+        format: PackedFormat::Mxfp8,
+        seed: 7,
+        words: TileWords::RowByRow,
+        tile: (64, 16),
+    };
+    let bf16 = PackedProduct::of(Stored::Bf16, rhs);
+    let fp8 = PackedProduct::of(
+        Stored::Fp8Rows {
+            layout: Fp8Layout::Rows,
+        },
+        rhs,
+    );
+    let mxfp8_lhs = PackedProduct::of(
+        Stored::Packed {
+            format: PackedFormat::Mxfp8,
+            seed: 3,
+        },
+        rhs,
+    );
+
+    let decode_products = [
+        bf16.clone().m(1).n(32).k(192),
+        bf16.clone().m(1).n(64).k(704),
+        bf16.clone().m(8).n(32).k(192),
+        fp8.clone().m(8).n(32).k(192),
+        fp8.clone().m(4).n(64).k(704),
+    ];
+    let prefill_products = [
+        bf16.clone().m(16).n(32).k(192),
+        bf16.m(64).n(64).k(704),
+        fp8.clone().m(16).n(32).k(192),
+        fp8.m(64).n(64).k(704),
+        mxfp8_lhs.clone().m(16).n(32).k(192),
+    ];
+
+    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    plane.check_some(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
+        &decode_products,
+    ));
+    plane.check_some(plane.at(
+        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
+        &[mxfp8_lhs.m(4).n(32).k(192)],
+    ));
+
+    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    staged.check(staged.at(
+        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
+        &prefill_products,
+    ));
+
+    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+    hypercube.check(hypercube.at(
+        HypercubeLastArrivalMatmulRoutine::packed_settings(hypercube.hw()),
+        &prefill_products,
+    ));
+}

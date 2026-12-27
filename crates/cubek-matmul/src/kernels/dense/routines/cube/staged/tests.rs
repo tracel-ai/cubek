@@ -3494,4 +3494,131 @@ mod base {
             );
         }
     }
+
+    /// An MXFP8 weight laid in `64 × 16` `RowByRow` tiles (with block scales kept in rows) at
+    /// `K = 704` and `K = 2112`, `N = 2816` prepares cleanly on RDNA4 across `PlaneShuffle`
+    /// (`one_tile_by_block` with `units_along_k = 2, groups_along_n = 16`), `CubeStaged`
+    /// (`stage_steps = 2`, both `bf16` and `fp8_per_row` activations), and
+    /// `HypercubeLastArrival`.
+    #[test]
+    fn mxfp8_64x16_row_by_row_prepares_on_rdna4_for_decode_and_prefill() {
+        use crate::kernels::{
+            HypercubeLastArrivalMatmulRoutine, MatmulWorkspaceCapacity, PlaneShuffleMatmulRoutine,
+        };
+        use cubecl::ir::UIntKind;
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+
+        let hw = devices::rdna4();
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let mxfp8 = QuantScheme::new(QuantValue::E4M3, QuantStore::PackedU32(1))
+            .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)]);
+        let order = TileOrder::laid(&mxfp8, TileWords::RowByRow, (64, 16))
+            .expect("MXFP8 lays a 64 x 16 RowByRow tile");
+        assert!(!order.scales_in_tiles());
+        let rhs_operand = Operand::of_scheme(&mxfp8, K, [K, N])
+            .and_then(|operand| {
+                operand.in_tile_order(order, N, hw.load_values(ElemType::UInt(UIntKind::U32)))
+            })
+            .expect("MXFP8 reads in 64 x 16 RowByRow tile order");
+        let rhs_packing = Packing {
+            operand: rhs_operand,
+            scheme: mxfp8,
+        };
+        let rhs_tile = Some(MatmulStoredTile {
+            rows: 16,
+            columns: 64,
+        });
+
+        for k in [704usize, 2112] {
+            let n = 2816;
+            let base_problem = |m: usize, lhs_elem: ElemType| MatmulRoutineProblem {
+                stored_tiles: MatmulOperands {
+                    lhs: None,
+                    rhs: rhs_tile,
+                    out: None,
+                },
+                ..MatmulRoutineProblem::packed(
+                    m,
+                    n,
+                    k,
+                    lhs_elem,
+                    MatmulOperands {
+                        lhs: None,
+                        rhs: Some(rhs_packing),
+                        out: None,
+                    },
+                )
+            };
+
+            // 1. Decode M=1: PlaneShuffle `one_tile_by_block` prepares with 2 units along K x 16 along N.
+            let decode = base_problem(1, bf16);
+            let one_tile_by_block: Vec<_> = PlaneShuffleMatmulRoutine::packed_settings(&hw)
+                .into_iter()
+                .filter(|setting| {
+                    setting.microkernel.by_block
+                        && setting.microkernel.k_split
+                            == cubek_microkernel::matmul::plane::PlaneShuffleKSplit::Run(
+                                cubecl::tile::layout::Run::StoredTile,
+                            )
+                })
+                .filter_map(|setting| {
+                    PlaneShuffleMatmulRoutine::prepare(&hw, &decode, &setting)
+                        .ok()
+                        .map(|(bp, _)| bp)
+                })
+                .collect();
+            assert!(
+                !one_tile_by_block.is_empty(),
+                "expected PlaneShuffle one_tile_by_block to prepare on RDNA4 for K={k}"
+            );
+            for bp in &one_tile_by_block {
+                assert_eq!(bp.microkernel.units_along_k(), 2);
+                assert_eq!(bp.microkernel.groups_along_n(), 16);
+            }
+
+            // 2. Prefill M=16, 64, 512 with both BF16 LHS and fp8_per_row (E4M3) LHS:
+            for m in [16usize, 64, 512] {
+                let bf16_prefill = base_problem(m, bf16);
+                let fp8_prefill = base_problem(m, bf16).with_lhs_in(e4m3);
+
+                for (label, problem) in [("bf16", bf16_prefill), ("fp8_per_row", fp8_prefill)] {
+                    let staged_ok: Vec<_> = CubeStagedMatmulRoutine::packed_settings(&hw)
+                        .into_iter()
+                        .filter(|setting| {
+                            CubeStagedMatmulRoutine::prepare(&hw, &problem, setting).is_ok()
+                        })
+                        .collect();
+                    assert!(
+                        staged_ok
+                            .iter()
+                            .any(|setting| setting.microkernel.stage_steps.get() == 2),
+                        "expected stage_steps=2 CubeStaged setting to prepare on RDNA4 for \
+                         M={m}, K={k}, lhs={label}"
+                    );
+
+                    if m == 512 {
+                        let hc_problem = problem
+                            .clone()
+                            .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+                        let hc_ok = HypercubeLastArrivalMatmulRoutine::packed_settings(&hw)
+                            .into_iter()
+                            .any(|setting| {
+                                HypercubeLastArrivalMatmulRoutine::prepare(
+                                    &hw,
+                                    &hc_problem,
+                                    &setting,
+                                )
+                                .is_ok()
+                            });
+                        assert!(
+                            hc_ok,
+                            "expected HypercubeLastArrival to prepare on RDNA4 for M={m}, K={k}, \
+                             lhs={label}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
