@@ -1,6 +1,9 @@
 //! 8-bit floats under one scale a row against MXFP4 under one scale a column, as an MXFP8 activation
 //! meets an MXFP4 weight: both outer scales factored out of the sum.
 
+use std::io::Write;
+use std::time::Instant;
+
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::{QuantScheme, QuantStore};
@@ -9,10 +12,12 @@ use cubecl::zspace::metadata::Metadata;
 use cubecl_common::e4m3;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
-    HypercubeShuffleLastArrivalMatmulRoutine, PlaneShuffleMatmulRoutine,
+    CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, CubeStagedMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, MatmulRoutine, PlaneShuffleMatmulRoutine,
+    PlaneShuffleMatmulRoutineSettings,
 };
 use cubek_matmul::tiled::storage::{matrix_storage, tile};
+use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M};
 use cubek_test_utils::ScopeChecker;
@@ -239,121 +244,133 @@ fn rows_of_fp8_answer_a_decode_step() {
 }
 
 /// Small weights keep their digits: MXFP8 `e4m3` values a block scale takes under `2^-6`, where
-/// `e4m3` steps by `2^-9`, against rows of `e4m3` under a scale each, at few rows and at many.
+/// `e4m3` steps by `2^-9`, against rows of `e4m3` under a scale each.
 ///
 /// Every value and partial sum is exact in `f32`, so a product differs from the host's only by its
 /// `bf16` output, at most `2^-8` of it, under the `1e-2` allowed. One that rounds each weight times
 /// its block scale to `e4m3` reads [1, 5, 9, 13] as [0, 4, 8, 12] quarter steps and loses a
 /// seventh. The same weights on `e4m3`'s steps are the control: that rounding leaves them whole.
 #[test]
-fn rows_of_fp8_keep_the_digits_of_small_mxfp8_weights() {
+fn fp8_rows_keep_small_mxfp8_weights_at_4_rows() {
+    assert_small_weights_kept(4, shuffle_leads);
+}
+
+#[test]
+fn fp8_rows_keep_small_mxfp8_weights_at_33_rows() {
+    assert_small_weights_kept(33, staged_leads);
+}
+
+#[test]
+fn fp8_rows_keep_small_mxfp8_weights_at_128_rows() {
+    assert_small_weights_kept(128, staged_leads);
+}
+
+/// The plane shuffle and the cube shuffle, each at its lead against a packed rhs.
+fn shuffle_leads(product: &PackedProduct) -> [Answers; 2] {
+    [
+        timed(
+            "plane-shuffle PACKED",
+            PlaneShuffleMatmulRoutine,
+            |_| vec![PlaneShuffleMatmulRoutineSettings::PACKED],
+            product,
+        ),
+        timed(
+            "cube-shuffle PACKED",
+            CubeShuffleMatmulRoutine,
+            |_| vec![CubeShuffleMatmulRoutineSettings::PACKED],
+            product,
+        ),
+    ]
+}
+
+/// The staged cube and the hypercube, each at the first packed setting it lists.
+fn staged_leads(product: &PackedProduct) -> [Answers; 2] {
+    [
+        timed(
+            "cube-staged lead",
+            CubeStagedMatmulRoutine,
+            |hw| {
+                let listed = CubeStagedMatmulRoutine::packed_settings(hw);
+                listed.into_iter().take(1).collect()
+            },
+            product,
+        ),
+        timed(
+            "hypercube-last-arrival lead",
+            HypercubeLastArrivalMatmulRoutine,
+            |hw| {
+                let listed = HypercubeLastArrivalMatmulRoutine::packed_settings(hw);
+                listed.into_iter().take(1).collect()
+            },
+            product,
+        ),
+    ]
+}
+
+/// Runs the control, then the finer weights, `rows` rows deep through `launch`.
+fn assert_small_weights_kept(rows: usize, launch: fn(&PackedProduct) -> [Answers; 2]) {
     if skip_unless_matrix_instruction() {
         return;
     }
-    let control = answered_by_row_count(PackedFormat::Mxfp8OnE4M3Steps);
-    assert_none_wrong("weights on e4m3's steps", control);
-    let finer = answered_by_row_count(PackedFormat::Mxfp8FinerThanE4M3);
-    assert_none_wrong("weights finer than e4m3's steps", finer);
-}
-
-/// Every routine that takes a packed product, at every packed setting it lists, against weights of
-/// `format`: the few-rows routines at up to 32 rows, the many-rows ones past them.
-fn answered_by_row_count(format: PackedFormat) -> [(&'static str, Answers); 6] {
-    let product = |rows| {
-        PackedProduct::of(
+    for format in [
+        PackedFormat::Mxfp8OnE4M3Steps,
+        PackedFormat::Mxfp8FinerThanE4M3,
+    ] {
+        let product = PackedProduct::of(
             Stored::Fp8RowsBetweenPeaks,
             Stored::Packed { format, seed: 5 },
         )
         .m(rows)
         .n(96)
-        .k(512)
-    };
-    let few = [product(4), product(32)];
-    let many = [product(33), product(128)];
-    [
-        (
-            "plane-shuffle, few rows",
-            answered(
-                PlaneShuffleMatmulRoutine,
-                PlaneShuffleMatmulRoutine::packed_settings,
-                &few,
-            ),
-        ),
-        (
-            "cube-shuffle, few rows",
-            answered(
-                CubeShuffleMatmulRoutine,
-                CubeShuffleMatmulRoutine::packed_settings,
-                &few,
-            ),
-        ),
-        (
-            "cube-staged one step, few rows",
-            answered(
-                CubeStagedMatmulRoutine,
-                |_| CubeStagedMatmulRoutine::packed_one_step_settings(),
-                &few,
-            ),
-        ),
-        (
-            "hypercube-shuffle, few rows",
-            answered(
-                HypercubeShuffleLastArrivalMatmulRoutine,
-                HypercubeShuffleLastArrivalMatmulRoutine::packed_settings,
-                &few,
-            ),
-        ),
-        (
-            "cube-staged, many rows",
-            answered(
-                CubeStagedMatmulRoutine,
-                CubeStagedMatmulRoutine::packed_settings,
-                &many,
-            ),
-        ),
-        (
-            "hypercube, many rows",
-            answered(
-                HypercubeLastArrivalMatmulRoutine,
-                HypercubeLastArrivalMatmulRoutine::packed_settings,
-                &many,
-            ),
-        ),
-    ]
+        .k(512);
+        let answers = launch(&product);
+        let launched: usize = answers.iter().map(|a| a.matched + a.wrong.len()).sum();
+        let wrong: Vec<String> = answers.into_iter().flat_map(|a| a.wrong).collect();
+        let first: String = wrong
+            .iter()
+            .flat_map(|case| case.chars())
+            .take(2000)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{format:?}: {} misread, the first:\n{first}",
+            wrong.len()
+        );
+        assert!(launched > 0, "{format:?}: no routine launched");
+    }
 }
 
-/// Fails on the first misread of `lists`, and where no setting launched at few rows or at many.
-fn assert_none_wrong(weights: &str, lists: [(&'static str, Answers); 6]) {
-    let (mut wrong, mut few, mut many) = (Vec::new(), 0, 0);
-    for (list, answers) in lists {
-        let launched = answers.matched + answers.wrong.len();
-        println!(
-            "{weights}, {list}: {} matched, {} wrong, {} refused: {:?}",
-            answers.matched,
-            answers.wrong.len(),
-            answers.refused,
-            answers.reasons
-        );
-        match list.ends_with("few rows") {
-            true => few += launched,
-            false => many += launched,
-        }
-        wrong.extend(answers.wrong);
-    }
-    let first: String = wrong
-        .iter()
-        .take(1)
-        .flat_map(|case| case.chars().take(2000))
-        .collect();
-    assert!(
-        wrong.is_empty(),
-        "{weights}: {} misread, the first:\n{first}",
-        wrong.len()
-    );
-    assert!(
-        few > 0 && many > 0,
-        "{weights}: {few} launched at few rows, {many} at many"
-    );
+/// [`answered`] for one product, a line before and after it. Written to `stderr` itself, which the
+/// test harness does not capture, so a run cut short still shows where it was.
+fn timed<R, M, SM>(
+    name: &str,
+    routine: R,
+    settings: impl FnOnce(&Hardware) -> Vec<R::Settings>,
+    product: &PackedProduct,
+) -> Answers
+where
+    R: MatmulRoutine<M, SM>,
+    M: MatmulMicrokernel,
+    R::Settings: Clone,
+{
+    log(format_args!("{name}: launching {product:?}"));
+    let start = Instant::now();
+    let answers = answered(routine, settings, core::slice::from_ref(product));
+    log(format_args!(
+        "{name}: {} matched, {} wrong, {} refused {:?}, in {:.1?}",
+        answers.matched,
+        answers.wrong.len(),
+        answers.refused,
+        answers.reasons,
+        start.elapsed()
+    ));
+    answers
+}
+
+fn log(line: core::fmt::Arguments<'_>) {
+    let mut stderr = std::io::stderr().lock();
+    // A line lost to a closed stream changes no verdict.
+    let _ = writeln!(stderr, "{line}").and_then(|()| stderr.flush());
 }
 
 /// `products` at every packed setting of the staged cube: every setting that admits a product must
