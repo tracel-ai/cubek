@@ -163,7 +163,7 @@ pub struct PackedMatrix {
     pub tiles: Option<StoredTiles>,
     pub stack: Option<PackedStack>,
     pub window: Option<RowWindow>,
-    pub(super) max_block_scale_exp: Option<i8>,
+    pub max_block_scale_exp: Option<i8>,
 }
 
 /// Explicit internal representation of a [`StoredTensor`], enforcing per-variant invariants at
@@ -1189,7 +1189,10 @@ mod tests {
             StoredTensor::max_block_scale_exp_of(&scheme, &[110, 116, 113]),
             Some(-11)
         );
-        assert_eq!(StoredTensor::max_block_scale_exp_of(&scheme, &[1]), Some(-126));
+        assert_eq!(
+            StoredTensor::max_block_scale_exp_of(&scheme, &[1]),
+            Some(-126)
+        );
         assert_eq!(
             StoredTensor::max_block_scale_exp_of(&scheme, &[253]),
             Some(126)

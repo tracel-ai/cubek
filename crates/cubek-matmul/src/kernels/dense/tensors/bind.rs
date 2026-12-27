@@ -658,8 +658,10 @@ fn fp8_scale_shift(
     else {
         return Ok(None);
     };
-    certified_ue8m0_shift(operand, packing)
-        .map_or_else(|| Breakable::broken(FP8_SCALE_SHIFT_CERTIFIED), |shift| Ok(Some(shift)))
+    certified_ue8m0_shift(operand, packing).map_or_else(
+        || Breakable::broken(FP8_SCALE_SHIFT_CERTIFIED),
+        |shift| Ok(Some(shift)),
+    )
 }
 
 fn certified_ue8m0_shift(

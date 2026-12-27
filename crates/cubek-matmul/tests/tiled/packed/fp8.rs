@@ -15,10 +15,10 @@ use cubek_matmul::kernels::{
     PlaneShuffleMatmulRoutineSettings,
 };
 use cubek_matmul::tiled::storage::{matrix_storage, tile};
-use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_std::microkernel::Microkernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::matmul::{Declines, skip_unless_matrix_instruction};
@@ -287,7 +287,7 @@ fn rows_of_fp8_answer_beside_mxfp8_e5m2() {
     assert_declined_with(
         "cube-staged e5m2",
         &declined,
-        <CubeStagedMatmulMicrokernel as MatmulMicrokernel>::DECLINE,
+        <CubeStagedMatmulMicrokernel as Microkernel>::DECLINE,
     );
 
     let decode_product = beside(Fp8Layout::Rows, PackedFormat::Mxfp8E5M2)
@@ -584,7 +584,11 @@ fn fp8_rows_decline_uncertified_mxfp8_on_staged_cube() {
             CubeStagedMatmulRoutine::packed_settings,
             core::slice::from_ref(&product),
         );
-        assert_declined_with(&format!("cube-staged uncertified {exp:?}"), &staged, &expected);
+        assert_declined_with(
+            &format!("cube-staged uncertified {exp:?}"),
+            &staged,
+            &expected,
+        );
         let hypercube = answered(
             HypercubeLastArrivalMatmulRoutine,
             HypercubeLastArrivalMatmulRoutine::packed_settings,
@@ -687,7 +691,10 @@ fn assert_declined_with(label: &str, answers: &Answers, expected_why: &str) {
     );
     assert!(answers.refused > 0, "{label}: no settings were evaluated");
     assert!(
-        answers.reasons.iter().any(|reason| reason.contains(expected_why)),
+        answers
+            .reasons
+            .iter()
+            .any(|reason| reason.contains(expected_why)),
         "{label}: expected decline containing {expected_why:?}, got {:?}",
         answers.reasons
     );
