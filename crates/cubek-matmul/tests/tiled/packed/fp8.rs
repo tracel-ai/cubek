@@ -321,17 +321,17 @@ fn rows_of_fp8_answer_a_decode_step() {
 /// seventh. The same weights on `e4m3`'s steps are the control: that rounding leaves them whole.
 #[test]
 fn fp8_rows_keep_small_mxfp8_weights_at_4_rows() {
-    assert_small_weights_kept(4, 1024, shuffle_leads);
+    assert_small_weights_kept(4, shuffle_leads);
 }
 
 #[test]
 fn fp8_rows_keep_small_mxfp8_weights_at_33_rows() {
-    assert_small_weights_kept(33, 512, staged_leads);
+    assert_small_weights_kept(33, staged_leads);
 }
 
 #[test]
 fn fp8_rows_keep_small_mxfp8_weights_at_128_rows() {
-    assert_small_weights_kept(128, 512, staged_leads);
+    assert_small_weights_kept(128, staged_leads);
 }
 
 /// Non-periodic row and block scales spanning 6 binades (`2^-13..=2^-7`) stay exact under one
@@ -700,8 +700,18 @@ fn assert_declined_with(label: &str, answers: &Answers, expected_why: &str) {
     );
 }
 
+/// Depth of the small-weights test products.
+const SMALL_WEIGHTS_K: usize = 512;
+
+/// Smallest `K` that gives `CubeShuffleMatmulRoutineSettings::PACKED` at least two turns of `K`
+/// at both plane width 32 and plane width 64 for `N = 96`: `depth_element_count = 128`,
+/// `unit_count_along_k = 2`, `groups_along_n` 16 or 32 (dividing 96), and `turns = 3`.
+/// Every product and partial sum stays exact in `f32` (at most `744 * 80 * 2^-11`).
+const CUBE_SHUFFLE_TWO_TURN_K: usize = 768;
+
 /// The plane shuffle and the cube shuffle, each at its lead against a packed rhs.
 fn shuffle_leads(product: &PackedProduct) -> [(&'static str, Answers); 2] {
+    let cube_product = product.clone().k(CUBE_SHUFFLE_TWO_TURN_K);
     [
         (
             "plane-shuffle PACKED",
@@ -716,7 +726,7 @@ fn shuffle_leads(product: &PackedProduct) -> [(&'static str, Answers); 2] {
             answered(
                 CubeShuffleMatmulRoutine,
                 |_| vec![CubeShuffleMatmulRoutineSettings::PACKED],
-                core::slice::from_ref(product),
+                core::slice::from_ref(&cube_product),
             ),
         ),
     ]
@@ -747,7 +757,6 @@ fn staged_leads(product: &PackedProduct) -> [(&'static str, Answers); 2] {
 /// Runs the control, then the finer weights, `rows` rows deep through every routine `launch` names.
 fn assert_small_weights_kept(
     rows: usize,
-    k: usize,
     launch: fn(&PackedProduct) -> [(&'static str, Answers); 2],
 ) {
     if skip_unless_matrix_instruction() {
@@ -763,7 +772,7 @@ fn assert_small_weights_kept(
         )
         .m(rows)
         .n(96)
-        .k(k);
+        .k(SMALL_WEIGHTS_K);
         for (name, answers) in launch(&product) {
             assert_matched(&format!("{format:?} {name}"), &answers);
         }
