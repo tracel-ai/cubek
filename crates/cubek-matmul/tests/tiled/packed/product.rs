@@ -39,6 +39,13 @@ pub(crate) enum Stored {
     F16,
     /// Packed along `k` in `format`, seeded by `seed`.
     Packed { format: PackedFormat, seed: usize },
+    /// Packed along `k` in `format`, with an explicit `max_block_scale_exp` override
+    /// (for testing uncertified or understated exponents).
+    PackedWithExp {
+        format: PackedFormat,
+        seed: usize,
+        max_exp: Option<i8>,
+    },
     /// A rhs `[n, k]` packed along `k` in `format`, seen through the transposed view `[k, n]` a
     /// framework hands a tied embedding to the vocabulary head: its words run along the view's
     /// first dimension.
@@ -219,6 +226,13 @@ impl PackedProduct {
             Stored::Packed { format, seed } => {
                 PackedSlabs::new(client, self.spec(operand, format, seed)).matrix()
             }
+            Stored::PackedWithExp {
+                format,
+                seed,
+                max_exp,
+            } => PackedSlabs::new(client, self.spec(operand, format, seed))
+                .matrix()
+                .with_max_block_scale_exp(max_exp),
             Stored::PackedViewedTransposed { format, seed } => {
                 let matrix = PackedSlabs::new(client, self.spec(operand, format, seed)).matrix();
                 Self::viewed_transposed(client, matrix, self.k)
@@ -278,6 +292,7 @@ impl PackedProduct {
             [K, N],
         )
         .expect("a transposed view of a packed matrix reads as stored")
+        .with_max_block_scale_exp(matrix.max_block_scale_exp())
     }
 
     /// The operand's values on the host.
@@ -315,6 +330,7 @@ impl PackedProduct {
             },
             (
                 Stored::Packed { format, seed }
+                | Stored::PackedWithExp { format, seed, .. }
                 | Stored::PackedViewedTransposed { format, seed }
                 | Stored::PackedInTiles { format, seed, .. }
                 | Stored::PackedInExplicitTiles { format, seed, .. },

@@ -78,6 +78,13 @@ pub(crate) enum PackedFormat {
     Mxfp8FinerThanE4M3,
     /// [`Mxfp8FinerThanE4M3`](Self::Mxfp8FinerThanE4M3) with every value on a step of `e4m3`.
     Mxfp8OnE4M3Steps,
+    /// MXFP8 `e4m3` with non-periodic row and block scales spanning 6 binades (`2^-13..=2^-7`):
+    /// every value stays exact in `e4m3` under a single matrix shift (`+7`), while unshifted
+    /// decoding loses the small blocks and understating `e_max` by 1 overflows the `2^-7` peaks.
+    Mxfp8SpreadWithinBound,
+    /// MXFP8 `e4m3` with large non-periodic row and block scales (`2^104..=2^110`), far past
+    /// `e4m3`'s 448 ceiling without a shift while keeping shifted stages and `bf16` sums finite.
+    Mxfp8LargestScales,
 }
 
 impl PackedFormat {
@@ -114,12 +121,14 @@ impl PackedFormat {
                 block_scales(&nvfp4_scheme()),
                 BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
             ]),
-            Self::Mxfp8 | Self::Mxfp8FinerThanE4M3 | Self::Mxfp8OnE4M3Steps => {
-                QuantScheme::default()
-                    .with_value(QuantValue::E4M3)
-                    .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
-                    .with_store(QuantStore::PackedU32(0))
-            }
+            Self::Mxfp8
+            | Self::Mxfp8FinerThanE4M3
+            | Self::Mxfp8OnE4M3Steps
+            | Self::Mxfp8SpreadWithinBound
+            | Self::Mxfp8LargestScales => QuantScheme::default()
+                .with_value(QuantValue::E4M3)
+                .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+                .with_store(QuantStore::PackedU32(0)),
             Self::Mxfp8E5M2 => QuantScheme::default()
                 .with_value(QuantValue::E5M2)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
@@ -191,7 +200,7 @@ impl PackedSlabs {
             .dtype(InputDataType::Quantized(block_level(&scheme)))
             .custom(exact.clone())
             .generate_test_tensor();
-        let scales = stored_scales(
+        let (scales, max_exp) = stored_scales(
             client,
             &scheme,
             quantized.quantization.expect("a quantized tensor").scale,
@@ -209,7 +218,8 @@ impl PackedSlabs {
             K,
             None,
             [(across, rows), (K, spec.k)],
-        );
+        )
+        .with_max_block_scale_exp(max_exp);
         let slabs = Self {
             spec,
             tensor,
@@ -367,6 +377,7 @@ impl PackedSlabs {
             Some(tiles),
             sized,
         )
+        .with_max_block_scale_exp(self.tensor.max_block_scale_exp())
     }
 
     /// The dequantized value at `k` and row `row` of slab `slab`.
@@ -437,8 +448,11 @@ impl PackedSlabsSpec {
         };
         // Under a block scale of `2^-11`, a code of 4 is `2^-9`, `e4m3`'s smallest step.
         let small = match self.format {
-            PackedFormat::Mxfp8FinerThanE4M3 => Some([1., 5., 9., 13.]),
+            PackedFormat::Mxfp8FinerThanE4M3 | PackedFormat::Mxfp8SpreadWithinBound => {
+                Some([1., 5., 9., 13.])
+            }
             PackedFormat::Mxfp8OnE4M3Steps => Some([4., 8., 12., 16.]),
+            PackedFormat::Mxfp8LargestScales => Some([1., 2., 3., 4.]),
             _ => None,
         };
         let codes: Vec<f32> = match scheme.value {
@@ -452,15 +466,20 @@ impl PackedSlabsSpec {
         (0..self.slabs * self.rows * self.k)
             .map(|i| {
                 let (block_at, within) = (i / block, i % block);
+                let row = i / self.k;
+                let block_in_row = (i % self.k) / block;
                 let h = hashed(block_at, self.seed);
+                let h_rb = hashed(row * 1009 + block_in_row, self.seed);
                 let mantissa = match block_scales(scheme).dtype {
                     ScaleDtype::UE8M0 => MANTISSAS[0],
                     _ => MANTISSAS[h % 4],
                 };
                 let exponent = match self.format {
                     PackedFormat::Nvfp4WideBlockScales
-                    | PackedFormat::Nvfp4WideBlockScalesRowFactored => 7 - (i / self.k % 12) as i32,
+                    | PackedFormat::Nvfp4WideBlockScalesRowFactored => 7 - (row % 12) as i32,
                     PackedFormat::Mxfp8FinerThanE4M3 | PackedFormat::Mxfp8OnE4M3Steps => -11,
+                    PackedFormat::Mxfp8SpreadWithinBound => -13 + (h_rb % 7) as i32,
+                    PackedFormat::Mxfp8LargestScales => 104 + (h_rb % 7) as i32,
                     _ => -headroom - ((h / 4) % 3) as i32,
                 };
                 let scale = mantissa * 2f32.powi(exponent);
@@ -574,17 +593,18 @@ fn block_level(scheme: &QuantScheme) -> QuantScheme {
         .with_store(scheme.store)
 }
 
-/// `scales`, `f32` block scales of `[rows, blocks]`, stored in the type `scheme` states.
+/// `scales`, `f32` block scales of `[rows, blocks]`, stored in the type `scheme` states, along
+/// with the largest `ue8m0` block-scale exponent read on the host when certified.
 fn stored_scales(
     client: &Client,
     scheme: &QuantScheme,
     scales: TensorHandle,
     (rows, blocks): (usize, usize),
     pitch_bytes: Option<usize>,
-) -> TensorHandle {
+) -> (TensorHandle, Option<i8>) {
     let stored = block_scales(scheme).dtype;
     if stored == ScaleDtype::F32 {
-        return scales;
+        return (scales, None);
     }
     let host = HostData::from_tensor_handle(client, scales, HostDataType::F32);
     let byte = |scale: f32| match stored {
@@ -595,10 +615,22 @@ fn stored_scales(
     let bytes: Vec<u8> = (0..rows * blocks)
         .map(|i| byte(host.get_f32(&[i / blocks, i % blocks])))
         .collect();
+    let max_exp = cubek_matmul::max_block_scale_exp(scheme, &bytes);
+    let handle = upload_scale_bytes(client, &bytes, (rows, blocks), pitch_bytes, stored);
+    (handle, max_exp)
+}
+
+fn upload_scale_bytes(
+    client: &Client,
+    bytes: &[u8],
+    (rows, blocks): (usize, usize),
+    pitch_bytes: Option<usize>,
+    stored: ScaleDtype,
+) -> TensorHandle {
     let Some(pitch) = pitch_bytes else {
         return TensorHandle::new_contiguous(
             Shape::from(vec![rows, blocks]),
-            client.create_from_slice(&bytes),
+            client.create_from_slice(bytes),
             ElemType::from_scale_dtype(stored),
         );
     };
