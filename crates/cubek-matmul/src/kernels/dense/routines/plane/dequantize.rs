@@ -191,18 +191,7 @@ impl MatmulDequantizer {
     ///   [`Hardware::full_cube_planes`].
     /// - On a device without a committed plane width, returns [`SETTINGS`](Self::SETTINGS).
     pub fn for_hardware(hw: &Hardware) -> PlaneDequantizeMatmulRoutineSettings {
-        let Ok(plane_size) = hw.plane_size() else {
-            return Self::SETTINGS;
-        };
-        let planes = Self::TARGET_CUBE_UNIT_COUNT
-            .div_ceil(plane_size.max(1) as usize)
-            .max(Self::SETTINGS.planes.get())
-            .min(hw.full_cube_planes())
-            .max(1);
-        PlaneDequantizeMatmulRoutineSettings {
-            planes: NonZeroUsize::new(planes).expect("clamped plane count is at least 1"),
-            ..Self::SETTINGS
-        }
+        settings_for_hardware(hw)
     }
 
     /// Purely prepares a plane tile-cast launch for `problem` on `hw` at `settings`.
@@ -252,55 +241,80 @@ impl MatmulDequantizer {
         element: ElemType,
         settings: &PlaneDequantizeMatmulRoutineSettings,
     ) -> Result<TensorHandle, Decline> {
-        if !MatmulInputs::PACKED_FLOAT_ELEMENTS.contains(&element) {
-            return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
-        }
-        let Some(packing) = packed.packing() else {
-            return Err(MATMUL_STREAMED_INPUT_FLOAT);
-        };
-        let k = packed.matrix_extent(K);
-        let n = packed.matrix_extent(N);
-        let problem = MatmulDequantizeProblem {
-            k,
-            n,
-            packing,
-            outer_spread: packed.outer_spread(),
-            out_elem: element,
-            out_alignment: ElemAlignment::dense_rows(n),
-        };
-        let prepared = Self::prepare(hw, &problem, settings)?;
-        let Some([_, rhs_width, _]) = prepared.operand_widths() else {
-            return Breakable::broken(DEQUANTIZE_WIDTHS_PRESENT);
-        };
-        let lined = packing.operand.lined();
-        let rows = match lined == K {
-            true => [n, k],
-            false => [k, n],
-        };
-        let launcher = prepared.launcher(client)?;
-        let (mut into, into_plain) = PlainTensor::empty(client, rows.to_vec().into(), element);
-        let MatmulDequantizeBinding {
-            launcher,
-            packed,
-            out,
-        } = MatmulDequantizeBinding::new(&packed, &into_plain, launcher, rhs_width)?;
-        let output_width_count = out.bound_width();
-        prepared.execute::<Buffered>(
-            client,
-            LaunchOperands {
-                partitioning: launcher.partitioning_arg(),
-                operands: KernelOperandsLaunch::one_input(packed),
-                elements: [element; 4],
-                output_width_count,
-            },
-            (out, Write::Replace),
-            None,
-        )?;
-        if lined == K {
-            into.metadata = Box::new(Metadata::new(vec![k, n], vec![1, into.strides()[0]]));
-        }
-        Ok(into)
+        launch_dequantize(hw, client, packed, element, settings)
     }
+}
+
+fn settings_for_hardware(hw: &Hardware) -> PlaneDequantizeMatmulRoutineSettings {
+    let Ok(plane_size) = hw.plane_size() else {
+        return MatmulDequantizer::SETTINGS;
+    };
+    let planes = MatmulDequantizer::TARGET_CUBE_UNIT_COUNT
+        .div_ceil(plane_size.max(1) as usize)
+        .max(MatmulDequantizer::SETTINGS.planes.get())
+        .min(hw.full_cube_planes())
+        .max(1);
+    PlaneDequantizeMatmulRoutineSettings {
+        planes: NonZeroUsize::new(planes).expect("clamped plane count is at least 1"),
+        ..MatmulDequantizer::SETTINGS
+    }
+}
+
+fn launch_dequantize(
+    hw: &Hardware,
+    client: &Client,
+    packed: StoredTensor,
+    element: ElemType,
+    settings: &PlaneDequantizeMatmulRoutineSettings,
+) -> Result<TensorHandle, Decline> {
+    if !MatmulInputs::PACKED_FLOAT_ELEMENTS.contains(&element) {
+        return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
+    }
+    let Some(packing) = packed.packing() else {
+        return Err(MATMUL_STREAMED_INPUT_FLOAT);
+    };
+    let k = packed.matrix_extent(K);
+    let n = packed.matrix_extent(N);
+    let problem = MatmulDequantizeProblem {
+        k,
+        n,
+        packing,
+        outer_spread: packed.outer_spread(),
+        out_elem: element,
+        out_alignment: ElemAlignment::dense_rows(n),
+    };
+    let prepared = MatmulDequantizer::prepare(hw, &problem, settings)?;
+    let Some([_, rhs_width, _]) = prepared.operand_widths() else {
+        return Breakable::broken(DEQUANTIZE_WIDTHS_PRESENT);
+    };
+    let lined = packing.operand.lined();
+    let rows = match lined == K {
+        true => [n, k],
+        false => [k, n],
+    };
+    let launcher = prepared.launcher(client)?;
+    let (mut into, into_plain) = PlainTensor::empty(client, rows.to_vec().into(), element);
+    let MatmulDequantizeBinding {
+        launcher,
+        packed,
+        out,
+    } = MatmulDequantizeBinding::new(&packed, &into_plain, launcher, rhs_width)?;
+    let output_width_count = out.bound_width();
+    prepared.execute::<Buffered>(
+        client,
+        LaunchOperands {
+            partitioning: launcher.partitioning_arg(),
+            operands: KernelOperandsLaunch::one_input(packed),
+            elements: [element; 4],
+            output_width_count,
+        },
+        (out, Write::Replace),
+        None,
+    )?;
+    if lined == K {
+        into.metadata = Box::new(Metadata::new(vec![k, n], vec![1, into.strides()[0]]));
+    }
+    Ok(into)
 }
 
 #[cfg(test)]

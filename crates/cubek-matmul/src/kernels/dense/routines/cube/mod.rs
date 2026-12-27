@@ -1,7 +1,11 @@
 //! Cube-scope matmul settings.
 
 mod shuffle;
-mod staged;
+pub mod staged;
 
 pub use shuffle::*;
-pub use staged::*;
+pub use staged::{
+    CubeStagedFillerMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
+    CubeStagedRegionMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
+    CubeStagedWgmmaMatmulRoutineSettings, MATMUL_BLOCK_SCALED_STEP_UNWHOLE, MatmulRegionSpec,
+};

@@ -8,6 +8,8 @@ pub mod epilogue;
 pub mod hypercube;
 pub mod plane;
 pub mod specs;
+pub mod tiled_partitioning;
+pub mod tiled_view;
 pub mod unit;
 pub mod windowed;
 

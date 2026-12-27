@@ -110,8 +110,9 @@ impl CubeRegionMapMicrokernel {
     /// - `amax` holds at least one word initialized to the bit-pattern of a non-negative `f32`
     ///   (typically `0` for `0.0f32`).
     /// - `CUBE_DIM` is a multiple of `PLANE_DIM` (no partial planes).
-    /// - `out`'s vector width divides `bounds.box_col_count`, `bounds.col_origin`, and
-    ///   `bounds.col_count`.
+    /// - `out`'s vector width `V` divides `bounds.box_col_count`, `bounds.col_origin`, and
+    ///   `bounds.col_count`, so every output vector lies wholly inside or wholly outside
+    ///   `[0..bounds.col_count)` and requires no lane-wise column masking.
     /// - The device supports plane operations (`Plane::Ops`), shared `Atomic<u32>` load/store/max,
     ///   and global `Atomic<u32>` max.
     ///

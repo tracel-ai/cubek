@@ -10,6 +10,9 @@ use std::alloc::System;
 
 use cubecl::features::MmaConfig;
 use cubecl::ir::{ElemType, FloatKind};
+use cubek_compose::{
+    MATMUL_WORKSPACE_REQUIRED, MATMUL_WORKSPACE_TOO_SMALL, PreparedLaunch, WorkspacePolicy,
+};
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
     CubeStagedTmaStoredMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
@@ -25,6 +28,7 @@ use cubek_std::devices;
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::layout::tile_order;
 use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_std::sink::{SinkContract, SinkError};
 
 struct CountingAllocator;
 
@@ -286,4 +290,58 @@ fn matmul_l1_cache_hits_allocate_zero_heap_memory_across_all_scopes() {
         deq_warm.ptr_eq(&deq_hit.expect("dequantize cache hit succeeds")),
         "plane_tile_cast: cache hit must return the exact cached PreparedLaunch"
     );
+
+    // 7. Cache isolation checks:
+    // (a) TMA-store warmed without SinkContract must still decline SinkContract.
+    let sink_contract = SinkContract::default();
+    let tma_sink_err = PreparedLaunch::prepare_composable_with_contract(
+        &h100,
+        &dense_col_rhs,
+        &tma_stored.scope_settings(),
+        WorkspacePolicy::Absent,
+        Some(&sink_contract),
+    )
+    .expect_err("TMA-stored warmed without contract must decline SinkContract");
+    assert_eq!(tma_sink_err, SinkError::SinkUnsupported.into_decline());
+
+    // (b) HypercubeLastArrival warmed with Unbounded workspace must still decline Absent / tiny.
+    let hc_setting: MatmulRoutineSettings =
+        HypercubeLastArrivalMatmulRoutineSettings::DEFAULT.into();
+    let dense_no_ws = MatmulRoutineProblem::dense(256, 256, 512, F16);
+    assert_eq!(
+        MatmulPrepared::prepare(&strix, &dense_no_ws, hc_setting).unwrap_err(),
+        MATMUL_WORKSPACE_REQUIRED
+    );
+    let tiny_ws = MatmulWorkspaceCapacity::from_bytes(MatmulWorkspaceBytes {
+        partials_bytes: 16,
+        arrivals_bytes: 4,
+    });
+    assert_eq!(
+        MatmulPrepared::prepare(&strix, &dense_no_ws.with_workspace(tiny_ws), hc_setting)
+            .unwrap_err(),
+        MATMUL_WORKSPACE_TOO_SMALL
+    );
+
+    // (c) Partial multi-dim batch broadcast `[2, 4]` with `held.lhs = 4` vs `held.lhs = 2`
+    // must produce distinct L1 cache keys (no silent cache collision).
+    let mut batch_held_4 = MatmulRoutineProblem::dense(64, 128, 128, F16);
+    batch_held_4.batches = vec![2, 4];
+    batch_held_4.batches_held = MatmulOperands {
+        lhs: 4,
+        rhs: 8,
+        out: 8,
+    };
+    let mut batch_held_2 = batch_held_4.clone();
+    batch_held_2.batches_held.lhs = 2;
+    let unit_setting: MatmulRoutineSettings = UnitRegistersMatmulRoutineSettings::DEFAULT.into();
+    let p_held_4 =
+        MatmulPrepared::prepare(&strix, &batch_held_4, unit_setting).expect("held=4 prepares");
+    let p_held_2 =
+        MatmulPrepared::prepare(&strix, &batch_held_2, unit_setting).expect("held=2 prepares");
+    assert!(
+        !p_held_4.ptr_eq(&p_held_2),
+        "partial multi-dim batch broadcast [2, 4] held=4 vs held=2 must not collide in L1 cache"
+    );
+    assert_zero_alloc_matmul("batch_held_4", &strix, &batch_held_4, unit_setting);
+    assert_zero_alloc_matmul("batch_held_2", &strix, &batch_held_2, unit_setting);
 }

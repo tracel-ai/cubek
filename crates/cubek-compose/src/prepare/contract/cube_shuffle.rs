@@ -25,8 +25,11 @@ use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
-use super::cube_staged::{check_non_tma_roles, region_output_width};
-use super::specs::{TiledContractProblem, TiledContractSpecs, TiledPartitioning, TiledView};
+use super::cube_staged::CubeStagedContractPreparer;
+use super::epilogue::RegionEpilogueExtractor;
+use super::specs::{TiledContractProblem, TiledContractSpecs};
+use super::tiled_partitioning::TiledPartitioning;
+use super::tiled_view::TiledView;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, CubeRegionContractKind, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
@@ -103,12 +106,10 @@ impl CubeShuffleContractPreparer {
             ),
         }
     }
-}
 
-impl CubeShuffleContractPreparer {
-    /// Resolves a packed cube-shuffle problem into its restated problem, view, work item,
-    /// microkernel, and rhs packing.
-    pub(super) fn resolve_packed<'p>(
+    /// Resolves a packed cube-shuffle problem into its restated problem, rhs packing, and
+    /// microkernel.
+    pub fn resolve_packed<'p>(
         hw: &Hardware,
         problem: &'p TiledContractProblem,
         fallback_packing: Packing,
@@ -139,6 +140,44 @@ impl CubeShuffleContractPreparer {
         Ok((read, packing, microkernel))
     }
 
+    /// Output vector width for a packed cube-shuffle or hypercube-shuffle launch meeting in slots.
+    pub fn packed_in_slots_output_width(
+        hw: &Hardware,
+        problem: &TiledContractProblem,
+        partitioning: &TiledPartitioning,
+        box_columns: usize,
+        last_arrival: Option<(ElemType, u64)>,
+    ) -> usize {
+        let out = MatmulOperand::Out;
+        let mut vec = Vectorization::new();
+        CubeStagedContractPreparer::require_alignment(problem, out, BindingOrder::Stated, &mut vec);
+        vec.require(VectorRequirement::Access {
+            operand: out,
+            elements: box_columns,
+        });
+        vec.require(VectorRequirement::Access {
+            operand: out,
+            elements: problem.n,
+        });
+        partitioning.require_masked_if_overhanging(&mut vec, out, NI);
+        let mut ceiling = hw.vector_ceiling(problem.elements.out).min(box_columns);
+        if let Some((sum, partials_start_bytes)) = last_arrival {
+            let sum_ceiling = hw.vector_ceiling(sum);
+            vec.require(VectorRequirement::Access {
+                operand: out,
+                elements: sum_ceiling,
+            });
+            vec.require(VectorRequirement::Aligned {
+                operand: out,
+                alignment: ElemAlignment::at_start(partials_start_bytes, sum.size()),
+            });
+            ceiling = ceiling.min(sum_ceiling);
+        }
+        vec.width(out, |_| ceiling)
+    }
+}
+
+impl CubeShuffleContractPreparer {
     #[allow(
         clippy::too_many_arguments,
         reason = "internal direct cube-shuffle preparer"
@@ -206,7 +245,8 @@ impl CubeShuffleContractPreparer {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: microkernel.shared_memory(&item, partitioning.cells()),
         };
-        let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
+        let grid =
+            StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
         let compiled = partitioning.compiled_for(problem, None);
         let persistent = partitioning.shares_boxes();
         let reads = microkernel.reads(&item);
@@ -291,7 +331,7 @@ impl CubeShuffleContractPreparer {
         )?;
         let mut widths = problem.resolve_packed_widths(hw, &packing, &partitioning);
         if microkernel.meet() == CubeMeet::InSlots {
-            widths.out = packed_in_slots_output_width(
+            widths.out = Self::packed_in_slots_output_width(
                 hw,
                 problem,
                 &partitioning,
@@ -309,7 +349,8 @@ impl CubeShuffleContractPreparer {
                 widths.out,
             ),
         };
-        let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
+        let grid =
+            StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
         partitioning.check_storage_tiles(
             problem,
             item.blocks.as_ref(),
@@ -388,7 +429,7 @@ impl CubeShuffleContractPreparer {
         let Some(packing) = problem.rhs_packing() else {
             return Err(CUBE_SHUFFLE_REGION_PACKED_RHS_ONLY);
         };
-        check_non_tma_roles(
+        CubeStagedContractPreparer::check_non_tma_roles(
             problem.roles,
             packing.operand.tile_order(),
             problem.stored_tiles.rhs,
@@ -415,7 +456,7 @@ impl CubeShuffleContractPreparer {
         )?;
         let (region_align, region_start, extra_smem) = problem.region_requirements();
         let mut widths = problem.resolve_packed_widths(hw, &packing, &partitioning);
-        widths.out = region_output_width(
+        widths.out = CubeStagedContractPreparer::region_output_width(
             hw,
             problem,
             region_align,
@@ -436,7 +477,8 @@ impl CubeShuffleContractPreparer {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: base_shared.saturating_add(extra_smem),
         };
-        let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
+        let grid =
+            StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
         partitioning.check_storage_tiles(
             problem,
             item.blocks.as_ref(),
@@ -516,7 +558,13 @@ impl CubeShuffleContractPreparer {
                     return;
                 };
                 scale_shuffle_roles_estimate(staging, roles, microkernel.meet());
-                problem.adjust_epilogue_shuffle_estimate(staging, box_row_count, box_col_count);
+                if let Some(epilogue) = problem.epilogue {
+                    RegionEpilogueExtractor::adjust_shuffle_write_estimate(
+                        &epilogue,
+                        staging,
+                        problem.region_estimate_shape(box_row_count, box_col_count),
+                    );
+                }
             },
         )
     }
@@ -541,42 +589,6 @@ fn scale_shuffle_roles_estimate(staging: &mut CubeStaging, roles: usize, meet: C
             .operand_bytes
             .map(|total| total.saturating_mul(roles_u64));
     }
-}
-
-/// Output vector width for a packed cube-shuffle or hypercube-shuffle launch meeting in slots.
-pub fn packed_in_slots_output_width(
-    hw: &Hardware,
-    problem: &TiledContractProblem,
-    partitioning: &TiledPartitioning,
-    box_columns: usize,
-    last_arrival: Option<(ElemType, u64)>,
-) -> usize {
-    let out = MatmulOperand::Out;
-    let mut vec = Vectorization::new();
-    problem.require_alignment(out, BindingOrder::Stated, &mut vec);
-    vec.require(VectorRequirement::Access {
-        operand: out,
-        elements: box_columns,
-    });
-    vec.require(VectorRequirement::Access {
-        operand: out,
-        elements: problem.n,
-    });
-    partitioning.require_masked_if_overhanging(&mut vec, out, NI);
-    let mut ceiling = hw.vector_ceiling(problem.elements.out).min(box_columns);
-    if let Some((sum, partials_start_bytes)) = last_arrival {
-        let sum_ceiling = hw.vector_ceiling(sum);
-        vec.require(VectorRequirement::Access {
-            operand: out,
-            elements: sum_ceiling,
-        });
-        vec.require(VectorRequirement::Aligned {
-            operand: out,
-            alignment: ElemAlignment::at_start(partials_start_bytes, sum.size()),
-        });
-        ceiling = ceiling.min(sum_ceiling);
-    }
-    vec.width(out, |_| ceiling)
 }
 
 fn place_shuffle_partitioning(

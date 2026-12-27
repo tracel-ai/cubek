@@ -616,7 +616,7 @@ impl DigestEncoder {
         if let Some(stored_tile) = binding.stored_tile {
             self.push_word(
                 u64::from(stored_tile.tile_row_count)
-                    | (u64::from(stored_tile.tile_col_count) << 16),
+                    | (u64::from(stored_tile.tile_col_count) << 32),
             );
         }
     }

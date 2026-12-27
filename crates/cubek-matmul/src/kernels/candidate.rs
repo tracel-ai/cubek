@@ -1,7 +1,7 @@
 //! Unified non-generic [`MatmulCandidate`] for external autotuners and benchmarks.
 
-use crate::kernels::executor::decode_operand;
-use crate::kernels::prepared::MatmulSettingLauncher;
+use crate::kernels::executor::MatmulExecutor;
+use crate::kernels::setting_launcher::MatmulSettingLauncher;
 use crate::kernels::tensor::{StoredRead, StoredTensor};
 use crate::kernels::{
     CandidateGroup, CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
@@ -51,62 +51,7 @@ impl MatmulCandidate {
     /// Lists every float and packed matmul candidate worth measuring on `hw`, merging duplicates
     /// that appear in both lists under [`CandidateGroup::Either`].
     pub fn list(hw: &Hardware) -> Vec<Self> {
-        let mut float = Vec::new();
-        push_settings(&mut float, UnitRegistersMatmulRoutineSettings::list(hw));
-        push_settings(&mut float, UnitWholeKMatmulRoutineSettings::list(hw));
-        push_settings(&mut float, PlaneShuffleMatmulRoutineSettings::list(hw));
-        push_settings(&mut float, CubeShuffleMatmulRoutineSettings::list(hw));
-        push_settings(&mut float, CubeStagedMatmulRoutineSettings::list(hw));
-        push_settings(&mut float, CubeStagedFillerMatmulRoutineSettings::list(hw));
-        push_settings(
-            &mut float,
-            CubeStagedTmaStoredMatmulRoutineSettings::list(hw),
-        );
-        push_settings(&mut float, CubeStagedWgmmaMatmulRoutineSettings::list(hw));
-        push_settings(
-            &mut float,
-            HypercubeLastArrivalMatmulRoutineSettings::list(hw),
-        );
-
-        let mut packed = Vec::new();
-        push_settings(
-            &mut packed,
-            PlaneShuffleMatmulRoutineSettings::packed_list(hw),
-        );
-        push_settings(
-            &mut packed,
-            CubeShuffleMatmulRoutineSettings::packed_list(hw),
-        );
-        push_settings(
-            &mut packed,
-            CubeStagedMatmulRoutineSettings::packed_list(hw),
-        );
-        push_settings(
-            &mut packed,
-            CubeStagedMatmulRoutineSettings::block_scaled_list(hw),
-        );
-        push_settings(
-            &mut packed,
-            CubeStagedFillerMatmulRoutineSettings::packed_list(hw),
-        );
-        push_settings(
-            &mut packed,
-            CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(hw),
-        );
-        push_settings(
-            &mut packed,
-            HypercubeLastArrivalMatmulRoutineSettings::packed_list(hw),
-        );
-        push_settings(
-            &mut packed,
-            HypercubeLastArrivalMatmulRoutineSettings::block_scaled_list(hw),
-        );
-        push_settings(
-            &mut packed,
-            HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list(hw),
-        );
-
-        Self::merge_groups(hw, float, packed)
+        list_all_candidates(hw)
     }
 
     /// Lists the candidates competing in `race` on `hw`.
@@ -211,36 +156,7 @@ impl MatmulCandidate {
         tensors: &MatmulTensors,
         dequantizer: &dyn TensorDequantizer,
     ) -> Result<(), Decline> {
-        if !matches!(tensors.lhs().read(), StoredRead::Blocks(_))
-            || !matches!(tensors.rhs().read(), StoredRead::Blocks(_))
-        {
-            return Err(ACTIVATION_DECODE_UNNECESSARY);
-        }
-        self.group.admits(true)?;
-        let out_elem = tensors.out().elem();
-        let decoded_lhs = decode_operand(
-            &self.hw,
-            tensors.client(),
-            tensors.lhs(),
-            out_elem,
-            MatmulOperand::Lhs,
-            dequantizer,
-        )?;
-        let rows_kind = MatmulSettingLauncher::rows_kind(self.settings);
-        let mut decoded_tensors = tensors.with_lhs(StoredTensor::plain(decoded_lhs), rows_kind)?;
-        let decoded_problem = decoded_tensors.problem();
-        if let Some(required) =
-            MatmulWorkspace::bytes_for_setting(&self.hw, &decoded_problem, self.settings)
-        {
-            let fits_existing = decoded_tensors
-                .workspace()
-                .is_some_and(|ws| ws.capacity().fits(required));
-            if !fits_existing {
-                let workspace = MatmulWorkspace::allocate(tensors.client(), required);
-                decoded_tensors = decoded_tensors.with_workspace(workspace);
-            }
-        }
-        MatmulSettingLauncher::launch(&self.hw, &decoded_tensors, self.settings)
+        launch_activation_decoded_inner(&self.hw, self.settings, self.group, tensors, dequantizer)
     }
 }
 
@@ -350,6 +266,102 @@ impl MatmulCandidate {
         }
         out
     }
+}
+
+fn list_all_candidates(hw: &Hardware) -> Vec<MatmulCandidate> {
+    let mut float = Vec::new();
+    push_settings(&mut float, UnitRegistersMatmulRoutineSettings::list(hw));
+    push_settings(&mut float, UnitWholeKMatmulRoutineSettings::list(hw));
+    push_settings(&mut float, PlaneShuffleMatmulRoutineSettings::list(hw));
+    push_settings(&mut float, CubeShuffleMatmulRoutineSettings::list(hw));
+    push_settings(&mut float, CubeStagedMatmulRoutineSettings::list(hw));
+    push_settings(&mut float, CubeStagedFillerMatmulRoutineSettings::list(hw));
+    push_settings(
+        &mut float,
+        CubeStagedTmaStoredMatmulRoutineSettings::list(hw),
+    );
+    push_settings(&mut float, CubeStagedWgmmaMatmulRoutineSettings::list(hw));
+    push_settings(
+        &mut float,
+        HypercubeLastArrivalMatmulRoutineSettings::list(hw),
+    );
+
+    let mut packed = Vec::new();
+    push_settings(
+        &mut packed,
+        PlaneShuffleMatmulRoutineSettings::packed_list(hw),
+    );
+    push_settings(
+        &mut packed,
+        CubeShuffleMatmulRoutineSettings::packed_list(hw),
+    );
+    push_settings(
+        &mut packed,
+        CubeStagedMatmulRoutineSettings::packed_list(hw),
+    );
+    push_settings(
+        &mut packed,
+        CubeStagedMatmulRoutineSettings::block_scaled_list(hw),
+    );
+    push_settings(
+        &mut packed,
+        CubeStagedFillerMatmulRoutineSettings::packed_list(hw),
+    );
+    push_settings(
+        &mut packed,
+        CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(hw),
+    );
+    push_settings(
+        &mut packed,
+        HypercubeLastArrivalMatmulRoutineSettings::packed_list(hw),
+    );
+    push_settings(
+        &mut packed,
+        HypercubeLastArrivalMatmulRoutineSettings::block_scaled_list(hw),
+    );
+    push_settings(
+        &mut packed,
+        HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list(hw),
+    );
+
+    MatmulCandidate::merge_groups(hw, float, packed)
+}
+
+fn launch_activation_decoded_inner(
+    hw: &Hardware,
+    settings: MatmulRoutineSettings,
+    group: CandidateGroup,
+    tensors: &MatmulTensors,
+    dequantizer: &dyn TensorDequantizer,
+) -> Result<(), Decline> {
+    if !matches!(tensors.lhs().read(), StoredRead::Blocks(_))
+        || !matches!(tensors.rhs().read(), StoredRead::Blocks(_))
+    {
+        return Err(ACTIVATION_DECODE_UNNECESSARY);
+    }
+    group.admits(true)?;
+    let out_elem = tensors.out().elem();
+    let decoded_lhs = MatmulExecutor::decode_operand(
+        hw,
+        tensors.client(),
+        tensors.lhs(),
+        out_elem,
+        MatmulOperand::Lhs,
+        dequantizer,
+    )?;
+    let rows_kind = MatmulSettingLauncher::rows_kind(settings);
+    let mut decoded_tensors = tensors.with_lhs(StoredTensor::plain(decoded_lhs), rows_kind)?;
+    let decoded_problem = decoded_tensors.problem();
+    if let Some(required) = MatmulWorkspace::bytes_for_setting(hw, &decoded_problem, settings) {
+        let fits_existing = decoded_tensors
+            .workspace()
+            .is_some_and(|ws| ws.capacity().fits(required));
+        if !fits_existing {
+            let workspace = MatmulWorkspace::allocate(tensors.client(), required);
+            decoded_tensors = decoded_tensors.with_workspace(workspace);
+        }
+    }
+    MatmulSettingLauncher::launch(hw, &decoded_tensors, settings)
 }
 
 fn push_settings<T: Into<MatmulRoutineSettings>>(

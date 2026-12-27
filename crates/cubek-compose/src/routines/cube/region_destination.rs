@@ -8,27 +8,24 @@ use cubecl::std::tensor::{
     ErasedTensor, ErasedTensorExpand, ErasedTensorOperationsExpand, WriteOnly, WritesLines,
 };
 use cubecl::tile::kind::{GlobalOperand, Write};
-use cubecl::tile::launch::{
-    OpenedDestination, OpenedDestinationExpand, ServedDestination, ServedDestinationExpand,
-};
+use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
 use cubecl::tile::layout::RuntimeGeometry;
 use cubecl::tile::{Dimension, Partitioning, Region, Space, Tile, TileSpec};
 use cubecl::{self as cubecl, CubeType, cube, prelude::*, unexpanded};
-use cubek_microkernel::map::cube::{
-    CubeRegionMapMicrokernel, CubeRegionNvfp4MapMicrokernel, RegionBoxBounds,
-};
+use cubek_microkernel::map::cube::{CubeRegionMapMicrokernel, CubeRegionNvfp4MapMicrokernel};
 use cubek_microkernel::row_store::{
     BoundScalar, Nvfp4OutputLayout, RowsNvfp4Layout, TileOrderNvfp4Layout,
 };
 use cubek_std::matmul_dimensions::{K, KB, KI, M, MB, MI, N, NB, NI};
 
+use super::region_opened_destination::RegionMapOpenedDestination;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{Nvfp4OutputLayoutKind, RegionEpilogue};
 
 /// How a cube's origin along one matrix axis (rows or columns) is computed from its [`Region`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AxisLayout {
+pub enum AxisLayout {
     Plain,
     InnerOnly,
     Split(usize),
@@ -50,23 +47,23 @@ impl AxisLayout {
 
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-struct RegionFloatSink {
-    half: Tile,
-    amax: ComptimeOption<&'static [Atomic<u32>]>,
+pub struct RegionFloatSink {
+    pub half: Tile,
+    pub amax: ComptimeOption<&'static [Atomic<u32>]>,
     #[cube(comptime)]
-    microkernel: CubeRegionMapMicrokernel,
+    pub microkernel: CubeRegionMapMicrokernel,
 }
 
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-struct RegionNvfp4Sink {
-    out_words: Box<[u32]>,
-    out_scales: Box<[u32]>,
-    out_global_scale: Box<[f32]>,
-    bound: BoundScalar,
-    layout: Nvfp4OutputLayout,
+pub struct RegionNvfp4Sink {
+    pub out_words: Box<[u32]>,
+    pub out_scales: Box<[u32]>,
+    pub out_global_scale: Box<[f32]>,
+    pub bound: BoundScalar,
+    pub layout: Nvfp4OutputLayout,
     #[cube(comptime)]
-    microkernel: CubeRegionNvfp4MapMicrokernel,
+    pub microkernel: CubeRegionNvfp4MapMicrokernel,
 }
 
 #[allow(
@@ -76,7 +73,7 @@ struct RegionNvfp4Sink {
 )]
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-enum RegionSink {
+pub enum RegionSink {
     Float(RegionFloatSink),
     Nvfp4(RegionNvfp4Sink),
 }
@@ -86,25 +83,6 @@ enum RegionSink {
 #[derive(CubeType)]
 pub struct RegionMapServedDestination<E: Numeric> {
     product: Tile,
-    sink: RegionSink,
-    scalar0: ComptimeOption<f32>,
-    half_rows: u32,
-    half_cols: u32,
-    #[cube(comptime)]
-    box_row_count: usize,
-    #[cube(comptime)]
-    box_col_count: usize,
-    #[cube(comptime)]
-    row_layout: AxisLayout,
-    #[cube(comptime)]
-    col_layout: AxisLayout,
-    #[cube(comptime)]
-    _elem: PhantomData<E>,
-}
-
-/// Per-cube opened handle for [`RegionMapServedDestination`].
-#[derive(CubeType)]
-pub struct RegionMapOpenedDestination<E: Numeric> {
     sink: RegionSink,
     scalar0: ComptimeOption<f32>,
     half_rows: u32,
@@ -165,17 +143,16 @@ impl<E: Numeric> ServedDestination for RegionMapServedDestination<E> {
     }
 
     fn open(&self, _owner: &Region, _sum: &Tile) -> RegionMapOpenedDestination<E> {
-        RegionMapOpenedDestination::<E> {
-            sink: self.sink.clone(),
-            scalar0: self.scalar0,
-            half_rows: self.half_rows,
-            half_cols: self.half_cols,
-            box_row_count: self.box_row_count,
-            box_col_count: self.box_col_count,
-            row_layout: self.row_layout,
-            col_layout: self.col_layout,
-            _elem: PhantomData,
-        }
+        RegionMapOpenedDestination::<E>::new(
+            self.sink.clone(),
+            self.scalar0,
+            self.half_rows,
+            self.half_cols,
+            self.box_row_count,
+            self.box_col_count,
+            self.row_layout,
+            self.col_layout,
+        )
     }
 
     fn finish(&self) {
@@ -188,82 +165,10 @@ impl<E: Numeric> ServedDestination for RegionMapServedDestination<E> {
 }
 
 #[cube]
-impl<E: Numeric> OpenedDestination for RegionMapOpenedDestination<E> {
-    fn consume(&mut self, at: &Region, sum: &Tile) {
-        sync_cube();
-        let wide = sum.widened();
-        let bounds = RegionBoxBounds {
-            row_origin: axis_origin(at, self.row_layout, M, MB, MI),
-            col_origin: axis_origin(at, self.col_layout, N, NB, NI),
-            row_count: self.half_rows as usize,
-            col_count: self.half_cols as usize,
-            box_row_count: self.box_row_count,
-            box_col_count: self.box_col_count,
-        };
-        let mut sink = self.sink.clone();
-        match &mut sink {
-            RegionSink::Float(float_sink) => {
-                consume_float(at, &wide, self.scalar0, bounds, float_sink)
-            }
-            RegionSink::Nvfp4(nvfp4_sink) => consume_nvfp4(&wide, self.scalar0, bounds, nvfp4_sink),
-        }
-    }
-
-    fn close(&mut self) {
-        sync_cube();
-    }
-}
-
-#[cube]
 fn publish_nvfp4_global_scale(nvfp4_sink: &mut RegionNvfp4Sink) {
     if CUBE_POS == 0usize && UNIT_POS == 0u32 {
         nvfp4_sink.out_global_scale[0usize] = nvfp4_sink.bound.nvfp4_coarse_scale();
     }
-}
-
-#[cube]
-fn consume_float(
-    at: &Region,
-    wide: &Tile,
-    scalar0: ComptimeOption<f32>,
-    bounds: RegionBoxBounds,
-    float_sink: &mut RegionFloatSink,
-) {
-    let microkernel = float_sink.microkernel;
-    let out = float_sink.half.at(at);
-    let none = ComptimeOption::new_None();
-    #[comptime]
-    match float_sink.amax {
-        ComptimeOption::Some(amax) => microkernel
-            .runtime()
-            .map_with_amax(wide, &none, &none, &none, &out, scalar0, amax, bounds),
-        ComptimeOption::None => microkernel
-            .runtime()
-            .map(wide, &none, &none, &none, &out, scalar0),
-    }
-}
-
-#[cube]
-fn consume_nvfp4(
-    wide: &Tile,
-    scalar0: ComptimeOption<f32>,
-    bounds: RegionBoxBounds,
-    nvfp4_sink: &mut RegionNvfp4Sink,
-) {
-    let microkernel = nvfp4_sink.microkernel;
-    let none = ComptimeOption::new_None();
-    microkernel.runtime().map(
-        wide,
-        &none,
-        &none,
-        &none,
-        scalar0,
-        bounds,
-        &nvfp4_sink.bound,
-        &nvfp4_sink.layout,
-        &mut nvfp4_sink.out_words,
-        &mut nvfp4_sink.out_scales,
-    );
 }
 
 #[cube]
@@ -336,21 +241,6 @@ fn build_nvfp4_layout(
             strip_words: operands.u32_scalar(2usize),
             strip_scale_words: operands.u32_scalar(3usize),
         }),
-    }
-}
-
-#[cube]
-fn axis_origin(
-    at: &Region,
-    #[comptime] layout: AxisLayout,
-    #[comptime] plain: Dimension,
-    #[comptime] block: Dimension,
-    #[comptime] inner: Dimension,
-) -> usize {
-    match layout {
-        AxisLayout::Plain => at.origin(plain),
-        AxisLayout::InnerOnly => at.origin(inner),
-        AxisLayout::Split(inner_extent) => at.origin(block) * inner_extent + at.origin(inner),
     }
 }
 

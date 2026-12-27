@@ -1,6 +1,6 @@
 //! Non-generic prepared sink launch ([`MatmulSink`]) wrapping `cubek-compose`'s [`PreparedSink`].
 
-use crate::kernels::prepared::{sink_contract_for_settings, workspace_policy_of};
+use crate::kernels::setting_launcher::MatmulSettingLauncher;
 use crate::kernels::{MatmulRoutineSettings, MatmulSinkOutput, MatmulTensors};
 use cubecl::tile::launch::{Decline, DestinationLaunch, SinkLaunch, Unbound};
 use cubek_compose::{
@@ -27,12 +27,12 @@ impl MatmulSink {
     ) -> Result<Self, Decline> {
         let tensors = tensors.into_rows_kind(settings.rows_kind())?;
         let problem = tensors.problem();
-        let contract = sink_contract_for_settings(settings);
+        let contract = MatmulSettingLauncher::sink_contract_for_settings(settings);
         let prepared = PreparedLaunch::prepare_composable_with_contract(
             hw,
             &problem,
             &settings.scope_settings(),
-            workspace_policy_of(&problem),
+            MatmulSettingLauncher::workspace_policy_of(&problem),
             Some(&contract),
         )?;
         let Some(meta) = prepared.contract_meta() else {

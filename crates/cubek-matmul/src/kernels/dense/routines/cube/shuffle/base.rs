@@ -46,19 +46,6 @@ impl CubeShuffleMatmulRoutineSettings {
             .collect()
     }
 
-    /// Lists packed cube-shuffle settings used for region-handoff launches (such as gated SwiGLU).
-    pub(crate) fn region_packed_list(hw: &Hardware) -> Vec<Self> {
-        CubeShuffleMatmulMicrokernelSettings::packed(hw)
-            .into_iter()
-            .map(|microkernel| Self {
-                microkernel,
-                cubes_per_worker: None,
-            })
-            .chain(persistent_fragment_settings(hw))
-            .chain(LoadingSchedule::MEASURED.map(LoadingSchedule::settings))
-            .collect()
-    }
-
     /// Lists every packed cube-shuffle configuration worth racing on `hw`.
     pub fn packed_list(hw: &Hardware) -> Vec<Self> {
         let mut listed = Self::region_packed_list(hw);
@@ -80,6 +67,21 @@ impl CubeShuffleMatmulRoutineSettings {
             }),
             ..CubeCompositionSettings::DEFAULT
         })
+    }
+}
+
+impl CubeShuffleMatmulRoutineSettings {
+    /// Lists packed cube-shuffle settings used for region-handoff launches (such as gated SwiGLU).
+    pub(crate) fn region_packed_list(hw: &Hardware) -> Vec<Self> {
+        CubeShuffleMatmulMicrokernelSettings::packed(hw)
+            .into_iter()
+            .map(|microkernel| Self {
+                microkernel,
+                cubes_per_worker: None,
+            })
+            .chain(persistent_fragment_settings(hw))
+            .chain(LoadingSchedule::MEASURED.map(LoadingSchedule::settings))
+            .collect()
     }
 }
 

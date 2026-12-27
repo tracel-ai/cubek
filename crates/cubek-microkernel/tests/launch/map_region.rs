@@ -73,6 +73,8 @@ impl RegionMapLaunch {
                 launcher.cube_dim(),
                 TileTensorLaunch::new(in0, self.element, input_width, spec0),
                 ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::None,
                 TileTensorLaunch::new(out, self.element, self.width, TileSpec::direct(&[M, N])),
                 scalar_arg,
                 launcher.partitioning_arg(),
@@ -95,8 +97,41 @@ impl RegionMapLaunch {
         out: TensorArg,
         scalar0: Option<f32>,
     ) -> Result<(), Decline> {
+        self.launch_multi(
+            client,
+            in0,
+            Some((in1, in1_width)),
+            None,
+            None,
+            out,
+            scalar0,
+        )
+    }
+
+    /// Launches [`CubeRegionMapMicrokernel::map`] on up to four `[rows, cols]` inputs with
+    /// independent vector widths and optional `scalar0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_multi(
+        &self,
+        client: &Client,
+        in0: TensorArg,
+        in1: Option<(TensorArg, usize)>,
+        in2: Option<(TensorArg, usize)>,
+        in3: Option<(TensorArg, usize)>,
+        out: TensorArg,
+        scalar0: Option<f32>,
+    ) -> Result<(), Decline> {
         let (launcher, microkernel, input_width, shared) = self.prepare_launcher(client)?;
         let spec0 = self.input0_spec();
+        let opt_arg = |arg: Option<(TensorArg, usize)>| match arg {
+            Some((tensor, width)) => ComptimeOptionArgs::Some(TileTensorLaunch::new(
+                tensor,
+                self.element,
+                width,
+                TileSpec::direct(&[M, N]),
+            )),
+            None => ComptimeOptionArgs::None,
+        };
         let scalar_arg = match scalar0 {
             Some(v) => ComptimeOptionArgs::Some(v),
             None => ComptimeOptionArgs::None,
@@ -108,12 +143,9 @@ impl RegionMapLaunch {
                 launcher.cube_count(),
                 launcher.cube_dim(),
                 TileTensorLaunch::new(in0, self.element, input_width, spec0),
-                ComptimeOptionArgs::Some(TileTensorLaunch::new(
-                    in1,
-                    self.element,
-                    in1_width,
-                    TileSpec::direct(&[M, N]),
-                )),
+                opt_arg(in1),
+                opt_arg(in2),
+                opt_arg(in3),
                 TileTensorLaunch::new(out, self.element, self.width, TileSpec::direct(&[M, N])),
                 scalar_arg,
                 launcher.partitioning_arg(),
@@ -277,6 +309,8 @@ impl RegionMapLaunch {
 fn cube_region_map_kernel<E: Float>(
     in0: &TileTensor<'_>,
     in1: &ComptimeOption<TileTensor<'_>>,
+    in2: &ComptimeOption<TileTensor<'_>>,
+    in3: &ComptimeOption<TileTensor<'_>>,
     out: &mut TileTensor<'_>,
     scalar0: ComptimeOption<f32>,
     partitioning: Partitioning,
@@ -286,22 +320,25 @@ fn cube_region_map_kernel<E: Float>(
 ) {
     let x0 = in0.tile(&partitioning);
     let x1 = opt_tile(in1, &partitioning);
+    let x2 = opt_tile(in2, &partitioning);
+    let x3 = opt_tile(in3, &partitioning);
     let o = out.tile_mut(&partitioning);
-    let none = ComptimeOption::new_None();
     for cube in &partitioning {
         let read0 = x0.at(&cube);
         let read1 = opt_at(&x1, &cube);
+        let read2 = opt_at(&x2, &cube);
+        let read3 = opt_at(&x3, &cube);
         if shared {
             let mut boxed = read0.smem_box();
             boxed.copy_from(&read0);
             sync_cube();
             microkernel
                 .runtime()
-                .map(&boxed, &read1, &none, &none, &o.at(&cube), scalar0);
+                .map(&boxed, &read1, &read2, &read3, &o.at(&cube), scalar0);
         } else {
             microkernel
                 .runtime()
-                .map(&read0, &read1, &none, &none, &o.at(&cube), scalar0);
+                .map(&read0, &read1, &read2, &read3, &o.at(&cube), scalar0);
         }
     }
 }

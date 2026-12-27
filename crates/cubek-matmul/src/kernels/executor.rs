@@ -1,9 +1,9 @@
-//! Internal matmul execution engine ([`MatmulExecutor`]), operand dequantization helper
-//! ([`decode_operand`]), and default no-op dequantizer ([`NoTensorDequantizer`]).
+//! Internal matmul execution engine ([`MatmulExecutor`]).
 
 use crate::definition::{MatmulElems, MatmulSetupError};
 use crate::error::MatmulError;
-use crate::kernels::prepared::{MatmulSettingLauncher, workspace_policy_of};
+use crate::kernels::no_dequantizer::NoTensorDequantizer;
+use crate::kernels::setting_launcher::MatmulSettingLauncher;
 use crate::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::workspace_sizer::WorkspaceSizer;
 use crate::kernels::{
@@ -12,8 +12,8 @@ use crate::kernels::{
     CubeStagedWgmmaMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
     HypercubeShuffleLastArrivalMatmulRoutineSettings, MatmulDequantizer, MatmulKey, MatmulRace,
     MatmulReading, MatmulRoutineProblem, MatmulRoutineSettings, MatmulTensors, MatmulWorkspace,
-    MatmulWorkspaceBytes, NO_FRAMEWORK_DEQUANTIZE, PlaneShuffleMatmulRoutineSettings,
-    TensorDequantizer, UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
+    MatmulWorkspaceBytes, PlaneShuffleMatmulRoutineSettings, TensorDequantizer,
+    UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
 };
 use crate::strategy::{MatmulKernel, MatmulStrategy};
 use cubecl::client::Client;
@@ -39,52 +39,41 @@ pub const BLOCK_SCALED_TENSOR_CORES_UNSERVED: Decline = Decline::Unserved {
           block-scaled tensor-core instruction of their format",
 };
 
-/// Default crate-private [`TensorDequantizer`] that declines every framework dequantization
-/// request.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NoTensorDequantizer;
-
-impl TensorDequantizer for NoTensorDequantizer {
-    fn dequantize(&self, _: MatmulOperand, _: ElemType) -> Result<PlainTensor, Decline> {
-        Err(NO_FRAMEWORK_DEQUANTIZE)
-    }
-}
-
-/// Decodes one packed [`StoredTensor`] into a [`PlainTensor`] of `out_elem`, trying
-/// [`MatmulDequantizer`] first and falling back to `dequantizer` unless the input is
-/// storage-tiled or the decode hit [`Decline::Broken`].
-pub fn decode_operand(
-    hw: &Hardware,
-    client: &Client,
-    input: &StoredTensor,
-    out_elem: ElemType,
-    operand: MatmulOperand,
-    dequantizer: &dyn TensorDequantizer,
-) -> Result<PlainTensor, Decline> {
-    if input.read() == StoredRead::Float {
-        return Ok(input.values().clone());
-    }
-    let matrix = input.clone().renamed(M, N);
-    let laid_along_k = matrix.dimensions()[0] == K;
-    match MatmulDequantizer::launch_on(
-        hw,
-        client,
-        matrix,
-        out_elem,
-        &MatmulDequantizer::for_hardware(hw),
-    ) {
-        Ok(handle) => Ok(orient_decoded(handle, laid_along_k)),
-        Err(broken) if broken.is_broken() => Err(broken),
-        Err(_) if input.values().is_tiled() => Err(TILED_INPUT_UNDECODED),
-        Err(_) => dequantizer.dequantize(operand, out_elem),
-    }
-}
-
 /// Executes tiled matmul launches according to a [`MatmulStrategy`], propagating
 /// [`Decline::Broken`] immediately without falling back.
 pub struct MatmulExecutor;
 
 impl MatmulExecutor {
+    /// Decodes one packed [`StoredTensor`] into a [`PlainTensor`] of `out_elem`, trying
+    /// [`MatmulDequantizer`] first and falling back to `dequantizer` unless the input is
+    /// storage-tiled or the decode hit [`Decline::Broken`].
+    pub fn decode_operand(
+        hw: &Hardware,
+        client: &Client,
+        input: &StoredTensor,
+        out_elem: ElemType,
+        operand: MatmulOperand,
+        dequantizer: &dyn TensorDequantizer,
+    ) -> Result<PlainTensor, Decline> {
+        if input.read() == StoredRead::Float {
+            return Ok(input.values().clone());
+        }
+        let matrix = input.clone().renamed(M, N);
+        let laid_along_k = matrix.dimensions()[0] == K;
+        match MatmulDequantizer::launch_on(
+            hw,
+            client,
+            matrix,
+            out_elem,
+            &MatmulDequantizer::for_hardware(hw),
+        ) {
+            Ok(handle) => Ok(orient_decoded(handle, laid_along_k)),
+            Err(broken) if broken.is_broken() => Err(broken),
+            Err(_) if input.values().is_tiled() => Err(TILED_INPUT_UNDECODED),
+            Err(_) => dequantizer.dequantize(operand, out_elem),
+        }
+    }
+
     /// Bounds scratch buffer byte sizes required across every
     /// [`HypercubeLastArrivalMatmulRoutineSettings`] setting that admits `key` on `hw`.
     pub fn workspace_bytes(hw: &Hardware, key: &MatmulKey) -> Option<MatmulWorkspaceBytes> {
@@ -370,7 +359,7 @@ impl MatmulExecutor {
                 HypercubeLastArrivalMatmulRoutineSettings::first_served_block_scaled(
                     hw,
                     &problem,
-                    workspace_policy_of(&problem),
+                    MatmulSettingLauncher::workspace_policy_of(&problem),
                 )?
         {
             return MatmulSettingLauncher::wrap(hw, setting.into(), prepared).launch(&tensors);
@@ -431,7 +420,7 @@ impl MatmulExecutor {
         dequantizer: &dyn TensorDequantizer,
     ) -> Result<MatmulTensors, Decline> {
         let out_elem = tensors.out().elem();
-        let lhs = decode_operand(
+        let lhs = Self::decode_operand(
             hw,
             tensors.client(),
             tensors.lhs(),
@@ -439,7 +428,7 @@ impl MatmulExecutor {
             MatmulOperand::Lhs,
             dequantizer,
         )?;
-        let rhs = decode_operand(
+        let rhs = Self::decode_operand(
             hw,
             tensors.client(),
             tensors.rhs(),

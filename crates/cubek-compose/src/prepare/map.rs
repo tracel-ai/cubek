@@ -37,7 +37,7 @@ use cubek_std::microkernel::{CubeStaging, GlobalStream, Microkernel};
 use cubek_std::operand::{
     InlineDims, OperandBindingSpec, PrngDistribution, ProjectionKind, TensorId,
 };
-use cubek_std::routine::{CubeResources, Grid};
+use cubek_std::routine::CubeResources;
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
@@ -45,8 +45,9 @@ use crate::planning::{MapMicrokernel, MicrokernelNode, ProblemNode, StagePlan};
 use crate::prepare::contract::plane::PlaneShufflePackedPlacement;
 use crate::prepare::contract::specs::{
     MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED, MATMUL_STREAMED_INPUT_FLOAT, PACKED_FLOAT_ELEM,
-    PACKED_FLOAT_ELEMENTS, PACKED_WORD, TiledContractProblem, TiledView,
+    PACKED_FLOAT_ELEMENTS, PACKED_WORD, TiledContractProblem,
 };
+use crate::prepare::contract::tiled_view::TiledView;
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
 use crate::prepare::row_store::RowStorePreparer;
 use crate::prepare::stage::PreparedStage;
@@ -883,7 +884,8 @@ impl MapPreparer {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: 0,
         };
-        let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
+        let grid =
+            StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
         partitioning.check_storage_tiles(
             problem,
             None,
@@ -1051,11 +1053,22 @@ impl PlaneTileCastSpecs {
             rhs_input.outer_spread = self.in_binding.outer_scale_spread;
         }
         let lhs_align = ElemAlignment::dense_rows(self.k);
-        let out_align = ElemAlignment::dense_rows(self.n);
-        let alignments = MatmulOperands {
+        let out_align = self.out_binding.placement.elem_alignment;
+        let out_buffer_align = self.out_binding.buffer_alignment.unwrap_or(out_align);
+        let elem_alignments = MatmulOperands {
             lhs: lhs_align,
             rhs: ElemAlignment::ONE,
             out: out_align,
+        };
+        let buffer_alignments = MatmulOperands {
+            lhs: lhs_align,
+            rhs: ElemAlignment::ONE,
+            out: out_buffer_align,
+        };
+        let start_bytes = MatmulOperands {
+            lhs: 0,
+            rhs: 0,
+            out: self.out_binding.placement.start_bytes,
         };
         Ok(TiledContractProblem {
             batches: Vec::new(),
@@ -1069,9 +1082,9 @@ impl PlaneTileCastSpecs {
             },
             sum_elem: cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F32),
             batches_held: MatmulOperands::all(1),
-            elem_alignments: alignments,
-            buffer_alignments: alignments,
-            start_bytes: MatmulOperands::all(0),
+            elem_alignments,
+            buffer_alignments,
+            start_bytes,
             layouts: MatmulOperands {
                 lhs: MatmulLayout::Row,
                 rhs: MatmulLayout::of_packing(

@@ -23,9 +23,8 @@ use cubek_std::scope::Scope;
 use cubek_std::selector::divisor_at_most;
 use cubek_std::sink::SinkContract;
 
-use super::specs::{
-    MATMUL_STREAMED_INPUT_FLOAT, TiledContractProblem, TiledContractSpecs, TiledView,
-};
+use super::specs::{MATMUL_STREAMED_INPUT_FLOAT, TiledContractProblem, TiledContractSpecs};
+use super::tiled_view::TiledView;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor};
@@ -171,7 +170,8 @@ impl PlaneContractPreparer {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: 0,
         };
-        let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
+        let grid =
+            StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
         let compiled = partitioning.compiled_for(problem, None);
         let est_cube = partitioning.cube_space().space;
         let est_leaf = partitioning.leaf();
@@ -271,7 +271,8 @@ impl PlaneContractPreparer {
             plane_width: microkernel.plane_width() as u32,
             shared_memory: 0,
         };
-        let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
+        let grid =
+            StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
         let blocks = view.blocks();
         partitioning.check_storage_tiles(
             problem,

@@ -237,6 +237,15 @@ impl MatmulTensors<MatmulOutputBuffer> {
         MatmulBinder::bind_buffer_prepared(self, prepared)
     }
 
+    #[cfg(test)]
+    pub(crate) fn bind_prepared_with_grid(
+        &self,
+        prepared: &PreparedLaunch,
+        grid: &cubek_std::routine::Grid,
+    ) -> Result<(), Decline> {
+        MatmulBinder::bind_buffer_prepared_with_grid(self, prepared, grid)
+    }
+
     /// Binds `lhs`, `rhs`, and a TMA output tensor map under `prepared`'s cached tile launcher.
     ///
     /// # Assumptions

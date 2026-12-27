@@ -162,8 +162,13 @@ fn group_by_structure(nodes: Vec<ProblemNode>, operands: &[OperandSpec]) -> Vec<
         let node_shape = classify_node(&node.problem);
         let bridge = is_streaming_bridge(&node.problem);
         let full_max_abs = is_full_space_max_abs(&node, operands);
+        let quantize_to = matches!(
+            node.problem,
+            ElementaryProblem::Map(crate::problem::MapOp::QuantizeTo { .. })
+        );
         if let Some(current) = groups.last_mut()
-            && let Some(merged) = try_merge(current.shape, node_shape, bridge, full_max_abs)
+            && let Some(merged) =
+                try_merge(current.shape, node_shape, bridge, full_max_abs, quantize_to)
         {
             current.shape = merged;
             current.nodes.push(node);
@@ -188,6 +193,7 @@ fn try_merge(
     incoming: StageShape,
     incoming_streaming_bridge: bool,
     incoming_full_space_max_abs: bool,
+    incoming_quantize_to: bool,
 ) -> Option<StageShape> {
     match (current, incoming) {
         (StageShape::Pointwise, StageShape::Pointwise) => Some(StageShape::Pointwise),
@@ -202,6 +208,9 @@ fn try_merge(
             Some(StageShape::BridgedContraction)
         }
         (StageShape::Contraction, StageShape::Reduction) if incoming_full_space_max_abs => {
+            Some(StageShape::ClosedContraction)
+        }
+        (StageShape::ClosedContraction, StageShape::Pointwise) if incoming_quantize_to => {
             Some(StageShape::ClosedContraction)
         }
         (StageShape::BridgedContraction, StageShape::Contraction) => {

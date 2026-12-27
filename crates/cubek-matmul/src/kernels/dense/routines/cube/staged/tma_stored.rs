@@ -1,7 +1,7 @@
 //! Settings and listing for cube-scope staged TMA-stored matmul
 //! ([`CubeStagedTmaStoredMatmulRoutineSettings`]).
 
-use super::block_scaled::{self, StagedShape};
+use super::block_scaled::{BlockScaledSettingProber, StagedShape};
 use super::units::CubeStagedMatmulRoutineSettings;
 use crate::kernels::{CUBE_STRIPS, CubeOrderLabel};
 use cubecl::tile::space::CubeOrder;
@@ -23,21 +23,9 @@ pub struct CubeStagedTmaStoredMatmulRoutineSettings {
 }
 
 impl CubeStagedTmaStoredMatmulRoutineSettings {
-    pub(crate) fn new(
-        microkernel: CubeStagedMatmulMicrokernelSettings,
-        filling_planes: usize,
-        cube_order: CubeOrder,
-    ) -> Self {
-        Self {
-            microkernel,
-            filling_planes,
-            cube_order,
-        }
-    }
-
     /// Lists every float TMA-stored configuration worth racing on `hw`.
     pub fn list(hw: &Hardware) -> Vec<Self> {
-        whole_box_settings(hw, Self::new)
+        Self::whole_box_settings(hw, Self::new)
     }
 
     /// Lists every block-scaled TMA-stored configuration worth racing on `hw`.
@@ -46,7 +34,7 @@ impl CubeStagedTmaStoredMatmulRoutineSettings {
             return Vec::new();
         }
         let scope_settings = |setting: &Self| setting.scope_settings();
-        let mut listed = block_scaled_whole_box_settings(hw, Self::new, scope_settings);
+        let mut listed = Self::block_scaled_whole_box_settings(hw, Self::new, scope_settings);
         for setting in block_scaled_extended_whole_box_settings(hw, Self::new, scope_settings) {
             if !listed.contains(&setting) {
                 listed.push(setting);
@@ -70,6 +58,79 @@ impl CubeStagedTmaStoredMatmulRoutineSettings {
     }
 }
 
+impl CubeStagedTmaStoredMatmulRoutineSettings {
+    pub(crate) fn new(
+        microkernel: CubeStagedMatmulMicrokernelSettings,
+        filling_planes: usize,
+        cube_order: CubeOrder,
+    ) -> Self {
+        Self {
+            microkernel,
+            filling_planes,
+            cube_order,
+        }
+    }
+
+    /// Float whole-box settings shared between TMA-stored and region-handoff launches.
+    pub(crate) fn whole_box_settings<S>(
+        hw: &Hardware,
+        setting: impl Fn(CubeStagedMatmulMicrokernelSettings, usize, CubeOrder) -> S,
+    ) -> Vec<S> {
+        if !hw.bulk_tensor_copy() {
+            return Vec::new();
+        }
+        [((2, 8, 4), (2, 2)), ((2, 4, 4), (2, 2))]
+            .map(|(grid, planes)| {
+                setting(
+                    CubeStagedMatmulRoutineSettings::boxed_microkernel(grid, planes)
+                        .pipelined(Pipelining::TRIPLE),
+                    1,
+                    CubeOrder::RowMajor,
+                )
+            })
+            .into()
+    }
+
+    /// Core block-scaled whole-box settings shared between TMA-stored and region-handoff launches.
+    pub(crate) fn block_scaled_whole_box_settings<S: PartialEq>(
+        hw: &Hardware,
+        setting: impl Fn(CubeStagedMatmulMicrokernelSettings, usize, CubeOrder) -> S,
+        scope_settings: impl Fn(&S) -> ScopeSettings,
+    ) -> Vec<S> {
+        if !hw.bulk_tensor_copy() {
+            return Vec::new();
+        }
+        let shape = |steps, planes| StagedShape {
+            steps,
+            planes,
+            planes_along_k: 1,
+            pipelining: Pipelining::TRIPLE,
+        };
+        let shapes = [
+            shape((4, 4, 1), (2, 4)),
+            shape((2, 4, 1), (4, 2)),
+            shape((2, 4, 1), (2, 4)),
+        ];
+        let setting = &setting;
+        let filled_by = |filling_planes: usize| {
+            move |microkernel| setting(microkernel, filling_planes, CubeOrder::RowMajor)
+        };
+        let mut listed =
+            BlockScaledSettingProber::probe_cube_staged(hw, &shapes, filled_by(0), &scope_settings);
+        let deep = StagedShape {
+            pipelining: Pipelining::QUAD,
+            ..shapes[0]
+        };
+        listed.extend(BlockScaledSettingProber::probe_cube_staged(
+            hw,
+            &[deep],
+            filled_by(2),
+            &scope_settings,
+        ));
+        listed
+    }
+}
+
 impl core::fmt::Display for CubeStagedTmaStoredMatmulRoutineSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
@@ -80,65 +141,6 @@ impl core::fmt::Display for CubeStagedTmaStoredMatmulRoutineSettings {
             CubeOrderLabel(self.cube_order)
         )
     }
-}
-
-/// Float whole-box settings shared between TMA-stored and region-handoff launches.
-pub(crate) fn whole_box_settings<S>(
-    hw: &Hardware,
-    setting: impl Fn(CubeStagedMatmulMicrokernelSettings, usize, CubeOrder) -> S,
-) -> Vec<S> {
-    if !hw.bulk_tensor_copy() {
-        return Vec::new();
-    }
-    [((2, 8, 4), (2, 2)), ((2, 4, 4), (2, 2))]
-        .map(|(grid, planes)| {
-            setting(
-                CubeStagedMatmulRoutineSettings::boxed_microkernel(grid, planes)
-                    .pipelined(Pipelining::TRIPLE),
-                1,
-                CubeOrder::RowMajor,
-            )
-        })
-        .into()
-}
-
-/// Core block-scaled whole-box settings shared between TMA-stored and region-handoff launches.
-pub(crate) fn block_scaled_whole_box_settings<S: PartialEq>(
-    hw: &Hardware,
-    setting: impl Fn(CubeStagedMatmulMicrokernelSettings, usize, CubeOrder) -> S,
-    scope_settings: impl Fn(&S) -> ScopeSettings,
-) -> Vec<S> {
-    if !hw.bulk_tensor_copy() {
-        return Vec::new();
-    }
-    let shape = |steps, planes| StagedShape {
-        steps,
-        planes,
-        planes_along_k: 1,
-        pipelining: Pipelining::TRIPLE,
-    };
-    let shapes = [
-        shape((4, 4, 1), (2, 4)),
-        shape((2, 4, 1), (4, 2)),
-        shape((2, 4, 1), (2, 4)),
-    ];
-    let setting = &setting;
-    let filled_by = |filling_planes: usize| {
-        move |microkernel| setting(microkernel, filling_planes, CubeOrder::RowMajor)
-    };
-    let mut listed =
-        block_scaled::block_scaled_settings(hw, &shapes, filled_by(0), &scope_settings);
-    let deep = StagedShape {
-        pipelining: Pipelining::QUAD,
-        ..shapes[0]
-    };
-    listed.extend(block_scaled::block_scaled_settings(
-        hw,
-        &[deep],
-        filled_by(2),
-        &scope_settings,
-    ));
-    listed
 }
 
 fn block_scaled_extended_whole_box_settings<S: PartialEq>(
@@ -205,7 +207,7 @@ fn block_scaled_extended_whole_box_settings<S: PartialEq>(
     ];
     let mut listed = Vec::new();
     for (shapes, filling_planes, cube_order) in groups {
-        for candidate in block_scaled::block_scaled_settings(
+        for candidate in BlockScaledSettingProber::probe_cube_staged(
             hw,
             shapes,
             |microkernel| setting(microkernel, filling_planes, cube_order),

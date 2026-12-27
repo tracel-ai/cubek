@@ -70,6 +70,10 @@ fn select_region_input(
     in3: &ComptimeOption<Tile>,
     #[comptime] operand_index: u8,
 ) -> Tile {
+    comptime!(assert!(
+        (operand_index as usize) < MAX_MAP_INPUT_COUNT,
+        "select_region_input: operand_index ({operand_index}) must be < {MAX_MAP_INPUT_COUNT}",
+    ));
     match operand_index {
         0 => in0.clone(),
         1 => unwrap_region_input(in1),

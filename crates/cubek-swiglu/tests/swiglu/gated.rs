@@ -531,7 +531,13 @@ fn gated_product_sink_matches_direct_launch() {
         .generate_without_host_data();
     let activation = StoredTensor::plain(PlainTensor::from_handle(act_handle));
 
+    let mut tested_staged = false;
+    let mut tested_shuffle = false;
     for candidate in GatedCandidate::list(&hw) {
+        let is_staged = matches!(candidate.settings(), GatedRoutineSettings::Staged { .. });
+        if (is_staged && tested_staged) || (!is_staged && tested_shuffle) {
+            continue;
+        }
         let sink = match candidate.prepare_sink_unbound(
             &client,
             activation.clone(),
@@ -577,9 +583,18 @@ fn gated_product_sink_matches_direct_launch() {
                 );
             }
         }
-        return;
+        if is_staged {
+            tested_staged = true;
+        } else {
+            tested_shuffle = true;
+        }
+        if tested_staged && tested_shuffle {
+            break;
+        }
     }
-    println!("skipped: the device declined every gated sink candidate as Unsupported");
+    if !tested_staged && !tested_shuffle {
+        println!("skipped: the device declined every gated sink candidate as Unsupported");
+    }
 }
 
 /// CPU `f32` reference for `silu(act · gate) * (act · up)` where `weight` is stored as `[2 * role, k]`.

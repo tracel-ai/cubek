@@ -20,8 +20,8 @@ pub const MAX_INLINE_DIM_COUNT: usize = 4;
 ///
 /// # Assumptions
 ///
-/// - [`len`](Self::len) is at most `4`, and unused slots `dims[len as usize..]` hold
-///   `Dimension(0)`.
+/// - [`dim_count`](Self::dim_count) is at most `4`, and unused slots `dims[dim_count as usize..]`
+///   hold `Dimension(0)`.
 ///
 /// # Guarantees
 ///
@@ -29,10 +29,10 @@ pub const MAX_INLINE_DIM_COUNT: usize = 4;
 ///   zero-filled trailing slots so derived equality and hashing depend solely on active elements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct InlineDims {
-    /// Fixed-capacity backing storage for active dimensions, zero-filled past `len`.
+    /// Fixed-capacity backing storage for active dimensions, zero-filled past `dim_count`.
     pub dims: [Dimension; MAX_INLINE_DIM_COUNT],
     /// Number of active dimensions stored in `dims` (`0..=4`).
-    pub len: u8,
+    pub dim_count: u8,
 }
 
 impl InlineDims {
@@ -41,7 +41,7 @@ impl InlineDims {
     pub const fn empty() -> Self {
         Self {
             dims: [Dimension(0); MAX_INLINE_DIM_COUNT],
-            len: 0,
+            dim_count: 0,
         }
     }
 
@@ -65,27 +65,27 @@ impl InlineDims {
         dims[..slice.len()].copy_from_slice(slice);
         Self {
             dims,
-            len: slice.len() as u8,
+            dim_count: slice.len() as u8,
         }
     }
 
     /// Returns the active dimensions as a borrowed slice.
     #[inline]
     pub fn as_slice(&self) -> &[Dimension] {
-        let count = usize::from(self.len).min(MAX_INLINE_DIM_COUNT);
+        let count = usize::from(self.dim_count).min(MAX_INLINE_DIM_COUNT);
         &self.dims[..count]
     }
 
     /// Returns the number of active dimensions stored inline.
     #[inline]
     pub const fn len(&self) -> usize {
-        self.len as usize
+        self.dim_count as usize
     }
 
     /// Returns `true` when no dimensions are stored inline.
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.dim_count == 0
     }
 
     /// Returns an iterator over the active dimensions.
@@ -106,9 +106,9 @@ impl Default for InlineDims {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct StoredTileSpec {
     /// Number of logical rows stored in one physical tile.
-    pub tile_row_count: u16,
+    pub tile_row_count: u32,
     /// Number of logical columns stored in one physical tile.
-    pub tile_col_count: u16,
+    pub tile_col_count: u32,
 }
 
 /// Descriptor for an index-quantized operand's lookup codebook and optional QJL residual.

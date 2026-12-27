@@ -34,9 +34,9 @@ use crate::planning::{
     ContractMicrokernel, CubeRegionContractKind, MapMicrokernel, MicrokernelNode,
     Nvfp4OutputLayoutKind, RegionEpilogue,
 };
-use crate::prepare::contract::block_scaled::{MATMUL_BLOCK_SCALED_STEP_UNWHOLE, block_scaled_step};
+use crate::prepare::contract::block_scaled::{BlockScaledStep, MATMUL_BLOCK_SCALED_STEP_UNWHOLE};
 use crate::prepare::contract::epilogue::{
-    REGION_AMAX_ATOMIC_UNSUPPORTED, REGION_NVFP4_LAYOUT_UNSERVED,
+    REGION_AMAX_ATOMIC_UNSUPPORTED, REGION_EPILOGUE_UNSUPPORTED, REGION_NVFP4_LAYOUT_UNSERVED,
     REGION_NVFP4_NEEDS_E2M1_CONVERSION, REGION_NVFP4_NEEDS_E4M3_CONVERSION,
     REGION_QUANTIZED_AMAX_UNSERVED,
 };
@@ -232,7 +232,14 @@ impl Composable for PlaneTileCastFixture {
             in_binding = in_binding.with_tile_order(order);
         }
         recorder.bind(in_binding);
-        recorder.bind(OperandBindingSpec::plain(out, self.out_elem).with_inner_dim(N));
+        recorder.bind(
+            OperandBindingSpec::plain(out, self.out_elem)
+                .with_inner_dim(N)
+                .with_placement(Placement {
+                    elem_alignment: ElemAlignment::dense_rows(self.n),
+                    start_bytes: 0,
+                }),
+        );
     }
 }
 
@@ -336,8 +343,8 @@ impl Composable for FusedGatedRegion {
                 recorder.bind(
                     OperandBindingSpec::stored(q, F16, QuantScheme::nvfp4()).with_stored_tile(
                         StoredTileSpec {
-                            tile_row_count: tile_rows as u16,
-                            tile_col_count: tile_k as u16,
+                            tile_row_count: tile_rows as u32,
+                            tile_col_count: tile_k as u32,
                         },
                     ),
                 );
@@ -731,7 +738,9 @@ fn cube_staged_block_scaled_prepares_on_nvfp4_blackwell() {
         }),
         out: None,
     };
-    let region = block_scaled_step(&blackwell, &packings).expect("Blackwell offers NVFP4 step");
+    let region = BlockScaledStep::resolve(&blackwell, &packings)
+        .expect("Blackwell offers NVFP4 step")
+        .region;
     let calls = |count: usize, dim| NonZeroUsize::new(count * region.instructions(dim)).unwrap();
     let mk = CubeStagedMatmulMicrokernelSettings {
         plane: PlaneFragmentMatmulMicrokernelSettings {
@@ -1214,4 +1223,215 @@ fn cube_region_contract_float_amax_and_nvfp4_modes() {
         )) if matches!(node.contract, CubeRegionContractKind::Shuffle { .. })
             && matches!(node.epilogue, RegionEpilogue::Float { with_amax: false, .. })
     ));
+}
+
+#[test]
+fn plane_tile_cast_honors_out_binding_placement() {
+    use cubecl::quant::scheme::{BlockScale, QuantStore, QuantValue, ScaleDtype};
+
+    struct PlacedTileCast {
+        k: usize,
+        n: usize,
+        placement: Placement,
+    }
+    impl Composable for PlacedTileCast {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            let scheme = QuantScheme::default()
+                .with_value(QuantValue::Q8S)
+                .with_levels([BlockScale::per_block([1, 32], ScaleDtype::F16)])
+                .with_store(QuantStore::PackedU32(0));
+            recorder.dims(&[(K, self.k), (N, self.n)]);
+            let packed = recorder.input(&[K, N]);
+            let out = recorder.map(MapOp::Cast, &[packed]);
+            recorder.output(out);
+            recorder.bind(OperandBindingSpec::stored(packed, F16, scheme).with_inner_dim(N));
+            recorder.bind(
+                OperandBindingSpec::plain(out, F16)
+                    .with_inner_dim(N)
+                    .with_placement(self.placement),
+            );
+        }
+    }
+    let hw = devices::h100();
+    let settings = plane_tile_cast_settings();
+    let aligned = PreparedLaunch::prepare_composable(
+        &hw,
+        &PlacedTileCast {
+            k: 256,
+            n: 128,
+            placement: Placement {
+                elem_alignment: ElemAlignment::dense_rows(128),
+                start_bytes: 0,
+            },
+        },
+        &settings,
+    )
+    .expect("aligned tile cast prepares");
+    let unaligned = PreparedLaunch::prepare_composable(
+        &hw,
+        &PlacedTileCast {
+            k: 256,
+            n: 128,
+            placement: Placement {
+                elem_alignment: ElemAlignment::ONE,
+                start_bytes: 2,
+            },
+        },
+        &settings,
+    )
+    .expect("unaligned tile cast prepares");
+    assert!(
+        aligned.width() > 1,
+        "dense aligned tile cast along N should vectorize (got {})",
+        aligned.width()
+    );
+    assert_eq!(
+        unaligned.width(),
+        1,
+        "elem_alignment=ONE / start_bytes=2 must constrain output width to 1"
+    );
+}
+
+#[test]
+fn cube_region_contract_declines_batched_epilogue() {
+    use cubek_std::matmul_dimensions::batch_dimension;
+
+    struct BatchedFusedGatedRegion;
+    impl Composable for BatchedFusedGatedRegion {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            let b0 = batch_dimension(0);
+            recorder.dims(&[(b0, 2), (M, 64), (S, 2), (N, 128), (K, 256)]);
+            let lhs = recorder.input(&[b0, M, K]);
+            let rhs = recorder.input(&[K, S, N]);
+            recorder.set_roles(rhs, ColumnRoles::Pairs);
+            let proj = recorder.contract(lhs, rhs, Semiring::SumProd, &[K]);
+            recorder.set_roles(proj, ColumnRoles::Pairs);
+            let gate = recorder.restrict(proj, S, 0);
+            let up = recorder.restrict(proj, S, 1);
+            let silu = recorder.map(MapOp::Silu, &[gate]);
+            let gated = recorder.map(MapOp::Mul, &[silu, up]);
+            recorder.output(gated);
+            recorder.bind(
+                OperandBindingSpec::plain(lhs, F16)
+                    .with_inner_dim(K)
+                    .with_placement(Placement {
+                        elem_alignment: ElemAlignment::dense_rows(256),
+                        start_bytes: 0,
+                    }),
+            );
+            let scheme = tile_order::nvfp4_scheme();
+            let order = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+                .expect("NVFP4 tile order")
+                .in_roles(ColumnRoles::Pairs);
+            recorder.bind(
+                OperandBindingSpec::stored(rhs, F16, scheme)
+                    .with_inner_dim(K)
+                    .with_tile_order(order)
+                    .with_stored_tile(StoredTileSpec {
+                        tile_row_count: 8,
+                        tile_col_count: 128,
+                    }),
+            );
+            recorder.bind(
+                OperandBindingSpec::plain(gated, F16)
+                    .with_inner_dim(N)
+                    .with_placement(Placement {
+                        elem_alignment: ElemAlignment::dense_rows(128),
+                        start_bytes: 0,
+                    }),
+            );
+        }
+    }
+
+    let hw = devices::rtx_pro_6000();
+    let staged_region = cube_staged_settings(
+        CubeStagedMatmulMicrokernelSettings::in_steps((2, 4), (2, 2), Pipelining::DOUBLE)
+            .stage_steps(2),
+        CubeFillEngineKind::Auto,
+        0,
+        CubeTiledStoreKind::Region,
+    );
+    let shuffle_region = ScopeSettings::Cube(CubeCompositionSettings {
+        tiled_contract: Some(CubeTiledContractSettings::Shuffle {
+            microkernel: CubeShuffleMatmulMicrokernelSettings::PACKED,
+            cubes_per_worker_count: None,
+            store: CubeShuffleStoreKind::Region,
+        }),
+        ..CubeCompositionSettings::DEFAULT
+    });
+    assert_eq!(
+        PreparedLaunch::prepare_composable(&hw, &BatchedFusedGatedRegion, &staged_region)
+            .unwrap_err(),
+        REGION_EPILOGUE_UNSUPPORTED
+    );
+    assert_eq!(
+        PreparedLaunch::prepare_composable(&hw, &BatchedFusedGatedRegion, &shuffle_region)
+            .unwrap_err(),
+        REGION_EPILOGUE_UNSUPPORTED
+    );
+}
+
+#[test]
+fn quantize_after_amax_fuses_and_declines_quantized_amax_unserved() {
+    struct AmaxThenQuantizeRegion;
+    impl Composable for AmaxThenQuantizeRegion {
+        fn describe(&self, recorder: &mut CompositionRecorder) {
+            recorder.dims(&[(M, 64), (S, 2), (N, 128), (K, 256)]);
+            let lhs = recorder.input(&[M, K]);
+            let rhs = recorder.input(&[K, S, N]);
+            recorder.set_roles(rhs, ColumnRoles::Pairs);
+            let proj = recorder.contract(lhs, rhs, Semiring::SumProd, &[K]);
+            recorder.set_roles(proj, ColumnRoles::Pairs);
+            let gate = recorder.restrict(proj, S, 0);
+            let up = recorder.restrict(proj, S, 1);
+            let silu = recorder.map(MapOp::Silu, &[gate]);
+            let gated = recorder.map(MapOp::Mul, &[silu, up]);
+            // Record Reduce(MaxAbs) BEFORE Map(QuantizeTo) to verify recording-order independence.
+            let amax = recorder.reduce(gated, Algebra::MaxAbs, &[M, N]);
+            let q = recorder.map(
+                MapOp::QuantizeTo {
+                    target_scheme: QuantScheme::nvfp4(),
+                },
+                &[gated],
+            );
+            recorder.output(amax).output(q);
+            recorder.bind(
+                OperandBindingSpec::plain(lhs, F16)
+                    .with_inner_dim(K)
+                    .with_placement(Placement {
+                        elem_alignment: ElemAlignment::dense_rows(256),
+                        start_bytes: 0,
+                    }),
+            );
+            let scheme = tile_order::nvfp4_scheme();
+            let order = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+                .expect("NVFP4 tile order")
+                .in_roles(ColumnRoles::Pairs);
+            recorder.bind(
+                OperandBindingSpec::stored(rhs, F16, scheme)
+                    .with_inner_dim(K)
+                    .with_tile_order(order)
+                    .with_stored_tile(StoredTileSpec {
+                        tile_row_count: 8,
+                        tile_col_count: 128,
+                    }),
+            );
+            recorder.bind_plain(amax, F32);
+            recorder.bind(OperandBindingSpec::stored(q, F16, QuantScheme::nvfp4()));
+        }
+    }
+
+    let hw = devices::rtx_pro_6000();
+    let staged_region = cube_staged_settings(
+        CubeStagedMatmulMicrokernelSettings::in_steps((2, 4), (2, 2), Pipelining::DOUBLE)
+            .stage_steps(2),
+        CubeFillEngineKind::Auto,
+        0,
+        CubeTiledStoreKind::Region,
+    );
+    assert_eq!(
+        PreparedLaunch::prepare_composable(&hw, &AmaxThenQuantizeRegion, &staged_region)
+            .unwrap_err(),
+        REGION_QUANTIZED_AMAX_UNSERVED
+    );
 }

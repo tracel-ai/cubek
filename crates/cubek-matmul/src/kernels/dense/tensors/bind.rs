@@ -310,6 +310,38 @@ impl MatmulBinder {
     }
 }
 
+#[cfg(test)]
+impl MatmulBinder {
+    /// Test-only binding helper that validates operand and output binding using an overridden
+    /// launch [`Grid`] (allowing GPU-prepared plans to bind against a CPU test client).
+    pub(crate) fn bind_buffer_prepared_with_grid(
+        tensors: &MatmulTensors,
+        prepared: &PreparedLaunch,
+        grid: &cubek_std::routine::Grid,
+    ) -> Result<(), Decline> {
+        let (meta, widths) = extract_contract_meta(prepared)?;
+        if !tensors.is_read_for(meta.rows_kind) {
+            return Err(MATMUL_TENSORS_READ_FOR_OTHER_ROWS);
+        }
+        let launcher = grid.launcher(tensors.client(), || {
+            (
+                prepared.blueprint().partitioning().clone(),
+                prepared.concrete_space().clone(),
+            )
+        })?;
+        let (_lhs, _rhs) = bind_inputs_prepared(tensors, &launcher, prepared, meta, widths)?;
+        match is_float_pair(tensors) {
+            true => {
+                bind_out_buffer_float(tensors, &launcher, widths.out, prepared.masks_out(), meta)?;
+            }
+            false => {
+                bind_out_buffer_packed(tensors, &launcher, widths.out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn build_restated_unbound(
     launcher: &Launcher,
     dims: &[(Dimension, usize, usize)],

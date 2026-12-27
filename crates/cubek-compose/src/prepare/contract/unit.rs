@@ -24,10 +24,10 @@ use cubek_std::scope::Scope;
 use cubek_std::selector::divisor_at_most;
 use cubek_std::sink::SinkContract;
 
-use super::specs::{
-    MATMUL_GROUPED_ROWS_UNREAD, TiledContractProblem, TiledContractSpecs, TiledPartitioning,
-    TiledView,
-};
+use super::cube_staged::CubeStagedContractPreparer;
+use super::specs::{MATMUL_GROUPED_ROWS_UNREAD, TiledContractProblem, TiledContractSpecs};
+use super::tiled_partitioning::TiledPartitioning;
+use super::tiled_view::TiledView;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor};
 use crate::prepare::stage::PreparedStage;
@@ -232,7 +232,7 @@ fn finalize_unit_contract(
         plane_width,
         shared_memory: 0,
     };
-    let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
+    let grid = StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
     let mut vectorization = Vectorization::new();
     microkernel.vectorize(&(), &mut vectorization);
     let widths = problem.resolve_float_widths(hw, &microkernel, &partitioning, vectorization);
@@ -304,7 +304,7 @@ fn unit_vector_region(
 ) -> VectorRegion {
     let orders = microkernel.statement().orders;
     let mut vectorization = Vectorization::new();
-    problem.require_reads(orders, &mut vectorization);
+    CubeStagedContractPreparer::require_reads(problem, orders, &mut vectorization);
     vectorization.require(microkernel.lined());
     for operand in MatmulOperand::ALL {
         vectorization.require(VectorRequirement::masked(

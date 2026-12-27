@@ -9,73 +9,109 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{BaseRegion, BlockScaledOperands, Space};
+use cubecl::tile::{BaseRegion, BlockScaledOperands};
 use cubek_compose::settings::ScopeSettings;
-use cubek_compose::{PreparedLaunch, WorkspacePolicy};
+use cubek_compose::{BlockScaledStep, PreparedLaunch, WorkspacePolicy};
 use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::matmul_dimensions::{K, M, N};
-use cubek_std::{Hardware, block_scaled_for, block_scaled_mma};
-
-/// A unit's registers on every device offering block-scaled instructions (`sm_100`, `sm_120`).
-const UNIT_REGISTERS: u32 = 255;
+use cubek_std::{Hardware, UNIT_REGISTERS, block_scaled_mma};
 
 /// Registers the compiler adds around a plane's lower bound for addressing, loop state, and scale
 /// registers.
 const ADDRESSING_REGISTERS: u32 = 64;
 
-/// Declined when a block-scaled microkernel's plane step is not a whole multiple of the hardware
-/// block-scaled step.
-pub use cubek_compose::MATMUL_BLOCK_SCALED_STEP_UNWHOLE;
-
 /// One staged box's shape counted in steps of the instruction's [`BaseRegion`]: a plane's steps of
 /// `M`, `N` and `K`, a cube's planes along `M` and `N`, the planes splitting `K`, and the stages
 /// in flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StagedShape {
-    pub(crate) steps: (usize, usize, usize),
-    pub(crate) planes: (usize, usize),
-    pub(crate) planes_along_k: usize,
-    pub(crate) pipelining: Pipelining,
+pub struct StagedShape {
+    pub steps: (usize, usize, usize),
+    pub planes: (usize, usize),
+    pub planes_along_k: usize,
+    pub pipelining: Pipelining,
 }
 
-/// The region of a product of `inputs` on `hw` read as stored ([`BaseRegion`]): the least box
-/// every load of both inputs fills whole under the device's largest block-scaled instruction over
-/// them. `None` on a device that offers none.
-pub fn block_scaled_step(
-    hw: &Hardware,
-    inputs: &MatmulOperands<Option<Packing>>,
-) -> Option<BaseRegion> {
-    let (lhs, rhs) = (inputs.lhs?, inputs.rhs?);
-    let instruction = block_scaled_for(
-        hw,
-        (&lhs.scheme, lhs.operand.scale(K)?),
-        (&rhs.scheme, rhs.operand.scale(K)?),
-    )
-    .next()?;
-    let operands = inputs.map(|_, packing| packing.map_or(Operand::plain(), |p| p.operand));
-    let elements = MatmulOperands {
-        lhs: instruction.shape.a_type,
-        rhs: instruction.shape.b_type,
-        out: instruction.shape.a_type,
-    };
-    let shape = Space::new(&[
-        (M, instruction.shape.m as usize),
-        (N, instruction.shape.n as usize),
-        (K, instruction.shape.k as usize),
-    ]);
-    Some(
-        BaseRegion::new(&operands.vector_region(hw, &elements), shape)
-            .divided_by(operands.rhs.tma_row(elements.rhs)),
-    )
+/// Enumerates and probes block-scaled tensor-core settings against device shared-memory and
+/// register limits.
+pub struct BlockScaledSettingProber;
+
+impl BlockScaledSettingProber {
+    /// Lists every block-scaled cube-staged setting of `shapes` that fits shared memory and
+    /// register limits on `hw`.
+    pub fn probe_cube_staged<S: PartialEq>(
+        hw: &Hardware,
+        shapes: &[StagedShape],
+        settings: impl Fn(CubeStagedMatmulMicrokernelSettings) -> S,
+        scope_settings: impl Fn(&S) -> ScopeSettings,
+    ) -> Vec<S> {
+        list_block_scaled_settings(
+            hw,
+            shapes,
+            |microkernel| [settings(microkernel)],
+            |setting, problem| probe_cube_staged_setting(hw, &scope_settings(setting), problem),
+        )
+    }
+
+    /// Lazily evaluates block-scaled cube-staged settings in the exact order of
+    /// [`probe_cube_staged`](Self::probe_cube_staged), short-circuiting on the first setting
+    /// accepted by `try_prepare` (or on any [`Decline::Broken`]).
+    pub fn probe_first_cube_staged<S: PartialEq, R>(
+        hw: &Hardware,
+        shapes: &[StagedShape],
+        settings: impl Fn(CubeStagedMatmulMicrokernelSettings) -> S,
+        scope_settings: impl Fn(&S) -> ScopeSettings,
+        try_prepare: impl Fn(&S) -> Result<R, Decline>,
+    ) -> Result<Option<R>, Decline> {
+        first_served_in_block_scaled_settings(
+            hw,
+            shapes,
+            |microkernel| [settings(microkernel)],
+            |setting, problem| probe_cube_staged_setting(hw, &scope_settings(setting), problem),
+            try_prepare,
+        )
+    }
+
+    /// Lists every block-scaled hypercube last-arrival setting of `shapes` and `cubes_per_worker`
+    /// that fits shared memory (including arrival slots) and register limits on `hw`.
+    pub fn probe_hypercube(
+        hw: &Hardware,
+        shapes: &[StagedShape],
+        cubes_per_worker: &[usize],
+    ) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
+        list_block_scaled_settings(
+            hw,
+            shapes,
+            |cube| expand_hypercube_settings(cube, cubes_per_worker),
+            |setting, problem| probe_hypercube_setting(hw, setting, problem),
+        )
+    }
+
+    /// Lazily evaluates block-scaled hypercube settings in the exact order of
+    /// [`probe_hypercube`](Self::probe_hypercube), stopping on the first setting accepted by
+    /// `try_prepare`.
+    pub fn probe_first_hypercube<R>(
+        hw: &Hardware,
+        shapes: &[StagedShape],
+        cubes_per_worker: &[usize],
+        try_prepare: impl Fn(&HypercubeLastArrivalMatmulRoutineSettings) -> Result<R, Decline>,
+    ) -> Result<Option<R>, Decline> {
+        first_served_in_block_scaled_settings(
+            hw,
+            shapes,
+            |cube| expand_hypercube_settings(cube, cubes_per_worker),
+            |setting, problem| probe_hypercube_setting(hw, setting, problem),
+            try_prepare,
+        )
+    }
 }
 
 /// Both inputs packed in `form`, their words along `K`, as a block-scaled product of that form
 /// reads them. `None` for a form no packed input stores.
-pub fn block_scaled_inputs(form: &BlockScaledOperands) -> Option<MatmulOperands<Option<Packing>>> {
+fn block_scaled_inputs(form: &BlockScaledOperands) -> Option<MatmulOperands<Option<Packing>>> {
     let scales = match form.scales {
         FloatKind::E4M3 => ScaleDtype::UE4M3,
         FloatKind::UE8M0 => ScaleDtype::UE8M0,
@@ -115,73 +151,6 @@ pub fn block_scaled_inputs(form: &BlockScaledOperands) -> Option<MatmulOperands<
         ),
         out: None,
     })
-}
-
-/// Lists every block-scaled cube-staged setting of `shapes` that fits shared memory and register
-/// limits on `hw`.
-pub(crate) fn block_scaled_settings<S: PartialEq>(
-    hw: &Hardware,
-    shapes: &[StagedShape],
-    settings: impl Fn(CubeStagedMatmulMicrokernelSettings) -> S,
-    scope_settings: impl Fn(&S) -> ScopeSettings,
-) -> Vec<S> {
-    list_block_scaled_settings(
-        hw,
-        shapes,
-        |microkernel| [settings(microkernel)],
-        |setting, problem| probe_cube_staged_setting(hw, &scope_settings(setting), problem),
-    )
-}
-
-/// Lazily evaluates block-scaled cube-staged settings in the exact order of
-/// [`block_scaled_settings`], short-circuiting on the first setting accepted by `try_prepare` (or
-/// on any [`Decline::Broken`]) to avoid probing the remaining instruction forms and shapes.
-pub(crate) fn first_served_block_scaled_settings<S: PartialEq, R>(
-    hw: &Hardware,
-    shapes: &[StagedShape],
-    settings: impl Fn(CubeStagedMatmulMicrokernelSettings) -> S,
-    scope_settings: impl Fn(&S) -> ScopeSettings,
-    try_prepare: impl Fn(&S) -> Result<R, Decline>,
-) -> Result<Option<R>, Decline> {
-    first_served_in_block_scaled_settings(
-        hw,
-        shapes,
-        |microkernel| [settings(microkernel)],
-        |setting, problem| probe_cube_staged_setting(hw, &scope_settings(setting), problem),
-        try_prepare,
-    )
-}
-
-/// Lists every block-scaled hypercube last-arrival setting of `shapes` and `cubes_per_worker` that
-/// fits shared memory (including arrival slots) and register limits on `hw`.
-pub(crate) fn block_scaled_hypercube_settings(
-    hw: &Hardware,
-    shapes: &[StagedShape],
-    cubes_per_worker: &[usize],
-) -> Vec<HypercubeLastArrivalMatmulRoutineSettings> {
-    list_block_scaled_settings(
-        hw,
-        shapes,
-        |cube| expand_hypercube_settings(cube, cubes_per_worker),
-        |setting, problem| probe_hypercube_setting(hw, setting, problem),
-    )
-}
-
-/// Lazily evaluates block-scaled hypercube settings in the exact order of
-/// [`block_scaled_hypercube_settings`], stopping on the first setting accepted by `try_prepare`.
-pub(crate) fn first_served_block_scaled_hypercube_settings<R>(
-    hw: &Hardware,
-    shapes: &[StagedShape],
-    cubes_per_worker: &[usize],
-    try_prepare: impl Fn(&HypercubeLastArrivalMatmulRoutineSettings) -> Result<R, Decline>,
-) -> Result<Option<R>, Decline> {
-    first_served_in_block_scaled_settings(
-        hw,
-        shapes,
-        |cube| expand_hypercube_settings(cube, cubes_per_worker),
-        |setting, problem| probe_hypercube_setting(hw, setting, problem),
-        try_prepare,
-    )
 }
 
 fn probe_cube_staged_setting(
@@ -263,9 +232,10 @@ where
     for inputs in
         block_scaled_mma(hw).filter_map(|instruction| block_scaled_inputs(&instruction.form))
     {
-        let Some(region) = block_scaled_step(hw, &inputs) else {
+        let Some(step) = BlockScaledStep::resolve(hw, &inputs) else {
             continue;
         };
+        let region = step.region;
         for &shape in shapes {
             let microkernel = in_steps(&region, shape);
             for setting in expand(microkernel) {
@@ -297,9 +267,10 @@ where
     for inputs in
         block_scaled_mma(hw).filter_map(|instruction| block_scaled_inputs(&instruction.form))
     {
-        let Some(region) = block_scaled_step(hw, &inputs) else {
+        let Some(step) = BlockScaledStep::resolve(hw, &inputs) else {
             continue;
         };
+        let region = step.region;
         for &shape in shapes {
             let microkernel = in_steps(&region, shape);
             for setting in expand(microkernel) {

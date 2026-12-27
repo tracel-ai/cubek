@@ -244,46 +244,6 @@ impl RegionEpilogueSpec {
             },
         }
     }
-
-    /// Restates a single-role staged contraction `staging` estimate across `shape.roles` and
-    /// replaces its write stream with the fused epilogue output bytes.
-    pub fn adjust_staged_estimate(&self, staging: &mut CubeStaging, shape: RegionEstimateShape) {
-        if self
-            .output_run_bytes(shape.box_col_count, shape.out_elem)
-            .is_none()
-        {
-            return;
-        }
-        staging.operations *= shape.roles as f64;
-        if let [_, rhs] = staging.reads.as_mut_slice() {
-            *rhs = scale_stream(*rhs, shape.roles as u64);
-        }
-        self.adjust_shuffle_write_estimate(staging, shape);
-    }
-
-    /// Adjusts a cube-shuffle region `staging` estimate's write stream for the fused epilogue
-    /// output bytes (after multi-role read/operation scaling).
-    pub fn adjust_shuffle_write_estimate(
-        &self,
-        staging: &mut CubeStaging,
-        shape: RegionEstimateShape,
-    ) {
-        let Some(run_bytes) = self.output_run_bytes(shape.box_col_count, shape.out_elem) else {
-            return;
-        };
-        let out_operand_bytes =
-            self.output_run_bytes(shape.n_role, shape.out_elem)
-                .map(|row_bytes| {
-                    (shape.out_batches_held as u64)
-                        .saturating_mul(shape.stated_rows as u64)
-                        .saturating_mul(row_bytes as u64)
-                });
-        staging.writes = vec![GlobalStream {
-            bytes: shape.box_row_count * run_bytes as u64,
-            run_bytes,
-            operand_bytes: out_operand_bytes,
-        }];
-    }
 }
 
 impl RegionEpilogueSpec {
@@ -410,6 +370,50 @@ impl<'a> RegionEpilogueExtractor<'a> {
             primary_out_id,
             output,
         })
+    }
+
+    /// Restates a single-role staged contraction `staging` estimate across `shape.roles` and
+    /// replaces its write stream with the fused epilogue output bytes.
+    pub fn adjust_staged_estimate(
+        spec: &RegionEpilogueSpec,
+        staging: &mut CubeStaging,
+        shape: RegionEstimateShape,
+    ) {
+        if spec
+            .output_run_bytes(shape.box_col_count, shape.out_elem)
+            .is_none()
+        {
+            return;
+        }
+        staging.operations *= shape.roles as f64;
+        if let [_, rhs] = staging.reads.as_mut_slice() {
+            *rhs = scale_stream(*rhs, shape.roles as u64);
+        }
+        Self::adjust_shuffle_write_estimate(spec, staging, shape);
+    }
+
+    /// Adjusts a cube-shuffle region `staging` estimate's write stream for the fused epilogue
+    /// output bytes (after multi-role read/operation scaling).
+    pub fn adjust_shuffle_write_estimate(
+        spec: &RegionEpilogueSpec,
+        staging: &mut CubeStaging,
+        shape: RegionEstimateShape,
+    ) {
+        let Some(run_bytes) = spec.output_run_bytes(shape.box_col_count, shape.out_elem) else {
+            return;
+        };
+        let out_operand_bytes =
+            spec.output_run_bytes(shape.n_role, shape.out_elem)
+                .map(|row_bytes| {
+                    (shape.out_batches_held as u64)
+                        .saturating_mul(shape.stated_rows as u64)
+                        .saturating_mul(row_bytes as u64)
+                });
+        staging.writes = vec![GlobalStream {
+            bytes: shape.box_row_count * run_bytes as u64,
+            run_bytes,
+            operand_bytes: out_operand_bytes,
+        }];
     }
 }
 

@@ -19,7 +19,10 @@ use cubek_compose::settings::{
     HypercubeTiledContractSettings, PlaneCompositionSettings, PlaneShuffleContractSettings,
     PlaneTileCastSettings, ScopeSettings, UnitCompositionSettings,
 };
-use cubek_compose::{Composable, CompositionRecorder, PreparedLaunch, WorkspacePolicy};
+use cubek_compose::{
+    Composable, CompositionRecorder, MATMUL_WORKSPACE_REQUIRED, MATMUL_WORKSPACE_TOO_SMALL,
+    PreparedLaunch, WorkspaceBudget, WorkspacePolicy,
+};
 use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernelSettings;
@@ -32,6 +35,7 @@ use cubek_std::operand::{
     FftLayout, FftStageKind, OperandBindingSpec, PrngDistribution, ResampleAxis, ResampleMode,
     ResampleRational, StoredTileSpec, WindowDirection,
 };
+use cubek_std::sink::{SinkContract, SinkError};
 use cubek_std::tensor::Placement;
 
 struct CountingAllocator;
@@ -907,12 +911,73 @@ fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
         );
         assert!(warm.ptr_eq(&hit.expect("CubeRegionContract hits")));
     }
+
+    // Cache isolation: warming TMA-store with `contract = None` must NOT allow a subsequent
+    // call with `Some(&SinkContract::default())` to succeed from cache.
+    let tma_store_settings = ScopeSettings::Cube(CubeCompositionSettings {
+        tiled_contract: Some(CubeTiledContractSettings::Staged {
+            microkernel: CubeStagedMatmulMicrokernelSettings::boxed(
+                cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings::grid(
+                    2, 4, 4,
+                ),
+                cubek_microkernel::matmul::cube::MatmulPlaneLayout::new(2, 2),
+            )
+            .pipelined(Pipelining::TRIPLE),
+            fill_engine: CubeFillEngineKind::Tma,
+            filling_planes_count: 1,
+            store: CubeTiledStoreKind::Tma,
+            cube_order: CubeOrder::RowMajor,
+        }),
+        ..CubeCompositionSettings::DEFAULT
+    });
+    let tma_fixture = TiledMatmulFixture::col_rhs(128, 128, 128);
+    PreparedLaunch::prepare_composable(&hw, &tma_fixture, &tma_store_settings)
+        .expect("TMA-store warms without sink contract");
+    let sink_contract = SinkContract::default();
+    let tma_sink_err = PreparedLaunch::prepare_composable_with_contract(
+        &hw,
+        &tma_fixture,
+        &tma_store_settings,
+        WorkspacePolicy::Absent,
+        Some(&sink_contract),
+    )
+    .expect_err("TMA-store warmed without contract must still decline SinkContract");
+    assert_eq!(tma_sink_err, SinkError::SinkUnsupported.into_decline());
+
+    // Cache isolation: warming HypercubeStaged with WorkspacePolicy::Unbounded must NOT allow
+    // Absent or tiny Bounded workspaces to bypass validation.
+    let hc_absent_err = PreparedLaunch::prepare_composable_with_workspace(
+        &hw,
+        &tiled_matmul,
+        &hc_matmul_settings,
+        WorkspacePolicy::Absent,
+    )
+    .expect_err("HypercubeStaged must still decline WorkspacePolicy::Absent after warm");
+    assert_eq!(hc_absent_err, MATMUL_WORKSPACE_REQUIRED);
+
+    let tiny = WorkspaceBudget {
+        value_count: 1,
+        index_count: 0,
+        arrival_count: 1,
+        partials_start_bytes: 0,
+        partial_indices_start_bytes: 0,
+        arrivals_start_bytes: 0,
+    };
+    let hc_tiny_err = PreparedLaunch::prepare_composable_with_workspace(
+        &hw,
+        &tiled_matmul,
+        &hc_matmul_settings,
+        WorkspacePolicy::Bounded(tiny),
+    )
+    .expect_err("HypercubeStaged must still decline tiny Bounded workspace after warm");
+    assert_eq!(hc_tiny_err, MATMUL_WORKSPACE_TOO_SMALL);
 }
 
 struct TiledMatmulFixture {
     m: usize,
     n: usize,
     k: usize,
+    rhs_col: bool,
     lhs_align: ElemAlignment,
     rhs_align: ElemAlignment,
     out_align: ElemAlignment,
@@ -924,8 +989,21 @@ impl TiledMatmulFixture {
             m,
             n,
             k,
+            rhs_col: false,
             lhs_align: ElemAlignment::dense_rows(k),
             rhs_align: ElemAlignment::dense_rows(n),
+            out_align: ElemAlignment::dense_rows(n),
+        }
+    }
+
+    fn col_rhs(m: usize, n: usize, k: usize) -> Self {
+        Self {
+            m,
+            n,
+            k,
+            rhs_col: true,
+            lhs_align: ElemAlignment::dense_rows(k),
+            rhs_align: ElemAlignment::dense_rows(k),
             out_align: ElemAlignment::dense_rows(n),
         }
     }
@@ -935,7 +1013,10 @@ impl Composable for TiledMatmulFixture {
     fn describe(&self, recorder: &mut CompositionRecorder) {
         recorder.dims(&[(M, self.m), (N, self.n), (K, self.k)]);
         let lhs = recorder.input(&[M, K]);
-        let rhs = recorder.input(&[K, N]);
+        let rhs = match self.rhs_col {
+            true => recorder.input(&[N, K]),
+            false => recorder.input(&[K, N]),
+        };
         let out = recorder.contract(lhs, rhs, Semiring::SumProd, &[K]);
         recorder.output(out);
         recorder.bind(
@@ -946,9 +1027,13 @@ impl Composable for TiledMatmulFixture {
                     start_bytes: 0,
                 }),
         );
+        let rhs_inner = match self.rhs_col {
+            true => K,
+            false => N,
+        };
         recorder.bind(
             OperandBindingSpec::plain(rhs, F16)
-                .with_inner_dim(N)
+                .with_inner_dim(rhs_inner)
                 .with_placement(Placement {
                     elem_alignment: self.rhs_align,
                     start_bytes: 0,
@@ -1032,6 +1117,7 @@ struct PlaneTileCastCacheFixture {
     n: usize,
     scheme: QuantScheme,
     order: TileOrder,
+    out_align: ElemAlignment,
 }
 
 impl PlaneTileCastCacheFixture {
@@ -1044,6 +1130,7 @@ impl PlaneTileCastCacheFixture {
             n,
             scheme,
             order,
+            out_align: ElemAlignment::dense_rows(n),
         }
     }
 }
@@ -1059,7 +1146,14 @@ impl Composable for PlaneTileCastCacheFixture {
                 .with_inner_dim(K)
                 .with_tile_order(self.order),
         );
-        recorder.bind(OperandBindingSpec::plain(out, F16).with_inner_dim(N));
+        recorder.bind(
+            OperandBindingSpec::plain(out, F16)
+                .with_inner_dim(N)
+                .with_placement(Placement {
+                    elem_alignment: self.out_align,
+                    start_bytes: 0,
+                }),
+        );
     }
 }
 

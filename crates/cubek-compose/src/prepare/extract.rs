@@ -254,6 +254,30 @@ impl<'a> StageExtractor<'a> {
         )
     }
 
+    /// Validates and builds the launch [`Grid`] for `partitioning` and producer `resources`,
+    /// adding any [`SinkContract::extra_shared_memory_bytes`] before checking device limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::SharedMemoryPastDevice`] or [`Decline::CubePastDevice`] when the grid
+    /// including `contract`'s extra shared memory exceeds `hw`.
+    pub fn grid_for_contract(
+        hw: &Hardware,
+        partitioning: &Partitioning,
+        resources: CubeResources,
+        contract: Option<&SinkContract>,
+    ) -> Result<Grid, Decline> {
+        let extra = contract.map_or(0, |c| c.extra_shared_memory_bytes);
+        Grid::new(
+            hw,
+            partitioning,
+            CubeResources {
+                shared_memory: resources.shared_memory.saturating_add(extra),
+                ..resources
+            },
+        )
+    }
+
     /// Builds the grid, validates `contract`, optionally populates the estimate, marks
     /// `dynamic_dims` on the blueprint partitioning, and wraps `node` into a [`PreparedStage`].
     ///
@@ -351,7 +375,7 @@ impl<'a> StageExtractor<'a> {
         meta: StageBlueprintMeta,
         estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
     ) -> Result<PreparedStage, Decline> {
-        let grid = Grid::new(hw, &launch.partitioning, launch.resources)?;
+        let grid = Self::grid_for_contract(hw, &launch.partitioning, launch.resources, contract)?;
         self.finalize_prepared_grid(
             hw,
             contract,
@@ -493,7 +517,7 @@ fn validate_sink_output(
     let validation = SinkValidationInput {
         contract: *sink_contract,
         output_shape: output_shape.clone(),
-        base_shared_memory_bytes: grid.shared_memory,
+        base_shared_memory_bytes: launch.resources.shared_memory,
         scope: launch.scope,
         supports_sink: launch.supports_sink && !meta.uses_tma_store,
         has_uniform_control_flow: true,

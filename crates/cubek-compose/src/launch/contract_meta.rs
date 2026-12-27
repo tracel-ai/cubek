@@ -51,6 +51,6 @@ pub struct ContractBindMeta {
     pub registers_per_unit_count: Option<u32>,
     /// Whether the staged cube pipeline holds its waiting stages in registers.
     pub ring_held_in_registers: bool,
-    /// Batch dimensions distributed across the launch grid.
+    /// Batch dimensions distributed across the launch grid. Arrival Usage.
     pub distributed_batches: Vec<Dimension>,
 }

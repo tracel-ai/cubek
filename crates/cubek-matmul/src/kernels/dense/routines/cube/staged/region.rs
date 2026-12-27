@@ -1,11 +1,9 @@
 //! Settings, destination spec ([`MatmulRegionSpec`]), and listing for region-handoff cube-staged
 //! matmul ([`CubeStagedRegionMatmulRoutineSettings`]).
 
-use super::block_scaled::{self, StagedShape};
-use super::tma_stored::{block_scaled_whole_box_settings, whole_box_settings};
-use super::units::{
-    CubeStagedMatmulRoutineSettings, STORED, STORED_WIDEST, decodes_in_registers, stored_draining,
-};
+use super::block_scaled::{BlockScaledSettingProber, StagedShape};
+use super::tma_stored::CubeStagedTmaStoredMatmulRoutineSettings;
+use super::units::CubeStagedMatmulRoutineSettings;
 use crate::kernels::{CUBE_STRIPS, CubeOrderLabel};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
@@ -50,18 +48,6 @@ pub struct CubeStagedRegionMatmulRoutineSettings {
 }
 
 impl CubeStagedRegionMatmulRoutineSettings {
-    pub(crate) fn new(
-        microkernel: CubeStagedMatmulMicrokernelSettings,
-        filling_planes: usize,
-        cube_order: CubeOrder,
-    ) -> Self {
-        Self {
-            microkernel,
-            filling_planes,
-            cube_order,
-        }
-    }
-
     /// Converts these settings into the [`ScopeSettings`] accepted by `cubek-compose`.
     pub const fn scope_settings(self) -> ScopeSettings {
         ScopeSettings::Cube(CubeCompositionSettings {
@@ -85,7 +71,8 @@ impl CubeStagedRegionMatmulRoutineSettings {
             )
         };
         if hw.bulk_tensor_copy() {
-            let mut listed = whole_box_settings(hw, Self::new);
+            let mut listed =
+                CubeStagedTmaStoredMatmulRoutineSettings::whole_box_settings(hw, Self::new);
             for (grid, planes) in [
                 ((1, 2, 2), (1, 2)),
                 ((1, 2, 2), (1, 4)),
@@ -137,7 +124,12 @@ impl CubeStagedRegionMatmulRoutineSettings {
             pipelining,
         };
         if hw.bulk_tensor_copy() {
-            let mut listed = block_scaled_whole_box_settings(hw, Self::new, scope_settings);
+            let mut listed =
+                CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_whole_box_settings(
+                    hw,
+                    Self::new,
+                    scope_settings,
+                );
             let (triple, quad) = (Pipelining::TRIPLE, Pipelining::QUAD);
             let decode_shapes = [
                 shape((1, 1, 1), (1, 4), quad),
@@ -150,9 +142,12 @@ impl CubeStagedRegionMatmulRoutineSettings {
                 shape((2, 4, 1), (1, 4), triple),
                 shape((1, 4, 1), (2, 4), triple),
             ];
-            for setting in
-                block_scaled::block_scaled_settings(hw, &decode_shapes, on_grid, scope_settings)
-            {
+            for setting in BlockScaledSettingProber::probe_cube_staged(
+                hw,
+                &decode_shapes,
+                on_grid,
+                scope_settings,
+            ) {
                 push_unique(&mut listed, setting);
             }
             return listed;
@@ -169,7 +164,7 @@ impl CubeStagedRegionMatmulRoutineSettings {
             shape((1, 4, 4), (1, 4), Pipelining::DOUBLE),
             shape((2, 4, 4), (1, 4), Pipelining::DOUBLE),
         ];
-        block_scaled::block_scaled_settings(hw, &shapes, on_grid, scope_settings)
+        BlockScaledSettingProber::probe_cube_staged(hw, &shapes, on_grid, scope_settings)
     }
 
     /// Lists every region-handoff setting worth racing on `hw` (float, packed, and block-scaled),
@@ -184,6 +179,20 @@ impl CubeStagedRegionMatmulRoutineSettings {
             push_unique(&mut listed, setting);
         }
         listed
+    }
+}
+
+impl CubeStagedRegionMatmulRoutineSettings {
+    pub(crate) fn new(
+        microkernel: CubeStagedMatmulMicrokernelSettings,
+        filling_planes: usize,
+        cube_order: CubeOrder,
+    ) -> Self {
+        Self {
+            microkernel,
+            filling_planes,
+            cube_order,
+        }
     }
 }
 
@@ -236,7 +245,7 @@ fn in_place_packed_settings(
 }
 
 fn stored_packed_settings(hw: &Hardware, listed: &mut Vec<CubeStagedRegionMatmulRoutineSettings>) {
-    let decodes = decodes_in_registers(hw);
+    let decodes = CubeStagedMatmulRoutineSettings::decodes_in_registers(hw);
     if !decodes && !hw.unit_async_copy() {
         return;
     }
@@ -248,7 +257,8 @@ fn stored_packed_settings(hw: &Hardware, listed: &mut Vec<CubeStagedRegionMatmul
         ((2, 4, 2), (2, 2)),
         ((4, 2, 2), (1, 4)),
     ] {
-        let double = stored_draining(fragments, planes, Pipelining::DOUBLE);
+        let double =
+            CubeStagedMatmulRoutineSettings::stored_draining(fragments, planes, Pipelining::DOUBLE);
         push_unique(listed, on_grid(double));
         if planes.0 * planes.1 >= 8 {
             push_unique(
@@ -258,16 +268,26 @@ fn stored_packed_settings(hw: &Hardware, listed: &mut Vec<CubeStagedRegionMatmul
         }
         push_unique(
             listed,
-            on_grid(stored_draining(fragments, planes, Pipelining::SINGLE)),
+            on_grid(CubeStagedMatmulRoutineSettings::stored_draining(
+                fragments,
+                planes,
+                Pipelining::SINGLE,
+            )),
         );
     }
-    for mk in [STORED[0], STORED[1]] {
+    for mk in [
+        CubeStagedMatmulRoutineSettings::STORED[0],
+        CubeStagedMatmulRoutineSettings::STORED[1],
+    ] {
         push_unique(listed, on_grid(mk));
     }
     if !decodes {
         return;
     }
-    push_unique(listed, on_grid(STORED_WIDEST[0]));
+    push_unique(
+        listed,
+        on_grid(CubeStagedMatmulRoutineSettings::STORED_WIDEST[0]),
+    );
 }
 
 fn decoded_packed_settings(listed: &mut Vec<CubeStagedRegionMatmulRoutineSettings>) {

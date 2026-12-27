@@ -6,14 +6,16 @@ use core::fmt::{Display, Formatter};
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::BufferArg;
+use cubecl::std::tensor::TensorHandle;
+use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::kind::Write;
-use cubecl::tile::launch::{Buffered, Decline, StoredTileOperand};
+use cubecl::tile::launch::{Bound, Buffered, Decline, StoredTileOperand};
 use cubecl::tile::layout::ElemAlignment;
 use cubek_compose::settings::ScopeSettings;
 use cubek_compose::{
     ContractMicrokernel, KernelOperandsLaunch, LaunchOperands, MicrokernelNode,
-    Nvfp4OutputLayoutKind, PreparedLaunch, PreparedSink, RawOutputsLaunch, RegionEpilogue,
-    SinkOperands, VoidDestination, WorkspacePolicy,
+    Nvfp4OutputLayoutKind, PartitioningArg, PreparedLaunch, PreparedSink, RawOutputsLaunch,
+    RegionEpilogue, SinkOperands, VoidDestination, WorkspacePolicy,
 };
 use cubek_matmul::kernels::MatmulTensors;
 use cubek_matmul::kernels::tensor::StoredTensor;
@@ -136,19 +138,7 @@ impl GatedCandidate {
     ///
     /// Returns [`Decline`] when this device cannot serve `problem` at this candidate's setting.
     pub fn prepared(&self, problem: &GatedProductProblem) -> Result<GatedPrepared, Decline> {
-        let prepared = PreparedLaunch::prepare_composable_estimated(
-            &self.hw,
-            problem,
-            &self.settings.scope_settings(),
-            WorkspacePolicy::Absent,
-            None,
-        )?;
-        let mut estimate = prepared
-            .estimate()
-            .cloned()
-            .expect("prepare_composable_estimated populates estimate");
-        estimate.demand = Some(problem.demand());
-        Ok(GatedPrepared::new(prepared, estimate))
+        prepare_gated_estimated(&self.hw, self.settings, problem)
     }
 
     /// Prepares and launches `call` through `cubek-compose`'s cached cube routine.
@@ -183,89 +173,7 @@ impl GatedCandidate {
         call: &GatedProductCall,
         prepared: &PreparedLaunch,
     ) -> Result<(), Decline> {
-        call.sink().or_broken(CALL_PREPARED)?;
-        check_call_matches_blueprint(call, prepared)?;
-        let tensors = call.served_tensors().or_broken(CALL_PREPARED)?;
-        let [rows, cols] = call.output_shape();
-        let (half_rows, half_cols) = checked_half_dims(rows, cols, tensors.out().roles.count())?;
-        let Some(meta) = prepared.contract_meta() else {
-            return Result::broken(CALL_PREPARED);
-        };
-        let (launcher, lhs, rhs, half) = tensors.bind_region_prepared(prepared)?;
-        let partitioning = launcher.partitioning_arg();
-        let elements = meta.kernel_elements;
-        let output_width_count = prepared.width();
-        match &call.output {
-            GatedOutput::Half { amax: None, .. } => {
-                let half_bound = half.expect("GatedOutput::Half binds the half tensor");
-                let operands = KernelOperandsLaunch::two_inputs_with_two_u32_scalars(
-                    lhs, rhs, half_rows, half_cols, None,
-                );
-                prepared.execute::<Buffered>(
-                    &call.client,
-                    LaunchOperands {
-                        partitioning,
-                        operands,
-                        elements,
-                        output_width_count,
-                    },
-                    (half_bound, Write::Replace),
-                    None,
-                )
-            }
-            GatedOutput::Half {
-                amax: Some(amax_handle),
-                ..
-            } => {
-                let half_bound = half.expect("GatedOutput::Half binds the half tensor");
-                let operands = KernelOperandsLaunch::two_inputs_with_two_u32_scalars(
-                    lhs, rhs, half_rows, half_cols, None,
-                );
-                // SAFETY: `call.served_tensors()` validated `amax_handle` is 4-byte aligned and
-                // holds at least one 32-bit word.
-                let amax_buf = unsafe { BufferArg::from_raw_parts(amax_handle.handle.clone(), 1) };
-                prepared.execute_raw::<Buffered, StoredTileOperand>(
-                    &call.client,
-                    LaunchOperands {
-                        partitioning,
-                        operands,
-                        elements,
-                        output_width_count,
-                    },
-                    None,
-                    (half_bound, Write::Replace),
-                    None,
-                    Some(RawOutputsLaunch::atomic_u32(amax_buf)),
-                    None,
-                )
-            }
-            GatedOutput::Quantized(quantized) => {
-                let (stride_words, stride_scale_words) = quantized.layout.stride_words_pair();
-                let bound = nvfp4_bound_arg(quantized);
-                let operands = KernelOperandsLaunch::two_inputs_with_nvfp4_bound(
-                    lhs,
-                    rhs,
-                    bound,
-                    &[half_rows, half_cols, stride_words, stride_scale_words],
-                    None,
-                );
-                let raw_outputs = nvfp4_raw_outputs(quantized);
-                prepared.execute_raw::<VoidDestination, StoredTileOperand>(
-                    &call.client,
-                    LaunchOperands {
-                        partitioning,
-                        operands,
-                        elements,
-                        output_width_count,
-                    },
-                    None,
-                    (),
-                    None,
-                    Some(raw_outputs),
-                    None,
-                )
-            }
-        }
+        launch_gated_prepared(call, prepared)
     }
 
     /// Prepares a [`GatedProductSink`] for `call` validated against `contract`.
@@ -283,7 +191,7 @@ impl GatedCandidate {
         let problem = call.problem()?;
         let prepared = self.prepare_with_contract(&problem, Some(&contract))?;
         let tensors = call.served_tensors().or_broken(CALL_PREPARED)?;
-        self.build_sink(&tensors, &prepared, contract)
+        build_gated_sink(&self.hw, &tensors, &prepared, contract)
     }
 
     /// Prepares a [`GatedProductSink`] directly from `lhs`, `rhs`, and output element `out`
@@ -300,49 +208,7 @@ impl GatedCandidate {
         out: ElemType,
         contract: SinkContract,
     ) -> Result<GatedProductSink, Decline> {
-        let tensors = MatmulTensors::for_region_unbound(client, lhs, rhs, ColumnRoles::Pairs, out)?;
-        let product = tensors.problem();
-        let problem = GatedProductProblem {
-            epilogue: GatedEpilogue {
-                activation: GateActivation::Silu,
-                amax: false,
-                output: GatedOutputFormat::Float {
-                    alignment: ElemAlignment::dense_rows(product.n),
-                    start_bytes: 0,
-                },
-            },
-            product,
-        };
-        let prepared = self.prepare_with_contract(&problem, Some(&contract))?;
-        self.build_sink(&tensors, &prepared, contract)
-    }
-}
-
-impl GatedCandidate {
-    fn build_sink(
-        &self,
-        tensors: &MatmulTensors<cubek_matmul::kernels::MatmulRegionOutput>,
-        prepared: &PreparedLaunch,
-        contract: SinkContract,
-    ) -> Result<GatedProductSink, Decline> {
-        let [rows, cols] = tensors.out().shape;
-        let (half_rows, half_cols) = checked_half_dims(rows, cols, tensors.out().roles.count())?;
-        let Some(meta) = prepared.contract_meta() else {
-            return Result::broken(CALL_PREPARED);
-        };
-        let (launcher, lhs, rhs, unbound) = tensors.bind_region_sink_prepared(prepared)?;
-        let operands = SinkOperands {
-            client: tensors.client().clone(),
-            partitioning: launcher.partitioning_arg(),
-            operands: KernelOperandsLaunch::two_inputs_with_two_u32_scalars(
-                lhs, rhs, half_rows, half_cols, None,
-            ),
-            unbound,
-            hypercube: None,
-            elements: meta.kernel_elements,
-        };
-        let sink = PreparedSink::from_prepared(&self.hw, prepared, contract, operands)?;
-        Ok(GatedProductSink::new(sink))
+        prepare_gated_sink_unbound(&self.hw, self.settings, client, lhs, rhs, out, contract)
     }
 }
 
@@ -350,6 +216,224 @@ impl Display for GatedCandidate {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         self.settings.fmt(f)
     }
+}
+
+fn prepare_gated_estimated(
+    hw: &Hardware,
+    settings: GatedRoutineSettings,
+    problem: &GatedProductProblem,
+) -> Result<GatedPrepared, Decline> {
+    let prepared = PreparedLaunch::prepare_composable_estimated(
+        hw,
+        problem,
+        &settings.scope_settings(),
+        WorkspacePolicy::Absent,
+        None,
+    )?;
+    let mut estimate = prepared
+        .estimate()
+        .cloned()
+        .expect("prepare_composable_estimated populates estimate");
+    estimate.demand = Some(problem.demand());
+    Ok(GatedPrepared::new(prepared, estimate))
+}
+
+fn prepare_gated_sink_unbound(
+    hw: &Hardware,
+    settings: GatedRoutineSettings,
+    client: &Client,
+    lhs: StoredTensor,
+    rhs: StoredTensor,
+    out: ElemType,
+    contract: SinkContract,
+) -> Result<GatedProductSink, Decline> {
+    let tensors = MatmulTensors::for_region_unbound(client, lhs, rhs, ColumnRoles::Pairs, out)?;
+    let product = tensors.problem();
+    let problem = GatedProductProblem {
+        epilogue: GatedEpilogue {
+            activation: GateActivation::Silu,
+            amax: false,
+            output: GatedOutputFormat::Float {
+                alignment: ElemAlignment::dense_rows(product.n),
+                start_bytes: 0,
+            },
+        },
+        product,
+    };
+    let prepared = PreparedLaunch::prepare_composable_with_contract(
+        hw,
+        &problem,
+        &settings.scope_settings(),
+        WorkspacePolicy::Absent,
+        Some(&contract),
+    )?;
+    build_gated_sink(hw, &tensors, &prepared, contract)
+}
+
+fn build_gated_sink(
+    hw: &Hardware,
+    tensors: &MatmulTensors<cubek_matmul::kernels::MatmulRegionOutput>,
+    prepared: &PreparedLaunch,
+    contract: SinkContract,
+) -> Result<GatedProductSink, Decline> {
+    let [rows, cols] = tensors.out().shape;
+    let (half_rows, half_cols) = checked_half_dims(rows, cols, tensors.out().roles.count())?;
+    let Some(meta) = prepared.contract_meta() else {
+        return Result::broken(CALL_PREPARED);
+    };
+    let (launcher, lhs, rhs, unbound) = tensors.bind_region_sink_prepared(prepared)?;
+    let operands = SinkOperands {
+        client: tensors.client().clone(),
+        partitioning: launcher.partitioning_arg(),
+        operands: KernelOperandsLaunch::two_inputs_with_two_u32_scalars(
+            lhs, rhs, half_rows, half_cols, None,
+        ),
+        unbound,
+        hypercube: None,
+        elements: meta.kernel_elements,
+    };
+    let sink = PreparedSink::from_prepared(hw, prepared, contract, operands)?;
+    Ok(GatedProductSink::new(sink))
+}
+
+struct GatedLaunchContext {
+    partitioning: PartitioningArg,
+    lhs: TileTensorLaunch,
+    rhs: TileTensorLaunch,
+    half: Option<Bound>,
+    half_rows: u32,
+    half_cols: u32,
+    elements: [ElemType; 4],
+    output_width_count: usize,
+}
+
+fn launch_gated_prepared(
+    call: &GatedProductCall,
+    prepared: &PreparedLaunch,
+) -> Result<(), Decline> {
+    call.sink().or_broken(CALL_PREPARED)?;
+    check_call_matches_blueprint(call, prepared)?;
+    let tensors = call.served_tensors().or_broken(CALL_PREPARED)?;
+    let [rows, cols] = call.output_shape();
+    let (half_rows, half_cols) = checked_half_dims(rows, cols, tensors.out().roles.count())?;
+    let Some(meta) = prepared.contract_meta() else {
+        return Result::broken(CALL_PREPARED);
+    };
+    let (launcher, lhs, rhs, half) = tensors.bind_region_prepared(prepared)?;
+    let ctx = GatedLaunchContext {
+        partitioning: launcher.partitioning_arg(),
+        lhs,
+        rhs,
+        half,
+        half_rows,
+        half_cols,
+        elements: meta.kernel_elements,
+        output_width_count: prepared.width(),
+    };
+    match &call.output {
+        GatedOutput::Half { amax: None, .. } => launch_float(&call.client, prepared, ctx),
+        GatedOutput::Half {
+            amax: Some(amax_handle),
+            ..
+        } => launch_float_amax(&call.client, prepared, ctx, amax_handle),
+        GatedOutput::Quantized(quantized) => launch_nvfp4(&call.client, prepared, ctx, quantized),
+    }
+}
+
+fn launch_float(
+    client: &Client,
+    prepared: &PreparedLaunch,
+    ctx: GatedLaunchContext,
+) -> Result<(), Decline> {
+    let half_bound = ctx.half.expect("GatedOutput::Half binds the half tensor");
+    let operands = KernelOperandsLaunch::two_inputs_with_two_u32_scalars(
+        ctx.lhs,
+        ctx.rhs,
+        ctx.half_rows,
+        ctx.half_cols,
+        None,
+    );
+    prepared.execute::<Buffered>(
+        client,
+        LaunchOperands {
+            partitioning: ctx.partitioning,
+            operands,
+            elements: ctx.elements,
+            output_width_count: ctx.output_width_count,
+        },
+        (half_bound, Write::Replace),
+        None,
+    )
+}
+
+fn launch_float_amax(
+    client: &Client,
+    prepared: &PreparedLaunch,
+    ctx: GatedLaunchContext,
+    amax_handle: &TensorHandle,
+) -> Result<(), Decline> {
+    let half_bound = ctx.half.expect("GatedOutput::Half binds the half tensor");
+    let operands = KernelOperandsLaunch::two_inputs_with_two_u32_scalars(
+        ctx.lhs,
+        ctx.rhs,
+        ctx.half_rows,
+        ctx.half_cols,
+        None,
+    );
+    // SAFETY: `call.served_tensors()` validated `amax_handle` is 4-byte aligned and
+    // holds at least one 32-bit word.
+    let amax_buf = unsafe { BufferArg::from_raw_parts(amax_handle.handle.clone(), 1) };
+    prepared.execute_raw::<Buffered, StoredTileOperand>(
+        client,
+        LaunchOperands {
+            partitioning: ctx.partitioning,
+            operands,
+            elements: ctx.elements,
+            output_width_count: ctx.output_width_count,
+        },
+        None,
+        (half_bound, Write::Replace),
+        None,
+        Some(RawOutputsLaunch::atomic_u32(amax_buf)),
+        None,
+    )
+}
+
+fn launch_nvfp4(
+    client: &Client,
+    prepared: &PreparedLaunch,
+    ctx: GatedLaunchContext,
+    quantized: &GatedQuantizedOutput,
+) -> Result<(), Decline> {
+    let (stride_words, stride_scale_words) = quantized.layout.stride_words_pair();
+    let bound = nvfp4_bound_arg(quantized);
+    let operands = KernelOperandsLaunch::two_inputs_with_nvfp4_bound(
+        ctx.lhs,
+        ctx.rhs,
+        bound,
+        &[
+            ctx.half_rows,
+            ctx.half_cols,
+            stride_words,
+            stride_scale_words,
+        ],
+        None,
+    );
+    let raw_outputs = nvfp4_raw_outputs(quantized);
+    prepared.execute_raw::<VoidDestination, StoredTileOperand>(
+        client,
+        LaunchOperands {
+            partitioning: ctx.partitioning,
+            operands,
+            elements: ctx.elements,
+            output_width_count: ctx.output_width_count,
+        },
+        None,
+        (),
+        None,
+        Some(raw_outputs),
+        None,
+    )
 }
 
 fn check_call_matches_blueprint(

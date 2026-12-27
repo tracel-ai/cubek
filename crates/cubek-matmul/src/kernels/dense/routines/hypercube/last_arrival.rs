@@ -1,10 +1,8 @@
 //! Settings, workspace sizing, and listing for hypercube last-arrival staged matmul
 //! ([`HypercubeLastArrivalMatmulRoutineSettings`]).
 
-use crate::kernels::dense::routines::cube::{
-    CubeStagedMatmulRoutineSettings, StagedShape, block_scaled_hypercube_settings,
-    first_served_block_scaled_hypercube_settings, supports_multi_stage,
-};
+use super::super::cube::CubeStagedMatmulRoutineSettings;
+use super::super::cube::staged::block_scaled::{BlockScaledSettingProber, StagedShape};
 use crate::kernels::{MatmulRoutineProblem, MatmulWorkspaceBytes};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
@@ -112,7 +110,7 @@ impl HypercubeLastArrivalMatmulRoutineSettings {
         if !Self::runs_on(hw) {
             return Vec::new();
         }
-        let supports_multi_stage = supports_multi_stage(hw);
+        let supports_multi_stage = CubeStagedMatmulRoutineSettings::supports_multi_stage(hw);
         let mut cubes = Vec::new();
         for cube in CubeStagedMatmulRoutineSettings::packed_one_step_list()
             .into_iter()
@@ -144,44 +142,13 @@ impl HypercubeLastArrivalMatmulRoutineSettings {
         }
         let mut listed = Vec::new();
         for (shapes, cubes_per_worker) in BLOCK_SCALED_GROUPS {
-            for setting in block_scaled_hypercube_settings(hw, shapes, cubes_per_worker) {
+            for setting in BlockScaledSettingProber::probe_hypercube(hw, shapes, cubes_per_worker) {
                 if !listed.contains(&setting) {
                     listed.push(setting);
                 }
             }
         }
         listed
-    }
-
-    /// Lazily probes block-scaled hypercube settings in [`block_scaled_list`](Self::block_scaled_list)
-    /// order, stopping on the first setting that prepares `problem` on `hw`.
-    pub(crate) fn first_served_block_scaled(
-        hw: &Hardware,
-        problem: &MatmulRoutineProblem,
-        workspace: WorkspacePolicy,
-    ) -> Result<Option<(Self, PreparedLaunch)>, Decline> {
-        if !Self::runs_block_scaled_on(hw) {
-            return Ok(None);
-        }
-        for (shapes, cubes_per_worker) in BLOCK_SCALED_GROUPS {
-            if let Some(found) = first_served_block_scaled_hypercube_settings(
-                hw,
-                shapes,
-                cubes_per_worker,
-                |settings| {
-                    PreparedLaunch::prepare_composable_with_workspace(
-                        hw,
-                        problem,
-                        &settings.scope_settings(),
-                        workspace,
-                    )
-                    .map(|prepared| (*settings, prepared))
-                },
-            )? {
-                return Ok(Some(found));
-            }
-        }
-        Ok(None)
     }
 
     /// Required scratch workspace bytes for `settings` on `hw` for `problem`, or `None` if
@@ -226,6 +193,37 @@ impl HypercubeLastArrivalMatmulRoutineSettings {
 }
 
 impl HypercubeLastArrivalMatmulRoutineSettings {
+    /// Lazily probes block-scaled hypercube settings in [`block_scaled_list`](Self::block_scaled_list)
+    /// order, stopping on the first setting that prepares `problem` on `hw`.
+    pub(crate) fn first_served_block_scaled(
+        hw: &Hardware,
+        problem: &MatmulRoutineProblem,
+        workspace: WorkspacePolicy,
+    ) -> Result<Option<(Self, PreparedLaunch)>, Decline> {
+        if !Self::runs_block_scaled_on(hw) {
+            return Ok(None);
+        }
+        for (shapes, cubes_per_worker) in BLOCK_SCALED_GROUPS {
+            if let Some(found) = BlockScaledSettingProber::probe_first_hypercube(
+                hw,
+                shapes,
+                cubes_per_worker,
+                |settings| {
+                    PreparedLaunch::prepare_composable_with_workspace(
+                        hw,
+                        problem,
+                        &settings.scope_settings(),
+                        workspace,
+                    )
+                    .map(|prepared| (*settings, prepared))
+                },
+            )? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
     fn runs_block_scaled_on(hw: &Hardware) -> bool {
         hw.bulk_tensor_copy() && Self::runs_on(hw)
     }

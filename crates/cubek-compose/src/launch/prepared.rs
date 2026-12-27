@@ -210,34 +210,7 @@ impl PreparedLaunch {
         problem: &P,
         settings: &ScopeSettings,
     ) -> Option<u32> {
-        let ScopeSettings::Cube(CubeCompositionSettings {
-            tiled_contract:
-                Some(CubeTiledContractSettings::Staged {
-                    microkernel,
-                    fill_engine,
-                    filling_planes_count,
-                    store,
-                    ..
-                }),
-            ..
-        }) = settings
-        else {
-            return None;
-        };
-        let mut recorder = CompositionRecorder::new_materializer();
-        problem.describe(&mut recorder);
-        let (composition, bindings) = recorder.into_materialized().ok()?;
-        let plan = ExecutionPlan::plan(hw, composition, &bindings).ok()?;
-        let stage = plan.stages().first()?;
-        let specs = TiledContractSpecs::extract(stage).ok()?;
-        CubeStagedContractPreparer::probe_registers(
-            hw,
-            &specs,
-            microkernel,
-            *fill_engine,
-            *filling_planes_count,
-            *store,
-        )
+        probe_cube_staged_registers_inner(hw, problem, settings)
     }
 
     /// Returns whether two handles share the exact same underlying cached preparation.
@@ -399,50 +372,16 @@ impl PreparedLaunch {
         raw_outputs: Option<RawOutputsLaunch>,
         workspace: Option<&PlainTensor>,
     ) -> Result<(), Decline> {
-        check_execute_preconditions(
-            self.inner.workspace_bytes,
+        execute_raw_inner::<O, I>(
+            &self.inner,
+            client,
+            operands,
+            unbound_in,
+            out,
+            aux_out,
+            raw_outputs,
             workspace,
-            operands.output_width_count,
-            self.inner.blueprint.step_count() == 0,
-        )?;
-        let max_elem_bytes = operands
-            .elements
-            .iter()
-            .map(|e| e.size().max(1))
-            .max()
-            .unwrap_or(1);
-        let address_type = AddressType::from_len(
-            self.inner
-                .concrete_space
-                .cells()
-                .saturating_mul(max_elem_bytes),
         )
-        .max(operands.operands.required_address_type())
-        .max(
-            raw_outputs
-                .as_ref()
-                .map_or(AddressType::U32, RawOutputsLaunch::required_address_type),
-        );
-        // SAFETY: `self.inner.grid` and `self.inner.blueprint` were produced by preparation,
-        // `check_execute_preconditions` validated width/workspace/steps, and `PreparedLaunch`'s
-        // Assumptions guarantee operands match the prepared partitioning and blueprint.
-        unsafe {
-            SinkLauncher::launch_scope::<O, I>(
-                self.inner.blueprint.scope(),
-                client,
-                &self.inner.grid,
-                address_type,
-                operands.output_width_count,
-                operands.operands,
-                unbound_in,
-                out,
-                aux_out,
-                raw_outputs,
-                operands.partitioning,
-                self.inner.blueprint.clone(),
-                operands.elements,
-            )
-        }
     }
 
     /// Validates launch preconditions and dispatches a hypercube-scope composition kernel into
@@ -500,6 +439,97 @@ impl PreparedLaunch {
                 estimate: stage.estimate,
             }),
         }
+    }
+}
+
+fn probe_cube_staged_registers_inner<P: Composable + ?Sized>(
+    hw: &Hardware,
+    problem: &P,
+    settings: &ScopeSettings,
+) -> Option<u32> {
+    let ScopeSettings::Cube(CubeCompositionSettings {
+        tiled_contract:
+            Some(CubeTiledContractSettings::Staged {
+                microkernel,
+                fill_engine,
+                filling_planes_count,
+                store,
+                ..
+            }),
+        ..
+    }) = settings
+    else {
+        return None;
+    };
+    let mut recorder = CompositionRecorder::new_materializer();
+    problem.describe(&mut recorder);
+    let (composition, bindings) = recorder.into_materialized().ok()?;
+    let plan = ExecutionPlan::plan(hw, composition, &bindings).ok()?;
+    let stage = plan.stages().first()?;
+    let specs = TiledContractSpecs::extract(stage).ok()?;
+    CubeStagedContractPreparer::probe_registers(
+        hw,
+        &specs,
+        microkernel,
+        *fill_engine,
+        *filling_planes_count,
+        *store,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "delegated raw execution precondition check and dispatch"
+)]
+fn execute_raw_inner<O: DestinationLaunch, I: TileOperand>(
+    inner: &PreparedLaunchInner,
+    client: &Client,
+    operands: LaunchOperands,
+    unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
+    out: O::Operand,
+    aux_out: Option<TileTensorLaunch>,
+    raw_outputs: Option<RawOutputsLaunch>,
+    workspace: Option<&PlainTensor>,
+) -> Result<(), Decline> {
+    check_execute_preconditions(
+        inner.workspace_bytes,
+        workspace,
+        operands.output_width_count,
+        inner.blueprint.step_count() == 0,
+    )?;
+    let max_elem_bytes = operands
+        .elements
+        .iter()
+        .map(|e| e.size().max(1))
+        .max()
+        .unwrap_or(1);
+    let address_type =
+        AddressType::from_len(inner.concrete_space.cells().saturating_mul(max_elem_bytes))
+            .max(operands.operands.required_address_type())
+            .max(
+                raw_outputs
+                    .as_ref()
+                    .map_or(AddressType::U32, RawOutputsLaunch::required_address_type),
+            );
+    // SAFETY: `inner.grid` and `inner.blueprint` were produced by preparation,
+    // `check_execute_preconditions` validated width/workspace/steps, and `PreparedLaunch`'s
+    // Assumptions guarantee operands match the prepared partitioning and blueprint.
+    unsafe {
+        SinkLauncher::launch_scope::<O, I>(
+            inner.blueprint.scope(),
+            client,
+            &inner.grid,
+            address_type,
+            operands.output_width_count,
+            operands.operands,
+            unbound_in,
+            out,
+            aux_out,
+            raw_outputs,
+            operands.partitioning,
+            inner.blueprint.clone(),
+            operands.elements,
+        )
     }
 }
 
@@ -586,22 +616,22 @@ fn check_hypercube_preconditions(
         inner.blueprint.node_at(0),
         Some(crate::planning::MicrokernelNode::Contract(_))
     );
-    if !is_contract {
-        let is_radix_top_k = matches!(
-            inner.blueprint.node_at(0),
-            Some(crate::planning::MicrokernelNode::Reduce(
-                crate::planning::ReduceMicrokernel::HypercubeRadixTopK(_)
-            ))
-        );
-        if matches!(operands.operands.u32_scalar0, ComptimeOptionArgs::None)
-            || (!is_radix_top_k
-                && matches!(operands.operands.u32_scalar1, ComptimeOptionArgs::None))
-        {
-            return Err(Decline::Broken {
-                condition: HYPERCUBE_MISSING_SPLIT_SCALARS,
-                cause: None,
-            });
-        }
+    if is_contract {
+        return Ok(());
+    }
+    let is_radix_top_k = matches!(
+        inner.blueprint.node_at(0),
+        Some(crate::planning::MicrokernelNode::Reduce(
+            crate::planning::ReduceMicrokernel::HypercubeRadixTopK(_)
+        ))
+    );
+    if matches!(operands.operands.u32_scalar0, ComptimeOptionArgs::None)
+        || (!is_radix_top_k && matches!(operands.operands.u32_scalar1, ComptimeOptionArgs::None))
+    {
+        return Err(Decline::Broken {
+            condition: HYPERCUBE_MISSING_SPLIT_SCALARS,
+            cause: None,
+        });
     }
     Ok(())
 }

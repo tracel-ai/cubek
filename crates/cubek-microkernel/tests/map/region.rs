@@ -608,6 +608,7 @@ fn assert_nvfp4_microkernel_case(
     input_mode: RegionMapInput,
     tile_order: bool,
     bound_kind: BoundKind,
+    valid_cols_override: Option<usize>,
 ) {
     use cubecl::e4m3;
 
@@ -616,7 +617,7 @@ fn assert_nvfp4_microkernel_case(
     let total_rows = box_rows * cubes.0;
     let total_cols = box_cols * cubes.1;
     let valid_rows = if tile_order { total_rows } else { 21 };
-    let valid_cols = total_cols;
+    let valid_cols = valid_cols_override.unwrap_or(total_cols);
 
     let case = RegionMapLaunch {
         program,
@@ -843,6 +844,7 @@ fn cube_region_nvfp4_map_matches_mirror_narrow_widths() {
             input_mode,
             false,
             BoundKind::F32,
+            None,
         );
     }
 }
@@ -863,6 +865,7 @@ fn cube_region_nvfp4_map_matches_mirror_wide_width() {
         RegionMapInput::Global { width: 16 },
         false,
         BoundKind::F32,
+        None,
     );
 }
 
@@ -882,6 +885,7 @@ fn cube_region_nvfp4_map_matches_mirror_tile_order() {
         RegionMapInput::Shared,
         true,
         BoundKind::F32,
+        None,
     );
 }
 
@@ -902,6 +906,7 @@ fn cube_region_nvfp4_map_handles_f16_bf16_bounds_and_single_role_program() {
         RegionMapInput::Shared,
         false,
         BoundKind::F16Large,
+        None,
     );
     assert_nvfp4_microkernel_case(
         &client,
@@ -913,5 +918,194 @@ fn cube_region_nvfp4_map_handles_f16_bf16_bounds_and_single_role_program() {
         RegionMapInput::Shared,
         false,
         BoundKind::Bf16,
+        None,
     );
+}
+
+/// `CubeRegionNvfp4MapMicrokernel` masks overhanging columns (`valid_cols < total_cols`) without
+/// writing past the logical row width.
+#[test]
+fn cube_region_nvfp4_map_masks_overhanging_columns() {
+    let Some((client, units)) = nvfp4_test_client() else {
+        return;
+    };
+    assert_nvfp4_microkernel_case(
+        &client,
+        units,
+        swiglu_region_program(),
+        Some(2),
+        None,
+        F16,
+        RegionMapInput::Shared,
+        false,
+        BoundKind::F32,
+        Some(64),
+    );
+}
+
+/// `CubeRegionMapMicrokernel` evaluates extreme-negative SiLU (`-100.0f32`) cleanly without NaN
+/// or infinity underflow artifacts.
+#[test]
+fn cube_region_map_silu_extreme_negative_underflows_to_zero() {
+    let client = cubecl::test_device().client();
+    let max_units = client.properties().hardware.max_units_per_cube as usize;
+    let case = RegionMapLaunch {
+        program: swiglu_region_program(),
+        element: F32,
+        rows: 8,
+        columns: 16,
+        roles: Some(2),
+        cubes: (1, 1),
+        input: RegionMapInput::Shared,
+        width: 4,
+        units: 32usize.min(max_units).max(1),
+    };
+    let (rows, cols) = (case.total_rows(), case.total_cols());
+    let mut vals = vec![0.0f32; rows * 2 * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            vals[(r * 2) * cols + c] = -100.0f32;
+            vals[(r * 2 + 1) * cols + c] = 3.5f32;
+        }
+    }
+    let input = TestInput::builder(client.clone(), shape![rows, 2, cols])
+        .dtype(F32)
+        .custom(vals)
+        .generate_without_host_data();
+    let out = TestInput::builder(client.clone(), shape![rows, cols])
+        .dtype(F32)
+        .custom(vec![-9.0f32; rows * cols])
+        .generate_without_host_data();
+    case.launch(
+        &client,
+        input.binding().into_tensor_arg(),
+        out.clone().binding().into_tensor_arg(),
+        None,
+    )
+    .expect("extreme negative SiLU launch succeeds");
+    let got = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+    for r in 0..rows {
+        for c in 0..cols {
+            let v = got.get_f32(&[r, c]);
+            assert!(v.is_finite(), "[{r}, {c}] produced non-finite {v}");
+            assert!(v.abs() <= 1e-6, "[{r}, {c}] expected ~0.0, got {v}");
+        }
+    }
+}
+
+/// Multi-input (`in0`..`in3`) region map exercises 3- and 4-operand selection across distinct
+/// vector widths.
+#[test]
+fn cube_region_map_three_and_four_inputs_match_mirror() {
+    let client = cubecl::test_device().client();
+    let max_units = client.properties().hardware.max_units_per_cube as usize;
+    let mut inputs = [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT];
+    for (i, slot) in inputs.iter_mut().enumerate() {
+        *slot = MapInputView {
+            operand_index: i as u8,
+            restricted_dim: None,
+        };
+    }
+    let mut steps3 = [MapStep::UNUSED; MAX_MAP_STEP_COUNT];
+    steps3[0] = MapStep {
+        op: MapStepOp::Add,
+        lhs: MapOperand::Input(0),
+        rhs: MapOperand::Input(1),
+    };
+    steps3[1] = MapStep {
+        op: MapStepOp::Mul,
+        lhs: MapOperand::Step(0),
+        rhs: MapOperand::Input(2),
+    };
+    let prog3 = MapProgram {
+        input_count: 3,
+        inputs,
+        step_count: 2,
+        steps: steps3,
+        output_step_index: 1,
+        has_scalar_input: false,
+    };
+
+    let mut steps4 = steps3;
+    steps4[2] = MapStep {
+        op: MapStepOp::Add,
+        lhs: MapOperand::Step(1),
+        rhs: MapOperand::Input(3),
+    };
+    let prog4 = MapProgram {
+        input_count: 4,
+        inputs,
+        step_count: 3,
+        steps: steps4,
+        output_step_index: 2,
+        has_scalar_input: false,
+    };
+
+    let (rows, cols) = (12usize, 16usize);
+    let make_vals = |seed: usize| -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| (((i * (seed + 3) + seed) % 17) as f32 - 8.0) / 4.0)
+            .collect()
+    };
+    let v0 = make_vals(1);
+    let v1 = make_vals(2);
+    let v2 = make_vals(3);
+    let v3 = make_vals(4);
+    let t0 = TestInput::builder(client.clone(), shape![rows, cols])
+        .dtype(F32)
+        .custom(v0.clone())
+        .generate_without_host_data();
+    let t1 = TestInput::builder(client.clone(), shape![rows, cols])
+        .dtype(F32)
+        .custom(v1.clone())
+        .generate_without_host_data();
+    let t2 = TestInput::builder(client.clone(), shape![rows, cols])
+        .dtype(F32)
+        .custom(v2.clone())
+        .generate_without_host_data();
+    let t3 = TestInput::builder(client.clone(), shape![rows, cols])
+        .dtype(F32)
+        .custom(v3.clone())
+        .generate_without_host_data();
+
+    for (four_inputs, program) in [(false, prog3), (true, prog4)] {
+        let case = RegionMapLaunch {
+            program,
+            element: F32,
+            rows: 6,
+            columns: 8,
+            roles: None,
+            cubes: (2, 2),
+            input: RegionMapInput::Global { width: 4 },
+            width: 4,
+            units: 32usize.min(max_units).max(1),
+        };
+        let out = TestInput::builder(client.clone(), shape![rows, cols])
+            .dtype(F32)
+            .zeros()
+            .generate_without_host_data();
+        case.launch_multi(
+            &client,
+            t0.clone().binding().into_tensor_arg(),
+            Some((t1.clone().binding().into_tensor_arg(), 2)),
+            Some((t2.clone().binding().into_tensor_arg(), 1)),
+            four_inputs.then(|| (t3.clone().binding().into_tensor_arg(), 4)),
+            out.clone().binding().into_tensor_arg(),
+            None,
+        )
+        .expect("multi-input region map succeeds");
+        let got = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                let base = (v0[idx] + v1[idx]) * v2[idx];
+                let expected = if four_inputs { base + v3[idx] } else { base };
+                let val = got.get_f32(&[r, c]);
+                assert!(
+                    (val - expected).abs() <= 1e-5,
+                    "four_inputs={four_inputs} [{r}, {c}]: {val} vs {expected}"
+                );
+            }
+        }
+    }
 }

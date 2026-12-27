@@ -322,3 +322,621 @@ fn a_setting_settles_alike_at_the_rows_a_key_anchors() {
         }
     }
 }
+
+fn block_scaled_inputs_for_test(
+    form: &cubecl::tile::BlockScaledOperands,
+) -> cubek_microkernel::matmul::MatmulOperands<Option<cubek_std::layout::stored::Packing>> {
+    use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+    use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands};
+    use cubek_std::layout::stored::{Operand, Packing};
+
+    let scales = match form.scales {
+        FloatKind::E4M3 => ScaleDtype::UE4M3,
+        FloatKind::UE8M0 => ScaleDtype::UE8M0,
+        _ => panic!("unsupported test scale dtype"),
+    };
+    let code = |kind: FloatKind| match kind {
+        FloatKind::E2M1x2 => QuantValue::E2M1,
+        FloatKind::E4M3 => QuantValue::E4M3,
+        FloatKind::E5M2 => QuantValue::E5M2,
+        _ => panic!("unsupported test value kind"),
+    };
+    let block = form.block_value_count as u8;
+    let scheme = |value: QuantValue, dims: &[u8], store: QuantStore| {
+        let base = QuantScheme::new(value, store);
+        let blocks = BlockScale::per_block(dims, scales);
+        match scales {
+            ScaleDtype::UE4M3 => {
+                base.with_levels([blocks, BlockScale::per_tensor(ScaleDtype::F32)])
+            }
+            _ => base.with_levels([blocks]),
+        }
+    };
+    let packing = |input: MatmulOperand, scheme: QuantScheme| Packing {
+        operand: Operand::of_scheme(&scheme, K, input.dimensions()).expect("packed operand"),
+        scheme,
+    };
+    MatmulOperands {
+        lhs: Some(packing(
+            MatmulOperand::Lhs,
+            scheme(code(form.lhs), &[block], QuantStore::PackedU32(0)),
+        )),
+        rhs: Some(packing(
+            MatmulOperand::Rhs,
+            scheme(code(form.rhs), &[block, 1], QuantStore::PackedU32(1)),
+        )),
+        out: None,
+    }
+}
+
+#[test]
+fn extra_shared_memory_bytes_is_counted_in_grid_and_declines_without_tma_fallback() {
+    use crate::kernels::{MatmulRegion, MatmulRegionStrategy};
+
+    let hw = devices::offering_mma(offering(devices::h100()), [MmaConfig { n: 8, ..SHAPE }]);
+    let product = col_rhs_of(128, 256, 512);
+    let setting = CubeStagedRegionMatmulRoutineSettings::list(&hw)
+        .into_iter()
+        .find(|s| s.filling_planes == 0)
+        .expect("H100 lists a 0-filler region setting");
+    let region = MatmulRegion::new(MatmulRegionStrategy::Specific(setting));
+
+    let base_prepared = region
+        .prepare(&hw, &product, MatmulRegionSpec::default())
+        .expect("base region prepares on H100");
+    let base_smem = base_prepared.grid().shared_memory;
+
+    let extra = 256usize;
+    let extra_spec = MatmulRegionSpec {
+        extra_shared_memory_bytes: extra,
+        ..MatmulRegionSpec::default()
+    };
+    let extra_prepared = region
+        .prepare(&hw, &product, extra_spec)
+        .expect("region with 256 extra smem bytes prepares on H100");
+    assert_eq!(
+        extra_prepared.grid().shared_memory,
+        base_smem + extra,
+        "grid().shared_memory must include MatmulRegionSpec::extra_shared_memory_bytes"
+    );
+    assert_eq!(
+        extra_prepared
+            .prepared_launch()
+            .contract_meta()
+            .expect("contract meta")
+            .fill_engine,
+        base_prepared
+            .prepared_launch()
+            .contract_meta()
+            .expect("contract meta")
+            .fill_engine,
+        "extra_shared_memory_bytes fitting in budget must not alter fill engine"
+    );
+
+    // Tighten shared memory budget to exactly `base_smem` (so `base_smem + extra` overflows):
+    // must decline with `Decline::SharedMemoryPastDevice` without spurious TMA fallback!
+    let mut tight_hw = hw.clone();
+    devices::topology(&mut tight_hw).max_shared_memory_size = base_smem;
+    let decline = region
+        .prepare(&tight_hw, &product, extra_spec)
+        .expect_err("extra_shared_memory_bytes past budget must decline");
+    assert!(
+        matches!(decline, Decline::SharedMemoryPastDevice { .. }),
+        "expected SharedMemoryPastDevice without TMA fallback, got {decline:?}"
+    );
+}
+
+#[test]
+fn region_non_tma_paired_declines_untiled_scales_roles_apart_and_column_outer_scales() {
+    use crate::kernels::{MatmulRegion, MatmulRegionStrategy};
+    use cubecl::ir::UIntKind;
+    use cubek_compose::{REGION_OUTER_SCALES_BY_COLUMN, REGION_SCALES_NOT_IN_TILES};
+    use cubek_microkernel::matmul::cube::CubeStagedTmaDecline;
+    use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
+    use cubek_std::layout::ColumnRoles;
+    use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+
+    let hw = devices::rdna4();
+    let settings = CubeStagedRegionMatmulRoutineSettings::packed_list(&hw)[0];
+    let region = MatmulRegion::new(MatmulRegionStrategy::Specific(settings));
+    let scheme = tile_order::nvfp4_scheme();
+    let words = hw.load_values(ElemType::UInt(UIntKind::U32));
+    let make_product = |order: Option<TileOrder>, outer: OuterScaleSpread| {
+        let mut operand = Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 operand");
+        let stored = order.map(|order| {
+            operand = operand
+                .in_tile_order(order, N, words)
+                .expect("tile order operand");
+            let (columns, rows) = order.tile();
+            MatmulStoredTile { rows, columns }
+        });
+        let mut product = MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: None,
+                rhs: stored,
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                64,
+                128,
+                256,
+                F16,
+                MatmulOperands {
+                    lhs: None,
+                    rhs: Some(Packing { operand, scheme }),
+                    out: None,
+                },
+            )
+        }
+        .in_roles(ColumnRoles::Pairs);
+        product.inputs.rhs.outer_spread = outer;
+        product
+    };
+
+    let untiled = TileOrder::laid(&scheme, TileWords::RowByRow, (32, 8))
+        .expect("32 x 8 tile")
+        .in_roles(ColumnRoles::Pairs);
+    assert_eq!(
+        region
+            .prepare(
+                &hw,
+                &make_product(Some(untiled), OuterScaleSpread::Whole),
+                MatmulRegionSpec::default(),
+            )
+            .err(),
+        Some(REGION_SCALES_NOT_IN_TILES)
+    );
+
+    let single = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8)).expect("128 x 8 tile");
+    assert_eq!(
+        region
+            .prepare(
+                &hw,
+                &make_product(Some(single), OuterScaleSpread::Whole),
+                MatmulRegionSpec::default(),
+            )
+            .err(),
+        Some(CubeStagedTmaDecline::RolesApart.into())
+    );
+
+    let paired = single.in_roles(ColumnRoles::Pairs);
+    assert_eq!(
+        region
+            .prepare(
+                &hw,
+                &make_product(Some(paired), OuterScaleSpread::PerRow),
+                MatmulRegionSpec::default(),
+            )
+            .err(),
+        Some(REGION_OUTER_SCALES_BY_COLUMN)
+    );
+}
+
+#[test]
+fn region_prepare_falls_back_from_tma_for_float_times_packed_paired() {
+    use crate::kernels::{MatmulRegion, MatmulRegionStrategy};
+    use cubecl::ir::UIntKind;
+    use cubecl::tile::launch::CopyEngine;
+    use cubecl::tile::space::CubeOrder;
+    use cubecl::tile::stage::Pipelining;
+    use cubek_compose::{
+        ContractMicrokernel, MicrokernelNode, REGION_OUTER_SCALES_BY_COLUMN,
+        REGION_SCALES_NOT_IN_TILES,
+    };
+    use cubek_microkernel::matmul::cube::{
+        CubeStagedMatmulMicrokernelSettings, CubeStagedTmaDecline,
+    };
+    use cubek_microkernel::matmul::{MatmulOperands, MatmulStoredTile};
+    use cubek_std::layout::ColumnRoles;
+    use cubek_std::layout::stored::{Operand, Packing};
+    use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+
+    let hw = devices::offering_mma(
+        offering(devices::rtx_pro_6000()),
+        [MmaConfig { n: 8, ..SHAPE }],
+    );
+    assert!(hw.bulk_tensor_copy() && hw.unit_async_copy());
+    let scheme = tile_order::nvfp4_scheme();
+    let words = hw.load_values(ElemType::UInt(UIntKind::U32));
+    let make_product = |m: usize, order: Option<TileOrder>, outer: OuterScaleSpread| {
+        let mut operand = Operand::of_scheme(&scheme, K, [K, N]).expect("NVFP4 operand");
+        let stored = order.map(|order| {
+            operand = operand
+                .in_tile_order(order, N, words)
+                .expect("tile order operand");
+            let (columns, rows) = order.tile();
+            MatmulStoredTile { rows, columns }
+        });
+        let mut product = MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: None,
+                rhs: stored,
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                m,
+                256,
+                512,
+                F16,
+                MatmulOperands {
+                    lhs: None,
+                    rhs: Some(Packing { operand, scheme }),
+                    out: None,
+                },
+            )
+        }
+        .in_roles(ColumnRoles::Pairs);
+        product.inputs.rhs.outer_spread = outer;
+        product
+    };
+
+    let paired = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+        .expect("128 x 8 tile")
+        .in_roles(ColumnRoles::Pairs);
+    let listed = CubeStagedRegionMatmulRoutineSettings::packed_list(&hw);
+    for m in [7, 29] {
+        let product = make_product(m, Some(paired), OuterScaleSpread::Whole);
+        let first = MatmulRegion::new(MatmulRegionStrategy::Heuristic)
+            .prepare(&hw, &product, MatmulRegionSpec::default())
+            .expect("TMA device serves Float x Packed paired region via fallback");
+        let Some(MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(_))) =
+            first.blueprint().node_at(0)
+        else {
+            panic!("expected CubeStaged node");
+        };
+        assert!(first.prepared_launch().supports_region_handoff());
+
+        let fallback_boxes: Vec<(usize, usize)> = listed
+            .iter()
+            .filter_map(|&settings| {
+                let p = MatmulRegion::new(MatmulRegionStrategy::Specific(settings))
+                    .prepare(&hw, &product, MatmulRegionSpec::default())
+                    .ok()?;
+                let meta = p.prepared_launch().contract_meta()?;
+                meta.decoded_stage?;
+                assert_eq!(meta.fill_engine, CopyEngine::AsyncCopy);
+                Some((p.cube_box_row_count(), p.cube_box_col_count() * 2))
+            })
+            .collect();
+        for expected in [(16, 64), (16, 128), (32, 64), (32, 128)] {
+            assert!(
+                fallback_boxes.contains(&expected),
+                "expected {expected:?} Float x Packed decode box at m={m}: {fallback_boxes:?}"
+            );
+        }
+    }
+
+    let decode_setting = CubeStagedRegionMatmulRoutineSettings {
+        microkernel: CubeStagedMatmulMicrokernelSettings::in_steps(
+            (1, 2),
+            (1, 4),
+            Pipelining::DOUBLE,
+        )
+        .stage_steps(2),
+        filling_planes: 0,
+        cube_order: CubeOrder::RowMajor,
+    };
+    let region = MatmulRegion::new(MatmulRegionStrategy::Specific(decode_setting));
+    let untiled = TileOrder::laid(&scheme, TileWords::RowByRow, (32, 8))
+        .expect("32 x 8 tile")
+        .in_roles(ColumnRoles::Pairs);
+    assert_eq!(
+        region
+            .prepare(
+                &hw,
+                &make_product(7, Some(untiled), OuterScaleSpread::Whole),
+                MatmulRegionSpec::default(),
+            )
+            .err(),
+        Some(REGION_SCALES_NOT_IN_TILES)
+    );
+    assert_eq!(
+        region
+            .prepare(
+                &hw,
+                &make_product(7, None, OuterScaleSpread::Whole),
+                MatmulRegionSpec::default(),
+            )
+            .err(),
+        Some(CubeStagedTmaDecline::RolesApart.into())
+    );
+    assert_eq!(
+        region
+            .prepare(
+                &hw,
+                &make_product(7, Some(paired), OuterScaleSpread::PerRow),
+                MatmulRegionSpec::default(),
+            )
+            .err(),
+        Some(REGION_OUTER_SCALES_BY_COLUMN)
+    );
+}
+
+#[test]
+fn rows_one_element_wide_are_never_moved_by_tma() {
+    use cubecl::tile::launch::CopyEngine;
+    use cubecl::tile::layout::ElemAlignment;
+    use cubecl::tile::stage::Pipelining;
+    use cubek_compose::PreparedLaunch;
+    use cubek_compose::settings::{
+        CubeCompositionSettings, CubeFillEngineKind, CubeTiledContractSettings, CubeTiledStoreKind,
+        ScopeSettings,
+    };
+    use cubek_microkernel::matmul::{MatmulLayout, MatmulOperand, MatmulOperands};
+
+    let k = 2048;
+    let mut settings = CubeStagedMatmulRoutineSettings::DEFAULT;
+    settings.microkernel.pipelining = Pipelining::DOUBLE;
+    let stored = CubeStagedTmaStoredMatmulRoutineSettings {
+        microkernel: settings.microkernel,
+        filling_planes: 0,
+        cube_order: settings.cube_order,
+    };
+    let explicit_tma = ScopeSettings::Cube(CubeCompositionSettings {
+        tiled_contract: Some(CubeTiledContractSettings::Staged {
+            microkernel: settings.microkernel,
+            fill_engine: CubeFillEngineKind::Tma,
+            filling_planes_count: 0,
+            store: CubeTiledStoreKind::Fragments,
+            cube_order: settings.cube_order,
+        }),
+        ..CubeCompositionSettings::DEFAULT
+    });
+    let laid = [MatmulLayout::Row, MatmulLayout::Col];
+    let hw = devices::h100();
+    for (m, rhs_layout) in [1, 256]
+        .into_iter()
+        .flat_map(|m| laid.map(|layout| (m, layout)))
+    {
+        let dense = MatmulRoutineProblem::dense(m, 1, k, F16);
+        let dense = MatmulRoutineProblem {
+            layouts: dense.layouts.with(MatmulOperand::Rhs, rhs_layout),
+            ..dense
+        };
+        let alignments = MatmulOperands {
+            rhs: ElemAlignment::new(&[k, 1], &[1, 1]),
+            out: ElemAlignment::new(&[m, 1], &[1, 1]),
+            ..dense.elem_alignments
+        };
+        let problem = MatmulRoutineProblem {
+            elem_alignments: alignments,
+            buffer_alignments: alignments,
+            ..dense
+        };
+        assert!(
+            PreparedLaunch::prepare_composable(&hw, &problem, &explicit_tma).is_err(),
+            "m = {m}, rhs {rhs_layout:?}"
+        );
+        let engine = MatmulPrepared::prepare(&hw, &problem, settings.into()).map(|p| {
+            p.prepared_launch()
+                .contract_meta()
+                .expect("contract meta")
+                .fill_engine
+        });
+        assert_ne!(engine, Ok(CopyEngine::Tma), "m = {m}, rhs {rhs_layout:?}");
+        assert!(
+            MatmulPrepared::prepare(&hw, &problem, stored.into()).is_err(),
+            "m = {m}, rhs {rhs_layout:?}"
+        );
+    }
+}
+
+#[test]
+fn a_tma_fill_agrees_with_the_tiles_engine() {
+    use cubek_compose::settings::{
+        CubeCompositionSettings, CubeFillEngineKind, CubeTiledContractSettings, CubeTiledStoreKind,
+        ScopeSettings,
+    };
+    use cubek_compose::{MATMUL_TILE_LANDS_NO_TMA_BOX, PreparedLaunch};
+
+    let hw = devices::offering_mma(offering(devices::h100()), [MmaConfig { n: 8, ..SHAPE }]);
+    let mut landed = 0;
+    for problem in [
+        MatmulRoutineProblem::dense(1024, 1024, 1024, F16),
+        col_rhs(),
+        col_rhs_of(256, 512, 64),
+        MatmulRoutineProblem::dense(37, 29, 19, F16),
+    ] {
+        for settings in CubeStagedMatmulRoutineSettings::list(&hw) {
+            let explicit_tma = ScopeSettings::Cube(CubeCompositionSettings {
+                tiled_contract: Some(CubeTiledContractSettings::Staged {
+                    microkernel: settings.microkernel,
+                    fill_engine: CubeFillEngineKind::Tma,
+                    filling_planes_count: 0,
+                    store: CubeTiledStoreKind::Fragments,
+                    cube_order: settings.cube_order,
+                }),
+                ..CubeCompositionSettings::DEFAULT
+            });
+            match PreparedLaunch::prepare_composable(&hw, &problem, &explicit_tma) {
+                Ok(_) => landed += 1,
+                Err(decline) => assert_ne!(
+                    decline, MATMUL_TILE_LANDS_NO_TMA_BOX,
+                    "{settings} on {problem:?}"
+                ),
+            }
+        }
+    }
+    assert!(landed > 0, "no setting lands by TMA");
+}
+
+#[test]
+fn a_sink_drains_every_fragment_through_a_scratch() {
+    use cubek_compose::{ContractMicrokernel, MicrokernelNode};
+    use cubek_microkernel::matmul::MatmulDestination;
+
+    let hw = offering(devices::bare_strix_halo());
+    let problem = MatmulRoutineProblem {
+        destination: MatmulDestination::Sink,
+        ..MatmulRoutineProblem::dense(256, 512, 64, F16)
+    };
+    let prepared = MatmulPrepared::prepare(
+        &hw,
+        &problem,
+        CubeStagedMatmulRoutineSettings::DEFAULT.into(),
+    )
+    .expect("the default prepares here");
+    let Some(MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(node))) =
+        prepared.prepared_launch().blueprint().node_at(0)
+    else {
+        panic!("expected CubeStaged node");
+    };
+    let debug = format!("{node:?}");
+    assert!(
+        debug.contains("scratch: OneTile"),
+        "expected Sink destination to drain through Scratch::OneTile, got {debug}"
+    );
+}
+
+#[test]
+fn subword_tiled_scales_decline_off_tma_and_prepare_on_tma() {
+    use cubecl::ir::UIntKind;
+    use cubecl::tile::BlockScaledOperands;
+    use cubecl::tile::launch::CopyEngine;
+    use cubek_microkernel::matmul::MatmulStoredTile;
+    use cubek_std::layout::tile_order::{TileOrder, TileWords};
+    use cubek_std::matmul_dimensions::M;
+
+    let hw = devices::offering_block_scaled(devices::without_matrix_instructions(
+        devices::rtx_pro_6000(),
+    ));
+    let read = hw.load_values(ElemType::UInt(UIntKind::U32));
+    for kind in [FloatKind::E2M1x2, FloatKind::E4M3] {
+        let form = BlockScaledOperands {
+            lhs: kind,
+            rhs: kind,
+            scales: FloatKind::UE8M0,
+            block_value_count: 32,
+        };
+        let mut inputs = block_scaled_inputs_for_test(&form);
+        let mut lhs = inputs.lhs.expect("lhs packed");
+        let mut rhs = inputs.rhs.expect("rhs packed");
+        let rhs_order =
+            TileOrder::laid(&rhs.scheme, TileWords::RowByRow, (128, 8)).expect("rhs order");
+        let lhs_order =
+            TileOrder::laid(&rhs.scheme, TileWords::RowByRow, (128, 16)).expect("lhs order");
+        lhs.operand = lhs
+            .operand
+            .in_tile_order(lhs_order, M, read)
+            .expect("lhs tiled");
+        rhs.operand = rhs
+            .operand
+            .in_tile_order(rhs_order, N, read)
+            .expect("rhs tiled");
+        inputs.lhs = Some(lhs);
+        inputs.rhs = Some(rhs);
+        let mut problem = MatmulRoutineProblem::packed(
+            1024,
+            1536,
+            2560,
+            ElemType::Float(FloatKind::BF16),
+            inputs,
+        );
+        problem.stored_tiles.lhs = Some(MatmulStoredTile {
+            rows: 16,
+            columns: 128,
+        });
+        problem.stored_tiles.rhs = Some(MatmulStoredTile {
+            rows: 8,
+            columns: 128,
+        });
+        let ok: Vec<_> = CubeStagedMatmulRoutineSettings::block_scaled_list(&hw)
+            .into_iter()
+            .filter_map(|s| MatmulPrepared::prepare(&hw, &problem, s.into()).ok())
+            .collect();
+        assert!(!ok.is_empty(), "{kind:?}: expected TMA candidates");
+        assert!(
+            ok.iter().all(|p| {
+                p.prepared_launch()
+                    .contract_meta()
+                    .expect("contract meta")
+                    .fill_engine
+                    == CopyEngine::Tma
+            }),
+            "{kind:?}: non-TMA candidate prepared with sub-word tiled scales"
+        );
+    }
+}
+
+#[test]
+fn scale_words_are_declined_over_block_by_block_scales_in_tiles() {
+    use crate::kernels::MATMUL_SCALE_WORDS_IN_TILES;
+    use cubek_std::NVFP4_FORM;
+    use cubek_std::layout::stored::BlockScales;
+    use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+
+    let hw = devices::offering_block_scaled(devices::bare_h100());
+    let mut inputs = block_scaled_inputs_for_test(&NVFP4_FORM);
+    let mut rhs = inputs.rhs.expect("the weight is packed");
+    let order = TileOrder::laid(
+        &tile_order::nvfp4_scheme(),
+        TileWords::BlockByBlock,
+        (128, 8),
+    )
+    .expect("NVFP4 is tile order");
+    assert_eq!(order.words(), TileWords::BlockByBlock);
+    rhs.operand = rhs
+        .operand
+        .in_tile_order(order, N, 4)
+        .expect("tile order block by block is read");
+    inputs.rhs = Some(rhs);
+    let problem =
+        MatmulRoutineProblem::packed(128, 256, 512, ElemType::Float(FloatKind::F16), inputs);
+    assert_eq!(
+        problem.block_scales_for(BlockScales::Words, false),
+        Err(MATMUL_SCALE_WORDS_IN_TILES)
+    );
+    assert!(problem.block_scales_for(BlockScales::Fields, false).is_ok());
+    assert!(problem.block_scales_for(BlockScales::Words, true).is_ok());
+    let mut no_tma = hw.clone();
+    std::sync::Arc::make_mut(&mut no_tma.properties)
+        .features
+        .tma
+        .clear();
+    assert!(
+        CubeStagedMatmulRoutineSettings::block_scaled_list(&hw)
+            .into_iter()
+            .all(|settings| {
+                MatmulPrepared::prepare(&no_tma, &problem, settings.into()).err()
+                    == Some(MATMUL_SCALE_WORDS_IN_TILES)
+            }),
+        "BlockByBlock tiled scales off TMA must decline with MATMUL_SCALE_WORDS_IN_TILES"
+    );
+}
+
+#[test]
+fn row_by_row_tiled_scales_prepare_off_tma_as_fields() {
+    use cubek_std::NVFP4_FORM;
+    use cubek_std::layout::stored::BlockScales;
+    use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+
+    let rtx =
+        devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
+    let mut row_inputs = block_scaled_inputs_for_test(&NVFP4_FORM);
+    let row_order = TileOrder::laid(&tile_order::nvfp4_scheme(), TileWords::RowByRow, (128, 8))
+        .expect("NVFP4 row-by-row tile order");
+    let mut row_rhs = row_inputs.rhs.expect("the weight is packed");
+    row_rhs.operand = row_rhs
+        .operand
+        .in_tile_order(row_order, N, 4)
+        .expect("row-by-row tile order is read");
+    row_inputs.rhs = Some(row_rhs);
+    let row_problem =
+        MatmulRoutineProblem::packed(8, 5120, 4096, ElemType::Float(FloatKind::BF16), row_inputs);
+    assert_eq!(
+        row_problem
+            .block_scales_for(BlockScales::Words, false)
+            .map(|s| (s.lhs, s.rhs)),
+        Ok((BlockScales::Words, BlockScales::Fields))
+    );
+    let planes_k_prepared: Vec<_> = CubeStagedMatmulRoutineSettings::block_scaled_list(&rtx)
+        .into_iter()
+        .filter(|s| s.microkernel.planes_along_k.get() > 1)
+        .filter_map(|s| MatmulPrepared::prepare(&rtx, &row_problem, s.into()).ok())
+        .collect();
+    assert!(
+        !planes_k_prepared.is_empty(),
+        "RowByRow tiled NVFP4 should prepare planes_along_k > 1 settings via copy-engine fields"
+    );
+}

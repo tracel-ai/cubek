@@ -30,18 +30,16 @@ use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
-use super::block_scaled::check_block_scaled_step;
-use super::cube_shuffle::{
-    CUBE_SHUFFLE_CAPPED_BATCHED, CubeShuffleContractPreparer, packed_in_slots_output_width,
-};
-use super::cube_staged::{
-    check_decoded_widths, check_tma_fill, prepare_landed_first, widths_in_blocks,
-};
+use super::block_scaled::BlockScaledStep;
+use super::cube_shuffle::{CUBE_SHUFFLE_CAPPED_BATCHED, CubeShuffleContractPreparer};
+use super::cube_staged::CubeStagedContractPreparer;
 use super::specs::{
     MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_PACKED_WALK_PAST_K, MATMUL_WORKSPACE_REQUIRED,
     MATMUL_WORKSPACE_TOO_SMALL, MATMUL_ZERO_EXTENT_UNSUPPORTED, TiledContractProblem,
-    TiledContractSpecs, TiledPartitioning, TiledView,
+    TiledContractSpecs,
 };
+use super::tiled_partitioning::TiledPartitioning;
+use super::tiled_view::TiledView;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{
     ContractMicrokernel, HypercubeShuffleContractNode, MicrokernelNode, StagePlan,
@@ -143,7 +141,7 @@ impl HypercubeContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        prepare_landed_first(hw, &settings.cube, |fill| {
+        CubeStagedContractPreparer::prepare_landed_first(hw, &settings.cube, |fill| {
             Self::prepare_staged_filled(
                 hw,
                 stage,
@@ -192,7 +190,7 @@ impl HypercubeContractPreparer {
             view.check_reads(hw)?;
         }
         if microkernel.cube().plane().instruction().block_scaled() {
-            check_block_scaled_step(hw, &item.packings(), microkernel.cube().plane(), by_tma)?;
+            BlockScaledStep::check_plane(hw, &item.packings(), microkernel.cube().plane(), by_tma)?;
         }
         let target = hypercube_cubes(hw, cubes_per_worker_count)?;
         let dimensions = [item.dimensions.m, item.dimensions.n];
@@ -207,7 +205,7 @@ impl HypercubeContractPreparer {
         let resolved =
             microkernel.resolve(hw, &contracted, item.packings(), &cube_space, neighbours)?;
         if by_tma {
-            check_tma_fill(
+            CubeStagedContractPreparer::check_tma_fill(
                 hw,
                 problem,
                 &contracted,
@@ -221,7 +219,7 @@ impl HypercubeContractPreparer {
             target,
         );
         partitioning.check_packed_walk_k(item.blocks.is_some())?;
-        check_decoded_widths(
+        CubeStagedContractPreparer::check_decoded_widths(
             resolved.microkernel.cube(),
             problem,
             &item,
@@ -232,7 +230,8 @@ impl HypercubeContractPreparer {
             shared_memory: resolved.shared_memory_bytes,
         };
         let microkernel = resolved.microkernel;
-        let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
+        let grid =
+            StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
         let layout = staged_workspace_layout(problem, item.blocks.as_ref(), &partitioning)?;
         let partials_start_bytes = check_workspace_policy(workspace, &layout)?;
         let widths = hypercube_staged_widths(
@@ -378,7 +377,7 @@ impl HypercubeContractPreparer {
         let partials_start_bytes = check_workspace_policy(workspace, &layout)?;
 
         let mut widths = problem.resolve_packed_widths(hw, &packing, &partitioning);
-        widths.out = packed_in_slots_output_width(
+        widths.out = CubeShuffleContractPreparer::packed_in_slots_output_width(
             hw,
             problem,
             &partitioning,
@@ -396,7 +395,8 @@ impl HypercubeContractPreparer {
             plane_width: microkernel.plane_width() as u32,
             shared_memory,
         };
-        let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
+        let grid =
+            StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
         partitioning.check_storage_tiles(
             problem,
             item.blocks.as_ref(),
@@ -628,7 +628,7 @@ fn hypercube_staged_widths(
             });
             problem.resolve_float_widths(hw, microkernel, partitioning, vectorization)
         }
-        Some(_) => widths_in_blocks(
+        Some(_) => CubeStagedContractPreparer::widths_in_blocks(
             hw,
             problem,
             item,

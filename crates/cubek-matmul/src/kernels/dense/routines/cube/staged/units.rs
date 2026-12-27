@@ -1,6 +1,6 @@
 //! Settings and listing for cube-scope staged matmul ([`CubeStagedMatmulRoutineSettings`]).
 
-use super::block_scaled::{self, StagedShape};
+use super::block_scaled::{BlockScaledSettingProber, StagedShape};
 use crate::kernels::{CUBE_STRIPS, CubeOrderLabel, MatmulRoutineProblem};
 use cubecl::tile::Scratch;
 use cubecl::tile::launch::Decline;
@@ -56,16 +56,6 @@ impl CubeStagedMatmulRoutineSettings {
             microkernel,
             cube_order: CubeOrder::RowMajor,
         }
-    }
-
-    pub(super) fn boxed_microkernel(
-        (along_m, along_n, depth): (usize, usize, usize),
-        (planes_m, planes_n): (usize, usize),
-    ) -> CubeStagedMatmulMicrokernelSettings {
-        CubeStagedMatmulMicrokernelSettings::boxed(
-            PlaneFragmentMatmulMicrokernelSettings::grid(along_m, along_n, depth),
-            MatmulPlaneLayout::new(planes_m, planes_n),
-        )
     }
 
     /// Converts these settings into the [`ScopeSettings`] accepted by `cubek-compose`.
@@ -383,7 +373,7 @@ impl CubeStagedMatmulRoutineSettings {
 
     /// Lists every packed cube-staged configuration worth racing on `hw`.
     pub fn packed_list(hw: &Hardware) -> Vec<Self> {
-        let supports_multi_stage = supports_multi_stage(hw);
+        let supports_multi_stage = Self::supports_multi_stage(hw);
         let (pipelinings, strip_pipelinings): (&[Pipelining], &[Pipelining]) =
             match supports_multi_stage {
                 true => (
@@ -412,13 +402,13 @@ impl CubeStagedMatmulRoutineSettings {
             .into_iter()
             .map(|settings| settings.microkernel)
             .filter(|settings| supports_multi_stage || settings.pipelining == Pipelining::SINGLE);
-        let decodes = decodes_in_registers(hw);
-        let widest = STORED_WIDEST
+        let decodes = Self::decodes_in_registers(hw);
+        let widest = Self::STORED_WIDEST
             .into_iter()
             .chain(STORED_TALL)
             .chain(DECODED_WIDEST_ONE_STEP)
             .filter(|_| decodes);
-        let stored = STORED.into_iter().chain(widest);
+        let stored = Self::STORED.into_iter().chain(widest);
         let mut staged = vec![CubeStagedMatmulMicrokernelSettings::PACKED];
         for candidate in boxed.chain(one_step_stage).chain(one_step).chain(stored) {
             if !staged.contains(&candidate) {
@@ -434,8 +424,8 @@ impl CubeStagedMatmulRoutineSettings {
                 })
             })
             .flat_map(|settings| Self::PACKED_STAGE_STEPS.map(|steps| settings.stage_steps(steps)));
-        let strip_stored = core::iter::once(STORED[0])
-            .chain(core::iter::once(STORED_WIDEST[0]).filter(|_| decodes));
+        let strip_stored = core::iter::once(Self::STORED[0])
+            .chain(core::iter::once(Self::STORED_WIDEST[0]).filter(|_| decodes));
         let in_strips = strip_boxed.chain(strip_stored).flat_map(|microkernel| {
             CUBE_STRIPS.map(|cube_order| Self {
                 microkernel,
@@ -477,9 +467,57 @@ impl CubeStagedMatmulRoutineSettings {
     /// `hw`.
     pub fn block_scaled_list(hw: &Hardware) -> Vec<Self> {
         let shapes = block_scaled_shapes(hw);
-        block_scaled::block_scaled_settings(hw, &shapes, Self::on_grid, |settings| {
+        BlockScaledSettingProber::probe_cube_staged(hw, &shapes, Self::on_grid, |settings| {
             settings.scope_settings()
         })
+    }
+}
+
+impl CubeStagedMatmulRoutineSettings {
+    pub(crate) const STORED: [CubeStagedMatmulMicrokernelSettings; 3] = [
+        CubeStagedMatmulMicrokernelSettings::stored((4, 4, 4), (1, 4), Pipelining::TRIPLE),
+        CubeStagedMatmulMicrokernelSettings::stored((2, 4, 4), (2, 2), Pipelining::TRIPLE),
+        CubeStagedMatmulMicrokernelSettings::stored((4, 2, 4), (1, 8), Pipelining::DOUBLE),
+    ];
+
+    pub(crate) const STORED_WIDEST: [CubeStagedMatmulMicrokernelSettings; 3] = [
+        Self::stored_draining((4, 4, 2), (2, 4), Pipelining::DOUBLE),
+        Self::stored_draining((4, 4, 4), (2, 4), Pipelining::DOUBLE),
+        Self::stored_draining((4, 4, 1), (2, 4), Pipelining::DOUBLE),
+    ];
+
+    pub(crate) fn boxed_microkernel(
+        (along_m, along_n, depth): (usize, usize, usize),
+        (planes_m, planes_n): (usize, usize),
+    ) -> CubeStagedMatmulMicrokernelSettings {
+        CubeStagedMatmulMicrokernelSettings::boxed(
+            PlaneFragmentMatmulMicrokernelSettings::grid(along_m, along_n, depth),
+            MatmulPlaneLayout::new(planes_m, planes_n),
+        )
+    }
+
+    pub(crate) const fn stored_draining(
+        fragments: (usize, usize, usize),
+        planes: (usize, usize),
+        pipelining: Pipelining,
+    ) -> CubeStagedMatmulMicrokernelSettings {
+        CubeStagedMatmulMicrokernelSettings {
+            scratch: Scratch::None,
+            ..CubeStagedMatmulMicrokernelSettings::stored(fragments, planes, pipelining)
+        }
+    }
+
+    pub(crate) fn decodes_in_registers(hw: &Hardware) -> bool {
+        match PlaneFragmentMatmulMicrokernel::decoding_on(hw) {
+            PlaneFragmentDecoding::EachCodeOnce | PlaneFragmentDecoding::EachCodeRepeated => {
+                !hw.unit_async_copy()
+            }
+            PlaneFragmentDecoding::Unoffered => false,
+        }
+    }
+
+    pub(crate) fn supports_multi_stage(hw: &Hardware) -> bool {
+        hw.unit_async_copy() || hw.bulk_tensor_copy() || hw.shared_memory_budget() > 32 * 1024
     }
 
     /// Lazily probes block-scaled cube-staged settings in [`block_scaled_list`](Self::block_scaled_list)
@@ -489,7 +527,7 @@ impl CubeStagedMatmulRoutineSettings {
         problem: &MatmulRoutineProblem,
     ) -> Result<Option<(Self, PreparedLaunch)>, Decline> {
         let shapes = block_scaled_shapes(hw);
-        block_scaled::first_served_block_scaled_settings(
+        BlockScaledSettingProber::probe_first_cube_staged(
             hw,
             &shapes,
             Self::on_grid,
@@ -513,22 +551,10 @@ impl core::fmt::Display for CubeStagedMatmulRoutineSettings {
     }
 }
 
-pub(crate) const STORED: [CubeStagedMatmulMicrokernelSettings; 3] = [
-    CubeStagedMatmulMicrokernelSettings::stored((4, 4, 4), (1, 4), Pipelining::TRIPLE),
-    CubeStagedMatmulMicrokernelSettings::stored((2, 4, 4), (2, 2), Pipelining::TRIPLE),
-    CubeStagedMatmulMicrokernelSettings::stored((4, 2, 4), (1, 8), Pipelining::DOUBLE),
-];
-
-pub(crate) const STORED_WIDEST: [CubeStagedMatmulMicrokernelSettings; 3] = [
-    stored_draining((4, 4, 2), (2, 4), Pipelining::DOUBLE),
-    stored_draining((4, 4, 4), (2, 4), Pipelining::DOUBLE),
-    stored_draining((4, 4, 1), (2, 4), Pipelining::DOUBLE),
-];
-
 const STORED_TALL: [CubeStagedMatmulMicrokernelSettings; 3] = [
-    stored_draining((8, 2, 2), (1, 8), Pipelining::DOUBLE),
-    stored_draining((8, 2, 2), (1, 4), Pipelining::DOUBLE),
-    stored_draining((8, 2, 2), (2, 4), Pipelining::DOUBLE),
+    CubeStagedMatmulRoutineSettings::stored_draining((8, 2, 2), (1, 8), Pipelining::DOUBLE),
+    CubeStagedMatmulRoutineSettings::stored_draining((8, 2, 2), (1, 4), Pipelining::DOUBLE),
+    CubeStagedMatmulRoutineSettings::stored_draining((8, 2, 2), (2, 4), Pipelining::DOUBLE),
 ];
 
 const DECODED_WIDEST_ONE_STEP: [CubeStagedMatmulMicrokernelSettings; 1] =
@@ -537,30 +563,6 @@ const DECODED_WIDEST_ONE_STEP: [CubeStagedMatmulMicrokernelSettings; 1] =
         (2, 4),
         Pipelining::DOUBLE,
     )];
-
-pub(crate) const fn stored_draining(
-    fragments: (usize, usize, usize),
-    planes: (usize, usize),
-    pipelining: Pipelining,
-) -> CubeStagedMatmulMicrokernelSettings {
-    CubeStagedMatmulMicrokernelSettings {
-        scratch: Scratch::None,
-        ..CubeStagedMatmulMicrokernelSettings::stored(fragments, planes, pipelining)
-    }
-}
-
-pub(crate) fn decodes_in_registers(hw: &Hardware) -> bool {
-    match PlaneFragmentMatmulMicrokernel::decoding_on(hw) {
-        PlaneFragmentDecoding::EachCodeOnce | PlaneFragmentDecoding::EachCodeRepeated => {
-            !hw.unit_async_copy()
-        }
-        PlaneFragmentDecoding::Unoffered => false,
-    }
-}
-
-pub(crate) fn supports_multi_stage(hw: &Hardware) -> bool {
-    hw.unit_async_copy() || hw.bulk_tensor_copy() || hw.shared_memory_budget() > 32 * 1024
-}
 
 const PACKED_BOXES: [((usize, usize), (usize, usize)); 15] = [
     ((4, 2), (2, 4)),

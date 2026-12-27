@@ -20,8 +20,8 @@ use cubek_microkernel::matmul::cube::{
     MatmulCubeWrite,
 };
 use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulDim, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRowsKind,
-    MatmulStoredTile, MatmulWorkItem,
+    MatmulBlocks, MatmulDim, MatmulDimensions, MatmulMicrokernel, MatmulOperand, MatmulOperands,
+    MatmulRowsKind, MatmulStoredTile, MatmulWorkItem,
 };
 use cubek_std::layout::stored::{OuterScaleSpread, Packing};
 use cubek_std::layout::tile_order::TileOrder;
@@ -33,10 +33,11 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::{SinkContract, SinkError};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
-use super::block_scaled::check_block_scaled_step;
-use super::specs::{
-    PACKED_WORD, TiledContractProblem, TiledContractSpecs, TiledPartitioning, TiledView,
-};
+use super::block_scaled::BlockScaledStep;
+use super::epilogue::RegionEpilogueExtractor;
+use super::specs::{PACKED_WORD, TiledContractProblem, TiledContractSpecs};
+use super::tiled_partitioning::TiledPartitioning;
+use super::tiled_view::TiledView;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, CubeRegionContractKind, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
@@ -146,7 +147,7 @@ impl CubeStagedContractPreparer {
             CubeTiledStoreKind::Fragments if explicit_tma => {
                 try_fill(tma_fill(filling_planes_count))
             }
-            CubeTiledStoreKind::Fragments => prepare_landed_first(hw, microkernel, try_fill),
+            CubeTiledStoreKind::Fragments => Self::prepare_landed_first(hw, microkernel, try_fill),
             CubeTiledStoreKind::Tma => try_fill(tma_fill(filling_planes_count)),
             CubeTiledStoreKind::Region if explicit_tma => {
                 CopyEngine::Tma.runs_on(&hw.properties)?;
@@ -253,6 +254,264 @@ impl CubeStagedContractPreparer {
                 .registers_per_unit(&placed.contracted, grid.planes().width),
         )
     }
+    /// Tries TMA stage fill first when `hw` offers bulk tensor copy and `settings` asks for
+    /// swizzled default scratch; falls back to `CubeStagedFill::on(hw)` on non-broken declines.
+    pub fn prepare_landed_first<P>(
+        hw: &Hardware,
+        settings: &CubeStagedMatmulMicrokernelSettings,
+        prepare: impl Fn(CubeStagedFill) -> Result<P, Decline>,
+    ) -> Result<P, Decline> {
+        let lands_as_asked = settings.stage_layout == CubeStagedMatmulMicrokernelSettings::SWIZZLED
+            && settings.scratch == CubeStagedMatmulMicrokernelSettings::DEFAULT.scratch;
+        if hw.bulk_tensor_copy() && lands_as_asked {
+            match prepare(CubeStagedFill::BY_TMA) {
+                Ok(prepared) => return Ok(prepared),
+                Err(decline) if decline.is_broken() => return Err(decline),
+                Err(_) => {}
+            }
+        }
+        prepare(CubeStagedFill::on(hw))
+    }
+
+    /// Checks whether the TMA engine can fill `microkernel`'s stages over `problem` in
+    /// `cube_space`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when TMA is unavailable, stages cannot land, operands are indexed, rows
+    /// are one element wide, or the tile engine does not pick TMA for plain inputs.
+    pub fn check_tma_fill(
+        hw: &Hardware,
+        problem: &TiledContractProblem,
+        contracted: &MatmulWorkItem,
+        cube_space: &MatmulCubeSpace,
+        microkernel: &CubeStagedMatmulMicrokernel,
+    ) -> Result<(), Decline> {
+        CopyEngine::Tma.runs_on(&hw.properties)?;
+        let orders = microkernel.plane().statement().orders;
+        let laid = problem
+            .inputs
+            .rhs
+            .operand
+            .tile_order()
+            .map_or(ColumnRoles::Single, TileOrder::roles);
+        let columns = problem.n * problem.roles.count();
+        if let Some(decline) = CubeStagedTmaDecline::new(
+            contracted,
+            &problem.buffers(orders),
+            cube_space,
+            microkernel,
+            (laid, columns),
+        ) {
+            return Err(decline.into());
+        }
+        if problem.index.is_some() {
+            return Err(MATMUL_INDEX_UNREAD_BY_TMA);
+        }
+        let one_element_rows = MatmulOperand::INPUTS
+            .into_iter()
+            .any(|operand| problem.rows_one_element_wide(operand, orders.get(operand)));
+        if one_element_rows {
+            return Err(MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA);
+        }
+        let unlanded = MatmulOperand::INPUTS
+            .into_iter()
+            .filter(|&operand| plain_binding(problem, contracted, orders, operand))
+            .any(|operand| {
+                tile_engine(hw, problem, contracted, cube_space, microkernel, operand)
+                    != CopyEngine::Tma
+            });
+        match unlanded {
+            true => Err(MATMUL_TILE_LANDS_NO_TMA_BOX),
+            false => Ok(()),
+        }
+    }
+
+    /// Checks that every packed input decoded into a stage has a decoded line at least one packed
+    /// word wide.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MATMUL_DECODED_LINE_NARROWER_THAN_WORD`] when swizzled storage caps a decoded
+    /// line below one packed word.
+    pub fn check_decoded_widths(
+        microkernel: &CubeStagedMatmulMicrokernel,
+        problem: &TiledContractProblem,
+        item: &MatmulWorkItem,
+        storage: &StageStorage,
+    ) -> Result<(), Decline> {
+        let contracted = microkernel.contracted(item);
+        for operand in MatmulOperand::INPUTS {
+            if microkernel.reads().get(operand).staged().is_some()
+                && let Some(packing) = problem.input_packing(operand)
+            {
+                let width = decoded_width(microkernel, storage, contracted.elements.get(operand));
+                if width < packing.scheme.num_quants() {
+                    return Err(MATMUL_DECODED_LINE_NARROWER_THAN_WORD);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Settles operand vector widths for a cube-staged or hypercube-staged launch over a
+    /// block-split space.
+    pub fn widths_in_blocks(
+        hw: &Hardware,
+        problem: &TiledContractProblem,
+        item: &MatmulWorkItem,
+        microkernel: &CubeStagedMatmulMicrokernel,
+        partitioning: &TiledPartitioning,
+        storage: &StageStorage,
+        out_extra: impl FnOnce(&mut Vectorization<MatmulOperand>),
+    ) -> MatmulOperands<usize> {
+        let block = partitioning.cube_space().extent(KI);
+        let blocks = item
+            .blocks
+            .expect("a product over a block-split space has blocks");
+        let contracted = microkernel.contracted(item);
+        let width = |operand: MatmulOperand| match (
+            microkernel.reads().get(operand).staged(),
+            problem.input_packing(operand),
+        ) {
+            (Some(_), Some(packing)) => decoded_load_width(
+                decoded_width(microkernel, storage, contracted.elements.get(operand)),
+                &packing,
+                hw.vector_ceiling(PACKED_WORD),
+                problem.start_bytes.get(operand),
+                block,
+                stage_operand_cells(partitioning, microkernel, operand),
+                filling_units(hw, microkernel),
+            ),
+            (Some(_), None) => {
+                decoded_width(microkernel, storage, contracted.elements.get(operand))
+            }
+            (None, _) => unstaged_width_in_blocks(
+                hw,
+                problem,
+                &blocks,
+                microkernel,
+                partitioning,
+                operand,
+                hw.load_values(contracted.elements.get(operand)).min(block),
+            ),
+        };
+        MatmulOperands {
+            lhs: width(MatmulOperand::Lhs),
+            rhs: width(MatmulOperand::Rhs),
+            out: out_width_in_blocks(hw, problem, &blocks, microkernel, partitioning, out_extra),
+        }
+    }
+
+    /// Validates paired-role constraints for non-TMA region-handoff launches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`REGION_OUTER_SCALES_BY_COLUMN`], [`REGION_SCALES_NOT_IN_TILES`], or
+    /// [`CubeStagedTmaDecline::RolesApart`] when paired roles cannot be addressed directly off TMA.
+    pub fn check_non_tma_roles(
+        roles: ColumnRoles,
+        rhs_order: Option<TileOrder>,
+        rhs_stored_tile: Option<MatmulStoredTile>,
+        rhs_outer: OuterScaleSpread,
+    ) -> Result<(), Decline> {
+        if roles == ColumnRoles::Single {
+            return Ok(());
+        }
+        if matches!(
+            rhs_outer,
+            OuterScaleSpread::PerRow | OuterScaleSpread::PerSlabRow
+        ) {
+            return Err(REGION_OUTER_SCALES_BY_COLUMN);
+        }
+        if rhs_stored_tile.is_none() {
+            return Err(CubeStagedTmaDecline::RolesApart.into());
+        }
+        match rhs_order {
+            Some(order) if order.roles() == roles && order.scales_in_tiles() => Ok(()),
+            Some(order) if order.roles() == roles => Err(REGION_SCALES_NOT_IN_TILES),
+            _ => Err(CubeStagedTmaDecline::RolesApart.into()),
+        }
+    }
+
+    /// Computes the region-consumer output vector width admitted by alignment, start offset, cube
+    /// role box width, and per-role total column count.
+    pub fn region_output_width(
+        hw: &Hardware,
+        problem: &TiledContractProblem,
+        output_alignment: ElemAlignment,
+        output_start_bytes: u64,
+        box_cols: usize,
+    ) -> usize {
+        let out = MatmulOperand::Out;
+        let element = problem.elements.out;
+        let start = ElemAlignment::at_start(output_start_bytes, element.size());
+        let mut vectorization = Vectorization::new();
+        for alignment in [output_alignment, start] {
+            vectorization.require(VectorRequirement::Aligned {
+                operand: out,
+                alignment,
+            });
+        }
+        vectorization.require(VectorRequirement::Access {
+            operand: out,
+            elements: box_cols,
+        });
+        vectorization.require(VectorRequirement::Access {
+            operand: out,
+            elements: problem.n,
+        });
+        vectorization.width(out, |_| hw.load_values(element))
+    }
+
+    /// Stamps launch-wide distinct operand byte totals onto `staging`'s read and write streams.
+    pub fn apply_operand_bytes(staging: &mut CubeStaging, totals: MatmulOperands<u64>) {
+        for (stream, total) in staging.reads.iter_mut().zip([totals.lhs, totals.rhs]) {
+            stream.operand_bytes = Some(total);
+        }
+        for (stream, total) in staging.writes.iter_mut().zip([totals.out]) {
+            stream.operand_bytes = Some(total);
+        }
+    }
+
+    /// Registers alignment and start-offset vectorization requirements for `operand` under `order`.
+    pub fn require_alignment(
+        problem: &TiledContractProblem,
+        operand: MatmulOperand,
+        order: BindingOrder,
+        vectorization: &mut Vectorization<MatmulOperand>,
+    ) {
+        vectorization.require(VectorRequirement::Aligned {
+            operand,
+            alignment: problem.alignment(operand, order),
+        });
+        vectorization.require(VectorRequirement::Aligned {
+            operand,
+            alignment: ElemAlignment::at_start(
+                problem.start_bytes.get(operand),
+                problem.elements.get(operand).size(),
+            ),
+        });
+    }
+
+    /// Registers alignment, start-offset, and indexed-line vectorization requirements for all
+    /// operands of `problem` under `orders`.
+    pub fn require_reads(
+        problem: &TiledContractProblem,
+        orders: MatmulOperands<BindingOrder>,
+        vectorization: &mut Vectorization<MatmulOperand>,
+    ) {
+        let indexed = problem
+            .index
+            .map(|idx| idx.indexed_dimensions(problem.dimensions().m));
+        for operand in MatmulOperand::ALL {
+            Self::require_alignment(problem, operand, orders.get(operand), vectorization);
+            let innermost = MatmulDimensions::MNK.of(orders.innermost(operand));
+            if indexed.is_some_and(|dims| dims.get(operand) == Some(innermost)) {
+                vectorization.require(VectorRequirement::Elementwise { operand });
+            }
+        }
+    }
 }
 
 impl CubeStagedContractPreparer {
@@ -286,7 +545,7 @@ impl CubeStagedContractPreparer {
                 .packings()
                 .rhs
                 .and_then(|packing| packing.operand.tile_order());
-            check_non_tma_roles(
+            Self::check_non_tma_roles(
                 problem.roles,
                 rhs_order,
                 problem.stored_tiles.rhs,
@@ -301,7 +560,7 @@ impl CubeStagedContractPreparer {
             hw, &read, settings, cube_order, fill, mk_store, picked, taker,
         )?;
         if fill.engine == CopyEngine::Tma {
-            check_tma_fill(
+            Self::check_tma_fill(
                 hw,
                 &read,
                 &placed.contracted,
@@ -330,7 +589,7 @@ impl CubeStagedContractPreparer {
         partitioning.check_groups_boxed(&inside)?;
         partitioning.check_packed_walk_k(placed.item.blocks.is_some())?;
         let storage = placed.resolved.storage;
-        check_decoded_widths(&microkernel, &read, &placed.item, &storage)?;
+        Self::check_decoded_widths(&microkernel, &read, &placed.item, &storage)?;
         let resources = CubeResources {
             plane_width: placed.resolved.plane_width,
             shared_memory: placed
@@ -338,13 +597,14 @@ impl CubeStagedContractPreparer {
                 .shared_memory_bytes
                 .saturating_add(extra_smem),
         };
-        let grid = Grid::new(hw, partitioning.as_tile(), resources)?;
+        let grid =
+            StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
         if read.has_slab_row_scales() && microkernel.pipelining().stage_count() > 1 {
             return Err(MATMUL_ROW_SCALES_IN_A_RING);
         }
         let mut widths = match placed.item.blocks {
             None => float_staged_widths(hw, &read, &microkernel, &partitioning),
-            Some(_) => widths_in_blocks(
+            Some(_) => Self::widths_in_blocks(
                 hw,
                 &read,
                 &placed.item,
@@ -355,7 +615,7 @@ impl CubeStagedContractPreparer {
             ),
         };
         if is_region {
-            widths.out = region_output_width(
+            widths.out = Self::region_output_width(
                 hw,
                 &read,
                 region_align,
@@ -433,8 +693,14 @@ impl CubeStagedContractPreparer {
             |grid, estimate| {
                 microkernel.estimate(&placed.item, &est_cube_space, grid.planes(), estimate);
                 if let Some(staging) = estimate.staging.as_mut() {
-                    apply_operand_bytes(staging, read.operand_bytes());
-                    read.adjust_epilogue_staged_estimate(staging, box_row_count, box_col_count);
+                    Self::apply_operand_bytes(staging, read.operand_bytes());
+                    if let Some(epilogue) = read.epilogue {
+                        RegionEpilogueExtractor::adjust_staged_estimate(
+                            &epilogue,
+                            staging,
+                            read.region_estimate_shape(box_row_count, box_col_count),
+                        );
+                    }
                 }
             },
         )
@@ -504,7 +770,7 @@ fn place_staged<'a>(
         view.check_reads(hw)?;
     }
     if microkernel.plane().instruction().block_scaled() {
-        check_block_scaled_step(
+        BlockScaledStep::check_plane(
             hw,
             &item.packings(),
             microkernel.plane(),
@@ -565,223 +831,6 @@ fn pick_staged(
         .ok_or(Decline::Unserved {
             why: CubeStagedMatmulMicrokernel::decline(settings),
         })
-}
-
-/// Tries TMA stage fill first when `hw` offers bulk tensor copy and `settings` asks for swizzled
-/// default scratch; falls back to `CubeStagedFill::on(hw)` on non-broken declines.
-pub fn prepare_landed_first<P>(
-    hw: &Hardware,
-    settings: &CubeStagedMatmulMicrokernelSettings,
-    prepare: impl Fn(CubeStagedFill) -> Result<P, Decline>,
-) -> Result<P, Decline> {
-    let lands_as_asked = settings.stage_layout == CubeStagedMatmulMicrokernelSettings::SWIZZLED
-        && settings.scratch == CubeStagedMatmulMicrokernelSettings::DEFAULT.scratch;
-    if hw.bulk_tensor_copy() && lands_as_asked {
-        match prepare(CubeStagedFill::BY_TMA) {
-            Ok(prepared) => return Ok(prepared),
-            Err(decline) if decline.is_broken() => return Err(decline),
-            Err(_) => {}
-        }
-    }
-    prepare(CubeStagedFill::on(hw))
-}
-
-/// Checks whether the TMA engine can fill `microkernel`'s stages over `problem` in `cube_space`.
-///
-/// # Errors
-///
-/// Returns [`Decline`] when TMA is unavailable, stages cannot land, operands are indexed, rows are
-/// one element wide, or the tile engine does not pick TMA for plain inputs.
-pub fn check_tma_fill(
-    hw: &Hardware,
-    problem: &TiledContractProblem,
-    contracted: &MatmulWorkItem,
-    cube_space: &MatmulCubeSpace,
-    microkernel: &CubeStagedMatmulMicrokernel,
-) -> Result<(), Decline> {
-    CopyEngine::Tma.runs_on(&hw.properties)?;
-    let orders = microkernel.plane().statement().orders;
-    let laid = problem
-        .inputs
-        .rhs
-        .operand
-        .tile_order()
-        .map_or(ColumnRoles::Single, TileOrder::roles);
-    let columns = problem.n * problem.roles.count();
-    if let Some(decline) = CubeStagedTmaDecline::new(
-        contracted,
-        &problem.buffers(orders),
-        cube_space,
-        microkernel,
-        (laid, columns),
-    ) {
-        return Err(decline.into());
-    }
-    if problem.index.is_some() {
-        return Err(MATMUL_INDEX_UNREAD_BY_TMA);
-    }
-    let one_element_rows = MatmulOperand::INPUTS
-        .into_iter()
-        .any(|operand| problem.rows_one_element_wide(operand, orders.get(operand)));
-    if one_element_rows {
-        return Err(MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA);
-    }
-    let unlanded = MatmulOperand::INPUTS
-        .into_iter()
-        .filter(|&operand| plain_binding(problem, contracted, orders, operand))
-        .any(|operand| {
-            tile_engine(hw, problem, contracted, cube_space, microkernel, operand)
-                != CopyEngine::Tma
-        });
-    match unlanded {
-        true => Err(MATMUL_TILE_LANDS_NO_TMA_BOX),
-        false => Ok(()),
-    }
-}
-
-/// Checks that every packed input decoded into a stage has a decoded line at least one packed word
-/// wide.
-///
-/// # Errors
-///
-/// Returns [`MATMUL_DECODED_LINE_NARROWER_THAN_WORD`] when swizzled storage caps a decoded line
-/// below one packed word.
-pub fn check_decoded_widths(
-    microkernel: &CubeStagedMatmulMicrokernel,
-    problem: &TiledContractProblem,
-    item: &MatmulWorkItem,
-    storage: &StageStorage,
-) -> Result<(), Decline> {
-    let contracted = microkernel.contracted(item);
-    for operand in MatmulOperand::INPUTS {
-        if microkernel.reads().get(operand).staged().is_some()
-            && let Some(packing) = problem.input_packing(operand)
-        {
-            let width = decoded_width(microkernel, storage, contracted.elements.get(operand));
-            if width < packing.scheme.num_quants() {
-                return Err(MATMUL_DECODED_LINE_NARROWER_THAN_WORD);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Settles operand vector widths for a cube-staged or hypercube-staged launch over a block-split
-/// space.
-pub fn widths_in_blocks(
-    hw: &Hardware,
-    problem: &TiledContractProblem,
-    item: &MatmulWorkItem,
-    microkernel: &CubeStagedMatmulMicrokernel,
-    partitioning: &TiledPartitioning,
-    storage: &StageStorage,
-    out_extra: impl FnOnce(&mut Vectorization<MatmulOperand>),
-) -> MatmulOperands<usize> {
-    let block = partitioning.cube_space().extent(KI);
-    let blocks = item
-        .blocks
-        .expect("a product over a block-split space has blocks");
-    let contracted = microkernel.contracted(item);
-    let width = |operand: MatmulOperand| match (
-        microkernel.reads().get(operand).staged(),
-        problem.input_packing(operand),
-    ) {
-        (Some(_), Some(packing)) => decoded_load_width(
-            decoded_width(microkernel, storage, contracted.elements.get(operand)),
-            &packing,
-            hw.vector_ceiling(PACKED_WORD),
-            problem.start_bytes.get(operand),
-            block,
-            stage_operand_cells(partitioning, microkernel, operand),
-            filling_units(hw, microkernel),
-        ),
-        (Some(_), None) => decoded_width(microkernel, storage, contracted.elements.get(operand)),
-        (None, _) => unstaged_width_in_blocks(
-            hw,
-            problem,
-            &blocks,
-            microkernel,
-            partitioning,
-            operand,
-            hw.load_values(contracted.elements.get(operand)).min(block),
-        ),
-    };
-    MatmulOperands {
-        lhs: width(MatmulOperand::Lhs),
-        rhs: width(MatmulOperand::Rhs),
-        out: out_width_in_blocks(hw, problem, &blocks, microkernel, partitioning, out_extra),
-    }
-}
-
-/// Validates paired-role constraints for non-TMA region-handoff launches.
-///
-/// # Errors
-///
-/// Returns [`REGION_OUTER_SCALES_BY_COLUMN`], [`REGION_SCALES_NOT_IN_TILES`], or
-/// [`CubeStagedTmaDecline::RolesApart`] when paired roles cannot be addressed directly off TMA.
-pub fn check_non_tma_roles(
-    roles: ColumnRoles,
-    rhs_order: Option<TileOrder>,
-    rhs_stored_tile: Option<MatmulStoredTile>,
-    rhs_outer: OuterScaleSpread,
-) -> Result<(), Decline> {
-    if roles == ColumnRoles::Single {
-        return Ok(());
-    }
-    if matches!(
-        rhs_outer,
-        OuterScaleSpread::PerRow | OuterScaleSpread::PerSlabRow
-    ) {
-        return Err(REGION_OUTER_SCALES_BY_COLUMN);
-    }
-    if rhs_stored_tile.is_none() {
-        return Err(CubeStagedTmaDecline::RolesApart.into());
-    }
-    match rhs_order {
-        Some(order) if order.roles() == roles && order.scales_in_tiles() => Ok(()),
-        Some(order) if order.roles() == roles => Err(REGION_SCALES_NOT_IN_TILES),
-        _ => Err(CubeStagedTmaDecline::RolesApart.into()),
-    }
-}
-
-/// Computes the region-consumer output vector width admitted by alignment, start offset, cube role
-/// box width, and per-role total column count.
-pub fn region_output_width(
-    hw: &Hardware,
-    problem: &TiledContractProblem,
-    output_alignment: ElemAlignment,
-    output_start_bytes: u64,
-    box_cols: usize,
-) -> usize {
-    let out = MatmulOperand::Out;
-    let element = problem.elements.out;
-    let start = ElemAlignment::at_start(output_start_bytes, element.size());
-    let mut vectorization = Vectorization::new();
-    for alignment in [output_alignment, start] {
-        vectorization.require(VectorRequirement::Aligned {
-            operand: out,
-            alignment,
-        });
-    }
-    vectorization.require(VectorRequirement::Access {
-        operand: out,
-        elements: box_cols,
-    });
-    vectorization.require(VectorRequirement::Access {
-        operand: out,
-        elements: problem.n,
-    });
-    vectorization.width(out, |_| hw.load_values(element))
-}
-
-/// Stamps launch-wide distinct operand byte totals onto `staging`'s read and write streams.
-pub fn apply_operand_bytes(staging: &mut CubeStaging, totals: MatmulOperands<u64>) {
-    for (stream, total) in staging.reads.iter_mut().zip([totals.lhs, totals.rhs]) {
-        stream.operand_bytes = Some(total);
-    }
-    for (stream, total) in staging.writes.iter_mut().zip([totals.out]) {
-        stream.operand_bytes = Some(total);
-    }
 }
 
 fn float_staged_widths(
@@ -929,7 +978,12 @@ fn out_width_in_blocks(
             .cost()
             .line_requirement(operand, MatrixLayout::RowMajor),
     );
-    problem.require_alignment(operand, BindingOrder::Stated, &mut vectorization);
+    CubeStagedContractPreparer::require_alignment(
+        problem,
+        operand,
+        BindingOrder::Stated,
+        &mut vectorization,
+    );
     partitioning.require_masked_if_overhanging(&mut vectorization, operand, inside);
     extra(&mut vectorization);
     vectorization.width(operand, |_| hw.vector_ceiling(problem.elements.out))
@@ -949,7 +1003,12 @@ fn float_width_in_blocks(
     };
     let [_, (inside, _)] = blocks.dimensions(columns);
     let mut vectorization = Vectorization::new();
-    problem.require_alignment(operand, BindingOrder::Stated, &mut vectorization);
+    CubeStagedContractPreparer::require_alignment(
+        problem,
+        operand,
+        BindingOrder::Stated,
+        &mut vectorization,
+    );
     if let Some(elements) = decoding_run {
         vectorization.require(VectorRequirement::Access { operand, elements });
     }

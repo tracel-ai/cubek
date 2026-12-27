@@ -2,6 +2,7 @@
 
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::quant::scheme::QuantScheme;
+use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Dimension, Semiring};
 use cubecl::tune::Work;
@@ -17,9 +18,13 @@ use cubek_std::operand::{OperandBindingSpec, StoredTileSpec, TensorId};
 use cubek_std::routine::EstimatedProblem;
 use cubek_std::tensor::Placement;
 
+/// Maximum batch dimension count encoded in [`GatedProductProblem::describe`] without heap
+/// allocation.
+const MAX_BATCH_DIMS: usize = 16;
+
 /// Maximum stack-allocated dimension count encoded in [`GatedProductProblem::describe`] without
-/// heap allocation (`4` batch dims + `M`, `S`, `N`, `K`).
-const MAX_STACK_DIM_COUNT: usize = 8;
+/// heap allocation (`MAX_BATCH_DIMS` batch dims + `M`, `S`, `N`, `K`).
+const MAX_STACK_DIM_COUNT: usize = MAX_BATCH_DIMS + 4;
 
 /// `out[m, j] = silu((lhs · w)[m, 0, j]) · (lhs · w)[m, 1, j]`, over a weight `w` whose columns
 /// hold a gate and an up in pairs: the product's problem, stated in its roles, and what its
@@ -92,11 +97,17 @@ impl GatedOutputFormat {
 impl Composable for GatedProductProblem {
     fn describe(&self, recorder: &mut CompositionRecorder) {
         let product = &self.product;
-        let batch_count = product.batches.len().min(MAX_STACK_DIM_COUNT - 4);
+        if product.batches.len() > MAX_BATCH_DIMS {
+            recorder.decline(Decline::Unserved {
+                why: "gated product supports at most 16 batch dimensions",
+            });
+            return;
+        }
+        let batch_count = product.batches.len();
         let paired = product.roles == ColumnRoles::Pairs;
 
-        let mut batch_dims = [M; MAX_STACK_DIM_COUNT];
-        for (i, &extent) in product.batches.iter().take(batch_count).enumerate() {
+        let mut batch_dims = [M; MAX_BATCH_DIMS];
+        for (i, &extent) in product.batches.iter().enumerate() {
             batch_dims[i] = batch_dimension(i);
             recorder.dim(batch_dims[i], extent);
         }
@@ -107,12 +118,31 @@ impl Composable for GatedProductProblem {
         recorder.dims(&[(N, product.n), (K, product.k)]);
 
         let batches = &batch_dims[..batch_count];
-        let (lhs_dims, lhs_len) = stack_dims(batches, product.batches_held.lhs > 1, &[M, K]);
+        let mut lhs_batch_buf = [M; MAX_BATCH_DIMS];
+        let mut rhs_batch_buf = [M; MAX_BATCH_DIMS];
+        let (Some(lhs_batch_count), Some(rhs_batch_count)) = (
+            MatmulRoutineProblem::select_batch_dims(
+                &product.batches,
+                product.batches_held.lhs,
+                &mut lhs_batch_buf,
+            ),
+            MatmulRoutineProblem::select_batch_dims(
+                &product.batches,
+                product.batches_held.rhs,
+                &mut rhs_batch_buf,
+            ),
+        ) else {
+            recorder.decline(Decline::Unserved {
+                why: "gated product operand batch count does not factor over output batches",
+            });
+            return;
+        };
+        let (lhs_dims, lhs_len) = stack_dims(&lhs_batch_buf[..lhs_batch_count], &[M, K]);
         let rhs_tail: &[Dimension] = match paired {
             true => &[K, S, N],
             false => &[K, N],
         };
-        let (rhs_dims, rhs_len) = stack_dims(batches, product.batches_held.rhs > 1, rhs_tail);
+        let (rhs_dims, rhs_len) = stack_dims(&rhs_batch_buf[..rhs_batch_count], rhs_tail);
 
         let lhs = recorder.input(&lhs_dims[..lhs_len]);
         let rhs = recorder.input(&rhs_dims[..rhs_len]);
@@ -126,8 +156,20 @@ impl Composable for GatedProductProblem {
         };
         let gated = recorder.map(MapOp::Mul, &[silu_gate, up]);
 
-        recorder.bind(input_binding_spec(lhs, MatmulOperand::Lhs, product));
-        recorder.bind(input_binding_spec(rhs, MatmulOperand::Rhs, product));
+        let Some(lhs_spec) = input_binding_spec(lhs, MatmulOperand::Lhs, product) else {
+            recorder.decline(Decline::Unserved {
+                why: "stored tile dimensions exceed u32 range",
+            });
+            return;
+        };
+        let Some(rhs_spec) = input_binding_spec(rhs, MatmulOperand::Rhs, product) else {
+            recorder.decline(Decline::Unserved {
+                why: "stored tile dimensions exceed u32 range",
+            });
+            return;
+        };
+        recorder.bind(lhs_spec);
+        recorder.bind(rhs_spec);
         recorder.bind(
             OperandBindingSpec::plain(proj, product.elements.out)
                 .with_inner_dim(N)
@@ -138,7 +180,9 @@ impl Composable for GatedProductProblem {
                 .with_buffer_alignment(product.buffer_alignments.out)
                 .with_accumulator_elem(product.sum()),
         );
-        bind_epilogue_output(recorder, gated, self.epilogue.output, product);
+        if !bind_epilogue_output(recorder, gated, self.epilogue.output, product) {
+            return;
+        }
         if self.epilogue.amax {
             append_amax_output(recorder, gated, batches);
         }
@@ -156,17 +200,11 @@ impl GatedProductProblem {
 
 fn stack_dims(
     batches: &[Dimension],
-    include_batches: bool,
     tail: &[Dimension],
 ) -> ([Dimension; MAX_STACK_DIM_COUNT], usize) {
     let mut dims = [M; MAX_STACK_DIM_COUNT];
-    let prefix = match include_batches {
-        true => {
-            dims[..batches.len()].copy_from_slice(batches);
-            batches.len()
-        }
-        false => 0,
-    };
+    let prefix = batches.len();
+    dims[..prefix].copy_from_slice(batches);
     dims[prefix..prefix + tail.len()].copy_from_slice(tail);
     (dims, prefix + tail.len())
 }
@@ -176,7 +214,7 @@ fn bind_epilogue_output(
     gated: TensorId,
     output: GatedOutputFormat,
     product: &MatmulRoutineProblem,
-) {
+) -> bool {
     match output {
         GatedOutputFormat::Float {
             alignment,
@@ -192,6 +230,7 @@ fn bind_epilogue_output(
                     })
                     .with_accumulator_elem(product.sum()),
             );
+            true
         }
         GatedOutputFormat::Quantized { scheme, layout } => {
             let q = recorder.map(
@@ -204,12 +243,21 @@ fn bind_epilogue_output(
             let mut q_spec = OperandBindingSpec::stored(q, ElemType::UInt(UIntKind::U32), scheme)
                 .with_accumulator_elem(product.sum());
             if let GatedQuantizedLayout::TileOrder { tile_k, tile_rows } = layout {
+                let (Ok(tile_row_count), Ok(tile_col_count)) =
+                    (u32::try_from(tile_rows), u32::try_from(tile_k))
+                else {
+                    recorder.decline(Decline::Unserved {
+                        why: "stored tile dimensions exceed u32 range",
+                    });
+                    return false;
+                };
                 q_spec = q_spec.with_stored_tile(StoredTileSpec {
-                    tile_row_count: u16::try_from(tile_rows).unwrap_or(0),
-                    tile_col_count: u16::try_from(tile_k).unwrap_or(0),
+                    tile_row_count,
+                    tile_col_count,
                 });
             }
             recorder.bind(q_spec);
+            true
         }
     }
 }
@@ -218,7 +266,7 @@ fn input_binding_spec(
     id: TensorId,
     which: MatmulOperand,
     product: &MatmulRoutineProblem,
-) -> OperandBindingSpec {
+) -> Option<OperandBindingSpec> {
     let input = product.inputs.get(which);
     let mut spec = match input.packing() {
         Some(packing) => {
@@ -243,9 +291,10 @@ fn input_binding_spec(
         start_bytes: product.start_bytes.get(which),
     })
     .with_buffer_alignment(product.buffer_alignments.get(which));
-    if let Some(tile) = product.stored_tiles.get(which)
-        && let (Ok(rows), Ok(cols)) = (u16::try_from(tile.rows), u16::try_from(tile.columns))
-    {
+    if let Some(tile) = product.stored_tiles.get(which) {
+        let (Ok(rows), Ok(cols)) = (u32::try_from(tile.rows), u32::try_from(tile.columns)) else {
+            return None;
+        };
         spec = spec.with_stored_tile(StoredTileSpec {
             tile_row_count: rows,
             tile_col_count: cols,
@@ -254,7 +303,7 @@ fn input_binding_spec(
     if product.reading == MatmulReading::RoundedTf32 {
         spec = spec.with_rounded_tf32(true);
     }
-    spec
+    Some(spec)
 }
 
 fn inner_dim_for_layout(which: MatmulOperand, layout: MatmulLayout) -> Option<Dimension> {
@@ -268,7 +317,7 @@ fn inner_dim_for_layout(which: MatmulOperand, layout: MatmulLayout) -> Option<Di
 
 /// Appends the full-tensor absolute-maximum reduction of `gated` as a composition output.
 fn append_amax_output(recorder: &mut CompositionRecorder, gated: TensorId, batches: &[Dimension]) {
-    let (reduce_dims, len) = stack_dims(batches, true, &[M, N]);
+    let (reduce_dims, len) = stack_dims(batches, &[M, N]);
     let amax = recorder.reduce(gated, Algebra::MaxAbs, &reduce_dims[..len]);
     recorder.output(amax);
     recorder.bind_plain(amax, ElemType::Float(FloatKind::F32));
@@ -447,5 +496,42 @@ mod tests {
         .expect("nvfp4 gated product compiles");
         assert_eq!(nvfp4_plan.stages().len(), 1);
         assert!(nvfp4_plan.stages()[0].problem.has_contraction());
+    }
+
+    #[test]
+    fn partial_multi_dim_batch_broadcast_preserves_distinct_lhs_dims() {
+        use cubek_compose::ExecutionPlan;
+        use cubek_microkernel::matmul::MatmulOperands;
+        use cubek_std::devices;
+
+        let hw = devices::rtx_pro_6000();
+        let mut p4 = sample_problem(float_output());
+        p4.product.batches = vec![2, 4];
+        p4.product.batches_held = MatmulOperands {
+            lhs: 4,
+            rhs: 8,
+            out: 8,
+        };
+        let mut p2 = p4.clone();
+        p2.product.batches_held.lhs = 2;
+
+        assert_eq!(
+            p4.product.operand_bytes().lhs,
+            2 * p2.product.operand_bytes().lhs
+        );
+        let plan4 = ExecutionPlan::plan_composable(&hw, &p4).expect("held=4 compiles");
+        let plan2 = ExecutionPlan::plan_composable(&hw, &p2).expect("held=2 compiles");
+        assert_ne!(
+            plan4.stages()[0].problem,
+            plan2.stages()[0].problem,
+            "held.lhs=4 vs held.lhs=2 must produce distinct composition graphs"
+        );
+
+        let mut bad = p4.clone();
+        bad.product.batches_held.lhs = 3;
+        assert!(
+            ExecutionPlan::plan_composable(&hw, &bad).is_err(),
+            "unfactorable held batch count must decline cleanly"
+        );
     }
 }
