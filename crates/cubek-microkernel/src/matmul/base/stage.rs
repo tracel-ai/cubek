@@ -150,7 +150,7 @@ impl MatmulStage {
                         StagedOperand::new(elements.get(operand), space, innermost),
                         packing,
                     )
-                    .with_scales_beside()
+                    .without_register_fetch()
                 }
                 (Some(_), Some(packing)) => Self::decoded(
                     StagedOperand::new(elements.get(operand), space, innermost),
@@ -319,11 +319,58 @@ mod tests {
     use crate::matmul::{MatmulDestination, MatmulLayout, MatmulReading, MatmulRows};
     use cubecl::cmma::MatrixLayout;
     use cubecl::ir::{FloatKind, StridedRunRead};
+    use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, ScaleDtype};
     use cubecl::tile::StageOrder;
     use cubecl::tile::stage::RowChunks;
     use cubek_std::devices;
+    use cubek_std::layout::stored::Operand;
     use cubek_std::microkernel::OperandSource;
     use std::sync::Arc;
+
+    /// The units fill a stage with the codes of a packed operand, on a device whose copy engine
+    /// moves a plain operand of the same element: the copy engine unpacks no words.
+    #[test]
+    fn units_stage_packed_codes_where_the_copy_engine_moves_plain_ones() {
+        let hw = devices::rtx_pro_6000();
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let MatmulDimensions { m, n, k, .. } = MatmulDimensions::MNK;
+        let stage = MatmulStage::new(
+            Space::new(&[(m, 16), (n, 16), (k, 32)]),
+            MatmulDimensions::MNK,
+        );
+        let scheme = QuantScheme::default()
+            .with_value(QuantValue::E4M3)
+            .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+            .with_store(QuantStore::PackedU32(0));
+        let packing = Packing {
+            operand: Operand::packed(K, scheme.num_quants(), K, 32, 1),
+            scheme,
+        };
+        let engine = |reads, rhs| {
+            stage
+                .operands(
+                    StagedOperands::Rhs,
+                    MatmulOperands::all(e4m3),
+                    MatmulOperands::all(BindingOrder::Stated),
+                    reads,
+                    MatmulOperands {
+                        rhs,
+                        ..MatmulOperands::all(None)
+                    },
+                )
+                .remove(0)
+                .moved_on(&hw)
+                .engine
+        };
+        assert_eq!(
+            engine(MatmulOperands::AS_BOUND, None),
+            CopyEngine::AsyncCopy
+        );
+        assert_eq!(
+            engine(MatmulOperands::inputs_at(e4m3), Some(packing)),
+            CopyEngine::Units
+        );
+    }
 
     /// Where fragments read a strided run slowly, the tile lays a direct input along the
     /// contraction and a gathered one as its source steps, so in padded rows a gathered input of

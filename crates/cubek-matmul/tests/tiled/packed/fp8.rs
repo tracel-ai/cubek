@@ -434,104 +434,47 @@ fn fp8_rows_keep_mxfp8_at_odd_block_count_and_decline_k_not_multiple_of_32() {
     );
 }
 
-/// Runs `(lhs, rhs)` at each row count in `rows_list` and depth `k`, explicitly asserting that
-/// 1-block, 2-block and 4-block stages, a multi-stage ring, and hypercube-last-arrival each
-/// launch and match the host reference.
+/// Runs `(lhs, rhs)` at each row count in `rows_list` and depth `k`, asserting that stages of one,
+/// two and four blocks, alone and several in flight, and hypercube-last-arrival each launch and
+/// match the host reference.
 fn assert_staged_depths_and_ring_kept(lhs: Stored, rhs: Stored, rows_list: &[usize], k: usize) {
     if skip_unless_matrix_instruction() {
         return;
     }
     for &rows in rows_list {
         let product = PackedProduct::of(lhs, rhs).m(rows).n(96).k(k);
-        let checks: [(&str, Answers); 5] = [
-            (
-                "cube-staged 1-block",
-                timed(
-                    "cube-staged 1-block",
-                    CubeStagedMatmulRoutine,
-                    |hw| {
-                        CubeStagedMatmulRoutine::packed_settings(hw)
-                            .into_iter()
-                            .filter(|s| {
-                                s.microkernel.stage_steps.get() == 1
-                                    && s.microkernel.pipelining.in_flight_stage_count.get() == 1
-                            })
-                            .take(1)
-                            .collect()
-                    },
-                    &product,
-                ),
-            ),
-            (
-                "cube-staged 2-block",
-                timed(
-                    "cube-staged 2-block",
-                    CubeStagedMatmulRoutine,
-                    |hw| {
-                        CubeStagedMatmulRoutine::packed_settings(hw)
-                            .into_iter()
-                            .filter(|s| {
-                                s.microkernel.stage_steps.get() == 2
-                                    && s.microkernel.pipelining.in_flight_stage_count.get() == 1
-                            })
-                            .take(1)
-                            .collect()
-                    },
-                    &product,
-                ),
-            ),
-            (
-                "cube-staged 4-block",
-                timed(
-                    "cube-staged 4-block",
-                    CubeStagedMatmulRoutine,
-                    |hw| {
-                        CubeStagedMatmulRoutine::packed_settings(hw)
-                            .into_iter()
-                            .filter(|s| {
-                                s.microkernel.stage_steps.get() == 4
-                                    && s.microkernel.pipelining.in_flight_stage_count.get() == 1
-                            })
-                            .take(1)
-                            .collect()
-                    },
-                    &product,
-                ),
-            ),
-            (
-                "cube-staged multi-stage ring",
-                timed(
-                    "cube-staged multi-stage ring",
-                    CubeStagedMatmulRoutine,
-                    |hw| {
-                        CubeStagedMatmulRoutine::packed_settings(hw)
-                            .into_iter()
-                            .filter(|s| {
-                                s.microkernel.pipelining.in_flight_stage_count.get() > 1
-                                    && s.microkernel.stage_steps.get() <= 2
-                            })
-                            .take(1)
-                            .collect()
-                    },
-                    &product,
-                ),
-            ),
-            (
-                "hypercube-last-arrival lead",
-                timed(
-                    "hypercube-last-arrival lead",
-                    HypercubeLastArrivalMatmulRoutine,
-                    |hw| {
-                        HypercubeLastArrivalMatmulRoutine::packed_settings(hw)
-                            .into_iter()
-                            .take(1)
-                            .collect()
-                    },
-                    &product,
-                ),
-            ),
-        ];
-        for (label, answers) in checks {
+        let staged = [1, 2, 4].into_iter().flat_map(|blocks| {
+            [false, true].map(|in_ring| {
+                let label = format!("cube-staged {blocks}-block, in a ring: {in_ring}");
+                let first_setting = |hw: &Hardware| {
+                    CubeStagedMatmulRoutine::packed_settings(hw)
+                        .into_iter()
+                        .filter(|settings| {
+                            let microkernel = &settings.microkernel;
+                            microkernel.stage_steps.get() == blocks
+                                && (microkernel.pipelining.in_flight_stage_count.get() > 1)
+                                    == in_ring
+                        })
+                        .take(1)
+                        .collect()
+                };
+                let answers = timed(&label, CubeStagedMatmulRoutine, first_setting, &product);
+                (label, answers)
+            })
+        });
+        let lead = "hypercube-last-arrival lead";
+        let hypercube = timed(
+            lead,
+            HypercubeLastArrivalMatmulRoutine,
+            |hw| {
+                HypercubeLastArrivalMatmulRoutine::packed_settings(hw)
+                    .into_iter()
+                    .take(1)
+                    .collect()
+            },
+            &product,
+        );
+        for (label, answers) in staged.chain([(lead.to_string(), hypercube)]) {
             let first: String = answers
                 .wrong
                 .iter()
