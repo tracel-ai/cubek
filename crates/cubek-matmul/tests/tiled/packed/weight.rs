@@ -471,21 +471,21 @@ fn an_mxfp8_weight_in_tile_order_answers_decode_at_every_setting() {
     ));
 }
 
-/// An MXFP8 weight stored in `64 × 16` `RowByRow` tiles (keeping block scales in rows,
-/// `scales_in_tiles() == false`) on non-128-divisible `K` (`192` and `704`) matches the host
-/// reference for decode (`M = 1`) and prefill (`M = 16`, `M = 64`) against float (`bf16`),
-/// per-row `fp8`, and block-scaled `mxfp8` activations.
-#[test]
-fn mxfp8_64x16_row_by_row_matches_reference_for_decode_and_prefill() {
-    use crate::tiled::packed::fp8::Fp8Layout;
+fn mxfp8_64x16_rhs() -> Stored {
     use cubek_std::layout::tile_order::TileWords;
 
-    let rhs = Stored::PackedInExplicitTiles {
+    Stored::PackedInExplicitTiles {
         format: PackedFormat::Mxfp8,
         seed: 7,
         words: TileWords::RowByRow,
         tile: (64, 16),
-    };
+    }
+}
+
+fn mxfp8_64x16_prefill_products() -> Vec<PackedProduct> {
+    use crate::tiled::packed::fp8::Fp8Layout;
+
+    let rhs = mxfp8_64x16_rhs();
     let bf16 = PackedProduct::of(Stored::Bf16, rhs);
     let fp8 = PackedProduct::of(
         Stored::Fp8Rows {
@@ -500,20 +500,43 @@ fn mxfp8_64x16_row_by_row_matches_reference_for_decode_and_prefill() {
         },
         rhs,
     );
-
-    let decode_products = [
-        bf16.clone().m(1).n(32).k(192),
-        bf16.clone().m(1).n(64).k(704),
-        bf16.clone().m(8).n(32).k(192),
-        fp8.clone().m(8).n(32).k(192),
-        fp8.clone().m(4).n(64).k(704),
-    ];
-    let prefill_products = [
+    vec![
         bf16.clone().m(16).n(32).k(192),
         bf16.m(64).n(64).k(704),
         fp8.clone().m(16).n(32).k(192),
         fp8.m(64).n(64).k(704),
-        mxfp8_lhs.clone().m(16).n(32).k(192),
+        mxfp8_lhs.m(16).n(32).k(192),
+    ]
+}
+
+/// An MXFP8 weight stored in `64 × 16` `RowByRow` tiles on non-128-divisible `K` (`192` and `704`)
+/// matches the host reference under `PlaneShuffle` across float, per-row `fp8`, and `mxfp8`
+/// activations.
+#[test]
+fn mxfp8_64x16_row_by_row_plane_shuffle_matches_reference() {
+    use crate::tiled::packed::fp8::Fp8Layout;
+
+    let rhs = mxfp8_64x16_rhs();
+    let bf16 = PackedProduct::of(Stored::Bf16, rhs);
+    let fp8 = PackedProduct::of(
+        Stored::Fp8Rows {
+            layout: Fp8Layout::Rows,
+        },
+        rhs,
+    );
+    let mxfp8_lhs = PackedProduct::of(
+        Stored::Packed {
+            format: PackedFormat::Mxfp8,
+            seed: 3,
+        },
+        rhs,
+    );
+    let decode_products = [
+        bf16.clone().m(1).n(32).k(192),
+        bf16.clone().m(1).n(64).k(704),
+        bf16.m(8).n(32).k(192),
+        fp8.clone().m(8).n(32).k(192),
+        fp8.m(4).n(64).k(704),
     ];
 
     let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
@@ -525,13 +548,25 @@ fn mxfp8_64x16_row_by_row_matches_reference_for_decode_and_prefill() {
         PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
         &[mxfp8_lhs.m(4).n(32).k(192)],
     ));
+}
 
+/// An MXFP8 weight stored in `64 × 16` `RowByRow` tiles on non-128-divisible `K` (`192` and `704`)
+/// matches the host reference under `CubeStaged` for prefill shapes.
+#[test]
+fn mxfp8_64x16_row_by_row_cube_staged_matches_reference() {
+    let prefill_products = mxfp8_64x16_prefill_products();
     let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
     staged.check(staged.at(
         CubeStagedMatmulRoutine::packed_settings(staged.hw()),
         &prefill_products,
     ));
+}
 
+/// An MXFP8 weight stored in `64 × 16` `RowByRow` tiles on non-128-divisible `K` (`192` and `704`)
+/// matches the host reference under `HypercubeLastArrival` for prefill shapes.
+#[test]
+fn mxfp8_64x16_row_by_row_hypercube_last_arrival_matches_reference() {
+    let prefill_products = mxfp8_64x16_prefill_products();
     let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
     hypercube.check(hypercube.at(
         HypercubeLastArrivalMatmulRoutine::packed_settings(hypercube.hw()),

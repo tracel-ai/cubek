@@ -13,6 +13,7 @@ use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Scratch, Space, StageStorage};
 use cubek_std::launch::tma::swizzle_span_bytes;
 use cubek_std::layout::ColumnRoles;
+use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::matmul_dimensions::{K, KB, KI, M, N, S};
 use cubek_std::{Hardware, TMA_ALIGNMENT_BYTES};
 
@@ -75,6 +76,9 @@ pub enum CubeStagedTmaDecline {
     /// or reads other roles than those it is laid in; or a stage of one role's columns straddling
     /// two roles, its columns not dividing a role's.
     RolesApart,
+    /// The weight's columns are laid in several roles, and TMA paired-role binding requires block
+    /// scales stored in tiles.
+    PairedScalesNotInTiles,
 }
 
 /// Why a cube microkernel cannot set planes aside to only fill its stages.
@@ -167,11 +171,23 @@ impl CubeStagedTmaDecline {
                         .is_some_and(|tile| stage_columns.is_multiple_of(tile.rows))
             }
         };
+        let paired_untiled_scales = (cube_space.roles() > 1 || laid != ColumnRoles::Single)
+            && item.blocks.as_ref().is_some_and(|blocks| {
+                blocks.packings.rhs.is_some_and(|packing| {
+                    !packing
+                        .operand
+                        .tile_order()
+                        .is_some_and(TileOrder::scales_in_tiles)
+                })
+            });
         if cube_space.batched {
             return Some(Self::Batched);
         }
         if roles_apart {
             return Some(Self::RolesApart);
+        }
+        if paired_untiled_scales {
+            return Some(Self::PairedScalesNotInTiles);
         }
         if let Some(blocks) = &item.blocks {
             return Self::of_blocks(item, blocks, buffers, stage, storage, plane);
@@ -548,6 +564,9 @@ impl From<CubeStagedTmaDecline> for Decline {
             },
             CubeStagedTmaDecline::RolesApart => {
                 "a stage reads the weight's roles apart from how they are laid: every role but not whole strips of its tile, or one role's columns straddling two"
+            }
+            CubeStagedTmaDecline::PairedScalesNotInTiles => {
+                "the weight's columns are laid in several roles, and TMA paired-role binding requires block scales stored in tiles"
             }
         };
         Decline::Unserved { why }

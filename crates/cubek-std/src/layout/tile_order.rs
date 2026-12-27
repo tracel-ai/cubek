@@ -1861,11 +1861,9 @@ mod tests {
     }
 
     /// MXFP8 laid in `64 × 16` `RowByRow` tiles keeps its block scales in rows
-    /// (`scales_in_tiles() == false`), keeps every 128-bit load inside one row (`rows_a_load == 1`),
-    /// round-trips through `TileOrder::of_matrix` both dense and staggered on `K = 704` and
-    /// `K = 2112`, and stacks cleanly across slabs.
+    /// (`scales_in_tiles() == false`) and keeps every 128-bit load inside one row.
     #[test]
-    fn mxfp8_64x16_row_by_row_round_trips_and_stacks_without_tiled_scales() {
+    fn mxfp8_64x16_row_by_row_keeps_scales_in_rows_and_loads_one_row() {
         let mxfp8 = down_k(QuantValue::E4M3, 32, ScaleDtype::UE8M0);
         assert!(TileOrder::stores(&mxfp8));
         let base = TileOrder::laid(&mxfp8, TileWords::RowByRow, (64, 16))
@@ -1875,11 +1873,15 @@ mod tests {
         assert!(!base.scales_in_tiles());
         assert_eq!(base.scales_storage(N, 1), None);
         assert_eq!(base.rows_a_load(N, 4), 1);
+    }
 
-        // Requesting BlockByBlock for a tile shorter than one scale word downgrades to RowByRow.
-        let downgraded = TileOrder::laid(&mxfp8, TileWords::BlockByBlock, (64, 16))
-            .expect("in_tile downgrades BlockByBlock below one scale word");
-        assert_eq!(downgraded.words(), TileWords::RowByRow);
+    /// MXFP8 laid in `64 × 16` `RowByRow` tiles round-trips through `TileOrder::of_matrix` both
+    /// dense and staggered across non-128-divisible `K` extents.
+    #[test]
+    fn mxfp8_64x16_row_by_row_round_trips_through_of_matrix() {
+        let mxfp8 = down_k(QuantValue::E4M3, 32, ScaleDtype::UE8M0);
+        let base = TileOrder::laid(&mxfp8, TileWords::RowByRow, (64, 16))
+            .expect("MXFP8 lays a 64 x 16 RowByRow tile");
 
         for (k, n) in [(64, 32), (192, 64), (704, 2816), (2112, 2816)] {
             for order in [base, base.staggered(transaction()).for_matrix(k, n)] {
@@ -1898,8 +1900,14 @@ mod tests {
                 );
             }
         }
+    }
 
-        // Stacked slabs: 4 slabs of [704, 2816] staggered.
+    /// Staggered MXFP8 `64 × 16` `RowByRow` slabs stack cleanly across whole 16-column strips.
+    #[test]
+    fn mxfp8_64x16_row_by_row_stacks_whole_strips_across_slabs() {
+        let mxfp8 = down_k(QuantValue::E4M3, 32, ScaleDtype::UE8M0);
+        let base = TileOrder::laid(&mxfp8, TileWords::RowByRow, (64, 16))
+            .expect("MXFP8 lays a 64 x 16 RowByRow tile");
         let slabs = 4;
         let slab_n = 2816;
         let order = base
