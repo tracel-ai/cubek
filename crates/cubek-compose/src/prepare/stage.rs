@@ -14,9 +14,14 @@ use cubek_std::sink::{SinkContract, SinkOutputShape};
 
 use crate::blueprint::CompositionBlueprint;
 use crate::planning::StagePlan;
-use crate::prepare::contract::{ContractPreparer, ContractSpecs};
+use crate::prepare::contract::{
+    ContractPreparer, ContractSpecs, CubeShuffleContractPreparer, CubeStagedContractPreparer,
+    HypercubeContractPreparer, PlaneContractPreparer, TiledContractSpecs, UnitContractPreparer,
+};
 use crate::prepare::domain_transform::{DomainTransformPreparer, DomainTransformSpecs};
-use crate::prepare::map::{GenerateSpecs, MapPreparer, MapSpecs, TileCastSpecs, UnitCodecSpecs};
+use crate::prepare::map::{
+    GenerateSpecs, MapPreparer, MapSpecs, PlaneTileCastSpecs, TileCastSpecs, UnitCodecSpecs,
+};
 use crate::prepare::radix_top_k::{MAX_REGISTER_TOP_K_COUNT, RadixTopKPreparer, RadixTopKSpecs};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
 use crate::prepare::resampled::{ResampledReducePreparer, ResampledReduceSpecs};
@@ -25,8 +30,8 @@ use crate::prepare::window_reduce::{WindowReducePreparer, WindowReduceSpecs};
 use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
 use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
 use crate::settings::{
-    CubeCompositionSettings, CubeTopKMethod, HypercubeCompositionSettings,
-    PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
+    CubeCompositionSettings, CubeTiledContractSettings, CubeTopKMethod,
+    HypercubeCompositionSettings, PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
 };
 
 const DEFAULT_UNIT_COUNTS: [u32; 3] = [128, 64, 256];
@@ -40,6 +45,7 @@ const REGISTER_TOP_K_UNSUPPORTED: &str =
 
 enum StageKind {
     Contract(ContractSpecs),
+    TiledContract(Box<TiledContractSpecs>),
     WindowReduce(WindowReduceSpecs),
     ResampledReduce(ResampledReduceSpecs),
     DomainTransform(DomainTransformSpecs),
@@ -50,6 +56,7 @@ enum StageKind {
     Generate(GenerateSpecs),
     UnitCodec(UnitCodecSpecs),
     TileCast(TileCastSpecs),
+    PlaneTileCast(PlaneTileCastSpecs),
     PointwiseMap,
     Unsupported,
 }
@@ -58,8 +65,11 @@ impl StageKind {
     fn classify(stage: &StagePlan) -> Self {
         let problem = &stage.problem;
         if problem.has_contraction() {
-            return match ContractSpecs::extract(stage) {
-                Ok(specs) => Self::Contract(specs),
+            if let Ok(specs) = ContractSpecs::extract(stage) {
+                return Self::Contract(specs);
+            }
+            return match TiledContractSpecs::extract(stage) {
+                Ok(specs) => Self::TiledContract(Box::new(specs)),
                 Err(_) => Self::Unsupported,
             };
         }
@@ -96,6 +106,9 @@ impl StageKind {
             }
             if let Ok(specs) = TileCastSpecs::extract(stage) {
                 return Self::TileCast(specs);
+            }
+            if let Ok(specs) = PlaneTileCastSpecs::extract(stage) {
+                return Self::PlaneTileCast(specs);
             }
             return Self::PointwiseMap;
         }
@@ -199,6 +212,22 @@ impl PreparedStage {
         }
         let effective_contract = contract.or(stage.sink_contract.as_ref());
         match (StageKind::classify(stage), settings) {
+            (StageKind::TiledContract(specs), ScopeSettings::Unit(unit))
+                if unit.contract.is_some() =>
+            {
+                let contract_settings = unit
+                    .contract
+                    .as_ref()
+                    .expect("guarded by unit.contract.is_some()");
+                UnitContractPreparer::prepare(
+                    hw,
+                    stage,
+                    &specs,
+                    contract_settings,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (StageKind::Selection, ScopeSettings::Unit(unit)) => {
                 if RadixTopKSpecs::has_runtime_k(stage) {
                     return Err(Decline::Unserved {
@@ -265,6 +294,38 @@ impl PreparedStage {
                     include_estimate,
                 )
             }
+            (StageKind::TiledContract(specs), ScopeSettings::Plane(plane))
+                if plane.shuffle_contract.is_some() =>
+            {
+                let shuffle_settings = plane
+                    .shuffle_contract
+                    .as_ref()
+                    .expect("guarded by plane.shuffle_contract.is_some()");
+                PlaneContractPreparer::prepare(
+                    hw,
+                    stage,
+                    &specs,
+                    shuffle_settings,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::PlaneTileCast(specs), ScopeSettings::Plane(plane))
+                if plane.tile_cast.is_some() =>
+            {
+                let cast_settings = plane
+                    .tile_cast
+                    .as_ref()
+                    .expect("guarded by plane.tile_cast.is_some()");
+                MapPreparer::prepare_plane_tile_cast(
+                    hw,
+                    stage,
+                    &specs,
+                    cast_settings,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (StageKind::Selection, ScopeSettings::Plane(plane)) => {
                 if RadixTopKSpecs::has_runtime_k(stage) {
                     return Err(Decline::Unserved {
@@ -304,6 +365,60 @@ impl PreparedStage {
                     effective_contract,
                     include_estimate,
                 )
+            }
+            (StageKind::TiledContract(specs), ScopeSettings::Cube(cube))
+                if cube.tiled_contract.is_some() =>
+            {
+                let tiled_settings = cube
+                    .tiled_contract
+                    .as_ref()
+                    .expect("guarded by cube.tiled_contract.is_some()");
+                match tiled_settings {
+                    CubeTiledContractSettings::Staged {
+                        microkernel,
+                        fill_engine,
+                        filling_planes_count,
+                        store,
+                        cube_order,
+                    } => CubeStagedContractPreparer::prepare_staged(
+                        hw,
+                        stage,
+                        &specs,
+                        microkernel,
+                        *fill_engine,
+                        *filling_planes_count,
+                        *store,
+                        *cube_order,
+                        effective_contract,
+                        include_estimate,
+                    ),
+                    CubeTiledContractSettings::StagedWgmma {
+                        microkernel,
+                        cube_order,
+                    } => CubeStagedContractPreparer::prepare_wgmma(
+                        hw,
+                        stage,
+                        &specs,
+                        microkernel,
+                        *cube_order,
+                        effective_contract,
+                        include_estimate,
+                    ),
+                    CubeTiledContractSettings::Shuffle {
+                        microkernel,
+                        cubes_per_worker_count,
+                        store,
+                    } => CubeShuffleContractPreparer::prepare(
+                        hw,
+                        stage,
+                        &specs,
+                        microkernel,
+                        *cubes_per_worker_count,
+                        *store,
+                        effective_contract,
+                        include_estimate,
+                    ),
+                }
             }
             (StageKind::WindowReduce(specs), ScopeSettings::Cube(cube)) => {
                 WindowReducePreparer::prepare_cube(
@@ -357,6 +472,23 @@ impl PreparedStage {
                     stage,
                     &specs,
                     cube,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::TiledContract(specs), ScopeSettings::Hypercube(hc))
+                if hc.contract.is_some() =>
+            {
+                let hc_settings = hc
+                    .contract
+                    .as_ref()
+                    .expect("guarded by hc.contract.is_some()");
+                HypercubeContractPreparer::prepare(
+                    hw,
+                    stage,
+                    &specs,
+                    hc_settings,
+                    workspace,
                     effective_contract,
                     include_estimate,
                 )
