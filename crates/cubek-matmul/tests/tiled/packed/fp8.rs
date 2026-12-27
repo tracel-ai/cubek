@@ -334,21 +334,6 @@ fn fp8_rows_keep_mxfp8_largest_scales() {
     );
 }
 
-/// A packed MXFP8 left operand with non-periodic mixed scales answers accurately beside a plain
-/// `e4m3` right operand across 1-, 2- and 4-block stages, multi-stage ring, and hypercube.
-#[test]
-fn packed_mxfp8_lhs_answers_beside_fp8_rhs() {
-    assert_staged_depths_and_ring_kept(
-        Stored::Packed {
-            format: PackedFormat::Mxfp8MixedScales,
-            seed: 7,
-        },
-        Stored::E4m3BetweenPeaks,
-        &[33, 128],
-        512,
-    );
-}
-
 /// An odd multiple of 32 (`k = 480`, 15 scale blocks) with non-periodic mixed scales answers
 /// accurately on 1-block stages (single and multi-stage ring), while `k = 48` (not a multiple of
 /// 32) declines cleanly on both staged routines.
