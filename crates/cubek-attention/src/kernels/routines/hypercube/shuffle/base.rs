@@ -160,9 +160,12 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     /// Then what the product leaves out, off the default: two and four cubes on a box; one and
     /// eight keys in flight; four units on a key at one to eight keys in flight, and eight at one
     /// and eight, crossed because both size the step and the registers; and thirty-two units on a
-    /// key — one entry on wide-register devices, or crossed with cube splits, planes along keys
-    /// and keys in flight on tight-register (`<= 128`) devices so wide heads avoid spilling. A
-    /// step spans one key a team to thirty-two a plane.
+    /// key — crossed with cube splits, planes along keys and keys in flight on tight-register
+    /// (`<= 128`) devices, plus wide-head (`seq_q ∈ {4, 8}`, `cubes_along_keys ∈ {16, 32, 64}`,
+    /// `planes_along_keys ∈ {1, 2, 4}`, and `keys_in_flight = 4`) full-plane settings on devices
+    /// whose unit register budget is at most the 256-register wide-head half-plane threshold (or
+    /// unknown), or a single full-plane entry off the default on wider-register (`> 256`) devices.
+    /// A step spans one key a team to thirty-two a plane.
     ///
     /// Nothing where the device cannot merge this way, where every one of them declines.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
@@ -212,30 +215,12 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
                 ..lead_plane
             }));
         }
-        // Full-plane teams (`units_per_key = 32`) halve per-unit register pressure at wide head
-        // dims (`head_dim = 256` on `<= 128`-register units, `head_dim = 512` on `<= 256`-register
-        // units) so multi-query tiles (`seq_q = 4, 8`) avoid spilling registers to memory.
-        const COMPACT_UNIT_REGISTER_COUNT: usize = 128;
-        const HALF_PLANE_UNITS_PER_KEY: usize = 16;
-        const WIDE_HEAD_DIM_COUNT: usize = 512;
-        const WIDE_HEAD_QUERY_COUNT: usize = 4;
-        const WIDE_HEAD_HALF_PLANE_REGISTERS: usize =
-            WIDE_HEAD_QUERY_COUNT * (2 * WIDE_HEAD_DIM_COUNT) / HALF_PLANE_UNITS_PER_KEY;
-        let register_budget = hw.properties.hardware.unit_register_count();
-        if register_budget.is_some_and(|regs| regs <= COMPACT_UNIT_REGISTER_COUNT) {
-            append_compact_register_settings(&mut settings, lead, lead_plane);
-        }
-        if register_budget.is_none_or(|regs| regs <= WIDE_HEAD_HALF_PLANE_REGISTERS) {
-            append_wide_head_settings(&mut settings, lead, lead_plane);
-        } else {
-            push_unique(
-                &mut settings,
-                with_plane(PlaneShuffleAttentionMicrokernelSettings {
-                    units_per_key: count(FULL_PLANE_UNITS_PER_KEY),
-                    ..lead_plane
-                }),
-            );
-        }
+        append_full_plane_settings(
+            &mut settings,
+            hw.properties.hardware.unit_register_count(),
+            lead,
+            lead_plane,
+        );
         settings
     }
 
@@ -353,9 +338,22 @@ impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
     }
 }
 
+/// Unit register threshold at or below which half-plane teams spill at `head_dim = 256`.
+const COMPACT_UNIT_REGISTER_COUNT: usize = 128;
+/// Half-plane team width (`units_per_key`) used by the default shuffle setting.
+const HALF_PLANE_UNITS_PER_KEY_COUNT: usize = 16;
+/// Wide head dimension used to compute the half-plane register-pressure threshold.
+const WIDE_HEAD_DIM_COUNT: usize = 512;
+/// Query rows per plane in the default shuffle setting.
+const WIDE_HEAD_QUERY_COUNT: usize = 4;
+/// Registers a half-plane team holds across query and accumulator vectors for `WIDE_HEAD_QUERY_COUNT`
+/// rows at `WIDE_HEAD_DIM_COUNT` (`4 * (2 * 512) / 16 = 256`): devices at or below this register
+/// budget (or without a reported register limit) need full-plane teams to avoid spilling.
+const WIDE_HEAD_HALF_PLANE_REGISTER_COUNT: usize =
+    WIDE_HEAD_QUERY_COUNT * (2 * WIDE_HEAD_DIM_COUNT) / HALF_PLANE_UNITS_PER_KEY_COUNT;
 /// Full-plane team width (`units_per_key`) that halves per-unit register pressure compared to the
 /// 16-lane default.
-const FULL_PLANE_UNITS_PER_KEY: usize = 32;
+const FULL_PLANE_UNITS_PER_KEY_COUNT: usize = 32;
 
 /// Append `item` to `listed` unless an equal entry is already present.
 fn push_unique<T: PartialEq>(listed: &mut Vec<T>, item: T) {
@@ -372,13 +370,15 @@ fn full_plane_setting(
     planes_along_keys: usize,
     cubes_along_keys: usize,
 ) -> HypercubeShuffleAttentionRoutineSettings {
-    let count = |value: usize| NonZeroUsize::new(value).unwrap();
+    let count = |value: usize| {
+        NonZeroUsize::new(value).expect("full-plane setting counts must be positive")
+    };
     HypercubeShuffleAttentionRoutineSettings {
         microkernel: HypercubeUnstagedAttentionMicrokernelSettings {
             cube: CubeUnstagedAttentionMicrokernelSettings {
                 plane: PlaneShuffleAttentionMicrokernelSettings {
                     seq_q: count(seq_q),
-                    units_per_key: count(FULL_PLANE_UNITS_PER_KEY),
+                    units_per_key: count(FULL_PLANE_UNITS_PER_KEY_COUNT),
                     keys_in_flight: count(keys_in_flight),
                 },
                 planes_along_keys: count(planes_along_keys),
@@ -386,6 +386,33 @@ fn full_plane_setting(
             },
         },
         cubes_along_keys: count(cubes_along_keys),
+    }
+}
+
+/// Append full-plane (`units_per_key = 32`) settings appropriate for `register_budget`: compact
+/// sweeps when `<= 128`, wide-head sweeps when `<= 256` or unknown, or a single lead-derived
+/// full-plane entry when strictly above `256`.
+fn append_full_plane_settings(
+    settings: &mut Vec<HypercubeShuffleAttentionRoutineSettings>,
+    register_budget: Option<usize>,
+    lead: HypercubeShuffleAttentionRoutineSettings,
+    lead_plane: PlaneShuffleAttentionMicrokernelSettings,
+) {
+    if register_budget.is_some_and(|regs| regs <= COMPACT_UNIT_REGISTER_COUNT) {
+        append_compact_register_settings(settings, lead, lead_plane);
+    }
+    match register_budget {
+        Some(regs) if regs > WIDE_HEAD_HALF_PLANE_REGISTER_COUNT => push_unique(
+            settings,
+            full_plane_setting(
+                lead,
+                lead_plane.seq_q.get(),
+                lead_plane.keys_in_flight.get(),
+                lead.microkernel.cube.planes_along_keys.get(),
+                lead.cubes_along_keys.get(),
+            ),
+        ),
+        _ => append_wide_head_settings(settings, lead, lead_plane),
     }
 }
 
@@ -887,19 +914,26 @@ mod tests {
         );
     }
 
-    /// On a 256-register, 64 KiB LDS device (`rdna4`), `settings` includes full-plane
-    /// (`units_per_key = 32`) wide-head settings across `seq_q ∈ {4, 8}`,
-    /// `cubes_along_keys ∈ {16, 32, 64}`, `planes_along_keys ∈ {1, 2, 4}` without duplicates;
-    /// at `head_dim = val_dim = 512`, `units_per_key = 32, seq_q = 4` stays under `256` estimated
-    /// registers while `units_per_key = 16, seq_q = 4` exceeds `256`, and `planes = 4, seq_q = 8`
-    /// declines cleanly for shared memory.
-    #[test]
-    fn wide_head_full_plane_settings_unlock_on_256_register_devices() {
-        use crate::kernels::test_support::storing_fp8;
+    fn wide_head_512_decode_problem() -> AttentionRoutineProblem {
         const BF16: ElemType = ElemType::Float(FloatKind::BF16);
         const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+        let mut decode =
+            AttentionRoutineProblem::dense((1, 16, 2), (1, 8192), (512, 512), BF16).unbounded();
+        decode.elements.key = E4M3;
+        decode.elements.value = E4M3;
+        decode.cache = AttentionCacheLayout::Pages { page_size: 64 };
+        decode
+    }
 
-        let hw = storing_fp8(devices::rdna4());
+    fn rdna4_fp8() -> Hardware {
+        use crate::kernels::test_support::storing_fp8;
+        storing_fp8(devices::rdna4())
+    }
+
+    /// On a 256-register device, `settings` lists every candidate at most once.
+    #[test]
+    fn settings_on_256_register_device_have_no_duplicates() {
+        let hw = rdna4_fp8();
         assert_eq!(hw.properties.hardware.unit_register_count(), Some(256));
         let listed = HypercubeLastArrivalShuffleAttentionRoutine::settings(&hw);
         for (index, settings) in listed.iter().enumerate() {
@@ -908,6 +942,15 @@ mod tests {
                 "{settings} is listed twice"
             );
         }
+    }
+
+    /// On a 256-register device, `settings` includes full-plane (`units_per_key = 32`) wide-head
+    /// candidates across `seq_q ∈ {4, 8}`, `cubes_along_keys ∈ {16, 32, 64}`, and
+    /// `planes_along_keys ∈ {1, 2, 4}`.
+    #[test]
+    fn settings_on_256_register_device_include_wide_head_full_plane_sweep() {
+        let hw = rdna4_fp8();
+        let listed = HypercubeLastArrivalShuffleAttentionRoutine::settings(&hw);
         for seq_q in [4usize, 8] {
             for cubes in [16usize, 32, 64] {
                 for planes in [1usize, 2, 4] {
@@ -923,13 +966,42 @@ mod tests {
                 }
             }
         }
+    }
 
-        let mut decode =
-            AttentionRoutineProblem::dense((1, 16, 2), (1, 8192), (512, 512), BF16).unbounded();
-        decode.elements.key = E4M3;
-        decode.elements.value = E4M3;
-        decode.cache = AttentionCacheLayout::Pages { page_size: 64 };
+    /// On a wide-register (`> 256`) device, `settings` adds only the single lead-derived
+    /// full-plane (`units_per_key = 32`) entry without the wide-head sweep.
+    #[test]
+    fn settings_above_256_registers_add_only_single_full_plane_entry() {
+        let mut hw = rdna4_fp8();
+        std::sync::Arc::make_mut(&mut hw.properties)
+            .hardware
+            .max_unit_register_count = Some(512);
+        let listed = HypercubeLastArrivalShuffleAttentionRoutine::settings(&hw);
+        let full_plane: Vec<_> = listed
+            .iter()
+            .filter(|s| s.microkernel.cube.plane.units_per_key.get() == 32)
+            .copied()
+            .collect();
+        let lead = HypercubeShuffleAttentionRoutineSettings::DEFAULT;
+        assert_eq!(
+            full_plane,
+            vec![full_plane_setting(
+                lead,
+                lead.microkernel.cube.plane.seq_q.get(),
+                lead.microkernel.cube.plane.keys_in_flight.get(),
+                lead.microkernel.cube.planes_along_keys.get(),
+                lead.cubes_along_keys.get(),
+            )]
+        );
+    }
 
+    /// At `head_dim = val_dim = 512`, full-plane (`units_per_key = 32, seq_q = 4`) shuffle decode
+    /// stays within `256` estimated registers while half-plane (`units_per_key = 16, seq_q = 4`)
+    /// exceeds `256`.
+    #[test]
+    fn full_plane_wide_head_decode_stays_within_256_register_budget() {
+        let hw = rdna4_fp8();
+        let decode = wide_head_512_decode_problem();
         let estimate_regs = |settings: &HypercubeShuffleAttentionRoutineSettings| {
             let (bp, grid) =
                 HypercubeLastArrivalShuffleAttentionRoutine::prepare(&hw, &decode, settings)
@@ -950,15 +1022,40 @@ mod tests {
         assert!(estimate_regs(&half_plane_q4) > 256);
         assert!(estimate_regs(&full_plane_q4) <= 256);
         assert!(estimate_regs(&full_plane_q4_kif4) <= 256);
+    }
 
-        let full_plane_q8_p2 = full_plane_setting(half_plane_q4, 8, 2, 2, 32);
-        assert!(
-            HypercubeLastArrivalShuffleAttentionRoutine::prepare(&hw, &decode, &full_plane_q8_p2)
-                .is_ok()
+    /// At `head_dim = val_dim = 512` on 64 KiB LDS, full-plane `seq_q = 8, planes = 2` prepares.
+    #[test]
+    fn full_plane_wide_head_eight_queries_prepares_on_two_planes() {
+        let hw = rdna4_fp8();
+        let decode = wide_head_512_decode_problem();
+        let setting = full_plane_setting(
+            HypercubeShuffleAttentionRoutineSettings::DEFAULT,
+            8,
+            2,
+            2,
+            32,
         );
-        let full_plane_q8_p4 = full_plane_setting(half_plane_q4, 8, 2, 4, 32);
+        assert!(
+            HypercubeLastArrivalShuffleAttentionRoutine::prepare(&hw, &decode, &setting).is_ok()
+        );
+    }
+
+    /// At `head_dim = val_dim = 512` on 64 KiB LDS, full-plane `seq_q = 8, planes = 4` declines
+    /// cleanly for shared memory.
+    #[test]
+    fn full_plane_wide_head_eight_queries_declines_on_four_planes_for_shared_memory() {
+        let hw = rdna4_fp8();
+        let decode = wide_head_512_decode_problem();
+        let setting = full_plane_setting(
+            HypercubeShuffleAttentionRoutineSettings::DEFAULT,
+            8,
+            2,
+            4,
+            32,
+        );
         assert!(matches!(
-            HypercubeLastArrivalShuffleAttentionRoutine::prepare(&hw, &decode, &full_plane_q8_p4),
+            HypercubeLastArrivalShuffleAttentionRoutine::prepare(&hw, &decode, &setting),
             Err(Decline::SharedMemoryPastDevice { .. })
         ));
     }

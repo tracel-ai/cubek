@@ -1030,4 +1030,68 @@ mod tests {
             assert!(plan.stages()[0].problem.has_dual_contraction());
         }
     }
+
+    /// `one_query_work_at_depth` clamps FLOPs and KV bytes to a sliding window when `depth_count`
+    /// exceeds the window.
+    #[test]
+    fn one_query_work_clamps_to_sliding_window_above_window() {
+        const F16: ElemType = ElemType::Float(FloatKind::F16);
+        let window = core::num::NonZeroUsize::new(1024).unwrap();
+        let windowed = AttentionRoutineProblem {
+            visibility: AttentionVisibility::Recent { window },
+            ..AttentionRoutineProblem::dense((1, 8, 2), (1, 262_144), (64, 64), F16)
+        };
+        assert_eq!(
+            windowed.one_query_work_at_depth(190_272),
+            windowed.one_query_work_at_depth(1024)
+        );
+    }
+
+    /// `one_query_work_at_depth` leaves work unchanged when `depth_count` fits inside the sliding
+    /// window.
+    #[test]
+    fn one_query_work_matches_global_within_sliding_window() {
+        const F16: ElemType = ElemType::Float(FloatKind::F16);
+        let window = core::num::NonZeroUsize::new(1024).unwrap();
+        let global = AttentionRoutineProblem::dense((1, 8, 2), (1, 262_144), (64, 64), F16);
+        let windowed = AttentionRoutineProblem {
+            visibility: AttentionVisibility::Recent { window },
+            ..global.clone()
+        };
+        assert_eq!(
+            windowed.one_query_work_at_depth(512),
+            global.one_query_work_at_depth(512)
+        );
+    }
+
+    /// `one_query_work_at_depth` leaves global layers uncapped past a local layer's window.
+    #[test]
+    fn one_query_work_leaves_global_uncapped_past_window() {
+        const F16: ElemType = ElemType::Float(FloatKind::F16);
+        let window = core::num::NonZeroUsize::new(1024).unwrap();
+        let global = AttentionRoutineProblem::dense((1, 8, 2), (1, 262_144), (64, 64), F16);
+        let windowed = AttentionRoutineProblem {
+            visibility: AttentionVisibility::Recent { window },
+            ..global.clone()
+        };
+        assert!(
+            global.one_query_work_at_depth(190_272).bytes
+                > windowed.one_query_work_at_depth(190_272).bytes
+        );
+    }
+
+    /// `one_query_work_at_depth` never exceeds the buffer's `key_count`, even below the window.
+    #[test]
+    fn one_query_work_is_bounded_by_buffer_key_count() {
+        const F16: ElemType = ElemType::Float(FloatKind::F16);
+        let window = core::num::NonZeroUsize::new(1024).unwrap();
+        let windowed = AttentionRoutineProblem {
+            visibility: AttentionVisibility::Recent { window },
+            ..AttentionRoutineProblem::dense((1, 8, 2), (1, 300), (64, 64), F16)
+        };
+        assert_eq!(
+            windowed.one_query_work_at_depth(1024),
+            windowed.one_query_work_at_depth(300)
+        );
+    }
 }

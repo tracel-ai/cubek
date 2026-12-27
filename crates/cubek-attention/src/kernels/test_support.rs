@@ -377,6 +377,41 @@ pub fn manual_mma_64k_lds() -> Hardware {
     Hardware::new(hw.properties, &target)
 }
 
+/// [`manual_mma_64k_lds`] extended with `16×16×{16, 32}` `bf16` manual MMA configurations.
+pub fn manual_mma_64k_lds_with_bf16() -> Hardware {
+    const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+    let hw = manual_mma_64k_lds();
+    let mut mma = hw.properties.features.matmul.mma.clone();
+    mma.extend([16, 32].map(|k| MmaConfig {
+        a_type: BF16,
+        b_type: BF16,
+        cd_type: F32,
+        m: 16,
+        n: 16,
+        k,
+    }));
+    devices::offering_mma(hw, mma)
+}
+
+/// A CubeCL IR expansion launcher and builder configured for `hw` at `cube_dim`.
+pub fn expansion_scope(
+    hw: &Hardware,
+    cube_dim: cubecl::CubeDim,
+) -> (KernelLauncher, KernelBuilder) {
+    use cubecl::ir::{AddressType, settings};
+    let ks = KernelSettings::new(
+        settings::Dim3::new_3d(cube_dim.x, cube_dim.y, cube_dim.z),
+        settings::ExecutionMode::Checked,
+        AddressType::U32,
+    );
+    let launcher = KernelLauncher::new(ks.clone());
+    let builder = KernelBuilder::new(ks);
+    builder.scope.device_properties(hw.properties.clone());
+    builder.scope.state_mut().target_properties = (*hw.target).clone();
+    (launcher, builder)
+}
+
 /// Six query heads sharing one key head at head dim 256 over an `e4m3` KV cache with 8 queries
 /// and 4096 keys.
 pub fn fp8_verify_head_dim_256() -> AttentionRoutineProblem {

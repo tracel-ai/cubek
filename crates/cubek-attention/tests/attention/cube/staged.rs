@@ -334,11 +334,11 @@ fn the_cube_staged_routine_splits_value_dim_across_planes() {
     forward.check(forward.at(settings, &[PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512]));
 }
 
-/// Compact register-held-query split-value boxes (`seq_kv ∈ {1, 2}`, `planes_along_values ∈
-/// {2, 4}`) match the host at `head_dim = val_dim = 512, kv_heads = 2, heads = 16` (`bf16` Q,
-/// paged `e4m3` KV) for both decode and causal prefill.
+/// Compact register-held-query split-value decode boxes (`seq_kv ∈ {1, 2}`,
+/// `planes_along_values ∈ {2, 4}`) match the host at `head_dim = val_dim = 512, kv_heads = 2,
+/// heads = 16` (`bf16` Q, paged `e4m3` KV).
 #[test]
-fn compact_split_value_head_dim_512_matches_the_host() {
+fn compact_split_value_head_dim_512_decode_matches_the_host() {
     let forward = Forward::new(AttentionKernel::CubeStaged);
     let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
     let decode_settings = [
@@ -361,6 +361,16 @@ fn compact_split_value_head_dim_512_matches_the_host() {
             ..lead
         },
     );
+    forward.check(forward.at(decode_settings, &[DECODE_HEAD_DIM_512_FP8]));
+}
+
+/// Compact register-held-query split-value prefill boxes (`seq_kv ∈ {1, 2}`,
+/// `planes_along_values = 4`) match the host at `head_dim = val_dim = 512, kv_heads = 2,
+/// heads = 16` (`bf16` Q, paged `e4m3` KV).
+#[test]
+fn compact_split_value_head_dim_512_prefill_matches_the_host() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
     let prefill_settings = [
         (
             4usize,
@@ -397,6 +407,5 @@ fn compact_split_value_head_dim_512_matches_the_host() {
             ..lead
         }
     });
-    forward.check(forward.at(decode_settings, &[DECODE_HEAD_DIM_512_FP8]));
     forward.check(forward.at(prefill_settings, &[PROMPT_HEAD_DIM_512_FP8]));
 }

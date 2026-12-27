@@ -172,17 +172,30 @@ impl AttentionKey {
 /// Keys visible to `queries` positions over `depth_count` keys under `visibility`: clamps past
 /// any sliding window so autotune shares one key once the cache fills the window.
 fn visible_depth(visibility: AttentionVisibility, queries: usize, depth_count: usize) -> usize {
-    match visibility {
-        AttentionVisibility::Attended | AttentionVisibility::Causal { .. } => depth_count,
-        AttentionVisibility::Recent { window } => depth_count.min(window.get()),
-        AttentionVisibility::Windowed {
-            window,
-            queries: QueryPlacement::Last,
-        } => depth_count.min(queries.saturating_add(window.get()).saturating_sub(1)),
-        AttentionVisibility::Windowed {
-            queries: QueryPlacement::First,
-            ..
-        } => depth_count.min(queries),
+    match (visibility, queries) {
+        (AttentionVisibility::Attended | AttentionVisibility::Causal { .. }, _) => depth_count,
+        (AttentionVisibility::Recent { window }, _) => depth_count.min(window.get()),
+        (
+            AttentionVisibility::Windowed {
+                queries: QueryPlacement::Last,
+                ..
+            },
+            0,
+        ) => 0,
+        (
+            AttentionVisibility::Windowed {
+                window,
+                queries: QueryPlacement::Last,
+            },
+            queries,
+        ) => depth_count.min(queries.saturating_add(window.get()).saturating_sub(1)),
+        (
+            AttentionVisibility::Windowed {
+                queries: QueryPlacement::First,
+                ..
+            },
+            queries,
+        ) => depth_count.min(queries),
     }
 }
 
@@ -471,31 +484,32 @@ mod tests {
         );
     }
 
-    /// Sliding-window calls clamp their autotune key depth to the window-visible keys (keeping
-    /// every cache depth past the window under one key, while allowing `seq_q + window - 1` keys
-    /// for causal windowed prefill) and remain idempotent under `TryFrom<&AttentionKey>`.
-    #[test]
-    fn sliding_window_clamps_key_depth_and_stays_idempotent() {
-        let window = NonZeroUsize::new(1024).unwrap();
-        let windowed_problem = |queries: usize, visibility: AttentionVisibility| {
-            let (heads, kv_heads, head_dim) = HEADS;
-            let dimension = QueryDimension::new(queries, visibility);
-            let (group, seq_q, read_visibility) =
-                dimension.read(heads / kv_heads, queries, visibility);
-            AttentionRoutineProblem {
-                group_count: group,
-                query_count: seq_q,
-                visibility: read_visibility,
-                queries: QueryLayout::Dense { dimension },
-                ..AttentionRoutineProblem::dense(
-                    (1, heads, kv_heads),
-                    (queries, 262_144),
-                    (head_dim, head_dim),
-                    F16,
-                )
-            }
-        };
+    fn windowed_problem(
+        queries: usize,
+        visibility: AttentionVisibility,
+    ) -> AttentionRoutineProblem {
+        let (heads, kv_heads, head_dim) = HEADS;
+        let dimension = QueryDimension::new(queries, visibility);
+        let (group, seq_q, read_visibility) = dimension.read(heads / kv_heads, queries, visibility);
+        AttentionRoutineProblem {
+            group_count: group,
+            query_count: seq_q,
+            visibility: read_visibility,
+            queries: QueryLayout::Dense { dimension },
+            ..AttentionRoutineProblem::dense(
+                (1, heads, kv_heads),
+                (queries, 262_144),
+                (head_dim, head_dim),
+                F16,
+            )
+        }
+    }
 
+    /// `Recent` visibility clamps the autotune key depth to the window so every cache depth past
+    /// the window shares one key.
+    #[test]
+    fn recent_window_clamps_key_depth_to_window() {
+        let window = NonZeroUsize::new(1024).unwrap();
         let recent = AttentionVisibility::Recent { window };
         let decode_recent = windowed_problem(1, recent);
         let k_2k = AttentionKey::at_depth(
@@ -512,7 +526,12 @@ mod tests {
         );
         assert_eq!(k_2k.key_count, 1024);
         assert_eq!(k_2k, k_190k);
+    }
 
+    /// Causal `Windowed { Last }` single-query decode clamps key depth to the window size.
+    #[test]
+    fn causal_windowed_last_decode_clamps_key_depth_to_window() {
+        let window = NonZeroUsize::new(1024).unwrap();
         let causal_last = AttentionVisibility::Windowed {
             window,
             queries: QueryPlacement::Last,
@@ -525,7 +544,17 @@ mod tests {
             190_272,
         );
         assert_eq!(decode_k.key_count, 1024);
+    }
 
+    /// Causal `Windowed { Last }` prefill clamps key depth to `queries + window - 1` before
+    /// bucketing.
+    #[test]
+    fn causal_windowed_last_prefill_clamps_key_depth_to_queries_plus_window_minus_one() {
+        let window = NonZeroUsize::new(1024).unwrap();
+        let causal_last = AttentionVisibility::Windowed {
+            window,
+            queries: QueryPlacement::Last,
+        };
         let prefill_windowed = windowed_problem(512, causal_last);
         let prefill_k = AttentionKey::at_depth(
             &prefill_windowed,
@@ -535,7 +564,12 @@ mod tests {
         );
         // `512 + 1024 - 1 = 1535`, which rounds to the `2048` bucket.
         assert_eq!(prefill_k.key_count, 2048);
+    }
 
+    /// Causal `Windowed { First }` clamps key depth to `queries`.
+    #[test]
+    fn causal_windowed_first_clamps_key_depth_to_queries() {
+        let window = NonZeroUsize::new(1024).unwrap();
         let causal_first = AttentionVisibility::Windowed {
             window,
             queries: QueryPlacement::First,
@@ -548,8 +582,43 @@ mod tests {
             190_272,
         );
         assert_eq!(first_k.key_count, 64);
+    }
 
-        // Idempotency across power-of-two and non-power-of-two `(queries, window, depth)`.
+    /// Causal `Windowed { Last }` with zero queries reports zero visible keys rather than
+    /// `window - 1`.
+    #[test]
+    fn causal_windowed_last_with_zero_queries_has_zero_visible_depth() {
+        let window = NonZeroUsize::new(1024).unwrap();
+        let causal_last = AttentionVisibility::Windowed {
+            window,
+            queries: QueryPlacement::Last,
+        };
+        assert_eq!(visible_depth(causal_last, 0, 190_272), 0);
+    }
+
+    /// Uncapped visibilities (`Attended` and `Causal`) preserve full `depth_count`.
+    #[test]
+    fn uncapped_visibility_keeps_full_key_depth() {
+        assert_eq!(
+            visible_depth(AttentionVisibility::Attended, 1, 190_272),
+            190_272
+        );
+        assert_eq!(
+            visible_depth(
+                AttentionVisibility::Causal {
+                    queries: QueryPlacement::Last,
+                },
+                512,
+                190_272,
+            ),
+            190_272
+        );
+    }
+
+    /// Windowed keys stay idempotent under `TryFrom<&AttentionKey>` across power-of-two and
+    /// non-power-of-two `(queries, window, depth)`.
+    #[test]
+    fn windowed_key_stays_idempotent_under_problem_round_trip() {
         for (queries, win, depth) in [
             (1, 1024, 190_272),
             (512, 1024, 190_272),
@@ -580,29 +649,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// `one_query_work_at_depth` bounds FLOPs and KV bytes at a sliding window's size while
-    /// leaving global layers uncapped.
-    #[test]
-    fn one_query_work_clamps_to_sliding_window() {
-        let window = NonZeroUsize::new(1024).unwrap();
-        let global = problem(1, 262_144, None);
-        let windowed = AttentionRoutineProblem {
-            visibility: AttentionVisibility::Recent { window },
-            ..global.clone()
-        };
-        assert_eq!(
-            windowed.one_query_work_at_depth(190_272),
-            windowed.one_query_work_at_depth(1024)
-        );
-        assert_eq!(
-            windowed.one_query_work_at_depth(512),
-            global.one_query_work_at_depth(512)
-        );
-        assert!(
-            global.one_query_work_at_depth(190_272).bytes
-                > windowed.one_query_work_at_depth(190_272).bytes
-        );
     }
 }

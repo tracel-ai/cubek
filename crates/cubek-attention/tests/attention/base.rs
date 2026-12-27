@@ -161,7 +161,7 @@ pub(crate) const PROMPT_HEAD_DIM_512: AttentionCase = AttentionCase {
 };
 
 /// Single-query decode at `head_dim = val_dim = 512, kv_heads = 2, heads = 16` (`f16` paged KV).
-pub(crate) const DECODE_HEAD_DIM_512: AttentionCase = AttentionCase {
+pub const DECODE_HEAD_DIM_512: AttentionCase = AttentionCase {
     heads: 16,
     kv_heads: 2,
     seq_q: 1,
@@ -178,7 +178,7 @@ pub(crate) const DECODE_HEAD_DIM_512: AttentionCase = AttentionCase {
 
 /// Single-query decode at `head_dim = val_dim = 512, kv_heads = 2, heads = 16` (`bf16` Q, paged
 /// `e4m3` KV).
-pub(crate) const DECODE_HEAD_DIM_512_FP8: AttentionCase = AttentionCase {
+pub const DECODE_HEAD_DIM_512_FP8: AttentionCase = AttentionCase {
     query: FloatKind::BF16,
     keys: FloatKind::E4M3,
     values: FloatKind::E4M3,
@@ -187,7 +187,7 @@ pub(crate) const DECODE_HEAD_DIM_512_FP8: AttentionCase = AttentionCase {
 
 /// Causal prefill (`seq_q = 64`) at `head_dim = val_dim = 512, kv_heads = 2, heads = 16` (`bf16`
 /// Q, paged `e4m3` KV).
-pub(crate) const PROMPT_HEAD_DIM_512_FP8: AttentionCase = AttentionCase {
+pub const PROMPT_HEAD_DIM_512_FP8: AttentionCase = AttentionCase {
     seq_q: 64,
     visibility: AttentionVisibility::Causal {
         queries: QueryPlacement::Last,

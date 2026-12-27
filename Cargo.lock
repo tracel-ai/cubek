@@ -1500,7 +1500,6 @@ dependencies = [
  "cubecl",
  "cubecl-common",
  "cubek-compose",
- "cubek-microkernel",
  "cubek-pool",
  "cubek-std",
  "cubek-test-utils",
