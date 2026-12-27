@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use cubecl::client::Client;
-use cubecl::ir::ElemType;
+use cubecl::ir::{AddressType, ElemType};
 use cubecl::prelude::{BufferArg, ComptimeOptionArgs, LaunchArg};
 use cubecl::tile::launch::{Decline, DestinationLaunch, StoredTileOperand, TileOperand};
 use cubecl::tile::{Launcher, Space, TileTensorLaunch};
@@ -17,6 +17,7 @@ use cubek_std::tensor::PlainTensor;
 
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
+use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::launch::sink_launcher::SinkLauncher;
 use crate::prepare::PreparedStage;
 use crate::prepare::cache::StageCacheResolver;
@@ -83,6 +84,8 @@ struct PreparedLaunchInner {
     concrete_space: Space,
     grid: Grid,
     output_shape: SinkOutputShape,
+    operand_widths: Option<[usize; 3]>,
+    masks_out: bool,
     workspace_bytes: usize,
     workspace_layout: Option<WorkspaceLayout>,
     estimate: Option<KernelEstimate>,
@@ -233,6 +236,18 @@ impl PreparedLaunch {
         self.inner.output_shape.width_count
     }
 
+    /// Returns settled `[in0, in1, out]` operand vector widths when prepared by a multi-operand
+    /// contraction stage.
+    pub fn operand_widths(&self) -> Option<[usize; 3]> {
+        self.inner.operand_widths
+    }
+
+    /// Returns whether the prepared launch requires the output operand to be bound with an
+    /// overhang mask regardless of spatial extent.
+    pub fn masks_out(&self) -> bool {
+        self.inner.masks_out
+    }
+
     /// Returns the sum of non-retained scratch buffer bytes required by this launch.
     pub fn workspace_bytes(&self) -> usize {
         self.inner.workspace_bytes
@@ -288,12 +303,55 @@ impl PreparedLaunch {
         aux_out: Option<TileTensorLaunch>,
         workspace: Option<&PlainTensor>,
     ) -> Result<(), Decline> {
+        self.execute_raw::<O, I>(client, operands, unbound_in, out, aux_out, None, workspace)
+    }
+
+    /// Validates launch preconditions and dispatches a unit, plane, or cube composition kernel
+    /// with optional caller-bound [`TileOperand`] input, auxiliary tile output, and writable
+    /// [`RawOutputsLaunch`] bundle into `out` on `client`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Broken`] before launching when preconditions fail or the blueprint's
+    /// scope requires [`execute_hypercube`](Self::execute_hypercube).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards runtime operand bundle, optional unbound input, destination, auxiliary output, raw outputs, and workspace"
+    )]
+    pub fn execute_raw<O: DestinationLaunch, I: TileOperand>(
+        &self,
+        client: &Client,
+        operands: LaunchOperands,
+        unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
+        out: O::Operand,
+        aux_out: Option<TileTensorLaunch>,
+        raw_outputs: Option<RawOutputsLaunch>,
+        workspace: Option<&PlainTensor>,
+    ) -> Result<(), Decline> {
         check_execute_preconditions(
             self.inner.workspace_bytes,
             workspace,
             operands.output_width_count,
             self.inner.blueprint.step_count() == 0,
         )?;
+        let max_elem_bytes = operands
+            .elements
+            .iter()
+            .map(|e| e.size().max(1))
+            .max()
+            .unwrap_or(1);
+        let address_type = AddressType::from_len(
+            self.inner
+                .concrete_space
+                .cells()
+                .saturating_mul(max_elem_bytes),
+        )
+        .max(operands.operands.required_address_type())
+        .max(
+            raw_outputs
+                .as_ref()
+                .map_or(AddressType::U32, RawOutputsLaunch::required_address_type),
+        );
         // SAFETY: `self.inner.grid` and `self.inner.blueprint` were produced by preparation,
         // `check_execute_preconditions` validated width/workspace/steps, and `PreparedLaunch`'s
         // Assumptions guarantee operands match the prepared partitioning and blueprint.
@@ -302,11 +360,13 @@ impl PreparedLaunch {
                 self.inner.blueprint.scope(),
                 client,
                 &self.inner.grid,
+                address_type,
                 operands.output_width_count,
                 operands.operands,
                 unbound_in,
                 out,
                 aux_out,
+                raw_outputs,
                 operands.partitioning,
                 self.inner.blueprint.clone(),
                 operands.elements,
@@ -358,6 +418,8 @@ impl PreparedLaunch {
                 concrete_space: stage.concrete_space,
                 grid: stage.grid,
                 output_shape: stage.output_shape,
+                operand_widths: stage.operand_widths,
+                masks_out: stage.masks_out,
                 workspace_bytes: stage.workspace_bytes,
                 workspace_layout: stage.workspace_layout,
                 estimate: stage.estimate,
@@ -445,8 +507,14 @@ fn check_hypercube_preconditions(
             cause: None,
         });
     }
+    let is_radix_top_k = matches!(
+        inner.blueprint.node_at(0),
+        Some(crate::planning::MicrokernelNode::Reduce(
+            crate::planning::ReduceMicrokernel::HypercubeRadixTopK(_)
+        ))
+    );
     if matches!(operands.operands.u32_scalar0, ComptimeOptionArgs::None)
-        || matches!(operands.operands.u32_scalar1, ComptimeOptionArgs::None)
+        || (!is_radix_top_k && matches!(operands.operands.u32_scalar1, ComptimeOptionArgs::None))
     {
         return Err(Decline::Broken {
             condition: HYPERCUBE_MISSING_SPLIT_SCALARS,

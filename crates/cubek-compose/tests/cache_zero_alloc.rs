@@ -5,16 +5,21 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
 use std::alloc::System;
 
-use cubecl::ir::{ElemType, FloatKind};
-use cubecl::tile::{Dimension, Monoid};
-use cubek_compose::problem::MapOp;
+use cubecl::ir::{ElemType, FloatKind, UIntKind};
+use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+use cubecl::tile::{Dimension, Monoid, Semiring};
+use cubek_compose::problem::{DomainTransformKind, MapOp};
 use cubek_compose::settings::{
-    CubeCompositionSettings, HypercubeCompositionSettings, HypercubeReduceMode,
-    PlaneCompositionSettings, ScopeSettings,
+    CubeCompositionSettings, CubeTopKMethod, HypercubeCompositionSettings, HypercubeReduceMode,
+    PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
 };
 use cubek_compose::{Composable, CompositionRecorder, PreparedLaunch, WorkspacePolicy};
+use cubek_std::algebra::Algebra;
 use cubek_std::devices;
-use cubek_std::operand::OperandBindingSpec;
+use cubek_std::operand::{
+    FftLayout, FftStageKind, OperandBindingSpec, PrngDistribution, ResampleAxis, ResampleMode,
+    ResampleRational, WindowDirection,
+};
 
 struct CountingAllocator;
 
@@ -164,6 +169,276 @@ impl Composable for ReduceFixture {
     }
 }
 
+struct ResampledFixture {
+    batch: usize,
+    oh: usize,
+    ow: usize,
+    channels: usize,
+}
+
+impl Composable for ResampledFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const BATCH: Dimension = Dimension(0);
+        const OH: Dimension = Dimension(1);
+        const OW: Dimension = Dimension(2);
+        const TH: Dimension = Dimension(3);
+        const TW: Dimension = Dimension(4);
+        const CH: Dimension = Dimension(5);
+        recorder.dims(&[
+            (BATCH, self.batch),
+            (OH, self.oh),
+            (OW, self.ow),
+            (TH, 2),
+            (TW, 2),
+            (CH, self.channels),
+        ]);
+        let input = recorder.input(&[BATCH, OH, OW, TH, TW, CH]);
+        let axis = ResampleAxis {
+            rational: ResampleRational {
+                scale: 1,
+                offset: 0,
+                divisor: 2,
+            },
+            source_extent_count: 8,
+        };
+        recorder.set_resampled_projection(input, ResampleMode::Bilinear, &[axis, axis]);
+        let out = recorder.reduce(input, Monoid::Sum, &[TH, TW]);
+        recorder.output(out).dynamic(&[BATCH]);
+        recorder.bind(OperandBindingSpec::plain(input, F32));
+        recorder.bind(OperandBindingSpec::plain(out, F32));
+    }
+}
+
+struct RandomFixture {
+    values: usize,
+}
+
+impl Composable for RandomFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const VALUES: Dimension = Dimension(0);
+        recorder.dims(&[(VALUES, self.values)]);
+        let out = recorder.map_into(MapOp::Generate(PrngDistribution::Normal), &[], &[VALUES]);
+        recorder.output(out).dynamic(&[VALUES]);
+        recorder.bind(OperandBindingSpec::plain(out, F32));
+    }
+}
+
+struct QuantizeFixture {
+    work_items: usize,
+    scheme: QuantScheme,
+    has_coarser: bool,
+}
+
+impl Composable for QuantizeFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const WORK: Dimension = Dimension(0);
+        recorder.dims(&[(WORK, self.work_items)]);
+        let x = recorder.input(&[WORK]);
+        let s = recorder.input(&[WORK]);
+        let c = self.has_coarser.then(|| recorder.input(&[WORK]));
+        let q = match c {
+            Some(c_in) => recorder.map(
+                MapOp::QuantizeTo {
+                    target_scheme: self.scheme,
+                },
+                &[x, s, c_in],
+            ),
+            None => recorder.map(
+                MapOp::QuantizeTo {
+                    target_scheme: self.scheme,
+                },
+                &[x, s],
+            ),
+        };
+        let s_out = recorder.map(MapOp::RoundScaleUp, &[s]);
+        let c_out = c.map(|c_in| recorder.map(MapOp::Identity, &[c_in]));
+        recorder.output(q);
+        recorder.output(s_out);
+        if let Some(co) = c_out {
+            recorder.output(co);
+        }
+        recorder.dynamic(&[WORK]);
+        recorder.bind_plain(x, F32);
+        recorder.bind_plain(s, F32);
+        recorder.bind(OperandBindingSpec::stored(
+            q,
+            ElemType::UInt(UIntKind::U32),
+            self.scheme,
+        ));
+        recorder.bind_plain(s_out, F32);
+        if let (Some(ci), Some(co)) = (c, c_out) {
+            recorder.bind_plain(ci, F32);
+            recorder.bind_plain(co, F32);
+        }
+    }
+}
+
+struct DequantizeFixture {
+    work_items: usize,
+    scheme: QuantScheme,
+    has_coarser: bool,
+}
+
+impl Composable for DequantizeFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const WORK: Dimension = Dimension(0);
+        recorder.dims(&[(WORK, self.work_items)]);
+        let q = recorder.input(&[WORK]);
+        let s = recorder.input(&[WORK]);
+        let c = self.has_coarser.then(|| recorder.input(&[WORK]));
+        let out = match c {
+            Some(c_in) => recorder.map(MapOp::Cast, &[q, s, c_in]),
+            None => recorder.map(MapOp::Cast, &[q, s]),
+        };
+        recorder.output(out).dynamic(&[WORK]);
+        recorder.bind(OperandBindingSpec::stored(
+            q,
+            ElemType::UInt(UIntKind::U32),
+            self.scheme,
+        ));
+        recorder.bind_plain(s, F32);
+        if let Some(ci) = c {
+            recorder.bind_plain(ci, F32);
+        }
+        recorder.bind_plain(out, F32);
+    }
+}
+
+struct DequantizeTiledFixture {
+    rows: usize,
+    cols: usize,
+}
+
+impl Composable for DequantizeTiledFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const ROW: Dimension = Dimension(0);
+        const COL: Dimension = Dimension(1);
+        let scheme = QuantScheme::new(QuantValue::Q8S, QuantStore::Native)
+            .with_levels([BlockScale::per_tensor(ScaleDtype::F32)]);
+        recorder.dims(&[(ROW, self.rows), (COL, self.cols)]);
+        let q = recorder.input(&[ROW, COL]);
+        let out = recorder.map(MapOp::Cast, &[q]);
+        recorder.output(out);
+        recorder.bind(OperandBindingSpec::stored(
+            q,
+            ElemType::UInt(UIntKind::U32),
+            scheme,
+        ));
+        recorder.bind_plain(out, F32);
+    }
+}
+
+struct FftFixture {
+    stage: FftStageKind,
+    layout: FftLayout,
+    work_count: usize,
+    fft_len: usize,
+}
+
+impl Composable for FftFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const WORK: Dimension = Dimension(255);
+        const AXIS: Dimension = Dimension(1);
+        recorder.dims(&[(WORK, self.work_count), (AXIS, self.fft_len)]);
+        let x = recorder.input(&[WORK, AXIS]);
+        let y = recorder.domain_transform(
+            DomainTransformKind::Fft {
+                inverse: false,
+                real: false,
+                stage: self.stage,
+                layout: self.layout,
+                dim: AXIS,
+            },
+            &[x],
+            &[WORK, AXIS],
+        );
+        recorder.output(y).dynamic(&[WORK]);
+        recorder.bind_plain(x, F32);
+        recorder.bind_plain(y, F32);
+    }
+}
+
+struct TiledConvFixture {
+    elem: ElemType,
+    sum: ElemType,
+    batch: usize,
+    oh: usize,
+    ow: usize,
+    ci: usize,
+    co: usize,
+    bias: bool,
+}
+
+impl Composable for TiledConvFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const B: Dimension = Dimension(0);
+        const CO: Dimension = Dimension(1);
+        const CI: Dimension = Dimension(2);
+        const OH: Dimension = Dimension(5);
+        const TH: Dimension = Dimension(6);
+        const OW: Dimension = Dimension(8);
+        const TW: Dimension = Dimension(9);
+        recorder.dims(&[
+            (B, self.batch),
+            (OH, self.oh),
+            (OW, self.ow),
+            (CO, self.co),
+            (TH, 3),
+            (TW, 3),
+            (CI, self.ci),
+        ]);
+        let lhs = recorder.input(&[B, OH, OW, TH, TW, CI]);
+        recorder.set_windowed_projection_with(
+            lhs,
+            &[1, 1],
+            &[1, 1],
+            &[1, 1],
+            WindowDirection::Forward,
+            false,
+        );
+        let rhs = recorder.input(&[CO, TH, TW, CI]);
+        let prod = recorder.contract(lhs, rhs, Semiring::SumProd, &[TH, TW, CI]);
+        let out = if self.bias {
+            let bias = recorder.input(&[CO]);
+            recorder.bind_plain(bias, self.elem);
+            recorder.map(MapOp::Add, &[prod, bias])
+        } else {
+            prod
+        };
+        recorder.output(out).dynamic(&[B]);
+        recorder.bind(OperandBindingSpec::plain(lhs, self.elem).with_inner_dim(CI));
+        recorder.bind(OperandBindingSpec::plain(rhs, self.elem).with_inner_dim(CI));
+        recorder.bind(
+            OperandBindingSpec::plain(out, self.elem)
+                .with_inner_dim(CO)
+                .with_accumulator_elem(self.sum),
+        );
+    }
+}
+
+struct RadixTopKFixture {
+    rows: usize,
+    cols: usize,
+    slots: usize,
+}
+
+impl Composable for RadixTopKFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const B: Dimension = Dimension(0);
+        const R: Dimension = Dimension(1);
+        const S: Dimension = Dimension(2);
+        recorder.dims(&[(B, self.rows), (R, self.cols), (S, self.slots)]);
+        let x = recorder.input(&[B, R]);
+        let k = recorder.scalar();
+        let (vals, idxs) = recorder.reduce_indexed(x, Algebra::TopK, &[R], &[B, S], Some(k));
+        recorder.output(vals).output(idxs).dynamic(&[B, R, S]);
+        recorder.bind_plain(x, F32);
+        recorder.bind_plain(k, ElemType::UInt(UIntKind::U32));
+        recorder.bind_plain(vals, F32);
+        recorder.bind_plain(idxs, ElemType::UInt(UIntKind::U32));
+    }
+}
+
 #[test]
 fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
     let hw = devices::h100();
@@ -239,4 +514,258 @@ fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
         "Reduce cache hit must perform 0 heap allocs"
     );
     assert!(reduce_warm.ptr_eq(&reduce_hit.expect("reduce hits")));
+
+    let resampled = ResampledFixture {
+        batch: 2,
+        oh: 16,
+        ow: 16,
+        channels: 16,
+    };
+    let resampled_settings = ScopeSettings::Cube(CubeCompositionSettings {
+        planes_per_cube_count: 4,
+        rows_per_plane_count: Some(2),
+        cols_per_unit_count: Some(1),
+        stage_input: true,
+        ..CubeCompositionSettings::DEFAULT
+    });
+    let resampled_warm = PreparedLaunch::prepare_composable(&hw, &resampled, &resampled_settings)
+        .expect("resampled warms");
+    let (resampled_hit, resampled_allocs) = count_allocations(|| {
+        PreparedLaunch::prepare_composable(&hw, &resampled, &resampled_settings)
+    });
+    assert_eq!(
+        resampled_allocs, 0,
+        "Resampled cache hit must perform 0 heap allocs"
+    );
+    assert!(resampled_warm.ptr_eq(&resampled_hit.expect("resampled hits")));
+
+    let random = RandomFixture { values: 4096 };
+    for random_settings in [
+        ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
+        ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
+    ] {
+        let random_warm = PreparedLaunch::prepare_composable(&hw, &random, &random_settings)
+            .expect("random warms");
+        let (random_hit, random_allocs) = count_allocations(|| {
+            PreparedLaunch::prepare_composable(&hw, &random, &random_settings)
+        });
+        assert_eq!(
+            random_allocs, 0,
+            "Random cache hit must perform 0 heap allocs"
+        );
+        assert!(random_warm.ptr_eq(&random_hit.expect("random hits")));
+    }
+
+    let one_level = QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0))
+        .with_levels([BlockScale::per_tensor(ScaleDtype::F32)]);
+    let two_level = QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0)).with_levels([
+        BlockScale::per_block([32], ScaleDtype::F32),
+        BlockScale::per_tensor(ScaleDtype::F32),
+    ]);
+    let unit_settings = ScopeSettings::Unit(UnitCompositionSettings::DEFAULT);
+
+    for (scheme, has_coarser) in [(one_level, false), (two_level, true)] {
+        let q = QuantizeFixture {
+            work_items: 1024,
+            scheme,
+            has_coarser,
+        };
+        let q_warm =
+            PreparedLaunch::prepare_composable(&hw, &q, &unit_settings).expect("quantize warms");
+        let (q_hit, q_allocs) =
+            count_allocations(|| PreparedLaunch::prepare_composable(&hw, &q, &unit_settings));
+        assert_eq!(q_allocs, 0, "Quantize cache hit must perform 0 heap allocs");
+        assert!(q_warm.ptr_eq(&q_hit.expect("quantize hits")));
+
+        let dq = DequantizeFixture {
+            work_items: 1024,
+            scheme,
+            has_coarser,
+        };
+        let dq_warm =
+            PreparedLaunch::prepare_composable(&hw, &dq, &unit_settings).expect("dequantize warms");
+        let (dq_hit, dq_allocs) =
+            count_allocations(|| PreparedLaunch::prepare_composable(&hw, &dq, &unit_settings));
+        assert_eq!(
+            dq_allocs, 0,
+            "Dequantize cache hit must perform 0 heap allocs"
+        );
+        assert!(dq_warm.ptr_eq(&dq_hit.expect("dequantize hits")));
+    }
+
+    let dq_tiled = DequantizeTiledFixture {
+        rows: 128,
+        cols: 128,
+    };
+    let cube_settings = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+    let dq_tiled_warm = PreparedLaunch::prepare_composable(&hw, &dq_tiled, &cube_settings)
+        .expect("dequantize_tiled warms");
+    let (dq_tiled_hit, dq_tiled_allocs) =
+        count_allocations(|| PreparedLaunch::prepare_composable(&hw, &dq_tiled, &cube_settings));
+    assert_eq!(
+        dq_tiled_allocs, 0,
+        "DequantizeTiled cache hit must perform 0 heap allocs"
+    );
+    assert!(dq_tiled_warm.ptr_eq(&dq_tiled_hit.expect("dequantize_tiled hits")));
+
+    for (stage, layout, settings, work_count, fft_len) in [
+        (
+            FftStageKind::Direct,
+            FftLayout::Planar,
+            cube_settings,
+            16,
+            512,
+        ),
+        (
+            FftStageKind::FourStepRadix1,
+            FftLayout::Interleaved,
+            cube_settings,
+            64,
+            128,
+        ),
+        (
+            FftStageKind::FourStepRadix2,
+            FftLayout::Planar,
+            cube_settings,
+            64,
+            128,
+        ),
+        (
+            FftStageKind::FourStepTranspose,
+            FftLayout::Interleaved,
+            unit_settings,
+            8192,
+            1,
+        ),
+        (
+            FftStageKind::RealPack,
+            FftLayout::Planar,
+            unit_settings,
+            4096,
+            1,
+        ),
+        (
+            FftStageKind::RealPost,
+            FftLayout::Interleaved,
+            unit_settings,
+            4112,
+            1,
+        ),
+        (
+            FftStageKind::RealPre,
+            FftLayout::Interleaved,
+            unit_settings,
+            4096,
+            1,
+        ),
+        (
+            FftStageKind::RealUnpack,
+            FftLayout::Planar,
+            unit_settings,
+            4096,
+            1,
+        ),
+    ] {
+        let fft = FftFixture {
+            stage,
+            layout,
+            work_count,
+            fft_len,
+        };
+        let fft_warm = PreparedLaunch::prepare_composable(&hw, &fft, &settings)
+            .unwrap_or_else(|e| panic!("FFT {stage:?} warms: {e:?}"));
+        let (fft_hit, fft_allocs) =
+            count_allocations(|| PreparedLaunch::prepare_composable(&hw, &fft, &settings));
+        assert_eq!(
+            fft_allocs, 0,
+            "FFT {stage:?} cache hit must perform 0 heap allocs"
+        );
+        assert!(fft_warm.ptr_eq(&fft_hit.expect("FFT hits")));
+    }
+
+    let plane_settings = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
+    for bias in [false, true] {
+        let conv_f16 = TiledConvFixture {
+            elem: F16,
+            sum: F32,
+            batch: 4,
+            oh: 16,
+            ow: 16,
+            ci: 64,
+            co: 64,
+            bias,
+        };
+        let cube_warm = PreparedLaunch::prepare_composable(&hw, &conv_f16, &cube_settings)
+            .expect("tiled conv cube warms");
+        let (cube_hit, cube_allocs) = count_allocations(|| {
+            PreparedLaunch::prepare_composable(&hw, &conv_f16, &cube_settings)
+        });
+        assert_eq!(
+            cube_allocs, 0,
+            "TiledConv CubeStaged (bias={bias}) cache hit must perform 0 heap allocs"
+        );
+        assert!(cube_warm.ptr_eq(&cube_hit.expect("tiled conv cube hits")));
+
+        let conv_f32 = TiledConvFixture {
+            elem: F32,
+            sum: F32,
+            ..conv_f16
+        };
+        let plane_warm = PreparedLaunch::prepare_composable(&hw, &conv_f32, &plane_settings)
+            .expect("tiled conv plane warms");
+        let (plane_hit, plane_allocs) = count_allocations(|| {
+            PreparedLaunch::prepare_composable(&hw, &conv_f32, &plane_settings)
+        });
+        assert_eq!(
+            plane_allocs, 0,
+            "TiledConv PlaneWindow (bias={bias}) cache hit must perform 0 heap allocs"
+        );
+        assert!(plane_warm.ptr_eq(&plane_hit.expect("tiled conv plane hits")));
+    }
+
+    let radix_topk = RadixTopKFixture {
+        rows: 8,
+        cols: 8192,
+        slots: 64,
+    };
+    let cube_radix_settings = ScopeSettings::Cube(CubeCompositionSettings {
+        top_k_method: CubeTopKMethod::Radix,
+        ..CubeCompositionSettings::DEFAULT
+    });
+    let cube_radix_warm =
+        PreparedLaunch::prepare_composable(&hw, &radix_topk, &cube_radix_settings)
+            .expect("CubeRadixTopK warms");
+    let (cube_radix_hit, cube_radix_allocs) = count_allocations(|| {
+        PreparedLaunch::prepare_composable(&hw, &radix_topk, &cube_radix_settings)
+    });
+    assert_eq!(
+        cube_radix_allocs, 0,
+        "CubeRadixTopK cache hit must perform 0 heap allocs"
+    );
+    assert!(cube_radix_warm.ptr_eq(&cube_radix_hit.expect("CubeRadixTopK hits")));
+
+    let hc_radix_settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+        top_k_method: CubeTopKMethod::Radix,
+        ..HypercubeCompositionSettings::DEFAULT
+    });
+    let hc_radix_warm = PreparedLaunch::prepare_composable_with_workspace(
+        &hw,
+        &radix_topk,
+        &hc_radix_settings,
+        WorkspacePolicy::Unbounded,
+    )
+    .expect("HypercubeRadixTopK warms");
+    let (hc_radix_hit, hc_radix_allocs) = count_allocations(|| {
+        PreparedLaunch::prepare_composable_with_workspace(
+            &hw,
+            &radix_topk,
+            &hc_radix_settings,
+            WorkspacePolicy::Unbounded,
+        )
+    });
+    assert_eq!(
+        hc_radix_allocs, 0,
+        "HypercubeRadixTopK cache hit must perform 0 heap allocs"
+    );
+    assert!(hc_radix_warm.ptr_eq(&hc_radix_hit.expect("HypercubeRadixTopK hits")));
 }

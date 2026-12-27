@@ -3,8 +3,9 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
 use cubecl::tile::{Partitioning, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::matmul::MatmulOperands;
+use cubek_microkernel::map::plane::PlaneMapMicrokernel;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
+use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue, MatmulOperands};
 use cubek_microkernel::reduce::plane::PlaneShuffleReduceMicrokernel;
 use cubek_microkernel::reduce::{
     IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
@@ -19,9 +20,10 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, MicrokernelNode, ReduceMicrokernel,
+    AttentionMicrokernel, ContractMicrokernel, MapMicrokernel, MicrokernelNode,
+    PlaneWindowContractNode, ReduceMicrokernel,
 };
-use crate::routines::attention::run_plane_split_keys_merge;
+use crate::routines::attention::{elem_of, run_plane_split_keys_merge};
 use crate::routines::attention_backward::run_plane_attention_backward;
 use crate::routines::reduce_input::serve_reduce_input;
 
@@ -85,6 +87,17 @@ pub fn plane_composition_kernel<
                     *microkernel,
                 );
             }
+            MicrokernelNode::Contract(ContractMicrokernel::PlaneWindow(node)) => {
+                run_plane_window_contract::<E, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    *node,
+                );
+            }
+            MicrokernelNode::Map(MapMicrokernel::Plane(microkernel)) => {
+                run_plane_map::<E, O::Served<E>>(operands, &served, &partitioning, *microkernel);
+            }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)) => {
                 run_plane_row_reduce::<O::Served<E>>(
                     operands,
@@ -125,6 +138,36 @@ pub fn plane_composition_kernel<
 }
 
 #[cube]
+fn run_plane_map<E: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: PlaneMapMicrokernel,
+) {
+    let dim = comptime!(partitioning.space().dimension_at(0));
+    let param0 = operands.f32_scalar_at(0usize);
+    let param1 = operands.f32_scalar_at(1usize);
+    let seed0 = operands.u32_scalar(0usize);
+    let seed1 = operands.u32_scalar(1usize);
+    let seed2 = operands.u32_scalar(2usize);
+    let seed3 = operands.u32_scalar(3usize);
+    let o = served.tile();
+    for plane in partitioning {
+        microkernel.runtime().map_generate::<E>(
+            &plane,
+            &o.at(&plane),
+            dim,
+            param0,
+            param1,
+            seed0,
+            seed1,
+            seed2,
+            seed3,
+        );
+    }
+}
+
+#[cube]
 fn run_plane_shuffle<EA: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -152,6 +195,59 @@ fn run_plane_shuffle<EA: Numeric, D: ServedDestination>(
         sum.mul(&a_scale)
             .mul(&b_scale)
             .consumed_by::<D>(served, &plane);
+    }
+}
+
+#[allow(
+    clippy::needless_range_loop,
+    reason = "each bounded dimension index reads its corresponding runtime extent scalar"
+)]
+#[cube]
+fn run_plane_window_contract<E: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] node: PlaneWindowContractNode,
+) {
+    let define!(EO) = elem_of::<E>();
+    let input = operands.input0_tile(partitioning);
+    let rhs = operands.input1_tile(partitioning);
+    let out = served.tile();
+    let bias: ComptimeOption<Tile> = match node.epilogue {
+        ContractEpilogue::BiasAdd { dim } => {
+            let epilogue = comptime!(BiasEpilogue::new(dim));
+            ComptimeOption::new_Some(epilogue.runtime().bias_tile::<EO>(
+                operands.input2_tensor(),
+                partitioning,
+                node.bias_dims.clone(),
+            ))
+        }
+        ContractEpilogue::None => ComptimeOption::new_None(),
+    };
+
+    for plane in partitioning {
+        let mut inside = true;
+        #[unroll]
+        for i in 0..node.bounded_dims.len() {
+            let dimension = comptime!(node.bounded_dims[i]);
+            let extent = operands.u32_scalar(i) as usize;
+            inside = inside && plane.origin(dimension) < extent;
+        }
+        if inside {
+            node.microkernel
+                .runtime()
+                .matmul(&plane, &input, &rhs, &out);
+        }
+        #[comptime]
+        match node.epilogue {
+            ContractEpilogue::BiasAdd { dim } => {
+                let epilogue = comptime!(BiasEpilogue::new(dim));
+                epilogue
+                    .runtime()
+                    .apply_plane_bias_in_registers::<EO>(&bias, &out, &plane, inside);
+            }
+            ContractEpilogue::None => {}
+        }
     }
 }
 

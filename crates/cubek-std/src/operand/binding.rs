@@ -80,6 +80,10 @@ pub struct OperandBindingSpec {
     pub accumulator_elem: Option<ElemType>,
     /// Whether the underlying buffer uses hardware storage tiling rather than a plain layout.
     pub is_tiled: bool,
+    /// Innermost contiguous physical dimension of the bound operand, when specified.
+    pub inner_dim: Option<Dimension>,
+    /// Whether `f32` operands may be rounded to `tf32` on tensor-core instructions.
+    pub rounded_tf32: bool,
 }
 
 impl OperandBindingSpec {
@@ -109,6 +113,8 @@ impl OperandBindingSpec {
             static_dims: Vec::new(),
             accumulator_elem: None,
             is_tiled: false,
+            inner_dim: None,
+            rounded_tf32: false,
         }
     }
 
@@ -176,5 +182,23 @@ impl OperandBindingSpec {
     #[inline]
     pub fn with_tiled(self, is_tiled: bool) -> Self {
         Self { is_tiled, ..self }
+    }
+
+    /// Sets the innermost contiguous physical dimension of the bound buffer.
+    #[inline]
+    pub fn with_inner_dim(self, inner_dim: Dimension) -> Self {
+        Self {
+            inner_dim: Some(inner_dim),
+            ..self
+        }
+    }
+
+    /// Records whether `f32` inputs may round to `tf32` when executing contractions.
+    #[inline]
+    pub fn with_rounded_tf32(self, rounded_tf32: bool) -> Self {
+        Self {
+            rounded_tf32,
+            ..self
+        }
     }
 }

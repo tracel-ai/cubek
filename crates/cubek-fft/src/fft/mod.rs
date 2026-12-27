@@ -1,7 +1,6 @@
 mod cfft;
 mod cfft_interleaved;
 mod fft_inner;
-mod fft_parallel;
 mod irfft;
 mod irfft_interleaved;
 mod limits;

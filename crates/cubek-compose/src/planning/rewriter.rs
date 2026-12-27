@@ -2,6 +2,7 @@
 //! into an equivalent, cheaper composition before fusion.
 
 use cubecl::tile::{Dimension, Space};
+use cubek_std::layout::ColumnRoles;
 use cubek_std::operand::{OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 
 use super::id_map::IdMap;
@@ -68,6 +69,9 @@ fn drop_noop_intermediates(
         .into_iter()
         .map(|node| apply_replacements(node, &replacements))
         .collect();
+    for operand in &mut composition.operands {
+        rewrite_projection_aux_tensor(&mut operand.projection, &replacements);
+    }
     prune_unused_operands(composition)
 }
 
@@ -220,6 +224,25 @@ fn collect_aux_tensors(problem: &ElementaryProblem, used: &mut IdSet) {
     }
 }
 
+fn rewrite_projection_aux_tensor(projection: &mut ProjectionKind, replacements: &IdMap<TensorId>) {
+    match projection {
+        ProjectionKind::Shifted { offset_input } => {
+            *offset_input = resolve_tensor(*offset_input, replacements);
+        }
+        ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
+            *table_input = resolve_tensor(*table_input, replacements);
+        }
+        ProjectionKind::Paged {
+            page_table_input, ..
+        } => {
+            *page_table_input = resolve_tensor(*page_table_input, replacements);
+        }
+        ProjectionKind::Direct
+        | ProjectionKind::Windowed { .. }
+        | ProjectionKind::Resampled { .. } => {}
+    }
+}
+
 fn collect_projection_tensor(projection: &ProjectionKind, used: &mut IdSet) {
     match projection {
         ProjectionKind::Shifted { offset_input } => {
@@ -327,27 +350,41 @@ fn collect_protected_dims(
         .map(|dim| usize::from(dim.0))
         .collect();
     for node in &composition.nodes {
-        collect_node_special_dims(&node.problem, &mut protected);
+        collect_node_special_dims(&node.problem, &node.subspace_dims, &mut protected);
     }
     for operand in &composition.operands {
-        let is_quantized = find_binding(bindings, operand.id)
-            .is_some_and(|binding| binding.scheme.levels().count() > 0);
-        if operand.projection != ProjectionKind::Direct || is_quantized {
+        let binding = find_binding(bindings, operand.id);
+        let is_quantized = binding.is_some_and(|b| b.scheme.levels().count() > 0);
+        if operand.projection != ProjectionKind::Direct
+            || operand.roles != ColumnRoles::Single
+            || is_quantized
+        {
             protected.extend(operand.dims.iter().map(|dim| usize::from(dim.0)));
+        }
+        if let Some(binding) = binding {
+            if let Some(inner_dim) = binding.inner_dim {
+                protected.insert(usize::from(inner_dim.0));
+            }
+            protected.extend(binding.static_dims.iter().map(|dim| usize::from(dim.0)));
         }
     }
     protected
 }
 
-fn collect_node_special_dims(problem: &ElementaryProblem, protected: &mut IdSet) {
+fn collect_node_special_dims(
+    problem: &ElementaryProblem,
+    subspace_dims: &[Dimension],
+    protected: &mut IdSet,
+) {
     match problem {
-        ElementaryProblem::Map(MapOp::Restrict { dim, .. }) => {
+        ElementaryProblem::Map(MapOp::Restrict { dim, .. } | MapOp::DivExtent { dim }) => {
             protected.insert(usize::from(dim.0));
         }
         ElementaryProblem::Map(_) => {}
-        ElementaryProblem::Reduce { dims, .. }
-        | ElementaryProblem::Contract { dims, .. }
-        | ElementaryProblem::Scatter { dims, .. } => {
+        ElementaryProblem::Contract { .. } => {
+            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
+        }
+        ElementaryProblem::Reduce { dims, .. } | ElementaryProblem::Scatter { dims, .. } => {
             protected.extend(dims.iter().map(|dim| usize::from(dim.0)));
         }
         ElementaryProblem::Scan { dim, .. } => {
@@ -536,5 +573,27 @@ mod tests {
         assert!(rewritten.space().contains(K));
         assert_eq!(rewritten.space().extent(B1), 3);
         assert_eq!(rewritten.space().extent(K), 8);
+    }
+
+    #[test]
+    fn protects_div_extent_dim_in_both_adjacent_orders() {
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        for dims in [[(K, 8), (B0, 2)], [(B0, 2), (K, 8)]] {
+            let dim_ids = [dims[0].0, dims[1].0];
+            let mut comp = ProblemComposition::new(Space::new(&dims));
+            let x = comp.input(&dim_ids);
+            let scaled = comp.map(MapOp::DivExtent { dim: K }, &[x]);
+            comp.output(scaled);
+            let bindings = [
+                OperandBindingSpec::plain(x, f32_elem),
+                OperandBindingSpec::plain(scaled, f32_elem),
+            ];
+            let rewritten = CompositionRewriter::new().rewrite(comp, &bindings);
+            assert_eq!(rewritten.space().rank(), 2);
+            assert!(rewritten.space().contains(K));
+            assert!(rewritten.space().contains(B0));
+            assert_eq!(rewritten.space().extent(K), 8);
+            assert_eq!(rewritten.space().extent(B0), 2);
+        }
     }
 }

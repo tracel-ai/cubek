@@ -44,8 +44,10 @@ pub use launch::{
 };
 pub use plan::ExecutionPlan;
 pub use planning::{
-    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MapMicrokernel,
-    MicrokernelComposition, MicrokernelNode, ReduceMicrokernel, StagePlan, StageProblem,
+    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel,
+    CubeStagedContractNode, CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode, PlaneWindowContractNode, ReduceMicrokernel, StagePlan,
+    StageProblem,
 };
 pub use prepare::row_reduce::ENCODED_STORE_NEEDS_CUBE;
 pub use prepare::{WorkspaceBudget, WorkspaceLayout, WorkspacePolicy};

@@ -1,13 +1,13 @@
-//! The convolution routines, one folder per scope of the microkernel each is written around.
+//! Convolution settings, candidate listers, and tests over `cubek-compose`.
 
 mod cube;
 mod kind;
+#[cfg(test)]
 mod plane;
 mod settings;
 
 pub use cube::*;
 pub use kind::*;
-pub use plane::*;
 pub use settings::*;
 
 #[cfg(test)]

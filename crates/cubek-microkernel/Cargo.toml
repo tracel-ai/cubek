@@ -22,10 +22,10 @@ arrival = []
 matmul = []
 attention = ["matmul", "split-keys-merge"]
 attention-backward = ["attention"]
-random = []
 # How the cubes of a split-keys attention merge their partial rows.
 split-keys-merge = ["arrival"]
 reduce = ["arrival"]
+radix-top-k = ["arrival", "reduce"]
 # The host's answer to each reduce operation, for the tests that check the reduce microkernels and
 # kernels against it.
 cpu-reference = ["reduce"]
@@ -33,8 +33,8 @@ zero = []
 swiglu = ["row-store", "dep:half"]
 map = ["row-store"]
 row-reduce = ["map", "row-store"]
-interpolate = []
 window-reduce = []
+fft = []
 # Where a producer of rows writes them, as computed or packed for a product's lhs.
 row-store = []
 # Items only tests outside the crate reach: the queries a consumer's tests read off a microkernel
@@ -45,6 +45,7 @@ testing = []
 cubek-std = { workspace = true }
 
 cubecl = { workspace = true, features = ["stdlib", "tile"] }
+cubecl-common = { workspace = true }
 half = { workspace = true, optional = true }
 serde = { workspace = true }
 

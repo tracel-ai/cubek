@@ -7,14 +7,10 @@ mod launch;
 mod attention;
 #[cfg(feature = "attention-backward")]
 mod attention_backward;
-#[cfg(feature = "interpolate")]
-mod interpolate;
 #[cfg(feature = "map")]
 mod map;
 #[cfg(feature = "matmul")]
 mod matmul;
-#[cfg(feature = "random")]
-mod random;
 #[cfg(feature = "row-reduce")]
 mod row_reduce;
 #[cfg(feature = "split-keys-merge")]

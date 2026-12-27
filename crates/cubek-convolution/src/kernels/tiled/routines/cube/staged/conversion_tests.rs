@@ -1,11 +1,10 @@
 //! The conversion of `f32` inputs as they are staged, on a device: to `f16`, which stands in for
 //! tf32 where the device lacks it.
 
-use super::*;
 use crate::components::ConvolutionOperation::{self, BackwardData, BackwardWeight, Forward};
 use crate::eval::benchmarks::settings;
 use crate::kernels::tiled::{
-    ConvDecline, ConvProblem, ConvRoutine, ConvTensors, CubeStagedConvSettings,
+    ConvBinding, ConvDecline, ConvProblem, ConvTensors, CubeStagedConvSettings,
 };
 use crate::launch::SpatialWindow;
 use cubecl::client::Client;
@@ -13,11 +12,8 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, Strides};
+use cubek_compose::{Composable, CompositionRecorder, PreparedLaunch};
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
-use cubek_microkernel::matmul::MatmulOperands;
-use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernel;
-use cubek_std::microkernel::Microkernel;
-use cubek_std::routine::{Grid, Routine};
 use cubek_std::{Hardware, InputBinding};
 use cubek_test_utils::{HostData, HostDataType, TestOutcome, assert_equals_approx};
 use half::f16;
@@ -71,6 +67,18 @@ fn stored(
         Strides::new(&strides),
         element,
     )
+}
+
+struct ConvertingProblem<'a> {
+    problem: &'a ConvProblem,
+    read_elem: ElemType,
+}
+
+impl Composable for ConvertingProblem<'_> {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        self.problem
+            .describe_with_input_read(recorder, Some(self.read_elem));
+    }
 }
 
 /// The shapes of a convolution's operands, and the window they agree under.
@@ -132,18 +140,21 @@ impl Shapes {
         let hw = Hardware::from_client(&client);
         let (tensors, written) = self.tensors(&client, inputs, layout);
         let problem = tensors.problem();
-        let settings = settings::F2X2_P2X2_T16;
-        let (blueprint, grid) = match converted {
-            None => CubeStagedConvRoutine::prepare(&hw, &problem, &settings),
-            Some(element) => converting(&hw, &problem, &settings, element),
+        let settings: CubeStagedConvSettings = settings::F2X2_P2X2_T16;
+        let scope = settings.to_scope_settings();
+        let prepared = match converted {
+            None => PreparedLaunch::prepare_composable(&hw, &problem, &scope),
+            Some(element) => {
+                let converting = ConvertingProblem {
+                    problem: &problem,
+                    read_elem: element,
+                };
+                PreparedLaunch::prepare_composable(&hw, &converting, &scope)
+            }
         }?;
-        assert_eq!(
-            CubeStagedConvRoutine::converts_inputs(&blueprint),
-            converted.is_some()
-        );
-        let launch = CubeStagedConvRoutine::bind_prepared(&problem, tensors, (blueprint, &grid))
+        assert_eq!(ConvBinding::converts_inputs(&prepared), converted.is_some());
+        ConvBinding::execute_conv_launch(&prepared, &problem, tensors)
             .expect("a prepared launch binds");
-        CubeStagedConvRoutine::dispatch(launch);
         let host = HostData::from_tensor_handle(&client, written, HostDataType::F32);
         Ok(host)
     }
@@ -172,21 +183,6 @@ impl Shapes {
             .expect("the instruction serves the converted inputs too");
         TestOutcome::Validated(assert_equals_approx(&converted, &exact, 0.0)).enforce();
     }
-}
-
-/// `problem` prepared to convert its inputs to `element`, which no caller can ask for but tf32.
-fn converting(
-    hw: &Hardware,
-    problem: &ConvProblem,
-    settings: &CubeStagedConvSettings,
-    element: ElemType,
-) -> Result<(CubeStagedConvBlueprint, Grid), Decline> {
-    let item = problem.work_item().read_as(element);
-    let plane = PlaneFragmentMatmulMicrokernel::candidates(hw, &item, &settings.microkernel.plane)
-        .find(|plane| plane.instruction().shape()[0].1 == settings.rows.get())
-        .ok_or(ConvDecline::InstructionUnoffered)?;
-    let reads = MatmulOperands::inputs_at(element);
-    CubeStagedConvRoutine::prepare_on(hw, problem, settings, plane, reads)
 }
 
 #[test]

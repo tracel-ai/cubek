@@ -80,6 +80,7 @@ impl RmsNormSettings {
             }),
             Self::Plane { plane_count } => ScopeSettings::Plane(PlaneCompositionSettings {
                 planes_per_cube_count: saturate_u32(plane_count),
+                ..PlaneCompositionSettings::DEFAULT
             }),
             Self::Cube { plane_count } => ScopeSettings::Cube(CubeCompositionSettings {
                 planes_per_cube_count: saturate_u32(plane_count),

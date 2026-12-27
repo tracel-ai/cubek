@@ -58,9 +58,9 @@ std = [
 attention = ["cubek-attention"]
 # Attention's backward pass, for training: its own crate, off unless a caller asks for it.
 attention-backward = ["cubek-attention-backward", "compose"]
-interpolate = ["cubek-interpolate"]
+interpolate = ["cubek-interpolate", "compose"]
 pool = ["cubek-pool", "compose"]
-convolution = ["cubek-convolution"]
+convolution = ["cubek-convolution", "compose"]
 compose = ["cubek-compose", "stdlib"]
 matmul = ["cubek-matmul", "stdlib"]
 # The two matmul kernel architectures, each usable without the other. Both ride
@@ -70,15 +70,15 @@ matmul-multi-level = ["cubek-matmul?/multi-level"]
 # The microkernels the kernels are built from, for a caller writing kernels of its own.
 microkernel = ["cubek-microkernel", "stdlib"]
 attention-tiled = ["cubek-attention?/tiled", "compose"]
-quantization = ["cubek-quant/kernels"]
-random = ["cubek-random"]
+quantization = ["cubek-quant/kernels", "compose"]
+random = ["cubek-random", "compose"]
 reduce = ["cubek-reduce", "compose"]
 rms-norm = ["cubek-rms-norm", "compose"]
 swiglu = ["cubek-swiglu", "compose"]
 stdlib = ["cubek-std"]
 # The cards a test plans kernels for without having them: for dev-dependencies alone.
 devices = ["cubek-std?/devices"]
-fft = ["cubek-fft"]
+fft = ["cubek-fft", "compose"]
 
 
 [dependencies]

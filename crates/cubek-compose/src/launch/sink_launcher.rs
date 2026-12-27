@@ -1,7 +1,7 @@
 //! Unified sink launcher ([`SinkLauncher`]) and composable arrival-counter zeroing helper.
 
 use cubecl::client::Client;
-use cubecl::ir::{ElemType, UIntKind};
+use cubecl::ir::{AddressType, ElemType, UIntKind};
 use cubecl::prelude::{BufferArg, LaunchArg};
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::TileTensorLaunch;
@@ -22,6 +22,7 @@ use cubek_std::tensor::{ArrivalCounters, Placement};
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::prepared::{LaunchOperands, PreparedLaunch};
+use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::launch::sink_binding::{HypercubeExchange, SinkBinding};
 use crate::launch::sink_validator::{SinkValidationInput, SinkValidator};
 use crate::problem::{Composable, CompositionRecorder, MapOp};
@@ -189,7 +190,7 @@ impl SinkLauncher {
     }
 
     /// Dispatches the unit, plane, or cube canonical scope routine with optional caller-bound
-    /// input and auxiliary output operands.
+    /// input, auxiliary tile output, and writable [`RawOutputsLaunch`] bundle.
     ///
     /// # Errors
     ///
@@ -199,9 +200,9 @@ impl SinkLauncher {
     ///
     /// - `grid` and `blueprint` were produced by the owning scope routine's `prepare` on `client`'s
     ///   device.
-    /// - Every operand in `operands`, `unbound_in`, `out`, and `aux_out` was bound through the
-    ///   launcher matching `partitioning`, `blueprint`, and `output_width_count`, with `out`
-    ///   non-aliasing any input buffer.
+    /// - Every operand in `operands`, `unbound_in`, `out`, `aux_out`, and `raw_outputs` was bound
+    ///   through the launcher matching `partitioning`, `blueprint`, and `output_width_count`, with
+    ///   writable outputs non-aliasing any input buffer.
     /// - `elements` matches the `[accum, lhs, rhs, out]` element types required by `blueprint`.
     #[allow(
         clippy::too_many_arguments,
@@ -211,11 +212,13 @@ impl SinkLauncher {
         scope: Scope,
         client: &Client,
         grid: &Grid,
+        address_type: AddressType,
         output_width_count: usize,
         operands: KernelOperandsLaunch,
         unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
         out: O::Operand,
         aux_out: Option<TileTensorLaunch>,
+        raw_outputs: Option<RawOutputsLaunch>,
         partitioning: PartitioningArg,
         blueprint: CompositionBlueprint,
         elements: [ElemType; 4],
@@ -223,19 +226,21 @@ impl SinkLauncher {
         // SAFETY: caller upholds this function's `# Safety` contract for the owning scope routine.
         unsafe {
             match scope {
-                Scope::Unit => UnitRoutine::launch::<O, I>(
+                Scope::Unit => UnitRoutine::launch_with_raw::<O, I>(
                     client,
                     grid,
+                    address_type,
                     output_width_count,
                     operands,
                     unbound_in,
                     out,
                     aux_out,
+                    raw_outputs,
                     partitioning,
                     blueprint,
                     elements,
                 ),
-                Scope::Plane => PlaneRoutine::launch::<O, I>(
+                Scope::Plane => PlaneRoutine::launch_with_raw::<O, I>(
                     client,
                     grid,
                     output_width_count,
@@ -243,11 +248,12 @@ impl SinkLauncher {
                     unbound_in,
                     out,
                     aux_out,
+                    raw_outputs,
                     partitioning,
                     blueprint,
                     elements,
                 ),
-                Scope::Cube | Scope::PlaneGroup(_) => CubeRoutine::launch::<O, I>(
+                Scope::Cube | Scope::PlaneGroup(_) => CubeRoutine::launch_with_raw::<O, I>(
                     client,
                     grid,
                     output_width_count,
@@ -255,6 +261,7 @@ impl SinkLauncher {
                     unbound_in,
                     out,
                     aux_out,
+                    raw_outputs,
                     partitioning,
                     blueprint,
                     elements,
@@ -370,6 +377,7 @@ fn zero_bounded_counters(client: &Client, memory: &cubecl::server::Handle, count
     };
     let settings = ScopeSettings::Unit(UnitCompositionSettings {
         units_per_cube_count: UnitCompositionSettings::clamped_dispatch_plane(&hw),
+        ..UnitCompositionSettings::DEFAULT
     });
     let prepared = PreparedLaunch::prepare_composable(&hw, &problem, &settings)
         .expect("1D arrival-counter zeroing prepares on every device");

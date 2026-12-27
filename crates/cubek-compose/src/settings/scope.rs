@@ -35,9 +35,11 @@ mod tests {
         let variants = [
             ScopeSettings::Unit(UnitCompositionSettings {
                 units_per_cube_count: 128,
+                ..UnitCompositionSettings::DEFAULT
             }),
             ScopeSettings::Plane(PlaneCompositionSettings {
                 planes_per_cube_count: 4,
+                ..PlaneCompositionSettings::DEFAULT
             }),
             ScopeSettings::Cube(cube),
             ScopeSettings::Hypercube(HypercubeCompositionSettings {

@@ -2,8 +2,8 @@ use crate::kernels::{RandomStrategy, RandomTensor, select};
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
 use cubecl_environment::{rand::get_seeded_rng, sync::Mutex};
-use cubek_microkernel::random::{Distribution, SeedsLaunch};
 use cubek_std::Hardware;
+use cubek_std::operand::PrngDistribution;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 static SEED: Mutex<Option<StdRng>> = Mutex::new(None);
@@ -20,14 +20,16 @@ pub fn next_seed() -> u64 {
     SEED.lock().get_or_insert_with(get_seeded_rng).random()
 }
 
-/// `output` filled with draws of `D` at `args` off `seed`, by the kernel `strategy` picks.
+/// `output` filled with draws of `distribution` at `params` off `seed`, by the kernel `strategy`
+/// picks.
 ///
 /// # Errors
 ///
 /// Why the kernel `strategy` names cannot run on this device.
-pub(crate) fn random<D: Distribution>(
+pub(crate) fn random(
     client: &Client,
-    args: <D::Args as LaunchArg>::RuntimeArg,
+    distribution: PrngDistribution,
+    params: [f32; 2],
     output: TensorBinding,
     element: ElemType,
     strategy: RandomStrategy,
@@ -39,28 +41,24 @@ pub(crate) fn random<D: Distribution>(
     }
     let seeds: [u32; 4] = StdRng::seed_from_u64(seed).random();
     let hw = Hardware::from_client(client);
-    let tensor = RandomTensor::<D>::new(client, output, element);
-    select(strategy, &hw).launch::<D>(
-        &hw,
-        &tensor,
-        args,
-        SeedsLaunch::new(seeds[0], seeds[1], seeds[2], seeds[3]),
-    )
+    let tensor = RandomTensor::new(client, output, element, distribution);
+    select(strategy, &hw).launch(&hw, &tensor, params, seeds)
 }
 
 #[cfg(test)]
 mod tests {
     use cubecl::std::tensor::TensorHandle;
+    use cubecl::tile::Partitioning;
+    use cubek_compose::PreparedLaunch;
+    use cubek_compose::settings::ScopeSettings;
+    use cubek_std::UnitDispatch;
 
     use super::*;
-    use crate::kernels::{PlaneRandomRoutine, RandomKernel, UnitRandomRoutine, VALUES};
+    use crate::kernels::{RandomKernel, VALUES};
     use crate::{
         assert_normal_respects_68_95_99_rule, assert_wald_wolfowitz_runs_test,
         random_bernoulli_with_strategy, random_normal_with_strategy, random_uniform_with_strategy,
     };
-    use cubek_microkernel::random::Uniform;
-    use cubek_std::UnitDispatch;
-    use cubek_std::routine::Routine;
 
     #[test]
     fn explicit_draws_do_not_depend_on_or_advance_the_global_rng() {
@@ -78,7 +76,7 @@ mod tests {
         assert_eq!(next_seed(), next);
     }
 
-    /// The selector picks the plane routine on a GPU and the unit routine on a CPU, and nothing
+    /// The selector picks the plane kernel on a GPU and the unit kernel on a CPU, and nothing
     /// else checks the mapping against the device the suite runs on.
     #[test]
     fn the_selector_takes_runs_of_their_own_on_a_cpu() {
@@ -90,11 +88,7 @@ mod tests {
         }
     }
 
-    /// Both routines write every value of the output, on whichever device runs the suite.
-    ///
-    /// A device only ever selects one of the two, so the other is compiled nowhere: a launch that
-    /// cannot even be built looks like a green suite, and the distribution tests would keep
-    /// passing on the routine that does run.
+    /// Both scopes write every value of the output, on whichever device runs the suite.
     #[test]
     fn every_routine_writes_every_value() {
         for strategy in specific_strategies() {
@@ -114,10 +108,7 @@ mod tests {
         }
     }
 
-    /// Both routines draw a normal distribution, and not merely values in range.
-    ///
-    /// A CPU evaluates the Box-Muller transcendentals as polynomials, so a polynomial wrong over
-    /// the domain a draw hands it shows up here.
+    /// Both scopes draw a normal distribution, and not merely values in range.
     #[test]
     fn every_routine_draws_a_normal_distribution() {
         for strategy in specific_strategies() {
@@ -129,11 +120,7 @@ mod tests {
         }
     }
 
-    /// Neighbouring values are independent under both routines.
-    ///
-    /// Each routine hands a unit a different stretch of the output, so a generator seeded wrongly
-    /// for one layout correlates the values that end up adjacent while leaving the distribution
-    /// itself intact.
+    /// Neighbouring values are independent under both scopes.
     #[test]
     fn every_routine_draws_independent_neighbours() {
         for strategy in specific_strategies() {
@@ -146,25 +133,41 @@ mod tests {
         }
     }
 
-    /// The last run of either routine reaches past the output, and its writes past the end are
+    /// The last run of either scope reaches past the output, and its writes past the end are
     /// masked: every value is still written, and nothing past it.
-    ///
-    /// The precondition assert fails loudly if this shape ever stops overhanging, so a change to
-    /// the geometry cannot turn this into a test that silently covers nothing.
     #[test]
     fn every_routine_covers_the_overhanging_run() {
         let client = cubecl::test_device().client();
         let hw = Hardware::from_client(&client);
         let shape = vec![100_003];
-        let tensor = RandomTensor::<Uniform>::new(
+        let tensor = RandomTensor::new(
             &client,
             TensorHandle::empty(&client, shape.clone(), f32::elem_type_native()).binding(),
             f32::elem_type_native(),
+            PrngDistribution::Uniform,
         );
-        let (plane, _) = PlaneRandomRoutine::prepare_first_served(&hw, tensor.problem()).unwrap();
-        let (unit, _) = UnitRandomRoutine::prepare_first_served(&hw, tensor.problem()).unwrap();
+        let plane = PreparedLaunch::prepare_composable(
+            &hw,
+            tensor.problem(),
+            &ScopeSettings::Plane(RandomKernel::default_plane_settings(&hw)),
+        )
+        .unwrap();
+        let unit = PreparedLaunch::prepare_composable(
+            &hw,
+            tensor.problem(),
+            &ScopeSettings::Unit(RandomKernel::default_unit_settings(&hw)),
+        )
+        .unwrap();
+        let plane_concrete = Partitioning::new(
+            plane.concrete_space().clone(),
+            plane.blueprint().partitioning().levels().to_vec(),
+        );
+        let unit_concrete = Partitioning::new(
+            unit.concrete_space().clone(),
+            unit.blueprint().partitioning().levels().to_vec(),
+        );
         assert!(
-            plane.partitioning.overhangs(VALUES) && unit.partitioning.overhangs(VALUES),
+            plane_concrete.overhangs(VALUES) && unit_concrete.overhangs(VALUES),
             "{shape:?} splits evenly into runs on this machine; pick a shape that overhangs"
         );
 
@@ -185,12 +188,12 @@ mod tests {
         }
     }
 
-    /// Each routine named outright, at its default on the test device.
+    /// Each scope named outright, at its default on the test device.
     fn specific_strategies() -> [RandomStrategy; 2] {
         let hw = Hardware::from_client(&cubecl::test_device().client());
         [
-            RandomStrategy::Specific(RandomKernel::Plane(PlaneRandomRoutine::settings(&hw)[0])),
-            RandomStrategy::Specific(RandomKernel::Unit(UnitRandomRoutine::settings(&hw)[0])),
+            RandomStrategy::Specific(RandomKernel::default_plane(&hw)),
+            RandomStrategy::Specific(RandomKernel::default_unit(&hw)),
         ]
     }
 

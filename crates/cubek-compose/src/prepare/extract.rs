@@ -234,6 +234,45 @@ impl<'a> StageExtractor<'a> {
         node: MicrokernelNode,
         estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
     ) -> Result<PreparedStage, Decline> {
+        self.finalize_stage_with(
+            hw,
+            contract,
+            include_estimate,
+            launch,
+            dynamic_dims,
+            node,
+            cubecl::tile::StageStorage::STRIDED,
+            1,
+            None,
+            false,
+            estimate_fn,
+        )
+    }
+
+    /// As [`finalize_stage`](Self::finalize_stage), with explicit stage storage, tile-slot count,
+    /// multi-operand vector widths, and forced output-masking flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] when `Grid::new` or `contract` validation declines on `hw`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared stage finalizer unifying grid, sink validation, estimate, and contraction blueprint metadata"
+    )]
+    pub fn finalize_stage_with(
+        &self,
+        hw: &Hardware,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+        launch: StageLaunch,
+        dynamic_dims: &[Dimension],
+        node: MicrokernelNode,
+        storage: cubecl::tile::StageStorage,
+        tile_slot_count: u16,
+        operand_widths: Option<[usize; 3]>,
+        masks_out: bool,
+        estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
+    ) -> Result<PreparedStage, Decline> {
         let grid = Grid::new(hw, &launch.partitioning, launch.resources)?;
         let output_shape = validate_sink_output(hw, &grid, &launch, contract)?;
         let estimate = include_estimate.then(|| {
@@ -246,7 +285,14 @@ impl<'a> StageExtractor<'a> {
             true => launch.partitioning,
             false => Self::with_dynamic_dims(&launch.partitioning, dynamic_dims),
         };
-        let blueprint = CompositionBlueprint::single(launch.scope, kernel_partitioning, node);
+        let blueprint = CompositionBlueprint::single_with(
+            launch.scope,
+            kernel_partitioning,
+            node,
+            storage,
+            tile_slot_count,
+            1,
+        );
         let extra_bytes = launch
             .workspace_layout
             .map_or(0, |layout| layout.non_retained_bytes());
@@ -255,6 +301,8 @@ impl<'a> StageExtractor<'a> {
             concrete_space,
             grid,
             output_shape,
+            operand_widths,
+            masks_out,
             workspace_bytes: self.workspace_bytes().saturating_add(extra_bytes),
             workspace_layout: launch.workspace_layout,
             estimate,
