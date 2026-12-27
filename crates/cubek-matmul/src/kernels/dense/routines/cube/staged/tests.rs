@@ -3494,4 +3494,273 @@ mod base {
             );
         }
     }
+
+    fn rdna4_mxfp8_64x16_problem(
+        hw: &Hardware,
+        m: usize,
+        k: usize,
+        lhs_elem: ElemType,
+    ) -> MatmulRoutineProblem {
+        use cubecl::ir::UIntKind;
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+
+        let mxfp8 = QuantScheme::new(QuantValue::E4M3, QuantStore::PackedU32(1))
+            .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)]);
+        let order = TileOrder::laid(&mxfp8, TileWords::RowByRow, (64, 16))
+            .expect("MXFP8 lays a 64 x 16 RowByRow tile");
+        assert!(!order.scales_in_tiles());
+        let rhs_operand = Operand::of_scheme(&mxfp8, K, [K, N])
+            .and_then(|operand| {
+                operand.in_tile_order(order, N, hw.load_values(ElemType::UInt(UIntKind::U32)))
+            })
+            .expect("MXFP8 reads in 64 x 16 RowByRow tile order");
+        MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: None,
+                rhs: Some(MatmulStoredTile {
+                    rows: 16,
+                    columns: 64,
+                }),
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                m,
+                2816,
+                k,
+                lhs_elem,
+                MatmulOperands {
+                    lhs: None,
+                    rhs: Some(Packing {
+                        operand: rhs_operand,
+                        scheme: mxfp8,
+                    }),
+                    out: None,
+                },
+            )
+        }
+    }
+
+    /// An MXFP8 weight laid in `64 × 16` `RowByRow` tiles at `K = 704` and `K = 2112` prepares
+    /// `PlaneShuffle` `one_tile_by_block` on RDNA4 with `units_along_k = 2, groups_along_n = 16`.
+    #[test]
+    fn mxfp8_64x16_row_by_row_prepares_plane_shuffle_one_tile_by_block_on_rdna4() {
+        use crate::kernels::PlaneShuffleMatmulRoutine;
+
+        let hw = devices::rdna4();
+        let bf16 = ElemType::Float(FloatKind::BF16);
+
+        for k in [704usize, 2112] {
+            let decode = rdna4_mxfp8_64x16_problem(&hw, 1, k, bf16);
+            let one_tile_by_block: Vec<_> = PlaneShuffleMatmulRoutine::packed_settings(&hw)
+                .into_iter()
+                .filter(|setting| {
+                    setting.microkernel.by_block
+                        && setting.microkernel.k_split
+                            == cubek_microkernel::matmul::plane::PlaneShuffleKSplit::Run(
+                                cubecl::tile::layout::Run::StoredTile,
+                            )
+                })
+                .filter_map(|setting| {
+                    PlaneShuffleMatmulRoutine::prepare(&hw, &decode, &setting)
+                        .ok()
+                        .map(|(bp, _)| bp)
+                })
+                .collect();
+            assert!(
+                !one_tile_by_block.is_empty(),
+                "expected PlaneShuffle one_tile_by_block to prepare on RDNA4 for K={k}"
+            );
+            for bp in &one_tile_by_block {
+                assert_eq!(bp.microkernel.units_along_k(), 2);
+                assert_eq!(bp.microkernel.groups_along_n(), 16);
+            }
+        }
+    }
+
+    /// An MXFP8 weight laid in `64 × 16` `RowByRow` tiles at `K = 704` and `K = 2112` prepares
+    /// `CubeStaged` with `stage_steps = 2` on RDNA4 for both `bf16` and `fp8_per_row` activations.
+    #[test]
+    fn mxfp8_64x16_row_by_row_prepares_cube_staged_two_steps_on_rdna4() {
+        let hw = devices::rdna4();
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+
+        for k in [704usize, 2112] {
+            for m in [16usize, 64, 512] {
+                let bf16_prefill = rdna4_mxfp8_64x16_problem(&hw, m, k, bf16);
+                let fp8_prefill = rdna4_mxfp8_64x16_problem(&hw, m, k, bf16).with_lhs_in(e4m3);
+
+                for (label, problem) in [("bf16", bf16_prefill), ("fp8_per_row", fp8_prefill)] {
+                    let has_two_step = CubeStagedMatmulRoutine::packed_settings(&hw)
+                        .into_iter()
+                        .filter(|setting| {
+                            CubeStagedMatmulRoutine::prepare(&hw, &problem, setting).is_ok()
+                        })
+                        .any(|setting| setting.microkernel.stage_steps.get() == 2);
+                    assert!(
+                        has_two_step,
+                        "expected stage_steps=2 CubeStaged setting to prepare on RDNA4 for \
+                         M={m}, K={k}, lhs={label}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An MXFP8 weight laid in `64 × 16` `RowByRow` tiles at `K = 704` and `K = 2112` prepares
+    /// `HypercubeLastArrival` on RDNA4 at `M = 512` for both `bf16` and `fp8_per_row` activations.
+    #[test]
+    fn mxfp8_64x16_row_by_row_prepares_hypercube_last_arrival_on_rdna4() {
+        use crate::kernels::{HypercubeLastArrivalMatmulRoutine, MatmulWorkspaceCapacity};
+
+        let hw = devices::rdna4();
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+
+        for k in [704usize, 2112] {
+            let bf16_prefill = rdna4_mxfp8_64x16_problem(&hw, 512, k, bf16)
+                .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+            let fp8_prefill = rdna4_mxfp8_64x16_problem(&hw, 512, k, bf16)
+                .with_lhs_in(e4m3)
+                .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
+
+            for (label, problem) in [("bf16", bf16_prefill), ("fp8_per_row", fp8_prefill)] {
+                let hc_ok = HypercubeLastArrivalMatmulRoutine::packed_settings(&hw)
+                    .into_iter()
+                    .any(|setting| {
+                        HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &setting).is_ok()
+                    });
+                assert!(
+                    hc_ok,
+                    "expected HypercubeLastArrival to prepare on RDNA4 for M=512, K={k}, lhs={label}"
+                );
+            }
+        }
+    }
+
+    /// On Blackwell (`CopyEngine::Tma`), a paired region launch declines a weight laid in paired
+    /// roles whose tiles keep block scales in rows (`scales_in_tiles() == false`), both with and
+    /// without dedicated filling planes.
+    #[test]
+    fn region_tma_paired_declines_untiled_scales_on_blackwell() {
+        use cubecl::ir::UIntKind;
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+        use cubek_std::layout::ColumnRoles;
+
+        let hw = devices::offering_block_scaled(devices::rtx_pro_6000());
+        let mxfp8 = QuantScheme::new(QuantValue::E4M3, QuantStore::PackedU32(1))
+            .with_levels([BlockScale::per_block([32, 1], ScaleDtype::UE8M0)]);
+        let order = TileOrder::laid(&mxfp8, TileWords::RowByRow, (64, 8))
+            .expect("MXFP8 lays a 64 x 8 RowByRow tile")
+            .in_roles(ColumnRoles::Pairs);
+        assert!(!order.scales_in_tiles());
+        let words = hw.load_values(ElemType::UInt(UIntKind::U32));
+        let rhs_operand = Operand::of_scheme(&mxfp8, K, [K, N])
+            .and_then(|op| op.in_tile_order(order, N, words))
+            .expect("MXFP8 64x8 paired operand");
+        let lhs_scheme = QuantScheme::new(QuantValue::E4M3, QuantStore::PackedU32(0))
+            .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)]);
+        let lhs_operand = Operand::of_scheme(&lhs_scheme, K, [M, K]).expect("MXFP8 lhs");
+        let product = MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: None,
+                rhs: Some(MatmulStoredTile {
+                    rows: 8,
+                    columns: 64,
+                }),
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                64,
+                256,
+                704,
+                F16,
+                MatmulOperands {
+                    lhs: Some(Packing {
+                        operand: lhs_operand,
+                        scheme: lhs_scheme,
+                    }),
+                    rhs: Some(Packing {
+                        operand: rhs_operand,
+                        scheme: mxfp8,
+                    }),
+                    out: None,
+                },
+            )
+        }
+        .in_roles(ColumnRoles::Pairs);
+        let problem = CubeStagedRegionProblem {
+            product,
+            spec: MatmulRegionSpec::default(),
+        };
+        let settings = CubeStagedRegionMatmulRoutine::block_scaled_settings(&hw);
+        assert!(settings.iter().any(|s| s.filling_planes > 0));
+        assert!(settings.iter().any(|s| s.filling_planes == 0));
+        for setting in &settings {
+            assert_eq!(
+                CubeStagedRegionMatmulRoutine::prepare(&hw, &problem, setting).err(),
+                Some(CubeStagedRegionMatmulRoutine::SCALES_NOT_IN_TILES),
+                "{setting}"
+            );
+        }
+    }
+
+    /// `CubeStagedTmaDecline` refuses TMA fill when a packed weight is laid in paired roles
+    /// without tiled block scales.
+    #[test]
+    fn tma_fill_declines_paired_roles_without_tiled_scales() {
+        use cubecl::ir::UIntKind;
+        use cubek_std::layout::ColumnRoles;
+        use cubek_std::layout::tile_order::{nvfp4_row_scheme, nvfp4_scheme};
+
+        let hw =
+            devices::offering_nvfp4(devices::without_matrix_instructions(devices::rtx_pro_6000()));
+        let nvfp4 = nvfp4_scheme();
+        let order = TileOrder::laid(&nvfp4, TileWords::RowByRow, (32, 8))
+            .expect("NVFP4 lays a 32 x 8 RowByRow tile")
+            .in_roles(ColumnRoles::Pairs);
+        assert!(!order.scales_in_tiles());
+        let words = hw.load_values(ElemType::UInt(UIntKind::U32));
+        let rhs_operand = Operand::of_scheme(&nvfp4, K, [K, N])
+            .and_then(|op| op.in_tile_order(order, N, words))
+            .expect("NVFP4 32x8 paired operand");
+        let lhs_scheme = nvfp4_row_scheme();
+        let lhs_operand = Operand::of_scheme(&lhs_scheme, K, [M, K]).expect("NVFP4 lhs");
+        let problem = MatmulRoutineProblem {
+            stored_tiles: MatmulOperands {
+                lhs: None,
+                rhs: Some(MatmulStoredTile {
+                    rows: 8,
+                    columns: 32,
+                }),
+                out: None,
+            },
+            ..MatmulRoutineProblem::packed(
+                64,
+                256,
+                256,
+                F16,
+                MatmulOperands {
+                    lhs: Some(Packing {
+                        operand: lhs_operand,
+                        scheme: lhs_scheme,
+                    }),
+                    rhs: Some(Packing {
+                        operand: rhs_operand,
+                        scheme: nvfp4,
+                    }),
+                    out: None,
+                },
+            )
+        };
+        let settings = CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(&hw);
+        let setting = settings
+            .iter()
+            .find(|s| s.filling_planes == 0)
+            .expect("a block-scaled TMA stored setting");
+        assert_eq!(
+            CubeStagedTmaStoredMatmulRoutine::prepare(&hw, &problem, setting).err(),
+            Some(CubeStagedTmaDecline::PairedScalesNotInTiles.into())
+        );
+    }
 }

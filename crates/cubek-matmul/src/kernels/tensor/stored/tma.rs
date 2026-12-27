@@ -48,6 +48,10 @@ const TMA_ROWS_DENSE: &str = "rows of words the TMA engine fills from are one de
 const TMA_ROW_SPAN_DIVIDES_STAGE: &str =
     "a TMA swizzle row span must be positive and divide both k words and stage words";
 
+/// What should hold of block scales when a TMA descriptor binds paired column roles.
+const PAIRED_ROLES_REQUIRES_TILED_SCALES: &str =
+    "binding paired column roles by TMA requires block scales stored in tiles";
+
 /// Where a stage lands in a descriptor over tiles whose strips the roles of a weight's columns
 /// share ([`role_axes`]).
 struct RoleAxes {
@@ -102,6 +106,11 @@ pub fn bind_by_tma(
     let blocks = tensor.matrix_extent(tiled_along) / launcher.space().extent(inside);
     let scale_rows = PhysicalAxisMap::of(blocked(rows_along).1);
     let by_role = roles != ColumnRoles::Single;
+    if (by_role || order.is_some_and(|order| order.roles() != ColumnRoles::Single))
+        && !order.is_some_and(TileOrder::scales_in_tiles)
+    {
+        return Breakable::broken(PAIRED_ROLES_REQUIRES_TILED_SCALES);
+    }
     let scales_dimensions = order.map_or_else(
         || tile_order::scales_dimensions(across).to_vec(),
         |order| order.in_roles(roles).scales_dimensions(across),
@@ -517,5 +526,65 @@ mod tests {
             role_axes(order, (0, ColumnRoles::Single), 24),
             Err(Decline::Broken { .. })
         ));
+    }
+
+    #[test]
+    fn bind_by_tma_rejects_paired_roles_without_tiled_scales() {
+        use cubecl::tile::launch::Grid as TileGrid;
+        use cubecl::tile::{Levels, Partitioning, Space};
+        use cubek_std::matmul_dimensions::{KB, KI, NI};
+
+        let client = client();
+        let scheme = nvfp4_scheme();
+        let (rows, depth) = (32, 128);
+        let order = TileOrder::laid(&scheme, TileWords::RowByRow, (32, 8))
+            .expect("NVFP4 lays a 32 x 8 tile")
+            .in_roles(ColumnRoles::Pairs);
+        assert!(!order.scales_in_tiles());
+        let tensor = StoredTensor::new(
+            PlainTensor::zeros(&client, &[rows, depth / 8], [depth / 8, 1], WORD),
+            PlainTensor::zeros(
+                &client,
+                &[rows, depth / 16],
+                [depth / 16, 1],
+                ElemType::UInt(UIntKind::U8),
+            ),
+            Some(PlainTensor::zeros(&client, &[1, 1], [1, 1], WORD)),
+            scheme,
+            K,
+            Some(StoredTiles {
+                order,
+                across: N,
+                words: 4,
+            }),
+            [(K, depth), (N, rows)],
+        );
+        let operand = tensor.operand();
+        let space = Space::new(&[(S, 2), (NI, rows / 2), (KB, depth / 16), (KI, 16)]);
+        let levels = Levels::leaf(&[(S, 2), (NI, 8), (KB, 2), (KI, 16)])
+            .cubes(&[NI])
+            .build();
+        let partitioning = Partitioning::new(space.clone(), levels);
+        let launcher = Launcher::new(&client, partitioning, &space, TileGrid::FromLevels)
+            .expect("launcher builds for paired tiled space");
+        let err = bind_by_tma(
+            &tensor,
+            &launcher,
+            operand,
+            32,
+            (8, ColumnRoles::Pairs),
+            32,
+            TensorMapSwizzle::None,
+            BlockScales::Words,
+        )
+        .err()
+        .expect("paired TMA binding must reject untiled scales");
+        assert_eq!(
+            err,
+            Decline::Broken {
+                condition: PAIRED_ROLES_REQUIRES_TILED_SCALES,
+                cause: None,
+            }
+        );
     }
 }

@@ -232,16 +232,16 @@ impl CubeStagedRegionMatmulRoutine {
 }
 
 impl CubeStagedRegionMatmulRoutine {
-    /// Declined when a non-TMA paired region launch reads a weight whose block scales are not
-    /// stored in tiles (so the `S` role axis cannot be indexed directly).
+    /// Declined when a paired region launch reads a weight whose block scales are not stored in
+    /// tiles (so the `S` role axis cannot be indexed directly).
     pub(crate) const SCALES_NOT_IN_TILES: Decline = Decline::Unserved {
-        why: "a non-TMA region launch over paired column roles requires block scales stored in tiles",
+        why: "a region launch over paired column roles requires block scales stored in tiles",
     };
 
-    /// Declined when a non-TMA paired region launch reads a weight whose outer scales vary by
-    /// column (so the `S` role axis is not carried across the outer-scale projection).
+    /// Declined when a paired region launch reads a weight whose outer scales vary by column (so
+    /// the `S` role axis is not carried across the outer-scale projection).
     pub(crate) const OUTER_SCALES_BY_COLUMN: Decline = Decline::Unserved {
-        why: "a non-TMA region launch over paired column roles does not support per-column outer scales",
+        why: "a region launch over paired column roles does not support per-column outer scales",
     };
 
     /// Packed (decoded-weight) settings raced by region-handoff launches on devices with matrix
@@ -286,14 +286,12 @@ impl CubeStagedRegionMatmulRoutine {
             .packings()
             .rhs
             .and_then(|packing| packing.operand.tile_order());
-        if fill.engine != CopyEngine::Tma {
-            Self::check_non_tma_roles(
-                problem.product.roles,
-                rhs_order,
-                problem.product.stored_tiles.rhs,
-                problem.product.inputs.rhs.outer_spread,
-            )?;
-        }
+        Self::check_paired_roles(
+            problem.product.roles,
+            rhs_order,
+            problem.product.stored_tiles.rhs,
+            problem.product.inputs.rhs.outer_spread,
+        )?;
         let store = CubeStagedStore::Tma;
         let (read, picked) =
             CubeStagedPlacement::planned(hw, &problem.product, &settings.microkernel, fill, store)?;
@@ -351,9 +349,9 @@ impl CubeStagedRegionMatmulRoutine {
         vectorization.width(out, |_| hw.load_values(element))
     }
 
-    /// Checks that a non-TMA paired-role region launch has tiled block scales and no per-column
-    /// outer scales so `S` can be addressed directly at bind time.
-    pub(crate) fn check_non_tma_roles(
+    /// Checks that a paired-role region launch has tiled block scales and no per-column outer
+    /// scales so `S` can be addressed directly at bind time on both TMA and non-TMA paths.
+    pub(crate) fn check_paired_roles(
         roles: ColumnRoles,
         rhs_order: Option<TileOrder>,
         rhs_stored_tile: Option<MatmulStoredTile>,

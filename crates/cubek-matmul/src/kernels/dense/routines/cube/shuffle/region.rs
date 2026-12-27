@@ -286,7 +286,7 @@ impl Routine for CubeShuffleRegionMatmulRoutine {
         let Some(packing) = product.inputs.rhs.packing() else {
             return Err(Self::PACKED_RHS_ONLY);
         };
-        CubeStagedRegionMatmulRoutine::check_non_tma_roles(
+        CubeStagedRegionMatmulRoutine::check_paired_roles(
             product.roles,
             packing.operand.tile_order(),
             product.stored_tiles.rhs,
