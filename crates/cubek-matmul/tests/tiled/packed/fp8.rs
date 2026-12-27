@@ -6,21 +6,22 @@ use std::time::Instant;
 
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
-use cubecl::quant::scheme::{QuantScheme, QuantStore};
-use cubecl::zspace::Tiling;
+use cubecl::quant::scheme::{QuantScheme, QuantStore, ScaleDtype};
+use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::metadata::Metadata;
+use cubecl::zspace::{Shape, Tiling};
 use cubecl_common::e4m3;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, CubeStagedMatmulRoutine,
-    HypercubeLastArrivalMatmulRoutine, MatmulRoutine, PlaneShuffleMatmulRoutine,
+    HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulTensors, PlaneShuffleMatmulRoutine,
     PlaneShuffleMatmulRoutineSettings,
 };
 use cubek_matmul::tiled::storage::{matrix_storage, tile};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_std::Hardware;
-use cubek_std::matmul_dimensions::{K, M};
-use cubek_test_utils::ScopeChecker;
+use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_test_utils::{ScopeChecker, TestInput};
 
 use crate::matmul::{Declines, skip_unless_matrix_instruction};
 use crate::tiled::packed::{Answers, PackedFormat, PackedProduct, Stored, answered};
@@ -263,6 +264,106 @@ fn fp8_rows_keep_small_mxfp8_weights_at_33_rows() {
 #[test]
 fn fp8_rows_keep_small_mxfp8_weights_at_128_rows() {
     assert_small_weights_kept(128, staged_leads);
+}
+
+/// Blocks of very different scales (`2^-11` and `2^2`, an 8192x spread) in the same row both
+/// contribute without rounding or overflow.
+#[test]
+fn fp8_rows_keep_mxfp8_blocks_of_very_different_scales() {
+    assert_format_kept(PackedFormat::Mxfp8MixedScales, &[33, 128], 512);
+}
+
+/// Near-maximum `ue8m0` block scales (`2^112`..`2^118`) stay finite and accurate instead of
+/// overflowing `e4m3`'s 448 ceiling during staging.
+#[test]
+fn fp8_rows_keep_mxfp8_largest_scales() {
+    assert_format_kept(PackedFormat::Mxfp8LargestScales, &[33, 128], 512);
+}
+
+/// An odd multiple of 32 (`k = 480`, 15 scale blocks) answers accurately, while `k = 48` (not a
+/// multiple of 32) declines cleanly on both staged routines without panicking or rounding.
+#[test]
+fn fp8_rows_keep_mxfp8_at_odd_block_count_and_decline_k_not_multiple_of_32() {
+    assert_format_kept(PackedFormat::Mxfp8FinerThanE4M3, &[33, 128], 480);
+
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let lhs = Fp8Rows::of([33, 48]).stored(&client, Fp8Layout::Rows);
+    let words = upload(&client, &[96, 12], &vec![0u32; 96 * 12]);
+    let scale_bytes = vec![127u8; 96 * 2];
+    let scales = PlainTensor::from_handle(TensorHandle::new_contiguous(
+        Shape::from(vec![96, 2]),
+        client.create_from_slice(&scale_bytes),
+        ElemType::from_scale_dtype(ScaleDtype::UE8M0),
+    ));
+    let rhs = StoredTensor::new(
+        words,
+        scales,
+        None,
+        PackedFormat::Mxfp8.scheme(),
+        K,
+        None,
+        [(N, 96), (K, 48)],
+    );
+    let out = PlainTensor::from_handle(
+        TestInput::builder(client.clone(), Shape::from(vec![33, 96]))
+            .dtype(ElemType::Float(FloatKind::BF16))
+            .custom(vec![0f32; 33 * 96])
+            .generate_without_host_data(),
+    );
+    let tensors = match MatmulTensors::writing_into(
+        &client,
+        lhs,
+        rhs,
+        out,
+        CubeStagedMatmulRoutine::ROWS_KIND,
+    ) {
+        Ok(tensors) => tensors,
+        Err(why) => {
+            assert!(!why.is_broken(), "k = 48 should decline cleanly: {why:?}");
+            return;
+        }
+    };
+    for settings in CubeStagedMatmulRoutine::packed_settings(&hw) {
+        let err = CubeStagedMatmulRoutine::prepare(&hw, &tensors.problem(), &settings)
+            .expect_err("cube-staged should decline mxfp8 when k is not a multiple of 32");
+        assert!(!err.is_broken(), "k = 48 should decline cleanly: {err:?}");
+    }
+    for settings in HypercubeLastArrivalMatmulRoutine::packed_settings(&hw) {
+        let err = HypercubeLastArrivalMatmulRoutine::prepare(&hw, &tensors.problem(), &settings)
+            .expect_err("hypercube should decline mxfp8 when k is not a multiple of 32");
+        assert!(!err.is_broken(), "k = 48 should decline cleanly: {err:?}");
+    }
+}
+
+/// Runs `format` through [`staged_leads`] at each row count in `rows_list` and depth `k`.
+fn assert_format_kept(format: PackedFormat, rows_list: &[usize], k: usize) {
+    if skip_unless_matrix_instruction() {
+        return;
+    }
+    for &rows in rows_list {
+        let product = PackedProduct::of(
+            Stored::Fp8RowsBetweenPeaks,
+            Stored::Packed { format, seed: 5 },
+        )
+        .m(rows)
+        .n(96)
+        .k(k);
+        let answers = staged_leads(&product);
+        let launched: usize = answers.iter().map(|a| a.matched + a.wrong.len()).sum();
+        let wrong: Vec<String> = answers.into_iter().flat_map(|a| a.wrong).collect();
+        let first: String = wrong
+            .iter()
+            .flat_map(|case| case.chars())
+            .take(2000)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{format:?} (m={rows}, k={k}): {} misread, the first:\n{first}",
+            wrong.len()
+        );
+        assert!(launched > 0, "{format:?} (m={rows}, k={k}): no routine launched");
+    }
 }
 
 /// The plane shuffle and the cube shuffle, each at its lead against a packed rhs.

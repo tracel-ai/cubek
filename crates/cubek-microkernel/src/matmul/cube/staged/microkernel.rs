@@ -1101,4 +1101,73 @@ mod tests {
             assert_eq!(walk.contracted(), contracted);
         }
     }
+
+    /// Resolving a packed input into an 8-bit float stage marks it block-scaled with zero fill
+    /// shift, while resolving the same packed input into a 16-bit stage leaves block-scaling off.
+    #[test]
+    fn resolved_walk_marks_fp8_packed_stage_block_scaled_with_zero_fill_shift() {
+        use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+        let hw = devices::rtx_pro_6000();
+        let (e4m3, f16, f32) = (
+            ElemType::Float(FloatKind::E4M3),
+            ElemType::Float(FloatKind::F16),
+            ElemType::Float(FloatKind::F32),
+        );
+        let scheme = QuantScheme::default()
+            .with_value(QuantValue::E4M3)
+            .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+            .with_store(QuantStore::PackedU32(0));
+        let packings = MatmulOperands {
+            rhs: Some(Packing {
+                operand: Operand::packed(K, 4, K, 32, 4),
+                scheme,
+            }),
+            ..MatmulOperands::all(None)
+        };
+        let item_with = |lhs| MatmulWorkItem {
+            elements: MatmulOperands {
+                lhs,
+                rhs: e4m3,
+                out: ElemType::Float(FloatKind::BF16),
+            },
+            sum: f32,
+            layouts: MatmulOperands {
+                lhs: MatmulLayout::Row,
+                rhs: MatmulLayout::Col,
+                out: MatmulLayout::Row,
+            },
+            blocks: Some(MatmulBlocks {
+                packings,
+                m: 128,
+                n: 128,
+                k: 512,
+            }),
+            rows: MatmulRows::Tiled,
+            destination: MatmulDestination::Buffer,
+            dimensions: MatmulDimensions::INSIDE_BLOCKS,
+            reading: MatmulReading::AsStored,
+            sources: MatmulOperands::all(OperandSource::Direct),
+        };
+        let room = RingRoom {
+            stage_bytes: 0,
+            budget_bytes: 0,
+        };
+        let settings = CubeStagedMatmulMicrokernelSettings::DEFAULT;
+
+        let fp8_item = item_with(e4m3);
+        let fp8_cube = CubeStagedMatmulMicrokernel::candidates(&hw, &fp8_item, &settings)
+            .find(|c| c.decoded() == Some(e4m3))
+            .expect("rtx_pro_6000 should admit e4m3 decoded stage");
+        let fp8_walk = CubeStagedMatmulResolved::new(&fp8_cube, fp8_item.packings(), room);
+        assert!(fp8_walk.has_block_scale());
+        assert!(!fp8_walk.block_scaled.lhs && fp8_walk.block_scaled.rhs);
+        assert_eq!(fp8_walk.fill_shift_log2.rhs, 0);
+
+        let f16_item = item_with(f16);
+        let f16_cube = CubeStagedMatmulMicrokernel::candidates(&hw, &f16_item, &settings)
+            .find(|c| c.decoded() == Some(f16))
+            .expect("rtx_pro_6000 should admit f16 decoded stage");
+        let f16_walk = CubeStagedMatmulResolved::new(&f16_cube, f16_item.packings(), room);
+        assert!(!f16_walk.has_block_scale());
+    }
 }

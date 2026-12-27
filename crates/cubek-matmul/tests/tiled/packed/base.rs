@@ -78,6 +78,13 @@ pub(crate) enum PackedFormat {
     Mxfp8FinerThanE4M3,
     /// [`Mxfp8FinerThanE4M3`](Self::Mxfp8FinerThanE4M3) with every value on a step of `e4m3`.
     Mxfp8OnE4M3Steps,
+    /// MXFP8 `e4m3` whose blocks alternate `2^-11` and `2^2` (an 8192x scale spread) within each
+    /// row, with codes sized so both small-scale and large-scale blocks contribute to every dot
+    /// product.
+    Mxfp8MixedScales,
+    /// MXFP8 `e4m3` with near-maximum `ue8m0` block scales (`2^112`..`2^118`), far past `e4m3`'s
+    /// 448 ceiling while keeping each block and `bf16` dot product finite.
+    Mxfp8LargestScales,
 }
 
 impl PackedFormat {
@@ -114,12 +121,14 @@ impl PackedFormat {
                 block_scales(&nvfp4_scheme()),
                 BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32),
             ]),
-            Self::Mxfp8 | Self::Mxfp8FinerThanE4M3 | Self::Mxfp8OnE4M3Steps => {
-                QuantScheme::default()
-                    .with_value(QuantValue::E4M3)
-                    .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
-                    .with_store(QuantStore::PackedU32(0))
-            }
+            Self::Mxfp8
+            | Self::Mxfp8FinerThanE4M3
+            | Self::Mxfp8OnE4M3Steps
+            | Self::Mxfp8MixedScales
+            | Self::Mxfp8LargestScales => QuantScheme::default()
+                .with_value(QuantValue::E4M3)
+                .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+                .with_store(QuantStore::PackedU32(0)),
             Self::Mxfp8E5M2 => QuantScheme::default()
                 .with_value(QuantValue::E5M2)
                 .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
@@ -439,6 +448,7 @@ impl PackedSlabsSpec {
         let small = match self.format {
             PackedFormat::Mxfp8FinerThanE4M3 => Some([1., 5., 9., 13.]),
             PackedFormat::Mxfp8OnE4M3Steps => Some([4., 8., 12., 16.]),
+            PackedFormat::Mxfp8LargestScales => Some([0.015_625, 0.031_25, 0.046_875, 0.0625]),
             _ => None,
         };
         let codes: Vec<f32> = match scheme.value {
@@ -452,6 +462,7 @@ impl PackedSlabsSpec {
         (0..self.slabs * self.rows * self.k)
             .map(|i| {
                 let (block_at, within) = (i / block, i % block);
+                let block_in_row = (i % self.k) / block;
                 let h = hashed(block_at, self.seed);
                 let mantissa = match block_scales(scheme).dtype {
                     ScaleDtype::UE8M0 => MANTISSAS[0],
@@ -461,14 +472,27 @@ impl PackedSlabsSpec {
                     PackedFormat::Nvfp4WideBlockScales
                     | PackedFormat::Nvfp4WideBlockScalesRowFactored => 7 - (i / self.k % 12) as i32,
                     PackedFormat::Mxfp8FinerThanE4M3 | PackedFormat::Mxfp8OnE4M3Steps => -11,
+                    PackedFormat::Mxfp8MixedScales => [-11, 2][block_in_row % 2],
+                    PackedFormat::Mxfp8LargestScales => [112, 114, 116, 118][block_in_row % 4],
                     _ => -headroom - ((h / 4) % 3) as i32,
                 };
                 let scale = mantissa * 2f32.powi(exponent);
-                let pick = hashed(i, self.seed) % (2 * codes.len());
-                let code = match within {
-                    0 => anchor,
-                    _ if pick < codes.len() || small.is_some() => codes[pick % codes.len()],
-                    _ => -codes[pick - codes.len()],
+                let code = match (self.format, within) {
+                    (_, 0) => anchor,
+                    (PackedFormat::Mxfp8MixedScales, _) if block_in_row % 2 == 0 => {
+                        [1., 5., 9., 13.][hashed(i, self.seed) % 4]
+                    }
+                    (PackedFormat::Mxfp8MixedScales, _) => {
+                        [1. / 512., 2. / 512., 3. / 512., 4. / 512.][hashed(i, self.seed) % 4]
+                    }
+                    _ => {
+                        let pick = hashed(i, self.seed) % (2 * codes.len());
+                        if pick < codes.len() || small.is_some() {
+                            codes[pick % codes.len()]
+                        } else {
+                            -codes[pick - codes.len()]
+                        }
+                    }
                 };
                 code * scale
             })
