@@ -235,6 +235,12 @@ impl PlaneShuffleAttentionMicrokernel {
     pub fn window_bytes(&self, _item: &AttentionWorkItem) -> usize {
         0
     }
+
+    /// Lower bound on 32-bit registers one unit holds for `item`: every row's query, output and
+    /// softmax state, plus each key and value in flight.
+    pub fn registers_per_unit(&self, item: &AttentionWorkItem) -> u32 {
+        registers_per_unit(self.listed_as(), item)
+    }
 }
 
 impl PlaneShuffleAttentionMicrokernel {

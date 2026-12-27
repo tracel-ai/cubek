@@ -340,6 +340,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         let item = problem.work_item();
         let microkernel =
             HypercubeUnstagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+        problem.admit_registers_on(hw, microkernel.cube().plane().registers_per_unit(&item))?;
         let partitioning = match problem.queries {
             QueryLayout::EndToEnd { .. } => AttentionPartitioning::split_keys_packed_queries(
                 problem.space(),
@@ -401,10 +402,10 @@ mod tests {
         FP8_CACHES, cached, featureless, offering, offering_fp8, prepares, qwen, reach,
     };
     use crate::kernels::{
-        ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_PAST_DEVICE, AttentionCacheLayout,
-        HYPERCUBE_CUBES_UNMET, HypercubeLastArrivalShuffleAttentionRoutine,
-        HypercubeShufflePartialAttentionRoutine, LastArrivalHypercubeShuffleMerge,
-        PartialHypercubeShuffleMerge,
+        ATTENTION_REGISTERS_PAST_DEVICE, ATTENTION_WORKSPACE_ABSENT,
+        ATTENTION_WORKSPACE_PAST_DEVICE, AttentionCacheLayout, HYPERCUBE_CUBES_UNMET,
+        HypercubeLastArrivalShuffleAttentionRoutine, HypercubeShufflePartialAttentionRoutine,
+        LastArrivalHypercubeShuffleMerge, PartialHypercubeShuffleMerge,
     };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::attention::{Q, S};
@@ -429,17 +430,27 @@ mod tests {
         hw
     }
 
-    /// Every setting `R` lists on each of `devices` prepares.
+    /// Every setting `R` lists on each of `devices` prepares; one other than the default may
+    /// exceed a device's register or cube limits and says so.
     fn assert_every_setting_prepares<R: Routine<Problem = AttentionRoutineProblem>>(
         devices: &[Hardware],
     ) {
         for hw in devices {
             let settings = R::settings(hw);
             assert!(!settings.is_empty());
-            for settings in settings {
+            for (position, settings) in settings.into_iter().enumerate() {
                 for problem in problems() {
                     let prepared = R::prepare(hw, &problem, &settings);
-                    assert!(prepared.is_ok(), "{settings} on {hw:?}: {prepared:?}");
+                    let outgrown = matches!(
+                        prepared,
+                        Err(Decline::SharedMemoryPastDevice { .. }
+                            | Decline::CubePastDevice { .. }
+                            | ATTENTION_REGISTERS_PAST_DEVICE)
+                    );
+                    assert!(
+                        prepared.is_ok() || (position > 0 && outgrown),
+                        "{settings} on {hw:?}: {prepared:?}"
+                    );
                 }
             }
         }
@@ -458,18 +469,21 @@ mod tests {
         ]);
     }
 
-    /// Every setting of either routine lines the query, the keys and the values at one width:
-    /// the plane shuffle binds its tiles at the query's.
+    /// Every setting of either routine that prepares lines the query, the keys and the values at
+    /// one width: the plane shuffle binds its tiles at the query's.
     #[test]
     fn every_setting_lines_its_tiles_at_one_width() {
         fn assert_one_width<M: HypercubeShuffleMerge>() {
             for hw in [devices::m2_pro(), devices::h100()] {
+                let mut checked = 0usize;
                 for settings in HypercubeShuffleAttentionRoutine::<M>::settings(&hw) {
                     for problem in problems() {
-                        let (blueprint, _) = HypercubeShuffleAttentionRoutine::<M>::prepare(
+                        let Ok((blueprint, _)) = HypercubeShuffleAttentionRoutine::<M>::prepare(
                             &hw, &problem, &settings,
-                        )
-                        .expect("every setting should prepare");
+                        ) else {
+                            continue;
+                        };
+                        checked += 1;
                         let widths = &blueprint.widths;
                         assert_eq!(
                             [widths.key, widths.value],
@@ -478,15 +492,16 @@ mod tests {
                         );
                     }
                 }
+                assert!(checked > 0, "no settings prepared on {hw:?}");
             }
         }
         assert_one_width::<PartialHypercubeShuffleMerge>();
         assert_one_width::<LastArrivalHypercubeShuffleMerge>();
     }
 
-    /// Every setting serves a cache of any length, down to one key, and a prompt whose boxes of
-    /// queries already fill the device: a call inside an autotune key's bucket must run what the
-    /// key elected at its representative.
+    /// Every setting that fits the device's registers serves a cache of any length, down to one
+    /// key, and a prompt whose boxes of queries already fill the device: a call inside an
+    /// autotune key's bucket must run what the key elected at its representative.
     #[test]
     fn every_setting_serves_any_cache_length_and_fill() {
         let hw = devices::h100();
@@ -495,7 +510,27 @@ mod tests {
         };
         let prompt =
             AttentionRoutineProblem::dense((1, 32, 32), (4096, 4096), (128, 128), F16).unbounded();
-        for settings in HypercubeShufflePartialAttentionRoutine::settings(&hw) {
+        let mut served = 0usize;
+        for (position, settings) in HypercubeShufflePartialAttentionRoutine::settings(&hw)
+            .into_iter()
+            .enumerate()
+        {
+            let rep =
+                HypercubeShufflePartialAttentionRoutine::prepare(&hw, &decode(1500), &settings);
+            if let Err(err) = rep {
+                assert!(position > 0, "lead setting must prepare: {err:?}");
+                assert_eq!(err, ATTENTION_REGISTERS_PAST_DEVICE, "{settings}");
+                for problem in [decode(1), decode(5), decode(100), prompt.clone()] {
+                    assert_eq!(
+                        HypercubeShufflePartialAttentionRoutine::prepare(&hw, &problem, &settings)
+                            .err(),
+                        Some(ATTENTION_REGISTERS_PAST_DEVICE),
+                        "{settings}"
+                    );
+                }
+                continue;
+            }
+            served += 1;
             for problem in [
                 decode(1),
                 decode(5),
@@ -508,6 +543,7 @@ mod tests {
                 assert!(prepared.is_ok(), "{settings}: {:?}", prepared.err());
             }
         }
+        assert!(served > 0);
     }
 
     /// Every setting declines where the device commits to no one plane width, rather than

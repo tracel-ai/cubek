@@ -202,6 +202,24 @@ impl AttentionRoutineProblem {
         required.fits_allocation_limit(hw.properties.memory.max_page_size)
     }
 
+    /// Nothing, where `registers` fits within `hw`'s stated addressable 32-bit registers per unit
+    /// (`unit_register_count`), or where `hw` states no limit.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_REGISTERS_PAST_DEVICE`] where `registers` exceeds `hw`'s `unit_register_count`.
+    pub fn admit_registers_on(&self, hw: &Hardware, registers: u32) -> Result<(), Decline> {
+        let within = hw
+            .properties
+            .hardware
+            .unit_register_count()
+            .is_none_or(|limit| registers as usize <= limit);
+        match within {
+            true => Ok(()),
+            false => Err(ATTENTION_REGISTERS_PAST_DEVICE),
+        }
+    }
+
     /// Nothing, where `hw` runs every element of this problem: it computes in and stores the
     /// query's, and stores each side of the cache's. What every routine checks as it prepares.
     ///
@@ -543,6 +561,12 @@ impl EstimatedProblem for AttentionRoutineProblem {
 /// What a routine that reads float keys and values declines on a packed cache.
 pub const ATTENTION_PACKED_UNREAD: Decline = Decline::Unserved {
     why: "this attention routine reads float keys and values, not a packed cache",
+};
+
+/// What a routine declines where its microkernel's per-unit register estimate exceeds the
+/// device's addressable 32-bit register count (`unit_register_count`).
+pub const ATTENTION_REGISTERS_PAST_DEVICE: Decline = Decline::Unserved {
+    why: "this launch's per-unit register estimate exceeds the device's unit register count",
 };
 
 /// What a problem's query dimension `Q` walks: the query positions of one head, or the heads of one
