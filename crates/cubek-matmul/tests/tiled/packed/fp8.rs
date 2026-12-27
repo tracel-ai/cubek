@@ -21,6 +21,7 @@ use cubek_matmul::tiled::storage::{matrix_storage, tile};
 use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M, N};
+use cubek_std::routine::Routine;
 use cubek_test_utils::{ScopeChecker, TestInput};
 
 use crate::matmul::{Declines, skip_unless_matrix_instruction};
