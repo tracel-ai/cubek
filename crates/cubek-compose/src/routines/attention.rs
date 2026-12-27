@@ -735,11 +735,13 @@ pub fn run_hypercube_last_arrival_shuffle_attention<
         let key = PackedStepReads {
             tile: operands.input1_tile(partitioning),
             fixup: operands.optional_input3_tile(partitioning),
-        };
+        }
+        .with_codebooks_staged();
         let value = PackedStepReads {
             tile: operands.input2_tile(partitioning),
             fixup: ComptimeOption::new_None(),
-        };
+        }
+        .with_codebooks_staged();
         run_hypercube_last_arrival_reads::<Sum, Eq, Eo, N, PackedStepReads, PackedStepReads>(
             operands,
             &key,
@@ -936,11 +938,13 @@ pub fn run_hypercube_shuffle_partial_attention<EA: Numeric, EL: Numeric, ER: Num
         let key = PackedStepReads {
             tile: operands.input1_tile(partitioning),
             fixup: operands.optional_input3_tile(partitioning),
-        };
+        }
+        .with_codebooks_staged();
         let value = PackedStepReads {
             tile: operands.input2_tile(partitioning),
             fixup: ComptimeOption::new_None(),
-        };
+        }
+        .with_codebooks_staged();
         run_hypercube_partial_reads::<Sum, Eq, N, PackedStepReads, PackedStepReads>(
             operands,
             &key,

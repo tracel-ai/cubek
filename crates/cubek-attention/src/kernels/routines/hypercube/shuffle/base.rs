@@ -1,8 +1,8 @@
 use crate::kernels::{
     AttentionBinding, AttentionBlueprint, AttentionCacheBinding, AttentionPartitioning,
     AttentionRoutineProblem, AttentionSlotsShape, AttentionTensors, AttentionWorkspaceView,
-    HYPERCUBE_ONE_CUBE, HypercubeMerge, HypercubeShuffleMerge, PACKED_QUERIES_UNREAD, QueryLayout,
-    QueryOrder, ScoreTablesLaunch,
+    HYPERCUBE_ONE_CUBE, HypercubeMerge, HypercubeShuffleMerge, PACKED_QUERIES_UNREAD, PackedLayout,
+    QueryLayout, QueryOrder, ScoreTablesLaunch,
 };
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
@@ -160,9 +160,9 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     /// Then what the product leaves out, off the default: two and four cubes on a box; one and
     /// eight keys in flight; four units on a key at one to eight keys in flight, and eight at one
     /// and eight, crossed because both size the step and the registers; and thirty-two units on a
-    /// key — one entry on wide-register devices, or crossed with cube splits, planes along keys
-    /// and keys in flight on tight-register (`<= 128`) devices so wide heads avoid spilling. A
-    /// step spans one key a team to thirty-two a plane.
+    /// key — one entry on wide-register devices, or crossed with cube splits up to sixty-four,
+    /// planes along keys and keys in flight on tight-register (`<= 128`) devices so wide heads
+    /// avoid spilling. A step spans one key a team to thirty-two a plane.
     ///
     /// Nothing where the device cannot merge this way, where every one of them declines.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
@@ -223,7 +223,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
             .unit_register_count()
             .is_some_and(|count| count <= COMPACT_UNIT_REGISTER_COUNT)
         {
-            for cubes in [4, 8, 16, 32] {
+            for cubes in [4, 8, 16, 32, 64] {
                 for planes in [1, 2, 4] {
                     for keys_in_flight in [1, 2, 4] {
                         // Four planes with one key in flight adds sync/merge overhead without
@@ -311,9 +311,9 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         }
     }
 
-    /// A cube holds its planes along the keys, and the shared memory its microkernel and its merge
-    /// ask for. The cubes sharing a box are its settings' count, whatever the keys
-    /// ([`AttentionPartitioning::new`]). Declines where the device cannot merge this way, and
+    /// A cube holds its planes along the keys, and the shared memory its microkernel, its merge and
+    /// a packed cache's codebooks ask for. The cubes sharing a box are its settings' count, whatever
+    /// the keys ([`AttentionPartitioning::new`]). Declines where the device cannot merge this way, and
     /// serves a cache of any length, at any device fill: neither is a call's to decline, since an
     /// autotune key prepares its candidates at one representative for every call of its bucket.
     /// A second launch's merge is prepared by the strategy that launches it.
@@ -356,9 +356,15 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
                 QueryOrder::InOrder,
             ),
         };
+        let codebooks = problem
+            .cache
+            .packed()
+            .map(PackedLayout::staged_codebook_bytes);
         let cube = CubeResources {
             plane_width: hw.plane_dim()?,
-            shared_memory: microkernel.shared_memory(&item) + M::MERGE.shared_memory(),
+            shared_memory: microkernel.shared_memory(&item)
+                + M::MERGE.shared_memory()
+                + codebooks.unwrap_or(0),
         };
         let grid = Grid::new(hw, partitioning.as_tile(), cube)?;
         let mut vectorization = Vectorization::new();
@@ -398,12 +404,13 @@ impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
 mod tests {
     use super::*;
     use crate::kernels::test_support::{
-        FP8_CACHES, cached, featureless, offering, offering_fp8, prepares, qwen, reach,
+        FP8_CACHES, cached, featureless, offering, offering_fp8, packed_layout, prepares, qwen,
+        reach,
     };
     use crate::kernels::{
         ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_PAST_DEVICE, AttentionCacheLayout,
         HYPERCUBE_CUBES_UNMET, HypercubeLastArrivalShuffleAttentionRoutine,
-        HypercubeShufflePartialAttentionRoutine, LastArrivalHypercubeShuffleMerge,
+        HypercubeShufflePartialAttentionRoutine, KeyFixup, LastArrivalHypercubeShuffleMerge,
         PartialHypercubeShuffleMerge,
     };
     use cubecl::ir::{ElemType, FloatKind};
@@ -607,14 +614,14 @@ mod tests {
         );
     }
 
-    /// A decode step's cache is cut across two to thirty-two cubes, and each cube's planes into
-    /// one, four or eight runs of it.
+    /// A decode step's cache is cut across two to sixty-four cubes on a device of tight registers,
+    /// and each cube's planes into one, four or eight runs of it.
     #[test]
     fn a_decode_step_reaches_every_split_of_its_keys() {
         let hw = offering(devices::m2_pro(), 8);
         let settings = HypercubeLastArrivalShuffleAttentionRoutine::settings(&hw);
         let cubes: BTreeSet<usize> = settings.iter().map(|s| s.cubes_along_keys.get()).collect();
-        for count in [2, 4, 8, 16, 32] {
+        for count in [2, 4, 8, 16, 32, 64] {
             assert!(cubes.contains(&count), "cubes along keys {cubes:?}");
         }
         let planes: BTreeSet<usize> = settings
@@ -637,6 +644,37 @@ mod tests {
             steps.first() <= Some(&2) && steps.last() >= Some(&32),
             "hypercube steps {steps:?}"
         );
+    }
+
+    /// A cube holds a copy of every codebook a packed cache is read through, the keys', their
+    /// fix-up's and the values', beside the word it merges on: a device a byte short of them
+    /// declines.
+    #[test]
+    fn a_packed_cache_takes_shared_memory_for_its_codebooks() {
+        let entries = 3 << 8;
+        let bytes = entries * size_of::<f32>() + size_of::<u32>();
+        let [decode, _] = problems();
+        let packed = AttentionRoutineProblem {
+            head_dim_count: 2 * decode.value_dim_count,
+            cache: AttentionCacheLayout::Packed {
+                layout: packed_layout(8, 8, KeyFixup::Qjl),
+                page_size: None,
+            },
+            ..decode
+        };
+        let prepares_in = |max_shared_memory_size| {
+            let mut hw = devices::m2_pro();
+            devices::topology(&mut hw).max_shared_memory_size = max_shared_memory_size;
+            HypercubeLastArrivalShuffleAttentionRoutine::prepare(
+                &hw,
+                &packed,
+                &HypercubeShuffleAttentionRoutineSettings::DEFAULT,
+            )
+            .is_ok()
+        };
+
+        assert!(prepares_in(bytes));
+        assert!(!prepares_in(bytes - 1));
     }
 
     /// The planes of `R` widen every FP8 cache's `e4m3` keys or values into the sum as they read

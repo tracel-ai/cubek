@@ -123,13 +123,12 @@ pub enum AttentionCacheLayout {
 }
 
 impl AttentionCacheLayout {
-    /// How a microkernel sees the keys and values lie: a packed cache's bit widths and fix-up are
-    /// its kernel's to read.
+    /// How a microkernel sees the keys and values lie.
     pub fn kind(&self) -> AttentionCacheKind {
         match *self {
             Self::Sequences => AttentionCacheKind::Sequences,
             Self::Pages { page_size } => AttentionCacheKind::Pages { page_size },
-            Self::Packed { .. } => AttentionCacheKind::Packed,
+            Self::Packed { layout, .. } => AttentionCacheKind::Packed(layout.codes()),
         }
     }
 

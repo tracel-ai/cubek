@@ -1,4 +1,4 @@
-use crate::attention::plane::{PlaneShuffleAttentionMicrokernel, StepReads, StepReadsExpand};
+use crate::attention::plane::{PlaneShuffleAttentionMicrokernel, StepReads};
 use crate::attention::walkers::{PlaneShuffleAttention, walk_reading_ahead};
 use crate::attention::{Q, StepRange, VisibleKeys};
 use cubecl::tile::{Region, Tile};
@@ -27,11 +27,12 @@ pub fn plane_shuffle_attention_microkernel<
     #[comptime] microkernel: PlaneShuffleAttentionMicrokernel,
 ) {
     let walk = rows.walk().range(steps.first_step, steps.step_count);
-    let mut plane = PlaneShuffleAttention::<EA, N>::open::<E>(
+    let mut plane = PlaneShuffleAttention::<EA, N>::open::<E, K, L>(
         &walk,
         query,
+        key,
+        value,
         scale,
-        key.per_tensor_scale(),
         value_dim,
         microkernel,
     );

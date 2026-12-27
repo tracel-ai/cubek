@@ -301,27 +301,36 @@ fn plane_staging(seq_kv: usize, item: &AttentionWorkItem, cube_space: &Space) ->
 
 /// 32-bit registers one unit at `settings` keeps for `item`: its lines of every row's query and
 /// output and their softmax state, and the lines of each key in flight, a packed cache's as the
-/// `f32`s they decode to. The compiler adds addressing on top.
+/// words that store them beside the key's and the value's norms and the key's dot with every row.
+/// The compiler adds addressing on top.
 fn registers_per_unit(
     settings: PlaneShuffleAttentionMicrokernelSettings,
     item: &AttentionWorkItem,
 ) -> u32 {
     let units_per_key = settings.units_per_key.get();
     let held = settings.seq_q.get() * ((item.head_dim + item.val_dim).div_ceil(units_per_key) + 2);
-    let element_bytes = |stored: ElemType| match item.cache {
-        AttentionCacheKind::Packed => size_of::<f32>(),
-        AttentionCacheKind::Sequences | AttentionCacheKind::Pages { .. } => stored.size(),
+    let step_bytes = match item.cache {
+        AttentionCacheKind::Packed(codes) => {
+            let word_bytes =
+                |code_bits: usize| code_bits.div_ceil(u32::BITS as usize) * size_of::<u32>();
+            word_bytes(codes.key_code_bits(item.head_dim.div_ceil(units_per_key)))
+                + word_bytes(codes.value_code_bits(item.val_dim.div_ceil(units_per_key)))
+                + 2 * size_of::<f32>()
+                + settings.seq_q.get() * item.sum.size()
+        }
+        AttentionCacheKind::Sequences | AttentionCacheKind::Pages { .. } => {
+            item.head_dim.div_ceil(units_per_key) * item.elements.key.size()
+                + item.val_dim.div_ceil(units_per_key) * item.elements.value.size()
+        }
     };
-    let key_bytes = item.head_dim.div_ceil(units_per_key) * element_bytes(item.elements.key);
-    let value_bytes = item.val_dim.div_ceil(units_per_key) * element_bytes(item.elements.value);
-    let in_flight = settings.keys_in_flight.get() * (key_bytes + value_bytes);
+    let in_flight = settings.keys_in_flight.get() * step_bytes;
     (held * item.sum.size() + in_flight).div_ceil(4) as u32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attention::AttentionReading;
+    use crate::attention::{AttentionReading, PackedCodes};
     use cubecl::ir::{ElemType, FloatKind};
 
     /// A unit's values in flight count at the value's element: an `e4m3` cache's keys beside
@@ -354,36 +363,46 @@ mod tests {
         );
     }
 
-    /// A packed cache's lines in flight count as the `f32`s they decode to, whatever the element
-    /// of the query they meet.
+    /// A packed cache's lines in flight count as the words that store them, once for both halves
+    /// of a key that carries a fix-up.
     #[test]
-    fn packed_lines_in_flight_count_as_they_decode() {
+    fn packed_lines_in_flight_count_as_their_words() {
         let f16 = ElemType::Float(FloatKind::F16);
-        let item = |cache| AttentionWorkItem {
-            elements: AttentionOperands {
-                query: f16,
-                key: f16,
-                value: f16,
-                out: f16,
-            },
-            sum: ElemType::Float(FloatKind::F32),
-            reading: AttentionReading::Rounded,
-            cache,
-            group: 4,
-            head_dim: 128,
-            val_dim: 128,
+        let registers = |key_lookups, keys_in_flight| {
+            let item = AttentionWorkItem {
+                elements: AttentionOperands {
+                    query: f16,
+                    key: f16,
+                    value: f16,
+                    out: f16,
+                },
+                sum: ElemType::Float(FloatKind::F32),
+                reading: AttentionReading::Rounded,
+                cache: AttentionCacheKind::Packed(PackedCodes {
+                    key_bits: 4,
+                    value_bits: 8,
+                    key_lookups,
+                }),
+                group: 4,
+                head_dim: 128 * key_lookups,
+                val_dim: 128,
+            };
+            let settings = PlaneShuffleAttentionMicrokernelSettings {
+                keys_in_flight: NonZeroUsize::new(keys_in_flight).unwrap(),
+                ..PlaneShuffleAttentionMicrokernelSettings::DEFAULT
+            };
+            registers_per_unit(settings, &item)
         };
-        let registers = |cache| {
-            registers_per_unit(
-                PlaneShuffleAttentionMicrokernelSettings::DEFAULT,
-                &item(cache),
-            )
-        };
-        // Two keys in flight, each unit holding 8 of a key's and 8 of a value's 128 elements, two
-        // bytes more each.
-        assert_eq!(
-            registers(AttentionCacheKind::Packed) - registers(AttentionCacheKind::Sequences),
-            2 * (8 + 8) * 2 / 4
-        );
+        let rows = PlaneShuffleAttentionMicrokernelSettings::DEFAULT
+            .seq_q
+            .get() as u32;
+        // Each unit holds 8 of a key's 128 codes in one word, 8 of a value's in two, both norms
+        // and a dot a row.
+        for key_lookups in [1, 2] {
+            assert_eq!(
+                registers(key_lookups, 2) - registers(key_lookups, 1),
+                1 + 2 + 2 + rows
+            );
+        }
     }
 }

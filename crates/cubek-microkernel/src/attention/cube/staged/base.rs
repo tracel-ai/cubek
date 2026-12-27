@@ -9,7 +9,7 @@ use crate::split_keys_merge::SlotBox;
 use crate::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use core::num::NonZeroUsize;
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{CopyEngine, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{CopyEngine, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::stage::{FragmentLoads, Pipelining, RingRoom, RingShape};
 use cubecl::tile::{Levels, Partitioning, Region, Space, StageStorage, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
@@ -612,7 +612,7 @@ impl CubeStagedAttentionPlan<'_> {
             let operand = match item.cache {
                 AttentionCacheKind::Pages { .. } => operand.without_register_fetch(),
                 // Its sides are stated at the element they decode to, which reads as a plain copy.
-                AttentionCacheKind::Packed => operand.converted_by_fill(),
+                AttentionCacheKind::Packed(_) => operand.converted_by_fill(),
                 AttentionCacheKind::Sequences => operand,
             };
             operand.moved_on(hw)
@@ -744,7 +744,14 @@ impl CubeStagedAttentionPlan<'_> {
     /// walk, once for all its planes.
     fn staging_count(&self, item: &AttentionWorkItem) -> AttentionStagingCount {
         let cube = self.cube;
-        let fill = StagedOperand::stage_fill(&item.stage(cube.seq_kv(), cube.cache_order()));
+        let fill = match item.cache {
+            AttentionCacheKind::Packed(codes) => MoveFill::Decoded {
+                value_bits: codes.key_bits as usize,
+            },
+            AttentionCacheKind::Sequences | AttentionCacheKind::Pages { .. } => {
+                StagedOperand::stage_fill(&item.stage(cube.seq_kv(), cube.cache_order()))
+            }
+        };
         AttentionStagingCount {
             seq_kv: cube.seq_kv(),
             ring: cube.ring,
@@ -806,7 +813,7 @@ impl AttentionMicrokernel for CubeStagedAttentionMicrokernel {
 mod tests {
     use super::*;
     use crate::attention::plane::PlaneFragmentAttentionMicrokernelSettings;
-    use crate::attention::{AttentionCacheKind, AttentionReading, G, Q};
+    use crate::attention::{AttentionCacheKind, AttentionReading, G, PackedCodes, Q};
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::launch::Decline;
@@ -1181,7 +1188,11 @@ mod tests {
         let mut hw = offering_f16(devices::bare_strix_halo(), 16);
         devices::topology(&mut hw).max_shared_memory_size = 101_376;
         let mut packed = f16_item();
-        packed.cache = AttentionCacheKind::Packed;
+        packed.cache = AttentionCacheKind::Packed(PackedCodes {
+            key_bits: 4,
+            value_bits: 4,
+            key_lookups: 1,
+        });
         let mut widened = f16_item();
         widened.elements.key = E4M3;
         widened.elements.value = E4M3;

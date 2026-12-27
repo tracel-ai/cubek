@@ -1,5 +1,5 @@
 use super::CubeUnstagedAttentionMicrokernel;
-use crate::attention::plane::{StepReads, StepReadsExpand};
+use crate::attention::plane::StepReads;
 use crate::attention::walkers::{
     PlaneShuffleAttention, row_group, split_planes_in_slots, store_shuffle_plane_partials,
     walk_pages, walk_reading_ahead,
@@ -130,11 +130,12 @@ fn unstaged_walk<EA: Float, E: Float, N: Size, K: StepReads<N>, L: StepReads<N>>
     #[comptime] value_dim: usize,
     #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
 ) -> PlaneShuffleAttention<EA, N> {
-    let mut planes = PlaneShuffleAttention::<EA, N>::open::<E>(
+    let mut planes = PlaneShuffleAttention::<EA, N>::open::<E, K, L>(
         walk,
         query,
+        key,
+        value,
         scale,
-        key.per_tensor_scale(),
         value_dim,
         microkernel.plane,
     );

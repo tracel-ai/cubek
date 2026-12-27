@@ -1,6 +1,6 @@
-//! A packed cache read as it lies by the staged cube: each step of keys and values decoded into
-//! its stage once, for every query of the cube. Its output is the host's attention over the
-//! decoded rows.
+//! A packed cache read as it lies: by the staged cube, which decodes each step of keys and values
+//! into its stage once, for every query of the cube, and by the hypercube shuffles, whose units
+//! decode each line where they use it. Their output is the host's attention over the decoded rows.
 
 use cubecl::client::Client;
 use cubecl::prelude::*;
@@ -17,7 +17,7 @@ use cubek_test_utils::{
     HostAttention, HostData, HostDataType, PackedVectors, TestInput, TestOutcome, ValidationResult,
 };
 
-use crate::attention::{AttentionCase, PROMPT, PROMPT_WIDE};
+use crate::attention::{AttentionCase, DECODE, PROMPT, PROMPT_WIDE};
 
 /// Bits per coordinate of the codes, keys and values alike.
 const BITS: u32 = 4;
@@ -103,9 +103,9 @@ impl PackedSide {
     }
 }
 
-/// Every setting of the staged cube on `case` over a packed cache, against the host's attention
-/// over the decoded rows: a broken setting fails, and one this device declines reports a skip.
-fn check_packed(case: AttentionCase) {
+/// Every setting of `kernel` on `case` over a packed cache, against the host's attention over the
+/// decoded rows: a broken setting fails, and one this device declines reports a skip.
+fn check_packed(case: AttentionCase, kernel: AttentionKernel) {
     let client: Client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     let AttentionCase {
@@ -160,11 +160,11 @@ fn check_packed(case: AttentionCase) {
         }
     }
 
-    let staged = AttentionCandidate::list(&hw)
+    let listed = AttentionCandidate::list(&hw)
         .into_iter()
         .map(|candidate| *candidate.settings())
-        .filter(|settings| settings.kernel() == AttentionKernel::CubeStaged);
-    for settings in staged {
+        .filter(|settings| settings.kernel() == kernel);
+    for settings in listed {
         let lengths = TestInput::builder(client.clone(), Shape::new([1]))
             .dtype(u32::elem_type_native())
             .custom(vec![seq_kv as f32])
@@ -224,10 +224,31 @@ fn check_packed(case: AttentionCase) {
 
 #[test]
 fn the_staged_cube_reads_a_packed_cache_as_the_host_decodes_it() {
-    check_packed(PROMPT);
+    check_packed(PROMPT, AttentionKernel::CubeStaged);
 }
 
 #[test]
 fn every_staged_cube_setting_reads_a_packed_cache_at_a_head_dim_of_128() {
-    check_packed(PROMPT_WIDE);
+    check_packed(PROMPT_WIDE, AttentionKernel::CubeStaged);
+}
+
+/// A decode step at a head dim of 256, over keys that fill neither the last step nor every cube.
+#[test]
+fn every_hypercube_shuffle_setting_reads_a_packed_cache_as_the_host_decodes_it() {
+    let decode = AttentionCase {
+        batch: 1,
+        heads: 16,
+        kv_heads: 4,
+        seq_q: 1,
+        seq_kv: 1187,
+        head_dim: 256,
+        val_dim: 256,
+        ..DECODE
+    };
+    for kernel in [
+        AttentionKernel::HypercubeLastArrivalShuffle,
+        AttentionKernel::HypercubeShufflePartial,
+    ] {
+        check_packed(decode, kernel);
+    }
 }

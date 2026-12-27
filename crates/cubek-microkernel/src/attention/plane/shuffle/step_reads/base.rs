@@ -1,3 +1,4 @@
+use crate::attention::plane::LineDeal;
 use cubecl::tile::Region;
 use cubecl::tile::layout::PageEntry;
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -18,13 +19,28 @@ pub struct StepWalk {
     pub units_per_key: usize,
 }
 
-/// The lines a step's teams load from one operand, keys or values: the unit's lines of each of
-/// its team's keys of `step`, every load issued before any is used. Lines past `lines` always read
-/// zero; keys past `walk.attended` read zero when `checked`.
+/// The rows a unit meets its lines of a step's keys with: `rows` rows, each of `keys_in_flight`
+/// keys meeting each in `lines_per_unit` lines.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct HeldRows {
+    pub rows: usize,
+    pub keys_in_flight: usize,
+    pub lines_per_unit: usize,
+}
+
+/// One operand of a step, keys or values, as a plane's teams read it, keep it and meet it with
+/// their rows: each unit loads its lines of each of its team's keys ([`StepReads::load`]), every
+/// load issued before any is used, and holds them its operand's way until it dots them with the
+/// queries ([`StepReads::partial_dots`]) or adds them to the outputs
+/// ([`StepReads::add_weighted`]).
 #[cube]
 pub trait StepReads<N: Size>: CubeType + Sized {
-    /// The element its lines arrive in: the operand's own, or what a packed one decodes to.
-    type Element: Float;
+    /// What a unit's registers hold of a step between its loads and their use.
+    type Held: CubeType;
+
+    /// How the lines of a row are dealt to a team's units, of this operand and of the rows it
+    /// meets.
+    fn deal(&self) -> comptime_type!(LineDeal);
 
     /// Load this unit's lines for each key its team owns in `step`.
     ///
@@ -37,17 +53,46 @@ pub trait StepReads<N: Size>: CubeType + Sized {
     ///
     /// # Guarantees
     ///
-    /// - Returns `walk.keys_in_flight * lines.div_ceil(walk.units_per_key)` vectors.
-    /// - Every line `>= lines` reads zero; when `checked`, every key `>= walk.attended` reads zero.
+    /// - Reads no line `>= lines` and, when `checked`, none of a key `>= walk.attended`: such a key
+    ///   scores zero and adds nothing.
     fn load(
         &self,
         step: &Region,
         walk: &StepWalk,
         #[comptime] lines: usize,
         #[comptime] checked: bool,
-    ) -> Array<Vector<Self::Element, N>>;
+    ) -> Self::Held;
 
-    /// The one scale every line [`load`](Self::load) returns is multiplied by: the per-tensor
+    /// How many of a plane's `rows` rows one call of [`partial_dots`](Self::partial_dots) meets,
+    /// a divisor of them: every row where using a line costs a decode, one where it costs nothing
+    /// and the scores of the rows after would only wait in registers.
+    fn rows_met_together(&self, #[comptime] rows: usize) -> comptime_type!(usize);
+
+    /// This unit's part of each key's dot with each of the `shape.rows` rows of `queries` from
+    /// `first_row` on, which holds each row's lines together as [`deal`](Self::deal) deals them:
+    /// `keys_in_flight` dots a row, a row's together, without the
+    /// [per-tensor scale](Self::per_tensor_scale).
+    fn partial_dots<EA: Float>(
+        &self,
+        held: &Self::Held,
+        queries: &Array<Vector<EA, N>>,
+        #[comptime] first_row: usize,
+        #[comptime] shape: HeldRows,
+    ) -> Array<EA>;
+
+    /// Each row of `sums` times its entry of `corrections`, with the values `held` added, each
+    /// under its entry of `weights`, `keys_in_flight` weights a row, a row's together, and without
+    /// the [per-tensor scale](Self::per_tensor_scale).
+    fn add_weighted<EA: Float>(
+        &self,
+        held: &Self::Held,
+        weights: &Array<EA>,
+        corrections: &Array<EA>,
+        sums: &mut Array<Vector<EA, N>>,
+        #[comptime] shape: HeldRows,
+    );
+
+    /// The one scale every line [`load`](Self::load) reads is multiplied by: the per-tensor
     /// scale the operand is stored under, which its lines are read without and the sums they enter
     /// take on once. `1` where the lines are the operand's values whole.
     fn per_tensor_scale(&self) -> f32;

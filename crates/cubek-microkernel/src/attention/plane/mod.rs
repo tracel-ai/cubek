@@ -7,7 +7,8 @@ pub use fragment::{
     PlaneFragmentAttentionMicrokernel, PlaneFragmentAttentionMicrokernelSettings, QueryHolder,
     ROW_STATE_HELD_BY_UNIT, ScoreHolder,
 };
+pub(crate) use shuffle::dealt_line;
 pub use shuffle::{
-    PackedStepReads, PlaneShuffleAttentionMicrokernel, PlaneShuffleAttentionMicrokernelSettings,
-    StepReads, StepReadsExpand, StepWalk, TileStepReads,
+    HeldRows, LineDeal, PackedStepReads, PlaneShuffleAttentionMicrokernel,
+    PlaneShuffleAttentionMicrokernelSettings, StepReads, StepReadsExpand, StepWalk, TileStepReads,
 };

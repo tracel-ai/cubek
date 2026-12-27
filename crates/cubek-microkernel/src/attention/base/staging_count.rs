@@ -1,4 +1,6 @@
-use crate::attention::{AttentionOperand, AttentionOperands, AttentionWorkItem, G, Q, S};
+use crate::attention::{
+    AttentionCacheKind, AttentionOperand, AttentionOperands, AttentionWorkItem, G, Q, S,
+};
 use cubecl::tile::Space;
 use cubecl::tile::launch::{CopyEngine, MoveFill};
 use cubecl::tile::stage::{FragmentLoads, Pipelining, RingShape};
@@ -44,23 +46,28 @@ impl AttentionStagingCount {
         let rows = (cube_space.extent(Q) * cube_space.extent(G)) as u64;
         let keys = cube_space.extent(S) as u64;
         let (head, value) = (item.head_dim as u64, item.val_dim as u64);
-        let stream = |operand: AttentionOperand, elements: u64| {
-            let size = item.elements.get(operand).size();
+        let stream = |operand: AttentionOperand, row_count: u64, row: usize| {
             GlobalStream::new(
-                self.readers.get(operand) * elements * size as u64,
-                self.runs.get(operand) * size,
+                self.readers.get(operand) * row_count * item.stored_bytes(operand, row) as u64,
+                item.stored_bytes(operand, self.runs.get(operand)),
             )
+        };
+        let lookups = match item.cache {
+            AttentionCacheKind::Packed(_) => {
+                keys * (self.readers.key * head + self.readers.value * value)
+            }
+            AttentionCacheKind::Sequences | AttentionCacheKind::Pages { .. } => 0,
         };
         CubeStaging {
             shared_reads: 0,
             shared_writes: 0,
-            operations: 2.0 * (rows * keys * (head + value)) as f64,
+            operations: (2 * rows * keys * (head + value) + OPERATIONS_PER_LOOKUP * lookups) as f64,
             reads: vec![
-                stream(AttentionOperand::Query, rows * head),
-                stream(AttentionOperand::Key, keys * head),
-                stream(AttentionOperand::Value, keys * value),
+                stream(AttentionOperand::Query, rows, item.head_dim),
+                stream(AttentionOperand::Key, keys, item.head_dim),
+                stream(AttentionOperand::Value, keys, item.val_dim),
             ],
-            writes: vec![stream(AttentionOperand::Out, rows * value)],
+            writes: vec![stream(AttentionOperand::Out, rows, item.val_dim)],
             stages: keys.div_ceil(self.seq_kv.max(1) as u64),
             slot_count: self.ring.slot_count as u32,
             drain_atomics: 0,
@@ -72,5 +79,109 @@ impl AttentionStagingCount {
             engine: self.engine,
             fill: self.fill,
         }
+    }
+}
+
+/// What looking one packed code up takes of a unit, as [`CubeStaging::operations`] counts, two an
+/// instruction: extracting it, addressing its entry, loading it, and converting it.
+const OPERATIONS_PER_LOOKUP: u64 = 8;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attention::{AttentionReading, D, DV, PackedCodes};
+    use cubecl::ir::{ElemType, FloatKind};
+
+    const KEYS_COUNT: usize = 1024;
+    const COORDS_COUNT: usize = 128;
+
+    /// What a cube of `readers` planes a key, each on one query, moves and computes over
+    /// [`KEYS_COUNT`] keys of an `f16` cache stored as `cache`, its head dim `head_dim`.
+    fn staging(cache: AttentionCacheKind, head_dim: usize, readers: u64) -> CubeStaging {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let item = AttentionWorkItem {
+            elements: AttentionOperands {
+                query: f16,
+                key: f16,
+                value: f16,
+                out: f16,
+            },
+            sum: ElemType::Float(FloatKind::F32),
+            reading: AttentionReading::Rounded,
+            cache,
+            group: 1,
+            head_dim,
+            val_dim: COORDS_COUNT,
+        };
+        let count = AttentionStagingCount {
+            seq_kv: 1,
+            ring: AttentionStagingCount::UNPIPELINED,
+            engine: CopyEngine::Units,
+            fill: MoveFill::AsStored,
+            runs: AttentionOperands {
+                query: head_dim,
+                key: head_dim,
+                value: COORDS_COUNT,
+                out: COORDS_COUNT,
+            },
+            readers: AttentionOperands {
+                query: 1,
+                key: readers,
+                value: readers,
+                out: 1,
+            },
+        };
+        let space = Space::new(&[
+            (Q, 1),
+            (G, 1),
+            (S, KEYS_COUNT),
+            (D, head_dim),
+            (DV, COORDS_COUNT),
+        ]);
+        count.staging(&item, &space)
+    }
+
+    fn packed(key_lookups: usize) -> CubeStaging {
+        let codes = PackedCodes {
+            key_bits: 4,
+            value_bits: 8,
+            key_lookups,
+        };
+        staging(
+            AttentionCacheKind::Packed(codes),
+            COORDS_COUNT * key_lookups,
+            1,
+        )
+    }
+
+    /// A packed cache moves its codes, not the elements they decode to, and a key's codes once
+    /// however many codebooks they are read through.
+    #[test]
+    fn a_packed_cache_moves_its_codes() {
+        for key_lookups in [1, 2] {
+            let reads = packed(key_lookups).reads;
+            assert_eq!(reads[1].bytes as usize, KEYS_COUNT * COORDS_COUNT / 2);
+            assert_eq!(reads[2].bytes as usize, KEYS_COUNT * COORDS_COUNT);
+        }
+        let float = staging(AttentionCacheKind::Sequences, COORDS_COUNT, 1).reads;
+        assert_eq!(float[1].bytes as usize, KEYS_COUNT * COORDS_COUNT * 2);
+    }
+
+    /// Every reader of a packed cache looks its codes up again, on top of the products a float
+    /// cache takes.
+    #[test]
+    fn every_reader_looks_a_packed_cache_up() {
+        let codes = PackedCodes {
+            key_bits: 4,
+            value_bits: 4,
+            key_lookups: 1,
+        };
+        let float = staging(AttentionCacheKind::Sequences, COORDS_COUNT, 2).operations;
+        let looked_up = staging(AttentionCacheKind::Packed(codes), COORDS_COUNT, 2).operations;
+        let codes_count = 2 * KEYS_COUNT * COORDS_COUNT;
+        assert_eq!(
+            looked_up - float,
+            (2 * codes_count) as f64 * OPERATIONS_PER_LOOKUP as f64
+        );
     }
 }

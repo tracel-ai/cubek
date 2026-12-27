@@ -1,8 +1,8 @@
 use crate::attention::S;
-use crate::attention::plane::{StepReads, StepReadsExpand, StepWalk};
+use crate::attention::plane::{HeldRows, LineDeal, StepReads, StepReadsExpand, StepWalk};
 use core::marker::PhantomData;
 use cubecl::tile::layout::PageEntry;
-use cubecl::tile::{Region, Tile};
+use cubecl::tile::{Monoid, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// A float operand's lines, read where they lie through its tile, at `E`, the element it holds,
@@ -37,7 +37,11 @@ impl<E: Float> TileStepReads<E> {
 
 #[cube]
 impl<E: Float, N: Size> StepReads<N> for TileStepReads<E> {
-    type Element = E;
+    type Held = Array<Vector<E, N>>;
+
+    fn deal(&self) -> comptime_type!(LineDeal) {
+        comptime!(LineDeal::InTurn)
+    }
 
     fn load(
         &self,
@@ -56,6 +60,65 @@ impl<E: Float, N: Size> StepReads<N> for TileStepReads<E> {
             load_tile_unchecked::<E, N>(&window, walk, lines)
         } else {
             load_tile_checked::<E, N>(&window, step.origin(S), walk, lines, checked)
+        }
+    }
+
+    fn rows_met_together(&self, #[comptime] _rows: usize) -> comptime_type!(usize) {
+        1usize
+    }
+
+    fn partial_dots<EA: Float>(
+        &self,
+        held: &Array<Vector<E, N>>,
+        queries: &Array<Vector<EA, N>>,
+        #[comptime] first_row: usize,
+        #[comptime] shape: HeldRows,
+    ) -> Array<EA> {
+        let (rows, keys_in_flight) = comptime!((shape.rows, shape.keys_in_flight));
+        let lines_per_unit = comptime!(shape.lines_per_unit);
+        let mut dots = Array::<EA>::new(rows * keys_in_flight);
+        #[unroll]
+        for r in 0..rows {
+            #[unroll]
+            for c in 0..keys_in_flight {
+                let mut dot = EA::from_int(0);
+                #[unroll]
+                for p in 0..lines_per_unit {
+                    dot += Monoid::reduce::<EA, N>(
+                        queries[(first_row + r) * lines_per_unit + p]
+                            * Vector::cast_from(held[c * lines_per_unit + p]),
+                        N::value(),
+                        Monoid::Sum,
+                    );
+                }
+                dots[r * keys_in_flight + c] = dot;
+            }
+        }
+        dots
+    }
+
+    fn add_weighted<EA: Float>(
+        &self,
+        held: &Array<Vector<E, N>>,
+        weights: &Array<EA>,
+        corrections: &Array<EA>,
+        sums: &mut Array<Vector<EA, N>>,
+        #[comptime] shape: HeldRows,
+    ) {
+        let (rows, keys_in_flight) = comptime!((shape.rows, shape.keys_in_flight));
+        let lines_per_unit = comptime!(shape.lines_per_unit);
+        #[unroll]
+        for r in 0..rows {
+            #[unroll]
+            for p in 0..lines_per_unit {
+                let mut line = sums[r * lines_per_unit + p] * Vector::cast_from(corrections[r]);
+                #[unroll]
+                for c in 0..keys_in_flight {
+                    line += Vector::<EA, N>::cast_from(held[c * lines_per_unit + p])
+                        * Vector::cast_from(weights[r * keys_in_flight + c]);
+                }
+                sums[r * lines_per_unit + p] = line;
+            }
         }
     }
 

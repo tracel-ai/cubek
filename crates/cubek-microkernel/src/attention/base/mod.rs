@@ -17,4 +17,4 @@ pub use visible_keys::{InterleavedStepTurn, KeySpan, StepBias, StepRange, StepSp
 pub use work_item::AttentionRead;
 #[cfg(not(feature = "testing"))]
 pub(crate) use work_item::AttentionRead;
-pub use work_item::{AttentionCacheKind, AttentionReading, AttentionWorkItem};
+pub use work_item::{AttentionCacheKind, AttentionReading, AttentionWorkItem, PackedCodes};

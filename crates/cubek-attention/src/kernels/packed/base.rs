@@ -7,7 +7,7 @@ use cubecl::tile::kind::Field;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Indexing, Launcher, TileSpec, TileTensorLaunch};
 use cubecl::zspace::metadata::Metadata;
-use cubek_microkernel::attention::{B, D, DV, KV, S};
+use cubek_microkernel::attention::{B, D, DV, KV, PackedCodes, S};
 use cubek_std::routine::Breakable;
 use cubek_std::tensor::PlainTensor;
 use serde::{Deserialize, Serialize};
@@ -81,6 +81,23 @@ impl PackedLayout {
 }
 
 impl PackedLayout {
+    /// What a microkernel reads of it.
+    pub(crate) fn codes(self) -> PackedCodes {
+        PackedCodes {
+            key_bits: self.bits.key_bits,
+            value_bits: self.bits.value_bits,
+            key_lookups: 1 + self.fixup.bits() as usize,
+        }
+    }
+
+    /// Bytes of shared memory a cube that stages every codebook it reads holds them in: an `f32`
+    /// a code of the keys, of their fix-up and of the values.
+    pub(crate) fn staged_codebook_bytes(self) -> usize {
+        let codes = self.codes();
+        let entries = (codes.key_lookups << codes.key_bits) + (1 << codes.value_bits);
+        entries * size_of::<f32>()
+    }
+
     fn codes_bytes(coords: usize, bits: u32) -> usize {
         (coords * bits as usize).div_ceil(u8::BITS as usize)
     }

@@ -42,8 +42,31 @@ pub enum AttentionCacheKind {
     Sequences,
     /// In pools of pages of `page_size` positions of floats, each side in its own element.
     Pages { page_size: usize },
-    /// Codebook indices packed into words, which a stage's fill decodes as it reads them.
-    Packed,
+    /// Codebook indices packed into words, which a stage's fill decodes as it reads them, and a
+    /// plane shuffle where it uses them.
+    Packed(PackedCodes),
+}
+
+/// The codes a packed cache stores its keys and values as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PackedCodes {
+    pub key_bits: u32,
+    pub value_bits: u32,
+    /// How many shares of the head dim read the same codes, each through a codebook of its own:
+    /// two under a QJL fix-up.
+    pub key_lookups: usize,
+}
+
+impl PackedCodes {
+    /// Bits the codes of `coords` elements of a key's head dim take.
+    pub(crate) fn key_code_bits(self, coords: usize) -> usize {
+        coords.div_ceil(self.key_lookups) * self.key_bits as usize
+    }
+
+    /// Bits the codes of `coords` elements of a value take.
+    pub(crate) fn value_code_bits(self, coords: usize) -> usize {
+        coords * self.value_bits as usize
+    }
 }
 
 /// The elements an attention's operands reach its two matrix instructions in: the query and the
@@ -241,6 +264,20 @@ impl AttentionWorkItem {
 }
 
 impl AttentionWorkItem {
+    /// Bytes `operand` stores `elements` consecutive elements of one of its rows in, a packed
+    /// cache's their codes.
+    pub(crate) fn stored_bytes(&self, operand: AttentionOperand, elements: usize) -> usize {
+        match (operand, self.cache) {
+            (AttentionOperand::Key, AttentionCacheKind::Packed(codes)) => {
+                codes.key_code_bits(elements).div_ceil(8)
+            }
+            (AttentionOperand::Value, AttentionCacheKind::Packed(codes)) => {
+                codes.value_code_bits(elements).div_ceil(8)
+            }
+            _ => elements * self.elements.get(operand).size(),
+        }
+    }
+
     /// The elements its operands may reach its two matrix instructions in, the cache as stored
     /// first.
     pub(crate) fn readings_iter(&self) -> impl Iterator<Item = AttentionRead> {
@@ -279,7 +316,7 @@ impl AttentionWorkItem {
             (AttentionCacheKind::Sequences | AttentionCacheKind::Pages { .. }, true) => {
                 FragmentSource::Values(read)
             }
-            (AttentionCacheKind::Packed, _) | (_, false) => FragmentSource::Decoded,
+            (AttentionCacheKind::Packed(_), _) | (_, false) => FragmentSource::Decoded,
         };
         [
             source(self.elements.key, read.score),
