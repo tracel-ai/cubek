@@ -1,7 +1,8 @@
 use crate::matmul::{
     MatmulDim, MatmulDimensions, MatmulOperand, MatmulOperands, MatmulRead, MatmulWorkItem,
 };
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::quant::scheme::QuantValue;
 use cubecl::tile::launch::{CopyEngine, MoveFill, VectorRequirement};
 use cubecl::tile::stage::StagedOperands;
 use cubecl::tile::{Dimension, Space, StageStorage};
@@ -27,6 +28,17 @@ pub struct MatmulStage {
 }
 
 impl MatmulStage {
+    /// Whether `packing`'s raw codes match `stage` (an 8-bit float format), so the fill stages
+    /// raw codes unscaled beside the block scales and contraction applies each block's scale to
+    /// its partial sum instead of rounding the staged codes.
+    pub(crate) fn scales_in_contraction(packing: Packing, stage: ElemType) -> bool {
+        matches!(
+            (packing.scheme.value, stage),
+            (QuantValue::E4M3, ElemType::Float(FloatKind::E4M3))
+                | (QuantValue::E5M2, ElemType::Float(FloatKind::E5M2))
+        )
+    }
+
     /// The box `space`, the product's dimensions along `dimensions`.
     pub fn new(space: Space, dimensions: MatmulDimensions) -> Self {
         Self { space, dimensions }
@@ -133,6 +145,13 @@ impl MatmulStage {
                 .subspace(&operand.dims().map(|dim| self.dimensions.of(dim)));
             let innermost = self.dimensions.of(orders.innermost(operand));
             match (reads.get(operand).staged(), packings.get(operand)) {
+                (Some(decoded), Some(packing)) if Self::scales_in_contraction(packing, decoded) => {
+                    Self::decoded(
+                        StagedOperand::new(elements.get(operand), space, innermost),
+                        packing,
+                    )
+                    .with_scales_beside()
+                }
                 (Some(_), Some(packing)) => Self::decoded(
                     StagedOperand::new(elements.get(operand), space, innermost),
                     packing,

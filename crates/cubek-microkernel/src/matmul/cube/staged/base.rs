@@ -918,7 +918,8 @@ impl CubeStagedMatmulPlan {
         let finest = space.finest();
         let item = &item.with_blocks(finest);
         let (block, read) = (CubeStagedMatmulPlan::block(item)?, item.decoded_element());
-        if is_fp8_element(read) && !codes_exact_in(space, read) {
+        if is_fp8_element(read) && (!space.k.is_multiple_of(block) || !codes_exact_in(space, read))
+        {
             return None;
         }
         let vectors = finest
@@ -930,7 +931,7 @@ impl CubeStagedMatmulPlan {
             &PlaneFragmentMatmulMicrokernelSettings::DEFAULT,
             block,
         )?;
-        if is_fp8_element(read)
+        if any_scales_in_contraction(space.packings, read)
             && !matches!(plane.instruction(), PlaneFragmentInstruction::Mma { .. })
         {
             return None;
@@ -951,6 +952,11 @@ impl CubeStagedMatmulPlan {
         let plane = plane.widened(along_m, along_n, NonZeroUsize::new(depth)?);
         let stage_blocks = NonZeroUsize::new(blocks)?.checked_mul(settings.stage_steps)?;
         let window = stage_blocks.get() * block.along(K);
+        let scale_window = if any_scales_in_contraction(space.packings, read) {
+            block.along(K)
+        } else {
+            window
+        };
         let candidate = CubeStagedMatmulMicrokernel::new(
             settings,
             plane,
@@ -959,7 +965,7 @@ impl CubeStagedMatmulPlan {
         );
         Some(CubeStagedMatmulMicrokernel {
             plan: CubeStagedMatmulPlan {
-                planned: Some(space.within(window, window)?),
+                planned: Some(space.within(window, scale_window)?),
                 ..candidate.plan
             },
         })
@@ -996,7 +1002,9 @@ impl CubeStagedMatmulPlan {
     /// Whether this plan stages a packed input's raw codes unscaled into an 8-bit float stage and
     /// applies block scales during manual-mma accumulation.
     fn requires_block_scaled_mma(&self, item: &MatmulWorkItem) -> bool {
-        item.blocks.is_some() && self.reads.decoded_stage().is_some_and(is_fp8_element)
+        item.blocks
+            .zip(self.reads.decoded_stage())
+            .is_some_and(|(blocks, decoded)| any_scales_in_contraction(blocks.packings, decoded))
     }
 
     /// Whether it stages `operand`, an input.
@@ -1105,8 +1113,7 @@ impl CubeStagedMatmulPlan {
                 }
             });
         let block = blocks.next()??;
-        (space.k.is_multiple_of(block) && blocks.all(|other| other == Some(block)))
-            .then_some(block)
+        blocks.all(|other| other == Some(block)).then_some(block)
     }
 
     /// How its planes reach its output: each its own tile, or merged along `K`.
@@ -1283,6 +1290,13 @@ impl CubeStagedMatmulPlan {
             return 0;
         }
         match (self.reads.get(input).staged(), item.packings().get(input)) {
+            (Some(decoded), Some(packing))
+                if MatmulStage::scales_in_contraction(packing, decoded) =>
+            {
+                let block = packing.operand.scale(K).unwrap_or(1) as u64;
+                values * decoded.size() as u64
+                    + (values / block) * packing.block_scale_bytes() as u64
+            }
             (Some(decoded), _) => values * decoded.size() as u64,
             (None, Some(packing)) => packing.bytes(values as usize) as u64,
             (None, None) => values * item.elements.get(input).size() as u64,
@@ -1319,7 +1333,7 @@ impl CubeStagedMatmulPlan {
             }
         };
         let windows = planes * self.plane.scratch_bytes(item, window);
-        let scales = self.scale_bytes(item, stage);
+        let scales = self.scale_bytes(packings, stage);
         let stored = self
             .store
             .box_bytes(stage, item.elements.get(MatmulOperand::Out).size());
@@ -1374,23 +1388,20 @@ impl CubeStagedMatmulPlan {
     }
 
     /// Bytes one stage's block scales take beside its values, where its planes read the packed
-    /// inputs as stored (the block-scaled instruction, or fragments that decode as they load):
-    /// a scale a row of each packed input and a block of `K`, at its scale dtype's byte size.
-    /// Beside a box the TMA engine lands, each operand's box may also sit up to its alignment past
-    /// the scale words staged before it. None where the fill decodes the packed inputs into the
-    /// stages.
-    fn scale_bytes(&self, item: &MatmulWorkItem, stage: &MatmulStage) -> usize {
-        let Some(blocks) = item.blocks else {
-            return 0;
-        };
-        if self.reads.decoded_stage().is_some() {
-            return 0;
-        }
+    /// inputs as stored (the block-scaled instruction, or fragments that decode as they load) or
+    /// stage raw 8-bit float codes beside their block scales: a scale a row of each packed input
+    /// and a block of `K`, at its scale dtype's byte size. Beside a box the TMA engine lands, each
+    /// operand's box may also sit up to its alignment past the scale words staged before it.
+    fn scale_bytes(&self, packings: MatmulOperands<Option<Packing>>, stage: &MatmulStage) -> usize {
+        let decoded = self.reads.decoded_stage();
         let dimensions = stage.dimensions();
         let scales: usize = MatmulOperand::INPUTS
             .into_iter()
             .filter_map(|operand| {
-                let packing = blocks.packings.get(operand)?;
+                let packing = packings.get(operand)?;
+                if decoded.is_some_and(|into| !MatmulStage::scales_in_contraction(packing, into)) {
+                    return None;
+                }
                 let rows: usize = operand
                     .dims()
                     .into_iter()
@@ -1402,8 +1413,8 @@ impl CubeStagedMatmulPlan {
             })
             .sum();
         let landing = match self.fill.engine {
-            CopyEngine::Tma => 2 * CopyEngine::TMA_STAGE_ALIGNMENT,
-            CopyEngine::Units | CopyEngine::AsyncCopy | CopyEngine::LoadMatrix => 0,
+            CopyEngine::Tma if decoded.is_none() => 2 * CopyEngine::TMA_STAGE_ALIGNMENT,
+            _ => 0,
         };
         scales + landing
     }
@@ -1805,13 +1816,23 @@ fn is_fp8_element(element: ElemType) -> bool {
     matches!(element, ElemType::Float(FloatKind::E4M3 | FloatKind::E5M2))
 }
 
+/// Whether any packed input in `packings` stages raw codes unscaled into `stage` and applies its
+/// block scales during contraction.
+fn any_scales_in_contraction(packings: MatmulOperands<Option<Packing>>, stage: ElemType) -> bool {
+    MatmulOperand::INPUTS.into_iter().any(|operand| {
+        packings
+            .get(operand)
+            .is_some_and(|packing| MatmulStage::scales_in_contraction(packing, stage))
+    })
+}
+
 /// Whether every packed input's raw codes fit in `element` with no rounding.
 fn codes_exact_in(space: MatmulBlocks, element: ElemType) -> bool {
     MatmulOperand::INPUTS.into_iter().all(|operand| {
         space
             .packings
             .get(operand)
-            .map_or(true, |packing| Field::from(packing.scheme.value).values_exact_in(element))
+            .is_none_or(|packing| Field::from(packing.scheme.value).values_exact_in(element))
     })
 }
 
