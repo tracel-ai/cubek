@@ -1,13 +1,20 @@
 //! The hypercubes of planes of shuffles: each box's keys cut across its cubes, the partials merged
 //! by the box's last arrival, or by the split-keys merge launched after the partial routine.
 
-use cubek_attention::AttentionKernel;
+use core::num::NonZeroUsize;
+use cubek_attention::{
+    AttentionKernel, AttentionRoutineSettings, HypercubeShuffleAttentionRoutineSettings,
+};
+use cubek_microkernel::attention::cube::CubeUnstagedAttentionMicrokernelSettings;
+use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernelSettings;
+use cubek_microkernel::attention::plane::PlaneShuffleAttentionMicrokernelSettings;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE, DECODE_WINDOWED, DECODE_WINDOWED_LONG, DECODE_WINDOWED_LONG_PAGED,
-    DECODE_WINDOWED_TINY_LONG, DECODES, DECODES_DISTANCE, DECODES_WIDE_FP8,
-    DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WINDOWED_LONG_DISTANCE, Forward,
+    DECODE, DECODE_HEAD_DIM_512, DECODE_HEAD_DIM_512_FP8, DECODE_WINDOWED, DECODE_WINDOWED_LONG,
+    DECODE_WINDOWED_LONG_PAGED, DECODE_WINDOWED_TINY_LONG, DECODES, DECODES_DISTANCE,
+    DECODES_WIDE_FP8, DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR,
+    DECODES_WINDOWED_LONG_DISTANCE, Forward,
 };
 
 /// The partial routine's lead, merged by a second launch, on every decode case.
@@ -109,4 +116,31 @@ fn the_last_arrival_routine_adds_a_distance_bias() {
     forward.check(forward.at_its_lead(&DECODES_DISTANCE));
     forward.check(forward.at_its_lead(&DECODES_WIDE_PAGED_DISTANCE));
     forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_DISTANCE));
+}
+
+/// Full-plane (`units_per_key = 32`, `seq_q = 4`) hypercube shuffle matches the host at
+/// `head_dim = val_dim = 512, kv_heads = 2, heads = 16` (`bf16` Q, paged `e4m3` KV).
+#[test]
+fn full_plane_head_dim_512_decode_matches_the_host() {
+    let forward = Forward::new(AttentionKernel::HypercubeShufflePartial);
+    let lead = HypercubeShuffleAttentionRoutineSettings::DEFAULT;
+    let settings = [(1usize, 2usize), (2, 2), (2, 4)].map(|(planes, keys_in_flight)| {
+        AttentionRoutineSettings::HypercubeShufflePartial(
+            HypercubeShuffleAttentionRoutineSettings {
+                microkernel: HypercubeUnstagedAttentionMicrokernelSettings {
+                    cube: CubeUnstagedAttentionMicrokernelSettings {
+                        plane: PlaneShuffleAttentionMicrokernelSettings {
+                            seq_q: NonZeroUsize::new(4).unwrap(),
+                            units_per_key: NonZeroUsize::new(32).unwrap(),
+                            keys_in_flight: NonZeroUsize::new(keys_in_flight).unwrap(),
+                        },
+                        planes_along_keys: NonZeroUsize::new(planes).unwrap(),
+                        ..lead.microkernel.cube
+                    },
+                },
+                cubes_along_keys: NonZeroUsize::new(16).unwrap(),
+            },
+        )
+    });
+    forward.check(forward.at(settings, &[DECODE_HEAD_DIM_512, DECODE_HEAD_DIM_512_FP8]));
 }

@@ -160,6 +160,41 @@ pub(crate) const PROMPT_HEAD_DIM_512: AttentionCase = AttentionCase {
     ..PROMPT
 };
 
+/// Single-query decode at `head_dim = val_dim = 512, kv_heads = 2, heads = 16` (`f16` paged KV).
+pub(crate) const DECODE_HEAD_DIM_512: AttentionCase = AttentionCase {
+    heads: 16,
+    kv_heads: 2,
+    seq_q: 1,
+    seq_kv: 256,
+    head_dim: 512,
+    val_dim: 512,
+    visibility: AttentionVisibility::Attended,
+    query: FloatKind::F16,
+    keys: FloatKind::F16,
+    values: FloatKind::F16,
+    page_size: NonZeroUsize::new(64),
+    ..PROMPT
+};
+
+/// Single-query decode at `head_dim = val_dim = 512, kv_heads = 2, heads = 16` (`bf16` Q, paged
+/// `e4m3` KV).
+pub(crate) const DECODE_HEAD_DIM_512_FP8: AttentionCase = AttentionCase {
+    query: FloatKind::BF16,
+    keys: FloatKind::E4M3,
+    values: FloatKind::E4M3,
+    ..DECODE_HEAD_DIM_512
+};
+
+/// Causal prefill (`seq_q = 64`) at `head_dim = val_dim = 512, kv_heads = 2, heads = 16` (`bf16`
+/// Q, paged `e4m3` KV).
+pub(crate) const PROMPT_HEAD_DIM_512_FP8: AttentionCase = AttentionCase {
+    seq_q: 64,
+    visibility: AttentionVisibility::Causal {
+        queries: QueryPlacement::Last,
+    },
+    ..DECODE_HEAD_DIM_512_FP8
+};
+
 /// A small-query verification step at head dim 256 over six query heads sharing one key head.
 pub const VERIFY_HEAD_DIM_256: AttentionCase = AttentionCase {
     seq_q: 7,

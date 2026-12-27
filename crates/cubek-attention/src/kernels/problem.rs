@@ -314,9 +314,9 @@ impl AttentionRoutineProblem {
         }
     }
 
-    /// What one query of each head costs over the first `depth_count` keys, or every key the
-    /// buffers hold where fewer: both contractions, and every operand's elements read or written
-    /// once.
+    /// What one query of each head costs over the first `depth_count` keys, bounded by both the
+    /// keys the buffers hold and any sliding window `self.visibility` imposes: both contractions,
+    /// and every operand's elements read or written once.
     ///
     /// # Guarantees
     ///
@@ -324,7 +324,11 @@ impl AttentionRoutineProblem {
     /// ([`caller_dims`](Self::caller_dims)).
     pub fn one_query_work_at_depth(&self, depth_count: usize) -> Work {
         let (batch, heads, _) = self.caller_dims();
-        let depth = depth_count.min(self.key_count);
+        let bounded = self
+            .visibility
+            .window()
+            .map_or(depth_count, |window| depth_count.min(window.get()));
+        let depth = bounded.min(self.key_count);
         let (queries, keys) = (batch * heads, batch * self.kv_head_count * depth);
         let size = |operand: AttentionOperand| self.elements.get(operand).size();
         Work {

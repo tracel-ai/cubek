@@ -48,9 +48,18 @@ impl CubeStagedAttentionMicrokernelSettings {
     };
 
     /// The cube's settings worth trying on `hw`, this lead first. Only those whose planes lay their
-    /// stages and hold their query as named (`laid_as_named`, `held_as_named`).
+    /// stages, hold their query, and split `val_dim` as named (`laid_as_named`, `held_as_named`,
+    /// `splits_values_as_named`).
     pub fn listed(self, hw: &Hardware) -> Vec<Self> {
-        Self::fragments_listed(self, self.plane)
+        let mut listed = Self::fragments_listed(self, self.plane);
+        if Self::needs_compact_stages(hw) {
+            listed = listed
+                .into_iter()
+                .chain(Self::compact_split_value_settings(self, self.plane))
+                .chain(Self::compact_decode_held_query_settings(self))
+                .fold(Vec::new(), Self::push_unique);
+        }
+        listed
             .into_iter()
             .filter(|settings| {
                 settings.laid_as_named(hw)
@@ -61,11 +70,12 @@ impl CubeStagedAttentionMicrokernelSettings {
     }
 
     /// Whether these settings target single-query decode with a register-held query over swizzled
-    /// `(1, 4)` or `(1, 8)` stages (`planes_along_queries == 1`, `planes_along_keys == 1`).
+    /// `(1, 1)`, `(1, 2)`, `(1, 4)`, or `(1, 8)` stages (`planes_along_queries == 1`,
+    /// `planes_along_keys == 1`).
     pub fn is_decode_held_query(&self) -> bool {
         self.plane.query == QueryHolder::Registers
             && self.plane.seq_q.get() == 1
-            && matches!(self.plane.seq_kv.get(), 4 | 8)
+            && matches!(self.plane.seq_kv.get(), 1 | 2 | 4 | 8)
             && self.plane.value_lines == CacheLines::AsStored
             && self.planes_along_queries.get() == 1
             && self.planes_along_keys.get() == 1
@@ -153,6 +163,264 @@ impl CubeStagedAttentionMicrokernelSettings {
             listed.push(item);
         }
         listed
+    }
+
+    /// Whether a four-fragment wide-head (`512`) K+V stage on `hw`'s manual MMA fills or exceeds
+    /// `hw`'s shared-memory budget, requiring smaller `seq_kv ∈ {1, 2}` stages with split
+    /// `val_dim`.
+    pub(crate) fn needs_compact_stages(hw: &Hardware) -> bool {
+        const WIDE_HEAD_DIM_COUNT: usize = 512;
+        const FOUR_FRAGMENT_STAGE_KEYS: usize = 4;
+        const KV_SIDES: usize = 2;
+        const WIDE_STAGE_BYTES_PER_ELEMENT: usize = 2;
+        let max_mma_n = manual_mma(hw)
+            .map(|config| config.n as usize)
+            .max()
+            .unwrap_or(0);
+        let four_fragment_bytes = FOUR_FRAGMENT_STAGE_KEYS
+            * max_mma_n
+            * (KV_SIDES * WIDE_HEAD_DIM_COUNT)
+            * WIDE_STAGE_BYTES_PER_ELEMENT;
+        max_mma_n > 0 && four_fragment_bytes >= hw.properties.hardware.max_shared_memory_size
+    }
+
+    /// Single-query register-held-query decode boxes with `seq_kv ∈ {1, 2}` and
+    /// `planes_along_values ∈ {2, 4}` for compact shared-memory budgets at wide head dims
+    /// (`head_dim = val_dim = 512`): zero query staging and halved/quartered output accumulators
+    /// keep `e4m3` and 16-bit stages within `64 KiB` of shared memory.
+    pub(crate) fn compact_decode_held_query_settings(lead: Self) -> [Self; 8] {
+        let count = |count: usize| NonZeroUsize::new(count).unwrap();
+        [
+            (2, 1, 2, Pipelining::SINGLE),
+            (2, 1, 2, Pipelining::DOUBLE),
+            (2, 1, 4, Pipelining::SINGLE),
+            (2, 1, 4, Pipelining::DOUBLE),
+            (1, 1, 2, Pipelining::SINGLE),
+            (1, 1, 2, Pipelining::DOUBLE),
+            (1, 1, 4, Pipelining::SINGLE),
+            (1, 1, 4, Pipelining::DOUBLE),
+        ]
+        .map(|(seq_kv, heads, planes_along_values, pipelining)| Self {
+            plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, seq_kv)
+                .querying(QueryHolder::Registers)
+                .along(CacheLines::AsStored),
+            heads: count(heads),
+            planes_along_queries: count(1),
+            planes_along_values: count(planes_along_values),
+            pipelining,
+            layout: StageLayout::SwizzledBlocks,
+            ..lead
+        })
+    }
+
+    /// Multi-query register-held-query split-value boxes (`seq_kv ∈ {1, 2}`,
+    /// `planes_along_values ∈ {2, 4}`) for compact shared-memory budgets at wide head dims
+    /// (`head_dim = val_dim = 512`): keeps staged K+V within `64 KiB` while halving or quartering
+    /// each plane's `f32` output accumulator registers.
+    fn compact_split_value_settings(
+        lead: Self,
+        plane: PlaneFragmentAttentionMicrokernelSettings,
+    ) -> Vec<Self> {
+        let count = |count: usize| NonZeroUsize::new(count).unwrap();
+        let make = |(
+            heads,
+            planes_along_queries,
+            planes_along_values,
+            seq_kv,
+            pipelining,
+            values,
+            layout,
+        )| Self {
+            plane: PlaneFragmentAttentionMicrokernelSettings {
+                seq_q: NonZeroUsize::MIN,
+                seq_kv: count(seq_kv),
+                ..plane
+            }
+            .querying(QueryHolder::Registers)
+            .along(values),
+            heads: count(heads),
+            planes_along_queries: count(planes_along_queries),
+            planes_along_values: count(planes_along_values),
+            pipelining,
+            layout,
+            ..lead
+        };
+        [
+            (
+                8,
+                2,
+                2,
+                2,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                2,
+                2,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                4,
+                2,
+                2,
+                2,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                4,
+                2,
+                2,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                4,
+                2,
+                4,
+                2,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                4,
+                2,
+                4,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                2,
+                2,
+                4,
+                2,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                2,
+                2,
+                4,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                2,
+                4,
+                2,
+                2,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                2,
+                4,
+                2,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                1,
+                4,
+                4,
+                2,
+                Pipelining::SINGLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                1,
+                4,
+                4,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                1,
+                4,
+                2,
+                2,
+                Pipelining::DOUBLE,
+                CacheLines::AsStored,
+                StageLayout::SwizzledBlocks,
+            ),
+            (
+                8,
+                1,
+                2,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+            (
+                8,
+                1,
+                4,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+            (
+                4,
+                2,
+                2,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+            (
+                4,
+                2,
+                4,
+                1,
+                Pipelining::DOUBLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+            (
+                4,
+                2,
+                2,
+                2,
+                Pipelining::SINGLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+            (
+                4,
+                2,
+                4,
+                2,
+                Pipelining::SINGLE,
+                CacheLines::AlongKeys,
+                StageLayout::PaddedRows,
+            ),
+        ]
+        .into_iter()
+        .map(make)
+        .collect()
     }
 
     /// A star off `lead`: each larger box of fragments, each count of heads, two and four planes
@@ -600,8 +868,9 @@ mod tests {
         assert!(split.to_string().contains("planes_along_values=2"));
     }
 
-    /// `is_decode_held_query` matches exactly the sixteen single-query register-held-query swizzled
-    /// `(1, 8)` and `(1, 4)` boxes listed on manual-MMA hardware and rejects prefill settings.
+    /// On large shared memory (`99 KiB`, `16×8×16` manual MMA), `needs_compact_stages` is false
+    /// and `is_decode_held_query` matches exactly the sixteen single-query register-held-query
+    /// swizzled `(1, 8)` and `(1, 4)` boxes without adding compact boxes.
     #[test]
     fn is_decode_held_query_matches_sixteen_decode_settings_on_manual_mma() {
         use cubecl::features::MmaConfig;
@@ -611,7 +880,7 @@ mod tests {
         const F16: ElemType = ElemType::Float(FloatKind::F16);
         const F32: ElemType = ElemType::Float(FloatKind::F32);
         let hw = devices::offering_mma(
-            devices::without_matrix_instructions(devices::strix_halo()),
+            devices::without_matrix_instructions(devices::rtx_pro_6000()),
             [MmaConfig {
                 a_type: F16,
                 b_type: F16,
@@ -621,6 +890,7 @@ mod tests {
                 k: 16,
             }],
         );
+        assert!(!CubeStagedAttentionMicrokernelSettings::needs_compact_stages(&hw));
         let listed = CubeStagedAttentionMicrokernelSettings::DEFAULT.listed(&hw);
         let matched: Vec<(usize, usize, usize, Pipelining)> = listed
             .iter()
@@ -656,5 +926,68 @@ mod tests {
             ]
         );
         assert!(!CubeStagedAttentionMicrokernelSettings::DEFAULT.is_decode_held_query());
+    }
+
+    /// On compact shared memory (`64 KiB`, `16×16×16` manual MMA), `listed` adds unique
+    /// register-held-query `seq_kv ∈ {1, 2}`, `planes_along_values ∈ {2, 4}` boxes for both
+    /// single-query decode (`is_decode_held_query`) and multi-query prefill.
+    #[test]
+    fn compact_shared_memory_lists_split_value_one_and_two_fragment_boxes() {
+        use cubecl::features::MmaConfig;
+        use cubecl::ir::{ElemType, FloatKind};
+        use cubek_std::devices;
+
+        const F16: ElemType = ElemType::Float(FloatKind::F16);
+        const F32: ElemType = ElemType::Float(FloatKind::F32);
+        let hw = devices::offering_mma(
+            devices::without_matrix_instructions(devices::strix_halo()),
+            [MmaConfig {
+                a_type: F16,
+                b_type: F16,
+                cd_type: F32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        assert!(CubeStagedAttentionMicrokernelSettings::needs_compact_stages(&hw));
+        let listed = CubeStagedAttentionMicrokernelSettings::DEFAULT.listed(&hw);
+        for (index, settings) in listed.iter().enumerate() {
+            assert!(
+                !listed[..index].contains(settings),
+                "{settings} is listed twice"
+            );
+        }
+        let compact_decode: Vec<(usize, usize, usize, Pipelining)> = listed
+            .iter()
+            .filter(|s| s.is_decode_held_query() && matches!(s.plane.seq_kv.get(), 1 | 2))
+            .map(|s| {
+                (
+                    s.plane.seq_kv.get(),
+                    s.heads.get(),
+                    s.planes_along_values.get(),
+                    s.pipelining,
+                )
+            })
+            .collect();
+        assert_eq!(
+            compact_decode,
+            vec![
+                (2, 1, 2, Pipelining::SINGLE),
+                (2, 1, 2, Pipelining::DOUBLE),
+                (2, 1, 4, Pipelining::SINGLE),
+                (2, 1, 4, Pipelining::DOUBLE),
+                (1, 1, 2, Pipelining::SINGLE),
+                (1, 1, 2, Pipelining::DOUBLE),
+                (1, 1, 4, Pipelining::SINGLE),
+                (1, 1, 4, Pipelining::DOUBLE),
+            ]
+        );
+        assert!(listed.iter().any(|s| {
+            s.plane.query == QueryHolder::Registers
+                && s.planes_along_values.get() == 4
+                && s.planes_along_queries.get() == 2
+                && s.plane.seq_kv.get() == 2
+        }));
     }
 }

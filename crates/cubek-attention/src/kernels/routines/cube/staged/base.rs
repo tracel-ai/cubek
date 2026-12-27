@@ -1077,4 +1077,86 @@ mod tests {
             AttentionRead::all(ElemType::Float(FloatKind::TF32))
         );
     }
+
+    /// On 64 KiB shared-memory square-MMA hardware, `CubeStaged` lists `planes_along_values ∈
+    /// {2, 4}` boxes that prepare within 64 KiB LDS for `head_dim = val_dim = 512, kv_heads = 2,
+    /// heads = 16` in both decode (`seq_q = 1`, `is_decode_held_query`) and prefill (`seq_q = 64,
+    /// 512`) over `e4m3` and `bf16` KV caches.
+    #[test]
+    fn wide_head_512_split_value_boxes_prepare_in_64k_lds() {
+        use crate::kernels::test_support::manual_mma_64k_lds;
+        use crate::kernels::{AttentionVisibility, QueryDimension, QueryLayout, QueryPlacement};
+        const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+
+        let mut hw = manual_mma_64k_lds();
+        let bf16_squares = [16, 32].map(|k| MmaConfig {
+            a_type: BF16,
+            b_type: BF16,
+            cd_type: F32,
+            m: 16,
+            n: 16,
+            k,
+        });
+        let mut mma = hw.properties.features.matmul.mma.clone();
+        mma.extend(bf16_squares);
+        hw = devices::offering_mma(hw, mma);
+
+        let listed = CubeStagedAttentionRoutine::settings(&hw);
+        for kv_elem in [E4M3, BF16] {
+            for seq_q in [1usize, 64, 512] {
+                let visibility = AttentionVisibility::new(seq_q > 1, None, QueryPlacement::Last);
+                let dimension = QueryDimension::new(seq_q, visibility);
+                let (group, q_count, read_vis) = dimension.read(8, seq_q, visibility);
+                let mut problem = AttentionRoutineProblem {
+                    group_count: group,
+                    query_count: q_count,
+                    visibility: read_vis,
+                    queries: QueryLayout::Dense { dimension },
+                    cache: AttentionCacheLayout::Pages { page_size: 64 },
+                    ..AttentionRoutineProblem::dense((1, 16, 2), (seq_q, 4096), (512, 512), BF16)
+                };
+                problem.elements.key = kv_elem;
+                problem.elements.value = kv_elem;
+
+                let surviving: Vec<_> = listed
+                    .iter()
+                    .filter(|s| s.microkernel.planes_along_values.get() > 1)
+                    .filter(|s| seq_q > 1 || s.microkernel.is_decode_held_query())
+                    .filter_map(|s| {
+                        CubeStagedAttentionRoutine::prepare(&hw, &problem, s)
+                            .ok()
+                            .map(|(bp, grid)| (*s, bp, grid))
+                    })
+                    .collect();
+                assert!(
+                    surviving
+                        .iter()
+                        .any(|(s, _, _)| s.microkernel.planes_along_values.get() == 2),
+                    "missing pv=2 for kv={kv_elem:?} seq_q={seq_q}"
+                );
+                assert!(
+                    surviving
+                        .iter()
+                        .any(|(s, _, _)| s.microkernel.planes_along_values.get() == 4),
+                    "missing pv=4 for kv={kv_elem:?} seq_q={seq_q}"
+                );
+                for (s, bp, grid) in &surviving {
+                    assert!(
+                        grid.shared_memory <= 64 * 1024,
+                        "{s} exceeded 64 KiB LDS: {}",
+                        grid.shared_memory
+                    );
+                    if kv_elem == E4M3 && s.microkernel.planes_along_values.get() == 4 {
+                        let mut est = KernelEstimate::from(grid);
+                        CubeStagedAttentionRoutine::estimate(&problem, bp, grid, &mut est);
+                        let regs = est.work.expect("work").registers;
+                        assert!(
+                            regs <= 256,
+                            "{s} pv=4 exceeded 256 regs for kv={kv_elem:?} seq_q={seq_q}: {regs}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

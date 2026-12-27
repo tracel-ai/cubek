@@ -12,12 +12,12 @@ use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward, PROMPT,
-    PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512, PROMPT_MASKED, PROMPT_PAGED_F32, PROMPT_SUNK_FP8,
-    PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED,
-    PROMPTS, PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED,
-    PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR,
-    PROMPTS_WINDOWED_LONG_DISTANCE,
+    AttentionCase, DECODE_HEAD_DIM_512_FP8, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE,
+    Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512, PROMPT_HEAD_DIM_512_FP8,
+    PROMPT_MASKED, PROMPT_PAGED_F32, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG,
+    PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE,
+    PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE,
+    PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 
@@ -332,4 +332,71 @@ fn the_cube_staged_routine_splits_value_dim_across_planes() {
         },
     );
     forward.check(forward.at(settings, &[PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512]));
+}
+
+/// Compact register-held-query split-value boxes (`seq_kv ∈ {1, 2}`, `planes_along_values ∈
+/// {2, 4}`) match the host at `head_dim = val_dim = 512, kv_heads = 2, heads = 16` (`bf16` Q,
+/// paged `e4m3` KV) for both decode and causal prefill.
+#[test]
+fn compact_split_value_head_dim_512_matches_the_host() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
+    let decode_settings = [
+        (1usize, 1usize, 2usize, 2usize, Pipelining::SINGLE),
+        (1, 1, 4, 1, Pipelining::DOUBLE),
+    ]
+    .map(
+        |(heads, pq, pv, seq_kv, pipelining)| CubeStagedAttentionRoutineSettings {
+            microkernel: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, seq_kv)
+                    .querying(QueryHolder::Registers)
+                    .along(CacheLines::AsStored),
+                heads: NonZeroUsize::new(heads).unwrap(),
+                planes_along_queries: NonZeroUsize::new(pq).unwrap(),
+                planes_along_values: NonZeroUsize::new(pv).unwrap(),
+                pipelining,
+                layout: StageLayout::SwizzledBlocks,
+                ..lead.microkernel
+            },
+            ..lead
+        },
+    );
+    let prefill_settings = [
+        (
+            4usize,
+            2usize,
+            4usize,
+            2usize,
+            Pipelining::SINGLE,
+            CacheLines::AsStored,
+            StageLayout::SwizzledBlocks,
+        ),
+        (
+            4,
+            2,
+            4,
+            1,
+            Pipelining::DOUBLE,
+            CacheLines::AlongKeys,
+            StageLayout::PaddedRows,
+        ),
+    ]
+    .map(|(heads, pq, pv, seq_kv, pipelining, values, layout)| {
+        CubeStagedAttentionRoutineSettings {
+            microkernel: CubeStagedAttentionMicrokernelSettings {
+                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, seq_kv)
+                    .querying(QueryHolder::Registers)
+                    .along(values),
+                heads: NonZeroUsize::new(heads).unwrap(),
+                planes_along_queries: NonZeroUsize::new(pq).unwrap(),
+                planes_along_values: NonZeroUsize::new(pv).unwrap(),
+                pipelining,
+                layout,
+                ..lead.microkernel
+            },
+            ..lead
+        }
+    });
+    forward.check(forward.at(decode_settings, &[DECODE_HEAD_DIM_512_FP8]));
+    forward.check(forward.at(prefill_settings, &[PROMPT_HEAD_DIM_512_FP8]));
 }

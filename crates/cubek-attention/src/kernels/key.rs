@@ -8,7 +8,7 @@
 
 use crate::kernels::{
     ATTENTION_GROUP_UNEVEN, AttentionCacheLayout, AttentionRoutineProblem, AttentionScoring,
-    AttentionVisibility, AttentionWorkspaceBytes, QueryLayout, ScoreScale,
+    AttentionVisibility, AttentionWorkspaceBytes, QueryLayout, QueryPlacement, ScoreScale,
 };
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
@@ -106,9 +106,9 @@ pub struct AttentionKey {
 
 impl AttentionKey {
     /// The key of `problem` scored as `scoring` says, masked where `masked` holds, over the first
-    /// `depth_count` keys: its queries, its depth and the total of queries end to end at their
-    /// buckets. `scoring` is the caller's: the problem's visibility is the one its query dimension
-    /// reads.
+    /// `depth_count` keys: its queries, its visible key depth (clamped to any sliding window
+    /// `scoring.visibility` imposes) and the total of queries end to end at their buckets.
+    /// `scoring` is the caller's: the problem's visibility is the one its query dimension reads.
     pub fn at_depth(
         problem: &AttentionRoutineProblem,
         scoring: AttentionScoring,
@@ -127,6 +127,7 @@ impl AttentionKey {
             AttentionCacheLayout::Sequences | AttentionCacheLayout::Packed(_) => None,
         };
         let elements = &problem.elements;
+        let visible = visible_depth(scoring.visibility, queries, depth_count);
         Self::new(
             AttentionKeyElements {
                 query: elements.query,
@@ -138,7 +139,7 @@ impl AttentionKey {
             problem.head_dim_count,
             problem.value_dim_count,
             Self::positions_bucket(queries),
-            Self::positions_bucket(depth_count),
+            Self::positions_bucket(visible),
             problem.batch_count,
             scoring.visibility,
             scoring.scale,
@@ -165,6 +166,23 @@ impl AttentionKey {
             && self.head_count > 0
             && self.head_count.is_multiple_of(self.kv_head_count))
         .then(|| self.head_count / self.kv_head_count)
+    }
+}
+
+/// Keys visible to `queries` positions over `depth_count` keys under `visibility`: clamps past
+/// any sliding window so autotune shares one key once the cache fills the window.
+fn visible_depth(visibility: AttentionVisibility, queries: usize, depth_count: usize) -> usize {
+    match visibility {
+        AttentionVisibility::Attended | AttentionVisibility::Causal { .. } => depth_count,
+        AttentionVisibility::Recent { window } => depth_count.min(window.get()),
+        AttentionVisibility::Windowed {
+            window,
+            queries: QueryPlacement::Last,
+        } => depth_count.min(queries.saturating_add(window.get()).saturating_sub(1)),
+        AttentionVisibility::Windowed {
+            queries: QueryPlacement::First,
+            ..
+        } => depth_count.min(queries),
     }
 }
 
@@ -235,7 +253,8 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{QueryDimension, QueryPlacement};
+    use crate::kernels::QueryDimension;
+    use core::num::NonZeroUsize;
     use cubecl::ir::FloatKind;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -449,6 +468,141 @@ mod tests {
         assert_eq!(
             problem(1, 320, Some(16)).one_query_work_at_depth(512),
             problem(1, 320, Some(16)).one_query_work_at_depth(320)
+        );
+    }
+
+    /// Sliding-window calls clamp their autotune key depth to the window-visible keys (keeping
+    /// every cache depth past the window under one key, while allowing `seq_q + window - 1` keys
+    /// for causal windowed prefill) and remain idempotent under `TryFrom<&AttentionKey>`.
+    #[test]
+    fn sliding_window_clamps_key_depth_and_stays_idempotent() {
+        let window = NonZeroUsize::new(1024).unwrap();
+        let windowed_problem = |queries: usize, visibility: AttentionVisibility| {
+            let (heads, kv_heads, head_dim) = HEADS;
+            let dimension = QueryDimension::new(queries, visibility);
+            let (group, seq_q, read_visibility) =
+                dimension.read(heads / kv_heads, queries, visibility);
+            AttentionRoutineProblem {
+                group_count: group,
+                query_count: seq_q,
+                visibility: read_visibility,
+                queries: QueryLayout::Dense { dimension },
+                ..AttentionRoutineProblem::dense(
+                    (1, heads, kv_heads),
+                    (queries, 262_144),
+                    (head_dim, head_dim),
+                    F16,
+                )
+            }
+        };
+
+        let recent = AttentionVisibility::Recent { window };
+        let decode_recent = windowed_problem(1, recent);
+        let k_2k = AttentionKey::at_depth(
+            &decode_recent,
+            AttentionScoring::standard(recent),
+            false,
+            2048,
+        );
+        let k_190k = AttentionKey::at_depth(
+            &decode_recent,
+            AttentionScoring::standard(recent),
+            false,
+            190_272,
+        );
+        assert_eq!(k_2k.key_count, 1024);
+        assert_eq!(k_2k, k_190k);
+
+        let causal_last = AttentionVisibility::Windowed {
+            window,
+            queries: QueryPlacement::Last,
+        };
+        let decode_windowed = windowed_problem(1, causal_last);
+        let decode_k = AttentionKey::at_depth(
+            &decode_windowed,
+            AttentionScoring::standard(causal_last),
+            false,
+            190_272,
+        );
+        assert_eq!(decode_k.key_count, 1024);
+
+        let prefill_windowed = windowed_problem(512, causal_last);
+        let prefill_k = AttentionKey::at_depth(
+            &prefill_windowed,
+            AttentionScoring::standard(causal_last),
+            false,
+            190_272,
+        );
+        // `512 + 1024 - 1 = 1535`, which rounds to the `2048` bucket.
+        assert_eq!(prefill_k.key_count, 2048);
+
+        let causal_first = AttentionVisibility::Windowed {
+            window,
+            queries: QueryPlacement::First,
+        };
+        let first_windowed = windowed_problem(64, causal_first);
+        let first_k = AttentionKey::at_depth(
+            &first_windowed,
+            AttentionScoring::standard(causal_first),
+            false,
+            190_272,
+        );
+        assert_eq!(first_k.key_count, 64);
+
+        // Idempotency across power-of-two and non-power-of-two `(queries, window, depth)`.
+        for (queries, win, depth) in [
+            (1, 1024, 190_272),
+            (512, 1024, 190_272),
+            (3, 5, 100),
+            (5, 4, 100),
+            (37, 1000, 50_000),
+        ] {
+            let w = NonZeroUsize::new(win).unwrap();
+            for visibility in [
+                AttentionVisibility::Recent { window: w },
+                AttentionVisibility::Windowed {
+                    window: w,
+                    queries: QueryPlacement::Last,
+                },
+                AttentionVisibility::Windowed {
+                    window: w,
+                    queries: QueryPlacement::First,
+                },
+            ] {
+                let prob = windowed_problem(queries, visibility);
+                let score = AttentionScoring::standard(visibility);
+                let key = AttentionKey::at_depth(&prob, score, false, depth);
+                let stated = AttentionRoutineProblem::try_from(&key).expect("even group");
+                assert_eq!(
+                    AttentionKey::at_depth(&stated, score, false, key.key_count),
+                    key,
+                    "not idempotent for queries={queries}, window={win}, depth={depth}, {visibility:?}"
+                );
+            }
+        }
+    }
+
+    /// `one_query_work_at_depth` bounds FLOPs and KV bytes at a sliding window's size while
+    /// leaving global layers uncapped.
+    #[test]
+    fn one_query_work_clamps_to_sliding_window() {
+        let window = NonZeroUsize::new(1024).unwrap();
+        let global = problem(1, 262_144, None);
+        let windowed = AttentionRoutineProblem {
+            visibility: AttentionVisibility::Recent { window },
+            ..global.clone()
+        };
+        assert_eq!(
+            windowed.one_query_work_at_depth(190_272),
+            windowed.one_query_work_at_depth(1024)
+        );
+        assert_eq!(
+            windowed.one_query_work_at_depth(512),
+            global.one_query_work_at_depth(512)
+        );
+        assert!(
+            global.one_query_work_at_depth(190_272).bytes
+                > windowed.one_query_work_at_depth(190_272).bytes
         );
     }
 }
