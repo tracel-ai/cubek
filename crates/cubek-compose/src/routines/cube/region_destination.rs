@@ -247,7 +247,12 @@ fn build_nvfp4_layout(
 fn product_dims_of(space: &Space) -> Vec<Dimension> {
     space
         .dimensions()
-        .filter(|&dim| dim != K && dim != KB && dim != KI)
+        .filter(|&dim| {
+            dim != K
+                && dim != KB
+                && dim != KI
+                && !((dim == MB || dim == NB) && !space.is_dynamic(dim) && space.extent(dim) <= 1)
+        })
         .collect()
 }
 
@@ -401,11 +406,11 @@ mod tests {
     }
 
     #[test]
-    fn product_dims_filters_contracted_axes_and_preserves_order() {
+    fn product_dims_filters_contracted_axes_and_unit_block_dims() {
         let plain = Space::new(&[(M, 16), (S, 2), (N, 64), (K, 128)]);
         assert_eq!(product_dims_of(&plain), vec![M, S, N]);
 
-        let blocked = Space::new(&[
+        let single_row_block = Space::new(&[
             (MB, 1),
             (MI, 16),
             (S, 2),
@@ -414,6 +419,28 @@ mod tests {
             (KB, 4),
             (KI, 128),
         ]);
-        assert_eq!(product_dims_of(&blocked), vec![MB, MI, S, NB, NI]);
+        assert_eq!(product_dims_of(&single_row_block), vec![MI, S, NB, NI]);
+
+        let single_row_and_col_block = Space::new(&[
+            (MB, 1),
+            (MI, 1),
+            (S, 2),
+            (NB, 1),
+            (NI, 64),
+            (KB, 4),
+            (KI, 128),
+        ]);
+        assert_eq!(product_dims_of(&single_row_and_col_block), vec![MI, S, NI]);
+
+        let multi_block = Space::new(&[
+            (MB, 2),
+            (MI, 16),
+            (S, 2),
+            (NB, 2),
+            (NI, 64),
+            (KB, 4),
+            (KI, 128),
+        ]);
+        assert_eq!(product_dims_of(&multi_block), vec![MB, MI, S, NB, NI]);
     }
 }
