@@ -15,7 +15,8 @@ use crate::matmul::{
 };
 use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::space::Coverage;
 use cubecl::tile::stage::{Pipelining, RingFill, RingRoom, RingShape, StagedOperands};
@@ -917,6 +918,9 @@ impl CubeStagedMatmulPlan {
         let finest = space.finest();
         let item = &item.with_blocks(finest);
         let (block, read) = (CubeStagedMatmulPlan::block(item)?, item.decoded_element());
+        if is_fp8_element(read) && !codes_exact_in(space, read) {
+            return None;
+        }
         let vectors = finest
             .operands()
             .vector_region(hw, &MatmulOperands::all(read));
@@ -1780,12 +1784,26 @@ impl From<CubeStagedWgmmaDecline> for Decline {
     }
 }
 
+/// Whether `element` is an 8-bit floating-point format.
+fn is_fp8_element(element: ElemType) -> bool {
+    matches!(element, ElemType::Float(FloatKind::E4M3 | FloatKind::E5M2))
+}
+
+/// Whether every packed input's raw codes fit in `element` with no rounding.
+fn codes_exact_in(space: MatmulBlocks, element: ElemType) -> bool {
+    MatmulOperand::INPUTS.into_iter().all(|operand| {
+        space
+            .packings
+            .get(operand)
+            .is_none_or(|packing| Field::from(packing.scheme.value).values_exact_in(element))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::matmul::{MatmulBlocks, MatmulLayout, MatmulReading, MatmulRows};
     use cubecl::features::MmaConfig;
-    use cubecl::ir::FloatKind;
     use cubecl::tile::Instruction;
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
