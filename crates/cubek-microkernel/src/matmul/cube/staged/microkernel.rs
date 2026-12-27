@@ -3,6 +3,7 @@ use crate::matmul::cube::CubeStagedStore;
 use crate::matmul::plane::{PlaneFragmentMatmulMicrokernel, PlaneFragmentRowsAlong, PlaneStep};
 use crate::matmul::{MatmulOperands, MatmulRead};
 use core::num::NonZeroUsize;
+use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::launch::{
     OpenedDestination, OpenedDestinationExpand, ServedDestination, ServedDestinationExpand,
 };
@@ -58,6 +59,10 @@ pub struct CubeStagedMatmulResolved {
     /// the element its stage holds, and its sum multiplies back.
     #[cube(comptime)]
     fill_shift_log2: MatmulOperands<i32>,
+    /// Whether each input is a packed operand whose raw codes are staged unscaled into an 8-bit
+    /// float stage and whose block scales are applied to each step's partial sum instead.
+    #[cube(comptime)]
+    block_scaled: MatmulOperands<bool>,
     /// The room its ring is laid out in, as its kernel selection counted the cube's shared memory
     /// in it.
     #[cube(comptime)]
@@ -74,6 +79,12 @@ impl CubeStagedMatmulResolved {
     /// its planes' `K`.
     pub fn contracted(&self) -> Dimension {
         self.plane.dimensions().k
+    }
+
+    /// Whether either input applies its block scales to each step's partial sum rather than during
+    /// stage fill.
+    pub fn has_block_scale(&self) -> bool {
+        self.block_scaled.lhs || self.block_scaled.rhs
     }
 }
 
@@ -163,6 +174,7 @@ impl CubeStagedMatmulResolved {
             store: self.store,
             reads: self.reads,
             fill_shift_log2: self.fill_shift_log2,
+            block_scaled: self.block_scaled,
             room: self.room,
         })
     }
@@ -190,17 +202,51 @@ impl CubeStagedMatmulResolved {
         sum
     }
 
-    /// `input` as the walk's stages hold it ([`as_staged`](Self::as_staged)), and the scale the
-    /// sum takes for it: its outermost, times the `2^fill_shift_log2` its values are staged
-    /// divided by.
+    /// `input` as the walk's stages hold it ([`as_staged`](Self::as_staged)), the outer scale the
+    /// sum takes for it, and the per-block scale applied during contraction when `block_scaled` is
+    /// set (one everywhere otherwise).
     fn staged_factor(
         input: &Tile,
         #[comptime] fill_shift_log2: i32,
+        #[comptime] block_scaled: bool,
         #[comptime] walk: CubeStagedMatmulResolved,
-    ) -> (Tile, Tile) {
+    ) -> StagedFactor {
         let (values, scale) = input.factor();
-        let staged = Self::as_staged(&times_power_of_two(&values, -fill_shift_log2), walk);
-        (staged, times_power_of_two(&scale, fill_shift_log2))
+        let outer_scale = times_power_of_two(&scale, fill_shift_log2);
+        if block_scaled {
+            Self::stage_unscaled(&values, outer_scale, walk)
+        } else {
+            Self::stage_scaled(&values, outer_scale, fill_shift_log2, walk)
+        }
+    }
+
+    /// Stages a packed input's raw codes unscaled and keeps its block scales for contraction.
+    fn stage_unscaled(
+        values: &Tile,
+        outer_scale: Tile,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) -> StagedFactor {
+        let (codes, block_scale) = values.factor();
+        StagedFactor {
+            staged: Self::as_staged(&codes, walk),
+            outer_scale,
+            block_scale,
+        }
+    }
+
+    /// Stages `values` with `fill_shift_log2` applied during fill and no contraction block scale.
+    fn stage_scaled(
+        values: &Tile,
+        outer_scale: Tile,
+        #[comptime] fill_shift_log2: i32,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) -> StagedFactor {
+        let shifted = times_power_of_two(values, -fill_shift_log2);
+        StagedFactor {
+            staged: Self::as_staged(&shifted, walk),
+            outer_scale,
+            block_scale: power_of_two::<f32>(0),
+        }
     }
 
     /// `input` as the walk's stages hold it: as it lies, its scales kept beside its values, where
@@ -269,13 +315,20 @@ impl CubeStagedMatmulResolved {
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> Tile {
-        let (a, a_scale) = Self::staged_factor(a, walk.fill_shift_log2.lhs, walk);
-        let (b, b_scale) = Self::staged_factor(b, walk.fill_shift_log2.rhs, walk);
-        let sum = Self::open_sum::<EA>(over, &a, &b, walk);
+        let a = Self::staged_factor(a, walk.fill_shift_log2.lhs, walk.block_scaled.lhs, walk);
+        let b = Self::staged_factor(b, walk.fill_shift_log2.rhs, walk.block_scaled.rhs, walk);
+        let block_scale = if walk.block_scaled.lhs {
+            a.block_scale.clone()
+        } else {
+            b.block_scale.clone()
+        };
+        let sum = Self::open_sum::<EA>(over, &a.staged, &b.staged, walk);
 
-        Self::sum_walk(run, &sum, &a, &b, walk, storage);
+        Self::sum_walk(run, &sum, &a.staged, &b.staged, &block_scale, walk, storage);
 
-        Self::drain_sum(sum, walk).mul(&a_scale).mul(&b_scale)
+        Self::drain_sum(sum, walk)
+            .mul(&a.outer_scale)
+            .mul(&b.outer_scale)
     }
 
     /// The sum of `a · b` over `run`, opened over `over`, planes set aside to fill the stages:
@@ -298,14 +351,19 @@ impl CubeStagedMatmulResolved {
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) -> PlanesSumDrainer {
-        let (a, a_scale) = Self::staged_factor(a, walk.fill_shift_log2.lhs, walk);
-        let (b, b_scale) = Self::staged_factor(b, walk.fill_shift_log2.rhs, walk);
-        let sum = Self::open_sum::<EA>(over, &a, &b, walk);
+        let a = Self::staged_factor(a, walk.fill_shift_log2.lhs, walk.block_scaled.lhs, walk);
+        let b = Self::staged_factor(b, walk.fill_shift_log2.rhs, walk.block_scaled.rhs, walk);
+        let block_scale = if walk.block_scaled.lhs {
+            a.block_scale.clone()
+        } else {
+            b.block_scale.clone()
+        };
+        let sum = Self::open_sum::<EA>(over, &a.staged, &b.staged, walk);
 
         let mut stages = Stages::smem_factors(
             &run,
-            &a,
-            &b,
+            &a.staged,
+            &b.staged,
             walk.staged,
             walk.contracted(),
             storage,
@@ -316,7 +374,7 @@ impl CubeStagedMatmulResolved {
 
         match stages.role() {
             Role::Fill => Self::fill_laps(&run, &mut stages),
-            Role::Compute => Self::contract_laps(&run, &mut stages, &sum, walk),
+            Role::Compute => Self::contract_laps(&run, &mut stages, &sum, &block_scale, walk),
         }
 
         match walk.store {
@@ -325,7 +383,7 @@ impl CubeStagedMatmulResolved {
         }
 
         PlanesSumDrainer {
-            sum: sum.mul(&a_scale).mul(&b_scale),
+            sum: sum.mul(&a.outer_scale).mul(&b.outer_scale),
             role: stages.role(),
         }
     }
@@ -366,13 +424,14 @@ impl CubeStagedMatmulResolved {
         run: &Walk,
         stages: &mut Stages<OperandPair>,
         sum: &Tile,
+        block_scale: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
     ) {
         let instruction = sum.sum_instruction();
         if comptime!(instruction == Instruction::Wgmma) {
             Self::issue_stages(run, stages, sum, walk)
         } else {
-            Self::consume_laps(run, stages, sum, walk)
+            Self::consume_laps(run, stages, sum, block_scale, walk)
         }
     }
 
@@ -396,6 +455,7 @@ impl CubeStagedMatmulResolved {
         run: &Walk,
         stages: &mut Stages<OperandPair>,
         sum: &Tile,
+        block_scale: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
     ) {
         let ring = stages.ring();
@@ -404,23 +464,34 @@ impl CubeStagedMatmulResolved {
         for lap in 0..total.div_ceil(depth) {
             #[unroll]
             for slot in 0..depth {
-                Self::consume_slot(run, stages, sum, lap * depth + slot, total, slot, walk);
+                Self::consume_slot(
+                    run,
+                    stages,
+                    sum,
+                    block_scale,
+                    lap * depth + slot,
+                    total,
+                    slot,
+                    walk,
+                );
             }
         }
     }
 
     /// Stage `index` of `total` contracted out of `slot` into `sum`, where the walk reaches it.
+    #[allow(clippy::too_many_arguments)]
     fn consume_slot(
         run: &Walk,
         stages: &mut Stages<OperandPair>,
         sum: &Tile,
+        block_scale: &Tile,
         index: usize,
         total: usize,
         #[comptime] slot: usize,
         #[comptime] walk: CubeStagedMatmulResolved,
     ) {
         if index < total {
-            Self::contract_slot(&run.region(index), stages, sum, slot, walk);
+            Self::contract_slot(&run.region(index), stages, sum, block_scale, slot, walk);
         }
     }
 
@@ -429,12 +500,13 @@ impl CubeStagedMatmulResolved {
         stage: &Region,
         stages: &mut Stages<OperandPair>,
         sum: &Tile,
+        block_scale: &Tile,
         #[comptime] slot: usize,
         #[comptime] walk: CubeStagedMatmulResolved,
     ) {
         let sum_stage = sum.at(stage);
         stages.consume(slot, stage, |a_stage, b_stage| {
-            Self::contract_stage(stage, &sum_stage, a_stage, b_stage, walk);
+            Self::contract_stage(stage, &sum_stage, a_stage, b_stage, block_scale, walk);
         });
     }
 
@@ -527,8 +599,25 @@ impl CubeStagedMatmulResolved {
 
     /// One stage contracted into `sum_stage`, the sum's window of it: every plane runs the plane
     /// microkernel on its window of `stage`, the cube's region of the stage, out of `a_stage` and
-    /// `b_stage`, the stage's operands.
+    /// `b_stage`, the stage's operands, applying `block_scale` per step when `walk` stages raw
+    /// packed codes unscaled.
     fn contract_stage(
+        stage: &Region,
+        sum_stage: &Tile,
+        a_stage: &Tile,
+        b_stage: &Tile,
+        block_scale: &Tile,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) {
+        if comptime!(walk.has_block_scale()) {
+            Self::contract_scaled_stage(stage, sum_stage, a_stage, b_stage, block_scale, walk);
+        } else {
+            Self::contract_plain_stage(stage, sum_stage, a_stage, b_stage, walk);
+        }
+    }
+
+    /// One stage contracted with no per-step block scale.
+    fn contract_plain_stage(
         stage: &Region,
         sum_stage: &Tile,
         a_stage: &Tile,
@@ -542,6 +631,31 @@ impl CubeStagedMatmulResolved {
                 &sum_stage.at(&plane),
                 &a_stage.at(&plane),
                 &b_stage.at(&plane),
+                None,
+                walk.reads,
+                walk.pipelining.fragments,
+            );
+        }
+    }
+
+    /// One stage contracted with `block_scale` applied to each step's partial sum.
+    fn contract_scaled_stage(
+        stage: &Region,
+        sum_stage: &Tile,
+        a_stage: &Tile,
+        b_stage: &Tile,
+        block_scale: &Tile,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) {
+        let microkernel = walk.plane;
+        let scale_stage = block_scale.at(stage);
+        for plane in stage {
+            microkernel.runtime().matmul_scaled(
+                &plane,
+                &sum_stage.at(&plane),
+                &a_stage.at(&plane),
+                &b_stage.at(&plane),
+                &scale_stage.at(&plane),
                 None,
                 walk.reads,
                 walk.pipelining.fragments,
@@ -583,6 +697,7 @@ impl CubeStagedMatmulResolved {
         sum: &Tile,
         a: &Tile,
         b: &Tile,
+        block_scale: &Tile,
         #[comptime] walk: CubeStagedMatmulResolved,
         #[comptime] storage: StageStorage,
     ) {
@@ -598,7 +713,7 @@ impl CubeStagedMatmulResolved {
             walk.reads.decoded_stage(),
         );
 
-        let contractor = CubeStagedStepContractor::new(sum, walk);
+        let contractor = CubeStagedStepContractor::new(sum, block_scale, walk);
         stages.walk_steps::<CubeStagedStepContractor>(run, contractor);
 
         stages.free();
@@ -613,6 +728,20 @@ impl CubeStagedMatmulResolved {
         room: RingRoom,
     ) -> Self {
         let decoded = microkernel.reads().decoded_stage();
+        let block_scaled = packings.map(|_, packing| {
+            packing.zip(decoded).is_some_and(|(_, into)| {
+                matches!(into, ElemType::Float(FloatKind::E4M3 | FloatKind::E5M2))
+            })
+        });
+        let fill_shift_log2 = packings.map(|operand, packing| {
+            if block_scaled.get(operand) {
+                0
+            } else {
+                packing
+                    .zip(decoded)
+                    .map_or(0, |(packing, into)| packing.overflow_log2_in(into))
+            }
+        });
         Self {
             plane: *microkernel.plane(),
             drain: microkernel.drain(),
@@ -622,11 +751,8 @@ impl CubeStagedMatmulResolved {
             staged: microkernel.staged(),
             store: microkernel.store(),
             reads: microkernel.reads(),
-            fill_shift_log2: packings.map(|_, packing| {
-                packing
-                    .zip(decoded)
-                    .map_or(0, |(packing, into)| packing.overflow_log2_in(into))
-            }),
+            fill_shift_log2,
+            block_scaled,
             room,
         }
     }
@@ -670,6 +796,15 @@ fn power_of_two<T: Float>(#[comptime] log2: i32) -> Tile {
     .tile::<T>()
 }
 
+/// One input factored for staging: the tile stages hold, the outer scale applied to the final sum,
+/// and the per-block scale applied during contraction when raw codes are staged unscaled.
+#[derive(CubeType)]
+struct StagedFactor {
+    staged: Tile,
+    outer_scale: Tile,
+    block_scale: Tile,
+}
+
 /// What a cube's planes contract of each stage of the walk ([`StepContractor`]): the stage
 /// whole, each plane through the plane microkernel; or, where the stages hold one operand and
 /// the other is read where it lies, each plane's steps of `K` one at a time, unrolled, so the
@@ -677,15 +812,21 @@ fn power_of_two<T: Float>(#[comptime] log2: i32) -> Tile {
 #[derive(CubeType)]
 struct CubeStagedStepContractor {
     sum: Tile,
+    block_scale: Tile,
     #[cube(comptime)]
     walk: CubeStagedMatmulResolved,
 }
 
 #[cube]
 impl CubeStagedStepContractor {
-    fn new(sum: &Tile, #[comptime] walk: CubeStagedMatmulResolved) -> CubeStagedStepContractor {
+    fn new(
+        sum: &Tile,
+        block_scale: &Tile,
+        #[comptime] walk: CubeStagedMatmulResolved,
+    ) -> CubeStagedStepContractor {
         CubeStagedStepContractor {
             sum: sum.clone(),
+            block_scale: block_scale.clone(),
             walk,
         }
     }
@@ -705,6 +846,73 @@ impl CubeStagedStepContractor {
         }
         steps
     }
+
+    /// The per-step block scale windows corresponding to [`steps_of`](Self::steps_of).
+    fn step_scales_of(&self, stage: &Region) -> Sequence<Tile> {
+        let scale_stage = self.block_scale.at(stage);
+        let mut scales = Sequence::<Tile>::new();
+        for plane in stage.walk().unrolled() {
+            let scale = scale_stage.at(&plane);
+            for step in plane.walk().unrolled() {
+                scales.push(scale.at(&step));
+            }
+        }
+        scales
+    }
+
+    /// Contracts step `index` with no per-step block scale.
+    fn contract_plain_step(
+        &self,
+        stage: &Region,
+        a: &Tile,
+        b: &Tile,
+        #[comptime] index: usize,
+        held: &Tile,
+    ) {
+        let steps = self.steps_of(stage, a, b);
+        let step = steps.index(index);
+        let unstaged = comptime!(self.walk.unstaged_side());
+        let mut sum = step.sum.clone();
+        match unstaged {
+            Side::Lhs => sum.mma(
+                held,
+                &step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Rhs),
+            ),
+            Side::Rhs => sum.mma(
+                &step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Lhs),
+                held,
+            ),
+        }
+    }
+
+    /// Contracts step `index`, scaling its partial sum by the step's block scale.
+    fn contract_scaled_step(
+        &self,
+        stage: &Region,
+        a: &Tile,
+        b: &Tile,
+        #[comptime] index: usize,
+        held: &Tile,
+    ) {
+        let steps = self.steps_of(stage, a, b);
+        let step = steps.index(index);
+        let scales = self.step_scales_of(stage);
+        let scale = scales.index(index);
+        let unstaged = comptime!(self.walk.unstaged_side());
+        let mut sum = step.sum.clone();
+        match unstaged {
+            Side::Lhs => sum.mma_scaled(
+                held,
+                &step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Rhs),
+                scale,
+            ),
+            Side::Rhs => sum.mma_scaled(
+                &step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Lhs),
+                held,
+                scale,
+            ),
+        }
+    }
 }
 
 #[cube]
@@ -712,7 +920,14 @@ impl StepContractor for CubeStagedStepContractor {
     /// The stage at `stage`, `a_stage · b_stage`, contracted whole.
     fn contract_stage(&self, stage: &Region, a_stage: &Tile, b_stage: &Tile) {
         let sum_stage = self.sum.at(stage);
-        CubeStagedMatmulResolved::contract_stage(stage, &sum_stage, a_stage, b_stage, self.walk);
+        CubeStagedMatmulResolved::contract_stage(
+            stage,
+            &sum_stage,
+            a_stage,
+            b_stage,
+            &self.block_scale,
+            self.walk,
+        );
     }
 
     /// The steps of `K` this unit's planes take of the stage at `stage`, in order.
@@ -736,19 +951,10 @@ impl StepContractor for CubeStagedStepContractor {
 
     /// Step `index` contracted, its unstaged factor's fragments `held`.
     fn contract(&self, stage: &Region, a: &Tile, b: &Tile, #[comptime] index: usize, held: &Tile) {
-        let steps = self.steps_of(stage, a, b);
-        let step = steps.index(index);
-        let unstaged = comptime!(self.walk.unstaged_side());
-        let mut sum = step.sum.clone();
-        match unstaged {
-            Side::Lhs => sum.mma(
-                held,
-                &step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Rhs),
-            ),
-            Side::Rhs => sum.mma(
-                &step.sum.factor_fragments(&step.lhs, &step.rhs, Side::Lhs),
-                held,
-            ),
+        if comptime!(self.walk.has_block_scale()) {
+            self.contract_scaled_step(stage, a, b, index, held);
+        } else {
+            self.contract_plain_step(stage, a, b, index, held);
         }
     }
 }
@@ -767,7 +973,7 @@ struct PlaneGroupAsyncStage {
 impl AsyncStage for PlaneGroupAsyncStage {
     fn issue(&self, region: &Region, lhs: &Tile, rhs: &Tile) -> Pending<()> {
         let sum_stage = self.sum.at(region);
-        CubeStagedMatmulResolved::contract_stage(region, &sum_stage, lhs, rhs, self.walk);
+        CubeStagedMatmulResolved::contract_plain_stage(region, &sum_stage, lhs, rhs, self.walk);
         self.sum.commit()
     }
 

@@ -15,7 +15,8 @@ use crate::matmul::{
 };
 use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
-use cubecl::ir::ElemType;
+use cubecl::ir::{ElemType, FloatKind};
+use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::space::Coverage;
 use cubecl::tile::stage::{Pipelining, RingFill, RingRoom, RingShape, StagedOperands};
@@ -917,6 +918,9 @@ impl CubeStagedMatmulPlan {
         let finest = space.finest();
         let item = &item.with_blocks(finest);
         let (block, read) = (CubeStagedMatmulPlan::block(item)?, item.decoded_element());
+        if is_fp8_element(read) && !codes_exact_in(space, read) {
+            return None;
+        }
         let vectors = finest
             .operands()
             .vector_region(hw, &MatmulOperands::all(read));
@@ -926,6 +930,11 @@ impl CubeStagedMatmulPlan {
             &PlaneFragmentMatmulMicrokernelSettings::DEFAULT,
             block,
         )?;
+        if is_fp8_element(read)
+            && !matches!(plane.instruction(), PlaneFragmentInstruction::Mma { .. })
+        {
+            return None;
+        }
         let [(_, m), (_, n), (_, k)] = plane.instruction().shape();
         let region = BaseRegion::new(&vectors, Space::new(&[(M, m), (N, n), (K, k)]));
         let block = Space::new(&[(K, block)]);
@@ -975,10 +984,19 @@ impl CubeStagedMatmulPlan {
         else {
             return Some(self);
         };
-        Some(Self {
-            plane: self.plane.opened_on(hw, item, lhs, rhs)?,
-            ..self
-        })
+        let plane = self.plane.opened_on(hw, item, lhs, rhs)?;
+        if self.requires_block_scaled_mma(item)
+            && !matches!(plane.instruction(), PlaneFragmentInstruction::Mma { .. })
+        {
+            return None;
+        }
+        Some(Self { plane, ..self })
+    }
+
+    /// Whether this plan stages a packed input's raw codes unscaled into an 8-bit float stage and
+    /// applies block scales during manual-mma accumulation.
+    fn requires_block_scaled_mma(&self, item: &MatmulWorkItem) -> bool {
+        item.blocks.is_some() && self.reads.decoded_stage().is_some_and(is_fp8_element)
     }
 
     /// Whether it stages `operand`, an input.
@@ -1087,7 +1105,8 @@ impl CubeStagedMatmulPlan {
                 }
             });
         let block = blocks.next()??;
-        blocks.all(|other| other == Some(block)).then_some(block)
+        (space.k.is_multiple_of(block) && blocks.all(|other| other == Some(block)))
+            .then_some(block)
     }
 
     /// How its planes reach its output: each its own tile, or merged along `K`.
@@ -1778,6 +1797,22 @@ impl From<CubeStagedWgmmaDecline> for Decline {
         };
         Decline::Unserved { why: details }
     }
+}
+
+/// Whether `element` is an 8-bit floating-point format whose staged values cannot hold scaled
+/// packed weights without a second rounding.
+fn is_fp8_element(element: ElemType) -> bool {
+    matches!(element, ElemType::Float(FloatKind::E4M3 | FloatKind::E5M2))
+}
+
+/// Whether every packed input's raw codes fit in `element` with no rounding.
+fn codes_exact_in(space: MatmulBlocks, element: ElemType) -> bool {
+    MatmulOperand::INPUTS.into_iter().all(|operand| {
+        space
+            .packings
+            .get(operand)
+            .map_or(true, |packing| Field::from(packing.scheme.value).values_exact_in(element))
+    })
 }
 
 #[cfg(test)]

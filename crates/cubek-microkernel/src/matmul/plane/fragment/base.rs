@@ -1,4 +1,4 @@
-use super::microkernel::plane_fragment_microkernel;
+use super::microkernel::{plane_fragment_microkernel, plane_fragment_scaled_microkernel};
 use crate::matmul::plane::{
     PlaneFragmentDecoding, PlaneFragmentDepth, PlaneFragmentGrid, PlaneFragmentInstruction,
     PlaneFragmentMatmulMicrokernelSettings, PlaneFragmentRowsAlong,
@@ -129,6 +129,23 @@ impl PlaneFragmentMatmulMicrokernel {
         #[comptime] fragments: FragmentLoads,
     ) {
         plane_fragment_microkernel(plane, sum, a, b, held, reads, fragments)
+    }
+
+    /// As [`matmul`](Self::matmul), multiplying each step's partial sum by `scale` at that step
+    /// before adding into `sum` ([`plane_fragment_scaled_microkernel`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_scaled(
+        &self,
+        plane: &Region,
+        sum: &Tile,
+        a: &Tile,
+        b: &Tile,
+        scale: &Tile,
+        #[comptime] held: Option<Dimension>,
+        #[comptime] reads: MatmulOperands<MatmulRead>,
+        #[comptime] fragments: FragmentLoads,
+    ) {
+        plane_fragment_scaled_microkernel(plane, sum, a, b, scale, held, reads, fragments)
     }
 }
 
