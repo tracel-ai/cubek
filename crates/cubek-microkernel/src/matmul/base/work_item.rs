@@ -51,6 +51,9 @@ pub enum MatmulReading {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MatmulBlocks {
     pub packings: MatmulOperands<Option<Packing>>,
+    /// Which packed inputs carry a certified block-scale exponent in `-126..=126` for shifted
+    /// 8-bit float stage decoding.
+    pub scale_shifted: MatmulOperands<bool>,
     /// Rows of the lhs, all of them: a microkernel that does not stage holds every one, so the
     /// rhs is read once; one that stages cuts them into boxes. A plane's own space holds the rows
     /// it holds instead ([`over_rows`](Self::over_rows)).
@@ -450,6 +453,7 @@ mod tests {
     fn blocks(packings: MatmulOperands<Option<Packing>>) -> MatmulBlocks {
         MatmulBlocks {
             packings,
+            scale_shifted: MatmulOperands::all(false),
             m: 33,
             n: 4096,
             k: 4096,

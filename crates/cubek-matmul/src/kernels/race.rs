@@ -216,6 +216,8 @@ mod tests {
             reading: MatmulReading::AsStored,
             has_workspace: false,
             index: None,
+            lhs_scale_shifted: false,
+            rhs_scale_shifted: false,
         }
     }
 

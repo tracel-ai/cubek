@@ -336,6 +336,7 @@ mod tests {
                     rhs: Some(nvfp4),
                     out: None,
                 },
+                scale_shifted: MatmulOperands::all(false),
                 m: 128,
                 n: 64,
                 k: 256,

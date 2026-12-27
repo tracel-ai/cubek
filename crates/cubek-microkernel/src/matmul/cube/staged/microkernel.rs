@@ -873,6 +873,7 @@ mod tests {
             },
             blocks: Some(MatmulBlocks {
                 packings,
+                scale_shifted: MatmulOperands::all(false),
                 m: 512,
                 n: 4096,
                 k: 4096,

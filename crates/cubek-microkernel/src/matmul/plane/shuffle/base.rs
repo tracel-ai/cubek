@@ -590,6 +590,7 @@ mod tests {
                     rhs: Some(packed_down_k(rhs, [K, N])),
                     out: None,
                 },
+                scale_shifted: MatmulOperands::all(false),
                 m: 8,
                 n: 64,
                 k: 1024,
@@ -779,6 +780,7 @@ mod tests {
                     }),
                     ..MatmulOperands::all(None)
                 },
+                scale_shifted: MatmulOperands::all(false),
                 m: rows,
                 n: 4096,
                 k: 4096,

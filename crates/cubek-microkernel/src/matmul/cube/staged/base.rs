@@ -15,7 +15,7 @@ use crate::matmul::{
 };
 use core::num::NonZeroUsize;
 use cubecl::cmma::MatrixLayout;
-use cubecl::ir::{ElemType, FloatKind};
+use cubecl::ir::ElemType;
 use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::space::Coverage;
@@ -121,6 +121,13 @@ impl CubeStagedMatmulMicrokernel {
     /// What a packed item whose scales do not group `K` is declined with.
     pub const UNGROUPED_K: Decline = Decline::Unserved {
         why: "the packed staged matmul stages K a scale block at a time, and this packed input's scales do not group K",
+    };
+
+    /// What a packed 8-bit float operand decoded into an 8-bit float stage without a certified
+    /// `ue8m0` block-scale exponent in `-126..=126` is declined with.
+    pub const UNSHIFTED_FP8_SCALES: Decline = Decline::Unserved {
+        why: "staging packed 8-bit floats into an 8-bit float stage requires a certified ue8m0 \
+              block-scale exponent in -126..=126",
     };
 
     /// What a fill that an engine moves is declined with, its planes reading an input in place: the
@@ -918,9 +925,7 @@ impl CubeStagedMatmulPlan {
         let finest = space.finest();
         let item = &item.with_blocks(finest);
         let (block, read) = (CubeStagedMatmulPlan::block(item)?, item.decoded_element());
-        if is_fp8_element(read)
-            && (!space.k.is_multiple_of(block) || !codes_exact_in(space, read))
-        {
+        if Packing::is_fp8_element(read) && !fp8_stage_exact(space, block, read) {
             return None;
         }
         let vectors = finest
@@ -1072,10 +1077,22 @@ impl CubeStagedMatmulPlan {
     fn admits(item: &MatmulWorkItem) -> Result<(), Decline> {
         match item.blocks {
             None => MatmulCubeSpace::admits(item),
-            Some(_) => Self::block(item)
-                .map(|_| ())
-                .ok_or(CubeStagedMatmulMicrokernel::UNGROUPED_K),
+            Some(space) => Self::admits_blocks(item, space),
         }
+    }
+
+    fn admits_blocks(item: &MatmulWorkItem, space: MatmulBlocks) -> Result<(), Decline> {
+        Self::block(item).ok_or(CubeStagedMatmulMicrokernel::UNGROUPED_K)?;
+        let decoded = item.decoded_element();
+        let single_packed = space.packings.lhs.is_some() != space.packings.rhs.is_some();
+        if single_packed
+            && Packing::is_fp8_element(decoded)
+            && codes_exact_in(space, decoded)
+            && !fp8_scales_shifted(space, decoded)
+        {
+            return Err(CubeStagedMatmulMicrokernel::UNSHIFTED_FP8_SCALES);
+        }
+        Ok(())
     }
 
     /// The packed inputs' scale block along `K`: a stage holds whole ones of each. `None` where a
@@ -1786,9 +1803,13 @@ impl From<CubeStagedWgmmaDecline> for Decline {
     }
 }
 
-/// Whether `element` is an 8-bit floating-point format.
-fn is_fp8_element(element: ElemType) -> bool {
-    matches!(element, ElemType::Float(FloatKind::E4M3 | FloatKind::E5M2))
+/// Whether every packed input in `space` can decode into an 8-bit float stage `read` without
+/// second rounding: `K` divides the scale block, raw codes fit in `read`, and any packed 8-bit
+/// float operand carries a certified `ue8m0` block-scale shift.
+fn fp8_stage_exact(space: MatmulBlocks, block: usize, read: ElemType) -> bool {
+    space.k.is_multiple_of(block)
+        && codes_exact_in(space, read)
+        && fp8_scales_shifted(space, read)
 }
 
 /// Whether every packed input's raw codes fit in `element` with no rounding.
@@ -1801,11 +1822,26 @@ fn codes_exact_in(space: MatmulBlocks, element: ElemType) -> bool {
     })
 }
 
+/// Whether every packed input in `space` that requires a scale shift in `read` carries one on
+/// `ue8m0` block scales.
+fn fp8_scales_shifted(space: MatmulBlocks, read: ElemType) -> bool {
+    MatmulOperand::INPUTS.into_iter().all(|operand| {
+        space
+            .packings
+            .get(operand)
+            .filter(|packing| packing.requires_fp8_scale_shift(read))
+            .is_none_or(|packing| {
+                packing.uses_ue8m0_block_scales() && space.scale_shifted.get(operand)
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::matmul::{MatmulBlocks, MatmulLayout, MatmulReading, MatmulRows};
     use cubecl::features::MmaConfig;
+    use cubecl::ir::FloatKind;
     use cubecl::tile::Instruction;
     use cubek_std::devices;
     use cubek_std::layout::stored::{Operand, Packing};
@@ -2109,6 +2145,7 @@ mod tests {
                     rhs,
                     out: None,
                 },
+                scale_shifted: MatmulOperands::all(false),
                 m: 512,
                 n: 4096,
                 k: 4096,
@@ -2645,17 +2682,34 @@ mod tests {
         );
     }
 
-    fn packed_fp8_work_item(value: cubecl::quant::scheme::QuantValue, k: usize) -> MatmulWorkItem {
+    const MXFP_SCALE_BLOCK: usize = 32;
+    const MXFP_SCALES_PER_WORD: usize = 4;
+    const FP8_TEST_EDGE: usize = 128;
+
+    fn packed_fp8_work_item(
+        value: cubecl::quant::scheme::QuantValue,
+        k: usize,
+        rhs_shifted: bool,
+    ) -> MatmulWorkItem {
         use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, ScaleDtype};
         let e4m3 = ElemType::Float(FloatKind::E4M3);
         let scheme = QuantScheme::default()
             .with_value(value)
-            .with_levels([BlockScale::per_block([32], ScaleDtype::UE8M0)])
+            .with_levels([BlockScale::per_block(
+                [MXFP_SCALE_BLOCK as u8],
+                ScaleDtype::UE8M0,
+            )])
             .with_store(QuantStore::PackedU32(0));
         let values_per_word = scheme.num_quants();
         let packings = MatmulOperands {
             rhs: Some(Packing {
-                operand: Operand::packed(K, values_per_word, K, 32, 4),
+                operand: Operand::packed(
+                    K,
+                    values_per_word,
+                    K,
+                    MXFP_SCALE_BLOCK,
+                    MXFP_SCALES_PER_WORD,
+                ),
                 scheme,
             }),
             ..MatmulOperands::all(None)
@@ -2674,8 +2728,12 @@ mod tests {
             },
             blocks: Some(MatmulBlocks {
                 packings,
-                m: 128,
-                n: 128,
+                scale_shifted: MatmulOperands {
+                    rhs: rhs_shifted,
+                    ..MatmulOperands::all(false)
+                },
+                m: FP8_TEST_EDGE,
+                n: FP8_TEST_EDGE,
                 k,
             }),
             rows: MatmulRows::Tiled,
@@ -2687,27 +2745,40 @@ mod tests {
     }
 
     /// 8-bit decoded stages admit packed formats whose raw codes fit in the stage element
-    /// without rounding (keeping 4-wide `ue8m0` scale word reads at 4 blocks per stage), and
-    /// decline formats whose codes would round or shapes where `K` is not a multiple of the
-    /// scale block.
+    /// without rounding (keeping 4-wide `ue8m0` scale word reads at 4 blocks per stage) when
+    /// packed 8-bit float inputs carry a certified scale shift, and decline unshifted packed 8-bit
+    /// floats, inexact formats, or shapes where `K` is not a multiple of the scale block.
     #[test]
     fn fp8_decoded_stage_admits_exact_codes_and_declines_inexact_or_non_multiple_k() {
         use cubecl::quant::scheme::QuantValue;
         let hw = devices::rtx_pro_6000();
         let settings = CubeStagedMatmulMicrokernelSettings::DEFAULT;
+        let aligned_k = 512;
 
-        for exact in [QuantValue::E4M3, QuantValue::E2M1] {
-            let item = packed_fp8_work_item(exact, 512);
+        for (exact, shifted) in [(QuantValue::E4M3, true), (QuantValue::E2M1, false)] {
+            let item = packed_fp8_work_item(exact, aligned_k, shifted);
+            assert!(CubeStagedMatmulMicrokernel::admits(&item).is_ok());
             let candidate = CubeStagedMatmulMicrokernel::candidates(&hw, &item, &settings)
                 .find(|c| c.decoded().is_some());
             assert!(
                 candidate.is_some(),
-                "{exact:?} should be admitted into e4m3"
+                "{exact:?} (shifted={shifted}) should be admitted into e4m3"
             );
         }
 
-        let four_blocks = settings.stage_steps(4);
-        let mxfp8 = packed_fp8_work_item(QuantValue::E4M3, 512);
+        let unshifted = packed_fp8_work_item(QuantValue::E4M3, aligned_k, false);
+        assert_eq!(
+            CubeStagedMatmulMicrokernel::admits(&unshifted),
+            Err(CubeStagedMatmulMicrokernel::UNSHIFTED_FP8_SCALES)
+        );
+        assert_eq!(
+            CubeStagedMatmulMicrokernel::candidates(&hw, &unshifted, &settings).count(),
+            0,
+            "unshifted mxfp8 must yield no staged fp8 candidates"
+        );
+
+        let four_blocks = settings.stage_steps(MXFP_SCALES_PER_WORD);
+        let mxfp8 = packed_fp8_work_item(QuantValue::E4M3, aligned_k, true);
         let candidate = CubeStagedMatmulMicrokernel::candidates(&hw, &mxfp8, &four_blocks)
             .find(|c| c.decoded() == Some(ElemType::Float(FloatKind::E4M3)))
             .expect("mxfp8 into e4m3 should admit 4 blocks per stage");
@@ -2724,13 +2795,13 @@ mod tests {
         );
 
         for inexact in [QuantValue::E5M2, QuantValue::Q8S] {
-            let item = packed_fp8_work_item(inexact, 512);
+            let item = packed_fp8_work_item(inexact, aligned_k, true);
             let candidate = CubeStagedMatmulMicrokernel::candidates(&hw, &item, &settings)
                 .find(|c| c.decoded().is_some());
             assert!(candidate.is_none(), "{inexact:?} should decline into e4m3");
         }
 
-        let unaligned_k = packed_fp8_work_item(QuantValue::E4M3, 48);
+        let unaligned_k = packed_fp8_work_item(QuantValue::E4M3, 48, true);
         assert_eq!(
             CubeStagedMatmulMicrokernel::candidates(&hw, &unaligned_k, &settings).count(),
             0,

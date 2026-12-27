@@ -8,9 +8,8 @@ use crate::kernels::{
     MatmulBinding, MatmulBlueprint, MatmulLanding, MatmulOutput, MatmulRegionBinding,
     MatmulRegionOutput, MatmulSinkOutput, TablePlacement,
 };
-use cubecl::ir::{ElemType, FloatKind, UIntKind};
+use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::TensorBinding;
-use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl::tile::kind::Boundary;
 use cubecl::tile::launch::{Arg, Bound, Decline, Labelled, Unbound};
 use cubecl::tile::{Dimension, Geometry, Indexing, Launcher, TileSpec, TileTensorLaunch};
@@ -28,12 +27,9 @@ use cubek_std::tensor::ArrivalCounters;
 const OUTER_SCALES_CHECKED: &str =
     "the element packed inputs are decoded in holds the outer scales kept in their values";
 
-/// Declined when a packed 8-bit float operand is bound for an 8-bit float decoded stage without a
-/// certified `ue8m0` block-scale exponent in `-126..=126`.
-pub const MATMUL_FP8_SCALE_SHIFT_UNKNOWN: Decline = Decline::Unserved {
-    why: "staging packed 8-bit floats into an 8-bit float stage requires a certified ue8m0 \
-          block-scale exponent in -126..=126",
-};
+/// What should hold when binding an admitted 8-bit float decoded stage over packed 8-bit floats.
+const FP8_SCALE_SHIFT_CERTIFIED: &str =
+    "an admitted 8-bit float decoded stage carries a certified ue8m0 block-scale exponent";
 
 /// Binds validated [`MatmulTensors`] operands and outputs for tile launches.
 ///
@@ -649,39 +645,29 @@ fn blocks_of<Out: MatmulLanding>(
 }
 
 /// Returns the power-of-two shift applied to a packed 8-bit float operand when decoded into an
-/// 8-bit float stage, declining when no certified `ue8m0` block-scale exponent in `-126..=126` is
-/// known.
+/// 8-bit float stage, returning [`Decline::Broken`] if an admitted stage reaches bind without a
+/// certified `ue8m0` block-scale exponent.
 fn fp8_scale_shift(
     operand: &StoredTensor,
     decoded_stage: Option<ElemType>,
 ) -> Result<Option<i8>, Decline> {
-    if !is_fp8_stage(decoded_stage) || !needs_fp8_scale_shift(operand) {
+    let Some(packing) = decoded_stage
+        .zip(operand.packing())
+        .filter(|&(decoded, packing)| packing.requires_fp8_scale_shift(decoded))
+        .map(|(_, packing)| packing)
+    else {
         return Ok(None);
-    }
-    certified_ue8m0_shift(operand)
-        .map(Some)
-        .ok_or(MATMUL_FP8_SCALE_SHIFT_UNKNOWN)
+    };
+    certified_ue8m0_shift(operand, packing)
+        .map_or_else(|| Breakable::broken(FP8_SCALE_SHIFT_CERTIFIED), |shift| Ok(Some(shift)))
 }
 
-fn is_fp8_stage(decoded_stage: Option<ElemType>) -> bool {
-    matches!(
-        decoded_stage,
-        Some(ElemType::Float(FloatKind::E4M3 | FloatKind::E5M2))
-    )
-}
-
-fn needs_fp8_scale_shift(operand: &StoredTensor) -> bool {
-    operand
-        .scheme()
-        .is_some_and(|scheme| matches!(scheme.value, QuantValue::E4M3 | QuantValue::E5M2))
-}
-
-fn certified_ue8m0_shift(operand: &StoredTensor) -> Option<i8> {
-    let is_ue8m0 = operand
-        .scheme()
-        .and_then(|scheme| scheme.levels().next())
-        .is_some_and(|level| level.dtype == ScaleDtype::UE8M0);
-    is_ue8m0
+fn certified_ue8m0_shift(
+    operand: &StoredTensor,
+    packing: cubek_std::layout::stored::Packing,
+) -> Option<i8> {
+    packing
+        .uses_ue8m0_block_scales()
         .then(|| operand.max_block_scale_exp().map(|exp| -exp))
         .flatten()
 }
@@ -690,6 +676,8 @@ fn certified_ue8m0_shift(operand: &StoredTensor) -> Option<i8> {
 mod tests {
     use super::*;
     use crate::kernels::UnitRegistersMatmulRoutine;
+    use cubecl::ir::FloatKind;
+    use cubecl::quant::scheme::{QuantValue, ScaleDtype};
     use cubecl::std::tensor::TensorHandle;
     use cubek_microkernel::matmul::MatmulRowsKind;
     use cubek_std::Hardware;
@@ -937,7 +925,20 @@ mod tests {
 
     #[test]
     fn fp8_decoded_stage_declines_without_certified_scale_exp() {
+        use crate::kernels::{CubeStagedMatmulRoutine, MatmulKey};
+        use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
+        use cubek_std::devices;
+
+        let hw = devices::rdna4();
         let scheme = mxfp8_scheme();
+        let certified = fp8_rows_and_mxfp8(Some(-11));
+        let certified_key = MatmulKey::from_tensors(&certified);
+        let (blueprint, grid) = prepare_staged_fp8(&certified);
+        let lead = CubeStagedMatmulRoutine::packed_settings(&hw)
+            .into_iter()
+            .next()
+            .expect("rdna4 lists packed settings");
+
         for exp in [
             None,
             Some(127),
@@ -945,11 +946,20 @@ mod tests {
             StoredTensor::max_block_scale_exp_of(&scheme, &[116, 255]),
         ] {
             let tensors = fp8_rows_and_mxfp8(exp);
-            let (blueprint, grid) = prepare_staged_fp8(&tensors);
+            let key = MatmulKey::from_tensors(&tensors);
+            assert_ne!(
+                key, certified_key,
+                "tune key must separate uncertified {exp:?} from certified"
+            );
             assert_eq!(
-                MatmulBinder::bind_buffer(&tensors, &blueprint, &grid).err(),
-                Some(MATMUL_FP8_SCALE_SHIFT_UNKNOWN),
-                "uncertified exponent {exp:?} must decline"
+                CubeStagedMatmulRoutine::prepare(&hw, &tensors.problem(), &lead).err(),
+                Some(CubeStagedMatmulMicrokernel::UNSHIFTED_FP8_SCALES),
+                "prepare must decline uncertified exponent {exp:?}"
+            );
+            let bind_err = MatmulBinder::bind_buffer(&tensors, &blueprint, &grid).err();
+            assert!(
+                matches!(bind_err, Some(Decline::Broken { .. })),
+                "bind of mismatched uncertified tensor must fail Broken, got {bind_err:?}"
             );
         }
     }
@@ -960,10 +970,18 @@ mod tests {
         use cubecl::ir::{AddressType, settings};
         use cubecl::prelude::{KernelLauncher, KernelSettings, LaunchArg};
         use cubecl::tile::TileTensor;
+        use cubek_std::devices;
 
+        let hw = devices::rdna4();
         let low = fp8_rows_and_mxfp8(Some(-11));
         let high = fp8_rows_and_mxfp8(Some(118));
-        assert_eq!(MatmulKey::from_tensors(&low), MatmulKey::from_tensors(&high));
+        let key = MatmulKey::from_tensors(&low);
+        assert_eq!(key, MatmulKey::from_tensors(&high));
+        assert!(key.rhs_scale_shifted && !key.lhs_scale_shifted);
+        assert_eq!(
+            key.to_problem(&hw).map(|p| p.inputs.rhs.scale_shifted),
+            Some(true)
+        );
 
         let (blueprint, grid) = prepare_staged_fp8(&low);
         let low_bound = MatmulBinder::bind_buffer(&low, &blueprint, &grid)

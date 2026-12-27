@@ -385,6 +385,7 @@ impl<'a> MatmulView<'a> {
         let packed = self.problem.packings() != MatmulOperands::all(None);
         packed.then(|| MatmulBlocks {
             packings: self.problem.packings(),
+            scale_shifted: self.problem.inputs.map(|_, input| input.scale_shifted),
             m: self.rows(),
             n: self.problem.n,
             k: self.problem.k,

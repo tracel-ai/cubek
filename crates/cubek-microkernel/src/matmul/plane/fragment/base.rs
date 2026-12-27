@@ -1873,6 +1873,7 @@ mod tests {
         };
         let space = MatmulBlocks {
             packings,
+            scale_shifted: MatmulOperands::all(false),
             m: 16,
             n: 4096,
             k: 4096,

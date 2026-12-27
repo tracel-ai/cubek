@@ -61,6 +61,7 @@ fn packed_problem<Out: MatmulLanding>(
         true => StoredInput::plain(operand.values().elem()),
         false => StoredInput {
             outer_spread: operand.outer_spread(),
+            scale_shifted: operand.max_block_scale_exp().is_some(),
             ..stated
         },
     };

@@ -514,6 +514,10 @@ pub struct MatmulKey {
     pub has_workspace: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<MatmulIndexKey>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lhs_scale_shifted: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rhs_scale_shifted: bool,
 }
 
 impl core::fmt::Debug for MatmulKey {
@@ -563,6 +567,18 @@ impl core::fmt::Debug for MatmulKey {
             self.has_workspace,
         );
         debug_optional_field(&mut key, "index", &self.index, self.index.is_some());
+        debug_optional_field(
+            &mut key,
+            "lhs_scale_shifted",
+            &self.lhs_scale_shifted,
+            self.lhs_scale_shifted,
+        );
+        debug_optional_field(
+            &mut key,
+            "rhs_scale_shifted",
+            &self.rhs_scale_shifted,
+            self.rhs_scale_shifted,
+        );
         key.finish()
     }
 }
@@ -663,6 +679,18 @@ impl MatmulKey {
             tensors.workspace().is_some(),
             index,
         )
+        .with_scale_shifted(
+            tensors.lhs().max_block_scale_exp().is_some(),
+            tensors.rhs().max_block_scale_exp().is_some(),
+        )
+    }
+
+    /// Marks whether the packed `lhs` and `rhs` carry certified block-scale exponents in
+    /// `-126..=126` (never the exponent value itself, so all shifts share one tune entry).
+    pub fn with_scale_shifted(mut self, lhs: bool, rhs: bool) -> Self {
+        self.lhs_scale_shifted = lhs;
+        self.rhs_scale_shifted = rhs;
+        self
     }
 
     /// Constructs a launch's [`MatmulKey`] from its operand metadata and options, bucketing its
@@ -842,6 +870,8 @@ impl MatmulKey {
             reading,
             has_workspace,
             index,
+            lhs_scale_shifted: false,
+            rhs_scale_shifted: false,
         }
     }
 
@@ -871,6 +901,8 @@ impl MatmulKey {
             reading: MatmulReading::AsStored,
             has_workspace: false,
             index: None,
+            lhs_scale_shifted: false,
+            rhs_scale_shifted: false,
         }
     }
 
@@ -1118,8 +1150,9 @@ impl MatmulKey {
         let input = |packing: Option<Packing>,
                      scaled: Option<ElemType>,
                      fallback: ElemType,
-                     stated: StoredInput| match (packing, scaled) {
-            (Some(_), _) => stated,
+                     stated: StoredInput,
+                     shifted: bool| match (packing, scaled) {
+            (Some(_), _) => stated.with_scale_shifted(shifted),
             (None, Some(elem)) => StoredInput::plain(elem),
             (None, None) => StoredInput::plain(fallback),
         };
@@ -1164,12 +1197,14 @@ impl MatmulKey {
                     scaled.lhs,
                     self.elements.lhs,
                     packed.inputs.lhs,
+                    self.lhs_scale_shifted,
                 ),
                 rhs: input(
                     packings.rhs,
                     scaled.rhs,
                     self.elements.rhs,
                     packed.inputs.rhs,
+                    self.rhs_scale_shifted,
                 ),
                 out: packed.inputs.out,
             },

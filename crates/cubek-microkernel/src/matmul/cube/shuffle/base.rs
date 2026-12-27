@@ -1216,6 +1216,7 @@ mod tests {
                     rhs: Some(Packing { operand, scheme }),
                     ..MatmulOperands::all(None)
                 },
+                scale_shifted: MatmulOperands::all(false),
                 m: rows,
                 n,
                 k,
