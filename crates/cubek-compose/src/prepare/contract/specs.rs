@@ -365,15 +365,16 @@ impl TiledContractSpecs {
             &prod.spec.projection,
         )?;
         let slab_dim = index.and_then(|idx| idx.dimension().map(|(dim, _)| dim));
-        let batches: Vec<(Dimension, usize)> = prod
-            .spec
-            .dims
-            .iter()
-            .copied()
-            .filter(|&dim| {
-                dim != M && dim != N && dim != S && dim != EXPERT && Some(dim) != slab_dim
+        let batches: Vec<(Dimension, usize)> = space
+            .extents()
+            .filter(|&(dim, _)| {
+                dim != M
+                    && dim != N
+                    && dim != K
+                    && dim != S
+                    && dim != EXPERT
+                    && Some(dim) != slab_dim
             })
-            .map(|dim| (dim, space.extent(dim)))
             .collect();
         let held_for = |op_dims: &[Dimension]| -> usize {
             batches
@@ -382,10 +383,11 @@ impl TiledContractSpecs {
                 .map(|&(_, extent)| extent)
                 .product()
         };
+        let total_batches: usize = batches.iter().map(|&(_, extent)| extent).product();
         let batches_held = MatmulOperands {
             lhs: held_for(&lhs.spec.dims),
             rhs: held_for(&rhs.spec.dims),
-            out: held_for(&prod.spec.dims),
+            out: total_batches,
         };
         let static_dims = merge_static_dims(&[
             lhs_binding.static_dims,
@@ -493,10 +495,11 @@ impl TiledContractSpecs {
             .accumulator_elem
             .or_else(|| self.prod_binding.and_then(|b| b.accumulator_elem))
             .unwrap_or_else(|| default_sum_elem(elements.lhs));
-        let destination = match contract.is_some() && self.epilogue.is_none() {
-            true => MatmulDestination::Sink,
-            false => MatmulDestination::Buffer,
-        };
+        let destination =
+            match contract.is_some_and(|c| !c.require_region_handoff) && self.epilogue.is_none() {
+                true => MatmulDestination::Sink,
+                false => MatmulDestination::Buffer,
+            };
         Ok(TiledContractProblem {
             batches: self.batches.clone(),
             stated_rows: self.stated_rows,
@@ -1321,6 +1324,15 @@ impl TiledPartitioning {
         columns as u64
     }
 
+    /// Returns the contraction run along `K` covered by one cube.
+    pub fn k_run(&self) -> u64 {
+        let k = match self.dimensions_kind {
+            MatmulDimensionsKind::Plain => self.cube.extent(K),
+            MatmulDimensionsKind::BlockSplit => self.cube.extent(KB) * self.cube.extent(KI),
+        };
+        k as u64
+    }
+
     /// Returns output cells covered by one cube (`rows * columns`).
     pub fn cells(&self) -> usize {
         (self.rows() * self.columns()) as usize
@@ -1709,6 +1721,13 @@ fn resolve_input(
         .or_else(|| Operand::dimension_of(&binding.scheme, operand_dims))
         .unwrap_or(K);
     let mut operand = Operand::of_scheme(&binding.scheme, lined_dim, operand_dims)
+        .or_else(|| {
+            Operand::of_scheme(
+                &binding.scheme,
+                lined_dim,
+                [operand_dims[1], operand_dims[0]],
+            )
+        })
         .ok_or(TILED_CONTRACT_UNSUPPORTED)?;
     if let Some(order) = binding.tile_order {
         operand = operand

@@ -18,8 +18,10 @@ use cubek_microkernel::matmul::{
 use cubek_std::layout::stored::{BlockScales, OuterScale, OuterScaleSpread, Packing, StoredInput};
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
-use cubek_std::matmul_dimensions::{EXPERT, K, M, N, batch_dimension};
+use cubek_std::matmul_dimensions::{EXPERT, K, M, N, S, batch_dimension};
+use cubek_std::operand::{OperandBindingSpec, ProjectionKind, StoredTileSpec, TensorId};
 use cubek_std::routine::EstimatedProblem;
+use cubek_std::tensor::Placement;
 
 /// `out[b] = lhs[b] · rhs[b]` for every batch `b`, as the host describes it, each input as it is
 /// stored ([`inputs`](Self::inputs)).
@@ -1015,34 +1017,240 @@ impl MatmulRoutineProblem {
     }
 }
 
-impl Composable for MatmulRoutineProblem {
-    fn describe(&self, recorder: &mut CompositionRecorder) {
-        let mut batch_dims = Vec::with_capacity(self.batches.len());
+const MAX_BATCH_DIMS: usize = 16;
+
+impl MatmulRoutineProblem {
+    /// Records this problem's contraction graph and full physical bindings onto `recorder` without
+    /// heap allocation, optionally overriding the output operand's [`Placement`] (used by
+    /// region-handoff launches).
+    pub(crate) fn describe_with_out_placement(
+        &self,
+        recorder: &mut CompositionRecorder,
+        out_placement_override: Option<Placement>,
+    ) {
+        let batch_len = self.batches.len();
+        if batch_len > MAX_BATCH_DIMS {
+            recorder.decline(Decline::Unserved {
+                why: "matmul supports at most 16 batch dimensions",
+            });
+            return;
+        }
+        let mut batch_dims = [M; MAX_BATCH_DIMS];
         for (index, &extent) in self.batches.iter().enumerate() {
             let dim = batch_dimension(index);
-            batch_dims.push(dim);
+            batch_dims[index] = dim;
             recorder.dim(dim, extent);
         }
-        recorder.dims(&[(M, self.stated_rows), (N, self.n), (K, self.k)]);
+        let all_batches = &batch_dims[..batch_len];
 
-        let lhs_inner = match self.layouts.lhs {
-            MatmulLayout::Col => [K, M],
-            MatmulLayout::Row | MatmulLayout::Strided => [M, K],
-        };
-        let rhs_inner = match self.layouts.rhs {
-            MatmulLayout::Col => [N, K],
-            MatmulLayout::Row | MatmulLayout::Strided => [K, N],
-        };
-        let mut operand_dims = Vec::with_capacity(batch_dims.len() + 2);
-        operand_dims.extend_from_slice(&batch_dims);
-        operand_dims.extend_from_slice(&lhs_inner);
-        let lhs = recorder.input(&operand_dims);
-        operand_dims.truncate(batch_dims.len());
-        operand_dims.extend_from_slice(&rhs_inner);
-        let rhs = recorder.input(&operand_dims);
+        recorder.dims(&[(M, self.stated_rows), (N, self.n), (K, self.k)]);
+        if self.roles == ColumnRoles::Pairs {
+            recorder.dim(S, 2);
+        }
+        if let Some(MatmulIndex::Slab { slabs, .. }) = self.index {
+            recorder.dim(EXPERT, slabs);
+        }
+
+        let mut lhs_batches = [M; MAX_BATCH_DIMS];
+        let lhs_batch_len =
+            select_batch_dims(&self.batches, self.batches_held.lhs, &mut lhs_batches);
+        let mut lhs_dims = [M; MAX_BATCH_DIMS + 2];
+        lhs_dims[..lhs_batch_len].copy_from_slice(&lhs_batches[..lhs_batch_len]);
+        lhs_dims[lhs_batch_len] = M;
+        lhs_dims[lhs_batch_len + 1] = K;
+        let lhs = recorder.input(&lhs_dims[..lhs_batch_len + 2]);
+
+        let mut rhs_batches = [M; MAX_BATCH_DIMS];
+        let rhs_batch_len =
+            select_batch_dims(&self.batches, self.batches_held.rhs, &mut rhs_batches);
+        let mut rhs_dims = [M; MAX_BATCH_DIMS + 4];
+        let mut rhs_len = rhs_batch_len;
+        rhs_dims[..rhs_len].copy_from_slice(&rhs_batches[..rhs_len]);
+        if matches!(self.index, Some(MatmulIndex::Slab { .. })) {
+            rhs_dims[rhs_len] = EXPERT;
+            rhs_len += 1;
+        }
+        if self.roles == ColumnRoles::Pairs {
+            rhs_dims[rhs_len] = S;
+            rhs_len += 1;
+        }
+        rhs_dims[rhs_len] = K;
+        rhs_dims[rhs_len + 1] = N;
+        rhs_len += 2;
+        let rhs = recorder.input(&rhs_dims[..rhs_len]);
         recorder.set_roles(rhs, self.roles);
+
+        let grouped_ends = match self.index {
+            Some(MatmulIndex::Slab { rows, .. }) => {
+                let entries = recorder.input(all_batches);
+                recorder.set_projection(
+                    rhs,
+                    ProjectionKind::Slabbed {
+                        table_input: entries,
+                        slab_dim: EXPERT,
+                    },
+                );
+                match rows {
+                    SlabRows::PerBatch => None,
+                    SlabRows::Grouped {
+                        lhs: GroupedLhs::Runs,
+                    } => {
+                        let ends = recorder.input(all_batches);
+                        recorder.set_projection(
+                            lhs,
+                            ProjectionKind::RunDelimited {
+                                ends_input: ends,
+                                run_dim: M,
+                            },
+                        );
+                        Some(ends)
+                    }
+                    SlabRows::Grouped {
+                        lhs: GroupedLhs::Gathered,
+                    } => {
+                        let ends = recorder.input(all_batches);
+                        let gather_dims = match all_batches.first() {
+                            Some(&first) => [first, M],
+                            None => [batch_dimension(0), M],
+                        };
+                        let gather_slice = match all_batches.is_empty() {
+                            true => &gather_dims[1..],
+                            false => &gather_dims[..],
+                        };
+                        let source_rows = recorder.input(gather_slice);
+                        recorder.set_projection(
+                            lhs,
+                            ProjectionKind::Indexed {
+                                table_input: source_rows,
+                            },
+                        );
+                        Some(ends)
+                    }
+                }
+            }
+            Some(MatmulIndex::RunOfK) => {
+                let ends = recorder.input(all_batches);
+                recorder.set_projection(
+                    lhs,
+                    ProjectionKind::RunDelimited {
+                        ends_input: ends,
+                        run_dim: K,
+                    },
+                );
+                recorder.set_projection(
+                    rhs,
+                    ProjectionKind::RunDelimited {
+                        ends_input: ends,
+                        run_dim: K,
+                    },
+                );
+                None
+            }
+            None => None,
+        };
+
         let out = recorder.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        if let Some(ends) = grouped_ends {
+            recorder.set_projection(
+                out,
+                ProjectionKind::RunDelimited {
+                    ends_input: ends,
+                    run_dim: M,
+                },
+            );
+        }
         recorder.output(out);
+
+        let rounded_tf32 = self.reading == MatmulReading::RoundedTf32;
+        recorder.bind(self.operand_binding_spec(lhs, MatmulOperand::Lhs, None, rounded_tf32));
+        recorder.bind(self.operand_binding_spec(rhs, MatmulOperand::Rhs, None, rounded_tf32));
+        let mut out_spec =
+            self.operand_binding_spec(out, MatmulOperand::Out, out_placement_override, false);
+        out_spec.accumulator_elem = Some(self.sum());
+        recorder.bind(out_spec);
+    }
+
+    fn operand_binding_spec(
+        &self,
+        id: TensorId,
+        which: MatmulOperand,
+        placement_override: Option<Placement>,
+        rounded_tf32: bool,
+    ) -> OperandBindingSpec {
+        let input = self.inputs.get(which);
+        let placement = placement_override.unwrap_or(Placement {
+            elem_alignment: self.elem_alignments.get(which),
+            start_bytes: self.start_bytes.get(which),
+        });
+        let stored_tile = self.stored_tiles.get(which).map(|tile| StoredTileSpec {
+            tile_row_count: tile.rows as u16,
+            tile_col_count: tile.columns as u16,
+        });
+        match input.packing() {
+            Some(packing) => {
+                let mut spec =
+                    OperandBindingSpec::stored(id, self.decoded_element(), packing.scheme);
+                spec.inner_dim = Some(packing.operand.lined());
+                spec.placement = placement;
+                spec.buffer_alignment = Some(self.buffer_alignments.get(which));
+                spec.stored_tile = stored_tile;
+                spec.tile_order = packing.operand.tile_order();
+                spec.outer_scale_spread = input.outer_spread;
+                spec.rounded_tf32 = rounded_tf32;
+                spec
+            }
+            None => {
+                let inner_dim = match (which, self.layouts.get(which)) {
+                    (MatmulOperand::Lhs, MatmulLayout::Row) => Some(K),
+                    (MatmulOperand::Lhs, MatmulLayout::Col) => Some(M),
+                    (MatmulOperand::Rhs, MatmulLayout::Row) => Some(N),
+                    (MatmulOperand::Rhs, MatmulLayout::Col) => Some(K),
+                    (MatmulOperand::Out, MatmulLayout::Row) => Some(N),
+                    (MatmulOperand::Out, MatmulLayout::Col) => Some(M),
+                    (_, MatmulLayout::Strided) => None,
+                };
+                let mut spec = OperandBindingSpec::plain(id, self.elements.get(which));
+                spec.inner_dim = inner_dim;
+                spec.placement = placement;
+                spec.buffer_alignment = Some(self.buffer_alignments.get(which));
+                spec.stored_tile = stored_tile;
+                spec.rounded_tf32 = rounded_tf32;
+                spec
+            }
+        }
+    }
+}
+
+fn select_batch_dims(
+    batches: &[usize],
+    held: usize,
+    out: &mut [Dimension; MAX_BATCH_DIMS],
+) -> usize {
+    let total: usize = batches.iter().copied().product();
+    if batches.is_empty() || (held == 1 && total != 0) {
+        return 0;
+    }
+    if held == total {
+        for (i, slot) in out.iter_mut().take(batches.len()).enumerate() {
+            *slot = batch_dimension(i);
+        }
+        return batches.len();
+    }
+    let mut remaining = held;
+    let mut len = 0usize;
+    for (i, &ext) in batches.iter().enumerate() {
+        if ext > 1 && remaining.is_multiple_of(ext) {
+            out[len] = batch_dimension(i);
+            len += 1;
+            remaining /= ext;
+        }
+    }
+    len
+}
+
+impl Composable for MatmulRoutineProblem {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        self.describe_with_out_placement(recorder, None);
     }
 }
 
@@ -1102,15 +1310,13 @@ pub const MATMUL_GROUPED_ROWS_UNREAD: Decline = Decline::Unserved {
 };
 
 /// What a launch declines whatever the device: a cube's box holding other rows than a row group,
-/// which no level cuts.
-pub const MATMUL_BOX_OTHER_THAN_ROW_GROUP: Decline = Decline::Unserved {
-    why: "a cube's box holds exactly `max_rows` rows, one row group, which no level cuts",
-};
-
-/// What a launch declines whatever the device: grouped rows under a swizzled cube order, whose
-/// walk takes the cubes in bands of cut rows.
-pub const MATMUL_GROUPED_ROWS_SWIZZLED: Decline = Decline::Unserved {
-    why: "a swizzled cube order walks bands of rows the cubes cut, and grouped rows are never cut",
+pub use cubek_compose::{
+    MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED,
+    MATMUL_INDEX_UNREAD, MATMUL_INDEX_UNREAD_BY_TMA, MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA,
+    MATMUL_PACKED_WALK_PAST_K, MATMUL_ROLES_UNSUPPORTED, MATMUL_ROW_SCALES_IN_A_RING,
+    MATMUL_SCALE_WORDS_IN_TILES, MATMUL_STORAGE_TILE_OVERHANGS, MATMUL_TILE_LANDS_NO_TMA_BOX,
+    MATMUL_WORKSPACE_REQUIRED, MATMUL_WORKSPACE_TOO_SMALL, MATMUL_ZERO_EXTENT_UNSUPPORTED,
+    PLANE_SHUFFLE_PERSISTENT_BATCHED,
 };
 
 /// What a launch declines whatever the device: grouped rows over an lhs stored in tiles, which a
@@ -1134,86 +1340,6 @@ pub const MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW: Decline = Decline::Unserved 
 /// What a launch declines whatever the device: grouped rows written anywhere but a buffer.
 pub const MATMUL_GROUPED_ROWS_BUFFER_ONLY: Decline = Decline::Unserved {
     why: "grouped rows are written into a buffer, which masks their end; a sink or an accumulating destination cannot",
-};
-
-/// What a routine whose kernel walks no indexed input declines: a product whose inputs read a
-/// table, which the routines walking within their inputs serve.
-pub const MATMUL_INDEX_UNREAD: Decline = Decline::Unserved {
-    why: "this routine's kernel walks no indexed input; a routed or grouped product runs on the \
-          routines that walk within it",
-};
-
-/// What a fill the TMA engine delivers declines: a product whose inputs read a table, which a
-/// tensor map, addressing its tensor whole, does not.
-pub const MATMUL_INDEX_UNREAD_BY_TMA: Decline = Decline::Unserved {
-    why: "a tensor map reads no table; an indexed input is staged by the cube's units",
-};
-
-/// What a routine reading a single matrix along `N` declines for a weight holding paired column
-/// roles (`ColumnRoles::Pairs`).
-pub const MATMUL_ROLES_UNSUPPORTED: Decline = Decline::Unserved {
-    why: "this routine reads a single column role; paired column roles run on the region-handoff routine",
-};
-
-/// What a last-arrival routine declines when no caller-owned scratch workspace is supplied.
-pub const MATMUL_WORKSPACE_REQUIRED: Decline = Decline::Unserved {
-    why: "the last-arrival routine requires a caller-owned MatmulWorkspace sized via MatmulWorkspace::bytes_for",
-};
-
-/// What a last-arrival routine declines when the supplied scratch workspace is too small for the
-/// launch's arrival slots or counters.
-pub const MATMUL_WORKSPACE_TOO_SMALL: Decline = Decline::Unserved {
-    why: "the supplied MatmulWorkspace is smaller than the launch requires",
-};
-
-/// What a last-arrival routine declines on devices lacking global `Atomic<u32>` add/load-store.
-pub const MATMUL_ATOMIC_U32_UNSUPPORTED: Decline = Decline::Unserved {
-    why: "the last-arrival routine requires global Atomic<u32> add and load-store support",
-};
-
-/// What a fixed-grid routine declines on empty (`0`-extent) products.
-pub const MATMUL_ZERO_EXTENT_UNSUPPORTED: Decline = Decline::Unserved {
-    why: "a fixed-grid last-arrival launch declines zero-extent products",
-};
-
-/// What a launch taking its block scales as words copied by the units declines: scales kept in
-/// tiles of their own ([`TileOrder::scales_in_tiles`]). The units bind the words from the rows a
-/// matrix in rows keeps them in; only the TMA engine lands the tiles whole.
-pub const MATMUL_SCALE_WORDS_IN_TILES: Decline = Decline::Unserved {
-    why: "this launch's units copy its block scales as words of their rows, and this matrix keeps \
-          them in tiles of their own, which only the TMA engine lands",
-};
-
-/// What a fill or a store the TMA engine moves declines: an operand of rows one element wide
-/// ([`rows_one_element_wide`](MatmulRoutineProblem::rows_one_element_wide)), whose rows a tensor
-/// map cannot step between, so the cube's units move them.
-pub const MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA: Decline = Decline::Unserved {
-    why: "a tensor map steps between rows by whole 16-byte lines, and this operand's rows are one \
-          element wide; the cube's units move them",
-};
-
-/// What a launch whose stages the TMA engine would fill declines where the tile, handed the tensor
-/// map the launch would bind over a plain input, would move that input by another engine: the
-/// launch binds tensor maps only where the tile reads them as it lands them.
-pub const MATMUL_TILE_LANDS_NO_TMA_BOX: Decline = Decline::Unserved {
-    why: "the tile moves this input by another engine than the TMA engine through the tensor map \
-          the launch would bind over it",
-};
-
-/// What a launch over a packed input declines where its levels reach past the end of `K`: the
-/// input is bound a whole read wide along `K`, and no mask checks a vector line of its words.
-pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {
-    why: "a packed input is read a whole read wide along k, which no mask checks, and this \
-          launch's levels reach past the end of k",
-};
-
-/// What a launch over a storage-tiled packed input declines where a partitioning level's static
-/// window matches a contiguous storage tile and the launch overhangs a dimension that operand
-/// addresses: inside its storage tile a window is read as one unmasked run, so binding refuses
-/// the launch ([`Decline::CheckedInsideStorageTile`]).
-pub const MATMUL_STORAGE_TILE_OVERHANGS: Decline = Decline::Unserved {
-    why: "a storage-tiled packed input is read as one unmasked run at a matching partitioning \
-          level, and this launch overhangs a dimension it addresses",
 };
 
 #[cfg(test)]

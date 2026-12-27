@@ -1333,9 +1333,13 @@ fn apply_out_alignment(problem: &mut MatmulRoutineProblem, out_alignment: LineAl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{Format, Preparer, ROWS, every_routine, machines, pairings, product};
+    use crate::kernels::{
+        MatmulCandidate, MatmulPrepared, MatmulRoutineSettings, MatmulWorkspaceCapacity,
+    };
     use cubecl::ir::FloatKind;
+    use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
     use cubek_std::devices;
+    use cubek_std::layout::stored::{Operand, Packing};
     use cubek_std::layout::tile_order;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -1755,31 +1759,117 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum SweepFormat {
+        Float(ElemType),
+        Codes(&'static str, QuantValue, u8, ScaleDtype, bool),
+    }
+
+    impl SweepFormat {
+        fn to_name(self) -> String {
+            match self {
+                Self::Float(element) => format!("{element}"),
+                Self::Codes(name, ..) => name.to_string(),
+            }
+        }
+
+        fn scheme(self, input: MatmulOperand) -> Option<QuantScheme> {
+            let Self::Codes(_, value, block, scale, global) = self else {
+                return None;
+            };
+            let (block, store) = match input {
+                MatmulOperand::Lhs => (vec![1, block], QuantStore::PackedU32(0)),
+                _ => (vec![block, 1], QuantStore::PackedU32(1)),
+            };
+            let scheme = QuantScheme::new(value, store);
+            let blocks = BlockScale::per_block(block, scale);
+            Some(match global {
+                true => scheme.with_levels([blocks, BlockScale::per_tensor(ScaleDtype::F32)]),
+                false => scheme.with_levels([blocks]),
+            })
+        }
+    }
+
+    const SWEEP_ROWS: [usize; 2] = [1, 512];
+
+    fn sweep_pairings() -> Vec<(SweepFormat, SweepFormat)> {
+        let codes = [
+            SweepFormat::Codes("q8", QuantValue::Q8S, 32, ScaleDtype::F32, false),
+            SweepFormat::Codes("q4", QuantValue::Q4S, 32, ScaleDtype::F32, false),
+            SweepFormat::Codes("nvfp4", QuantValue::E2M1, 16, ScaleDtype::UE4M3, true),
+            SweepFormat::Codes("mxfp4", QuantValue::E2M1, 32, ScaleDtype::UE8M0, false),
+            SweepFormat::Codes("mxfp8", QuantValue::E4M3, 32, ScaleDtype::UE8M0, false),
+        ];
+        let mut pairs = Vec::new();
+        for element in [F16, ElemType::Float(FloatKind::BF16)] {
+            let float = SweepFormat::Float(element);
+            pairs.extend(codes.map(|weight| (float, weight)));
+        }
+        for activation in codes {
+            pairs.extend(codes.map(|weight| (activation, weight)));
+        }
+        pairs
+    }
+
+    fn sweep_product(
+        rows: usize,
+        activation: SweepFormat,
+        weight: SweepFormat,
+        k: usize,
+        n: usize,
+    ) -> MatmulRoutineProblem {
+        let element = match activation {
+            SweepFormat::Float(e) => e,
+            SweepFormat::Codes(..) => F16,
+        };
+        let pack = |fmt: SweepFormat, operand: MatmulOperand| -> Option<Packing> {
+            let scheme = fmt.scheme(operand)?;
+            let op = Operand::of_scheme(&scheme, K, operand.dimensions())?;
+            Some(Packing {
+                operand: op,
+                scheme,
+            })
+        };
+        MatmulRoutineProblem::packed(
+            rows,
+            n,
+            k,
+            element,
+            MatmulOperands {
+                lhs: pack(activation, MatmulOperand::Lhs),
+                rhs: pack(weight, MatmulOperand::Rhs),
+                out: None,
+            },
+        )
+        .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED)
+    }
+
     /// The cases on `hw`, which `device` names: how many are exercised, how many are skipped, and
     /// a line for each exercised case whose setting serves only past the key's ceiling.
     fn sweep_device(device: &str, hw: &Hardware) -> (usize, usize, Vec<String>) {
-        let routines = every_routine(hw, true);
+        let settings: Vec<MatmulRoutineSettings> = MatmulCandidate::list(hw)
+            .into_iter()
+            .map(|c| c.settings())
+            .collect();
         let mut within_count = 0;
         let mut skipped_count = 0;
         let mut past_ceiling = Vec::new();
-        for rows in ROWS {
-            for (activation, weight) in pairings() {
-                let Some(sweeps) = sweeps(hw, rows, activation, weight) else {
+        for rows in SWEEP_ROWS {
+            for (activation, weight) in sweep_pairings() {
+                let Some(sweeps) = sweeps(rows, activation, weight) else {
                     continue;
                 };
-                for (routine, settings) in &routines {
-                    for (setting, prepare) in settings {
-                        for (dimension, ceiling, sweep) in &sweeps {
-                            match served_alignment(sweep, prepare, *ceiling) {
-                                None => skipped_count += 1,
-                                Some(None) => within_count += 1,
-                                Some(Some(power)) => past_ceiling.push(format!(
-                                    "{device} · {rows} rows · {} × {}: {routine} {setting} \
-                                     first serves {dimension} = {ODD_FACTOR} × 2^{power}",
-                                    activation.to_name(),
-                                    weight.to_name()
-                                )),
-                            }
+                for &setting in &settings {
+                    for (dimension, ceiling, sweep) in &sweeps {
+                        match served_alignment(hw, setting, sweep, *ceiling) {
+                            None => skipped_count += 1,
+                            Some(None) => within_count += 1,
+                            Some(Some(power)) => past_ceiling.push(format!(
+                                "{device} · {rows} rows · {} × {}: {setting} \
+                                 first serves {dimension} = {ODD_FACTOR} × 2^{power}",
+                                activation.to_name(),
+                                weight.to_name()
+                            )),
                         }
                     }
                 }
@@ -1792,11 +1882,10 @@ mod tests {
         )
     }
 
-    /// Every device fixture as it stands, Blackwell offering the block-scaled and the NVFP4
-    /// instructions, and every device of the composition record, offering the matrix
-    /// instructions its vendor's backend registers.
+    /// Every device fixture as it stands, plus Blackwell offering the block-scaled and NVFP4
+    /// instructions.
     fn swept_devices() -> Vec<(&'static str, Hardware)> {
-        let fixtures = [
+        vec![
             ("strix_halo()", devices::strix_halo()),
             ("wgpu_no_subgroups()", devices::wgpu_no_subgroups()),
             ("rdna_range()", devices::rdna_range()),
@@ -1817,21 +1906,14 @@ mod tests {
                     devices::rtx_pro_6000(),
                 )),
             ),
-        ];
-        fixtures.into_iter().chain(machines()).collect()
+        ]
     }
 
-    /// `rows` rows of `activation` against `weight` on `hw`, swept along `k` and along `n`, the
+    /// `rows` rows of `activation` against `weight`, swept along `k` and along `n`, the
     /// other dimension at `ALIGNED_EXTENT_COUNT`. `None` for a product with no packed input, which
     /// the ceilings do not cover.
-    fn sweeps(
-        hw: &Hardware,
-        rows: usize,
-        activation: Format,
-        weight: Format,
-    ) -> Option<[Sweep; 2]> {
-        let (aligned, _) = product(
-            hw,
+    fn sweeps(rows: usize, activation: SweepFormat, weight: SweepFormat) -> Option<[Sweep; 2]> {
+        let aligned = sweep_product(
             rows,
             activation,
             weight,
@@ -1845,7 +1927,7 @@ mod tests {
             (0..=MAX_SWEPT_EXPONENT)
                 .map(|power| {
                     let (k, n) = extents(ODD_FACTOR << power);
-                    let (problem, _) = product(hw, rows, activation, weight, k, n);
+                    let problem = sweep_product(rows, activation, weight, k, n);
                     holds_whole_blocks(&problem, [(K, k), (N, n)]).then_some(problem)
                 })
                 .collect()
@@ -1884,20 +1966,21 @@ mod tests {
             })
     }
 
-    /// What `prepare` makes of `sweep`: `Some(None)` where it serves a product aligned to at most
+    /// What `setting` makes of `sweep`: `Some(None)` where it serves a product aligned to at most
     /// `ceiling`, `Some(Some(power))` where it serves one only past it, the first aligned to
     /// `2^power`, and `None` where it serves neither the product aligned to `ceiling` nor one
     /// aligned past it, so that no ceiling decides what it serves.
     fn served_alignment(
+        hw: &Hardware,
+        setting: MatmulRoutineSettings,
         sweep: &[Option<MatmulRoutineProblem>],
-        prepare: &Preparer<'_>,
         ceiling: usize,
     ) -> Option<Option<usize>> {
         let serves = |power: &usize| {
             sweep
                 .get(*power)
                 .and_then(Option::as_ref)
-                .is_some_and(|problem| prepare(problem).is_ok())
+                .is_some_and(|problem| MatmulPrepared::prepare(hw, problem, setting).is_ok())
         };
         let highest_within = ceiling.ilog2() as usize;
         if serves(&highest_within) {

@@ -8,12 +8,11 @@ use cubek_compose::settings::{
     CubeCompositionSettings, CubeFillEngineKind, CubeShuffleStoreKind, CubeTiledContractSettings,
     CubeTiledStoreKind, ScopeSettings,
 };
-use cubek_matmul::kernels::{CubeOrderLabel, CubeShuffleRegionMatmulRoutine, MatmulRegion};
+use cubek_matmul::kernels::{CubeOrderLabel, CubeShuffleRegionMatmulRoutineSettings, MatmulRegion};
 use cubek_microkernel::matmul::cube::{
     CubeShuffleMatmulMicrokernelSettings, CubeStagedMatmulMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::routine::Routine;
 
 /// Schedule setting for a fused gated-product launch (`silu(lhs · gate) ⊙ (lhs · up)`),
 /// selecting either a cube-staged or cube-shuffle contraction draining its cube box into a fused
@@ -106,7 +105,7 @@ impl GatedRoutineSettings {
 
     /// Lists all cube-shuffle gated-product schedule settings worth racing on `hw`.
     pub fn shuffle_list(hw: &Hardware) -> Vec<Self> {
-        CubeShuffleRegionMatmulRoutine::settings(hw)
+        CubeShuffleRegionMatmulRoutineSettings::list(hw)
             .into_iter()
             .map(|s| Self::Shuffle {
                 microkernel: s.microkernel,

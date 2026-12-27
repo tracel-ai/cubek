@@ -20,12 +20,15 @@ use crate::launch::contract_meta::ContractBindMeta;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::launch::sink_launcher::SinkLauncher;
+use crate::plan::ExecutionPlan;
 use crate::prepare::PreparedStage;
 use crate::prepare::cache::StageCacheResolver;
+use crate::prepare::contract::cube_staged::CubeStagedContractPreparer;
+use crate::prepare::contract::specs::TiledContractSpecs;
 use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
-use crate::problem::Composable;
+use crate::problem::{Composable, CompositionRecorder};
 use crate::routines::HypercubeRoutine;
-use crate::settings::ScopeSettings;
+use crate::settings::{CubeCompositionSettings, CubeTiledContractSettings, ScopeSettings};
 
 const WORKSPACE_TOO_SMALL: &str =
     "caller-supplied workspace buffer holds fewer bytes than PreparedLaunch::workspace_bytes";
@@ -194,6 +197,47 @@ impl PreparedLaunch {
         contract: Option<&SinkContract>,
     ) -> Result<Self, Decline> {
         StageCacheResolver::new().resolve(hw, problem, settings, workspace, contract, true)
+    }
+
+    /// Probes per-unit register requirements for a staged tiled contraction `problem` on `hw`
+    /// under `settings`, bypassing TMA fill/store layout checks on synthetic probe problems while
+    /// preserving exact `filling_planes_count`, shared-memory, and grid validation.
+    ///
+    /// Returns `None` if `settings` is not a cube staged tiled contraction or if placement/grid
+    /// checks decline.
+    pub fn probe_cube_staged_registers<P: Composable + ?Sized>(
+        hw: &Hardware,
+        problem: &P,
+        settings: &ScopeSettings,
+    ) -> Option<u32> {
+        let ScopeSettings::Cube(CubeCompositionSettings {
+            tiled_contract:
+                Some(CubeTiledContractSettings::Staged {
+                    microkernel,
+                    fill_engine,
+                    filling_planes_count,
+                    store,
+                    ..
+                }),
+            ..
+        }) = settings
+        else {
+            return None;
+        };
+        let mut recorder = CompositionRecorder::new_materializer();
+        problem.describe(&mut recorder);
+        let (composition, bindings) = recorder.into_materialized().ok()?;
+        let plan = ExecutionPlan::plan(hw, composition, &bindings).ok()?;
+        let stage = plan.stages().first()?;
+        let specs = TiledContractSpecs::extract(stage).ok()?;
+        CubeStagedContractPreparer::probe_registers(
+            hw,
+            &specs,
+            microkernel,
+            *fill_engine,
+            *filling_planes_count,
+            *store,
+        )
     }
 
     /// Returns whether two handles share the exact same underlying cached preparation.

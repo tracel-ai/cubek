@@ -13,10 +13,11 @@ use cubek_microkernel::matmul::unit::{
 };
 use cubek_microkernel::matmul::{
     MatmulDimensions, MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands,
-    MatmulRowsKind, MatmulStagingCount, MatmulWorkItem,
+    MatmulOutputWrite, MatmulRowsKind, MatmulStagingCount, MatmulWorkItem,
 };
 use cubek_std::Hardware;
 use cubek_std::layout::BindingOrder;
+use cubek_std::layout::stored::BlockScales;
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
@@ -28,6 +29,7 @@ use super::specs::{
     MATMUL_GROUPED_ROWS_UNREAD, TILED_CONTRACT_UNSUPPORTED, TiledContractProblem,
     TiledContractSpecs, TiledView,
 };
+use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
 use crate::prepare::stage::PreparedStage;
@@ -156,6 +158,30 @@ impl UnitContractPreparer {
         let est_blocks_per_plane = partitioning
             .distributed(N)
             .expect("unit registers distributes blocks to a plane's units");
+        let statement = microkernel.statement();
+        let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
+        let contract_meta = Box::new(ContractBindMeta {
+            fill_engine: CopyEngine::Units,
+            orders: statement.orders,
+            block_scales: MatmulOperands::all(BlockScales::Fields),
+            tma_block_scales: statement.block_scales,
+            outer_scale: statement.outer_scale,
+            planned_space: statement.planned_space,
+            decoded_stage: statement.decoded_stage,
+            stage: None,
+            kernel_elements: item.kernel_elements(),
+            is_block_scaled: false,
+            streaming_rhs: false,
+            roles: problem.roles,
+            rows_kind: MatmulRowsKind::Tiled,
+            overhangs_output: partitioning.overhangs_output(),
+            box_row_count: partitioning.rows() as usize,
+            box_col_count: partitioning.columns() as usize,
+            box_k_count: partitioning.k_run() as usize,
+            registers_per_unit_count: None,
+            ring_held_in_registers: false,
+            distributed_batches: partitioning.batch_dimensions().to_vec(),
+        });
         let launch = StageLaunch {
             scope: Scope::Unit,
             partitioning: partitioning.into_tile(),
@@ -168,8 +194,10 @@ impl UnitContractPreparer {
         };
         let meta = StageBlueprintMeta {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
+            masks_out,
             cube_order,
             compiled_partitioning: Some(compiled),
+            contract_meta: Some(contract_meta),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(
@@ -247,6 +275,30 @@ impl UnitContractPreparer {
         let est_blocks_per_plane = partitioning
             .distributed(N)
             .expect("unit whole-k distributes blocks to a plane's units");
+        let statement = microkernel.statement();
+        let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
+        let contract_meta = Box::new(ContractBindMeta {
+            fill_engine: CopyEngine::Units,
+            orders: statement.orders,
+            block_scales: MatmulOperands::all(BlockScales::Fields),
+            tma_block_scales: statement.block_scales,
+            outer_scale: statement.outer_scale,
+            planned_space: statement.planned_space,
+            decoded_stage: statement.decoded_stage,
+            stage: None,
+            kernel_elements: item.kernel_elements(),
+            is_block_scaled: false,
+            streaming_rhs: false,
+            roles: problem.roles,
+            rows_kind: MatmulRowsKind::Whole,
+            overhangs_output: partitioning.overhangs_output(),
+            box_row_count: partitioning.rows() as usize,
+            box_col_count: partitioning.columns() as usize,
+            box_k_count: partitioning.k_run() as usize,
+            registers_per_unit_count: None,
+            ring_held_in_registers: false,
+            distributed_batches: partitioning.batch_dimensions().to_vec(),
+        });
         let launch = StageLaunch {
             scope: Scope::Unit,
             partitioning: partitioning.into_tile(),
@@ -259,8 +311,10 @@ impl UnitContractPreparer {
         };
         let meta = StageBlueprintMeta {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
+            masks_out,
             cube_order: CubeOrder::RowMajor,
             compiled_partitioning: Some(compiled),
+            contract_meta: Some(contract_meta),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(

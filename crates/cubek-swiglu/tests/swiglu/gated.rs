@@ -14,10 +14,11 @@ use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, Strides, shape};
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
-    CubeStagedMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedTmaStoredMatmulRoutineSettings, MatmulRoutine,
+    CandidateGroup, CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
+    MatmulCandidate, MatmulTensors,
 };
 use cubek_matmul::tiled::storage;
+use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
 use cubek_std::Hardware;
@@ -218,17 +219,20 @@ fn the_gated_f16_packed_product_matches_the_product_then_swiglu() {
             .dtype(F16)
             .zeros()
             .generate_without_host_data();
-        let plain_settings = CubeStagedMatmulRoutine::packed_settings(&hw);
+        let plain_settings = CubeStagedMatmulRoutineSettings::packed_list(&hw);
         let mut plain_ok = false;
-        for s in &plain_settings {
-            match CubeStagedMatmulRoutine::launch_into(
-                &hw,
-                &client,
-                activation.clone(),
-                alone.clone(),
-                PlainTensor::from_handle(both.clone()),
-                s,
-            ) {
+        let plain_tensors = MatmulTensors::writing_into(
+            &client,
+            activation.clone(),
+            alone.clone(),
+            PlainTensor::from_handle(both.clone()),
+            MatmulRowsKind::Tiled,
+        )
+        .expect("plain reference tensors bind");
+        for &s in &plain_settings {
+            match MatmulCandidate::from_settings(hw.clone(), s.into(), CandidateGroup::Packed)
+                .launch(&plain_tensors)
+            {
                 Ok(()) => {
                     plain_ok = true;
                     break;
@@ -660,14 +664,15 @@ fn product_then_swiglu(
         .dtype(F16)
         .zeros()
         .generate_without_host_data();
-    CubeStagedTmaStoredMatmulRoutine::launch_into(
-        hw,
+    let tensors = MatmulTensors::writing_into(
         client,
         activation.clone(),
         weight.clone(),
         PlainTensor::from_handle(both.clone()),
-        settings,
+        MatmulRowsKind::Tiled,
     )?;
+    MatmulCandidate::from_settings(hw.clone(), (*settings).into(), CandidateGroup::Either)
+        .launch(&tensors)?;
     run_swiglu(hw, client, both)
 }
 

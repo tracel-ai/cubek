@@ -280,6 +280,69 @@ impl CubeStagedContractPreparer {
             include_estimate,
         )
     }
+
+    /// Probes shared-memory, cube-grid, and per-unit register counts for a block-scaled
+    /// cube-staged candidate without enforcing TMA fill/store buffer-layout checks on synthetic
+    /// probe problems.
+    pub fn probe_registers(
+        hw: &Hardware,
+        specs: &TiledContractSpecs,
+        microkernel: &CubeStagedMatmulMicrokernelSettings,
+        fill_engine: CubeFillEngineKind,
+        filling_planes_count: usize,
+        store: CubeTiledStoreKind,
+    ) -> Option<u32> {
+        let problem = specs.resolve(hw, None).ok()?;
+        let fill = match fill_engine {
+            CubeFillEngineKind::Tma => CubeStagedFill {
+                engine: CopyEngine::Tma,
+                filling_planes: filling_planes_count,
+            },
+            CubeFillEngineKind::Auto if filling_planes_count > 0 => CubeStagedFill {
+                engine: CopyEngine::Tma,
+                filling_planes: filling_planes_count,
+            },
+            CubeFillEngineKind::Auto if hw.bulk_tensor_copy() => CubeStagedFill::BY_TMA,
+            CubeFillEngineKind::Auto => CubeStagedFill::on(hw),
+        };
+        let mk_store = match store {
+            CubeTiledStoreKind::Fragments => CubeStagedStore::Fragments,
+            CubeTiledStoreKind::Tma | CubeTiledStoreKind::Region => CubeStagedStore::Tma,
+        };
+        let (read, picked) = planned_staged(hw, &problem, microkernel, fill, mk_store).ok()?;
+        let placed = place_staged(
+            hw,
+            &read,
+            microkernel,
+            CubeOrder::RowMajor,
+            fill,
+            mk_store,
+            picked,
+            CubeStagedBoxTaker::Destination,
+        )
+        .ok()?;
+        let inside = placed
+            .resolved
+            .microkernel
+            .launch_tiling_in(placed.cube_space.roles());
+        let partitioning = placed.view.partitioning(
+            inside,
+            &[placed.item.dimensions.m, placed.item.dimensions.n],
+            CubeOrder::RowMajor,
+        );
+        let resources = CubeResources {
+            plane_width: placed.resolved.plane_width,
+            shared_memory: placed.resolved.shared_memory_bytes,
+        };
+        let grid = Grid::new(hw, partitioning.as_tile(), resources).ok()?;
+        Some(
+            placed
+                .resolved
+                .microkernel
+                .plane()
+                .registers_per_unit(&placed.contracted, grid.planes().width),
+        )
+    }
 }
 
 impl CubeStagedContractPreparer {
@@ -413,6 +476,15 @@ impl CubeStagedContractPreparer {
         let compiled =
             partitioning.kernel_compiling(&read.compiled_dims(placed.item.blocks.as_ref()));
         let est_cube_space = partitioning.cube_space();
+        let masks_out = microkernel.output_write(read.layouts.out)
+            == cubek_microkernel::matmul::MatmulOutputWrite::Masked;
+        let registers_per_unit_count = Some(
+            microkernel
+                .plane()
+                .registers_per_unit(&placed.contracted, grid.planes().width),
+        );
+        let stage_box = partitioning.stage();
+        let ring_held_in_registers = microkernel.estimated_ring(&placed.item, &stage_box).held;
         let contract_meta = Box::new(ContractBindMeta {
             fill_engine: statement.fill_engine,
             orders: statement.orders,
@@ -420,13 +492,20 @@ impl CubeStagedContractPreparer {
             tma_block_scales: statement.block_scales,
             outer_scale: statement.outer_scale,
             planned_space: statement.planned_space,
-            stage: Some(partitioning.stage()),
+            decoded_stage: statement.decoded_stage,
+            stage: Some(stage_box),
             kernel_elements: placed.contracted.kernel_elements(),
             is_block_scaled: microkernel.plane().instruction().block_scaled(),
             streaming_rhs: false,
             roles: read.roles,
+            rows_kind: MatmulRowsKind::Tiled,
+            overhangs_output: partitioning.overhangs_output(),
             box_row_count,
             box_col_count,
+            box_k_count: partitioning.k_run() as usize,
+            registers_per_unit_count,
+            ring_held_in_registers,
+            distributed_batches: partitioning.batch_dimensions().to_vec(),
         });
         let node = match read.epilogue {
             Some(epilogue) => MicrokernelNode::Contract(ContractMicrokernel::CubeRegionContract(
@@ -460,7 +539,7 @@ impl CubeStagedContractPreparer {
             storage,
             tile_slot_count: microkernel.pipelining().stage_count() as u16,
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
-            masks_out: false,
+            masks_out,
             cube_order,
             uses_tma_store: is_tma_store,
             supports_region_handoff: is_region,

@@ -2,27 +2,22 @@
 
 use super::admit::MatmulAdmitter;
 use super::bind::MatmulBinder;
-use super::{problem, tma};
+use super::problem;
 use crate::kernels::dense::workspace::{MatmulReading, MatmulWorkspace};
 use crate::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::{
-    MatmulBinding, MatmulBlueprint, MatmulIndexTable, MatmulLanding, MatmulOutput,
-    MatmulOutputBuffer, MatmulRegionBinding, MatmulRegionOutput, MatmulRoutineProblem,
-    MatmulSinkOutput, MatmulView,
+    MatmulBinding, MatmulIndexTable, MatmulLanding, MatmulOutput, MatmulOutputBuffer,
+    MatmulRegionBinding, MatmulRegionOutput, MatmulRoutineProblem, MatmulSinkOutput, MatmulView,
 };
 use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::{Bound, Decline, Unbound};
-use cubecl::tile::{Dimension, Launcher, StageStorage, TileTensorLaunch};
+use cubecl::tile::{Dimension, Launcher, TileTensorLaunch};
 use cubecl_environment::sync::{Arc, SyncOnceCell};
 use cubek_compose::PreparedLaunch;
-use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulMicrokernel, MatmulOperands, MatmulRowsKind, MatmulStage, MatmulWorkItem,
-};
-use cubek_std::layout::stored::BlockScales;
-use cubek_std::layout::{BindingOrder, ColumnRoles};
-use cubek_std::routine::Grid;
+use cubek_microkernel::matmul::{MatmulBlocks, MatmulRowsKind, MatmulWorkItem};
+use cubek_std::layout::ColumnRoles;
 use cubek_std::tensor::ArrivalCounters;
 use std::borrow::Cow;
 
@@ -40,7 +35,7 @@ pub const MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
 };
 
 /// What a launch declines of tensors a caller read for another way of holding the rows than its
-/// routine's ([`MatmulRoutine::ROWS_KIND`](crate::kernels::MatmulRoutine::ROWS_KIND)).
+/// prepared launch ([`MatmulRowsKind`]).
 pub const MATMUL_TENSORS_READ_FOR_OTHER_ROWS: Decline = Decline::Unserved {
     why: "the tensors were read for a launch holding its rows another way than this routine",
 };
@@ -224,14 +219,41 @@ impl MatmulTensors<MatmulOutputBuffer> {
         MatmulAdmitter::admit_beside_packed(client, tensor, dimensions, k)
     }
 
-    /// The three operands bound as `blueprint` states them, on `grid`: under its partitioning, at
-    /// its widths, the output its buffer.
-    pub fn bind<Mk: MatmulMicrokernel, SM>(
+    /// Binds `lhs`, `rhs`, and the output buffer under `prepared`'s cached tile launcher.
+    ///
+    /// # Assumptions
+    ///
+    /// - `prepared` was prepared for `self.problem()` on `self.client()`'s hardware.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MATMUL_TENSORS_READ_FOR_OTHER_ROWS`] if the tensors' rows kind disagrees with
+    /// `prepared`, or [`Decline::Broken`] if `prepared` lacks contraction binding metadata or
+    /// fails operand binding.
+    pub fn bind_prepared(
         &self,
-        blueprint: &MatmulBlueprint<Mk, SM>,
-        grid: &Grid,
+        prepared: &PreparedLaunch,
     ) -> Result<MatmulBinding<Bound, TileTensorLaunch, TileTensorLaunch>, Decline> {
-        MatmulBinder::bind_buffer(self, blueprint, grid)
+        MatmulBinder::bind_buffer_prepared(self, prepared)
+    }
+
+    /// Binds `lhs`, `rhs`, and a TMA output tensor map under `prepared`'s cached tile launcher.
+    ///
+    /// # Assumptions
+    ///
+    /// - `prepared` was prepared for `self.problem()` on `self.client()`'s hardware with
+    ///   [`PreparedLaunch::uses_tma_store`] enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MATMUL_TENSORS_READ_FOR_OTHER_ROWS`] if the tensors' rows kind disagrees with
+    /// `prepared`, or [`Decline::Broken`] if `prepared` lacks TMA stage metadata or fails operand
+    /// binding.
+    pub fn bind_tma_output_prepared(
+        &self,
+        prepared: &PreparedLaunch,
+    ) -> Result<MatmulBinding<TileTensorLaunch, TileTensorLaunch, TileTensorLaunch>, Decline> {
+        MatmulBinder::bind_tma_output_prepared(self, prepared)
     }
 
     /// The output as a launch wrote it where the launch allocated it; `None` where the caller
@@ -293,28 +315,27 @@ impl MatmulTensors<MatmulSinkOutput> {
         MatmulAdmitter::admit_sink_written_in(client, lhs, rhs, out, rows_kind)
     }
 
-    /// The three operands bound as `blueprint` states them, on `grid`, the output derived over the
-    /// sink's layout rather than a buffer.
+    /// Binds `lhs`, `rhs`, and an [`Unbound`] output specification under `prepared`'s cached tile
+    /// launcher for a caller-supplied sink.
     ///
     /// # Assumptions
     ///
-    /// - `blueprint` and `grid` were prepared for `self.problem()` on `self.client()`'s hardware.
+    /// - `prepared` was prepared for `self.problem()` on `self.client()`'s hardware.
     ///
     /// # Guarantees
     ///
     /// - Produces an [`Unbound`] output spec over the sink's row-major geometry (for float inputs)
-    ///   or block-split dimensions (for packed inputs), vectorized at `blueprint.widths.out`.
+    ///   or block-split dimensions (for packed inputs), vectorized at `prepared.width()`.
     ///
     /// # Errors
     ///
-    /// Returns [`Decline`] if the grid or operand bindings decline, or [`Decline::Broken`] if
-    /// binding finds false a condition preparation claimed.
-    pub fn bind<Mk: MatmulMicrokernel, SM>(
+    /// Returns [`MATMUL_TENSORS_READ_FOR_OTHER_ROWS`] if the tensors' rows kind disagrees with
+    /// `prepared`, or [`Decline::Broken`] if binding finds false a condition preparation claimed.
+    pub fn bind_prepared(
         &self,
-        blueprint: &MatmulBlueprint<Mk, SM>,
-        grid: &Grid,
+        prepared: &PreparedLaunch,
     ) -> Result<MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>, Decline> {
-        MatmulBinder::bind_sink(self, blueprint, grid)
+        MatmulBinder::bind_sink_prepared(self, prepared)
     }
 }
 
@@ -559,30 +580,14 @@ impl MatmulTensors<MatmulSinkOutput> {
 }
 
 impl MatmulTensors<MatmulRegionOutput> {
-    /// What the destination of a launch `blueprint` states is built from, on `grid`, and the
-    /// launcher its inputs bind under.
-    pub(crate) fn bind_region<Mk: MatmulMicrokernel, SM>(
+    /// Binds `lhs`, `rhs`, and a [`MatmulRegionBinding`] under `prepared`'s cached tile launcher
+    /// for a region-handoff consumer.
+    pub(crate) fn bind_region_handoff_prepared(
         &self,
-        blueprint: &MatmulBlueprint<Mk, SM>,
-        grid: &Grid,
-    ) -> Result<(Launcher, MatmulRegionBinding), Decline> {
-        MatmulBinder::bind_region(self, blueprint, grid)
-    }
-
-    /// Binds the packed/float inputs of a non-TMA region launch under `launcher`.
-    ///
-    /// # Assumptions
-    ///
-    /// When `launcher.space()` contains `S` and a packed `rhs` uses paired tile order, its block
-    /// scales are stored in tiles and bound as fields (not packed `u32` words), and it has no
-    /// per-column outer scales.
-    pub(crate) fn bind_packed_inputs<Mk: MatmulMicrokernel, SM, O>(
-        &self,
-        launcher: Launcher,
-        blueprint: &MatmulBlueprint<Mk, SM>,
-        out: O,
-    ) -> Result<MatmulBinding<O, TileTensorLaunch, TileTensorLaunch>, Decline> {
-        MatmulBinder::bind_packed_inputs(self, launcher, blueprint, out)
+        prepared: &PreparedLaunch,
+    ) -> Result<MatmulBinding<MatmulRegionBinding, TileTensorLaunch, TileTensorLaunch>, Decline>
+    {
+        MatmulBinder::bind_region_handoff_prepared(self, prepared)
     }
 }
 
@@ -593,52 +598,15 @@ impl<Out> MatmulTensors<Out> {
     }
 }
 
-impl<Out: MatmulOutput> MatmulTensors<Out> {
-    /// The output's tensor map, its descriptor moving `stage`'s box of the output, dense.
-    pub(crate) fn tma_output(&self, stage: &MatmulStage) -> Result<TileTensorLaunch, Decline> {
-        tma::tma_output(self, stage)
-    }
-}
-
-impl<Out: MatmulLanding> MatmulTensors<Out> {
+impl<Out: MatmulLanding + MatmulOutput> MatmulTensors<Out> {
     /// Binds last-arrival partial slots and arrival counters from the caller-owned
-    /// [`MatmulWorkspace`](crate::kernels::MatmulWorkspace).
-    pub(crate) fn bind_last_arrival<Mk: MatmulMicrokernel, SM>(
+    /// [`MatmulWorkspace`](crate::kernels::MatmulWorkspace) for `prepared`.
+    pub fn bind_last_arrival_prepared(
         &self,
-        blueprint: &MatmulBlueprint<Mk, SM>,
+        prepared: &PreparedLaunch,
         launcher: &Launcher,
-    ) -> Result<MatmulLastArrivalBinding, Decline>
-    where
-        Out: MatmulOutput,
-    {
-        MatmulBinder::bind_last_arrival(self, blueprint, launcher)
-    }
-
-    /// The lhs's and the rhs's tensor maps for float inputs.
-    pub(crate) fn tma_operands(
-        &self,
-        stage: &MatmulStage,
-        storage: &StageStorage,
-        orders: MatmulOperands<BindingOrder>,
-    ) -> Result<(TileTensorLaunch, TileTensorLaunch), Decline> {
-        tma::tma_operands(self, stage, storage, orders)
-    }
-
-    /// A packed product's inputs for stages the TMA engine fills.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn tma_packed_operands(
-        &self,
-        launcher: &Launcher,
-        stage: &MatmulStage,
-        storage: &StageStorage,
-        orders: MatmulOperands<BindingOrder>,
-        widths: MatmulOperands<usize>,
-        scales: BlockScales,
-        planned: Option<MatmulBlocks>,
-    ) -> Result<(TileTensorLaunch, TileTensorLaunch), Decline> {
-        tma::tma_packed_operands(
-            self, launcher, stage, storage, orders, widths, scales, planned,
-        )
+    ) -> Result<MatmulLastArrivalBinding, Decline> {
+        MatmulBinder::bind_last_arrival_prepared(self, prepared, launcher)
     }
 }
 

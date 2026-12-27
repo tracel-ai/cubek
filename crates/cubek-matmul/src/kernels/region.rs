@@ -1,13 +1,17 @@
-//! Public region-handoff matmul facade ([`MatmulRegion`], [`MatmulRegionStrategy`]) for fused
-//! consumers such as `cubek-swiglu`.
+//! Public region-handoff matmul facade ([`MatmulRegion`], [`MatmulRegionStrategy`]) routed through
+//! `cubek-compose`.
 
 use crate::kernels::{
-    CubeStagedRegionMatmulRoutine, CubeStagedRegionMatmulRoutineSettings, CubeStagedRegionProblem,
-    MatmulRegionPrepared, MatmulRegionSpec, MatmulRoutineProblem,
+    CubeStagedRegionMatmulRoutineSettings, MatmulRegionPrepared, MatmulRegionSpec,
+    MatmulRoutineProblem,
 };
 use cubecl::tile::launch::Decline;
+use cubek_compose::{Composable, CompositionRecorder, PreparedLaunch, WorkspacePolicy};
+use cubek_microkernel::matmul::MatmulOperands;
 use cubek_std::Hardware;
-use cubek_std::routine::Routine;
+use cubek_std::routine::{ROUTINE_LISTS_NO_SETTING, first_served};
+use cubek_std::sink::SinkContract;
+use cubek_std::tensor::Placement;
 
 /// Strategy for region-handoff matmul launches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -17,6 +21,38 @@ pub enum MatmulRegionStrategy {
     Heuristic,
     /// Run a specific [`CubeStagedRegionMatmulRoutineSettings`] configuration.
     Specific(CubeStagedRegionMatmulRoutineSettings),
+}
+
+/// Zero-allocation [`Composable`] wrapper pairing a borrowed [`MatmulRoutineProblem`] with a
+/// destination [`MatmulRegionSpec`].
+pub(crate) struct MatmulRegionProblem<'a> {
+    pub(crate) product: &'a MatmulRoutineProblem,
+    pub(crate) spec: MatmulRegionSpec,
+}
+
+impl Composable for MatmulRegionProblem<'_> {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        self.product.describe_with_out_placement(
+            recorder,
+            Some(Placement {
+                elem_alignment: self.spec.output_alignment,
+                start_bytes: self.spec.output_start_bytes,
+            }),
+        );
+    }
+}
+
+/// Builds the [`SinkContract`] for a region-handoff launch under `spec`.
+pub(crate) fn region_sink_contract(spec: MatmulRegionSpec) -> SinkContract {
+    SinkContract {
+        requires_uniform_control_flow: true,
+        single_write_per_cell: true,
+        allow_plane_group_region: true,
+        requires_whole_planes: true,
+        extra_shared_memory_bytes: spec.extra_shared_memory_bytes,
+        require_region_handoff: true,
+        ..SinkContract::default()
+    }
 }
 
 /// Entry point for matmuls that drain each cube's tile box whole into shared memory and hand the
@@ -45,7 +81,7 @@ impl MatmulRegion {
 
     /// Lists every region-handoff setting worth racing on `hw` (float, packed, and block-scaled).
     pub fn settings(hw: &Hardware) -> Vec<CubeStagedRegionMatmulRoutineSettings> {
-        CubeStagedRegionMatmulRoutine::all_settings(hw)
+        CubeStagedRegionMatmulRoutineSettings::all_list(hw)
     }
 
     /// Prepares a region-handoff matmul for `product` and `spec` on `hw`.
@@ -61,18 +97,43 @@ impl MatmulRegion {
         product: &MatmulRoutineProblem,
         spec: MatmulRegionSpec,
     ) -> Result<MatmulRegionPrepared, Decline> {
-        let problem = CubeStagedRegionProblem {
-            product: product.clone(),
-            spec,
-        };
-        let (blueprint, grid) = match self.strategy {
+        let problem = MatmulRegionProblem { product, spec };
+        let contract = region_sink_contract(spec);
+        let (settings, prepared) = match self.strategy {
             MatmulRegionStrategy::Heuristic => {
-                CubeStagedRegionMatmulRoutine::prepare_first_served(hw, &problem)?
+                let candidates = match product.packings() != MatmulOperands::all(None) {
+                    true => [
+                        CubeStagedRegionMatmulRoutineSettings::block_scaled_list(hw),
+                        CubeStagedRegionMatmulRoutineSettings::packed_list(hw),
+                    ]
+                    .concat(),
+                    false => CubeStagedRegionMatmulRoutineSettings::list(hw),
+                };
+                first_served(
+                    candidates.into_iter().map(|settings| {
+                        PreparedLaunch::prepare_composable_with_contract(
+                            hw,
+                            &problem,
+                            &settings.scope_settings(),
+                            WorkspacePolicy::Absent,
+                            Some(&contract),
+                        )
+                        .map(|prepared| (settings, prepared))
+                    }),
+                    ROUTINE_LISTS_NO_SETTING,
+                )?
             }
             MatmulRegionStrategy::Specific(settings) => {
-                CubeStagedRegionMatmulRoutine::prepare(hw, &problem, &settings)?
+                let prepared = PreparedLaunch::prepare_composable_with_contract(
+                    hw,
+                    &problem,
+                    &settings.scope_settings(),
+                    WorkspacePolicy::Absent,
+                    Some(&contract),
+                )?;
+                (settings, prepared)
             }
         };
-        Ok(MatmulRegionPrepared::new(blueprint, grid))
+        Ok(MatmulRegionPrepared::new(hw.clone(), settings, prepared))
     }
 }

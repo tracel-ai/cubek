@@ -616,13 +616,12 @@ mod tests {
     fn bind_by_role_rejects_untiled_scales_and_binds_tiled_scales() {
         use super::super::base::StoredTiles;
         use crate::kernels::{
-            CubeStagedRegionMatmulRoutine, CubeStagedRegionProblem, MatmulRegionOutput,
-            MatmulRegionSpec, MatmulTensors,
+            CubeStagedRegionMatmulRoutineSettings, MatmulRegion, MatmulRegionOutput,
+            MatmulRegionSpec, MatmulRegionStrategy, MatmulTensors,
         };
         use cubecl::ir::FloatKind;
         use cubek_std::devices;
         use cubek_std::layout::tile_order::TileWords;
-        use cubek_std::routine::Routine;
 
         let client = client();
         let mut hw = devices::rdna4();
@@ -659,25 +658,22 @@ mod tests {
         let tensors: MatmulTensors<MatmulRegionOutput> =
             MatmulTensors::for_region(&client, lhs, tiled_rhs.clone(), ColumnRoles::Pairs, half)
                 .expect("valid paired region tensors");
-        let problem = CubeStagedRegionProblem {
-            product: tensors.problem(),
-            spec: MatmulRegionSpec::default(),
-        };
-        let (blueprint, _) = CubeStagedRegionMatmulRoutine::prepare_first_served(&hw, &problem)
+        let problem = tensors.problem();
+        let prepared = CubeStagedRegionMatmulRoutineSettings::all_list(&hw)
+            .into_iter()
+            .find_map(|s| {
+                MatmulRegion::new(MatmulRegionStrategy::Specific(s))
+                    .prepare(&hw, &problem, MatmulRegionSpec::default())
+                    .ok()
+            })
             .expect("RDNA4 prepares paired region");
-        let blocks = crate::kernels::dense::MatmulView::new(
-            &problem.product,
-            cubek_microkernel::matmul::MatmulRowsKind::Tiled,
-        )
-        .expect("paired region problem holds tiled rows")
-        .blocks()
-        .expect("packed region puts the product in a block-split space");
+        let launch = prepared.prepared_launch();
+        let rhs_width = launch.operand_widths().expect("operand widths settled")[1];
+        let compiled = launch.blueprint().partitioning().clone();
         let launcher = Launcher::new(
             &client,
-            blueprint
-                .partitioning
-                .kernel_compiling(&blocks.scaled_dimensions()),
-            blueprint.partitioning.as_tile().space(),
+            compiled,
+            launch.concrete_space(),
             cubecl::tile::launch::Grid::Stated {
                 cube_count: cubecl::prelude::CubeCount::Static(1, 1, 1),
                 cube_dim: cubecl::prelude::CubeDim::new_1d(1),
@@ -691,7 +687,7 @@ mod tests {
                 &tiled_rhs,
                 &launcher,
                 tiled_operand,
-                blueprint.widths.rhs,
+                rhs_width,
                 BlockScales::Fields,
                 OuterScale::Factored,
             )
@@ -709,7 +705,7 @@ mod tests {
             &tiled_rhs,
             &launcher,
             untiled_operand,
-            blueprint.widths.rhs,
+            rhs_width,
             BlockScales::Fields,
             OuterScale::Factored,
         )

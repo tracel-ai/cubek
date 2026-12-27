@@ -3,18 +3,17 @@
 
 use crate::definition::{MatmulElems, MatmulSetupError};
 use crate::error::MatmulError;
-use crate::kernels::prepared::MatmulSettingLauncher;
+use crate::kernels::prepared::{MatmulSettingLauncher, workspace_policy_of};
 use crate::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::workspace_sizer::WorkspaceSizer;
 use crate::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
-    HypercubeShuffleLastArrivalMatmulRoutine, MatmulKey, MatmulRace, MatmulReading, MatmulRoutine,
-    MatmulRoutineProblem, MatmulRoutineSettings, MatmulTensors, MatmulWorkspace,
-    MatmulWorkspaceBytes, NO_FRAMEWORK_DEQUANTIZE, PlaneDequantizeMatmulRoutine,
-    PlaneShuffleMatmulRoutine, TensorDequantizer, UnitRegistersMatmulRoutineSettings,
-    UnitWholeKMatmulRoutine,
+    CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
+    CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
+    CubeStagedWgmmaMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
+    HypercubeShuffleLastArrivalMatmulRoutineSettings, MatmulDequantizer, MatmulKey, MatmulRace,
+    MatmulReading, MatmulRoutineProblem, MatmulRoutineSettings, MatmulTensors, MatmulWorkspace,
+    MatmulWorkspaceBytes, NO_FRAMEWORK_DEQUANTIZE, PlaneShuffleMatmulRoutineSettings,
+    TensorDequantizer, UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
 };
 use crate::strategy::{MatmulKernel, MatmulStrategy};
 use cubecl::client::Client;
@@ -22,12 +21,12 @@ use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
+use cubek_microkernel::matmul::{MatmulOperand, MatmulOperands, MatmulRowsKind};
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::routine::{ROUTINE_LISTS_NO_SETTING, first_served};
 use cubek_std::{Hardware, InputBinding};
 
-/// Declined when a storage-tiled packed input cannot be decoded by [`PlaneDequantizeMatmulRoutine`]
+/// Declined when a storage-tiled packed input cannot be decoded by [`MatmulDequantizer`]
 /// (external framework dequantizers only read plain row-major buffers).
 const TILED_INPUT_UNDECODED: Decline = Decline::Unserved {
     why: "storage-tiled packed input could not be decoded on this device",
@@ -52,7 +51,7 @@ impl TensorDequantizer for NoTensorDequantizer {
 }
 
 /// Decodes one packed [`StoredTensor`] into a [`PlainTensor`] of `out_elem`, trying
-/// [`PlaneDequantizeMatmulRoutine`] first and falling back to `dequantizer` unless the input is
+/// [`MatmulDequantizer`] first and falling back to `dequantizer` unless the input is
 /// storage-tiled or the decode hit [`Decline::Broken`].
 pub fn decode_operand(
     hw: &Hardware,
@@ -67,12 +66,12 @@ pub fn decode_operand(
     }
     let matrix = input.clone().renamed(M, N);
     let laid_along_k = matrix.dimensions()[0] == K;
-    match PlaneDequantizeMatmulRoutine::launch_on(
+    match MatmulDequantizer::launch_on(
         hw,
         client,
         matrix,
         out_elem,
-        &PlaneDequantizeMatmulRoutine::for_hardware(hw),
+        &MatmulDequantizer::for_hardware(hw),
     ) {
         Ok(handle) => Ok(orient_decoded(handle, laid_along_k)),
         Err(broken) if broken.is_broken() => Err(broken),
@@ -87,7 +86,7 @@ pub struct MatmulExecutor;
 
 impl MatmulExecutor {
     /// Bounds scratch buffer byte sizes required across every
-    /// [`HypercubeLastArrivalMatmulRoutine`] setting that admits `key` on `hw`.
+    /// [`HypercubeLastArrivalMatmulRoutineSettings`] setting that admits `key` on `hw`.
     pub fn workspace_bytes(hw: &Hardware, key: &MatmulKey) -> Option<MatmulWorkspaceBytes> {
         static SIZER: WorkspaceSizer = WorkspaceSizer::new();
         SIZER.size(hw, key)
@@ -99,8 +98,9 @@ impl MatmulExecutor {
         hw: &Hardware,
         problem: &MatmulRoutineProblem,
     ) -> Option<MatmulWorkspaceBytes> {
-        let staged = HypercubeLastArrivalMatmulRoutine::max_workspace_bytes(hw, problem);
-        let shuffle = HypercubeShuffleLastArrivalMatmulRoutine::max_workspace_bytes(hw, problem);
+        let staged = HypercubeLastArrivalMatmulRoutineSettings::max_workspace_bytes(hw, problem);
+        let shuffle =
+            HypercubeShuffleLastArrivalMatmulRoutineSettings::max_workspace_bytes(hw, problem);
         match (staged, shuffle) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -199,7 +199,7 @@ impl MatmulExecutor {
         let key = MatmulKey::from_tensors(tensors);
         let streamed = MatmulRace::from_key(hw, &key).is_some();
         if streamed && key.streamed_rows() == Some(1) {
-            match Self::launch_first_served::<PlaneShuffleMatmulRoutine, _, _>(hw, tensors) {
+            match Self::launch_plane_shuffle_first_served(hw, tensors) {
                 Ok(()) => return Ok(()),
                 Err(broken) if broken.is_broken() => return Err(broken),
                 Err(_) => {}
@@ -213,7 +213,7 @@ impl MatmulExecutor {
 
 impl MatmulExecutor {
     fn execute_float_heuristic(hw: &Hardware, tensors: &MatmulTensors) -> Result<(), Decline> {
-        let attempts = [Self::launch_first_served::<PlaneShuffleMatmulRoutine, _, _>(hw, tensors)];
+        let attempts = [Self::launch_plane_shuffle_first_served(hw, tensors)];
         match first_served(attempts, ROUTINE_LISTS_NO_SETTING) {
             Ok(()) => return Ok(()),
             Err(broken) if broken.is_broken() => return Err(broken),
@@ -243,35 +243,42 @@ impl MatmulExecutor {
     ) -> Result<(), Decline> {
         match kernel {
             MatmulKernel::UnitRegisters => Self::execute_unit_registers(hw, tensors, dequantizer),
-            MatmulKernel::UnitWholeK => {
-                Self::launch_first_served::<UnitWholeKMatmulRoutine, _, _>(hw, tensors)
-            }
-            MatmulKernel::PlaneShuffle => {
-                Self::launch_first_served::<PlaneShuffleMatmulRoutine, _, _>(hw, tensors)
-            }
-            MatmulKernel::CubeShuffle => {
-                Self::launch_first_served::<CubeShuffleMatmulRoutine, _, _>(hw, tensors)
-            }
-            MatmulKernel::CubeStaged => {
-                Self::launch_first_served::<CubeStagedMatmulRoutine, _, _>(hw, tensors)
-            }
+            MatmulKernel::UnitWholeK => Self::launch_first_served_in(
+                hw,
+                tensors,
+                MatmulRowsKind::Whole,
+                UnitWholeKMatmulRoutineSettings::list(hw)
+                    .into_iter()
+                    .map(MatmulRoutineSettings::from),
+            ),
+            MatmulKernel::PlaneShuffle => Self::launch_plane_shuffle_first_served(hw, tensors),
+            MatmulKernel::CubeShuffle => Self::launch_cube_shuffle_first_served(hw, tensors),
+            MatmulKernel::CubeStaged => Self::launch_cube_staged_first_served(hw, tensors),
             MatmulKernel::CubeStagedFiller => {
-                Self::launch_first_served::<CubeStagedFillerMatmulRoutine, _, _>(hw, tensors)
+                Self::launch_cube_staged_filler_first_served(hw, tensors)
             }
             MatmulKernel::CubeStagedTmaStored => {
-                Self::launch_first_served::<CubeStagedTmaStoredMatmulRoutine, _, _>(hw, tensors)
+                Self::launch_cube_staged_tma_stored_first_served(hw, tensors)
             }
-            MatmulKernel::CubeStagedWgmma => {
-                Self::launch_first_served::<CubeStagedWgmmaMatmulRoutine, _, _>(hw, tensors)
-            }
+            MatmulKernel::CubeStagedWgmma => Self::launch_first_served_in(
+                hw,
+                tensors,
+                MatmulRowsKind::Tiled,
+                CubeStagedWgmmaMatmulRoutineSettings::list(hw)
+                    .into_iter()
+                    .map(MatmulRoutineSettings::from),
+            ),
             MatmulKernel::HypercubeLastArrival => {
-                Self::launch_first_served::<HypercubeLastArrivalMatmulRoutine, _, _>(hw, tensors)
+                Self::launch_hypercube_last_arrival_first_served(hw, tensors)
             }
-            MatmulKernel::HypercubeShuffleLastArrival => {
-                Self::launch_first_served::<HypercubeShuffleLastArrivalMatmulRoutine, _, _>(
-                    hw, tensors,
-                )
-            }
+            MatmulKernel::HypercubeShuffleLastArrival => Self::launch_first_served_in(
+                hw,
+                tensors,
+                MatmulRowsKind::Whole,
+                HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list(hw)
+                    .into_iter()
+                    .map(MatmulRoutineSettings::from),
+            ),
             MatmulKernel::BlockScaledTensorCores => Self::execute_block_scaled(hw, tensors),
         }
     }
@@ -297,22 +304,169 @@ impl MatmulExecutor {
         if !MatmulRace::block_scaled_supported(hw, &key) {
             return Err(BLOCK_SCALED_TENSOR_CORES_UNSERVED);
         }
-        let settings: Vec<MatmulRoutineSettings> =
-            CubeStagedMatmulRoutine::block_scaled_settings(hw)
-                .into_iter()
-                .map(MatmulRoutineSettings::from)
-                .chain(
-                    CubeStagedTmaStoredMatmulRoutine::block_scaled_settings(hw)
-                        .into_iter()
-                        .map(MatmulRoutineSettings::from),
-                )
-                .collect();
+        let tensors = tensors.as_rows_kind(MatmulRowsKind::Tiled)?;
+        let problem = tensors.problem();
+        if let Some((setting, prepared)) =
+            CubeStagedMatmulRoutineSettings::first_served_block_scaled(hw, &problem)?
+        {
+            return MatmulSettingLauncher::wrap(hw, setting.into(), prepared).launch(&tensors);
+        }
+        let settings = CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(hw)
+            .into_iter()
+            .map(MatmulRoutineSettings::from);
         first_served(
-            settings
-                .into_iter()
-                .map(|s| MatmulSettingLauncher::launch(hw, tensors, s)),
+            settings.map(|s| {
+                let prepared = MatmulSettingLauncher::prepare(hw, &problem, s)?;
+                prepared.launch(&tensors)
+            }),
             BLOCK_SCALED_TENSOR_CORES_UNSERVED,
         )
+    }
+
+    fn launch_plane_shuffle_first_served(
+        hw: &Hardware,
+        tensors: &MatmulTensors,
+    ) -> Result<(), Decline> {
+        let tensors = tensors.as_rows_kind(MatmulRowsKind::Whole)?;
+        let problem = tensors.problem();
+        let settings: Vec<MatmulRoutineSettings> = match problem.inputs.rhs.packing() {
+            Some(_) => PlaneShuffleMatmulRoutineSettings::packed_list(hw),
+            None => PlaneShuffleMatmulRoutineSettings::list(hw),
+        }
+        .into_iter()
+        .map(MatmulRoutineSettings::from)
+        .collect();
+        Self::prepare_and_launch_first_served(hw, &tensors, &problem, settings)
+    }
+
+    fn launch_cube_shuffle_first_served(
+        hw: &Hardware,
+        tensors: &MatmulTensors,
+    ) -> Result<(), Decline> {
+        let tensors = tensors.as_rows_kind(MatmulRowsKind::Whole)?;
+        let problem = tensors.problem();
+        let settings: Vec<MatmulRoutineSettings> = match problem.inputs.rhs.packing() {
+            Some(_) => CubeShuffleMatmulRoutineSettings::packed_list(hw),
+            None => CubeShuffleMatmulRoutineSettings::list(hw),
+        }
+        .into_iter()
+        .map(MatmulRoutineSettings::from)
+        .collect();
+        Self::prepare_and_launch_first_served(hw, &tensors, &problem, settings)
+    }
+
+    fn launch_cube_staged_first_served(
+        hw: &Hardware,
+        tensors: &MatmulTensors,
+    ) -> Result<(), Decline> {
+        let tensors = tensors.as_rows_kind(MatmulRowsKind::Tiled)?;
+        let problem = tensors.problem();
+        let packings = problem.packings();
+        if packings.lhs.is_some() && packings.rhs.is_some() {
+            if let Some((setting, prepared)) =
+                CubeStagedMatmulRoutineSettings::first_served_block_scaled(hw, &problem)?
+            {
+                return MatmulSettingLauncher::wrap(hw, setting.into(), prepared).launch(&tensors);
+            }
+            let packed = CubeStagedMatmulRoutineSettings::packed_list(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from);
+            return Self::prepare_and_launch_first_served(hw, &tensors, &problem, packed);
+        }
+        let settings = match packings != MatmulOperands::all(None) {
+            true => CubeStagedMatmulRoutineSettings::packed_list(hw),
+            false => CubeStagedMatmulRoutineSettings::list(hw),
+        }
+        .into_iter()
+        .map(MatmulRoutineSettings::from);
+        Self::prepare_and_launch_first_served(hw, &tensors, &problem, settings)
+    }
+
+    fn launch_cube_staged_filler_first_served(
+        hw: &Hardware,
+        tensors: &MatmulTensors,
+    ) -> Result<(), Decline> {
+        let tensors = tensors.as_rows_kind(MatmulRowsKind::Tiled)?;
+        let problem = tensors.problem();
+        let settings = match problem.packings() != MatmulOperands::all(None) {
+            true => CubeStagedFillerMatmulRoutineSettings::packed_list(hw),
+            false => CubeStagedFillerMatmulRoutineSettings::list(hw),
+        }
+        .into_iter()
+        .map(MatmulRoutineSettings::from);
+        Self::prepare_and_launch_first_served(hw, &tensors, &problem, settings)
+    }
+
+    fn launch_cube_staged_tma_stored_first_served(
+        hw: &Hardware,
+        tensors: &MatmulTensors,
+    ) -> Result<(), Decline> {
+        let tensors = tensors.as_rows_kind(MatmulRowsKind::Tiled)?;
+        let problem = tensors.problem();
+        let settings = match problem.packings() != MatmulOperands::all(None) {
+            true => CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(hw),
+            false => CubeStagedTmaStoredMatmulRoutineSettings::list(hw),
+        }
+        .into_iter()
+        .map(MatmulRoutineSettings::from);
+        Self::prepare_and_launch_first_served(hw, &tensors, &problem, settings)
+    }
+
+    fn launch_hypercube_last_arrival_first_served(
+        hw: &Hardware,
+        tensors: &MatmulTensors,
+    ) -> Result<(), Decline> {
+        let tensors = tensors.as_rows_kind(MatmulRowsKind::Tiled)?;
+        let problem = tensors.problem();
+        let packings = problem.packings();
+        if packings.lhs.is_some() && packings.rhs.is_some() {
+            if let Some((setting, prepared)) =
+                HypercubeLastArrivalMatmulRoutineSettings::first_served_block_scaled(
+                    hw,
+                    &problem,
+                    workspace_policy_of(&problem),
+                )?
+            {
+                return MatmulSettingLauncher::wrap(hw, setting.into(), prepared).launch(&tensors);
+            }
+            let packed = HypercubeLastArrivalMatmulRoutineSettings::packed_list(hw)
+                .into_iter()
+                .map(MatmulRoutineSettings::from);
+            return Self::prepare_and_launch_first_served(hw, &tensors, &problem, packed);
+        }
+        let settings = match packings != MatmulOperands::all(None) {
+            true => HypercubeLastArrivalMatmulRoutineSettings::packed_list(hw),
+            false => HypercubeLastArrivalMatmulRoutineSettings::list(hw),
+        }
+        .into_iter()
+        .map(MatmulRoutineSettings::from);
+        Self::prepare_and_launch_first_served(hw, &tensors, &problem, settings)
+    }
+
+    fn launch_first_served_in(
+        hw: &Hardware,
+        tensors: &MatmulTensors,
+        rows_kind: MatmulRowsKind,
+        settings: impl IntoIterator<Item = MatmulRoutineSettings>,
+    ) -> Result<(), Decline> {
+        let tensors = tensors.as_rows_kind(rows_kind)?;
+        let problem = tensors.problem();
+        Self::prepare_and_launch_first_served(hw, &tensors, &problem, settings)
+    }
+
+    fn prepare_and_launch_first_served(
+        hw: &Hardware,
+        tensors: &MatmulTensors,
+        problem: &MatmulRoutineProblem,
+        settings: impl IntoIterator<Item = MatmulRoutineSettings>,
+    ) -> Result<(), Decline> {
+        let prepared = first_served(
+            settings
+                .into_iter()
+                .map(|s| MatmulSettingLauncher::prepare(hw, problem, s)),
+            ROUTINE_LISTS_NO_SETTING,
+        )?;
+        prepared.launch(tensors)
     }
 
     fn decode_both(
@@ -342,16 +496,6 @@ impl MatmulExecutor {
             StoredTensor::plain(rhs),
             MatmulRowsKind::Tiled,
         )
-    }
-
-    fn launch_first_served<R, Mk, SM>(hw: &Hardware, tensors: &MatmulTensors) -> Result<(), Decline>
-    where
-        R: MatmulRoutine<Mk, SM>,
-        Mk: MatmulMicrokernel,
-    {
-        let tensors = tensors.as_rows_kind(R::ROWS_KIND)?;
-        let (blueprint, grid) = R::prepare_first_served(hw, &tensors.problem())?;
-        R::dispatch_into_buffer(&tensors, blueprint, grid)
     }
 }
 

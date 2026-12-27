@@ -1,8 +1,9 @@
 //! Pure binding metadata settled during tiled-contraction preparation ([`ContractBindMeta`]).
 
 use cubecl::ir::ElemType;
+use cubecl::tile::Dimension;
 use cubecl::tile::launch::CopyEngine;
-use cubek_microkernel::matmul::{MatmulBlocks, MatmulOperands, MatmulStage};
+use cubek_microkernel::matmul::{MatmulBlocks, MatmulOperands, MatmulRowsKind, MatmulStage};
 use cubek_std::layout::stored::{BlockScales, OuterScale};
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 
@@ -24,6 +25,8 @@ pub struct ContractBindMeta {
     pub outer_scale: OuterScale,
     /// Optional restated block-split space the microkernel planned over.
     pub planned_space: Option<MatmulBlocks>,
+    /// Optional element type inputs decode into when staged (for example TF32 packed into `u32`).
+    pub decoded_stage: Option<ElemType>,
     /// Settled stage dimensions for TMA descriptor landing, when staged.
     pub stage: Option<MatmulStage>,
     /// Settled kernel element types `[accum, lhs, rhs, out]`.
@@ -34,8 +37,20 @@ pub struct ContractBindMeta {
     pub streaming_rhs: bool,
     /// Column roles the launch was prepared for (`Single` or `Pairs`).
     pub roles: ColumnRoles,
+    /// Row-holding discipline the launch was prepared for (`Tiled` or `Whole`).
+    pub rows_kind: MatmulRowsKind,
+    /// Whether the partitioning overhangs the output (or places grouped rows).
+    pub overhangs_output: bool,
     /// Rows covered by one cube's output box.
     pub box_row_count: usize,
     /// Per-role columns covered by one cube's output box.
     pub box_col_count: usize,
+    /// Contraction depth covered by one cube's box.
+    pub box_k_count: usize,
+    /// Estimated registers per unit for the selected plane fragment microkernel, when staged.
+    pub registers_per_unit_count: Option<u32>,
+    /// Whether the staged cube pipeline holds its waiting stages in registers.
+    pub ring_held_in_registers: bool,
+    /// Batch dimensions distributed across the launch grid.
+    pub distributed_batches: Vec<Dimension>,
 }

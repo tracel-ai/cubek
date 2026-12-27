@@ -19,7 +19,8 @@ use cubek_microkernel::matmul::hypercube::{
     HypercubeStagedMatmulMicrokernel, HypercubeStagedMatmulMicrokernelSettings,
 };
 use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulRowsKind, MatmulWorkItem,
+    MatmulBlocks, MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite,
+    MatmulRowsKind, MatmulWorkItem,
 };
 use cubek_std::Hardware;
 use cubek_std::layout::stored::{BlockScales, Packing};
@@ -39,6 +40,7 @@ use super::specs::{
     MATMUL_WORKSPACE_TOO_SMALL, MATMUL_ZERO_EXTENT_UNSUPPORTED, TILED_CONTRACT_UNSUPPORTED,
     TiledContractProblem, TiledContractSpecs, TiledPartitioning, TiledView,
 };
+use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{
     ContractMicrokernel, HypercubeShuffleContractNode, MicrokernelNode, StagePlan,
 };
@@ -257,6 +259,36 @@ impl HypercubeContractPreparer {
         )?;
         let compiled = partitioning.kernel_compiling(&problem.compiled_dims(item.blocks.as_ref()));
         let est_partitioning = partitioning.clone();
+        let statement = microkernel.statement();
+        let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
+        let registers_per_unit_count = Some(
+            microkernel
+                .cube()
+                .plane()
+                .registers_per_unit(&contracted, grid.planes().width),
+        );
+        let contract_meta = Box::new(ContractBindMeta {
+            fill_engine: statement.fill_engine,
+            orders: statement.orders,
+            block_scales,
+            tma_block_scales: statement.block_scales,
+            outer_scale: statement.outer_scale,
+            planned_space: statement.planned_space,
+            decoded_stage: statement.decoded_stage,
+            stage: Some(partitioning.stage()),
+            kernel_elements: contracted.kernel_elements(),
+            is_block_scaled: microkernel.cube().plane().instruction().block_scaled(),
+            streaming_rhs: false,
+            roles: problem.roles,
+            rows_kind: MatmulRowsKind::Tiled,
+            overhangs_output: partitioning.overhangs_output(),
+            box_row_count: partitioning.rows() as usize,
+            box_col_count: partitioning.columns() as usize,
+            box_k_count: partitioning.k_run() as usize,
+            registers_per_unit_count,
+            ring_held_in_registers: false,
+            distributed_batches: partitioning.batch_dimensions().to_vec(),
+        });
         let launch = StageLaunch {
             scope: Scope::Hypercube,
             partitioning: partitioning.into_tile(),
@@ -271,8 +303,10 @@ impl HypercubeContractPreparer {
             storage: resolved.storage,
             tile_slot_count: microkernel.cube().pipelining().stage_count() as u16,
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
+            masks_out,
             cube_order: CubeOrder::RowMajor,
             compiled_partitioning: Some(compiled),
+            contract_meta: Some(contract_meta),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(
@@ -418,6 +452,30 @@ impl HypercubeContractPreparer {
         let est_box_columns = partitioning.columns();
         let est_leaf = partitioning.leaf();
         let est_cells = partitioning.cells();
+        let mk_statement = microkernel.statement();
+        let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
+        let contract_meta = Box::new(ContractBindMeta {
+            fill_engine: CopyEngine::Units,
+            orders: mk_statement.orders,
+            block_scales: MatmulOperands::all(BlockScales::Fields),
+            tma_block_scales: mk_statement.block_scales,
+            outer_scale: mk_statement.outer_scale,
+            planned_space: mk_statement.planned_space,
+            decoded_stage: mk_statement.decoded_stage,
+            stage: None,
+            kernel_elements: item.kernel_elements(),
+            is_block_scaled: false,
+            streaming_rhs: true,
+            roles: problem.roles,
+            rows_kind: MatmulRowsKind::Whole,
+            overhangs_output: partitioning.overhangs_output(),
+            box_row_count: partitioning.rows() as usize,
+            box_col_count: partitioning.columns() as usize,
+            box_k_count: partitioning.k_run() as usize,
+            registers_per_unit_count: None,
+            ring_held_in_registers: false,
+            distributed_batches: partitioning.batch_dimensions().to_vec(),
+        });
         let launch = StageLaunch {
             scope: Scope::Hypercube,
             partitioning: partitioning.into_tile(),
@@ -430,8 +488,10 @@ impl HypercubeContractPreparer {
         };
         let meta = StageBlueprintMeta {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
+            masks_out,
             cube_order: CubeOrder::RowMajor,
             compiled_partitioning: Some(compiled),
+            contract_meta: Some(contract_meta),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(

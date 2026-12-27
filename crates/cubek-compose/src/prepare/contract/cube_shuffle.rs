@@ -191,13 +191,20 @@ impl CubeShuffleContractPreparer {
             tma_block_scales: statement.block_scales,
             outer_scale: statement.outer_scale,
             planned_space: statement.planned_space,
+            decoded_stage: statement.decoded_stage,
             stage: None,
             kernel_elements: item.kernel_elements(),
             is_block_scaled: false,
-            streaming_rhs: false,
+            streaming_rhs: true,
             roles: problem.roles,
+            rows_kind: MatmulRowsKind::Whole,
+            overhangs_output: partitioning.overhangs_output(),
             box_row_count: partitioning.rows() as usize,
             box_col_count: partitioning.columns() as usize,
+            box_k_count: partitioning.k_run() as usize,
+            registers_per_unit_count: None,
+            ring_held_in_registers: false,
+            distributed_batches: partitioning.batch_dimensions().to_vec(),
         });
         let est_cube = partitioning.cube_space().space;
         let est_leaf = partitioning.leaf();
@@ -323,13 +330,20 @@ impl CubeShuffleContractPreparer {
             tma_block_scales: statement.block_scales,
             outer_scale: statement.outer_scale,
             planned_space: statement.planned_space,
+            decoded_stage: statement.decoded_stage,
             stage: None,
             kernel_elements: item.kernel_elements(),
             is_block_scaled: false,
             streaming_rhs: true,
             roles: problem.roles,
+            rows_kind: MatmulRowsKind::Whole,
+            overhangs_output: partitioning.overhangs_output(),
             box_row_count: partitioning.rows() as usize,
             box_col_count: partitioning.columns() as usize,
+            box_k_count: partitioning.k_run() as usize,
+            registers_per_unit_count: None,
+            ring_held_in_registers: false,
+            distributed_batches: partitioning.batch_dimensions().to_vec(),
         });
         let est_rows = view.rows();
         let est_leaf = partitioning.leaf();
@@ -489,13 +503,20 @@ impl CubeShuffleContractPreparer {
             tma_block_scales: statement.block_scales,
             outer_scale: statement.outer_scale,
             planned_space: statement.planned_space,
+            decoded_stage: statement.decoded_stage,
             stage: None,
             kernel_elements: item.kernel_elements(),
             is_block_scaled: false,
             streaming_rhs: true,
             roles: problem.roles,
+            rows_kind: MatmulRowsKind::Whole,
+            overhangs_output: partitioning.overhangs_output(),
             box_row_count,
             box_col_count,
+            box_k_count: partitioning.k_run() as usize,
+            registers_per_unit_count: None,
+            ring_held_in_registers: false,
+            distributed_batches: partitioning.batch_dimensions().to_vec(),
         });
         let resolved = microkernel.resolved_for_roles(roles);
         let est_rows = view.rows();
