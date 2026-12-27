@@ -45,6 +45,8 @@ pub(crate) enum Stored {
     PackedViewedTransposed { format: PackedFormat, seed: usize },
     /// An lhs of `e4m3` values under one scale a row ([`Fp8Rows`]), laid as `layout` says.
     Fp8Rows { layout: Fp8Layout },
+    /// An lhs of [`Fp8Rows::between_peaks`], row after row.
+    Fp8RowsBetweenPeaks,
     /// A rhs `[k, n]` packed along `k` in `format`, laid in the tile order the device's writer
     /// lays, its columns read as `roles` says.
     PackedInTiles {
@@ -222,6 +224,9 @@ impl PackedProduct {
                 Self::viewed_transposed(client, matrix, self.k)
             }
             Stored::Fp8Rows { layout } => Fp8Rows::of(dims).stored(client, layout),
+            Stored::Fp8RowsBetweenPeaks => {
+                Fp8Rows::between_peaks(dims).stored(client, Fp8Layout::Rows)
+            }
             Stored::PackedInTiles {
                 format,
                 seed,
@@ -290,6 +295,11 @@ impl PackedProduct {
             },
             (Stored::Fp8Rows { .. }, _) => HostOperand::Dense {
                 values: Fp8Rows::of([self.m, self.k]).dequantized(),
+                row_stride: self.k,
+                k_stride: 1,
+            },
+            (Stored::Fp8RowsBetweenPeaks, _) => HostOperand::Dense {
+                values: Fp8Rows::between_peaks([self.m, self.k]).dequantized(),
                 row_stride: self.k,
                 k_stride: 1,
             },
