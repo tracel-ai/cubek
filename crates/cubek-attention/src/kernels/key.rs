@@ -105,8 +105,8 @@ pub struct AttentionKey {
     /// How the keys and values are packed, where they are: fewer kernels read a packed cache, and
     /// each decodes its widths and its fix-up at a cost of its own.
     ///
-    /// Left out of a stored key where there is none, as a tune is looked up by the bytes of its
-    /// key: one stored for a float cache before packed caches were keyed is still read.
+    /// Left out of a stored key where there is none: a tune is looked up by the bytes of its key,
+    /// and a float cache's say nothing of packing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packed: Option<PackedLayout>,
 }
@@ -419,8 +419,8 @@ mod tests {
             .collect()
     }
 
-    /// **A float call is stored under the bytes it always was**, those a tune is looked up by:
-    /// the fields a key held before packed caches were keyed, in their order, and no other.
+    /// **A float call is stored without a packed layout.** A tune is looked up by the bytes of its
+    /// key, so a float key holds these fields, in this order, and no other.
     #[test]
     fn a_float_key_is_stored_without_a_packed_layout() {
         const FLOAT_FIELDS: [&str; 15] = [
