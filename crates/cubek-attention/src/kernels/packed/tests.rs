@@ -22,8 +22,18 @@ const KV_HEADS_COUNT: usize = 2;
 const GROUP_HEADS_COUNT: usize = 2;
 /// Coordinates a packed key or value holds.
 const COORDS_COUNT: usize = 32;
-/// Width of a packed coordinate's field, keys and values alike, but where a case says otherwise.
-const FIELD_BITS: u32 = 4;
+const FOUR_BITS: KvBitWidths = KvBitWidths {
+    key_bits: 4,
+    value_bits: 4,
+};
+const EIGHT_BITS: KvBitWidths = KvBitWidths {
+    key_bits: 8,
+    value_bits: 8,
+};
+const EIGHT_BIT_KEYS_FOUR_BIT_VALUES: KvBitWidths = KvBitWidths {
+    key_bits: 8,
+    value_bits: 4,
+};
 /// Positions a page holds: no multiple of any step of keys a routine walks, so a step's window
 /// straddles pages.
 const PAGE_POSITIONS_COUNT: usize = 6;
@@ -178,12 +188,16 @@ fn on_device(client: &Client, shape: &[usize], values: Vec<f32>) -> PlainTensor 
     )
 }
 
+/// Words a vector takes, its coordinates packed in fields of `field_bits`.
+fn words_per_vector(field_bits: u32) -> usize {
+    COORDS_COUNT * field_bits as usize / 32
+}
+
 /// A packed cache in a pool of [`POOL_PAGES_COUNT`] pages, on the host: every page filled,
 /// the null page and the pages no sequence names as any other, so a read through the wrong page
 /// or past a sequence's length reads values the host does not attend.
 struct PagedPool {
-    /// Width of a packed coordinate's field, keys and values alike.
-    pub field_bits: u32,
+    pub bits: KvBitWidths,
     pub key_words: Vec<u32>,
     pub key_norms: Vec<f32>,
     pub value_words: Vec<u32>,
@@ -200,34 +214,33 @@ struct PagedPool {
 
 impl PagedPool {
     fn new() -> Self {
-        Self::of_width(FIELD_BITS)
+        Self::packed_in(FOUR_BITS)
     }
 
-    /// The pool, its coordinates packed `field_bits` wide.
-    fn of_width(field_bits: u32) -> Self {
+    /// The pool, its coordinates packed in fields of `bits`.
+    fn packed_in(bits: KvBitWidths) -> Self {
         let vectors = POOL_PAGES_COUNT * KV_HEADS_COUNT * PAGE_POSITIONS_COUNT;
-        let words_per_vector = COORDS_COUNT * field_bits as usize / 32;
-        let words = |salt| -> Vec<u32> {
-            (0..vectors * words_per_vector)
+        let words = |salt, field_bits| -> Vec<u32> {
+            (0..vectors * words_per_vector(field_bits))
                 .map(|at| noise(at, salt) as u32)
                 .collect()
         };
         let norms = |salt| -> Vec<f32> { (0..vectors).map(|at| 0.5 + unit(at, salt)).collect() };
-        let codebook = |salt| -> Vec<f32> {
+        let codebook = |salt, field_bits: u32| -> Vec<f32> {
             (0..1 << field_bits)
                 .map(|at| unit(at, salt) * 2. - 1.)
                 .collect()
         };
         Self {
-            field_bits,
-            key_words: words(1),
+            bits,
+            key_words: words(1, bits.key_bits),
             key_norms: norms(2),
-            value_words: words(3),
+            value_words: words(3, bits.value_bits),
             value_norms: norms(4),
             errs: norms(5),
-            key_codebook: codebook(6),
-            value_codebook: codebook(7),
-            sign_codebook: codebook(8),
+            key_codebook: codebook(6, bits.key_bits),
+            value_codebook: codebook(7, bits.value_bits),
+            sign_codebook: codebook(8, bits.key_bits),
             table: Self::table(),
         }
     }
@@ -279,13 +292,13 @@ impl PagedPool {
         rows: [usize; 3],
         vectors: &[usize],
     ) -> AttentionCache {
-        let words_per_vector = COORDS_COUNT * self.field_bits as usize / 32;
         let table = |values: &[f32]| on_device(client, &[values.len()], values.to_vec());
         let lengths = |values: &[f32]| {
             let lengths = vectors.iter().map(|&vector| values[vector]).collect();
             on_device(client, &[&rows[..], &[1]].concat(), lengths)
         };
-        let operand = |words: &[u32], norms: &[f32], codebook: &[f32]| {
+        let operand = |words: &[u32], norms: &[f32], codebook: &[f32], field_bits| {
+            let words_per_vector = words_per_vector(field_bits);
             let words: Vec<u32> = vectors
                 .iter()
                 .flat_map(|vector| &words[vector * words_per_vector..][..words_per_vector])
@@ -309,12 +322,19 @@ impl PagedPool {
             KeyFixup::RoundOnly => None,
         };
         AttentionCache::Packed(PackedAttentionCache::new(
-            operand(&self.key_words, &self.key_norms, &self.key_codebook),
-            operand(&self.value_words, &self.value_norms, &self.value_codebook),
-            KvBitWidths {
-                key_bits: self.field_bits,
-                value_bits: self.field_bits,
-            },
+            operand(
+                &self.key_words,
+                &self.key_norms,
+                &self.key_codebook,
+                self.bits.key_bits,
+            ),
+            operand(
+                &self.value_words,
+                &self.value_norms,
+                &self.value_codebook,
+                self.bits.value_bits,
+            ),
+            self.bits,
             fixup,
         ))
     }
@@ -330,16 +350,31 @@ impl PagedPool {
     /// vectors each query sees: the output `[b, 1, h, dv]` at a decode step, `[Σ q_b, h, dv]`
     /// under queries end to end.
     fn reference(&self, kind: PagedCaseKind) -> HostData {
-        let packed = |words, norms, codebook| PackedVectors {
+        let packed = |words, norms, codebook, bits| PackedVectors {
             words,
             norms,
             codebook,
-            bits: self.field_bits,
+            bits,
             coords: COORDS_COUNT,
         };
-        let keys = packed(&self.key_words, &self.key_norms, &self.key_codebook);
-        let fixup = packed(&self.key_words, &self.errs, &self.sign_codebook);
-        let values = packed(&self.value_words, &self.value_norms, &self.value_codebook);
+        let keys = packed(
+            &self.key_words,
+            &self.key_norms,
+            &self.key_codebook,
+            self.bits.key_bits,
+        );
+        let fixup = packed(
+            &self.key_words,
+            &self.errs,
+            &self.sign_codebook,
+            self.bits.key_bits,
+        );
+        let values = packed(
+            &self.value_words,
+            &self.value_norms,
+            &self.value_codebook,
+            self.bits.value_bits,
+        );
         let host = HostAttention {
             scale: kind.scoring().scale.value_for_head_dim(COORDS_COUNT) as f64,
         };
@@ -479,13 +514,13 @@ fn setting_of_each_plane(hw: &Hardware, kernel: AttentionKernel) -> Vec<Attentio
 }
 
 /// Every plane of `kernel`, which a race over a packed cache may elect a setting of, against the
-/// host's attention over the vectors `kind` attends, packed `field_bits` wide, in pages and laid
+/// host's attention over the vectors `kind` attends, packed in fields of `bits`, in pages and laid
 /// end to end. A setting that declines on this device is left out, and a kernel none of whose
 /// settings serve reports a skip.
-fn check_every_plane(kind: PagedCaseKind, kernel: AttentionKernel, field_bits: u32) {
+fn check_every_plane(kind: PagedCaseKind, kernel: AttentionKernel, bits: KvBitWidths) {
     let client: Client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
-    let pool = PagedPool::of_width(field_bits);
+    let pool = PagedPool::packed_in(bits);
     let expected = pool.reference(kind);
     let mut served = 0;
     let settings = setting_of_each_plane(&hw, kernel);
@@ -521,27 +556,41 @@ fn check_every_plane(kind: PagedCaseKind, kernel: AttentionKernel, field_bits: u
 
 #[test]
 fn every_last_arrival_plane_reads_four_bit_round_only_keys() {
-    check_every_plane(PagedCaseKind::RoundOnlyDecode, LAST_ARRIVAL_SHUFFLE, 4);
+    check_every_plane(
+        PagedCaseKind::RoundOnlyDecode,
+        LAST_ARRIVAL_SHUFFLE,
+        FOUR_BITS,
+    );
 }
 
 #[test]
 fn every_last_arrival_plane_reads_eight_bit_round_only_keys() {
-    check_every_plane(PagedCaseKind::RoundOnlyDecode, LAST_ARRIVAL_SHUFFLE, 8);
+    check_every_plane(
+        PagedCaseKind::RoundOnlyDecode,
+        LAST_ARRIVAL_SHUFFLE,
+        EIGHT_BITS,
+    );
 }
 
 #[test]
 fn every_last_arrival_plane_reads_four_bit_qjl_keys() {
-    check_every_plane(PagedCaseKind::QjlDecode, LAST_ARRIVAL_SHUFFLE, 4);
+    check_every_plane(PagedCaseKind::QjlDecode, LAST_ARRIVAL_SHUFFLE, FOUR_BITS);
 }
 
 #[test]
 fn every_last_arrival_plane_reads_eight_bit_qjl_keys() {
-    check_every_plane(PagedCaseKind::QjlDecode, LAST_ARRIVAL_SHUFFLE, 8);
+    check_every_plane(PagedCaseKind::QjlDecode, LAST_ARRIVAL_SHUFFLE, EIGHT_BITS);
+}
+
+#[test]
+fn every_last_arrival_plane_reads_keys_wider_than_their_values() {
+    let bits = EIGHT_BIT_KEYS_FOUR_BIT_VALUES;
+    check_every_plane(PagedCaseKind::RoundOnlyDecode, LAST_ARRIVAL_SHUFFLE, bits);
 }
 
 #[test]
 fn every_staged_plane_reads_eight_bit_keys_under_query_runs() {
-    check_every_plane(PagedCaseKind::RoundOnlyRuns, STAGED_CUBE, 8);
+    check_every_plane(PagedCaseKind::RoundOnlyRuns, STAGED_CUBE, EIGHT_BITS);
 }
 
 /// A length past the keys a sequence's row of the table reaches attends as a length of those
