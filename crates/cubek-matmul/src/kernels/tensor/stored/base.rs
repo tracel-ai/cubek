@@ -176,6 +176,7 @@ impl StoredTensor {
     /// - `outer_scales` is given where `scheme` has two levels, and only there.
     /// - `scheme` reads words along `lined` over `dimensions` ([`Operand::of_scheme`]), and, in
     ///   `tiles`, in their order ([`Operand::in_tile_order`]).
+    /// - Outer scales one a row lie in one column, a constant step apart.
     ///
     /// # Panics
     ///
@@ -335,8 +336,8 @@ impl StoredTensor {
     /// # Errors
     ///
     /// [`Decline::Broken`] where the tile engine refuses what the routine prepared, on block
-    /// scales read as words that lie in tiles or under a window of rows, or on a non-4B-aligned
-    /// scale row pitch.
+    /// scales read as words that lie in tiles or under a window of rows, on a non-4B-aligned
+    /// scale row pitch, or on outer scales one a row that no one step reaches.
     pub fn bind(
         &self,
         launcher: &Launcher,

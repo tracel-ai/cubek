@@ -318,6 +318,40 @@ impl PlainTensor {
         is_dense(&self.binding.shape, &self.binding.strides)
     }
 
+    /// Whether each row of this untiled rank-2 view is a run of whole `u32` words no other row
+    /// shares: rows may be pitched, and one ending inside a word is read with the rest of it.
+    pub fn rows_are_whole_words(&self) -> bool {
+        const WORD_BYTES: usize = 4;
+        let (shape, strides) = (&self.binding.shape, &self.binding.strides);
+        if self.is_tiled() || shape.rank() != 2 {
+            return false;
+        }
+        let row_bytes = (shape[1] * self.elem.size()).next_multiple_of(WORD_BYTES);
+        let pitch_bytes = strides[0] * self.elem.size();
+        strides[1] == 1
+            && row_bytes <= pitch_bytes
+            && pitch_bytes.is_multiple_of(WORD_BYTES)
+            && self.start_bytes().is_multiple_of(WORD_BYTES as u64)
+    }
+
+    /// Step in stored elements between consecutive elements of this untiled view read as one
+    /// column, or `None` where no one step reaches them all.
+    pub fn column_step(&self) -> Option<usize> {
+        if self.is_tiled() {
+            return None;
+        }
+        if self.is_contiguous() {
+            return Some(1);
+        }
+        let (shape, strides) = (&self.binding.shape, &self.binding.strides);
+        let mut long = (0..shape.rank()).filter(|&dim| shape[dim] > 1);
+        match (long.next(), long.next()) {
+            (None, _) => Some(1),
+            (Some(dim), None) => Some(strides[dim]),
+            (Some(_), Some(_)) => None,
+        }
+    }
+
     /// Whether no two logical indices address the same element.
     pub fn is_nonoverlapping(&self) -> bool {
         is_nonoverlapping(&self.binding.shape, &self.binding.strides)
@@ -525,9 +559,11 @@ fn copy_scalar_contiguous(client: &Client, tensor: PlainTensor) -> PlainTensor {
 mod tests {
     use super::PlainTensor;
     use crate::layout::Fragments;
-    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::ir::{ElemType, FloatKind, UIntKind};
     use cubecl::prelude::CubeElement;
     use cubecl::std::tensor::TensorHandle;
+    use cubecl::zspace::Tiling;
+    use cubecl::zspace::metadata::Metadata;
 
     fn tiles_of_8() -> Fragments {
         Fragments::from_slice(&[(8, 128), (8, 1)])
@@ -561,6 +597,51 @@ mod tests {
         let bytes =
             client.read_one_unchecked_tensor(copy.into_binding().into_copy_descriptor(elem.size()));
         assert_eq!(f32::from_bytes(&bytes), &[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn rows_are_whole_words_where_each_starts_a_word_and_reaches_none_of_the_next() {
+        let client = cubecl::test_device().client();
+        let bytes = ElemType::UInt(UIntKind::U8);
+        let whole_words = |shape: [usize; 2], strides: [usize; 2]| {
+            PlainTensor::zeros(&client, &shape, strides, bytes).rows_are_whole_words()
+        };
+        assert!(whole_words([4, 8], [8, 1]));
+        assert!(whole_words([4, 10], [16, 1]));
+        assert!(!whole_words([4, 10], [10, 1]));
+        assert!(!whole_words([4, 8], [9, 1]));
+        assert!(!whole_words([8, 4], [1, 8]));
+
+        let mut off_a_word = PlainTensor::zeros(&client, &[5, 8], [8, 1], bytes).into_binding();
+        off_a_word.shape = [4, 8].into();
+        off_a_word.handle.offset_start = Some(2);
+        assert!(!PlainTensor::new(off_a_word, bytes).rows_are_whole_words());
+    }
+
+    #[test]
+    fn column_step_is_the_one_step_between_elements() {
+        let client = cubecl::test_device().client();
+        let float = ElemType::Float(FloatKind::F32);
+        let step = |shape: [usize; 2], strides: [usize; 2]| {
+            PlainTensor::zeros(&client, &shape, strides, float).column_step()
+        };
+        assert_eq!(step([3, 1], [1, 1]), Some(1));
+        assert_eq!(step([3, 1], [16, 1]), Some(16));
+        assert_eq!(step([1, 3], [3, 1]), Some(1));
+        assert_eq!(step([2, 3], [3, 1]), Some(1));
+        assert_eq!(step([2, 3], [16, 1]), None);
+    }
+
+    #[test]
+    fn a_tiled_view_has_neither_rows_nor_a_column() {
+        let client = cubecl::test_device().client();
+        let word = ElemType::UInt(UIntKind::U32);
+        let tiled = Metadata::new([2, 2, 2, 2], [8, 4, 2, 1])
+            .with_tiling(Tiling::new(&[2, 2]).expect("two fragments a dim"))
+            .expect("four fragments");
+        let tensor = PlainTensor::zeros(&client, &[4, 4], [4, 1], word).viewed(tiled);
+        assert!(!tensor.rows_are_whole_words());
+        assert_eq!(tensor.column_step(), None);
     }
 
     #[test]

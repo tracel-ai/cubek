@@ -114,11 +114,10 @@ pub fn of_quantized(
     if block_scales.binding().shape.rank() != 2 || !block_scales.is_nonoverlapping() {
         return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
     }
-    let in_rows_of_words = |scale: PlainTensor| bound_to_whole_words(scale.make_contiguous(client));
     Ok(new_packed(
         words,
-        in_rows_of_words(block_scales.in_buffer_order()),
-        outer_scales.map(in_rows_of_words),
+        in_rows_of_words(client, block_scales.in_buffer_order()),
+        outer_scales.map(|scales| in_one_column(client, scales)),
         scheme,
         lined,
         None,
@@ -207,20 +206,19 @@ fn of_tile_order(
     operand: Operand,
     (tiles, sized): (StoredTiles, [(Dimension, usize); 2]),
 ) -> Result<StoredTensor, Decline> {
-    let in_rows_of_words = |scale: PlainTensor| bound_to_whole_words(scale.make_contiguous(client));
     let block_scales = match tiles.order.scales_in_tiles() {
         true => bound_to_whole_words(block_scales),
         false => {
             if block_scales.binding().shape.rank() != 2 || !block_scales.is_nonoverlapping() {
                 return Err(PACKED_NOT_ONE_MATRIX_IN_ROWS);
             }
-            in_rows_of_words(block_scales.in_buffer_order())
+            in_rows_of_words(client, block_scales.in_buffer_order())
         }
     };
     Ok(new_packed(
         words,
         block_scales,
-        outer_scales.map(in_rows_of_words),
+        outer_scales.map(|scales| in_one_column(client, scales)),
         scheme,
         operand.lined(),
         Some(tiles),
@@ -252,6 +250,23 @@ fn stored_words(values: TensorBinding, scheme: &QuantScheme) -> Result<PlainTens
         }
         _ => Err(SCALES_NOT_ALONG_WORDS),
     }
+}
+
+/// `scales` as rows of `u32` words, read where they lie when each row is already whole words: an
+/// allocator pitches a weight's rows, and a copy here would run again at every launch.
+fn in_rows_of_words(client: &Client, scales: PlainTensor) -> PlainTensor {
+    bound_to_whole_words(match scales.rows_are_whole_words() {
+        true => scales,
+        false => scales.make_dense_aligned(client, WORD.size() as u64),
+    })
+}
+
+/// `scales` as one column, read where it lies when one step reaches every scale.
+fn in_one_column(client: &Client, scales: PlainTensor) -> PlainTensor {
+    bound_to_whole_words(match scales.column_step() {
+        Some(_) => scales,
+        None => scales.make_contiguous(client),
+    })
 }
 
 /// `tensor`, its binding ending on the `u32` word holding its last element without
@@ -306,6 +321,71 @@ mod tests {
         binding.handle.offset_end = None;
         let tight = bound_to_whole_words(PlainTensor::new(binding, u8_elem));
         assert_eq!(tight.binding().handle.offset_end, Some(0));
+    }
+
+    /// The strides `of_quantized` binds four rows of eight NVFP4 scales at, handed `pitch_bytes`
+    /// apart.
+    fn bound_scale_strides(pitch_bytes: usize) -> Vec<usize> {
+        let client = client();
+        let u8_elem = ElemType::UInt(UIntKind::U8);
+        let stored = StoredTensor::of_quantized(
+            &client,
+            &Hardware::from_client(&client),
+            PlainTensor::zeros(&client, &[4, 128], [16, 1], WORD).into_binding(),
+            tile_order::nvfp4_row_scheme(),
+            PlainTensor::zeros(&client, &[4, 8], [pitch_bytes, 1], u8_elem),
+            Some(PlainTensor::zeros(
+                &client,
+                &[1, 1],
+                [1, 1],
+                ElemType::Float(FloatKind::F32),
+            )),
+            [M, K],
+        )
+        .expect("a packed matrix in rows");
+        let scales = stored.scales().next().expect("block scales");
+        scales.binding().strides.to_vec()
+    }
+
+    #[test]
+    fn scale_rows_of_whole_words_are_read_where_they_lie() {
+        assert_eq!(bound_scale_strides(64), [64, 1]);
+    }
+
+    #[test]
+    fn scale_rows_starting_inside_a_word_are_copied_dense() {
+        assert_eq!(bound_scale_strides(9), [8, 1]);
+    }
+
+    #[test]
+    fn a_pitched_column_of_outer_scales_is_read_where_it_lies() {
+        let client = client();
+        let float = ElemType::Float(FloatKind::F32);
+        let column = |shape: [usize; 2], strides: [usize; 2]| {
+            let scales = PlainTensor::zeros(&client, &shape, strides, float);
+            in_one_column(&client, scales).binding().strides.to_vec()
+        };
+        assert_eq!(column([4, 1], [16, 1]), [16, 1]);
+    }
+
+    #[test]
+    fn pitched_rows_of_outer_scales_are_copied_dense() {
+        let client = client();
+        let float = ElemType::Float(FloatKind::F32);
+        let scales = PlainTensor::zeros(&client, &[2, 3], [16, 1], float);
+        let scales = in_one_column(&client, scales);
+        assert_eq!(scales.binding().strides.to_vec(), [3, 1]);
+    }
+
+    #[test]
+    fn dense_scale_rows_starting_off_a_word_are_copied_onto_one() {
+        let client = client();
+        let u8_elem = ElemType::UInt(UIntKind::U8);
+        let mut binding = PlainTensor::zeros(&client, &[5, 8], [8, 1], u8_elem).into_binding();
+        binding.shape = [4, 8].into();
+        binding.handle.offset_start = Some(2);
+        let scales = in_rows_of_words(&client, PlainTensor::new(binding, u8_elem));
+        assert!(scales.start_bytes().is_multiple_of(4));
     }
 
     #[test]

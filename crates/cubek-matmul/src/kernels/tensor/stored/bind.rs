@@ -24,6 +24,10 @@ use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 const SCALE_WORDS_OF_WHOLE_ROWS: &str =
     "block scales bound as words lie in rows, and no window of rows reads them";
 
+/// What should hold of outer scales bound one a row.
+const OUTER_SCALES_ONE_COLUMN: &str =
+    "outer scales of a packed matrix's rows lie in one column, a constant step apart";
+
 /// What should hold of a block-scale row pitch bound as whole `u32` words.
 const SCALE_WORDS_PITCH_ALIGNED: &str =
     "block scales bound as u32 words must have a 4-byte-aligned row pitch";
@@ -303,7 +307,7 @@ pub fn outer_scales(
             scales.bound_as(Metadata::new(ONE_SCALE, ONE_SCALE)),
             over_whole_matrix(&spanned(tensor, words_dimensions), tiled_along),
         ),
-        Some(_) => outer_scales_of_rows(tensor, scales),
+        Some(_) => outer_scales_of_rows(tensor, scales)?,
     };
     let outer = launcher
         .arg(binding, ElemType::from_scale_dtype(level.dtype))
@@ -330,20 +334,23 @@ fn spanned(tensor: &StoredTensor, words_dimensions: &[Dimension]) -> Vec<Dimensi
 fn outer_scales_of_rows(
     tensor: &StoredTensor,
     scales: &PlainTensor,
-) -> (TensorBinding, Projection) {
+) -> Result<(TensorBinding, Projection), Decline> {
+    let Some(step) = scales.column_step() else {
+        return Breakable::broken(OUTER_SCALES_ONE_COLUMN);
+    };
     let packed = packed_ref(tensor);
     let row = PhysicalAxisMap::of(blocked(view::rows_dimension(tensor)).1);
-    let binding = scales.bound_as(Metadata::new([view::stored_rows(tensor), 1], ONE_SCALE));
+    let binding = scales.bound_as(Metadata::new([view::stored_rows(tensor), 1], [step, 1]));
     let shared =
         matches!(packed.stack, Some(PackedStack::Slabs { along, .. }) if along == packed.lined);
     let (binding, axes) = match shared {
         true => (binding, Projection::axes()),
         false => (view::per_slab(tensor, binding), view::stack_dim(tensor)),
     };
-    (
+    Ok((
         binding,
         axes.axis(row).axis(PhysicalAxisMap::broadcast()).build(),
-    )
+    ))
 }
 
 fn shifted_words(
@@ -530,10 +537,51 @@ fn over_whole_matrix(words_dimensions: &[Dimension], tiled_along: Dimension) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl::ir::UIntKind;
-    use cubek_std::layout::tile_order::nvfp4_scheme;
+    use cubecl::ir::{FloatKind, UIntKind};
+    use cubecl::quant::scheme::{BlockScale, BlockSize, ScaleDtype};
+    use cubek_std::layout::tile_order::{nvfp4_row_scheme, nvfp4_scheme};
     use cubek_std::matmul_dimensions::{EXPERT, N};
     use cubek_test_utils::client;
+
+    /// Six rows of 64 NVFP4 values as two slabs of three, each row under a scale of its own.
+    fn two_slabs_scaled_by_row() -> StoredTensor {
+        let client = client();
+        let block = nvfp4_row_scheme().levels().next().expect("block scales");
+        let row = BlockScale::per_block(BlockSize::ROW, ScaleDtype::F32);
+        StoredTensor::new(
+            PlainTensor::zeros(&client, &[6, 8], [8, 1], WORD),
+            PlainTensor::zeros(&client, &[6, 4], [4, 1], ElemType::UInt(UIntKind::U8)),
+            Some(outer_scales_laid([6, 1], [16, 1])),
+            nvfp4_row_scheme().with_levels([block, row]),
+            K,
+            None,
+            [(N, 6), (K, 64)],
+        )
+        .stacked(2, N)
+        .expect("whole slabs")
+    }
+
+    fn outer_scales_laid(shape: [usize; 2], strides: [usize; 2]) -> PlainTensor {
+        PlainTensor::zeros(&client(), &shape, strides, ElemType::Float(FloatKind::F32))
+    }
+
+    #[test]
+    fn outer_scales_of_slabs_step_at_the_column_pitch() {
+        let scales = outer_scales_laid([6, 1], [16, 1]);
+        let (binding, _) =
+            outer_scales_of_rows(&two_slabs_scaled_by_row(), &scales).expect("one column");
+        assert_eq!(binding.shape.to_vec(), [2, 3, 1]);
+        assert_eq!(binding.strides.to_vec(), [48, 16, 1]);
+    }
+
+    #[test]
+    fn outer_scales_in_pitched_rows_are_broken() {
+        let scales = outer_scales_laid([2, 3], [16, 1]);
+        assert!(matches!(
+            outer_scales_of_rows(&two_slabs_scaled_by_row(), &scales),
+            Err(Decline::Broken { .. })
+        ));
+    }
 
     #[test]
     fn block_scale_words_rejects_unaligned_pitch_and_rank1_multi_row() {

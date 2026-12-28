@@ -40,8 +40,13 @@ pub(crate) enum Stored {
     Packed { format: PackedFormat, seed: usize },
     /// A rhs `[n, k]` packed along `k` in `format`, seen through the transposed view `[k, n]` a
     /// framework hands a tied embedding to the vocabulary head: its words run along the view's
-    /// first dimension.
-    PackedViewedTransposed { format: PackedFormat, seed: usize },
+    /// first dimension. Each row of scales is stored in `scale_pitch_bytes` bytes, dense when
+    /// `None`.
+    PackedViewedTransposed {
+        format: PackedFormat,
+        seed: usize,
+        scale_pitch_bytes: Option<usize>,
+    },
     /// An lhs of `e4m3` values under one scale a row ([`Fp8Rows`]), laid as `layout` says.
     Fp8Rows { layout: Fp8Layout },
     /// A rhs `[k, n]` packed along `k` in `format`, laid in the tile order the device's writer
@@ -216,10 +221,16 @@ impl PackedProduct {
             Stored::Packed { format, seed } => {
                 PackedSlabs::new(client, self.spec(operand, format, seed)).matrix()
             }
-            Stored::PackedViewedTransposed { format, seed } => {
-                let matrix = PackedSlabs::new(client, self.spec(operand, format, seed)).matrix();
-                Self::viewed_transposed(client, matrix, self.k)
-            }
+            Stored::PackedViewedTransposed {
+                format,
+                seed,
+                scale_pitch_bytes,
+            } => Self::viewed_transposed(
+                client,
+                PackedSlabs::pitched(client, self.spec(operand, format, seed), scale_pitch_bytes)
+                    .matrix(),
+                self.k,
+            ),
             Stored::Fp8Rows { layout } => Fp8Rows::of(dims).stored(client, layout),
             Stored::PackedInTiles {
                 format,
@@ -304,7 +315,7 @@ impl PackedProduct {
             },
             (
                 Stored::Packed { format, seed }
-                | Stored::PackedViewedTransposed { format, seed }
+                | Stored::PackedViewedTransposed { format, seed, .. }
                 | Stored::PackedInTiles { format, seed, .. }
                 | Stored::PackedInExplicitTiles { format, seed, .. },
                 _,
