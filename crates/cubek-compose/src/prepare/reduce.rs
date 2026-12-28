@@ -197,6 +197,52 @@ impl ReduceSpecs {
             false => lane_count,
         }
     }
+
+    /// The values `units` units of a cube walk to reduce `boxes` boxes of rows side by side, read
+    /// `lane_count` values a line: each walks as many lines as any other, whether the row or the
+    /// rows end before it.
+    fn walked_value_count(&self, units: usize, boxes: usize, lane_count: usize) -> usize {
+        let row_lanes = match self.reduced_is_innermost {
+            true => lane_count,
+            false => 1,
+        };
+        let box_units = (units / boxes.max(1)).max(1);
+        let lines = self.reduced_count.div_ceil(box_units * row_lanes);
+        (units * lane_count).saturating_mul(lines)
+    }
+
+    /// The run of a plane of `width` units that reduces one box of rows together, read
+    /// `lane_count` values a line.
+    fn owner_run(&self, width: usize, lane_count: usize) -> PlaneRun {
+        let values = clamped_run_elements(width, lane_count, self.line_extent);
+        PlaneRun {
+            input: values,
+            out: values,
+        }
+    }
+
+    /// The run of a plane of `width` units that each reduce a box of rows of their own, one box
+    /// after the next: whole rows where a line lies along them.
+    fn unit_plane_run(&self, width: usize, lane_count: usize) -> PlaneRun {
+        let out = width * self.box_rows(lane_count) * self.written_per_row_count;
+        match self.reduced_is_innermost {
+            true => PlaneRun {
+                input: width.saturating_mul(self.reduced_count),
+                out,
+            },
+            false => PlaneRun {
+                input: clamped_run_elements(width, lane_count, self.line_extent),
+                out,
+            },
+        }
+    }
+}
+
+/// The consecutive values a plane touches of each operand over its cube's walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlaneRun {
+    input: usize,
+    out: usize,
 }
 
 fn match_mean_nodes(stage: &StagePlan) -> Option<(Dimension, [TensorId; 3])> {
@@ -478,12 +524,14 @@ impl ReducePreparer {
             MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(microkernel)),
             |grid, estimate| {
                 microkernel.estimate(&item, &(), grid.planes(), estimate);
-                let cube_rows = clamped_cube_rows(
-                    grid.launch.units_per_cube() as usize,
-                    box_rows,
-                    specs.row_count,
-                );
-                estimate.staging = Some(whole_row_staging(&specs, cube_rows, lane_count, 0));
+                let units = grid.launch.units_per_cube() as usize;
+                estimate.staging = Some(whole_row_staging(
+                    &specs,
+                    clamped_cube_rows(units, box_rows, specs.row_count),
+                    specs.walked_value_count(units, units, lane_count),
+                    specs.unit_plane_run(plane_width as usize, lane_count),
+                    0,
+                ));
             },
         )
     }
@@ -665,14 +713,15 @@ impl ReducePreparer {
             |grid, estimate| {
                 let planes = grid.planes();
                 microkernel.estimate(&item, &(), planes, estimate);
-                let cube_rows = clamped_cube_rows(
-                    planes.count * microkernel.lines_across(),
-                    box_rows,
-                    specs.row_count,
-                );
-                let run_elements =
-                    clamped_run_elements(microkernel.lanes(), lane_count, specs.line_extent);
-                estimate.staging = Some(whole_row_staging(&specs, cube_rows, run_elements, 0));
+                let boxes = planes.count * microkernel.lines_across();
+                let units = planes.count * microkernel.lanes();
+                estimate.staging = Some(whole_row_staging(
+                    &specs,
+                    clamped_cube_rows(boxes, box_rows, specs.row_count),
+                    specs.walked_value_count(units, boxes, lane_count),
+                    specs.owner_run(microkernel.lanes(), lane_count),
+                    0,
+                ));
             },
         )
     }
@@ -728,14 +777,12 @@ impl ReducePreparer {
             |grid, estimate| {
                 let planes = grid.planes();
                 microkernel.estimate(&item, &(), planes, estimate);
-                let cube_rows =
-                    clamped_cube_rows(microkernel.lines_across(), box_rows, specs.row_count);
-                let run_elements =
-                    clamped_run_elements(planes.width, lane_count, specs.line_extent);
+                let boxes = microkernel.lines_across();
                 estimate.staging = Some(whole_row_staging(
                     &specs,
-                    cube_rows,
-                    run_elements,
+                    clamped_cube_rows(boxes, box_rows, specs.row_count),
+                    specs.walked_value_count(planes.count * planes.width, boxes, lane_count),
+                    specs.owner_run(planes.width, lane_count),
                     shared_memory as u64,
                 ));
             },
@@ -924,6 +971,10 @@ fn clamped_unit_cube(hw: &Hardware, target_units: u32) -> (u32, UnitCube) {
     )
 }
 
+/// The values of a row one cube reduces, and the levels that split a row into such parts: each of
+/// the cube's units walks `unit_lines` lines, or the fewer the row leaves it.
+///
+/// The fewer is a power of two, so that short rows of every length share a few kernels.
 fn hypercube_split_levels(
     specs: &ReduceSpecs,
     box_rows: usize,
@@ -931,10 +982,13 @@ fn hypercube_split_levels(
     part_units: usize,
     unit_lines: usize,
 ) -> (usize, Vec<Level>) {
-    let part = part_units
-        .saturating_mul(unit_lines)
-        .saturating_mul(row_lanes)
-        .max(1);
+    let line_of_units = part_units.saturating_mul(row_lanes).max(1);
+    let row_lines = specs.reduced_count.div_ceil(line_of_units);
+    let walked_lines = row_lines
+        .clamp(1, unit_lines)
+        .next_power_of_two()
+        .min(unit_lines);
+    let part = line_of_units.saturating_mul(walked_lines);
     let levels = Levels::leaf(&[
         (BATCH, box_rows),
         (REDUCED, part),
@@ -1188,14 +1242,15 @@ fn prepare_hypercube_atomic_reduce(
 fn whole_row_staging(
     specs: &ReduceSpecs,
     cube_rows: usize,
-    run_elements: usize,
+    walked_values: usize,
+    run: PlaneRun,
     shared_bytes: u64,
 ) -> CubeStaging {
     let input_elems = cube_rows * specs.reduced_count;
     let out_cells = cube_rows * specs.written_per_row_count;
     let input_size = specs.input_elem.size();
     let out_size = specs.out_elem.size();
-    let out_run = run_elements.min(out_cells).max(1);
+    let out_run = run.out.min(out_cells).max(1);
     let mut writes = vec![GlobalStream::new(
         (out_cells * out_size) as u64,
         out_run * out_size,
@@ -1204,10 +1259,10 @@ fn whole_row_staging(
         writes.push(scaled_elem_stream(out_cells, out_run, indices_elem));
     }
     RowStorePreparer::cube_staging(
-        input_elems as f64,
+        walked_values as f64,
         vec![GlobalStream::new(
             (input_elems * input_size) as u64,
-            run_elements.max(1) * input_size,
+            run.input.clamp(1, input_elems.max(1)) * input_size,
         )],
         writes,
         shared_bytes,
@@ -1220,6 +1275,8 @@ fn scaled_elem_stream(cells: usize, run: usize, elem: ElemType) -> GlobalStream 
     GlobalStream::new((cells * size) as u64, run * size)
 }
 
+/// The values one cube's units walk, those past the row's end included, and what the cube reads of
+/// its part: only the row's own.
 fn part_input_stream(
     specs: &ReduceSpecs,
     box_rows: usize,
@@ -1227,13 +1284,13 @@ fn part_input_stream(
     lane_count: usize,
     planes_width: usize,
 ) -> (usize, GlobalStream) {
-    let input_elems = box_rows * part.min(specs.reduced_count);
+    let read_elems = box_rows * part.min(specs.reduced_count);
     let run_elements = clamped_run_elements(planes_width, lane_count, specs.line_extent);
     let stream = GlobalStream::new(
-        (input_elems * specs.input_elem.size()) as u64,
+        (read_elems * specs.input_elem.size()) as u64,
         run_elements.max(1) * specs.input_elem.size(),
     );
-    (input_elems, stream)
+    (box_rows * part, stream)
 }
 
 fn push_partial_index_streams(
@@ -1281,7 +1338,7 @@ fn last_arrival_staging(
     shared_bytes: u64,
 ) -> CubeStaging {
     let part_count = specs.reduced_count.div_ceil(part).max(1);
-    let (input_elems, input_stream) =
+    let (walked_elems, input_stream) =
         part_input_stream(specs, box_rows, part, lane_count, planes_width);
     let partial_elems = box_rows * specs.written_per_row_count * row_lanes;
     let acc_size = specs.accum_elem.size();
@@ -1304,7 +1361,7 @@ fn last_arrival_staging(
     ));
     push_output_index_stream(specs, out_cells, part_count, lane_count, &mut writes);
     RowStorePreparer::cube_staging(
-        (input_elems + partial_elems) as f64,
+        (walked_elems + partial_elems) as f64,
         reads,
         writes,
         shared_bytes,
@@ -1320,11 +1377,11 @@ fn atomic_staging(
     planes_width: usize,
     shared_bytes: u64,
 ) -> CubeStaging {
-    let (input_elems, input_stream) =
+    let (walked_elems, input_stream) =
         part_input_stream(specs, box_rows, part, lane_count, planes_width);
     let out_cells = box_rows * specs.written_per_row_count;
     RowStorePreparer::cube_staging(
-        input_elems as f64,
+        walked_elems as f64,
         vec![input_stream],
         vec![GlobalStream::new(
             (out_cells * specs.out_elem.size()) as u64,
