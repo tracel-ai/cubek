@@ -117,7 +117,7 @@ pub fn bind_by_tma(
                 blocks_dimension,
                 &scales_dimensions,
                 by_role,
-            )
+            )?
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?
             .arg();
@@ -134,7 +134,7 @@ pub fn bind_by_tma(
                 blocks_dimension,
                 &scales_dimensions,
                 by_role,
-            )
+            )?
             .packed(field)
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?

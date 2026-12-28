@@ -98,6 +98,31 @@ fn a_weight_with_pitched_scale_rows_answers_as_a_dense_one_does() {
     ));
 }
 
+/// Block scales held as `u32` words, several rows of them, step in scales where read as fields.
+#[test]
+fn a_weight_with_block_scales_in_words_answers_as_one_in_bytes_does() {
+    let weight = PackedProduct::of(
+        Stored::Bf16,
+        Stored::PackedScalesInWords {
+            format: PackedFormat::Nvfp4,
+            seed: 9,
+        },
+    )
+    .m(5)
+    .n(72)
+    .k(640);
+    let plane = ByRoutine::new(Declines::AsItStates);
+    plane.check_some(plane.at(
+        PlaneShuffleMatmulRoutineSettings::packed_list(plane.hw()),
+        core::slice::from_ref(&weight),
+    ));
+    let cube = ByRoutine::new(Declines::AsItStates);
+    cube.check(cube.at(
+        CubeShuffleMatmulRoutineSettings::packed_list(cube.hw()),
+        &[weight],
+    ));
+}
+
 /// An MXFP4 weight whose `K` is one scale block of 32, read a block at a time: one unit of a
 /// plane walks the block, the rest of the plane takes columns.
 #[test]

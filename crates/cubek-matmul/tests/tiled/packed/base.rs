@@ -192,7 +192,7 @@ impl PackedSlabs {
             pitch_bytes,
         );
         let outer_scales = outer_scales(spec.format, rows)
-            .map(|scales| outer_column(client, &scales, pitch_bytes));
+            .map(|scales| scale_column(client, &scales, pitch_bytes));
         let across = across(spec.operand);
         let tensor = StoredTensor::new(
             PlainTensor::from_handle(quantized.handle),
@@ -560,7 +560,11 @@ fn block_level(scheme: &QuantScheme) -> QuantScheme {
 }
 
 /// `scales`, one a row, in a column whose rows an allocator laid `pitch_bytes` apart.
-fn outer_column(client: &Client, scales: &[f32], pitch_bytes: Option<usize>) -> PlainTensor {
+pub(crate) fn scale_column(
+    client: &Client,
+    scales: &[f32],
+    pitch_bytes: Option<usize>,
+) -> PlainTensor {
     let step = pitch_bytes.map_or(1, |pitch| pitch / size_of::<f32>());
     assert!(step > 0, "a row pitch holds its scale");
     let mut padded = vec![f32::NAN; scales.len() * step];

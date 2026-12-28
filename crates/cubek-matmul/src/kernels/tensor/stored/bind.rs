@@ -24,23 +24,25 @@ use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 const SCALE_WORDS_OF_WHOLE_ROWS: &str =
     "block scales bound as words lie in rows, and no window of rows reads them";
 
-/// What should hold of outer scales bound one a row.
-const OUTER_SCALES_ONE_COLUMN: &str =
-    "outer scales of a packed matrix's rows lie in one column, a constant step apart";
+/// What should hold of scales bound one a row.
+const SCALES_ONE_COLUMN: &str = "scales one a row lie in one column, a constant step apart";
 
-/// What should hold of a block-scale row pitch bound as whole `u32` words.
-const SCALE_WORDS_PITCH_ALIGNED: &str =
-    "block scales bound as u32 words must have a 4-byte-aligned row pitch";
+/// What should hold of the scales a producer writes.
+const WRITTEN_SCALES_APART: &str = "a producer writes the scale of each row to a cell of its own";
+
+/// What should hold of a block-scale row pitch.
+const SCALE_PITCH_WHOLE: &str = "block scales have a row pitch of whole units of what they are \
+    bound in, and u32 words one of at least a word";
+
+/// What should hold of where block scales bound as whole `u32` words start.
+const SCALE_WORDS_START_ALIGNED: &str = "block scales bound as u32 words start on one";
 
 /// What should hold when a paired packed matrix is bound with a role axis (`S`) in `launcher`.
 const PAIRED_ROLES_REQUIRES_TILED_SCALES: &str = "a paired packed tensor bound by role stores \
     block scales in tiles as fields and has no per-column outer scales";
 
-/// The extents of one scale, and the strides of a column of them.
+/// The extents of one scale, and its strides.
 const ONE_SCALE: [usize; 2] = [1, 1];
-
-/// The strides of a run of scales, one a row of a single column.
-const ONE_COLUMN_STRIDES: [usize; 2] = [1, 1];
 
 /// Binds a packed [`StoredTensor`] under `launcher`.
 ///
@@ -141,7 +143,7 @@ pub fn bind(
                 blocks_dimension,
                 &scales_bound,
                 by_role,
-            );
+            )?;
             shifted_words(tensor, words).and_then(|words| {
                 Ok(under_scales(
                     words,
@@ -161,7 +163,7 @@ pub fn bind(
                 blocks_dimension,
                 &scales_bound,
                 by_role,
-            );
+            )?;
             shifted_words(tensor, words).and_then(|words| {
                 let field = block_scale_field(tensor);
                 let block_scales = shifted(tensor, block_scales.packed(field).build()?.arg());
@@ -218,7 +220,7 @@ pub fn bind_scales_along(
         panic!("only 8-bit floats under scales constant along the contraction are bound so");
     };
     let count = scaled_along.map_or(1, |dimension| blocks.extent(dimension));
-    let scales = block_scale_tensor(tensor).bound_as(Metadata::new([count, 1], ONE_COLUMN_STRIDES));
+    let scales = column_of_scales(block_scale_tensor(tensor), count)?;
     let scales = launcher
         .arg(scales, block_scale_tensor(tensor).elem())
         .gathered(scales_along_projection(scaled_along, page))
@@ -254,14 +256,35 @@ pub fn bind_scales_of_rows(
         StoredRead::ScalesAlong(Some(M)),
         "a producer's rows of 8-bit floats lie under one scale a row"
     );
-    let rows = tensor.matrix_extent(M);
-    let scales = block_scale_tensor(tensor).bound_as(Metadata::new([rows], [1]));
+    let scales = scales_of_rows(tensor)?;
     let scales = launcher
         .arg(scales, block_scale_tensor(tensor).elem())
         .dimensions(&[MI])
         .build()
         .or_broken(ADMITTED_PLAN_RUNS)?;
     Ok(values.scales(scales.arg()))
+}
+
+/// The scales a producer writes, `[rows]` at the step they lie at.
+fn scales_of_rows(tensor: &StoredTensor) -> Result<TensorBinding, Decline> {
+    let rows = tensor.matrix_extent(M);
+    let column = column_of_scales(block_scale_tensor(tensor), rows)?;
+    if rows > 1 && column.strides[0] == 0 {
+        return Breakable::broken(WRITTEN_SCALES_APART);
+    }
+    Ok(TensorBinding {
+        shape: [rows].into(),
+        strides: [column.strides[0]].into(),
+        ..column
+    })
+}
+
+/// `count` of `scales` as a column, `[count, 1]` at the step between them.
+fn column_of_scales(scales: &PlainTensor, count: usize) -> Result<TensorBinding, Decline> {
+    let Some(step) = scales.column_step() else {
+        return Breakable::broken(SCALES_ONE_COLUMN);
+    };
+    Ok(scales.bound_as(Metadata::new([count, 1], [step, 1])))
 }
 
 pub fn under_scales(
@@ -335,12 +358,9 @@ fn outer_scales_of_rows(
     tensor: &StoredTensor,
     scales: &PlainTensor,
 ) -> Result<(TensorBinding, Projection), Decline> {
-    let Some(step) = scales.column_step() else {
-        return Breakable::broken(OUTER_SCALES_ONE_COLUMN);
-    };
     let packed = packed_ref(tensor);
     let row = PhysicalAxisMap::of(blocked(view::rows_dimension(tensor)).1);
-    let binding = scales.bound_as(Metadata::new([view::stored_rows(tensor), 1], [step, 1]));
+    let binding = column_of_scales(scales, view::stored_rows(tensor))?;
     let shared =
         matches!(packed.stack, Some(PackedStack::Slabs { along, .. }) if along == packed.lined);
     let (binding, axes) = match shared {
@@ -378,20 +398,20 @@ pub fn scales_alone<'l>(
     blocks_dimension: Dimension,
     scales_dimensions: &'l [Dimension],
     by_role: bool,
-) -> Arg<'l, Labelled> {
+) -> Result<Arg<'l, Labelled>, Decline> {
     let scale = ElemType::from_scale_dtype(block_scales_meta(packed_ref(tensor)).dtype);
-    match view::scales_in_tiles(tensor, 1, by_role) {
+    let block_scales = match view::scales_in_tiles(tensor, 1, by_role) {
         None => launcher
             .arg(
-                view::per_slab(tensor, block_scale_bytes(tensor, rows, blocks)),
+                view::per_slab(tensor, block_scale_bytes(tensor, rows, blocks)?),
                 scale,
             )
             .gathered(scales_gathered(tensor, scale_rows, blocks_dimension)),
         Some(stated) => launcher
             .arg(block_scale_tensor(tensor).bound_as(stated), scale)
             .dimensions(scales_dimensions),
-    }
-    .vectorize(1)
+    };
+    Ok(block_scales.vectorize(1))
 }
 
 #[expect(
@@ -407,20 +427,20 @@ pub fn scale_fields<'l>(
     blocks_dimension: Dimension,
     scales_dimensions: &'l [Dimension],
     by_role: bool,
-) -> Arg<'l, Labelled> {
+) -> Result<Arg<'l, Labelled>, Decline> {
     let rows_a_read = operand.scale_read(view::other_dimension(tensor, K));
-    match view::scales_in_tiles(tensor, rows_a_read, by_role) {
+    let block_scales = match view::scales_in_tiles(tensor, rows_a_read, by_role) {
         None => launcher
             .arg(
-                view::per_slab(tensor, block_scale_tensor(tensor).rows(rows, blocks)),
+                view::per_slab(tensor, block_scale_bytes(tensor, rows, blocks)?),
                 WORD,
             )
             .gathered(scales_gathered(tensor, scale_rows, blocks_dimension)),
         Some(stated) => launcher
             .arg(block_scale_tensor(tensor).bound_as(stated), WORD)
             .dimensions(scales_dimensions),
-    }
-    .vectorize(operand.scale_read_values())
+    };
+    Ok(block_scales.vectorize(operand.scale_read_values()))
 }
 
 fn scales_gathered(
@@ -435,13 +455,30 @@ fn scales_gathered(
         .scales_per(blocks_dimension)
 }
 
-fn block_scale_bytes(tensor: &StoredTensor, rows: usize, blocks: usize) -> TensorBinding {
+/// The block scales, `rows` of `blocks` each, stepping in scales.
+fn block_scale_bytes(
+    tensor: &StoredTensor,
+    rows: usize,
+    blocks: usize,
+) -> Result<TensorBinding, Decline> {
     let scale = ElemType::from_scale_dtype(block_scales_meta(packed_ref(tensor)).dtype).size();
-    let per_element = block_scale_tensor(tensor).elem().size();
-    let step = block_scale_tensor(tensor)
+    let scales = block_scale_tensor(tensor);
+    let step = row_step_in(scales, scale)?.unwrap_or(blocks);
+    Ok(scales.bound_as(Metadata::new([rows, blocks], [step, 1])))
+}
+
+/// The step between rows of `scales` in units of `unit_bytes`, `None` where their rank states none.
+fn row_step_in(scales: &PlainTensor, unit_bytes: usize) -> Result<Option<usize>, Decline> {
+    scales
         .row_step()
-        .map_or(blocks, |step| step * per_element / scale);
-    block_scale_tensor(tensor).bound_as(Metadata::new([rows, blocks], [step, 1]))
+        .map(|step| {
+            let step_bytes = step.saturating_mul(scales.elem().size());
+            match step_bytes.is_multiple_of(unit_bytes) {
+                true => Ok(step_bytes / unit_bytes),
+                false => Breakable::broken(SCALE_PITCH_WHOLE),
+            }
+        })
+        .transpose()
 }
 
 pub fn scale_words(
@@ -476,12 +513,11 @@ const WORD_BYTES: usize = 4;
 /// # Assumptions
 ///
 /// - The scales are not stored in tiles.
-/// - The innermost stride of the scales is 1 wherever a row step is read.
 ///
 /// # Guarantees
 ///
-/// - Returns a Broken when the pitch is zero or not a whole number of words, or when a rank-1
-///   buffer is read as several rows, instead of truncating it.
+/// - Returns a Broken when the scales start off a word, when the pitch is zero or not a whole
+///   number of words, or when a rank-1 buffer is read as several rows, instead of truncating it.
 ///
 /// # Panics
 ///
@@ -492,17 +528,15 @@ pub fn block_scale_words(
     words: usize,
 ) -> Result<TensorBinding, Decline> {
     let scales = block_scale_tensor(tensor);
-    let row_stride_words = if rows <= 1 && !steps_by_row(tensor) {
-        Some(words)
-    } else {
-        scales
-            .row_step()
-            .map(|pitch| pitch.saturating_mul(scales.elem().size()))
-            .filter(|&pitch_bytes| pitch_bytes != 0 && pitch_bytes.is_multiple_of(WORD_BYTES))
-            .map(|pitch_bytes| pitch_bytes / WORD_BYTES)
+    if !scales.start_bytes().is_multiple_of(WORD_BYTES as u64) {
+        return Breakable::broken(SCALE_WORDS_START_ALIGNED);
+    }
+    let row_stride_words = match rows <= 1 && !steps_by_row(tensor) {
+        true => Some(words),
+        false => row_step_in(scales, WORD_BYTES)?.filter(|&step| step != 0),
     };
     let Some(row_stride_words) = row_stride_words else {
-        return Breakable::broken(SCALE_WORDS_PITCH_ALIGNED);
+        return Breakable::broken(SCALE_PITCH_WHOLE);
     };
     Ok(scales.bound_as(Metadata::new([rows, words], [row_stride_words, 1])))
 }
@@ -538,7 +572,8 @@ fn over_whole_matrix(words_dimensions: &[Dimension], tiled_along: Dimension) -> 
 mod tests {
     use super::*;
     use cubecl::ir::{FloatKind, UIntKind};
-    use cubecl::quant::scheme::{BlockScale, BlockSize, ScaleDtype};
+    use cubecl::quant::scheme::{BlockScale, BlockSize, QuantScheme, QuantStore, ScaleDtype};
+    use cubek_std::Hardware;
     use cubek_std::layout::tile_order::{nvfp4_row_scheme, nvfp4_scheme};
     use cubek_std::matmul_dimensions::{EXPERT, N};
     use cubek_test_utils::client;
@@ -579,6 +614,64 @@ mod tests {
         let scales = outer_scales_laid([2, 3], [16, 1]);
         assert!(matches!(
             outer_scales_of_rows(&two_slabs_scaled_by_row(), &scales),
+            Err(Decline::Broken { .. })
+        ));
+    }
+
+    /// Four rows of 8-bit floats under `scales`, one a row.
+    fn rows_of_fp8_under(scales: PlainTensor) -> StoredTensor {
+        let client = client();
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        StoredTensor::of_quantized(
+            &client,
+            &Hardware::from_client(&client),
+            PlainTensor::zeros(&client, &[4, 64], [64, 1], e4m3).into_binding(),
+            QuantScheme::fp8_per_row().with_store(QuantStore::Native),
+            scales,
+            None,
+            [M, K],
+        )
+        .expect("one scale a row over 8-bit floats")
+    }
+
+    #[test]
+    fn a_producer_s_rows_sharing_one_scale_are_broken() {
+        let float = ElemType::Float(FloatKind::F32);
+        let shared = PlainTensor::zeros(&client(), &[4, 1], [0, 1], float);
+        assert!(matches!(
+            scales_of_rows(&rows_of_fp8_under(shared)),
+            Err(Decline::Broken { .. })
+        ));
+    }
+
+    #[test]
+    fn a_producer_binds_pitched_scales_of_rows_in_the_caller_s_buffer() {
+        let float = ElemType::Float(FloatKind::F32);
+        let scales = PlainTensor::zeros(&client(), &[4, 1], [4, 1], float);
+        let stored = rows_of_fp8_under(scales.clone());
+        let binding = scales_of_rows(&stored).expect("one column");
+        assert_eq!(binding.strides.to_vec(), [4]);
+        assert!(binding.handle.claim_key() == scales.binding().handle.claim_key());
+    }
+
+    #[test]
+    fn block_scale_words_off_a_word_are_broken() {
+        let client = client();
+        let u8s = ElemType::UInt(UIntKind::U8);
+        let mut scales = PlainTensor::zeros(&client, &[5, 8], [8, 1], u8s).into_binding();
+        scales.shape = [4, 8].into();
+        scales.handle.offset_start = Some(2);
+        let stored = StoredTensor::new(
+            PlainTensor::zeros(&client, &[4, 8], [8, 1], WORD),
+            PlainTensor::new(scales, u8s),
+            Some(PlainTensor::zeros(&client, &[1, 1], [1, 1], WORD)),
+            nvfp4_scheme(),
+            K,
+            None,
+            [(K, 128), (N, 4)],
+        );
+        assert!(matches!(
+            block_scale_words(&stored, 4, 2),
             Err(Decline::Broken { .. })
         ));
     }

@@ -320,6 +320,10 @@ impl PlainTensor {
 
     /// Whether each row of this untiled rank-2 view is a run of whole `u32` words no other row
     /// shares: rows may be pitched, and one ending inside a word is read with the rest of it.
+    ///
+    /// # Guarantees
+    ///
+    /// - A tiled view, or one of rank other than 2, never is.
     pub fn rows_are_whole_words(&self) -> bool {
         const WORD_BYTES: usize = 4;
         let (shape, strides) = (&self.binding.shape, &self.binding.strides);
@@ -335,7 +339,12 @@ impl PlainTensor {
     }
 
     /// Step in stored elements between consecutive elements of this untiled view read as one
-    /// column, or `None` where no one step reaches them all.
+    /// column, or `None` where two dims are longer than one and the view is not contiguous.
+    ///
+    /// # Guarantees
+    ///
+    /// - A contiguous view steps by one, however many of its dims are longer than one.
+    /// - A tiled view has no step.
     pub fn column_step(&self) -> Option<usize> {
         if self.is_tiled() {
             return None;
@@ -369,15 +378,12 @@ impl PlainTensor {
     /// Returns a gapless row-major tensor on `client`, untiling first if storage-tiled, restriding
     /// if already dense, and using scalar reads when `start_bytes` is misaligned for device
     /// vectorization.
+    ///
+    /// # Guarantees
+    ///
+    /// - The result is untiled and row-major contiguous.
     pub fn make_contiguous(self, client: &Client) -> Self {
-        let tensor = match self.is_tiled() {
-            true => Self::from_handle(
-                Relayout::new(RelayoutStrategy::Heuristic)
-                    .untile(client, self.binding, self.elem)
-                    .expect("a storage-tiled binding describes its own tiles"),
-            ),
-            false => self,
-        };
+        let tensor = self.untiled(client);
         if tensor.is_contiguous() {
             return tensor;
         }
@@ -389,19 +395,15 @@ impl PlainTensor {
         copy_contiguous_safe(client, tensor)
     }
 
-    /// Returns a dense row-major tensor starting on a multiple of `read_bytes` on `client`,
-    /// copying with scalar reads whenever the view is not dense or its `start_bytes` is not
-    /// aligned to `read_bytes`.
+    /// [`make_contiguous`](Self::make_contiguous) where `start_bytes` is a multiple of
+    /// `read_bytes`, and otherwise a copy by scalar reads, whether or not the view is dense.
+    ///
+    /// # Guarantees
+    ///
+    /// - The result is row-major contiguous and starts on a multiple of `read_bytes`.
     pub fn make_dense_aligned(self, client: &Client, read_bytes: u64) -> Self {
         let alignment = read_bytes.max(1);
-        let tensor = match self.is_tiled() {
-            true => Self::from_handle(
-                Relayout::new(RelayoutStrategy::Heuristic)
-                    .untile(client, self.binding, self.elem)
-                    .expect("a storage-tiled binding describes its own tiles"),
-            ),
-            false => self,
-        };
+        let tensor = self.untiled(client);
         if tensor.start_bytes().is_multiple_of(alignment) {
             return tensor.make_contiguous(client);
         }
@@ -512,6 +514,19 @@ impl PlainTensor {
     }
 }
 
+impl PlainTensor {
+    fn untiled(self, client: &Client) -> Self {
+        match self.is_tiled() {
+            true => Self::from_handle(
+                Relayout::new(RelayoutStrategy::Heuristic)
+                    .untile(client, self.binding, self.elem)
+                    .expect("a storage-tiled binding describes its own tiles"),
+            ),
+            false => self,
+        }
+    }
+}
+
 fn elem_runs_on(client: &Client, elem: ElemType) -> bool {
     client
         .properties()
@@ -610,6 +625,7 @@ mod tests {
         assert!(whole_words([4, 10], [16, 1]));
         assert!(!whole_words([4, 10], [10, 1]));
         assert!(!whole_words([4, 8], [9, 1]));
+        assert!(!whole_words([4, 10], [8, 1]));
         assert!(!whole_words([8, 4], [1, 8]));
 
         let mut off_a_word = PlainTensor::zeros(&client, &[5, 8], [8, 1], bytes).into_binding();
@@ -632,16 +648,24 @@ mod tests {
         assert_eq!(step([2, 3], [16, 1]), None);
     }
 
-    #[test]
-    fn a_tiled_view_has_neither_rows_nor_a_column() {
+    /// A `[4, 4]` matrix of words in `2 × 2` tiles.
+    fn tiled_words() -> PlainTensor {
         let client = cubecl::test_device().client();
         let word = ElemType::UInt(UIntKind::U32);
         let tiled = Metadata::new([2, 2, 2, 2], [8, 4, 2, 1])
             .with_tiling(Tiling::new(&[2, 2]).expect("two fragments a dim"))
             .expect("four fragments");
-        let tensor = PlainTensor::zeros(&client, &[4, 4], [4, 1], word).viewed(tiled);
-        assert!(!tensor.rows_are_whole_words());
-        assert_eq!(tensor.column_step(), None);
+        PlainTensor::zeros(&client, &[4, 4], [4, 1], word).viewed(tiled)
+    }
+
+    #[test]
+    fn a_tiled_view_has_no_rows_of_words() {
+        assert!(!tiled_words().rows_are_whole_words());
+    }
+
+    #[test]
+    fn a_tiled_view_has_no_column_step() {
+        assert_eq!(tiled_words().column_step(), None);
     }
 
     #[test]
