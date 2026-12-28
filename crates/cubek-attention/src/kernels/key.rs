@@ -63,7 +63,8 @@ impl AttentionKeyElements {
 pub struct AttentionKey {
     /// The element each operand is read in: a cache's keys and values may each be stored in
     /// another than the query's, which a routine reads differently, so a winner measured over one
-    /// cache does not serve another. A packed cache's are the query's, which its codes decode to.
+    /// cache does not serve another. A packed cache's are stated as the query's, and
+    /// [`packed`](Self::packed) says what its keys and values are stored in.
     pub elements: AttentionKeyElements,
     /// Query heads.
     pub head_count: usize,
