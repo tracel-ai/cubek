@@ -22,14 +22,19 @@ pub use cube::{
     CubeShuffleStoreKind, CubeTiledContractSettings, CubeTiledStoreKind, CubeTopKMethod,
 };
 pub use dual_contract::{
-    B, CacheLines, CacheOrder, CubeDualContractGradSettings, CubeDualContractSettings,
+    B, CacheLines, CacheOrder, CubeColGradMicrokernelSettings, CubeDualContractGradSettings,
+    CubeDualContractSettings, CubeRowGradMicrokernelSettings,
     CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings, D, DV,
-    DualContractCacheKind, DualContractOperand, DualContractOperands, DualContractReading,
-    DualContractRowOrder, DualContractWorkItem, G, HypercubeDualContractGradSettings,
+    DualContractCacheKind, DualContractGradOperand, DualContractGradOperands, DualContractOperand,
+    DualContractOperands, DualContractReading, DualContractRowOrder, DualContractWorkItem, G,
+    HypercubeColGradMicrokernelSettings, HypercubeDualContractGradSettings,
     HypercubeDualContractSettings, HypercubeStagedDualContractMicrokernelSettings,
-    HypercubeUnstagedDualContractMicrokernelSettings, KV, PlaneDualContractGradSettings,
-    PlaneShuffleDualContractMicrokernelSettings, Q, S, UnitDualContractGradSettings,
-    UnitDualContractMicrokernelSettings, UnitDualContractSettings,
+    HypercubeUnstagedDualContractMicrokernelSettings, KV, PlaneColGradMicrokernelSettings,
+    PlaneCopyCastMicrokernelSettings, PlaneDualContractGradSettings,
+    PlaneRowDotMicrokernelSettings, PlaneRowGradMicrokernelSettings,
+    PlaneShuffleDualContractMicrokernelSettings, Q, S, ScoreHolder, UnitColGradMicrokernelSettings,
+    UnitDualContractGradSettings, UnitDualContractMicrokernelSettings, UnitDualContractSettings,
+    UnitRowGradMicrokernelSettings,
 };
 pub use hypercube::{
     HypercubeCompositionSettings, HypercubeReduceMode, HypercubeTiledContractSettings,

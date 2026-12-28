@@ -12,20 +12,33 @@ pub use cubek_microkernel::dual_contract::hypercube::{
     HypercubeUnstagedDualContractMicrokernelSettings,
 };
 pub use cubek_microkernel::dual_contract::plane::PlaneShuffleDualContractMicrokernelSettings;
+pub use cubek_microkernel::dual_contract::plane::ScoreHolder;
 use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernel;
 pub use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernelSettings;
 pub use cubek_microkernel::dual_contract::{
     B, CacheLines, CacheOrder, D, DV, DualContractCacheKind, DualContractOperand,
     DualContractOperands, DualContractReading, DualContractWorkItem, G, KV, Q, S,
 };
-use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::col_grad::hypercube::HypercubeColGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::col_grad::plane::PlaneColGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::col_grad::unit::UnitColGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::row_grad::cube::CubeRowGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::row_grad::plane::PlaneRowGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::row_grad::unit::UnitRowGradMicrokernelSettings;
+use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernel;
+pub use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernelSettings;
+use cubek_microkernel::dual_contract_grad::col_grad::hypercube::HypercubeColGradMicrokernel;
+pub use cubek_microkernel::dual_contract_grad::col_grad::hypercube::HypercubeColGradMicrokernelSettings;
+use cubek_microkernel::dual_contract_grad::col_grad::plane::PlaneColGradMicrokernel;
+pub use cubek_microkernel::dual_contract_grad::col_grad::plane::PlaneColGradMicrokernelSettings;
+use cubek_microkernel::dual_contract_grad::col_grad::unit::UnitColGradMicrokernel;
+pub use cubek_microkernel::dual_contract_grad::col_grad::unit::UnitColGradMicrokernelSettings;
+use cubek_microkernel::dual_contract_grad::row_grad::cube::CubeRowGradMicrokernel;
+pub use cubek_microkernel::dual_contract_grad::row_grad::cube::CubeRowGradMicrokernelSettings;
+use cubek_microkernel::dual_contract_grad::row_grad::plane::PlaneRowGradMicrokernel;
+pub use cubek_microkernel::dual_contract_grad::row_grad::plane::PlaneRowGradMicrokernelSettings;
+use cubek_microkernel::dual_contract_grad::row_grad::unit::UnitRowGradMicrokernel;
+pub use cubek_microkernel::dual_contract_grad::row_grad::unit::UnitRowGradMicrokernelSettings;
+pub use cubek_microkernel::dual_contract_grad::{
+    DualContractGradOperand, DualContractGradOperands,
+};
+pub use cubek_microkernel::map::plane::PlaneCopyCastMicrokernelSettings;
 use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
+pub use cubek_microkernel::row_reduce::plane::dot::PlaneRowDotMicrokernelSettings;
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
@@ -145,6 +158,18 @@ pub enum UnitDualContractGradSettings {
     },
 }
 
+impl UnitDualContractGradSettings {
+    /// Lists unit row-gradient microkernel settings admitted on `hw`.
+    pub fn listed_row_microkernels(hw: &Hardware) -> Vec<UnitRowGradMicrokernelSettings> {
+        UnitRowGradMicrokernel::settings(hw)
+    }
+
+    /// Lists unit column-gradient microkernel settings admitted on `hw`.
+    pub fn listed_col_microkernels(hw: &Hardware) -> Vec<UnitColGradMicrokernelSettings> {
+        UnitColGradMicrokernel::settings(hw)
+    }
+}
+
 /// Tunable sub-settings for a plane-scope recomputed-probability adjoint dual-contraction launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaneDualContractGradSettings {
@@ -166,6 +191,18 @@ pub enum PlaneDualContractGradSettings {
         /// Ring pipelining depth per plane.
         pipelining: Pipelining,
     },
+}
+
+impl PlaneDualContractGradSettings {
+    /// Lists plane row-gradient microkernel settings admitted on `hw`.
+    pub fn listed_row_microkernels(hw: &Hardware) -> Vec<PlaneRowGradMicrokernelSettings> {
+        PlaneRowGradMicrokernel::settings(hw)
+    }
+
+    /// Lists plane column-gradient microkernel settings admitted on `hw`.
+    pub fn listed_col_microkernels(hw: &Hardware) -> Vec<PlaneColGradMicrokernelSettings> {
+        PlaneColGradMicrokernel::settings(hw)
+    }
 }
 
 /// Tunable sub-settings for a cube-scope recomputed-probability adjoint dual-contraction launch.
@@ -191,6 +228,18 @@ pub enum CubeDualContractGradSettings {
     },
 }
 
+impl CubeDualContractGradSettings {
+    /// Lists cube row-gradient microkernel settings admitted on `hw`.
+    pub fn listed_row_microkernels(hw: &Hardware) -> Vec<CubeRowGradMicrokernelSettings> {
+        CubeRowGradMicrokernel::settings(hw)
+    }
+
+    /// Lists cube column-gradient microkernel settings admitted on `hw`.
+    pub fn listed_col_microkernels(hw: &Hardware) -> Vec<CubeColGradMicrokernelSettings> {
+        CubeColGradMicrokernel::settings(hw)
+    }
+}
+
 /// Tunable sub-settings for a hypercube-scope joint adjoint dual-contraction launch (`dRhs0`,
 /// `dRhs1`, atomic `dLhs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -202,4 +251,11 @@ pub struct HypercubeDualContractGradSettings {
     /// Whether group heads are distributed across distinct cubes accumulating all three gradients
     /// atomically in `f32`.
     pub heads_apart: bool,
+}
+
+impl HypercubeDualContractGradSettings {
+    /// Lists hypercube column-gradient microkernel settings admitted on `hw`.
+    pub fn listed_microkernels(hw: &Hardware) -> Vec<HypercubeColGradMicrokernelSettings> {
+        HypercubeColGradMicrokernel::settings(hw)
+    }
 }

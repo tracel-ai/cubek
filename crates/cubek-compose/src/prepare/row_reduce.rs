@@ -479,6 +479,13 @@ impl RowReducePreparer {
         let reduce_count = specs.reduce_count as u64;
         let in_size = specs.in_elem.size() as u64;
         let out_size = specs.out_elem.size() as u64;
+        let dynamic_dims: Vec<Dimension> = stage
+            .problem
+            .dynamic_dims()
+            .iter()
+            .copied()
+            .filter(|&d| partitioning.space().contains(d))
+            .collect();
         let meta = StageBlueprintMeta {
             operand_widths: Some([lhs_w, rhs_w, out_w]),
             ..StageBlueprintMeta::default()
@@ -498,7 +505,7 @@ impl RowReducePreparer {
                 supports_sink: true,
                 workspace_layout: None,
             },
-            &[],
+            &dynamic_dims,
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRowDot(microkernel)),
             meta,
             |grid, estimate| {

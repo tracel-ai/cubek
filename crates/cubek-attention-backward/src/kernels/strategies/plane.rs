@@ -1,26 +1,24 @@
 //! [`PlaneFragmentAttentionBackward`]: the plane walk owned by the queries, then the one owned by
 //! the keys.
 
+use crate::kernels::binder::AttentionBackwardBinder;
+use crate::kernels::schedule_mapper::AttentionBackwardScheduleMapper;
 use crate::kernels::{
-    AttentionBackwardLaunch, AttentionBackwardProblem, AttentionBackwardTensors,
-    PlaneFragmentKeyGradientBlueprint, PlaneFragmentKeyGradientRoutine,
-    PlaneFragmentKeyGradientRoutineSettings, PlaneFragmentQueryGradientBlueprint,
-    PlaneFragmentQueryGradientRoutine, PlaneFragmentQueryGradientRoutineSettings, fragments_ahead,
+    AttentionBackwardLaunch, AttentionBackwardLhsGradProblem, AttentionBackwardProblem,
+    AttentionBackwardRhsGradProblem, AttentionBackwardTensors, fragments_ahead,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::dual_contract_grad::col_grad::plane::{
-    PlaneColGradMicrokernel, PlaneColGradMicrokernelSettings,
-};
-use cubek_microkernel::dual_contract_grad::row_grad::plane::{
-    PlaneRowGradMicrokernel, PlaneRowGradMicrokernelSettings,
+use cubek_compose::PreparedLaunch;
+use cubek_compose::settings::{
+    PlaneColGradMicrokernelSettings, PlaneDualContractGradSettings, PlaneRowGradMicrokernelSettings,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::KernelEstimate;
 
-/// The backward pass on the plane fragment routines: [`PlaneFragmentQueryGradientRoutine`], then
-/// [`PlaneFragmentKeyGradientRoutine`], both on the same planes a cube and the same ring.
+/// The backward pass on plane-scope fragment dual-contraction-grad stages: row-owned (`dQ`,
+/// `delta`), then column-owned (`dK`, `dV`), both on the same planes per cube and the same ring.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlaneFragmentAttentionBackward;
 
@@ -56,8 +54,8 @@ impl core::fmt::Display for PlaneFragmentAttentionBackwardSettings {
 /// What [`PlaneFragmentAttentionBackward`] launches, in order.
 #[derive(Debug, Clone)]
 pub struct PlaneFragmentAttentionBackwardBlueprint {
-    pub queries: PlaneFragmentQueryGradientBlueprint,
-    pub keys: PlaneFragmentKeyGradientBlueprint,
+    pub queries: PreparedLaunch,
+    pub keys: PreparedLaunch,
 }
 
 impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
@@ -68,14 +66,14 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
     /// two planes a cube, and two stages in flight.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = PlaneFragmentAttentionBackwardSettings::DEFAULT;
-        let queries = PlaneRowGradMicrokernel::settings(hw)
+        let queries = PlaneDualContractGradSettings::listed_row_microkernels(hw)
             .into_iter()
             .skip(1)
             .map(|query_gradient| Self::Settings {
                 query_gradient,
                 ..lead
             });
-        let keys = PlaneColGradMicrokernel::settings(hw)
+        let keys = PlaneDualContractGradSettings::listed_col_microkernels(hw)
             .into_iter()
             .skip(1)
             .map(|key_gradient| Self::Settings {
@@ -105,26 +103,27 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
         problem: &AttentionBackwardProblem,
         settings: &Self::Settings,
     ) -> Result<Self::Blueprint, Decline> {
-        Ok(PlaneFragmentAttentionBackwardBlueprint {
-            queries: PlaneFragmentQueryGradientRoutine.prepare(
-                hw,
-                problem,
-                &PlaneFragmentQueryGradientRoutineSettings {
-                    microkernel: settings.query_gradient,
-                    planes: settings.planes,
-                    pipelining: settings.pipelining,
-                },
-            )?,
-            keys: PlaneFragmentKeyGradientRoutine.prepare(
-                hw,
-                problem,
-                &PlaneFragmentKeyGradientRoutineSettings {
-                    microkernel: settings.key_gradient,
-                    planes: settings.planes,
-                    pipelining: settings.pipelining,
-                },
-            )?,
-        })
+        let lhs_problem = AttentionBackwardLhsGradProblem::from_problem(problem);
+        let rhs_problem = AttentionBackwardRhsGradProblem::from_problem(problem);
+        let queries = AttentionBackwardBinder::prepare_stage(
+            hw,
+            &lhs_problem,
+            &AttentionBackwardScheduleMapper::map_plane_row(
+                settings.query_gradient,
+                settings.planes,
+                settings.pipelining,
+            ),
+        )?;
+        let keys = AttentionBackwardBinder::prepare_stage(
+            hw,
+            &rhs_problem,
+            &AttentionBackwardScheduleMapper::map_plane_col(
+                settings.key_gradient,
+                settings.planes,
+                settings.pipelining,
+            ),
+        )?;
+        Ok(PlaneFragmentAttentionBackwardBlueprint { queries, keys })
     }
 
     fn dispatch(
@@ -132,18 +131,18 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
         tensors: &AttentionBackwardTensors,
         blueprint: Self::Blueprint,
     ) -> Result<(), Decline> {
-        PlaneFragmentQueryGradientRoutine.dispatch(tensors, &blueprint.queries)?;
-        PlaneFragmentKeyGradientRoutine.dispatch(tensors, &blueprint.keys)?;
+        AttentionBackwardBinder::bind_and_launch_row_grad(tensors, &blueprint.queries)?;
+        AttentionBackwardBinder::bind_and_launch_col_grad(tensors, &blueprint.keys, None)?;
         Ok(())
     }
 
     fn estimates(
-        problem: &AttentionBackwardProblem,
+        _problem: &AttentionBackwardProblem,
         blueprint: &Self::Blueprint,
     ) -> Vec<KernelEstimate> {
         vec![
-            PlaneFragmentQueryGradientRoutine.estimate(problem, &blueprint.queries),
-            PlaneFragmentKeyGradientRoutine.estimate(problem, &blueprint.keys),
+            AttentionBackwardBinder::estimate_stage(&blueprint.queries),
+            AttentionBackwardBinder::estimate_stage(&blueprint.keys),
         ]
     }
 }

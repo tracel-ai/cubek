@@ -1,31 +1,27 @@
 //! [`CubeStagedAttentionBackward`]: the cube staged walk owned by the queries, then the one owned
 //! by the keys, and a cast of the keys' sums where the key walk's heads are apart.
 
+use crate::kernels::binder::AttentionBackwardBinder;
+use crate::kernels::schedule_mapper::AttentionBackwardScheduleMapper;
 use crate::kernels::{
-    AttentionBackwardLaunch, AttentionBackwardProblem, AttentionBackwardTensors,
-    CastKeyGradientRoutine, CubeStagedKeyGradientRoutine, CubeStagedKeyGradientSumRoutine,
-    CubeStagedKeyWalkBlueprint, CubeStagedKeyWalkSettings, CubeStagedQueryGradientBlueprint,
-    CubeStagedQueryGradientRoutine, CubeStagedQueryGradientRoutineSettings, KeyGradientSums,
-    KeyHeads, KeyHeadsBlueprint, fragments_ahead,
+    AttentionBackwardCopyCastProblem, AttentionBackwardLaunch, AttentionBackwardLhsGradProblem,
+    AttentionBackwardProblem, AttentionBackwardRhsGradProblem, AttentionBackwardTensors,
+    KeyGradientSums, KeyHeads, KeyHeadsBlueprint, fragments_ahead,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::dual_contract::plane::ScoreHolder;
-use cubek_microkernel::dual_contract_grad::col_grad::cube::{
-    CubeColGradMicrokernel, CubeColGradMicrokernelSettings,
-};
-use cubek_microkernel::dual_contract_grad::col_grad::plane::PlaneColGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::row_grad::cube::{
-    CubeRowGradMicrokernel, CubeRowGradMicrokernelSettings,
+use cubek_compose::PreparedLaunch;
+use cubek_compose::settings::{
+    CubeColGradMicrokernelSettings, CubeDualContractGradSettings, CubeRowGradMicrokernelSettings,
+    PlaneColGradMicrokernelSettings, ScoreHolder,
 };
 use cubek_std::Hardware;
-use cubek_std::microkernel::{KernelEstimate, Microkernel};
+use cubek_std::microkernel::KernelEstimate;
 
-/// The backward pass on the cube staged routines: [`CubeStagedQueryGradientRoutine`], then
-/// [`CubeStagedKeyGradientRoutine`] with the heads of a group together, or
-/// [`CubeStagedKeyGradientSumRoutine`] and [`CastKeyGradientRoutine`] with them apart. Both walks
-/// hold their stages on the same ring.
+/// The backward pass on cube-staged dual-contraction-grad stages: row-owned (`dQ`, `delta`), then
+/// column-owned (`dK`, `dV`) with group heads together, or atomic column-owned sums plus a plane
+/// copy-cast with them apart. Both walks hold their stages on the same ring.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CubeStagedAttentionBackward;
 
@@ -58,12 +54,12 @@ impl core::fmt::Display for CubeStagedAttentionBackwardSettings {
     }
 }
 
-/// What [`CubeStagedAttentionBackward`] launches, in order: two routines with the key walk's
-/// heads together, three with them apart.
+/// What [`CubeStagedAttentionBackward`] launches, in order: two stages with the key walk's heads
+/// together, three with them apart.
 #[derive(Debug, Clone)]
 pub struct CubeStagedAttentionBackwardBlueprint {
-    pub queries: CubeStagedQueryGradientBlueprint,
-    pub keys: KeyHeadsBlueprint<CubeStagedKeyWalkBlueprint>,
+    pub queries: PreparedLaunch,
+    pub keys: KeyHeadsBlueprint<PreparedLaunch>,
 }
 
 impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
@@ -71,18 +67,19 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
     type Blueprint = CubeStagedAttentionBackwardBlueprint;
 
     /// Each walk's microkernel's settings, the other's and the ring at their default, then two
-    /// stages in flight, then each key walk holding its score with two stages in
-    /// flight, then both walks holding theirs on the narrow key walks, then those with the key walk's heads apart.
+    /// stages in flight, then each key walk holding its score with two stages in flight, then
+    /// both walks holding theirs on the narrow key walks, then those with the key walk's heads
+    /// apart.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = CubeStagedAttentionBackwardSettings::DEFAULT;
-        let queries = CubeRowGradMicrokernel::settings(hw)
+        let queries = CubeDualContractGradSettings::listed_row_microkernels(hw)
             .into_iter()
             .skip(1)
             .map(|query_gradient| Self::Settings {
                 query_gradient,
                 ..lead
             });
-        let keys = CubeColGradMicrokernel::settings(hw)
+        let keys = CubeDualContractGradSettings::listed_col_microkernels(hw)
             .into_iter()
             .skip(1)
             .map(|key_gradient| Self::Settings {
@@ -97,7 +94,7 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         // A key walk holding its score in fragments runs nothing but its products between two
         // fills, so its next stage lands under them: each such setting with two stages in
         // flight.
-        let score_holding = CubeColGradMicrokernel::settings(hw)
+        let score_holding = CubeDualContractGradSettings::listed_col_microkernels(hw)
             .into_iter()
             .filter(|key_gradient| key_gradient.holder() == ScoreHolder::Fragments)
             .map(|key_gradient| Self::Settings {
@@ -106,10 +103,10 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
                 ..lead
             });
         // Both walks holding their scores in fragments, with two stages in flight: every
-        // query walk holding it with each narrow key walk holding it, one key fragment a plane on two or four
-        // planes. Wider key walks and a ring of one stage never won once the stages were swizzled,
-        // so they are left to the lists above.
-        let queries_holding: Vec<_> = CubeRowGradMicrokernel::settings(hw)
+        // query walk holding it with each narrow key walk holding it, one key fragment a plane on
+        // two or four planes. Wider key walks and a ring of one stage never won once the stages
+        // were swizzled, so they are left to the lists above.
+        let queries_holding: Vec<_> = CubeDualContractGradSettings::listed_row_microkernels(hw)
             .into_iter()
             .filter(|query_gradient| query_gradient.holder() == ScoreHolder::Fragments)
             .collect();
@@ -165,25 +162,39 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         problem: &AttentionBackwardProblem,
         settings: &Self::Settings,
     ) -> Result<Self::Blueprint, Decline> {
-        let queries = CubeStagedQueryGradientRoutine.prepare(
+        let lhs_problem = AttentionBackwardLhsGradProblem::from_problem(problem);
+        let rhs_problem = AttentionBackwardRhsGradProblem::from_problem(problem);
+        let queries = AttentionBackwardBinder::prepare_stage(
             hw,
-            problem,
-            &CubeStagedQueryGradientRoutineSettings {
-                microkernel: settings.query_gradient,
-                pipelining: settings.pipelining,
-            },
+            &lhs_problem,
+            &AttentionBackwardScheduleMapper::map_cube_row(
+                settings.query_gradient,
+                settings.pipelining,
+            ),
         )?;
-        let keys = CubeStagedKeyWalkSettings {
-            microkernel: settings.key_gradient,
-            pipelining: settings.pipelining,
-        };
+        let keys_launch = AttentionBackwardBinder::prepare_stage(
+            hw,
+            &rhs_problem,
+            &AttentionBackwardScheduleMapper::map_cube_col(
+                settings.key_gradient,
+                settings.pipelining,
+                settings.key_heads,
+            ),
+        )?;
         let keys = match settings.key_heads {
-            KeyHeads::Together => KeyHeadsBlueprint::Together(
-                CubeStagedKeyGradientRoutine.prepare(hw, problem, &keys)?,
-            ),
-            KeyHeads::Apart => KeyHeadsBlueprint::apart(
-                CubeStagedKeyGradientSumRoutine.prepare(hw, problem, &keys)?,
-            ),
+            KeyHeads::Together => KeyHeadsBlueprint::Together(keys_launch),
+            KeyHeads::Apart => {
+                let cast_problem = AttentionBackwardCopyCastProblem::key_gradients(problem);
+                let cast = AttentionBackwardBinder::prepare_stage(
+                    hw,
+                    &cast_problem,
+                    &AttentionBackwardScheduleMapper::map_copy_cast(),
+                )?;
+                KeyHeadsBlueprint::Apart {
+                    sums: keys_launch,
+                    cast,
+                }
+            }
         };
         Ok(CubeStagedAttentionBackwardBlueprint { queries, keys })
     }
@@ -193,34 +204,33 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         tensors: &AttentionBackwardTensors,
         blueprint: Self::Blueprint,
     ) -> Result<(), Decline> {
-        CubeStagedQueryGradientRoutine.dispatch(tensors, &blueprint.queries)?;
+        AttentionBackwardBinder::bind_and_launch_row_grad(tensors, &blueprint.queries)?;
         match &blueprint.keys {
             KeyHeadsBlueprint::Together(walk) => {
-                CubeStagedKeyGradientRoutine.dispatch(tensors, walk)?
+                AttentionBackwardBinder::bind_and_launch_col_grad(tensors, walk, None)?;
             }
             KeyHeadsBlueprint::Apart { sums: walk, cast } => {
                 let sums = KeyGradientSums::zeros(tensors);
-                CubeStagedKeyGradientSumRoutine.dispatch(tensors, walk, &sums)?;
-                CastKeyGradientRoutine.dispatch(tensors, cast, &sums)?;
+                AttentionBackwardBinder::bind_and_launch_col_grad(tensors, walk, Some(&sums))?;
+                AttentionBackwardBinder::bind_and_launch_cast_keys(tensors, cast, &sums)?;
             }
         }
         Ok(())
     }
 
     fn estimates(
-        problem: &AttentionBackwardProblem,
+        _problem: &AttentionBackwardProblem,
         blueprint: &Self::Blueprint,
     ) -> Vec<KernelEstimate> {
-        let queries = CubeStagedQueryGradientRoutine.estimate(problem, &blueprint.queries);
+        let queries = AttentionBackwardBinder::estimate_stage(&blueprint.queries);
         match &blueprint.keys {
-            KeyHeadsBlueprint::Together(walk) => vec![
-                queries,
-                CubeStagedKeyGradientRoutine.estimate(problem, walk),
-            ],
+            KeyHeadsBlueprint::Together(walk) => {
+                vec![queries, AttentionBackwardBinder::estimate_stage(walk)]
+            }
             KeyHeadsBlueprint::Apart { sums: walk, cast } => vec![
                 queries,
-                CubeStagedKeyGradientSumRoutine.estimate(problem, walk),
-                CastKeyGradientRoutine.estimate(problem, cast),
+                AttentionBackwardBinder::estimate_stage(walk),
+                AttentionBackwardBinder::estimate_stage(cast),
             ],
         }
     }

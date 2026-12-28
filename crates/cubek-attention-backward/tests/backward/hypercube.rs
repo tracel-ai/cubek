@@ -4,7 +4,7 @@
 use super::reference::{Case, Reference};
 use cubecl::prelude::*;
 use cubek_attention_backward::kernels::{AttentionBackwardLaunch, HypercubeAttentionBackward};
-use cubek_microkernel::dual_contract::plane::ScoreHolder;
+use cubek_compose::settings::ScoreHolder;
 use cubek_std::Hardware;
 use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 

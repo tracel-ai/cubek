@@ -1,8 +1,7 @@
 //! Unified pure stage-binding metadata ([`StageBindMeta`], [`DualContractBindMeta`],
 //! [`DualContractOperandBinding`], [`DualContractGradBindMeta`],
-//! [`OnlineSoftmaxMergeBindMeta`]) carried on [`PreparedStage`](crate::prepare::PreparedStage)
-//! and queried through [`PreparedLaunch`](crate::launch::PreparedLaunch) with zero allocation on
-//! cache hit.
+//! [`OnlineSoftmaxMergeBindMeta`]) carried on prepared stages and queried through
+//! [`PreparedLaunch`](crate::launch::PreparedLaunch) with zero allocation on cache hit.
 
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::kind::Field;
@@ -129,8 +128,8 @@ pub struct OnlineSoftmaxMergeBindMeta {
     pub kernel_elements: [ElemType; 4],
 }
 
-/// Unified per-stage runtime binding metadata stored behind `Option<Box<StageBindMeta>>` on
-/// [`PreparedStage`](crate::prepare::PreparedStage).
+/// Unified per-stage runtime binding metadata carried on a prepared launch and queried via
+/// [`PreparedLaunch`](crate::launch::PreparedLaunch).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageBindMeta {
     /// Settled metadata for a tiled matrix-multiplication contraction stage.

@@ -7,8 +7,7 @@ use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::{self as cubecl, AutotuneKey};
-use cubek_microkernel::dual_contract::{D, DV};
-use cubek_microkernel::dual_contract_grad::DualContractGradOperands;
+use cubek_compose::settings::{D, DV, DualContractGradOperands};
 use cubek_std::band::BandVisibility as AttentionVisibility;
 use serde::{Deserialize, Serialize};
 

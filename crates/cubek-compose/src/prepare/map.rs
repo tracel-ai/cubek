@@ -1616,6 +1616,13 @@ impl MapPreparer {
             .box_of(ComputeScope::Plane)
             .extent(specs.row_dim)
             .saturating_mul(planes_per_cube) as u64;
+        let dynamic_dims: Vec<Dimension> = stage
+            .problem
+            .dynamic_dims()
+            .iter()
+            .copied()
+            .filter(|&d| partitioning.space().contains(d))
+            .collect();
         let meta = StageBlueprintMeta {
             operand_widths: Some([w0, w1, w0]),
             ..StageBlueprintMeta::default()
@@ -1635,7 +1642,7 @@ impl MapPreparer {
                 supports_sink: true,
                 workspace_layout: None,
             },
-            &[],
+            &dynamic_dims,
             MicrokernelNode::Map(MapMicrokernel::PlaneCopyCast(microkernel)),
             meta,
             |grid, estimate| {
