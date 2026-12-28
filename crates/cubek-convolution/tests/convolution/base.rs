@@ -555,6 +555,17 @@ impl<const N: usize> Conv<N> {
         }
     }
 
+    /// `written` with the gap after each of its rows as one more position, so that a write into a
+    /// gap shows.
+    fn with_row_gaps(&self, written: TensorHandle) -> TensorHandle {
+        let mut shape = written.shape().clone();
+        if self.storage == Storage::GappedRows {
+            shape[N] += 1;
+        }
+        let strides = written.strides().clone();
+        TensorHandle::new(written.handle, shape, strides, self.element)
+    }
+
     /// The problem the multi-level routines plan `pass` as, its operands the tensors given.
     pub(crate) fn problem(&self, pass: Pass, tensors: &ConvTensors) -> ConvolutionProblem {
         let batches = self.batches;
@@ -743,7 +754,7 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
         ) {
             (Ok(()), _) => Ok(vec![Written {
                 name: "written",
-                tensor: tensors.written,
+                tensor: case.conv.with_row_gaps(tensors.written),
                 host: HostDataType::F32,
             }]),
             (Err(ConvSetupError::Matmul(MatmulSetupError::Broken(broken))), _) => Err(broken),
@@ -757,7 +768,11 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
     }
 
     fn reference(&self, case: &ConvCase<N>) -> Vec<HostData> {
-        vec![case.conv.reference(case.pass)]
+        let reference = case.conv.reference(case.pass);
+        vec![match case.conv.storage {
+            Storage::GappedRows => poison_row_gaps(&reference),
+            _ => reference,
+        }]
     }
 
     /// # Panics
@@ -772,6 +787,21 @@ impl<R: ConvRoutine<N>, const N: usize> ScopeChecker for Convolves<R, N> {
         );
         tolerance
     }
+}
+
+/// `reference` with one more position at the end of each of its rows, holding the poison.
+fn poison_row_gaps(reference: &HostData) -> HostData {
+    let mut shape = reference.shape.clone();
+    let rank = shape.len();
+    let (columns, channels) = (shape[rank - 2], shape[rank - 1]);
+    shape[rank - 2] += 1;
+    let values: Vec<f32> = (reference.iter_indexed_f32())
+        .map(|(_, value)| value)
+        .collect();
+    let gapped = (values.chunks(columns * channels))
+        .flat_map(|row| row.iter().copied().chain(vec![POISON; channels]))
+        .collect();
+    HostData::row_major(HostDataVec::F32(gapped), shape)
 }
 
 /// A public [`Strategy`] reached through [`launch_ref`], as burn reaches it, on every pass.
