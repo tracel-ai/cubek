@@ -116,6 +116,7 @@ impl Routine for CubeShuffleAttentionRoutine {
         }
         let item = problem.work_item();
         let microkernel = CubeUnstagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+        problem.admit_registers_on(hw, microkernel.plane().registers_per_unit(&item))?;
         let packed = PackedQueryGrid::for_problem(
             hw,
             problem,
@@ -236,7 +237,7 @@ mod tests {
     use crate::kernels::test_support::{
         FP8_CACHES, cached, featureless, offering, offering_fp8, prepares,
     };
-    use crate::kernels::{AttentionCacheLayout, QueryLayout};
+    use crate::kernels::{ATTENTION_REGISTERS_PAST_DEVICE, AttentionCacheLayout, QueryLayout};
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_microkernel::attention::S;
     use cubek_std::devices;
@@ -268,7 +269,9 @@ mod tests {
                     let prepared = CubeShuffleAttentionRoutine::prepare(&hw, &problem, settings);
                     let outgrown = matches!(
                         prepared,
-                        Err(Decline::SharedMemoryPastDevice { .. } | Decline::CubePastDevice { .. })
+                        Err(Decline::SharedMemoryPastDevice { .. }
+                            | Decline::CubePastDevice { .. }
+                            | ATTENTION_REGISTERS_PAST_DEVICE)
                     );
                     assert!(
                         prepared.is_ok() || (position > 0 && outgrown),
@@ -400,6 +403,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Settings whose per-unit register estimate exceeds the device's `unit_register_count`
+    /// decline cleanly: on 128-register Apple Silicon (`m2_pro`), `rows = 8, units_per_key = 16`
+    /// fits at `head_dim = 64` (88 registers) and declines at `head_dim = 128` (160 registers),
+    /// while on 255-register CUDA (`h100`) it fits at `head_dim = 128`.
+    #[test]
+    fn declines_settings_past_unit_register_count() {
+        use cubek_microkernel::attention::plane::PlaneShuffleAttentionMicrokernelSettings;
+        let rows_8 = CubeShuffleAttentionRoutineSettings {
+            microkernel: CubeUnstagedAttentionMicrokernelSettings {
+                plane: PlaneShuffleAttentionMicrokernelSettings {
+                    seq_q: core::num::NonZeroUsize::new(8).unwrap(),
+                    ..CubeShuffleAttentionRoutineSettings::DEFAULT
+                        .microkernel
+                        .plane
+                },
+                ..CubeShuffleAttentionRoutineSettings::DEFAULT.microkernel
+            },
+            ..CubeShuffleAttentionRoutineSettings::DEFAULT
+        };
+        let d64 = AttentionRoutineProblem::dense((1, 24, 24), (80, 80), (64, 64), F16);
+        let d128 = AttentionRoutineProblem::dense((1, 24, 24), (80, 80), (128, 128), F16);
+
+        assert!(CubeShuffleAttentionRoutine::prepare(&devices::m2_pro(), &d64, &rows_8).is_ok());
+        assert_eq!(
+            CubeShuffleAttentionRoutine::prepare(&devices::m2_pro(), &d128, &rows_8).err(),
+            Some(ATTENTION_REGISTERS_PAST_DEVICE)
+        );
+        assert!(CubeShuffleAttentionRoutine::prepare(&devices::h100(), &d128, &rows_8).is_ok());
     }
 
     /// Its planes shuffle across a plane width the device commits to: lacking every feature, the
