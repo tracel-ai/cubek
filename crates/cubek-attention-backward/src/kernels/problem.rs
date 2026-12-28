@@ -173,31 +173,30 @@ impl Composable for AttentionBackwardDeltaProblem {
         let prod = recorder.map(MapOp::Mul, &[out, out_grad]);
         let delta = recorder.reduce(prod, Monoid::Sum, &[DV]);
         recorder.output(delta).dynamic(&[B, KV, Q]);
-        recorder
-            .bind(
-                OperandBindingSpec::plain(out, self.element)
-                    .with_inner_dim(DV)
-                    .with_placement(Placement {
-                        elem_alignment: self.out_alignment,
-                        start_bytes: self.out_start_bytes,
-                    }),
-            )
-            .bind(
-                OperandBindingSpec::plain(out_grad, self.element)
-                    .with_inner_dim(DV)
-                    .with_placement(Placement {
-                        elem_alignment: self.out_grad_alignment,
-                        start_bytes: self.out_grad_start_bytes,
-                    }),
-            )
-            .bind(
-                OperandBindingSpec::plain(delta, AttentionBackwardProblem::SUM).with_placement(
-                    Placement {
-                        elem_alignment: self.row_dot_alignment,
-                        start_bytes: self.row_dot_start_bytes,
-                    },
-                ),
-            );
+        bind_placed(
+            recorder,
+            out,
+            self.element,
+            Some(DV),
+            self.out_alignment,
+            self.out_start_bytes,
+        );
+        bind_placed(
+            recorder,
+            out_grad,
+            self.element,
+            Some(DV),
+            self.out_grad_alignment,
+            self.out_grad_start_bytes,
+        );
+        bind_placed(
+            recorder,
+            delta,
+            AttentionBackwardProblem::SUM,
+            None,
+            self.row_dot_alignment,
+            self.row_dot_start_bytes,
+        );
     }
 }
 
@@ -225,7 +224,7 @@ impl Composable for AttentionBackwardLhsGradProblem {
         let delta = recorder.reduce(prod, Monoid::Sum, &[DV]);
         let d_s = describe_d_scores(recorder, base.probs, base.d_probs, delta, base.scale);
         let d_q = recorder.contract(d_s, base.key, Semiring::SumProd, &[S]);
-        recorder.output(d_q).output(delta).dynamic(&[B, KV, Q, S]);
+        record_stage_outputs(recorder, &[d_q, delta], &[B, KV, Q, S]);
 
         bind_grad_preamble(p, recorder, &base);
         recorder
@@ -268,7 +267,7 @@ impl Composable for AttentionBackwardRhsGradProblem {
         let d_s = describe_d_scores(recorder, base.probs, base.d_probs, delta, base.scale);
         let d_k = recorder.contract(d_s, base.query, Semiring::SumProd, &[G, Q]);
         let d_v = recorder.contract(base.probs, base.out_grad, Semiring::SumProd, &[G, Q]);
-        recorder.output(d_k).output(d_v).dynamic(&[B, KV, Q, S]);
+        record_stage_outputs(recorder, &[d_k, d_v], &[B, KV, Q, S]);
 
         bind_grad_preamble(p, recorder, &base);
         recorder
@@ -317,11 +316,7 @@ impl Composable for AttentionBackwardJointGradProblem {
         let d_k = recorder.contract(d_s, base.query, Semiring::SumProd, &[G, Q]);
         let d_v = recorder.contract(base.probs, base.out_grad, Semiring::SumProd, &[G, Q]);
         let d_q = recorder.contract(d_s, base.key, Semiring::SumProd, &[S]);
-        recorder
-            .output(d_k)
-            .output(d_v)
-            .output(d_q)
-            .dynamic(&[B, KV, Q, S]);
+        record_stage_outputs(recorder, &[d_k, d_v, d_q], &[B, KV, Q, S]);
 
         bind_grad_preamble(p, recorder, &base);
         recorder
@@ -428,7 +423,6 @@ impl AttentionBackwardCopyCastProblem {
 
 impl Composable for AttentionBackwardCopyCastProblem {
     fn describe(&self, recorder: &mut CompositionRecorder) {
-        let sum = AttentionBackwardProblem::SUM;
         match self.kind {
             AttentionBackwardCopyCastKind::QueryGradient {
                 dst_alignment,
@@ -444,23 +438,15 @@ impl Composable for AttentionBackwardCopyCastProblem {
                 let src = recorder.input(&[B, KV, G, Q, D]);
                 let dst = recorder.map(MapOp::Cast, &[src]);
                 recorder.output(dst).dynamic(&[B, KV, Q]);
-                recorder
-                    .bind(
-                        OperandBindingSpec::plain(src, sum)
-                            .with_inner_dim(D)
-                            .with_placement(Placement {
-                                elem_alignment: dense_row_alignment(self.head_dim),
-                                start_bytes: 0,
-                            }),
-                    )
-                    .bind(
-                        OperandBindingSpec::plain(dst, self.dst_elem)
-                            .with_inner_dim(D)
-                            .with_placement(Placement {
-                                elem_alignment: dst_alignment,
-                                start_bytes: dst_start_bytes,
-                            }),
-                    );
+                bind_dense_sum(recorder, src, D, self.head_dim);
+                bind_placed(
+                    recorder,
+                    dst,
+                    self.dst_elem,
+                    Some(D),
+                    dst_alignment,
+                    dst_start_bytes,
+                );
             }
             AttentionBackwardCopyCastKind::KeyValueGradients {
                 key_dst_alignment,
@@ -479,43 +465,25 @@ impl Composable for AttentionBackwardCopyCastProblem {
                 let value_src = recorder.input(&[B, KV, S, DV]);
                 let key_dst = recorder.map(MapOp::Cast, &[key_src]);
                 let value_dst = recorder.map(MapOp::Cast, &[value_src]);
-                recorder
-                    .output(key_dst)
-                    .output(value_dst)
-                    .dynamic(&[B, KV, S]);
-                recorder
-                    .bind(
-                        OperandBindingSpec::plain(key_src, sum)
-                            .with_inner_dim(D)
-                            .with_placement(Placement {
-                                elem_alignment: dense_row_alignment(self.head_dim),
-                                start_bytes: 0,
-                            }),
-                    )
-                    .bind(
-                        OperandBindingSpec::plain(value_src, sum)
-                            .with_inner_dim(DV)
-                            .with_placement(Placement {
-                                elem_alignment: dense_row_alignment(self.val_dim),
-                                start_bytes: 0,
-                            }),
-                    )
-                    .bind(
-                        OperandBindingSpec::plain(key_dst, self.dst_elem)
-                            .with_inner_dim(D)
-                            .with_placement(Placement {
-                                elem_alignment: key_dst_alignment,
-                                start_bytes: key_dst_start_bytes,
-                            }),
-                    )
-                    .bind(
-                        OperandBindingSpec::plain(value_dst, self.dst_elem)
-                            .with_inner_dim(DV)
-                            .with_placement(Placement {
-                                elem_alignment: value_dst_alignment,
-                                start_bytes: value_dst_start_bytes,
-                            }),
-                    );
+                record_stage_outputs(recorder, &[key_dst, value_dst], &[B, KV, S]);
+                bind_dense_sum(recorder, key_src, D, self.head_dim);
+                bind_dense_sum(recorder, value_src, DV, self.val_dim);
+                bind_placed(
+                    recorder,
+                    key_dst,
+                    self.dst_elem,
+                    Some(D),
+                    key_dst_alignment,
+                    key_dst_start_bytes,
+                );
+                bind_placed(
+                    recorder,
+                    value_dst,
+                    self.dst_elem,
+                    Some(DV),
+                    value_dst_alignment,
+                    value_dst_start_bytes,
+                );
             }
         }
     }
@@ -645,6 +613,51 @@ fn grad_binding(
         spec = spec.with_inner_dim(dim);
     }
     spec
+}
+
+fn record_stage_outputs(
+    recorder: &mut CompositionRecorder,
+    outputs: &[TensorId],
+    dynamic: &[cubecl::tile::Dimension],
+) {
+    for &out in outputs {
+        recorder.output(out);
+    }
+    recorder.dynamic(dynamic);
+}
+
+fn bind_dense_sum(
+    recorder: &mut CompositionRecorder,
+    id: TensorId,
+    inner_dim: cubecl::tile::Dimension,
+    row_len: usize,
+) {
+    bind_placed(
+        recorder,
+        id,
+        AttentionBackwardProblem::SUM,
+        Some(inner_dim),
+        dense_row_alignment(row_len),
+        0,
+    );
+}
+
+fn bind_placed(
+    recorder: &mut CompositionRecorder,
+    id: TensorId,
+    elem: ElemType,
+    inner_dim: Option<cubecl::tile::Dimension>,
+    elem_alignment: ElemAlignment,
+    start_bytes: u64,
+) {
+    let mut spec = OperandBindingSpec::plain(id, elem).with_placement(Placement {
+        elem_alignment,
+        start_bytes,
+    });
+    if let Some(dim) = inner_dim {
+        spec = spec.with_inner_dim(dim);
+    }
+    recorder.bind(spec);
 }
 
 fn dense_row_alignment(row_len: usize) -> ElemAlignment {

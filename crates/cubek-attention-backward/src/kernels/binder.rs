@@ -1,8 +1,10 @@
 //! Crate-private behavior struct ([`AttentionBackwardBinder`]) preparing, estimating, binding,
 //! and launching every attention-backward stage through `cubek-compose`.
 
+use crate::kernels::schedule_mapper::AttentionBackwardScheduleMapper;
 use crate::kernels::{
-    AttentionBackwardProblem, AttentionBackwardTensors, KeyGradientSums, QueryGradientSum,
+    AttentionBackwardCopyCastProblem, AttentionBackwardProblem, AttentionBackwardTensors,
+    KeyGradientSums, KeyHeads, KeyHeadsBlueprint, QueryGradientSum,
 };
 use cubecl::tile::Launcher;
 use cubecl::tile::kind::Write;
@@ -57,6 +59,53 @@ impl AttentionBackwardBinder {
             .unwrap_or_else(|| KernelEstimate::from(launch.grid()))
     }
 
+    /// Wraps `walk` into a [`KeyHeadsBlueprint`], preparing the follow-up key/value copy-cast when
+    /// `key_heads` is [`KeyHeads::Apart`].
+    pub(crate) fn prepare_key_heads(
+        hw: &Hardware,
+        problem: &AttentionBackwardProblem,
+        key_heads: KeyHeads,
+        walk: PreparedLaunch,
+    ) -> Result<KeyHeadsBlueprint, Decline> {
+        if !key_heads.is_apart() {
+            return Ok(KeyHeadsBlueprint::Together(walk));
+        }
+        let cast = Self::prepare_stage(
+            hw,
+            &AttentionBackwardCopyCastProblem::key_gradients(problem),
+            &AttentionBackwardScheduleMapper::map_copy_cast(),
+        )?;
+        Ok(KeyHeadsBlueprint::Apart { sums: walk, cast })
+    }
+
+    /// Dispatches the key walk via `launch_walk`, allocating zeroed [`KeyGradientSums`] and
+    /// running the follow-up copy-cast when heads are apart.
+    pub(crate) fn dispatch_key_heads(
+        keys: &KeyHeadsBlueprint,
+        tensors: &AttentionBackwardTensors,
+        launch_walk: impl FnOnce(&PreparedLaunch, Option<&KeyGradientSums>) -> Result<(), Decline>,
+    ) -> Result<(), Decline> {
+        match keys {
+            KeyHeadsBlueprint::Together(walk) => launch_walk(walk, None),
+            KeyHeadsBlueprint::Apart { sums: walk, cast } => {
+                let sums = KeyGradientSums::zeros(tensors);
+                launch_walk(walk, Some(&sums))?;
+                Self::bind_and_launch_cast_keys(tensors, cast, &sums)
+            }
+        }
+    }
+
+    /// Returns the analytical [`KernelEstimate`]s of `keys`' stages in launch order.
+    pub(crate) fn key_heads_estimates(keys: &KeyHeadsBlueprint) -> [Option<KernelEstimate>; 2] {
+        match keys {
+            KeyHeadsBlueprint::Together(walk) => [Some(Self::estimate_stage(walk)), None],
+            KeyHeadsBlueprint::Apart { sums: walk, cast } => [
+                Some(Self::estimate_stage(walk)),
+                Some(Self::estimate_stage(cast)),
+            ],
+        }
+    }
+
     /// Binds and launches a unit, plane, or cube `RowGrad` (`dQ`, `delta`) stage.
     ///
     /// # Errors
@@ -73,20 +122,18 @@ impl AttentionBackwardBinder {
         let launcher = prepared.launcher(client)?;
         let views = tensors.views();
 
-        let q = bind_operand(&launcher, &views.lhs, DualContractGradOperand::Lhs, meta)?;
-        let k = bind_operand(&launcher, &views.rhs0, DualContractGradOperand::Rhs0, meta)?;
-        let v = bind_operand(&launcher, &views.rhs1, DualContractGradOperand::Rhs1, meta)?;
-        let o = bind_operand(&launcher, &views.out, DualContractGradOperand::Out, meta)?;
-        let d_o = bind_operand(
+        let operands = bind_six_inputs(
             &launcher,
-            &views.out_grad,
-            DualContractGradOperand::OutGrad,
-            meta,
-        )?;
-        let lse = bind_operand(
-            &launcher,
-            &views.logsumexp,
-            DualContractGradOperand::Logsumexp,
+            [
+                (&views.lhs, DualContractGradOperand::Lhs),
+                (&views.rhs0, DualContractGradOperand::Rhs0),
+                (&views.rhs1, DualContractGradOperand::Rhs1),
+                (&views.out, DualContractGradOperand::Out),
+                (&views.out_grad, DualContractGradOperand::OutGrad),
+                (&views.logsumexp, DualContractGradOperand::Logsumexp),
+            ],
+            &problem,
+            tensors.scale(),
             meta,
         )?;
         let d_q = bind_operand(
@@ -101,26 +148,14 @@ impl AttentionBackwardBinder {
             DualContractGradOperand::RowDot,
             meta,
         )?;
-
-        let operands = KernelOperandsLaunch::six_inputs_with_scalars(
-            [q.arg(), k.arg(), v.arg(), o.arg(), d_o.arg(), lse.arg()],
-            problem.seq_q as u32,
-            problem.seq_kv as u32,
-            tensors.scale(),
-        );
-        prepared.execute_raw::<Buffered, StoredTileOperand>(
+        execute_buffered(
             client,
-            LaunchOperands {
-                partitioning: launcher.partitioning_arg(),
-                operands,
-                elements: meta.kernel_elements,
-                output_width_count: prepared.width(),
-            },
-            None,
-            (d_q, Write::Replace),
+            prepared,
+            &launcher,
+            operands,
+            meta.kernel_elements,
+            d_q,
             Some(delta.arg()),
-            None,
-            None,
         )
     }
 
@@ -144,23 +179,8 @@ impl AttentionBackwardBinder {
         let operands = bind_col_inputs(tensors, &launcher, &problem, meta)?;
 
         if meta.atomic_kv {
-            let Some(sums) = key_sums else {
-                return Breakable::broken(PREPARED_REQUIRES_KEY_SUMS);
-            };
-            let key_summed = bind_beside(
-                &launcher,
-                &sums.key,
-                DualContractGradOperand::Rhs0Grad,
-                problem.group,
-                meta,
-            )?;
-            let value_summed = bind_beside(
-                &launcher,
-                &sums.value,
-                DualContractGradOperand::Rhs1Grad,
-                problem.group,
-                meta,
-            )?;
+            let (key_summed, value_summed) =
+                bind_key_sums(&launcher, key_sums, problem.group, meta)?;
             let raw_out = RawOutputsLaunch::one_atomic(value_summed.atomic::<f32>());
             return prepared.execute_raw::<AtomicDestination, StoredTileOperand>(
                 client,
@@ -178,32 +198,15 @@ impl AttentionBackwardBinder {
             );
         }
 
-        let views = tensors.views();
-        let d_k = bind_operand(
-            &launcher,
-            &views.rhs0_grad,
-            DualContractGradOperand::Rhs0Grad,
-            meta,
-        )?;
-        let d_v = bind_operand(
-            &launcher,
-            &views.rhs1_grad,
-            DualContractGradOperand::Rhs1Grad,
-            meta,
-        )?;
-        prepared.execute_raw::<Buffered, StoredTileOperand>(
+        let (d_k, d_v) = bind_kv_outputs(&launcher, tensors, meta)?;
+        execute_buffered(
             client,
-            LaunchOperands {
-                partitioning: launcher.partitioning_arg(),
-                operands,
-                elements: meta.kernel_elements,
-                output_width_count: prepared.width(),
-            },
-            None,
-            (d_k, Write::Replace),
+            prepared,
+            &launcher,
+            operands,
+            meta.kernel_elements,
+            d_k,
             Some(d_v.arg()),
-            None,
-            None,
         )
     }
 
@@ -233,37 +236,23 @@ impl AttentionBackwardBinder {
             problem.group,
             meta,
         )?;
+        let launch_operands = LaunchOperands {
+            partitioning: launcher.partitioning_arg(),
+            operands,
+            elements: meta.kernel_elements,
+            output_width_count: prepared.width(),
+        };
 
         if meta.atomic_kv {
-            let Some(sums) = key_sums else {
-                return Breakable::broken(PREPARED_REQUIRES_KEY_SUMS);
-            };
-            let key_summed = bind_beside(
-                &launcher,
-                &sums.key,
-                DualContractGradOperand::Rhs0Grad,
-                problem.group,
-                meta,
-            )?;
-            let value_summed = bind_beside(
-                &launcher,
-                &sums.value,
-                DualContractGradOperand::Rhs1Grad,
-                problem.group,
-                meta,
-            )?;
+            let (key_summed, value_summed) =
+                bind_key_sums(&launcher, key_sums, problem.group, meta)?;
             let raw_out = RawOutputsLaunch::two_atomics(
                 value_summed.atomic::<f32>(),
                 query_summed.atomic::<f32>(),
             );
             return prepared.execute_hypercube::<AtomicDestination, StoredTileOperand>(
                 client,
-                LaunchOperands {
-                    partitioning: launcher.partitioning_arg(),
-                    operands,
-                    elements: meta.kernel_elements,
-                    output_width_count: prepared.width(),
-                },
+                launch_operands,
                 None,
                 key_summed,
                 HypercubeMergeArgs {
@@ -274,28 +263,11 @@ impl AttentionBackwardBinder {
             );
         }
 
-        let views = tensors.views();
-        let d_k = bind_operand(
-            &launcher,
-            &views.rhs0_grad,
-            DualContractGradOperand::Rhs0Grad,
-            meta,
-        )?;
-        let d_v = bind_operand(
-            &launcher,
-            &views.rhs1_grad,
-            DualContractGradOperand::Rhs1Grad,
-            meta,
-        )?;
+        let (d_k, d_v) = bind_kv_outputs(&launcher, tensors, meta)?;
         let raw_out = RawOutputsLaunch::one_atomic(query_summed.atomic::<f32>());
         prepared.execute_hypercube::<Buffered, StoredTileOperand>(
             client,
-            LaunchOperands {
-                partitioning: launcher.partitioning_arg(),
-                operands,
-                elements: meta.kernel_elements,
-                output_width_count: prepared.width(),
-            },
+            launch_operands,
             None,
             (d_k, Write::Replace),
             HypercubeMergeArgs {
@@ -317,9 +289,7 @@ impl AttentionBackwardBinder {
         tensors: &AttentionBackwardTensors,
         prepared: &PreparedLaunch,
     ) -> Result<(), Decline> {
-        let Some([out_w, out_grad_w, delta_w]) = prepared.operand_widths() else {
-            return Breakable::broken(PREPARED_REQUIRES_WIDTHS);
-        };
+        let [out_w, out_grad_w, delta_w] = operand_widths(prepared)?;
         let client = tensors.client();
         let launcher = prepared.launcher(client)?;
         let views = tensors.views();
@@ -337,18 +307,13 @@ impl AttentionBackwardBinder {
             delta_w,
         )?;
         let sum = AttentionBackwardProblem::SUM;
-        prepared.execute_raw::<Buffered, StoredTileOperand>(
+        execute_buffered(
             client,
-            LaunchOperands {
-                partitioning: launcher.partitioning_arg(),
-                operands: KernelOperandsLaunch::two_inputs(out.arg(), out_grad.arg()),
-                elements: [sum, sum, sum, sum],
-                output_width_count: prepared.width(),
-            },
-            None,
-            (delta, Write::Replace),
-            None,
-            None,
+            prepared,
+            &launcher,
+            KernelOperandsLaunch::two_inputs(out.arg(), out_grad.arg()),
+            [sum, sum, sum, sum],
+            delta,
             None,
         )
     }
@@ -364,9 +329,7 @@ impl AttentionBackwardBinder {
         prepared: &PreparedLaunch,
         query_sum: &QueryGradientSum,
     ) -> Result<(), Decline> {
-        let Some([width, _, _]) = prepared.operand_widths() else {
-            return Breakable::broken(PREPARED_REQUIRES_WIDTHS);
-        };
+        let [width, _, _] = operand_widths(prepared)?;
         let client = tensors.client();
         let problem = tensors.problem();
         let launcher = prepared.launcher(client)?;
@@ -384,18 +347,13 @@ impl AttentionBackwardBinder {
             width,
         )?;
         let sum = AttentionBackwardProblem::SUM;
-        prepared.execute_raw::<Buffered, StoredTileOperand>(
+        execute_buffered(
             client,
-            LaunchOperands {
-                partitioning: launcher.partitioning_arg(),
-                operands: KernelOperandsLaunch::one_input(src.arg()),
-                elements: [sum, sum, sum, problem.element],
-                output_width_count: prepared.width(),
-            },
-            None,
-            (dst, Write::Replace),
-            None,
-            None,
+            prepared,
+            &launcher,
+            KernelOperandsLaunch::one_input(src.arg()),
+            [sum, sum, sum, problem.element],
+            dst,
             None,
         )
     }
@@ -412,9 +370,7 @@ impl AttentionBackwardBinder {
         prepared: &PreparedLaunch,
         key_sums: &KeyGradientSums,
     ) -> Result<(), Decline> {
-        let Some([w_key, w_val, _]) = prepared.operand_widths() else {
-            return Breakable::broken(PREPARED_REQUIRES_WIDTHS);
-        };
+        let [w_key, w_val, _] = operand_widths(prepared)?;
         let client = tensors.client();
         let problem = tensors.problem();
         let launcher = prepared.launcher(client)?;
@@ -444,21 +400,95 @@ impl AttentionBackwardBinder {
             w_val,
         )?;
         let sum = AttentionBackwardProblem::SUM;
-        prepared.execute_raw::<Buffered, StoredTileOperand>(
+        execute_buffered(
             client,
-            LaunchOperands {
-                partitioning: launcher.partitioning_arg(),
-                operands: KernelOperandsLaunch::two_inputs(key_src.arg(), val_src.arg()),
-                elements: [sum, sum, sum, problem.element],
-                output_width_count: prepared.width(),
-            },
-            None,
-            (key_dst, Write::Replace),
+            prepared,
+            &launcher,
+            KernelOperandsLaunch::two_inputs(key_src.arg(), val_src.arg()),
+            [sum, sum, sum, problem.element],
+            key_dst,
             Some(val_dst.arg()),
-            None,
-            None,
         )
     }
+}
+
+fn operand_widths(prepared: &PreparedLaunch) -> Result<[usize; 3], Decline> {
+    prepared.operand_widths().ok_or_else(|| Decline::Broken {
+        condition: PREPARED_REQUIRES_WIDTHS,
+        cause: None,
+    })
+}
+
+fn execute_buffered(
+    client: &cubecl::client::Client,
+    prepared: &PreparedLaunch,
+    launcher: &Launcher,
+    operands: KernelOperandsLaunch,
+    elements: [cubecl::ir::ElemType; 4],
+    out: Bound,
+    aux0: Option<cubecl::tile::TileTensorLaunch>,
+) -> Result<(), Decline> {
+    prepared.execute_raw::<Buffered, StoredTileOperand>(
+        client,
+        LaunchOperands {
+            partitioning: launcher.partitioning_arg(),
+            operands,
+            elements,
+            output_width_count: prepared.width(),
+        },
+        None,
+        (out, Write::Replace),
+        aux0,
+        None,
+        None,
+    )
+}
+
+fn bind_key_sums(
+    launcher: &Launcher,
+    key_sums: Option<&KeyGradientSums>,
+    group: usize,
+    meta: &DualContractGradBindMeta,
+) -> Result<(Bound, Bound), Decline> {
+    let Some(sums) = key_sums else {
+        return Breakable::broken(PREPARED_REQUIRES_KEY_SUMS);
+    };
+    let key_summed = bind_beside(
+        launcher,
+        &sums.key,
+        DualContractGradOperand::Rhs0Grad,
+        group,
+        meta,
+    )?;
+    let value_summed = bind_beside(
+        launcher,
+        &sums.value,
+        DualContractGradOperand::Rhs1Grad,
+        group,
+        meta,
+    )?;
+    Ok((key_summed, value_summed))
+}
+
+fn bind_kv_outputs(
+    launcher: &Launcher,
+    tensors: &AttentionBackwardTensors,
+    meta: &DualContractGradBindMeta,
+) -> Result<(Bound, Bound), Decline> {
+    let views = tensors.views();
+    let d_k = bind_operand(
+        launcher,
+        &views.rhs0_grad,
+        DualContractGradOperand::Rhs0Grad,
+        meta,
+    )?;
+    let d_v = bind_operand(
+        launcher,
+        &views.rhs1_grad,
+        DualContractGradOperand::Rhs1Grad,
+        meta,
+    )?;
+    Ok((d_k, d_v))
 }
 
 fn grad_meta(prepared: &PreparedLaunch) -> Result<&DualContractGradBindMeta, Decline> {
@@ -507,6 +537,30 @@ fn bind_with_width(
         .or_broken(ADMITTED_PLAN_RUNS)
 }
 
+fn bind_six_inputs(
+    launcher: &Launcher,
+    inputs: [(&PlainTensor, DualContractGradOperand); 6],
+    problem: &AttentionBackwardProblem,
+    scale: f32,
+    meta: &DualContractGradBindMeta,
+) -> Result<KernelOperandsLaunch, Decline> {
+    let [a, b, c, d, e, f] = inputs;
+    let bound = [
+        bind_operand(launcher, a.0, a.1, meta)?.arg(),
+        bind_operand(launcher, b.0, b.1, meta)?.arg(),
+        bind_operand(launcher, c.0, c.1, meta)?.arg(),
+        bind_operand(launcher, d.0, d.1, meta)?.arg(),
+        bind_operand(launcher, e.0, e.1, meta)?.arg(),
+        bind_operand(launcher, f.0, f.1, meta)?.arg(),
+    ];
+    Ok(KernelOperandsLaunch::six_inputs_with_scalars(
+        bound,
+        problem.seq_q as u32,
+        problem.seq_kv as u32,
+        scale,
+    ))
+}
+
 fn bind_col_inputs(
     tensors: &AttentionBackwardTensors,
     launcher: &Launcher,
@@ -514,31 +568,18 @@ fn bind_col_inputs(
     meta: &DualContractGradBindMeta,
 ) -> Result<KernelOperandsLaunch, Decline> {
     let views = tensors.views();
-    let q = bind_operand(launcher, &views.lhs, DualContractGradOperand::Lhs, meta)?;
-    let k = bind_operand(launcher, &views.rhs0, DualContractGradOperand::Rhs0, meta)?;
-    let v = bind_operand(launcher, &views.rhs1, DualContractGradOperand::Rhs1, meta)?;
-    let d_o = bind_operand(
+    bind_six_inputs(
         launcher,
-        &views.out_grad,
-        DualContractGradOperand::OutGrad,
-        meta,
-    )?;
-    let lse = bind_operand(
-        launcher,
-        &views.logsumexp,
-        DualContractGradOperand::Logsumexp,
-        meta,
-    )?;
-    let delta = bind_operand(
-        launcher,
-        &views.row_dot,
-        DualContractGradOperand::RowDot,
-        meta,
-    )?;
-    Ok(KernelOperandsLaunch::six_inputs_with_scalars(
-        [q.arg(), k.arg(), v.arg(), d_o.arg(), lse.arg(), delta.arg()],
-        problem.seq_q as u32,
-        problem.seq_kv as u32,
+        [
+            (&views.lhs, DualContractGradOperand::Lhs),
+            (&views.rhs0, DualContractGradOperand::Rhs0),
+            (&views.rhs1, DualContractGradOperand::Rhs1),
+            (&views.out_grad, DualContractGradOperand::OutGrad),
+            (&views.logsumexp, DualContractGradOperand::Logsumexp),
+            (&views.row_dot, DualContractGradOperand::RowDot),
+        ],
+        problem,
         tensors.scale(),
-    ))
+        meta,
+    )
 }

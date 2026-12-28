@@ -1,7 +1,7 @@
 //! Shared `#[cube]` execution helpers for recomputed-probability adjoint dual contractions
 //! (`RowGrad`, `ColGrad`, and `JointGrad`) across unit, plane, cube, and hypercube scopes.
 
-use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
+use cubecl::tile::launch::{Output, ServedDestination, ServedDestinationExpand};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -24,6 +24,25 @@ use crate::planning::{
 };
 use crate::routines::dual_contract::elem_type_of;
 
+#[cube]
+fn grad_visible_steps(
+    operands: &KernelOperands,
+    #[comptime] visibility: BandVisibility,
+) -> (VisibleSteps, f32) {
+    let rows = operands.u32_scalar(0usize);
+    let steps_total = operands.u32_scalar(1usize);
+    let scale = operands.f32_scalar();
+    (VisibleSteps::of_keys(steps_total, rows, visibility), scale)
+}
+
+#[cube]
+fn atomic_tile(
+    slot: &mut ComptimeOption<Output<'static, f32>>,
+    partitioning: &Partitioning,
+) -> Tile {
+    slot.as_mut().unwrap().tile_mut(partitioning)
+}
+
 /// Runs a unit-scope [`UnitDualContractGradNode`] (`RowGrad` or `ColGrad`).
 #[cube]
 pub fn execute_unit_dual_grad<EA: Numeric, D: ServedDestination>(
@@ -34,12 +53,13 @@ pub fn execute_unit_dual_grad<EA: Numeric, D: ServedDestination>(
     #[comptime] node: UnitDualContractGradNode,
 ) {
     let define!(Sum) = elem_type_of::<EA>();
+    let aux = aux0.as_ref().unwrap();
     match node.kind {
         UnitDualContractGradKind::RowGrad(microkernel) => {
             execute_unit_row_grad::<Sum, D>(
                 operands,
                 served,
-                aux0.as_ref().unwrap(),
+                aux,
                 partitioning,
                 microkernel,
                 node.visibility,
@@ -49,7 +69,7 @@ pub fn execute_unit_dual_grad<EA: Numeric, D: ServedDestination>(
             execute_unit_col_grad::<Sum, D>(
                 operands,
                 served,
-                aux0.as_ref().unwrap(),
+                aux,
                 partitioning,
                 microkernel,
                 node.visibility,
@@ -74,11 +94,7 @@ fn execute_unit_row_grad<Sum: Float, D: ServedDestination>(
     let out_grad = operands.input4_tile(partitioning);
     let lse = operands.input5_tile(partitioning);
     let lhs_grad = served.tile();
-    let rows = operands.u32_scalar(0usize);
-    let steps_total = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar();
-
-    let visible = VisibleSteps::of_keys(steps_total, rows, visibility);
+    let (visible, scale) = grad_visible_steps(operands, visibility);
     let bias = visible.bias::<Sum>(partitioning);
     for unit in partitioning {
         let steps = visible.key_steps(&unit, microkernel.seq_q(), microkernel.seq_kv());
@@ -115,11 +131,7 @@ fn execute_unit_col_grad<Sum: Float, D: ServedDestination>(
     let lse = operands.input4_tile(partitioning);
     let row_dot = operands.input5_tile(partitioning);
     let rhs0_grad = served.tile();
-    let rows = operands.u32_scalar(0usize);
-    let steps_total = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar();
-
-    let visible = VisibleSteps::of_keys(steps_total, rows, visibility);
+    let (visible, scale) = grad_visible_steps(operands, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);
     for unit in partitioning {
         let steps = visible.query_steps(&unit, microkernel.seq_kv(), microkernel.seq_q());
@@ -151,12 +163,13 @@ pub fn execute_plane_dual_grad<EA: Numeric, EL: Numeric, D: ServedDestination>(
 ) {
     let define!(Sum) = elem_type_of::<EA>();
     let define!(Stage) = elem_type_of::<EL>();
+    let aux = aux0.as_ref().unwrap();
     match node.kind {
         PlaneDualContractGradKind::RowGrad(microkernel) => {
             execute_plane_row_grad::<Sum, Stage, D>(
                 operands,
                 served,
-                aux0.as_ref().unwrap(),
+                aux,
                 partitioning,
                 *microkernel,
                 node.pipelining,
@@ -168,7 +181,7 @@ pub fn execute_plane_dual_grad<EA: Numeric, EL: Numeric, D: ServedDestination>(
             execute_plane_col_grad::<Sum, Stage, D>(
                 operands,
                 served,
-                aux0.as_ref().unwrap(),
+                aux,
                 partitioning,
                 *microkernel,
                 node.pipelining,
@@ -197,11 +210,7 @@ fn execute_plane_row_grad<Sum: Float, Stage: Float, D: ServedDestination>(
     let out_grad = operands.input4_tile(partitioning);
     let lse = operands.input5_tile(partitioning);
     let lhs_grad = served.tile();
-    let rows = operands.u32_scalar(0usize);
-    let steps_total = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar();
-
-    let visible = VisibleSteps::of_keys(steps_total, rows, visibility);
+    let (visible, scale) = grad_visible_steps(operands, visibility);
     let bias = visible.bias::<Sum>(partitioning);
     for plane in partitioning {
         let steps = visible.key_steps(&plane, microkernel.seq_q(), microkernel.seq_kv());
@@ -242,11 +251,7 @@ fn execute_plane_col_grad<Sum: Float, Stage: Float, D: ServedDestination>(
     let lse = operands.input4_tile(partitioning);
     let row_dot = operands.input5_tile(partitioning);
     let rhs0_grad = served.tile();
-    let rows = operands.u32_scalar(0usize);
-    let steps_total = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar();
-
-    let visible = VisibleSteps::of_keys(steps_total, rows, visibility);
+    let (visible, scale) = grad_visible_steps(operands, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);
     for plane in partitioning {
         let steps = visible.query_steps(&plane, microkernel.seq_kv(), microkernel.seq_q());
@@ -299,13 +304,8 @@ pub fn execute_cube_dual_grad<EA: Numeric, EL: Numeric, D: ServedDestination>(
         } => {
             let rhs0_grad = served.tile();
             if comptime!(atomic_sum) {
-                let rhs1_grad = raw_outputs
-                    .as_mut()
-                    .unwrap()
-                    .atomic0
-                    .as_mut()
-                    .unwrap()
-                    .tile_mut(partitioning);
+                let rhs1_grad =
+                    atomic_tile(&mut raw_outputs.as_mut().unwrap().atomic0, partitioning);
                 execute_cube_col_grad::<f32, Stage>(
                     operands,
                     &rhs0_grad,
@@ -348,11 +348,7 @@ fn execute_cube_row_grad<Sum: Float, Stage: Float, D: ServedDestination>(
     let out_grad = operands.input4_tile(partitioning);
     let lse = operands.input5_tile(partitioning);
     let lhs_grad = served.tile();
-    let rows = operands.u32_scalar(0usize);
-    let steps_total = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar();
-
-    let visible = VisibleSteps::of_keys(steps_total, rows, visibility);
+    let (visible, scale) = grad_visible_steps(operands, visibility);
     let bias = visible.bias::<Sum>(partitioning);
     for cube in partitioning {
         let steps = visible.key_steps(&cube, microkernel.seq_q(), microkernel.seq_kv());
@@ -390,11 +386,7 @@ fn execute_cube_col_grad<Sum: Float, Stage: Float>(
     let out_grad = operands.input3_tile(partitioning);
     let lse = operands.input4_tile(partitioning);
     let row_dot = operands.input5_tile(partitioning);
-    let rows = operands.u32_scalar(0usize);
-    let steps_total = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar();
-
-    let visible = VisibleSteps::of_keys(steps_total, rows, visibility);
+    let (visible, scale) = grad_visible_steps(operands, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);
     for cube in partitioning {
         let steps = visible.query_steps(&cube, microkernel.seq_kv(), microkernel.seq_q());
@@ -430,8 +422,8 @@ pub fn execute_hypercube_dual_grad<EA: Numeric, EL: Numeric, D: ServedDestinatio
     let rhs0_grad = served.tile();
     let raw = raw_outputs.as_mut().unwrap();
     if comptime!(node.atomic_kv) {
-        let rhs1_grad = raw.atomic0.as_mut().unwrap().tile_mut(partitioning);
-        let lhs_grad = raw.atomic1.as_mut().unwrap().tile_mut(partitioning);
+        let rhs1_grad = atomic_tile(&mut raw.atomic0, partitioning);
+        let lhs_grad = atomic_tile(&mut raw.atomic1, partitioning);
         execute_hypercube_col_grad::<f32, Stage>(
             operands,
             &rhs0_grad,
@@ -444,7 +436,7 @@ pub fn execute_hypercube_dual_grad<EA: Numeric, EL: Numeric, D: ServedDestinatio
         );
     } else {
         let define!(Sum) = elem_type_of::<EA>();
-        let lhs_grad = raw.atomic0.as_mut().unwrap().tile_mut(partitioning);
+        let lhs_grad = atomic_tile(&mut raw.atomic0, partitioning);
         execute_hypercube_col_grad::<Sum, Stage>(
             operands,
             &rhs0_grad,
@@ -475,11 +467,7 @@ fn execute_hypercube_col_grad<Sum: Float, Stage: Float>(
     let out_grad = operands.input3_tile(partitioning);
     let lse = operands.input4_tile(partitioning);
     let row_dot = operands.input5_tile(partitioning);
-    let rows = operands.u32_scalar(0usize);
-    let steps_total = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar();
-
-    let visible = VisibleSteps::of_keys(steps_total, rows, visibility);
+    let (visible, scale) = grad_visible_steps(operands, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);
     for cube in partitioning {
         let steps = visible.query_steps(&cube, microkernel.seq_kv(), microkernel.seq_q());

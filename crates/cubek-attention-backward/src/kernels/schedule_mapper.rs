@@ -107,7 +107,7 @@ impl AttentionBackwardScheduleMapper {
             dual_contract_grad: Some(CubeDualContractGradSettings::Col {
                 microkernel,
                 pipelining,
-                heads_apart: matches!(key_heads, KeyHeads::Apart),
+                heads_apart: key_heads.is_apart(),
             }),
             ..CubeCompositionSettings::DEFAULT
         })
@@ -124,7 +124,7 @@ impl AttentionBackwardScheduleMapper {
             dual_contract_grad: Some(HypercubeDualContractGradSettings {
                 microkernel,
                 pipelining,
-                heads_apart: matches!(key_heads, KeyHeads::Apart),
+                heads_apart: key_heads.is_apart(),
             }),
             ..HypercubeCompositionSettings::DEFAULT
         })

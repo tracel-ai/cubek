@@ -2,6 +2,7 @@
 
 use crate::kernels::binder::AttentionBackwardBinder;
 use crate::kernels::schedule_mapper::AttentionBackwardScheduleMapper;
+use crate::kernels::strategies::base::non_lead;
 use crate::kernels::{
     AttentionBackwardLaunch, AttentionBackwardLhsGradProblem, AttentionBackwardProblem,
     AttentionBackwardRhsGradProblem, AttentionBackwardTensors,
@@ -33,7 +34,7 @@ impl UnitAttentionBackwardSettings {
     pub const DEFAULT: Self = Self {
         query_gradient: UnitRowGradMicrokernelSettings::DEFAULT,
         key_gradient: UnitColGradMicrokernelSettings::DEFAULT,
-        planes: NonZeroUsize::new(2).unwrap(),
+        planes: NonZeroUsize::MIN.saturating_add(1),
     };
 }
 
@@ -62,22 +63,22 @@ impl AttentionBackwardLaunch for UnitAttentionBackward {
     /// cube as full as the device holds ([`Hardware::full_cube_planes`]).
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = UnitAttentionBackwardSettings::DEFAULT;
-        let queries = UnitDualContractGradSettings::listed_row_microkernels(hw)
-            .into_iter()
-            .skip(1)
-            .map(|query_gradient| Self::Settings {
+        let queries = non_lead(
+            UnitDualContractGradSettings::listed_row_microkernels(hw),
+            |query_gradient| Self::Settings {
                 query_gradient,
                 ..lead
-            });
-        let keys = UnitDualContractGradSettings::listed_col_microkernels(hw)
-            .into_iter()
-            .skip(1)
-            .map(|key_gradient| Self::Settings {
+            },
+        );
+        let keys = non_lead(
+            UnitDualContractGradSettings::listed_col_microkernels(hw),
+            |key_gradient| Self::Settings {
                 key_gradient,
                 ..lead
-            });
+            },
+        );
         let full = Self::Settings {
-            planes: NonZeroUsize::new(hw.full_cube_planes()).unwrap(),
+            planes: NonZeroUsize::MIN.saturating_add(hw.full_cube_planes().saturating_sub(1)),
             ..lead
         };
 

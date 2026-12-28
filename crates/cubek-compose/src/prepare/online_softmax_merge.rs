@@ -27,6 +27,9 @@ use crate::settings::{OnlineSoftmaxMergeSettings, PlaneCompositionSettings, Plan
 const DEFAULT_SLOT_WIDTH_SCALARS: usize = 4;
 const UNSUPPORTED_ONLINE_SOFTMAX_MERGE: &str =
     "stage does not match a standalone Reduce(OnlineSoftmax) split-state merge";
+const UNSUPPORTED_ONLINE_SOFTMAX_MERGE_DECLINE: Decline = Decline::Unserved {
+    why: UNSUPPORTED_ONLINE_SOFTMAX_MERGE,
+};
 
 /// Extracted geometry, element types, and destination alignment of a standalone online-softmax
 /// partial-state merge stage.
@@ -71,43 +74,27 @@ impl OnlineSoftmaxMergeSpecs {
             runtime_k_input: None,
         } = &node.problem
         else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ONLINE_SOFTMAX_MERGE,
-            });
+            return Err(UNSUPPORTED_ONLINE_SOFTMAX_MERGE_DECLINE);
         };
-        let ([split_dim], [in_id]) = (dims.as_slice(), node.inputs.as_slice()) else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ONLINE_SOFTMAX_MERGE,
-            });
-        };
-        let Some(&out_id) = node.outputs.first() else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ONLINE_SOFTMAX_MERGE,
-            });
+        let ([split_dim], [in_id], [out_id, ..]) = (
+            dims.as_slice(),
+            node.inputs.as_slice(),
+            node.outputs.as_slice(),
+        ) else {
+            return Err(UNSUPPORTED_ONLINE_SOFTMAX_MERGE_DECLINE);
         };
         let in_op = extractor.extract_operand(*in_id, UNSUPPORTED_ONLINE_SOFTMAX_MERGE)?;
-        let out_op = extractor.extract_operand(out_id, UNSUPPORTED_ONLINE_SOFTMAX_MERGE)?;
+        let out_op = extractor.extract_operand(*out_id, UNSUPPORTED_ONLINE_SOFTMAX_MERGE)?;
         let in_b = in_op.binding_or(UNSUPPORTED_ONLINE_SOFTMAX_MERGE)?;
         let out_b = out_op.binding_or(UNSUPPORTED_ONLINE_SOFTMAX_MERGE)?;
 
-        let in_dims = in_op.spec.dims.as_slice();
-        let out_dims = out_op.spec.dims.as_slice();
-        if in_dims.len() < 2 || out_dims.len() + 1 != in_dims.len() {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ONLINE_SOFTMAX_MERGE,
-            });
-        }
-        let val_dim = *in_dims.last().expect("in_dims has at least 2 dims");
-        if in_dims[in_dims.len() - 2] != *split_dim || out_dims.last() != Some(&val_dim) {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ONLINE_SOFTMAX_MERGE,
-            });
-        }
-        let outer = &out_dims[..out_dims.len() - 1];
-        if in_dims[..in_dims.len() - 2] != *outer {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ONLINE_SOFTMAX_MERGE,
-            });
+        let ([outer @ .., split, val_dim], [out_outer @ .., out_val_dim]) =
+            (in_op.spec.dims.as_slice(), out_op.spec.dims.as_slice())
+        else {
+            return Err(UNSUPPORTED_ONLINE_SOFTMAX_MERGE_DECLINE);
+        };
+        if split != split_dim || out_val_dim != val_dim || outer != out_outer {
+            return Err(UNSUPPORTED_ONLINE_SOFTMAX_MERGE_DECLINE);
         }
 
         let space = stage.problem.space();
@@ -130,7 +117,7 @@ impl OnlineSoftmaxMergeSpecs {
             group_count,
             query_count,
             split_count: space.extent(*split_dim),
-            value_dim_count: space.extent(val_dim),
+            value_dim_count: space.extent(*val_dim),
             sum_elem: in_b.storage_elem,
             out_elem: out_b.storage_elem,
             out_alignment: out_b.placement.elem_alignment,
@@ -210,11 +197,13 @@ impl OnlineSoftmaxMergePreparer {
             .and_then(|s| s.slot_width_count)
             .map_or(DEFAULT_SLOT_WIDTH_SCALARS, core::num::NonZeroUsize::get);
         let slot_ceiling = preferred_slot.min(hw.vector_ceiling(specs.sum_elem));
-        let slot_width_scalars = widest_power_of_two_dividing(slot_ceiling, specs.value_dim_count);
+        let slot_width_scalars =
+            widest_power_of_two(slot_ceiling, |w| specs.value_dim_count.is_multiple_of(w));
         let out_start = ElemAlignment::at_start(specs.out_start_bytes, specs.out_elem.size());
         let out_ceiling = slot_width_scalars.min(hw.vector_ceiling(specs.out_elem));
-        let out_width_scalars =
-            widest_power_of_two_admitted(out_ceiling, specs.out_alignment, out_start);
+        let out_width_scalars = widest_power_of_two(out_ceiling, |w| {
+            specs.out_alignment.admits(w) && out_start.admits(w)
+        });
 
         let kernel_elements = [
             specs.sum_elem,
@@ -292,31 +281,14 @@ impl OnlineSoftmaxMergePreparer {
     }
 }
 
-fn highest_power_of_two_at_most(n: usize) -> usize {
-    match n {
+fn widest_power_of_two(ceiling: usize, admits: impl Fn(usize) -> bool) -> usize {
+    let highest = match ceiling {
         0 | 1 => 1,
         n => 1usize << n.ilog2(),
-    }
-}
-
-fn widest_power_of_two_dividing(ceiling: usize, extent: usize) -> usize {
-    let mut width = highest_power_of_two_at_most(ceiling);
-    while width > 1 && !extent.is_multiple_of(width) {
-        width /= 2;
-    }
-    width
-}
-
-fn widest_power_of_two_admitted(
-    ceiling: usize,
-    alignment: ElemAlignment,
-    start: ElemAlignment,
-) -> usize {
-    let mut width = highest_power_of_two_at_most(ceiling);
-    while width > 1 && !(alignment.admits(width) && start.admits(width)) {
-        width /= 2;
-    }
-    width
+    };
+    core::iter::successors(Some(highest), |&width| (width > 1).then_some(width / 2))
+        .find(|&width| admits(width))
+        .unwrap_or(1)
 }
 
 #[cfg(test)]

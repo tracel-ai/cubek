@@ -92,6 +92,9 @@ pub const DUAL_CONTRACT_STREAM_SCORE_RUNS: Decline = Decline::Unserved {
 
 const UNSUPPORTED_DUAL_CONTRACT: &str =
     "stage does not match a forward streaming dual-contraction graph";
+const UNSUPPORTED_DUAL_CONTRACT_DECLINE: Decline = Decline::Unserved {
+    why: UNSUPPORTED_DUAL_CONTRACT,
+};
 
 /// Physical layout of the step-indexed cache operands (`rhs0`, `rhs1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -188,9 +191,7 @@ impl DualContractSpecs {
             value.inputs.as_slice(),
             value.outputs.as_slice(),
         ) else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_DUAL_CONTRACT,
-            });
+            return Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE);
         };
 
         let extractor = StageExtractor::new(stage);
@@ -204,9 +205,7 @@ impl DualContractSpecs {
             || rhs1.spec.dims.as_slice() != [B, KV, S, DV]
             || out.spec.dims.as_slice() != [B, KV, G, Q, DV]
         {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_DUAL_CONTRACT,
-            });
+            return Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE);
         }
 
         let lhs_b = lhs.binding_or(UNSUPPORTED_DUAL_CONTRACT)?;
@@ -214,8 +213,27 @@ impl DualContractSpecs {
         let rhs1_b = rhs1.binding_or(UNSUPPORTED_DUAL_CONTRACT)?;
         let out_b = out.binding_or(UNSUPPORTED_DUAL_CONTRACT)?;
 
-        let visibility = extract_visibility(&nodes[score_idx + 1..bridge_idx]);
-        let cache = extract_cache_layout(rhs0.spec.projection.clone(), rhs0_b.codebook);
+        let visibility = nodes[score_idx + 1..bridge_idx]
+            .iter()
+            .find_map(|node| match node.problem {
+                ElementaryProblem::Map(MapOp::BandMask { visibility, .. }) => Some(visibility),
+                _ => None,
+            })
+            .unwrap_or(BandVisibility::All);
+        let cache = match (rhs0_b.codebook, &rhs0.spec.projection) {
+            (Some(cb), _) => DualContractCacheLayout::Packed {
+                has_qjl_residual: cb.has_qjl_residual,
+            },
+            (
+                None,
+                ProjectionKind::Paged {
+                    page_size_count, ..
+                },
+            ) => DualContractCacheLayout::Pages {
+                page_size: *page_size_count as usize,
+            },
+            (None, _) => DualContractCacheLayout::Sequences,
+        };
         let queries = match lhs.spec.projection {
             ProjectionKind::RunDelimited {
                 total_extent_count, ..
@@ -263,15 +281,7 @@ impl DualContractSpecs {
     ///
     /// Returns [`DUAL_CONTRACT_EXTENT_EMPTY`] if any required extent is zero.
     pub fn admit_extents(&self) -> Result<(), Decline> {
-        let total_rows = match self.queries {
-            DualContractQueryLayout::RunDelimited {
-                total_extent_count: Some(total),
-            } => total,
-            DualContractQueryLayout::RunDelimited {
-                total_extent_count: None,
-            }
-            | DualContractQueryLayout::Dense => self.query_count,
-        };
+        let total_rows = self.ragged_total_count().unwrap_or(self.query_count);
         let extents = [
             self.batch_count,
             self.kv_head_count,
@@ -389,87 +399,82 @@ impl DualContractSpecs {
     }
 }
 
+impl DualContractSpecs {
+    pub(crate) fn is_packed_cache(&self) -> bool {
+        matches!(self.cache.kind(), DualContractCacheKind::Packed)
+    }
+
+    pub(crate) fn is_ragged_queries(&self) -> bool {
+        self.ragged_total_count().is_some()
+    }
+
+    pub(crate) fn admit_float_cache(&self) -> Result<(), Decline> {
+        match self.is_packed_cache() {
+            true => Err(DUAL_CONTRACT_PACKED_UNREAD),
+            false => Ok(()),
+        }
+    }
+
+    pub(crate) fn admit_dense_queries(&self) -> Result<(), Decline> {
+        match self.is_ragged_queries() {
+            true => Err(DUAL_CONTRACT_PACKED_QUERIES_UNREAD),
+            false => Ok(()),
+        }
+    }
+
+    pub(crate) fn admit_staged_cache(&self) -> Result<bool, Decline> {
+        match self.cache {
+            DualContractCacheLayout::Packed {
+                has_qjl_residual: true,
+            } => Err(DUAL_CONTRACT_STAGED_FIXUP_UNREAD),
+            DualContractCacheLayout::Packed {
+                has_qjl_residual: false,
+            } => Ok(true),
+            DualContractCacheLayout::Sequences | DualContractCacheLayout::Pages { .. } => Ok(false),
+        }
+    }
+}
+
 fn find_dual_contract_spine(nodes: &[ProblemNode]) -> Result<(usize, usize, usize), Decline> {
-    let mut score_idx = None;
-    let mut bridge_idx = None;
-    let mut value_idx = None;
-    for (idx, node) in nodes.iter().enumerate() {
-        match &node.problem {
-            ElementaryProblem::Contract { dims, .. } if score_idx.is_none() => {
-                if dims.as_slice() != [D] {
-                    return Err(Decline::Unserved {
-                        why: UNSUPPORTED_DUAL_CONTRACT,
-                    });
-                }
-                score_idx = Some(idx);
-            }
-            ElementaryProblem::Reduce {
-                algebra: Algebra::OnlineSoftmax,
-                dims,
-                runtime_k_input: None,
-            } if score_idx.is_some() && bridge_idx.is_none() => {
-                if dims.as_slice() != [S] {
-                    return Err(Decline::Unserved {
-                        why: UNSUPPORTED_DUAL_CONTRACT,
-                    });
-                }
-                bridge_idx = Some(idx);
-            }
-            ElementaryProblem::Reduce {
-                algebra: Algebra::OnlineSoftmax,
-                dims,
-                runtime_k_input: None,
-            } if bridge_idx.is_some() && dims.as_slice() == [S] => {}
-            ElementaryProblem::Contract { dims, .. }
-                if bridge_idx.is_some() && value_idx.is_none() =>
+    let (score, bridge, value) = nodes.iter().enumerate().try_fold(
+        (None, None, None),
+        |(score, bridge, value), (idx, node)| match (&node.problem, score, bridge, value) {
+            (ElementaryProblem::Contract { dims, .. }, None, None, None)
+                if dims.as_slice() == [D] =>
             {
-                if dims.as_slice() != [S] {
-                    return Err(Decline::Unserved {
-                        why: UNSUPPORTED_DUAL_CONTRACT,
-                    });
-                }
-                value_idx = Some(idx);
+                Ok((Some(idx), None, None))
             }
-            ElementaryProblem::Map(_) => {}
-            _ => {
-                return Err(Decline::Unserved {
-                    why: UNSUPPORTED_DUAL_CONTRACT,
-                });
+            (
+                ElementaryProblem::Reduce {
+                    algebra: Algebra::OnlineSoftmax,
+                    dims,
+                    runtime_k_input: None,
+                },
+                Some(_),
+                None,
+                None,
+            ) if dims.as_slice() == [S] => Ok((score, Some(idx), None)),
+            (
+                ElementaryProblem::Reduce {
+                    algebra: Algebra::OnlineSoftmax,
+                    dims,
+                    runtime_k_input: None,
+                },
+                Some(_),
+                Some(_),
+                _,
+            ) if dims.as_slice() == [S] => Ok((score, bridge, value)),
+            (ElementaryProblem::Contract { dims, .. }, Some(_), Some(_), None)
+                if dims.as_slice() == [S] =>
+            {
+                Ok((score, bridge, Some(idx)))
             }
-        }
-    }
-    match (score_idx, bridge_idx, value_idx) {
-        (Some(s), Some(b), Some(v)) => Ok((s, b, v)),
-        _ => Err(Decline::Unserved {
-            why: UNSUPPORTED_DUAL_CONTRACT,
-        }),
-    }
-}
-
-fn extract_visibility(between: &[ProblemNode]) -> BandVisibility {
-    for node in between {
-        if let ElementaryProblem::Map(MapOp::BandMask { visibility, .. }) = node.problem {
-            return visibility;
-        }
-    }
-    BandVisibility::All
-}
-
-fn extract_cache_layout(
-    projection: ProjectionKind,
-    codebook: Option<cubek_std::operand::CodebookSpec>,
-) -> DualContractCacheLayout {
-    if let Some(cb) = codebook {
-        return DualContractCacheLayout::Packed {
-            has_qjl_residual: cb.has_qjl_residual,
-        };
-    }
-    match projection {
-        ProjectionKind::Paged {
-            page_size_count, ..
-        } => DualContractCacheLayout::Pages {
-            page_size: page_size_count as usize,
+            (ElementaryProblem::Map(_), _, _, _) => Ok((score, bridge, value)),
+            _ => Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE),
         },
-        _ => DualContractCacheLayout::Sequences,
+    )?;
+    match (score, bridge, value) {
+        (Some(s), Some(b), Some(v)) => Ok((s, b, v)),
+        _ => Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE),
     }
 }

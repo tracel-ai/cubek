@@ -23,18 +23,6 @@ pub struct DualContractPartitioning {
     split_count: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StepCubes {
-    EveryBox(NonZeroUsize),
-    Line(NonZeroUsize),
-}
-
-#[derive(Debug, Clone, Copy)]
-enum StageLevel {
-    CubeTile,
-    Walk(usize),
-}
-
 impl DualContractPartitioning {
     /// One cube per row box (no hypercube split along steps).
     pub const ONE_CUBE_A_BOX: NonZeroUsize = NonZeroUsize::MIN;
@@ -67,16 +55,17 @@ impl DualContractPartitioning {
         let steps = space.extent(S);
         let partitioning = Partitioning::new(space, levels);
         let cube_space = Self::cube_space_for_run(&partitioning, steps, shared);
-        let walks = match (shared, page_steps) {
-            (Some(_), None) => StageLevel::CubeTile,
-            (None, Some(_)) => StageLevel::Walk(1),
-            (_, _) => StageLevel::Walk(0),
+        let walk_outer = match (shared, page_steps) {
+            (Some(_), None) => None,
+            (None, Some(_)) => Some(1),
+            (_, _) => Some(0),
         };
         Self::computed(
             partitioning,
             cube_space,
-            walks,
-            StepCubes::EveryBox(cubes_along_steps),
+            walk_outer,
+            cubes_along_steps,
+            None,
         )
     }
 
@@ -100,15 +89,12 @@ impl DualContractPartitioning {
         let steps = space.extent(S);
         let partitioning = Partitioning::new(space, levels);
         let cube_space = Self::cube_space_for_run(&partitioning, steps, Some(cubes));
-        let walks = match page_steps {
-            None => StageLevel::CubeTile,
-            Some(_) => StageLevel::Walk(0),
-        };
         Self::computed(
             partitioning,
             cube_space,
-            walks,
-            StepCubes::EveryBox(cubes_along_steps),
+            page_steps.map(|_| 0),
+            cubes_along_steps,
+            None,
         )
     }
 
@@ -128,15 +114,13 @@ impl DualContractPartitioning {
         );
         let partitioning = Partitioning::new(space, cubes.cubes(&[KV]).walk_every(&[B]).build());
         let cube_space = partitioning.box_of(ComputeScope::Cube);
-        let walks = match page_steps {
-            Some(_) => StageLevel::Walk(1),
-            None => StageLevel::Walk(0),
-        };
+        let walk_outer = Some(usize::from(page_steps.is_some()));
         Self::computed(
             partitioning,
             cube_space,
-            walks,
-            StepCubes::EveryBox(Self::ONE_CUBE_A_BOX),
+            walk_outer,
+            Self::ONE_CUBE_A_BOX,
+            None,
         )
     }
 
@@ -154,8 +138,9 @@ impl DualContractPartitioning {
         Self::computed(
             partitioning,
             cube_space,
-            StageLevel::Walk(0),
-            StepCubes::Line(cubes),
+            Some(0),
+            Self::ONE_CUBE_A_BOX,
+            Some(cubes),
         )
     }
 
@@ -165,20 +150,13 @@ impl DualContractPartitioning {
         let partitioning =
             Partitioning::new(space, inside.launch_units(&[Q, G, B, KV], cube).build());
         let instance = partitioning.box_of(ComputeScope::Unit);
-        let cube_space = Space::new(
-            &instance
-                .extents()
-                .map(|(dimension, extent)| match dimension == Q {
-                    true => (dimension, extent * units),
-                    false => (dimension, extent),
-                })
-                .collect::<Vec<_>>(),
-        );
+        let cube_space = Self::space_with_extent(&instance, Q, instance.extent(Q) * units);
         Self::computed(
             partitioning,
             cube_space,
-            StageLevel::Walk(0),
-            StepCubes::EveryBox(Self::ONE_CUBE_A_BOX),
+            Some(0),
+            Self::ONE_CUBE_A_BOX,
+            None,
         )
     }
 
@@ -245,15 +223,25 @@ impl DualContractPartitioning {
 }
 
 impl DualContractPartitioning {
+    pub(crate) fn space_with_extent(space: &Space, target: Dimension, value: usize) -> Space {
+        Space::new(
+            &space
+                .extents()
+                .map(|(dim, ext)| (dim, if dim == target { value } else { ext }))
+                .collect::<Vec<_>>(),
+        )
+    }
+
     fn computed(
         partitioning: Partitioning,
         cube_space: Space,
-        walks: StageLevel,
-        step_cubes: StepCubes,
+        walk_outer: Option<usize>,
+        cubes_along_steps: NonZeroUsize,
+        line_cubes: Option<NonZeroUsize>,
     ) -> Self {
-        let stage = match walks {
-            StageLevel::CubeTile => Some(partitioning.box_of(ComputeScope::Cube)),
-            StageLevel::Walk(outer) => Self::walk_inside_cube(&partitioning, &cube_space, outer),
+        let stage = match walk_outer {
+            None => Some(partitioning.box_of(ComputeScope::Cube)),
+            Some(outer) => Self::walk_inside_cube(&partitioning, &cube_space, outer),
         };
         let space = partitioning.space();
         let along = |dimension| {
@@ -263,10 +251,9 @@ impl DualContractPartitioning {
         };
         let boxes = along(Q) * along(G);
         let line_boxes = space.extent(B) * space.extent(KV) * boxes;
-        let (cubes_along_steps, cubes, split_count) = match step_cubes {
-            StepCubes::EveryBox(cubes) => (cubes, boxes * cubes.get(), cubes.get()),
-            StepCubes::Line(cubes) => (
-                Self::ONE_CUBE_A_BOX,
+        let (cubes, split_count) = match line_cubes {
+            None => (boxes * cubes_along_steps.get(), cubes_along_steps.get()),
+            Some(cubes) => (
                 cubes.get(),
                 (cubes.get().div_ceil(line_boxes.max(1)) + 1).next_power_of_two(),
             ),
@@ -297,12 +284,7 @@ impl DualContractPartitioning {
             None => tile.extent(S),
             Some(cubes) => steps.div_ceil(tile.extent(S)).max(1).div_ceil(cubes) * tile.extent(S),
         };
-        Space::new(
-            &tile
-                .extents()
-                .map(|(dimension, extent)| (dimension, if dimension == S { run } else { extent }))
-                .collect::<Vec<_>>(),
-        )
+        Self::space_with_extent(&tile, S, run)
     }
 
     fn paged(step: Levels, page_steps: Option<NonZeroUsize>) -> Levels {
@@ -325,15 +307,20 @@ impl DualContractPartitioning {
         outer: usize,
     ) -> Option<Space> {
         let outermost = &partitioning.levels()[0];
-        let mut enclosing = match (outermost.spans_launch(), outermost.coverage().scope()) {
+        let initial = match (outermost.spans_launch(), outermost.coverage().scope()) {
             (true, Some(scope)) => partitioning.box_of(scope),
             _ => cube_space.clone(),
         };
-        let mut walks = partitioning.levels()[1..].iter().filter_map(|level| {
-            let tile = level.child(&enclosing);
-            enclosing = tile.clone();
-            (level.coverage() == Coverage::Walk && level.tile(S).is_some()).then_some(tile)
-        });
-        walks.nth(outer)
+        partitioning.levels()[1..]
+            .iter()
+            .scan(initial, |enclosing, level| {
+                let tile = level.child(enclosing);
+                *enclosing = tile.clone();
+                Some(
+                    (level.coverage() == Coverage::Walk && level.tile(S).is_some()).then_some(tile),
+                )
+            })
+            .flatten()
+            .nth(outer)
     }
 }

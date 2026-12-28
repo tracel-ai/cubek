@@ -3,10 +3,11 @@
 
 use crate::kernels::binder::AttentionBackwardBinder;
 use crate::kernels::schedule_mapper::AttentionBackwardScheduleMapper;
+use crate::kernels::strategies::base::non_lead;
 use crate::kernels::{
-    AttentionBackwardCopyCastProblem, AttentionBackwardLaunch, AttentionBackwardLhsGradProblem,
-    AttentionBackwardProblem, AttentionBackwardRhsGradProblem, AttentionBackwardTensors,
-    KeyGradientSums, KeyHeads, KeyHeadsBlueprint, fragments_ahead,
+    AttentionBackwardLaunch, AttentionBackwardLhsGradProblem, AttentionBackwardProblem,
+    AttentionBackwardRhsGradProblem, AttentionBackwardTensors, KeyHeads, KeyHeadsBlueprint,
+    fragments_ahead,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
@@ -72,20 +73,20 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
     /// apart.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = CubeStagedAttentionBackwardSettings::DEFAULT;
-        let queries = CubeDualContractGradSettings::listed_row_microkernels(hw)
-            .into_iter()
-            .skip(1)
-            .map(|query_gradient| Self::Settings {
+        let queries = non_lead(
+            CubeDualContractGradSettings::listed_row_microkernels(hw),
+            |query_gradient| Self::Settings {
                 query_gradient,
                 ..lead
-            });
-        let keys = CubeDualContractGradSettings::listed_col_microkernels(hw)
-            .into_iter()
-            .skip(1)
-            .map(|key_gradient| Self::Settings {
+            },
+        );
+        let keys = non_lead(
+            CubeDualContractGradSettings::listed_col_microkernels(hw),
+            |key_gradient| Self::Settings {
                 key_gradient,
                 ..lead
-            });
+            },
+        );
         let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
         // The lead's ring and two stages in flight, each with its fragments loaded ahead.
         let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE], |pipelining| {
@@ -113,7 +114,7 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         let narrow_keys = [(2, 2), (2, 4), (4, 2), (4, 4), (8, 4)].map(|(queries, planes)| {
             CubeColGradMicrokernelSettings {
                 plane: PlaneColGradMicrokernelSettings::fragments(1, queries).score_in_fragments(),
-                planes_along_keys: NonZeroUsize::new(planes).unwrap(),
+                planes_along_keys: NonZeroUsize::MIN.saturating_add(planes - 1),
             }
         });
         let both = narrow_keys
@@ -135,16 +136,16 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
             .properties
             .atomic_type_usage(cubecl::ir::Type::atomic(AttentionBackwardProblem::SUM))
             .contains(cubecl::features::AtomicUsage::Add);
-        let apart = match has_atomic_add {
-            true => both
-                .iter()
-                .map(|settings| Self::Settings {
+        let apart = has_atomic_add
+            .then(|| {
+                both.iter().map(|settings| Self::Settings {
                     key_heads: KeyHeads::Apart,
                     ..*settings
                 })
-                .collect::<Vec<_>>(),
-            false => Vec::new(),
-        };
+            })
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         core::iter::once(lead)
             .chain(queries)
             .chain(keys)
@@ -162,11 +163,9 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         problem: &AttentionBackwardProblem,
         settings: &Self::Settings,
     ) -> Result<Self::Blueprint, Decline> {
-        let lhs_problem = AttentionBackwardLhsGradProblem::from_problem(problem);
-        let rhs_problem = AttentionBackwardRhsGradProblem::from_problem(problem);
         let queries = AttentionBackwardBinder::prepare_stage(
             hw,
-            &lhs_problem,
+            &AttentionBackwardLhsGradProblem::from_problem(problem),
             &AttentionBackwardScheduleMapper::map_cube_row(
                 settings.query_gradient,
                 settings.pipelining,
@@ -174,28 +173,19 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         )?;
         let keys_launch = AttentionBackwardBinder::prepare_stage(
             hw,
-            &rhs_problem,
+            &AttentionBackwardRhsGradProblem::from_problem(problem),
             &AttentionBackwardScheduleMapper::map_cube_col(
                 settings.key_gradient,
                 settings.pipelining,
                 settings.key_heads,
             ),
         )?;
-        let keys = match settings.key_heads {
-            KeyHeads::Together => KeyHeadsBlueprint::Together(keys_launch),
-            KeyHeads::Apart => {
-                let cast_problem = AttentionBackwardCopyCastProblem::key_gradients(problem);
-                let cast = AttentionBackwardBinder::prepare_stage(
-                    hw,
-                    &cast_problem,
-                    &AttentionBackwardScheduleMapper::map_copy_cast(),
-                )?;
-                KeyHeadsBlueprint::Apart {
-                    sums: keys_launch,
-                    cast,
-                }
-            }
-        };
+        let keys = AttentionBackwardBinder::prepare_key_heads(
+            hw,
+            problem,
+            settings.key_heads,
+            keys_launch,
+        )?;
         Ok(CubeStagedAttentionBackwardBlueprint { queries, keys })
     }
 
@@ -205,33 +195,21 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         blueprint: Self::Blueprint,
     ) -> Result<(), Decline> {
         AttentionBackwardBinder::bind_and_launch_row_grad(tensors, &blueprint.queries)?;
-        match &blueprint.keys {
-            KeyHeadsBlueprint::Together(walk) => {
-                AttentionBackwardBinder::bind_and_launch_col_grad(tensors, walk, None)?;
-            }
-            KeyHeadsBlueprint::Apart { sums: walk, cast } => {
-                let sums = KeyGradientSums::zeros(tensors);
-                AttentionBackwardBinder::bind_and_launch_col_grad(tensors, walk, Some(&sums))?;
-                AttentionBackwardBinder::bind_and_launch_cast_keys(tensors, cast, &sums)?;
-            }
-        }
-        Ok(())
+        AttentionBackwardBinder::dispatch_key_heads(&blueprint.keys, tensors, |walk, sums| {
+            AttentionBackwardBinder::bind_and_launch_col_grad(tensors, walk, sums)
+        })
     }
 
     fn estimates(
         _problem: &AttentionBackwardProblem,
         blueprint: &Self::Blueprint,
     ) -> Vec<KernelEstimate> {
-        let queries = AttentionBackwardBinder::estimate_stage(&blueprint.queries);
-        match &blueprint.keys {
-            KeyHeadsBlueprint::Together(walk) => {
-                vec![queries, AttentionBackwardBinder::estimate_stage(walk)]
-            }
-            KeyHeadsBlueprint::Apart { sums: walk, cast } => vec![
-                queries,
-                AttentionBackwardBinder::estimate_stage(walk),
-                AttentionBackwardBinder::estimate_stage(cast),
-            ],
-        }
+        core::iter::once(AttentionBackwardBinder::estimate_stage(&blueprint.queries))
+            .chain(
+                AttentionBackwardBinder::key_heads_estimates(&blueprint.keys)
+                    .into_iter()
+                    .flatten(),
+            )
+            .collect()
     }
 }

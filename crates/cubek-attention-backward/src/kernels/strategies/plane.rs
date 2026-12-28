@@ -3,6 +3,7 @@
 
 use crate::kernels::binder::AttentionBackwardBinder;
 use crate::kernels::schedule_mapper::AttentionBackwardScheduleMapper;
+use crate::kernels::strategies::base::non_lead;
 use crate::kernels::{
     AttentionBackwardLaunch, AttentionBackwardLhsGradProblem, AttentionBackwardProblem,
     AttentionBackwardRhsGradProblem, AttentionBackwardTensors, fragments_ahead,
@@ -36,7 +37,7 @@ impl PlaneFragmentAttentionBackwardSettings {
     pub const DEFAULT: Self = Self {
         query_gradient: PlaneRowGradMicrokernelSettings::DEFAULT,
         key_gradient: PlaneColGradMicrokernelSettings::DEFAULT,
-        planes: NonZeroUsize::new(1).unwrap(),
+        planes: NonZeroUsize::MIN,
         pipelining: Pipelining::SINGLE,
     };
 }
@@ -66,20 +67,20 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
     /// two planes a cube, and two stages in flight.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = PlaneFragmentAttentionBackwardSettings::DEFAULT;
-        let queries = PlaneDualContractGradSettings::listed_row_microkernels(hw)
-            .into_iter()
-            .skip(1)
-            .map(|query_gradient| Self::Settings {
+        let queries = non_lead(
+            PlaneDualContractGradSettings::listed_row_microkernels(hw),
+            |query_gradient| Self::Settings {
                 query_gradient,
                 ..lead
-            });
-        let keys = PlaneDualContractGradSettings::listed_col_microkernels(hw)
-            .into_iter()
-            .skip(1)
-            .map(|key_gradient| Self::Settings {
+            },
+        );
+        let keys = non_lead(
+            PlaneDualContractGradSettings::listed_col_microkernels(hw),
+            |key_gradient| Self::Settings {
                 key_gradient,
                 ..lead
-            });
+            },
+        );
         let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
         // The lead's ring and two stages in flight, each with its fragments loaded ahead.
         let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE], |pipelining| {
@@ -89,7 +90,7 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
             .chain(queries)
             .chain(keys)
             .chain([Self::Settings {
-                planes: NonZeroUsize::new(2).unwrap(),
+                planes: NonZeroUsize::MIN.saturating_add(1),
                 ..lead
             }])
             .chain(rings)

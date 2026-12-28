@@ -198,13 +198,21 @@ impl WalkCount {
     }
 
     /// Extends a column-owned walk count with atomic `f32` `LhsGrad` accumulation (`JointGrad`).
-    pub fn adding_row_gradient(mut self) -> Self {
-        self.operations += products(&self.owner, &[D]);
-        self.writes.push(WalkStream::once(
-            DualContractGradOperand::LhsGrad,
-            DualContractGradSpecs::SUM,
-        ));
-        self
+    pub fn adding_row_gradient(self) -> Self {
+        let operations = self.operations + products(&self.owner, &[D]);
+        let writes = self
+            .writes
+            .into_iter()
+            .chain([WalkStream::once(
+                DualContractGradOperand::LhsGrad,
+                DualContractGradSpecs::SUM,
+            )])
+            .collect();
+        Self {
+            operations,
+            writes,
+            ..self
+        }
     }
 
     /// Attaches shared-memory staging and pipelining depth to this walk count.

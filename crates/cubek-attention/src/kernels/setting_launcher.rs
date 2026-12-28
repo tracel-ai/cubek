@@ -19,8 +19,8 @@ use cubecl::zspace::Tiling;
 use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::striding::row_major_contiguous_strides;
 use cubek_compose::{
-    DualContractBindMeta, HypercubeMergeArgs, KernelOperandsLaunch, LaunchOperands,
-    OnlineSoftmaxMergeBindMeta, PreparedLaunch, RawOutputsLaunch, RawTensorLaunch, VoidDestination,
+    Composable, DualContractBindMeta, HypercubeMergeArgs, KernelOperandsLaunch, LaunchOperands,
+    PreparedLaunch, RawOutputsLaunch, RawTensorLaunch, VoidDestination, WorkspacePolicy,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
@@ -127,7 +127,7 @@ impl AttentionSettingLauncher {
         let binding = binder.bind_prepared(main, meta, &query_arg)?;
 
         if let Some(cast) = bound_cast {
-            cast.launch(client)?;
+            launch_raw_stage(client, cast)?;
         }
         launch_main(
             client,
@@ -141,7 +141,7 @@ impl AttentionSettingLauncher {
             arrivals,
         )?;
         if let Some(merge) = bound_merge {
-            merge.launch(client)?;
+            launch_raw_stage(client, merge)?;
         }
         Ok(())
     }
@@ -242,7 +242,7 @@ impl AttentionSettingLauncher {
         converted: &PlainTensor,
     ) -> Result<(), Decline> {
         let bound = prepare_bound_query_cast(client, prepared, problem, query, converted)?;
-        bound.launch(client)
+        launch_raw_stage(client, bound)
     }
 
     /// Prepares the plane-scope split-keys online-softmax merge helper for `problem` on `hw`.
@@ -314,6 +314,23 @@ impl AttentionSettingLauncher {
     }
 }
 
+fn prepare_stage<P: Composable>(
+    hw: &Hardware,
+    problem: &P,
+    settings: &cubek_compose::settings::ScopeSettings,
+    workspace: WorkspacePolicy,
+    include_estimate: bool,
+) -> Result<PreparedLaunch, Decline> {
+    match include_estimate {
+        true => {
+            PreparedLaunch::prepare_composable_estimated(hw, problem, settings, workspace, None)
+        }
+        false => {
+            PreparedLaunch::prepare_composable_with_workspace(hw, problem, settings, workspace)
+        }
+    }
+}
+
 fn prepare_inner(
     hw: &Hardware,
     problem: &AttentionRoutineProblem,
@@ -322,21 +339,7 @@ fn prepare_inner(
 ) -> Result<AttentionPrepared, Decline> {
     let scope_settings = AttentionScheduleMapper::map_settings(settings);
     let workspace = AttentionScheduleMapper::map_workspace_policy(problem.workspace);
-    let main = match include_estimate {
-        true => PreparedLaunch::prepare_composable_estimated(
-            hw,
-            problem,
-            &scope_settings,
-            workspace,
-            None,
-        )?,
-        false => PreparedLaunch::prepare_composable_with_workspace(
-            hw,
-            problem,
-            &scope_settings,
-            workspace,
-        )?,
-    };
+    let main = prepare_stage(hw, problem, &scope_settings, workspace, include_estimate)?;
     let Some(meta) = main.dual_contract_meta() else {
         return Breakable::broken(PREPARED_REQUIRES_DUAL_CONTRACT_META);
     };
@@ -350,16 +353,13 @@ fn prepare_inner(
             );
             let merge_settings =
                 AttentionScheduleMapper::map_split_merge_settings(meta.slot_width_scalars);
-            let merge_launch = match include_estimate {
-                true => PreparedLaunch::prepare_composable_estimated(
-                    hw,
-                    &merge_problem,
-                    &merge_settings,
-                    cubek_compose::WorkspacePolicy::Absent,
-                    None,
-                )?,
-                false => PreparedLaunch::prepare_composable(hw, &merge_problem, &merge_settings)?,
-            };
+            let merge_launch = prepare_stage(
+                hw,
+                &merge_problem,
+                &merge_settings,
+                WorkspacePolicy::Absent,
+                include_estimate,
+            )?;
             Some((merge_problem, merge_launch))
         }
         false => None,
@@ -372,16 +372,13 @@ fn prepare_inner(
             cast_bytes.held_by(problem.workspace)?;
             cast_bytes.fits_allocation_limit(hw.properties.memory.max_page_size)?;
             let cast_settings = AttentionScheduleMapper::map_query_cast_settings();
-            let cast_launch = match include_estimate {
-                true => PreparedLaunch::prepare_composable_estimated(
-                    hw,
-                    &cast_problem,
-                    &cast_settings,
-                    cubek_compose::WorkspacePolicy::Absent,
-                    None,
-                )?,
-                false => PreparedLaunch::prepare_composable(hw, &cast_problem, &cast_settings)?,
-            };
+            let cast_launch = prepare_stage(
+                hw,
+                &cast_problem,
+                &cast_settings,
+                WorkspacePolicy::Absent,
+                include_estimate,
+            )?;
             Some((cast_problem, cast_launch))
         }
         None => None,
@@ -404,59 +401,24 @@ fn prepare_inner(
     ))
 }
 
-struct BoundQueryCast {
-    launch: PreparedLaunch,
-    partitioning: cubek_compose::PartitioningArg,
-    operands: KernelOperandsLaunch,
-    raw_out: RawOutputsLaunch,
-    elements: [ElemType; 4],
+struct BoundRawStage {
+    pub launch: PreparedLaunch,
+    pub launch_operands: LaunchOperands,
+    pub raw_out: RawOutputsLaunch,
 }
 
-impl BoundQueryCast {
-    fn launch(self, client: &Client) -> Result<(), Decline> {
-        self.launch
-            .execute_raw::<VoidDestination, StoredTileOperand>(
-                client,
-                LaunchOperands {
-                    partitioning: self.partitioning,
-                    operands: self.operands,
-                    elements: self.elements,
-                    output_width_count: 1,
-                },
-                None,
-                (),
-                None,
-                Some(self.raw_out),
-                None,
-            )
-    }
-}
-
-struct BoundMerge {
-    launch: PreparedLaunch,
-    partitioning: cubek_compose::PartitioningArg,
-    raw_out: RawOutputsLaunch,
-    meta: OnlineSoftmaxMergeBindMeta,
-}
-
-impl BoundMerge {
-    fn launch(self, client: &Client) -> Result<(), Decline> {
-        self.launch
-            .execute_raw::<VoidDestination, StoredTileOperand>(
-                client,
-                LaunchOperands {
-                    partitioning: self.partitioning,
-                    operands: KernelOperandsLaunch::empty(),
-                    elements: self.meta.kernel_elements,
-                    output_width_count: self.meta.slot_width_scalars,
-                },
-                None,
-                (),
-                None,
-                Some(self.raw_out),
-                None,
-            )
-    }
+fn launch_raw_stage(client: &Client, stage: BoundRawStage) -> Result<(), Decline> {
+    stage
+        .launch
+        .execute_raw::<VoidDestination, StoredTileOperand>(
+            client,
+            stage.launch_operands,
+            None,
+            (),
+            None,
+            Some(stage.raw_out),
+            None,
+        )
 }
 
 fn prepare_bound_query_cast(
@@ -465,7 +427,7 @@ fn prepare_bound_query_cast(
     problem: &AttentionQueryCastProblem,
     query: &PlainTensor,
     converted: &PlainTensor,
-) -> Result<BoundQueryCast, Decline> {
+) -> Result<BoundRawStage, Decline> {
     let launcher = prepared.launcher(client)?;
     let strides = &query.binding().strides;
     let distinct = AttentionSettingLauncher::distinct_shape(&query.binding().shape, strides);
@@ -481,19 +443,22 @@ fn prepare_bound_query_cast(
         written.binding().clone().into_tensor_arg(),
         dst_elem,
     ));
-    Ok(BoundQueryCast {
+    Ok(BoundRawStage {
         launch: prepared.clone(),
-        partitioning: launcher.partitioning_arg(),
-        operands,
+        launch_operands: LaunchOperands {
+            partitioning: launcher.partitioning_arg(),
+            operands,
+            elements: [src_elem, src_elem, dst_elem, dst_elem],
+            output_width_count: 1,
+        },
         raw_out,
-        elements: [src_elem, src_elem, dst_elem, dst_elem],
     })
 }
 
 fn bind_query_cast(
     binder: &AttentionBinder,
     query_cast: Option<&(AttentionQueryCastProblem, PreparedLaunch)>,
-) -> Result<(AttentionQueryArg, Option<BoundQueryCast>), Decline> {
+) -> Result<(AttentionQueryArg, Option<BoundRawStage>), Decline> {
     let Some((problem, launch)) = query_cast else {
         return Ok((AttentionQueryArg::AsStored, None));
     };
@@ -547,11 +512,28 @@ fn carve_arrivals_if_needed(
         .map(Some)
 }
 
+fn partial_slots_raw(
+    slots: [cubecl::prelude::TensorArg; 3],
+    sum_elem: ElemType,
+    slot_width_scalars: usize,
+    out: Option<RawTensorLaunch>,
+    logsumexp: Option<RawTensorLaunch>,
+) -> RawOutputsLaunch {
+    let [slot_out, slot_max, slot_sum] = slots;
+    RawOutputsLaunch::partial_slots(
+        RawTensorLaunch::vectorized(slot_out, sum_elem, slot_width_scalars),
+        RawTensorLaunch::scalar(slot_max, sum_elem),
+        RawTensorLaunch::scalar(slot_sum, sum_elem),
+        out,
+        logsumexp,
+    )
+}
+
 fn bind_merge_if_needed(
     binder: &AttentionBinder,
     merge: Option<&(AttentionSplitMergeProblem, PreparedLaunch)>,
     slots: Option<&AttentionPartialSlots>,
-) -> Result<Option<BoundMerge>, Decline> {
+) -> Result<Option<BoundRawStage>, Decline> {
     let Some((problem, launch)) = merge else {
         return Ok(None);
     };
@@ -565,12 +547,12 @@ fn bind_merge_if_needed(
     let AttentionMergeArgs {
         out,
         logsumexp,
-        slots: [slot_out, slot_max, slot_sum],
+        slots,
     } = binder.merge_args(slots);
-    let raw_out = RawOutputsLaunch::partial_slots(
-        RawTensorLaunch::vectorized(slot_out, problem.sum_elem, meta.slot_width_scalars),
-        RawTensorLaunch::scalar(slot_max, problem.sum_elem),
-        RawTensorLaunch::scalar(slot_sum, problem.sum_elem),
+    let raw_out = partial_slots_raw(
+        slots,
+        problem.sum_elem,
+        meta.slot_width_scalars,
         Some(RawTensorLaunch::vectorized(
             out,
             problem.out_elem,
@@ -578,11 +560,15 @@ fn bind_merge_if_needed(
         )),
         logsumexp.map(|t| RawTensorLaunch::scalar(t, problem.sum_elem)),
     );
-    Ok(Some(BoundMerge {
+    Ok(Some(BoundRawStage {
         launch: launch.clone(),
-        partitioning: launcher.partitioning_arg(),
+        launch_operands: LaunchOperands {
+            partitioning: launcher.partitioning_arg(),
+            operands: KernelOperandsLaunch::empty(),
+            elements: meta.kernel_elements,
+            output_width_count: meta.slot_width_scalars,
+        },
         raw_out,
-        meta,
     }))
 }
 
@@ -602,8 +588,8 @@ fn launch_main(
     arrivals: Option<PlainTensor>,
 ) -> Result<(), Decline> {
     match main.blueprint().scope() {
-        Scope::Unit => launch_unit_main(client, main, meta, problem, binding),
-        Scope::Cube => launch_cube_main(client, main, meta, problem, binding),
+        Scope::Unit => launch_buffered_main(client, main, meta, problem, binding, false),
+        Scope::Cube => launch_buffered_main(client, main, meta, problem, binding, true),
         Scope::Hypercube => launch_hypercube_main(
             client, main, meta, kernel, problem, binder, binding, slots, arrivals,
         ),
@@ -611,51 +597,23 @@ fn launch_main(
     }
 }
 
-fn launch_unit_main(
+fn launch_buffered_main(
     client: &Client,
     main: &PreparedLaunch,
     meta: &DualContractBindMeta,
     problem: &AttentionRoutineProblem,
     binding: AttentionBinding,
-) -> Result<(), Decline> {
-    let (key, value) = binding.cache.into_tiles()?;
-    let operands = KernelOperandsLaunch::dual_contract(
-        binding.query,
-        key,
-        value,
-        None,
-        binding.mask,
-        binding.distance_bias,
-        RawTensorLaunch::u32(binding.lengths),
-        None,
-        &[binding.query_count, problem.key_count as u32],
-        binding.scale,
-    );
-    main.execute_raw::<Buffered, StoredTileOperand>(
-        client,
-        LaunchOperands {
-            partitioning: binding.launcher.partitioning_arg(),
-            operands,
-            elements: meta.kernel_elements,
-            output_width_count: 1,
-        },
-        None,
-        (binding.out, Write::Replace),
-        binding.logsumexp,
-        None,
-        None,
-    )
-}
-
-fn launch_cube_main(
-    client: &Client,
-    main: &PreparedLaunch,
-    meta: &DualContractBindMeta,
-    problem: &AttentionRoutineProblem,
-    binding: AttentionBinding,
+    is_cube: bool,
 ) -> Result<(), Decline> {
     let (key, value) = binding.cache.into_tiles()?;
     let max_q_blocks = problem.query_count.div_ceil(meta.box_row_count) as u32;
+    let query_ends = optional_raw_u32(is_cube, binding.query_ends);
+    let cube_scalars = [binding.query_count, max_q_blocks, problem.key_count as u32];
+    let unit_scalars = [binding.query_count, problem.key_count as u32];
+    let scalars: &[u32] = match is_cube {
+        true => &cube_scalars,
+        false => &unit_scalars,
+    };
     let operands = KernelOperandsLaunch::dual_contract(
         binding.query,
         key,
@@ -664,8 +622,8 @@ fn launch_cube_main(
         binding.mask,
         binding.distance_bias,
         RawTensorLaunch::u32(binding.lengths),
-        binding.query_ends.map(RawTensorLaunch::u32),
-        &[binding.query_count, max_q_blocks, problem.key_count as u32],
+        query_ends,
+        scalars,
         binding.scale,
     );
     main.execute_raw::<Buffered, StoredTileOperand>(
@@ -674,7 +632,10 @@ fn launch_cube_main(
             partitioning: binding.launcher.partitioning_arg(),
             operands,
             elements: meta.kernel_elements,
-            output_width_count: main.width(),
+            output_width_count: match is_cube {
+                true => main.width(),
+                false => 1,
+            },
         },
         None,
         (binding.out, Write::Replace),
@@ -703,157 +664,84 @@ fn launch_hypercube_main(
         return Breakable::broken(PREPARED_REQUIRES_SLOTS);
     };
     let arrivals_arg = arrivals.map(|t| t.binding().clone().into_tensor_arg().into_buffer_arg());
+    let arrivals = match (meta.needs_arrivals, arrivals_arg) {
+        (true, None) => return Breakable::broken(PREPARED_REQUIRES_ARRIVALS),
+        (true, Some(arg)) => Some(arg),
+        (false, _) => None,
+    };
     let sum_elem = AttentionRoutineProblem::SUM;
+    let scalars = [binding.query_count, problem.key_count as u32];
 
     match kernel {
-        AttentionKernel::HypercubeLastArrivalShuffle => {
-            let Some(arrivals_arg) = arrivals_arg else {
-                return Breakable::broken(PREPARED_REQUIRES_ARRIVALS);
-            };
-            let AttentionMergeArgs {
-                out,
-                logsumexp,
-                slots: [slot_out, slot_max, slot_sum],
-            } = binder.merge_args(slots);
+        AttentionKernel::HypercubeLastArrivalShuffle | AttentionKernel::HypercubeShufflePartial => {
+            let last_arrival = meta.needs_arrivals;
             let (key, value, fixup, packed) = unpack_cache(binding.cache);
-            let lse_raw = (!packed)
-                .then_some(logsumexp)
-                .flatten()
-                .map(|t| RawTensorLaunch::scalar(t, sum_elem));
-            let raw_out = RawOutputsLaunch::partial_slots(
-                RawTensorLaunch::vectorized(slot_out, sum_elem, meta.slot_width_scalars),
-                RawTensorLaunch::scalar(slot_max, sum_elem),
-                RawTensorLaunch::scalar(slot_sum, sum_elem),
-                Some(RawTensorLaunch::scalar(out, problem.elements.out)),
-                lse_raw,
-            );
-            let operands = KernelOperandsLaunch::dual_contract(
-                binding.query,
-                key,
-                value,
-                fixup,
-                binding.mask,
-                binding.distance_bias,
-                RawTensorLaunch::u32(binding.lengths),
-                binding.query_ends.map(RawTensorLaunch::u32),
-                &[binding.query_count, problem.key_count as u32],
-                binding.scale,
-            );
-            main.execute_hypercube::<VoidDestination, StoredTileOperand>(
-                client,
-                LaunchOperands {
-                    partitioning: binding.launcher.partitioning_arg(),
-                    operands,
-                    elements: meta.kernel_elements,
-                    output_width_count: main.width(),
-                },
-                None,
-                (),
-                HypercubeMergeArgs {
-                    aux_out0: None,
-                    aux_out1: None,
-                    slots: None,
-                    arrivals: Some(arrivals_arg),
-                    raw_outputs: Some(raw_out),
-                },
-                None,
-            )
-        }
-        AttentionKernel::HypercubeShufflePartial => {
-            let [slot_out, slot_max, slot_sum] = slots.to_args();
-            let (key, value, fixup, _) = unpack_cache(binding.cache);
-            let raw_out = RawOutputsLaunch::partial_slots(
-                RawTensorLaunch::vectorized(slot_out, sum_elem, meta.slot_width_scalars),
-                RawTensorLaunch::scalar(slot_max, sum_elem),
-                RawTensorLaunch::scalar(slot_sum, sum_elem),
-                None,
-                None,
-            );
-            let operands = KernelOperandsLaunch::dual_contract(
-                binding.query,
-                key,
-                value,
-                fixup,
-                binding.mask,
-                binding.distance_bias,
-                RawTensorLaunch::u32(binding.lengths),
-                None,
-                &[binding.query_count, problem.key_count as u32],
-                binding.scale,
-            );
-            main.execute_hypercube::<VoidDestination, StoredTileOperand>(
-                client,
-                LaunchOperands {
-                    partitioning: binding.launcher.partitioning_arg(),
-                    operands,
-                    elements: meta.kernel_elements,
-                    output_width_count: main.width(),
-                },
-                None,
-                (),
-                HypercubeMergeArgs {
-                    aux_out0: None,
-                    aux_out1: None,
-                    slots: None,
-                    arrivals: None,
-                    raw_outputs: Some(raw_out),
-                },
-                None,
-            )
-        }
-        AttentionKernel::HypercubeFragmentPartial => {
-            let [slot_out, slot_max, slot_sum] = slots.to_args();
-            let (key, value) = binding.cache.into_tiles()?;
-            let raw_out = RawOutputsLaunch::partial_slots(
-                RawTensorLaunch::vectorized(slot_out, sum_elem, meta.slot_width_scalars),
-                RawTensorLaunch::scalar(slot_max, sum_elem),
-                RawTensorLaunch::scalar(slot_sum, sum_elem),
-                None,
-                None,
-            );
-            let operands = KernelOperandsLaunch::dual_contract(
-                binding.query,
-                key,
-                value,
-                None,
-                binding.mask,
-                binding.distance_bias,
-                RawTensorLaunch::u32(binding.lengths),
-                None,
-                &[binding.query_count, problem.key_count as u32],
-                binding.scale,
-            );
-            main.execute_hypercube::<Buffered, StoredTileOperand>(
-                client,
-                LaunchOperands {
-                    partitioning: binding.launcher.partitioning_arg(),
-                    operands,
-                    elements: meta.kernel_elements,
-                    output_width_count: 1,
-                },
-                None,
-                (binding.out, Write::Replace),
-                HypercubeMergeArgs {
-                    aux_out0: None,
-                    aux_out1: None,
-                    slots: None,
-                    arrivals: None,
-                    raw_outputs: Some(raw_out),
-                },
-                None,
-            )
-        }
-        AttentionKernel::HypercubeLastArrivalFragment
-        | AttentionKernel::HypercubeStreamFragment => {
-            let Some(arrivals_arg) = arrivals_arg else {
-                return Breakable::broken(PREPARED_REQUIRES_ARRIVALS);
+            let raw_out = match last_arrival {
+                true => {
+                    let AttentionMergeArgs {
+                        out,
+                        logsumexp,
+                        slots,
+                    } = binder.merge_args(slots);
+                    let lse_raw = (!packed)
+                        .then_some(logsumexp)
+                        .flatten()
+                        .map(|t| RawTensorLaunch::scalar(t, sum_elem));
+                    partial_slots_raw(
+                        slots,
+                        sum_elem,
+                        meta.slot_width_scalars,
+                        Some(RawTensorLaunch::scalar(out, problem.elements.out)),
+                        lse_raw,
+                    )
+                }
+                false => partial_slots_raw(
+                    slots.to_args(),
+                    sum_elem,
+                    meta.slot_width_scalars,
+                    None,
+                    None,
+                ),
             };
-            let [slot_out, slot_max, slot_sum] = slots.to_args();
+            let query_ends = optional_raw_u32(last_arrival, binding.query_ends);
+            let operands = KernelOperandsLaunch::dual_contract(
+                binding.query,
+                key,
+                value,
+                fixup,
+                binding.mask,
+                binding.distance_bias,
+                RawTensorLaunch::u32(binding.lengths),
+                query_ends,
+                &scalars,
+                binding.scale,
+            );
+            main.execute_hypercube::<VoidDestination, StoredTileOperand>(
+                client,
+                LaunchOperands {
+                    partitioning: binding.launcher.partitioning_arg(),
+                    operands,
+                    elements: meta.kernel_elements,
+                    output_width_count: main.width(),
+                },
+                None,
+                (),
+                HypercubeMergeArgs {
+                    arrivals,
+                    raw_outputs: Some(raw_out),
+                    ..HypercubeMergeArgs::empty()
+                },
+                None,
+            )
+        }
+        AttentionKernel::HypercubeFragmentPartial
+        | AttentionKernel::HypercubeLastArrivalFragment
+        | AttentionKernel::HypercubeStreamFragment => {
             let (key, value) = binding.cache.into_tiles()?;
-            let raw_out = RawOutputsLaunch::partial_slots(
-                RawTensorLaunch::vectorized(slot_out, sum_elem, meta.slot_width_scalars),
-                RawTensorLaunch::scalar(slot_max, sum_elem),
-                RawTensorLaunch::scalar(slot_sum, sum_elem),
+            let raw_out = partial_slots_raw(
+                slots.to_args(),
+                sum_elem,
+                meta.slot_width_scalars,
                 None,
                 None,
             );
@@ -866,7 +754,7 @@ fn launch_hypercube_main(
                 binding.distance_bias,
                 RawTensorLaunch::u32(binding.lengths),
                 None,
-                &[binding.query_count, problem.key_count as u32],
+                &scalars,
                 binding.scale,
             );
             main.execute_hypercube::<Buffered, StoredTileOperand>(
@@ -880,17 +768,26 @@ fn launch_hypercube_main(
                 None,
                 (binding.out, Write::Replace),
                 HypercubeMergeArgs {
-                    aux_out0: binding.logsumexp,
-                    aux_out1: None,
-                    slots: None,
-                    arrivals: Some(arrivals_arg),
+                    aux_out0: meta.needs_arrivals.then_some(binding.logsumexp).flatten(),
+                    arrivals,
                     raw_outputs: Some(raw_out),
+                    ..HypercubeMergeArgs::empty()
                 },
                 None,
             )
         }
         _ => Breakable::broken(PREPARED_REQUIRES_DUAL_CONTRACT_META),
     }
+}
+
+fn optional_raw_u32(
+    enabled: bool,
+    tensor: Option<cubecl::prelude::TensorArg>,
+) -> Option<RawTensorLaunch> {
+    enabled
+        .then_some(tensor)
+        .flatten()
+        .map(RawTensorLaunch::u32)
 }
 
 fn unpack_cache(

@@ -11,7 +11,6 @@ use cubek_microkernel::dual_contract_grad::{
 };
 use cubek_std::band::BandVisibility;
 use cubek_std::microkernel::StagedOperand;
-use cubek_std::operand::TensorId;
 
 use crate::planning::StagePlan;
 use crate::prepare::extract::StageExtractor;
@@ -29,6 +28,14 @@ pub const DUAL_CONTRACT_GRAD_ONE_HEAD_GROUP: Decline = Decline::Unserved {
 
 const UNSUPPORTED_DUAL_CONTRACT_GRAD: &str =
     "stage does not match a recomputed-probability adjoint dual-contraction graph";
+const UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE: Decline = Decline::Unserved {
+    why: UNSUPPORTED_DUAL_CONTRACT_GRAD,
+};
+const DIMS_LHS: [Dimension; 5] = [B, KV, G, Q, D];
+const DIMS_RHS0: [Dimension; 4] = [B, KV, S, D];
+const DIMS_RHS1: [Dimension; 4] = [B, KV, S, DV];
+const DIMS_OUT_GRAD: [Dimension; 5] = [B, KV, G, Q, DV];
+const DIMS_ROW_DOT: [Dimension; 4] = [B, KV, G, Q];
 
 /// Structural role of an adjoint dual-contraction stage resolved strictly from its contracted
 /// gradient outputs.
@@ -91,126 +98,96 @@ impl DualContractGradSpecs {
         let extractor = StageExtractor::new(stage);
         let nodes = stage.problem.nodes();
 
-        let mut score_in: Option<(TensorId, TensorId)> = None;
-        let mut d_probs_in: Option<(TensorId, TensorId)> = None;
-        let mut visibility = BandVisibility::All;
-        let mut exp2_input: Option<TensorId> = None;
+        let exp2_input = nodes
+            .iter()
+            .rev()
+            .find(|node| node.problem == ElementaryProblem::Map(MapOp::Exp2))
+            .and_then(|node| node.inputs.first().copied())
+            .ok_or(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)?;
 
-        let mut d_lhs_id = None;
-        let mut d_rhs0_id = None;
-        let mut d_rhs1_id = None;
-        let mut row_dot_id = None;
-        let mut lse_id = None;
-        let mut out_id = None;
+        let visibility = nodes
+            .iter()
+            .rev()
+            .find_map(|node| match node.problem {
+                ElementaryProblem::Map(MapOp::BandMask { visibility, .. }) => Some(visibility),
+                _ => None,
+            })
+            .unwrap_or(BandVisibility::All);
 
-        for node in nodes {
-            if node.problem == ElementaryProblem::Map(MapOp::Exp2) {
-                exp2_input = node.inputs.first().copied();
-            }
-        }
-
-        for node in nodes {
-            match &node.problem {
-                ElementaryProblem::Contract { dims, .. } => {
-                    if dims.as_slice() == [D] && score_in.is_none() && node.inputs.len() == 2 {
-                        score_in = Some((node.inputs[0], node.inputs[1]));
-                    } else if dims.as_slice() == [DV]
-                        && d_probs_in.is_none()
-                        && node.inputs.len() == 2
+        let (score_in, d_probs_in, lse_id, sub_row_dot_id, out_id) = nodes.iter().try_fold(
+            (None, None, None, None, None),
+            |(score, d_probs, lse, row_dot, out), node| -> Result<_, Decline> {
+                match (&node.problem, node.inputs.as_slice()) {
+                    (ElementaryProblem::Contract { dims, .. }, &[a, b])
+                        if dims.as_slice() == [D] =>
                     {
-                        d_probs_in = Some((node.inputs[0], node.inputs[1]));
+                        Ok((score.or(Some((a, b))), d_probs, lse, row_dot, out))
                     }
-                }
-                ElementaryProblem::Map(MapOp::BandMask {
-                    visibility: vis, ..
-                }) => {
-                    visibility = *vis;
-                }
-                ElementaryProblem::Map(MapOp::Sub) if node.inputs.len() == 2 => {
-                    let rhs = extractor
-                        .extract_operand(node.inputs[1], UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
-                    if rhs.spec.dims.as_slice() == [B, KV, G, Q] {
-                        if node.outputs.first().copied() == exp2_input {
-                            lse_id = Some(node.inputs[1]);
-                        } else if row_dot_id.is_none() {
-                            row_dot_id = Some(node.inputs[1]);
-                        }
-                    }
-                }
-                ElementaryProblem::Map(MapOp::Mul) if node.inputs.len() == 2 => {
-                    let a = extractor
-                        .extract_operand(node.inputs[0], UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
-                    let b = extractor
-                        .extract_operand(node.inputs[1], UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
-                    if a.spec.dims.as_slice() == [B, KV, G, Q, DV]
-                        && b.spec.dims.as_slice() == [B, KV, G, Q, DV]
-                        && out_id.is_none()
+                    (ElementaryProblem::Contract { dims, .. }, &[a, b])
+                        if dims.as_slice() == [DV] =>
                     {
-                        out_id = Some(node.inputs[0]);
+                        Ok((score, d_probs.or(Some((a, b))), lse, row_dot, out))
                     }
+                    (ElementaryProblem::Map(MapOp::Sub), &[_, rhs_id]) => {
+                        let rhs =
+                            extractor.extract_operand(rhs_id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
+                        let next = match (
+                            rhs.spec.dims.as_slice() == DIMS_ROW_DOT,
+                            node.outputs.first() == Some(&exp2_input),
+                        ) {
+                            (true, true) => (score, d_probs, Some(rhs_id), row_dot, out),
+                            (true, false) => (score, d_probs, lse, row_dot.or(Some(rhs_id)), out),
+                            (false, _) => (score, d_probs, lse, row_dot, out),
+                        };
+                        Ok(next)
+                    }
+                    (ElementaryProblem::Map(MapOp::Mul), &[a_id, b_id]) => {
+                        let a = extractor.extract_operand(a_id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
+                        let b = extractor.extract_operand(b_id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
+                        let next_out = (a.spec.dims.as_slice() == DIMS_OUT_GRAD
+                            && b.spec.dims.as_slice() == DIMS_OUT_GRAD)
+                            .then_some(a_id);
+                        Ok((score, d_probs, lse, row_dot, out.or(next_out)))
+                    }
+                    _ => Ok((score, d_probs, lse, row_dot, out)),
                 }
-                _ => {}
-            }
-        }
+            },
+        )?;
+        let (lhs_id, rhs0_id) = score_in.ok_or(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)?;
+        let (out_grad_id, rhs1_id) = d_probs_in.ok_or(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)?;
 
-        if exp2_input.is_none() {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_DUAL_CONTRACT_GRAD,
-            });
-        }
-        let (lhs_id, rhs0_id) = score_in.ok_or(Decline::Unserved {
-            why: UNSUPPORTED_DUAL_CONTRACT_GRAD,
-        })?;
-        let (out_grad_id, rhs1_id) = d_probs_in.ok_or(Decline::Unserved {
-            why: UNSUPPORTED_DUAL_CONTRACT_GRAD,
-        })?;
-
-        for &id in stage.problem.outputs() {
-            let op = extractor.extract_operand(id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
-            match op.spec.dims.as_slice() {
-                [b, kv, g, q, d] if [*b, *kv, *g, *q, *d] == [B, KV, G, Q, D] => {
-                    d_lhs_id = Some(id);
-                }
-                [b, kv, s, d] if [*b, *kv, *s, *d] == [B, KV, S, D] => {
-                    d_rhs0_id = Some(id);
-                }
-                [b, kv, s, dv] if [*b, *kv, *s, *dv] == [B, KV, S, DV] => {
-                    d_rhs1_id = Some(id);
-                }
-                [b, kv, g, q] if [*b, *kv, *g, *q] == [B, KV, G, Q] => {
-                    row_dot_id = Some(id);
-                }
-                _ => {
-                    return Err(Decline::Unserved {
-                        why: UNSUPPORTED_DUAL_CONTRACT_GRAD,
-                    });
-                }
-            }
-        }
+        let (d_lhs_id, d_rhs0_id, d_rhs1_id, row_dot_id) =
+            stage.problem.outputs().iter().try_fold(
+                (None, None, None, sub_row_dot_id),
+                |(d_lhs, d_rhs0, d_rhs1, row_dot), &id| {
+                    let op = extractor.extract_operand(id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
+                    match op.spec.dims.as_slice() {
+                        d if d == DIMS_LHS => Ok((Some(id), d_rhs0, d_rhs1, row_dot)),
+                        d if d == DIMS_RHS0 => Ok((d_lhs, Some(id), d_rhs1, row_dot)),
+                        d if d == DIMS_RHS1 => Ok((d_lhs, d_rhs0, Some(id), row_dot)),
+                        d if d == DIMS_ROW_DOT => Ok((d_lhs, d_rhs0, d_rhs1, Some(id))),
+                        _ => Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE),
+                    }
+                },
+            )?;
 
         let role = match (d_lhs_id.is_some(), d_rhs0_id.is_some(), d_rhs1_id.is_some()) {
             (true, false, false) => DualContractGradRole::Row,
             (false, true, true) => DualContractGradRole::Col,
             (true, true, true) => DualContractGradRole::Joint,
-            _ => {
-                return Err(Decline::Unserved {
-                    why: UNSUPPORTED_DUAL_CONTRACT_GRAD,
-                });
-            }
+            _ => return Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE),
         };
 
         let lhs = extractor.extract_operand(lhs_id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
         let rhs0 = extractor.extract_operand(rhs0_id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
         let rhs1 = extractor.extract_operand(rhs1_id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
         let out_grad = extractor.extract_operand(out_grad_id, UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
-        if lhs.spec.dims.as_slice() != [B, KV, G, Q, D]
-            || rhs0.spec.dims.as_slice() != [B, KV, S, D]
-            || rhs1.spec.dims.as_slice() != [B, KV, S, DV]
-            || out_grad.spec.dims.as_slice() != [B, KV, G, Q, DV]
+        if lhs.spec.dims.as_slice() != DIMS_LHS
+            || rhs0.spec.dims.as_slice() != DIMS_RHS0
+            || rhs1.spec.dims.as_slice() != DIMS_RHS1
+            || out_grad.spec.dims.as_slice() != DIMS_OUT_GRAD
         {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_DUAL_CONTRACT_GRAD,
-            });
+            return Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE);
         }
         let lhs_binding = lhs.binding_or(UNSUPPORTED_DUAL_CONTRACT_GRAD)?;
         let element = lhs_binding.storage_elem;
@@ -227,15 +204,12 @@ impl DualContractGradSpecs {
             rhs0_grad: d_rhs0_id,
             rhs1_grad: d_rhs1_id,
         };
+        let binding_of = |op| ids.get(op).and_then(|id| extractor.binding(id));
         let elem_alignments = DualContractGradOperands::from_fn(|op| {
-            ids.get(op)
-                .and_then(|id| extractor.binding(id))
-                .map_or(ElemAlignment::ONE, |b| b.placement.elem_alignment)
+            binding_of(op).map_or(ElemAlignment::ONE, |b| b.placement.elem_alignment)
         });
         let start_bytes = DualContractGradOperands::from_fn(|op| {
-            ids.get(op)
-                .and_then(|id| extractor.binding(id))
-                .map_or(0, |b| b.placement.start_bytes)
+            binding_of(op).map_or(0, |b| b.placement.start_bytes)
         });
 
         let space = stage.problem.space();

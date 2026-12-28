@@ -24,6 +24,59 @@ use cubek_std::Hardware;
 const DEFAULT_HELPER_UNITS_PER_CUBE: u32 = 256;
 const COMPACT_UNIT_REGISTER_COUNT: usize = 128;
 
+const COMPACT_DEFAULT_Q_GRID: &[(usize, usize, usize)] = &[
+    (4, 1, 1),
+    (4, 1, 2),
+    (4, 1, 4),
+    (4, 2, 1),
+    (4, 2, 2),
+    (4, 2, 4),
+    (4, 4, 2),
+    (4, 4, 4),
+    (8, 1, 1),
+    (8, 1, 2),
+    (8, 1, 4),
+    (8, 2, 1),
+    (8, 2, 2),
+    (8, 2, 4),
+    (8, 4, 2),
+    (8, 4, 4),
+    (16, 1, 1),
+    (16, 1, 2),
+    (16, 1, 4),
+    (16, 2, 1),
+    (16, 2, 2),
+    (16, 2, 4),
+    (16, 4, 2),
+    (16, 4, 4),
+    (32, 1, 1),
+    (32, 1, 2),
+    (32, 1, 4),
+    (32, 2, 1),
+    (32, 2, 2),
+    (32, 2, 4),
+    (32, 4, 2),
+    (32, 4, 4),
+];
+const COMPACT_MULTI_Q_GRID: &[(usize, usize, usize)] = &[
+    (2, 4, 1),
+    (2, 4, 2),
+    (2, 8, 1),
+    (2, 8, 2),
+    (4, 4, 1),
+    (4, 4, 2),
+    (4, 8, 1),
+    (4, 8, 2),
+    (8, 4, 1),
+    (8, 4, 2),
+    (8, 8, 1),
+    (8, 8, 2),
+];
+
+const fn nonzero_count(count: usize) -> NonZeroUsize {
+    NonZeroUsize::MIN.saturating_add(count.saturating_sub(1))
+}
+
 /// Crate-private behavior struct mapping attention settings and workspace capacities to
 /// `cubek-compose` [`ScopeSettings`] and [`WorkspacePolicy`].
 pub(crate) struct AttentionScheduleMapper;
@@ -171,271 +224,233 @@ impl AttentionScheduleMapper {
         kernel: AttentionKernel,
     ) -> Vec<AttentionRoutineSettings> {
         match kernel {
-            AttentionKernel::Unit => list_unit_settings(hw)
+            AttentionKernel::Unit => {
+                let lead = UnitAttentionRoutineSettings::DEFAULT;
+                let full = UnitAttentionRoutineSettings {
+                    planes: nonzero_count(hw.full_cube_planes()),
+                    ..lead
+                };
+                UnitDualContractSettings::listed_microkernels(hw)
+                    .into_iter()
+                    .map(|microkernel| UnitAttentionRoutineSettings {
+                        microkernel,
+                        ..lead
+                    })
+                    .chain([full])
+                    .map(AttentionRoutineSettings::Unit)
+                    .collect()
+            }
+            AttentionKernel::CubeStaged => {
+                let last_first = CubeStagedDualContractMicrokernelSettings::DEFAULT
+                    .listed(hw)
+                    .into_iter()
+                    .map(|microkernel| CubeStagedAttentionRoutineSettings {
+                        microkernel,
+                        queries: QueryOrder::LastFirst,
+                    });
+                core::iter::once(CubeStagedAttentionRoutineSettings::DEFAULT)
+                    .chain(last_first)
+                    .map(AttentionRoutineSettings::CubeStaged)
+                    .collect()
+            }
+            AttentionKernel::CubeShuffle => CubeUnstagedDualContractMicrokernelSettings::DEFAULT
+                .listed()
                 .into_iter()
-                .map(AttentionRoutineSettings::Unit)
-                .collect(),
-            AttentionKernel::CubeStaged => list_cube_staged_settings(hw)
-                .into_iter()
-                .map(AttentionRoutineSettings::CubeStaged)
-                .collect(),
-            AttentionKernel::CubeShuffle => list_cube_shuffle_settings()
-                .into_iter()
+                .map(|microkernel| CubeShuffleAttentionRoutineSettings {
+                    microkernel,
+                    queries: QueryOrder::InOrder,
+                })
+                .chain([CubeShuffleAttentionRoutineSettings {
+                    queries: QueryOrder::LastFirst,
+                    ..CubeShuffleAttentionRoutineSettings::DEFAULT
+                }])
                 .map(AttentionRoutineSettings::CubeShuffle)
                 .collect(),
-            AttentionKernel::HypercubeLastArrivalShuffle => {
-                list_hypercube_shuffle_settings(hw, true)
-                    .into_iter()
-                    .map(AttentionRoutineSettings::HypercubeLastArrivalShuffle)
-                    .collect()
-            }
-            AttentionKernel::HypercubeShufflePartial => list_hypercube_shuffle_settings(hw, false)
-                .into_iter()
-                .map(AttentionRoutineSettings::HypercubeShufflePartial)
-                .collect(),
+            AttentionKernel::HypercubeLastArrivalShuffle => list_hypercube_shuffle_settings(
+                hw,
+                true,
+                AttentionRoutineSettings::HypercubeLastArrivalShuffle,
+            ),
+            AttentionKernel::HypercubeShufflePartial => list_hypercube_shuffle_settings(
+                hw,
+                false,
+                AttentionRoutineSettings::HypercubeShufflePartial,
+            ),
             AttentionKernel::HypercubeLastArrivalFragment => {
-                list_hypercube_last_arrival_fragment_settings(hw)
-                    .into_iter()
-                    .map(AttentionRoutineSettings::HypercubeLastArrivalFragment)
-                    .collect()
+                if HypercubeDualContractSettings::admits_last_arrival(hw).is_err() {
+                    return Vec::new();
+                }
+                let microkernels =
+                    HypercubeStagedDualContractMicrokernelSettings::DEFAULT.last_arrival_listed(hw);
+                map_per_cube(
+                    &[8, 4, 2, 3, 6, 7, 10, 12, 16, 24, 32],
+                    &microkernels,
+                    |microkernel, cubes_along_keys| {
+                        AttentionRoutineSettings::HypercubeLastArrivalFragment(
+                            HypercubeLastArrivalFragmentAttentionRoutineSettings {
+                                microkernel,
+                                cubes_along_keys,
+                            },
+                        )
+                    },
+                )
             }
             AttentionKernel::HypercubeFragmentPartial => {
-                list_hypercube_fragment_partial_settings(hw)
-                    .into_iter()
-                    .map(AttentionRoutineSettings::HypercubeFragmentPartial)
-                    .collect()
+                let microkernels =
+                    HypercubeStagedDualContractMicrokernelSettings::DEFAULT.listed(hw);
+                map_per_cube(
+                    &[8, 4, 2, 3, 6, 16, 32, 64, 7, 10, 13],
+                    &microkernels,
+                    |microkernel, cubes_along_keys| {
+                        AttentionRoutineSettings::HypercubeFragmentPartial(
+                            HypercubeFragmentPartialAttentionRoutineSettings {
+                                microkernel,
+                                cubes_along_keys,
+                            },
+                        )
+                    },
+                )
             }
-            AttentionKernel::HypercubeStreamFragment => list_hypercube_stream_fragment_settings(hw)
-                .into_iter()
-                .map(AttentionRoutineSettings::HypercubeStreamFragment)
-                .collect(),
+            AttentionKernel::HypercubeStreamFragment => {
+                if HypercubeDualContractSettings::admits_last_arrival(hw).is_err()
+                    || hw.workers().is_none()
+                {
+                    return Vec::new();
+                }
+                let microkernels =
+                    HypercubeStagedDualContractMicrokernelSettings::DEFAULT.listed(hw);
+                map_per_cube(&[1, 2], &microkernels, |microkernel, cubes_per_worker| {
+                    AttentionRoutineSettings::HypercubeStreamFragment(
+                        HypercubeStreamFragmentAttentionRoutineSettings {
+                            microkernel,
+                            cubes_per_worker,
+                        },
+                    )
+                })
+            }
         }
     }
 }
 
-fn list_unit_settings(hw: &Hardware) -> Vec<UnitAttentionRoutineSettings> {
-    let lead = UnitAttentionRoutineSettings::DEFAULT;
-    let full = UnitAttentionRoutineSettings {
-        planes: NonZeroUsize::new(hw.full_cube_planes().max(1)).expect("non-zero"),
-        ..lead
-    };
-    UnitDualContractSettings::listed_microkernels(hw)
-        .into_iter()
-        .map(|microkernel| UnitAttentionRoutineSettings {
-            microkernel,
-            ..lead
+fn map_per_cube<M: Copy, T>(
+    cubes: &[usize],
+    microkernels: &[M],
+    build: impl Fn(M, NonZeroUsize) -> T,
+) -> Vec<T> {
+    cubes
+        .iter()
+        .flat_map(|&cube_count| {
+            let count = nonzero_count(cube_count);
+            microkernels
+                .iter()
+                .map(move |&microkernel| (microkernel, count))
         })
-        .chain([full])
-        .collect()
-}
-
-fn list_cube_staged_settings(hw: &Hardware) -> Vec<CubeStagedAttentionRoutineSettings> {
-    let last_first = CubeStagedDualContractMicrokernelSettings::DEFAULT
-        .listed(hw)
-        .into_iter()
-        .map(|microkernel| CubeStagedAttentionRoutineSettings {
-            microkernel,
-            queries: QueryOrder::LastFirst,
-        });
-    core::iter::once(CubeStagedAttentionRoutineSettings::DEFAULT)
-        .chain(last_first)
-        .collect()
-}
-
-fn list_cube_shuffle_settings() -> Vec<CubeShuffleAttentionRoutineSettings> {
-    CubeUnstagedDualContractMicrokernelSettings::DEFAULT
-        .listed()
-        .into_iter()
-        .map(|microkernel| CubeShuffleAttentionRoutineSettings {
-            microkernel,
-            queries: QueryOrder::InOrder,
-        })
-        .chain([CubeShuffleAttentionRoutineSettings {
-            queries: QueryOrder::LastFirst,
-            ..CubeShuffleAttentionRoutineSettings::DEFAULT
-        }])
+        .map(|(microkernel, count)| build(microkernel, count))
         .collect()
 }
 
 fn list_hypercube_shuffle_settings(
     hw: &Hardware,
     last_arrival: bool,
-) -> Vec<HypercubeShuffleAttentionRoutineSettings> {
+    wrap: impl Fn(HypercubeShuffleAttentionRoutineSettings) -> AttentionRoutineSettings,
+) -> Vec<AttentionRoutineSettings> {
     if last_arrival && HypercubeDualContractSettings::admits_last_arrival(hw).is_err() {
         return Vec::new();
     }
-    let count = |n: usize| NonZeroUsize::new(n).expect("non-zero");
     let lead = HypercubeShuffleAttentionRoutineSettings::DEFAULT;
-    let mut settings: Vec<HypercubeShuffleAttentionRoutineSettings> = [8, 16, 32]
-        .into_iter()
-        .flat_map(|cubes| {
-            HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT
-                .listed()
-                .into_iter()
-                .map(
-                    move |microkernel| HypercubeShuffleAttentionRoutineSettings {
-                        microkernel,
-                        cubes_along_keys: count(cubes),
-                    },
-                )
-        })
-        .collect();
-    settings.sort_by_key(|s| *s != lead);
-    let with_plane = |plane| HypercubeShuffleAttentionRoutineSettings {
-        microkernel: HypercubeUnstagedDualContractMicrokernelSettings {
-            cube: CubeUnstagedDualContractMicrokernelSettings {
-                plane,
-                ..lead.microkernel.cube
-            },
-        },
-        ..lead
-    };
     let lead_plane = PlaneShuffleDualContractMicrokernelSettings::DEFAULT;
-    settings.extend(
-        [2, 4].map(|cubes| HypercubeShuffleAttentionRoutineSettings {
-            cubes_along_keys: count(cubes),
-            ..lead
-        }),
+    let microkernels = HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT.listed();
+    let mut base = map_per_cube(
+        &[8, 16, 32],
+        &microkernels,
+        |microkernel, cubes_along_keys| HypercubeShuffleAttentionRoutineSettings {
+            microkernel,
+            cubes_along_keys,
+        },
     );
-    settings.extend([1, 8].map(|keys_in_flight| {
-        with_plane(PlaneShuffleDualContractMicrokernelSettings {
-            keys_in_flight: count(keys_in_flight),
-            ..lead_plane
-        })
-    }));
-    for (units_per_key, keys_in_flight) in [(4, 1), (4, 2), (4, 4), (4, 8), (8, 1), (8, 8)] {
-        settings.push(with_plane(PlaneShuffleDualContractMicrokernelSettings {
-            units_per_key: count(units_per_key),
-            keys_in_flight: count(keys_in_flight),
-            ..lead_plane
-        }));
-    }
-    if hw
+    base.sort_by_key(|s| *s != lead);
+    let with_plane =
+        |plane, planes: usize, cubes: usize| HypercubeShuffleAttentionRoutineSettings {
+            microkernel: HypercubeUnstagedDualContractMicrokernelSettings {
+                cube: CubeUnstagedDualContractMicrokernelSettings {
+                    plane,
+                    planes_along_keys: nonzero_count(planes),
+                    ..lead.microkernel.cube
+                },
+            },
+            cubes_along_keys: nonzero_count(cubes),
+        };
+    let lead_planes = lead.microkernel.cube.planes_along_keys.get();
+    let lead_cubes = lead.cubes_along_keys.get();
+    let extra_cubes = [2, 4].map(|cubes| HypercubeShuffleAttentionRoutineSettings {
+        cubes_along_keys: nonzero_count(cubes),
+        ..lead
+    });
+    let extra_planes = [
+        (lead_plane.units_per_key.get(), 1),
+        (lead_plane.units_per_key.get(), 8),
+        (4, 1),
+        (4, 2),
+        (4, 4),
+        (4, 8),
+        (8, 1),
+        (8, 8),
+    ]
+    .map(|(units_per_key, keys_in_flight)| {
+        with_plane(
+            PlaneShuffleDualContractMicrokernelSettings {
+                units_per_key: nonzero_count(units_per_key),
+                keys_in_flight: nonzero_count(keys_in_flight),
+                ..lead_plane
+            },
+            lead_planes,
+            lead_cubes,
+        )
+    });
+    let compact_regs = hw
         .properties
         .hardware
         .unit_register_count()
-        .is_some_and(|regs| regs <= COMPACT_UNIT_REGISTER_COUNT)
-    {
-        append_compact_register_shuffle_settings(&mut settings, lead, lead_plane);
-    } else {
-        settings.push(with_plane(PlaneShuffleDualContractMicrokernelSettings {
-            units_per_key: count(32),
-            ..lead_plane
-        }));
-    }
-    settings
-}
-
-fn append_compact_register_shuffle_settings(
-    settings: &mut Vec<HypercubeShuffleAttentionRoutineSettings>,
-    lead: HypercubeShuffleAttentionRoutineSettings,
-    lead_plane: PlaneShuffleDualContractMicrokernelSettings,
-) {
-    let count = |n: usize| NonZeroUsize::new(n).expect("non-zero");
-    for cubes in [4, 8, 16, 32] {
-        for planes in [1, 2, 4] {
-            for keys_in_flight in [1, 2, 4] {
-                if planes == 4 && keys_in_flight == 1 {
-                    continue;
-                }
-                settings.push(HypercubeShuffleAttentionRoutineSettings {
-                    microkernel: HypercubeUnstagedDualContractMicrokernelSettings {
-                        cube: CubeUnstagedDualContractMicrokernelSettings {
-                            plane: PlaneShuffleDualContractMicrokernelSettings {
-                                units_per_key: count(32),
-                                keys_in_flight: count(keys_in_flight),
-                                ..lead_plane
-                            },
-                            planes_along_keys: count(planes),
-                            ..lead.microkernel.cube
-                        },
+        .is_some_and(|regs| regs <= COMPACT_UNIT_REGISTER_COUNT);
+    let tail: Vec<_> = match compact_regs {
+        true => COMPACT_DEFAULT_Q_GRID
+            .iter()
+            .map(|&(cubes, planes, keys_in_flight)| {
+                with_plane(
+                    PlaneShuffleDualContractMicrokernelSettings {
+                        units_per_key: nonzero_count(32),
+                        keys_in_flight: nonzero_count(keys_in_flight),
+                        ..lead_plane
                     },
-                    cubes_along_keys: count(cubes),
-                });
-            }
-        }
-    }
-    for seq_q in [2, 4, 8] {
-        for cubes in [4, 8] {
-            for planes in [1, 2] {
-                settings.push(HypercubeShuffleAttentionRoutineSettings {
-                    microkernel: HypercubeUnstagedDualContractMicrokernelSettings {
-                        cube: CubeUnstagedDualContractMicrokernelSettings {
-                            plane: PlaneShuffleDualContractMicrokernelSettings {
-                                seq_q: count(seq_q),
-                                units_per_key: count(32),
-                                keys_in_flight: count(2),
-                            },
-                            planes_along_keys: count(planes),
-                            ..lead.microkernel.cube
-                        },
-                    },
-                    cubes_along_keys: count(cubes),
-                });
-            }
-        }
-    }
-}
-
-fn list_hypercube_last_arrival_fragment_settings(
-    hw: &Hardware,
-) -> Vec<HypercubeLastArrivalFragmentAttentionRoutineSettings> {
-    if HypercubeDualContractSettings::admits_last_arrival(hw).is_err() {
-        return Vec::new();
-    }
-    [8, 4, 2, 3, 6, 7, 10, 12, 16, 24, 32]
-        .into_iter()
-        .flat_map(|cubes| {
-            HypercubeStagedDualContractMicrokernelSettings::DEFAULT
-                .last_arrival_listed(hw)
-                .into_iter()
-                .map(
-                    move |microkernel| HypercubeLastArrivalFragmentAttentionRoutineSettings {
-                        microkernel,
-                        cubes_along_keys: NonZeroUsize::new(cubes).expect("non-zero"),
-                    },
+                    planes,
+                    cubes,
                 )
-        })
-        .collect()
-}
-
-fn list_hypercube_fragment_partial_settings(
-    hw: &Hardware,
-) -> Vec<HypercubeFragmentPartialAttentionRoutineSettings> {
-    [8, 4, 2, 3, 6, 16, 32, 64, 7, 10, 13]
-        .into_iter()
-        .flat_map(|cubes| {
-            HypercubeStagedDualContractMicrokernelSettings::DEFAULT
-                .listed(hw)
-                .into_iter()
-                .map(
-                    move |microkernel| HypercubeFragmentPartialAttentionRoutineSettings {
-                        microkernel,
-                        cubes_along_keys: NonZeroUsize::new(cubes).expect("non-zero"),
+            })
+            .chain(COMPACT_MULTI_Q_GRID.iter().map(|&(seq_q, cubes, planes)| {
+                with_plane(
+                    PlaneShuffleDualContractMicrokernelSettings {
+                        seq_q: nonzero_count(seq_q),
+                        units_per_key: nonzero_count(32),
+                        keys_in_flight: nonzero_count(2),
                     },
+                    planes,
+                    cubes,
                 )
-        })
-        .collect()
-}
-
-fn list_hypercube_stream_fragment_settings(
-    hw: &Hardware,
-) -> Vec<HypercubeStreamFragmentAttentionRoutineSettings> {
-    if HypercubeDualContractSettings::admits_last_arrival(hw).is_err() || hw.workers().is_none() {
-        return Vec::new();
-    }
-    [1, 2]
-        .into_iter()
-        .flat_map(|cubes| {
-            HypercubeStagedDualContractMicrokernelSettings::DEFAULT
-                .listed(hw)
-                .into_iter()
-                .map(
-                    move |microkernel| HypercubeStreamFragmentAttentionRoutineSettings {
-                        microkernel,
-                        cubes_per_worker: NonZeroUsize::new(cubes).expect("non-zero"),
-                    },
-                )
-        })
+            }))
+            .collect(),
+        false => vec![with_plane(
+            PlaneShuffleDualContractMicrokernelSettings {
+                units_per_key: nonzero_count(32),
+                ..lead_plane
+            },
+            lead_planes,
+            lead_cubes,
+        )],
+    };
+    base.into_iter()
+        .chain(extra_cubes)
+        .chain(extra_planes)
+        .chain(tail)
+        .map(wrap)
         .collect()
 }

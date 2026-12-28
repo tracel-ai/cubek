@@ -156,14 +156,11 @@ impl AttentionRoutineProblem {
     /// The classes increase, none past `limit_count`, and the last is `limit_count` where it is at
     /// most [`WIDEST_CAPACITY_CLASS`](Self::WIDEST_CAPACITY_CLASS).
     pub fn capacity_classes_up_to(limit_count: usize) -> Vec<usize> {
-        let mut classes = Vec::new();
-        for class in std::iter::successors(Some(2usize), |class| Some(class * 2)) {
-            classes.push(class.min(limit_count));
-            if class >= limit_count || class >= Self::WIDEST_CAPACITY_CLASS {
-                break;
-            }
-        }
-        classes
+        core::iter::successors(Some(2usize), |&class| {
+            (class < limit_count && class < Self::WIDEST_CAPACITY_CLASS).then_some(class * 2)
+        })
+        .map(|class| class.min(limit_count))
+        .collect()
     }
 
     /// Nothing, where the workspace attached to this problem holds `required`, or where `required`
@@ -366,15 +363,18 @@ impl Composable for AttentionRoutineProblem {
         let key = recorder.input(&[B, KV, S, D]);
         let value = recorder.input(&[B, KV, S, DV]);
 
-        let table = match self.cache {
-            AttentionCacheLayout::Pages { page_size } => {
-                Some(set_paged_projection(recorder, key, value, page_size))
-            }
-            AttentionCacheLayout::Sequences | AttentionCacheLayout::Packed(_) => None,
-        };
         let query_ends = match self.queries {
             QueryLayout::EndToEnd { total_count } => {
-                Some(set_run_delimited_projection(recorder, query, total_count))
+                let ends = recorder.input(&[B]);
+                recorder.set_projection(
+                    query,
+                    ProjectionKind::RunDelimited {
+                        ends_input: ends,
+                        run_dim: Q,
+                        total_extent_count: Some(total_count),
+                    },
+                );
+                Some(ends)
             }
             QueryLayout::Dense { .. } => None,
         };
@@ -382,7 +382,14 @@ impl Composable for AttentionRoutineProblem {
         let scale = recorder.scalar();
         let raw_scores = recorder.contract(query, key, Semiring::SumProd, &[D]);
         let scaled = recorder.map(MapOp::Mul, &[raw_scores, scale]);
-        let softmax_in = apply_visibility_mask(recorder, scaled, self.visibility);
+        let softmax_in = recorder.map(
+            MapOp::BandMask {
+                visibility: self.visibility,
+                has_external_mask: false,
+                has_lengths: true,
+            },
+            &[scaled],
+        );
         let probs = recorder.reduce_into(
             softmax_in,
             Algebra::OnlineSoftmax,
@@ -393,44 +400,45 @@ impl Composable for AttentionRoutineProblem {
         let out = recorder.contract(probs, value, Semiring::SumProd, &[S]);
         recorder.output(out).dynamic(&[B, Q, S]);
 
-        let q_binding = OperandBindingSpec::plain(query, self.elements.lhs)
-            .with_inner_dim(D)
-            .with_placement(Placement {
-                elem_alignment: self.elem_alignments.lhs,
-                start_bytes: self.start_bytes.lhs,
-            });
-        let mut k_binding = OperandBindingSpec::plain(key, self.elements.rhs0)
-            .with_inner_dim(D)
-            .with_placement(Placement {
-                elem_alignment: self.elem_alignments.rhs0,
-                start_bytes: self.start_bytes.rhs0,
-            });
-        let mut v_binding = OperandBindingSpec::plain(value, self.elements.rhs1)
-            .with_inner_dim(DV)
-            .with_placement(Placement {
-                elem_alignment: self.elem_alignments.rhs1,
-                start_bytes: self.start_bytes.rhs1,
-            });
-        let out_binding = OperandBindingSpec::plain(out, self.elements.out)
-            .with_inner_dim(DV)
-            .with_placement(Placement {
-                elem_alignment: self.elem_alignments.out,
-                start_bytes: self.start_bytes.out,
-            });
-        if let AttentionCacheLayout::Packed(layout) = self.cache {
-            bind_packed_cache(layout, &mut k_binding, &mut v_binding);
-        }
+        let binding = |id: TensorId, op: DualContractOperand, inner_dim: Dimension| {
+            OperandBindingSpec::plain(id, self.elements.get(op))
+                .with_inner_dim(inner_dim)
+                .with_placement(Placement {
+                    elem_alignment: self.elem_alignments.get(op),
+                    start_bytes: self.start_bytes.get(op),
+                })
+        };
+        let q_binding = binding(query, DualContractOperand::Lhs, D);
+        let k_base = binding(key, DualContractOperand::Rhs0, D);
+        let v_base = binding(value, DualContractOperand::Rhs1, DV);
+        let out_binding = binding(out, DualContractOperand::Out, DV);
+        let (k_binding, v_binding, table) = match self.cache {
+            AttentionCacheLayout::Sequences => (k_base, v_base, None),
+            AttentionCacheLayout::Pages { page_size } => {
+                let table = recorder.input(&[B, S]);
+                let projection = ProjectionKind::Paged {
+                    page_table_input: table,
+                    page_size_count: page_size.min(u32::MAX as usize) as u32,
+                };
+                recorder
+                    .set_projection(key, projection.clone())
+                    .set_projection(value, projection);
+                (k_base, v_base, Some(table))
+            }
+            AttentionCacheLayout::Packed(layout) => {
+                let (k_packed, v_packed) = packed_cache_bindings(layout, k_base, v_base);
+                (k_packed, v_packed, None)
+            }
+        };
 
         recorder
             .bind(q_binding)
             .bind(k_binding)
             .bind(v_binding)
             .bind(out_binding);
-        if let Some(table_id) = table {
-            recorder.bind_plain(table_id, ElemType::UInt(UIntKind::U32));
-        }
-        if let Some(ends_id) = query_ends {
-            recorder.bind_plain(ends_id, ElemType::UInt(UIntKind::U32));
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        for id in [table, query_ends].into_iter().flatten() {
+            recorder.bind_plain(id, u32_elem);
         }
     }
 }
@@ -610,74 +618,27 @@ impl Composable for AttentionSplitMergeProblem {
     }
 }
 
-fn set_paged_projection(
-    recorder: &mut CompositionRecorder,
-    key: TensorId,
-    value: TensorId,
-    page_size: usize,
-) -> TensorId {
-    let table = recorder.input(&[B, S]);
-    let projection = ProjectionKind::Paged {
-        page_table_input: table,
-        page_size_count: page_size.min(u32::MAX as usize) as u32,
-    };
-    recorder
-        .set_projection(key, projection.clone())
-        .set_projection(value, projection);
-    table
-}
-
-fn set_run_delimited_projection(
-    recorder: &mut CompositionRecorder,
-    query: TensorId,
-    total_count: usize,
-) -> TensorId {
-    let ends = recorder.input(&[B]);
-    recorder.set_projection(
-        query,
-        ProjectionKind::RunDelimited {
-            ends_input: ends,
-            run_dim: Q,
-            total_extent_count: Some(total_count),
-        },
-    );
-    ends
-}
-
-fn bind_packed_cache(
+fn packed_cache_bindings(
     layout: PackedLayout,
-    k_binding: &mut OperandBindingSpec,
-    v_binding: &mut OperandBindingSpec,
-) {
+    k_binding: OperandBindingSpec,
+    v_binding: OperandBindingSpec,
+) -> (OperandBindingSpec, OperandBindingSpec) {
     let key_bits = layout.bits.key_bits.min(u8::MAX as u32) as u8;
     let value_bits = layout.bits.value_bits.min(u8::MAX as u32) as u8;
     let has_qjl = layout.fixup == KeyFixup::Qjl;
-    *k_binding = (*k_binding).with_codebook(CodebookSpec {
-        value_bits: key_bits,
-        codebook_entry_count: 1u32 << layout.bits.key_bits,
-        has_qjl_residual: has_qjl,
-        qjl_coord_dim: has_qjl.then_some(D),
-    });
-    *v_binding = (*v_binding).with_codebook(CodebookSpec {
-        value_bits,
-        codebook_entry_count: 1u32 << layout.bits.value_bits,
-        has_qjl_residual: false,
-        qjl_coord_dim: None,
-    });
-}
-
-fn apply_visibility_mask(
-    recorder: &mut CompositionRecorder,
-    scores: TensorId,
-    visibility: AttentionVisibility,
-) -> TensorId {
-    recorder.map(
-        MapOp::BandMask {
-            visibility,
-            has_external_mask: false,
-            has_lengths: true,
-        },
-        &[scores],
+    (
+        k_binding.with_codebook(CodebookSpec {
+            value_bits: key_bits,
+            codebook_entry_count: 1u32 << layout.bits.key_bits,
+            has_qjl_residual: has_qjl,
+            qjl_coord_dim: has_qjl.then_some(D),
+        }),
+        v_binding.with_codebook(CodebookSpec {
+            value_bits,
+            codebook_entry_count: 1u32 << layout.bits.value_bits,
+            has_qjl_residual: false,
+            qjl_coord_dim: None,
+        }),
     )
 }
 

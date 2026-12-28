@@ -58,6 +58,17 @@ impl DualContractOperandBinding {
     }
 }
 
+impl DualContractOperandBinding {
+    /// Returns the target element type when this operand binds as
+    /// [`ConvertedLhs`](Self::ConvertedLhs), or `None` otherwise.
+    pub(crate) const fn converted_elem(self) -> Option<ElemType> {
+        match self {
+            Self::ConvertedLhs(elem) => Some(elem),
+            Self::Plain(_) | Self::PackedWords(_) => None,
+        }
+    }
+}
+
 /// Pure binding and scratch metadata settled during preparation of a forward dual-contraction
 /// stage.
 #[derive(Debug, Clone, PartialEq, Eq)]

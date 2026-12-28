@@ -100,3 +100,8 @@ pub(crate) fn fragments_ahead<S>(
         .map(settings)
         .collect()
 }
+
+/// Maps every non-lead microkernel setting in `items` (skipping the first) with `build`.
+pub(crate) fn non_lead<T, S>(items: Vec<T>, build: impl Fn(T) -> S) -> impl Iterator<Item = S> {
+    items.into_iter().skip(1).map(build)
+}

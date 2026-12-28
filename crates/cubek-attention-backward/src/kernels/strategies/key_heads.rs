@@ -16,6 +16,13 @@ pub enum KeyHeads {
     Apart,
 }
 
+impl KeyHeads {
+    /// Returns whether group heads run on separate cubes.
+    pub(crate) const fn is_apart(self) -> bool {
+        matches!(self, Self::Apart)
+    }
+}
+
 /// Nothing for heads together, so the settings that hold it keep their names.
 impl core::fmt::Display for KeyHeads {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

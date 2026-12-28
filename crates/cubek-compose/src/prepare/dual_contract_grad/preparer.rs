@@ -63,6 +63,10 @@ use crate::settings::{
 
 const UNSUPPORTED_DUAL_GRAD_SETTINGS: &str =
     "dual-contraction-grad settings variant does not match the stage role or scope";
+const UNSUPPORTED_DUAL_GRAD_SETTINGS_DECLINE: Decline = Decline::Unserved {
+    why: UNSUPPORTED_DUAL_GRAD_SETTINGS,
+};
+const DEFAULT_PLANE_COUNT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
 /// Pure launch preparer for recomputed-probability adjoint dual-contraction stages (`RowGrad`,
 /// `ColGrad`, and `JointGrad`) across unit, plane, cube, and hypercube scopes.
@@ -74,22 +78,19 @@ impl DualContractGradPreparer {
         _hw: &Hardware,
         specs: &DualContractGradSpecs,
     ) -> Vec<UnitCompositionSettings> {
-        let planes = NonZeroUsize::new(2).expect("non-zero");
+        let wrap = |grad| UnitCompositionSettings {
+            dual_contract_grad: Some(grad),
+            ..UnitCompositionSettings::DEFAULT
+        };
         match specs.role {
-            DualContractGradRole::Row => vec![UnitCompositionSettings {
-                dual_contract_grad: Some(UnitDualContractGradSettings::Row {
-                    microkernel: UnitRowGradMicrokernelSettings::DEFAULT,
-                    plane_count: planes,
-                }),
-                ..UnitCompositionSettings::DEFAULT
-            }],
-            DualContractGradRole::Col => vec![UnitCompositionSettings {
-                dual_contract_grad: Some(UnitDualContractGradSettings::Col {
-                    microkernel: UnitColGradMicrokernelSettings::DEFAULT,
-                    plane_count: planes,
-                }),
-                ..UnitCompositionSettings::DEFAULT
-            }],
+            DualContractGradRole::Row => vec![wrap(UnitDualContractGradSettings::Row {
+                microkernel: UnitRowGradMicrokernelSettings::DEFAULT,
+                plane_count: DEFAULT_PLANE_COUNT,
+            })],
+            DualContractGradRole::Col => vec![wrap(UnitDualContractGradSettings::Col {
+                microkernel: UnitColGradMicrokernelSettings::DEFAULT,
+                plane_count: DEFAULT_PLANE_COUNT,
+            })],
             DualContractGradRole::Joint => Vec::new(),
         }
     }
@@ -102,28 +103,21 @@ impl DualContractGradPreparer {
         if hw.plane_dim().is_err() {
             return Vec::new();
         }
-        let planes = NonZeroUsize::new(2).expect("non-zero");
+        let wrap = |grad| PlaneCompositionSettings {
+            stage: Some(PlaneStageSettings::DualContractGrad(grad)),
+            ..PlaneCompositionSettings::DEFAULT
+        };
         match specs.role {
-            DualContractGradRole::Row => vec![PlaneCompositionSettings {
-                stage: Some(PlaneStageSettings::DualContractGrad(
-                    PlaneDualContractGradSettings::Row {
-                        microkernel: PlaneRowGradMicrokernelSettings::DEFAULT,
-                        plane_count: planes,
-                        pipelining: Pipelining::SINGLE,
-                    },
-                )),
-                ..PlaneCompositionSettings::DEFAULT
-            }],
-            DualContractGradRole::Col => vec![PlaneCompositionSettings {
-                stage: Some(PlaneStageSettings::DualContractGrad(
-                    PlaneDualContractGradSettings::Col {
-                        microkernel: PlaneColGradMicrokernelSettings::DEFAULT,
-                        plane_count: planes,
-                        pipelining: Pipelining::SINGLE,
-                    },
-                )),
-                ..PlaneCompositionSettings::DEFAULT
-            }],
+            DualContractGradRole::Row => vec![wrap(PlaneDualContractGradSettings::Row {
+                microkernel: PlaneRowGradMicrokernelSettings::DEFAULT,
+                plane_count: DEFAULT_PLANE_COUNT,
+                pipelining: Pipelining::SINGLE,
+            })],
+            DualContractGradRole::Col => vec![wrap(PlaneDualContractGradSettings::Col {
+                microkernel: PlaneColGradMicrokernelSettings::DEFAULT,
+                plane_count: DEFAULT_PLANE_COUNT,
+                pipelining: Pipelining::SINGLE,
+            })],
             DualContractGradRole::Joint => Vec::new(),
         }
     }
@@ -136,34 +130,27 @@ impl DualContractGradPreparer {
         if hw.plane_dim().is_err() {
             return Vec::new();
         }
+        let wrap = |grad| CubeCompositionSettings {
+            dual_contract_grad: Some(grad),
+            ..CubeCompositionSettings::DEFAULT
+        };
         match specs.role {
-            DualContractGradRole::Row => vec![CubeCompositionSettings {
-                dual_contract_grad: Some(CubeDualContractGradSettings::Row {
-                    microkernel: CubeRowGradMicrokernelSettings::DEFAULT,
-                    pipelining: Pipelining::SINGLE,
-                }),
-                ..CubeCompositionSettings::DEFAULT
-            }],
+            DualContractGradRole::Row => vec![wrap(CubeDualContractGradSettings::Row {
+                microkernel: CubeRowGradMicrokernelSettings::DEFAULT,
+                pipelining: Pipelining::SINGLE,
+            })],
             DualContractGradRole::Col => {
-                let mut listed = vec![CubeCompositionSettings {
-                    dual_contract_grad: Some(CubeDualContractGradSettings::Col {
-                        microkernel: CubeColGradMicrokernelSettings::DEFAULT,
-                        pipelining: Pipelining::SINGLE,
-                        heads_apart: false,
-                    }),
-                    ..CubeCompositionSettings::DEFAULT
-                }];
-                if specs.group_count > 1 && supports_f32_atomic_add(hw) {
-                    listed.push(CubeCompositionSettings {
-                        dual_contract_grad: Some(CubeDualContractGradSettings::Col {
+                let apart = (specs.group_count > 1 && supports_f32_atomic_add(hw)).then_some(true);
+                core::iter::once(false)
+                    .chain(apart)
+                    .map(|heads_apart| {
+                        wrap(CubeDualContractGradSettings::Col {
                             microkernel: CubeColGradMicrokernelSettings::DEFAULT,
                             pipelining: Pipelining::SINGLE,
-                            heads_apart: true,
-                        }),
-                        ..CubeCompositionSettings::DEFAULT
-                    });
-                }
-                listed
+                            heads_apart,
+                        })
+                    })
+                    .collect()
             }
             DualContractGradRole::Joint => Vec::new(),
         }
@@ -180,28 +167,22 @@ impl DualContractGradPreparer {
         {
             return Vec::new();
         }
-        let mut listed = Vec::new();
-        for microkernel in HypercubeColGradMicrokernel::settings(hw) {
-            listed.push(HypercubeCompositionSettings {
-                dual_contract_grad: Some(HypercubeDualContractGradSettings {
-                    microkernel,
-                    pipelining: Pipelining::SINGLE,
-                    heads_apart: false,
-                }),
-                ..HypercubeCompositionSettings::DEFAULT
-            });
-            if specs.group_count > 1 {
-                listed.push(HypercubeCompositionSettings {
-                    dual_contract_grad: Some(HypercubeDualContractGradSettings {
-                        microkernel,
-                        pipelining: Pipelining::SINGLE,
-                        heads_apart: true,
-                    }),
-                    ..HypercubeCompositionSettings::DEFAULT
-                });
-            }
-        }
-        listed
+        let apart = (specs.group_count > 1).then_some(true);
+        HypercubeColGradMicrokernel::settings(hw)
+            .into_iter()
+            .flat_map(|microkernel| {
+                core::iter::once(false)
+                    .chain(apart)
+                    .map(move |heads_apart| HypercubeCompositionSettings {
+                        dual_contract_grad: Some(HypercubeDualContractGradSettings {
+                            microkernel,
+                            pipelining: Pipelining::SINGLE,
+                            heads_apart,
+                        }),
+                        ..HypercubeCompositionSettings::DEFAULT
+                    })
+            })
+            .collect()
     }
 
     /// Prepares a unit-scope adjoint dual-contraction stage (`RowGrad` or `ColGrad`) on `hw`.
@@ -213,25 +194,28 @@ impl DualContractGradPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        let default_planes = NonZeroUsize::new(2).expect("non-zero");
         let selected = match (specs.role, settings.dual_contract_grad) {
             (DualContractGradRole::Row, None) => UnitDualContractGradSettings::Row {
                 microkernel: UnitRowGradMicrokernelSettings::DEFAULT,
-                plane_count: default_planes,
+                plane_count: DEFAULT_PLANE_COUNT,
             },
             (DualContractGradRole::Col, None) => UnitDualContractGradSettings::Col {
                 microkernel: UnitColGradMicrokernelSettings::DEFAULT,
-                plane_count: default_planes,
+                plane_count: DEFAULT_PLANE_COUNT,
             },
             (DualContractGradRole::Row, Some(s @ UnitDualContractGradSettings::Row { .. }))
             | (DualContractGradRole::Col, Some(s @ UnitDualContractGradSettings::Col { .. })) => s,
-            _ => {
-                return Err(Decline::Unserved {
-                    why: UNSUPPORTED_DUAL_GRAD_SETTINGS,
-                });
-            }
+            _ => return Err(UNSUPPORTED_DUAL_GRAD_SETTINGS_DECLINE),
         };
         let item = specs.work_item();
+        let unit_node = |kind| {
+            MicrokernelNode::Contract(ContractMicrokernel::UnitDualGrad(Box::new(
+                UnitDualContractGradNode {
+                    kind,
+                    visibility: specs.visibility,
+                },
+            )))
+        };
         match selected {
             UnitDualContractGradSettings::Row {
                 microkernel: mk_settings,
@@ -239,29 +223,11 @@ impl DualContractGradPreparer {
             } => {
                 let microkernel = UnitRowGradMicrokernel::best(hw, &item, &mk_settings)?;
                 let (cube, resources) = unit_cube(hw, plane_count);
-                let partitioning = Partitioning::new(
-                    specs.space(),
-                    microkernel
-                        .tiling()
-                        .launch_units(&[Q, G, B, KV], cube)
-                        .build(),
-                );
+                let partitioning =
+                    unit_partitioning(specs, microkernel.tiling(), &[Q, G, B, KV], cube);
                 let grid =
                     StageExtractor::grid_for_contract(hw, &partitioning, resources, contract)?;
                 let widths = settle_grad_widths(hw, specs, &microkernel, &partitioning);
-                let meta = DualContractGradBindMeta {
-                    widths,
-                    kernel_elements: [
-                        DualContractGradSpecs::SUM,
-                        specs.element,
-                        specs.element,
-                        specs.element,
-                    ],
-                    atomic_kv: false,
-                    atomic_q: false,
-                    row_block_count: microkernel.seq_q(),
-                    step_block_count: microkernel.seq_kv(),
-                };
                 let count = WalkCount::row_walk(
                     specs,
                     &partitioning,
@@ -276,19 +242,16 @@ impl DualContractGradPreparer {
                     partitioning,
                     grid,
                     resources,
-                    meta,
-                    MicrokernelNode::Contract(ContractMicrokernel::UnitDualGrad(Box::new(
-                        UnitDualContractGradNode {
-                            kind: UnitDualContractGradKind::RowGrad(microkernel),
-                            visibility: specs.visibility,
-                        },
-                    ))),
+                    widths,
+                    false,
+                    false,
+                    (microkernel.seq_q(), microkernel.seq_kv()),
+                    unit_node(UnitDualContractGradKind::RowGrad(microkernel)),
+                    microkernel,
+                    &item,
+                    count,
                     contract,
                     include_estimate,
-                    |grid, est| {
-                        microkernel.estimate(&item, &(), grid.planes(), est);
-                        count.populate(specs, est);
-                    },
                 )
             }
             UnitDualContractGradSettings::Col {
@@ -297,26 +260,11 @@ impl DualContractGradPreparer {
             } => {
                 let microkernel = UnitColGradMicrokernel::best(hw, &item, &mk_settings)?;
                 let (cube, resources) = unit_cube(hw, plane_count);
-                let partitioning = Partitioning::new(
-                    specs.space(),
-                    microkernel.tiling().launch_units(&[S, B, KV], cube).build(),
-                );
+                let partitioning =
+                    unit_partitioning(specs, microkernel.tiling(), &[S, B, KV], cube);
                 let grid =
                     StageExtractor::grid_for_contract(hw, &partitioning, resources, contract)?;
                 let widths = settle_grad_widths(hw, specs, &microkernel, &partitioning);
-                let meta = DualContractGradBindMeta {
-                    widths,
-                    kernel_elements: [
-                        DualContractGradSpecs::SUM,
-                        specs.element,
-                        specs.element,
-                        specs.element,
-                    ],
-                    atomic_kv: false,
-                    atomic_q: false,
-                    row_block_count: microkernel.seq_q(),
-                    step_block_count: microkernel.seq_kv(),
-                };
                 let count = WalkCount::col_walk(
                     specs,
                     &partitioning,
@@ -332,19 +280,16 @@ impl DualContractGradPreparer {
                     partitioning,
                     grid,
                     resources,
-                    meta,
-                    MicrokernelNode::Contract(ContractMicrokernel::UnitDualGrad(Box::new(
-                        UnitDualContractGradNode {
-                            kind: UnitDualContractGradKind::ColGrad(microkernel),
-                            visibility: specs.visibility,
-                        },
-                    ))),
+                    widths,
+                    false,
+                    false,
+                    (microkernel.seq_q(), microkernel.seq_kv()),
+                    unit_node(UnitDualContractGradKind::ColGrad(microkernel)),
+                    microkernel,
+                    &item,
+                    count,
                     contract,
                     include_estimate,
-                    |grid, est| {
-                        microkernel.estimate(&item, &(), grid.planes(), est);
-                        count.populate(specs, est);
-                    },
                 )
             }
         }
@@ -360,27 +305,32 @@ impl DualContractGradPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        let default_planes = NonZeroUsize::new(2).expect("non-zero");
         let selected = match (specs.role, settings.dual_contract_grad()) {
             (DualContractGradRole::Row, None) => PlaneDualContractGradSettings::Row {
                 microkernel: PlaneRowGradMicrokernelSettings::DEFAULT,
-                plane_count: default_planes,
+                plane_count: DEFAULT_PLANE_COUNT,
                 pipelining: Pipelining::SINGLE,
             },
             (DualContractGradRole::Col, None) => PlaneDualContractGradSettings::Col {
                 microkernel: PlaneColGradMicrokernelSettings::DEFAULT,
-                plane_count: default_planes,
+                plane_count: DEFAULT_PLANE_COUNT,
                 pipelining: Pipelining::SINGLE,
             },
             (DualContractGradRole::Row, Some(s @ PlaneDualContractGradSettings::Row { .. }))
             | (DualContractGradRole::Col, Some(s @ PlaneDualContractGradSettings::Col { .. })) => s,
-            _ => {
-                return Err(Decline::Unserved {
-                    why: UNSUPPORTED_DUAL_GRAD_SETTINGS,
-                });
-            }
+            _ => return Err(UNSUPPORTED_DUAL_GRAD_SETTINGS_DECLINE),
         };
         let item = specs.work_item();
+        let plane_node = |kind, pipelining, plane_count| {
+            MicrokernelNode::Contract(ContractMicrokernel::PlaneDualGrad(Box::new(
+                PlaneDualContractGradNode {
+                    kind,
+                    pipelining,
+                    plane_count,
+                    visibility: specs.visibility,
+                },
+            )))
+        };
         match selected {
             PlaneDualContractGradSettings::Row {
                 microkernel: mk_settings,
@@ -389,16 +339,8 @@ impl DualContractGradPreparer {
             } => {
                 let microkernel = PlaneRowGradMicrokernel::best(hw, &item, &mk_settings)?;
                 let planes = plane_count.get();
-                let partitioning = Partitioning::new(
-                    specs.space(),
-                    microkernel
-                        .tiling()
-                        .launch_planes(
-                            &[Q, G, B, KV],
-                            PlaneOrder::new(&[(Q, planes)], CubeOrder::RowMajor),
-                        )
-                        .build(),
-                );
+                let partitioning =
+                    plane_partitioning(specs, microkernel.tiling(), &[Q, G, B, KV], Q, planes);
                 let (grid, resources, ring) = WalkStages {
                     stage: specs.stage_operands(S, microkernel.seq_kv()),
                     pipelining,
@@ -408,19 +350,6 @@ impl DualContractGradPreparer {
                 }
                 .grid(hw, &partitioning, contract)?;
                 let widths = settle_grad_widths(hw, specs, &microkernel, &partitioning);
-                let meta = DualContractGradBindMeta {
-                    widths,
-                    kernel_elements: [
-                        DualContractGradSpecs::SUM,
-                        specs.element,
-                        specs.element,
-                        specs.element,
-                    ],
-                    atomic_kv: false,
-                    atomic_q: false,
-                    row_block_count: microkernel.seq_q(),
-                    step_block_count: microkernel.seq_kv(),
-                };
                 let count = WalkCount::row_walk(
                     specs,
                     &partitioning,
@@ -439,21 +368,20 @@ impl DualContractGradPreparer {
                     partitioning,
                     grid,
                     resources,
-                    meta,
-                    MicrokernelNode::Contract(ContractMicrokernel::PlaneDualGrad(Box::new(
-                        PlaneDualContractGradNode {
-                            kind: PlaneDualContractGradKind::RowGrad(Box::new(microkernel)),
-                            pipelining: ring,
-                            plane_count: planes,
-                            visibility: specs.visibility,
-                        },
-                    ))),
+                    widths,
+                    false,
+                    false,
+                    (microkernel.seq_q(), microkernel.seq_kv()),
+                    plane_node(
+                        PlaneDualContractGradKind::RowGrad(Box::new(microkernel)),
+                        ring,
+                        planes,
+                    ),
+                    microkernel,
+                    &item,
+                    count,
                     contract,
                     include_estimate,
-                    |grid, est| {
-                        microkernel.estimate(&item, &(), grid.planes(), est);
-                        count.populate(specs, est);
-                    },
                 )
             }
             PlaneDualContractGradSettings::Col {
@@ -463,16 +391,8 @@ impl DualContractGradPreparer {
             } => {
                 let microkernel = PlaneColGradMicrokernel::best(hw, &item, &mk_settings)?;
                 let planes = plane_count.get();
-                let partitioning = Partitioning::new(
-                    specs.space(),
-                    microkernel
-                        .tiling()
-                        .launch_planes(
-                            &[S, B, KV],
-                            PlaneOrder::new(&[(S, planes)], CubeOrder::RowMajor),
-                        )
-                        .build(),
-                );
+                let partitioning =
+                    plane_partitioning(specs, microkernel.tiling(), &[S, B, KV], S, planes);
                 let (grid, resources, ring) = WalkStages {
                     stage: specs.stage_operands(Q, microkernel.seq_q()),
                     pipelining,
@@ -482,19 +402,6 @@ impl DualContractGradPreparer {
                 }
                 .grid(hw, &partitioning, contract)?;
                 let widths = settle_grad_widths(hw, specs, &microkernel, &partitioning);
-                let meta = DualContractGradBindMeta {
-                    widths,
-                    kernel_elements: [
-                        DualContractGradSpecs::SUM,
-                        specs.element,
-                        specs.element,
-                        specs.element,
-                    ],
-                    atomic_kv: false,
-                    atomic_q: false,
-                    row_block_count: microkernel.seq_q(),
-                    step_block_count: microkernel.seq_kv(),
-                };
                 let count = WalkCount::col_walk(
                     specs,
                     &partitioning,
@@ -514,21 +421,20 @@ impl DualContractGradPreparer {
                     partitioning,
                     grid,
                     resources,
-                    meta,
-                    MicrokernelNode::Contract(ContractMicrokernel::PlaneDualGrad(Box::new(
-                        PlaneDualContractGradNode {
-                            kind: PlaneDualContractGradKind::ColGrad(Box::new(microkernel)),
-                            pipelining: ring,
-                            plane_count: planes,
-                            visibility: specs.visibility,
-                        },
-                    ))),
+                    widths,
+                    false,
+                    false,
+                    (microkernel.seq_q(), microkernel.seq_kv()),
+                    plane_node(
+                        PlaneDualContractGradKind::ColGrad(Box::new(microkernel)),
+                        ring,
+                        planes,
+                    ),
+                    microkernel,
+                    &item,
+                    count,
                     contract,
                     include_estimate,
-                    |grid, est| {
-                        microkernel.estimate(&item, &(), grid.planes(), est);
-                        count.populate(specs, est);
-                    },
                 )
             }
         }
@@ -556,13 +462,18 @@ impl DualContractGradPreparer {
             },
             (DualContractGradRole::Row, Some(s @ CubeDualContractGradSettings::Row { .. }))
             | (DualContractGradRole::Col, Some(s @ CubeDualContractGradSettings::Col { .. })) => s,
-            _ => {
-                return Err(Decline::Unserved {
-                    why: UNSUPPORTED_DUAL_GRAD_SETTINGS,
-                });
-            }
+            _ => return Err(UNSUPPORTED_DUAL_GRAD_SETTINGS_DECLINE),
         };
         let item = specs.work_item();
+        let cube_node = |kind, pipelining| {
+            MicrokernelNode::Contract(ContractMicrokernel::CubeDualGrad(Box::new(
+                CubeDualContractGradNode {
+                    kind,
+                    pipelining,
+                    visibility: specs.visibility,
+                },
+            )))
+        };
         match selected {
             CubeDualContractGradSettings::Row {
                 microkernel: mk_settings,
@@ -574,8 +485,7 @@ impl DualContractGradPreparer {
                     true => cubes.reversed(Q),
                     false => cubes,
                 };
-                let partitioning =
-                    Partitioning::new(specs.space(), cubes.batches(&[B, KV]).build());
+                let partitioning = batched_cube_partitioning(specs, cubes);
                 let (grid, resources, ring) = WalkStages {
                     stage: specs.stage_operands(S, microkernel.seq_kv()),
                     pipelining,
@@ -585,19 +495,6 @@ impl DualContractGradPreparer {
                 }
                 .grid(hw, &partitioning, contract)?;
                 let widths = settle_grad_widths(hw, specs, &microkernel, &partitioning);
-                let meta = DualContractGradBindMeta {
-                    widths,
-                    kernel_elements: [
-                        DualContractGradSpecs::SUM,
-                        specs.element,
-                        specs.element,
-                        specs.element,
-                    ],
-                    atomic_kv: false,
-                    atomic_q: false,
-                    row_block_count: microkernel.seq_q(),
-                    step_block_count: microkernel.seq_kv(),
-                };
                 let count = WalkCount::row_walk(
                     specs,
                     &partitioning,
@@ -616,20 +513,19 @@ impl DualContractGradPreparer {
                     partitioning,
                     grid,
                     resources,
-                    meta,
-                    MicrokernelNode::Contract(ContractMicrokernel::CubeDualGrad(Box::new(
-                        CubeDualContractGradNode {
-                            kind: CubeDualContractGradKind::RowGrad(Box::new(microkernel)),
-                            pipelining: ring,
-                            visibility: specs.visibility,
-                        },
-                    ))),
+                    widths,
+                    false,
+                    false,
+                    (microkernel.seq_q(), microkernel.seq_kv()),
+                    cube_node(
+                        CubeDualContractGradKind::RowGrad(Box::new(microkernel)),
+                        ring,
+                    ),
+                    microkernel,
+                    &item,
+                    count,
                     contract,
                     include_estimate,
-                    |grid, est| {
-                        microkernel.estimate(&item, &(), grid.planes(), est);
-                        count.populate(specs, est);
-                    },
                 )
             }
             CubeDualContractGradSettings::Col {
@@ -642,8 +538,7 @@ impl DualContractGradPreparer {
                 }
                 let microkernel = CubeColGradMicrokernel::best(hw, &item, &mk_settings)?;
                 let cubes = col_cubes(microkernel.tiling(), specs.group_count, heads_apart)?;
-                let partitioning =
-                    Partitioning::new(specs.space(), cubes.batches(&[B, KV]).build());
+                let partitioning = batched_cube_partitioning(specs, cubes);
                 let (grid, resources, ring) = WalkStages {
                     stage: specs.stage_operands(Q, microkernel.seq_q()),
                     pipelining,
@@ -652,39 +547,24 @@ impl DualContractGradPreparer {
                     body_bytes: 0,
                 }
                 .grid(hw, &partitioning, contract)?;
-                let mut widths = settle_grad_widths(hw, specs, &microkernel, &partitioning);
-                if heads_apart {
-                    cap_sum_widths(
+                let widths = settle_grad_widths(hw, specs, &microkernel, &partitioning);
+                let widths = match heads_apart {
+                    true => cap_sum_widths(
                         hw,
-                        &mut widths,
+                        widths,
                         &[
                             DualContractGradOperand::Rhs0Grad,
                             DualContractGradOperand::Rhs1Grad,
                         ],
-                    );
-                }
+                    ),
+                    false => widths,
+                };
                 let written = match heads_apart {
                     true => ColGradElement::Summed,
                     false => ColGradElement::Stored,
                 };
-                let out_elem = match heads_apart {
-                    true => DualContractGradSpecs::SUM,
-                    false => specs.element,
-                };
-                let meta = DualContractGradBindMeta {
-                    widths,
-                    kernel_elements: [
-                        DualContractGradSpecs::SUM,
-                        specs.element,
-                        specs.element,
-                        out_elem,
-                    ],
-                    atomic_kv: heads_apart,
-                    atomic_q: false,
-                    row_block_count: microkernel.seq_q(),
-                    step_block_count: microkernel.seq_kv(),
-                };
-                let count = cube_col_walk_count(specs, &partitioning, &microkernel, &ring, written);
+                let count =
+                    cube_col_walk_count(specs, &partitioning, &microkernel, &ring, written, 0, 0);
                 finalize_grad_stage(
                     hw,
                     stage,
@@ -693,23 +573,22 @@ impl DualContractGradPreparer {
                     partitioning,
                     grid,
                     resources,
-                    meta,
-                    MicrokernelNode::Contract(ContractMicrokernel::CubeDualGrad(Box::new(
-                        CubeDualContractGradNode {
-                            kind: CubeDualContractGradKind::ColGrad {
-                                microkernel: Box::new(microkernel),
-                                atomic_sum: heads_apart,
-                            },
-                            pipelining: ring,
-                            visibility: specs.visibility,
+                    widths,
+                    heads_apart,
+                    false,
+                    (microkernel.seq_q(), microkernel.seq_kv()),
+                    cube_node(
+                        CubeDualContractGradKind::ColGrad {
+                            microkernel: Box::new(microkernel),
+                            atomic_sum: heads_apart,
                         },
-                    ))),
+                        ring,
+                    ),
+                    microkernel,
+                    &item,
+                    count,
                     contract,
                     include_estimate,
-                    |grid, est| {
-                        microkernel.estimate(&item, &(), grid.planes(), est);
-                        count.populate(specs, est);
-                    },
                 )
             }
         }
@@ -725,9 +604,7 @@ impl DualContractGradPreparer {
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if specs.role != DualContractGradRole::Joint {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_DUAL_GRAD_SETTINGS,
-            });
+            return Err(UNSUPPORTED_DUAL_GRAD_SETTINGS_DECLINE);
         }
         let (mk_settings, pipelining, heads_apart) = match settings.dual_contract_grad {
             None => (
@@ -747,7 +624,7 @@ impl DualContractGradPreparer {
         let item = specs.work_item();
         let microkernel = HypercubeColGradMicrokernel::best(hw, &item, &mk_settings)?;
         let cubes = col_cubes(microkernel.tiling(), specs.group_count, heads_apart)?;
-        let partitioning = Partitioning::new(specs.space(), cubes.batches(&[B, KV]).build());
+        let partitioning = batched_cube_partitioning(specs, cubes);
         let (grid, resources, ring) = WalkStages {
             stage: specs.stage_operands(Q, microkernel.seq_q()),
             pipelining,
@@ -756,51 +633,44 @@ impl DualContractGradPreparer {
             body_bytes: microkernel.share_bytes(&item),
         }
         .grid(hw, &partitioning, contract)?;
-        let mut widths = settle_grad_widths(hw, specs, &microkernel, &partitioning);
-        cap_sum_widths(hw, &mut widths, &[DualContractGradOperand::LhsGrad]);
-        if heads_apart {
-            cap_sum_widths(
-                hw,
-                &mut widths,
-                &[
-                    DualContractGradOperand::Rhs0Grad,
-                    DualContractGradOperand::Rhs1Grad,
-                ],
-            );
-        }
+        let widths = settle_grad_widths(hw, specs, &microkernel, &partitioning);
+        let capped_ops: &[DualContractGradOperand] = match heads_apart {
+            true => &[
+                DualContractGradOperand::LhsGrad,
+                DualContractGradOperand::Rhs0Grad,
+                DualContractGradOperand::Rhs1Grad,
+            ],
+            false => &[DualContractGradOperand::LhsGrad],
+        };
+        let widths = cap_sum_widths(hw, widths, capped_ops);
         let written = match heads_apart {
             true => ColGradElement::Summed,
             false => ColGradElement::Stored,
         };
-        let out_elem = match heads_apart {
-            true => DualContractGradSpecs::SUM,
-            false => specs.element,
+        let drain_atomics = match microkernel.meeting() {
+            RowGradMeeting::SharedMemory => {
+                (microkernel.plane_count() * microkernel.seq_q() * item.head_dim) as u64
+            }
+            RowGradMeeting::Apart => 0,
         };
-        let meta = DualContractGradBindMeta {
-            widths,
-            kernel_elements: [
-                DualContractGradSpecs::SUM,
-                specs.element,
-                specs.element,
-                out_elem,
-            ],
-            atomic_kv: heads_apart,
-            atomic_q: true,
-            row_block_count: microkernel.seq_q(),
-            step_block_count: microkernel.seq_kv(),
-        };
-        let mut count =
-            cube_col_walk_count(specs, &partitioning, &microkernel.cube(), &ring, written)
-                .adding_row_gradient();
-        if let Some(sharing) = count.sharing.as_mut() {
-            sharing.window_bytes += microkernel.share_bytes(&item) as u64;
-            sharing.drain_atomics = match microkernel.meeting() {
-                RowGradMeeting::SharedMemory => {
-                    (microkernel.plane_count() * microkernel.seq_q() * item.head_dim) as u64
-                }
-                RowGradMeeting::Apart => 0,
-            };
-        }
+        let count = cube_col_walk_count(
+            specs,
+            &partitioning,
+            &microkernel.cube(),
+            &ring,
+            written,
+            microkernel.share_bytes(&item) as u64,
+            drain_atomics,
+        )
+        .adding_row_gradient();
+        let node = MicrokernelNode::Contract(ContractMicrokernel::HypercubeDualGrad(Box::new(
+            HypercubeDualContractGradNode {
+                microkernel,
+                pipelining: ring,
+                visibility: specs.visibility,
+                atomic_kv: heads_apart,
+            },
+        )));
         finalize_grad_stage(
             hw,
             stage,
@@ -809,23 +679,49 @@ impl DualContractGradPreparer {
             partitioning,
             grid,
             resources,
-            meta,
-            MicrokernelNode::Contract(ContractMicrokernel::HypercubeDualGrad(Box::new(
-                HypercubeDualContractGradNode {
-                    microkernel,
-                    pipelining: ring,
-                    visibility: specs.visibility,
-                    atomic_kv: heads_apart,
-                },
-            ))),
+            widths,
+            heads_apart,
+            true,
+            (microkernel.seq_q(), microkernel.seq_kv()),
+            node,
+            microkernel,
+            &item,
+            count,
             contract,
             include_estimate,
-            |grid, est| {
-                microkernel.estimate(&item, &(), grid.planes(), est);
-                count.populate(specs, est);
-            },
         )
     }
+}
+
+fn unit_partitioning(
+    specs: &DualContractGradSpecs,
+    tiling: Levels,
+    dims: &[cubecl::tile::Dimension],
+    cube: UnitCube,
+) -> Partitioning {
+    Partitioning::new(specs.space(), tiling.launch_units(dims, cube).build())
+}
+
+fn plane_partitioning(
+    specs: &DualContractGradSpecs,
+    tiling: Levels,
+    dims: &[cubecl::tile::Dimension],
+    plane_dim: cubecl::tile::Dimension,
+    planes: usize,
+) -> Partitioning {
+    Partitioning::new(
+        specs.space(),
+        tiling
+            .launch_planes(
+                dims,
+                PlaneOrder::new(&[(plane_dim, planes)], CubeOrder::RowMajor),
+            )
+            .build(),
+    )
+}
+
+fn batched_cube_partitioning(specs: &DualContractGradSpecs, cubes: Levels) -> Partitioning {
+    Partitioning::new(specs.space(), cubes.batches(&[B, KV]).build())
 }
 
 fn supports_f32_atomic_add(hw: &Hardware) -> bool {
@@ -902,14 +798,14 @@ where
 
 fn cap_sum_widths(
     hw: &Hardware,
-    widths: &mut DualContractGradOperands<usize>,
+    widths: DualContractGradOperands<usize>,
     operands: &[DualContractGradOperand],
-) {
+) -> DualContractGradOperands<usize> {
     let sum_ceiling = hw.vector_ceiling(DualContractGradSpecs::SUM);
-    *widths = widths.map(|operand, &width| match operands.contains(&operand) {
+    widths.map(|operand, &width| match operands.contains(&operand) {
         true => width.min(sum_ceiling),
         false => width,
-    });
+    })
 }
 
 fn cube_col_walk_count(
@@ -918,30 +814,43 @@ fn cube_col_walk_count(
     microkernel: &CubeColGradMicrokernel,
     ring: &Pipelining,
     written: ColGradElement,
+    extra_window_bytes: u64,
+    drain_atomics: u64,
 ) -> WalkCount {
     let planes = microkernel.plane_count();
     let windows = microkernel.walk_bytes(&specs.work_item());
-    let mut count = WalkCount::col_walk(
+    let base_sharing = WalkSharing::col_walk(planes, windows);
+    let sharing = WalkSharing {
+        window_bytes: base_sharing.window_bytes + extra_window_bytes,
+        drain_atomics,
+        ..base_sharing
+    };
+    let count = WalkCount::col_walk(
         specs,
         partitioning,
         ComputeScope::Cube,
         microkernel.seq_q(),
         written,
     )
-    .staged(ring, WalkSharing::col_walk(planes, windows));
-    for read in &mut count.reads {
-        if matches!(
-            read.operand,
-            DualContractGradOperand::Logsumexp | DualContractGradOperand::RowDot
-        ) {
-            read.movers = planes as u64;
-        }
-    }
-    count
+    .staged(ring, sharing);
+    let reads = count
+        .reads
+        .into_iter()
+        .map(|read| super::estimate::WalkStream {
+            movers: match read.operand {
+                DualContractGradOperand::Logsumexp | DualContractGradOperand::RowDot => {
+                    planes as u64
+                }
+                _ => read.movers,
+            },
+            ..read
+        })
+        .collect();
+    WalkCount { reads, ..count }
 }
 
 #[allow(clippy::too_many_arguments, reason = "shared adjoint stage finalizer")]
-fn finalize_grad_stage(
+fn finalize_grad_stage<M>(
     hw: &Hardware,
     stage: &StagePlan,
     specs: &DualContractGradSpecs,
@@ -949,12 +858,37 @@ fn finalize_grad_stage(
     partitioning: Partitioning,
     grid: cubek_std::routine::Grid,
     resources: CubeResources,
-    meta: DualContractGradBindMeta,
+    widths: DualContractGradOperands<usize>,
+    atomic_kv: bool,
+    atomic_q: bool,
+    (row_block_count, step_block_count): (usize, usize),
     node: MicrokernelNode,
+    microkernel: M,
+    item: &DualContractGradWorkItem,
+    count: WalkCount,
     contract: Option<&SinkContract>,
     include_estimate: bool,
-    estimate_fn: impl FnOnce(&cubek_std::routine::Grid, &mut cubek_std::microkernel::KernelEstimate),
-) -> Result<PreparedStage, Decline> {
+) -> Result<PreparedStage, Decline>
+where
+    M: Microkernel<WorkItem = DualContractGradWorkItem, CubeSpace = ()>,
+{
+    let out_elem = match atomic_kv {
+        true => DualContractGradSpecs::SUM,
+        false => specs.element,
+    };
+    let meta = DualContractGradBindMeta {
+        widths,
+        kernel_elements: [
+            DualContractGradSpecs::SUM,
+            specs.element,
+            specs.element,
+            out_elem,
+        ],
+        atomic_kv,
+        atomic_q,
+        row_block_count,
+        step_block_count,
+    };
     let compiled = StageExtractor::with_dynamic_dims(&partitioning, &[B, KV, Q, S]);
     let out_elem_size_bytes = meta.kernel_elements[3].size().max(1);
     StageExtractor::new(stage).finalize_prepared_grid(
@@ -979,7 +913,10 @@ fn finalize_grad_stage(
             bind_meta: Some(Box::new(StageBindMeta::DualContractGrad(Box::new(meta)))),
             ..StageBlueprintMeta::default()
         },
-        estimate_fn,
+        |grid, est| {
+            microkernel.estimate(item, &(), grid.planes(), est);
+            count.populate(specs, est);
+        },
     )
 }
 

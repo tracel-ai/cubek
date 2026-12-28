@@ -1,6 +1,7 @@
 //! Shared `#[cube]` execution helpers for forward streaming dual contractions (unit, cube,
 //! hypercube) and plane-scope online-softmax partial-state merges.
 
+use cubecl::frontend::OwnedTensor;
 use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, Region, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -19,6 +20,7 @@ use cubek_std::band::BandVisibility;
 
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
+use crate::launch::raw_tensor::RawTensor;
 use crate::planning::{
     CubeDualContractKind, CubeDualContractNode, HypercubeDualContractKind,
     HypercubeDualContractNode, UnitDualContractNode,
@@ -37,6 +39,11 @@ pub(crate) fn elem_type_of<E: Numeric>() -> comptime_type!(ElemType) {
 }
 
 #[cube]
+fn raw_owned<C: CubePrimitive>(slot: &mut ComptimeOption<RawTensor>) -> OwnedTensor<C> {
+    slot.as_mut().unwrap().as_owned::<C>()
+}
+
+#[cube]
 fn visible_steps_from_operands(
     operands: &KernelOperands,
     mask: &ComptimeOption<Tile>,
@@ -48,24 +55,15 @@ fn visible_steps_from_operands(
     #[comptime] with_run_ends: bool,
 ) -> VisibleSteps {
     let len = operands.raw_input0().as_tensor::<u32>();
-    if with_run_ends {
-        let run_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
-        VisibleSteps::new(
-            len, &run_ends, owner, row_count, step_count, mask, visibility,
-        )
-        .with_distance_bias(step_bias)
+    let run_ends: ComptimeOption<&Tensor<u32>> = if with_run_ends {
+        operands.optional_raw_input1_u32()
     } else {
-        VisibleSteps::new(
-            len,
-            &ComptimeOption::new_None(),
-            owner,
-            row_count,
-            step_count,
-            mask,
-            visibility,
-        )
-        .with_distance_bias(step_bias)
-    }
+        ComptimeOption::new_None()
+    };
+    VisibleSteps::new(
+        len, &run_ends, owner, row_count, step_count, mask, visibility,
+    )
+    .with_distance_bias(step_bias)
 }
 
 /// Runs a unit-scope [`UnitDualContractNode`].
@@ -140,40 +138,25 @@ pub fn execute_plane_online_softmax_merge<EA: Numeric, E: Numeric, N: Size>(
     let define!(Out) = elem_type_of::<E>();
     let raw = raw_outputs.as_mut().unwrap();
     let size!(NO) = raw.raw3.as_ref().unwrap().vector_size();
-    let mut slot_out = raw.raw0.as_mut().unwrap().as_owned::<Vector<Sum, N>>();
-    let mut slot_max = raw.raw1.as_mut().unwrap().as_owned::<Sum>();
-    let mut slot_sum = raw.raw2.as_mut().unwrap().as_owned::<Sum>();
-    let mut out = raw.raw3.as_mut().unwrap().as_owned::<Vector<Out, NO>>();
-    let has_lse = comptime!(raw.raw4.is_some());
-
-    if has_lse {
-        let mut lse = raw.raw4.as_mut().unwrap().as_owned::<Sum>();
-        execute_plane_merge_typed::<Sum, Out, N, NO>(
-            &mut out,
-            ComptimeOption::new_Some(&mut lse),
-            &mut slot_out,
-            &mut slot_max,
-            &mut slot_sum,
-            partitioning,
-            merge,
-        );
-    } else {
-        execute_plane_merge_typed::<Sum, Out, N, NO>(
-            &mut out,
-            ComptimeOption::new_None(),
-            &mut slot_out,
-            &mut slot_max,
-            &mut slot_sum,
-            partitioning,
-            merge,
-        );
-    }
+    let mut slot_out = raw_owned::<Vector<Sum, N>>(&mut raw.raw0);
+    let mut slot_max = raw_owned::<Sum>(&mut raw.raw1);
+    let mut slot_sum = raw_owned::<Sum>(&mut raw.raw2);
+    let mut out = raw_owned::<Vector<Out, NO>>(&mut raw.raw3);
+    execute_plane_merge_typed::<Sum, Out, N, NO>(
+        &mut out,
+        &mut raw.raw4,
+        &mut slot_out,
+        &mut slot_max,
+        &mut slot_sum,
+        partitioning,
+        merge,
+    );
 }
 
 #[cube]
 fn execute_plane_merge_typed<Sum: Float, Out: Float, N: Size, NO: Size>(
     out: &mut Tensor<Vector<Out, NO>>,
-    logsumexp: ComptimeOption<&mut Tensor<Sum>>,
+    raw_lse: &mut ComptimeOption<RawTensor>,
     slot_out: &mut Tensor<Vector<Sum, N>>,
     slot_max: &mut Tensor<Sum>,
     slot_sum: &mut Tensor<Sum>,
@@ -189,15 +172,28 @@ fn execute_plane_merge_typed<Sum: Float, Out: Float, N: Size, NO: Size>(
         cube.origin(Q),
         merge.queries(),
     );
-    merge.runtime().merge::<Sum, Out, N, NO>(
-        slot_out,
-        slot_max,
-        slot_sum,
-        out,
-        logsumexp,
-        &slot_box,
-        merge.splits(),
-    );
+    if comptime!(raw_lse.is_some()) {
+        let mut lse = raw_owned::<Sum>(raw_lse);
+        merge.runtime().merge::<Sum, Out, N, NO>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            ComptimeOption::new_Some(&mut lse),
+            &slot_box,
+            merge.splits(),
+        );
+    } else {
+        merge.runtime().merge::<Sum, Out, N, NO>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            ComptimeOption::new_None(),
+            &slot_box,
+            merge.splits(),
+        );
+    }
 }
 
 /// Runs a cube-scope [`CubeDualContractNode`] (staged or unstaged).
@@ -279,41 +275,24 @@ fn execute_cube_staged_entry<Sum: Float, Prob: Float, D: ServedDestination>(
     let has_run_ends = operands.has_raw_input1();
 
     if compact {
-        let run_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
-        let route = PackedTileRoute::from_partitioning(
+        execute_cube_staged_compact::<Sum, Prob>(
+            operands,
             partitioning,
-            &run_ends,
+            &lhs,
+            &rhs0,
+            &rhs1,
+            &out,
+            lse,
+            &mask,
+            &step_bias,
             rows,
             max_row_blocks,
-            microkernel.seq_q(),
+            steps_total,
+            scale,
+            microkernel,
+            storage,
+            visibility,
         );
-        if route.valid {
-            for sequence in partitioning.walk().routed(B, route.sequence) {
-                for head in sequence {
-                    for cube in head.walk().routed(Q, route.q_block) {
-                        execute_cube_staged_one::<Sum, Prob>(
-                            operands,
-                            &cube,
-                            partitioning,
-                            &lhs,
-                            &rhs0,
-                            &rhs1,
-                            &out,
-                            lse,
-                            &mask,
-                            &step_bias,
-                            rows,
-                            steps_total,
-                            scale,
-                            microkernel,
-                            storage.clone(),
-                            visibility,
-                            false,
-                        );
-                    }
-                }
-            }
-        }
     } else {
         for sequence in partitioning {
             for cube in sequence {
@@ -336,6 +315,62 @@ fn execute_cube_staged_entry<Sum: Float, Prob: Float, D: ServedDestination>(
                     visibility,
                     has_run_ends,
                 );
+            }
+        }
+    }
+}
+
+#[cube]
+fn execute_cube_staged_compact<Sum: Float, Prob: Float>(
+    operands: &KernelOperands,
+    partitioning: &Partitioning,
+    lhs: &Tile,
+    rhs0: &Tile,
+    rhs1: &Tile,
+    out: &Tile,
+    lse: &ComptimeOption<Tile>,
+    mask: &ComptimeOption<Tile>,
+    step_bias: &ComptimeOption<Tile>,
+    rows: u32,
+    max_row_blocks: u32,
+    steps_total: u32,
+    scale: f32,
+    #[comptime] microkernel: CubeStagedDualContractMicrokernel,
+    #[comptime] storage: StageStorage,
+    #[comptime] visibility: BandVisibility,
+) {
+    let run_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
+    let route = PackedTileRoute::from_partitioning(
+        partitioning,
+        &run_ends,
+        rows,
+        max_row_blocks,
+        microkernel.seq_q(),
+    );
+    if route.valid {
+        for sequence in partitioning.walk().routed(B, route.sequence) {
+            for head in sequence {
+                for cube in head.walk().routed(Q, route.q_block) {
+                    execute_cube_staged_one::<Sum, Prob>(
+                        operands,
+                        &cube,
+                        partitioning,
+                        lhs,
+                        rhs0,
+                        rhs1,
+                        out,
+                        lse,
+                        mask,
+                        step_bias,
+                        rows,
+                        steps_total,
+                        scale,
+                        microkernel,
+                        storage.clone(),
+                        visibility,
+                        false,
+                    );
+                }
             }
         }
     }
@@ -473,40 +508,24 @@ fn execute_cube_unstaged_entry<
     let has_run_ends = operands.has_raw_input1();
 
     if compact {
-        let run_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
-        let route = PackedTileRoute::from_partitioning(
+        execute_cube_unstaged_compact::<Sum, Eq, Ek, Ev, Eo, N>(
+            operands,
             partitioning,
-            &run_ends,
+            &lhs,
+            &k,
+            &v,
+            &out,
+            lse,
+            &mask,
+            &step_bias,
             rows,
             max_row_blocks,
-            microkernel.seq_q(),
+            steps_total,
+            scale,
+            microkernel,
+            value_dim,
+            visibility,
         );
-        if route.valid {
-            for sequence in partitioning.walk().routed(B, route.sequence) {
-                for head in sequence {
-                    for cube in head.walk().routed(Q, route.q_block) {
-                        execute_cube_unstaged_one::<Sum, Eq, Ek, Ev, Eo, N>(
-                            operands,
-                            &cube,
-                            &lhs,
-                            &k,
-                            &v,
-                            &out,
-                            lse,
-                            &mask,
-                            &step_bias,
-                            rows,
-                            steps_total,
-                            scale,
-                            microkernel,
-                            value_dim,
-                            visibility,
-                            false,
-                        );
-                    }
-                }
-            }
-        }
     } else {
         for sequence in partitioning {
             for cube in sequence {
@@ -528,6 +547,68 @@ fn execute_cube_unstaged_entry<
                     visibility,
                     has_run_ends,
                 );
+            }
+        }
+    }
+}
+
+#[cube]
+fn execute_cube_unstaged_compact<
+    Sum: Float,
+    Eq: Float,
+    Ek: Float,
+    Ev: Float,
+    Eo: Float,
+    N: Size,
+>(
+    operands: &KernelOperands,
+    partitioning: &Partitioning,
+    lhs: &Tile,
+    k: &TileStepReader<Ek>,
+    v: &TileStepReader<Ev>,
+    out: &Tile,
+    lse: &ComptimeOption<Tile>,
+    mask: &ComptimeOption<Tile>,
+    step_bias: &ComptimeOption<Tile>,
+    rows: u32,
+    max_row_blocks: u32,
+    steps_total: u32,
+    scale: f32,
+    #[comptime] microkernel: CubeUnstagedDualContractMicrokernel,
+    #[comptime] value_dim: usize,
+    #[comptime] visibility: BandVisibility,
+) {
+    let run_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
+    let route = PackedTileRoute::from_partitioning(
+        partitioning,
+        &run_ends,
+        rows,
+        max_row_blocks,
+        microkernel.seq_q(),
+    );
+    if route.valid {
+        for sequence in partitioning.walk().routed(B, route.sequence) {
+            for head in sequence {
+                for cube in head.walk().routed(Q, route.q_block) {
+                    execute_cube_unstaged_one::<Sum, Eq, Ek, Ev, Eo, N>(
+                        operands,
+                        &cube,
+                        lhs,
+                        k,
+                        v,
+                        out,
+                        lse,
+                        mask,
+                        step_bias,
+                        rows,
+                        steps_total,
+                        scale,
+                        microkernel,
+                        value_dim,
+                        visibility,
+                        false,
+                    );
+                }
             }
         }
     }
@@ -564,39 +645,63 @@ fn execute_cube_unstaged_one<Sum: Float, Eq: Float, Ek: Float, Ev: Float, Eo: Fl
     );
     if check_box_in_bounds {
         if u32::cast_from(cube.origin(Q)) < visible.seq_q() {
-            let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.region_keys());
-            microkernel
-                .runtime()
-                .dual_contract::<Sum, Eq, Eo, N, TileStepReader<Ek>, TileStepReader<Ev>>(
-                    cube,
-                    &out.at(cube),
-                    &lse.clone().map(|tile| tile.at(cube)),
-                    &lhs.at(cube),
-                    k,
-                    v,
-                    &visible,
-                    steps,
-                    Sum::cast_from(scale),
-                    value_dim,
-                );
-        }
-    } else {
-        let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.region_keys());
-        microkernel
-            .runtime()
-            .dual_contract::<Sum, Eq, Eo, N, TileStepReader<Ek>, TileStepReader<Ev>>(
+            execute_cube_unstaged_active::<Sum, Eq, Ek, Ev, Eo, N>(
                 cube,
-                &out.at(cube),
-                &lse.clone().map(|tile| tile.at(cube)),
-                &lhs.at(cube),
+                lhs,
                 k,
                 v,
+                out,
+                lse,
                 &visible,
-                steps,
-                Sum::cast_from(scale),
+                scale,
+                microkernel,
                 value_dim,
             );
+        }
+    } else {
+        execute_cube_unstaged_active::<Sum, Eq, Ek, Ev, Eo, N>(
+            cube,
+            lhs,
+            k,
+            v,
+            out,
+            lse,
+            &visible,
+            scale,
+            microkernel,
+            value_dim,
+        );
     }
+}
+
+#[cube]
+fn execute_cube_unstaged_active<Sum: Float, Eq: Float, Ek: Float, Ev: Float, Eo: Float, N: Size>(
+    cube: &Region,
+    lhs: &Tile,
+    k: &TileStepReader<Ek>,
+    v: &TileStepReader<Ev>,
+    out: &Tile,
+    lse: &ComptimeOption<Tile>,
+    visible: &VisibleSteps,
+    scale: f32,
+    #[comptime] microkernel: CubeUnstagedDualContractMicrokernel,
+    #[comptime] value_dim: usize,
+) {
+    let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.region_keys());
+    microkernel
+        .runtime()
+        .dual_contract::<Sum, Eq, Eo, N, TileStepReader<Ek>, TileStepReader<Ev>>(
+            cube,
+            &out.at(cube),
+            &lse.clone().map(|tile| tile.at(cube)),
+            &lhs.at(cube),
+            k,
+            v,
+            visible,
+            steps,
+            Sum::cast_from(scale),
+            value_dim,
+        );
 }
 
 /// Runs a hypercube-scope [`HypercubeDualContractNode`] with uniform control flow so every cube
@@ -658,49 +763,54 @@ pub fn execute_hypercube_dual_contract<
             microkernel,
             cube_count,
         } => {
-            execute_hypercube_partial_staged::<EA, ER, D>(
+            execute_hypercube_staged::<EA, ER, E, D>(
                 operands,
                 served,
+                aux0,
                 raw,
+                ComptimeOption::new_None(),
                 partitioning,
                 microkernel,
                 cube_count,
                 node.visibility,
                 storage,
+                false,
             );
         }
         HypercubeDualContractKind::LastArrivalStaged {
             microkernel,
             cube_count,
         } => {
-            execute_hypercube_last_arrival_staged::<EA, ER, E, D>(
+            execute_hypercube_staged::<EA, ER, E, D>(
                 operands,
                 served,
                 aux0,
                 raw,
-                arrivals.unwrap(),
+                arrivals,
                 partitioning,
                 microkernel,
                 cube_count,
                 node.visibility,
                 storage,
+                false,
             );
         }
         HypercubeDualContractKind::StreamStaged {
             microkernel,
             split_count,
         } => {
-            execute_hypercube_stream_staged::<EA, ER, E, D>(
+            execute_hypercube_staged::<EA, ER, E, D>(
                 operands,
                 served,
                 aux0,
                 raw,
-                arrivals.unwrap(),
+                arrivals,
                 partitioning,
                 microkernel,
                 split_count,
                 node.visibility,
                 storage,
+                true,
             );
         }
     }
@@ -726,14 +836,10 @@ fn execute_hypercube_last_arrival_unstaged<
     let define!(Sum) = elem_type_of::<EA>();
     let define!(Eq) = elem_type_of::<EL>();
     let define!(Eo) = elem_type_of::<E>();
-    let mut slot_out = raw.raw0.as_mut().unwrap().as_owned::<Vector<Sum, N>>();
-    let mut slot_max = raw.raw1.as_mut().unwrap().as_owned::<Sum>();
-    let mut slot_sum = raw.raw2.as_mut().unwrap().as_owned::<Sum>();
-    let mut out = raw
-        .raw3
-        .as_mut()
-        .unwrap()
-        .as_owned::<Vector<Eo, Const<1>>>();
+    let mut slot_out = raw_owned::<Vector<Sum, N>>(&mut raw.raw0);
+    let mut slot_max = raw_owned::<Sum>(&mut raw.raw1);
+    let mut slot_sum = raw_owned::<Sum>(&mut raw.raw2);
+    let mut out = raw_owned::<Vector<Eo, Const<1>>>(&mut raw.raw3);
 
     if packed {
         let key = PackedCodebookStepReader {
@@ -744,6 +850,7 @@ fn execute_hypercube_last_arrival_unstaged<
             tile: operands.input2_tile(partitioning),
             fixup: ComptimeOption::new_None(),
         };
+        let mut no_lse: ComptimeOption<RawTensor> = ComptimeOption::new_None();
         execute_hypercube_last_arrival_reads::<
             Sum,
             Eq,
@@ -756,7 +863,7 @@ fn execute_hypercube_last_arrival_unstaged<
             &key,
             &value,
             &mut out,
-            ComptimeOption::new_None(),
+            &mut no_lse,
             &mut slot_out,
             &mut slot_max,
             &mut slot_sum,
@@ -771,55 +878,28 @@ fn execute_hypercube_last_arrival_unstaged<
         let define!(Ev) = operands.input2_element();
         let key = TileStepReader::<Ek>::from_tile(&operands.input1_tile(partitioning));
         let value = TileStepReader::<Ev>::from_tile(&operands.input2_tile(partitioning));
-        let has_lse = comptime!(raw.raw4.is_some());
-        if has_lse {
-            let mut lse = raw.raw4.as_mut().unwrap().as_owned::<Sum>();
-            execute_hypercube_last_arrival_reads::<
-                Sum,
-                Eq,
-                Eo,
-                N,
-                TileStepReader<Ek>,
-                TileStepReader<Ev>,
-            >(
-                operands,
-                &key,
-                &value,
-                &mut out,
-                ComptimeOption::new_Some(&mut lse),
-                &mut slot_out,
-                &mut slot_max,
-                &mut slot_sum,
-                arrivals,
-                partitioning,
-                microkernel,
-                merge,
-                visibility,
-            );
-        } else {
-            execute_hypercube_last_arrival_reads::<
-                Sum,
-                Eq,
-                Eo,
-                N,
-                TileStepReader<Ek>,
-                TileStepReader<Ev>,
-            >(
-                operands,
-                &key,
-                &value,
-                &mut out,
-                ComptimeOption::new_None(),
-                &mut slot_out,
-                &mut slot_max,
-                &mut slot_sum,
-                arrivals,
-                partitioning,
-                microkernel,
-                merge,
-                visibility,
-            );
-        }
+        execute_hypercube_last_arrival_reads::<
+            Sum,
+            Eq,
+            Eo,
+            N,
+            TileStepReader<Ek>,
+            TileStepReader<Ev>,
+        >(
+            operands,
+            &key,
+            &value,
+            &mut out,
+            &mut raw.raw4,
+            &mut slot_out,
+            &mut slot_max,
+            &mut slot_sum,
+            arrivals,
+            partitioning,
+            microkernel,
+            merge,
+            visibility,
+        );
     }
 }
 
@@ -836,7 +916,7 @@ fn execute_hypercube_last_arrival_reads<
     key: &K,
     value: &V,
     out: &mut Tensor<Vector<Eo, Const<1>>>,
-    logsumexp: ComptimeOption<&mut Tensor<Sum>>,
+    raw_lse: &mut ComptimeOption<RawTensor>,
     slot_out: &mut Tensor<Vector<Sum, N>>,
     slot_max: &mut Tensor<Sum>,
     slot_sum: &mut Tensor<Sum>,
@@ -891,16 +971,30 @@ fn execute_hypercube_last_arrival_reads<
                 merge.plane().val_dim(),
             );
         let slot_box = output_slot_box(slot_box, &visible, packed_rows);
-        merge.runtime().merge::<Sum, Eo, N, Const<1>>(
-            &slot_box,
-            slot_out,
-            slot_max,
-            slot_sum,
-            out,
-            logsumexp,
-            arrivals,
-            turn.active_cube_count,
-        );
+        if comptime!(raw_lse.is_some()) {
+            let mut lse = raw_owned::<Sum>(raw_lse);
+            merge.runtime().merge::<Sum, Eo, N, Const<1>>(
+                &slot_box,
+                slot_out,
+                slot_max,
+                slot_sum,
+                out,
+                ComptimeOption::new_Some(&mut lse),
+                arrivals,
+                turn.active_cube_count,
+            );
+        } else {
+            merge.runtime().merge::<Sum, Eo, N, Const<1>>(
+                &slot_box,
+                slot_out,
+                slot_max,
+                slot_sum,
+                out,
+                ComptimeOption::new_None(),
+                arrivals,
+                turn.active_cube_count,
+            );
+        }
     }
 }
 
@@ -954,9 +1048,9 @@ fn execute_hypercube_partial_unstaged<EA: Numeric, EL: Numeric, ER: Numeric, N: 
 ) {
     let define!(Sum) = elem_type_of::<EA>();
     let define!(Eq) = elem_type_of::<EL>();
-    let mut slot_out = raw.raw0.as_mut().unwrap().as_owned::<Vector<Sum, N>>();
-    let mut slot_max = raw.raw1.as_mut().unwrap().as_owned::<Sum>();
-    let mut slot_sum = raw.raw2.as_mut().unwrap().as_owned::<Sum>();
+    let mut slot_out = raw_owned::<Vector<Sum, N>>(&mut raw.raw0);
+    let mut slot_max = raw_owned::<Sum>(&mut raw.raw1);
+    let mut slot_sum = raw_owned::<Sum>(&mut raw.raw2);
 
     if packed {
         let key = PackedCodebookStepReader {
@@ -1072,154 +1166,63 @@ fn execute_hypercube_partial_reads<
 }
 
 #[cube]
-fn execute_hypercube_partial_staged<EA: Numeric, ER: Numeric, D: ServedDestination>(
-    operands: &KernelOperands,
-    served: &D,
-    raw: &mut RawOutputs,
-    partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
-    #[comptime] cubes: usize,
-    #[comptime] visibility: BandVisibility,
-    #[comptime] storage: StageStorage,
-) {
-    let define!(Sum) = elem_type_of::<EA>();
-    let define!(Prob) = elem_type_of::<ER>();
-    let size!(N) = raw.raw0.as_ref().unwrap().vector_size();
-    let mut slot_out = raw.raw0.as_mut().unwrap().as_owned::<Vector<Sum, N>>();
-    let mut slot_max = raw.raw1.as_mut().unwrap().as_owned::<Sum>();
-    let mut slot_sum = raw.raw2.as_mut().unwrap().as_owned::<Sum>();
-    execute_hypercube_partial_staged_typed::<Sum, Prob, N, D>(
-        operands,
-        served,
-        &mut slot_out,
-        &mut slot_max,
-        &mut slot_sum,
-        partitioning,
-        microkernel,
-        cubes,
-        visibility,
-        storage,
-    );
-}
-
-#[cube]
-fn execute_hypercube_partial_staged_typed<
-    Sum: Float,
-    Prob: Float,
-    N: Size,
-    D: ServedDestination,
->(
-    operands: &KernelOperands,
-    served: &D,
-    slot_out: &mut Tensor<Vector<Sum, N>>,
-    slot_max: &mut Tensor<Sum>,
-    slot_sum: &mut Tensor<Sum>,
-    partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
-    #[comptime] cubes: usize,
-    #[comptime] visibility: BandVisibility,
-    #[comptime] storage: StageStorage,
-) {
-    let mask = operands.optional_input4_tile(partitioning);
-    let step_bias = operands.optional_input5_tile(partitioning);
-    let run = partitioning.walk();
-    let first_step = run.region(0);
-    let rows = operands.u32_scalar(0usize);
-    let steps_total = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar();
-    let visible = visible_steps_from_operands(
-        operands,
-        &mask,
-        &step_bias,
-        &first_step,
-        rows,
-        steps_total,
-        visibility,
-        false,
-    );
-    let lhs = operands.input0_tile(partitioning);
-    let rhs0 = operands
-        .input1_tile(partitioning)
-        .within(S, 0, visible.attended() as usize);
-    let rhs1 = operands
-        .input2_tile(partitioning)
-        .within(S, 0, visible.attended() as usize);
-    let out = served.tile();
-    let bias = visible.step_bias::<Sum>(
-        partitioning,
-        &first_step,
-        microkernel.cube().seq_q(),
-        microkernel.cube().seq_kv(),
-    );
-    let turn = visible.interleaved_key_turn(
-        &first_step,
-        &run,
-        microkernel.cube().seq_q(),
-        microkernel.cube().seq_kv(),
-        cubes,
-    );
-    let _ = microkernel.runtime().dual_contract_partial::<Sum, Prob, N>(
-        partitioning,
-        &out.at(&first_step),
-        &lhs.at(&first_step),
-        &rhs0,
-        &rhs1,
-        &bias,
-        turn,
-        Sum::cast_from(scale),
-        slot_out,
-        slot_max,
-        slot_sum,
-        cubes,
-        storage,
-    );
-}
-
-/// Runs hypercube-scope staged last-arrival dual contraction with uniform control flow: cubes past
-/// `turn.active_cube_count` skip the staged body and fall through cleanly to `served.finish()`.
-#[cube]
-fn execute_hypercube_last_arrival_staged<
-    EA: Numeric,
-    ER: Numeric,
-    E: Numeric,
-    D: ServedDestination,
->(
+fn execute_hypercube_staged<EA: Numeric, ER: Numeric, E: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
     logsumexp: &ComptimeOption<Tile>,
     raw: &mut RawOutputs,
-    arrivals: &[Atomic<u32>],
+    arrivals: ComptimeOption<&[Atomic<u32>]>,
     partitioning: &Partitioning,
     #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
-    #[comptime] cubes: usize,
+    #[comptime] count: usize,
     #[comptime] visibility: BandVisibility,
     #[comptime] storage: StageStorage,
+    #[comptime] stream: bool,
 ) {
     let define!(Sum) = elem_type_of::<EA>();
     let define!(Prob) = elem_type_of::<ER>();
     let define!(Out) = elem_type_of::<E>();
     let size!(N) = raw.raw0.as_ref().unwrap().vector_size();
-    let mut slot_out = raw.raw0.as_mut().unwrap().as_owned::<Vector<Sum, N>>();
-    let mut slot_max = raw.raw1.as_mut().unwrap().as_owned::<Sum>();
-    let mut slot_sum = raw.raw2.as_mut().unwrap().as_owned::<Sum>();
-    execute_hypercube_last_arrival_staged_typed::<Sum, Prob, Out, N, D>(
-        operands,
-        served,
-        logsumexp,
-        &mut slot_out,
-        &mut slot_max,
-        &mut slot_sum,
-        arrivals,
-        partitioning,
-        microkernel,
-        cubes,
-        visibility,
-        storage,
-    );
+    let mut slot_out = raw_owned::<Vector<Sum, N>>(&mut raw.raw0);
+    let mut slot_max = raw_owned::<Sum>(&mut raw.raw1);
+    let mut slot_sum = raw_owned::<Sum>(&mut raw.raw2);
+    if stream {
+        execute_hypercube_stream_staged_typed::<Sum, Prob, Out, N, D>(
+            operands,
+            served,
+            logsumexp,
+            &mut slot_out,
+            &mut slot_max,
+            &mut slot_sum,
+            arrivals.unwrap(),
+            partitioning,
+            microkernel,
+            count,
+            visibility,
+            storage,
+        );
+    } else {
+        execute_hypercube_split_staged_typed::<Sum, Prob, Out, N, D>(
+            operands,
+            served,
+            logsumexp,
+            &mut slot_out,
+            &mut slot_max,
+            &mut slot_sum,
+            arrivals,
+            partitioning,
+            microkernel,
+            count,
+            visibility,
+            storage,
+        );
+    }
 }
 
+/// Runs hypercube-scope staged split dual contraction (`PartialStaged` when `arrivals` is absent,
+/// or uniform-control-flow `LastArrivalStaged` when `arrivals` is present).
 #[cube]
-fn execute_hypercube_last_arrival_staged_typed<
+fn execute_hypercube_split_staged_typed<
     Sum: Float,
     Prob: Float,
     Out: Float,
@@ -1232,7 +1235,7 @@ fn execute_hypercube_last_arrival_staged_typed<
     slot_out: &mut Tensor<Vector<Sum, N>>,
     slot_max: &mut Tensor<Sum>,
     slot_sum: &mut Tensor<Sum>,
-    arrivals: &[Atomic<u32>],
+    arrivals: ComptimeOption<&[Atomic<u32>]>,
     partitioning: &Partitioning,
     #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
     #[comptime] cubes: usize,
@@ -1263,28 +1266,93 @@ fn execute_hypercube_last_arrival_staged_typed<
         microkernel.cube().seq_kv(),
         cubes,
     );
-    if turn.cube_slot < turn.active_cube_count {
-        let lhs = operands.input0_tile(partitioning);
-        let rhs0 = operands
-            .input1_tile(partitioning)
-            .within(S, 0, visible.attended() as usize);
-        let rhs1 = operands
-            .input2_tile(partitioning)
-            .within(S, 0, visible.attended() as usize);
-        let out = served.tile();
-        let bias = visible.step_bias::<Sum>(
+    if comptime!(arrivals.is_some()) {
+        if turn.cube_slot < turn.active_cube_count {
+            execute_hypercube_split_staged_active::<Sum, Prob, Out, N, D>(
+                operands,
+                served,
+                lse,
+                slot_out,
+                slot_max,
+                slot_sum,
+                arrivals,
+                partitioning,
+                &first_step,
+                &visible,
+                turn,
+                scale,
+                microkernel,
+                cubes,
+                storage,
+            );
+        }
+    } else {
+        execute_hypercube_split_staged_active::<Sum, Prob, Out, N, D>(
+            operands,
+            served,
+            lse,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
             partitioning,
             &first_step,
-            microkernel.cube().seq_q(),
-            microkernel.cube().seq_kv(),
+            &visible,
+            turn,
+            scale,
+            microkernel,
+            cubes,
+            storage,
         );
+    }
+}
+
+#[cube]
+fn execute_hypercube_split_staged_active<
+    Sum: Float,
+    Prob: Float,
+    Out: Float,
+    N: Size,
+    D: ServedDestination,
+>(
+    operands: &KernelOperands,
+    served: &D,
+    lse: &ComptimeOption<Tile>,
+    slot_out: &mut Tensor<Vector<Sum, N>>,
+    slot_max: &mut Tensor<Sum>,
+    slot_sum: &mut Tensor<Sum>,
+    arrivals: ComptimeOption<&[Atomic<u32>]>,
+    partitioning: &Partitioning,
+    first_step: &Region,
+    visible: &VisibleSteps,
+    turn: InterleavedStepTurn,
+    scale: f32,
+    #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
+    #[comptime] cubes: usize,
+    #[comptime] storage: StageStorage,
+) {
+    let lhs = operands.input0_tile(partitioning);
+    let rhs0 = operands
+        .input1_tile(partitioning)
+        .within(S, 0, visible.attended() as usize);
+    let rhs1 = operands
+        .input2_tile(partitioning)
+        .within(S, 0, visible.attended() as usize);
+    let out = served.tile();
+    let bias = visible.step_bias::<Sum>(
+        partitioning,
+        first_step,
+        microkernel.cube().seq_q(),
+        microkernel.cube().seq_kv(),
+    );
+    if comptime!(arrivals.is_some()) {
         microkernel
             .runtime()
             .dual_contract_last_arrival::<Sum, Prob, Out, N>(
                 partitioning,
-                &out.at(&first_step),
-                &lse.clone().map(|tile| tile.at(&first_step)),
-                &lhs.at(&first_step),
+                &out.at(first_step),
+                &lse.clone().map(|tile| tile.at(first_step)),
+                &lhs.at(first_step),
                 &rhs0,
                 &rhs1,
                 &bias,
@@ -1293,47 +1361,27 @@ fn execute_hypercube_last_arrival_staged_typed<
                 slot_out,
                 slot_max,
                 slot_sum,
-                arrivals,
+                arrivals.unwrap(),
                 cubes,
                 storage,
             );
+    } else {
+        let _ = microkernel.runtime().dual_contract_partial::<Sum, Prob, N>(
+            partitioning,
+            &out.at(first_step),
+            &lhs.at(first_step),
+            &rhs0,
+            &rhs1,
+            &bias,
+            turn,
+            Sum::cast_from(scale),
+            slot_out,
+            slot_max,
+            slot_sum,
+            cubes,
+            storage,
+        );
     }
-}
-
-#[cube]
-fn execute_hypercube_stream_staged<EA: Numeric, ER: Numeric, E: Numeric, D: ServedDestination>(
-    operands: &KernelOperands,
-    served: &D,
-    logsumexp: &ComptimeOption<Tile>,
-    raw: &mut RawOutputs,
-    arrivals: &[Atomic<u32>],
-    partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
-    #[comptime] splits: usize,
-    #[comptime] visibility: BandVisibility,
-    #[comptime] storage: StageStorage,
-) {
-    let define!(Sum) = elem_type_of::<EA>();
-    let define!(Prob) = elem_type_of::<ER>();
-    let define!(Out) = elem_type_of::<E>();
-    let size!(N) = raw.raw0.as_ref().unwrap().vector_size();
-    let mut slot_out = raw.raw0.as_mut().unwrap().as_owned::<Vector<Sum, N>>();
-    let mut slot_max = raw.raw1.as_mut().unwrap().as_owned::<Sum>();
-    let mut slot_sum = raw.raw2.as_mut().unwrap().as_owned::<Sum>();
-    execute_hypercube_stream_staged_typed::<Sum, Prob, Out, N, D>(
-        operands,
-        served,
-        logsumexp,
-        &mut slot_out,
-        &mut slot_max,
-        &mut slot_sum,
-        arrivals,
-        partitioning,
-        microkernel,
-        splits,
-        visibility,
-        storage,
-    );
 }
 
 #[cube]
