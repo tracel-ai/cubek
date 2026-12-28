@@ -236,6 +236,35 @@ fn the_output_is_written_in_lines_where_its_cells_run_together() {
     assert_eq!(written(&channels_first), 1);
 }
 
+/// The width a flattened setting binds an output of `strides` at.
+fn flattened_output_width(strides: [usize; 4]) -> usize {
+    let settings = settings::F2X2_P2X2_T16.flattened();
+    let mut problem = ConvProblem::from(&dense()).with_out_strides(strides.to_vec());
+    problem.alignments.out = ElemAlignment::new(&[2, 56, 56, 64], &strides);
+    prepare(&nvidia(), &flattened(&problem, &settings), &settings)
+        .expect("the setting prepares")
+        .operand_widths()
+        .expect("contraction widths")[2]
+}
+
+/// Flattened positions step unevenly over an output with gaps between its rows, but its channels
+/// still run together, so the output binds in the lines a dense one does.
+#[test]
+fn a_flattened_output_with_gapped_rows_is_written_in_lines() {
+    let dense_rows = flattened_output_width([56 * 56 * 64, 56 * 64, 64, 1]);
+    assert!(dense_rows > 1);
+    assert_eq!(
+        flattened_output_width([56 * 60 * 64, 60 * 64, 64, 1]),
+        dense_rows
+    );
+}
+
+/// A flattened output whose channels lie apart has no line to write.
+#[test]
+fn a_flattened_output_with_channels_apart_is_written_one_element_wide() {
+    assert_eq!(flattened_output_width([64 * 56 * 56, 56, 1, 56 * 56]), 1);
+}
+
 /// A data backward reads its gradient back through the taps, so a box that overhangs the output
 /// channels reads it one element wide, where whole boxes read vectors.
 #[test]
