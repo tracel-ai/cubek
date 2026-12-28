@@ -236,6 +236,25 @@ fn the_output_is_written_in_lines_where_its_cells_run_together() {
     assert_eq!(written(&channels_first), 1);
 }
 
+/// Flattened positions over an output with gaps between its rows step unevenly, but its channels
+/// still run together: it binds in the lines a dense output does.
+#[test]
+fn a_flattened_output_with_gapped_rows_is_written_in_lines() {
+    let settings = settings::F2X2_P2X2_T16.flattened();
+    let written = |strides: [usize; 4]| {
+        let mut problem = ConvProblem::from(&dense()).with_out_strides(strides.to_vec());
+        problem.alignments.out = ElemAlignment::new(&[2, 56, 56, 64], &strides);
+        prepare(&nvidia(), &flattened(&problem, &settings), &settings)
+            .expect("the setting prepares")
+            .operand_widths()
+            .expect("contraction widths")[2]
+    };
+    let dense_rows = written([56 * 56 * 64, 56 * 64, 64, 1]);
+    assert!(dense_rows > 1);
+    assert_eq!(written([56 * 60 * 64, 60 * 64, 64, 1]), dense_rows);
+    assert_eq!(written([64 * 56 * 56, 56, 1, 56 * 56]), 1);
+}
+
 /// A data backward reads its gradient back through the taps, so a box that overhangs the output
 /// channels reads it one element wide, where whole boxes read vectors.
 #[test]
