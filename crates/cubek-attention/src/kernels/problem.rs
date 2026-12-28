@@ -1,42 +1,39 @@
 //! The problem a routine computes, and the dimension its queries are read along.
 
 use crate::kernels::{
-    AttentionBlueprint, AttentionVisibility, AttentionWorkspaceBytes, KeyFixup, PackedLayout,
-    QueryPlacement,
+    AttentionVisibility, AttentionWorkspaceBytes, KeyFixup, PackedLayout, QueryPlacement,
 };
 use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Semiring, Space};
+use cubecl::tile::{Dimension, Semiring, Space};
 use cubecl::tune::Work;
 use cubecl::zspace::metadata::Metadata;
 use cubek_compose::problem::MapOp;
-use cubek_compose::{Composable, CompositionRecorder};
-use cubek_microkernel::dual_contract::{
-    B, D, DV, DualContractCacheKind, DualContractMicrokernel, DualContractOperand,
-    DualContractOperands, DualContractReading, DualContractWorkItem, G, KV, Q, S,
+use cubek_compose::settings::{
+    B, D, DV, DualContractCacheKind, DualContractOperand, DualContractOperands,
+    DualContractReading, DualContractWorkItem, G, KV, Q, S,
+};
+use cubek_compose::{
+    Composable, CompositionRecorder, DUAL_CONTRACT_EXTENT_EMPTY, DUAL_CONTRACT_PACKED_UNREAD,
+    DUAL_CONTRACT_WORD_ALIGNMENT_UNMET,
 };
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
 use cubek_std::operand::{CodebookSpec, OperandBindingSpec, ProjectionKind, TensorId};
 use cubek_std::routine::EstimatedProblem;
-use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
+use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, Placement, PlainTensor};
 use serde::{Deserialize, Serialize};
 
-/// What every attention routine declines of an empty problem: no sequence, head, query or feature,
-/// whose output holds nothing to write.
-pub const ATTENTION_EXTENT_EMPTY: Decline = Decline::Unserved {
-    why: "an attention routine computes at least one sequence, head, query and feature",
-};
+/// What every attention schedule declines of an empty problem: no sequence, head, query or
+/// feature, whose output holds nothing to write.
+pub const ATTENTION_EXTENT_EMPTY: Decline = DUAL_CONTRACT_EXTENT_EMPTY;
 
-/// What an attention routine declines when a float operand decoded from `u32` words settles on a
+/// What an attention schedule declines when a float operand decoded from `u32` words settles on a
 /// vector width that does not cover a whole number of 32-bit words (for example due to unaligned
 /// strides, start offset, or a narrow device vector limit).
-pub const ATTENTION_WORD_ALIGNMENT_UNMET: Decline = Decline::Unserved {
-    why: "a float operand decoded from u32 words must bind at a positive multiple of the values \
-          packed per u32 word",
-};
+pub const ATTENTION_WORD_ALIGNMENT_UNMET: Decline = DUAL_CONTRACT_WORD_ALIGNMENT_UNMET;
 
 /// `out[b, q, h] = softmax(query[b, h, q] · key[b, h / g]ᵀ · scale) · value[b, h / g]`, `g` the
 /// `group_count`, as the host describes it, its queries along the dimension [`QueryDimension`]
@@ -354,23 +351,6 @@ impl AttentionRoutineProblem {
     }
 }
 
-impl AttentionRoutineProblem {
-    /// Nothing, where every word-packed float operand in `blueprint` binds whole `u32` words.
-    ///
-    /// # Errors
-    ///
-    /// [`ATTENTION_WORD_ALIGNMENT_UNMET`].
-    pub(crate) fn admit_word_bindings<M: DualContractMicrokernel, SM>(
-        &self,
-        blueprint: &AttentionBlueprint<M, SM>,
-    ) -> Result<(), Decline> {
-        match blueprint.admits_word_bindings(self) {
-            true => Ok(()),
-            false => Err(ATTENTION_WORD_ALIGNMENT_UNMET),
-        }
-    }
-}
-
 impl Composable for AttentionRoutineProblem {
     fn describe(&self, recorder: &mut CompositionRecorder) {
         recorder.dims(&[
@@ -390,29 +370,243 @@ impl Composable for AttentionRoutineProblem {
             AttentionCacheLayout::Pages { page_size } => {
                 Some(set_paged_projection(recorder, key, value, page_size))
             }
-            _ => None,
+            AttentionCacheLayout::Sequences | AttentionCacheLayout::Packed(_) => None,
+        };
+        let query_ends = match self.queries {
+            QueryLayout::EndToEnd { total_count } => {
+                Some(set_run_delimited_projection(recorder, query, total_count))
+            }
+            QueryLayout::Dense { .. } => None,
         };
 
-        let scores = recorder.contract(query, key, Semiring::SumProd, &[D]);
-        let softmax_in = apply_visibility_mask(recorder, scores, self.visibility);
-        let probs = recorder.reduce(softmax_in, Algebra::OnlineSoftmax, &[S]);
+        let scale = recorder.scalar();
+        let raw_scores = recorder.contract(query, key, Semiring::SumProd, &[D]);
+        let scaled = recorder.map(MapOp::Mul, &[raw_scores, scale]);
+        let softmax_in = apply_visibility_mask(recorder, scaled, self.visibility);
+        let probs = recorder.reduce_into(
+            softmax_in,
+            Algebra::OnlineSoftmax,
+            &[S],
+            &[B, KV, G, Q, S],
+            None,
+        );
         let out = recorder.contract(probs, value, Semiring::SumProd, &[S]);
         recorder.output(out).dynamic(&[B, Q, S]);
 
-        let mut k_binding = OperandBindingSpec::plain(key, self.elements.rhs0);
-        let mut v_binding = OperandBindingSpec::plain(value, self.elements.rhs1);
+        let q_binding = OperandBindingSpec::plain(query, self.elements.lhs)
+            .with_inner_dim(D)
+            .with_placement(Placement {
+                elem_alignment: self.elem_alignments.lhs,
+                start_bytes: self.start_bytes.lhs,
+            });
+        let mut k_binding = OperandBindingSpec::plain(key, self.elements.rhs0)
+            .with_inner_dim(D)
+            .with_placement(Placement {
+                elem_alignment: self.elem_alignments.rhs0,
+                start_bytes: self.start_bytes.rhs0,
+            });
+        let mut v_binding = OperandBindingSpec::plain(value, self.elements.rhs1)
+            .with_inner_dim(DV)
+            .with_placement(Placement {
+                elem_alignment: self.elem_alignments.rhs1,
+                start_bytes: self.start_bytes.rhs1,
+            });
+        let out_binding = OperandBindingSpec::plain(out, self.elements.out)
+            .with_inner_dim(DV)
+            .with_placement(Placement {
+                elem_alignment: self.elem_alignments.out,
+                start_bytes: self.start_bytes.out,
+            });
         if let AttentionCacheLayout::Packed(layout) = self.cache {
             bind_packed_cache(layout, &mut k_binding, &mut v_binding);
         }
 
         recorder
-            .bind_plain(query, self.elements.lhs)
+            .bind(q_binding)
             .bind(k_binding)
             .bind(v_binding)
-            .bind_plain(out, self.elements.out);
+            .bind(out_binding);
         if let Some(table_id) = table {
             recorder.bind_plain(table_id, ElemType::UInt(UIntKind::U32));
         }
+        if let Some(ends_id) = query_ends {
+            recorder.bind_plain(ends_id, ElemType::UInt(UIntKind::U32));
+        }
+    }
+}
+
+/// Pure helper problem describing the strided float cast converting a query into workspace
+/// memory before an attention launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttentionQueryCastProblem {
+    /// Number of distinct elements held in the query buffer.
+    pub element_count: usize,
+    /// Stored query element type.
+    pub src_elem: ElemType,
+    /// Target element type served by the attention microkernel.
+    pub dst_elem: ElemType,
+}
+
+impl AttentionQueryCastProblem {
+    /// Builds a query-cast problem for `problem`'s distinct query elements into `dst_elem`.
+    pub const fn for_query(problem: &AttentionRoutineProblem, dst_elem: ElemType) -> Self {
+        Self {
+            element_count: problem.distinct_query_count,
+            src_elem: problem.elements.lhs,
+            dst_elem,
+        }
+    }
+
+    /// Workspace bytes required to store the converted query.
+    pub fn workspace_bytes(&self) -> AttentionWorkspaceBytes {
+        AttentionWorkspaceBytes {
+            query_bytes: (self.element_count * self.dst_elem.size()) as u64,
+            ..AttentionWorkspaceBytes::ZERO
+        }
+    }
+}
+
+impl Composable for AttentionQueryCastProblem {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const ELEM: Dimension = Dimension(0);
+        recorder.dims(&[(ELEM, self.element_count)]);
+        let src = recorder.input(&[ELEM]);
+        let dst = recorder.map(MapOp::Cast, &[src]);
+        recorder
+            .output(dst)
+            .dynamic(&[ELEM])
+            .bind_plain(src, self.src_elem)
+            .bind_plain(dst, self.dst_elem);
+    }
+}
+
+/// Pure helper problem describing the `u32` page-index composition translating listed key blocks
+/// through a per-sequence page table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttentionPageComposeProblem {
+    /// Number of sequences (`blocks.shape(0)`).
+    pub sequences_count: usize,
+    /// Number of listed blocks per sequence (`blocks.shape(1)`).
+    pub listed_count: usize,
+    /// Number of logical blocks per cache page.
+    pub blocks_per_page_count: usize,
+}
+
+impl AttentionPageComposeProblem {
+    /// Total composed table entries.
+    pub const fn entry_count(&self) -> usize {
+        self.sequences_count.saturating_mul(self.listed_count)
+    }
+}
+
+impl Composable for AttentionPageComposeProblem {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const SEQ: Dimension = Dimension(0);
+        const SLOT: Dimension = Dimension(1);
+        const PAGE: Dimension = Dimension(2);
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        recorder.dims(&[
+            (SEQ, self.sequences_count),
+            (SLOT, self.listed_count),
+            (PAGE, 1),
+        ]);
+        let blocks = recorder.input(&[SEQ, SLOT]);
+        let pages = recorder.input(&[SEQ, PAGE]);
+        let out = recorder.map_into(
+            MapOp::ComposePageIndex {
+                block_size_count: self.blocks_per_page_count,
+            },
+            &[blocks, pages],
+            &[SEQ, SLOT],
+        );
+        recorder
+            .output(out)
+            .dynamic(&[SEQ, SLOT])
+            .bind_plain(blocks, u32_elem)
+            .bind_plain(pages, u32_elem)
+            .bind_plain(out, u32_elem);
+    }
+}
+
+/// Pure helper problem describing the plane-scope online-softmax merge over split partial slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttentionSplitMergeProblem {
+    /// Number of sequences (`B`).
+    pub batch_count: usize,
+    /// Number of key/value heads (`KV`).
+    pub kv_head_count: usize,
+    /// Query heads per key/value head (`G`).
+    pub group_count: usize,
+    /// Query positions per sequence (`Q`).
+    pub query_count: usize,
+    /// Number of split slots merged per query.
+    pub split_count: usize,
+    /// Output feature dimension (`DV`).
+    pub value_dim_count: usize,
+    /// Accumulator / partial-slot element type.
+    pub sum_elem: ElemType,
+    /// Final output element type.
+    pub out_elem: ElemType,
+    /// Preferred vector width for partial-slot reads, in scalars.
+    pub slot_width_scalars: usize,
+    /// Element-stride alignment of the destination output buffer.
+    pub out_alignment: ElemAlignment,
+    /// Byte offset where the destination output view starts past its allocation start.
+    pub out_start_bytes: u64,
+}
+
+impl AttentionSplitMergeProblem {
+    /// Builds the split-merge problem matching a partial hypercube launch of `problem`.
+    pub const fn of_partials(
+        problem: &AttentionRoutineProblem,
+        split_count: usize,
+        slot_width_scalars: usize,
+    ) -> Self {
+        Self {
+            batch_count: problem.batch_count,
+            kv_head_count: problem.kv_head_count,
+            group_count: problem.group_count,
+            query_count: problem.query_count,
+            split_count,
+            value_dim_count: problem.value_dim_count,
+            sum_elem: AttentionRoutineProblem::SUM,
+            out_elem: problem.elements.out,
+            slot_width_scalars,
+            out_alignment: problem.elem_alignments.out,
+            out_start_bytes: problem.start_bytes.out,
+        }
+    }
+}
+
+impl Composable for AttentionSplitMergeProblem {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        const SPLIT: Dimension = Dimension(9);
+        recorder.dims(&[
+            (B, self.batch_count),
+            (KV, self.kv_head_count),
+            (G, self.group_count),
+            (Q, self.query_count),
+            (SPLIT, self.split_count),
+            (DV, self.value_dim_count),
+        ]);
+        let partials = recorder.input(&[B, KV, G, Q, SPLIT, DV]);
+        let out = recorder.reduce_into(
+            partials,
+            Algebra::OnlineSoftmax,
+            &[SPLIT],
+            &[B, KV, G, Q, DV],
+            None,
+        );
+        recorder
+            .output(out)
+            .dynamic(&[B, KV, G, Q])
+            .bind_plain(partials, self.sum_elem)
+            .bind(
+                OperandBindingSpec::plain(out, self.out_elem).with_placement(Placement {
+                    elem_alignment: self.out_alignment,
+                    start_bytes: self.out_start_bytes,
+                }),
+            );
     }
 }
 
@@ -422,7 +616,7 @@ fn set_paged_projection(
     value: TensorId,
     page_size: usize,
 ) -> TensorId {
-    let table = recorder.input(&[B]);
+    let table = recorder.input(&[B, S]);
     let projection = ProjectionKind::Paged {
         page_table_input: table,
         page_size_count: page_size.min(u32::MAX as usize) as u32,
@@ -431,6 +625,23 @@ fn set_paged_projection(
         .set_projection(key, projection.clone())
         .set_projection(value, projection);
     table
+}
+
+fn set_run_delimited_projection(
+    recorder: &mut CompositionRecorder,
+    query: TensorId,
+    total_count: usize,
+) -> TensorId {
+    let ends = recorder.input(&[B]);
+    recorder.set_projection(
+        query,
+        ProjectionKind::RunDelimited {
+            ends_input: ends,
+            run_dim: Q,
+            total_extent_count: Some(total_count),
+        },
+    );
+    ends
 }
 
 fn bind_packed_cache(
@@ -535,10 +746,8 @@ impl EstimatedProblem for AttentionRoutineProblem {
     }
 }
 
-/// What a routine that reads float keys and values declines on a packed cache.
-pub const ATTENTION_PACKED_UNREAD: Decline = Decline::Unserved {
-    why: "this attention routine reads float keys and values, not a packed cache",
-};
+/// What a schedule that reads float keys and values declines on a packed cache.
+pub const ATTENTION_PACKED_UNREAD: Decline = DUAL_CONTRACT_PACKED_UNREAD;
 
 /// What a problem's query dimension `Q` walks: the query positions of one head, or the heads of one
 /// key head's group at a single position.
@@ -630,10 +839,10 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::tensor::ELEMENT_NOT_ON_DEVICE;
 
-    use cubek_microkernel::dual_contract::{DualContractRead, S};
+    use cubek_compose::settings::S;
+    use cubek_microkernel::dual_contract::DualContractRead;
     use cubek_std::Hardware;
     use cubek_std::devices;
-    use cubek_std::routine::Routine;
 
     /// An `e4m3` cache is admitted on a device that stores the element, and declined on one that
     /// does not.
@@ -715,19 +924,19 @@ mod tests {
         let prepared = [
             fleet
                 .iter()
-                .map(assert_steps_divide::<_, _, UnitAttentionRoutine>)
+                .map(|hw| assert_steps_divide(hw, AttentionKernel::Unit))
                 .sum::<usize>(),
             fleet
                 .iter()
-                .map(assert_steps_divide::<_, _, CubeStagedAttentionRoutine>)
+                .map(|hw| assert_steps_divide(hw, AttentionKernel::CubeStaged))
                 .sum(),
             fleet
                 .iter()
-                .map(assert_steps_divide::<_, _, HypercubeLastArrivalShuffleAttentionRoutine>)
+                .map(|hw| assert_steps_divide(hw, AttentionKernel::HypercubeLastArrivalShuffle))
                 .sum(),
             fleet
                 .iter()
-                .map(assert_steps_divide::<_, _, HypercubeShufflePartialAttentionRoutine>)
+                .map(|hw| assert_steps_divide(hw, AttentionKernel::HypercubeShufflePartial))
                 .sum(),
         ];
         assert!(
@@ -788,7 +997,8 @@ mod tests {
     /// step at a time.
     #[test]
     fn a_cube_walks_pages_only_where_a_page_holds_several_whole_steps() {
-        use cubek_std::routine::Routine;
+        use cubek_compose::{ContractMicrokernel, CubeDualContractKind, MicrokernelNode};
+
         const F16: cubecl::ir::ElemType = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16);
         let hw = devices::m2_pro();
         let dense = AttentionRoutineProblem::dense((1, 32, 8), (1, 4096), (128, 128), F16);
@@ -796,55 +1006,68 @@ mod tests {
             cache: AttentionCacheLayout::Pages { page_size },
             ..dense
         };
-        let shuffle = &CubeShuffleAttentionRoutine::settings(&hw)[0];
-        let page_steps = |problem: &AttentionRoutineProblem| {
-            let (blueprint, _) = CubeShuffleAttentionRoutine::prepare(&hw, problem, shuffle)
+        let shuffle = AttentionExecutor::settings(&hw, AttentionKernel::CubeShuffle)[0];
+        let shuffle_mk = |problem: &AttentionRoutineProblem| {
+            let prepared = AttentionExecutor::prepare(&hw, &shuffle, problem)
                 .expect("the decode step prepares");
-            blueprint
-                .microkernel
+            let Some(MicrokernelNode::Contract(ContractMicrokernel::CubeDual(node))) =
+                prepared.prepared_launch().blueprint().node_at(0)
+            else {
+                panic!("expected CubeDual node");
+            };
+            let CubeDualContractKind::Unstaged { microkernel, .. } = node.kind else {
+                panic!("expected Unstaged CubeDual node");
+            };
+            microkernel
+        };
+        let page_steps = |problem: &AttentionRoutineProblem| {
+            shuffle_mk(problem)
                 .page_steps()
                 .map(core::num::NonZeroUsize::get)
         };
-        let keys = CubeShuffleAttentionRoutine::prepare(&hw, &dense, shuffle)
-            .expect("the decode step prepares")
-            .0
-            .microkernel
-            .seq_kv();
+        let keys = shuffle_mk(&dense).seq_kv();
         assert_eq!(page_steps(&dense), None);
         assert_eq!(page_steps(&paged(4 * keys)), Some(4));
         assert_eq!(page_steps(&paged(keys)), None);
         assert_eq!(page_steps(&paged(3 * keys / 2)), None);
         // The M2 as Metal reports it, offering its plane fragments their simdgroup matrix.
         let fragments = offering(hw, 8);
-        let staged_settings = &CubeStagedAttentionRoutine::settings(&fragments)[0];
-        let (blueprint, _) =
-            CubeStagedAttentionRoutine::prepare(&fragments, &paged(4 * keys), staged_settings)
-                .expect("the decode step prepares");
-        assert_eq!(
-            blueprint.partitioning.stage().extent(S),
-            blueprint.microkernel.seq_kv()
-        );
+        let staged_settings =
+            AttentionExecutor::settings(&fragments, AttentionKernel::CubeStaged)[0];
+        let prepared = AttentionExecutor::prepare(&fragments, &staged_settings, &paged(4 * keys))
+            .expect("the decode step prepares");
+        let Some(MicrokernelNode::Contract(ContractMicrokernel::CubeDual(node))) =
+            prepared.prepared_launch().blueprint().node_at(0)
+        else {
+            panic!("expected CubeDual node");
+        };
+        let CubeDualContractKind::Staged(microkernel) = &node.kind else {
+            panic!("expected Staged CubeDual node");
+        };
+        let partitioning = prepared.prepared_launch().blueprint().partitioning();
+        let stage_s = partitioning
+            .box_of(cubecl::tile::space::ComputeScope::Plane)
+            .extent(S);
+        assert!(microkernel.seq_kv().is_multiple_of(stage_s));
     }
 
-    /// Every routine but the two hypercube shuffles and the staged cube declines a packed cache, at
-    /// every setting it lists; each of those three prepares a round-only one.
+    /// Every schedule but the two hypercube shuffles and the staged cube declines a packed cache,
+    /// at every setting it lists; each of those three prepares a round-only one.
     #[test]
     fn only_the_hypercube_shuffles_and_the_staged_cube_read_a_packed_cache() {
-        fn reads<R: Routine<Problem = AttentionRoutineProblem>>(
+        fn reads(
             hw: &Hardware,
+            kernel: AttentionKernel,
             problem: &AttentionRoutineProblem,
         ) -> bool {
-            R::settings(hw)
+            AttentionExecutor::settings(hw, kernel)
                 .iter()
-                .any(|settings| R::prepare(hw, problem, settings).is_ok())
+                .any(|settings| AttentionExecutor::prepare(hw, settings, problem).is_ok())
         }
-        fn declines<R: Routine<Problem = AttentionRoutineProblem>>(
-            hw: &Hardware,
-            problem: &AttentionRoutineProblem,
-        ) {
-            for settings in R::settings(hw) {
+        fn declines(hw: &Hardware, kernel: AttentionKernel, problem: &AttentionRoutineProblem) {
+            for settings in AttentionExecutor::settings(hw, kernel) {
                 assert_eq!(
-                    R::prepare(hw, problem, &settings).err(),
+                    AttentionExecutor::prepare(hw, &settings, problem).err(),
                     Some(ATTENTION_PACKED_UNREAD),
                     "{settings}"
                 );
@@ -862,19 +1085,22 @@ mod tests {
             cache: AttentionCacheLayout::Packed(layout),
             ..qwen(1, 4096).unbounded()
         };
-        assert!(reads::<HypercubeLastArrivalShuffleAttentionRoutine>(
-            &hw, &packed
+        assert!(reads(
+            &hw,
+            AttentionKernel::HypercubeLastArrivalShuffle,
+            &packed
         ));
-        assert!(reads::<HypercubeShufflePartialAttentionRoutine>(
-            &hw, &packed
+        assert!(reads(
+            &hw,
+            AttentionKernel::HypercubeShufflePartial,
+            &packed
         ));
-        assert!(reads::<CubeStagedAttentionRoutine>(&hw, &packed));
-        declines::<UnitAttentionRoutine>(&hw, &packed);
-        declines::<CubeShuffleAttentionRoutine>(&hw, &packed);
-        declines::<HypercubeFragmentPartialAttentionRoutine>(&hw, &packed);
+        assert!(reads(&hw, AttentionKernel::CubeStaged, &packed));
+        declines(&hw, AttentionKernel::Unit, &packed);
+        declines(&hw, AttentionKernel::CubeShuffle, &packed);
+        declines(&hw, AttentionKernel::HypercubeFragmentPartial, &packed);
 
         // The staged cube stages its keys from one tile, which a QJL fix-up's second is not.
-        use cubek_std::routine::Routine;
         let qjl = AttentionRoutineProblem {
             cache: AttentionCacheLayout::Packed(PackedLayout {
                 fixup: crate::kernels::KeyFixup::Qjl,
@@ -882,9 +1108,9 @@ mod tests {
             }),
             ..packed
         };
-        for settings in CubeStagedAttentionRoutine::settings(&hw) {
+        for settings in AttentionExecutor::settings(&hw, AttentionKernel::CubeStaged) {
             assert_eq!(
-                CubeStagedAttentionRoutine::prepare(&hw, &qjl, &settings).err(),
+                AttentionExecutor::prepare(&hw, &settings, &qjl).err(),
                 Some(STAGED_FIXUP_UNREAD),
                 "{settings}"
             );
@@ -893,31 +1119,63 @@ mod tests {
 
     /// The settings whose step is six fragments of keys, which no power of two is a multiple of.
     const SIX_FRAGMENTS_DEEP: [&str; 2] = [
-        "fragments=1x6 query=registers heads=2 planes_along_queries=2 ",
-        "fragments=1x6 query=registers heads=4 planes_along_queries=2 ",
+        "cube-staged-attention fragments=1x6 query=registers heads=2 planes_along_queries=2 ",
+        "cube-staged-attention fragments=1x6 query=registers heads=4 planes_along_queries=2 ",
     ];
 
-    fn assert_steps_divide<M, SM, R>(hw: &Hardware) -> usize
-    where
-        R: Routine<
-                Problem = AttentionRoutineProblem,
-                Microkernel = M,
-                Blueprint = AttentionBlueprint<M, SM>,
-            >,
-    {
+    fn assert_steps_divide(hw: &Hardware, kernel: AttentionKernel) -> usize {
         let problems = [qwen(512, 512).unbounded(), qwen(1, 4096).unbounded()];
         let mut prepared = 0;
-        let listed = R::settings(hw).into_iter().filter(|settings| {
-            let name = settings.to_string();
-            !SIX_FRAGMENTS_DEEP.iter().any(|deep| name.starts_with(deep))
-        });
+        let listed = AttentionExecutor::settings(hw, kernel)
+            .into_iter()
+            .filter(|settings| {
+                let name = settings.to_string();
+                !SIX_FRAGMENTS_DEEP.iter().any(|deep| name.starts_with(deep))
+            });
         for settings in listed {
             for problem in &problems {
-                let Ok((blueprint, _)) = R::prepare(hw, problem, &settings) else {
+                let Ok(launch) = AttentionExecutor::prepare(hw, &settings, problem) else {
                     continue;
                 };
                 prepared += 1;
-                let step = blueprint.partitioning.stage().extent(S);
+                let step = match launch.prepared_launch().blueprint().node_at(0) {
+                    Some(cubek_compose::MicrokernelNode::Contract(
+                        cubek_compose::ContractMicrokernel::UnitDual(node),
+                    )) => node.microkernel.seq_kv(),
+                    Some(cubek_compose::MicrokernelNode::Contract(
+                        cubek_compose::ContractMicrokernel::CubeDual(node),
+                    )) => match &node.kind {
+                        cubek_compose::CubeDualContractKind::Staged(mk) => mk.seq_kv(),
+                        cubek_compose::CubeDualContractKind::Unstaged { microkernel, .. } => {
+                            microkernel.seq_kv()
+                        }
+                    },
+                    Some(cubek_compose::MicrokernelNode::Contract(
+                        cubek_compose::ContractMicrokernel::HypercubeDual(node),
+                    )) => match &node.kind {
+                        cubek_compose::HypercubeDualContractKind::LastArrivalUnstaged {
+                            microkernel,
+                            ..
+                        }
+                        | cubek_compose::HypercubeDualContractKind::PartialUnstaged {
+                            microkernel,
+                            ..
+                        } => microkernel.cube().seq_kv(),
+                        cubek_compose::HypercubeDualContractKind::PartialStaged {
+                            microkernel,
+                            ..
+                        }
+                        | cubek_compose::HypercubeDualContractKind::LastArrivalStaged {
+                            microkernel,
+                            ..
+                        }
+                        | cubek_compose::HypercubeDualContractKind::StreamStaged {
+                            microkernel,
+                            ..
+                        } => microkernel.cube().seq_kv(),
+                    },
+                    other => panic!("unexpected attention node: {other:?}"),
+                };
                 assert!(
                     AttentionRoutineProblem::WIDEST_STEP.is_multiple_of(step),
                     "{settings} on {hw:?} steps {step} keys"

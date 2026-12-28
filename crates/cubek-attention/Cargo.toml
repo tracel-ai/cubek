@@ -22,7 +22,6 @@ benchmarks = ["std", "tiled", "dep:cubek-test-utils", "cubecl/test-runtime"]
 tiled = [
     "cubecl/tile",
     "dep:cubek-compose",
-    "dep:cubek-microkernel",
     "dep:cubek-std",
     "dep:cubecl-common",
     "dep:bytemuck",
@@ -32,7 +31,6 @@ tiled = [
 
 [dependencies]
 cubek-compose = { workspace = true, optional = true }
-cubek-microkernel = { workspace = true, optional = true, features = ["dual-contract", "map"] }
 cubek-std = { workspace = true, optional = true }
 cubek-test-utils = { workspace = true, optional = true }
 
@@ -45,7 +43,7 @@ serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 cubek-std = { workspace = true, features = ["devices"] }
-cubek-microkernel = { workspace = true, features = ["testing"] }
+cubek-microkernel = { workspace = true, features = ["dual-contract", "testing"] }
 cubek-test-utils = { workspace = true }
 
 cubecl = { workspace = true, features = ["test-runtime"] }

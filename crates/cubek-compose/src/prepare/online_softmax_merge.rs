@@ -6,6 +6,7 @@ use cubecl::tile::launch::{CopyEngine, Decline, MoveFill};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning, Space};
+use cubecl::tune::Work;
 use cubek_microkernel::dual_contract::{B, G, KV, Q};
 use cubek_microkernel::online_softmax_merge::plane::PlaneOnlineSoftmaxMergeMicrokernel;
 use cubek_std::Hardware;
@@ -278,6 +279,13 @@ impl OnlineSoftmaxMergePreparer {
                 estimate.work = Some(UnitWork {
                     instruction: ArithmeticInstruction::Vector,
                     registers: ((value / unit_count) * 2 + 8) as u32,
+                });
+                let rows = specs_copy.row_total_count();
+                let one_bytes = (read_bytes + write_bytes) as usize;
+                let one_ops = (splits * (2 * value + 4)) as usize;
+                estimate.demand = Some(Work {
+                    bytes: one_bytes.saturating_mul(rows),
+                    compute_ops: one_ops.saturating_mul(rows),
                 });
             },
         )

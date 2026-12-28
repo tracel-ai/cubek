@@ -252,6 +252,7 @@ impl DualContractPreparer {
         let cube_space = partitioning.cube_space().clone();
         let leaf = partitioning.leaf();
         let compiled = partitioning.kernel().clone();
+        let demand = specs.demand();
         StageExtractor::new(stage).finalize_prepared_grid(
             hw,
             contract,
@@ -299,6 +300,7 @@ impl DualContractPreparer {
                     .staging(&item, &cube_space),
                 );
                 microkernel.estimate(&item, &cube_space, grid.planes(), estimate);
+                estimate.demand = Some(demand);
             },
         )
     }
@@ -541,6 +543,7 @@ fn prepare_cube_staged(
     )));
     let cube_space = partitioning.cube_space().clone();
     let compiled = partitioning.kernel().clone();
+    let demand = specs.demand();
     StageExtractor::new(stage).finalize_prepared_grid(
         hw,
         contract,
@@ -566,6 +569,7 @@ fn prepare_cube_staged(
         },
         |grid, estimate| {
             microkernel.estimate(&item, &cube_space, grid.planes(), estimate);
+            estimate.demand = Some(demand);
         },
     )
 }
@@ -647,6 +651,7 @@ fn prepare_cube_unstaged(
     )));
     let cube_space = partitioning.cube_space().clone();
     let compiled = partitioning.kernel().clone();
+    let demand = specs.demand();
     StageExtractor::new(stage).finalize_prepared_grid(
         hw,
         contract,
@@ -671,6 +676,7 @@ fn prepare_cube_unstaged(
         },
         |grid, estimate| {
             microkernel.estimate(&item, &cube_space, grid.planes(), estimate);
+            estimate.demand = Some(demand);
         },
     )
 }
@@ -802,6 +808,7 @@ fn prepare_hypercube_unstaged(
     )));
     let cube_space = partitioning.cube_space().clone();
     let compiled = partitioning.kernel().clone();
+    let demand = specs.demand();
     StageExtractor::new(stage).finalize_prepared_grid(
         hw,
         contract,
@@ -829,6 +836,7 @@ fn prepare_hypercube_unstaged(
             if last_arrival && let Some(staging) = estimate.staging.as_mut() {
                 staging.reads.push(item.partial_stream(&cube_space));
             }
+            estimate.demand = Some(demand);
         },
     )
 }
@@ -945,6 +953,7 @@ fn prepare_hypercube_staged_split(
     )));
     let cube_space = partitioning.cube_space().clone();
     let compiled = partitioning.kernel().clone();
+    let demand = specs.demand();
     StageExtractor::new(stage).finalize_prepared_grid(
         hw,
         contract,
@@ -973,6 +982,7 @@ fn prepare_hypercube_staged_split(
             if last_arrival && let Some(staging) = estimate.staging.as_mut() {
                 staging.reads.push(item.partial_stream(&cube_space));
             }
+            estimate.demand = Some(demand);
         },
     )
 }
@@ -1067,6 +1077,7 @@ fn prepare_hypercube_stream_staged(
     let grid_cubes = partitioning.cubes();
     let key_count = specs.key_count;
     let compiled = partitioning.kernel().clone();
+    let demand = specs.demand();
     StageExtractor::new(stage).finalize_prepared_grid(
         hw,
         contract,
@@ -1100,6 +1111,7 @@ fn prepare_hypercube_stream_staged(
                     .collect::<Vec<_>>(),
             );
             microkernel.estimate(&item, &run_space, grid.planes(), estimate);
+            estimate.demand = Some(demand);
         },
     )
 }

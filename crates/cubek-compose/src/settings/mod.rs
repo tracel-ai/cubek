@@ -22,9 +22,14 @@ pub use cube::{
     CubeShuffleStoreKind, CubeTiledContractSettings, CubeTiledStoreKind, CubeTopKMethod,
 };
 pub use dual_contract::{
-    CubeDualContractGradSettings, CubeDualContractSettings, DualContractRowOrder,
-    HypercubeDualContractGradSettings, HypercubeDualContractSettings,
-    PlaneDualContractGradSettings, UnitDualContractGradSettings, UnitDualContractSettings,
+    B, CacheLines, CacheOrder, CubeDualContractGradSettings, CubeDualContractSettings,
+    CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings, D, DV,
+    DualContractCacheKind, DualContractOperand, DualContractOperands, DualContractReading,
+    DualContractRowOrder, DualContractWorkItem, G, HypercubeDualContractGradSettings,
+    HypercubeDualContractSettings, HypercubeStagedDualContractMicrokernelSettings,
+    HypercubeUnstagedDualContractMicrokernelSettings, KV, PlaneDualContractGradSettings,
+    PlaneShuffleDualContractMicrokernelSettings, Q, S, UnitDualContractGradSettings,
+    UnitDualContractMicrokernelSettings, UnitDualContractSettings,
 };
 pub use hypercube::{
     HypercubeCompositionSettings, HypercubeReduceMode, HypercubeTiledContractSettings,

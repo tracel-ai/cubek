@@ -1,26 +1,23 @@
 //! The devices, problems and buffers the crate's tests run against.
 
 use crate::kernels::{
-    AttentionKey, AttentionKeyElements, AttentionQueries, AttentionRoutine,
-    AttentionRoutineProblem, AttentionScoring, AttentionTensors, AttentionVisibility,
-    AttentionWorkspace, KvSource, QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
+    AttentionKey, AttentionKeyElements, AttentionQueries, AttentionRoutineProblem,
+    AttentionScoring, AttentionTensors, AttentionVisibility, AttentionWorkspace, KvSource,
+    QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
 };
 use crate::{Attention, AttentionStrategy};
 use cubecl::client::Client;
 use cubecl::features::{MmaConfig, TypeUsage};
-use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
-use cubecl::ir::{FloatKind, TargetProperties};
+use cubecl::ir::FloatKind;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
-use cubek_microkernel::dual_contract::{DualContractMicrokernel, DualContractOperands, Q, S};
+use cubek_compose::settings::DualContractOperands;
 use cubek_std::Hardware;
 use cubek_std::devices;
-use cubek_std::routine::Routine;
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{HostData, HostDataType, TestInput, TestOutcome, ValidationResult};
-use std::collections::BTreeSet;
 
 /// `hw` whose only matrix instruction is the square `edge`-wide one of the fragment API, for `f16`,
 /// `bf16` and `f32` operands summed in `f32`.
@@ -99,15 +96,6 @@ pub fn offering_fp8() -> Hardware {
     hw
 }
 
-/// `hw` lacking every feature an attention routine reads: no planes, no stores reaching other
-/// cubes within a launch, no atomics, no matrix instruction and no copy engine.
-pub fn featureless(hw: Hardware) -> Hardware {
-    let mut hw = devices::without_matrix_instructions(devices::lacking_every_feature(hw));
-    devices::features(&mut hw).copy_async = false;
-    devices::features(&mut hw).matmul.ldmatrix_forms.clear();
-    hw
-}
-
 /// A decode step, a prompt whose queries divide nothing, a wide group over a long cache, and a
 /// head dim of 128 in `f32`, the widest the leads are checked at.
 pub fn problems() -> [AttentionRoutineProblem; 4] {
@@ -121,41 +109,6 @@ pub fn problems() -> [AttentionRoutineProblem; 4] {
         AttentionRoutineProblem::dense((1, 16, 1), (512, 4096), (128, 128), f16),
         AttentionRoutineProblem::dense((1, 8, 2), (64, 256), (128, 128), f32),
     ]
-}
-
-/// The caches an FP8 setting stores, keys and values: `e4m3` keys, `e4m3` values, and both.
-pub const FP8_CACHES: [(ElemType, ElemType); 3] = {
-    let (f16, e4m3) = (
-        ElemType::Float(FloatKind::F16),
-        ElemType::Float(FloatKind::E4M3),
-    );
-    [(e4m3, f16), (f16, e4m3), (e4m3, e4m3)]
-};
-
-/// Whether any setting `R` lists prepares for `problem` on `hw`.
-pub fn prepares<R: Routine<Problem = AttentionRoutineProblem>>(
-    hw: &Hardware,
-    problem: &AttentionRoutineProblem,
-) -> bool {
-    R::settings(hw)
-        .iter()
-        .any(|settings| R::prepare(hw, problem, settings).is_ok())
-}
-
-/// The keys a step covers and the query positions a cube's box holds, at every setting `R` lists
-/// that prepares for `problem` on `hw`.
-pub fn reach<M: DualContractMicrokernel, SM, R: AttentionRoutine<M, SM>>(
-    hw: &Hardware,
-    problem: &AttentionRoutineProblem,
-) -> (BTreeSet<usize>, BTreeSet<usize>) {
-    let (mut steps, mut queries) = (BTreeSet::new(), BTreeSet::new());
-    for settings in R::settings(hw) {
-        if let Ok((blueprint, _)) = R::prepare(hw, problem, &settings) {
-            steps.insert(blueprint.partitioning.stage().extent(S));
-            queries.insert(blueprint.partitioning.cube_space().extent(Q));
-        }
-    }
-    (steps, queries)
 }
 
 /// `hw` storing `e4m3` values and converting them, as a device whose runtime runs FP8 does.
@@ -348,45 +301,4 @@ pub fn assert_past_reads_as_within<C: core::fmt::Debug + Copy>(
     for (case, why) in declined {
         TestOutcome::refused(&case, &why).enforce();
     }
-}
-
-/// A 64 KiB shared-memory device offering 16×16×{16, 32} `f16` and `e4m3` CMMA and manual MMA
-/// under RDNA4 WMMA target properties.
-pub fn manual_mma_64k_lds() -> Hardware {
-    const F16: ElemType = ElemType::Float(FloatKind::F16);
-    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
-    const F32: ElemType = ElemType::Float(FloatKind::F32);
-    const SHARED_MEMORY_BYTES: usize = 64 * 1024;
-    let squares = [F16, E4M3].map(|element| {
-        [16, 32].map(|k| MmaConfig {
-            a_type: element,
-            b_type: element,
-            cd_type: F32,
-            m: 16,
-            n: 16,
-            k,
-        })
-    });
-    let squares = squares.as_flattened();
-    let hw = devices::offering_cmma(devices::bare_h100(), squares.to_vec());
-    let mut hw = storing_fp8(devices::offering_mma(hw, squares.to_vec()));
-    devices::topology(&mut hw).max_shared_memory_size = SHARED_MEMORY_BYTES;
-    let target = TargetProperties {
-        mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
-    };
-    Hardware::new(hw.properties, &target)
-}
-
-/// Six query heads sharing one key head at head dim 256 over an `e4m3` KV cache with 8 queries
-/// and 4096 keys.
-pub fn fp8_verify_head_dim_256() -> AttentionRoutineProblem {
-    const F16: ElemType = ElemType::Float(FloatKind::F16);
-    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
-    let heads = (1, 6, 1);
-    let positions = (8, 4096);
-    let dims = (256, 256);
-    let mut problem = AttentionRoutineProblem::dense(heads, positions, dims, F16);
-    problem.elements.rhs0 = E4M3;
-    problem.elements.rhs1 = E4M3;
-    problem
 }

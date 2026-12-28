@@ -14,7 +14,7 @@ use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::{self as cubecl, AutotuneKey};
-use cubek_microkernel::dual_contract::DualContractOperands;
+use cubek_compose::settings::DualContractOperands;
 use serde::{Deserialize, Serialize};
 
 /// The elements an [`AttentionKey`]'s operands are read in: the query's, which the output is

@@ -2,15 +2,22 @@
 
 use core::num::NonZeroUsize;
 
+use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::dual_contract::cube::{
+pub use cubek_microkernel::dual_contract::cube::{
     CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,
 };
-use cubek_microkernel::dual_contract::hypercube::{
+pub use cubek_microkernel::dual_contract::hypercube::{
     HypercubeStagedDualContractMicrokernelSettings,
     HypercubeUnstagedDualContractMicrokernelSettings,
 };
-use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernelSettings;
+pub use cubek_microkernel::dual_contract::plane::PlaneShuffleDualContractMicrokernelSettings;
+use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernel;
+pub use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernelSettings;
+pub use cubek_microkernel::dual_contract::{
+    B, CacheLines, CacheOrder, D, DV, DualContractCacheKind, DualContractOperand,
+    DualContractOperands, DualContractReading, DualContractWorkItem, G, KV, Q, S,
+};
 use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernelSettings;
 use cubek_microkernel::dual_contract_grad::col_grad::hypercube::HypercubeColGradMicrokernelSettings;
 use cubek_microkernel::dual_contract_grad::col_grad::plane::PlaneColGradMicrokernelSettings;
@@ -18,6 +25,9 @@ use cubek_microkernel::dual_contract_grad::col_grad::unit::UnitColGradMicrokerne
 use cubek_microkernel::dual_contract_grad::row_grad::cube::CubeRowGradMicrokernelSettings;
 use cubek_microkernel::dual_contract_grad::row_grad::plane::PlaneRowGradMicrokernelSettings;
 use cubek_microkernel::dual_contract_grad::row_grad::unit::UnitRowGradMicrokernelSettings;
+use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
+use cubek_std::Hardware;
+use cubek_std::microkernel::Microkernel;
 
 /// Order in which cubes traverse row boxes of a dual-contraction launch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -36,6 +46,13 @@ pub struct UnitDualContractSettings {
     pub microkernel: UnitDualContractMicrokernelSettings,
     /// Planes grouped into each cube.
     pub plane_count: NonZeroUsize,
+}
+
+impl UnitDualContractSettings {
+    /// Lists unit dual-contraction microkernel settings admitted on `hw`.
+    pub fn listed_microkernels(hw: &Hardware) -> Vec<UnitDualContractMicrokernelSettings> {
+        UnitDualContractMicrokernel::settings(hw)
+    }
 }
 
 /// Tunable sub-settings for a cube-scope forward dual-contraction launch.
@@ -95,6 +112,18 @@ pub enum HypercubeDualContractSettings {
         /// Target cubes launched per hardware worker.
         cubes_per_worker_count: NonZeroUsize,
     },
+}
+
+impl HypercubeDualContractSettings {
+    /// Checks whether `hw` supports last-arrival cube merges within one launch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DUAL_CONTRACT_CUBES_UNMET`](crate::DUAL_CONTRACT_CUBES_UNMET) when cubes cannot
+    /// observe one another's stores within a launch.
+    pub fn admits_last_arrival(hw: &Hardware) -> Result<(), Decline> {
+        HypercubeOnlineSoftmaxMergeMicrokernel::runs_on(hw)
+    }
 }
 
 /// Tunable sub-settings for a unit-scope recomputed-probability adjoint dual-contraction launch.

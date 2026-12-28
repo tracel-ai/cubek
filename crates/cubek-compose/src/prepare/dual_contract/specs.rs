@@ -6,10 +6,12 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Space;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
+use cubecl::tune::Work;
 use cubek_microkernel::dual_contract::{
-    B, D, DV, DualContractCacheKind, DualContractOperands, DualContractReading,
-    DualContractWorkItem, G, KV, Q, S,
+    B, D, DV, DualContractCacheKind, DualContractOperand, DualContractOperands,
+    DualContractReading, DualContractWorkItem, G, KV, Q, S,
 };
+use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
 use cubek_std::band::BandVisibility;
@@ -51,6 +53,10 @@ pub const DUAL_CONTRACT_STAGED_FIXUP_UNREAD: Decline = Decline::Unserved {
 pub const DUAL_CONTRACT_STAGED_PACKED_TRANSPOSED: Decline = Decline::Unserved {
     why: "a codebook-packed cache binds as stored, and these planes read a side along steps",
 };
+
+/// Decline when a last-arrival merge runs on hardware where cubes cannot observe one another's
+/// stores within a launch.
+pub const DUAL_CONTRACT_CUBES_UNMET: Decline = HypercubeOnlineSoftmaxMergeMicrokernel::CUBES_UNMET;
 
 /// Decline when a split-step hypercube routine is asked for fewer than two cubes along steps.
 pub const DUAL_CONTRACT_ONE_CUBE: Decline = Decline::Unserved {
@@ -333,6 +339,42 @@ impl DualContractSpecs {
             .saturating_mul(self.group_count)
             .saturating_mul(self.query_count)
             .saturating_mul(self.value_dim_count)
+    }
+
+    /// Returns the analytical compute and memory demand for this dual contraction.
+    pub fn demand(&self) -> Work {
+        let heads = self.kv_head_count.saturating_mul(self.group_count);
+        let queries = self
+            .batch_count
+            .saturating_mul(heads)
+            .saturating_mul(self.query_count);
+        let keys = self
+            .batch_count
+            .saturating_mul(self.kv_head_count)
+            .saturating_mul(self.key_count);
+        let pairs = queries.saturating_mul(self.key_count);
+        let bytes = queries
+            .saturating_mul(self.head_dim_count)
+            .saturating_mul(self.elements.get(DualContractOperand::Lhs).size())
+            .saturating_add(
+                keys.saturating_mul(self.head_dim_count)
+                    .saturating_mul(self.elements.get(DualContractOperand::Rhs0).size()),
+            )
+            .saturating_add(
+                keys.saturating_mul(self.value_dim_count)
+                    .saturating_mul(self.elements.get(DualContractOperand::Rhs1).size()),
+            )
+            .saturating_add(
+                queries
+                    .saturating_mul(self.value_dim_count)
+                    .saturating_mul(self.elements.get(DualContractOperand::Out).size()),
+            );
+        Work {
+            compute_ops: 2usize
+                .saturating_mul(pairs)
+                .saturating_mul(self.head_dim_count.saturating_add(self.value_dim_count)),
+            bytes,
+        }
     }
 
     /// Returns the total `RunDelimited` row count when ragged rows are active.

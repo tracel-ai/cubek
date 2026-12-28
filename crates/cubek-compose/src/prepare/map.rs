@@ -88,14 +88,24 @@ const INVALID_RESTRICT: &str =
     "pointwise map restriction must index an external input role dimension omitted by the output";
 const UNSUPPORTED_INDEX_COMPOSE: &str =
     "stage does not match a 2-D u32 MapOp::ComposePageIndex page-table composition";
-const INDEX_COMPOSE_EMPTY: &str =
-    "page-index composition requires non-zero sequence, listed, and block-per-page extents";
-const INDEX_COMPOSE_UNCOUNTED: &str =
-    "page-index composition entries and blocks-per-page must fit in u32";
+/// Decline when page-index composition has zero sequences, listed blocks, or blocks per page.
+pub const INDEX_COMPOSE_EMPTY: Decline = Decline::Unserved {
+    why: "page-index composition requires non-zero sequence, listed, and block-per-page extents",
+};
+/// Decline when page-index composition entry count or blocks-per-page exceeds `u32::MAX`.
+pub const INDEX_COMPOSE_UNCOUNTED: Decline = Decline::Unserved {
+    why: "page-index composition entries and blocks-per-page must fit in u32",
+};
 const UNSUPPORTED_STRIDED_CAST: &str =
     "stage does not match a plain floating-point unit strided cast";
-const STRIDED_CAST_EMPTY: &str = "strided cast requires a non-empty element count";
-const STRIDED_CAST_UNCOUNTED: &str = "strided cast element count must fit in u32";
+/// Decline when a unit strided cast has zero elements.
+pub const STRIDED_CAST_EMPTY: Decline = Decline::Unserved {
+    why: "strided cast requires a non-empty element count",
+};
+/// Decline when a unit strided cast element count exceeds `u32::MAX`.
+pub const STRIDED_CAST_UNCOUNTED: Decline = Decline::Unserved {
+    why: "strided cast element count must fit in u32",
+};
 const UNSUPPORTED_PLANE_COPY_CAST: &str =
     "stage does not match a 1- or 2-buffer rank >= 2 plain floating-point plane copy-cast";
 const HELPER_1D_DIM: Dimension = Dimension(0);
@@ -1336,14 +1346,10 @@ impl MapPreparer {
     ) -> Result<PreparedStage, Decline> {
         let entries = specs.entry_count();
         if entries == 0 || specs.blocks_per_page_count == 0 {
-            return Err(Decline::Unserved {
-                why: INDEX_COMPOSE_EMPTY,
-            });
+            return Err(INDEX_COMPOSE_EMPTY);
         }
         if u32::try_from(entries).is_err() || u32::try_from(specs.blocks_per_page_count).is_err() {
-            return Err(Decline::Unserved {
-                why: INDEX_COMPOSE_UNCOUNTED,
-            });
+            return Err(INDEX_COMPOSE_UNCOUNTED);
         }
         let microkernel = UnitIndexComposeMicrokernel::best(
             hw,
@@ -1415,14 +1421,10 @@ impl MapPreparer {
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
         if specs.element_count == 0 {
-            return Err(Decline::Unserved {
-                why: STRIDED_CAST_EMPTY,
-            });
+            return Err(STRIDED_CAST_EMPTY);
         }
         if u32::try_from(specs.element_count).is_err() {
-            return Err(Decline::Unserved {
-                why: STRIDED_CAST_UNCOUNTED,
-            });
+            return Err(STRIDED_CAST_UNCOUNTED);
         }
         let microkernel = UnitStridedCastMicrokernel::best(
             hw,
