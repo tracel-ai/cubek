@@ -75,7 +75,7 @@ fn open_sum<EA: Numeric>(
 /// bound in; along `N`, one value, however many its buffer is read at once.
 #[cube]
 fn as_staged(b: &Tile, #[comptime] cell: UnitRegistersMatmulMicrokernel) -> Tile {
-    match comptime!(cell.statement().orders.rhs) {
+    match cell.statement().orders.rhs {
         BindingOrder::InBufferOrder => b.clone(),
         BindingOrder::Stated => {
             let space = b.space();
