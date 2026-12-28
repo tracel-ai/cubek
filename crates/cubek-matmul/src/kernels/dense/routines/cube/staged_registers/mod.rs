@@ -1,7 +1,7 @@
+//! Cube-scope staged matmul settings for units contracting in their registers.
+
 mod base;
-mod kernel;
 #[cfg(test)]
 mod tests;
-mod widths;
 
-pub use base::*;
+pub use base::CubeStagedRegistersMatmulRoutineSettings;

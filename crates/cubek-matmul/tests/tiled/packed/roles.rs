@@ -3,8 +3,8 @@
 //! own columns.
 
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
-    CubeStagedTmaStoredMatmulRoutine, PlaneShuffleMatmulRoutine,
+    CubeShuffleMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
+    CubeStagedTmaStoredMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings,
 };
 use cubek_std::layout::ColumnRoles;
 
@@ -67,10 +67,9 @@ fn the_plain_product_reads_a_paired_weight_as_its_logical_columns() {
             (
                 "cube-staged block-scaled",
                 answered(
-                    CubeStagedMatmulRoutine,
                     |hw| {
                         [
-                            CubeStagedMatmulRoutine::block_scaled_settings(hw),
+                            CubeStagedMatmulRoutineSettings::block_scaled_list(hw),
                             vec![CubeStagedMatmulRoutineSettings::DEFAULT],
                         ]
                         .concat()
@@ -81,32 +80,22 @@ fn the_plain_product_reads_a_paired_weight_as_its_logical_columns() {
             (
                 "cube-staged-tma-stored block-scaled",
                 answered(
-                    CubeStagedTmaStoredMatmulRoutine,
-                    CubeStagedTmaStoredMatmulRoutine::block_scaled_settings,
+                    CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list,
                     &block_scaled,
                 ),
             ),
             (
                 "plane-shuffle packed",
-                answered(
-                    PlaneShuffleMatmulRoutine,
-                    PlaneShuffleMatmulRoutine::packed_settings,
-                    &few_rows,
-                ),
+                answered(PlaneShuffleMatmulRoutineSettings::packed_list, &few_rows),
             ),
             (
                 "cube-shuffle packed",
-                answered(
-                    CubeShuffleMatmulRoutine,
-                    CubeShuffleMatmulRoutine::packed_settings,
-                    &few_rows,
-                ),
+                answered(CubeShuffleMatmulRoutineSettings::packed_list, &few_rows),
             ),
             (
                 "cube-staged one step",
                 answered(
-                    CubeStagedMatmulRoutine,
-                    |_| CubeStagedMatmulRoutine::packed_one_step_settings(),
+                    |_| CubeStagedMatmulRoutineSettings::packed_one_step_list(),
                     &few_rows,
                 ),
             ),

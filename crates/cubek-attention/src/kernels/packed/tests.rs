@@ -97,9 +97,9 @@ impl PagedCaseKind {
     fn scoring(self) -> AttentionScoring {
         let visibility = match self {
             Self::RoundOnlyRuns => AttentionVisibility::Causal {
-                queries: QueryPlacement::Last,
+                anchor: QueryPlacement::Last,
             },
-            Self::RoundOnlyDecode | Self::QjlDecode => AttentionVisibility::Attended,
+            Self::RoundOnlyDecode | Self::QjlDecode => AttentionVisibility::All,
         };
         AttentionScoring::standard(visibility)
     }

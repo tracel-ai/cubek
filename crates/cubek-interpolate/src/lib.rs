@@ -1,10 +1,9 @@
 //! Resampling an NHWC tensor's rows and columns by nearest, bilinear, bicubic or Lanczos3
 //! filtering: [`interpolate`], and its gradient, [`interpolate_backward`].
 //!
-//! The forward pass launches through [`kernels::InterpolateTensors`], the input, the output and
-//! their problem, on a routine of [`kernels::InterpolateRoutine`]:
-//! [`kernels::CubeInterpolateRoutine`] or [`kernels::CubeStagedInterpolateRoutine`], as
-//! [`InterpolateStrategy`] picks.
+//! The forward pass describes an NHWC resize as a [`cubek_compose::Composable`] problem and
+//! launches it through [`kernels::InterpolateTensors`] on `cubek-compose`'s cube-scope routine,
+//! as [`InterpolateStrategy`] picks.
 
 pub mod definition;
 #[cfg(any(feature = "cpu-reference", feature = "benchmarks"))]

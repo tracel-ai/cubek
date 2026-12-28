@@ -4,8 +4,8 @@
 use super::reference::{Case, Reference};
 use cubecl::prelude::*;
 use cubek_attention_backward::kernels::{AttentionBackwardLaunch, PlaneFragmentAttentionBackward};
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
+use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 
 /// Two heads of their own key heads, more keys than queries, and no plane's box that divides the
 /// queries or the keys evenly: every walk's last step is cut short.
@@ -17,7 +17,7 @@ const CASE: Case = Case {
     seq_kv: 21,
     head_dim: 16,
     val_dim: 8,
-    visibility: AttentionVisibility::Attended,
+    visibility: AttentionVisibility::All,
     hidden: None,
 };
 
@@ -56,7 +56,7 @@ fn the_plane_strategy_masks_causally() {
         Case {
             seq_q: 21,
             visibility: AttentionVisibility::Causal {
-                queries: QueryPlacement::Last,
+                anchor: QueryPlacement::Last,
             },
             ..CASE
         },

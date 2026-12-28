@@ -1,6 +1,5 @@
-//! A tile-DSL routine reached by name, at one of the settings it lists, against the host's
-//! product: a dense one ([`Product`]), or one an index or a packing makes
-//! ([`RoutineProduct`]).
+//! A tile-DSL routine setting reached by name against the host's product: a dense one
+//! ([`Product`]), or one an index or a packing makes ([`RoutineProduct`]).
 
 use core::fmt::{Debug, Display, Formatter};
 use core::marker::PhantomData;
@@ -14,11 +13,9 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, shape};
 use cubek_matmul::Matmul;
 use cubek_matmul::kernels::{
-    MatmulRoutine, MatmulTensors, MatmulWorkspace, MatmulWorkspaceBytes,
+    MatmulPrepared, MatmulRoutineSettings, MatmulTensors, MatmulWorkspace, MatmulWorkspaceBytes,
     tensor::{PlainTensor, StoredTensor},
 };
-use cubek_microkernel::matmul::MatmulMicrokernel;
-use cubek_microkernel::matmul::cube::MatmulCubeWrite;
 use cubek_std::Hardware;
 use cubek_test_utils::{HostData, ScopeChecker, TestInput, Written};
 
@@ -35,24 +32,29 @@ pub(crate) fn used_workspace(client: &Client, bytes: MatmulWorkspaceBytes) -> Ma
     }
 }
 
-/// A product a routine launches by name: the tensors it hands the routine, and what the host says
-/// the routine writes.
+/// Whether `settings` requires a caller-owned last-arrival workspace.
+pub(crate) const fn uses_workspace(settings: MatmulRoutineSettings) -> bool {
+    matches!(
+        settings,
+        MatmulRoutineSettings::HypercubeLastArrival(_)
+            | MatmulRoutineSettings::HypercubeShuffleLastArrival(_)
+    )
+}
+
+/// A product a routine setting launches: the tensors it hands the setting, and what the host says
+/// the setting writes.
 pub(crate) trait RoutineProduct: Debug + Clone {
-    /// `routine` launched at `settings` on this product, and the output it wrote.
+    /// `settings` launched on this product, and the output it wrote.
     ///
     /// # Errors
     ///
-    /// Why the routine runs no such product at `settings` on `hw`.
-    fn launch<R, M, SM>(
+    /// Why `settings` runs no such product on `hw`.
+    fn launch(
         &self,
-        routine: &R,
         hw: &Hardware,
         client: &Client,
-        settings: &R::Settings,
-    ) -> Result<TensorHandle, Decline>
-    where
-        R: MatmulRoutine<M, SM>,
-        M: MatmulMicrokernel;
+        settings: MatmulRoutineSettings,
+    ) -> Result<TensorHandle, Decline>;
 
     /// What the routine writes, computed on the host.
     fn reference(&self) -> HostData;
@@ -73,27 +75,21 @@ pub(crate) trait RoutineProduct: Debug + Clone {
 }
 
 impl RoutineProduct for Product {
-    fn launch<R, M, SM>(
+    fn launch(
         &self,
-        routine: &R,
         hw: &Hardware,
         client: &Client,
-        settings: &R::Settings,
-    ) -> Result<TensorHandle, Decline>
-    where
-        R: MatmulRoutine<M, SM>,
-        M: MatmulMicrokernel,
-    {
+        settings: MatmulRoutineSettings,
+    ) -> Result<TensorHandle, Decline> {
         let (lhs, rhs, out) = self.tensors(client);
-        let _ = routine;
         let tensors = MatmulTensors::writing_into(
             client,
             StoredTensor::plain(PlainTensor::from_handle(lhs)),
             StoredTensor::plain(PlainTensor::from_handle(rhs)),
             PlainTensor::from_handle(out.clone()),
-            R::ROWS_KIND,
+            settings.rows_kind(),
         )?;
-        let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
+        let tensors = if uses_workspace(settings) {
             match Matmul::workspace_bytes_for_problem(hw, &tensors.problem()) {
                 Some(bytes) => tensors.with_workspace(used_workspace(client, bytes)),
                 None => tensors,
@@ -101,8 +97,8 @@ impl RoutineProduct for Product {
         } else {
             tensors
         };
-        let (blueprint, grid) = R::prepare(hw, &tensors.problem(), settings)?;
-        R::dispatch_into_buffer(&tensors, blueprint, grid)?;
+        let prepared = MatmulPrepared::prepare(hw, &tensors.problem(), settings)?;
+        prepared.launch(&tensors)?;
         Ok(out)
     }
 
@@ -115,7 +111,7 @@ impl RoutineProduct for Product {
     }
 }
 
-/// A routine at one of its settings, on one product.
+/// A routine setting on one product.
 pub(crate) struct AtSetting<S, P> {
     pub settings: S,
     pub product: P,
@@ -142,69 +138,54 @@ impl<S: Display, P: Debug> Debug for AtSetting<S, P> {
     }
 }
 
-/// A matmul routine, named, against the host's product.
-pub(crate) struct ByRoutine<R, M, SM, P = Product> {
-    routine: R,
+/// Checks matmul routine settings against the host's product.
+pub(crate) struct ByRoutine<P = Product> {
     hw: Hardware,
     declines: Declines,
-    kinds: PhantomData<(M, SM, P)>,
+    product: PhantomData<P>,
 }
 
-impl<R, M, SM, P> ByRoutine<R, M, SM, P>
-where
-    R: MatmulRoutine<M, SM>,
-    M: MatmulMicrokernel,
-    P: RoutineProduct,
-{
-    pub(crate) fn new(routine: R, declines: Declines) -> Self {
+impl<P: RoutineProduct> ByRoutine<P> {
+    pub(crate) fn new(declines: Declines) -> Self {
         Self {
-            routine,
             hw: Hardware::from_client(&cubecl::test_device().client()),
             declines,
-            kinds: PhantomData,
+            product: PhantomData,
         }
     }
 
-    /// Every setting the routine lists on the test device, on each of `products`.
-    pub(crate) fn at_every_setting(&self, products: &[P]) -> Vec<AtSetting<R::Settings, P>> {
-        self.at(R::settings(&self.hw), products)
-    }
-
-    /// The routine's lead, the first setting it lists on the test device, on each of `products`.
-    pub(crate) fn at_its_lead(&self, products: &[P]) -> Vec<AtSetting<R::Settings, P>> {
-        self.at(R::settings(&self.hw).into_iter().take(1), products)
-    }
-
     /// Each of `settings` on each of `products`.
-    pub(crate) fn at(
+    pub(crate) fn at<S: Into<MatmulRoutineSettings>>(
         &self,
-        settings: impl IntoIterator<Item = R::Settings>,
+        settings: impl IntoIterator<Item = S>,
         products: &[P],
-    ) -> Vec<AtSetting<R::Settings, P>> {
-        AtSetting::every(settings, products)
+    ) -> Vec<AtSetting<MatmulRoutineSettings, P>> {
+        AtSetting::every(settings.into_iter().map(Into::into), products)
     }
 
-    /// The device the routine is listed and launched for.
+    /// The first setting of `settings` on each of `products`.
+    pub(crate) fn at_lead<S: Into<MatmulRoutineSettings>>(
+        &self,
+        settings: impl IntoIterator<Item = S>,
+        products: &[P],
+    ) -> Vec<AtSetting<MatmulRoutineSettings, P>> {
+        self.at(settings.into_iter().take(1), products)
+    }
+
+    /// The device settings are listed and launched for.
     pub(crate) fn hw(&self) -> &Hardware {
         &self.hw
     }
 }
 
-impl<R, M, SM, P> ScopeChecker for ByRoutine<R, M, SM, P>
-where
-    R: MatmulRoutine<M, SM>,
-    M: MatmulMicrokernel,
-    P: RoutineProduct,
-{
-    type Case = AtSetting<R::Settings, P>;
+impl<P: RoutineProduct> ScopeChecker for ByRoutine<P> {
+    type Case = AtSetting<MatmulRoutineSettings, P>;
 
     /// # Panics
     ///
     /// Where a routine that declines nothing refuses a product.
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
-        let launched = case
-            .product
-            .launch(&self.routine, &self.hw, client, &case.settings);
+        let launched = case.product.launch(&self.hw, client, case.settings);
         let on_cpu = client.properties().hardware.num_cpu_cores.is_some();
         match (launched, self.declines) {
             (Ok(out), _) => Ok(Product::written(out)),

@@ -1,8 +1,8 @@
-//! Tests of the cube staged registers routine: what it prepares, how it reads each input's buffer,
+//! Tests of the cube staged registers settings: what it prepares, how it reads each input's buffer,
 //! and its declines.
 
 use super::*;
-use crate::kernels::{MatmulIndex, MatmulRoutineProblem, SlabRows};
+use crate::kernels::{MatmulIndex, MatmulPrepared, MatmulRoutineProblem, SlabRows};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
 use cubecl::tile::Dimension;
@@ -11,21 +11,38 @@ use cubek_microkernel::matmul::cube::{
     CubeStagedRegistersMatmulMicrokernel, CubeStagedRegistersMatmulMicrokernelSettings,
 };
 use cubek_microkernel::matmul::{
-    MatmulLayout, MatmulLines, MatmulMicrokernel, MatmulOperand, MatmulOperands,
+    MatmulDestination, MatmulLayout, MatmulLines, MatmulOperand, MatmulOperands,
 };
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::matmul_dimensions::{K, M, N};
-use cubek_std::routine::{Grid, Routine};
 use cubek_std::{Hardware, devices};
 
 const BF16: ElemType = ElemType::Float(FloatKind::BF16);
 const F32: ElemType = ElemType::Float(FloatKind::F32);
 
-type Prepared = Result<(CubeStagedRegistersMatmulRoutineBlueprint, Grid), Decline>;
+fn at(
+    hw: &Hardware,
+    problem: &MatmulRoutineProblem,
+    settings: CubeStagedRegistersMatmulRoutineSettings,
+) -> Result<MatmulPrepared, Decline> {
+    MatmulPrepared::prepare(hw, problem, settings.into())
+}
 
-fn at_its_default(hw: &Hardware, problem: &MatmulRoutineProblem) -> Prepared {
-    let settings = CubeStagedRegistersMatmulRoutineSettings::DEFAULT;
-    CubeStagedRegistersMatmulRoutine::prepare(hw, problem, &settings)
+fn at_its_default(
+    hw: &Hardware,
+    problem: &MatmulRoutineProblem,
+) -> Result<MatmulPrepared, Decline> {
+    at(
+        hw,
+        problem,
+        CubeStagedRegistersMatmulRoutineSettings::DEFAULT,
+    )
+}
+
+/// How each input of a prepared launch is read.
+fn lines_of(prepared: &MatmulPrepared) -> MatmulOperands<MatmulLines> {
+    let meta = prepared.prepared_launch().contract_meta();
+    meta.expect("a prepared matmul carries its binding").lines
 }
 
 /// `m × n`, `k` deep, against a rhs laid along `K`.
@@ -73,13 +90,18 @@ fn every_setting_prepares_lacking_every_feature() {
         against_q8(N),
     ];
     for problem in &problems {
-        for settings in CubeStagedRegistersMatmulRoutine::settings(&full) {
+        for settings in CubeStagedRegistersMatmulRoutineSettings::list(&full) {
             let [with, without] = [&full, &lacking].map(|hw| {
-                CubeStagedRegistersMatmulRoutine::prepare(hw, problem, &settings)
-                    .unwrap_or_else(|why| panic!("{settings}: {why}"))
-                    .0
+                let prepared = at(hw, problem, settings);
+                prepared.unwrap_or_else(|why| panic!("{settings}: {why}"))
             });
-            assert_eq!(with, without, "{settings}");
+            let [with, without] = [&with, &without].map(MatmulPrepared::prepared_launch);
+            assert_eq!(with.blueprint(), without.blueprint(), "{settings}");
+            assert_eq!(
+                with.operand_widths(),
+                without.operand_widths(),
+                "{settings}"
+            );
         }
     }
 }
@@ -96,11 +118,9 @@ fn a_device_too_small_for_a_box_declines_it() {
     );
 
     let hw = devices::wgpu_no_subgroups();
-    let served = CubeStagedRegistersMatmulRoutine::settings(&hw)
-        .iter()
-        .filter(|settings| {
-            CubeStagedRegistersMatmulRoutine::prepare(&hw, &problem, settings).is_ok()
-        })
+    let served = CubeStagedRegistersMatmulRoutineSettings::list(&hw)
+        .into_iter()
+        .filter(|&settings| at(&hw, &problem, settings).is_ok())
         .count();
     assert!(served > 0, "no box fits {hw:?}");
 }
@@ -125,17 +145,15 @@ fn stages_past_the_shared_memory_are_declined() {
     let small = CubeStagedRegistersMatmulRoutineSettings {
         microkernel: CubeStagedRegistersMatmulMicrokernelSettings::SMALL,
     };
-    let small = CubeStagedRegistersMatmulRoutine::prepare(&hw, &against_q8(K), &small);
+    let small = at(&hw, &against_q8(K), small);
     assert!(small.is_ok(), "{small:?}");
 }
 
 /// A box whose stages would not fit decoded holds a 16-bit float input as it is stored.
 #[test]
 fn a_float_input_is_staged_as_stored_where_decoded_it_would_not_fit() {
-    let lhs_lines = |hw: &Hardware| {
-        let (blueprint, _) = at_its_default(hw, &against_q8(K)).expect("both rings fit");
-        blueprint.microkernel.statement().lines.lhs
-    };
+    let lhs_lines =
+        |hw: &Hardware| lines_of(&at_its_default(hw, &against_q8(K)).expect("both rings fit")).lhs;
     assert_eq!(lhs_lines(&holding_kibibytes(16)), MatmulLines::Words);
     assert_eq!(lhs_lines(&holding_kibibytes(14)), MatmulLines::AsStored);
 }
@@ -145,8 +163,8 @@ fn a_float_input_is_staged_as_stored_where_decoded_it_would_not_fit() {
 #[test]
 fn a_box_over_several_blocks_takes_no_more_shared_memory() {
     let shared_memory = |problem| {
-        let (_, grid) = at_its_default(&devices::h100(), &problem).expect("the ring fits");
-        grid.shared_memory
+        let prepared = at_its_default(&devices::h100(), &problem).expect("the ring fits");
+        prepared.grid().shared_memory
     };
     assert_eq!(shared_memory(against_q8(N)), 16 * 1024);
     assert_eq!(shared_memory(against_q8(K)), 16 * 1024);
@@ -154,10 +172,11 @@ fn a_box_over_several_blocks_takes_no_more_shared_memory() {
 
 /// How the rhs of `problem` is read at the default, and how many of its values a line holds.
 fn rhs_read(problem: &MatmulRoutineProblem) -> (MatmulLines, usize) {
-    let (blueprint, _) =
+    let prepared =
         at_its_default(&devices::strix_halo(), problem).unwrap_or_else(|why| panic!("{why}"));
-    let lines = blueprint.microkernel.statement().lines;
-    (lines.rhs, blueprint.widths.rhs)
+    let widths = prepared.prepared_launch().operand_widths();
+    let [_, rhs_width, _] = widths.expect("a prepared matmul carries its widths");
+    (lines_of(&prepared).rhs, rhs_width)
 }
 
 /// A col rhs is read in runs of `K` that land across the stage where its rows and the problem's
@@ -227,7 +246,7 @@ fn grouped_rows_and_an_lhs_packed_along_its_rows_are_declined() {
     };
     assert_eq!(
         at_its_default(&hw, &grouped).err(),
-        Some(crate::kernels::MATMUL_GROUPED_ROWS_UNREAD)
+        Some(cubek_compose::MATMUL_GROUPED_ROWS_UNREAD)
     );
     let lhs_along_rows = MatmulRoutineProblem::packed(
         512,
@@ -243,4 +262,20 @@ fn grouped_rows_and_an_lhs_packed_along_its_rows_are_declined() {
         at_its_default(&hw, &lhs_along_rows).err(),
         Some(CubeStagedRegistersMatmulMicrokernel::LHS_PACKED_ALONG_ROWS)
     );
+}
+
+/// It runs no plane operation, so a sink attached to its output reaches a device without subgroups
+/// too.
+#[test]
+fn a_sink_is_served_without_subgroups() {
+    let hw = devices::wgpu_no_subgroups();
+    let problem = MatmulRoutineProblem {
+        destination: MatmulDestination::Sink,
+        ..MatmulRoutineProblem::dense(512, 2048, 2048, BF16)
+    };
+    let served = CubeStagedRegistersMatmulRoutineSettings::list(&hw)
+        .into_iter()
+        .filter(|&settings| at(&hw, &problem, settings).is_ok())
+        .count();
+    assert!(served > 0, "no box serves a sink on {hw:?}");
 }

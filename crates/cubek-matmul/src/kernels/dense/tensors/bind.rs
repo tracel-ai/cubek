@@ -1,81 +1,195 @@
-//! Tile-DSL operand and output binding for [`MatmulTensors`].
+//! Tile-DSL operand and output binding for [`MatmulTensors`] driven by [`PreparedLaunch`].
 
 use super::base::{
-    MatmulLastArrivalBinding, MatmulTensors, batch_dimensions, blocks, read, table_batches,
+    MATMUL_TENSORS_READ_FOR_OTHER_ROWS, MatmulLastArrivalBinding, MatmulTensors, batch_dimensions,
+    blocks, read, table_batches,
 };
+use super::tma;
 use crate::kernels::tensor::{PlainTensor, PlainTensorMatmulExt, StoredRead, StoredTensor};
 use crate::kernels::{
-    MatmulBinding, MatmulBlueprint, MatmulLanding, MatmulOutput, MatmulRegionBinding,
-    MatmulRegionOutput, MatmulSinkOutput, TablePlacement,
+    MatmulBinding, MatmulLanding, MatmulOutput, MatmulRegionBinding, MatmulRegionOutput,
+    MatmulSinkOutput, TablePlacement,
 };
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::kind::Boundary;
-use cubecl::tile::launch::{Arg, Bound, Decline, Labelled, Unbound};
-use cubecl::tile::{Dimension, Geometry, Indexing, Launcher, TileSpec, TileTensorLaunch};
+use cubecl::tile::launch::{Arg, Bound, CopyEngine, Decline, Labelled, Unbound};
+use cubecl::tile::{
+    Dimension, Geometry, Indexing, Launcher, Partitioning, TileSpec, TileTensorLaunch,
+};
 use cubecl::zspace::Tiling;
 use cubecl::zspace::striding::row_major_contiguous_strides;
+use cubek_compose::{ContractBindMeta, PreparedLaunch};
 use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulLines, MatmulMicrokernel, MatmulOperand, MatmulOutputWrite, MatmulStatement,
+    MatmulBlocks, MatmulLines, MatmulOperand, MatmulOperands, MatmulRowsKind,
 };
 use cubek_std::matmul_dimensions::{K, M, N, S};
-use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable, Grid};
+use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 use cubek_std::tensor::ArrivalCounters;
+
+const CONTRACT_META_REQUIRED: &str =
+    "a prepared contraction launch carries tiled-contraction binding metadata";
+const STAGE_META_REQUIRED: &str =
+    "a TMA contraction launch carries settled stage dimensions in its binding metadata";
+const REGION_NOT_STORED_IN_BOX: &str =
+    "a launch of whole Regions drains its box into shared memory";
+const REGION_PREPARED_FOR_OTHER_ROLES: &str =
+    "a launch of whole Regions was prepared for the tensors' roles";
+const MASKED_ONLY_WHERE_OVERHANGING: &str =
+    "a tiled matmul masks its output only where its tiles overhang it";
 
 /// What should hold of a packed product a routine prepared
 /// ([`MatmulRoutineProblem::check_outer_scales`]).
 const OUTER_SCALES_CHECKED: &str =
     "the element packed inputs are decoded in holds the outer scales kept in their values";
 
-/// Binds validated [`MatmulTensors`] operands and outputs for tile launches.
+/// Binds validated [`MatmulTensors`] operands and outputs for prepared composition launches.
 ///
 /// # Assumptions
 ///
-/// - `blueprint` and `grid` were prepared for `tensors.problem()` on `tensors.client()`'s
-///   hardware.
+/// - `prepared` was prepared for `tensors.problem()` on `tensors.client()`'s hardware.
 pub struct MatmulBinder;
 
 impl MatmulBinder {
-    pub fn bind_buffer<Mk: MatmulMicrokernel, SM>(
+    /// Binds `lhs`, `rhs`, and the output buffer for `prepared`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MATMUL_TENSORS_READ_FOR_OTHER_ROWS`] if `tensors`' rows kind disagrees with
+    /// `prepared`, or [`Decline::Broken`] on missing metadata or binding refusal.
+    pub fn bind_buffer_prepared(
         tensors: &MatmulTensors,
-        blueprint: &MatmulBlueprint<Mk, SM>,
-        grid: &Grid,
+        prepared: &PreparedLaunch,
     ) -> Result<MatmulBinding<Bound, TileTensorLaunch, TileTensorLaunch>, Decline> {
-        match (tensors.lhs.read(), tensors.rhs.read()) {
-            (StoredRead::Float, StoredRead::Float) => bind_buffer_float(
-                tensors,
-                tensors.lhs.values(),
-                tensors.rhs.values(),
-                blueprint,
-                grid,
-            ),
-            _ => bind_buffer_packed(tensors, blueprint, grid),
+        let (meta, widths) = extract_contract_meta(prepared)?;
+        if !tensors.is_read_for(meta.rows_kind) {
+            return Err(MATMUL_TENSORS_READ_FOR_OTHER_ROWS);
         }
+        let launcher = prepared.launcher(tensors.client())?;
+        let (lhs, rhs) = bind_inputs_prepared(tensors, &launcher, prepared, meta, widths)?;
+        let out = match is_float_pair(tensors) {
+            true => {
+                bind_out_buffer_float(tensors, &launcher, widths.out, prepared.masks_out(), meta)?
+            }
+            false => bind_out_buffer_packed(tensors, &launcher, widths.out)?,
+        };
+        Ok(MatmulBinding {
+            launcher,
+            lhs,
+            rhs,
+            out,
+        }
+        .with_streaming_rhs(meta.streaming_rhs))
     }
 
-    pub fn bind_sink<Mk: MatmulMicrokernel, SM>(
+    /// Binds `lhs`, `rhs`, and a TMA output tensor map for `prepared`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MATMUL_TENSORS_READ_FOR_OTHER_ROWS`] if `tensors`' rows kind disagrees with
+    /// `prepared`, or [`Decline::Broken`] on missing TMA stage metadata or binding refusal.
+    pub fn bind_tma_output_prepared(
+        tensors: &MatmulTensors,
+        prepared: &PreparedLaunch,
+    ) -> Result<MatmulBinding<TileTensorLaunch, TileTensorLaunch, TileTensorLaunch>, Decline> {
+        let (meta, widths) = extract_contract_meta(prepared)?;
+        if !tensors.is_read_for(meta.rows_kind) {
+            return Err(MATMUL_TENSORS_READ_FOR_OTHER_ROWS);
+        }
+        let Some(stage) = &meta.stage else {
+            return Breakable::broken(STAGE_META_REQUIRED);
+        };
+        let launcher = prepared.launcher(tensors.client())?;
+        let (lhs, rhs) = bind_inputs_prepared(tensors, &launcher, prepared, meta, widths)?;
+        let out = tma::tma_output(tensors, stage)?;
+        Ok(MatmulBinding {
+            launcher,
+            lhs,
+            rhs,
+            out,
+        }
+        .with_streaming_rhs(meta.streaming_rhs))
+    }
+
+    /// Binds `lhs`, `rhs`, and an [`Unbound`] sink output specification for `prepared`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MATMUL_TENSORS_READ_FOR_OTHER_ROWS`] if `tensors`' rows kind disagrees with
+    /// `prepared`, or [`Decline::Broken`] on missing metadata or binding refusal.
+    pub fn bind_sink_prepared(
         tensors: &MatmulTensors<MatmulSinkOutput>,
-        blueprint: &MatmulBlueprint<Mk, SM>,
-        grid: &Grid,
+        prepared: &PreparedLaunch,
     ) -> Result<MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>, Decline> {
-        match (tensors.lhs.read(), tensors.rhs.read()) {
-            (StoredRead::Float, StoredRead::Float) => bind_sink_float(
-                tensors,
-                tensors.lhs.values(),
-                tensors.rhs.values(),
-                blueprint,
-                grid,
-            ),
-            _ => bind_sink_packed(tensors, blueprint, grid),
+        let (meta, widths) = extract_contract_meta(prepared)?;
+        if !tensors.is_read_for(meta.rows_kind) {
+            return Err(MATMUL_TENSORS_READ_FOR_OTHER_ROWS);
         }
+        let launcher = prepared.launcher(tensors.client())?;
+        let (lhs, rhs) = bind_inputs_prepared(tensors, &launcher, prepared, meta, widths)?;
+        let out = match is_float_pair(tensors) {
+            true => {
+                let out = launcher
+                    .unbound(&tensors.out.geometry)
+                    .dimensions(&[M, N])
+                    .batches(&batch_dimensions(tensors))
+                    .vectorize(widths.out)
+                    .build_spec()
+                    .or_broken(ADMITTED_PLAN_RUNS)?;
+                check_masked_where_overhanging(meta, &out.spec)?;
+                out
+            }
+            false => {
+                let dims = blocks(tensors).restated_dims(M, N, tensors.rhs.extent([K, N], N));
+                build_restated_unbound(&launcher, &dims, widths.out)?
+            }
+        };
+        Ok(MatmulBinding {
+            launcher,
+            lhs,
+            rhs,
+            out,
+        }
+        .with_streaming_rhs(meta.streaming_rhs))
     }
 
-    pub fn bind_region<Mk: MatmulMicrokernel, SM>(
+    /// Binds `lhs`, `rhs`, and any `half` float output under `prepared`'s cached tile launcher.
+    pub fn bind_region_prepared(
         tensors: &MatmulTensors<MatmulRegionOutput>,
-        blueprint: &MatmulBlueprint<Mk, SM>,
-        grid: &Grid,
-    ) -> Result<(Launcher, MatmulRegionBinding), Decline> {
-        let launcher = packed_launcher(tensors, blueprint, grid)?;
+        prepared: &PreparedLaunch,
+    ) -> Result<(Launcher, TileTensorLaunch, TileTensorLaunch, Option<Bound>), Decline> {
+        let (launcher, lhs, rhs, out_width) = bind_region_inputs_prepared(tensors, prepared)?;
+        let blks = blocks(tensors);
+        let half = tensors
+            .out
+            .half
+            .as_ref()
+            .map(|half| bind_region_half_bound(&launcher, half, &blks, out_width))
+            .transpose()?;
+        Ok((launcher, lhs, rhs, half))
+    }
+
+    /// Binds `lhs`, `rhs`, and an [`Unbound`] half-output specification under `prepared`'s cached
+    /// tile launcher.
+    pub fn bind_region_sink_prepared(
+        tensors: &MatmulTensors<MatmulRegionOutput>,
+        prepared: &PreparedLaunch,
+    ) -> Result<(Launcher, TileTensorLaunch, TileTensorLaunch, Unbound), Decline> {
+        let (launcher, lhs, rhs, out_width) = bind_region_inputs_prepared(tensors, prepared)?;
+        let blks = blocks(tensors);
+        let dims = blks.restated_dims(M, N, blks.n);
+        let unbound = build_restated_unbound(&launcher, &dims, out_width)?;
+        Ok((launcher, lhs, rhs, unbound))
+    }
+
+    /// Binds `lhs`, `rhs`, and a [`MatmulRegionBinding`] (the full product spec over all column
+    /// roles plus optional `half` tile tensor) for region handoff.
+    pub fn bind_region_handoff_prepared(
+        tensors: &MatmulTensors<MatmulRegionOutput>,
+        prepared: &PreparedLaunch,
+    ) -> Result<MatmulBinding<MatmulRegionBinding, TileTensorLaunch, TileTensorLaunch>, Decline>
+    {
+        let (launcher, lhs, rhs, out_width) = bind_region_inputs_prepared(tensors, prepared)?;
         let blks = blocks(tensors);
         let roles = tensors.out.roles.count();
         let columns = blks.n;
@@ -83,7 +197,7 @@ impl MatmulBinder {
             .out
             .half
             .as_ref()
-            .map(|half| bind_region_half(&launcher, half, &blks, blueprint.widths.out))
+            .map(|half| bind_region_half_bound(&launcher, half, &blks, out_width).map(Bound::arg))
             .transpose()?;
         let mut product_dims = blks.restated_dims(M, N, roles * columns);
         let column_dimensions = blks.dimensions(N).map(|(dimension, _)| dimension);
@@ -92,52 +206,36 @@ impl MatmulBinder {
             .position(|&(dimension, _, _)| column_dimensions.contains(&dimension))
             .expect("restated dims should keep the columns' inside");
         product_dims.insert(first_column, (S, roles, columns));
-        let geometry: Vec<_> = product_dims
-            .iter()
-            .map(|&(_, extent, stride)| (extent, stride))
-            .collect();
-        let product_dimensions: Vec<_> = product_dims
-            .iter()
-            .map(|&(dimension, _, _)| dimension)
-            .collect();
-        let product = launcher
-            .unbound(&Geometry::new(&geometry))
-            .dimensions(&product_dimensions)
-            .vectorize(blueprint.widths.out)
-            .build_spec()
-            .or_broken(ADMITTED_PLAN_RUNS)?;
-        Ok((launcher, MatmulRegionBinding { product, half }))
+        let product = build_restated_unbound(&launcher, &product_dims, out_width)?;
+        Ok(MatmulBinding {
+            launcher,
+            lhs,
+            rhs,
+            out: MatmulRegionBinding { product, half },
+        })
     }
 
-    /// Binds the packed/float inputs of `tensors` under `launcher` for a non-TMA launch.
+    /// Binds last-arrival partial slots and arrival counters from the caller-owned workspace.
     ///
-    /// # Assumptions
-    ///
-    /// When `launcher.space()` contains `S` and a packed `rhs` uses paired tile order, its block
-    /// scales are stored in tiles and bound as fields (not packed `u32` words), and it has no
-    /// per-column outer scales.
-    pub fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
-        tensors: &MatmulTensors<Out>,
-        launcher: Launcher,
-        blueprint: &MatmulBlueprint<Mk, SM>,
-        out: O,
-    ) -> Result<MatmulBinding<O, TileTensorLaunch, TileTensorLaunch>, Decline> {
-        bind_packed_inputs(tensors, launcher, blueprint, out)
-    }
-
     /// # Assumptions
     ///
     /// - `workspace.arrivals` holds at least `counters * size_of::<u32>()` bytes for the grid's
     ///   arrival counter count, initialized to `0u32`.
-    pub fn bind_last_arrival<Out: MatmulLanding + MatmulOutput, Mk: MatmulMicrokernel, SM>(
+    pub fn bind_last_arrival_prepared<Out: MatmulLanding + MatmulOutput>(
         tensors: &MatmulTensors<Out>,
-        blueprint: &MatmulBlueprint<Mk, SM>,
+        prepared: &PreparedLaunch,
         launcher: &Launcher,
     ) -> Result<MatmulLastArrivalBinding, Decline> {
         let Some(workspace) = &tensors.workspace else {
-            return Result::broken("a last-arrival launch has a caller-owned workspace attached");
+            return Breakable::broken(
+                "a last-arrival launch has a caller-owned workspace attached",
+            );
         };
-        let partitioning = blueprint.partitioning.as_tile();
+        let (meta, widths) = extract_contract_meta(prepared)?;
+        let partitioning = Partitioning::new(
+            prepared.concrete_space().clone(),
+            prepared.blueprint().partitioning().levels().to_vec(),
+        );
         let output: Vec<Dimension> = match read(tensors, |view| view.blocks()) {
             None => vec![M, N],
             Some(blks) => blks
@@ -146,9 +244,8 @@ impl MatmulBinder {
                 .map(|(dimension, _, _)| dimension)
                 .collect(),
         };
-        let dimensions: Vec<Dimension> = blueprint
-            .partitioning
-            .batch_dimensions()
+        let dimensions: Vec<Dimension> = meta
+            .distributed_batches
             .iter()
             .copied()
             .chain(output)
@@ -161,7 +258,7 @@ impl MatmulBinder {
             .fold(1u64, |acc, &extent| acc.saturating_mul(extent as u64))
             .saturating_mul(sum.size() as u64);
         if workspace.partials.size_in_used() < required_partials_bytes {
-            return Result::broken("workspace partials hold every output box's partial");
+            return Breakable::broken("workspace partials hold every output box's partial");
         }
         let word_bytes = size_of::<u32>() as u64;
         if !workspace
@@ -170,11 +267,11 @@ impl MatmulBinder {
             .unwrap_or(0)
             .is_multiple_of(word_bytes)
         {
-            return Result::broken("workspace arrival counters start on a 4-byte boundary");
+            return Breakable::broken("workspace arrival counters start on a 4-byte boundary");
         }
         let required_arrivals_bytes = (counters as u64).saturating_mul(word_bytes);
         if workspace.arrivals.size_in_used() < required_arrivals_bytes {
-            return Result::broken("workspace arrival counters hold every output box's counter");
+            return Breakable::broken("workspace arrival counters hold every output box's counter");
         }
         let strides = row_major_contiguous_strides(&slots_shape);
         let slots_binding = TensorBinding {
@@ -187,7 +284,7 @@ impl MatmulBinder {
             slots: launcher
                 .arg(slots_binding, sum)
                 .dimensions(&dimensions)
-                .vectorize(blueprint.widths.out)
+                .vectorize(widths.out)
                 .build()
                 .or_broken(ADMITTED_PLAN_RUNS)?,
             arrivals: ArrivalCounters::new(workspace.arrivals.clone(), counters),
@@ -214,45 +311,186 @@ impl MatmulBinder {
     }
 }
 
-fn bind_region_half(
+#[cfg(test)]
+impl MatmulBinder {
+    /// Test-only binding helper that validates operand and output binding using an overridden
+    /// launch [`Grid`] (allowing GPU-prepared plans to bind against a CPU test client).
+    pub(crate) fn bind_buffer_prepared_with_grid(
+        tensors: &MatmulTensors,
+        prepared: &PreparedLaunch,
+        grid: &cubek_std::routine::Grid,
+    ) -> Result<(), Decline> {
+        let (meta, widths) = extract_contract_meta(prepared)?;
+        if !tensors.is_read_for(meta.rows_kind) {
+            return Err(MATMUL_TENSORS_READ_FOR_OTHER_ROWS);
+        }
+        let launcher = grid.launcher(tensors.client(), || {
+            (
+                prepared.blueprint().partitioning().clone(),
+                prepared.concrete_space().clone(),
+            )
+        })?;
+        let (_lhs, _rhs) = bind_inputs_prepared(tensors, &launcher, prepared, meta, widths)?;
+        match is_float_pair(tensors) {
+            true => {
+                bind_out_buffer_float(tensors, &launcher, widths.out, prepared.masks_out(), meta)?;
+            }
+            false => {
+                bind_out_buffer_packed(tensors, &launcher, widths.out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn build_restated_unbound(
+    launcher: &Launcher,
+    dims: &[(Dimension, usize, usize)],
+    width: usize,
+) -> Result<Unbound, Decline> {
+    let geometry: Vec<(usize, usize)> = dims
+        .iter()
+        .map(|&(_, extent, stride)| (extent, stride))
+        .collect();
+    let dimensions: Vec<Dimension> = dims.iter().map(|&(dimension, _, _)| dimension).collect();
+    launcher
+        .unbound(&Geometry::new(&geometry))
+        .dimensions(&dimensions)
+        .vectorize(width)
+        .build_spec()
+        .or_broken(ADMITTED_PLAN_RUNS)
+}
+
+fn extract_contract_meta(
+    prepared: &PreparedLaunch,
+) -> Result<(&ContractBindMeta, MatmulOperands<usize>), Decline> {
+    let Some(meta) = prepared.contract_meta() else {
+        return Breakable::broken(CONTRACT_META_REQUIRED);
+    };
+    let Some([lhs, rhs, out]) = prepared.operand_widths() else {
+        return Breakable::broken(CONTRACT_META_REQUIRED);
+    };
+    Ok((meta, MatmulOperands { lhs, rhs, out }))
+}
+
+fn is_float_pair<Out>(tensors: &MatmulTensors<Out>) -> bool {
+    matches!(
+        (tensors.lhs.read(), tensors.rhs.read()),
+        (StoredRead::Float, StoredRead::Float)
+    )
+}
+
+fn check_masked_where_overhanging(meta: &ContractBindMeta, out: &TileSpec) -> Result<(), Decline> {
+    let ok = meta.rows_kind == MatmulRowsKind::Whole || !out.is_checked() || meta.overhangs_output;
+    match ok {
+        true => Ok(()),
+        false => Breakable::broken(MASKED_ONLY_WHERE_OVERHANGING),
+    }
+}
+
+fn bind_inputs_prepared<Out: MatmulLanding>(
+    tensors: &MatmulTensors<Out>,
+    launcher: &Launcher,
+    prepared: &PreparedLaunch,
+    meta: &ContractBindMeta,
+    widths: MatmulOperands<usize>,
+) -> Result<(TileTensorLaunch, TileTensorLaunch), Decline> {
+    match (is_float_pair(tensors), meta.fill_engine) {
+        (true, CopyEngine::Tma) => {
+            let Some(stage) = &meta.stage else {
+                return Breakable::broken(STAGE_META_REQUIRED);
+            };
+            tma::tma_operands(tensors, stage, prepared.blueprint().storage(), meta.orders)
+        }
+        (true, _) => bind_operands_float(
+            tensors,
+            launcher,
+            tensors.lhs.values(),
+            tensors.rhs.values(),
+            meta,
+            widths,
+        ),
+        (false, CopyEngine::Tma) => {
+            let Some(stage) = &meta.stage else {
+                return Breakable::broken(STAGE_META_REQUIRED);
+            };
+            tma::tma_packed_operands(
+                tensors,
+                launcher,
+                stage,
+                prepared.blueprint().storage(),
+                meta.orders,
+                widths,
+                meta.tma_block_scales,
+                meta.planned_space,
+            )
+        }
+        (false, _) => bind_packed_inputs_raw(tensors, launcher, meta, widths),
+    }
+}
+
+fn bind_region_inputs_prepared(
+    tensors: &MatmulTensors<MatmulRegionOutput>,
+    prepared: &PreparedLaunch,
+) -> Result<(Launcher, TileTensorLaunch, TileTensorLaunch, usize), Decline> {
+    let (meta, widths) = extract_contract_meta(prepared)?;
+    if !prepared.supports_region_handoff() {
+        return Breakable::broken(REGION_NOT_STORED_IN_BOX);
+    }
+    if meta.roles != tensors.out.roles {
+        return Breakable::broken(REGION_PREPARED_FOR_OTHER_ROLES);
+    }
+    let launcher = prepared.launcher(tensors.client())?;
+    let (lhs, rhs) = match meta.fill_engine {
+        CopyEngine::Tma => {
+            let Some(stage) = &meta.stage else {
+                return Breakable::broken(STAGE_META_REQUIRED);
+            };
+            tma::tma_packed_operands(
+                tensors,
+                &launcher,
+                stage,
+                prepared.blueprint().storage(),
+                meta.orders,
+                widths,
+                meta.tma_block_scales,
+                meta.planned_space,
+            )?
+        }
+        CopyEngine::Units | CopyEngine::AsyncCopy | CopyEngine::LoadMatrix => {
+            let (lhs, rhs) = bind_packed_inputs_raw(tensors, &launcher, meta, widths)?;
+            let rhs = match meta.streaming_rhs {
+                true => rhs.with_streaming(true),
+                false => rhs,
+            };
+            (lhs, rhs)
+        }
+    };
+    Ok((launcher, lhs, rhs, widths.out))
+}
+
+fn bind_region_half_bound(
     launcher: &Launcher,
     half: &PlainTensor,
     blks: &MatmulBlocks,
     width: usize,
-) -> Result<TileTensorLaunch, Decline> {
+) -> Result<Bound, Decline> {
     let (half, half_dimensions) = half.restated(blks, M, N, &[]);
-    Ok(launcher
+    launcher
         .arg(half.binding().clone(), half.elem())
         .dimensions(&half_dimensions)
         .vectorize(width)
         .build()
-        .or_broken(ADMITTED_PLAN_RUNS)?
-        .arg())
+        .or_broken(ADMITTED_PLAN_RUNS)
 }
 
-fn packed_launcher<Out: MatmulLanding, Mk, SM>(
-    tensors: &MatmulTensors<Out>,
-    blueprint: &MatmulBlueprint<Mk, SM>,
-    grid: &Grid,
-) -> Result<Launcher, Decline> {
-    grid.launcher(tensors.client(), || {
-        (
-            blueprint
-                .partitioning
-                .kernel_compiling(&blocks(tensors).scaled_dimensions()),
-            blueprint.partitioning.as_tile().space().clone(),
-        )
-    })
-}
-
-fn bind_buffer_float<Mk: MatmulMicrokernel, SM>(
+fn bind_out_buffer_float(
     tensors: &MatmulTensors,
-    lhs: &PlainTensor,
-    rhs: &PlainTensor,
-    blueprint: &MatmulBlueprint<Mk, SM>,
-    grid: &Grid,
-) -> Result<MatmulBinding<Bound, TileTensorLaunch, TileTensorLaunch>, Decline> {
-    let (launcher, [lhs, rhs]) = bind_operands(tensors, lhs, rhs, blueprint, grid)?;
+    launcher: &Launcher,
+    out_width: usize,
+    masks: bool,
+    meta: &ContractBindMeta,
+) -> Result<Bound, Decline> {
     let batches = batches_of(tensors, MatmulOperand::Out, batch_dimensions(tensors));
     let out = launcher
         .arg(
@@ -261,29 +499,18 @@ fn bind_buffer_float<Mk: MatmulMicrokernel, SM>(
         )
         .dimensions(&[M, N])
         .batches(&batches)
-        .vectorize(blueprint.widths.out)
+        .vectorize(out_width)
         .build()
         .or_broken(ADMITTED_PLAN_RUNS)?;
-    let masks = blueprint
-        .microkernel
-        .output_write(tensors.problem().layouts.out)
-        == MatmulOutputWrite::Masked;
     let out = match masks && !out.spec().is_checked() {
         true => masked_rows(out).or_broken(ADMITTED_PLAN_RUNS)?,
         false => out,
     };
     let out = output_through_table(tensors, out)?;
     if !masks {
-        blueprint
-            .partitioning
-            .check_masked_where_overhanging(out.spec())?;
+        check_masked_where_overhanging(meta, out.spec())?;
     }
-    Ok(MatmulBinding {
-        launcher,
-        lhs,
-        rhs,
-        out,
-    })
+    Ok(out)
 }
 
 fn masked_rows(out: Bound) -> Result<Bound, Decline> {
@@ -293,12 +520,11 @@ fn masked_rows(out: Bound) -> Result<Bound, Decline> {
     out.with_boundaries(&masked)
 }
 
-fn bind_buffer_packed<Mk: MatmulMicrokernel, SM>(
+fn bind_out_buffer_packed(
     tensors: &MatmulTensors,
-    blueprint: &MatmulBlueprint<Mk, SM>,
-    grid: &Grid,
-) -> Result<MatmulBinding<Bound, TileTensorLaunch, TileTensorLaunch>, Decline> {
-    let launcher = packed_launcher(tensors, blueprint, grid)?;
+    launcher: &Launcher,
+    out_width: usize,
+) -> Result<Bound, Decline> {
     let blks = blocks_of(
         tensors,
         MatmulOperand::Out,
@@ -311,69 +537,20 @@ fn bind_buffer_packed<Mk: MatmulMicrokernel, SM>(
         .arg(out.binding().clone(), out.elem())
         .dimensions(&out_dimensions)
         .batches(&batches)
-        .vectorize(blueprint.widths.out)
+        .vectorize(out_width)
         .build()
         .or_broken(ADMITTED_PLAN_RUNS)?;
-    let out = output_through_table(tensors, out)?;
-    bind_packed_inputs(tensors, launcher, blueprint, out)
+    output_through_table(tensors, out)
 }
 
-fn bind_sink_float<Mk: MatmulMicrokernel, SM>(
-    tensors: &MatmulTensors<MatmulSinkOutput>,
-    lhs: &PlainTensor,
-    rhs: &PlainTensor,
-    blueprint: &MatmulBlueprint<Mk, SM>,
-    grid: &Grid,
-) -> Result<MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>, Decline> {
-    let (launcher, [lhs, rhs]) = bind_operands(tensors, lhs, rhs, blueprint, grid)?;
-    let out = launcher
-        .unbound(&tensors.out.geometry)
-        .dimensions(&[M, N])
-        .batches(&batch_dimensions(tensors))
-        .vectorize(blueprint.widths.out)
-        .build_spec()
-        .or_broken(ADMITTED_PLAN_RUNS)?;
-    blueprint
-        .partitioning
-        .check_masked_where_overhanging(&out.spec)?;
-    Ok(MatmulBinding {
-        launcher,
-        lhs,
-        rhs,
-        out,
-    })
-}
-
-fn bind_sink_packed<Mk: MatmulMicrokernel, SM>(
-    tensors: &MatmulTensors<MatmulSinkOutput>,
-    blueprint: &MatmulBlueprint<Mk, SM>,
-    grid: &Grid,
-) -> Result<MatmulBinding<Unbound, TileTensorLaunch, TileTensorLaunch>, Decline> {
-    let launcher = packed_launcher(tensors, blueprint, grid)?;
-    let dims = blocks(tensors).restated_dims(M, N, tensors.rhs.extent([K, N], N));
-    let geometry: Vec<_> = dims
-        .iter()
-        .map(|&(_, extent, stride)| (extent, stride))
-        .collect();
-    let dimensions: Vec<_> = dims.iter().map(|&(dimension, _, _)| dimension).collect();
-    let out = launcher
-        .unbound(&Geometry::new(&geometry))
-        .dimensions(&dimensions)
-        .vectorize(blueprint.widths.out)
-        .build_spec()
-        .or_broken(ADMITTED_PLAN_RUNS)?;
-    bind_packed_inputs(tensors, launcher, blueprint, out)
-}
-
-fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
+fn bind_packed_inputs_raw<Out: MatmulLanding>(
     tensors: &MatmulTensors<Out>,
-    launcher: Launcher,
-    blueprint: &MatmulBlueprint<Mk, SM>,
-    out: O,
-) -> Result<MatmulBinding<O, TileTensorLaunch, TileTensorLaunch>, Decline> {
+    launcher: &Launcher,
+    meta: &ContractBindMeta,
+    widths: MatmulOperands<usize>,
+) -> Result<(TileTensorLaunch, TileTensorLaunch), Decline> {
     let blks = blocks(tensors);
     let problem = tensors.problem();
-    let statement = blueprint.microkernel.statement();
     problem
         .check_outer_scales()
         .or_broken(OUTER_SCALES_CHECKED)?;
@@ -384,11 +561,11 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
         let batches = batches_of(tensors, operand, table_batches(tensors));
         let (tensor, dimensions) =
             restated_input(tensors, operand, tensor, blks, [rows, columns], &batches);
-        let lines = match statement.lines.get(operand) {
+        let lines = match meta.lines.get(operand) {
             MatmulLines::Words => FloatLines::Words,
             MatmulLines::AsStored | MatmulLines::WordsAlongK => FloatLines::Elements,
         };
-        float_arg(&launcher, &tensor, &dimensions, lines)
+        float_arg(launcher, &tensor, &dimensions, lines)
             .batches(&batches)
             .vectorize(width)
             .build()
@@ -396,18 +573,18 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
             .map(Bound::arg)
     };
     let blocks = |which: MatmulOperand, operand: &StoredTensor, planned, width: usize| {
-        let scales = blueprint.block_scales.get(which);
-        let outer = problem.outer_scale(which, statement.outer_scale);
+        let scales = meta.block_scales.get(which);
+        let outer = problem.outer_scale(which, meta.outer_scale);
         match placement(tensors, which) {
             // Each row its own page, so the table picks a row where it lies.
             Some(TablePlacement::RowPages { .. }) => operand
                 .clone()
                 .batched(operand.matrix_extent(M), TablePlacement::page_group())?
-                .bind(&launcher, planned, width, scales, outer),
-            _ if statement.lines.get(which) == MatmulLines::WordsAlongK => {
-                operand.bind_along_k(&launcher, planned, width, outer)
+                .bind(launcher, planned, width, scales, outer),
+            _ if meta.lines.get(which) == MatmulLines::WordsAlongK => {
+                operand.bind_along_k(launcher, planned, width, outer)
             }
-            _ => operand.bind(&launcher, planned, width, scales, outer),
+            _ => operand.bind(launcher, planned, width, scales, outer),
         }
     };
     let bind = |which: MatmulOperand,
@@ -417,86 +594,67 @@ fn bind_packed_inputs<Out: MatmulLanding, Mk: MatmulMicrokernel, SM, O>(
                 width: usize| match read {
         StoredRead::Float => values(which, operand.values(), dimensions, width),
         StoredRead::ScalesAlong(_) => operand.bind_scales_along(
-            &launcher,
+            launcher,
             &blocks_of(tensors, which, operand.values(), blks),
             page_of(tensors, which),
             values(which, operand.values(), dimensions, width)?,
         ),
         StoredRead::Blocks(planned) => blocks(which, operand, planned, width),
     };
-    let [lhs_read, rhs_read] = MatmulBinder::planned_reads(tensors, statement.planned_space);
+    let [lhs_read, rhs_read] = MatmulBinder::planned_reads(tensors, meta.planned_space);
     let lhs = bind(
         MatmulOperand::Lhs,
         &tensors.lhs,
         lhs_read,
         [M, K],
-        blueprint.widths.lhs,
+        widths.lhs,
     )?;
     let rhs = bind(
         MatmulOperand::Rhs,
         &tensors.rhs,
         rhs_read,
         [K, N],
-        blueprint.widths.rhs,
+        widths.rhs,
     )?;
     let lhs = read_through_table(tensors, MatmulOperand::Lhs, lhs)?;
     let rhs = read_through_table(tensors, MatmulOperand::Rhs, rhs)?;
-    Ok(MatmulBinding {
-        launcher,
-        lhs,
-        rhs,
-        out,
-    })
+    Ok((lhs, rhs))
 }
 
-fn bind_operands<Out: MatmulLanding, Mk: MatmulMicrokernel, SM>(
+fn bind_operands_float<Out: MatmulLanding>(
     tensors: &MatmulTensors<Out>,
+    launcher: &Launcher,
     lhs: &PlainTensor,
     rhs: &PlainTensor,
-    blueprint: &MatmulBlueprint<Mk, SM>,
-    grid: &Grid,
-) -> Result<(Launcher, [TileTensorLaunch; 2]), Decline> {
-    let partitioning = blueprint.partitioning.as_tile();
-    let launcher = grid.launcher(tensors.client(), || {
-        (
-            blueprint.partitioning.kernel(),
-            partitioning.space().clone(),
-        )
-    })?;
-    let (batch_dims, widths) = (batch_dimensions(tensors), blueprint.widths);
+    meta: &ContractBindMeta,
+    widths: MatmulOperands<usize>,
+) -> Result<(TileTensorLaunch, TileTensorLaunch), Decline> {
+    let batch_dims = batch_dimensions(tensors);
     let lhs_batches = batches_of(tensors, MatmulOperand::Lhs, batch_dims.clone());
-    let MatmulStatement {
-        decoded_stage: decoded,
-        orders,
-        lines,
-        ..
-    } = blueprint.microkernel.statement();
+    let decoded = meta.decoded_stage;
+    let orders = meta.orders;
     let stack_dimensions = tensors
         .table
         .as_ref()
         .and_then(|table| table.index().dimension())
         .map(|(stacked, _)| [stacked, K, N]);
-    let rhs_lines = FloatLines::new(lines.rhs, rhs.elem(), decoded);
-    let rhs = match lines.rhs {
+    let rhs_lines = FloatLines::new(meta.lines.rhs, rhs.elem(), decoded);
+    let rhs = match meta.lines.rhs {
         MatmulLines::WordsAlongK => &rhs.transposed().across_runs(WHOLE_K, widths.rhs),
         MatmulLines::AsStored | MatmulLines::Words => rhs,
     };
     let rhs_source = match &stack_dimensions {
-        Some(dimensions) => float_arg(&launcher, rhs, dimensions, rhs_lines),
-        None => float_arg(&launcher, rhs, &[K, N], rhs_lines).batches(&batch_dims),
+        Some(dimensions) => float_arg(launcher, rhs, dimensions, rhs_lines),
+        None => float_arg(launcher, rhs, &[K, N], rhs_lines).batches(&batch_dims),
     };
-    let lhs_lines = FloatLines::new(lines.lhs, lhs.elem(), decoded);
+    let lhs_lines = FloatLines::new(meta.lines.lhs, lhs.elem(), decoded);
     let lhs = match placement(tensors, MatmulOperand::Lhs) {
         Some(TablePlacement::RowPages { rows }) => {
-            let dimensions = [TablePlacement::page_group(), rows, K];
-            float_arg(&launcher, &lhs.pool_of_rows(), &dimensions, lhs_lines)
-                .vectorize(widths.lhs)
-                .build()?
-                .arg()
+            pool_of_rows_arg(launcher, lhs, rows, lhs_lines, widths.lhs)?
         }
         _ => orders
             .lhs
-            .applied(float_arg(&launcher, lhs, &[M, K], lhs_lines).batches(&lhs_batches))
+            .applied(float_arg(launcher, lhs, &[M, K], lhs_lines).batches(&lhs_batches))
             .vectorize(widths.lhs)
             .build()?
             .arg(),
@@ -508,7 +666,21 @@ fn bind_operands<Out: MatmulLanding, Mk: MatmulMicrokernel, SM>(
         .build()?;
     let lhs = read_through_table(tensors, MatmulOperand::Lhs, lhs)?;
     let rhs = read_through_table(tensors, MatmulOperand::Rhs, rhs.arg())?;
-    Ok((launcher, [lhs, rhs]))
+    Ok((lhs, rhs))
+}
+
+fn pool_of_rows_arg(
+    launcher: &Launcher,
+    lhs: &PlainTensor,
+    rows: Dimension,
+    lines: FloatLines,
+    width: usize,
+) -> Result<TileTensorLaunch, Decline> {
+    let dimensions = [TablePlacement::page_group(), rows, K];
+    Ok(float_arg(launcher, &lhs.pool_of_rows(), &dimensions, lines)
+        .vectorize(width)
+        .build()?
+        .arg())
 }
 
 /// The blocks of a `K` no scale splits.
@@ -660,12 +832,16 @@ fn blocks_of<Out: MatmulLanding>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::UnitRegistersMatmulRoutine;
+    use crate::kernels::{
+        HypercubeLastArrivalMatmulRoutineSettings, MatmulWorkspace, MatmulWorkspaceBytes,
+        MatmulWorkspaceCapacity, UnitRegistersMatmulRoutineSettings,
+    };
     use cubecl::ir::FloatKind;
     use cubecl::std::tensor::TensorHandle;
+    use cubek_compose::WorkspacePolicy;
     use cubek_microkernel::matmul::MatmulRowsKind;
     use cubek_std::Hardware;
-    use cubek_std::routine::Routine;
+    use cubek_std::sink::SinkContract;
     use cubek_test_utils::client;
 
     fn zeros(shape: &[usize]) -> StoredTensor {
@@ -687,11 +863,21 @@ mod tests {
             MatmulRowsKind::Tiled,
         )
         .expect("dense float sink tensors");
-        let (blueprint, grid) =
-            UnitRegistersMatmulRoutine::prepare_first_served(&hw, &sink.problem())
-                .expect("unit registers prepares small sink");
+        let contract = SinkContract {
+            requires_uniform_control_flow: true,
+            requires_whole_planes: false,
+            ..SinkContract::default()
+        };
+        let prepared = PreparedLaunch::prepare_composable_with_contract(
+            &hw,
+            &sink.problem(),
+            &UnitRegistersMatmulRoutineSettings::DEFAULT.scope_settings(),
+            WorkspacePolicy::Absent,
+            Some(&contract),
+        )
+        .expect("unit registers prepares small sink");
 
-        let binding = MatmulBinder::bind_sink(&sink, &blueprint, &grid);
+        let binding = MatmulBinder::bind_sink_prepared(&sink, &prepared);
 
         assert!(binding.is_ok());
     }
@@ -707,27 +893,24 @@ mod tests {
             MatmulRowsKind::Tiled,
         )
         .expect("dense float tensors");
-        let (blueprint, grid) =
-            UnitRegistersMatmulRoutine::prepare_first_served(&hw, &tensors.problem())
-                .expect("unit registers prepares small product");
-        let binding = MatmulBinder::bind_buffer(&tensors, &blueprint, &grid)
+        let prepared = PreparedLaunch::prepare_composable(
+            &hw,
+            &tensors.problem(),
+            &UnitRegistersMatmulRoutineSettings::DEFAULT.scope_settings(),
+        )
+        .expect("unit registers prepares small product");
+        let binding = MatmulBinder::bind_buffer_prepared(&tensors, &prepared)
             .expect("buffer operands bind cleanly");
 
-        let err = MatmulBinder::bind_last_arrival(&tensors, &blueprint, &binding.launcher).err();
+        let err =
+            MatmulBinder::bind_last_arrival_prepared(&tensors, &prepared, &binding.launcher).err();
 
         assert!(matches!(err, Some(Decline::Broken { .. })));
     }
 
     fn prepare_last_arrival_for_bind(
         tensors: &MatmulTensors,
-    ) -> Option<(
-        crate::kernels::HypercubeLastArrivalMatmulRoutineBlueprint,
-        crate::kernels::MatmulWorkspaceBytes,
-    )> {
-        use crate::kernels::{
-            HypercubeLastArrivalMatmulRoutine, HypercubeLastArrivalMatmulRoutineSettings,
-            MatmulWorkspaceCapacity,
-        };
+    ) -> Option<(PreparedLaunch, MatmulWorkspaceBytes)> {
         use cubecl::features::MmaConfig;
         use cubek_std::devices;
 
@@ -746,12 +929,22 @@ mod tests {
         let problem = tensors
             .problem()
             .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED);
-        let settings = HypercubeLastArrivalMatmulRoutineSettings::DEFAULT;
-        let (blueprint, _grid) =
-            HypercubeLastArrivalMatmulRoutine::prepare(&hw, &problem, &settings).ok()?;
-        let required =
-            HypercubeLastArrivalMatmulRoutine::workspace_bytes(&hw, &problem, &settings)?;
-        Some((blueprint, required))
+        let settings = HypercubeLastArrivalMatmulRoutineSettings::DEFAULT.scope_settings();
+        let prepared = PreparedLaunch::prepare_composable_with_workspace(
+            &hw,
+            &problem,
+            &settings,
+            WorkspacePolicy::Unbounded,
+        )
+        .ok()?;
+        let layout = prepared.workspace_layout()?;
+        Some((
+            prepared,
+            MatmulWorkspaceBytes {
+                partials_bytes: layout.partials_bytes as u64,
+                arrivals_bytes: layout.arrivals_bytes as u64,
+            },
+        ))
     }
 
     fn client_launcher(client: &cubecl::client::Client) -> Launcher {
@@ -763,16 +956,13 @@ mod tests {
             MatmulRowsKind::Tiled,
         )
         .expect("dense float tensors");
-        let (blueprint, grid) =
-            UnitRegistersMatmulRoutine::prepare_first_served(&hw, &tensors.problem())
-                .expect("unit registers prepares small product");
-        grid.launcher(client, || {
-            (
-                blueprint.partitioning.kernel(),
-                blueprint.partitioning.as_tile().space().clone(),
-            )
-        })
-        .expect("grid launcher builds")
+        let prepared = PreparedLaunch::prepare_composable(
+            &hw,
+            &tensors.problem(),
+            &UnitRegistersMatmulRoutineSettings::DEFAULT.scope_settings(),
+        )
+        .expect("unit registers prepares small product");
+        prepared.launcher(client).expect("grid launcher builds")
     }
 
     fn zeros_f16(shape: &[usize]) -> StoredTensor {
@@ -786,8 +976,6 @@ mod tests {
     fn bind_last_arrival_with_arrivals(
         make_arrivals: impl FnOnce(&cubecl::client::Client, u64) -> cubecl::server::Handle,
     ) -> Result<MatmulLastArrivalBinding, Decline> {
-        use crate::kernels::MatmulWorkspace;
-
         let client = client();
         let probe = MatmulTensors::new(
             &client,
@@ -796,14 +984,14 @@ mod tests {
             MatmulRowsKind::Tiled,
         )
         .expect("dense f16 tensors");
-        let (blueprint, required) =
+        let (prepared, required) =
             prepare_last_arrival_for_bind(&probe).expect("last-arrival prepares f16 product");
         let tensors = probe.with_workspace(MatmulWorkspace {
             partials: client.empty(required.partials_bytes as usize),
             arrivals: make_arrivals(&client, required.arrivals_bytes),
         });
         let launcher = client_launcher(&client);
-        MatmulBinder::bind_last_arrival(&tensors, &blueprint, &launcher)
+        MatmulBinder::bind_last_arrival_prepared(&tensors, &prepared, &launcher)
     }
 
     #[test]

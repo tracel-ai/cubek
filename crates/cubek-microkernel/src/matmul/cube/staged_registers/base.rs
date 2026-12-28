@@ -71,6 +71,11 @@ impl CubeStagedRegistersMatmulMicrokernel {
         self.plan.cell.block().depth.get()
     }
 
+    /// Stages in flight while its units contract one, that one included.
+    pub fn stage_count(&self) -> usize {
+        self.plan.pipelining.stage_count()
+    }
+
     /// The units one plane of its cubes is launched as wide as.
     pub fn plane_width(&self) -> usize {
         self.plan.plane_width()

@@ -2,17 +2,14 @@
 //! ([`AttentionCandidate`]).
 
 use crate::kernels::{
-    AttentionEstimate, AttentionExecutor, AttentionKernel, AttentionKey, AttentionLaunchPreparer,
-    AttentionPrepared, AttentionRace, AttentionRoutineSettings, AttentionTensors,
-    AttentionWorkspaceBytes,
+    AttentionEstimate, AttentionExecutor, AttentionKernel, AttentionKey, AttentionPrepared,
+    AttentionRace, AttentionRoutineSettings, AttentionTensors, AttentionWorkspaceBytes,
 };
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
-use std::sync::Arc;
 
 /// One attention kernel at one setting, prepared for the device it was listed for: what a caller
-/// that measures the kernels races, keyed by [`AttentionKey`], each problem prepared once by every
-/// clone.
+/// that measures the kernels races, keyed by [`AttentionKey`].
 ///
 /// # Assumptions
 ///
@@ -34,7 +31,6 @@ use std::sync::Arc;
 pub struct AttentionCandidate {
     hw: Hardware,
     settings: AttentionRoutineSettings,
-    preparer: Arc<AttentionLaunchPreparer>,
 }
 
 impl AttentionCandidate {
@@ -60,8 +56,7 @@ impl AttentionCandidate {
     ///
     /// A [`Decline::Broken`] met while preparing.
     pub fn prepare(&self, key: &AttentionKey) -> Result<Option<AttentionPrepared>, Decline> {
-        let Some((_, prepared)) =
-            AttentionExecutor::prepare_keyed(&self.hw, &self.settings, &self.preparer, key)?
+        let Some((_, prepared)) = AttentionExecutor::prepare_keyed(&self.hw, &self.settings, key)?
         else {
             return Ok(None);
         };
@@ -75,12 +70,7 @@ impl AttentionCandidate {
     ///
     /// A [`Decline::Broken`] met while preparing.
     pub fn estimate(&self, key: &AttentionKey) -> Result<Option<AttentionEstimate>, Decline> {
-        let Some((problem, prepared)) =
-            AttentionExecutor::prepare_keyed(&self.hw, &self.settings, &self.preparer, key)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(AttentionExecutor::estimated(&problem, &prepared)))
+        AttentionExecutor::estimate_keyed(&self.hw, &self.settings, key)
     }
 
     /// The workspace this candidate's launches keep on `tensors`, as prepared on a workspace of
@@ -93,12 +83,7 @@ impl AttentionCandidate {
         &self,
         tensors: &AttentionTensors,
     ) -> Result<Option<AttentionWorkspaceBytes>, Decline> {
-        AttentionExecutor::candidate_workspace_bytes(
-            &self.hw,
-            &self.settings,
-            &self.preparer,
-            tensors,
-        )
+        AttentionExecutor::candidate_workspace_bytes(&self.hw, &self.settings, tensors)
     }
 
     /// The attention `tensors` state, written into their output by this candidate's launches.
@@ -107,17 +92,16 @@ impl AttentionCandidate {
     ///
     /// Why the launches do not serve the tensors, or a [`Decline::Broken`] met launching them.
     pub fn launch(&self, tensors: &AttentionTensors) -> Result<(), Decline> {
-        AttentionExecutor::launch_candidate(&self.hw, &self.settings, &self.preparer, tensors)
+        AttentionExecutor::launch_candidate(&self.hw, &self.settings, tensors)
     }
 }
 
 impl AttentionCandidate {
-    /// `settings` listed for `hw`, preparing nothing yet.
+    /// `settings` listed for `hw`.
     pub(crate) fn new(hw: &Hardware, settings: AttentionRoutineSettings) -> Self {
         Self {
             hw: hw.clone(),
             settings,
-            preparer: Arc::default(),
         }
     }
 }
@@ -127,12 +111,12 @@ mod tests {
     use super::*;
     use crate::kernels::test_support::{offering, qwen_key};
     use crate::kernels::{
-        AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility,
-        CubeStagedAttentionRoutine, QueryDimension, QueryLayout, QueryPlacement, ScoreScale,
+        AttentionKeyElements, AttentionRoutineProblem, AttentionVisibility, QueryDimension,
+        QueryLayout, QueryPlacement, ScoreScale,
     };
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::devices;
-    use cubek_std::routine::{EstimatedProblem, Routine};
+    use cubek_std::routine::EstimatedProblem;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
 
@@ -140,7 +124,7 @@ mod tests {
     /// dim 128, one batch, with a workspace.
     fn key(heads: usize, kv_heads: usize, seq: usize) -> AttentionKey {
         let visibility = AttentionVisibility::Causal {
-            queries: QueryPlacement::Last,
+            anchor: QueryPlacement::Last,
         };
         let biased = false;
         AttentionKey::new(
@@ -182,8 +166,15 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let expected: Vec<_> = AttentionExecutor::settings(&hw, AttentionKernel::CubeStaged)
+            .into_iter()
+            .filter_map(|s| match s {
+                AttentionRoutineSettings::CubeStaged(settings) => Some(settings),
+                _ => None,
+            })
+            .collect();
 
-        assert_eq!(listed, CubeStagedAttentionRoutine::settings(&hw));
+        assert_eq!(listed, expected);
     }
 
     /// A key whose query heads do not split over its key heads is declined by every candidate,

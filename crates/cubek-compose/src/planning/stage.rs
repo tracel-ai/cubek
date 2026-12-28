@@ -1,6 +1,6 @@
 //! Pure, mechanism-free single-launch subgraph ([`StageProblem`]).
 
-use cubecl::tile::Space;
+use cubecl::tile::{Dimension, Space};
 use cubek_std::algebra::Algebra;
 use cubek_std::operand::{OperandSpec, TensorId};
 
@@ -29,6 +29,8 @@ pub struct StageProblem {
     inputs: Vec<TensorId>,
     /// Operands produced by this stage and consumed outside it. Membership Usage and Arrival Usage.
     outputs: Vec<TensorId>,
+    /// Dimensions whose extents vary at runtime. Membership Usage and Arrival Usage.
+    dynamic_dims: Vec<Dimension>,
 }
 
 impl StageProblem {
@@ -77,17 +79,35 @@ impl StageProblem {
     pub fn has_dual_contraction(&self) -> bool {
         nodes_have_dual_contraction(&self.nodes)
     }
+
+    /// Returns `true` when the stage contains a recomputed-probability adjoint dual-contraction
+    /// subgraph (three or more contractions linked through `MapOp::Exp2` without an online-softmax
+    /// bridge).
+    pub fn has_dual_contraction_grad(&self) -> bool {
+        nodes_have_dual_contraction_grad(&self.nodes)
+    }
+
+    /// Returns `true` when the stage contains an online-softmax reduction node.
+    pub fn has_online_softmax(&self) -> bool {
+        any_node(&self.nodes, is_online_softmax)
+    }
+
+    /// Returns `true` when the stage contains an irreducible domain-transform node.
+    pub fn has_domain_transform(&self) -> bool {
+        any_node(&self.nodes, is_domain_transform)
+    }
 }
 
 impl StageProblem {
     /// Constructs a stage problem from its coordinate space, operands, topologically ordered
-    /// nodes, and stage boundary tensor identifiers.
+    /// nodes, stage boundary tensor identifiers, and runtime-dynamic dimensions.
     pub(crate) fn new(
         space: Space,
         operands: Vec<OperandSpec>,
         nodes: Vec<ProblemNode>,
         inputs: Vec<TensorId>,
         outputs: Vec<TensorId>,
+        dynamic_dims: Vec<Dimension>,
     ) -> Self {
         Self {
             space,
@@ -95,7 +115,13 @@ impl StageProblem {
             nodes,
             inputs,
             outputs,
+            dynamic_dims,
         }
+    }
+
+    /// Dimensions whose extents vary at runtime.
+    pub(crate) fn dynamic_dims(&self) -> &[Dimension] {
+        &self.dynamic_dims
     }
 
     /// Pure metadata for every operand referenced by this stage.
@@ -146,6 +172,20 @@ fn is_contraction(problem: &ElementaryProblem) -> bool {
     matches!(problem, ElementaryProblem::Contract { .. })
 }
 
+fn is_domain_transform(problem: &ElementaryProblem) -> bool {
+    matches!(problem, ElementaryProblem::DomainTransform(_))
+}
+
+fn is_online_softmax(problem: &ElementaryProblem) -> bool {
+    matches!(
+        problem,
+        ElementaryProblem::Reduce {
+            algebra: Algebra::OnlineSoftmax,
+            ..
+        }
+    )
+}
+
 fn nodes_have_dual_contraction(nodes: &[ProblemNode]) -> bool {
     let mut contractions = 0usize;
     let mut has_bridge = false;
@@ -159,4 +199,21 @@ fn nodes_have_dual_contraction(nodes: &[ProblemNode]) -> bool {
         }
     }
     contractions == 2 && has_bridge
+}
+
+fn nodes_have_dual_contraction_grad(nodes: &[ProblemNode]) -> bool {
+    let mut contractions = 0usize;
+    let mut has_exp2 = false;
+    let mut has_bridge = false;
+    for node in nodes {
+        match node.problem {
+            ElementaryProblem::Contract { .. } => contractions += 1,
+            ElementaryProblem::Map(MapOp::Exp2) => has_exp2 = true,
+            ElementaryProblem::Reduce { algebra, .. } if algebra.is_streaming_bridge() => {
+                has_bridge = true;
+            }
+            _ => {}
+        }
+    }
+    contractions >= 3 && has_exp2 && !has_bridge
 }

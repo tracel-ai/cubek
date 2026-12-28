@@ -1,24 +1,25 @@
-//! Every routine's estimate is whole: each part set by its owner, and the cubes performing at
-//! least what the problem asks, across both float and packed inputs.
+//! Every routine setting's estimate is whole: each part set by its owner, and the cubes performing
+//! at least what the problem asks, across both float and packed inputs.
 
 use crate::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedRegistersMatmulRoutine, CubeStagedTmaStoredMatmulRoutine,
-    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine,
-    HypercubeShuffleLastArrivalMatmulRoutine, MatmulRoutine, MatmulRoutineProblem,
-    MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutine, PlaneShuffleMatmulRoutine,
-    UnitRegistersMatmulRoutine, UnitWholeKMatmulRoutine,
+    CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
+    CubeStagedMatmulRoutineSettings, CubeStagedRegistersMatmulRoutineSettings,
+    CubeStagedTmaStoredMatmulRoutineSettings, CubeStagedWgmmaMatmulRoutineSettings,
+    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
+    MatmulDequantizeProblem, MatmulDequantizer, MatmulPrepared, MatmulRoutineProblem,
+    MatmulRoutineSettings, MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutineSettings,
+    PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings,
+    UnitWholeKMatmulRoutineSettings,
 };
 use cubecl::features::{MmaConfig, WgmmaConfig, WgmmaElems};
 use cubecl::ir::{ElemType, FloatKind};
-use cubek_microkernel::matmul::{MatmulLayout, MatmulMicrokernel, MatmulOperand, MatmulOperands};
+use cubek_microkernel::matmul::{MatmulLayout, MatmulOperand, MatmulOperands};
 use cubek_std::Hardware;
 use cubek_std::devices;
 use cubek_std::layout::stored::{Operand, Packing};
 use cubek_std::layout::tile_order;
 use cubek_std::matmul_dimensions::{K, N};
-use cubek_std::microkernel::KernelEstimate;
-use cubek_std::routine::{EstimatedProblem, Routine};
+use cubek_std::routine::EstimatedProblem;
 
 const F16: ElemType = ElemType::Float(FloatKind::F16);
 const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -78,20 +79,20 @@ fn rtx2060() -> Hardware {
     hw
 }
 
-fn assert_estimates_whole<M: MatmulMicrokernel, SM, R: MatmulRoutine<M, SM>>(
+fn assert_estimates_whole<S: Copy + Into<MatmulRoutineSettings> + core::fmt::Display>(
     hw: &Hardware,
-    settings_list: &[R::Settings],
+    settings_list: &[S],
     problems: &[MatmulRoutineProblem],
 ) {
-    let mut prepared = 0;
-    for settings in settings_list {
+    let mut prepared_count = 0;
+    for &settings in settings_list {
         for problem in problems {
-            let Ok((blueprint, grid)) = R::prepare(hw, problem, settings) else {
+            let Ok(prepared) = MatmulPrepared::prepare_estimated(hw, problem, settings.into())
+            else {
                 continue;
             };
-            prepared += 1;
-            let mut estimate = KernelEstimate::from(&grid);
-            R::estimate(problem, &blueprint, &grid, &mut estimate);
+            prepared_count += 1;
+            let estimate = prepared.estimate(problem);
             let (staging, cubes) = (estimate.staging.as_ref(), estimate.cubes);
             assert!(estimate.work.is_some(), "{settings}: no work");
             let staging = staging.unwrap_or_else(|| panic!("{settings}: no staging"));
@@ -112,7 +113,7 @@ fn assert_estimates_whole<M: MatmulMicrokernel, SM, R: MatmulRoutine<M, SM>>(
             assert!(performed >= useful, "{settings}: {performed} < {useful}");
         }
     }
-    assert!(prepared > 0, "no setting of the routine prepares here");
+    assert!(prepared_count > 0, "no setting prepares here");
 }
 
 #[test]
@@ -124,24 +125,20 @@ fn many_rows_routines_estimate_every_setting_whole() {
         MatmulRoutineProblem::dense(37, 29, 19, F16)
             .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED),
     ];
-    assert_estimates_whole::<_, _, UnitRegistersMatmulRoutine>(
+    assert_estimates_whole(
         &hw,
-        &UnitRegistersMatmulRoutine::settings(&hw),
+        &UnitRegistersMatmulRoutineSettings::list(&hw),
         &problems,
     );
-    assert_estimates_whole::<_, _, CubeStagedMatmulRoutine>(
+    assert_estimates_whole(&hw, &CubeStagedMatmulRoutineSettings::list(&hw), &problems);
+    assert_estimates_whole(
         &hw,
-        &CubeStagedMatmulRoutine::settings(&hw),
+        &CubeStagedRegistersMatmulRoutineSettings::list(&hw),
         &problems,
     );
-    assert_estimates_whole::<_, _, CubeStagedRegistersMatmulRoutine>(
+    assert_estimates_whole(
         &hw,
-        &CubeStagedRegistersMatmulRoutine::settings(&hw),
-        &problems,
-    );
-    assert_estimates_whole::<_, _, HypercubeLastArrivalMatmulRoutine>(
-        &hw,
-        &HypercubeLastArrivalMatmulRoutine::settings(&hw),
+        &HypercubeLastArrivalMatmulRoutineSettings::list(&hw),
         &problems,
     );
 }
@@ -154,19 +151,19 @@ fn tma_staged_routines_estimate_every_setting_whole() {
             .laid(MatmulOperand::Rhs, MatmulLayout::Col),
         MatmulRoutineProblem::dense(128, 256, 512, F16).laid(MatmulOperand::Rhs, MatmulLayout::Col),
     ];
-    assert_estimates_whole::<_, _, CubeStagedFillerMatmulRoutine>(
+    assert_estimates_whole(
         &hw,
-        &CubeStagedFillerMatmulRoutine::settings(&hw),
+        &CubeStagedFillerMatmulRoutineSettings::list(&hw),
         &problems,
     );
-    assert_estimates_whole::<_, _, CubeStagedTmaStoredMatmulRoutine>(
+    assert_estimates_whole(
         &hw,
-        &CubeStagedTmaStoredMatmulRoutine::settings(&hw),
+        &CubeStagedTmaStoredMatmulRoutineSettings::list(&hw),
         &problems,
     );
-    assert_estimates_whole::<_, _, CubeStagedWgmmaMatmulRoutine>(
+    assert_estimates_whole(
         &hw,
-        &CubeStagedWgmmaMatmulRoutine::settings(&hw),
+        &CubeStagedWgmmaMatmulRoutineSettings::list(&hw),
         &problems,
     );
 }
@@ -183,21 +180,17 @@ fn few_rows_routines_estimate_every_setting_whole() {
         }
     }
     let no_subgroups = devices::wgpu_no_subgroups();
-    assert_estimates_whole::<_, _, UnitWholeKMatmulRoutine>(
+    assert_estimates_whole(
         &no_subgroups,
-        &UnitWholeKMatmulRoutine::settings(&no_subgroups),
+        &UnitWholeKMatmulRoutineSettings::list(&no_subgroups),
         &problems,
     );
-    assert_estimates_whole::<_, _, PlaneShuffleMatmulRoutine>(
+    assert_estimates_whole(
         &hw,
-        &PlaneShuffleMatmulRoutine::settings(&hw),
+        &PlaneShuffleMatmulRoutineSettings::list(&hw),
         &problems,
     );
-    assert_estimates_whole::<_, _, CubeShuffleMatmulRoutine>(
-        &hw,
-        &CubeShuffleMatmulRoutine::settings(&hw),
-        &problems,
-    );
+    assert_estimates_whole(&hw, &CubeShuffleMatmulRoutineSettings::list(&hw), &problems);
 }
 
 #[test]
@@ -232,29 +225,29 @@ fn packed_routines_estimate_every_setting_whole() {
     )
     .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED)];
 
-    assert_estimates_whole::<_, _, PlaneShuffleMatmulRoutine>(
+    assert_estimates_whole(
         &hw,
-        &PlaneShuffleMatmulRoutine::packed_settings(&hw),
+        &PlaneShuffleMatmulRoutineSettings::packed_list(&hw),
         &few_rows,
     );
-    assert_estimates_whole::<_, _, CubeShuffleMatmulRoutine>(
+    assert_estimates_whole(
         &hw,
-        &CubeShuffleMatmulRoutine::packed_settings(&hw),
+        &CubeShuffleMatmulRoutineSettings::packed_list(&hw),
         &few_rows,
     );
-    assert_estimates_whole::<_, _, CubeStagedMatmulRoutine>(
+    assert_estimates_whole(
         &hw,
-        &CubeStagedMatmulRoutine::packed_settings(&hw),
+        &CubeStagedMatmulRoutineSettings::packed_list(&hw),
         &many_rows,
     );
-    assert_estimates_whole::<_, _, CubeStagedRegistersMatmulRoutine>(
+    assert_estimates_whole(
         &hw,
-        &CubeStagedRegistersMatmulRoutine::packed_settings(&hw),
+        &CubeStagedRegistersMatmulRoutineSettings::list(&hw),
         &many_rows,
     );
-    assert_estimates_whole::<_, _, HypercubeLastArrivalMatmulRoutine>(
+    assert_estimates_whole(
         &hw,
-        &HypercubeLastArrivalMatmulRoutine::packed_settings(&hw),
+        &HypercubeLastArrivalMatmulRoutineSettings::packed_list(&hw),
         &many_rows,
     );
 
@@ -295,14 +288,14 @@ fn packed_routines_estimate_every_setting_whole() {
         )
         .with_workspace(MatmulWorkspaceCapacity::UNBOUNDED),
     ];
-    assert_estimates_whole::<_, _, HypercubeShuffleLastArrivalMatmulRoutine>(
+    assert_estimates_whole(
         &rtx,
-        &HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(&rtx),
+        &HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list(&rtx),
         &few_rows_ws,
     );
 
     // Plane dequantize estimates copy traffic & non-empty staging without matmul FMAs.
-    let deq_problem = MatmulRoutineProblem::packed(
+    let deq_problem = MatmulDequantizeProblem::from_matmul_problem(&MatmulRoutineProblem::packed(
         1,
         512,
         1024,
@@ -312,18 +305,16 @@ fn packed_routines_estimate_every_setting_whole() {
             rhs: Some(rhs),
             out: None,
         },
-    );
-    let deq_settings = PlaneDequantizeMatmulRoutine::settings(&hw);
+    ))
+    .expect("valid packed dequantize problem");
+    let deq_settings = PlaneDequantizeMatmulRoutineSettings::list(&hw);
     let mut deq_prepared = 0;
     for settings in &deq_settings {
-        let Ok((blueprint, grid)) =
-            PlaneDequantizeMatmulRoutine::prepare(&hw, &deq_problem, settings)
-        else {
+        let Ok(prepared) = MatmulDequantizer::prepare_estimated(&hw, &deq_problem, settings) else {
             continue;
         };
         deq_prepared += 1;
-        let mut estimate = KernelEstimate::from(&grid);
-        PlaneDequantizeMatmulRoutine::estimate(&deq_problem, &blueprint, &grid, &mut estimate);
+        let estimate = prepared.estimate().expect("dequantize estimate");
         let staging = estimate.staging.as_ref().expect("dequantize staging");
         assert!(staging.stages > 0 && !staging.reads.is_empty());
         assert_eq!(staging.writes.len(), 1);

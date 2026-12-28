@@ -2,13 +2,10 @@
 //! [`pool2d`] and [`pool2d_with_indices`], adaptive average over NDHWC in [`pool3d`], and their
 //! gradients, [`pool2d_backward`], [`pool2d_with_indices_backward`] and [`pool3d_backward`].
 //!
-//! A 2-D max pool launches through [`kernels::PoolTensors`], the input, the output and their
-//! problem, on [`kernels::CubeMaxPoolRoutine`], a routine of [`kernels::PoolRoutine`].
+//! A 2-D max pool lowers [`kernels::PoolRoutineProblem`] onto `cubek-compose`'s cube-scope
+//! routine through [`kernels::PoolTensors::launch_max_pool2d`].
 
 use core::result::Result;
-
-use cubek_std::Hardware;
-use cubek_std::routine::Routine;
 
 use cubecl::{client::Client, prelude::TensorBinding, prelude::*};
 
@@ -20,7 +17,7 @@ pub mod kernels;
 mod legacy;
 
 use crate::definition::{PoolError, PoolMode};
-use crate::kernels::{CubeMaxPoolRoutine, PoolTensors, launch_pool_routine};
+use crate::kernels::{DEFAULT_MAX_POOL2D_SETTINGS, PoolTensors};
 use crate::legacy::{
     backward::{
         adaptive_avg_pool2d_backward_launch, adaptive_avg_pool3d_backward_launch,
@@ -68,11 +65,8 @@ pub fn pool2d(
     if output.shape.iter().product::<usize>() == 0 {
         return Ok(());
     }
-    let hw = Hardware::from_client(client);
     let tensors = PoolTensors::new(client, input, output, options, dtype);
-    let routine = CubeMaxPoolRoutine;
-    let settings = CubeMaxPoolRoutine::settings(&hw)[0];
-    Ok(launch_pool_routine(&routine, &hw, &tensors, &settings)?)
+    Ok(tensors.launch_max_pool2d(&DEFAULT_MAX_POOL2D_SETTINGS)?)
 }
 
 /// Pool3d public wrapper.

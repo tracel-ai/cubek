@@ -21,7 +21,7 @@ fn attend_into(client: &Client, out: PlainTensor) -> Result<AttentionTensors, De
         zeros(&[1, 2, 4, 8], f32),
         zeros(&[1, 2, 4, 8], f32),
     ));
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     AttentionTensors::attention(client, queries, kv, scoring, out)
 }
 
@@ -97,7 +97,7 @@ fn attend_packed(shapes: PackedShapes) -> Option<Decline> {
         query: zeros(&[1, 4, 3, 8], f32),
         lengths: zeros(&[1], u32),
     };
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     attention_into(&client, queries, kv, scoring).err()
 }
 
@@ -170,7 +170,7 @@ fn attend(
         zeros(&[1, 2, 4, 8], f32),
         zeros(value, f32),
     ));
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     attention_into(&client, queries, kv, scoring).map(|(tensors, _)| tensors)
 }
 
@@ -363,7 +363,7 @@ fn attend_packed_queries(
 fn float_ends_of_packed_queries_decline() {
     let ends = zeros(&[2], f32::elem_type_native());
 
-    let declined = attend_packed_queries(ends, AttentionVisibility::Attended).err();
+    let declined = attend_packed_queries(ends, AttentionVisibility::All).err();
 
     assert_eq!(declined, Some(ATTENTION_QUERIES_UNREAD));
 }
@@ -371,7 +371,7 @@ fn float_ends_of_packed_queries_decline() {
 #[test]
 fn packed_queries_take_no_mask() {
     let ends = zeros(&[2], u32::elem_type_native());
-    let tensors = attend_packed_queries(ends, AttentionVisibility::Attended).expect("an attention");
+    let tensors = attend_packed_queries(ends, AttentionVisibility::All).expect("an attention");
 
     let declined = tensors.with_mask(one_length()).err();
 
@@ -383,8 +383,7 @@ fn packed_queries_take_no_mask() {
 fn packed_queries_write_a_logsumexp_of_rows_end_to_end() {
     let f32 = f32::elem_type_native();
     let ends = || zeros(&[2], u32::elem_type_native());
-    let tensors =
-        || attend_packed_queries(ends(), AttentionVisibility::Attended).expect("an attention");
+    let tensors = || attend_packed_queries(ends(), AttentionVisibility::All).expect("an attention");
 
     assert!(tensors().with_logsumexp(zeros(&[2, 4], f32)).is_ok());
     assert_eq!(
@@ -429,7 +428,7 @@ fn an_output_of_the_wrong_shape_declines() {
             zeros(&VALUE, f32),
             zeros(&VALUE, f32),
             one_length(),
-            AttentionScoring::standard(AttentionVisibility::Attended),
+            AttentionScoring::standard(AttentionVisibility::All),
             out,
         )
         .err();
@@ -468,7 +467,7 @@ fn a_scale_per_key_head_declines() {
         query: zeros(&QUERY, f32),
         lengths: one_length(),
     };
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
 
     let declined = attention_into(&client, queries, kv, scoring).err();
 
@@ -520,7 +519,7 @@ fn attend_over(kv: KvSource, visibility: AttentionVisibility) -> Result<Attentio
 fn declined_packed(cache: PackedAttentionCache) -> Option<Decline> {
     attend_over(
         KvSource::new(AttentionCache::Packed(cache)),
-        AttentionVisibility::Attended,
+        AttentionVisibility::All,
     )
     .err()
 }
@@ -586,7 +585,7 @@ fn packed_queries_of_another_head_dim_decline() {
         lengths: one_length(),
     };
     let kv = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})));
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
 
     let declined = attention_into(&client, queries, kv, scoring).err();
 
@@ -596,7 +595,7 @@ fn packed_queries_of_another_head_dim_decline() {
 #[test]
 fn a_packed_caches_logsumexp_declines() {
     let kv = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})));
-    let tensors = attend_over(kv, AttentionVisibility::Attended).expect("an attention");
+    let tensors = attend_over(kv, AttentionVisibility::All).expect("an attention");
 
     let declined = tensors
         .with_logsumexp(zeros(&[1, 4, 3], f32::elem_type_native()))
@@ -609,7 +608,7 @@ fn a_packed_caches_logsumexp_declines() {
 #[test]
 fn a_packed_call_is_not_keyed() {
     let kv = KvSource::new(AttentionCache::Packed(packed_cache(|_| {})));
-    let tensors = attend_over(kv, AttentionVisibility::Attended).expect("an attention");
+    let tensors = attend_over(kv, AttentionVisibility::All).expect("an attention");
 
     assert_eq!(tensors.key_at_depth(3).err(), Some(ATTENTION_PACKED_UNREAD));
     assert_eq!(
@@ -628,7 +627,7 @@ fn queries_past_a_u32_decline() {
         query,
         lengths: one_length(),
     };
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     // An output of as many values, viewed over one: the queries decline before it is read.
     let out = zeros(&[1], f32::elem_type_native())
         .viewed(Metadata::new([1, 1 << 27, 4, 8], [0, 0, 0, 0]));
@@ -643,7 +642,7 @@ fn a_float_page_table_declines() {
     let kv = float_kv().paged(zeros(&[1, 1], f32::elem_type_native()));
 
     assert_eq!(
-        attend_over(kv, AttentionVisibility::Attended).err(),
+        attend_over(kv, AttentionVisibility::All).err(),
         Some(PAGE_TABLE_UNREAD)
     );
 }
@@ -653,7 +652,7 @@ fn a_page_table_of_other_sequences_declines() {
     let kv = float_kv().paged(zeros(&[2, 1], u32::elem_type_native()));
 
     assert_eq!(
-        attend_over(kv, AttentionVisibility::Attended).err(),
+        attend_over(kv, AttentionVisibility::All).err(),
         Some(PAGE_TABLE_UNREAD)
     );
 }
@@ -672,7 +671,7 @@ fn a_block_table_of_other_sequences_declines() {
     });
 
     assert_eq!(
-        attend_over(kv, AttentionVisibility::Attended).err(),
+        attend_over(kv, AttentionVisibility::All).err(),
         Some(PAGE_TABLE_UNREAD)
     );
 }
@@ -696,7 +695,7 @@ fn listed_blocks_of_repeated_positions_decline() {
     });
 
     assert_eq!(
-        attend_over(kv, AttentionVisibility::Attended).err(),
+        attend_over(kv, AttentionVisibility::All).err(),
         Some(KEY_BLOCKS_UNPLACED)
     );
 }
@@ -721,7 +720,7 @@ fn listed_blocks_are_keyed_as_the_pages_read() {
         query: zeros(&[1, 4, 1, 8], f32),
         lengths: PlainTensor::from_u32s(&client, &[1], &[12]),
     };
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     let (tensors, _) = attention_into(&client, queries, kv, scoring)
         .expect("listed blocks within a page, attended whole");
 
@@ -746,7 +745,7 @@ fn paged_float_attention(
         zeros(&[pool_pages, 2, page_size, 8], f32),
     ))
     .paged(zeros(&[batch, pages_per_seq], u32));
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     attention_into(client, queries, kv, scoring)
         .expect("paged float attention is admitted")
         .0
@@ -791,7 +790,7 @@ fn page_pool_reports_geometry_for_paged_packed_cache() {
         query: zeros(&[2, 4, 1, 8], f32),
         lengths: one_length(),
     };
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     let (tensors, _) =
         attention_into(&client, queries, kv, scoring).expect("paged packed attention is admitted");
 
@@ -899,7 +898,7 @@ fn with_pages_replaces_page_table_on_paged_packed_cache() {
         query: zeros(&[2, 4, 1, 8], f32),
         lengths: one_length(),
     };
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     let (tensors, _) =
         attention_into(&client, queries, kv, scoring).expect("paged packed attention is admitted");
     let replacement = PlainTensor::from_u32s(&client, &[2, 3], &[1, 2, 3, 4, 0, 1]);
@@ -961,7 +960,7 @@ fn with_pages_replaces_page_table_and_preserves_attachments() {
         query,
         lengths: PlainTensor::from_u32s(&client, &[1], &[2]),
     };
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     let base = AttentionTensors::attention(
         &client,
         queries,
@@ -1034,7 +1033,7 @@ fn packed_query_attention(client: &Client) -> AttentionTensors {
         zeros(&[2, 2, 4, 8], f32),
         zeros(&[2, 2, 4, 8], f32),
     ));
-    let scoring = AttentionScoring::standard(AttentionVisibility::Attended);
+    let scoring = AttentionScoring::standard(AttentionVisibility::All);
     AttentionTensors::attention(client, queries, kv, scoring, zeros(&[3, 4, 8], f32))
         .expect("packed-query attention is admitted")
 }

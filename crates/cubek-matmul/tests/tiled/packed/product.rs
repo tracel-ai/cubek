@@ -13,10 +13,9 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
 use cubek_matmul::Matmul;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
-use cubek_matmul::kernels::{MatmulRoutine, MatmulTensors};
+use cubek_matmul::kernels::{MatmulPrepared, MatmulRoutineSettings, MatmulTensors};
 use cubek_matmul::tiled::storage::{StoredValues, stored_tile, tile_words};
-use cubek_microkernel::matmul::cube::MatmulCubeWrite;
-use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
+use cubek_microkernel::matmul::{MatmulOperand, MatmulRowsKind};
 use cubek_std::Hardware;
 use cubek_std::layout::{ColumnRoles, tile_order};
 use cubek_std::matmul_dimensions::{K, M, N};
@@ -25,7 +24,7 @@ use half::{bf16, f16};
 
 use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
 use crate::tiled::packed::{HostSlabs, PackedFormat, PackedSlabs, PackedSlabsSpec};
-use crate::tiled::{RoutineProduct, upload, used_workspace};
+use crate::tiled::{RoutineProduct, upload, used_workspace, uses_workspace};
 
 /// Loose enough for a `bf16` output.
 const BF16_TOLERANCE: f32 = 1e-2;
@@ -357,31 +356,25 @@ impl PackedProduct {
 }
 
 impl RoutineProduct for PackedProduct {
-    fn launch<R, M, SM>(
+    fn launch(
         &self,
-        routine: &R,
         hw: &Hardware,
         client: &Client,
-        settings: &R::Settings,
-    ) -> Result<TensorHandle, Decline>
-    where
-        R: MatmulRoutine<M, SM>,
-        M: MatmulMicrokernel,
-    {
+        settings: MatmulRoutineSettings,
+    ) -> Result<TensorHandle, Decline> {
         let out_elem = match self.lhs {
             Stored::F16 => f16::elem_type_native(),
             _ => bf16::elem_type_native(),
         };
         let (out, bound) = Self::poisoned(client, Shape::from(vec![self.m, self.n]), out_elem);
-        let _ = routine;
         let tensors = MatmulTensors::writing_into(
             client,
             self.stored(client, MatmulOperand::Lhs, self.lhs),
             self.stored(client, MatmulOperand::Rhs, self.rhs),
             bound,
-            R::ROWS_KIND,
+            settings.rows_kind(),
         )?;
-        let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
+        let tensors = if uses_workspace(settings) {
             match Matmul::workspace_bytes_for_problem(hw, &tensors.problem()) {
                 Some(bytes) => tensors.with_workspace(used_workspace(client, bytes)),
                 None => tensors,
@@ -389,8 +382,8 @@ impl RoutineProduct for PackedProduct {
         } else {
             tensors
         };
-        let (blueprint, grid) = R::prepare(hw, &tensors.problem(), settings)?;
-        R::dispatch_into_buffer(&tensors, blueprint, grid)?;
+        let prepared = MatmulPrepared::prepare(hw, &tensors.problem(), settings)?;
+        prepared.launch(&tensors)?;
         Ok(out)
     }
 

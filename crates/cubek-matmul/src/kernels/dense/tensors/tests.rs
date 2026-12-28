@@ -631,9 +631,13 @@ fn declined_tma_operands(
         rhs: rhs_order,
         ..MatmulOperands::all(BindingOrder::Stated)
     };
-    tiled_tensors(lhs, rhs, out)
-        .tma_operands(&tma_stage(), &StageStorage::STRIDED, orders)
-        .err()
+    super::tma::tma_operands(
+        &tiled_tensors(lhs, rhs, out),
+        &tma_stage(),
+        &StageStorage::STRIDED,
+        orders,
+    )
+    .err()
 }
 
 #[test]
@@ -686,7 +690,7 @@ fn tma_output_collapses_unit_batch_dim() {
         zeros(&[1, k, n], F32),
         zeros(&[m, n], F32).broadcast_to_rank(3),
     );
-    assert_eq!(tensors.tma_output(&tma_stage()).err(), None);
+    assert_eq!(super::tma::tma_output(&tensors, &tma_stage()).err(), None);
 }
 
 #[test]
@@ -698,7 +702,7 @@ fn tma_output_declines_broken_for_batched_output() {
         zeros(&[b, m, n], F32),
     );
     assert!(matches!(
-        tensors.tma_output(&tma_stage()),
+        super::tma::tma_output(&tensors, &tma_stage()),
         Err(Decline::Broken { .. })
     ));
 }
@@ -724,7 +728,7 @@ fn tma_output_merges_multi_batch_packed_output_rows() {
         MatmulRowsKind::Whole,
     )
     .expect("batched packed matmul admits");
-    assert_eq!(tensors.tma_output(&tma_stage()).err(), None);
+    assert_eq!(super::tma::tma_output(&tensors, &tma_stage()).err(), None);
 }
 
 #[test]

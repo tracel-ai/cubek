@@ -1,21 +1,16 @@
 #![allow(missing_docs)] // pub cube modules
 
-use crate::scale::inner_level;
-use cubecl::{calculate_cube_count_elemwise, ir::ElemType};
-use cubecl::{features::TypeUsage, tensor_vector_size_parallel};
-use cubecl::{prelude::*, std::tensor::layout::linear::LinearViewMut};
-
-use crate::{
-    layout::{ScalesView, scales_view},
-    scale::{CoarserScale, Scales, split_levels},
-    scheme::{QuantScheme, QuantStore, QuantValue},
-    utils::packed_storage_elem,
-};
+use cubecl::ir::ElemType;
 use cubecl::std::quant::{check_scale_bindings, unpack_cast_u32};
-use cubecl::std::tensor::{
-    View,
-    layout::linear::{LinearView, linear_view},
-};
+use cubecl::std::tensor::View;
+use cubecl::{prelude::*, tensor_vector_size_parallel};
+use cubek_compose::{RawOutputsLaunch, RawTensorLaunch};
+
+use crate::launcher::UnitCodecLauncher;
+use crate::problem::DequantizeProblem;
+use crate::scale::{Scales, inner_level, split_levels};
+use crate::scheme::{QuantScheme, QuantStore, QuantValue};
+use crate::utils::packed_storage_elem;
 
 /// Dequantize the value at a specified position using the provided quantization scheme.
 ///
@@ -97,62 +92,6 @@ pub fn dequantize_symmetric_packed_value<
     tmp
 }
 
-#[cube(launch_unchecked, address_type = "dynamic")]
-fn dequantize_symmetric_packed_kernel<F: Float, NF: Size, FS: Numeric, QS: Int, NQ: Size>(
-    input: LinearView<'_, Vector<QS, NQ>>,
-    scales: ScalesView<'_, FS>,
-    coarser: ComptimeOption<ScalesView<'_, f32>>,
-    mut output: LinearViewMut<'_, Vector<F, NF>>,
-    #[comptime] scheme: QuantScheme,
-    #[define(F, FS, QS)] _dtypes: [ElemType; 3],
-) {
-    if !input.is_in_bounds(ABSOLUTE_POS) {
-        terminate!();
-    }
-
-    let vector_size_in = input.vector_size();
-    let vector_size_out = output.vector_size();
-
-    comptime! {
-        assert_eq!(vector_size_out, scheme.num_quants());
-    }
-
-    let values = input.read(ABSOLUTE_POS);
-    let packed_pos = ABSOLUTE_POS * scheme.num_quants();
-
-    let scales = Scales::<FS>::new(scales, coarser);
-    let out =
-        dequantize_symmetric_packed_value::<F, NF, FS, QS, NQ>(values, &scales, packed_pos, scheme);
-
-    #[unroll]
-    for i in 0..vector_size_in {
-        output.write(ABSOLUTE_POS * vector_size_in + i, out[i]);
-    }
-}
-
-#[cube(launch_unchecked, address_type = "dynamic")]
-fn dequantize_symmetric_native_kernel<F: Float, N: Size, FS: Numeric, Q: Numeric>(
-    input: LinearView<'_, Vector<Q, N>>,
-    scale: ScalesView<'_, FS>,
-    coarser: ComptimeOption<ScalesView<'_, f32>>,
-    mut output: LinearViewMut<'_, Vector<F, N>>,
-    #[define(F, FS, Q)] _dtypes: [ElemType; 3],
-) {
-    if !input.is_in_bounds(ABSOLUTE_POS) {
-        terminate!();
-    }
-
-    let native_packing = Q::packing_factor();
-    let scales = Scales::<FS>::new(scale, coarser);
-    // Absolute pos is the logical position the scale is looked up by, not a layout index
-    let scale = scales.read(ABSOLUTE_POS * input.vector_size() * native_packing);
-
-    output.write(
-        ABSOLUTE_POS,
-        scale.dequantize_symmetric::<F, N>(Vector::cast_from(input.read(ABSOLUTE_POS))),
-    );
-}
-
 #[allow(clippy::result_large_err)]
 /// Convert the tensor back to a higher precision data type.
 pub fn launch_ref(
@@ -165,56 +104,90 @@ pub fn launch_ref(
 ) -> Result<(), LaunchError> {
     check_scale_bindings(scheme, scales.len());
 
-    let scale_dtype: ElemType = ElemType::from_scale_dtype(inner_level(scheme).dtype);
+    let scale_elem = ElemType::from_scale_dtype(inner_level(scheme).dtype);
     let (scale, coarser) = split_levels(scales);
+    let num_elems: usize = input.shape.iter().product();
 
-    match scheme {
+    let (input_elem, in_vec, out_vec) = match scheme {
         QuantScheme {
-            store: QuantStore::PackedU32(_),
+            store: QuantStore::PackedU32(dim),
             ..
-        } => dequantize_packed(
-            client,
-            input,
-            *scheme,
-            scale,
-            coarser,
-            output,
-            output_dtype,
-            scale_dtype,
-        ),
+        } => {
+            assert!(
+                !scheme.value.is_index(),
+                "Unsupported quantization scheme {scheme:?}"
+            );
+            UnitCodecLauncher::check_scale_ranks(&input, &scale, coarser.as_ref(), scheme);
+            if num_elems == 0 {
+                return Ok(());
+            }
+            let input_elem = packed_storage_elem(scheme);
+            let num_quants = scheme.num_quants();
+            assert_eq!(
+                input.shape.len(),
+                output.shape.len(),
+                "packed dequantization requires input and output to share rank"
+            );
+            let last = output.shape.len() - 1;
+            assert_eq!(
+                output.shape[last],
+                input.shape[last] * num_quants,
+                "packed dequantization requires output.shape[last] == input.shape[last] * num_quants"
+            );
+            let pack_axis = output.shape.len() - 1 - *dim;
+            let aligned_out = tensor_vector_size_parallel(
+                [num_quants, 1].into_iter(),
+                &output.shape,
+                &output.strides,
+                pack_axis,
+            ) == num_quants;
+            let (in_vec, out_vec) = match aligned_out {
+                true => (
+                    tensor_vector_size_parallel(
+                        client.io_optimized_vector_sizes(input_elem.size()),
+                        &input.shape,
+                        &input.strides,
+                        input.shape.len() - 1,
+                    ),
+                    num_quants,
+                ),
+                false => (1, 1),
+            };
+            (input_elem, in_vec, out_vec)
+        }
         QuantScheme {
             value: QuantValue::Q8F | QuantValue::Q8S | QuantValue::E4M3 | QuantValue::E5M2,
             store: QuantStore::Native,
             ..
         } => {
-            if !i8::supported_uses(client).contains(TypeUsage::Conversion) {
-                panic!(
-                    "{:?} is not supported for native quantization",
-                    scheme.value
-                );
+            UnitCodecLauncher::check_native_i8_conversion(client, scheme);
+            UnitCodecLauncher::check_scale_ranks(&input, &scale, coarser.as_ref(), scheme);
+            if num_elems == 0 {
+                return Ok(());
             }
-
-            dequantize_native(
+            let input_elem = ElemType::from_quant_value(scheme.value);
+            let vec_size = UnitCodecLauncher::native_vector_size(
                 client,
-                input,
-                *scheme,
-                scale,
-                coarser,
-                output,
+                scheme,
+                input_elem,
                 output_dtype,
-                scale_dtype,
-            )
+                &input,
+                &output,
+            );
+            (input_elem, vec_size, vec_size)
         }
         QuantScheme {
             store: QuantStore::PackedNative(dim),
             value,
             ..
-        } => Err(LaunchError::Unknown {
-            reason: format!(
-                "{value:?} with PackedNative({dim}) storage is not supported for dequantization"
-            ),
-            backtrace: cubecl_common::backtrace::BackTrace::capture(),
-        }),
+        } => {
+            return Err(LaunchError::Unknown {
+                reason: format!(
+                    "{value:?} with PackedNative({dim}) storage is not supported for dequantization"
+                ),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
+            });
+        }
         QuantScheme {
             store: QuantStore::Native,
             value,
@@ -222,125 +195,31 @@ pub fn launch_ref(
         } => {
             panic!("{value:?} is not supported for native quantization");
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dequantize_packed(
-    client: &Client,
-    input: TensorBinding,
-    scheme: QuantScheme,
-    scale: TensorBinding,
-    coarser: Option<TensorBinding>,
-    output: TensorBinding,
-    output_dtype: ElemType,
-    scale_dtype: ElemType,
-) -> Result<(), LaunchError> {
-    let num_elems_input: usize = input.shape.iter().product();
-    let input_dtype = packed_storage_elem(&scheme);
-
-    let mut vector_size_in = tensor_vector_size_parallel(
-        client.io_optimized_vector_sizes(input_dtype.size()),
-        &input.shape,
-        &input.strides,
-        input.shape.len() - 1,
-    );
-    let num_quants = scheme.num_quants();
-    let vector_size_out = num_quants;
-    let rank = output.shape.len();
-
-    if !output.shape[rank - 1].is_multiple_of(vector_size_out) {
-        vector_size_in = 1;
-    }
-
-    let num_elems = num_elems_input / vector_size_in as usize;
-    let cube_dim = CubeDim::new(client, num_elems);
-    let cube_count = calculate_cube_count_elemwise(client, num_elems, cube_dim);
-    let address_type = input
-        .required_address_type(input_dtype.size())
-        .max(scale.required_address_type(scale_dtype.size()))
-        .max(output.required_address_type(output_dtype.size()));
-
-    match scheme {
-        QuantScheme {
-            store: QuantStore::PackedU32(_),
-            ..
-        } if !scheme.value.is_index() => unsafe {
-            dequantize_symmetric_packed_kernel::launch_unchecked(
-                client,
-                cube_count,
-                cube_dim,
-                address_type,
-                vector_size_out,
-                vector_size_in,
-                linear_view(input.clone()),
-                scales_view(input.clone(), scale, 1, &scheme, inner_level(&scheme).size),
-                CoarserScale::view(input, coarser, &scheme).into(),
-                linear_view(output),
-                scheme,
-                [output_dtype, scale_dtype, input_dtype],
-            )
-        },
-        QuantScheme { .. } => panic!("Unsupported quantization scheme {scheme:?}"),
     };
 
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dequantize_native(
-    client: &Client,
-    input: TensorBinding,
-    scheme: QuantScheme,
-    scale: TensorBinding,
-    coarser: Option<TensorBinding>,
-    output: TensorBinding,
-    output_dtype: ElemType,
-    scale_dtype: ElemType,
-) -> Result<(), LaunchError> {
-    let num_elems: usize = input.shape.iter().product();
-    let input_dtype = ElemType::from_quant_value(scheme.value);
-
-    let candidates = client.io_optimized_vector_sizes(input_dtype.size().max(output_dtype.size()));
-    let vector_size = crate::native_vector_size(
-        candidates,
-        &scheme,
-        &input.shape,
-        &input.strides,
-        &output.strides,
-    );
-
-    let working_units = num_elems / vector_size;
-    let cube_dim = CubeDim::new(client, working_units);
-    let cube_count = calculate_cube_count_elemwise(client, working_units, cube_dim);
-
-    match scheme {
-        QuantScheme {
-            store: QuantStore::Native,
-            ..
-        } if !scheme.value.is_index() => {
-            let address_type = input
-                .required_address_type(input_dtype.size())
-                .max(scale.required_address_type(scale_dtype.size()))
-                .max(output.required_address_type(output_dtype.size()));
-
-            unsafe {
-                dequantize_symmetric_native_kernel::launch_unchecked(
-                    client,
-                    cube_count,
-                    cube_dim,
-                    address_type,
-                    vector_size,
-                    linear_view(input.clone()),
-                    scales_view(input.clone(), scale, 1, &scheme, inner_level(&scheme).size),
-                    CoarserScale::view(input, coarser, &scheme).into(),
-                    linear_view(output),
-                    [output_dtype, scale_dtype, input_dtype],
-                )
-            }
-        }
-        QuantScheme { .. } => panic!("Unsupported quantization scheme {scheme:?}"),
+    let problem = DequantizeProblem {
+        work_item_count: num_elems / in_vec,
+        input_elem,
+        scale_elem,
+        output_elem: output_dtype,
+        scheme: *scheme,
+        has_coarser: coarser.is_some(),
     };
-
-    Ok(())
+    let raw_outputs = RawOutputsLaunch::one_raw(RawTensorLaunch::vectorized(
+        output.into_tensor_arg(),
+        output_dtype,
+        out_vec,
+    ));
+    UnitCodecLauncher::launch(
+        client,
+        &problem,
+        input,
+        input_elem,
+        in_vec,
+        scale,
+        scale_elem,
+        coarser,
+        &[],
+        raw_outputs,
+    )
 }

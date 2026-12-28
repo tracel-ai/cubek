@@ -1,4 +1,4 @@
-//! Pure data enum identifying any of the 11 matmul routines and its settings.
+//! Pure data enum identifying any matmul routine family and its settings.
 
 use crate::kernels::{
     CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
@@ -8,8 +8,10 @@ use crate::kernels::{
     PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings,
     UnitWholeKMatmulRoutineSettings,
 };
+use cubek_compose::settings::ScopeSettings;
+use cubek_microkernel::matmul::MatmulRowsKind;
 
-/// A matmul routine paired with its configuration settings.
+/// A matmul routine family paired with its configuration settings.
 ///
 /// Pure data identifying a measured winner or explicit routine configuration; launching lives on
 /// [`Matmul`](crate::Matmul) and [`MatmulCandidate`](crate::kernels::MatmulCandidate).
@@ -51,6 +53,40 @@ impl MatmulRoutineSettings {
             self,
             Self::HypercubeLastArrival(_) | Self::HypercubeShuffleLastArrival(_)
         )
+    }
+
+    /// Row-holding discipline required by this configuration (`Tiled` or `Whole`).
+    pub const fn rows_kind(self) -> MatmulRowsKind {
+        match self {
+            Self::UnitRegisters(_)
+            | Self::CubeStaged(_)
+            | Self::CubeStagedFiller(_)
+            | Self::CubeStagedTmaStored(_)
+            | Self::CubeStagedWgmma(_)
+            | Self::CubeStagedRegisters(_)
+            | Self::HypercubeLastArrival(_) => MatmulRowsKind::Tiled,
+            Self::UnitWholeK(_)
+            | Self::PlaneShuffle(_)
+            | Self::CubeShuffle(_)
+            | Self::HypercubeShuffleLastArrival(_) => MatmulRowsKind::Whole,
+        }
+    }
+
+    /// Converts this matmul configuration into the [`ScopeSettings`] accepted by `cubek-compose`.
+    pub const fn scope_settings(self) -> ScopeSettings {
+        match self {
+            Self::UnitRegisters(s) => s.scope_settings(),
+            Self::UnitWholeK(s) => s.scope_settings(),
+            Self::PlaneShuffle(s) => s.scope_settings(),
+            Self::CubeShuffle(s) => s.scope_settings(),
+            Self::CubeStaged(s) => s.scope_settings(),
+            Self::CubeStagedFiller(s) => s.scope_settings(),
+            Self::CubeStagedTmaStored(s) => s.scope_settings(),
+            Self::CubeStagedWgmma(s) => s.scope_settings(),
+            Self::CubeStagedRegisters(s) => s.scope_settings(),
+            Self::HypercubeLastArrival(s) => s.scope_settings(),
+            Self::HypercubeShuffleLastArrival(s) => s.scope_settings(),
+        }
     }
 }
 

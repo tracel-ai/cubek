@@ -6,20 +6,16 @@ use cubecl::quant::scheme::QuantScheme;
 use cubecl::tile::launch::Decline;
 use cubecl::{self as cubecl, AutotuneKey};
 use cubek_matmul::kernels::MatmulKey;
-use cubek_microkernel::swiglu::cube::Nvfp4Packing;
+use cubek_microkernel::row_store::Nvfp4Packing;
 use serde::{Deserialize, Serialize};
 
 /// Declined when a gated product's output is quantized under a scheme other than NVFP4, the one
 /// scheme its quantized sink writes.
-pub const GATED_SCHEME_UNSERVED: Decline = Decline::Unserved {
-    why: "the gated product quantizes its output under NVFP4 alone, and this output is stated under another scheme",
-};
+pub const GATED_SCHEME_UNSERVED: Decline = cubek_compose::REGION_SCHEME_UNSERVED;
 
 /// Declined when a gated product's output is quantized and also records its largest magnitude,
 /// which only its float sink records.
-pub const GATED_QUANTIZED_AMAX_UNSERVED: Decline = Decline::Unserved {
-    why: "the gated product records amax only while writing a float output, and this quantized output also asks for it",
-};
+pub const GATED_QUANTIZED_AMAX_UNSERVED: Decline = cubek_compose::REGION_QUANTIZED_AMAX_UNSERVED;
 
 /// What makes two gated products want the same kernel: the plain product's key, its `n` every
 /// role's columns, and the sink the product drains into.

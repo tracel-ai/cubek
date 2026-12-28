@@ -8,6 +8,7 @@
 
 mod base;
 pub mod cube;
+mod epilogue;
 pub mod hypercube;
 pub mod plane;
 pub mod unit;
@@ -19,3 +20,4 @@ pub use base::{
     MatmulReading, MatmulRows, MatmulRowsKind, MatmulStage, MatmulStagingCount, MatmulStatement,
     MatmulStoredTile, MatmulWorkItem,
 };
+pub use epilogue::{BiasEpilogue, ContractEpilogue};

@@ -6,6 +6,11 @@ pub fn strategies() -> Vec<CatalogEntry<MatmulStrategy>> {
     vec![
         CatalogEntry::new("heuristic", "Heuristic", MatmulStrategy::Heuristic),
         CatalogEntry::new(
+            "unit_registers",
+            "UnitRegisters",
+            MatmulKernel::UnitRegisters.into(),
+        ),
+        CatalogEntry::new(
             "plane_shuffle",
             "PlaneShuffle",
             MatmulKernel::PlaneShuffle.into(),

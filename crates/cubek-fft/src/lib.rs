@@ -1,9 +1,8 @@
 mod complex;
 mod error;
 mod fft;
-mod interleaved_layout;
-mod layout;
 mod normalization;
+mod problem;
 
 pub use complex::{ComplexTensorBinding, ComplexTensorHandle};
 pub use error::FftError;

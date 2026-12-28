@@ -3,9 +3,10 @@
 
 use cubecl::zspace::shape;
 use cubek_matmul::kernels::{
-    MatmulRoutine, UnitRegistersMatmulRoutine, UnitRegistersMatmulRoutineSettings,
+    UnitRegistersMatmulRoutineSettings,
     tensor::{PlainTensor, StoredTensor},
 };
+use cubek_matmul::{Matmul, MatmulStrategy};
 use cubek_std::Hardware;
 use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
@@ -17,7 +18,7 @@ use crate::tiled::{ByRoutine, upload};
 /// read through a stride of zero.
 #[test]
 fn the_default_matches_the_host_on_every_shape() {
-    let registers = ByRoutine::new(UnitRegistersMatmulRoutine, Declines::Never);
+    let registers = ByRoutine::new(Declines::Never);
     let products = [
         // Blocks the extents divide.
         Product::of(F32).m(8).n(8).k(8).rhs_along_k(),
@@ -106,9 +107,12 @@ fn the_default_matches_the_host_on_every_shape() {
 /// Every setting the routine lists, on the products of many rows and of few.
 #[test]
 fn every_unit_registers_setting_matches_the_host() {
-    let registers = ByRoutine::new(UnitRegistersMatmulRoutine, Declines::Never);
+    let registers = ByRoutine::new(Declines::Never);
     let products = [Product::many_rows(), Product::few_rows()].concat();
-    registers.check(registers.at_every_setting(&products));
+    registers.check(registers.at(
+        UnitRegistersMatmulRoutineSettings::list(registers.hw()),
+        &products,
+    ));
 }
 
 /// The settings the CPU runtime lists for a col rhs, at the depths a convolution's channels give:
@@ -116,7 +120,7 @@ fn every_unit_registers_setting_matches_the_host() {
 /// no multiple of a cube's, so the last cube is partial.
 #[test]
 fn the_cpu_settings_read_a_col_rhs_at_the_convolutions_depths() {
-    let registers = ByRoutine::new(UnitRegistersMatmulRoutine, Declines::Never);
+    let registers = ByRoutine::new(Declines::Never);
     let hw = Hardware::from_client(&cubecl::test_device().client());
     let col_rhs = Product::of(F32).m(200).rhs_along_k();
     let products = [
@@ -133,16 +137,22 @@ fn the_cpu_settings_read_a_col_rhs_at_the_convolutions_depths() {
 /// Every setting sums an `i32` product exactly, in `i32`.
 #[test]
 fn every_unit_registers_setting_sums_i32_exactly() {
-    let registers = ByRoutine::new(UnitRegistersMatmulRoutine, Declines::Never);
-    registers.check(registers.at_every_setting(&Product::integers(32)));
+    let registers = ByRoutine::new(Declines::Never);
+    registers.check(registers.at(
+        UnitRegistersMatmulRoutineSettings::list(registers.hw()),
+        &Product::integers(32),
+    ));
 }
 
 /// `f16` inputs into an `f32` output: the sum is cast to the output's element as it drains.
 #[test]
 fn the_default_writes_a_wider_output() {
-    let registers = ByRoutine::new(UnitRegistersMatmulRoutine, Declines::Never);
+    let registers = ByRoutine::new(Declines::Never);
     let product = Product::of(F16).m(64).n(48).k(96).writing(F32);
-    registers.check(registers.at_its_lead(&[product]));
+    registers.check(registers.at_lead(
+        UnitRegistersMatmulRoutineSettings::list(registers.hw()),
+        &[product],
+    ));
 }
 
 #[test]
@@ -160,13 +170,14 @@ fn f64_product_preserves_terms_below_f32_precision() {
     let lhs = upload(&client, &[1, 3], &[1.0, small, 0.0]);
     let rhs = upload(&client, &[3, 1], &[1.0_f64; 3]);
     let (output, out) = PlainTensor::empty_contiguous(&client, shape![1, 1], F64);
-    UnitRegistersMatmulRoutine::launch_into(
-        &Hardware::from_client(&client),
+    Matmul::new(MatmulStrategy::Configured(
+        UnitRegistersMatmulRoutineSettings::DEFAULT.into(),
+    ))
+    .execute(
         &client,
         StoredTensor::plain(lhs),
         StoredTensor::plain(rhs),
         out,
-        &UnitRegistersMatmulRoutineSettings::DEFAULT,
     )
     .unwrap();
     let bytes = client.read_one(output.handle).unwrap();

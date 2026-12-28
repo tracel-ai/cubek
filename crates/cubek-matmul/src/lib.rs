@@ -3,9 +3,9 @@
 //! The public entry point is [`Matmul`], configured with a [`MatmulStrategy`].
 //! For external autotuners and fused consumers (with the `tiled` feature), the crate also exposes
 //! [`MatmulKey`], [`MatmulRace`], [`MatmulCandidate`], [`MatmulPrepared`], [`MatmulSink`],
-//! [`MatmulRegion`], [`MatmulRegionPrepared`], [`MatmulWorkspace`], [`MatmulTensors`],
-//! [`MatmulOutputBuffer`], [`kernels::MatmulRoutine`], [`kernels::MatmulSinkLaunch`],
-//! [`PlainTensor`], [`StoredTensor`], [`EncodedRows`], [`TiledRows`], and [`Relayout`].
+//! [`MatmulRegion`], [`MatmulRegionPrepared`], [`MatmulDequantizer`], [`MatmulWorkspace`],
+//! [`MatmulTensors`], [`MatmulOutputBuffer`], [`PlainTensor`], [`StoredTensor`], [`EncodedRows`],
+//! [`TiledRows`], and [`Relayout`].
 //!
 //! # Examples
 //!
@@ -75,13 +75,14 @@ pub use kernels::{
     CubeStagedRegistersMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
     CubeStagedWgmmaMatmulRoutineSettings, GridCoverage, HypercubeLastArrivalMatmulRoutineSettings,
     HypercubeShuffleLastArrivalMatmulRoutineSettings, MatmulBatching, MatmulCandidate,
-    MatmulIndexKey, MatmulIndexTable, MatmulKey, MatmulOutputBuffer, MatmulPrepared, MatmulRace,
-    MatmulReading, MatmulRegion, MatmulRegionBinding, MatmulRegionOutput, MatmulRegionPrepared,
-    MatmulRegionSpec, MatmulRegionStrategy, MatmulRoutineSettings, MatmulSink, MatmulSinkOutput,
-    MatmulTensors, MatmulWorkspace, MatmulWorkspaceBytes, MatmulWorkspaceCapacity, OperandKey,
-    OperandKind, OperandLayout, PlaneDequantizeMatmulRoutineSettings,
-    PlaneShuffleMatmulRoutineSettings, RowGroups, StartAlignment, TensorDequantizer, TileStrips,
-    UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
+    MatmulDequantizeProblem, MatmulDequantizer, MatmulIndexKey, MatmulIndexTable, MatmulKey,
+    MatmulOutputBuffer, MatmulPrepared, MatmulRace, MatmulReading, MatmulRegion,
+    MatmulRegionBinding, MatmulRegionOutput, MatmulRegionPrepared, MatmulRegionSpec,
+    MatmulRegionStrategy, MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors,
+    MatmulWorkspace, MatmulWorkspaceBytes, MatmulWorkspaceCapacity, OperandKey, OperandKind,
+    OperandLayout, PlaneDequantizeMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings,
+    RowGroups, StartAlignment, TensorDequantizer, TileStrips, UnitRegistersMatmulRoutineSettings,
+    UnitWholeKMatmulRoutineSettings,
 };
 #[cfg(feature = "tiled")]
 pub use strategy::MatmulKernel;

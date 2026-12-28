@@ -75,6 +75,11 @@ impl CubeStagedMatmulResolved {
     pub fn contracted(&self) -> Dimension {
         self.plane.dimensions().k
     }
+
+    /// How each operand is read into stages (`AS_BOUND` when no on-the-fly conversion occurs).
+    pub fn reads(&self) -> MatmulOperands<MatmulRead> {
+        self.reads
+    }
 }
 
 #[cube]
