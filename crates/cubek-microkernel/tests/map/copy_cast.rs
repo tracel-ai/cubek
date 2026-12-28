@@ -6,9 +6,7 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::{Decline, Grid};
 use cubecl::tile::space::{CubeOrder, PlaneOrder};
-use cubecl::tile::{
-    Dimension, Launcher, Partitioning, Space, TileSpec, TileTensor, TileTensorLaunch,
-};
+use cubecl::tile::{Dimension, Launcher, Partitioning, Space, TileTensor};
 use cubecl::zspace::shape;
 use cubecl::{self as cubecl, cube};
 use cubek_microkernel::map::plane::{
@@ -120,8 +118,14 @@ impl ScopeChecker for PlaneCopyCastChecker {
             shape![1, case.rows, case.col0],
             case.dst_elem,
         );
-        let bound = |arg, element, dimensions: &[_]| {
-            TileTensorLaunch::new(arg, element, 1, TileSpec::direct(dimensions))
+        let bound = |binding, element, dimensions: &[_]| {
+            launcher
+                .arg(binding, element)
+                .dimensions(dimensions)
+                .vectorize(1)
+                .build()
+                .expect("copy-cast test tensor binds")
+                .arg()
         };
 
         let mut written = vec![Written {
@@ -130,7 +134,7 @@ impl ScopeChecker for PlaneCopyCastChecker {
             host: HostDataType::F32,
         }];
 
-        let (src1_arg, dst1_arg) = match case.col1 {
+        let (_src1_keep, src1_arg, dst1_arg) = match case.col1 {
             Some(c1) => {
                 let src1 = tensor(
                     Self::values(case.rows * c1, 13),
@@ -147,20 +151,13 @@ impl ScopeChecker for PlaneCopyCastChecker {
                     tensor: dst1.clone(),
                     host: HostDataType::F32,
                 });
-                (
-                    ComptimeOptionArgs::Some(bound(
-                        src1.binding().into_tensor_arg(),
-                        F32,
-                        &[B, ROW, COL1],
-                    )),
-                    ComptimeOptionArgs::Some(bound(
-                        dst1.binding().into_tensor_arg(),
-                        case.dst_elem,
-                        &[B, ROW, COL1],
-                    )),
-                )
+                let src1_arg =
+                    ComptimeOptionArgs::Some(bound(src1.clone().binding(), F32, &[B, ROW, COL1]));
+                let dst1_arg =
+                    ComptimeOptionArgs::Some(bound(dst1.binding(), case.dst_elem, &[B, ROW, COL1]));
+                (Some(src1), src1_arg, dst1_arg)
             }
-            None => (ComptimeOptionArgs::None, ComptimeOptionArgs::None),
+            None => (None, ComptimeOptionArgs::None, ComptimeOptionArgs::None),
         };
 
         // SAFETY: every operand is bound through the launcher at the problem's extents, and the
@@ -170,12 +167,8 @@ impl ScopeChecker for PlaneCopyCastChecker {
                 client,
                 launcher.cube_count(),
                 launcher.cube_dim(),
-                bound(src0.binding().into_tensor_arg(), F32, &[B, ROW, COL0]),
-                bound(
-                    dst0.binding().into_tensor_arg(),
-                    case.dst_elem,
-                    &[B, ROW, COL0],
-                ),
+                bound(src0.binding(), F32, &[B, ROW, COL0]),
+                bound(dst0.binding(), case.dst_elem, &[B, ROW, COL0]),
                 src1_arg,
                 dst1_arg,
                 launcher.partitioning_arg(),
