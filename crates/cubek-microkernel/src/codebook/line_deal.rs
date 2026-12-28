@@ -35,9 +35,9 @@ pub fn dealt_line(
         LineDeal::InTurn => lane + slot * units_per_step,
         LineDeal::Runs { parts } => {
             let part_lines = comptime!(lines / parts);
-            let run = comptime!(part_lines.div_ceil(units_per_step));
-            let line = lane * run + comptime!(slot % run);
-            let first = comptime!(slot / run * part_lines);
+            let run = part_lines.div_ceil(units_per_step);
+            let line = lane * run + slot % run;
+            let first = slot / run * part_lines;
             if part_lines.is_multiple_of(units_per_step) {
                 first + line
             } else {

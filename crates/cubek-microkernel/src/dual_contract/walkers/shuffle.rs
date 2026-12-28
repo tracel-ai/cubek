@@ -202,7 +202,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
             );
             #[unroll]
             for t in 0..comptime!(together) {
-                let r = comptime!(first_row + t);
+                let r = first_row + t;
                 let query = (first_query + r) as u32;
                 let mut scores = Array::<EA>::new(in_flight);
                 #[unroll]
@@ -256,7 +256,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
             &weights,
             &corrections,
             &mut self.sum,
-            comptime!(output_rows.held(rows, microkernel)),
+            output_rows.held(rows, microkernel),
         );
     }
 
@@ -332,7 +332,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
     fn load_query<E: Float>(&mut self, query: &Tile, score_scale: EA) {
         let microkernel = comptime!(self.microkernel);
         let query_rows = comptime!(self.query_rows);
-        let head_lines = comptime!(query_rows.line_count);
+        let head_lines = query_rows.line_count;
         let per_head = query_rows.lines_per_unit();
 
         let lane = UNIT_POS_PLANE as usize % microkernel.units_per_key();
@@ -420,7 +420,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
     ) {
         let microkernel = comptime!(self.microkernel);
         let output_rows = comptime!(self.output_rows);
-        let value_lines = comptime!(output_rows.line_count);
+        let value_lines = output_rows.line_count;
         let units_per_key = microkernel.units_per_key();
         let per_value = output_rows.lines_per_unit();
 
@@ -454,7 +454,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
     fn store_rows<E: Float>(&self, out: &mut Tile) {
         let microkernel = comptime!(self.microkernel);
         let output_rows = comptime!(self.output_rows);
-        let value_lines = comptime!(output_rows.line_count);
+        let value_lines = output_rows.line_count;
         let units_per_key = microkernel.units_per_key();
         let per_value = output_rows.lines_per_unit();
 

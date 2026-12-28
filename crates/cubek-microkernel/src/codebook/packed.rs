@@ -6,8 +6,8 @@ use cubecl::{self as cubecl, cube, prelude::*};
 
 /// Step reader over packed codebook words under each row's norm, with an optional QJL
 /// sign-codebook residual tile appended as the second half of each row. A unit holds its lines as
-/// the words that store them, eight 4-bit codes a register, and looks a line up where it uses it,
-/// once for all of the plane's rows; the norm multiplies what the lines are summed into.
+/// the words that store them, eight 4-bit codes a register, and decodes a line where it uses it,
+/// once for all of the plane's rows.
 ///
 /// # Assumptions
 ///
@@ -32,12 +32,10 @@ pub struct PackedCodebookStepReader {
 /// One unit's part of the steps it has in flight ([`PackedCodebookStepReader`]).
 #[derive(CubeType)]
 pub struct PackedStepLines {
-    /// Each step's lines, the ones both halves of a row with a fix-up read.
+    /// Each step's lines, zeros for a step past the active ones.
     lines: Sequence<HeldLines>,
-    /// Each step's norm, zero for a step past the active ones.
-    norms: Array<f32>,
-    /// Each step's residual length, unset without the fix-up.
-    residuals: Array<f32>,
+    /// The same words as the fix-up reads them, none without it.
+    residuals: Sequence<HeldLines>,
 }
 
 #[cube]
@@ -79,15 +77,13 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
         let (teams, steps_in_flight) = comptime!((walk.team_count, walk.steps_in_flight_count));
         let units_per_step = comptime!(walk.units_per_step_count);
         let vector_lines = comptime!(line_count / (1 + usize::from(qjl)));
-        let run = comptime!(vector_lines.div_ceil(units_per_step));
-        let end_line =
-            comptime!((!vector_lines.is_multiple_of(units_per_step)).then_some(vector_lines));
+        let run = vector_lines.div_ceil(units_per_step);
+        let end_line = (!vector_lines.is_multiple_of(units_per_step)).then_some(vector_lines);
 
-        let read = self.tile.at(step).decoded::<f32, N>();
+        let codes = self.tile.at(step).decoded::<f32, N>();
         let first_step = step.origin(comptime!(walk.step_dim));
-        let mut held = Sequence::<HeldLines>::new();
-        let mut norms = Array::<f32>::new(steps_in_flight);
-        let mut residuals = Array::<f32>::new(steps_in_flight);
+        let mut lines = Sequence::<HeldLines>::new();
+        let mut residuals = Sequence::<HeldLines>::new();
         #[unroll]
         for c in 0..steps_in_flight {
             let at = c * teams + walk.team;
@@ -96,22 +92,18 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
             } else {
                 true.runtime()
             };
-            held.push(read.hold(at, walk.lane * run, run, seen, end_line));
-            norms[c] = seen_row_scale::<N>(&read, at, seen);
+            let held = codes.hold(at, walk.lane * run, run, seen, end_line);
             #[comptime]
             match &self.fixup {
                 ComptimeOption::Some(fixup) => {
-                    let fixup = fixup.at(step).decoded::<f32, N>();
-                    residuals[c] = seen_row_scale::<N>(&fixup, at, seen);
+                    let signs = fixup.at(step).decoded::<f32, N>();
+                    residuals.push(signs.hold_again(&held, at, seen));
                 }
                 ComptimeOption::None => {}
             }
+            lines.push(held);
         }
-        PackedStepLines {
-            lines: held,
-            norms,
-            residuals,
-        }
+        PackedStepLines { lines, residuals }
     }
 
     fn rows_met_together(&self, #[comptime] row_count: usize) -> comptime_type!(usize) {
@@ -128,30 +120,33 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
         let qjl = self.fixup.is_some();
         let run = comptime!(shape.lines_per_unit / (1 + usize::from(qjl)));
         let (rows, steps_in_flight) = comptime!((shape.row_count, shape.steps_in_flight_count));
-        let first_line = comptime!(first_row * shape.lines_per_unit);
+        let first_line = first_row * shape.lines_per_unit;
+        let codes = self.tile.decoded::<f32, N>();
         let mut dots = Array::<EA>::new(rows * steps_in_flight);
         #[unroll]
         for c in 0..steps_in_flight {
-            let lines = held.lines.index(c);
-            let codes = self.tile.decoded::<f32, N>();
-            let scored = dots_of_run::<EA, N>(&codes, lines, queries, shape, first_line, run);
-            let norm = EA::cast_from(held.norms[c]);
+            let scored =
+                dots_of_run::<EA, N>(&codes, held.lines.index(c), queries, shape, first_line, run);
             #[unroll]
             for r in 0..rows {
-                dots[r * steps_in_flight + c] = scored[r] * norm;
+                dots[r * steps_in_flight + c] = scored[r];
             }
 
             #[comptime]
             match &self.fixup {
                 ComptimeOption::Some(fixup) => {
                     let signs = fixup.decoded::<f32, N>();
-                    let first_line = comptime!(first_line + run);
-                    let fixed =
-                        dots_of_run::<EA, N>(&signs, lines, queries, shape, first_line, run);
-                    let residual = EA::cast_from(held.residuals[c]);
+                    let fixed = dots_of_run::<EA, N>(
+                        &signs,
+                        held.residuals.index(c),
+                        queries,
+                        shape,
+                        first_line + run,
+                        run,
+                    );
                     #[unroll]
                     for r in 0..rows {
-                        dots[r * steps_in_flight + c] += fixed[r] * residual;
+                        dots[r * steps_in_flight + c] += fixed[r];
                     }
                 }
                 ComptimeOption::None => {}
@@ -169,7 +164,7 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
         #[comptime] shape: HeldRows,
     ) {
         let (rows, steps_in_flight) = comptime!((shape.row_count, shape.steps_in_flight_count));
-        let lines_per_unit = comptime!(shape.lines_per_unit);
+        let lines_per_unit = shape.lines_per_unit;
         #[unroll]
         for r in 0..rows {
             #[unroll]
@@ -181,19 +176,17 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
         let codes = self.tile.decoded::<f32, N>();
         #[unroll]
         for c in 0..steps_in_flight {
-            let norm = EA::cast_from(held.norms[c]);
-            let mut scaled = Array::<EA>::new(rows);
-            #[unroll]
-            for r in 0..rows {
-                scaled[r] = weights[r * steps_in_flight + c] * norm;
-            }
             #[unroll]
             for p in 0..lines_per_unit {
                 let line = Vector::<EA, N>::cast_from(codes.held_line(held.lines.index(c), p));
                 #[unroll]
                 for r in 0..rows {
                     let sum = r * lines_per_unit + p;
-                    sums[sum] = fma(line, Vector::cast_from(scaled[r]), sums[sum]);
+                    sums[sum] = fma(
+                        line,
+                        Vector::cast_from(weights[r * steps_in_flight + c]),
+                        sums[sum],
+                    );
                 }
             }
         }
@@ -223,16 +216,6 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
             fixup: self.fixup.clone().map(|fixup| fixup.at(region)),
         }
     }
-}
-
-/// The scale row `row` of `lines` lies under, zero where the row is not `seen`.
-#[cube]
-fn seen_row_scale<N: Size>(lines: &Decoded<f32, N>, row: usize, seen: bool) -> f32 {
-    let mut scale = 0.0;
-    if seen {
-        scale = lines.row_scale_unchecked(row);
-    }
-    scale
 }
 
 /// The dot of the `run` lines of one step `held`, looked up as `codes` reads them, with as many

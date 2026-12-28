@@ -86,7 +86,7 @@ impl<E: Float, N: Size> CodebookStepReader<N> for TileStepReader<E> {
         #[comptime] shape: HeldRows,
     ) -> Array<EA> {
         let (rows, steps_in_flight) = comptime!((shape.row_count, shape.steps_in_flight_count));
-        let lines_per_unit = comptime!(shape.lines_per_unit);
+        let lines_per_unit = shape.lines_per_unit;
         let mut dots = Array::<EA>::new(rows * steps_in_flight);
         #[unroll]
         for r in 0..rows {
@@ -117,7 +117,7 @@ impl<E: Float, N: Size> CodebookStepReader<N> for TileStepReader<E> {
         #[comptime] shape: HeldRows,
     ) {
         let (rows, steps_in_flight) = comptime!((shape.row_count, shape.steps_in_flight_count));
-        let lines_per_unit = comptime!(shape.lines_per_unit);
+        let lines_per_unit = shape.lines_per_unit;
         #[unroll]
         for r in 0..rows {
             #[unroll]
