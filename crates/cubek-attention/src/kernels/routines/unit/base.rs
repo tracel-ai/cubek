@@ -12,11 +12,11 @@ use cubek_compose::{
     AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawTensorLaunch,
     unit_composition_kernel,
 };
-use cubek_microkernel::attention::unit::{
-    UnitAttentionMicrokernel, UnitAttentionMicrokernelSettings,
+use cubek_microkernel::dual_contract::unit::{
+    UnitDualContractMicrokernel, UnitDualContractMicrokernelSettings,
 };
-use cubek_microkernel::attention::{
-    AttentionOperand, AttentionOperands, AttentionStagingCount, Q, S,
+use cubek_microkernel::dual_contract::{
+    DualContractOperand, DualContractOperands, DualContractStagingCount, Q, S,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -36,14 +36,14 @@ pub struct UnitAttentionRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitAttentionRoutineSettings {
-    pub microkernel: UnitAttentionMicrokernelSettings,
+    pub microkernel: UnitDualContractMicrokernelSettings,
     /// Planes the launch groups its units in, a cube.
     pub planes: NonZeroUsize,
 }
 
 impl UnitAttentionRoutineSettings {
     pub const DEFAULT: Self = Self {
-        microkernel: UnitAttentionMicrokernelSettings::DEFAULT,
+        microkernel: UnitDualContractMicrokernelSettings::DEFAULT,
         planes: NonZeroUsize::new(2).unwrap(),
     };
 }
@@ -54,16 +54,16 @@ impl core::fmt::Display for UnitAttentionRoutineSettings {
     }
 }
 
-pub type UnitAttentionRoutineBlueprint = AttentionBlueprint<UnitAttentionMicrokernel>;
+pub type UnitAttentionRoutineBlueprint = AttentionBlueprint<UnitDualContractMicrokernel>;
 
 impl Routine for UnitAttentionRoutine {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = UnitAttentionMicrokernel;
+    type Microkernel = UnitDualContractMicrokernel;
     type Settings = UnitAttentionRoutineSettings;
     type Blueprint = UnitAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
-    /// Its microkernel's settings ([`UnitAttentionMicrokernel::settings`]), each at the routine's
+    /// Its microkernel's settings ([`UnitDualContractMicrokernel::settings`]), each at the routine's
     /// default, then a cube as full as the device holds ([`Hardware::full_cube_planes`]).
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
         let lead = UnitAttentionRoutineSettings::DEFAULT;
@@ -71,7 +71,7 @@ impl Routine for UnitAttentionRoutine {
             planes: NonZeroUsize::new(hw.full_cube_planes()).unwrap(),
             ..lead
         };
-        UnitAttentionMicrokernel::settings(hw)
+        UnitDualContractMicrokernel::settings(hw)
             .into_iter()
             .map(|microkernel| Self::Settings {
                 microkernel,
@@ -83,9 +83,9 @@ impl Routine for UnitAttentionRoutine {
 
     /// Nothing of its own: it walks the launch's units, and its microkernel makes every access.
     fn vectorize(
-        microkernel: &UnitAttentionMicrokernel,
+        microkernel: &UnitDualContractMicrokernel,
         partitioning: &AttentionPartitioning,
-        vectorization: &mut Vectorization<AttentionOperand>,
+        vectorization: &mut Vectorization<DualContractOperand>,
     ) {
         microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
@@ -104,21 +104,21 @@ impl Routine for UnitAttentionRoutine {
         let steps = cube.extent(S).div_ceil(leaf.extent(S)) as u64;
         let row_readers = (cube.extent(Q) / leaf.extent(Q)) as u64;
         estimate.staging = Some(
-            AttentionStagingCount {
+            DualContractStagingCount {
                 seq_kv: leaf.extent(S),
-                ring: AttentionStagingCount::UNPIPELINED,
+                ring: DualContractStagingCount::UNPIPELINED,
                 engine: cubecl::tile::launch::CopyEngine::Units,
                 fill: cubecl::tile::launch::MoveFill::AsStored,
-                runs: AttentionOperands {
-                    query: item.head_dim,
-                    key: leaf.extent(S),
-                    value: item.val_dim,
+                runs: DualContractOperands {
+                    lhs: item.head_dim,
+                    rhs0: leaf.extent(S),
+                    rhs1: item.val_dim,
                     out: item.val_dim,
                 },
-                readers: AttentionOperands {
-                    query: steps,
-                    key: row_readers,
-                    value: row_readers,
+                readers: DualContractOperands {
+                    lhs: steps,
+                    rhs0: row_readers,
+                    rhs1: row_readers,
                     out: 1,
                 },
             }
@@ -146,7 +146,7 @@ impl Routine for UnitAttentionRoutine {
             return Err(PACKED_QUERIES_UNREAD);
         }
         let microkernel =
-            UnitAttentionMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
+            UnitDualContractMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
         let planes = settings.planes.get();
         let plane_width = (hw.properties.hardware.max_units_per_cube / planes as u32)
             .min(hw.dispatch_plane_size())
@@ -172,7 +172,7 @@ impl Routine for UnitAttentionRoutine {
     }
 }
 
-impl AttentionRoutine<UnitAttentionMicrokernel> for UnitAttentionRoutine {
+impl AttentionRoutine<UnitDualContractMicrokernel> for UnitAttentionRoutine {
     type Kept = EmptyAttentionWorkspaceView;
 
     fn kept_shape(_problem: &AttentionRoutineProblem, _blueprint: &UnitAttentionRoutineBlueprint) {}
@@ -284,10 +284,10 @@ mod tests {
                 )
                 .expect("the floor prepares everywhere");
                 let widths = blueprint.widths;
-                assert!(widths.key > 1, "{hw:?}: {widths:?}");
-                assert_eq!(widths.key, widths.query);
-                assert!(widths.value > 1, "{hw:?}: {widths:?}");
-                assert_eq!(widths.value, widths.out);
+                assert!(widths.rhs0 > 1, "{hw:?}: {widths:?}");
+                assert_eq!(widths.rhs0, widths.lhs);
+                assert!(widths.rhs1 > 1, "{hw:?}: {widths:?}");
+                assert_eq!(widths.rhs1, widths.out);
             }
         }
     }
@@ -327,7 +327,7 @@ mod tests {
         let hw = offering_fp8();
         for settings in UnitAttentionRoutine::settings(&hw) {
             let unread = Decline::Unserved {
-                why: UnitAttentionMicrokernel::decline(&settings.microkernel),
+                why: UnitDualContractMicrokernel::decline(&settings.microkernel),
             };
             for (key, value) in FP8_CACHES {
                 for queries in [512, 1] {

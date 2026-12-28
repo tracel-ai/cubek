@@ -9,7 +9,7 @@ use cubek_compose::{
     AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     cube_composition_kernel,
 };
-use cubek_microkernel::attention::S;
+use cubek_microkernel::dual_contract::S;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::scope::Scope;
@@ -75,12 +75,12 @@ impl CubeStagedKeyGradientRoutine {
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(
             [
-                operands.query.arg(),
-                operands.key.arg(),
-                operands.value.arg(),
-                operands.out_gradient.arg(),
+                operands.lhs.arg(),
+                operands.rhs0.arg(),
+                operands.rhs1.arg(),
+                operands.out_grad.arg(),
                 operands.logsumexp.arg(),
-                operands.delta.arg(),
+                operands.row_dot.arg(),
             ],
             problem.seq_q as u32,
             problem.seq_kv as u32,
@@ -98,8 +98,8 @@ impl CubeStagedKeyGradientRoutine {
                 1,
                 kb_operands,
                 ComptimeOptionArgs::None,
-                OutputArgs::Tensor(operands.key_gradient.arg()),
-                ComptimeOptionArgs::Some(Box::new(operands.value_gradient.arg())),
+                OutputArgs::Tensor(operands.rhs0_grad.arg()),
+                ComptimeOptionArgs::Some(Box::new(operands.rhs1_grad.arg())),
                 ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,

@@ -9,8 +9,9 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Launcher;
 use cubecl::tile::launch::{Bound, Decline, Grid as LaunchGrid};
 use cubecl::zspace::metadata::Metadata;
-use cubek_microkernel::attention::{AttentionVisibility, G};
-use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardOperands};
+use cubek_microkernel::dual_contract::G;
+use cubek_microkernel::dual_contract_grad::{DualContractGradOperand, DualContractGradOperands};
+use cubek_std::band::BandVisibility as AttentionVisibility;
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 
@@ -33,7 +34,7 @@ pub struct AttentionBackwardTensors {
     client: Client,
     /// The tensors as the kernels read and write them, `[b, kv, g, q, ·]` for a query's,
     /// `[b, kv, s, ·]` for a key's.
-    views: AttentionBackwardOperands<PlainTensor>,
+    views: DualContractGradOperands<PlainTensor>,
     gradients: AttentionBackwardGradients,
     scale: f32,
     visibility: AttentionVisibility,
@@ -132,17 +133,17 @@ impl AttentionBackwardTensors {
         let grouped = |tensor: &PlainTensor| Self::grouped(tensor, group);
         Ok(Self {
             client: client.clone(),
-            views: AttentionBackwardOperands {
-                query: grouped(&query),
-                key,
-                value,
+            views: DualContractGradOperands {
+                lhs: grouped(&query),
+                rhs0: key,
+                rhs1: value,
                 out: grouped(&out),
-                out_gradient: grouped(&out_gradient),
+                out_grad: grouped(&out_gradient),
                 logsumexp: grouped(&logsumexp),
-                delta: grouped(&delta),
-                query_gradient: grouped(&query_gradient_view),
-                key_gradient: key_gradient_view,
-                value_gradient: value_gradient_view,
+                row_dot: grouped(&delta),
+                lhs_grad: grouped(&query_gradient_view),
+                rhs0_grad: key_gradient_view,
+                rhs1_grad: value_gradient_view,
             },
             gradients: AttentionBackwardGradients {
                 query: query_gradient,
@@ -157,8 +158,8 @@ impl AttentionBackwardTensors {
     /// The problem the tensors state.
     pub fn problem(&self) -> AttentionBackwardProblem {
         let views = &self.views;
-        let [batch, kv_heads, group, queries, head] = views.query.shape().dims::<5>();
-        let [_, _, keys, value] = views.value.shape().dims::<4>();
+        let [batch, kv_heads, group, queries, head] = views.lhs.shape().dims::<5>();
+        let [_, _, keys, value] = views.rhs1.shape().dims::<4>();
         AttentionBackwardProblem {
             batch,
             num_kv_heads: kv_heads,
@@ -168,7 +169,7 @@ impl AttentionBackwardTensors {
             head_dim: head,
             val_dim: value,
             visibility: self.visibility,
-            element: views.query.elem(),
+            element: views.lhs.elem(),
             elem_alignments: views.map(|_, view| view.elem_alignment()),
             start_bytes: views.map(|_, view| view.start_bytes()),
         }
@@ -254,7 +255,7 @@ impl AttentionBackwardTensors {
         binding: &AttentionBackwardBinding,
         walk: &AttentionBackwardWalk<M, SM>,
         tensor: &PlainTensor,
-        operand: AttentionBackwardOperand,
+        operand: DualContractGradOperand,
     ) -> Result<Bound, Decline> {
         let view = match operand.dimensions().contains(&G) {
             true => Self::grouped(tensor, self.problem().group),

@@ -151,6 +151,9 @@ impl DigestEncoder {
             ProjectionKind::RunDelimited {
                 ends_input,
                 run_dim,
+                // `total_extent_count` sizes the launch grid only and never enters the compiled
+                // blueprint, so dynamic run totals share one cached blueprint.
+                total_extent_count: _,
             } => self.push_tag_id_pair_word(
                 TAG_PROJ_RUN_DELIMITED,
                 id,
@@ -1132,7 +1135,7 @@ mod tests {
         assert_ne!(plain, with_stored_tile_a);
         assert_ne!(with_stored_tile_a, with_stored_tile_b);
 
-        let run_delim_digest = |run_dim: Dimension| {
+        let run_delim_digest = |run_dim: Dimension, total_extent_count: Option<usize>| {
             let mut enc = DigestEncoder::new();
             enc.record_dim(R, 8);
             enc.record_dim(D, 16);
@@ -1143,11 +1146,17 @@ mod tests {
                 &cubek_std::operand::ProjectionKind::RunDelimited {
                     ends_input: ends,
                     run_dim,
+                    total_extent_count,
                 },
             );
             enc.record_output(x);
             finish_cacheable(enc)
         };
-        assert_ne!(run_delim_digest(R), run_delim_digest(D));
+        assert_ne!(run_delim_digest(R, None), run_delim_digest(D, None));
+        assert_eq!(run_delim_digest(R, None), run_delim_digest(R, Some(64)));
+        assert_eq!(
+            run_delim_digest(R, Some(64)),
+            run_delim_digest(R, Some(512))
+        );
     }
 }

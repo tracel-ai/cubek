@@ -1,4 +1,4 @@
-use super::microkernel::{PlaneSplitKeysMergeMicrokernel, PlaneSplitKeysMergeOperand};
+use super::microkernel::{PlaneOnlineSoftmaxMergeMicrokernel, PlaneSplitKeysMergeOperand};
 use crate::kernels::{
     ATTENTION_EXTENT_EMPTY, AttentionBinder, AttentionMergeArgs, AttentionPartialSlots,
     AttentionRoutineProblem,
@@ -16,8 +16,8 @@ use cubek_compose::{
     AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
     RawTensorLaunch, VoidDestination, plane_composition_kernel,
 };
-use cubek_microkernel::attention::{B, G, KV, Q};
-use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel as MergeMicrokernel;
+use cubek_microkernel::dual_contract::{B, G, KV, Q};
+use cubek_microkernel::online_softmax_merge::plane::PlaneOnlineSoftmaxMergeMicrokernel as MergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubeStaging, GlobalStream, KernelEstimate, Microkernel, UnitWork,
@@ -148,7 +148,7 @@ pub struct PlaneSplitKeysMergeAttentionRoutine;
 
 impl Routine for PlaneSplitKeysMergeAttentionRoutine {
     type Problem = PlaneSplitKeysMergeAttentionProblem;
-    type Microkernel = PlaneSplitKeysMergeMicrokernel;
+    type Microkernel = PlaneOnlineSoftmaxMergeMicrokernel;
     type Settings = PlaneSplitKeysMergeAttentionRoutineSettings;
     type Blueprint = PlaneSplitKeysMergeAttentionBlueprint;
     type Partitioning = Partitioning;

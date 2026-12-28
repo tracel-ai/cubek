@@ -71,7 +71,7 @@ pub(crate) use routines::*;
 pub(crate) use score_tables::*;
 pub(crate) use workspace::AttentionSlotsShape;
 
-pub use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
+pub use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 
 #[cfg(test)]
 mod test_support;

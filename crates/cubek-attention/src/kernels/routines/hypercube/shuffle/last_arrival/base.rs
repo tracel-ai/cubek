@@ -14,7 +14,7 @@ use cubek_compose::{
     AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
     RawTensorLaunch, VoidDestination, hypercube_composition_kernel,
 };
-use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernel;
+use cubek_microkernel::dual_contract::hypercube::HypercubeUnstagedDualContractMicrokernel;
 use cubek_std::routine::Grid;
 use cubek_std::scope::Scope;
 
@@ -41,7 +41,7 @@ impl HypercubeShuffleMerge for LastArrivalHypercubeShuffleMerge {
     type Kept = ArrivingSlotsAttentionWorkspaceView;
 }
 
-impl AttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
+impl AttentionRoutine<HypercubeUnstagedDualContractMicrokernel>
     for HypercubeLastArrivalShuffleAttentionRoutine
 {
     type Kept = <LastArrivalHypercubeShuffleMerge as HypercubeShuffleMerge>::Kept;

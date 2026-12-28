@@ -14,9 +14,9 @@ use cubek_compose::{
     AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     cube_composition_kernel,
 };
-use cubek_microkernel::attention::{B, G, KV, Q, S};
-use cubek_microkernel::attention_backward::query_gradient::cube::{
-    CubeQueryGradientMicrokernel, CubeQueryGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract::{B, G, KV, Q, S};
+use cubek_microkernel::dual_contract_grad::row_grad::cube::{
+    CubeRowGradMicrokernel, CubeRowGradMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -29,14 +29,14 @@ pub struct CubeStagedQueryGradientRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedQueryGradientRoutineSettings {
-    pub microkernel: CubeQueryGradientMicrokernelSettings,
+    pub microkernel: CubeRowGradMicrokernelSettings,
     /// How a cube holds its stages.
     pub pipelining: Pipelining,
 }
 
 /// What [`CubeStagedQueryGradientRoutine`] launches.
 pub type CubeStagedQueryGradientBlueprint =
-    AttentionBackwardWalk<CubeQueryGradientMicrokernel, Pipelining>;
+    AttentionBackwardWalk<CubeRowGradMicrokernel, Pipelining>;
 
 impl CubeStagedQueryGradientRoutine {
     /// A plane is as many units as the device issues its matrix instruction on; a cube walks its
@@ -53,7 +53,7 @@ impl CubeStagedQueryGradientRoutine {
         settings: &CubeStagedQueryGradientRoutineSettings,
     ) -> Result<CubeStagedQueryGradientBlueprint, Decline> {
         let item = problem.work_item();
-        let microkernel = CubeQueryGradientMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let microkernel = CubeRowGradMicrokernel::best(hw, &item, &settings.microkernel)?;
         // Under a causal mask a later box of queries sees more keys: the heaviest start first and
         // the light ones fill in behind them.
         let cubes = microkernel.tiling().cubes(&[Q, G]);
@@ -133,11 +133,11 @@ impl CubeStagedQueryGradientRoutine {
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(
             [
-                operands.query.arg(),
-                operands.key.arg(),
-                operands.value.arg(),
+                operands.lhs.arg(),
+                operands.rhs0.arg(),
+                operands.rhs1.arg(),
                 operands.out.arg(),
-                operands.out_gradient.arg(),
+                operands.out_grad.arg(),
                 operands.logsumexp.arg(),
             ],
             problem.seq_q as u32,
@@ -156,8 +156,8 @@ impl CubeStagedQueryGradientRoutine {
                 1,
                 kb_operands,
                 ComptimeOptionArgs::None,
-                OutputArgs::Tensor(operands.query_gradient.arg()),
-                ComptimeOptionArgs::Some(Box::new(operands.delta.arg())),
+                OutputArgs::Tensor(operands.lhs_grad.arg()),
+                ComptimeOptionArgs::Some(Box::new(operands.row_dot.arg())),
                 ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,

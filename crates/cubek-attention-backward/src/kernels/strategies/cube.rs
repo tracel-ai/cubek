@@ -11,13 +11,13 @@ use crate::kernels::{
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::attention::plane::ScoreHolder;
-use cubek_microkernel::attention_backward::key_gradient::cube::{
-    CubeKeyGradientMicrokernel, CubeKeyGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract::plane::ScoreHolder;
+use cubek_microkernel::dual_contract_grad::col_grad::cube::{
+    CubeColGradMicrokernel, CubeColGradMicrokernelSettings,
 };
-use cubek_microkernel::attention_backward::key_gradient::plane::PlaneKeyGradientMicrokernelSettings;
-use cubek_microkernel::attention_backward::query_gradient::cube::{
-    CubeQueryGradientMicrokernel, CubeQueryGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract_grad::col_grad::plane::PlaneColGradMicrokernelSettings;
+use cubek_microkernel::dual_contract_grad::row_grad::cube::{
+    CubeRowGradMicrokernel, CubeRowGradMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -31,8 +31,8 @@ pub struct CubeStagedAttentionBackward;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedAttentionBackwardSettings {
-    pub query_gradient: CubeQueryGradientMicrokernelSettings,
-    pub key_gradient: CubeKeyGradientMicrokernelSettings,
+    pub query_gradient: CubeRowGradMicrokernelSettings,
+    pub key_gradient: CubeColGradMicrokernelSettings,
     /// How a cube holds its stages.
     pub pipelining: Pipelining,
     /// How the key walk's cubes take the heads of a group.
@@ -41,8 +41,8 @@ pub struct CubeStagedAttentionBackwardSettings {
 
 impl CubeStagedAttentionBackwardSettings {
     pub const DEFAULT: Self = Self {
-        query_gradient: CubeQueryGradientMicrokernelSettings::DEFAULT,
-        key_gradient: CubeKeyGradientMicrokernelSettings::DEFAULT,
+        query_gradient: CubeRowGradMicrokernelSettings::DEFAULT,
+        key_gradient: CubeColGradMicrokernelSettings::DEFAULT,
         pipelining: Pipelining::SINGLE,
         key_heads: KeyHeads::Together,
     };
@@ -75,14 +75,14 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
     /// flight, then both walks holding theirs on the narrow key walks, then those with the key walk's heads apart.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = CubeStagedAttentionBackwardSettings::DEFAULT;
-        let queries = CubeQueryGradientMicrokernel::settings(hw)
+        let queries = CubeRowGradMicrokernel::settings(hw)
             .into_iter()
             .skip(1)
             .map(|query_gradient| Self::Settings {
                 query_gradient,
                 ..lead
             });
-        let keys = CubeKeyGradientMicrokernel::settings(hw)
+        let keys = CubeColGradMicrokernel::settings(hw)
             .into_iter()
             .skip(1)
             .map(|key_gradient| Self::Settings {
@@ -97,7 +97,7 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         // A key walk holding its score in fragments runs nothing but its products between two
         // fills, so its next stage lands under them: each such setting with two stages in
         // flight.
-        let score_holding = CubeKeyGradientMicrokernel::settings(hw)
+        let score_holding = CubeColGradMicrokernel::settings(hw)
             .into_iter()
             .filter(|key_gradient| key_gradient.holder() == ScoreHolder::Fragments)
             .map(|key_gradient| Self::Settings {
@@ -109,14 +109,13 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         // query walk holding it with each narrow key walk holding it, one key fragment a plane on two or four
         // planes. Wider key walks and a ring of one stage never won once the stages were swizzled,
         // so they are left to the lists above.
-        let queries_holding: Vec<_> = CubeQueryGradientMicrokernel::settings(hw)
+        let queries_holding: Vec<_> = CubeRowGradMicrokernel::settings(hw)
             .into_iter()
             .filter(|query_gradient| query_gradient.holder() == ScoreHolder::Fragments)
             .collect();
         let narrow_keys = [(2, 2), (2, 4), (4, 2), (4, 4), (8, 4)].map(|(queries, planes)| {
-            CubeKeyGradientMicrokernelSettings {
-                plane: PlaneKeyGradientMicrokernelSettings::fragments(1, queries)
-                    .score_in_fragments(),
+            CubeColGradMicrokernelSettings {
+                plane: PlaneColGradMicrokernelSettings::fragments(1, queries).score_in_fragments(),
                 planes_along_keys: NonZeroUsize::new(planes).unwrap(),
             }
         });

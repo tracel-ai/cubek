@@ -6,11 +6,12 @@ use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Dimension, Monoid, Semiring, Space};
 use cubek_compose::problem::MapOp;
 use cubek_compose::{Composable, CompositionRecorder};
-use cubek_microkernel::attention::{AttentionVisibility, B, D, DV, G, KV, Q, S};
-use cubek_microkernel::attention_backward::{
-    AttentionBackwardOperand, AttentionBackwardOperands, AttentionBackwardWorkItem,
+use cubek_microkernel::dual_contract::{B, D, DV, G, KV, Q, S};
+use cubek_microkernel::dual_contract_grad::{
+    DualContractGradOperand, DualContractGradOperands, DualContractGradWorkItem,
 };
 use cubek_std::algebra::Algebra;
+use cubek_std::band::BandVisibility as AttentionVisibility;
 use cubek_std::microkernel::StagedOperand;
 
 /// What a backward pass declines before preparing anything: query heads that do not split
@@ -37,9 +38,9 @@ pub struct AttentionBackwardProblem {
     /// The element the inputs and the gradients are stored in.
     pub element: ElemType,
     /// The alignment of each operand's buffer in elements.
-    pub elem_alignments: AttentionBackwardOperands<ElemAlignment>,
+    pub elem_alignments: DualContractGradOperands<ElemAlignment>,
     /// Bytes each operand's view starts past its buffer's own start.
-    pub start_bytes: AttentionBackwardOperands<u64>,
+    pub start_bytes: DualContractGradOperands<u64>,
 }
 
 impl Composable for AttentionBackwardProblem {
@@ -96,8 +97,8 @@ impl AttentionBackwardProblem {
     }
 
     /// What every microkernel of this problem is handed.
-    pub(crate) fn work_item(&self) -> AttentionBackwardWorkItem {
-        AttentionBackwardWorkItem {
+    pub(crate) fn work_item(&self) -> DualContractGradWorkItem {
+        DualContractGradWorkItem {
             element: self.element,
             sum: Self::SUM,
             group: self.group,
@@ -135,9 +136,9 @@ impl AttentionBackwardProblem {
 
     /// The element `operand` is stored in: the logsumexp and the dot products at the sum's, the
     /// rest at the problem's.
-    pub(crate) fn elements(&self) -> AttentionBackwardOperands<ElemType> {
-        AttentionBackwardOperands::from_fn(|operand| match operand {
-            AttentionBackwardOperand::Logsumexp | AttentionBackwardOperand::Delta => Self::SUM,
+    pub(crate) fn elements(&self) -> DualContractGradOperands<ElemType> {
+        DualContractGradOperands::from_fn(|operand| match operand {
+            DualContractGradOperand::Logsumexp | DualContractGradOperand::RowDot => Self::SUM,
             _ => self.element,
         })
     }
@@ -160,10 +161,10 @@ mod tests {
             seq_kv: 64,
             head_dim: 64,
             val_dim: 64,
-            visibility: AttentionVisibility::Attended,
+            visibility: AttentionVisibility::All,
             element: ElemType::Float(FloatKind::F16),
-            elem_alignments: AttentionBackwardOperands::from_fn(|_| ElemAlignment::dense_rows(8)),
-            start_bytes: AttentionBackwardOperands::from_fn(|_| 0),
+            elem_alignments: DualContractGradOperands::from_fn(|_| ElemAlignment::dense_rows(8)),
+            start_bytes: DualContractGradOperands::from_fn(|_| 0),
         };
         let plan =
             ExecutionPlan::plan_composable(&hw, &problem).expect("backward composition compiles");

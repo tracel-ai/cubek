@@ -14,7 +14,7 @@ use cubek_compose::{
     AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
     hypercube_composition_kernel,
 };
-use cubek_microkernel::attention_backward::AttentionBackwardOperand;
+use cubek_microkernel::dual_contract_grad::DualContractGradOperand;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::scope::Scope;
@@ -46,8 +46,8 @@ impl HypercubeGradientSumRoutine {
         .cap_sum_widths(
             hw,
             &[
-                AttentionBackwardOperand::KeyGradient,
-                AttentionBackwardOperand::ValueGradient,
+                DualContractGradOperand::Rhs0Grad,
+                DualContractGradOperand::Rhs1Grad,
             ],
         ))
     }
@@ -82,9 +82,9 @@ impl HypercubeGradientSumRoutine {
         let problem = tensors.problem();
         let binding = tensors.bind(walk)?;
         let bind_sum = |tensor, operand| tensors.bind_beside(&binding, walk, tensor, operand);
-        let key_summed = bind_sum(&key_sums.key, AttentionBackwardOperand::KeyGradient)?;
-        let value_summed = bind_sum(&key_sums.value, AttentionBackwardOperand::ValueGradient)?;
-        let query_summed = bind_sum(&query_sum.0, AttentionBackwardOperand::QueryGradient)?;
+        let key_summed = bind_sum(&key_sums.key, DualContractGradOperand::Rhs0Grad)?;
+        let value_summed = bind_sum(&key_sums.value, DualContractGradOperand::Rhs1Grad)?;
+        let query_summed = bind_sum(&query_sum.0, DualContractGradOperand::LhsGrad)?;
         let operands = binding.operands;
 
         let composed = CompositionBlueprint::for_attention_backward(
@@ -99,12 +99,12 @@ impl HypercubeGradientSumRoutine {
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(
             [
-                operands.query.arg(),
-                operands.key.arg(),
-                operands.value.arg(),
-                operands.out_gradient.arg(),
+                operands.lhs.arg(),
+                operands.rhs0.arg(),
+                operands.rhs1.arg(),
+                operands.out_grad.arg(),
                 operands.logsumexp.arg(),
-                operands.delta.arg(),
+                operands.row_dot.arg(),
             ],
             problem.seq_q as u32,
             problem.seq_kv as u32,

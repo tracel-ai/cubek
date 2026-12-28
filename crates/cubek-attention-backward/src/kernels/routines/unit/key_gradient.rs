@@ -15,9 +15,9 @@ use cubek_compose::{
     AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     unit_composition_kernel,
 };
-use cubek_microkernel::attention::{B, KV, S};
-use cubek_microkernel::attention_backward::key_gradient::unit::{
-    UnitKeyGradientMicrokernel, UnitKeyGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract::{B, KV, S};
+use cubek_microkernel::dual_contract_grad::col_grad::unit::{
+    UnitColGradMicrokernel, UnitColGradMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -32,13 +32,13 @@ pub struct UnitKeyGradientRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitKeyGradientRoutineSettings {
-    pub microkernel: UnitKeyGradientMicrokernelSettings,
+    pub microkernel: UnitColGradMicrokernelSettings,
     /// Planes the launch groups its units in, a cube.
     pub planes: NonZeroUsize,
 }
 
 /// What [`UnitKeyGradientRoutine`] launches.
-pub type UnitKeyGradientBlueprint = AttentionBackwardWalk<UnitKeyGradientMicrokernel>;
+pub type UnitKeyGradientBlueprint = AttentionBackwardWalk<UnitColGradMicrokernel>;
 
 impl UnitKeyGradientRoutine {
     /// The units take the keys of every key head.
@@ -53,7 +53,7 @@ impl UnitKeyGradientRoutine {
         settings: &UnitKeyGradientRoutineSettings,
     ) -> Result<UnitKeyGradientBlueprint, Decline> {
         let microkernel =
-            UnitKeyGradientMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
+            UnitColGradMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
         let (cube, resources) = unit_cube(hw, settings.planes);
         let partitioning = Partitioning::new(
             problem.space(),
@@ -116,12 +116,12 @@ impl UnitKeyGradientRoutine {
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(
             [
-                operands.query.arg(),
-                operands.key.arg(),
-                operands.value.arg(),
-                operands.out_gradient.arg(),
+                operands.lhs.arg(),
+                operands.rhs0.arg(),
+                operands.rhs1.arg(),
+                operands.out_grad.arg(),
                 operands.logsumexp.arg(),
-                operands.delta.arg(),
+                operands.row_dot.arg(),
             ],
             problem.seq_q as u32,
             problem.seq_kv as u32,
@@ -139,8 +139,8 @@ impl UnitKeyGradientRoutine {
                 1,
                 kb_operands,
                 ComptimeOptionArgs::None,
-                OutputArgs::Tensor(operands.key_gradient.arg()),
-                ComptimeOptionArgs::Some(Box::new(operands.value_gradient.arg())),
+                OutputArgs::Tensor(operands.rhs0_grad.arg()),
+                ComptimeOptionArgs::Some(Box::new(operands.rhs1_grad.arg())),
                 ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,

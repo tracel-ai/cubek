@@ -32,7 +32,7 @@ tiled = [
 
 [dependencies]
 cubek-compose = { workspace = true, optional = true }
-cubek-microkernel = { workspace = true, optional = true, features = ["attention"] }
+cubek-microkernel = { workspace = true, optional = true, features = ["dual-contract", "map"] }
 cubek-std = { workspace = true, optional = true }
 cubek-test-utils = { workspace = true, optional = true }
 

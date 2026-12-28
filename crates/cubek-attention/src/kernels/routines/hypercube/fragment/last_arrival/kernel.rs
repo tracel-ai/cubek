@@ -1,13 +1,14 @@
 use crate::kernels::ScoreTables;
 use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::attention::hypercube::HypercubeStagedAttentionMicrokernel;
-use cubek_microkernel::attention::{AttentionVisibility, S};
+use cubek_microkernel::dual_contract::S;
+use cubek_microkernel::dual_contract::hypercube::HypercubeStagedDualContractMicrokernel;
+use cubek_std::band::BandVisibility as AttentionVisibility;
 
 /// Every cube walking its interleaved run of its box with plane fragments that read its stage,
 /// over the keys its queries see, then writing directly to `out` when a single active cube owns
 /// the box or merging on the last arrival
-/// ([`HypercubeStagedAttentionMicrokernel::attention_last_arrival`]). Inactive cubes past the
+/// ([`HypercubeStagedDualContractMicrokernel::attention_last_arrival`]). Inactive cubes past the
 /// box's active cube count terminate immediately.
 ///
 /// - `query`, `key`, `value`, `out`, `logsumexp`, `tables`, `len`, `queries`, `keys`, `scale`: as
@@ -43,7 +44,7 @@ pub fn hypercube_last_arrival_fragment_attention_kernel<
     keys: u32,
     scale: f32,
     partitioning: Partitioning,
-    #[comptime] microkernel: HypercubeStagedAttentionMicrokernel,
+    #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
     #[comptime] cubes: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] storage: StageStorage,
@@ -92,7 +93,7 @@ pub fn hypercube_last_arrival_fragment_attention_kernel<
     // The query, output, and logsumexp span no key: their box is the first step's.
     microkernel
         .runtime()
-        .attention_last_arrival::<EA, EV, E, N>(
+        .dual_contract_last_arrival::<EA, EV, E, N>(
             &partitioning,
             &o.at(&first_step),
             &lse.map(|lse| lse.at(&first_step)),

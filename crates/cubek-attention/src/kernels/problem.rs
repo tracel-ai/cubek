@@ -13,9 +13,9 @@ use cubecl::tune::Work;
 use cubecl::zspace::metadata::Metadata;
 use cubek_compose::problem::MapOp;
 use cubek_compose::{Composable, CompositionRecorder};
-use cubek_microkernel::attention::{
-    AttentionCacheKind, AttentionMicrokernel, AttentionOperand, AttentionOperands,
-    AttentionReading, AttentionWorkItem, B, D, DV, G, KV, Q, S,
+use cubek_microkernel::dual_contract::{
+    B, D, DV, DualContractCacheKind, DualContractMicrokernel, DualContractOperand,
+    DualContractOperands, DualContractReading, DualContractWorkItem, G, KV, Q, S,
 };
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
@@ -59,11 +59,11 @@ pub struct AttentionRoutineProblem {
     /// Which of the attended keys a query sees.
     pub visibility: AttentionVisibility,
     /// The element each operand is stored in.
-    pub elements: AttentionOperands<ElemType>,
+    pub elements: DualContractOperands<ElemType>,
     /// The alignment of each operand's buffer in elements, over the dimensions this kind names.
-    pub elem_alignments: AttentionOperands<ElemAlignment>,
+    pub elem_alignments: DualContractOperands<ElemAlignment>,
     /// Bytes each operand's view starts past its buffer's own start.
-    pub start_bytes: AttentionOperands<u64>,
+    pub start_bytes: DualContractOperands<u64>,
     /// How the keys and values lie.
     pub cache: AttentionCacheLayout,
     /// How the queries lie: `query_count` of every sequence along their dimension, or end to end,
@@ -121,11 +121,11 @@ pub enum AttentionCacheLayout {
 impl AttentionCacheLayout {
     /// How a microkernel sees the keys and values lie: a packed cache's bit widths and fix-up are
     /// its kernel's to read.
-    pub fn kind(&self) -> AttentionCacheKind {
+    pub fn kind(&self) -> DualContractCacheKind {
         match *self {
-            Self::Sequences => AttentionCacheKind::Sequences,
-            Self::Pages { page_size } => AttentionCacheKind::Pages { page_size },
-            Self::Packed(_) => AttentionCacheKind::Packed,
+            Self::Sequences => DualContractCacheKind::Sequences,
+            Self::Pages { page_size } => DualContractCacheKind::Pages { page_size },
+            Self::Packed(_) => DualContractCacheKind::Packed,
         }
     }
 }
@@ -215,8 +215,8 @@ impl AttentionRoutineProblem {
     pub fn admit_on(&self, hw: &Hardware) -> Result<(), Decline> {
         let usage = |element| hw.properties.features.type_usage(element);
         let computed =
-            usage(self.elements.query).is_superset(TypeUsage::Arithmetic | TypeUsage::Buffer);
-        let stored = [self.elements.key, self.elements.value, self.elements.out]
+            usage(self.elements.lhs).is_superset(TypeUsage::Arithmetic | TypeUsage::Buffer);
+        let stored = [self.elements.rhs0, self.elements.rhs1, self.elements.out]
             .into_iter()
             .all(|side| usage(side).contains(TypeUsage::Buffer));
         match computed && stored {
@@ -270,11 +270,11 @@ impl AttentionRoutineProblem {
     }
 
     /// What every microkernel of this problem is handed.
-    pub fn work_item(&self) -> AttentionWorkItem {
-        AttentionWorkItem {
+    pub fn work_item(&self) -> DualContractWorkItem {
+        DualContractWorkItem {
             elements: self.elements,
             sum: Self::SUM,
-            reading: AttentionReading::Rounded,
+            reading: DualContractReading::Rounded,
             cache: self.cache.kind(),
             group: self.group_count,
             head_dim: self.head_dim_count,
@@ -301,16 +301,16 @@ impl AttentionRoutineProblem {
     }
 
     /// Elements `operand` holds.
-    pub fn elements_of(&self, operand: AttentionOperand) -> usize {
+    pub fn elements_of(&self, operand: DualContractOperand) -> usize {
         let (queries, keys) = (
             self.batch_count * self.heads() * self.query_count,
             self.batch_count * self.kv_head_count * self.key_count,
         );
         match operand {
-            AttentionOperand::Query => queries * self.head_dim_count,
-            AttentionOperand::Key => keys * self.head_dim_count,
-            AttentionOperand::Value => keys * self.value_dim_count,
-            AttentionOperand::Out => queries * self.value_dim_count,
+            DualContractOperand::Lhs => queries * self.head_dim_count,
+            DualContractOperand::Rhs0 => keys * self.head_dim_count,
+            DualContractOperand::Rhs1 => keys * self.value_dim_count,
+            DualContractOperand::Out => queries * self.value_dim_count,
         }
     }
 
@@ -326,16 +326,16 @@ impl AttentionRoutineProblem {
         let (batch, heads, _) = self.caller_dims();
         let depth = depth_count.min(self.key_count);
         let (queries, keys) = (batch * heads, batch * self.kv_head_count * depth);
-        let size = |operand: AttentionOperand| self.elements.get(operand).size();
+        let size = |operand: DualContractOperand| self.elements.get(operand).size();
         Work {
             // **Two** contractions over the same scores, `q · kᵀ` and `p · v`, each one
             // multiply-accumulate, two operations, per key and dim: one query sits at the end of
             // the attended keys, so every key it scores is one it attends.
             compute_ops: 2 * queries * depth * (self.head_dim_count + self.value_dim_count),
-            bytes: queries * self.head_dim_count * size(AttentionOperand::Query)
-                + keys * self.head_dim_count * size(AttentionOperand::Key)
-                + keys * self.value_dim_count * size(AttentionOperand::Value)
-                + queries * self.value_dim_count * size(AttentionOperand::Out),
+            bytes: queries * self.head_dim_count * size(DualContractOperand::Lhs)
+                + keys * self.head_dim_count * size(DualContractOperand::Rhs0)
+                + keys * self.value_dim_count * size(DualContractOperand::Rhs1)
+                + queries * self.value_dim_count * size(DualContractOperand::Out),
         }
     }
 
@@ -360,7 +360,7 @@ impl AttentionRoutineProblem {
     /// # Errors
     ///
     /// [`ATTENTION_WORD_ALIGNMENT_UNMET`].
-    pub(crate) fn admit_word_bindings<M: AttentionMicrokernel, SM>(
+    pub(crate) fn admit_word_bindings<M: DualContractMicrokernel, SM>(
         &self,
         blueprint: &AttentionBlueprint<M, SM>,
     ) -> Result<(), Decline> {
@@ -399,14 +399,14 @@ impl Composable for AttentionRoutineProblem {
         let out = recorder.contract(probs, value, Semiring::SumProd, &[S]);
         recorder.output(out).dynamic(&[B, Q, S]);
 
-        let mut k_binding = OperandBindingSpec::plain(key, self.elements.key);
-        let mut v_binding = OperandBindingSpec::plain(value, self.elements.value);
+        let mut k_binding = OperandBindingSpec::plain(key, self.elements.rhs0);
+        let mut v_binding = OperandBindingSpec::plain(value, self.elements.rhs1);
         if let AttentionCacheLayout::Packed(layout) = self.cache {
             bind_packed_cache(layout, &mut k_binding, &mut v_binding);
         }
 
         recorder
-            .bind_plain(query, self.elements.query)
+            .bind_plain(query, self.elements.lhs)
             .bind(k_binding)
             .bind(v_binding)
             .bind_plain(out, self.elements.out);
@@ -460,10 +460,10 @@ fn apply_visibility_mask(
     scores: TensorId,
     visibility: AttentionVisibility,
 ) -> (TensorId, Option<TensorId>) {
-    if !visibility.is_causal() && visibility.window().is_none() {
+    if !visibility.is_causal() && visibility.window_count().is_none() {
         return (scores, None);
     }
-    let window_input = visibility.window().map(|_| recorder.scalar());
+    let window_input = visibility.window_count().map(|_| recorder.scalar());
     let masked = recorder.map(
         MapOp::AttentionMask {
             causal: visibility.is_causal(),
@@ -494,24 +494,24 @@ impl AttentionRoutineProblem {
             key_count: keys,
             head_dim_count: head,
             value_dim_count: value,
-            visibility: AttentionVisibility::Attended,
-            elements: AttentionOperands {
-                query: element,
-                key: element,
-                value: element,
+            visibility: AttentionVisibility::All,
+            elements: DualContractOperands {
+                lhs: element,
+                rhs0: element,
+                rhs1: element,
                 out: element,
             },
-            elem_alignments: AttentionOperands {
-                query: aligned(head),
-                key: aligned(head),
-                value: aligned(value),
+            elem_alignments: DualContractOperands {
+                lhs: aligned(head),
+                rhs0: aligned(head),
+                rhs1: aligned(value),
                 // The output's heads are adjacent, so a query head's row starts a row apart.
                 out: aligned(value),
             },
-            start_bytes: AttentionOperands {
-                query: 0,
-                key: 0,
-                value: 0,
+            start_bytes: DualContractOperands {
+                lhs: 0,
+                rhs0: 0,
+                rhs1: 0,
                 out: 0,
             },
             cache: AttentionCacheLayout::Sequences,
@@ -532,7 +532,7 @@ impl EstimatedProblem for AttentionRoutineProblem {
         let pairs = self.batch_count * self.heads() * self.query_count * self.key_count;
         Work {
             compute_ops: 2 * pairs * (self.head_dim_count + self.value_dim_count),
-            bytes: AttentionOperand::ALL
+            bytes: DualContractOperand::ALL
                 .iter()
                 .map(|&operand| self.elements_of(operand) * self.elements.get(operand).size())
                 .sum(),
@@ -567,7 +567,7 @@ impl QueryDimension {
     /// dimension: a causal query placed first sees the first key alone, which no visibility of a
     /// group's heads states.
     pub fn new(queries: usize, visibility: AttentionVisibility) -> Self {
-        match (queries, visibility.queries()) {
+        match (queries, visibility.anchor()) {
             (1, None | Some(QueryPlacement::Last)) => Self::GroupHeads,
             _ => Self::Positions,
         }
@@ -635,7 +635,7 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::tensor::ELEMENT_NOT_ON_DEVICE;
 
-    use cubek_microkernel::attention::{AttentionRead, S};
+    use cubek_microkernel::dual_contract::{DualContractRead, S};
     use cubek_std::Hardware;
     use cubek_std::devices;
     use cubek_std::routine::Routine;
@@ -761,26 +761,26 @@ mod tests {
         assert_eq!(paged_f32.work_item().readings().count(), 2);
 
         let mut paged_fp8 = AttentionRoutineProblem::dense((1, 32, 8), (512, 4096), (64, 64), BF16);
-        paged_fp8.elements.key = E4M3;
-        paged_fp8.elements.value = E4M3;
+        paged_fp8.elements.rhs0 = E4M3;
+        paged_fp8.elements.rhs1 = E4M3;
         paged_fp8.cache = AttentionCacheLayout::Pages { page_size: 64 };
         let readings: Vec<_> = paged_fp8.work_item().readings().collect();
         assert_eq!(
             readings,
             [
-                AttentionRead {
+                DualContractRead {
                     score: E4M3,
                     value: E4M3,
                 },
-                AttentionRead {
+                DualContractRead {
                     score: E4M3,
                     value: BF16,
                 },
-                AttentionRead {
+                DualContractRead {
                     score: BF16,
                     value: E4M3,
                 },
-                AttentionRead {
+                DualContractRead {
                     score: BF16,
                     value: BF16,
                 },
@@ -938,12 +938,12 @@ mod tests {
     /// positions do.
     #[test]
     fn a_single_position_reads_its_group_as_rows() {
-        let causal = |queries| AttentionVisibility::Causal { queries };
+        let causal = |queries| AttentionVisibility::Causal { anchor: queries };
         let last = causal(QueryPlacement::Last);
         let first = causal(QueryPlacement::First);
         assert_eq!(
             QueryDimension::new(1, last).read(4, 1, last),
-            (1, 4, AttentionVisibility::Attended)
+            (1, 4, AttentionVisibility::All)
         );
         assert_eq!(QueryDimension::new(7, last).read(4, 7, last), (4, 7, last));
         assert_eq!(
@@ -960,14 +960,20 @@ mod tests {
         let windowed = AttentionVisibility::new(true, Some(window), QueryPlacement::Last);
         assert_eq!(
             windowed,
-            AttentionVisibility::Windowed {
-                window,
-                queries: QueryPlacement::Last
+            AttentionVisibility::Window {
+                window_count: window,
+                anchor: QueryPlacement::Last
             }
         );
         assert_eq!(
             QueryDimension::new(1, windowed).read(4, 1, windowed),
-            (1, 4, AttentionVisibility::Recent { window })
+            (
+                1,
+                4,
+                AttentionVisibility::Trailing {
+                    window_count: window
+                }
+            )
         );
         assert_eq!(
             QueryDimension::new(7, windowed).read(4, 7, windowed),
@@ -989,9 +995,9 @@ mod tests {
         let variants = [
             base.clone(),
             AttentionRoutineProblem {
-                visibility: AttentionVisibility::Windowed {
-                    window: core::num::NonZeroUsize::new(64).unwrap(),
-                    queries: QueryPlacement::Last,
+                visibility: AttentionVisibility::Window {
+                    window_count: core::num::NonZeroUsize::new(64).unwrap(),
+                    anchor: QueryPlacement::Last,
                 },
                 ..base.clone()
             },
@@ -1010,10 +1016,10 @@ mod tests {
                 ..base.clone()
             },
             AttentionRoutineProblem {
-                elements: super::AttentionOperands {
-                    query: F16,
-                    key: E4M3,
-                    value: E4M3,
+                elements: super::DualContractOperands {
+                    lhs: F16,
+                    rhs0: E4M3,
+                    rhs1: E4M3,
                     out: F16,
                 },
                 ..base

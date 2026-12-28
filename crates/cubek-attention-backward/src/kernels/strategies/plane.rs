@@ -10,11 +10,11 @@ use crate::kernels::{
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::attention_backward::key_gradient::plane::{
-    PlaneKeyGradientMicrokernel, PlaneKeyGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract_grad::col_grad::plane::{
+    PlaneColGradMicrokernel, PlaneColGradMicrokernelSettings,
 };
-use cubek_microkernel::attention_backward::query_gradient::plane::{
-    PlaneQueryGradientMicrokernel, PlaneQueryGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract_grad::row_grad::plane::{
+    PlaneRowGradMicrokernel, PlaneRowGradMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -26,8 +26,8 @@ pub struct PlaneFragmentAttentionBackward;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneFragmentAttentionBackwardSettings {
-    pub query_gradient: PlaneQueryGradientMicrokernelSettings,
-    pub key_gradient: PlaneKeyGradientMicrokernelSettings,
+    pub query_gradient: PlaneRowGradMicrokernelSettings,
+    pub key_gradient: PlaneColGradMicrokernelSettings,
     /// Planes each launch groups in one cube.
     pub planes: NonZeroUsize,
     /// How a plane holds its stages.
@@ -36,8 +36,8 @@ pub struct PlaneFragmentAttentionBackwardSettings {
 
 impl PlaneFragmentAttentionBackwardSettings {
     pub const DEFAULT: Self = Self {
-        query_gradient: PlaneQueryGradientMicrokernelSettings::DEFAULT,
-        key_gradient: PlaneKeyGradientMicrokernelSettings::DEFAULT,
+        query_gradient: PlaneRowGradMicrokernelSettings::DEFAULT,
+        key_gradient: PlaneColGradMicrokernelSettings::DEFAULT,
         planes: NonZeroUsize::new(1).unwrap(),
         pipelining: Pipelining::SINGLE,
     };
@@ -68,14 +68,14 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
     /// two planes a cube, and two stages in flight.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = PlaneFragmentAttentionBackwardSettings::DEFAULT;
-        let queries = PlaneQueryGradientMicrokernel::settings(hw)
+        let queries = PlaneRowGradMicrokernel::settings(hw)
             .into_iter()
             .skip(1)
             .map(|query_gradient| Self::Settings {
                 query_gradient,
                 ..lead
             });
-        let keys = PlaneKeyGradientMicrokernel::settings(hw)
+        let keys = PlaneColGradMicrokernel::settings(hw)
             .into_iter()
             .skip(1)
             .map(|key_gradient| Self::Settings {

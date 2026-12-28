@@ -10,11 +10,11 @@ use cubecl::ir::Type;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning};
-use cubek_microkernel::attention::{B, KV, Q};
-use cubek_microkernel::attention_backward::key_gradient::hypercube::{
-    HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings, QueryGradientMeeting,
+use cubek_microkernel::dual_contract::{B, KV, Q};
+use cubek_microkernel::dual_contract_grad::col_grad::hypercube::{
+    HypercubeColGradMicrokernel, HypercubeColGradMicrokernelSettings, RowGradMeeting,
 };
-use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardWorkItem};
+use cubek_microkernel::dual_contract_grad::{DualContractGradOperand, DualContractGradWorkItem};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 
@@ -30,14 +30,13 @@ pub const ATTENTION_BACKWARD_NO_ATOMIC_ADD: Decline = Decline::Unserved {
 /// ([`HypercubeGradientSumRoutine`](super::HypercubeGradientSumRoutine)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeKeyWalkSettings {
-    pub microkernel: HypercubeKeyGradientMicrokernelSettings,
+    pub microkernel: HypercubeColGradMicrokernelSettings,
     /// How a cube holds its stages.
     pub pipelining: Pipelining,
 }
 
 /// What a hypercube walk launches.
-pub type HypercubeKeyWalkBlueprint =
-    AttentionBackwardWalk<HypercubeKeyGradientMicrokernel, Pipelining>;
+pub type HypercubeKeyWalkBlueprint = AttentionBackwardWalk<HypercubeColGradMicrokernel, Pipelining>;
 
 /// A hypercube walk, its cubes as `cubes` places them over the microkernel's tiling, one batch
 /// and key head at a time.
@@ -61,7 +60,7 @@ pub(super) fn key_walk(
         return Err(ATTENTION_BACKWARD_NO_ATOMIC_ADD);
     }
     let item = problem.work_item();
-    let microkernel = HypercubeKeyGradientMicrokernel::best(hw, &item, &settings.microkernel)?;
+    let microkernel = HypercubeColGradMicrokernel::best(hw, &item, &settings.microkernel)?;
     let partitioning = Partitioning::new(
         problem.space(),
         cubes(microkernel.tiling())?.batches(&[B, KV]).build(),
@@ -76,7 +75,7 @@ pub(super) fn key_walk(
     .grid(hw, &partitioning)?;
     Ok(
         AttentionBackwardWalk::new(hw, problem, microkernel, partitioning, grid, ring)
-            .cap_sum_widths(hw, &[AttentionBackwardOperand::QueryGradient]),
+            .cap_sum_widths(hw, &[DualContractGradOperand::LhsGrad]),
     )
 }
 
@@ -110,8 +109,8 @@ pub(super) fn key_walk_estimate(
 /// the atomic adds it drains with ([`met_atomics`]).
 fn add_share(
     sharing: &mut WalkSharing,
-    microkernel: &HypercubeKeyGradientMicrokernel,
-    item: &AttentionBackwardWorkItem,
+    microkernel: &HypercubeColGradMicrokernel,
+    item: &DualContractGradWorkItem,
 ) {
     sharing.window_bytes += microkernel.share_bytes(item) as u64;
     sharing.drain_atomics = met_atomics(microkernel, item);
@@ -120,14 +119,11 @@ fn add_share(
 /// The atomic adds a stage's share drains with where `microkernel`'s planes meet in shared memory:
 /// one a cell of the sum they met in. None where each plane adds its own rows, which the share's
 /// writes count.
-fn met_atomics(
-    microkernel: &HypercubeKeyGradientMicrokernel,
-    item: &AttentionBackwardWorkItem,
-) -> u64 {
+fn met_atomics(microkernel: &HypercubeColGradMicrokernel, item: &DualContractGradWorkItem) -> u64 {
     match microkernel.meeting() {
-        QueryGradientMeeting::SharedMemory => {
+        RowGradMeeting::SharedMemory => {
             (microkernel.plane_count() * microkernel.seq_q() * item.head_dim) as u64
         }
-        QueryGradientMeeting::Apart => 0,
+        RowGradMeeting::Apart => 0,
     }
 }

@@ -16,9 +16,9 @@ use cubek_compose::{
     AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     plane_composition_kernel,
 };
-use cubek_microkernel::attention::{B, G, KV, Q, S};
-use cubek_microkernel::attention_backward::query_gradient::plane::{
-    PlaneQueryGradientMicrokernel, PlaneQueryGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract::{B, G, KV, Q, S};
+use cubek_microkernel::dual_contract_grad::row_grad::plane::{
+    PlaneRowGradMicrokernel, PlaneRowGradMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -32,7 +32,7 @@ pub struct PlaneFragmentQueryGradientRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneFragmentQueryGradientRoutineSettings {
-    pub microkernel: PlaneQueryGradientMicrokernelSettings,
+    pub microkernel: PlaneRowGradMicrokernelSettings,
     /// Planes the launch groups in one cube.
     pub planes: NonZeroUsize,
     /// How a plane holds its stages.
@@ -40,10 +40,8 @@ pub struct PlaneFragmentQueryGradientRoutineSettings {
 }
 
 /// What [`PlaneFragmentQueryGradientRoutine`] launches.
-pub type PlaneFragmentQueryGradientBlueprint = AttentionBackwardWalk<
-    PlaneQueryGradientMicrokernel,
-    PlaneFragmentAttentionBackwardSharedMemory,
->;
+pub type PlaneFragmentQueryGradientBlueprint =
+    AttentionBackwardWalk<PlaneRowGradMicrokernel, PlaneFragmentAttentionBackwardSharedMemory>;
 
 impl PlaneFragmentQueryGradientRoutine {
     /// A plane is as many units as the device issues its matrix instruction on, and it walks its
@@ -60,7 +58,7 @@ impl PlaneFragmentQueryGradientRoutine {
         settings: &PlaneFragmentQueryGradientRoutineSettings,
     ) -> Result<PlaneFragmentQueryGradientBlueprint, Decline> {
         let item = problem.work_item();
-        let microkernel = PlaneQueryGradientMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let microkernel = PlaneRowGradMicrokernel::best(hw, &item, &settings.microkernel)?;
         let planes = settings.planes.get();
         let partitioning = Partitioning::new(
             problem.space(),
@@ -145,11 +143,11 @@ impl PlaneFragmentQueryGradientRoutine {
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(
             [
-                operands.query.arg(),
-                operands.key.arg(),
-                operands.value.arg(),
+                operands.lhs.arg(),
+                operands.rhs0.arg(),
+                operands.rhs1.arg(),
                 operands.out.arg(),
-                operands.out_gradient.arg(),
+                operands.out_grad.arg(),
                 operands.logsumexp.arg(),
             ],
             problem.seq_q as u32,
@@ -168,8 +166,8 @@ impl PlaneFragmentQueryGradientRoutine {
                 1,
                 kb_operands,
                 ComptimeOptionArgs::None,
-                OutputArgs::Tensor(operands.query_gradient.arg()),
-                ComptimeOptionArgs::Some(Box::new(operands.delta.arg())),
+                OutputArgs::Tensor(operands.lhs_grad.arg()),
+                ComptimeOptionArgs::Some(Box::new(operands.row_dot.arg())),
                 ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,

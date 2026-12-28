@@ -9,10 +9,10 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning};
-use cubek_microkernel::attention::{B, KV, Q};
-use cubek_microkernel::attention_backward::AttentionBackwardOperand;
-use cubek_microkernel::attention_backward::key_gradient::cube::{
-    CubeKeyGradientMicrokernel, CubeKeyGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract::{B, KV, Q};
+use cubek_microkernel::dual_contract_grad::DualContractGradOperand;
+use cubek_microkernel::dual_contract_grad::col_grad::cube::{
+    CubeColGradMicrokernel, CubeColGradMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -22,13 +22,13 @@ use cubek_std::microkernel::{KernelEstimate, Microkernel};
 /// ([`CubeStagedKeyGradientSumRoutine`](super::CubeStagedKeyGradientSumRoutine)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedKeyWalkSettings {
-    pub microkernel: CubeKeyGradientMicrokernelSettings,
+    pub microkernel: CubeColGradMicrokernelSettings,
     /// How a cube holds its stages.
     pub pipelining: Pipelining,
 }
 
 /// What a cube staged walk owned by the keys launches.
-pub type CubeStagedKeyWalkBlueprint = AttentionBackwardWalk<CubeKeyGradientMicrokernel, Pipelining>;
+pub type CubeStagedKeyWalkBlueprint = AttentionBackwardWalk<CubeColGradMicrokernel, Pipelining>;
 
 /// A cube staged walk owned by the keys, its cubes as `cubes` places them over the microkernel's
 /// tiling, one batch and key head at a time.
@@ -39,7 +39,7 @@ pub(super) fn key_walk(
     cubes: impl FnOnce(Levels) -> Result<Levels, Decline>,
 ) -> Result<CubeStagedKeyWalkBlueprint, Decline> {
     let item = problem.work_item();
-    let microkernel = CubeKeyGradientMicrokernel::best(hw, &item, &settings.microkernel)?;
+    let microkernel = CubeColGradMicrokernel::best(hw, &item, &settings.microkernel)?;
     let partitioning = Partitioning::new(
         problem.space(),
         cubes(microkernel.tiling())?.batches(&[B, KV]).build(),
@@ -70,7 +70,7 @@ pub(super) fn key_walk(
 pub(crate) fn key_walk_count(
     problem: &AttentionBackwardProblem,
     partitioning: &Partitioning,
-    microkernel: &CubeKeyGradientMicrokernel,
+    microkernel: &CubeColGradMicrokernel,
     ring: &Pipelining,
     written: KeyGradientElement,
 ) -> WalkCount {
@@ -87,7 +87,7 @@ pub(crate) fn key_walk_count(
     for read in &mut count.reads {
         if matches!(
             read.operand,
-            AttentionBackwardOperand::Logsumexp | AttentionBackwardOperand::Delta
+            DualContractGradOperand::Logsumexp | DualContractGradOperand::RowDot
         ) {
             read.movers = planes as u64;
         }

@@ -12,8 +12,8 @@ use cubek_compose::{
     AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
     hypercube_composition_kernel,
 };
-use cubek_microkernel::attention::S;
-use cubek_microkernel::attention_backward::AttentionBackwardOperand;
+use cubek_microkernel::dual_contract::S;
+use cubek_microkernel::dual_contract_grad::DualContractGradOperand;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::scope::Scope;
@@ -73,7 +73,7 @@ impl HypercubeKeyGradientQuerySumRoutine {
             &binding,
             walk,
             &query_sum.0,
-            AttentionBackwardOperand::QueryGradient,
+            DualContractGradOperand::LhsGrad,
         )?;
         let operands = binding.operands;
 
@@ -89,12 +89,12 @@ impl HypercubeKeyGradientQuerySumRoutine {
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(
             [
-                operands.query.arg(),
-                operands.key.arg(),
-                operands.value.arg(),
-                operands.out_gradient.arg(),
+                operands.lhs.arg(),
+                operands.rhs0.arg(),
+                operands.rhs1.arg(),
+                operands.out_grad.arg(),
                 operands.logsumexp.arg(),
-                operands.delta.arg(),
+                operands.row_dot.arg(),
             ],
             problem.seq_q as u32,
             problem.seq_kv as u32,
@@ -113,8 +113,8 @@ impl HypercubeKeyGradientQuerySumRoutine {
                 1,
                 kb_operands,
                 ComptimeOptionArgs::None,
-                OutputArgs::Tensor(operands.key_gradient.arg()),
-                ComptimeOptionArgs::Some(Box::new(operands.value_gradient.arg())),
+                OutputArgs::Tensor(operands.rhs0_grad.arg()),
+                ComptimeOptionArgs::Some(Box::new(operands.rhs1_grad.arg())),
                 ComptimeOptionArgs::None,
                 ComptimeOptionArgs::Some(raw_out),
                 ComptimeOptionArgs::None,

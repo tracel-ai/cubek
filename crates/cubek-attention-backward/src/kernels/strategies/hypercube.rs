@@ -10,11 +10,11 @@ use crate::kernels::{
 };
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::attention::plane::ScoreHolder;
-use cubek_microkernel::attention_backward::delta::plane::PlaneDeltaMicrokernelSettings;
-use cubek_microkernel::attention_backward::key_gradient::hypercube::{
-    HypercubeKeyGradientMicrokernel, HypercubeKeyGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract::plane::ScoreHolder;
+use cubek_microkernel::dual_contract_grad::col_grad::hypercube::{
+    HypercubeColGradMicrokernel, HypercubeColGradMicrokernelSettings,
 };
+use cubek_microkernel::row_reduce::plane::dot::PlaneRowDotMicrokernelSettings;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 
@@ -28,8 +28,8 @@ pub struct HypercubeAttentionBackward;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeAttentionBackwardSettings {
-    pub delta: PlaneDeltaMicrokernelSettings,
-    pub key_gradient: HypercubeKeyGradientMicrokernelSettings,
+    pub delta: PlaneRowDotMicrokernelSettings,
+    pub key_gradient: HypercubeColGradMicrokernelSettings,
     /// How a cube holds its stages.
     pub pipelining: Pipelining,
     /// How the key walk's cubes take the heads of a group.
@@ -38,8 +38,8 @@ pub struct HypercubeAttentionBackwardSettings {
 
 impl HypercubeAttentionBackwardSettings {
     pub const DEFAULT: Self = Self {
-        delta: PlaneDeltaMicrokernelSettings::DEFAULT,
-        key_gradient: HypercubeKeyGradientMicrokernelSettings::DEFAULT,
+        delta: PlaneRowDotMicrokernelSettings::DEFAULT,
+        key_gradient: HypercubeColGradMicrokernelSettings::DEFAULT,
         pipelining: Pipelining::SINGLE,
         key_heads: KeyHeads::Together,
     };
@@ -72,7 +72,7 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
     /// heads apart.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = HypercubeAttentionBackwardSettings::DEFAULT;
-        let keys = HypercubeKeyGradientMicrokernel::settings(hw)
+        let keys = HypercubeColGradMicrokernel::settings(hw)
             .into_iter()
             .skip(1)
             .map(|key_gradient| Self::Settings {
@@ -86,7 +86,7 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
         });
         // A key walk holding its score in fragments runs nothing but its products between two
         // fills, so its next stage lands under them: each such setting with two stages in flight.
-        let score_holding = HypercubeKeyGradientMicrokernel::settings(hw)
+        let score_holding = HypercubeColGradMicrokernel::settings(hw)
             .into_iter()
             .filter(|key_gradient| key_gradient.holder() == ScoreHolder::Fragments)
             .flat_map(|key_gradient| {

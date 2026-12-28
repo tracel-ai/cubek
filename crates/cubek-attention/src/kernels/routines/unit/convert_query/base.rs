@@ -56,7 +56,7 @@ impl UnitConvertQueryAttentionProblem {
     pub fn for_query(problem: &AttentionRoutineProblem, served: ElemType) -> Self {
         Self {
             element_count: problem.distinct_query_count,
-            stored: problem.elements.query,
+            stored: problem.elements.lhs,
             served,
             workspace: problem.workspace,
         }

@@ -56,7 +56,7 @@ impl BlockPageReader {
     ///
     /// # Errors
     ///
-    /// [`INDEXED_VISIBILITY_UNREAD`] at any visibility but [`AttentionVisibility::Attended`],
+    /// [`INDEXED_VISIBILITY_UNREAD`] at any visibility but [`AttentionVisibility::All`],
     /// [`KEY_BLOCK_SPLITS_A_PAGE`] where a block straddles a page or the key and value buffers
     /// place their blocks apart, [`KEY_BLOCKS_UNPLACED`] where a buffer leaves a block no place of
     /// its own, [`PAGE_TABLE_UNREAD`] for a list of other sequences, [`BLOCK_PAGES_UNCOUNTED`]
@@ -108,7 +108,7 @@ impl BlockPageReader {
         else {
             return Ok(None);
         };
-        if visibility != AttentionVisibility::Attended {
+        if visibility != AttentionVisibility::All {
             return Err(INDEXED_VISIBILITY_UNREAD);
         }
         let sequences = kv

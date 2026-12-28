@@ -11,14 +11,15 @@ use cubecl::ir::ElemType;
 use cubecl::prelude::{CubeCount, CubeDim, TensorArg};
 use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::{Launcher, TileTensorLaunch};
-use cubek_microkernel::attention::cube::CubeUnstagedAttentionMicrokernelSettings;
-use cubek_microkernel::attention::hypercube::{
-    HypercubeUnstagedAttentionMicrokernel, HypercubeUnstagedAttentionMicrokernelSettings,
+use cubek_microkernel::dual_contract::DualContractOperand;
+use cubek_microkernel::dual_contract::cube::CubeUnstagedDualContractMicrokernelSettings;
+use cubek_microkernel::dual_contract::hypercube::{
+    HypercubeUnstagedDualContractMicrokernel, HypercubeUnstagedDualContractMicrokernelSettings,
 };
-use cubek_microkernel::attention::plane::PlaneShuffleAttentionMicrokernelSettings;
-use cubek_microkernel::attention::{AttentionOperand, AttentionVisibility};
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
+use cubek_microkernel::dual_contract::plane::PlaneShuffleDualContractMicrokernelSettings;
+use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
 use cubek_std::Hardware;
+use cubek_std::band::BandVisibility as AttentionVisibility;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
 
@@ -55,8 +56,8 @@ pub struct HypercubeShuffleLaunch<'a> {
     pub query_count: u32,
     pub key_count: u32,
     pub scale: f32,
-    pub microkernel: HypercubeUnstagedAttentionMicrokernel,
-    pub shape: HypercubeSplitKeysMergeMicrokernel,
+    pub microkernel: HypercubeUnstagedDualContractMicrokernel,
+    pub shape: HypercubeOnlineSoftmaxMergeMicrokernel,
     pub visibility: AttentionVisibility,
     /// The elements a kernel over tiles reads each operand in.
     pub operand_elements: [ElemType; 5],
@@ -73,7 +74,7 @@ impl<'a> HypercubeShuffleLaunch<'a> {
         binding: AttentionBinding,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
         grid: Grid,
-        shape: HypercubeSplitKeysMergeMicrokernel,
+        shape: HypercubeOnlineSoftmaxMergeMicrokernel,
         slots: [TensorArg; 3],
     ) -> (Self, AttentionCacheBinding) {
         let problem = tensors.problem();
@@ -81,7 +82,7 @@ impl<'a> HypercubeShuffleLaunch<'a> {
             client: tensors.client(),
             cube_count: grid.launch.cube_count,
             cube_dim: grid.launch.cube_dim,
-            width_scalars: blueprint.widths.query,
+            width_scalars: blueprint.widths.lhs,
             launcher: binding.launcher,
             query: binding.query,
             tables: binding.tables,
@@ -102,12 +103,12 @@ impl<'a> HypercubeShuffleLaunch<'a> {
 }
 
 pub type HypercubeShuffleAttentionRoutineBlueprint =
-    AttentionBlueprint<HypercubeUnstagedAttentionMicrokernel>;
+    AttentionBlueprint<HypercubeUnstagedDualContractMicrokernel>;
 
 /// The settings of either hypercube shuffle: they differ only in where the partials meet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeShuffleAttentionRoutineSettings {
-    pub microkernel: HypercubeUnstagedAttentionMicrokernelSettings,
+    pub microkernel: HypercubeUnstagedDualContractMicrokernelSettings,
     /// Cubes sharing one box, each on its own run of the keys: part of the partitioning, which
     /// distributes it whatever the keys.
     pub cubes_along_keys: NonZeroUsize,
@@ -129,7 +130,7 @@ impl HypercubeShuffleAttentionRoutineSettings {
     /// The plane shuffle's default on thirty-two cubes a box: a decode step's group of four over a
     /// cache of thousands of keys, on a device of a few dozen cores.
     pub const DEFAULT: Self = Self {
-        microkernel: HypercubeUnstagedAttentionMicrokernelSettings::DEFAULT,
+        microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
         cubes_along_keys: NonZeroUsize::new(32).unwrap(),
     };
 }
@@ -146,7 +147,7 @@ impl core::fmt::Display for HypercubeShuffleAttentionRoutineSettings {
 
 impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = HypercubeUnstagedAttentionMicrokernel;
+    type Microkernel = HypercubeUnstagedDualContractMicrokernel;
     type Settings = HypercubeShuffleAttentionRoutineSettings;
     type Blueprint = HypercubeShuffleAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
@@ -174,7 +175,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         let mut settings: Vec<Self::Settings> = [8, 16, 32]
             .into_iter()
             .flat_map(|cubes| {
-                HypercubeUnstagedAttentionMicrokernelSettings::DEFAULT
+                HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT
                     .listed()
                     .into_iter()
                     .map(move |microkernel| Self::Settings {
@@ -186,27 +187,27 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         // The default first: a stable sort keeps the rest in order.
         settings.sort_by_key(|settings| *settings != lead);
         let with_plane = |plane| Self::Settings {
-            microkernel: HypercubeUnstagedAttentionMicrokernelSettings {
-                cube: CubeUnstagedAttentionMicrokernelSettings {
+            microkernel: HypercubeUnstagedDualContractMicrokernelSettings {
+                cube: CubeUnstagedDualContractMicrokernelSettings {
                     plane,
                     ..lead.microkernel.cube
                 },
             },
             ..lead
         };
-        let lead_plane = PlaneShuffleAttentionMicrokernelSettings::DEFAULT;
+        let lead_plane = PlaneShuffleDualContractMicrokernelSettings::DEFAULT;
         settings.extend([2, 4].map(|cubes| Self::Settings {
             cubes_along_keys: count(cubes),
             ..lead
         }));
         settings.extend([1, 8].map(|keys_in_flight| {
-            with_plane(PlaneShuffleAttentionMicrokernelSettings {
+            with_plane(PlaneShuffleDualContractMicrokernelSettings {
                 keys_in_flight: count(keys_in_flight),
                 ..lead_plane
             })
         }));
         for (units_per_key, keys_in_flight) in [(4, 1), (4, 2), (4, 4), (4, 8), (8, 1), (8, 8)] {
-            settings.push(with_plane(PlaneShuffleAttentionMicrokernelSettings {
+            settings.push(with_plane(PlaneShuffleDualContractMicrokernelSettings {
                 units_per_key: count(units_per_key),
                 keys_in_flight: count(keys_in_flight),
                 ..lead_plane
@@ -232,9 +233,9 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
                             continue;
                         }
                         settings.push(Self::Settings {
-                            microkernel: HypercubeUnstagedAttentionMicrokernelSettings {
-                                cube: CubeUnstagedAttentionMicrokernelSettings {
-                                    plane: PlaneShuffleAttentionMicrokernelSettings {
+                            microkernel: HypercubeUnstagedDualContractMicrokernelSettings {
+                                cube: CubeUnstagedDualContractMicrokernelSettings {
+                                    plane: PlaneShuffleDualContractMicrokernelSettings {
                                         units_per_key: count(32),
                                         keys_in_flight: count(keys_in_flight),
                                         ..lead_plane
@@ -255,9 +256,9 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
                 for cubes in [4, 8] {
                     for planes in [1, 2] {
                         settings.push(Self::Settings {
-                            microkernel: HypercubeUnstagedAttentionMicrokernelSettings {
-                                cube: CubeUnstagedAttentionMicrokernelSettings {
-                                    plane: PlaneShuffleAttentionMicrokernelSettings {
+                            microkernel: HypercubeUnstagedDualContractMicrokernelSettings {
+                                cube: CubeUnstagedDualContractMicrokernelSettings {
+                                    plane: PlaneShuffleDualContractMicrokernelSettings {
                                         seq_q: count(seq_q),
                                         units_per_key: count(32),
                                         keys_in_flight: count(2),
@@ -272,7 +273,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
                 }
             }
         } else {
-            settings.push(with_plane(PlaneShuffleAttentionMicrokernelSettings {
+            settings.push(with_plane(PlaneShuffleDualContractMicrokernelSettings {
                 units_per_key: count(32),
                 ..lead_plane
             }));
@@ -283,9 +284,9 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
     /// Nothing of its own: it only distributes the cubes, and their microkernel makes every
     /// access.
     fn vectorize(
-        microkernel: &HypercubeUnstagedAttentionMicrokernel,
+        microkernel: &HypercubeUnstagedDualContractMicrokernel,
         partitioning: &AttentionPartitioning,
-        vectorization: &mut Vectorization<AttentionOperand>,
+        vectorization: &mut Vectorization<DualContractOperand>,
     ) {
         microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
@@ -339,7 +340,7 @@ impl<M: HypercubeShuffleMerge> Routine for HypercubeShuffleAttentionRoutine<M> {
         M::MERGE.admits(hw)?;
         let item = problem.work_item();
         let microkernel =
-            HypercubeUnstagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+            HypercubeUnstagedDualContractMicrokernel::best(hw, &item, &settings.microkernel)?;
         let partitioning = match problem.queries {
             QueryLayout::EndToEnd { .. } => AttentionPartitioning::split_keys_packed_queries(
                 problem.space(),
@@ -375,7 +376,7 @@ impl<M: HypercubeShuffleMerge> HypercubeShuffleAttentionRoutine<M> {
     pub fn slots_shape(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeShuffleAttentionRoutineBlueprint,
-    ) -> HypercubeSplitKeysMergeMicrokernel {
+    ) -> HypercubeOnlineSoftmaxMergeMicrokernel {
         blueprint.microkernel.cubes_merge(
             &problem.work_item(),
             blueprint.partitioning.cubes_along_keys(),
@@ -407,7 +408,7 @@ mod tests {
         PartialHypercubeShuffleMerge,
     };
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_microkernel::attention::{Q, S};
+    use cubek_microkernel::dual_contract::{Q, S};
     use cubek_std::devices;
     use std::collections::BTreeSet;
 
@@ -472,8 +473,8 @@ mod tests {
                         .expect("every setting should prepare");
                         let widths = &blueprint.widths;
                         assert_eq!(
-                            [widths.key, widths.value],
-                            [widths.query; 2],
+                            [widths.rhs0, widths.rhs1],
+                            [widths.lhs; 2],
                             "{settings} on {hw:?}"
                         );
                     }
@@ -518,7 +519,7 @@ mod tests {
             let hw = devices::rdna_range();
             for settings in HypercubeShuffleAttentionRoutine::<M>::settings(&devices::m2_pro()) {
                 let unserved = Decline::Unserved {
-                    why: HypercubeUnstagedAttentionMicrokernel::decline(&settings.microkernel),
+                    why: HypercubeUnstagedDualContractMicrokernel::decline(&settings.microkernel),
                 };
                 for problem in problems() {
                     let declined =
@@ -692,7 +693,7 @@ mod tests {
         let declined = HypercubeShufflePartialAttentionRoutine::prepare(&hw, &decode, &settings);
 
         let unserved = Decline::Unserved {
-            why: HypercubeUnstagedAttentionMicrokernel::decline(&settings.microkernel),
+            why: HypercubeUnstagedDualContractMicrokernel::decline(&settings.microkernel),
         };
         assert_eq!(declined.err(), Some(unserved));
     }

@@ -5,7 +5,7 @@ use crate::kernels::{
     AttentionBlueprint, AttentionRoutine, AttentionRoutineProblem,
     PartialSlotsAttentionWorkspaceView, PlaneSplitKeysMergeAttentionProblem,
 };
-use cubek_microkernel::attention::AttentionMicrokernel;
+use cubek_microkernel::dual_contract::DualContractMicrokernel;
 
 /// A routine that writes partial attention: the cubes sharing each box of queries walk their own
 /// runs of the keys, each leaving its queries' output, unnormalized, and their softmax state in a
@@ -21,7 +21,7 @@ use cubek_microkernel::attention::AttentionMicrokernel;
 ///   `blueprint` for `problem`.
 /// - [`slot_width`](Self::slot_width) equals the vector width at which the split-keys merge reads
 ///   `slot_out`, dividing `value_dim_count`.
-pub trait PartialAttentionRoutine<M: AttentionMicrokernel, SM = ()>:
+pub trait PartialAttentionRoutine<M: DualContractMicrokernel, SM = ()>:
     AttentionRoutine<M, SM, Kept = PartialSlotsAttentionWorkspaceView>
 {
     /// The merge of the slots `blueprint` leaves for `problem`, as the split-keys merge reads

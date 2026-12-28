@@ -1,5 +1,5 @@
 use cubecl::ir::{ElemType, FloatKind};
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
+use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 use cubek_test_utils::CatalogEntry;
 
 /// Query and output element type.
@@ -30,14 +30,14 @@ impl AttentionDtype {
 
 /// How the KV cache is stored for a benchmark row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttentionCacheKind {
+pub enum DualContractCacheKind {
     Dense,
     Paged16,
     Fp8E4m3,
     Packed4Bit { qjl: bool },
 }
 
-impl AttentionCacheKind {
+impl DualContractCacheKind {
     pub fn as_tag(self) -> &'static str {
         match self {
             Self::Dense => "dense",
@@ -60,11 +60,11 @@ pub struct AttentionSpec {
     pub head_dim: usize,
     pub dtype: AttentionDtype,
     pub visibility: AttentionVisibility,
-    pub cache: AttentionCacheKind,
+    pub cache: DualContractCacheKind,
 }
 
 const CAUSAL: AttentionVisibility = AttentionVisibility::Causal {
-    queries: QueryPlacement::Last,
+    anchor: QueryPlacement::Last,
 };
 
 const DTYPES: &[AttentionDtype] = &[
@@ -73,12 +73,12 @@ const DTYPES: &[AttentionDtype] = &[
     AttentionDtype::F32,
 ];
 
-const CACHES: &[AttentionCacheKind] = &[
-    AttentionCacheKind::Dense,
-    AttentionCacheKind::Paged16,
-    AttentionCacheKind::Fp8E4m3,
-    AttentionCacheKind::Packed4Bit { qjl: false },
-    AttentionCacheKind::Packed4Bit { qjl: true },
+const CACHES: &[DualContractCacheKind] = &[
+    DualContractCacheKind::Dense,
+    DualContractCacheKind::Paged16,
+    DualContractCacheKind::Fp8E4m3,
+    DualContractCacheKind::Packed4Bit { qjl: false },
+    DualContractCacheKind::Packed4Bit { qjl: true },
 ];
 
 struct ShapeEntry {
@@ -126,7 +126,7 @@ pub fn problems() -> Vec<CatalogEntry<AttentionSpec>> {
             seq_q: 512,
             seq_kv: 512,
             head_dim: 64,
-            visibility: AttentionVisibility::Attended,
+            visibility: AttentionVisibility::All,
         },
         ShapeEntry {
             tag: "decode_gqa_1024",

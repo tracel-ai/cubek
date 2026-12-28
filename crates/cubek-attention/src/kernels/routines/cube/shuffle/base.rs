@@ -11,9 +11,9 @@ use cubek_compose::{
     AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawTensorLaunch,
     cube_composition_kernel,
 };
-use cubek_microkernel::attention::AttentionOperand;
-use cubek_microkernel::attention::cube::{
-    CubeUnstagedAttentionMicrokernel, CubeUnstagedAttentionMicrokernelSettings,
+use cubek_microkernel::dual_contract::DualContractOperand;
+use cubek_microkernel::dual_contract::cube::{
+    CubeUnstagedDualContractMicrokernel, CubeUnstagedDualContractMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -30,7 +30,7 @@ pub struct CubeShuffleAttentionRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeShuffleAttentionRoutineSettings {
-    pub microkernel: CubeUnstagedAttentionMicrokernelSettings,
+    pub microkernel: CubeUnstagedDualContractMicrokernelSettings,
     /// The order the cubes take the boxes of queries in: part of the partitioning.
     pub queries: QueryOrder,
 }
@@ -38,7 +38,7 @@ pub struct CubeShuffleAttentionRoutineSettings {
 impl CubeShuffleAttentionRoutineSettings {
     /// Four planes of the plane shuffle's default splitting one head's keys.
     pub const DEFAULT: Self = Self {
-        microkernel: CubeUnstagedAttentionMicrokernelSettings::DEFAULT,
+        microkernel: CubeUnstagedDualContractMicrokernelSettings::DEFAULT,
         queries: QueryOrder::InOrder,
     };
 }
@@ -50,20 +50,20 @@ impl core::fmt::Display for CubeShuffleAttentionRoutineSettings {
 }
 
 pub type CubeShuffleAttentionRoutineBlueprint =
-    AttentionBlueprint<CubeUnstagedAttentionMicrokernel>;
+    AttentionBlueprint<CubeUnstagedDualContractMicrokernel>;
 
 impl Routine for CubeShuffleAttentionRoutine {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = CubeUnstagedAttentionMicrokernel;
+    type Microkernel = CubeUnstagedDualContractMicrokernel;
     type Settings = CubeShuffleAttentionRoutineSettings;
     type Blueprint = CubeShuffleAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
     /// Its microkernel's settings
-    /// ([`CubeUnstagedAttentionMicrokernelSettings::listed`]) in query order, then its
+    /// ([`CubeUnstagedDualContractMicrokernelSettings::listed`]) in query order, then its
     /// microkernel's lead with the boxes taken last first.
     fn settings(_hw: &Hardware) -> Vec<Self::Settings> {
-        CubeUnstagedAttentionMicrokernelSettings::DEFAULT
+        CubeUnstagedDualContractMicrokernelSettings::DEFAULT
             .listed()
             .into_iter()
             .map(|microkernel| Self::Settings {
@@ -78,9 +78,9 @@ impl Routine for CubeShuffleAttentionRoutine {
     }
     /// Nothing of its own: it walks cubes, and its microkernel makes every access.
     fn vectorize(
-        microkernel: &CubeUnstagedAttentionMicrokernel,
+        microkernel: &CubeUnstagedDualContractMicrokernel,
         partitioning: &AttentionPartitioning,
-        vectorization: &mut Vectorization<AttentionOperand>,
+        vectorization: &mut Vectorization<DualContractOperand>,
     ) {
         microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
@@ -115,7 +115,8 @@ impl Routine for CubeShuffleAttentionRoutine {
             return Err(ATTENTION_PACKED_UNREAD);
         }
         let item = problem.work_item();
-        let microkernel = CubeUnstagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let microkernel =
+            CubeUnstagedDualContractMicrokernel::best(hw, &item, &settings.microkernel)?;
         let packed = PackedQueryGrid::for_problem(
             hw,
             problem,
@@ -156,7 +157,7 @@ impl Routine for CubeShuffleAttentionRoutine {
     }
 }
 
-impl AttentionRoutine<CubeUnstagedAttentionMicrokernel> for CubeShuffleAttentionRoutine {
+impl AttentionRoutine<CubeUnstagedDualContractMicrokernel> for CubeShuffleAttentionRoutine {
     type Kept = EmptyAttentionWorkspaceView;
 
     fn kept_shape(
@@ -216,7 +217,7 @@ impl AttentionRoutine<CubeUnstagedAttentionMicrokernel> for CubeShuffleAttention
                 tensors.client(),
                 grid.launch.cube_count,
                 grid.launch.cube_dim,
-                blueprint.widths.query,
+                blueprint.widths.lhs,
                 operands,
                 ComptimeOptionArgs::None,
                 OutputArgs::Tensor(binding.out),
@@ -238,7 +239,7 @@ mod tests {
     };
     use crate::kernels::{AttentionCacheLayout, QueryLayout};
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_microkernel::attention::S;
+    use cubek_microkernel::dual_contract::S;
     use cubek_std::devices;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -296,8 +297,8 @@ mod tests {
             for (blueprint, _) in prepared {
                 let widths = &blueprint.widths;
                 assert_eq!(
-                    [widths.key, widths.value, widths.out],
-                    [widths.query; 3],
+                    [widths.rhs0, widths.rhs1, widths.out],
+                    [widths.lhs; 3],
                     "{hw:?}"
                 );
             }
@@ -313,7 +314,7 @@ mod tests {
                 for problem in problems() {
                     let declined = CubeShuffleAttentionRoutine::prepare(&hw, &problem, &settings);
                     let unserved = Decline::Unserved {
-                        why: CubeUnstagedAttentionMicrokernel::decline(&settings.microkernel),
+                        why: CubeUnstagedDualContractMicrokernel::decline(&settings.microkernel),
                     };
                     assert_eq!(declined.err(), Some(unserved), "{settings} on {hw:?}");
                 }
@@ -413,7 +414,7 @@ mod tests {
         let declined = CubeShuffleAttentionRoutine::prepare(&hw, &decode, &settings);
 
         let unserved = Decline::Unserved {
-            why: CubeUnstagedAttentionMicrokernel::decline(&settings.microkernel),
+            why: CubeUnstagedDualContractMicrokernel::decline(&settings.microkernel),
         };
         assert_eq!(declined.err(), Some(unserved));
     }

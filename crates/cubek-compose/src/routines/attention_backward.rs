@@ -5,15 +5,16 @@ use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Partitioning, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::attention::{AttentionVisibility, G, VisibleKeys};
-use cubek_microkernel::attention_backward::delta::plane::PlaneDeltaMicrokernel;
-use cubek_microkernel::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernel;
-use cubek_microkernel::attention_backward::key_gradient::hypercube::HypercubeKeyGradientMicrokernel;
-use cubek_microkernel::attention_backward::key_gradient::plane::PlaneKeyGradientMicrokernel;
-use cubek_microkernel::attention_backward::key_gradient::unit::UnitKeyGradientMicrokernel;
-use cubek_microkernel::attention_backward::query_gradient::cube::CubeQueryGradientMicrokernel;
-use cubek_microkernel::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
-use cubek_microkernel::attention_backward::query_gradient::unit::UnitQueryGradientMicrokernel;
+use cubek_microkernel::dual_contract::{G, VisibleSteps};
+use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::col_grad::hypercube::HypercubeColGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::col_grad::plane::PlaneColGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::col_grad::unit::UnitColGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::row_grad::cube::CubeRowGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::row_grad::plane::PlaneRowGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::row_grad::unit::UnitRowGradMicrokernel;
+use cubek_microkernel::row_reduce::plane::dot::PlaneRowDotMicrokernel;
+use cubek_std::band::BandVisibility as AttentionVisibility;
 
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
@@ -67,7 +68,7 @@ fn run_unit_query_gradient<Sum: Float, D: ServedDestination>(
     served: &D,
     delta: &Tile,
     partitioning: &Partitioning,
-    #[comptime] microkernel: UnitQueryGradientMicrokernel,
+    #[comptime] microkernel: UnitRowGradMicrokernel,
     #[comptime] visibility: AttentionVisibility,
 ) {
     let q = operands.input0_tile(partitioning);
@@ -81,11 +82,11 @@ fn run_unit_query_gradient<Sum: Float, D: ServedDestination>(
     let keys = operands.u32_scalar(1usize);
     let scale = operands.f32_scalar();
 
-    let visible = VisibleKeys::of_keys(keys, queries, visibility);
+    let visible = VisibleSteps::of_keys(keys, queries, visibility);
     let bias = visible.bias::<Sum>(partitioning);
     for unit in partitioning {
         let steps = visible.key_steps(&unit, microkernel.seq_q(), microkernel.seq_kv());
-        microkernel.runtime().query_gradient::<Sum>(
+        microkernel.runtime().row_grad::<Sum>(
             &unit,
             &d_q.at(&unit),
             &delta.at(&unit),
@@ -108,7 +109,7 @@ fn run_unit_key_gradient<Sum: Float, D: ServedDestination>(
     served: &D,
     d_v: &Tile,
     partitioning: &Partitioning,
-    #[comptime] microkernel: UnitKeyGradientMicrokernel,
+    #[comptime] microkernel: UnitColGradMicrokernel,
     #[comptime] visibility: AttentionVisibility,
 ) {
     let q = operands.input0_tile(partitioning);
@@ -122,11 +123,11 @@ fn run_unit_key_gradient<Sum: Float, D: ServedDestination>(
     let keys = operands.u32_scalar(1usize);
     let scale = operands.f32_scalar();
 
-    let visible = VisibleKeys::of_keys(keys, queries, visibility);
+    let visible = VisibleSteps::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);
     for unit in partitioning {
         let steps = visible.query_steps(&unit, microkernel.seq_kv(), microkernel.seq_q());
-        microkernel.runtime().key_gradient::<Sum>(
+        microkernel.runtime().col_grad::<Sum>(
             &unit,
             &d_k.at(&unit),
             &d_v.at(&unit),
@@ -226,7 +227,7 @@ fn run_plane_query_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     served: &D,
     delta: &Tile,
     partitioning: &Partitioning,
-    #[comptime] microkernel: PlaneQueryGradientMicrokernel,
+    #[comptime] microkernel: PlaneRowGradMicrokernel,
     #[comptime] pipelining: Pipelining,
     #[comptime] planes: usize,
     #[comptime] visibility: AttentionVisibility,
@@ -242,11 +243,11 @@ fn run_plane_query_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     let keys = operands.u32_scalar(1usize);
     let scale = operands.f32_scalar();
 
-    let visible = VisibleKeys::of_keys(keys, queries, visibility);
+    let visible = VisibleSteps::of_keys(keys, queries, visibility);
     let bias = visible.bias::<Sum>(partitioning);
     for plane in partitioning {
         let steps = visible.key_steps(&plane, microkernel.seq_q(), microkernel.seq_kv());
-        microkernel.runtime().query_gradient::<Sum, Stage>(
+        microkernel.runtime().row_grad::<Sum, Stage>(
             &plane,
             &d_q.at(&plane),
             &delta.at(&plane),
@@ -271,7 +272,7 @@ fn run_plane_key_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     served: &D,
     d_v: &Tile,
     partitioning: &Partitioning,
-    #[comptime] microkernel: PlaneKeyGradientMicrokernel,
+    #[comptime] microkernel: PlaneColGradMicrokernel,
     #[comptime] pipelining: Pipelining,
     #[comptime] planes: usize,
     #[comptime] visibility: AttentionVisibility,
@@ -287,11 +288,11 @@ fn run_plane_key_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     let keys = operands.u32_scalar(1usize);
     let scale = operands.f32_scalar();
 
-    let visible = VisibleKeys::of_keys(keys, queries, visibility);
+    let visible = VisibleSteps::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);
     for plane in partitioning {
         let steps = visible.query_steps(&plane, microkernel.seq_kv(), microkernel.seq_q());
-        microkernel.runtime().key_gradient::<Sum, Stage>(
+        microkernel.runtime().col_grad::<Sum, Stage>(
             &plane,
             &d_k.at(&plane),
             &d_v.at(&plane),
@@ -320,7 +321,7 @@ fn run_plane_delta<Sum: Float, D: ServedDestination>(
     let d_o = operands.input1_tile(partitioning);
     let delta = served.tile();
     for plane in partitioning {
-        PlaneDeltaMicrokernel::delta::<Sum>(
+        PlaneRowDotMicrokernel::row_dot::<Sum>(
             &plane,
             &delta.at(&plane),
             &d_o.at(&plane),
@@ -404,7 +405,7 @@ fn run_cube_query_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     served: &D,
     delta: &Tile,
     partitioning: &Partitioning,
-    #[comptime] microkernel: CubeQueryGradientMicrokernel,
+    #[comptime] microkernel: CubeRowGradMicrokernel,
     #[comptime] pipelining: Pipelining,
     #[comptime] visibility: AttentionVisibility,
 ) {
@@ -419,11 +420,11 @@ fn run_cube_query_gradient<Sum: Float, Stage: Float, D: ServedDestination>(
     let keys = operands.u32_scalar(1usize);
     let scale = operands.f32_scalar();
 
-    let visible = VisibleKeys::of_keys(keys, queries, visibility);
+    let visible = VisibleSteps::of_keys(keys, queries, visibility);
     let bias = visible.bias::<Sum>(partitioning);
     for cube in partitioning {
         let steps = visible.key_steps(&cube, microkernel.seq_q(), microkernel.seq_kv());
-        microkernel.runtime().query_gradient::<Sum, Stage>(
+        microkernel.runtime().row_grad::<Sum, Stage>(
             &cube,
             &d_q.at(&cube),
             &delta.at(&cube),
@@ -447,7 +448,7 @@ fn run_cube_key_gradient<Sum: Float, Stage: Float>(
     d_k: &Tile,
     d_v: &Tile,
     partitioning: &Partitioning,
-    #[comptime] microkernel: CubeKeyGradientMicrokernel,
+    #[comptime] microkernel: CubeColGradMicrokernel,
     #[comptime] pipelining: Pipelining,
     #[comptime] visibility: AttentionVisibility,
 ) {
@@ -461,11 +462,11 @@ fn run_cube_key_gradient<Sum: Float, Stage: Float>(
     let keys = operands.u32_scalar(1usize);
     let scale = operands.f32_scalar();
 
-    let visible = VisibleKeys::of_keys(keys, queries, visibility);
+    let visible = VisibleSteps::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);
     for cube in partitioning {
         let steps = visible.query_steps(&cube, microkernel.seq_kv(), microkernel.seq_q());
-        microkernel.runtime().key_gradient::<Sum, Stage>(
+        microkernel.runtime().col_grad::<Sum, Stage>(
             &cube,
             &d_k.at(&cube),
             &d_v.at(&cube),
@@ -491,7 +492,7 @@ pub fn run_hypercube_attention_backward<EA: Numeric, EL: Numeric, D: ServedDesti
     aux0: &ComptimeOption<Tile>,
     raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeKeyGradientMicrokernel,
+    #[comptime] microkernel: HypercubeColGradMicrokernel,
     #[comptime] pipelining: Pipelining,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] atomic_kv: bool,
@@ -535,7 +536,7 @@ fn run_hypercube_key_gradient<Sum: Float, Stage: Float>(
     d_v: &Tile,
     d_q: &Tile,
     partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeKeyGradientMicrokernel,
+    #[comptime] microkernel: HypercubeColGradMicrokernel,
     #[comptime] pipelining: Pipelining,
     #[comptime] visibility: AttentionVisibility,
 ) {
@@ -549,11 +550,11 @@ fn run_hypercube_key_gradient<Sum: Float, Stage: Float>(
     let keys = operands.u32_scalar(1usize);
     let scale = operands.f32_scalar();
 
-    let visible = VisibleKeys::of_keys(keys, queries, visibility);
+    let visible = VisibleSteps::of_keys(keys, queries, visibility);
     let bias = visible.keys_first_bias::<Sum>(partitioning);
     for cube in partitioning {
         let steps = visible.query_steps(&cube, microkernel.seq_kv(), microkernel.seq_q());
-        microkernel.runtime().key_gradient::<Sum, Stage>(
+        microkernel.runtime().col_grad::<Sum, Stage>(
             &cube,
             &d_k.at(&cube),
             &d_v.at(&cube),

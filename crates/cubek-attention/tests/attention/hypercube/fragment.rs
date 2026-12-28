@@ -4,8 +4,8 @@
 use core::num::NonZeroUsize;
 use cubecl::ir::FloatKind;
 use cubek_attention::{AttentionKernel, AttentionRoutineSettings, QueryOrder};
-use cubek_microkernel::attention::AttentionVisibility;
-use cubek_microkernel::attention::plane::QueryHolder;
+use cubek_microkernel::dual_contract::plane::LhsHolder;
+use cubek_std::band::BandVisibility as AttentionVisibility;
 use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
@@ -126,7 +126,7 @@ fn hypercube_fragment_windowed_long_matches_the_host() {
                     settings,
                     AttentionRoutineSettings::HypercubeFragmentPartial(settings)
                         if settings.cubes_along_keys.get() == count
-                            && settings.microkernel == cubek_microkernel::attention::hypercube::HypercubeStagedAttentionMicrokernelSettings::DEFAULT
+                            && settings.microkernel == cubek_microkernel::dual_contract::hypercube::HypercubeStagedDualContractMicrokernelSettings::DEFAULT
                 )
             })
             .cloned()
@@ -203,7 +203,7 @@ fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
         seq_kv: 256,
         head_dim: 128,
         val_dim: 128,
-        visibility: AttentionVisibility::Attended,
+        visibility: AttentionVisibility::All,
         keys: FloatKind::E4M3,
         values: FloatKind::E4M3,
         page_size: NonZeroUsize::new(64),
@@ -217,8 +217,8 @@ fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
         ..UNIFORM_PAGED_FP8
     };
     let is_decode_cube =
-        |cube: &cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings| {
-            cube.plane.query == QueryHolder::Registers
+        |cube: &cubek_microkernel::dual_contract::cube::CubeStagedDualContractMicrokernelSettings| {
+            cube.plane.query == LhsHolder::Registers
                 && cube.plane.seq_q.get() == 1
                 && matches!(cube.plane.seq_kv.get(), 4 | 8)
                 && cube.planes_along_queries.get() == 1

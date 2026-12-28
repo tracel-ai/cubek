@@ -2,7 +2,8 @@
 
 use cubecl::tile::{Partitioning, Region, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::attention::{AttentionVisibility, VisibleKeys};
+use cubek_microkernel::dual_contract::VisibleSteps;
+use cubek_std::band::BandVisibility as AttentionVisibility;
 
 /// The tables read a cell a score, where a launch binds them, which decide the keys a query sees
 /// and what their scores take.
@@ -43,7 +44,7 @@ pub struct ScoreTiles {
 
 #[cube]
 impl ScoreTiles {
-    /// The keys `owner`'s queries see ([`VisibleKeys::new`]) under these tables.
+    /// The keys `owner`'s queries see ([`VisibleSteps::new`]) under these tables.
     pub fn visible_keys(
         &self,
         len: &Tensor<u32>,
@@ -52,8 +53,8 @@ impl ScoreTiles {
         queries: u32,
         keys: u32,
         #[comptime] visibility: AttentionVisibility,
-    ) -> VisibleKeys {
-        VisibleKeys::new(
+    ) -> VisibleSteps {
+        VisibleSteps::new(
             len, query_ends, owner, queries, keys, &self.mask, visibility,
         )
         .with_distance_bias(&self.distance_bias)

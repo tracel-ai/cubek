@@ -15,7 +15,7 @@ use cubecl::client::Client;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::zspace::metadata::Metadata;
-use cubek_microkernel::attention::AttentionOperands;
+use cubek_microkernel::dual_contract::DualContractOperands;
 use cubek_std::tensor::PlainTensor;
 
 /// Admits the operands of an attention on one client into its tensors, every check made before
@@ -426,22 +426,22 @@ impl AttentionAdmitter {
             head_dim_count: head,
             value_dim_count: value,
             visibility,
-            elements: AttentionOperands {
-                query: query_elem,
-                key: key_elem,
-                value: value_elem,
+            elements: DualContractOperands {
+                lhs: query_elem,
+                rhs0: key_elem,
+                rhs1: value_elem,
                 out: out_view.elem(),
             },
-            elem_alignments: AttentionOperands {
-                query: query.elem_alignment(),
-                key: key_alignment,
-                value: value_alignment,
+            elem_alignments: DualContractOperands {
+                lhs: query.elem_alignment(),
+                rhs0: key_alignment,
+                rhs1: value_alignment,
                 out: out_view.elem_alignment(),
             },
-            start_bytes: AttentionOperands {
-                query: start(query),
-                key: key_start,
-                value: value_start,
+            start_bytes: DualContractOperands {
+                lhs: start(query),
+                rhs0: key_start,
+                rhs1: value_start,
                 out: start(out_view),
             },
             cache: kv.layout(),

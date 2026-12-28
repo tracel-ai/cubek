@@ -14,9 +14,9 @@ use cubek_compose::{
     AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     unit_composition_kernel,
 };
-use cubek_microkernel::attention::{B, G, KV, Q};
-use cubek_microkernel::attention_backward::query_gradient::unit::{
-    UnitQueryGradientMicrokernel, UnitQueryGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract::{B, G, KV, Q};
+use cubek_microkernel::dual_contract_grad::row_grad::unit::{
+    UnitRowGradMicrokernel, UnitRowGradMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -30,13 +30,13 @@ pub struct UnitQueryGradientRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitQueryGradientRoutineSettings {
-    pub microkernel: UnitQueryGradientMicrokernelSettings,
+    pub microkernel: UnitRowGradMicrokernelSettings,
     /// Planes the launch groups its units in, a cube.
     pub planes: NonZeroUsize,
 }
 
 /// What [`UnitQueryGradientRoutine`] launches.
-pub type UnitQueryGradientBlueprint = AttentionBackwardWalk<UnitQueryGradientMicrokernel>;
+pub type UnitQueryGradientBlueprint = AttentionBackwardWalk<UnitRowGradMicrokernel>;
 
 impl UnitQueryGradientRoutine {
     /// The units take the queries of every head.
@@ -51,7 +51,7 @@ impl UnitQueryGradientRoutine {
         settings: &UnitQueryGradientRoutineSettings,
     ) -> Result<UnitQueryGradientBlueprint, Decline> {
         let microkernel =
-            UnitQueryGradientMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
+            UnitRowGradMicrokernel::best(hw, &problem.work_item(), &settings.microkernel)?;
         let (cube, resources) = unit_cube(hw, settings.planes);
         let partitioning = Partitioning::new(
             problem.space(),
@@ -116,11 +116,11 @@ impl UnitQueryGradientRoutine {
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(
             [
-                operands.query.arg(),
-                operands.key.arg(),
-                operands.value.arg(),
+                operands.lhs.arg(),
+                operands.rhs0.arg(),
+                operands.rhs1.arg(),
                 operands.out.arg(),
-                operands.out_gradient.arg(),
+                operands.out_grad.arg(),
                 operands.logsumexp.arg(),
             ],
             problem.seq_q as u32,
@@ -139,8 +139,8 @@ impl UnitQueryGradientRoutine {
                 1,
                 kb_operands,
                 ComptimeOptionArgs::None,
-                OutputArgs::Tensor(operands.query_gradient.arg()),
-                ComptimeOptionArgs::Some(Box::new(operands.delta.arg())),
+                OutputArgs::Tensor(operands.lhs_grad.arg()),
+                ComptimeOptionArgs::Some(Box::new(operands.row_dot.arg())),
                 ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,

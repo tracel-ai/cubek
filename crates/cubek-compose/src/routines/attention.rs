@@ -4,20 +4,19 @@
 use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Dimension, Partitioning, Region, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::attention::cube::{
-    CubeStagedAttentionMicrokernel, CubeUnstagedAttentionMicrokernel,
+use cubek_microkernel::codebook::{PackedCodebookStepReader, TileStepReader};
+use cubek_microkernel::dual_contract::cube::{
+    CubeStagedDualContractMicrokernel, CubeUnstagedDualContractMicrokernel,
 };
-use cubek_microkernel::attention::hypercube::{
-    HypercubeStagedAttentionMicrokernel, HypercubeUnstagedAttentionMicrokernel,
+use cubek_microkernel::dual_contract::hypercube::{
+    HypercubeStagedDualContractMicrokernel, HypercubeUnstagedDualContractMicrokernel,
 };
-use cubek_microkernel::attention::plane::{PackedStepReads, TileStepReads};
-use cubek_microkernel::attention::unit::UnitAttentionMicrokernel;
-use cubek_microkernel::attention::{
-    AttentionVisibility, B, G, InterleavedStepTurn, KV, Q, S, VisibleKeys,
-};
-use cubek_microkernel::split_keys_merge::SlotBox;
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
-use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
+use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernel;
+use cubek_microkernel::dual_contract::{B, G, InterleavedStepTurn, KV, Q, S, VisibleSteps};
+use cubek_microkernel::online_softmax_merge::SplitStateBox;
+use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
+use cubek_microkernel::online_softmax_merge::plane::PlaneOnlineSoftmaxMergeMicrokernel;
+use cubek_std::band::BandVisibility as AttentionVisibility;
 
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
@@ -48,14 +47,14 @@ fn visible_keys_from_operands(
     keys: u32,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] with_query_ends: bool,
-) -> VisibleKeys {
+) -> VisibleSteps {
     let len = operands.raw_input0().as_tensor::<u32>();
     if with_query_ends {
         let query_ends: ComptimeOption<&Tensor<u32>> = operands.optional_raw_input1_u32();
-        VisibleKeys::new(len, &query_ends, owner, queries, keys, mask, visibility)
+        VisibleSteps::new(len, &query_ends, owner, queries, keys, mask, visibility)
             .with_distance_bias(distance_bias)
     } else {
-        VisibleKeys::new(
+        VisibleSteps::new(
             len,
             &ComptimeOption::new_None(),
             owner,
@@ -158,7 +157,7 @@ pub fn run_unit_attention<EA: Numeric, D: ServedDestination>(
     served: &D,
     logsumexp: &ComptimeOption<Tile>,
     partitioning: &Partitioning,
-    #[comptime] microkernel: UnitAttentionMicrokernel,
+    #[comptime] microkernel: UnitDualContractMicrokernel,
     #[comptime] visibility: AttentionVisibility,
 ) {
     let define!(Sum) = elem_of::<EA>();
@@ -178,7 +177,7 @@ fn run_unit_attention_typed<Sum: Float, D: ServedDestination>(
     served: &D,
     lse: &ComptimeOption<Tile>,
     partitioning: &Partitioning,
-    #[comptime] microkernel: UnitAttentionMicrokernel,
+    #[comptime] microkernel: UnitDualContractMicrokernel,
     #[comptime] visibility: AttentionVisibility,
 ) {
     let q = operands.input0_tile(partitioning);
@@ -207,7 +206,7 @@ fn run_unit_attention_typed<Sum: Float, D: ServedDestination>(
         let bias = visible.bias::<Sum>(partitioning);
         let steps = visible.key_steps(&unit, microkernel.seq_q(), microkernel.seq_kv());
 
-        microkernel.runtime().attention::<Sum>(
+        microkernel.runtime().dual_contract::<Sum>(
             &unit,
             &o.at(&unit),
             &lse.clone().map(|tile| tile.at(&unit)),
@@ -226,7 +225,7 @@ fn run_unit_attention_typed<Sum: Float, D: ServedDestination>(
 pub fn run_plane_split_keys_merge<EA: Numeric, E: Numeric, N: Size>(
     raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
-    #[comptime] merge: PlaneSplitKeysMergeMicrokernel,
+    #[comptime] merge: PlaneOnlineSoftmaxMergeMicrokernel,
 ) {
     let define!(Sum) = elem_of::<EA>();
     let define!(Out) = elem_of::<E>();
@@ -270,10 +269,10 @@ fn run_plane_merge_typed<Sum: Float, Out: Float, N: Size, NO: Size>(
     slot_max: &mut Tensor<Sum>,
     slot_sum: &mut Tensor<Sum>,
     partitioning: &Partitioning,
-    #[comptime] merge: PlaneSplitKeysMergeMicrokernel,
+    #[comptime] merge: PlaneOnlineSoftmaxMergeMicrokernel,
 ) {
     let cube = partitioning.walk().region(0);
-    let slot_box = SlotBox::new::<Sum>(
+    let slot_box = SplitStateBox::new::<Sum>(
         slot_max,
         cube.origin(B),
         cube.origin(KV),
@@ -299,7 +298,7 @@ pub fn run_cube_staged_attention<EA: Numeric, ER: Numeric, D: ServedDestination>
     served: &D,
     logsumexp: &ComptimeOption<Tile>,
     partitioning: &Partitioning,
-    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] microkernel: CubeStagedDualContractMicrokernel,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] compact: bool,
     #[comptime] storage: StageStorage,
@@ -324,7 +323,7 @@ fn run_cube_staged_entry<Sum: Float, Prob: Float, D: ServedDestination>(
     served: &D,
     lse: &ComptimeOption<Tile>,
     partitioning: &Partitioning,
-    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] microkernel: CubeStagedDualContractMicrokernel,
     #[comptime] storage: StageStorage,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] compact: bool,
@@ -419,7 +418,7 @@ fn run_cube_staged_one<Sum: Float, Prob: Float>(
     queries: u32,
     keys: u32,
     scale: f32,
-    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] microkernel: CubeStagedDualContractMicrokernel,
     #[comptime] storage: StageStorage,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] check_box_in_bounds: bool,
@@ -476,9 +475,9 @@ fn run_cube_staged_active<Sum: Float, Prob: Float>(
     value: &Tile,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
-    visible: &VisibleKeys,
+    visible: &VisibleSteps,
     scale: f32,
-    #[comptime] microkernel: CubeStagedAttentionMicrokernel,
+    #[comptime] microkernel: CubeStagedDualContractMicrokernel,
     #[comptime] storage: StageStorage,
 ) {
     let k = key.within(S, 0, visible.attended() as usize);
@@ -490,7 +489,7 @@ fn run_cube_staged_active<Sum: Float, Prob: Float>(
         microkernel.seq_kv(),
     );
     let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.seq_kv());
-    microkernel.runtime().attention::<Sum, Prob>(
+    microkernel.runtime().dual_contract::<Sum, Prob>(
         cube,
         &o.at(cube),
         &lse.clone().map(|tile| tile.at(cube)),
@@ -518,7 +517,7 @@ pub fn run_cube_shuffle_attention<
     served: &D,
     logsumexp: &ComptimeOption<Tile>,
     partitioning: &Partitioning,
-    #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
+    #[comptime] microkernel: CubeUnstagedDualContractMicrokernel,
     #[comptime] value_dim: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] compact: bool,
@@ -554,14 +553,14 @@ fn run_cube_shuffle_entry<
     served: &D,
     lse: &ComptimeOption<Tile>,
     partitioning: &Partitioning,
-    #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
+    #[comptime] microkernel: CubeUnstagedDualContractMicrokernel,
     #[comptime] value_dim: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] compact: bool,
 ) {
     let q = operands.input0_tile(partitioning);
-    let k = TileStepReads::<Ek>::from_tile(&operands.input1_tile(partitioning));
-    let v = TileStepReads::<Ev>::from_tile(&operands.input2_tile(partitioning));
+    let k = TileStepReader::<Ek>::from_tile(&operands.input1_tile(partitioning));
+    let v = TileStepReader::<Ev>::from_tile(&operands.input2_tile(partitioning));
     let mask = operands.optional_input4_tile(partitioning);
     let distance_bias = operands.optional_input5_tile(partitioning);
     let o = served.tile();
@@ -637,8 +636,8 @@ fn run_cube_shuffle_one<Sum: Float, Eq: Float, Ek: Float, Ev: Float, Eo: Float, 
     operands: &KernelOperands,
     cube: &Region,
     q: &Tile,
-    k: &TileStepReads<Ek>,
-    v: &TileStepReads<Ev>,
+    k: &TileStepReader<Ek>,
+    v: &TileStepReader<Ev>,
     o: &Tile,
     lse: &ComptimeOption<Tile>,
     mask: &ComptimeOption<Tile>,
@@ -646,7 +645,7 @@ fn run_cube_shuffle_one<Sum: Float, Eq: Float, Ek: Float, Ev: Float, Eo: Float, 
     queries: u32,
     keys: u32,
     scale: f32,
-    #[comptime] microkernel: CubeUnstagedAttentionMicrokernel,
+    #[comptime] microkernel: CubeUnstagedDualContractMicrokernel,
     #[comptime] value_dim: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] check_box_in_bounds: bool,
@@ -666,7 +665,7 @@ fn run_cube_shuffle_one<Sum: Float, Eq: Float, Ek: Float, Ev: Float, Eo: Float, 
             let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.region_keys());
             microkernel
                 .runtime()
-                .attention::<Sum, Eq, Eo, N, TileStepReads<Ek>, TileStepReads<Ev>>(
+                .dual_contract::<Sum, Eq, Eo, N, TileStepReader<Ek>, TileStepReader<Ev>>(
                     cube,
                     &o.at(cube),
                     &lse.clone().map(|tile| tile.at(cube)),
@@ -683,7 +682,7 @@ fn run_cube_shuffle_one<Sum: Float, Eq: Float, Ek: Float, Ev: Float, Eo: Float, 
         let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.region_keys());
         microkernel
             .runtime()
-            .attention::<Sum, Eq, Eo, N, TileStepReads<Ek>, TileStepReads<Ev>>(
+            .dual_contract::<Sum, Eq, Eo, N, TileStepReader<Ek>, TileStepReader<Ev>>(
                 cube,
                 &o.at(cube),
                 &lse.clone().map(|tile| tile.at(cube)),
@@ -714,8 +713,8 @@ pub fn run_hypercube_last_arrival_shuffle_attention<
     raw: &mut RawOutputs,
     arrivals: &[Atomic<u32>],
     partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeUnstagedAttentionMicrokernel,
-    #[comptime] merge: HypercubeSplitKeysMergeMicrokernel,
+    #[comptime] microkernel: HypercubeUnstagedDualContractMicrokernel,
+    #[comptime] merge: HypercubeOnlineSoftmaxMergeMicrokernel,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] packed: bool,
 ) {
@@ -732,15 +731,22 @@ pub fn run_hypercube_last_arrival_shuffle_attention<
         .as_owned::<Vector<Eo, Const<1>>>();
 
     if packed {
-        let key = PackedStepReads {
+        let key = PackedCodebookStepReader {
             tile: operands.input1_tile(partitioning),
             fixup: operands.optional_input3_tile(partitioning),
         };
-        let value = PackedStepReads {
+        let value = PackedCodebookStepReader {
             tile: operands.input2_tile(partitioning),
             fixup: ComptimeOption::new_None(),
         };
-        run_hypercube_last_arrival_reads::<Sum, Eq, Eo, N, PackedStepReads, PackedStepReads>(
+        run_hypercube_last_arrival_reads::<
+            Sum,
+            Eq,
+            Eo,
+            N,
+            PackedCodebookStepReader,
+            PackedCodebookStepReader,
+        >(
             operands,
             &key,
             &value,
@@ -758,12 +764,19 @@ pub fn run_hypercube_last_arrival_shuffle_attention<
     } else {
         let define!(Ek) = elem_of::<ER>();
         let define!(Ev) = operands.input2_element();
-        let key = TileStepReads::<Ek>::from_tile(&operands.input1_tile(partitioning));
-        let value = TileStepReads::<Ev>::from_tile(&operands.input2_tile(partitioning));
+        let key = TileStepReader::<Ek>::from_tile(&operands.input1_tile(partitioning));
+        let value = TileStepReader::<Ev>::from_tile(&operands.input2_tile(partitioning));
         let has_lse = comptime!(raw.raw4.is_some());
         if has_lse {
             let mut lse = raw.raw4.as_mut().unwrap().as_owned::<Sum>();
-            run_hypercube_last_arrival_reads::<Sum, Eq, Eo, N, TileStepReads<Ek>, TileStepReads<Ev>>(
+            run_hypercube_last_arrival_reads::<
+                Sum,
+                Eq,
+                Eo,
+                N,
+                TileStepReader<Ek>,
+                TileStepReader<Ev>,
+            >(
                 operands,
                 &key,
                 &value,
@@ -779,7 +792,14 @@ pub fn run_hypercube_last_arrival_shuffle_attention<
                 visibility,
             );
         } else {
-            run_hypercube_last_arrival_reads::<Sum, Eq, Eo, N, TileStepReads<Ek>, TileStepReads<Ev>>(
+            run_hypercube_last_arrival_reads::<
+                Sum,
+                Eq,
+                Eo,
+                N,
+                TileStepReader<Ek>,
+                TileStepReader<Ev>,
+            >(
                 operands,
                 &key,
                 &value,
@@ -804,8 +824,8 @@ fn run_hypercube_last_arrival_reads<
     Eq: Float,
     Eo: Float,
     N: Size,
-    K: cubek_microkernel::attention::plane::StepReads<N>,
-    V: cubek_microkernel::attention::plane::StepReads<N>,
+    K: cubek_microkernel::codebook::CodebookStepReader<N>,
+    V: cubek_microkernel::codebook::CodebookStepReader<N>,
 >(
     operands: &KernelOperands,
     key: &K,
@@ -817,8 +837,8 @@ fn run_hypercube_last_arrival_reads<
     slot_sum: &mut Tensor<Sum>,
     arrivals: &[Atomic<u32>],
     partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeUnstagedAttentionMicrokernel,
-    #[comptime] merge: HypercubeSplitKeysMergeMicrokernel,
+    #[comptime] microkernel: HypercubeUnstagedDualContractMicrokernel,
+    #[comptime] merge: HypercubeOnlineSoftmaxMergeMicrokernel,
     #[comptime] visibility: AttentionVisibility,
 ) {
     let mask = operands.optional_input4_tile(partitioning);
@@ -849,20 +869,22 @@ fn run_hypercube_last_arrival_reads<
         merge.plane().splits(),
     );
     if !cube_is_idle(&first_step, &visible, &turn, packed_queries) {
-        let slot_box = microkernel.runtime().attention_partial::<Sum, Eq, N, K, V>(
-            run.range(turn.walk_start, turn.step_count),
-            turn.cube_slot,
-            &q.at(&first_step),
-            key,
-            value,
-            &visible,
-            Sum::cast_from(scale),
-            slot_out,
-            slot_max,
-            slot_sum,
-            merge.plane().splits(),
-            merge.plane().val_dim(),
-        );
+        let slot_box = microkernel
+            .runtime()
+            .dual_contract_partial::<Sum, Eq, N, K, V>(
+                run.range(turn.walk_start, turn.step_count),
+                turn.cube_slot,
+                &q.at(&first_step),
+                key,
+                value,
+                &visible,
+                Sum::cast_from(scale),
+                slot_out,
+                slot_max,
+                slot_sum,
+                merge.plane().splits(),
+                merge.plane().val_dim(),
+            );
         let slot_box = output_slot_box(slot_box, &visible, packed_queries);
         merge.runtime().merge::<Sum, Eo, N, Const<1>>(
             &slot_box,
@@ -889,7 +911,7 @@ fn query_run_walk(partitioning: &Partitioning, #[comptime] packed_queries: bool)
 #[cube]
 fn cube_is_idle(
     first_step: &Region,
-    visible: &VisibleKeys,
+    visible: &VisibleSteps,
     turn: &InterleavedStepTurn,
     #[comptime] packed_queries: bool,
 ) -> bool {
@@ -903,10 +925,10 @@ fn cube_is_idle(
 
 #[cube]
 fn output_slot_box(
-    slot_box: SlotBox,
-    visible: &VisibleKeys,
+    slot_box: SplitStateBox,
+    visible: &VisibleSteps,
     #[comptime] packed_queries: bool,
-) -> SlotBox {
+) -> SplitStateBox {
     if packed_queries {
         slot_box.in_output_run(visible.first_query() as usize, visible.seq_q() as usize)
     } else {
@@ -920,7 +942,7 @@ pub fn run_hypercube_shuffle_partial_attention<EA: Numeric, EL: Numeric, ER: Num
     operands: &KernelOperands,
     raw: &mut RawOutputs,
     partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeUnstagedAttentionMicrokernel,
+    #[comptime] microkernel: HypercubeUnstagedDualContractMicrokernel,
     #[comptime] cubes: usize,
     #[comptime] val_dim: usize,
     #[comptime] visibility: AttentionVisibility,
@@ -933,15 +955,15 @@ pub fn run_hypercube_shuffle_partial_attention<EA: Numeric, EL: Numeric, ER: Num
     let mut slot_sum = raw.raw2.as_mut().unwrap().as_owned::<Sum>();
 
     if packed {
-        let key = PackedStepReads {
+        let key = PackedCodebookStepReader {
             tile: operands.input1_tile(partitioning),
             fixup: operands.optional_input3_tile(partitioning),
         };
-        let value = PackedStepReads {
+        let value = PackedCodebookStepReader {
             tile: operands.input2_tile(partitioning),
             fixup: ComptimeOption::new_None(),
         };
-        run_hypercube_partial_reads::<Sum, Eq, N, PackedStepReads, PackedStepReads>(
+        run_hypercube_partial_reads::<Sum, Eq, N, PackedCodebookStepReader, PackedCodebookStepReader>(
             operands,
             &key,
             &value,
@@ -957,9 +979,9 @@ pub fn run_hypercube_shuffle_partial_attention<EA: Numeric, EL: Numeric, ER: Num
     } else {
         let define!(Ek) = elem_of::<ER>();
         let define!(Ev) = operands.input2_element();
-        let key = TileStepReads::<Ek>::from_tile(&operands.input1_tile(partitioning));
-        let value = TileStepReads::<Ev>::from_tile(&operands.input2_tile(partitioning));
-        run_hypercube_partial_reads::<Sum, Eq, N, TileStepReads<Ek>, TileStepReads<Ev>>(
+        let key = TileStepReader::<Ek>::from_tile(&operands.input1_tile(partitioning));
+        let value = TileStepReader::<Ev>::from_tile(&operands.input2_tile(partitioning));
+        run_hypercube_partial_reads::<Sum, Eq, N, TileStepReader<Ek>, TileStepReader<Ev>>(
             operands,
             &key,
             &value,
@@ -980,8 +1002,8 @@ fn run_hypercube_partial_reads<
     Sum: Float,
     Eq: Float,
     N: Size,
-    K: cubek_microkernel::attention::plane::StepReads<N>,
-    V: cubek_microkernel::attention::plane::StepReads<N>,
+    K: cubek_microkernel::codebook::CodebookStepReader<N>,
+    V: cubek_microkernel::codebook::CodebookStepReader<N>,
 >(
     operands: &KernelOperands,
     key: &K,
@@ -990,7 +1012,7 @@ fn run_hypercube_partial_reads<
     slot_max: &mut Tensor<Sum>,
     slot_sum: &mut Tensor<Sum>,
     partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeUnstagedAttentionMicrokernel,
+    #[comptime] microkernel: HypercubeUnstagedDualContractMicrokernel,
     #[comptime] cubes: usize,
     #[comptime] val_dim: usize,
     #[comptime] visibility: AttentionVisibility,
@@ -1021,20 +1043,22 @@ fn run_hypercube_partial_reads<
         microkernel.cube().region_keys(),
         cubes,
     );
-    let _ = microkernel.runtime().attention_partial::<Sum, Eq, N, K, V>(
-        run.range(turn.walk_start, turn.step_count),
-        turn.cube_slot,
-        &q.at(&first_step),
-        key,
-        value,
-        &visible,
-        Sum::cast_from(scale),
-        slot_out,
-        slot_max,
-        slot_sum,
-        cubes,
-        val_dim,
-    );
+    let _ = microkernel
+        .runtime()
+        .dual_contract_partial::<Sum, Eq, N, K, V>(
+            run.range(turn.walk_start, turn.step_count),
+            turn.cube_slot,
+            &q.at(&first_step),
+            key,
+            value,
+            &visible,
+            Sum::cast_from(scale),
+            slot_out,
+            slot_max,
+            slot_sum,
+            cubes,
+            val_dim,
+        );
 }
 
 /// Runs hypercube-scope partial staged fragment attention.
@@ -1044,7 +1068,7 @@ pub fn run_hypercube_fragment_partial_attention<EA: Numeric, ER: Numeric, D: Ser
     served: &D,
     raw: &mut RawOutputs,
     partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeStagedAttentionMicrokernel,
+    #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
     #[comptime] cubes: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] storage: StageStorage,
@@ -1077,7 +1101,7 @@ fn run_hypercube_fragment_partial_typed<Sum: Float, Prob: Float, N: Size, D: Ser
     slot_max: &mut Tensor<Sum>,
     slot_sum: &mut Tensor<Sum>,
     partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeStagedAttentionMicrokernel,
+    #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
     #[comptime] cubes: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] storage: StageStorage,
@@ -1120,7 +1144,7 @@ fn run_hypercube_fragment_partial_typed<Sum: Float, Prob: Float, N: Size, D: Ser
         microkernel.cube().seq_kv(),
         cubes,
     );
-    let _ = microkernel.runtime().attention_partial::<Sum, Prob, N>(
+    let _ = microkernel.runtime().dual_contract_partial::<Sum, Prob, N>(
         partitioning,
         &o.at(&first_step),
         &q.at(&first_step),
@@ -1151,7 +1175,7 @@ pub fn run_hypercube_stream_fragment_attention<
     raw: &mut RawOutputs,
     arrivals: &[Atomic<u32>],
     partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeStagedAttentionMicrokernel,
+    #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
     #[comptime] splits: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] storage: StageStorage,
@@ -1195,7 +1219,7 @@ fn run_hypercube_stream_fragment_typed<
     slot_sum: &mut Tensor<Sum>,
     arrivals: &[Atomic<u32>],
     partitioning: &Partitioning,
-    #[comptime] microkernel: HypercubeStagedAttentionMicrokernel,
+    #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
     #[comptime] splits: usize,
     #[comptime] visibility: AttentionVisibility,
     #[comptime] storage: StageStorage,
@@ -1214,8 +1238,8 @@ fn run_hypercube_stream_fragment_typed<
 
     let mut longest = 1usize;
     for b in 0..len.shape(0) {
-        let attended = VisibleKeys::attended_length(len, b, keys) as usize;
-        longest = longest.max(VisibleKeys::max_key_steps(
+        let attended = VisibleSteps::attended_length(len, b, keys) as usize;
+        longest = longest.max(VisibleSteps::max_key_steps(
             attended,
             microkernel.cube().seq_q(),
             keys_per_step,
@@ -1251,25 +1275,27 @@ fn run_hypercube_stream_fragment_typed<
             .key_steps(&cube, microkernel.cube().seq_q(), keys_per_step)
             .slice(from, steps);
 
-        microkernel.runtime().attention_shared::<Sum, Prob, Out, N>(
-            &cube,
-            taken,
-            &o.at(&cube),
-            &lse.clone().map(|tile| tile.at(&cube)),
-            &q.at(&cube),
-            &k.at(&cube),
-            &v.at(&cube),
-            &bias.at(&cube),
-            Sum::cast_from(scale),
-            slot_out,
-            slot_max,
-            slot_sum,
-            arrivals,
-            portion.nth_index(i),
-            portion.run() - first,
-            holders,
-            splits,
-            storage.clone(),
-        );
+        microkernel
+            .runtime()
+            .dual_contract_shared::<Sum, Prob, Out, N>(
+                &cube,
+                taken,
+                &o.at(&cube),
+                &lse.clone().map(|tile| tile.at(&cube)),
+                &q.at(&cube),
+                &k.at(&cube),
+                &v.at(&cube),
+                &bias.at(&cube),
+                Sum::cast_from(scale),
+                slot_out,
+                slot_max,
+                slot_sum,
+                arrivals,
+                portion.nth_index(i),
+                portion.run() - first,
+                holders,
+                splits,
+                storage.clone(),
+            );
     }
 }

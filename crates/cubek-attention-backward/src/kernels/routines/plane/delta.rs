@@ -12,9 +12,9 @@ use cubek_compose::{
     AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     plane_composition_kernel,
 };
-use cubek_microkernel::attention::{B, G, KV, Q};
-use cubek_microkernel::attention_backward::delta::plane::{
-    PlaneDeltaMicrokernel, PlaneDeltaMicrokernelSettings,
+use cubek_microkernel::dual_contract::{B, DV, G, KV, Q};
+use cubek_microkernel::row_reduce::plane::dot::{
+    PlaneRowDotMicrokernel, PlaneRowDotMicrokernelSettings, RowDotWorkItem,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -29,11 +29,11 @@ pub struct PlaneDeltaRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneDeltaRoutineSettings {
-    pub microkernel: PlaneDeltaMicrokernelSettings,
+    pub microkernel: PlaneRowDotMicrokernelSettings,
 }
 
 /// What [`PlaneDeltaRoutine`] launches.
-pub type PlaneDeltaBlueprint = AttentionBackwardWalk<PlaneDeltaMicrokernel>;
+pub type PlaneDeltaBlueprint = AttentionBackwardWalk<PlaneRowDotMicrokernel>;
 
 impl PlaneDeltaRoutine {
     /// The planes take the queries of every head, a plane a cube.
@@ -47,8 +47,13 @@ impl PlaneDeltaRoutine {
         problem: &AttentionBackwardProblem,
         settings: &PlaneDeltaRoutineSettings,
     ) -> Result<PlaneDeltaBlueprint, Decline> {
-        let item = problem.work_item();
-        let microkernel = PlaneDeltaMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let item = RowDotWorkItem {
+            row_dim: Q,
+            reduce_dim: DV,
+            unit_dim: Some(G),
+            reduce_extent_count: problem.val_dim,
+        };
+        let microkernel = PlaneRowDotMicrokernel::best(hw, &item, &settings.microkernel)?;
         let partitioning = Partitioning::new(
             problem.space(),
             microkernel
@@ -67,13 +72,12 @@ impl PlaneDeltaRoutine {
                 shared_memory: 0,
             },
         )?;
-        Ok(AttentionBackwardWalk::new(
+        Ok(AttentionBackwardWalk::new_row_dot(
             hw,
             problem,
             microkernel,
             partitioning,
             grid,
-            (),
         ))
     }
 
@@ -84,7 +88,7 @@ impl PlaneDeltaRoutine {
         problem: &AttentionBackwardProblem,
         walk: &PlaneDeltaBlueprint,
     ) -> KernelEstimate {
-        walk.estimate(problem, &WalkCount::delta(problem, &walk.partitioning))
+        walk.estimate_row_dot(problem, &WalkCount::delta(problem, &walk.partitioning))
     }
 
     /// The planes of `walk` writing `tensors`' dot products of the output with its gradient.
@@ -110,7 +114,7 @@ impl PlaneDeltaRoutine {
         );
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands =
-            KernelOperandsLaunch::two_inputs(operands.out.arg(), operands.out_gradient.arg());
+            KernelOperandsLaunch::two_inputs(operands.out.arg(), operands.out_grad.arg());
         // SAFETY: every operand is bound through the launcher, which masks the reads and writes
         // of a tile the problem's edge cuts short, and the kernel indexes no buffer but through
         // its tiles. Each plane writes only its own queries' dot products.
@@ -122,7 +126,7 @@ impl PlaneDeltaRoutine {
                 1,
                 kb_operands,
                 ComptimeOptionArgs::None,
-                OutputArgs::Tensor(operands.delta.arg()),
+                OutputArgs::Tensor(operands.row_dot.arg()),
                 ComptimeOptionArgs::None,
                 ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),

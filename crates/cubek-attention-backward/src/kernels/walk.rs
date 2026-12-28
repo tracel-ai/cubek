@@ -4,9 +4,12 @@ use crate::kernels::{AttentionBackwardProblem, WalkCount};
 use cubecl::tile::Partitioning;
 use cubecl::tile::launch::{VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
-use cubek_microkernel::attention::{B, KV, Q, S};
-use cubek_microkernel::attention_backward::{
-    AttentionBackwardOperand, AttentionBackwardOperands, AttentionBackwardWorkItem,
+use cubek_microkernel::dual_contract::{B, DV, G, KV, Q, S};
+use cubek_microkernel::dual_contract_grad::{
+    DualContractGradOperand, DualContractGradOperands, DualContractGradWorkItem,
+};
+use cubek_microkernel::row_reduce::plane::dot::{
+    PlaneRowDotMicrokernel, RowDotOperand, RowDotWorkItem,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{ArithmeticInstruction, KernelEstimate, Microkernel, UnitWork};
@@ -15,8 +18,8 @@ use cubek_std::routine::Grid;
 /// A microkernel of this kind, as a walk reads it.
 pub trait AttentionBackwardMicrokernel:
     Microkernel<
-        WorkItem = AttentionBackwardWorkItem,
-        Operand = AttentionBackwardOperand,
+        WorkItem = DualContractGradWorkItem,
+        Operand = DualContractGradOperand,
         CubeSpace = (),
     > + core::fmt::Display
 {
@@ -24,8 +27,8 @@ pub trait AttentionBackwardMicrokernel:
 
 impl<M> AttentionBackwardMicrokernel for M where
     M: Microkernel<
-            WorkItem = AttentionBackwardWorkItem,
-            Operand = AttentionBackwardOperand,
+            WorkItem = DualContractGradWorkItem,
+            Operand = DualContractGradOperand,
             CubeSpace = (),
         > + core::fmt::Display
 {
@@ -38,7 +41,7 @@ impl<M> AttentionBackwardMicrokernel for M where
 pub struct AttentionBackwardWalk<M, SM = ()> {
     pub microkernel: M,
     pub partitioning: Partitioning,
-    pub widths: AttentionBackwardOperands<usize>,
+    pub widths: DualContractGradOperands<usize>,
     pub grid: Grid,
     pub shared_memory: SM,
 }
@@ -62,7 +65,7 @@ impl<M: AttentionBackwardMicrokernel, SM> AttentionBackwardWalk<M, SM> {
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
         let elements = problem.elements();
-        for operand in AttentionBackwardOperand::ALL {
+        for operand in DualContractGradOperand::ALL {
             vectorization.require(VectorRequirement::Aligned {
                 operand,
                 alignment: problem.elem_alignments.get(operand),
@@ -128,7 +131,7 @@ impl<M, SM> AttentionBackwardWalk<M, SM> {
     pub(crate) fn cap_sum_widths(
         mut self,
         hw: &Hardware,
-        operands: &[AttentionBackwardOperand],
+        operands: &[DualContractGradOperand],
     ) -> Self {
         let sum_ceiling = hw.vector_ceiling(AttentionBackwardProblem::SUM);
         self.widths = self
@@ -151,6 +154,76 @@ impl<M, SM> AttentionBackwardWalk<M, SM> {
             grid: self.grid.clone(),
             shared_memory: (),
         }
+    }
+}
+
+impl AttentionBackwardWalk<PlaneRowDotMicrokernel> {
+    /// Settles widths for [`PlaneRowDotMicrokernel`] by restating its [`RowDotOperand`]
+    /// requirements onto [`DualContractGradOperand`].
+    pub(crate) fn new_row_dot(
+        hw: &Hardware,
+        problem: &AttentionBackwardProblem,
+        microkernel: PlaneRowDotMicrokernel,
+        partitioning: Partitioning,
+        grid: Grid,
+    ) -> Self {
+        let mut dot_vec = Vectorization::new();
+        microkernel.vectorize(&(), &mut dot_vec);
+        let mut vectorization = Vectorization::new();
+        vectorization.restate(dot_vec, |op| match op {
+            RowDotOperand::Lhs => Some(DualContractGradOperand::Out),
+            RowDotOperand::Rhs => Some(DualContractGradOperand::OutGrad),
+            RowDotOperand::Out => Some(DualContractGradOperand::RowDot),
+        });
+        let elements = problem.elements();
+        for operand in DualContractGradOperand::ALL {
+            vectorization.require(VectorRequirement::Aligned {
+                operand,
+                alignment: problem.elem_alignments.get(operand),
+            });
+            vectorization.require(VectorRequirement::Aligned {
+                operand,
+                alignment: ElemAlignment::at_start(
+                    problem.start_bytes.get(operand),
+                    elements.get(operand).size(),
+                ),
+            });
+            if partitioning.overhangs(operand.innermost()) {
+                vectorization.require(VectorRequirement::masked(
+                    operand,
+                    partitioning.space(),
+                    operand.innermost(),
+                ));
+            }
+        }
+        let widths = elements
+            .map(|operand, &element| vectorization.width(operand, |_| hw.vector_ceiling(element)));
+        Self {
+            microkernel,
+            partitioning,
+            widths,
+            grid,
+            shared_memory: (),
+        }
+    }
+
+    /// Estimate for a [`PlaneRowDotMicrokernel`] launch.
+    pub(crate) fn estimate_row_dot(
+        &self,
+        problem: &AttentionBackwardProblem,
+        count: &WalkCount,
+    ) -> KernelEstimate {
+        let mut estimate = KernelEstimate::from(&self.grid);
+        let item = RowDotWorkItem {
+            row_dim: Q,
+            reduce_dim: DV,
+            unit_dim: Some(G),
+            reduce_extent_count: problem.val_dim,
+        };
+        self.microkernel
+            .estimate(&item, &(), self.grid.planes(), &mut estimate);
+        count.count(problem, &mut estimate);
+        estimate
     }
 }
 

@@ -6,8 +6,8 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::kind::Field;
 use cubecl::tile::launch::{MaskedExtent, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
-use cubek_microkernel::attention::AttentionMicrokernel;
-use cubek_microkernel::attention::{AttentionOperand, AttentionOperands, CacheLines, S};
+use cubek_microkernel::dual_contract::DualContractMicrokernel;
+use cubek_microkernel::dual_contract::{CacheLines, DualContractOperand, DualContractOperands, S};
 use cubek_std::Hardware;
 
 /// How an attention operand's buffer is bound for a launch: at the element it is read in, as `u32`
@@ -26,16 +26,16 @@ pub enum OperandBinding {
 impl OperandBinding {
     /// Classifies how `operand`, stored in `stored` and read by its microkernel in `served`, is
     /// bound for a launch.
-    pub fn of(operand: AttentionOperand, stored: ElemType, served: ElemType) -> Self {
+    pub fn of(operand: DualContractOperand, stored: ElemType, served: ElemType) -> Self {
         match (operand, stored) {
-            (AttentionOperand::Out, _) => Self::Plain(stored),
+            (DualContractOperand::Out, _) => Self::Plain(stored),
             (_, elem) if elem == served => Self::Plain(served),
-            (AttentionOperand::Query, ElemType::Float(kind))
+            (DualContractOperand::Lhs, ElemType::Float(kind))
                 if stored.size() == size_of::<u32>() =>
             {
                 Self::PackedWords(kind)
             }
-            (AttentionOperand::Query, _) => Self::ConvertedQuery(served),
+            (DualContractOperand::Lhs, _) => Self::ConvertedQuery(served),
             (_, ElemType::Float(kind)) => Self::PackedWords(kind),
             _ => Self::Plain(served),
         }
@@ -69,7 +69,7 @@ impl OperandBinding {
 pub struct AttentionBlueprint<M, SM = ()> {
     pub microkernel: M,
     pub partitioning: AttentionPartitioning,
-    pub widths: AttentionOperands<usize>,
+    pub widths: DualContractOperands<usize>,
     /// How the routine lays out the shared memory its walk holds; `()` for one that holds none.
     pub shared_memory: SM,
     /// Whether packed-query `(B, Q)` tiles are collapsed onto a compact tile axis with in-kernel
@@ -79,7 +79,7 @@ pub struct AttentionBlueprint<M, SM = ()> {
     pub slot_width_scalars: usize,
 }
 
-impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
+impl<M: DualContractMicrokernel, SM> AttentionBlueprint<M, SM> {
     /// `microkernel` placed by `partitioning`, shared memory laid out as `shared_memory`: the
     /// blueprint once its widths are settled.
     ///
@@ -94,14 +94,14 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
         problem: &AttentionRoutineProblem,
         microkernel: M,
         partitioning: AttentionPartitioning,
-        mut vectorization: Vectorization<AttentionOperand>,
+        mut vectorization: Vectorization<DualContractOperand>,
         shared_memory: SM,
     ) -> Self {
         let order = microkernel.cache_order();
-        for operand in AttentionOperand::ALL {
+        for operand in DualContractOperand::ALL {
             let alignment = match operand.lines(order) {
                 // Bound along `S`, a side is a stride over its buffer.
-                CacheLines::AlongKeys => ElemAlignment::ONE,
+                CacheLines::AlongSteps => ElemAlignment::ONE,
                 CacheLines::AsStored => problem.elem_alignments.get(operand),
             };
             vectorization.require(VectorRequirement::Aligned { operand, alignment });
@@ -177,7 +177,7 @@ impl<M: AttentionMicrokernel, SM> AttentionBlueprint<M, SM> {
     /// covering a whole number of 32-bit words.
     pub fn admits_word_bindings(&self, problem: &AttentionRoutineProblem) -> bool {
         let served = self.microkernel.served(&problem.work_item()).elements;
-        AttentionOperand::ALL.into_iter().all(|operand| {
+        DualContractOperand::ALL.into_iter().all(|operand| {
             let kind =
                 OperandBinding::of(operand, problem.elements.get(operand), served.get(operand));
             let width = self.widths.get(operand);
@@ -219,15 +219,15 @@ mod tests {
             }],
         );
         let mut problem = AttentionRoutineProblem::dense((1, 4, 1), (32, 64), (128, 128), f16);
-        problem.elements.key = f32;
-        problem.elements.value = f32;
+        problem.elements.rhs0 = f32;
+        problem.elements.rhs1 = f32;
         let (blueprint, _) = CubeStagedAttentionRoutine::prepare(
             &hw,
             &problem,
             &CubeStagedAttentionRoutineSettings::DEFAULT,
         )
         .expect("f32 cmma should serve an f16 query converted to f32");
-        assert!(blueprint.widths.query <= hw.vector_ceiling(f32));
+        assert!(blueprint.widths.lhs <= hw.vector_ceiling(f32));
     }
 
     /// `OperandBinding::of` separates direct bindings, `u32` word-packed cache sides and
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn operand_binding_kind_classifies_plain_packed_and_converted() {
         use super::OperandBinding;
-        use cubek_microkernel::attention::AttentionOperand;
+        use cubek_microkernel::dual_contract::DualContractOperand;
 
         let f16 = ElemType::Float(FloatKind::F16);
         let bf16 = ElemType::Float(FloatKind::BF16);
@@ -244,31 +244,31 @@ mod tests {
         let tf32 = ElemType::Float(FloatKind::TF32);
 
         assert_eq!(
-            OperandBinding::of(AttentionOperand::Out, f16, bf16),
+            OperandBinding::of(DualContractOperand::Out, f16, bf16),
             OperandBinding::Plain(f16)
         );
         assert_eq!(
-            OperandBinding::of(AttentionOperand::Key, bf16, bf16),
+            OperandBinding::of(DualContractOperand::Rhs0, bf16, bf16),
             OperandBinding::Plain(bf16)
         );
         assert_eq!(
-            OperandBinding::of(AttentionOperand::Query, f16, e4m3),
+            OperandBinding::of(DualContractOperand::Lhs, f16, e4m3),
             OperandBinding::ConvertedQuery(e4m3)
         );
         assert_eq!(
-            OperandBinding::of(AttentionOperand::Query, f32, tf32),
+            OperandBinding::of(DualContractOperand::Lhs, f32, tf32),
             OperandBinding::PackedWords(FloatKind::F32)
         );
         assert_eq!(
-            OperandBinding::of(AttentionOperand::Key, e4m3, bf16),
+            OperandBinding::of(DualContractOperand::Rhs0, e4m3, bf16),
             OperandBinding::PackedWords(FloatKind::E4M3)
         );
         assert_eq!(
-            OperandBinding::of(AttentionOperand::Value, e4m3, bf16).packed_word_element_count(),
+            OperandBinding::of(DualContractOperand::Rhs1, e4m3, bf16).packed_word_element_count(),
             Some(4)
         );
         assert_eq!(
-            OperandBinding::of(AttentionOperand::Key, f32, tf32).packed_word_element_count(),
+            OperandBinding::of(DualContractOperand::Rhs0, f32, tf32).packed_word_element_count(),
             Some(1)
         );
         assert_eq!(

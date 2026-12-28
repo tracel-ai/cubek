@@ -5,7 +5,7 @@ use crate::kernels::{
     AttentionWorkspaceView,
 };
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::attention::AttentionMicrokernel;
+use cubek_microkernel::dual_contract::DualContractMicrokernel;
 use cubek_std::routine::{Grid, Routine};
 
 /// A routine around microkernel `M`, laying out shared memory as `SM`: it prepares an
@@ -27,7 +27,7 @@ use cubek_std::routine::{Grid, Routine};
 ///   its problem, for the bytes its [`kept_shape`](Self::kept_shape) counts.
 /// - [`bind`](Self::bind) launches nothing: it returns the launch, every operand bound, and
 ///   every decline met before it runs.
-pub trait AttentionRoutine<M: AttentionMicrokernel, SM = ()>:
+pub trait AttentionRoutine<M: DualContractMicrokernel, SM = ()>:
     Routine<Problem = AttentionRoutineProblem, Microkernel = M, Blueprint = AttentionBlueprint<M, SM>>
 {
     /// The views of the workspace a launch reads and writes:

@@ -14,7 +14,7 @@ use cubek_compose::{
     AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
     RawTensorLaunch, VoidDestination, hypercube_composition_kernel,
 };
-use cubek_microkernel::attention::hypercube::HypercubeUnstagedAttentionMicrokernel;
+use cubek_microkernel::dual_contract::hypercube::HypercubeUnstagedDualContractMicrokernel;
 use cubek_std::routine::Grid;
 use cubek_std::scope::Scope;
 
@@ -41,7 +41,7 @@ impl HypercubeShuffleMerge for PartialHypercubeShuffleMerge {
     type Kept = PartialSlotsAttentionWorkspaceView;
 }
 
-impl PartialAttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
+impl PartialAttentionRoutine<HypercubeUnstagedDualContractMicrokernel>
     for HypercubeShufflePartialAttentionRoutine
 {
     fn merge_problem(
@@ -57,11 +57,11 @@ impl PartialAttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
 
     /// The query's: the plane shuffle lines every operand alike.
     fn slot_width(blueprint: &HypercubeShufflePartialAttentionRoutineBlueprint) -> usize {
-        blueprint.widths.query
+        blueprint.widths.lhs
     }
 }
 
-impl AttentionRoutine<HypercubeUnstagedAttentionMicrokernel>
+impl AttentionRoutine<HypercubeUnstagedDualContractMicrokernel>
     for HypercubeShufflePartialAttentionRoutine
 {
     type Kept = <PartialHypercubeShuffleMerge as HypercubeShuffleMerge>::Kept;

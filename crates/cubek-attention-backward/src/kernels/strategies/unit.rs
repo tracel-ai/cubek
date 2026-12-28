@@ -7,11 +7,11 @@ use crate::kernels::{
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::attention_backward::key_gradient::unit::{
-    UnitKeyGradientMicrokernel, UnitKeyGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract_grad::col_grad::unit::{
+    UnitColGradMicrokernel, UnitColGradMicrokernelSettings,
 };
-use cubek_microkernel::attention_backward::query_gradient::unit::{
-    UnitQueryGradientMicrokernel, UnitQueryGradientMicrokernelSettings,
+use cubek_microkernel::dual_contract_grad::row_grad::unit::{
+    UnitRowGradMicrokernel, UnitRowGradMicrokernelSettings,
 };
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
@@ -24,16 +24,16 @@ pub struct UnitAttentionBackward;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UnitAttentionBackwardSettings {
-    pub query_gradient: UnitQueryGradientMicrokernelSettings,
-    pub key_gradient: UnitKeyGradientMicrokernelSettings,
+    pub query_gradient: UnitRowGradMicrokernelSettings,
+    pub key_gradient: UnitColGradMicrokernelSettings,
     /// Planes each launch groups its units in, a cube.
     pub planes: NonZeroUsize,
 }
 
 impl UnitAttentionBackwardSettings {
     pub const DEFAULT: Self = Self {
-        query_gradient: UnitQueryGradientMicrokernelSettings::DEFAULT,
-        key_gradient: UnitKeyGradientMicrokernelSettings::DEFAULT,
+        query_gradient: UnitRowGradMicrokernelSettings::DEFAULT,
+        key_gradient: UnitColGradMicrokernelSettings::DEFAULT,
         planes: NonZeroUsize::new(2).unwrap(),
     };
 }
@@ -63,14 +63,14 @@ impl AttentionBackwardLaunch for UnitAttentionBackward {
     /// cube as full as the device holds ([`Hardware::full_cube_planes`]).
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = UnitAttentionBackwardSettings::DEFAULT;
-        let queries = UnitQueryGradientMicrokernel::settings(hw)
+        let queries = UnitRowGradMicrokernel::settings(hw)
             .into_iter()
             .skip(1)
             .map(|query_gradient| Self::Settings {
                 query_gradient,
                 ..lead
             });
-        let keys = UnitKeyGradientMicrokernel::settings(hw)
+        let keys = UnitColGradMicrokernel::settings(hw)
             .into_iter()
             .skip(1)
             .map(|key_gradient| Self::Settings {

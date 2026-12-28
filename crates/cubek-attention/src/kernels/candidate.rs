@@ -140,7 +140,7 @@ mod tests {
     /// dim 128, one batch, with a workspace.
     fn key(heads: usize, kv_heads: usize, seq: usize) -> AttentionKey {
         let visibility = AttentionVisibility::Causal {
-            queries: QueryPlacement::Last,
+            anchor: QueryPlacement::Last,
         };
         let biased = false;
         AttentionKey::new(

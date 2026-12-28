@@ -11,10 +11,10 @@ use cubecl::tile::launch::{Decline, Vectorization};
 use cubek_compose::{
     CompositionBlueprint, KernelOperandsLaunch, RawTensorLaunch, cube_composition_kernel,
 };
-use cubek_microkernel::attention::cube::{
-    CubeStagedAttentionMicrokernel, CubeStagedAttentionMicrokernelSettings,
+use cubek_microkernel::dual_contract::cube::{
+    CubeStagedDualContractMicrokernel, CubeStagedDualContractMicrokernelSettings,
 };
-use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand, CacheOrder};
+use cubek_microkernel::dual_contract::{CacheOrder, DualContractMicrokernel, DualContractOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{Breakable, CubeResources, Grid, Routine};
@@ -43,18 +43,18 @@ pub struct CubeStagedAttentionRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedAttentionRoutineSettings {
-    pub microkernel: CubeStagedAttentionMicrokernelSettings,
+    pub microkernel: CubeStagedDualContractMicrokernelSettings,
     /// The order the cubes take the boxes of queries in: part of the partitioning.
     pub queries: QueryOrder,
 }
 
 pub type CubeStagedAttentionRoutineBlueprint =
-    AttentionBlueprint<CubeStagedAttentionMicrokernel, StageStorage>;
+    AttentionBlueprint<CubeStagedDualContractMicrokernel, StageStorage>;
 
 impl CubeStagedAttentionRoutineSettings {
     /// The cube's lead over plane fragments, its boxes taken in order.
     pub const DEFAULT: Self = Self {
-        microkernel: CubeStagedAttentionMicrokernelSettings::DEFAULT,
+        microkernel: CubeStagedDualContractMicrokernelSettings::DEFAULT,
         queries: QueryOrder::InOrder,
     };
 }
@@ -67,20 +67,20 @@ impl core::fmt::Display for CubeStagedAttentionRoutineSettings {
 
 impl Routine for CubeStagedAttentionRoutine {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = CubeStagedAttentionMicrokernel;
+    type Microkernel = CubeStagedDualContractMicrokernel;
     type Settings = CubeStagedAttentionRoutineSettings;
     type Blueprint = CubeStagedAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
     /// Its default, then its microkernel's settings
-    /// ([`CubeStagedAttentionMicrokernelSettings::listed`]) with the boxes taken last first. Under
+    /// ([`CubeStagedDualContractMicrokernelSettings::listed`]) with the boxes taken last first. Under
     /// a causal mask a
     /// later box sees more keys, so the heaviest start first and the light ones fill the
     /// device's tail; without one the order changes nothing. On an RTX PRO 6000, a 6016 by 8192
     /// causal `f16` prompt (32/8 heads, head dim 128) takes 8 to 10% less time last first on
     /// every setting tried.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
-        let last_first = CubeStagedAttentionMicrokernelSettings::DEFAULT
+        let last_first = CubeStagedDualContractMicrokernelSettings::DEFAULT
             .listed(hw)
             .into_iter()
             .map(|microkernel| Self::Settings {
@@ -94,9 +94,9 @@ impl Routine for CubeStagedAttentionRoutine {
 
     /// Nothing of its own: it walks cubes, and its microkernel makes every access.
     fn vectorize(
-        microkernel: &CubeStagedAttentionMicrokernel,
+        microkernel: &CubeStagedDualContractMicrokernel,
         partitioning: &AttentionPartitioning,
-        vectorization: &mut Vectorization<AttentionOperand>,
+        vectorization: &mut Vectorization<DualContractOperand>,
     ) {
         microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
@@ -137,7 +137,8 @@ impl Routine for CubeStagedAttentionRoutine {
             AttentionCacheLayout::Sequences | AttentionCacheLayout::Pages { .. } => false,
         };
         let item = problem.work_item();
-        let microkernel = CubeStagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let microkernel =
+            CubeStagedDualContractMicrokernel::best(hw, &item, &settings.microkernel)?;
         if packed && microkernel.cache_order() != CacheOrder::AS_STORED {
             return Err(STAGED_PACKED_TRANSPOSED);
         }
@@ -190,7 +191,9 @@ impl Routine for CubeStagedAttentionRoutine {
     }
 }
 
-impl AttentionRoutine<CubeStagedAttentionMicrokernel, StageStorage> for CubeStagedAttentionRoutine {
+impl AttentionRoutine<CubeStagedDualContractMicrokernel, StageStorage>
+    for CubeStagedAttentionRoutine
+{
     type Kept = EmptyAttentionWorkspaceView;
 
     fn kept_shape(
@@ -283,10 +286,10 @@ mod tests {
     };
     use crate::kernels::{AttentionRoutineProblem, QueryOrder};
     use cubecl::tile::launch::{CopyEngine, Decline};
-    use cubek_microkernel::attention::AttentionRead;
-    use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings;
+    use cubek_microkernel::dual_contract::DualContractRead;
+    use cubek_microkernel::dual_contract::cube::CubeStagedDualContractMicrokernelSettings;
 
-    use cubek_microkernel::attention::plane::BLOCK_ROW_BYTES;
+    use cubek_microkernel::dual_contract::plane::BLOCK_ROW_BYTES;
     use cubek_std::routine::Routine;
     use cubek_std::{Hardware, devices};
 
@@ -296,10 +299,11 @@ mod tests {
     use cubecl::ir::{ElemType, FloatKind, TargetProperties};
     use cubecl::tile::stage::Pipelining;
     use cubecl::tile::stage::RowChunks;
-    use cubek_microkernel::attention::plane::{
-        PlaneFragmentAttentionMicrokernelSettings, QueryHolder, ROW_STATE_HELD_BY_UNIT, ScoreHolder,
+    use cubek_microkernel::dual_contract::plane::{
+        LhsHolder, PlaneFragmentDualContractMicrokernelSettings, ROW_STATE_HELD_BY_UNIT,
+        ScoreHolder,
     };
-    use cubek_microkernel::attention::{AttentionMicrokernel, CacheLines, D, G, Q, S};
+    use cubek_microkernel::dual_contract::{CacheLines, D, DualContractMicrokernel, G, Q, S};
     use cubek_microkernel::matmul::MatmulDim;
     use cubek_std::microkernel::{KernelEstimate, StageLayout};
 
@@ -386,7 +390,7 @@ mod tests {
         let plane = blueprint.microkernel.plane();
         assert_eq!(
             plane.read(),
-            AttentionRead::all(ElemType::Float(FloatKind::TF32))
+            DualContractRead::all(ElemType::Float(FloatKind::TF32))
         );
         assert_eq!(
             (
@@ -413,7 +417,7 @@ mod tests {
         let [_, _, _, f32] = problems();
         let lead = Settings::DEFAULT;
         let double = Settings {
-            microkernel: CubeStagedAttentionMicrokernelSettings {
+            microkernel: CubeStagedDualContractMicrokernelSettings {
                 pipelining: Pipelining::DOUBLE,
                 ..lead.microkernel
             },
@@ -438,7 +442,7 @@ mod tests {
         let item = problem.work_item();
         let prepared = |layout| {
             let settings = Settings {
-                microkernel: CubeStagedAttentionMicrokernelSettings {
+                microkernel: CubeStagedDualContractMicrokernelSettings {
                     layout,
                     ..Settings::DEFAULT.microkernel
                 },
@@ -530,8 +534,8 @@ mod tests {
         let shared = |query, heads, planes| {
             let lead = Settings::DEFAULT;
             let settings = Settings {
-                microkernel: CubeStagedAttentionMicrokernelSettings {
-                    plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                microkernel: CubeStagedDualContractMicrokernelSettings {
+                    plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, 1)
                         .querying(query),
                     heads: NonZeroUsize::new(heads).unwrap(),
                     planes_along_queries: NonZeroUsize::new(planes).unwrap(),
@@ -550,13 +554,13 @@ mod tests {
         };
         let query = 16 * 256 * F16.size();
         assert_eq!(
-            shared(QueryHolder::Stage, 1, 1).expect("one plane's query fits")
-                - shared(QueryHolder::Registers, 1, 1).expect("a query in registers fits"),
+            shared(LhsHolder::Stage, 1, 1).expect("one plane's query fits")
+                - shared(LhsHolder::Registers, 1, 1).expect("a query in registers fits"),
             query
         );
-        assert!(shared(QueryHolder::Registers, 6, 4).is_ok());
+        assert!(shared(LhsHolder::Registers, 6, 4).is_ok());
         assert!(matches!(
-            shared(QueryHolder::Stage, 6, 4),
+            shared(LhsHolder::Stage, 6, 4),
             Err(Decline::SharedMemoryPastDevice { .. })
         ));
     }
@@ -571,8 +575,8 @@ mod tests {
         let staging = |query| {
             let lead = Settings::DEFAULT;
             let settings = Settings {
-                microkernel: CubeStagedAttentionMicrokernelSettings {
-                    plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                microkernel: CubeStagedDualContractMicrokernelSettings {
+                    plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, 1)
                         .querying(query),
                     heads: NonZeroUsize::MIN,
                     planes_along_queries: NonZeroUsize::MIN,
@@ -590,8 +594,8 @@ mod tests {
                 along_keys,
             )
         };
-        let (staged, along_keys) = staging(QueryHolder::Stage);
-        let (held, _) = staging(QueryHolder::Registers);
+        let (staged, along_keys) = staging(LhsHolder::Stage);
+        let (held, _) = staging(LhsHolder::Registers);
         let query = staged.reads[0].bytes;
         assert_eq!(staged.shared_writes - held.shared_writes, query);
         assert_eq!(
@@ -606,13 +610,13 @@ mod tests {
     fn a_query_in_registers_reads_an_fp8_cache_as_it_is_stored() {
         let hw = offering_square_mma();
         let mut problem = AttentionRoutineProblem::dense((1, 24, 4), (2048, 4096), (256, 256), F16);
-        problem.elements.key = E4M3;
-        problem.elements.value = E4M3;
+        problem.elements.rhs0 = E4M3;
+        problem.elements.rhs1 = E4M3;
         let lead = Settings::DEFAULT;
         let settings = Settings {
-            microkernel: CubeStagedAttentionMicrokernelSettings {
-                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
-                    .querying(QueryHolder::Registers),
+            microkernel: CubeStagedDualContractMicrokernelSettings {
+                plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, 1)
+                    .querying(LhsHolder::Registers),
                 heads: NonZeroUsize::new(8).unwrap(),
                 planes_along_queries: NonZeroUsize::new(4).unwrap(),
                 ..lead.microkernel
@@ -622,7 +626,7 @@ mod tests {
         let (blueprint, _) = CubeStagedAttentionRoutine::prepare(&hw, &problem, &settings)
             .expect("the query in registers reads the cache");
         let served = blueprint.microkernel.served(&problem.work_item()).elements;
-        assert_eq!([served.query, served.key, served.value], [F16, E4M3, E4M3]);
+        assert_eq!([served.lhs, served.rhs0, served.rhs1], [F16, E4M3, E4M3]);
     }
 
     /// A query kept in registers is the `A` of a score in fragments: where the device gives no such
@@ -633,16 +637,16 @@ mod tests {
         let [_, _, problem, _] = problems();
         let lead = Settings::DEFAULT;
         let in_registers = Settings {
-            microkernel: CubeStagedAttentionMicrokernelSettings {
-                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
-                    .querying(QueryHolder::Registers),
+            microkernel: CubeStagedDualContractMicrokernelSettings {
+                plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, 1)
+                    .querying(LhsHolder::Registers),
                 ..lead.microkernel
             },
             ..lead
         };
         let declined = CubeStagedAttentionRoutine::prepare(&hw, &problem, &in_registers);
 
-        let why = CubeStagedAttentionMicrokernel::decline(&in_registers.microkernel);
+        let why = CubeStagedDualContractMicrokernel::decline(&in_registers.microkernel);
         assert_eq!(declined.err(), Some(Decline::Unserved { why }));
     }
 
@@ -655,7 +659,7 @@ mod tests {
         let [_, _, problem, _] = problems();
         let storage = |layout| {
             let settings = Settings {
-                microkernel: CubeStagedAttentionMicrokernelSettings {
+                microkernel: CubeStagedDualContractMicrokernelSettings {
                     layout,
                     ..Settings::DEFAULT.microkernel
                 },
@@ -696,7 +700,7 @@ mod tests {
         let in_registers = |hw: &Hardware| {
             CubeStagedAttentionRoutine::settings(hw)
                 .iter()
-                .any(|settings| settings.microkernel.plane.query == QueryHolder::Registers)
+                .any(|settings| settings.microkernel.plane.query == LhsHolder::Registers)
         };
         assert!(!in_registers(&offering(devices::m2_pro(), 8)));
         assert!(in_registers(&offering_square_mma()));
@@ -721,8 +725,8 @@ mod tests {
         let prepared = |value_lines| {
             let lead = Settings::DEFAULT;
             let settings = Settings {
-                microkernel: CubeStagedAttentionMicrokernelSettings {
-                    plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 1)
+                microkernel: CubeStagedDualContractMicrokernelSettings {
+                    plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, 1)
                         .along(value_lines),
                     ..lead.microkernel
                 },
@@ -732,7 +736,7 @@ mod tests {
         };
         assert!(prepared(CacheLines::AsStored).is_ok());
         assert_eq!(
-            prepared(CacheLines::AlongKeys).err(),
+            prepared(CacheLines::AlongSteps).err(),
             Some(STAGED_PACKED_TRANSPOSED)
         );
     }
@@ -745,7 +749,7 @@ mod tests {
         let [_, _, problem, _] = problems();
         let prepared = |hw: &Hardware| {
             let settings = Settings {
-                microkernel: CubeStagedAttentionMicrokernelSettings {
+                microkernel: CubeStagedDualContractMicrokernelSettings {
                     pipelining: Pipelining::DOUBLE,
                     ..Settings::DEFAULT.microkernel
                 },
@@ -789,7 +793,7 @@ mod tests {
     #[test]
     fn planes_splitting_the_keys_read_the_score_through_their_windows() {
         let hw = offering_manual_mma(offering(devices::h100(), 16));
-        let holder = |settings: CubeStagedAttentionMicrokernelSettings| {
+        let holder = |settings: CubeStagedDualContractMicrokernelSettings| {
             let (blueprint, _) = CubeStagedAttentionRoutine::prepare(
                 &hw,
                 &problems()[2],
@@ -837,15 +841,15 @@ mod tests {
     #[test]
     fn a_widened_fp8_cache_keeps_its_score_in_fragments() {
         let [_, _, mut fp8, _] = problems();
-        fp8.elements.key = E4M3;
-        fp8.elements.value = E4M3;
-        let widened = AttentionRead::all(F16);
+        fp8.elements.rhs0 = E4M3;
+        fp8.elements.rhs1 = E4M3;
+        let widened = DualContractRead::all(F16);
         assert_eq!(lead_over(&fp8), (widened, ScoreHolder::Fragments));
     }
 
     /// The elements the lead reads `problem`'s cache in and where it holds its score, on a device
     /// storing `e4m3` and multiplying `f16` alone.
-    fn lead_over(problem: &AttentionRoutineProblem) -> (AttentionRead, ScoreHolder) {
+    fn lead_over(problem: &AttentionRoutineProblem) -> (DualContractRead, ScoreHolder) {
         let hw = storing_fp8(offering_manual_mma(offering(devices::h100(), 16)));
         let (blueprint, _) = CubeStagedAttentionRoutine::prepare(&hw, problem, &Settings::DEFAULT)
             .expect("the lead prepares where both cmma and the manual mma are offered");
@@ -858,7 +862,7 @@ mod tests {
     #[test]
     fn planes_splitting_the_keys_decline_a_score_kept_in_fragments() {
         let hw = offering_manual_mma(devices::offering_cmma(devices::bare_h100(), []));
-        let split = CubeStagedAttentionMicrokernelSettings {
+        let split = CubeStagedDualContractMicrokernelSettings {
             heads: NonZeroUsize::new(1).unwrap(),
             planes_along_keys: NonZeroUsize::new(2).unwrap(),
             ..Settings::DEFAULT.microkernel
@@ -939,7 +943,7 @@ mod tests {
         let settings = CubeStagedAttentionRoutine::settings(&offering(devices::m2_pro(), 8));
         let lead = Settings::DEFAULT.microkernel;
         for pipelining in [Pipelining::DOUBLE, Pipelining::TRIPLE] {
-            let listed = CubeStagedAttentionMicrokernelSettings { pipelining, ..lead };
+            let listed = CubeStagedDualContractMicrokernelSettings { pipelining, ..lead };
             assert!(
                 settings.iter().any(|s| s.microkernel == listed),
                 "{listed} is not listed"
@@ -958,7 +962,7 @@ mod tests {
             StageLayout::Blocks,
             StageLayout::PaddedBlocks,
         ] {
-            let listed = CubeStagedAttentionMicrokernelSettings { layout, ..lead };
+            let listed = CubeStagedDualContractMicrokernelSettings { layout, ..lead };
             assert!(
                 settings.iter().any(|s| s.microkernel == listed),
                 "{listed} is not listed"
@@ -976,7 +980,7 @@ mod tests {
         let declined = CubeStagedAttentionRoutine::prepare(&hw, &problem, &Settings::DEFAULT);
 
         let unserved = Decline::Unserved {
-            why: CubeStagedAttentionMicrokernel::decline(&Settings::DEFAULT.microkernel),
+            why: CubeStagedDualContractMicrokernel::decline(&Settings::DEFAULT.microkernel),
         };
         assert_eq!(declined.err(), Some(unserved));
     }
@@ -1006,8 +1010,8 @@ mod tests {
             for (key, value) in FP8_CACHES {
                 let mut paged =
                     AttentionRoutineProblem::dense((1, 32, 8), (512, 4096), (64, 64), query);
-                paged.elements.key = key;
-                paged.elements.value = value;
+                paged.elements.rhs0 = key;
+                paged.elements.rhs1 = value;
                 paged.cache = AttentionCacheLayout::Pages { page_size: 64 };
 
                 let (widened, _) =
@@ -1022,11 +1026,11 @@ mod tests {
                     true => query,
                     false => value,
                 };
-                assert_eq!((served.key, served.value), (expected_key, expected_value));
-                assert!(widened.widths.key >= 4 && widened.widths.value >= 4);
+                assert_eq!((served.rhs0, served.rhs1), (expected_key, expected_value));
+                assert!(widened.widths.rhs0 >= 4 && widened.widths.rhs1 >= 4);
 
                 let mut unaligned = paged.clone();
-                unaligned.start_bytes.key = 2;
+                unaligned.start_bytes.rhs0 = 2;
                 let declined = CubeStagedAttentionRoutine::prepare(
                     &no_fp8_mma,
                     &unaligned,
@@ -1041,12 +1045,12 @@ mod tests {
 
         let mut paged_f16_fp8 =
             AttentionRoutineProblem::dense((1, 32, 8), (512, 4096), (128, 128), F16);
-        paged_f16_fp8.elements.key = E4M3;
-        paged_f16_fp8.elements.value = E4M3;
+        paged_f16_fp8.elements.rhs0 = E4M3;
+        paged_f16_fp8.elements.rhs1 = E4M3;
         paged_f16_fp8.cache = AttentionCacheLayout::Pages { page_size: 64 };
         let native_settings = Settings {
-            microkernel: CubeStagedAttentionMicrokernelSettings {
-                plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, 4),
+            microkernel: CubeStagedDualContractMicrokernelSettings {
+                plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, 4),
                 ..Settings::DEFAULT.microkernel
             },
             ..Settings::DEFAULT
@@ -1058,7 +1062,7 @@ mod tests {
             .microkernel
             .served(&paged_f16_fp8.work_item())
             .elements;
-        assert_eq!((served.key, served.value), (E4M3, E4M3));
+        assert_eq!((served.rhs0, served.rhs1), (E4M3, E4M3));
     }
 
     /// On an NVIDIA GPU without exact `f32` CMMA, a paged `f32` cache rounds to `tf32`.
@@ -1074,7 +1078,7 @@ mod tests {
             .expect("paged f32 prepares on tf32");
         assert_eq!(
             blueprint.microkernel.plane().read(),
-            AttentionRead::all(ElemType::Float(FloatKind::TF32))
+            DualContractRead::all(ElemType::Float(FloatKind::TF32))
         );
     }
 }

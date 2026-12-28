@@ -6,10 +6,10 @@
 //! ([`Lines`]) or its case's: a launch binds them one element a line, and again as wide as the
 //! microkernel's accesses admit. A routine's choices are its own tests'.
 
-#[cfg(feature = "attention")]
-pub mod attention;
-#[cfg(feature = "attention-backward")]
-pub mod attention_backward;
+#[cfg(feature = "dual-contract")]
+pub mod dual_contract;
+#[cfg(feature = "dual-contract-grad")]
+pub mod dual_contract_grad;
 #[cfg(any(feature = "matmul", feature = "map", feature = "row-reduce"))]
 mod lines;
 #[cfg(feature = "map")]
@@ -20,12 +20,14 @@ pub mod map_generate;
 pub mod map_region;
 #[cfg(feature = "matmul")]
 pub mod matmul;
+#[cfg(feature = "online-softmax-merge")]
+pub mod online_softmax_merge;
 #[cfg(any(feature = "map", feature = "row-reduce"))]
 mod row_batch;
 #[cfg(feature = "row-reduce")]
+pub mod row_dot;
+#[cfg(feature = "row-reduce")]
 pub mod row_reduce;
-#[cfg(feature = "split-keys-merge")]
-pub mod split_keys_merge;
 #[cfg(feature = "window-reduce")]
 mod window;
 #[cfg(feature = "window-reduce")]

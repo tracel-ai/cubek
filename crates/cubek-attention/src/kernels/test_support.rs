@@ -14,7 +14,7 @@ use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
-use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperands, Q, S};
+use cubek_microkernel::dual_contract::{DualContractMicrokernel, DualContractOperands, Q, S};
 use cubek_std::Hardware;
 use cubek_std::devices;
 use cubek_std::routine::Routine;
@@ -58,9 +58,9 @@ pub fn cached(
 ) -> AttentionRoutineProblem {
     let f16 = qwen(queries, keys);
     AttentionRoutineProblem {
-        elements: AttentionOperands {
-            key,
-            value,
+        elements: DualContractOperands {
+            rhs0: key,
+            rhs1: value,
             ..f16.elements
         },
         ..f16
@@ -144,7 +144,7 @@ pub fn prepares<R: Routine<Problem = AttentionRoutineProblem>>(
 
 /// The keys a step covers and the query positions a cube's box holds, at every setting `R` lists
 /// that prepares for `problem` on `hw`.
-pub fn reach<M: AttentionMicrokernel, SM, R: AttentionRoutine<M, SM>>(
+pub fn reach<M: DualContractMicrokernel, SM, R: AttentionRoutine<M, SM>>(
     hw: &Hardware,
     problem: &AttentionRoutineProblem,
 ) -> (BTreeSet<usize>, BTreeSet<usize>) {
@@ -386,7 +386,7 @@ pub fn fp8_verify_head_dim_256() -> AttentionRoutineProblem {
     let positions = (8, 4096);
     let dims = (256, 256);
     let mut problem = AttentionRoutineProblem::dense(heads, positions, dims, F16);
-    problem.elements.key = E4M3;
-    problem.elements.value = E4M3;
+    problem.elements.rhs0 = E4M3;
+    problem.elements.rhs1 = E4M3;
     problem
 }

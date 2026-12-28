@@ -4,7 +4,7 @@ use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubecl::zspace::Shape;
 use cubek_attention_backward::AttentionBackwardTensors;
-use cubek_microkernel::attention::AttentionVisibility;
+use cubek_std::band::BandVisibility as AttentionVisibility;
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::TestInput;
 
@@ -34,6 +34,6 @@ fn a_logsumexp_of_the_wrong_rank_is_named() {
         // `[b, h, q, 1]`, one dim too many.
         tensor(&[1, 2, 4, 1], sum),
         1.0,
-        AttentionVisibility::Attended,
+        AttentionVisibility::All,
     );
 }

@@ -16,7 +16,7 @@ use cubek_compose::{
     AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
     cube_composition_kernel,
 };
-use cubek_microkernel::attention_backward::AttentionBackwardOperand;
+use cubek_microkernel::dual_contract_grad::DualContractGradOperand;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::scope::Scope;
@@ -55,8 +55,8 @@ impl CubeStagedKeyGradientSumRoutine {
         .cap_sum_widths(
             hw,
             &[
-                AttentionBackwardOperand::KeyGradient,
-                AttentionBackwardOperand::ValueGradient,
+                DualContractGradOperand::Rhs0Grad,
+                DualContractGradOperand::Rhs1Grad,
             ],
         ))
     }
@@ -89,17 +89,12 @@ impl CubeStagedKeyGradientSumRoutine {
         let problem = tensors.problem();
         let binding = tensors.bind(walk)?;
         let (key_summed, value_summed) = (
-            tensors.bind_beside(
-                &binding,
-                walk,
-                &sums.key,
-                AttentionBackwardOperand::KeyGradient,
-            )?,
+            tensors.bind_beside(&binding, walk, &sums.key, DualContractGradOperand::Rhs0Grad)?,
             tensors.bind_beside(
                 &binding,
                 walk,
                 &sums.value,
-                AttentionBackwardOperand::ValueGradient,
+                DualContractGradOperand::Rhs1Grad,
             )?,
         );
         let operands = binding.operands;
@@ -116,12 +111,12 @@ impl CubeStagedKeyGradientSumRoutine {
         let sum = AttentionBackwardProblem::SUM;
         let kb_operands = KernelOperandsLaunch::six_inputs_with_scalars(
             [
-                operands.query.arg(),
-                operands.key.arg(),
-                operands.value.arg(),
-                operands.out_gradient.arg(),
+                operands.lhs.arg(),
+                operands.rhs0.arg(),
+                operands.rhs1.arg(),
+                operands.out_grad.arg(),
                 operands.logsumexp.arg(),
-                operands.delta.arg(),
+                operands.row_dot.arg(),
             ],
             problem.seq_q as u32,
             problem.seq_kv as u32,
@@ -159,8 +154,8 @@ mod tests {
     use cubecl::features::MmaConfig;
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::stage::Pipelining;
-    use cubek_microkernel::attention::AttentionVisibility;
-    use cubek_microkernel::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernelSettings;
+    use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernelSettings;
+    use cubek_std::band::BandVisibility as AttentionVisibility;
     use cubek_std::devices;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -190,14 +185,14 @@ mod tests {
             64,
             64,
             1,
-            AttentionVisibility::Attended,
+            AttentionVisibility::All,
         ))
         .expect("valid f16 GQA problem")
     }
 
     fn default_settings() -> CubeStagedKeyWalkSettings {
         CubeStagedKeyWalkSettings {
-            microkernel: CubeKeyGradientMicrokernelSettings::DEFAULT,
+            microkernel: CubeColGradMicrokernelSettings::DEFAULT,
             pipelining: Pipelining::SINGLE,
         }
     }
@@ -225,7 +220,7 @@ mod tests {
         let walk = CubeStagedKeyGradientSumRoutine
             .prepare(&hw, &gqa_f16_problem(), &default_settings())
             .expect("Strix Halo serves f16 GQA key gradient sum");
-        assert!(walk.widths.get(AttentionBackwardOperand::KeyGradient) <= f32_ceiling);
-        assert!(walk.widths.get(AttentionBackwardOperand::ValueGradient) <= f32_ceiling);
+        assert!(walk.widths.get(DualContractGradOperand::Rhs0Grad) <= f32_ceiling);
+        assert!(walk.widths.get(DualContractGradOperand::Rhs1Grad) <= f32_ceiling);
     }
 }

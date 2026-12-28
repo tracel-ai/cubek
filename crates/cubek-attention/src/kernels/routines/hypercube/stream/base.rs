@@ -13,10 +13,10 @@ use cubek_compose::{
     CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch, RawTensorLaunch,
     hypercube_composition_kernel,
 };
-use cubek_microkernel::attention::hypercube::{
-    HypercubeStagedAttentionMicrokernel, HypercubeStagedAttentionMicrokernelSettings,
+use cubek_microkernel::dual_contract::hypercube::{
+    HypercubeStagedDualContractMicrokernel, HypercubeStagedDualContractMicrokernelSettings,
 };
-use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand, S};
+use cubek_microkernel::dual_contract::{DualContractMicrokernel, DualContractOperand, S};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -49,7 +49,7 @@ pub struct HypercubeStreamFragmentAttentionRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeStreamFragmentAttentionRoutineSettings {
-    pub microkernel: HypercubeStagedAttentionMicrokernelSettings,
+    pub microkernel: HypercubeStagedDualContractMicrokernelSettings,
     /// Cubes the grid holds for every worker of the device.
     pub cubes_per_worker: NonZeroUsize,
 }
@@ -59,7 +59,7 @@ impl HypercubeStreamFragmentAttentionRoutineSettings {
     /// of a worker's shared memory, so one is what a worker runs at once, and the grid is one
     /// round.
     pub const DEFAULT: Self = Self {
-        microkernel: HypercubeStagedAttentionMicrokernelSettings::DEFAULT,
+        microkernel: HypercubeStagedDualContractMicrokernelSettings::DEFAULT,
         cubes_per_worker: NonZeroUsize::MIN,
     };
 }
@@ -75,7 +75,7 @@ impl core::fmt::Display for HypercubeStreamFragmentAttentionRoutineSettings {
 }
 
 pub type HypercubeStreamFragmentAttentionRoutineBlueprint =
-    AttentionBlueprint<HypercubeStagedAttentionMicrokernel, StageStorage>;
+    AttentionBlueprint<HypercubeStagedDualContractMicrokernel, StageStorage>;
 
 impl HypercubeStreamFragmentAttentionRoutine {
     /// What it declines on a device that does not say how many workers it has, the count its grid
@@ -112,13 +112,13 @@ impl HypercubeStreamFragmentAttentionRoutine {
 
 impl Routine for HypercubeStreamFragmentAttentionRoutine {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = HypercubeStagedAttentionMicrokernel;
+    type Microkernel = HypercubeStagedDualContractMicrokernel;
     type Settings = HypercubeStreamFragmentAttentionRoutineSettings;
     type Blueprint = HypercubeStreamFragmentAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
     /// Its microkernel's settings over plane fragments
-    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on one cube a worker, then two.
+    /// ([`HypercubeStagedDualContractMicrokernelSettings::listed`]) on one cube a worker, then two.
     /// Nothing where one cube's stores do not reach another within a launch, or where the device
     /// does not say how many workers it has, where every one of them declines.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
@@ -128,7 +128,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
         [1, 2]
             .into_iter()
             .flat_map(|cubes| {
-                HypercubeStagedAttentionMicrokernelSettings::DEFAULT
+                HypercubeStagedDualContractMicrokernelSettings::DEFAULT
                     .listed(hw)
                     .into_iter()
                     .map(move |microkernel| Self::Settings {
@@ -142,9 +142,9 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
     /// Its cubes' microkernel's; `prepare` adds the slot-width access cap on the output so the
     /// last-arrival merge writes whole vectors dividing the slot width.
     fn vectorize(
-        microkernel: &HypercubeStagedAttentionMicrokernel,
+        microkernel: &HypercubeStagedDualContractMicrokernel,
         partitioning: &AttentionPartitioning,
-        vectorization: &mut Vectorization<AttentionOperand>,
+        vectorization: &mut Vectorization<DualContractOperand>,
     ) {
         microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
@@ -195,7 +195,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
         HypercubeMerge::LastArrival.admits(hw)?;
         let item = problem.work_item();
         let microkernel =
-            HypercubeStagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+            HypercubeStagedDualContractMicrokernel::best(hw, &item, &settings.microkernel)?;
         if microkernel.cube().plane().reads_keys_in_runs() {
             return Err(Self::SCORE_RUNS);
         }
@@ -217,7 +217,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         vectorization.require(VectorRequirement::Access {
-            operand: AttentionOperand::Out,
+            operand: DualContractOperand::Out,
             elements: slot_width_scalars,
         });
         let blueprint = AttentionBlueprint::new(
@@ -241,7 +241,7 @@ impl Routine for HypercubeStreamFragmentAttentionRoutine {
     }
 }
 
-impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
+impl AttentionRoutine<HypercubeStagedDualContractMicrokernel, StageStorage>
     for HypercubeStreamFragmentAttentionRoutine
 {
     type Kept = ArrivingSlotsAttentionWorkspaceView;
@@ -351,9 +351,9 @@ mod tests {
         ATTENTION_WORKSPACE_ABSENT, HYPERCUBE_CUBES_UNMET, KeyFixup, KvBitWidths, PackedLayout,
     };
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_microkernel::attention::G;
-    use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings;
-    use cubek_microkernel::attention::plane::PlaneFragmentAttentionMicrokernelSettings;
+    use cubek_microkernel::dual_contract::G;
+    use cubek_microkernel::dual_contract::cube::CubeStagedDualContractMicrokernelSettings;
+    use cubek_microkernel::dual_contract::plane::PlaneFragmentDualContractMicrokernelSettings;
     use cubek_std::devices;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -446,9 +446,12 @@ mod tests {
         let manual = [manual_mma(F16, 16), manual_mma(F16, 8)];
         let hw = devices::offering_mma(h100(), manual);
         let keys = |key_fragments| Settings {
-            microkernel: HypercubeStagedAttentionMicrokernelSettings {
-                cube: CubeStagedAttentionMicrokernelSettings {
-                    plane: PlaneFragmentAttentionMicrokernelSettings::fragments(1, key_fragments),
+            microkernel: HypercubeStagedDualContractMicrokernelSettings {
+                cube: CubeStagedDualContractMicrokernelSettings {
+                    plane: PlaneFragmentDualContractMicrokernelSettings::fragments(
+                        1,
+                        key_fragments,
+                    ),
                     ..Settings::DEFAULT.microkernel.cube
                 },
             },
@@ -543,10 +546,10 @@ mod tests {
         )
         .expect("paged e4m3 widens in stream fragment routine");
         let served = blueprint.microkernel.served(&paged.work_item()).elements;
-        assert_eq!((served.key, served.value), (F16, F16));
+        assert_eq!((served.rhs0, served.rhs1), (F16, F16));
 
         let mut unaligned = paged;
-        unaligned.start_bytes.value = 2;
+        unaligned.start_bytes.rhs1 = 2;
         let declined = HypercubeStreamFragmentAttentionRoutine::prepare(
             &no_fp8_mma,
             &unaligned,

@@ -24,12 +24,12 @@ impl Display for PlaneSplitKeysMergeMicrokernelSettings {
 }
 
 /// A plane merging one query's slots
-/// ([`PlaneSplitKeysMergeMicrokernel`](cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel)),
+/// ([`PlaneOnlineSoftmaxMergeMicrokernel`](cubek_microkernel::online_softmax_merge::plane::PlaneOnlineSoftmaxMergeMicrokernel)),
 /// as the merge routine's launch calls it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct PlaneSplitKeysMergeMicrokernel;
+pub struct PlaneOnlineSoftmaxMergeMicrokernel;
 
-impl Microkernel for PlaneSplitKeysMergeMicrokernel {
+impl Microkernel for PlaneOnlineSoftmaxMergeMicrokernel {
     type WorkItem = ();
     type Settings = PlaneSplitKeysMergeMicrokernelSettings;
     type Operand = PlaneSplitKeysMergeOperand;

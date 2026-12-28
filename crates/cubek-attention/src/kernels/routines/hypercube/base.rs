@@ -1,11 +1,11 @@
 use crate::kernels::AttentionRoutineProblem;
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
+use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
 use cubek_std::Hardware;
 
 /// How the slots of a box are merged into its queries of the output, by
-/// [`PlaneSplitKeysMergeMicrokernel`](cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel)
+/// [`PlaneOnlineSoftmaxMergeMicrokernel`](cubek_microkernel::online_softmax_merge::plane::PlaneOnlineSoftmaxMergeMicrokernel)
 /// either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HypercubeMerge {
@@ -22,7 +22,7 @@ pub enum HypercubeMerge {
 
 /// What a merge on the last arrival declines on a device where one cube's stores do not reach
 /// another within a launch: the last cube of a box reads what the others stored.
-pub const HYPERCUBE_CUBES_UNMET: Decline = HypercubeSplitKeysMergeMicrokernel::CUBES_UNMET;
+pub const HYPERCUBE_CUBES_UNMET: Decline = HypercubeOnlineSoftmaxMergeMicrokernel::CUBES_UNMET;
 
 /// What a split-keys hypercube routine declines when asked to place one cube on a box: a single
 /// cube walking a box's keys is a cube routine's job.
@@ -53,7 +53,7 @@ impl HypercubeMerge {
     /// within a launch.
     pub fn admits(&self, hw: &Hardware) -> Result<(), Decline> {
         match self {
-            Self::LastArrival => HypercubeSplitKeysMergeMicrokernel::runs_on(hw),
+            Self::LastArrival => HypercubeOnlineSoftmaxMergeMicrokernel::runs_on(hw),
             Self::SecondLaunch => Ok(()),
         }
     }

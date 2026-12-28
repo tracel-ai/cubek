@@ -8,8 +8,8 @@ use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Partitioning, Space};
 use cubecl::tune::Work;
-use cubek_microkernel::attention::{D, DV, G, Q, S};
-use cubek_microkernel::attention_backward::AttentionBackwardOperand;
+use cubek_microkernel::dual_contract::{D, DV, G, Q, S};
+use cubek_microkernel::dual_contract_grad::DualContractGradOperand;
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate};
 use cubek_std::routine::EstimatedProblem;
 
@@ -21,7 +21,7 @@ impl EstimatedProblem for AttentionBackwardProblem {
         let pairs = self.batch * self.num_kv_heads * self.group * self.seq_q * self.seq_kv;
         Work {
             compute_ops: 2 * pairs * (3 * self.head_dim + 2 * self.val_dim),
-            bytes: AttentionBackwardOperand::ALL
+            bytes: DualContractGradOperand::ALL
                 .iter()
                 .map(|&operand| self.bytes_of(operand, self.elements().get(operand)))
                 .sum(),
@@ -31,7 +31,7 @@ impl EstimatedProblem for AttentionBackwardProblem {
 
 impl AttentionBackwardProblem {
     /// Bytes `operand` holds over the whole problem, stored at `element`.
-    fn bytes_of(&self, operand: AttentionBackwardOperand, element: ElemType) -> usize {
+    fn bytes_of(&self, operand: DualContractGradOperand, element: ElemType) -> usize {
         let space = self.space();
         let elements: usize = operand
             .dimensions()
@@ -46,7 +46,7 @@ impl AttentionBackwardProblem {
 /// one, or the `f32` of a sum the launch adds into or casts out of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WalkStream {
-    pub operand: AttentionBackwardOperand,
+    pub operand: DualContractGradOperand,
     pub element: ElemType,
     /// Times one owner moves each element of its box of the operand: once, or once for each of
     /// its planes that reads it where it lies.
@@ -55,7 +55,7 @@ pub(crate) struct WalkStream {
 
 impl WalkStream {
     /// `operand` moved once by its owner, at `element`.
-    pub fn once(operand: AttentionBackwardOperand, element: ElemType) -> Self {
+    pub fn once(operand: DualContractGradOperand, element: ElemType) -> Self {
         Self {
             operand,
             element,
@@ -68,10 +68,10 @@ impl WalkStream {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WalkSharing {
     /// The walked operands it stages, each stage written once and read by `readers` planes.
-    pub walked: Vec<AttentionBackwardOperand>,
+    pub walked: Vec<DualContractGradOperand>,
     pub readers: u64,
     /// The owned operands it stages once and reads back every stage.
-    pub owned: [AttentionBackwardOperand; 2],
+    pub owned: [DualContractGradOperand; 2],
     /// Bytes its planes write into their windows once a stage, and read back.
     pub window_bytes: u64,
     /// Atomic adds into shared memory it issues once a stage, its planes meeting.
@@ -83,11 +83,11 @@ impl WalkSharing {
     /// owner's queries and output's gradient staged once, `window_bytes` through its planes'
     /// windows a stage.
     pub fn query_walk(readers: usize, window_bytes: usize) -> Self {
-        use AttentionBackwardOperand as Operand;
+        use DualContractGradOperand as Operand;
         Self {
-            walked: vec![Operand::Key, Operand::Value],
+            walked: vec![Operand::Rhs0, Operand::Rhs1],
             readers: readers as u64,
-            owned: [Operand::Query, Operand::OutGradient],
+            owned: [Operand::Lhs, Operand::OutGrad],
             window_bytes: window_bytes as u64,
             drain_atomics: 0,
         }
@@ -97,11 +97,11 @@ impl WalkSharing {
     /// planes, the owner's keys and values staged once, `window_bytes` through its planes'
     /// windows a stage.
     pub fn key_walk(readers: usize, window_bytes: usize) -> Self {
-        use AttentionBackwardOperand as Operand;
+        use DualContractGradOperand as Operand;
         Self {
-            walked: vec![Operand::Query, Operand::OutGradient],
+            walked: vec![Operand::Lhs, Operand::OutGrad],
             readers: readers as u64,
-            owned: [Operand::Key, Operand::Value],
+            owned: [Operand::Rhs0, Operand::Rhs1],
             window_bytes: window_bytes as u64,
             drain_atomics: 0,
         }
@@ -165,7 +165,7 @@ impl WalkCount {
         scope: ComputeScope,
         seq_kv: usize,
     ) -> Self {
-        use AttentionBackwardOperand as Operand;
+        use DualContractGradOperand as Operand;
         let (owner, owners) = Self::owners(partitioning, scope);
         let elements = problem.elements();
         let once = |operand| WalkStream::once(operand, elements.get(operand));
@@ -176,16 +176,16 @@ impl WalkCount {
             steps: vec![(S, seq_kv)],
             pipelining: Pipelining::SINGLE,
             reads: [
-                Operand::Query,
-                Operand::Key,
-                Operand::Value,
+                Operand::Lhs,
+                Operand::Rhs0,
+                Operand::Rhs1,
                 Operand::Out,
-                Operand::OutGradient,
+                Operand::OutGrad,
                 Operand::Logsumexp,
             ]
             .map(once)
             .into(),
-            writes: vec![once(Operand::QueryGradient), once(Operand::Delta)],
+            writes: vec![once(Operand::LhsGrad), once(Operand::RowDot)],
             sharing: None,
         }
     }
@@ -203,7 +203,7 @@ impl WalkCount {
         seq_q: usize,
         written: KeyGradientElement,
     ) -> Self {
-        use AttentionBackwardOperand as Operand;
+        use DualContractGradOperand as Operand;
         let (owner, owners) = Self::owners(partitioning, scope);
         let elements = problem.elements();
         let once = |operand| WalkStream::once(operand, elements.get(operand));
@@ -218,16 +218,16 @@ impl WalkCount {
             steps: vec![(Q, seq_q), (G, 1)],
             pipelining: Pipelining::SINGLE,
             reads: [
-                Operand::Query,
-                Operand::Key,
-                Operand::Value,
-                Operand::OutGradient,
+                Operand::Lhs,
+                Operand::Rhs0,
+                Operand::Rhs1,
+                Operand::OutGrad,
                 Operand::Logsumexp,
-                Operand::Delta,
+                Operand::RowDot,
             ]
             .map(once)
             .into(),
-            writes: [Operand::KeyGradient, Operand::ValueGradient]
+            writes: [Operand::Rhs0Grad, Operand::Rhs1Grad]
                 .map(|operand| WalkStream::once(operand, gradient))
                 .into(),
             sharing: None,
@@ -240,7 +240,7 @@ impl WalkCount {
     pub fn adding_query_gradient(mut self) -> Self {
         self.operations += products(&self.owner, &[D]);
         self.writes.push(WalkStream::once(
-            AttentionBackwardOperand::QueryGradient,
+            DualContractGradOperand::LhsGrad,
             AttentionBackwardProblem::SUM,
         ));
         self
@@ -249,7 +249,7 @@ impl WalkCount {
     /// A launch each of whose planes writes its queries' dot products of the output with its
     /// gradient: it reads both, a multiply and an add an element of the value dim.
     pub fn delta(problem: &AttentionBackwardProblem, partitioning: &Partitioning) -> Self {
-        use AttentionBackwardOperand as Operand;
+        use DualContractGradOperand as Operand;
         let (owner, owners) = Self::owners(partitioning, ComputeScope::Plane);
         let elements = problem.elements();
         let once = |operand| WalkStream::once(operand, elements.get(operand));
@@ -259,8 +259,8 @@ impl WalkCount {
             owners,
             steps: Vec::new(),
             pipelining: Pipelining::SINGLE,
-            reads: vec![once(Operand::Out), once(Operand::OutGradient)],
-            writes: vec![once(Operand::Delta)],
+            reads: vec![once(Operand::Out), once(Operand::OutGrad)],
+            writes: vec![once(Operand::RowDot)],
             sharing: None,
         }
     }
@@ -270,7 +270,7 @@ impl WalkCount {
     pub fn cast(
         problem: &AttentionBackwardProblem,
         (owner, owners): (Space, u64),
-        operands: &[AttentionBackwardOperand],
+        operands: &[DualContractGradOperand],
     ) -> Self {
         let stream = |element| {
             operands
@@ -334,7 +334,7 @@ impl WalkCount {
         let stages = self.stages();
         let (shared_reads, shared_writes, drain_atomics) = match &self.sharing {
             Some(sharing) => {
-                let staged = |operands: &[AttentionBackwardOperand]| -> u64 {
+                let staged = |operands: &[DualContractGradOperand]| -> u64 {
                     self.reads
                         .iter()
                         .zip(&reads)
@@ -390,7 +390,7 @@ pub(crate) enum KeyGradientElement {
 }
 
 /// Elements of `operand` within `owner`'s box.
-fn box_elements(owner: &Space, operand: AttentionBackwardOperand) -> u64 {
+fn box_elements(owner: &Space, operand: DualContractGradOperand) -> u64 {
     operand
         .dimensions()
         .iter()
@@ -422,9 +422,9 @@ mod tests {
     use core::num::NonZeroUsize;
     use cubecl::features::MmaConfig;
     use cubecl::ir::FloatKind;
-    use cubek_microkernel::attention::AttentionVisibility;
-    use cubek_microkernel::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernelSettings;
-    use cubek_microkernel::attention_backward::query_gradient::unit::UnitQueryGradientMicrokernelSettings;
+    use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernelSettings;
+    use cubek_microkernel::dual_contract_grad::row_grad::unit::UnitRowGradMicrokernelSettings;
+    use cubek_std::band::BandVisibility as AttentionVisibility;
     use cubek_std::{Hardware, devices};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -451,17 +451,7 @@ mod tests {
     /// An `f16` key of 8 query heads over 2 key heads of dim 64, 300 queries over 300 keys, in
     /// their buckets.
     fn key() -> AttentionBackwardKey {
-        AttentionBackwardKey::new(
-            F16,
-            8,
-            2,
-            64,
-            64,
-            300,
-            300,
-            1,
-            AttentionVisibility::Attended,
-        )
+        AttentionBackwardKey::new(F16, 8, 2, 64, 64, 300, 300, 1, AttentionVisibility::All)
     }
 
     fn problem() -> AttentionBackwardProblem {
@@ -537,7 +527,7 @@ mod tests {
         let (hw, problem) = (devices::h100(), problem());
         let key_reads = |queries| {
             let settings = UnitQueryGradientRoutineSettings {
-                microkernel: UnitQueryGradientMicrokernelSettings::new(queries, 8),
+                microkernel: UnitRowGradMicrokernelSettings::new(queries, 8),
                 planes: NonZeroUsize::new(2).unwrap(),
             };
             let walk = UnitQueryGradientRoutine
@@ -558,7 +548,7 @@ mod tests {
     fn the_cast_of_the_key_sums_reads_each_sum_once() {
         let (hw, problem) = (h100(), problem());
         let settings = CubeStagedKeyWalkSettings {
-            microkernel: CubeKeyGradientMicrokernelSettings::DEFAULT,
+            microkernel: CubeColGradMicrokernelSettings::DEFAULT,
             pipelining: cubecl::tile::stage::Pipelining::SINGLE,
         };
         let sums = CubeStagedKeyGradientSumRoutine

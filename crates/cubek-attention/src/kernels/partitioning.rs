@@ -3,7 +3,7 @@ use cubecl::tile::{
     Dimension, Levels, Partitioning, Space,
     space::{ComputeScope, Coverage, UnitCube},
 };
-use cubek_microkernel::attention::{B, G, KV, Q, S};
+use cubek_microkernel::dual_contract::{B, G, KV, Q, S};
 
 /// How a routine of this kind places its microkernel's work items over a problem: cubes for
 /// every box of queries and heads of the group, one batch and key head each, and inside the

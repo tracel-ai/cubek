@@ -9,10 +9,10 @@ use crate::kernels::{
 use core::num::NonZeroUsize;
 use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
-use cubek_microkernel::attention::hypercube::{
-    HypercubeStagedAttentionMicrokernel, HypercubeStagedAttentionMicrokernelSettings,
+use cubek_microkernel::dual_contract::hypercube::{
+    HypercubeStagedDualContractMicrokernel, HypercubeStagedDualContractMicrokernelSettings,
 };
-use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand};
+use cubek_microkernel::dual_contract::{DualContractMicrokernel, DualContractOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -31,7 +31,7 @@ pub struct HypercubeLastArrivalFragmentAttentionRoutine;
 /// The settings of `HypercubeLastArrivalFragmentAttentionRoutine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeLastArrivalFragmentAttentionRoutineSettings {
-    pub microkernel: HypercubeStagedAttentionMicrokernelSettings,
+    pub microkernel: HypercubeStagedDualContractMicrokernelSettings,
     /// Cubes sharing one box, each on its own interleaved run of the keys.
     pub cubes_along_keys: NonZeroUsize,
 }
@@ -39,7 +39,7 @@ pub struct HypercubeLastArrivalFragmentAttentionRoutineSettings {
 impl HypercubeLastArrivalFragmentAttentionRoutineSettings {
     /// Its microkernel's default on eight cubes a box.
     pub const DEFAULT: Self = Self {
-        microkernel: HypercubeStagedAttentionMicrokernelSettings::DEFAULT,
+        microkernel: HypercubeStagedDualContractMicrokernelSettings::DEFAULT,
         cubes_along_keys: NonZeroUsize::new(8).unwrap(),
     };
 }
@@ -56,17 +56,17 @@ impl core::fmt::Display for HypercubeLastArrivalFragmentAttentionRoutineSettings
 
 /// What [`HypercubeLastArrivalFragmentAttentionRoutine`] compiles.
 pub type HypercubeLastArrivalFragmentAttentionRoutineBlueprint =
-    AttentionBlueprint<HypercubeStagedAttentionMicrokernel, StageStorage>;
+    AttentionBlueprint<HypercubeStagedDualContractMicrokernel, StageStorage>;
 
 impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = HypercubeStagedAttentionMicrokernel;
+    type Microkernel = HypercubeStagedDualContractMicrokernel;
     type Settings = HypercubeLastArrivalFragmentAttentionRoutineSettings;
     type Blueprint = HypercubeLastArrivalFragmentAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
     /// Decode-targeted plane-fragment settings
-    /// ([`HypercubeStagedAttentionMicrokernelSettings::last_arrival_listed`]) crossed with eight,
+    /// ([`HypercubeStagedDualContractMicrokernelSettings::last_arrival_listed`]) crossed with eight,
     /// four, two, three, six, seven, ten, twelve, sixteen, twenty-four, and thirty-two cubes a
     /// box, lead first. Empty where the device cannot merge across cubes within one launch.
     fn settings(hw: &Hardware) -> Vec<Self::Settings> {
@@ -76,7 +76,7 @@ impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
         [8, 4, 2, 3, 6, 7, 10, 12, 16, 24, 32]
             .into_iter()
             .flat_map(|cubes| {
-                HypercubeStagedAttentionMicrokernelSettings::DEFAULT
+                HypercubeStagedDualContractMicrokernelSettings::DEFAULT
                     .last_arrival_listed(hw)
                     .into_iter()
                     .map(move |microkernel| Self::Settings {
@@ -90,9 +90,9 @@ impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
     /// Its cubes' microkernel's; `prepare` adds the slot-width access cap on `Out` so the
     /// last-arrival merge writes whole vectors dividing the slot width.
     fn vectorize(
-        microkernel: &HypercubeStagedAttentionMicrokernel,
+        microkernel: &HypercubeStagedDualContractMicrokernel,
         partitioning: &AttentionPartitioning,
-        vectorization: &mut Vectorization<AttentionOperand>,
+        vectorization: &mut Vectorization<DualContractOperand>,
     ) {
         microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
@@ -136,7 +136,7 @@ impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
         HypercubeMerge::LastArrival.admits(hw)?;
         let item = problem.work_item();
         let microkernel =
-            HypercubeStagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+            HypercubeStagedDualContractMicrokernel::best(hw, &item, &settings.microkernel)?;
         let partitioning = AttentionPartitioning::new(
             problem.space(),
             microkernel.cube().tiling(),
@@ -157,7 +157,7 @@ impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
         let mut vectorization = Vectorization::new();
         Self::vectorize(&microkernel, &partitioning, &mut vectorization);
         vectorization.require(VectorRequirement::Access {
-            operand: AttentionOperand::Out,
+            operand: DualContractOperand::Out,
             elements: slot_width_scalars,
         });
         let blueprint = AttentionBlueprint::new(
@@ -181,7 +181,7 @@ impl Routine for HypercubeLastArrivalFragmentAttentionRoutine {
     }
 }
 
-impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
+impl AttentionRoutine<HypercubeStagedDualContractMicrokernel, StageStorage>
     for HypercubeLastArrivalFragmentAttentionRoutine
 {
     type Kept = ArrivingSlotsAttentionWorkspaceView;
@@ -281,9 +281,9 @@ mod tests {
     use cubecl::std::tensor::TensorHandle;
     use cubecl::tile::stage::Pipelining;
     use cubecl::tile::{Partitioning, TileTensor};
-    use cubek_microkernel::attention::cube::CubeStagedAttentionMicrokernelSettings;
-    use cubek_microkernel::attention::plane::{
-        PlaneFragmentAttentionMicrokernelSettings, QueryHolder,
+    use cubek_microkernel::dual_contract::cube::CubeStagedDualContractMicrokernelSettings;
+    use cubek_microkernel::dual_contract::plane::{
+        LhsHolder, PlaneFragmentDualContractMicrokernelSettings,
     };
     use cubek_std::devices;
     use cubek_std::microkernel::StageLayout;
@@ -300,17 +300,17 @@ mod tests {
         cubes_along_keys: usize,
     ) -> HypercubeLastArrivalFragmentAttentionRoutineSettings {
         HypercubeLastArrivalFragmentAttentionRoutineSettings {
-            microkernel: HypercubeStagedAttentionMicrokernelSettings {
-                cube: CubeStagedAttentionMicrokernelSettings {
-                    plane: PlaneFragmentAttentionMicrokernelSettings {
-                        query: QueryHolder::Registers,
-                        ..PlaneFragmentAttentionMicrokernelSettings::fragments(1, 8)
+            microkernel: HypercubeStagedDualContractMicrokernelSettings {
+                cube: CubeStagedDualContractMicrokernelSettings {
+                    plane: PlaneFragmentDualContractMicrokernelSettings {
+                        query: LhsHolder::Registers,
+                        ..PlaneFragmentDualContractMicrokernelSettings::fragments(1, 8)
                     },
                     heads: NonZeroUsize::new(1).unwrap(),
                     planes_along_values: NonZeroUsize::new(planes_along_values).unwrap(),
                     pipelining,
                     layout: StageLayout::SwizzledBlocks,
-                    ..CubeStagedAttentionMicrokernelSettings::DEFAULT
+                    ..CubeStagedDualContractMicrokernelSettings::DEFAULT
                 },
             },
             cubes_along_keys: NonZeroUsize::new(cubes_along_keys).unwrap(),
@@ -318,7 +318,7 @@ mod tests {
     }
 
     /// On Blackwell (`rtx_pro_6000`), `HypercubeLastArrivalFragment` lists its tight decode-targeted
-    /// settings including `planes_along_values ∈ {1, 2, 4}` with `QueryHolder::Registers`,
+    /// settings including `planes_along_values ∈ {1, 2, 4}` with `LhsHolder::Registers`,
     /// `(1, 8)` and `(1, 4)` swizzled boxes over `(heads ∈ {1, 4, 8}, planes_along_values ∈ {1, 2, 4})`,
     /// and `cubes_along_keys ∈ {2, 3, 4, 6, 7, 8, 10, 12, 16, 24, 32}`; without
     /// `device_memory_scope`, it lists nothing and declines.
@@ -389,7 +389,7 @@ mod tests {
             let (bp, _) =
                 HypercubeLastArrivalFragmentAttentionRoutine::prepare(&hw, &decode, &setting)
                     .unwrap_or_else(|e| panic!("(1, 4) last-arrival splits={splits}: {e:?}"));
-            assert_eq!(bp.widths.value, 16);
+            assert_eq!(bp.widths.rhs1, 16);
             assert_eq!(bp.slot_width_scalars, 4);
             let prepared = AttentionExecutor::prepare(&hw, &setting.into(), &decode)
                 .unwrap_or_else(|e| panic!("executor splits={splits}: {e:?}"));
@@ -403,7 +403,7 @@ mod tests {
         assert!(cube_setting.microkernel.is_decode_held_query());
         let (cube_bp, _) = CubeStagedAttentionRoutine::prepare(&hw, &decode, &cube_setting)
             .expect("(1, 4) CubeStaged prepares");
-        assert_eq!(cube_bp.widths.value, 16);
+        assert_eq!(cube_bp.widths.rhs1, 16);
     }
 
     /// Every precondition declines cleanly without workspace, with a short workspace, on
@@ -490,7 +490,7 @@ mod tests {
         );
     }
 
-    /// E4M3 `val_dim = 128` staged attention selects `widths.value == 16` (128-bit) on
+    /// E4M3 `val_dim = 128` staged attention selects `widths.rhs1 == 16` (128-bit) on
     /// `rtx_pro_6000`, and narrows to `8` when `LdMatrixForm::M16N16B8` is absent or when
     /// `val_dim` is not a multiple of 16.
     #[test]
@@ -502,7 +502,7 @@ mod tests {
         let (la_bp, _) =
             HypercubeLastArrivalFragmentAttentionRoutine::prepare(&hw, &decode, &setting)
                 .expect("last-arrival prepares on rtx_pro_6000");
-        assert_eq!(la_bp.widths.value, 16);
+        assert_eq!(la_bp.widths.rhs1, 16);
         assert_eq!(la_bp.slot_width_scalars, 4);
 
         let partial_setting = HypercubeFragmentPartialAttentionRoutineSettings {
@@ -512,7 +512,7 @@ mod tests {
         let (part_bp, _) =
             HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &decode, &partial_setting)
                 .expect("fragment partial prepares on rtx_pro_6000");
-        assert_eq!(part_bp.widths.value, 16);
+        assert_eq!(part_bp.widths.rhs1, 16);
 
         let cube_setting = CubeStagedAttentionRoutineSettings {
             microkernel: setting.microkernel.cube,
@@ -520,7 +520,7 @@ mod tests {
         };
         let (cube_bp, _) = CubeStagedAttentionRoutine::prepare(&hw, &decode, &cube_setting)
             .expect("cube staged prepares on rtx_pro_6000");
-        assert_eq!(cube_bp.widths.value, 16);
+        assert_eq!(cube_bp.widths.rhs1, 16);
 
         // Without M16N16B8 (non-paired ldmatrix), staged E4M3 V stays at 8.
         let mut no_pair = hw.clone();
@@ -531,21 +531,21 @@ mod tests {
         let (narrow_hw_bp, _) =
             HypercubeLastArrivalFragmentAttentionRoutine::prepare(&no_pair, &decode, &setting)
                 .expect("last-arrival prepares without M16N16B8");
-        assert_eq!(narrow_hw_bp.widths.value, 8);
+        assert_eq!(narrow_hw_bp.widths.rhs1, 8);
 
         // Non-multiple-of-16 val_dim (72 = 9 * 8) narrows safely to 8.
         let mut dv72 = AttentionRoutineProblem::dense((1, 32, 8), (1, 4096), (128, 72), F16);
-        dv72.elements.key = E4M3;
-        dv72.elements.value = E4M3;
+        dv72.elements.rhs0 = E4M3;
+        dv72.elements.rhs1 = E4M3;
         let dv72 = dv72.unbounded();
         let single_warp = decode_setting(1, Pipelining::SINGLE, 4);
         let (dv72_bp, _) =
             HypercubeLastArrivalFragmentAttentionRoutine::prepare(&hw, &dv72, &single_warp)
                 .expect("dv=72 prepares");
-        assert_eq!(dv72_bp.widths.value, 8);
+        assert_eq!(dv72_bp.widths.rhs1, 8);
     }
 
-    /// `planes_along_values ∈ {1, 2, 4}` with `QueryHolder::Registers` prepares cleanly in both
+    /// `planes_along_values ∈ {1, 2, 4}` with `LhsHolder::Registers` prepares cleanly in both
     /// `HypercubeFragmentPartial` and `HypercubeLastArrivalFragment` with zero query conversion,
     /// and `HypercubeLastArrivalFragment` accounts for its single-launch partial reads in its
     /// estimate.
@@ -584,7 +584,7 @@ mod tests {
 
     /// Expanding BOTH `hypercube_fragment_partial_attention_kernel` and
     /// `hypercube_last_arrival_fragment_attention_kernel` on Blackwell (`rtx_pro_6000`) with
-    /// `planes_along_values ∈ {1, 2, 4}`, `QueryHolder::Registers`, `widths.value == 16`,
+    /// `planes_along_values ∈ {1, 2, 4}`, `LhsHolder::Registers`, `widths.rhs1 == 16`,
     /// `slot_width_scalars == 4`, `.over_run(S)`, and `.streaming()` succeeds cleanly and marks
     /// only K and V buffers streaming on single-query decode (and none on multi-query prefill).
     #[test]
@@ -669,7 +669,7 @@ mod tests {
                     &part_setting,
                 )
                 .unwrap_or_else(|e| panic!("partial prepare pv={pv}: {e:?}"));
-                assert_eq!(bp.widths.value, 16);
+                assert_eq!(bp.widths.rhs1, 16);
                 assert_eq!(bp.slot_width_scalars, 4);
                 let mut bind_grid = grid.clone();
                 bind_grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
@@ -810,7 +810,7 @@ mod tests {
                     &la_setting,
                 )
                 .unwrap_or_else(|e| panic!("last-arrival prepare pv={pv}: {e:?}"));
-                assert_eq!(bp.widths.value, 16);
+                assert_eq!(bp.widths.rhs1, 16);
                 assert_eq!(bp.slot_width_scalars, 4);
                 let mut bind_grid = grid.clone();
                 bind_grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);

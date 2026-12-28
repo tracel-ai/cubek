@@ -12,8 +12,8 @@ use cubek_compose::{
     AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     plane_composition_kernel,
 };
-use cubek_microkernel::attention::G;
-use cubek_microkernel::attention_backward::AttentionBackwardOperand;
+use cubek_microkernel::dual_contract::G;
+use cubek_microkernel::dual_contract_grad::DualContractGradOperand;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::scope::Scope;
 use cubek_std::tensor::PlainTensor;
@@ -75,8 +75,8 @@ impl CastKeyGradientRoutine {
             problem,
             (owner, owners / heads_apart),
             &[
-                AttentionBackwardOperand::KeyGradient,
-                AttentionBackwardOperand::ValueGradient,
+                DualContractGradOperand::Rhs0Grad,
+                DualContractGradOperand::Rhs1Grad,
             ],
         );
         walk.cast_estimate(problem, &count)
@@ -100,17 +100,12 @@ impl CastKeyGradientRoutine {
     ) -> Result<(), Decline> {
         let binding = tensors.bind(walk)?;
         let (key_sum, value_sum) = (
-            tensors.bind_beside(
-                &binding,
-                walk,
-                &sums.key,
-                AttentionBackwardOperand::KeyGradient,
-            )?,
+            tensors.bind_beside(&binding, walk, &sums.key, DualContractGradOperand::Rhs0Grad)?,
             tensors.bind_beside(
                 &binding,
                 walk,
                 &sums.value,
-                AttentionBackwardOperand::ValueGradient,
+                DualContractGradOperand::Rhs1Grad,
             )?,
         );
         let operands = binding.operands;
@@ -135,8 +130,8 @@ impl CastKeyGradientRoutine {
                 1,
                 kb_operands,
                 ComptimeOptionArgs::None,
-                OutputArgs::Tensor(operands.key_gradient.arg()),
-                ComptimeOptionArgs::Some(Box::new(operands.value_gradient.arg())),
+                OutputArgs::Tensor(operands.rhs0_grad.arg()),
+                ComptimeOptionArgs::Some(Box::new(operands.rhs1_grad.arg())),
                 ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),
                 composed,

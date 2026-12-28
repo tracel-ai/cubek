@@ -12,7 +12,7 @@ use cubek_compose::{
     AttentionBackwardMicrokernel, CompositionBlueprint, KernelOperandsLaunch,
     plane_composition_kernel,
 };
-use cubek_microkernel::attention_backward::AttentionBackwardOperand;
+use cubek_microkernel::dual_contract_grad::DualContractGradOperand;
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::scope::Scope;
@@ -59,7 +59,7 @@ impl CastQueryGradientRoutine {
         let mut walk = queries.placement();
         let sum_ceiling = hw.vector_ceiling(AttentionBackwardProblem::SUM);
         walk.widths = walk.widths.map(|operand, &width| match operand {
-            AttentionBackwardOperand::QueryGradient => width.min(sum_ceiling),
+            DualContractGradOperand::LhsGrad => width.min(sum_ceiling),
             _ => width,
         });
         walk
@@ -74,7 +74,7 @@ impl CastQueryGradientRoutine {
         let count = WalkCount::cast(
             problem,
             WalkCount::owners(&walk.partitioning, ComputeScope::Plane),
-            &[AttentionBackwardOperand::QueryGradient],
+            &[DualContractGradOperand::LhsGrad],
         );
         walk.cast_estimate(problem, &count)
     }
@@ -96,12 +96,7 @@ impl CastQueryGradientRoutine {
         sum: &QueryGradientSum,
     ) -> Result<(), Decline> {
         let binding = tensors.bind(walk)?;
-        let sum = tensors.bind_beside(
-            &binding,
-            walk,
-            &sum.0,
-            AttentionBackwardOperand::QueryGradient,
-        )?;
+        let sum = tensors.bind_beside(&binding, walk, &sum.0, DualContractGradOperand::LhsGrad)?;
 
         let composed = CompositionBlueprint::for_attention_backward(
             Scope::Plane,
@@ -122,7 +117,7 @@ impl CastQueryGradientRoutine {
                 1,
                 kb_operands,
                 ComptimeOptionArgs::None,
-                OutputArgs::Tensor(binding.operands.query_gradient.arg()),
+                OutputArgs::Tensor(binding.operands.lhs_grad.arg()),
                 ComptimeOptionArgs::None,
                 ComptimeOptionArgs::None,
                 binding.launcher.partitioning_arg(),

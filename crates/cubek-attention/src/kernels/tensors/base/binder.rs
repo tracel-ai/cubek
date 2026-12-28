@@ -20,8 +20,8 @@ use cubecl::tile::{
 };
 use cubecl::zspace::striding::row_major_contiguous_strides;
 use cubecl::zspace::{Shape, Tiling};
-use cubek_microkernel::attention::{
-    AttentionMicrokernel, AttentionOperand, B, CacheLines, D, DV, G, KV, Q, S,
+use cubek_microkernel::dual_contract::{
+    B, CacheLines, D, DV, DualContractMicrokernel, DualContractOperand, G, KV, Q, S,
 };
 use cubek_std::routine::Grid;
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
@@ -165,7 +165,7 @@ impl<'a> AttentionBinder<'a> {
     /// The operands bound as `blueprint` states them, on `grid`: under its partitioning, at its
     /// widths, the keys in the order its microkernel reads them, and the query, the keys and the
     /// values read at the element its microkernel serves them in
-    /// ([`AttentionMicrokernel::served`]), each side of a float cache under its per-tensor scale
+    /// ([`DualContractMicrokernel::served`]), each side of a float cache under its per-tensor scale
     /// ([`CacheScales`]). A packed cache binds no tile: its kernel decodes it as it reads it.
     ///
     /// The query is read as `query` says: where it lies, or converted into the workspace. The
@@ -179,7 +179,7 @@ impl<'a> AttentionBinder<'a> {
     /// # Errors
     ///
     /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
-    pub fn bind<M: AttentionMicrokernel, SM>(
+    pub fn bind<M: DualContractMicrokernel, SM>(
         &self,
         blueprint: &AttentionBlueprint<M, SM>,
         grid: &Grid,
@@ -226,7 +226,7 @@ impl<'a> AttentionBinder<'a> {
         let read_operand = |tensor: &PlainTensor,
                             dimensions: &'static [Dimension],
                             width: usize,
-                            operand: AttentionOperand| {
+                            operand: DualContractOperand| {
             match OperandBinding::of(operand, problem.elements.get(operand), read.get(operand)) {
                 OperandBinding::PackedWords(kind) => {
                     arg(tensor, dimensions, width, ElemType::UInt(UIntKind::U32)).packed(kind)
@@ -256,7 +256,7 @@ impl<'a> AttentionBinder<'a> {
         let read_side = |tensor: &PlainTensor,
                          dimensions: &'static [Dimension],
                          width: usize,
-                         operand: AttentionOperand|
+                         operand: DualContractOperand|
          -> Result<TileTensorLaunch, Decline> {
             Ok(read_operand(tensor, dimensions, width, operand)
                 .build()
@@ -324,8 +324,8 @@ impl<'a> AttentionBinder<'a> {
             read_operand(
                 query,
                 &[B, KV, G, Q, D],
-                widths.query,
-                AttentionOperand::Query,
+                widths.lhs,
+                DualContractOperand::Lhs,
             )
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?
@@ -463,7 +463,7 @@ impl AttentionBinder<'_> {
     /// # Errors
     ///
     /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
-    fn bind_float_cache<M: AttentionMicrokernel, SM>(
+    fn bind_float_cache<M: DualContractMicrokernel, SM>(
         &self,
         key: &PlainTensor,
         value: &PlainTensor,
@@ -473,7 +473,7 @@ impl AttentionBinder<'_> {
             &PlainTensor,
             &'static [Dimension],
             usize,
-            AttentionOperand,
+            DualContractOperand,
         ) -> Result<TileTensorLaunch, Decline>,
     ) -> Result<AttentionCacheBinding, Decline> {
         // A side's scale is one value over the whole side, read at no coordinate: bound over the
@@ -499,12 +499,12 @@ impl AttentionBinder<'_> {
                     stored: &'static [Dimension],
                     along_keys: &'static [Dimension],
                     width: usize,
-                    operand: AttentionOperand,
+                    operand: DualContractOperand,
                     scale: Option<&PlainTensor>,
                     head: Dimension| {
             let arg = match operand.lines(order) {
                 CacheLines::AsStored => read_side(tensor, stored, width, operand)?,
-                CacheLines::AlongKeys => {
+                CacheLines::AlongSteps => {
                     read_side(&tensor.transposed(), along_keys, width, operand)?
                 }
             };
@@ -525,8 +525,8 @@ impl AttentionBinder<'_> {
             key,
             &[B, KV, S, D],
             &[B, KV, D, S],
-            widths.key,
-            AttentionOperand::Key,
+            widths.rhs0,
+            DualContractOperand::Rhs0,
             scales.key.as_ref(),
             D,
         )?;
@@ -534,8 +534,8 @@ impl AttentionBinder<'_> {
             value,
             &[B, KV, S, DV],
             &[B, KV, DV, S],
-            widths.value,
-            AttentionOperand::Value,
+            widths.rhs1,
+            DualContractOperand::Rhs1,
             scales.value.as_ref(),
             DV,
         )?;

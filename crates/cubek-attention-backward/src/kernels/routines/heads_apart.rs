@@ -3,7 +3,7 @@
 
 use cubecl::tile::Levels;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::attention::{G, S};
+use cubek_microkernel::dual_contract::{G, S};
 
 /// What heads apart decline: a group of one head has none to set apart.
 pub(crate) const ONE_HEAD_A_GROUP: Decline = Decline::Unserved {

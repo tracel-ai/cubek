@@ -6,21 +6,20 @@
 use cubecl::ir::{ElemType, IntKind, UIntKind};
 use cubecl::tile::Dimension;
 use cubecl::tile::stage::Pipelining;
-use cubek_microkernel::attention::AttentionVisibility;
-use cubek_microkernel::attention::cube::{
-    CubeStagedAttentionMicrokernel, CubeUnstagedAttentionMicrokernel,
+use cubek_microkernel::dual_contract::cube::{
+    CubeStagedDualContractMicrokernel, CubeUnstagedDualContractMicrokernel,
 };
-use cubek_microkernel::attention::hypercube::{
-    HypercubeStagedAttentionMicrokernel, HypercubeUnstagedAttentionMicrokernel,
+use cubek_microkernel::dual_contract::hypercube::{
+    HypercubeStagedDualContractMicrokernel, HypercubeUnstagedDualContractMicrokernel,
 };
-use cubek_microkernel::attention::unit::UnitAttentionMicrokernel;
-use cubek_microkernel::attention_backward::key_gradient::cube::CubeKeyGradientMicrokernel;
-use cubek_microkernel::attention_backward::key_gradient::hypercube::HypercubeKeyGradientMicrokernel;
-use cubek_microkernel::attention_backward::key_gradient::plane::PlaneKeyGradientMicrokernel;
-use cubek_microkernel::attention_backward::key_gradient::unit::UnitKeyGradientMicrokernel;
-use cubek_microkernel::attention_backward::query_gradient::cube::CubeQueryGradientMicrokernel;
-use cubek_microkernel::attention_backward::query_gradient::plane::PlaneQueryGradientMicrokernel;
-use cubek_microkernel::attention_backward::query_gradient::unit::UnitQueryGradientMicrokernel;
+use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernel;
+use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::col_grad::hypercube::HypercubeColGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::col_grad::plane::PlaneColGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::col_grad::unit::UnitColGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::row_grad::cube::CubeRowGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::row_grad::plane::PlaneRowGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::row_grad::unit::UnitRowGradMicrokernel;
 use cubek_microkernel::fft::cube::CubeFftMicrokernel;
 use cubek_microkernel::fft::unit::UnitFftMicrokernel;
 use cubek_microkernel::map::cube::{
@@ -36,6 +35,8 @@ use cubek_microkernel::matmul::plane::{
 };
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{ContractEpilogue, MatmulOperands, MatmulRead};
+use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
+use cubek_microkernel::online_softmax_merge::plane::PlaneOnlineSoftmaxMergeMicrokernel;
 use cubek_microkernel::radix_top_k::cube::CubeRadixTopKMicrokernel;
 use cubek_microkernel::radix_top_k::hypercube::HypercubeRadixTopKMicrokernel;
 use cubek_microkernel::reduce::ReduceWrites;
@@ -50,10 +51,9 @@ use cubek_microkernel::row_reduce::cube::{
 };
 use cubek_microkernel::row_reduce::plane::PlaneRowReduceMicrokernel;
 use cubek_microkernel::row_store::RowStore;
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
-use cubek_microkernel::split_keys_merge::plane::PlaneSplitKeysMergeMicrokernel;
 use cubek_microkernel::window_reduce::cube::CubeWindowReduceMicrokernel;
 use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
+use cubek_std::band::BandVisibility as AttentionVisibility;
 use cubek_std::operand::{ResampleMode, ResampleRational};
 use cubek_std::scope::Scope;
 
@@ -322,14 +322,14 @@ pub enum AttentionMicrokernel {
     /// Unit-scope attention where each unit owns whole query rows.
     Unit {
         /// Resolved unit attention microkernel.
-        microkernel: UnitAttentionMicrokernel,
+        microkernel: UnitDualContractMicrokernel,
         /// Which attended keys each query sees.
         visibility: AttentionVisibility,
     },
     /// Cube-scope staged attention with plane fragments reading shared-memory stages.
     CubeStaged {
         /// Resolved cube staged attention microkernel.
-        microkernel: CubeStagedAttentionMicrokernel,
+        microkernel: CubeStagedDualContractMicrokernel,
         /// Which attended keys each query sees.
         visibility: AttentionVisibility,
         /// Whether cubes index compacted `(sequence, q_block)` tiles routed via `query_ends`.
@@ -338,7 +338,7 @@ pub enum AttentionMicrokernel {
     /// Cube-scope unstaged attention with planes of shuffles reading keys directly.
     CubeShuffle {
         /// Resolved cube unstaged attention microkernel.
-        microkernel: CubeUnstagedAttentionMicrokernel,
+        microkernel: CubeUnstagedDualContractMicrokernel,
         /// Value head dimension extent in elements.
         value_dim_count: usize,
         /// Which attended keys each query sees.
@@ -349,9 +349,9 @@ pub enum AttentionMicrokernel {
     /// Hypercube-scope unstaged attention where the last cube to arrive merges its box's slots.
     HypercubeLastArrivalShuffle {
         /// Resolved hypercube unstaged attention microkernel.
-        microkernel: HypercubeUnstagedAttentionMicrokernel,
+        microkernel: HypercubeUnstagedDualContractMicrokernel,
         /// Resolved hypercube split-keys merge microkernel.
-        merge: HypercubeSplitKeysMergeMicrokernel,
+        merge: HypercubeOnlineSoftmaxMergeMicrokernel,
         /// Which attended keys each query sees.
         visibility: AttentionVisibility,
         /// Whether keys and values are read from a packed codebook cache.
@@ -360,7 +360,7 @@ pub enum AttentionMicrokernel {
     /// Hypercube-scope unstaged attention leaving partial outputs in slots for a merge pass.
     HypercubeShufflePartial {
         /// Resolved hypercube unstaged attention microkernel.
-        microkernel: HypercubeUnstagedAttentionMicrokernel,
+        microkernel: HypercubeUnstagedDualContractMicrokernel,
         /// Number of cubes splitting each box's keys.
         cube_count: usize,
         /// Value head dimension extent in elements.
@@ -373,7 +373,7 @@ pub enum AttentionMicrokernel {
     /// Hypercube-scope staged attention leaving partial outputs in slots for a merge pass.
     HypercubeFragmentPartial {
         /// Resolved hypercube staged attention microkernel.
-        microkernel: HypercubeStagedAttentionMicrokernel,
+        microkernel: HypercubeStagedDualContractMicrokernel,
         /// Number of cubes splitting each box's keys.
         cube_count: usize,
         /// Which attended keys each query sees.
@@ -382,14 +382,14 @@ pub enum AttentionMicrokernel {
     /// Hypercube-scope streaming staged attention sharing all boxes' key steps across cubes.
     HypercubeStreamFragment {
         /// Resolved hypercube staged attention microkernel.
-        microkernel: HypercubeStagedAttentionMicrokernel,
+        microkernel: HypercubeStagedDualContractMicrokernel,
         /// Maximum number of runs sharing one box's slots.
         split_count: usize,
         /// Which attended keys each query sees.
         visibility: AttentionVisibility,
     },
     /// Plane-scope merge of split-keys attention partials into the final output.
-    PlaneSplitKeysMerge(PlaneSplitKeysMergeMicrokernel),
+    PlaneSplitKeysMerge(PlaneOnlineSoftmaxMergeMicrokernel),
 }
 
 /// Resolved attention backward-pass microkernel selected during launch preparation.
@@ -402,21 +402,21 @@ pub enum AttentionBackwardMicrokernel {
     /// Unit-scope query gradient and output-gradient dot product (`delta`).
     UnitQueryGradient {
         /// Resolved unit query-gradient microkernel.
-        microkernel: UnitQueryGradientMicrokernel,
+        microkernel: UnitRowGradMicrokernel,
         /// Which keys each query sees.
         visibility: AttentionVisibility,
     },
     /// Unit-scope key and value gradients.
     UnitKeyGradient {
         /// Resolved unit key-gradient microkernel.
-        microkernel: UnitKeyGradientMicrokernel,
+        microkernel: UnitColGradMicrokernel,
         /// Which keys each query sees.
         visibility: AttentionVisibility,
     },
     /// Plane-scope fragment query gradient and `delta`.
     PlaneFragmentQueryGradient {
         /// Resolved plane query-gradient microkernel.
-        microkernel: PlaneQueryGradientMicrokernel,
+        microkernel: PlaneRowGradMicrokernel,
         /// Stage pipelining schedule.
         pipelining: Pipelining,
         /// Number of planes per cube.
@@ -427,7 +427,7 @@ pub enum AttentionBackwardMicrokernel {
     /// Plane-scope fragment key and value gradients.
     PlaneFragmentKeyGradient {
         /// Resolved plane key-gradient microkernel.
-        microkernel: PlaneKeyGradientMicrokernel,
+        microkernel: PlaneColGradMicrokernel,
         /// Stage pipelining schedule.
         pipelining: Pipelining,
         /// Number of planes per cube.
@@ -444,7 +444,7 @@ pub enum AttentionBackwardMicrokernel {
     /// Cube-scope staged query gradient and `delta`.
     CubeStagedQueryGradient {
         /// Resolved cube query-gradient microkernel.
-        microkernel: CubeQueryGradientMicrokernel,
+        microkernel: CubeRowGradMicrokernel,
         /// Stage pipelining schedule.
         pipelining: Pipelining,
         /// Which keys each query sees.
@@ -453,7 +453,7 @@ pub enum AttentionBackwardMicrokernel {
     /// Cube-scope staged key and value gradients (direct or atomic-summed across group heads).
     CubeStagedKeyGradient {
         /// Resolved cube key-gradient microkernel.
-        microkernel: CubeKeyGradientMicrokernel,
+        microkernel: CubeColGradMicrokernel,
         /// Stage pipelining schedule.
         pipelining: Pipelining,
         /// Which keys each query sees.
@@ -464,7 +464,7 @@ pub enum AttentionBackwardMicrokernel {
     /// Hypercube-scope staged key/value gradients with atomic query-gradient accumulation.
     HypercubeKeyGradient {
         /// Resolved hypercube key-gradient microkernel.
-        microkernel: HypercubeKeyGradientMicrokernel,
+        microkernel: HypercubeColGradMicrokernel,
         /// Stage pipelining schedule.
         pipelining: Pipelining,
         /// Which keys each query sees.

@@ -16,7 +16,7 @@ use crate::kernels::{
 use crate::strategy::AttentionStrategy;
 use core::fmt::{Display, Formatter};
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand};
+use cubek_microkernel::dual_contract::{DualContractMicrokernel, DualContractOperand};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::{EstimatedProblem, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
@@ -522,17 +522,17 @@ impl AttentionExecutor {
     /// # Errors
     ///
     /// What the conversion routine declines.
-    fn query_read<M: AttentionMicrokernel, SM>(
+    fn query_read<M: DualContractMicrokernel, SM>(
         hw: &Hardware,
         problem: &AttentionRoutineProblem,
         blueprint: &AttentionBlueprint<M, SM>,
     ) -> Result<PreparedQueryRead, Decline> {
         let served = blueprint.microkernel.served(&problem.work_item());
         let (stored, served) = (
-            problem.elements.query,
-            served.elements.get(AttentionOperand::Query),
+            problem.elements.lhs,
+            served.elements.get(DualContractOperand::Lhs),
         );
-        match OperandBinding::of(AttentionOperand::Query, stored, served) {
+        match OperandBinding::of(DualContractOperand::Lhs, stored, served) {
             OperandBinding::ConvertedQuery(target) => Self::converted(
                 hw,
                 UnitConvertQueryAttentionProblem::for_query(problem, target),
@@ -574,7 +574,7 @@ impl AttentionExecutor {
     ) -> Result<(PreparedQueryRead, AttentionWorkspaceBytes), Decline>
     where
         R: AttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
+        M: DualContractMicrokernel,
     {
         let query = Self::query_read(hw, problem, blueprint)?;
         let required = AttentionWorkspaceBytes {
@@ -593,7 +593,7 @@ impl AttentionExecutor {
     ) -> Result<AttentionPrepared, Decline>
     where
         R: AttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
+        M: DualContractMicrokernel,
     {
         let launch = R::prepare(hw, problem, settings)?;
         let (query, required) = Self::kept::<R, M, SM>(hw, problem, &launch.0)?;
@@ -616,7 +616,7 @@ impl AttentionExecutor {
     ) -> Result<AttentionPrepared, Decline>
     where
         R: PartialAttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
+        M: DualContractMicrokernel,
     {
         let partial = R::prepare(hw, problem, settings)?;
         let merge_problem = R::merge_problem(problem, &partial.0);
@@ -642,7 +642,7 @@ impl AttentionExecutor {
     ) -> Result<(), Decline>
     where
         R: AttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
+        M: DualContractMicrokernel,
         AttentionBlueprint<M, SM>: Clone,
     {
         let (blueprint, grid) = launch.clone();
@@ -675,7 +675,7 @@ impl AttentionExecutor {
     ) -> Result<(), Decline>
     where
         R: PartialAttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
+        M: DualContractMicrokernel,
         AttentionBlueprint<M, SM>: Clone,
     {
         let (blueprint, grid) = split.partial.clone();
@@ -726,7 +726,7 @@ impl AttentionExecutor {
     ) -> AttentionEstimate
     where
         R: PartialAttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
+        M: DualContractMicrokernel,
     {
         let (merge_problem, merge) = &split.merge;
         AttentionEstimate {

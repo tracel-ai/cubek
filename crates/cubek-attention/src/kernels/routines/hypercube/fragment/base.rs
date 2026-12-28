@@ -15,11 +15,11 @@ use cubek_compose::{
     CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch, RawTensorLaunch,
     hypercube_composition_kernel,
 };
-use cubek_microkernel::attention::hypercube::{
-    HypercubeStagedAttentionMicrokernel, HypercubeStagedAttentionMicrokernelSettings,
+use cubek_microkernel::dual_contract::hypercube::{
+    HypercubeStagedDualContractMicrokernel, HypercubeStagedDualContractMicrokernelSettings,
 };
-use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand};
-use cubek_microkernel::split_keys_merge::hypercube::HypercubeSplitKeysMergeMicrokernel;
+use cubek_microkernel::dual_contract::{DualContractMicrokernel, DualContractOperand};
+use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid, Routine};
@@ -40,7 +40,7 @@ pub struct HypercubeFragmentPartialAttentionRoutine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeFragmentPartialAttentionRoutineSettings {
-    pub microkernel: HypercubeStagedAttentionMicrokernelSettings,
+    pub microkernel: HypercubeStagedDualContractMicrokernelSettings,
     /// Cubes sharing one box, each on its own run of the keys: part of the partitioning, which
     /// distributes it whatever the keys.
     pub cubes_along_keys: NonZeroUsize,
@@ -49,7 +49,7 @@ pub struct HypercubeFragmentPartialAttentionRoutineSettings {
 impl HypercubeFragmentPartialAttentionRoutineSettings {
     /// Its microkernel's default on eight cubes a box.
     pub const DEFAULT: Self = Self {
-        microkernel: HypercubeStagedAttentionMicrokernelSettings::DEFAULT,
+        microkernel: HypercubeStagedDualContractMicrokernelSettings::DEFAULT,
         cubes_along_keys: NonZeroUsize::new(8).unwrap(),
     };
 }
@@ -65,17 +65,17 @@ impl core::fmt::Display for HypercubeFragmentPartialAttentionRoutineSettings {
 }
 
 pub type HypercubeFragmentPartialAttentionRoutineBlueprint =
-    AttentionBlueprint<HypercubeStagedAttentionMicrokernel, StageStorage>;
+    AttentionBlueprint<HypercubeStagedDualContractMicrokernel, StageStorage>;
 
 impl Routine for HypercubeFragmentPartialAttentionRoutine {
     type Problem = AttentionRoutineProblem;
-    type Microkernel = HypercubeStagedAttentionMicrokernel;
+    type Microkernel = HypercubeStagedDualContractMicrokernel;
     type Settings = HypercubeFragmentPartialAttentionRoutineSettings;
     type Blueprint = HypercubeFragmentPartialAttentionRoutineBlueprint;
     type Partitioning = AttentionPartitioning;
 
     /// Its microkernel's settings over plane fragments
-    /// ([`HypercubeStagedAttentionMicrokernelSettings::listed`]) on eight, four, two, three, six,
+    /// ([`HypercubeStagedDualContractMicrokernelSettings::listed`]) on eight, four, two, three, six,
     /// sixteen, thirty-two and sixty-four cubes a box, then seven, ten and thirteen: two cubes a
     /// box fits medium-to-large batches without collapsing on skewed lengths, higher counts
     /// saturate large devices when a multi-head box collapses a GQA group into one box, and
@@ -84,7 +84,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
         [8, 4, 2, 3, 6, 16, 32, 64, 7, 10, 13]
             .into_iter()
             .flat_map(|cubes| {
-                HypercubeStagedAttentionMicrokernelSettings::DEFAULT
+                HypercubeStagedDualContractMicrokernelSettings::DEFAULT
                     .listed(hw)
                     .into_iter()
                     .map(move |microkernel| Self::Settings {
@@ -98,9 +98,9 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     /// Nothing of its own: it only distributes the cubes, and their microkernel makes every
     /// access.
     fn vectorize(
-        microkernel: &HypercubeStagedAttentionMicrokernel,
+        microkernel: &HypercubeStagedDualContractMicrokernel,
         partitioning: &AttentionPartitioning,
-        vectorization: &mut Vectorization<AttentionOperand>,
+        vectorization: &mut Vectorization<DualContractOperand>,
     ) {
         microkernel.vectorize(partitioning.cube_space(), vectorization);
     }
@@ -145,7 +145,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
         }
         let item = problem.work_item();
         let microkernel =
-            HypercubeStagedAttentionMicrokernel::best(hw, &item, &settings.microkernel)?;
+            HypercubeStagedDualContractMicrokernel::best(hw, &item, &settings.microkernel)?;
         let partitioning = AttentionPartitioning::new(
             problem.space(),
             microkernel.cube().tiling(),
@@ -185,7 +185,7 @@ impl Routine for HypercubeFragmentPartialAttentionRoutine {
     }
 }
 
-impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
+impl PartialAttentionRoutine<HypercubeStagedDualContractMicrokernel, StageStorage>
     for HypercubeFragmentPartialAttentionRoutine
 {
     fn merge_problem(
@@ -204,7 +204,7 @@ impl PartialAttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
     }
 }
 
-impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
+impl AttentionRoutine<HypercubeStagedDualContractMicrokernel, StageStorage>
     for HypercubeFragmentPartialAttentionRoutine
 {
     type Kept = PartialSlotsAttentionWorkspaceView;
@@ -304,7 +304,7 @@ impl HypercubeFragmentPartialAttentionRoutine {
     fn slots_shape(
         problem: &AttentionRoutineProblem,
         blueprint: &HypercubeFragmentPartialAttentionRoutineBlueprint,
-    ) -> HypercubeSplitKeysMergeMicrokernel {
+    ) -> HypercubeOnlineSoftmaxMergeMicrokernel {
         blueprint.microkernel.cubes_merge(
             &problem.work_item(),
             blueprint.partitioning.cubes_along_keys(),
@@ -322,7 +322,7 @@ mod tests {
         offering_fp8, qwen, storing_fp8,
     };
     use cubecl::ir::{ElemType, FloatKind};
-    use cubek_microkernel::attention::G;
+    use cubek_microkernel::dual_contract::G;
     use cubek_std::devices;
     use std::collections::BTreeSet;
 
@@ -342,7 +342,7 @@ mod tests {
             })
             .map(|(blueprint, _)| {
                 let served = blueprint.microkernel.served(&problem.work_item()).elements;
-                (served.key, served.value)
+                (served.rhs0, served.rhs1)
             })
             .collect()
     }
@@ -413,7 +413,7 @@ mod tests {
         let declined = HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, &settings);
 
         let unserved = Decline::Unserved {
-            why: HypercubeStagedAttentionMicrokernel::decline(&settings.microkernel),
+            why: HypercubeStagedDualContractMicrokernel::decline(&settings.microkernel),
         };
         assert_eq!(declined.err(), Some(unserved));
     }
@@ -545,7 +545,7 @@ mod tests {
 
         let mut unaligned = cached(1, 4096, E4M3, E4M3).unbounded();
         unaligned.cache = AttentionCacheLayout::Pages { page_size: 64 };
-        unaligned.start_bytes.key = 2;
+        unaligned.start_bytes.rhs0 = 2;
         let declined = HypercubeFragmentPartialAttentionRoutine::prepare(
             &no_fp8_mma,
             &unaligned,
@@ -579,7 +579,7 @@ mod tests {
     /// keeping `query` at its stored element (`f16`) so no separate query-conversion launch runs.
     #[test]
     fn register_held_query_one_by_eight_swizzled_keeps_query_as_stored_on_fp8_cache() {
-        use cubek_microkernel::attention::plane::QueryHolder;
+        use cubek_microkernel::dual_contract::plane::LhsHolder;
         use cubek_std::microkernel::StageLayout;
 
         let hw = offering_fp8();
@@ -590,7 +590,7 @@ mod tests {
             .filter(|s| {
                 let cube = s.microkernel.cube;
                 s.cubes_along_keys.get() == 8
-                    && cube.plane.query == QueryHolder::Registers
+                    && cube.plane.query == LhsHolder::Registers
                     && cube.plane.seq_q.get() == 1
                     && cube.plane.seq_kv.get() == 8
                     && cube.planes_along_queries.get() == 1
@@ -602,14 +602,11 @@ mod tests {
             let (bp, _) = HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &decode, &setting)
                 .unwrap_or_else(|e| panic!("{setting} should prepare on FP8 cache: {e:?}"));
             let served = bp.microkernel.served(&item).elements;
-            assert_eq!(served.query, F16, "{setting} must read query as stored");
-            assert_eq!(served.key, E4M3, "{setting} must read FP8 keys natively");
+            assert_eq!(served.lhs, F16, "{setting} must read query as stored");
+            assert_eq!(served.rhs0, E4M3, "{setting} must read FP8 keys natively");
+            assert_eq!(served.rhs1, E4M3, "{setting} must read FP8 values natively");
             assert_eq!(
-                served.value, E4M3,
-                "{setting} must read FP8 values natively"
-            );
-            assert_eq!(
-                bp.widths.value, 16,
+                bp.widths.rhs1, 16,
                 "{setting} must stage E4M3 values at 128-bit width"
             );
             assert_eq!(
