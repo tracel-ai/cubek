@@ -119,7 +119,8 @@ impl ReduceCandidate {
     pub(crate) const UNIT_AND_PLANE_COUNTS: [usize; 3] = [4, 1, 8];
     /// Planes per cube tried when zeroing an atomic reduction's output: four first, then one fallback.
     pub(crate) const ZERO_PLANE_COUNTS: [usize; 2] = [4, 1];
-    /// Vector lines each unit reads per hypercube split part, longest parts first.
+    /// The most vector lines each unit reads per hypercube split part, longest parts first. A row
+    /// shorter than a part prepares one launch at every count that covers it.
     pub(crate) const HYPERCUBE_UNIT_LINE_COUNTS: [usize; 3] = [32, 8, 2];
 
     /// Lists every candidate belonging to `kernel` on `hw`.
@@ -134,6 +135,7 @@ impl ReduceCandidate {
                     (
                         ScopeSettings::Plane(PlaneCompositionSettings {
                             planes_per_cube_count: plane_count as u32,
+                            ..PlaneCompositionSettings::DEFAULT
                         }),
                         format!("plane-shuffle-reduce {mk} planes={plane_count}"),
                     )
@@ -297,6 +299,7 @@ fn list_unit_candidates(hw: &Hardware) -> Vec<ReduceCandidate> {
             (
                 ScopeSettings::Unit(UnitCompositionSettings {
                     units_per_cube_count: plane_width.saturating_mul(plane_count as u32),
+                    ..UnitCompositionSettings::DEFAULT
                 }),
                 format!("unit-direct-reduce {mk} planes={plane_count}"),
             )
@@ -329,6 +332,7 @@ fn prepare_zero_with(
     first_prepared(ReduceCandidate::ZERO_PLANE_COUNTS, |plane_count| {
         let settings = ScopeSettings::Unit(UnitCompositionSettings {
             units_per_cube_count: plane_width.saturating_mul(plane_count as u32),
+            ..UnitCompositionSettings::DEFAULT
         });
         match include_estimate {
             true => PreparedLaunch::prepare_composable_estimated(
@@ -352,6 +356,7 @@ fn hypercube_settings(
         planes_per_cube_count: plane_count as u32,
         unit_line_count,
         reduce_mode,
+        ..HypercubeCompositionSettings::DEFAULT
     })
 }
 
@@ -399,10 +404,12 @@ fn amortize_zero_writes(
 mod tests {
     use super::*;
     use crate::kernels::testing::{
-        ReduceScopeChecker, Reduction, bound_back, sum_of_long_rows, swept_problems,
+        BufferLaunch, ReduceScopeChecker, Reduction, bound_back, sum_of_long_rows, swept_problems,
         unbound_tensors,
     };
-    use crate::kernels::{ReduceIndices, ReduceOperandLayout, ReduceWorkspaceCapacity};
+    use crate::kernels::{
+        ReduceElements, ReduceIndices, ReduceOperandLayout, ReduceWorkspaceCapacity,
+    };
     use cubecl::client::Client;
     use cubecl::ir::{ElemType, FloatKind, Type, UIntKind};
     use cubecl::prelude::TensorBinding;
@@ -493,6 +500,84 @@ mod tests {
             total_output_bytes,
             atomic_cubes
         );
+    }
+
+    /// The key of maxima of `rows` rows of `row_value_count` halves, given scratch.
+    fn key_of_maxima(rows: usize, row_value_count: usize) -> ReduceKey {
+        let problem = ReduceRoutineProblem {
+            elements: ReduceElements::for_operation(ReduceOperation::Max, F16, None),
+            ..ReduceRoutineProblem::dense(&[rows, row_value_count], 1, ReduceOperation::Max)
+        };
+        ReduceKey {
+            has_workspace: true,
+            ..ReduceKey::from(&problem)
+        }
+    }
+
+    /// The launches the last-arrival settings of the fewest planes prepare for `key`, longest parts
+    /// first.
+    fn last_arrival_launches(key: &ReduceKey) -> Vec<ReducePrepared> {
+        ReduceCandidate::list_for(&devices::m2_pro(), ReduceKernel::HypercubeLastArrival)
+            .iter()
+            .take(ReduceCandidate::HYPERCUBE_UNIT_LINE_COUNTS.len())
+            .map(|candidate| candidate.prepared(key).expect("the device splits rows"))
+            .collect()
+    }
+
+    #[test]
+    fn a_row_shorter_than_every_part_prepares_one_launch() {
+        let launches = last_arrival_launches(&key_of_maxima(4096, 64));
+        assert!(launches.iter().all(|launch| *launch == launches[0]));
+    }
+
+    #[test]
+    fn a_row_longer_than_a_part_prepares_a_launch_a_line_count() {
+        let launches = last_arrival_launches(&key_of_maxima(1, 1 << 20));
+        assert_ne!(launches[0], launches[1]);
+        assert_ne!(launches[1], launches[2]);
+    }
+
+    /// Every unit of the cube walks a line at least, whatever the row leaves it to read.
+    #[test]
+    fn a_split_counts_the_lines_its_units_walk_past_the_row() {
+        const ROW_VALUE_COUNT: usize = 64;
+        let launches = last_arrival_launches(&key_of_maxima(4096, ROW_VALUE_COUNT));
+        let staging = launches[0].estimate().staging.as_ref().expect("a staging");
+        let units = launches[0].launch().units_per_cube() as usize;
+        assert!(units > ROW_VALUE_COUNT);
+        assert!(staging.operations >= units as f64, "{staging:?}");
+        let read_bytes = (ROW_VALUE_COUNT * F16.size()) as u64;
+        assert_eq!(staging.reads[0].bytes, read_bytes);
+    }
+
+    /// A row alone in a cube leaves every unit but its own to walk past the rows.
+    #[test]
+    fn a_lone_row_counts_the_units_it_leaves_idle() {
+        const ROW_VALUE_COUNT: usize = 1 << 18;
+        let candidate = ReduceCandidate::list_for(&devices::m2_pro(), ReduceKernel::Unit).remove(0);
+        let prepared = candidate
+            .prepared(&key_of_maxima(1, ROW_VALUE_COUNT))
+            .expect("a unit reduces the row");
+        let staging = prepared.estimate().staging.as_ref().expect("a staging");
+        let units = prepared.launch().units_per_cube() as usize;
+        assert_eq!(staging.operations, (units * ROW_VALUE_COUNT) as f64);
+        let read_bytes = (ROW_VALUE_COUNT * F16.size()) as u64;
+        assert_eq!(staging.reads[0].bytes, read_bytes);
+    }
+
+    /// The units of a plane read rows that follow one another, so a row shorter than a transaction
+    /// wastes none of it.
+    #[test]
+    fn a_plane_of_unit_reductions_touches_every_row_of_its_units() {
+        let hw = devices::m2_pro();
+        let candidate = ReduceCandidate::list_for(&hw, ReduceKernel::Unit).remove(0);
+        let prepared = candidate
+            .prepared(&key_of_maxima(4096, 16))
+            .expect("units reduce every row");
+        let staging = prepared.estimate().staging.as_ref().expect("a staging");
+        let plane_width = hw.properties.hardware.plane_size_max as usize;
+        assert_eq!(staging.reads[0].run_bytes, plane_width * 16 * F16.size());
+        assert_eq!(staging.writes[0].run_bytes, plane_width * F16.size());
     }
 
     #[test]
@@ -674,8 +759,7 @@ mod tests {
             workspace_capacity: Some(ReduceWorkspaceCapacity::UNBOUNDED),
             ..ReduceRoutineProblem::dense(&[4, 4096], 1, ReduceOperation::Sum)
         };
-        problem.elements =
-            crate::kernels::ReduceElements::for_operation(ReduceOperation::Sum, F16, None);
+        problem.elements = ReduceElements::for_operation(ReduceOperation::Sum, F16, None);
         let prepared = ReduceCandidate::prepare_first_served(
             &hw,
             &problem,
@@ -757,6 +841,45 @@ mod tests {
             launch_unbound_candidate(ReduceKernel::HypercubeLastArrival, c, i, o, r)
         })
         .check([sum_of_long_rows()]);
+    }
+
+    fn launch_last_arrival<const SETTING: usize>(
+        hw: &Hardware,
+        tensors: &ReduceTensors,
+    ) -> Result<(), Decline> {
+        ReduceCandidate::list_for(hw, ReduceKernel::HypercubeLastArrival)
+            .remove(SETTING)
+            .launch(tensors)
+    }
+
+    fn launch_atomic<const SETTING: usize>(
+        hw: &Hardware,
+        tensors: &ReduceTensors,
+    ) -> Result<(), Decline> {
+        ReduceCandidate::list_for(hw, ReduceKernel::HypercubeAtomic)
+            .remove(SETTING)
+            .launch(tensors)
+    }
+
+    /// Rows whose units walk as many lines as each setting gives them, fewer, and one.
+    #[test]
+    fn every_split_reduces_rows_shorter_than_its_parts() {
+        let rows = [9000, 3001, 77].map(|row_value_count| Reduction {
+            shape: vec![4, row_value_count],
+            axis: 1,
+            operation: ReduceOperation::Sum,
+        });
+        let launches: [BufferLaunch; 6] = [
+            launch_last_arrival::<0>,
+            launch_last_arrival::<1>,
+            launch_last_arrival::<2>,
+            launch_atomic::<0>,
+            launch_atomic::<1>,
+            launch_atomic::<2>,
+        ];
+        for launch in launches {
+            ReduceScopeChecker::buffers(launch).check(rows.clone());
+        }
     }
 
     #[test]

@@ -91,8 +91,8 @@ impl Hasher for DigestHasher {
             let mut tail = [0u8; 8];
             tail[..rem.len()].copy_from_slice(rem);
             self.hash_u64(u64::from_ne_bytes(tail));
-            self.hash_u64(rem.len() as u64);
         }
+        self.hash_u64(bytes.len() as u64);
     }
 
     #[inline]

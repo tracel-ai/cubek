@@ -43,4 +43,4 @@ pub use kernels::*;
 #[cfg(feature = "tiled")]
 pub use operation::*;
 #[cfg(feature = "tiled")]
-pub use strategy::*;
+pub use strategy::{AttentionKernel, AttentionStrategy};

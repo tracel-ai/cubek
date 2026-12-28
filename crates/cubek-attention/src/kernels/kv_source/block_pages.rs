@@ -1,11 +1,10 @@
 //! A source listing blocks of keys read as pools of pages of one block each
 //! ([`BlockPageReader`]).
 
+use crate::kernels::setting_launcher::AttentionSettingLauncher;
 use crate::kernels::{
-    AttentionCache, AttentionVisibility, CacheScales, INDEXED_VISIBILITY_UNREAD,
-    KEY_BLOCK_SPLITS_A_PAGE, KEY_BLOCKS_UNPLACED, KvSource, UnitBlockPagesAttentionArgs,
-    UnitBlockPagesAttentionBlueprint, UnitBlockPagesAttentionProblem,
-    UnitBlockPagesAttentionRoutine,
+    AttentionCache, AttentionPageComposeProblem, AttentionVisibility, CacheScales,
+    INDEXED_VISIBILITY_UNREAD, KEY_BLOCK_SPLITS_A_PAGE, KEY_BLOCKS_UNPLACED, KvSource,
 };
 #[cfg(doc)]
 use crate::kernels::{BLOCK_PAGES_UNCOUNTED, KeyBlocks, PAGE_TABLE_UNREAD};
@@ -15,12 +14,12 @@ use cubecl::ir::{ElemType, UIntKind};
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
 use cubecl::zspace::metadata::Metadata;
+use cubek_compose::PreparedLaunch;
 use cubek_std::Hardware;
-use cubek_std::routine::{Grid, Routine};
 use cubek_std::tensor::PlainTensor;
 
 /// Reads a source listing blocks of keys as an ordinary paged one, composing its lists with its
-/// pages on the device ([`UnitBlockPagesAttentionRoutine`]).
+/// pages on the device via `cubek-compose`.
 pub struct BlockPageReader {
     client: Client,
     hw: Hardware,
@@ -56,7 +55,7 @@ impl BlockPageReader {
     ///
     /// # Errors
     ///
-    /// [`INDEXED_VISIBILITY_UNREAD`] at any visibility but [`AttentionVisibility::Attended`],
+    /// [`INDEXED_VISIBILITY_UNREAD`] at any visibility but [`AttentionVisibility::All`],
     /// [`KEY_BLOCK_SPLITS_A_PAGE`] where a block straddles a page or the key and value buffers
     /// place their blocks apart, [`KEY_BLOCKS_UNPLACED`] where a buffer leaves a block no place of
     /// its own, [`PAGE_TABLE_UNREAD`] for a list of other sequences, [`BLOCK_PAGES_UNCOUNTED`]
@@ -67,7 +66,7 @@ impl BlockPageReader {
             return Ok(kv);
         };
         let shape = pools.table.shape();
-        let problem = UnitBlockPagesAttentionProblem {
+        let problem = AttentionPageComposeProblem {
             sequences_count: shape[0],
             listed_count: shape[1],
             blocks_per_page_count: pools.key.page_block_count,
@@ -108,7 +107,7 @@ impl BlockPageReader {
         else {
             return Ok(None);
         };
-        if visibility != AttentionVisibility::Attended {
+        if visibility != AttentionVisibility::All {
             return Err(INDEXED_VISIBILITY_UNREAD);
         }
         let sequences = kv
@@ -138,11 +137,11 @@ impl BlockPageReader {
     /// What the block-pages routine declines of `problem`.
     fn composed(
         &self,
-        problem: &UnitBlockPagesAttentionProblem,
+        problem: &AttentionPageComposeProblem,
         pools: &BlockPools,
         pages: Option<PlainTensor>,
     ) -> Result<PlainTensor, Decline> {
-        let launch = UnitBlockPagesAttentionRoutine::prepare_first_served(&self.hw, problem)?;
+        let launch = AttentionSettingLauncher::prepare_page_compose(&self.hw, problem)?;
         let pages = pages.unwrap_or_else(|| self.sequence_pages(pools.key.page_count));
         self.table(problem, &launch, pools, &pages)
     }
@@ -162,8 +161,8 @@ impl BlockPageReader {
     /// [`Decline::Broken`] where the device refuses the launch's grid.
     fn table(
         &self,
-        problem: &UnitBlockPagesAttentionProblem,
-        launch: &(UnitBlockPagesAttentionBlueprint, Grid),
+        problem: &AttentionPageComposeProblem,
+        launch: &PreparedLaunch,
         pools: &BlockPools,
         pages: &PlainTensor,
     ) -> Result<PlainTensor, Decline> {
@@ -172,17 +171,15 @@ impl BlockPageReader {
             pools.table.shape().clone(),
             ElemType::UInt(UIntKind::U32),
         );
-        UnitBlockPagesAttentionRoutine::launch(
+        AttentionSettingLauncher::launch_page_compose(
             &self.client,
-            problem,
             launch,
-            UnitBlockPagesAttentionArgs {
-                blocks: &pools.table,
-                pages,
-                block_pages: &table,
-                page_step_block_count: pools.key.page_step_block_count,
-                last_page: pools.key.page_count - 1,
-            },
+            problem,
+            &pools.table,
+            pages,
+            &table,
+            pools.key.page_step_block_count,
+            pools.key.page_count - 1,
         )?;
         Ok(table)
     }

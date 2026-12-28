@@ -15,7 +15,7 @@ workspace = true
 
 [features]
 default = ["std", "cubecl/default"]
-std = ["cubecl/std"]
+std = ["cubecl/std", "cubek-compose/std"]
 
 heavy = []
 extended = ["heavy"]
@@ -28,9 +28,12 @@ cpu-reference = ["dep:num-complex", "dep:cubek-test-utils"]
 benchmarks = ["cpu-reference", "cubecl/test-runtime"]
 
 [dependencies]
+cubek-compose = { workspace = true }
+cubek-std = { workspace = true }
 cubek-test-utils = { workspace = true, optional = true }
 
-cubecl = { workspace = true }
+cubecl = { workspace = true, features = ["tile"] }
+cubecl-common = { workspace = true }
 
 num-complex = { workspace = true, optional = true }
 

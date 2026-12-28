@@ -6,12 +6,14 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Semiring};
 use cubek_std::algebra::Algebra;
 use cubek_std::layout::ColumnRoles;
-use cubek_std::operand::{OperandBindingSpec, ProjectionKind, TensorId};
+use cubek_std::operand::{
+    OperandBindingSpec, ProjectionKind, ResampleAxis, ResampleMode, TensorId, WindowDirection,
+};
 use cubek_std::tensor::Placement;
 
 use super::digest_encoder::EncodedDigest;
 use super::writer::CompositionWriter;
-use super::{MapOp, ProblemComposition};
+use super::{DomainTransformKind, MapOp, ProblemComposition};
 
 /// Single-source recorder capturing a problem's [`ProblemComposition`] graph and its physical
 /// [`OperandBindingSpec`]s in one pass.
@@ -81,8 +83,8 @@ impl CompositionRecorder {
         self
     }
 
-    /// Sets a windowed coordinate-to-buffer projection on operand `id` without allocating on cache
-    /// hits.
+    /// Sets a forward, unphased windowed coordinate-to-buffer projection on operand `id` without
+    /// allocating on cache hits.
     #[inline]
     pub fn set_windowed_projection(
         &mut self,
@@ -91,8 +93,49 @@ impl CompositionRecorder {
         dilation_counts: &[usize],
         padding_counts: &[usize],
     ) -> &mut Self {
-        self.writer
-            .set_windowed_projection(id, stride_counts, dilation_counts, padding_counts);
+        self.set_windowed_projection_with(
+            id,
+            stride_counts,
+            dilation_counts,
+            padding_counts,
+            WindowDirection::Forward,
+            false,
+        )
+    }
+
+    /// Sets a windowed coordinate-to-buffer projection with explicit `direction` and phase flag on
+    /// operand `id` without allocating on cache hits.
+    #[inline]
+    pub fn set_windowed_projection_with(
+        &mut self,
+        id: TensorId,
+        stride_counts: &[usize],
+        dilation_counts: &[usize],
+        padding_counts: &[usize],
+        direction: WindowDirection,
+        is_phased: bool,
+    ) -> &mut Self {
+        self.writer.set_windowed_projection_with(
+            id,
+            stride_counts,
+            dilation_counts,
+            padding_counts,
+            direction,
+            is_phased,
+        );
+        self
+    }
+
+    /// Sets a resampled coordinate-to-buffer projection on operand `id` without allocating on cache
+    /// hits.
+    #[inline]
+    pub fn set_resampled_projection(
+        &mut self,
+        id: TensorId,
+        mode: ResampleMode,
+        axes: &[ResampleAxis],
+    ) -> &mut Self {
+        self.writer.set_resampled_projection(id, mode, axes);
         self
     }
 
@@ -164,6 +207,28 @@ impl CompositionRecorder {
         dims: &[Dimension],
     ) -> TensorId {
         self.writer.contract(lhs, rhs, semiring, dims)
+    }
+
+    /// Appends a single-output irreducible domain transform node over `out_dims`.
+    #[inline]
+    pub fn domain_transform(
+        &mut self,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+    ) -> TensorId {
+        self.writer.domain_transform(kind, inputs, out_dims)
+    }
+
+    /// Appends a two-output irreducible domain transform node over `out_dims`.
+    #[inline]
+    pub fn domain_transform_pair(
+        &mut self,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+    ) -> (TensorId, TensorId) {
+        self.writer.domain_transform_pair(kind, inputs, out_dims)
     }
 
     /// Marks `id` as an external output of this composition.

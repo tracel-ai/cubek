@@ -7,14 +7,14 @@ use cubecl::CubeElement;
 use cubek_matmul::Matmul;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
-    HypercubeLastArrivalMatmulRoutine, HypercubeShuffleLastArrivalMatmulRoutine,
-    HypercubeShuffleLastArrivalMatmulRoutineSettings, MatmulRoutine, MatmulTensors,
+    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
+    MatmulPrepared, MatmulTensors,
 };
+use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
 use cubek_std::Hardware;
 use cubek_std::layout::ColumnRoles;
-use cubek_std::routine::Routine;
 use cubek_test_utils::{
     HostData, HostDataType, ScopeChecker, TestOutcome, ValidationResult, assert_equals_approx,
 };
@@ -25,8 +25,11 @@ use crate::tiled::{ByRoutine, RoutineProduct, used_workspace};
 
 #[test]
 fn every_last_arrival_setting_matches_the_host() {
-    let last_arrival = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
-    last_arrival.check(last_arrival.at_every_setting(&Product::many_rows()));
+    let last_arrival = ByRoutine::new(Declines::AsItStates);
+    last_arrival.check(last_arrival.at(
+        HypercubeLastArrivalMatmulRoutineSettings::list(last_arrival.hw()),
+        &Product::many_rows(),
+    ));
 }
 
 #[test]
@@ -42,7 +45,7 @@ fn consecutive_launches_reuse_self_resetting_arrival_counters() {
         StoredTensor::plain(PlainTensor::from_handle(lhs.clone())),
         StoredTensor::plain(PlainTensor::from_handle(rhs.clone())),
         PlainTensor::from_handle(first_out.clone()),
-        HypercubeLastArrivalMatmulRoutine::ROWS_KIND,
+        MatmulRowsKind::Tiled,
     )
     .expect("dense float tensors bind");
     let Some(bytes) = Matmul::workspace_bytes_for_problem(&hw, &probe.problem()) else {
@@ -64,12 +67,14 @@ fn consecutive_launches_reuse_self_resetting_arrival_counters() {
             StoredTensor::plain(PlainTensor::from_handle(lhs.clone())),
             StoredTensor::plain(PlainTensor::from_handle(rhs.clone())),
             PlainTensor::from_handle(out.clone()),
-            HypercubeLastArrivalMatmulRoutine::ROWS_KIND,
+            MatmulRowsKind::Tiled,
         )
         .expect("dense float tensors bind")
         .with_workspace(workspace.clone());
-        let Ok((blueprint, grid)) =
-            HypercubeLastArrivalMatmulRoutine::prepare_first_served(&hw, &tensors.problem())
+        let problem = tensors.problem();
+        let Some(prepared) = HypercubeLastArrivalMatmulRoutineSettings::list(&hw)
+            .into_iter()
+            .find_map(|s| MatmulPrepared::prepare(&hw, &problem, s.into()).ok())
         else {
             TestOutcome::Validated(ValidationResult::Skipped(
                 "device declines last-arrival matmul".to_string(),
@@ -77,7 +82,8 @@ fn consecutive_launches_reuse_self_resetting_arrival_counters() {
             .enforce();
             return;
         };
-        HypercubeLastArrivalMatmulRoutine::dispatch_into_buffer(&tensors, blueprint, grid)
+        prepared
+            .launch(&tensors)
             .expect("prepared launch dispatches");
 
         let read_arrivals = client
@@ -93,7 +99,7 @@ fn consecutive_launches_reuse_self_resetting_arrival_counters() {
     }
 }
 
-/// Cross-cube Stream-K [`HypercubeShuffleLastArrivalMatmulRoutine`] matches the `f64` host
+/// Cross-cube Stream-K [`HypercubeShuffleLastArrivalMatmulRoutineSettings`] matches the `f64` host
 /// reference on tile-ordered NVFP4 weights across `M ∈ {1, 8, 16, 25, 32}` (`F16` and `BF16`),
 /// shapes exercising `holders == 1`, `holders == 2`, and `holders >= 3`, and two consecutive
 /// launches verifying zero arrival-counter drift.
@@ -104,8 +110,8 @@ fn hypercube_shuffle_last_arrival_matches_the_host_on_nvfp4_tiles() {
     }
     let client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
-    if !HypercubeShuffleLastArrivalMatmulRoutine::runs_on(&hw)
-        || HypercubeShuffleLastArrivalMatmulRoutine::packed_settings(&hw).is_empty()
+    if !HypercubeShuffleLastArrivalMatmulRoutineSettings::runs_on(&hw)
+        || HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list(&hw).is_empty()
     {
         TestOutcome::Validated(ValidationResult::Skipped(
             "device declines hypercube shuffle last-arrival".to_string(),
@@ -130,10 +136,7 @@ fn hypercube_shuffle_last_arrival_matches_the_host_on_nvfp4_tiles() {
 
     // 1. Cross-cube splits (`holders >= 3` on N = 64, K = 2048; mixed `holders == 1` and
     //    `holders == 2` on N = 5120, K = 512) across M ∈ {1, 8, 16, 25, 32} and F16/BF16.
-    let routine = ByRoutine::new(
-        HypercubeShuffleLastArrivalMatmulRoutine,
-        Declines::AsItStates,
-    );
+    let routine = ByRoutine::new(Declines::AsItStates);
     let products_1_8_16: Vec<PackedProduct> = [Stored::F16, Stored::Bf16]
         .into_iter()
         .flat_map(|lhs| {
@@ -187,9 +190,9 @@ fn hypercube_shuffle_last_arrival_matches_the_host_on_nvfp4_tiles() {
     for (m, n, k, chosen) in consecutive_shapes {
         let product = PackedProduct::of(Stored::Bf16, weight).m(m).n(n).k(k);
         let probe = product
-            .tensors(&client, HypercubeShuffleLastArrivalMatmulRoutine::ROWS_KIND)
+            .tensors(&client, MatmulRowsKind::Whole)
             .expect("packed tensors bind");
-        let bytes = HypercubeShuffleLastArrivalMatmulRoutine::workspace_bytes(
+        let bytes = HypercubeShuffleLastArrivalMatmulRoutineSettings::workspace_bytes(
             &hw,
             &probe.problem(),
             &chosen,
@@ -203,16 +206,14 @@ fn hypercube_shuffle_last_arrival_matches_the_host_on_nvfp4_tiles() {
 
         for launch_idx in 0..2 {
             let tensors = product
-                .tensors(&client, HypercubeShuffleLastArrivalMatmulRoutine::ROWS_KIND)
+                .tensors(&client, MatmulRowsKind::Whole)
                 .expect("packed tensors bind")
                 .with_workspace(workspace.clone());
-            let (blueprint, grid) =
-                HypercubeShuffleLastArrivalMatmulRoutine::prepare(&hw, &tensors.problem(), &chosen)
-                    .expect("setting prepares");
-            HypercubeShuffleLastArrivalMatmulRoutine::dispatch_into_buffer(
-                &tensors, blueprint, grid,
-            )
-            .expect("prepared launch dispatches");
+            let prepared = MatmulPrepared::prepare(&hw, &tensors.problem(), chosen.into())
+                .expect("setting prepares");
+            prepared
+                .launch(&tensors)
+                .expect("prepared launch dispatches");
 
             let read_arrivals = client
                 .read_one(workspace.arrivals.clone())

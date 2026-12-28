@@ -13,10 +13,50 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::{SinkContract, SinkError, SinkOutputShape};
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::bind_meta::StageBindMeta;
 use crate::launch::sink_validator::{SinkValidationInput, SinkValidator};
 use crate::planning::{MicrokernelNode, ProblemNode, StagePlan};
 use crate::prepare::stage::PreparedStage;
 use crate::prepare::workspace::WorkspaceLayout;
+
+/// Additional blueprint and sink metadata passed to [`StageExtractor::finalize_stage_meta`].
+pub struct StageBlueprintMeta {
+    /// Shared-memory stage storage layout for the blueprint.
+    pub storage: cubecl::tile::StageStorage,
+    /// Number of tile slots allocated in shared memory.
+    pub tile_slot_count: u16,
+    /// Settled `[in0, in1, out]` operand vector widths, when distinct from the single lane width.
+    pub operand_widths: Option<[usize; 3]>,
+    /// Whether output overhang masking is forced regardless of runtime extent.
+    pub masks_out: bool,
+    /// Cube traversal order reported to sink validation.
+    pub cube_order: CubeOrder,
+    /// Whether the stage stores outputs via TMA bulk tensor copies.
+    pub uses_tma_store: bool,
+    /// Whether the stage drains each cube's region whole for region handoff.
+    pub supports_region_handoff: bool,
+    /// Optional compiled partitioning placed in the blueprint when its extents differ from
+    /// `launch.partitioning` (for example whole-rows padding).
+    pub compiled_partitioning: Option<Partitioning>,
+    /// Optional pure stage binding metadata settled during preparation.
+    pub bind_meta: Option<Box<StageBindMeta>>,
+}
+
+impl Default for StageBlueprintMeta {
+    fn default() -> Self {
+        Self {
+            storage: cubecl::tile::StageStorage::STRIDED,
+            tile_slot_count: 1,
+            operand_widths: None,
+            masks_out: false,
+            cube_order: CubeOrder::RowMajor,
+            uses_tma_store: false,
+            supports_region_handoff: false,
+            compiled_partitioning: None,
+            bind_meta: None,
+        }
+    }
+}
 
 /// Dispatch geometry and sink capability parameters passed to [`StageExtractor::finalize_stage`].
 pub struct StageLaunch {
@@ -214,6 +254,30 @@ impl<'a> StageExtractor<'a> {
         )
     }
 
+    /// Validates and builds the launch [`Grid`] for `partitioning` and producer `resources`,
+    /// adding any [`SinkContract::extra_shared_memory_bytes`] before checking device limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::SharedMemoryPastDevice`] or [`Decline::CubePastDevice`] when the grid
+    /// including `contract`'s extra shared memory exceeds `hw`.
+    pub fn grid_for_contract(
+        hw: &Hardware,
+        partitioning: &Partitioning,
+        resources: CubeResources,
+        contract: Option<&SinkContract>,
+    ) -> Result<Grid, Decline> {
+        let extra = contract.map_or(0, |c| c.extra_shared_memory_bytes);
+        Grid::new(
+            hw,
+            partitioning,
+            CubeResources {
+                shared_memory: resources.shared_memory.saturating_add(extra),
+                ..resources
+            },
+        )
+    }
+
     /// Builds the grid, validates `contract`, optionally populates the estimate, marks
     /// `dynamic_dims` on the blueprint partitioning, and wraps `node` into a [`PreparedStage`].
     ///
@@ -234,19 +298,139 @@ impl<'a> StageExtractor<'a> {
         node: MicrokernelNode,
         estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
     ) -> Result<PreparedStage, Decline> {
-        let grid = Grid::new(hw, &launch.partitioning, launch.resources)?;
-        let output_shape = validate_sink_output(hw, &grid, &launch, contract)?;
+        self.finalize_stage_meta(
+            hw,
+            contract,
+            include_estimate,
+            launch,
+            dynamic_dims,
+            node,
+            StageBlueprintMeta::default(),
+            estimate_fn,
+        )
+    }
+
+    /// As [`finalize_stage`](Self::finalize_stage), with explicit stage storage, tile-slot count,
+    /// multi-operand vector widths, and forced output-masking flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] when `Grid::new` or `contract` validation declines on `hw`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared stage finalizer unifying grid, sink validation, estimate, and contraction blueprint metadata"
+    )]
+    pub fn finalize_stage_with(
+        &self,
+        hw: &Hardware,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+        launch: StageLaunch,
+        dynamic_dims: &[Dimension],
+        node: MicrokernelNode,
+        storage: cubecl::tile::StageStorage,
+        tile_slot_count: u16,
+        operand_widths: Option<[usize; 3]>,
+        masks_out: bool,
+        estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
+    ) -> Result<PreparedStage, Decline> {
+        let meta = StageBlueprintMeta {
+            storage,
+            tile_slot_count,
+            operand_widths,
+            masks_out,
+            ..StageBlueprintMeta::default()
+        };
+        self.finalize_stage_meta(
+            hw,
+            contract,
+            include_estimate,
+            launch,
+            dynamic_dims,
+            node,
+            meta,
+            estimate_fn,
+        )
+    }
+
+    /// As [`finalize_stage`](Self::finalize_stage), with full [`StageBlueprintMeta`] covering
+    /// stage storage, cube order, TMA-store/region-handoff flags, and optional compiled
+    /// partitioning override.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] when `Grid::new` or `contract` validation declines on `hw`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared stage finalizer unifying grid, sink validation, estimate, and blueprint metadata"
+    )]
+    pub fn finalize_stage_meta(
+        &self,
+        hw: &Hardware,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+        launch: StageLaunch,
+        dynamic_dims: &[Dimension],
+        node: MicrokernelNode,
+        meta: StageBlueprintMeta,
+        estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
+    ) -> Result<PreparedStage, Decline> {
+        let grid = Self::grid_for_contract(hw, &launch.partitioning, launch.resources, contract)?;
+        self.finalize_prepared_grid(
+            hw,
+            contract,
+            include_estimate,
+            grid,
+            launch,
+            dynamic_dims,
+            node,
+            meta,
+            estimate_fn,
+        )
+    }
+
+    /// Finalizes a stage whose [`Grid`] has already been validated against `hw` (for callers that
+    /// run post-grid checks such as storage-tile verification before building the blueprint).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] when `contract` validation declines on `hw`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared stage finalizer unifying pre-built grid, sink validation, estimate, and blueprint metadata"
+    )]
+    pub fn finalize_prepared_grid(
+        &self,
+        hw: &Hardware,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+        grid: Grid,
+        launch: StageLaunch,
+        dynamic_dims: &[Dimension],
+        node: MicrokernelNode,
+        meta: StageBlueprintMeta,
+        estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
+    ) -> Result<PreparedStage, Decline> {
+        let output_shape = validate_sink_output(hw, &grid, &launch, &meta, contract)?;
         let estimate = include_estimate.then(|| {
             let mut est = KernelEstimate::from(&grid);
             estimate_fn(&grid, &mut est);
             est
         });
         let concrete_space = launch.partitioning.space().clone();
-        let kernel_partitioning = match dynamic_dims.is_empty() {
-            true => launch.partitioning,
-            false => Self::with_dynamic_dims(&launch.partitioning, dynamic_dims),
+        let kernel_partitioning = match meta.compiled_partitioning {
+            Some(compiled) => compiled,
+            None if dynamic_dims.is_empty() => launch.partitioning,
+            None => Self::with_dynamic_dims(&launch.partitioning, dynamic_dims),
         };
-        let blueprint = CompositionBlueprint::single(launch.scope, kernel_partitioning, node);
+        let blueprint = CompositionBlueprint::single_with(
+            launch.scope,
+            kernel_partitioning,
+            node,
+            meta.storage,
+            meta.tile_slot_count,
+            1,
+        );
         let extra_bytes = launch
             .workspace_layout
             .map_or(0, |layout| layout.non_retained_bytes());
@@ -255,6 +439,12 @@ impl<'a> StageExtractor<'a> {
             concrete_space,
             grid,
             output_shape,
+            operand_widths: meta.operand_widths,
+            masks_out: meta.masks_out,
+            uses_tma_store: meta.uses_tma_store,
+            supports_sink: launch.supports_sink && !meta.uses_tma_store,
+            supports_region_handoff: meta.supports_region_handoff,
+            bind_meta: meta.bind_meta,
             workspace_bytes: self.workspace_bytes().saturating_add(extra_bytes),
             workspace_layout: launch.workspace_layout,
             estimate,
@@ -310,6 +500,7 @@ fn validate_sink_output(
     hw: &Hardware,
     grid: &Grid,
     launch: &StageLaunch,
+    meta: &StageBlueprintMeta,
     contract: Option<&SinkContract>,
 ) -> Result<SinkOutputShape, Decline> {
     let output_shape = SinkOutputShape {
@@ -318,7 +509,7 @@ fn validate_sink_output(
         elem_size_bytes: launch.out_elem_size_bytes,
         cube_dim: grid.launch.cube_dim,
         cube_count: grid.launch.cube_count.clone(),
-        cube_order: CubeOrder::RowMajor,
+        cube_order: meta.cube_order,
     };
     let Some(sink_contract) = contract else {
         return Ok(output_shape);
@@ -326,11 +517,11 @@ fn validate_sink_output(
     let validation = SinkValidationInput {
         contract: *sink_contract,
         output_shape: output_shape.clone(),
-        base_shared_memory_bytes: grid.shared_memory,
+        base_shared_memory_bytes: launch.resources.shared_memory,
         scope: launch.scope,
-        supports_sink: launch.supports_sink,
+        supports_sink: launch.supports_sink && !meta.uses_tma_store,
         has_uniform_control_flow: true,
-        supports_region_handoff: false,
+        supports_region_handoff: meta.supports_region_handoff,
     };
     SinkValidator::new()
         .validate(hw, &validation)

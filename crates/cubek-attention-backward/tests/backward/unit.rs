@@ -5,8 +5,8 @@ use core::num::NonZeroUsize;
 use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubek_attention_backward::kernels::{AttentionBackwardLaunch, UnitAttentionBackward};
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
+use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 
 /// Two heads of their own key heads, more keys than queries, and no step that divides the
 /// queries or the keys evenly: every walk's last step is cut short.
@@ -18,7 +18,7 @@ const CASE: Case = Case {
     seq_kv: 21,
     head_dim: 16,
     val_dim: 8,
-    visibility: AttentionVisibility::Attended,
+    visibility: AttentionVisibility::All,
     hidden: None,
 };
 
@@ -61,7 +61,7 @@ fn the_unit_strategy_masks_causally() {
         Case {
             seq_q: 21,
             visibility: AttentionVisibility::Causal {
-                queries: QueryPlacement::Last,
+                anchor: QueryPlacement::Last,
             },
             ..CASE
         },
@@ -76,9 +76,9 @@ fn the_unit_strategy_masks_a_sliding_window() {
     run(
         Case {
             seq_q: 21,
-            visibility: AttentionVisibility::Windowed {
-                window: NonZeroUsize::new(5).unwrap(),
-                queries: QueryPlacement::Last,
+            visibility: AttentionVisibility::Window {
+                window_count: NonZeroUsize::new(5).unwrap(),
+                anchor: QueryPlacement::Last,
             },
             ..CASE
         },

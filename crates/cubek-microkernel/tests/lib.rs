@@ -3,23 +3,17 @@
 
 mod launch;
 
-#[cfg(feature = "attention")]
-mod attention;
-#[cfg(feature = "attention-backward")]
-mod attention_backward;
-#[cfg(feature = "interpolate")]
-mod interpolate;
+#[cfg(feature = "dual-contract")]
+mod dual_contract;
+#[cfg(feature = "dual-contract-grad")]
+mod dual_contract_grad;
 #[cfg(feature = "map")]
 mod map;
 #[cfg(feature = "matmul")]
 mod matmul;
-#[cfg(feature = "random")]
-mod random;
+#[cfg(feature = "online-softmax-merge")]
+mod online_softmax_merge;
 #[cfg(feature = "row-reduce")]
 mod row_reduce;
-#[cfg(feature = "split-keys-merge")]
-mod split_keys_merge;
-#[cfg(feature = "swiglu")]
-mod swiglu;
 #[cfg(feature = "window-reduce")]
 mod window_reduce;

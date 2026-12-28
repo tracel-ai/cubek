@@ -1,5 +1,11 @@
 use crate::kernels::tiled::{ConvLauncher, ConvTensors, CubeStagedConvSettings};
+use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::space::CubeOrder;
+use cubek_compose::settings::{
+    PlaneCompositionSettings, PlaneContractSettings, PlaneStageSettings, ScopeSettings,
+};
+use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 use cubek_std::Hardware;
 
 /// The routines a caller names, each at a setting or at the first of its own that serves. None
@@ -38,5 +44,29 @@ impl ConvRoutineKind {
     /// Why the routine declines the convolution on `hw`.
     pub fn launch_on(&self, hw: &Hardware, tensors: ConvTensors) -> Result<(), Decline> {
         ConvLauncher::new(*self).launch(hw, tensors)
+    }
+}
+
+impl ConvRoutineKind {
+    /// Default plane-window convolution [`ScopeSettings`] for `hw` (largest register block, then
+    /// one-cell fallback).
+    pub(crate) fn plane_window_scope_settings(hw: &Hardware) -> Vec<ScopeSettings> {
+        let planes = MatmulPlaneLayout::new(hw.full_cube_planes(), 1);
+        let blocks_per_plane_count = NonZeroUsize::new(32).unwrap();
+        [false, true]
+            .into_iter()
+            .map(|one_cell_block| {
+                ScopeSettings::Plane(PlaneCompositionSettings {
+                    planes_per_cube_count: planes.count() as u32,
+                    stage: Some(PlaneStageSettings::Contract(PlaneContractSettings {
+                        one_cell_block,
+                        planes,
+                        blocks_per_plane_count,
+                        cube_order: CubeOrder::SwizzleRow(4),
+                    })),
+                    ..PlaneCompositionSettings::DEFAULT
+                })
+            })
+            .collect()
     }
 }

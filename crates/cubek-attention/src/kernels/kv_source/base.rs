@@ -7,7 +7,7 @@ use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{TileSpec, TileTensorLaunch};
-use cubek_microkernel::attention::{B, S};
+use cubek_compose::settings::{B, S};
 use cubek_std::tensor::PlainTensor;
 
 /// What an attention routine declines where the keys read through an index list are hidden from

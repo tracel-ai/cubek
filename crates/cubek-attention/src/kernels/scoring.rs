@@ -1,4 +1,4 @@
-use cubek_microkernel::attention::AttentionVisibility;
+use cubek_std::band::BandVisibility as AttentionVisibility;
 use serde::{Deserialize, Serialize};
 
 /// How a query scores the keys: which of them it sees, and the scale its dot products take

@@ -12,7 +12,7 @@ use cubek_microkernel::window_reduce::{
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
 use cubek_std::microkernel::Microkernel;
-use cubek_std::operand::{ProjectionKind, TensorId};
+use cubek_std::operand::{ProjectionKind, TensorId, WindowDirection};
 use cubek_std::routine::CubeResources;
 use cubek_std::scope::Scope;
 use cubek_std::selector::divisor_at_most;
@@ -98,6 +98,8 @@ impl WindowReduceSpecs {
             stride_counts,
             dilation_counts,
             padding_counts,
+            direction,
+            is_phased,
         } = &input.projection
         else {
             return Err(Decline::Unserved {
@@ -106,7 +108,9 @@ impl WindowReduceSpecs {
         };
         let valid_window = stride_counts.len() == WINDOW_AXIS_COUNT
             && dilation_counts.len() == WINDOW_AXIS_COUNT
-            && padding_counts.len() == WINDOW_AXIS_COUNT;
+            && padding_counts.len() == WINDOW_AXIS_COUNT
+            && *direction == WindowDirection::Forward
+            && !*is_phased;
         if !valid_window || input_binding.storage_elem != output_binding.storage_elem {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_WINDOW_REDUCE,
@@ -330,11 +334,7 @@ mod tests {
             let input = pc.input(&[BATCH, OH, OW, KH, KW, CH]);
             pc.set_projection(
                 input,
-                ProjectionKind::Windowed {
-                    stride_counts: vec![2, 2],
-                    dilation_counts: vec![1, 1],
-                    padding_counts: vec![1, 1],
-                },
+                ProjectionKind::windowed(vec![2, 2], vec![1, 1], vec![1, 1]),
             );
             let out = pc.reduce(input, monoid, &[KH, KW]);
             pc.output(out);

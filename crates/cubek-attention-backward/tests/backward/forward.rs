@@ -11,8 +11,8 @@ use cubek_attention::{
 };
 use cubek_attention_backward::AttentionBackwardTensors;
 use cubek_attention_backward::kernels::{AttentionBackwardLaunch, UnitAttentionBackward};
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
+use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::TestInput;
 
@@ -26,7 +26,7 @@ const PROMPT: Case = Case {
     head_dim: 32,
     val_dim: 32,
     visibility: AttentionVisibility::Causal {
-        queries: QueryPlacement::Last,
+        anchor: QueryPlacement::Last,
     },
     hidden: None,
 };

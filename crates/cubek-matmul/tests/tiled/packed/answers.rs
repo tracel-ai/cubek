@@ -4,8 +4,7 @@ use std::fmt::Debug;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use cubecl::client::Client;
-use cubek_matmul::kernels::MatmulRoutine;
-use cubek_microkernel::matmul::MatmulMicrokernel;
+use cubek_matmul::kernels::MatmulRoutineSettings;
 use cubek_std::Hardware;
 use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
@@ -23,18 +22,12 @@ pub(crate) struct Answers {
     pub(crate) reasons: BTreeSet<String>,
 }
 
-/// `routine` at each of `settings` on each of `products`, each checked against the host's product.
-pub(crate) fn answered<R, M, SM>(
-    routine: R,
-    settings: impl FnOnce(&Hardware) -> Vec<R::Settings>,
+/// Each of `settings` on each of `products`, each checked against the host's product.
+pub(crate) fn answered<S: Into<MatmulRoutineSettings>>(
+    settings: impl FnOnce(&Hardware) -> Vec<S>,
     products: &[PackedProduct],
-) -> Answers
-where
-    R: MatmulRoutine<M, SM>,
-    M: MatmulMicrokernel,
-    R::Settings: Clone,
-{
-    let checker = ByRoutine::new(routine, Declines::AsItStates);
+) -> Answers {
+    let checker = ByRoutine::new(Declines::AsItStates);
     let client = cubecl::test_device().client();
     let cases = checker.at(settings(checker.hw()), products);
     let mut answers = Answers::default();
