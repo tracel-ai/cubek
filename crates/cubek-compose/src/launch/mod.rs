@@ -1,6 +1,7 @@
 //! Launch-boundary operands, destinations, validation helpers, and prepared facades.
 
 pub mod atomic_destination;
+pub mod bind_meta;
 pub mod boxed_tile;
 pub mod contract_meta;
 pub mod extra_operands;
@@ -15,6 +16,10 @@ pub mod sink_validator;
 pub mod void_destination;
 
 pub use atomic_destination::AtomicDestination;
+pub use bind_meta::{
+    DualContractBindMeta, DualContractGradBindMeta, DualContractOperandBinding,
+    OnlineSoftmaxMergeBindMeta, StageBindMeta,
+};
 pub use boxed_tile::BoxedTileTensor;
 pub use contract_meta::ContractBindMeta;
 pub use extra_operands::{

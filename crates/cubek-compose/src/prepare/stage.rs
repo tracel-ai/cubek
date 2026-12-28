@@ -13,26 +13,31 @@ use cubek_std::routine::Grid;
 use cubek_std::sink::{SinkContract, SinkOutputShape};
 
 use crate::blueprint::CompositionBlueprint;
-use crate::launch::contract_meta::ContractBindMeta;
+use crate::launch::bind_meta::StageBindMeta;
 use crate::planning::StagePlan;
 use crate::prepare::contract::{
     ContractPreparer, ContractSpecs, CubeShuffleContractPreparer, CubeStagedContractPreparer,
     HypercubeContractPreparer, PlaneContractPreparer, TiledContractSpecs, UnitContractPreparer,
 };
 use crate::prepare::domain_transform::{DomainTransformPreparer, DomainTransformSpecs};
+use crate::prepare::dual_contract::{DualContractPreparer, DualContractSpecs};
+use crate::prepare::dual_contract_grad::{DualContractGradPreparer, DualContractGradSpecs};
 use crate::prepare::map::{
-    GenerateSpecs, MapPreparer, MapSpecs, PlaneTileCastSpecs, TileCastSpecs, UnitCodecSpecs,
+    GenerateSpecs, MapPreparer, MapSpecs, PlaneCopyCastSpecs, PlaneTileCastSpecs, TileCastSpecs,
+    UnitCodecSpecs, UnitIndexComposeSpecs, UnitStridedCastSpecs,
 };
+use crate::prepare::online_softmax_merge::{OnlineSoftmaxMergePreparer, OnlineSoftmaxMergeSpecs};
 use crate::prepare::radix_top_k::{MAX_REGISTER_TOP_K_COUNT, RadixTopKPreparer, RadixTopKSpecs};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
 use crate::prepare::resampled::{ResampledReducePreparer, ResampledReduceSpecs};
-use crate::prepare::row_reduce::{RowReducePreparer, RowReduceSpecs};
+use crate::prepare::row_reduce::{RowDotSpecs, RowReducePreparer, RowReduceSpecs};
 use crate::prepare::window_reduce::{WindowReducePreparer, WindowReduceSpecs};
 use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
 use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
 use crate::settings::{
     CubeCompositionSettings, CubeTiledContractSettings, CubeTopKMethod,
-    HypercubeCompositionSettings, PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
+    HypercubeCompositionSettings, PlaneCompositionSettings, PlaneStageSettings, ScopeSettings,
+    UnitCompositionSettings,
 };
 
 const DEFAULT_UNIT_COUNTS: [u32; 3] = [128, 64, 256];
@@ -45,8 +50,12 @@ const REGISTER_TOP_K_UNSUPPORTED: &str =
     "register top-k does not support runtime k, index order, or lowest-NaN order";
 
 enum StageKind {
+    DualContraction(Box<DualContractSpecs>),
+    DualContractionGrad(Box<DualContractGradSpecs>),
     Contract(ContractSpecs),
     TiledContract(Box<TiledContractSpecs>),
+    OnlineSoftmaxMerge(OnlineSoftmaxMergeSpecs),
+    RowDotReduce(RowDotSpecs),
     WindowReduce(WindowReduceSpecs),
     ResampledReduce(ResampledReduceSpecs),
     DomainTransform(DomainTransformSpecs),
@@ -56,8 +65,11 @@ enum StageKind {
     ZeroFill,
     Generate(GenerateSpecs),
     UnitCodec(UnitCodecSpecs),
+    UnitIndexCompose(UnitIndexComposeSpecs),
     TileCast(TileCastSpecs),
     PlaneTileCast(PlaneTileCastSpecs),
+    UnitStridedCast(UnitStridedCastSpecs),
+    PlaneCopyCast(PlaneCopyCastSpecs),
     PointwiseMap,
     Unsupported,
 }
@@ -66,6 +78,18 @@ impl StageKind {
     fn classify(stage: &StagePlan) -> Self {
         let problem = &stage.problem;
         if problem.has_contraction() {
+            if problem.has_dual_contraction() {
+                return match DualContractSpecs::extract(stage) {
+                    Ok(specs) => Self::DualContraction(Box::new(specs)),
+                    Err(_) => Self::Unsupported,
+                };
+            }
+            if problem.has_dual_contraction_grad() {
+                return match DualContractGradSpecs::extract(stage) {
+                    Ok(specs) => Self::DualContractionGrad(Box::new(specs)),
+                    Err(_) => Self::Unsupported,
+                };
+            }
             if let Ok(specs) = ContractSpecs::extract(stage) {
                 return Self::Contract(specs);
             }
@@ -84,11 +108,20 @@ impl StageKind {
             return Self::Selection;
         }
         if problem.has_reduction() {
+            if problem.has_online_softmax() {
+                return match OnlineSoftmaxMergeSpecs::extract(stage) {
+                    Ok(specs) => Self::OnlineSoftmaxMerge(specs),
+                    Err(_) => Self::Unsupported,
+                };
+            }
             if let Ok(specs) = WindowReduceSpecs::extract(stage) {
                 return Self::WindowReduce(specs);
             }
             if let Ok(specs) = ResampledReduceSpecs::extract(stage) {
                 return Self::ResampledReduce(specs);
+            }
+            if let Ok(specs) = RowDotSpecs::extract(stage) {
+                return Self::RowDotReduce(specs);
             }
             return match ReduceSpecs::is_standalone(stage) {
                 true => Self::Reduce,
@@ -105,11 +138,20 @@ impl StageKind {
             if let Ok(specs) = UnitCodecSpecs::extract(stage) {
                 return Self::UnitCodec(specs);
             }
+            if let Ok(specs) = UnitIndexComposeSpecs::extract(stage) {
+                return Self::UnitIndexCompose(specs);
+            }
             if let Ok(specs) = TileCastSpecs::extract(stage) {
                 return Self::TileCast(specs);
             }
             if let Ok(specs) = PlaneTileCastSpecs::extract(stage) {
                 return Self::PlaneTileCast(specs);
+            }
+            if let Ok(specs) = UnitStridedCastSpecs::extract(stage) {
+                return Self::UnitStridedCast(specs);
+            }
+            if let Ok(specs) = PlaneCopyCastSpecs::extract(stage) {
+                return Self::PlaneCopyCast(specs);
             }
             return Self::PointwiseMap;
         }
@@ -140,8 +182,8 @@ pub struct PreparedStage {
     pub supports_sink: bool,
     /// Whether the prepared launch drains each cube's region whole for region handoff.
     pub supports_region_handoff: bool,
-    /// Settled binding metadata for tiled-contraction launches, when applicable.
-    pub contract_meta: Option<Box<ContractBindMeta>>,
+    /// Settled binding metadata for launches requiring caller-side binding details, when applicable.
+    pub bind_meta: Option<Box<StageBindMeta>>,
     /// Total non-retained scratch workspace required by the stage, in bytes.
     pub workspace_bytes: usize,
     /// Structured scratch buffer layout for multi-cube split stages, when required.
@@ -217,6 +259,26 @@ impl PreparedStage {
         }
         let effective_contract = contract.or(stage.sink_contract.as_ref());
         match (StageKind::classify(stage), settings) {
+            (StageKind::DualContraction(specs), ScopeSettings::Unit(unit)) => {
+                DualContractPreparer::prepare_unit(
+                    hw,
+                    stage,
+                    &specs,
+                    unit,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::DualContractionGrad(specs), ScopeSettings::Unit(unit)) => {
+                DualContractGradPreparer::prepare_unit(
+                    hw,
+                    stage,
+                    &specs,
+                    unit,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (
                 StageKind::TiledContract(specs),
                 ScopeSettings::Unit(UnitCompositionSettings {
@@ -267,12 +329,87 @@ impl PreparedStage {
                     include_estimate,
                 )
             }
+            (StageKind::UnitIndexCompose(specs), ScopeSettings::Unit(unit)) => {
+                MapPreparer::prepare_unit_index_compose(
+                    hw,
+                    stage,
+                    &specs,
+                    unit,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::UnitStridedCast(specs), ScopeSettings::Unit(unit)) => {
+                MapPreparer::prepare_unit_strided_cast(
+                    hw,
+                    stage,
+                    &specs,
+                    unit,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::PlaneCopyCast(specs), ScopeSettings::Unit(unit)) => {
+                let Some(unit_specs) = specs.as_unit_strided_cast() else {
+                    return Err(Decline::Unserved {
+                        why: UNSUPPORTED_STAGE,
+                    });
+                };
+                MapPreparer::prepare_unit_strided_cast(
+                    hw,
+                    stage,
+                    &unit_specs,
+                    unit,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (StageKind::DomainTransform(specs), ScopeSettings::Unit(unit)) => {
                 DomainTransformPreparer::prepare_unit(
                     hw,
                     stage,
                     &specs,
                     unit,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::DualContractionGrad(specs), ScopeSettings::Plane(plane)) => {
+                DualContractGradPreparer::prepare_plane(
+                    hw,
+                    stage,
+                    &specs,
+                    plane,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::OnlineSoftmaxMerge(specs), ScopeSettings::Plane(plane)) => {
+                OnlineSoftmaxMergePreparer::prepare_plane(
+                    hw,
+                    stage,
+                    &specs,
+                    plane,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::RowDotReduce(specs), ScopeSettings::Plane(plane)) => {
+                RowReducePreparer::prepare_plane_row_dot(
+                    hw,
+                    stage,
+                    &specs,
+                    plane,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::PlaneCopyCast(specs), ScopeSettings::Plane(plane)) => {
+                MapPreparer::prepare_plane_copy_cast(
+                    hw,
+                    stage,
+                    &specs,
+                    plane,
                     effective_contract,
                     include_estimate,
                 )
@@ -300,7 +437,7 @@ impl PreparedStage {
             (
                 StageKind::TiledContract(specs),
                 ScopeSettings::Plane(PlaneCompositionSettings {
-                    shuffle_contract: Some(shuffle_settings),
+                    stage: Some(PlaneStageSettings::ShuffleContract(shuffle_settings)),
                     ..
                 }),
             ) => PlaneContractPreparer::prepare(
@@ -314,7 +451,7 @@ impl PreparedStage {
             (
                 StageKind::PlaneTileCast(specs),
                 ScopeSettings::Plane(PlaneCompositionSettings {
-                    tile_cast: Some(cast_settings),
+                    stage: Some(PlaneStageSettings::TileCast(cast_settings)),
                     ..
                 }),
             ) => MapPreparer::prepare_plane_tile_cast(
@@ -351,6 +488,26 @@ impl PreparedStage {
                     hw,
                     stage,
                     plane,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::DualContraction(specs), ScopeSettings::Cube(cube)) => {
+                DualContractPreparer::prepare_cube(
+                    hw,
+                    stage,
+                    &specs,
+                    cube,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::DualContractionGrad(specs), ScopeSettings::Cube(cube)) => {
+                DualContractGradPreparer::prepare_cube(
+                    hw,
+                    stage,
+                    &specs,
+                    cube,
                     effective_contract,
                     include_estimate,
                 )
@@ -473,6 +630,27 @@ impl PreparedStage {
                     include_estimate,
                 )
             }
+            (StageKind::DualContraction(specs), ScopeSettings::Hypercube(hc)) => {
+                DualContractPreparer::prepare_hypercube(
+                    hw,
+                    stage,
+                    &specs,
+                    hc,
+                    workspace,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
+            (StageKind::DualContractionGrad(specs), ScopeSettings::Hypercube(hc)) => {
+                DualContractGradPreparer::prepare_hypercube(
+                    hw,
+                    stage,
+                    &specs,
+                    hc,
+                    effective_contract,
+                    include_estimate,
+                )
+            }
             (
                 StageKind::TiledContract(specs),
                 ScopeSettings::Hypercube(HypercubeCompositionSettings {
@@ -513,7 +691,16 @@ impl PreparedStage {
     /// Lists hardware-admitted unit-scope settings for `stage`.
     pub fn unit_settings(hw: &Hardware, stage: &StagePlan) -> Vec<UnitCompositionSettings> {
         let supported = match StageKind::classify(stage) {
+            StageKind::DualContraction(_) => return DualContractPreparer::unit_settings(hw),
+            StageKind::DualContractionGrad(specs) => {
+                return DualContractGradPreparer::unit_settings(hw, &specs);
+            }
             StageKind::Generate(_) => return GenerateSpecs::unit_settings(hw),
+            StageKind::UnitIndexCompose(_) => return UnitIndexComposeSpecs::unit_settings(hw),
+            StageKind::UnitStridedCast(_) => return UnitStridedCastSpecs::unit_settings(hw),
+            StageKind::PlaneCopyCast(specs) if specs.paired.is_none() => {
+                return UnitStridedCastSpecs::unit_settings(hw);
+            }
             StageKind::ZeroFill | StageKind::UnitCodec(_) => true,
             StageKind::DomainTransform(specs) => specs.is_unit_stage(),
             StageKind::Selection => {
@@ -546,6 +733,14 @@ impl PreparedStage {
     /// Lists hardware-admitted plane-scope settings for `stage`.
     pub fn plane_settings(hw: &Hardware, stage: &StagePlan) -> Vec<PlaneCompositionSettings> {
         let supported = match StageKind::classify(stage) {
+            StageKind::DualContractionGrad(specs) => {
+                return DualContractGradPreparer::plane_settings(hw, &specs);
+            }
+            StageKind::OnlineSoftmaxMerge(_) => {
+                return OnlineSoftmaxMergePreparer::plane_settings(hw);
+            }
+            StageKind::RowDotReduce(_) => return RowDotSpecs::plane_settings(hw),
+            StageKind::PlaneCopyCast(_) => return PlaneCopyCastSpecs::plane_settings(hw),
             StageKind::Contract(_) => return ContractSpecs::plane_settings(hw),
             StageKind::Generate(_) => return GenerateSpecs::plane_settings(hw),
             StageKind::Selection => {
@@ -573,6 +768,10 @@ impl PreparedStage {
     /// Lists hardware-admitted cube-scope settings for `stage`.
     pub fn cube_settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
         match StageKind::classify(stage) {
+            StageKind::DualContraction(_) => DualContractPreparer::cube_settings(hw),
+            StageKind::DualContractionGrad(specs) => {
+                DualContractGradPreparer::cube_settings(hw, &specs)
+            }
             StageKind::Contract(_) => ContractSpecs::cube_settings(hw),
             StageKind::WindowReduce(_) => WindowReduceSpecs::default_settings(),
             StageKind::ResampledReduce(_) => ResampledReduceSpecs::default_settings(),
@@ -604,6 +803,10 @@ impl PreparedStage {
         stage: &StagePlan,
     ) -> Vec<HypercubeCompositionSettings> {
         match StageKind::classify(stage) {
+            StageKind::DualContraction(_) => DualContractPreparer::hypercube_settings(hw),
+            StageKind::DualContractionGrad(specs) => {
+                DualContractGradPreparer::hypercube_settings(hw, &specs)
+            }
             StageKind::Selection => selection_hypercube_settings(hw, stage),
             StageKind::Reduce if supports_hypercube_reduce(hw, stage) => {
                 vec![HypercubeCompositionSettings::DEFAULT]

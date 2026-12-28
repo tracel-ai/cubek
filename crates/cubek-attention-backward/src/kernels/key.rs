@@ -7,8 +7,8 @@ use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::{self as cubecl, AutotuneKey};
-use cubek_microkernel::attention::{AttentionVisibility, D, DV};
-use cubek_microkernel::attention_backward::AttentionBackwardOperands;
+use cubek_compose::settings::{D, DV, DualContractGradOperands};
+use cubek_std::band::BandVisibility as AttentionVisibility;
 use serde::{Deserialize, Serialize};
 
 /// What makes two backward passes want the same strategy: the head shape exact, as the model
@@ -76,11 +76,11 @@ impl TryFrom<&AttentionBackwardKey> for AttentionBackwardProblem {
             val_dim: key.val_dim,
             visibility: key.visibility,
             element: key.elem,
-            elem_alignments: AttentionBackwardOperands::from_fn(|operand| {
+            elem_alignments: DualContractGradOperands::from_fn(|operand| {
                 let row = row(operand.innermost());
                 ElemAlignment::new(&[1, row], &[row, 1])
             }),
-            start_bytes: AttentionBackwardOperands::from_fn(|_| 0),
+            start_bytes: DualContractGradOperands::from_fn(|_| 0),
         })
     }
 }

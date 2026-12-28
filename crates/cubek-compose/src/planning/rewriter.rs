@@ -154,15 +154,6 @@ fn rewrite_problem_aux_tensors(
     replacements: &IdMap<TensorId>,
 ) -> ElementaryProblem {
     match problem {
-        ElementaryProblem::Map(MapOp::AttentionMask {
-            causal,
-            window_input,
-            alibi,
-        }) => ElementaryProblem::Map(MapOp::AttentionMask {
-            causal,
-            window_input: window_input.map(|id| resolve_tensor(id, replacements)),
-            alibi,
-        }),
         ElementaryProblem::Reduce {
             algebra,
             dims,
@@ -299,8 +290,20 @@ fn collect_protected_dims(
         .iter()
         .map(|dim| usize::from(dim.0))
         .collect();
+    let mul_outputs: IdSet = composition
+        .nodes
+        .iter()
+        .filter(|node| node.problem == ElementaryProblem::Map(MapOp::Mul))
+        .flat_map(|node| node.outputs.iter().map(TensorId::index))
+        .collect();
     for node in &composition.nodes {
-        collect_node_special_dims(&node.problem, &node.subspace_dims, &mut protected);
+        collect_node_special_dims(
+            &node.problem,
+            &node.inputs,
+            &node.subspace_dims,
+            &mul_outputs,
+            &mut protected,
+        );
     }
     for operand in &composition.operands {
         let binding = find_binding(bindings, operand.id);
@@ -328,15 +331,38 @@ fn collect_protected_dims(
 
 fn collect_node_special_dims(
     problem: &ElementaryProblem,
+    inputs: &[TensorId],
     subspace_dims: &[Dimension],
+    mul_outputs: &IdSet,
     protected: &mut IdSet,
 ) {
     match problem {
         ElementaryProblem::Map(MapOp::Restrict { dim, .. } | MapOp::DivExtent { dim }) => {
             protected.insert(usize::from(dim.0));
         }
+        ElementaryProblem::Map(
+            MapOp::BandMask { .. } | MapOp::ComposePageIndex { .. } | MapOp::Cast,
+        ) => {
+            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
+        }
         ElementaryProblem::Map(_) => {}
         ElementaryProblem::Contract { .. } => {
+            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
+        }
+        ElementaryProblem::Reduce {
+            algebra: cubek_std::algebra::Algebra::OnlineSoftmax,
+            ..
+        } => {
+            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
+        }
+        ElementaryProblem::Reduce {
+            algebra: cubek_std::algebra::Algebra::Monoid(cubecl::tile::Monoid::Sum),
+            dims,
+            ..
+        } if inputs.len() == 1
+            && mul_outputs.contains(inputs[0].index())
+            && subspace_dims.len() >= dims.len() + 2 =>
+        {
             protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
         }
         ElementaryProblem::Reduce { dims, .. } | ElementaryProblem::Scatter { dims, .. } => {

@@ -265,8 +265,14 @@ fn finish_cache_digest(
 fn hash_unit_settings(hasher: &mut DigestHasher, u: &UnitCompositionSettings) {
     let form_code = u.transcendental_form.map_or(0u64, |f| (f as u64) + 1);
     let has_contract = u64::from(u.contract.is_some());
+    let has_dual_contract = u64::from(u.dual_contract.is_some());
+    let has_dual_grad = u64::from(u.dual_contract_grad.is_some());
     hasher.hash_u64(
-        1 | (form_code << 4) | (has_contract << 7) | (u64::from(u.units_per_cube_count) << 8),
+        1 | (form_code << 4)
+            | (has_contract << 7)
+            | (has_dual_contract << 8)
+            | (has_dual_grad << 9)
+            | (u64::from(u.units_per_cube_count) << 16),
     );
     if let Some(draws) = u.draws_per_unit_count {
         hasher.hash_u64(draws.get() as u64);
@@ -274,32 +280,26 @@ fn hash_unit_settings(hasher: &mut DigestHasher, u: &UnitCompositionSettings) {
     if let Some(contract) = &u.contract {
         hasher.hash_value(contract);
     }
+    if let Some(dual_contract) = &u.dual_contract {
+        hasher.hash_value(dual_contract);
+    }
+    if let Some(dual_grad) = &u.dual_contract_grad {
+        hasher.hash_value(dual_grad);
+    }
 }
 
 #[inline(always)]
 fn hash_plane_settings(hasher: &mut DigestHasher, p: &PlaneCompositionSettings) {
     let form_code = p.transcendental_form.map_or(0u64, |f| (f as u64) + 1);
-    let has_contract = u64::from(p.contract.is_some());
-    let has_shuffle = u64::from(p.shuffle_contract.is_some());
-    let has_tile_cast = u64::from(p.tile_cast.is_some());
+    let has_stage = u64::from(p.stage.is_some());
     hasher.hash_u64(
-        2 | (form_code << 4)
-            | (has_contract << 8)
-            | (has_shuffle << 9)
-            | (has_tile_cast << 10)
-            | (u64::from(p.planes_per_cube_count) << 16),
+        2 | (form_code << 4) | (has_stage << 8) | (u64::from(p.planes_per_cube_count) << 16),
     );
     if let Some(steps) = p.steps_per_plane_count {
         hasher.hash_u64(steps.get() as u64);
     }
-    if let Some(contract) = &p.contract {
-        hasher.hash_value(contract);
-    }
-    if let Some(shuffle) = &p.shuffle_contract {
-        hasher.hash_value(shuffle);
-    }
-    if let Some(tile_cast) = &p.tile_cast {
-        hasher.hash_value(tile_cast);
+    if let Some(stage) = &p.stage {
+        hasher.hash_value(stage);
     }
 }
 
@@ -311,11 +311,19 @@ fn hash_hypercube_settings(hasher: &mut DigestHasher, h: &HypercubeCompositionSe
             | ((h.top_k_order as u64) << 8)
             | ((h.top_k_nan_order as u64) << 9)
             | (u64::from(h.contract.is_some()) << 10)
+            | (u64::from(h.dual_contract.is_some()) << 11)
+            | (u64::from(h.dual_contract_grad.is_some()) << 12)
             | (u64::from(h.planes_per_cube_count) << 16),
     );
     hasher.hash_u64(h.unit_line_count as u64);
     if let Some(contract) = &h.contract {
         hasher.hash_value(contract);
+    }
+    if let Some(dual_contract) = &h.dual_contract {
+        hasher.hash_value(dual_contract);
+    }
+    if let Some(dual_grad) = &h.dual_contract_grad {
+        hasher.hash_value(dual_grad);
     }
 }
 
@@ -336,6 +344,8 @@ fn hash_cube_settings(hasher: &mut DigestHasher, c: &CubeCompositionSettings) {
             | ((c.top_k_order as u64) << 11)
             | ((c.top_k_nan_order as u64) << 12)
             | (u64::from(c.tiled_contract.is_some()) << 13)
+            | (u64::from(c.dual_contract.is_some()) << 14)
+            | (u64::from(c.dual_contract_grad.is_some()) << 15)
             | (u64::from(c.planes_per_cube_count) << 16),
     );
     let lo = c.units_per_group_count.map_or(0, |n| n.get() as u64)
@@ -353,6 +363,12 @@ fn hash_cube_settings(hasher: &mut DigestHasher, c: &CubeCompositionSettings) {
     }
     if let Some(tiled_contract) = &c.tiled_contract {
         hasher.hash_value(tiled_contract);
+    }
+    if let Some(dual_contract) = &c.dual_contract {
+        hasher.hash_value(dual_contract);
+    }
+    if let Some(dual_grad) = &c.dual_contract_grad {
+        hasher.hash_value(dual_grad);
     }
 }
 
@@ -629,8 +645,8 @@ mod tests {
             CubeContractSettings, CubeFillEngineKind, CubeShuffleStoreKind,
             CubeTiledContractSettings, CubeTiledStoreKind, CubeTopKMethod,
             HypercubeCompositionSettings, HypercubeTiledContractSettings, PlaneContractSettings,
-            PlaneShuffleContractSettings, PlaneTileCastSettings, UnitCompositionSettings,
-            UnitContractSettings,
+            PlaneShuffleContractSettings, PlaneStageSettings, PlaneTileCastSettings,
+            UnitCompositionSettings, UnitContractSettings,
         };
         use core::num::NonZeroUsize;
         use cubecl::tile::space::CubeOrder;
@@ -681,12 +697,12 @@ mod tests {
             ..PlaneCompositionSettings::DEFAULT
         });
         let p3 = ScopeSettings::Plane(PlaneCompositionSettings {
-            contract: Some(PlaneContractSettings {
+            stage: Some(PlaneStageSettings::Contract(PlaneContractSettings {
                 one_cell_block: false,
                 planes: MatmulPlaneLayout::new(2, 2),
                 blocks_per_plane_count: NonZeroUsize::new(4).unwrap(),
                 cube_order: CubeOrder::RowMajor,
-            }),
+            })),
             ..PlaneCompositionSettings::DEFAULT
         });
         assert_ne!(digest_of(&p0), digest_of(&p1));
@@ -795,33 +811,37 @@ mod tests {
 
         // Plane shuffle contraction & plane tile cast settings.
         let p_shuf_a = ScopeSettings::Plane(PlaneCompositionSettings {
-            shuffle_contract: Some(PlaneShuffleContractSettings {
-                microkernel: PlaneShuffleMatmulMicrokernelSettings::DEFAULT,
-                plane_count: NonZeroUsize::new(4).unwrap(),
-                planes_per_worker_count: None,
-            }),
+            stage: Some(PlaneStageSettings::ShuffleContract(
+                PlaneShuffleContractSettings {
+                    microkernel: PlaneShuffleMatmulMicrokernelSettings::DEFAULT,
+                    plane_count: NonZeroUsize::new(4).unwrap(),
+                    planes_per_worker_count: None,
+                },
+            )),
             ..PlaneCompositionSettings::DEFAULT
         });
         let p_shuf_b = ScopeSettings::Plane(PlaneCompositionSettings {
-            shuffle_contract: Some(PlaneShuffleContractSettings {
-                microkernel: PlaneShuffleMatmulMicrokernelSettings::DEFAULT,
-                plane_count: NonZeroUsize::new(4).unwrap(),
-                planes_per_worker_count: NonZeroUsize::new(32),
-            }),
+            stage: Some(PlaneStageSettings::ShuffleContract(
+                PlaneShuffleContractSettings {
+                    microkernel: PlaneShuffleMatmulMicrokernelSettings::DEFAULT,
+                    plane_count: NonZeroUsize::new(4).unwrap(),
+                    planes_per_worker_count: NonZeroUsize::new(32),
+                },
+            )),
             ..PlaneCompositionSettings::DEFAULT
         });
         let p_cast_a = ScopeSettings::Plane(PlaneCompositionSettings {
-            tile_cast: Some(PlaneTileCastSettings {
+            stage: Some(PlaneStageSettings::TileCast(PlaneTileCastSettings {
                 microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(1, None),
                 plane_count: NonZeroUsize::new(4).unwrap(),
-            }),
+            })),
             ..PlaneCompositionSettings::DEFAULT
         });
         let p_cast_b = ScopeSettings::Plane(PlaneCompositionSettings {
-            tile_cast: Some(PlaneTileCastSettings {
+            stage: Some(PlaneStageSettings::TileCast(PlaneTileCastSettings {
                 microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(1, None),
                 plane_count: NonZeroUsize::new(8).unwrap(),
-            }),
+            })),
             ..PlaneCompositionSettings::DEFAULT
         });
         assert_ne!(digest_of(&p0), digest_of(&p_shuf_a));
@@ -916,5 +936,219 @@ mod tests {
         assert_ne!(digest_of(&h0), digest_of(&h_staged_a));
         assert_ne!(digest_of(&h_staged_a), digest_of(&h_staged_b));
         assert_ne!(digest_of(&h_staged_b), digest_of(&h_shuf));
+
+        // Dual-contract, dual-contract-grad, online-softmax-merge, row-dot, and copy-cast settings.
+        use crate::settings::{
+            CubeDualContractGradSettings, CubeDualContractSettings, DualContractRowOrder,
+            HypercubeDualContractGradSettings, HypercubeDualContractSettings,
+            OnlineSoftmaxMergeSettings, PlaneCopyCastSettings, PlaneDualContractGradSettings,
+            RowDotSettings, UnitDualContractGradSettings, UnitDualContractSettings,
+        };
+        use cubecl::tile::stage::Pipelining;
+        use cubek_microkernel::dual_contract::cube::{
+            CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,
+        };
+        use cubek_microkernel::dual_contract::hypercube::{
+            HypercubeStagedDualContractMicrokernelSettings,
+            HypercubeUnstagedDualContractMicrokernelSettings,
+        };
+        use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernelSettings;
+        use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernelSettings;
+        use cubek_microkernel::dual_contract_grad::col_grad::hypercube::HypercubeColGradMicrokernelSettings;
+        use cubek_microkernel::dual_contract_grad::col_grad::plane::PlaneColGradMicrokernelSettings;
+        use cubek_microkernel::dual_contract_grad::col_grad::unit::UnitColGradMicrokernelSettings;
+        use cubek_microkernel::dual_contract_grad::row_grad::cube::CubeRowGradMicrokernelSettings;
+        use cubek_microkernel::dual_contract_grad::row_grad::plane::PlaneRowGradMicrokernelSettings;
+        use cubek_microkernel::dual_contract_grad::row_grad::unit::UnitRowGradMicrokernelSettings;
+        use cubek_microkernel::map::plane::PlaneCopyCastMicrokernelSettings;
+        use cubek_microkernel::row_reduce::plane::dot::PlaneRowDotMicrokernelSettings;
+
+        let u_dc_a = ScopeSettings::Unit(UnitCompositionSettings {
+            dual_contract: Some(UnitDualContractSettings {
+                microkernel: UnitDualContractMicrokernelSettings::DEFAULT,
+                plane_count: NonZeroUsize::new(2).unwrap(),
+            }),
+            ..UnitCompositionSettings::DEFAULT
+        });
+        let u_dc_b = ScopeSettings::Unit(UnitCompositionSettings {
+            dual_contract: Some(UnitDualContractSettings {
+                microkernel: UnitDualContractMicrokernelSettings::DEFAULT,
+                plane_count: NonZeroUsize::new(4).unwrap(),
+            }),
+            ..UnitCompositionSettings::DEFAULT
+        });
+        let u_dg_row = ScopeSettings::Unit(UnitCompositionSettings {
+            dual_contract_grad: Some(UnitDualContractGradSettings::Row {
+                microkernel: UnitRowGradMicrokernelSettings::DEFAULT,
+                plane_count: NonZeroUsize::new(2).unwrap(),
+            }),
+            ..UnitCompositionSettings::DEFAULT
+        });
+        let u_dg_col = ScopeSettings::Unit(UnitCompositionSettings {
+            dual_contract_grad: Some(UnitDualContractGradSettings::Col {
+                microkernel: UnitColGradMicrokernelSettings::DEFAULT,
+                plane_count: NonZeroUsize::new(2).unwrap(),
+            }),
+            ..UnitCompositionSettings::DEFAULT
+        });
+        assert_ne!(digest_of(&u0), digest_of(&u_dc_a));
+        assert_ne!(digest_of(&u_dc_a), digest_of(&u_dc_b));
+        assert_ne!(digest_of(&u0), digest_of(&u_dg_row));
+        assert_ne!(digest_of(&u_dg_row), digest_of(&u_dg_col));
+
+        let p_dg_row = ScopeSettings::Plane(PlaneCompositionSettings {
+            stage: Some(PlaneStageSettings::DualContractGrad(
+                PlaneDualContractGradSettings::Row {
+                    microkernel: PlaneRowGradMicrokernelSettings::DEFAULT,
+                    plane_count: NonZeroUsize::new(2).unwrap(),
+                    pipelining: Pipelining::SINGLE,
+                },
+            )),
+            ..PlaneCompositionSettings::DEFAULT
+        });
+        let p_dg_col = ScopeSettings::Plane(PlaneCompositionSettings {
+            stage: Some(PlaneStageSettings::DualContractGrad(
+                PlaneDualContractGradSettings::Col {
+                    microkernel: PlaneColGradMicrokernelSettings::DEFAULT,
+                    plane_count: NonZeroUsize::new(2).unwrap(),
+                    pipelining: Pipelining::SINGLE,
+                },
+            )),
+            ..PlaneCompositionSettings::DEFAULT
+        });
+        let p_osm = ScopeSettings::Plane(PlaneCompositionSettings {
+            stage: Some(PlaneStageSettings::OnlineSoftmaxMerge(
+                OnlineSoftmaxMergeSettings::DEFAULT,
+            )),
+            ..PlaneCompositionSettings::DEFAULT
+        });
+        let p_dot = ScopeSettings::Plane(PlaneCompositionSettings {
+            stage: Some(PlaneStageSettings::RowDot(RowDotSettings {
+                microkernel: PlaneRowDotMicrokernelSettings::DEFAULT,
+            })),
+            ..PlaneCompositionSettings::DEFAULT
+        });
+        let p_cc_a = ScopeSettings::Plane(PlaneCompositionSettings {
+            stage: Some(PlaneStageSettings::CopyCast(PlaneCopyCastSettings {
+                microkernel: PlaneCopyCastMicrokernelSettings::DEFAULT,
+            })),
+            ..PlaneCompositionSettings::DEFAULT
+        });
+        let p_cc_b = ScopeSettings::Plane(PlaneCompositionSettings {
+            stage: Some(PlaneStageSettings::CopyCast(PlaneCopyCastSettings {
+                microkernel: PlaneCopyCastMicrokernelSettings {
+                    row_count: NonZeroUsize::new(8).unwrap(),
+                },
+            })),
+            ..PlaneCompositionSettings::DEFAULT
+        });
+        assert_ne!(digest_of(&p0), digest_of(&p_dg_row));
+        assert_ne!(digest_of(&p_dg_row), digest_of(&p_dg_col));
+        assert_ne!(digest_of(&p0), digest_of(&p_osm));
+        assert_ne!(digest_of(&p0), digest_of(&p_dot));
+        assert_ne!(digest_of(&p0), digest_of(&p_cc_a));
+        assert_ne!(digest_of(&p_cc_a), digest_of(&p_cc_b));
+
+        let c_dc_staged_in = ScopeSettings::Cube(CubeCompositionSettings {
+            dual_contract: Some(CubeDualContractSettings::Staged {
+                microkernel: CubeStagedDualContractMicrokernelSettings::DEFAULT,
+                row_order: DualContractRowOrder::InOrder,
+            }),
+            ..CubeCompositionSettings::DEFAULT
+        });
+        let c_dc_staged_rev = ScopeSettings::Cube(CubeCompositionSettings {
+            dual_contract: Some(CubeDualContractSettings::Staged {
+                microkernel: CubeStagedDualContractMicrokernelSettings::DEFAULT,
+                row_order: DualContractRowOrder::LastFirst,
+            }),
+            ..CubeCompositionSettings::DEFAULT
+        });
+        let c_dc_unstaged = ScopeSettings::Cube(CubeCompositionSettings {
+            dual_contract: Some(CubeDualContractSettings::Unstaged {
+                microkernel: CubeUnstagedDualContractMicrokernelSettings::DEFAULT,
+                row_order: DualContractRowOrder::InOrder,
+            }),
+            ..CubeCompositionSettings::DEFAULT
+        });
+        let c_dg_row = ScopeSettings::Cube(CubeCompositionSettings {
+            dual_contract_grad: Some(CubeDualContractGradSettings::Row {
+                microkernel: CubeRowGradMicrokernelSettings::DEFAULT,
+                pipelining: Pipelining::SINGLE,
+            }),
+            ..CubeCompositionSettings::DEFAULT
+        });
+        let c_dg_col_a = ScopeSettings::Cube(CubeCompositionSettings {
+            dual_contract_grad: Some(CubeDualContractGradSettings::Col {
+                microkernel: CubeColGradMicrokernelSettings::DEFAULT,
+                pipelining: Pipelining::SINGLE,
+                heads_apart: false,
+            }),
+            ..CubeCompositionSettings::DEFAULT
+        });
+        let c_dg_col_b = ScopeSettings::Cube(CubeCompositionSettings {
+            dual_contract_grad: Some(CubeDualContractGradSettings::Col {
+                microkernel: CubeColGradMicrokernelSettings::DEFAULT,
+                pipelining: Pipelining::SINGLE,
+                heads_apart: true,
+            }),
+            ..CubeCompositionSettings::DEFAULT
+        });
+        assert_ne!(digest_of(&c0), digest_of(&c_dc_staged_in));
+        assert_ne!(digest_of(&c_dc_staged_in), digest_of(&c_dc_staged_rev));
+        assert_ne!(digest_of(&c_dc_staged_in), digest_of(&c_dc_unstaged));
+        assert_ne!(digest_of(&c0), digest_of(&c_dg_row));
+        assert_ne!(digest_of(&c_dg_row), digest_of(&c_dg_col_a));
+        assert_ne!(digest_of(&c_dg_col_a), digest_of(&c_dg_col_b));
+
+        let h_dc_la = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            dual_contract: Some(HypercubeDualContractSettings::LastArrivalUnstaged {
+                microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
+                cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+        let h_dc_part = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            dual_contract: Some(HypercubeDualContractSettings::PartialUnstaged {
+                microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
+                cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+        let h_dc_st_la = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            dual_contract: Some(HypercubeDualContractSettings::LastArrivalStaged {
+                microkernel: HypercubeStagedDualContractMicrokernelSettings::DEFAULT,
+                cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+        let h_dc_stream = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            dual_contract: Some(HypercubeDualContractSettings::StreamStaged {
+                microkernel: HypercubeStagedDualContractMicrokernelSettings::DEFAULT,
+                cubes_per_worker_count: NonZeroUsize::MIN,
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+        let h_dg_a = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            dual_contract_grad: Some(HypercubeDualContractGradSettings {
+                microkernel: HypercubeColGradMicrokernelSettings::DEFAULT,
+                pipelining: Pipelining::SINGLE,
+                heads_apart: false,
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+        let h_dg_b = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            dual_contract_grad: Some(HypercubeDualContractGradSettings {
+                microkernel: HypercubeColGradMicrokernelSettings::DEFAULT,
+                pipelining: Pipelining::SINGLE,
+                heads_apart: true,
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+        assert_ne!(digest_of(&h0), digest_of(&h_dc_la));
+        assert_ne!(digest_of(&h_dc_la), digest_of(&h_dc_part));
+        assert_ne!(digest_of(&h_dc_la), digest_of(&h_dc_st_la));
+        assert_ne!(digest_of(&h_dc_st_la), digest_of(&h_dc_stream));
+        assert_ne!(digest_of(&h0), digest_of(&h_dg_a));
+        assert_ne!(digest_of(&h_dg_a), digest_of(&h_dg_b));
     }
 }

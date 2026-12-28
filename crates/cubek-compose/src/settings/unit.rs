@@ -8,6 +8,8 @@ use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernelSettings;
 use cubek_std::Hardware;
 
+use super::dual_contract::{UnitDualContractGradSettings, UnitDualContractSettings};
+
 /// Tunable knobs for a unit-scope tiled contraction launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnitContractSettings {
@@ -48,6 +50,10 @@ pub struct UnitCompositionSettings {
     pub transcendental_form: Option<TranscendentalForm>,
     /// Tiled contraction knobs for unit-scope contractions, when applicable.
     pub contract: Option<UnitContractSettings>,
+    /// Dual-contraction knobs for unit-scope forward dual contractions, when applicable.
+    pub dual_contract: Option<UnitDualContractSettings>,
+    /// Dual-contraction-gradient knobs for unit-scope adjoint walks, when applicable.
+    pub dual_contract_grad: Option<UnitDualContractGradSettings>,
 }
 
 impl UnitCompositionSettings {
@@ -57,6 +63,8 @@ impl UnitCompositionSettings {
         draws_per_unit_count: None,
         transcendental_form: None,
         contract: None,
+        dual_contract: None,
+        dual_contract_grad: None,
     };
 
     /// Returns the dispatch plane width on `hw` clamped to cube unit and x-dimension limits (at

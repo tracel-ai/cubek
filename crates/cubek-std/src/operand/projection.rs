@@ -88,6 +88,11 @@ pub enum ProjectionKind {
         ends_input: TensorId,
         /// Dimension partitioned into variable-length runs.
         run_dim: Dimension,
+        /// Total extent across all runs along `run_dim`, when known on the host for launch-grid
+        /// sizing. Excluded from compiled `CompositionBlueprint`s while included in
+        /// `StageCacheResolver` grid digests so dynamic run totals update the launch grid without
+        /// triggering kernel recompilation.
+        total_extent_count: Option<usize>,
     },
     /// Coordinates resolved through a page table of fixed-size pages.
     Paged {
@@ -172,9 +177,11 @@ impl ProjectionKind {
             Self::RunDelimited {
                 ends_input,
                 run_dim,
+                total_extent_count,
             } => Self::RunDelimited {
                 ends_input: map(ends_input),
                 run_dim,
+                total_extent_count,
             },
             Self::Paged {
                 page_table_input,
@@ -249,16 +256,18 @@ mod tests {
     }
 
     #[test]
-    fn run_delimited_projection_preserves_ends_and_dim() {
+    fn run_delimited_projection_preserves_ends_dim_and_total_extent() {
         let proj = ProjectionKind::RunDelimited {
             ends_input: TensorId::new(5),
             run_dim: cubecl::tile::Dimension(2),
+            total_extent_count: Some(128),
         };
         assert_eq!(
             proj,
             ProjectionKind::RunDelimited {
                 ends_input: TensorId::new(5),
                 run_dim: cubecl::tile::Dimension(2),
+                total_extent_count: Some(128),
             }
         );
     }

@@ -1,19 +1,14 @@
 //! The launches one attention kernel at one setting prepares for a problem ([`AttentionPrepared`]).
 
+use crate::kernels::setting_launcher::AttentionSettingLauncher;
 use crate::kernels::{
-    AttentionEstimate, AttentionExecutor, AttentionRoutineProblem, AttentionTensors,
-    AttentionWorkspaceBytes, CubeShuffleAttentionRoutineBlueprint,
-    CubeStagedAttentionRoutineBlueprint, HypercubeFragmentPartialAttentionRoutineBlueprint,
-    HypercubeLastArrivalFragmentAttentionRoutineBlueprint,
-    HypercubeLastArrivalShuffleAttentionRoutineBlueprint,
-    HypercubeShufflePartialAttentionRoutineBlueprint,
-    HypercubeStreamFragmentAttentionRoutineBlueprint, PlaneSplitKeysMergeAttentionBlueprint,
-    PlaneSplitKeysMergeAttentionProblem, UnitAttentionRoutineBlueprint,
-    UnitConvertQueryAttentionBlueprint, UnitConvertQueryAttentionProblem,
-    UnitConvertQueryAttentionRoutine,
+    AttentionEstimate, AttentionQueryCastProblem, AttentionRoutineProblem,
+    AttentionRoutineSettings, AttentionSplitMergeProblem, AttentionTensors,
+    AttentionWorkspaceBytes,
 };
 use cubecl::tile::launch::Decline;
-use cubek_std::microkernel::KernelEstimate;
+use cubek_compose::PreparedLaunch;
+use cubek_std::Hardware;
 use cubek_std::routine::Grid;
 
 /// The launches one attention kernel at one setting makes for a problem: the query converted where
@@ -26,185 +21,144 @@ use cubek_std::routine::Grid;
 /// Two prepared launches are equal where they compile the same kernels on the same cubes, read
 /// the query alike and keep the same bytes in the workspace: a caller racing candidates measures
 /// one of them for all.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct AttentionPrepared {
-    query: PreparedQueryRead,
-    /// The bytes the launches keep in the workspace, held beside the blueprint so a comparison or
-    /// a caller covering the workspace reads them without the routine.
+    hw: Hardware,
+    settings: AttentionRoutineSettings,
+    main: PreparedLaunch,
+    query_cast: Option<(AttentionQueryCastProblem, PreparedLaunch)>,
+    merge: Option<(AttentionSplitMergeProblem, PreparedLaunch)>,
     required: AttentionWorkspaceBytes,
-    blueprint: AttentionPreparedBlueprint,
 }
 
+impl PartialEq for AttentionPrepared {
+    fn eq(&self, other: &Self) -> bool {
+        self.required == other.required
+            && launches_alike(&self.main, &other.main)
+            && self.main.dual_contract_meta() == other.main.dual_contract_meta()
+            && optional_pair_alike(&self.query_cast, &other.query_cast)
+            && optional_pair_alike(&self.merge, &other.merge)
+    }
+}
+
+impl Eq for AttentionPrepared {}
+
 impl AttentionPrepared {
+    /// Prepares `settings` on `hw` for `problem`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] if `settings` declines `problem` on `hw`.
+    pub fn prepare(
+        hw: &Hardware,
+        problem: &AttentionRoutineProblem,
+        settings: AttentionRoutineSettings,
+    ) -> Result<Self, Decline> {
+        AttentionSettingLauncher::prepare(hw, problem, settings)
+    }
+
+    /// Prepares `settings` on `hw` for `problem` with its analytical [`AttentionEstimate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] if `settings` declines `problem` on `hw`.
+    pub fn prepare_estimated(
+        hw: &Hardware,
+        problem: &AttentionRoutineProblem,
+        settings: AttentionRoutineSettings,
+    ) -> Result<Self, Decline> {
+        AttentionSettingLauncher::prepare_estimated(hw, problem, settings)
+    }
+
     /// What the launches are estimated to cost.
     ///
     /// # Assumptions
     ///
     /// `problem` is the problem the launches were prepared for.
     pub fn estimate(&self, problem: &AttentionRoutineProblem) -> AttentionEstimate {
-        AttentionExecutor::estimated(problem, self)
+        AttentionSettingLauncher::estimate(self, problem)
+    }
+
+    /// Returns whether two prepared handles share the exact same underlying cached forward
+    /// [`PreparedLaunch`].
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        self.main.ptr_eq(&other.main)
+    }
+
+    /// Borrows the underlying forward [`PreparedLaunch`].
+    pub fn prepared_launch(&self) -> &PreparedLaunch {
+        &self.main
+    }
+
+    /// Launch grid resolved for the forward attention kernel.
+    pub fn grid(&self) -> &Grid {
+        self.main.grid()
     }
 }
 
 impl AttentionPrepared {
-    /// The launches of `blueprint`, reading the query as `query` says and keeping `required` in
-    /// the workspace.
     pub(crate) fn new(
-        query: PreparedQueryRead,
+        hw: Hardware,
+        settings: AttentionRoutineSettings,
+        main: PreparedLaunch,
+        query_cast: Option<(AttentionQueryCastProblem, PreparedLaunch)>,
+        merge: Option<(AttentionSplitMergeProblem, PreparedLaunch)>,
         required: AttentionWorkspaceBytes,
-        blueprint: AttentionPreparedBlueprint,
     ) -> Self {
         Self {
-            query,
+            hw,
+            settings,
+            main,
+            query_cast,
+            merge,
             required,
-            blueprint,
         }
     }
 
-    /// How the launches read the query.
-    pub(crate) fn query(&self) -> &PreparedQueryRead {
-        &self.query
+    pub(crate) fn hardware(&self) -> &Hardware {
+        &self.hw
     }
 
-    /// The bytes the launches keep in the workspace, the converted query's included.
-    pub(crate) fn workspace_bytes(&self) -> AttentionWorkspaceBytes {
+    pub(crate) const fn settings(&self) -> AttentionRoutineSettings {
+        self.settings
+    }
+
+    pub(crate) fn query_cast(&self) -> Option<&(AttentionQueryCastProblem, PreparedLaunch)> {
+        self.query_cast.as_ref()
+    }
+
+    pub(crate) fn merge(&self) -> Option<&(AttentionSplitMergeProblem, PreparedLaunch)> {
+        self.merge.as_ref()
+    }
+
+    pub(crate) const fn workspace_bytes(&self) -> AttentionWorkspaceBytes {
         self.required
     }
 
-    /// What the launches compile, and their grids.
-    pub(crate) fn blueprint(&self) -> &AttentionPreparedBlueprint {
-        &self.blueprint
-    }
-
-    /// The launches on `tensors`, every one bound before the first runs.
-    ///
-    /// # Assumptions
-    ///
-    /// The tensors state the problem these launches were prepared for.
+    /// Dispatches all prepared stages onto `tensors`, binding every stage before running the
+    /// first.
     ///
     /// # Errors
     ///
-    /// [`Decline::Broken`] where a launch finds false what its preparation claimed: nothing runs.
+    /// Returns [`Decline::Broken`] when workspace carving or binding fails.
     pub(crate) fn launch(&self, tensors: &AttentionTensors) -> Result<(), Decline> {
-        AttentionExecutor::launch(self, tensors)
+        AttentionSettingLauncher::launch_prepared(self, tensors)
     }
 }
 
-/// How a launch reads its query: where it lies, or converted ahead into the workspace, at the
-/// element its microkernel serves it in, by the conversion routine's launch on its grid. The
-/// conversion's problem is held with no workspace: its preparation checked the capacity.
-#[derive(Clone, Debug)]
-pub enum PreparedQueryRead {
-    AsStored,
-    Converted(
-        Box<(
-            UnitConvertQueryAttentionProblem,
-            (UnitConvertQueryAttentionBlueprint, Grid),
-        )>,
-    ),
+fn launches_alike(this: &PreparedLaunch, that: &PreparedLaunch) -> bool {
+    this.blueprint() == that.blueprint()
+        && this.grid().launch.cube_dim == that.grid().launch.cube_dim
+        && this.width() == that.width()
 }
 
-impl PreparedQueryRead {
-    /// The workspace bytes the converted query takes: none where it is read as stored.
-    pub fn workspace_bytes(&self) -> AttentionWorkspaceBytes {
-        match self {
-            Self::AsStored => AttentionWorkspaceBytes::ZERO,
-            Self::Converted(conversion) => conversion.0.workspace_bytes(),
-        }
+fn optional_pair_alike<P: PartialEq>(
+    this: &Option<(P, PreparedLaunch)>,
+    that: &Option<(P, PreparedLaunch)>,
+) -> bool {
+    match (this.as_ref(), that.as_ref()) {
+        (None, None) => true,
+        (Some((p0, l0)), Some((p1, l1))) => p0 == p1 && launches_alike(l0, l1),
+        _ => false,
     }
-
-    /// The estimate of the conversion's launch, where the query is converted.
-    pub fn estimate(&self) -> Option<KernelEstimate> {
-        match self {
-            Self::AsStored => None,
-            Self::Converted(conversion) => Some(AttentionExecutor::launch_estimate::<
-                UnitConvertQueryAttentionRoutine,
-            >(&conversion.0, &conversion.1)),
-        }
-    }
-}
-
-/// Two conversions compared by their problems and as launches, with their cubes.
-impl PartialEq for PreparedQueryRead {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::AsStored, Self::AsStored) => true,
-            (Self::Converted(this), Self::Converted(that)) => {
-                this.0 == that.0 && alike(&this.1, &that.1)
-            }
-            _ => false,
-        }
-    }
-}
-
-/// What one attention kernel at one setting compiles, and the grids it launches on: one launch, or
-/// a partial launch and the split-keys merge after it.
-#[derive(Clone, Debug)]
-pub enum AttentionPreparedBlueprint {
-    Unit(Box<(UnitAttentionRoutineBlueprint, Grid)>),
-    CubeStaged(Box<(CubeStagedAttentionRoutineBlueprint, Grid)>),
-    CubeShuffle(Box<(CubeShuffleAttentionRoutineBlueprint, Grid)>),
-    HypercubeLastArrivalShuffle(Box<(HypercubeLastArrivalShuffleAttentionRoutineBlueprint, Grid)>),
-    HypercubeShufflePartial(
-        Box<PreparedSplitKeys<HypercubeShufflePartialAttentionRoutineBlueprint>>,
-    ),
-    HypercubeLastArrivalFragment(
-        Box<(HypercubeLastArrivalFragmentAttentionRoutineBlueprint, Grid)>,
-    ),
-    HypercubeFragmentPartial(
-        Box<PreparedSplitKeys<HypercubeFragmentPartialAttentionRoutineBlueprint>>,
-    ),
-    HypercubeStreamFragment(Box<(HypercubeStreamFragmentAttentionRoutineBlueprint, Grid)>),
-}
-
-/// A partial launch, and the split-keys merge of the partials it leaves, with the merge's problem.
-#[derive(Clone, Debug)]
-pub struct PreparedSplitKeys<B> {
-    pub partial: (B, Grid),
-    pub merge: (
-        PlaneSplitKeysMergeAttentionProblem,
-        (PlaneSplitKeysMergeAttentionBlueprint, Grid),
-    ),
-}
-
-/// Each blueprint compared with its cube ([`AttentionPrepared`]'s equality).
-impl PartialEq for AttentionPreparedBlueprint {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Unit(this), Self::Unit(that)) => alike(this, that),
-            (Self::CubeStaged(this), Self::CubeStaged(that)) => alike(this, that),
-            (Self::CubeShuffle(this), Self::CubeShuffle(that)) => alike(this, that),
-            (Self::HypercubeLastArrivalShuffle(this), Self::HypercubeLastArrivalShuffle(that)) => {
-                alike(this, that)
-            }
-            (Self::HypercubeShufflePartial(this), Self::HypercubeShufflePartial(that)) => {
-                this == that
-            }
-            (
-                Self::HypercubeLastArrivalFragment(this),
-                Self::HypercubeLastArrivalFragment(that),
-            ) => alike(this, that),
-            (Self::HypercubeFragmentPartial(this), Self::HypercubeFragmentPartial(that)) => {
-                this == that
-            }
-            (Self::HypercubeStreamFragment(this), Self::HypercubeStreamFragment(that)) => {
-                alike(this, that)
-            }
-            _ => false,
-        }
-    }
-}
-
-/// Both launches compared with their cubes.
-impl<B: PartialEq> PartialEq for PreparedSplitKeys<B> {
-    fn eq(&self, other: &Self) -> bool {
-        alike(&self.partial, &other.partial)
-            && self.merge.0 == other.merge.0
-            && alike(&self.merge.1, &other.merge.1)
-    }
-}
-
-/// Whether two launches compile alike: their blueprints and the cubes they spawn.
-fn alike<B: PartialEq>((this, this_grid): &(B, Grid), (that, that_grid): &(B, Grid)) -> bool {
-    this == that && this_grid.launch.cube_dim == that_grid.launch.cube_dim
 }

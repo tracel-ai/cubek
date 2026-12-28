@@ -76,6 +76,7 @@ impl MatmulProblemDescriber {
                 ProjectionKind::RunDelimited {
                     ends_input: ends,
                     run_dim: M,
+                    total_extent_count: None,
                 },
             );
         }
@@ -292,6 +293,7 @@ fn record_index_projections(
             let run_k = ProjectionKind::RunDelimited {
                 ends_input: ends,
                 run_dim: K,
+                total_extent_count: None,
             };
             recorder.set_projection(lhs, run_k.clone());
             recorder.set_projection(rhs, run_k);
@@ -318,6 +320,7 @@ fn record_slab_rows_projection(
                 ProjectionKind::RunDelimited {
                     ends_input: ends,
                     run_dim: M,
+                    total_extent_count: None,
                 },
             );
             Some(ends)

@@ -2,12 +2,12 @@
 //! into one or more [`StagePlan`]s strictly from DAG structure.
 
 use cubecl::ir::{ElemType, FloatKind};
-use cubecl::tile::{Dimension, Space};
+use cubecl::tile::{Dimension, Monoid, Space};
 use cubek_std::algebra::Algebra;
 use cubek_std::operand::{NodeId, OperandBindingSpec, OperandSpec, TensorId};
 use cubek_std::routine::ScratchSpec;
 
-use crate::problem::{DomainTransformKind, ElementaryProblem, ProblemComposition};
+use crate::problem::{DomainTransformKind, ElementaryProblem, MapOp, ProblemComposition};
 
 use super::id_map::IdMap;
 use super::id_set::IdSet;
@@ -22,6 +22,7 @@ enum StageShape {
     Contraction,
     BridgedContraction,
     DualContraction,
+    DualContractionGrad,
     ClosedContraction,
     Scan,
     Scatter,
@@ -73,7 +74,7 @@ impl CompositionFuser {
         )
     }
 
-    /// Returns the auxiliary index, runtime-`k`, or window tensor referenced by `problem`, if any.
+    /// Returns the auxiliary index or runtime-`k` tensor referenced by `problem`, if any.
     pub const fn problem_auxiliary_id(problem: &ElementaryProblem) -> Option<TensorId> {
         match *problem {
             ElementaryProblem::Reduce {
@@ -82,11 +83,7 @@ impl CompositionFuser {
             }
             | ElementaryProblem::Scatter {
                 index_input: id, ..
-            }
-            | ElementaryProblem::Map(crate::problem::MapOp::AttentionMask {
-                window_input: Some(id),
-                ..
-            }) => Some(id),
+            } => Some(id),
             _ => None,
         }
     }
@@ -155,7 +152,41 @@ fn is_full_space_max_abs(node: &ProblemNode, operands: &[OperandSpec]) -> bool {
     find_spec(operands, node.outputs[0], |spec| spec.id).is_some_and(|spec| spec.dims.is_empty())
 }
 
+fn is_dual_contraction_grad_dag(nodes: &[ProblemNode]) -> bool {
+    let mut contractions = 0usize;
+    let mut has_exp2 = false;
+    for node in nodes {
+        match &node.problem {
+            ElementaryProblem::Contract { .. } => contractions += 1,
+            ElementaryProblem::Map(MapOp::Exp2) => has_exp2 = true,
+            ElementaryProblem::Map(_) => {}
+            ElementaryProblem::Reduce {
+                algebra: Algebra::Monoid(Monoid::Sum),
+                dims,
+                runtime_k_input: None,
+            } if dims.len() == 1 && node.outputs.len() == 1 => {
+                let sum_out = node.outputs[0];
+                let feeds_sub = nodes.iter().any(|other| {
+                    other.problem == ElementaryProblem::Map(MapOp::Sub)
+                        && other.inputs.contains(&sum_out)
+                });
+                if !feeds_sub {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    has_exp2 && contractions >= 3
+}
+
 fn group_by_structure(nodes: Vec<ProblemNode>, operands: &[OperandSpec]) -> Vec<StageGroup> {
+    if is_dual_contraction_grad_dag(&nodes) {
+        return vec![StageGroup {
+            shape: StageShape::DualContractionGrad,
+            nodes,
+        }];
+    }
     let node_count = nodes.len();
     let mut groups: Vec<StageGroup> = Vec::with_capacity(1);
     for node in nodes {
@@ -164,7 +195,7 @@ fn group_by_structure(nodes: Vec<ProblemNode>, operands: &[OperandSpec]) -> Vec<
         let full_max_abs = is_full_space_max_abs(&node, operands);
         let quantize_to = matches!(
             node.problem,
-            ElementaryProblem::Map(crate::problem::MapOp::QuantizeTo { .. })
+            ElementaryProblem::Map(MapOp::QuantizeTo { .. })
         );
         if let Some(current) = groups.last_mut()
             && let Some(merged) =
@@ -206,6 +237,12 @@ fn try_merge(
         (StageShape::DualContraction, StageShape::Pointwise) => Some(StageShape::DualContraction),
         (StageShape::Contraction, StageShape::Reduction) if incoming_streaming_bridge => {
             Some(StageShape::BridgedContraction)
+        }
+        (StageShape::BridgedContraction, StageShape::Reduction) if incoming_streaming_bridge => {
+            Some(StageShape::BridgedContraction)
+        }
+        (StageShape::DualContraction, StageShape::Reduction) if incoming_streaming_bridge => {
+            Some(StageShape::DualContraction)
         }
         (StageShape::Contraction, StageShape::Reduction) if incoming_full_space_max_abs => {
             Some(StageShape::ClosedContraction)

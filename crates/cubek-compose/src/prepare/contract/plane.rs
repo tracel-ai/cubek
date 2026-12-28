@@ -25,6 +25,7 @@ use cubek_std::sink::SinkContract;
 
 use super::specs::{MATMUL_STREAMED_INPUT_FLOAT, TiledContractProblem, TiledContractSpecs};
 use super::tiled_view::TiledView;
+use crate::launch::bind_meta::StageBindMeta;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor};
@@ -191,7 +192,7 @@ impl PlaneContractPreparer {
             masks_out,
             cube_order: CubeOrder::RowMajor,
             compiled_partitioning: Some(compiled),
-            contract_meta: Some(contract_meta),
+            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(
@@ -302,7 +303,7 @@ impl PlaneContractPreparer {
             masks_out,
             cube_order: CubeOrder::RowMajor,
             compiled_partitioning: Some(compiled),
-            contract_meta: Some(contract_meta),
+            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(

@@ -48,8 +48,8 @@ use crate::problem::{Composable, CompositionRecorder, MapOp};
 use crate::settings::{
     CubeCompositionSettings, CubeFillEngineKind, CubeShuffleStoreKind, CubeTiledContractSettings,
     CubeTiledStoreKind, HypercubeCompositionSettings, HypercubeTiledContractSettings,
-    PlaneCompositionSettings, PlaneShuffleContractSettings, PlaneTileCastSettings, ScopeSettings,
-    UnitCompositionSettings, UnitContractSettings,
+    PlaneCompositionSettings, PlaneShuffleContractSettings, PlaneStageSettings,
+    PlaneTileCastSettings, ScopeSettings, UnitCompositionSettings, UnitContractSettings,
 };
 
 const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -409,21 +409,23 @@ fn plane_shuffle_settings(packed: bool) -> ScopeSettings {
         false => PlaneShuffleMatmulMicrokernelSettings::DEFAULT,
     };
     ScopeSettings::Plane(PlaneCompositionSettings {
-        shuffle_contract: Some(PlaneShuffleContractSettings {
-            microkernel: mk,
-            plane_count: NonZeroUsize::new(4).unwrap(),
-            planes_per_worker_count: None,
-        }),
+        stage: Some(PlaneStageSettings::ShuffleContract(
+            PlaneShuffleContractSettings {
+                microkernel: mk,
+                plane_count: NonZeroUsize::new(4).unwrap(),
+                planes_per_worker_count: None,
+            },
+        )),
         ..PlaneCompositionSettings::DEFAULT
     })
 }
 
 fn plane_tile_cast_settings() -> ScopeSettings {
     ScopeSettings::Plane(PlaneCompositionSettings {
-        tile_cast: Some(PlaneTileCastSettings {
+        stage: Some(PlaneStageSettings::TileCast(PlaneTileCastSettings {
             microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(1, None),
             plane_count: NonZeroUsize::new(4).unwrap(),
-        }),
+        })),
         ..PlaneCompositionSettings::DEFAULT
     })
 }

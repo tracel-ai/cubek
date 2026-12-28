@@ -114,9 +114,9 @@ impl RawOutputsLaunch {
         }
     }
 
-    /// Builds a bundle containing partial attention slots (`slot_out`, `slot_max`, `slot_sum`)
-    /// in `raw0..raw3`, plus optional final `out` (`raw3`) and `logsumexp` (`raw4`).
-    pub fn attention_slots(
+    /// Builds a bundle containing split online-softmax partial slots (`slot_out`, `slot_max`,
+    /// `slot_sum`) in `raw0..raw2`, plus optional final `out` (`raw3`) and `logsumexp` (`raw4`).
+    pub fn partial_slots(
         slot_out: RawTensorLaunch,
         slot_max: RawTensorLaunch,
         slot_sum: RawTensorLaunch,
@@ -200,6 +200,32 @@ impl RawOutputsLaunch {
             ComptimeOptionArgs::Some(raw) => acc.max(raw.required_address_type()),
             ComptimeOptionArgs::None => acc,
         })
+    }
+}
+
+impl RawOutputsLaunch {
+    pub(crate) fn has_raw0(&self) -> bool {
+        matches!(self.inner.raw0, ComptimeOptionArgs::Some(_))
+    }
+
+    pub(crate) fn has_raw1(&self) -> bool {
+        matches!(self.inner.raw1, ComptimeOptionArgs::Some(_))
+    }
+
+    pub(crate) fn has_raw2(&self) -> bool {
+        matches!(self.inner.raw2, ComptimeOptionArgs::Some(_))
+    }
+
+    pub(crate) fn has_raw3(&self) -> bool {
+        matches!(self.inner.raw3, ComptimeOptionArgs::Some(_))
+    }
+
+    pub(crate) fn has_atomic0(&self) -> bool {
+        matches!(self.inner.atomic0, ComptimeOptionArgs::Some(_))
+    }
+
+    pub(crate) fn has_atomic1(&self) -> bool {
+        matches!(self.inner.atomic1, ComptimeOptionArgs::Some(_))
     }
 }
 

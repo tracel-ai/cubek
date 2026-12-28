@@ -3,7 +3,7 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
 use cubecl::tile::{Dimension, Partitioning, Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::map::plane::PlaneMapMicrokernel;
+use cubek_microkernel::map::plane::{PlaneCopyCastMicrokernel, PlaneMapMicrokernel};
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
 use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue, MatmulOperands};
 use cubek_microkernel::reduce::plane::PlaneShuffleReduceMicrokernel;
@@ -12,6 +12,7 @@ use cubek_microkernel::reduce::{
     TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
 };
 use cubek_microkernel::row_reduce::plane::PlaneRowReduceMicrokernel;
+use cubek_microkernel::row_reduce::plane::dot::PlaneRowDotMicrokernel;
 use cubek_microkernel::row_reduce::{D, window_optional};
 use cubek_microkernel::row_store::OwnerLines;
 
@@ -20,11 +21,11 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, MapMicrokernel, MicrokernelNode,
-    PlaneWindowContractNode, ReduceMicrokernel,
+    ContractMicrokernel, MapMicrokernel, MicrokernelNode, PlaneWindowContractNode,
+    ReduceMicrokernel,
 };
-use crate::routines::attention::{elem_of, run_plane_split_keys_merge};
-use crate::routines::attention_backward::run_plane_attention_backward;
+use crate::routines::dual_contract::{elem_type_of, execute_plane_online_softmax_merge};
+use crate::routines::dual_contract_grad::execute_plane_dual_grad;
 use crate::routines::reduce_input::serve_reduce_input;
 
 /// Runs a plane-scope [`CompositionBlueprint`] over `operands`, delivering its output through
@@ -95,11 +96,33 @@ pub fn plane_composition_kernel<
                     *node,
                 );
             }
+            MicrokernelNode::Contract(ContractMicrokernel::PlaneDualGrad(node)) => {
+                execute_plane_dual_grad::<EA, EL, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    *node,
+                );
+            }
             MicrokernelNode::Map(MapMicrokernel::Plane(microkernel)) => {
                 run_plane_map::<E, O::Served<E>>(operands, &served, &partitioning, *microkernel);
             }
             MicrokernelNode::Map(MapMicrokernel::PlaneTileCast) => {
                 run_plane_tile_cast::<O::Served<E>>(operands, &served, &partitioning);
+            }
+            MicrokernelNode::Map(MapMicrokernel::PlaneCopyCast(_)) => {
+                run_plane_copy_cast::<O::Served<E>>(operands, &served, &aux0, &partitioning);
+            }
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneOnlineSoftmaxMerge(microkernel)) => {
+                execute_plane_online_softmax_merge::<EA, E, VO>(
+                    raw_outputs,
+                    &partitioning,
+                    *microkernel,
+                );
+            }
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRowDot(_)) => {
+                run_plane_row_dot::<EA, O::Served<E>>(operands, &served, &partitioning);
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)) => {
                 run_plane_row_reduce::<O::Served<E>>(
@@ -117,20 +140,6 @@ pub fn plane_composition_kernel<
                     &aux0,
                     &partitioning,
                     microkernel,
-                );
-            }
-            MicrokernelNode::Attention(attention) => {
-                if let AttentionMicrokernel::PlaneSplitKeysMerge(merge) = *attention {
-                    run_plane_split_keys_merge::<EA, E, VO>(raw_outputs, &partitioning, merge);
-                }
-            }
-            MicrokernelNode::AttentionBackward(node) => {
-                run_plane_attention_backward::<EA, EL, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    &partitioning,
-                    *node,
                 );
             }
             _ => {}
@@ -181,6 +190,50 @@ fn run_plane_tile_cast<D: ServedDestination>(
     for plane in partitioning {
         let mut dst = out.at(&plane);
         dst.dequantize_from(&packed.at(&plane));
+    }
+}
+
+#[cube]
+fn run_plane_copy_cast<D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    dst1: &ComptimeOption<Tile>,
+    partitioning: &Partitioning,
+) {
+    let src0 = operands.input0_tile(partitioning);
+    let src1 = operands.optional_input1_tile(partitioning);
+    let dst0 = served.tile();
+    for plane in partitioning {
+        PlaneCopyCastMicrokernel::copy_cast(&plane, &src0, &dst0, &src1, dst1);
+    }
+}
+
+#[cube]
+fn run_plane_row_dot<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+) {
+    let define!(Sum) = elem_type_of::<EA>();
+    run_plane_row_dot_typed::<Sum, D>(operands, served, partitioning);
+}
+
+#[cube]
+fn run_plane_row_dot_typed<Sum: Float, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+) {
+    let lhs = operands.input0_tile(partitioning);
+    let rhs = operands.input1_tile(partitioning);
+    let out = served.tile();
+    for plane in partitioning {
+        PlaneRowDotMicrokernel::row_dot::<Sum>(
+            &plane,
+            &out.at(&plane),
+            &lhs.at(&plane),
+            &rhs.at(&plane),
+        );
     }
 }
 
@@ -242,7 +295,7 @@ fn run_plane_window_contract<E: Numeric, D: ServedDestination>(
     partitioning: &Partitioning,
     #[comptime] node: PlaneWindowContractNode,
 ) {
-    let define!(EO) = elem_of::<E>();
+    let define!(EO) = elem_type_of::<E>();
     let input = operands.input0_tile(partitioning);
     let rhs = operands.input1_tile(partitioning);
     let out = served.tile();

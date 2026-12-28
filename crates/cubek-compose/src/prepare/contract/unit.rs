@@ -28,6 +28,7 @@ use super::cube_staged::CubeStagedContractPreparer;
 use super::specs::{MATMUL_GROUPED_ROWS_UNREAD, TiledContractProblem, TiledContractSpecs};
 use super::tiled_partitioning::TiledPartitioning;
 use super::tiled_view::TiledView;
+use crate::launch::bind_meta::StageBindMeta;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor};
 use crate::prepare::stage::PreparedStage;
@@ -255,7 +256,7 @@ fn finalize_unit_contract(
         masks_out,
         cube_order,
         compiled_partitioning: Some(compiled),
-        contract_meta: Some(contract_meta),
+        bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
         ..StageBlueprintMeta::default()
     };
     StageExtractor::new(stage).finalize_prepared_grid(
