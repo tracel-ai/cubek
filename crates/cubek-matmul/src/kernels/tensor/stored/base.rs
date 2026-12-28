@@ -365,6 +365,27 @@ impl StoredTensor {
         bind::bind_along_k(self, launcher, operand, width, outer)
     }
 
+    /// The matrix as one tile under `launcher`, packed along `K`, each value of the tile a whole
+    /// word of its codes and each line `width` of them, under their block scales, each read alone.
+    ///
+    /// # Assumptions
+    ///
+    /// - `launcher`'s space and `operand` count `K` in the matrix's words.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared, or on a matrix
+    /// in tiles or one packed across `K`.
+    pub fn bind_whole_words(
+        &self,
+        launcher: &Launcher,
+        operand: Operand,
+        width: usize,
+        outer: OuterScale,
+    ) -> Result<TileTensorLaunch, Decline> {
+        bind::bind_whole_words(self, launcher, operand, width, outer)
+    }
+
     /// `values`, its values bound as a tile, under its scales: one operand the kernel factors them
     /// out of.
     ///

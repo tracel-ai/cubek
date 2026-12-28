@@ -2,11 +2,11 @@
 
 use crate::kernels::{
     CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
-    CubeStagedMatmulRoutineSettings, CubeStagedRegistersMatmulRoutineSettings,
-    CubeStagedTmaStoredMatmulRoutineSettings, CubeStagedWgmmaMatmulRoutineSettings,
-    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
-    PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings,
-    UnitWholeKMatmulRoutineSettings,
+    CubeStagedIntegerMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
+    CubeStagedRegistersMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
+    CubeStagedWgmmaMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
+    HypercubeShuffleLastArrivalMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings,
+    UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
 };
 use cubek_compose::settings::ScopeSettings;
 use cubek_microkernel::matmul::MatmulRowsKind;
@@ -26,6 +26,7 @@ pub enum MatmulRoutineSettings {
     CubeStagedTmaStored(CubeStagedTmaStoredMatmulRoutineSettings),
     CubeStagedWgmma(CubeStagedWgmmaMatmulRoutineSettings),
     CubeStagedRegisters(CubeStagedRegistersMatmulRoutineSettings),
+    CubeStagedInteger(CubeStagedIntegerMatmulRoutineSettings),
     HypercubeLastArrival(HypercubeLastArrivalMatmulRoutineSettings),
     HypercubeShuffleLastArrival(HypercubeShuffleLastArrivalMatmulRoutineSettings),
 }
@@ -64,6 +65,7 @@ impl MatmulRoutineSettings {
             | Self::CubeStagedTmaStored(_)
             | Self::CubeStagedWgmma(_)
             | Self::CubeStagedRegisters(_)
+            | Self::CubeStagedInteger(_)
             | Self::HypercubeLastArrival(_) => MatmulRowsKind::Tiled,
             Self::UnitWholeK(_)
             | Self::PlaneShuffle(_)
@@ -84,6 +86,7 @@ impl MatmulRoutineSettings {
             Self::CubeStagedTmaStored(s) => s.scope_settings(),
             Self::CubeStagedWgmma(s) => s.scope_settings(),
             Self::CubeStagedRegisters(s) => s.scope_settings(),
+            Self::CubeStagedInteger(s) => s.scope_settings(),
             Self::HypercubeLastArrival(s) => s.scope_settings(),
             Self::HypercubeShuffleLastArrival(s) => s.scope_settings(),
         }
@@ -102,6 +105,7 @@ impl core::fmt::Display for MatmulRoutineSettings {
             Self::CubeStagedTmaStored(settings) => settings.fmt(f),
             Self::CubeStagedWgmma(settings) => settings.fmt(f),
             Self::CubeStagedRegisters(settings) => settings.fmt(f),
+            Self::CubeStagedInteger(settings) => settings.fmt(f),
             Self::HypercubeLastArrival(settings) => settings.fmt(f),
             Self::HypercubeShuffleLastArrival(settings) => settings.fmt(f),
         }
@@ -159,6 +163,12 @@ impl From<CubeStagedWgmmaMatmulRoutineSettings> for MatmulRoutineSettings {
 impl From<CubeStagedRegistersMatmulRoutineSettings> for MatmulRoutineSettings {
     fn from(settings: CubeStagedRegistersMatmulRoutineSettings) -> Self {
         Self::CubeStagedRegisters(settings)
+    }
+}
+
+impl From<CubeStagedIntegerMatmulRoutineSettings> for MatmulRoutineSettings {
+    fn from(settings: CubeStagedIntegerMatmulRoutineSettings) -> Self {
+        Self::CubeStagedInteger(settings)
     }
 }
 

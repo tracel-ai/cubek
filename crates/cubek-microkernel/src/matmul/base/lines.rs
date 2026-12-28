@@ -13,4 +13,9 @@ pub enum MatmulLines {
     /// along: a col rhs bound as the product states it, whose fill lands each run of `K` across the
     /// rows of its stage.
     WordsAlongK,
+    /// Whole words of a packed input's codes, along `K`, which the statement's
+    /// [`planned_space`](crate::matmul::MatmulStatement::planned_space) counts in words
+    /// ([`MatmulBlocks::in_words`](crate::matmul::MatmulBlocks::in_words)): the kernel computes on a
+    /// word at once and nothing decodes it.
+    WholeWords,
 }

@@ -8,13 +8,13 @@ use crate::kernels::tensor::{PlainTensor, StoredRead, StoredTensor};
 use crate::kernels::workspace_sizer::WorkspaceSizer;
 use crate::kernels::{
     CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
-    CubeStagedMatmulRoutineSettings, CubeStagedRegistersMatmulRoutineSettings,
-    CubeStagedTmaStoredMatmulRoutineSettings, CubeStagedWgmmaMatmulRoutineSettings,
-    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
-    MatmulDequantizer, MatmulKey, MatmulRace, MatmulReading, MatmulRoutineProblem,
-    MatmulRoutineSettings, MatmulTensors, MatmulWorkspace, MatmulWorkspaceBytes,
-    PlaneShuffleMatmulRoutineSettings, TensorDequantizer, UnitRegistersMatmulRoutineSettings,
-    UnitWholeKMatmulRoutineSettings,
+    CubeStagedIntegerMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
+    CubeStagedRegistersMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
+    CubeStagedWgmmaMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
+    HypercubeShuffleLastArrivalMatmulRoutineSettings, MatmulDequantizer, MatmulKey, MatmulRace,
+    MatmulReading, MatmulRoutineProblem, MatmulRoutineSettings, MatmulTensors, MatmulWorkspace,
+    MatmulWorkspaceBytes, PlaneShuffleMatmulRoutineSettings, TensorDequantizer,
+    UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
 };
 use crate::strategy::{MatmulKernel, MatmulStrategy};
 use cubecl::client::Client;
@@ -171,8 +171,10 @@ impl MatmulExecutor {
     /// Runs the heuristic fallback chain:
     /// - Float inputs: `PlaneShuffle` (first served) -> `CubeStaged` (default) -> `UnitRegisters`
     ///   (default).
-    /// - Streamed packed inputs at 1 row: `PlaneShuffle` (packed) -> decode -> float heuristic.
-    /// - Streamed packed inputs at >1 row or unread schemes: decode -> float heuristic.
+    /// - Streamed packed inputs at 1 row: `PlaneShuffle` (packed) -> as at >1 row.
+    /// - Streamed packed inputs at >1 row or unread schemes: on a device with no matrix instruction
+    ///   `CubeStagedInteger` (first served), for two inputs its caller stored in 8-bit integers ->
+    ///   decode -> float heuristic.
     ///
     /// Stops immediately on any [`Decline::Broken`].
     pub fn execute_heuristic(
@@ -188,6 +190,14 @@ impl MatmulExecutor {
         let streamed = MatmulRace::from_key(hw, &key).is_some();
         if streamed && key.streamed_rows() == Some(1) {
             match Self::launch_plane_shuffle_first_served(hw, tensors) {
+                Ok(()) => return Ok(()),
+                Err(broken) if broken.is_broken() => return Err(broken),
+                Err(_) => {}
+            }
+        }
+
+        if !hw.offers_matrix_instruction() {
+            match Self::launch_cube_staged_integer(hw, tensors) {
                 Ok(()) => return Ok(()),
                 Err(broken) if broken.is_broken() => return Err(broken),
                 Err(_) => {}
@@ -275,6 +285,7 @@ impl MatmulExecutor {
                 MatmulRowsKind::Tiled,
                 CubeStagedRegistersMatmulRoutineSettings::list(hw),
             ),
+            MatmulKernel::CubeStagedInteger => Self::launch_cube_staged_integer(hw, tensors),
             MatmulKernel::HypercubeLastArrival => {
                 Self::launch_hypercube_last_arrival_first_served(hw, tensors)
             }
@@ -319,6 +330,15 @@ impl MatmulExecutor {
                 .into_iter()
                 .map(|s| MatmulSettingLauncher::prepare(hw, &problem, s.into())?.launch(&tensors)),
             BLOCK_SCALED_TENSOR_CORES_UNSERVED,
+        )
+    }
+
+    fn launch_cube_staged_integer(hw: &Hardware, tensors: &MatmulTensors) -> Result<(), Decline> {
+        Self::launch_first_served_in(
+            hw,
+            tensors,
+            MatmulRowsKind::Tiled,
+            CubeStagedIntegerMatmulRoutineSettings::packed_list(hw),
         )
     }
 

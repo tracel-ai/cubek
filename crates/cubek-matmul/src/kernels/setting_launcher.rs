@@ -206,6 +206,7 @@ impl MatmulSettingLauncher {
             MatmulRoutineSettings::UnitRegisters(_)
                 | MatmulRoutineSettings::UnitWholeK(_)
                 | MatmulRoutineSettings::CubeStagedRegisters(_)
+                | MatmulRoutineSettings::CubeStagedInteger(_)
         );
         SinkContract {
             requires_uniform_control_flow: true,

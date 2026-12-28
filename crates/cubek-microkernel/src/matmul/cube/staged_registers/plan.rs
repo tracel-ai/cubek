@@ -172,7 +172,7 @@ impl CubeStagedRegistersPlan {
     /// The dimension one line of `operand` runs along.
     pub fn lined_along(&self, operand: MatmulOperand) -> MatmulDim {
         match self.lines.get(operand) {
-            MatmulLines::WordsAlongK => MatmulDim::K,
+            MatmulLines::WordsAlongK | MatmulLines::WholeWords => MatmulDim::K,
             MatmulLines::AsStored | MatmulLines::Words => self.orders().innermost(operand),
         }
     }

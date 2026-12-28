@@ -563,7 +563,9 @@ fn bind_packed_inputs_raw<Out: MatmulLanding>(
             restated_input(tensors, operand, tensor, blks, [rows, columns], &batches);
         let lines = match meta.lines.get(operand) {
             MatmulLines::Words => FloatLines::Words,
-            MatmulLines::AsStored | MatmulLines::WordsAlongK => FloatLines::Elements,
+            MatmulLines::AsStored | MatmulLines::WordsAlongK | MatmulLines::WholeWords => {
+                FloatLines::Elements
+            }
         };
         float_arg(launcher, &tensor, &dimensions, lines)
             .batches(&batches)
@@ -575,16 +577,22 @@ fn bind_packed_inputs_raw<Out: MatmulLanding>(
     let blocks = |which: MatmulOperand, operand: &StoredTensor, planned, width: usize| {
         let scales = meta.block_scales.get(which);
         let outer = problem.outer_scale(which, meta.outer_scale);
-        match placement(tensors, which) {
+        let paged = match placement(tensors, which) {
             // Each row its own page, so the table picks a row where it lies.
-            Some(TablePlacement::RowPages { .. }) => operand
-                .clone()
-                .batched(operand.matrix_extent(M), TablePlacement::page_group())?
-                .bind(launcher, planned, width, scales, outer),
-            _ if meta.lines.get(which) == MatmulLines::WordsAlongK => {
-                operand.bind_along_k(launcher, planned, width, outer)
+            Some(TablePlacement::RowPages { .. }) => Some(
+                operand
+                    .clone()
+                    .batched(operand.matrix_extent(M), TablePlacement::page_group())?,
+            ),
+            _ => None,
+        };
+        let operand = paged.as_ref().unwrap_or(operand);
+        match meta.lines.get(which) {
+            MatmulLines::WordsAlongK => operand.bind_along_k(launcher, planned, width, outer),
+            MatmulLines::WholeWords => operand.bind_whole_words(launcher, planned, width, outer),
+            MatmulLines::AsStored | MatmulLines::Words => {
+                operand.bind(launcher, planned, width, scales, outer)
             }
-            _ => operand.bind(launcher, planned, width, scales, outer),
         }
     };
     let bind = |which: MatmulOperand,
@@ -641,7 +649,7 @@ fn bind_operands_float<Out: MatmulLanding>(
     let rhs_lines = FloatLines::new(meta.lines.rhs, rhs.elem(), decoded);
     let rhs = match meta.lines.rhs {
         MatmulLines::WordsAlongK => &rhs.transposed().across_runs(WHOLE_K, widths.rhs),
-        MatmulLines::AsStored | MatmulLines::Words => rhs,
+        MatmulLines::AsStored | MatmulLines::Words | MatmulLines::WholeWords => rhs,
     };
     let rhs_source = match &stack_dimensions {
         Some(dimensions) => float_arg(launcher, rhs, dimensions, rhs_lines),
