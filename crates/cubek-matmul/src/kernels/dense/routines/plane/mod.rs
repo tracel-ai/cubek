@@ -1,6 +1,4 @@
-//! Plane routines: a plane owns every row of a run of the output's columns, its units splitting
-//! `K` ([`PlaneShuffleMatmulRoutine`]); and the dequantize that decodes a packed input into a
-//! float one for the float product ([`PlaneDequantizeMatmulRoutine`]).
+//! Plane-scope matmul settings and packed tile dequantizer.
 
 mod dequantize;
 mod shuffle;

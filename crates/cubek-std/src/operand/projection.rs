@@ -82,6 +82,13 @@ pub enum ProjectionKind {
         /// Dimension indexing across slabs.
         slab_dim: Dimension,
     },
+    /// Coordinates delimited into variable-length runs along `run_dim` by an exclusive-ends tensor.
+    RunDelimited {
+        /// Tensor holding exclusive end offsets for each run.
+        ends_input: TensorId,
+        /// Dimension partitioned into variable-length runs.
+        run_dim: Dimension,
+    },
     /// Coordinates resolved through a page table of fixed-size pages.
     Paged {
         /// Tensor mapping logical page numbers to physical page slots.
@@ -125,6 +132,58 @@ impl ProjectionKind {
             padding_counts,
             direction: WindowDirection::Forward,
             is_phased: false,
+        }
+    }
+
+    /// Returns the auxiliary table or offset tensor referenced by this projection, if any.
+    pub const fn auxiliary_tensor(&self) -> Option<TensorId> {
+        match *self {
+            Self::Shifted { offset_input } => Some(offset_input),
+            Self::Indexed { table_input } | Self::Slabbed { table_input, .. } => Some(table_input),
+            Self::RunDelimited { ends_input, .. } => Some(ends_input),
+            Self::Paged {
+                page_table_input, ..
+            } => Some(page_table_input),
+            Self::Direct | Self::Windowed { .. } | Self::Resampled { .. } => None,
+        }
+    }
+
+    /// Returns whether this projection is a sliding-window projection.
+    pub const fn is_windowed(&self) -> bool {
+        matches!(self, Self::Windowed { .. })
+    }
+
+    /// Returns this projection with its auxiliary tensor identifier transformed by `map`.
+    pub fn map_auxiliary_tensor(self, map: impl FnOnce(TensorId) -> TensorId) -> Self {
+        match self {
+            Self::Shifted { offset_input } => Self::Shifted {
+                offset_input: map(offset_input),
+            },
+            Self::Indexed { table_input } => Self::Indexed {
+                table_input: map(table_input),
+            },
+            Self::Slabbed {
+                table_input,
+                slab_dim,
+            } => Self::Slabbed {
+                table_input: map(table_input),
+                slab_dim,
+            },
+            Self::RunDelimited {
+                ends_input,
+                run_dim,
+            } => Self::RunDelimited {
+                ends_input: map(ends_input),
+                run_dim,
+            },
+            Self::Paged {
+                page_table_input,
+                page_size_count,
+            } => Self::Paged {
+                page_table_input: map(page_table_input),
+                page_size_count,
+            },
+            other @ (Self::Direct | Self::Windowed { .. } | Self::Resampled { .. }) => other,
         }
     }
 }
@@ -185,6 +244,21 @@ mod tests {
                 padding_counts: vec![1, 1],
                 direction: WindowDirection::Forward,
                 is_phased: false,
+            }
+        );
+    }
+
+    #[test]
+    fn run_delimited_projection_preserves_ends_and_dim() {
+        let proj = ProjectionKind::RunDelimited {
+            ends_input: TensorId::new(5),
+            run_dim: cubecl::tile::Dimension(2),
+        };
+        assert_eq!(
+            proj,
+            ProjectionKind::RunDelimited {
+                ends_input: TensorId::new(5),
+                run_dim: cubecl::tile::Dimension(2),
             }
         );
     }

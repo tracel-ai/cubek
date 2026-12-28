@@ -36,18 +36,43 @@ mod select;
 pub use blueprint::{CompositionBlueprint, SharedBlueprint};
 pub use candidate::Candidate;
 pub use launch::{
-    AtomicDestination, BoxedTileTensor, ExtraOperands, ExtraOperandsInnerCompilationArg,
-    ExtraOperandsInnerLaunch, HypercubeExchange, HypercubeMergeArgs, KernelOperands,
-    KernelOperandsLaunch, LaunchOperands, PartitioningArg, PreparedLaunch, PreparedSink,
-    RawOutputs, RawOutputsInnerCompilationArg, RawOutputsLaunch, RawTensor, RawTensorLaunch,
-    SinkBinding, SinkValidationInput, VoidDestination,
+    AtomicDestination, BoxedTileTensor, ContractBindMeta, ExtraOperands,
+    ExtraOperandsInnerCompilationArg, ExtraOperandsInnerLaunch, HypercubeExchange,
+    HypercubeMergeArgs, KernelOperands, KernelOperandsLaunch, LaunchOperands, PartitioningArg,
+    PreparedLaunch, PreparedSink, RawOutputs, RawOutputsInnerCompilationArg, RawOutputsLaunch,
+    RawTensor, RawTensorLaunch, SinkBinding, SinkOperands, SinkValidationInput, VoidDestination,
 };
 pub use plan::ExecutionPlan;
 pub use planning::{
     AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel,
-    CubeStagedContractNode, CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel,
-    MicrokernelComposition, MicrokernelNode, PlaneWindowContractNode, ReduceMicrokernel, StagePlan,
-    StageProblem,
+    CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode, CubeWindowContractNode,
+    DomainTransformMicrokernel, HypercubeShuffleContractNode, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode, Nvfp4OutputLayoutKind, PlaneWindowContractNode,
+    ReduceMicrokernel, RegionEpilogue, StagePlan, StageProblem,
+};
+pub use prepare::contract::block_scaled::{
+    BlockScaledStep, MATMUL_BLOCK_SCALED_STEP_UNWHOLE, MATMUL_SCALE_WORDS_IN_TILES,
+};
+pub use prepare::contract::cube_shuffle::CUBE_SHUFFLE_REGION_PACKED_RHS_ONLY;
+pub use prepare::contract::cube_staged::{
+    MATMUL_INDEX_UNREAD_BY_TMA, MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA,
+    MATMUL_ROW_SCALES_IN_A_RING, MATMUL_TILE_LANDS_NO_TMA_BOX, REGION_OUTER_SCALES_BY_COLUMN,
+    REGION_SCALES_NOT_IN_TILES,
+};
+pub use prepare::contract::epilogue::{
+    REGION_AMAX_ATOMIC_UNSUPPORTED, REGION_NVFP4_BOX_N_UNALIGNED, REGION_NVFP4_LAYOUT_UNSERVED,
+    REGION_NVFP4_NEEDS_E2M1_CONVERSION, REGION_NVFP4_NEEDS_E4M3_CONVERSION,
+    REGION_NVFP4_OUT_ELEMENT_UNSERVED, REGION_NVFP4_PLANE_WIDTH_UNALIGNED,
+    REGION_PRODUCT_PAST_32_BITS, REGION_QUANTIZED_AMAX_UNSERVED, REGION_SCHEME_UNSERVED,
+};
+pub use prepare::contract::plane::{
+    PLANE_SHUFFLE_PACKED_ROWS_WIDER_THAN_OUTPUT, PLANE_SHUFFLE_PERSISTENT_BATCHED,
+};
+pub use prepare::contract::specs::{
+    MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED,
+    MATMUL_INDEX_UNREAD, MATMUL_PACKED_WALK_PAST_K, MATMUL_ROLES_UNSUPPORTED,
+    MATMUL_STORAGE_TILE_OVERHANGS, MATMUL_WORKSPACE_REQUIRED, MATMUL_WORKSPACE_TOO_SMALL,
+    MATMUL_ZERO_EXTENT_UNSUPPORTED,
 };
 pub use prepare::row_reduce::ENCODED_STORE_NEEDS_CUBE;
 pub use prepare::{WorkspaceBudget, WorkspaceLayout, WorkspacePolicy};

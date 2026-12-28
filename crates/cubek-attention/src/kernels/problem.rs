@@ -441,13 +441,13 @@ fn bind_packed_cache(
     let key_bits = layout.bits.key_bits.min(u8::MAX as u32) as u8;
     let value_bits = layout.bits.value_bits.min(u8::MAX as u32) as u8;
     let has_qjl = layout.fixup == KeyFixup::Qjl;
-    *k_binding = k_binding.clone().with_codebook(CodebookSpec {
+    *k_binding = (*k_binding).with_codebook(CodebookSpec {
         value_bits: key_bits,
         codebook_entry_count: 1u32 << layout.bits.key_bits,
         has_qjl_residual: has_qjl,
         qjl_coord_dim: has_qjl.then_some(D),
     });
-    *v_binding = v_binding.clone().with_codebook(CodebookSpec {
+    *v_binding = (*v_binding).with_codebook(CodebookSpec {
         value_bits,
         codebook_entry_count: 1u32 << layout.bits.value_bits,
         has_qjl_residual: false,

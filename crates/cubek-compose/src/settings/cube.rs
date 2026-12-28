@@ -1,10 +1,14 @@
 //! Cube-scope composition settings ([`CubeCompositionSettings`]), row-reduction mode
-//! ([`CubeRowReduceMode`]), top-`k` selection method ([`CubeTopKMethod`]), and contraction knobs
-//! ([`CubeContractSettings`]).
+//! ([`CubeRowReduceMode`]), top-`k` selection method ([`CubeTopKMethod`]), windowed contraction
+//! knobs ([`CubeContractSettings`]), and tiled contraction knobs ([`CubeTiledContractSettings`],
+//! [`CubeFillEngineKind`], [`CubeTiledStoreKind`], [`CubeShuffleStoreKind`]).
 
 use core::num::NonZeroUsize;
 
-use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
+use cubecl::tile::space::CubeOrder;
+use cubek_microkernel::matmul::cube::{
+    CubeShuffleMatmulMicrokernelSettings, CubeStagedMatmulMicrokernelSettings,
+};
 use cubek_std::algebra::{NanOrder, TopKOrder};
 
 /// Cube-scope fused row-reduction variant selected by [`CubeCompositionSettings`].
@@ -31,6 +35,41 @@ pub enum CubeTopKMethod {
     Radix,
 }
 
+/// Copy engine policy selecting how a cube-staged contraction fills its shared-memory stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CubeFillEngineKind {
+    /// Uses TMA when supported and landing every stage, falling back to the device's default
+    /// unit or async-copy fill otherwise.
+    #[default]
+    Auto,
+    /// Requires TMA bulk tensor copies to fill every stage.
+    Tma,
+}
+
+/// Output store mechanism used by a cube-staged tiled contraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CubeTiledStoreKind {
+    /// Each compute plane stores its own accumulator fragments directly.
+    #[default]
+    Fragments,
+    /// Compute planes drain the whole cube box into shared memory and store it via TMA.
+    Tma,
+    /// Compute planes drain the whole cube box into shared memory for region handoff or a fused
+    /// region epilogue.
+    Region,
+}
+
+/// Output delivery mode used by a cube-scope shuffle contraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CubeShuffleStoreKind {
+    /// Writes each cube's reduced output directly to its destination.
+    #[default]
+    Direct,
+    /// Drains each cube's whole output box into shared memory for region handoff or a fused
+    /// region epilogue.
+    Region,
+}
+
 /// Tunable knobs for a cube-scope staged contraction launch (such as staged tiled convolution).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeContractSettings {
@@ -47,6 +86,42 @@ pub struct CubeContractSettings {
     pub vector_width_one: bool,
     /// Whether batch and output spatial axes are flattened into one combined dimension.
     pub flatten_spatial: bool,
+}
+
+/// Tunable knobs for a cube-scope tiled contraction launch (staged, WGMMA, or shuffle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CubeTiledContractSettings {
+    /// Cube-scope staged contraction with configurable copy engine, filler planes, store mode,
+    /// and cube traversal order.
+    Staged {
+        /// Underlying cube-staged matmul microkernel knobs.
+        microkernel: CubeStagedMatmulMicrokernelSettings,
+        /// Copy engine policy filling shared-memory stages.
+        fill_engine: CubeFillEngineKind,
+        /// Number of dedicated planes set aside to issue stage fills (`0` when compute planes
+        /// fill their own stages).
+        filling_planes_count: usize,
+        /// Mechanism draining and storing each cube's completed output box.
+        store: CubeTiledStoreKind,
+        /// Order in which cubes traverse output boxes.
+        cube_order: CubeOrder,
+    },
+    /// Cube-scope plane-group (WGMMA) staged contraction filled by one TMA filler plane.
+    StagedWgmma {
+        /// Underlying cube-staged matmul microkernel knobs (requiring a plane-group holder).
+        microkernel: CubeStagedMatmulMicrokernelSettings,
+        /// Order in which cubes traverse output boxes.
+        cube_order: CubeOrder,
+    },
+    /// Cube-scope shuffle contraction splitting `K` across a cube's planes.
+    Shuffle {
+        /// Underlying cube-shuffle matmul microkernel knobs.
+        microkernel: CubeShuffleMatmulMicrokernelSettings,
+        /// Optional cap on launched cubes per hardware worker (persistent column walk).
+        cubes_per_worker_count: Option<NonZeroUsize>,
+        /// Output delivery mode (direct destination write or whole-box region handoff).
+        store: CubeShuffleStoreKind,
+    },
 }
 
 /// Tunable knobs for a cube-scope composition launch.
@@ -77,8 +152,11 @@ pub struct CubeCompositionSettings {
     pub top_k_order: TopKOrder,
     /// Total ordering convention applied to IEEE floating-point NaN inputs in radix top-`k`.
     pub top_k_nan_order: NanOrder,
-    /// Contraction layout settings for cube-staged contractions, when applicable.
+    /// Contraction layout settings for cube-staged windowed contractions, when applicable.
     pub contract: Option<CubeContractSettings>,
+    /// Contraction layout settings for cube-scope tiled contractions (staged, WGMMA, or shuffle),
+    /// when applicable.
+    pub tiled_contract: Option<CubeTiledContractSettings>,
 }
 
 impl CubeCompositionSettings {
@@ -97,6 +175,7 @@ impl CubeCompositionSettings {
         top_k_order: TopKOrder::Score,
         top_k_nan_order: NanOrder::Highest,
         contract: None,
+        tiled_contract: None,
     };
 }
 

@@ -6,21 +6,25 @@ use cubecl::ir::{ElemType, FloatKind, Type, UIntKind};
 use cubecl::prelude::*;
 use cubecl::tile::launch::{
     Bound, Destination, DestinationLaunch, Output, ServedDestination, ServedDestinationExpand,
+    StoredTileOperand,
 };
 use cubecl::tile::{Partitioning, Region, Tile};
 use cubecl::zspace::shape;
+use cubek_compose::{HypercubeMergeArgs, KernelOperandsLaunch, LaunchOperands};
 use cubek_matmul::Matmul;
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedFillerMatmulRoutine, CubeStagedMatmulRoutine,
-    CubeStagedWgmmaMatmulRoutine, HypercubeLastArrivalMatmulRoutine, MatmulRoutine, MatmulTensors,
-    MatmulWorkspace, PlaneShuffleMatmulRoutine, UnitRegistersMatmulRoutine,
-    UnitWholeKMatmulRoutine,
+    CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
+    CubeStagedMatmulRoutineSettings, CubeStagedWgmmaMatmulRoutineSettings,
+    HypercubeLastArrivalMatmulRoutineSettings, MatmulPrepared, MatmulRoutineSettings,
+    MatmulTensors, MatmulWorkspace, PlaneShuffleMatmulRoutineSettings,
+    UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
     tensor::{PlainTensor, StoredTensor},
 };
-use cubek_microkernel::matmul::MatmulMicrokernel;
-use cubek_microkernel::matmul::cube::MatmulCubeWrite;
-use cubek_std::{Hardware, routine::Routine};
+use cubek_std::Hardware;
+use cubek_std::scope::Scope;
 use cubek_test_utils::{StridedLayout, TestInput, TestOutcome, ValidationResult};
+
+use crate::tiled::uses_workspace;
 
 /// The buffered output, and the units that reached [`ServedDestination::finish`].
 struct Counted;
@@ -89,24 +93,24 @@ impl DestinationLaunch for Counted {
 const MANY_ROWS: (usize, StridedLayout) = (32, StridedLayout::RowMajor);
 const FEW_ROWS: (usize, StridedLayout) = (4, StridedLayout::ColMajor);
 
-/// Launch `routine`'s first served setting on `product` through [`Counted`], asserting every unit
-/// it launched reached `finish`. A routine declining the product is the error, named.
-fn finishes<R, M, SM>(routine: R, (rows, rhs): (usize, StridedLayout)) -> Result<(), String>
-where
-    R: MatmulRoutine<M, SM>,
-    M: MatmulMicrokernel,
-{
-    let name = core::any::type_name::<R>()
-        .rsplit("::")
-        .next()
-        .unwrap_or_default();
+/// Launch the first served setting of `settings` on `product` through [`Counted`], asserting every
+/// unit it launched reached `finish`. A routine declining the product is the error, named.
+fn finishes(
+    name: &str,
+    settings: Vec<MatmulRoutineSettings>,
+    (rows, rhs): (usize, StridedLayout),
+) -> Result<(), String> {
     let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
     let zeros = |dims, layout| {
         TestInput::builder(client.clone(), dims)
             .dtype(ElemType::Float(FloatKind::F32))
             .layout(layout)
             .zeros()
             .generate_without_host_data()
+    };
+    let Some(&first) = settings.first() else {
+        return Err(format!("{name}: no setting listed"));
     };
     let lhs = zeros(shape![rows, 64], StridedLayout::RowMajor);
     let rhs = zeros(shape![64, 32], rhs);
@@ -116,11 +120,10 @@ where
         StoredTensor::plain(PlainTensor::from_handle(lhs)),
         StoredTensor::plain(PlainTensor::from_handle(rhs)),
         PlainTensor::from_handle(out),
-        R::ROWS_KIND,
+        first.rows_kind(),
     )
     .expect("dense float operands bind");
-    let hw = Hardware::from_client(&client);
-    let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
+    let tensors = if uses_workspace(first) {
         match Matmul::workspace_bytes_for_problem(&hw, &tensors.problem()) {
             Some(bytes) => tensors.with_workspace(MatmulWorkspace::allocate(&client, bytes)),
             None => tensors,
@@ -128,26 +131,66 @@ where
     } else {
         tensors
     };
-    let (blueprint, grid) =
-        R::prepare_first_served(&hw, &tensors.problem()).map_err(|why| format!("{name}: {why}"))?;
-    let CubeCount::Static(x, y, z) = grid.launch.cube_count.clone() else {
+    let problem = tensors.problem();
+    let mut last_decline = String::from("no setting listed");
+    let mut prepared = None;
+    for setting in settings {
+        match MatmulPrepared::prepare(&hw, &problem, setting) {
+            Ok(p) => {
+                prepared = Some(p);
+                break;
+            }
+            Err(why) => last_decline = why.to_string(),
+        }
+    }
+    let prepared = prepared.ok_or_else(|| format!("{name}: {last_decline}"))?;
+    let launch = prepared.prepared_launch();
+    let CubeCount::Static(x, y, z) = launch.grid().launch.cube_count.clone() else {
         panic!("a prepared grid is static");
     };
-    let units = x * y * z * grid.launch.units_per_cube();
+    let units = x * y * z * launch.grid().launch.units_per_cube();
 
     let counter = client.create_from_slice(u32::as_bytes(&[0]));
     let binding = tensors
-        .bind(&blueprint, &grid)
-        .expect("the counted product binds as it prepared")
-        .map_out(|out| CountedOperand {
-            out,
-            // SAFETY: one `u32` the kernel only adds into.
-            units: unsafe { BufferArg::from_raw_parts(counter.clone(), 1) },
-        });
-    let _ = routine;
-    let extras = R::bind_extras(&tensors, &binding.launcher, &blueprint)
+        .bind_prepared(launch)
         .expect("the counted product binds as it prepared");
-    R::dispatch::<Counted, _>(&tensors, binding, extras, blueprint, grid);
+    let meta = launch.contract_meta().expect("contract meta present");
+    let counted = CountedOperand {
+        out: binding.out,
+        // SAFETY: one `u32` the kernel only adds into.
+        units: unsafe { BufferArg::from_raw_parts(counter.clone(), 1) },
+    };
+    let operands = LaunchOperands {
+        partitioning: binding.launcher.partitioning_arg(),
+        operands: KernelOperandsLaunch::two_inputs(binding.lhs, binding.rhs),
+        elements: meta.kernel_elements,
+        output_width_count: launch.width(),
+    };
+    if launch.blueprint().scope() == Scope::Hypercube {
+        let merge = tensors
+            .bind_last_arrival_prepared(launch, &binding.launcher)
+            .expect("hypercube merge binds as prepared");
+        let arrivals = merge.arrivals.into_zeroed_arg(&client);
+        launch
+            .execute_hypercube::<Counted, StoredTileOperand>(
+                &client,
+                operands,
+                None,
+                counted,
+                HypercubeMergeArgs {
+                    aux_out0: None,
+                    aux_out1: None,
+                    slots: Some(merge.slots.arg()),
+                    arrivals: Some(arrivals),
+                },
+                None,
+            )
+            .expect("counted hypercube launch succeeds");
+    } else {
+        launch
+            .execute::<Counted>(&client, operands, counted, None)
+            .expect("counted launch succeeds");
+    }
 
     let finished = u32::from_bytes(&client.read_one_unchecked(counter))[0];
     assert_eq!(finished, units, "{name}: units that reached finish");
@@ -167,15 +210,89 @@ fn every_routine_finishes_every_unit() {
         TestOutcome::Validated(ValidationResult::Skipped(reason)).enforce();
         return;
     }
+    let hw = Hardware::from_client(&client);
+    let list = |v: Vec<MatmulRoutineSettings>| v;
     let launched = [
-        finishes(UnitRegistersMatmulRoutine, MANY_ROWS),
-        finishes(UnitWholeKMatmulRoutine, FEW_ROWS),
-        finishes(PlaneShuffleMatmulRoutine, FEW_ROWS),
-        finishes(CubeShuffleMatmulRoutine, FEW_ROWS),
-        finishes(CubeStagedMatmulRoutine, MANY_ROWS),
-        finishes(CubeStagedFillerMatmulRoutine, MANY_ROWS),
-        finishes(CubeStagedWgmmaMatmulRoutine, MANY_ROWS),
-        finishes(HypercubeLastArrivalMatmulRoutine, MANY_ROWS),
+        finishes(
+            "UnitRegisters",
+            list(
+                UnitRegistersMatmulRoutineSettings::list(&hw)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
+            MANY_ROWS,
+        ),
+        finishes(
+            "UnitWholeK",
+            list(
+                UnitWholeKMatmulRoutineSettings::list(&hw)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
+            FEW_ROWS,
+        ),
+        finishes(
+            "PlaneShuffle",
+            list(
+                PlaneShuffleMatmulRoutineSettings::list(&hw)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
+            FEW_ROWS,
+        ),
+        finishes(
+            "CubeShuffle",
+            list(
+                CubeShuffleMatmulRoutineSettings::list(&hw)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
+            FEW_ROWS,
+        ),
+        finishes(
+            "CubeStaged",
+            list(
+                CubeStagedMatmulRoutineSettings::list(&hw)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
+            MANY_ROWS,
+        ),
+        finishes(
+            "CubeStagedFiller",
+            list(
+                CubeStagedFillerMatmulRoutineSettings::list(&hw)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
+            MANY_ROWS,
+        ),
+        finishes(
+            "CubeStagedWgmma",
+            list(
+                CubeStagedWgmmaMatmulRoutineSettings::list(&hw)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
+            MANY_ROWS,
+        ),
+        finishes(
+            "HypercubeLastArrival",
+            list(
+                HypercubeLastArrivalMatmulRoutineSettings::list(&hw)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
+            MANY_ROWS,
+        ),
     ];
     assert!(
         launched[0].is_ok(),

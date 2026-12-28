@@ -1,7 +1,7 @@
 //! Plane-scope composition launch function ([`plane_composition_kernel`]).
 
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
-use cubecl::tile::{Partitioning, Semiring, Tile};
+use cubecl::tile::{Dimension, Partitioning, Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::map::plane::PlaneMapMicrokernel;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
@@ -98,6 +98,9 @@ pub fn plane_composition_kernel<
             MicrokernelNode::Map(MapMicrokernel::Plane(microkernel)) => {
                 run_plane_map::<E, O::Served<E>>(operands, &served, &partitioning, *microkernel);
             }
+            MicrokernelNode::Map(MapMicrokernel::PlaneTileCast) => {
+                run_plane_tile_cast::<O::Served<E>>(operands, &served, &partitioning);
+            }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(microkernel)) => {
                 run_plane_row_reduce::<O::Served<E>>(
                     operands,
@@ -168,6 +171,20 @@ fn run_plane_map<E: Numeric, D: ServedDestination>(
 }
 
 #[cube]
+fn run_plane_tile_cast<D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+) {
+    let packed = operands.input0_tile(partitioning);
+    let out = served.tile();
+    for plane in partitioning {
+        let mut dst = out.at(&plane);
+        dst.dequantize_from(&packed.at(&plane));
+    }
+}
+
+#[cube]
 fn run_plane_shuffle<EA: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -203,6 +220,22 @@ fn run_plane_shuffle<EA: Numeric, D: ServedDestination>(
     reason = "each bounded dimension index reads its corresponding runtime extent scalar"
 )]
 #[cube]
+fn plane_in_bounds(
+    operands: &KernelOperands,
+    plane: &Region,
+    #[comptime] bounded_dims: Vec<Dimension>,
+) -> bool {
+    let mut inside = true;
+    #[unroll]
+    for i in 0..bounded_dims.len() {
+        let dimension = comptime!(bounded_dims[i]);
+        let extent = operands.u32_scalar(i) as usize;
+        inside = inside && plane.origin(dimension) < extent;
+    }
+    inside
+}
+
+#[cube]
 fn run_plane_window_contract<E: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -226,13 +259,7 @@ fn run_plane_window_contract<E: Numeric, D: ServedDestination>(
     };
 
     for plane in partitioning {
-        let mut inside = true;
-        #[unroll]
-        for i in 0..node.bounded_dims.len() {
-            let dimension = comptime!(node.bounded_dims[i]);
-            let extent = operands.u32_scalar(i) as usize;
-            inside = inside && plane.origin(dimension) < extent;
-        }
+        let inside = plane_in_bounds(operands, &plane, node.bounded_dims.clone());
         if inside {
             node.microkernel
                 .runtime()

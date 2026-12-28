@@ -1,5 +1,10 @@
-//! Hypercube-scope composition settings ([`HypercubeCompositionSettings`]).
+//! Hypercube-scope composition settings ([`HypercubeCompositionSettings`],
+//! [`HypercubeReduceMode`], [`HypercubeTiledContractSettings`]).
 
+use core::num::NonZeroUsize;
+
+use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
 use cubek_std::algebra::{NanOrder, TopKOrder};
 
 use super::CubeTopKMethod;
@@ -14,6 +19,26 @@ pub enum HypercubeReduceMode {
     LastArrival,
     /// Requires direct atomic add into the output, declining when unsupported.
     Atomic,
+}
+
+/// Tunable knobs for a hypercube-scope tiled contraction launch merged across cubes via last
+/// arrival.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HypercubeTiledContractSettings {
+    /// Staged hypercube contraction splitting output tiles and `K` across a worker-scaled grid.
+    Staged {
+        /// Underlying hypercube-staged matmul microkernel knobs.
+        microkernel: HypercubeStagedMatmulMicrokernelSettings,
+        /// Target cubes launched per hardware worker.
+        cubes_per_worker_count: NonZeroUsize,
+    },
+    /// Shuffle hypercube contraction splitting `K` across cubes for few-row packed products.
+    Shuffle {
+        /// Underlying cube-shuffle matmul microkernel knobs.
+        microkernel: CubeShuffleMatmulMicrokernelSettings,
+        /// Target cubes launched per hardware worker.
+        cubes_per_worker_count: NonZeroUsize,
+    },
 }
 
 /// Tunable knobs for a hypercube-scope composition launch splitting work across cubes.
@@ -31,6 +56,8 @@ pub struct HypercubeCompositionSettings {
     pub top_k_order: TopKOrder,
     /// Total ordering convention applied to IEEE floating-point NaN inputs in radix top-`k`.
     pub top_k_nan_order: NanOrder,
+    /// Contraction layout settings for hypercube-scope tiled contractions, when applicable.
+    pub contract: Option<HypercubeTiledContractSettings>,
 }
 
 impl HypercubeCompositionSettings {
@@ -43,6 +70,7 @@ impl HypercubeCompositionSettings {
         top_k_method: CubeTopKMethod::Auto,
         top_k_order: TopKOrder::Score,
         top_k_nan_order: NanOrder::Highest,
+        contract: None,
     };
 }
 

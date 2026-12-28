@@ -3,23 +3,40 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
+use core::num::NonZeroUsize;
 use std::alloc::System;
 
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::quant::scheme::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+use cubecl::tile::layout::ElemAlignment;
+use cubecl::tile::space::CubeOrder;
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Monoid, Semiring};
 use cubek_compose::problem::{DomainTransformKind, MapOp};
 use cubek_compose::settings::{
-    CubeCompositionSettings, CubeTopKMethod, HypercubeCompositionSettings, HypercubeReduceMode,
-    PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
+    CubeCompositionSettings, CubeFillEngineKind, CubeTiledContractSettings, CubeTiledStoreKind,
+    CubeTopKMethod, HypercubeCompositionSettings, HypercubeReduceMode,
+    HypercubeTiledContractSettings, PlaneCompositionSettings, PlaneShuffleContractSettings,
+    PlaneTileCastSettings, ScopeSettings, UnitCompositionSettings,
 };
-use cubek_compose::{Composable, CompositionRecorder, PreparedLaunch, WorkspacePolicy};
+use cubek_compose::{
+    Composable, CompositionRecorder, MATMUL_WORKSPACE_REQUIRED, MATMUL_WORKSPACE_TOO_SMALL,
+    PreparedLaunch, WorkspaceBudget, WorkspacePolicy,
+};
+use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
+use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernelSettings;
 use cubek_std::algebra::Algebra;
 use cubek_std::devices;
+use cubek_std::layout::ColumnRoles;
+use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
+use cubek_std::matmul_dimensions::{K, M, N, S};
 use cubek_std::operand::{
     FftLayout, FftStageKind, OperandBindingSpec, PrngDistribution, ResampleAxis, ResampleMode,
-    ResampleRational, WindowDirection,
+    ResampleRational, StoredTileSpec, WindowDirection,
 };
+use cubek_std::sink::{SinkContract, SinkError};
+use cubek_std::tensor::Placement;
 
 struct CountingAllocator;
 
@@ -768,4 +785,466 @@ fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
         "HypercubeRadixTopK cache hit must perform 0 heap allocs"
     );
     assert!(hc_radix_warm.ptr_eq(&hc_radix_hit.expect("HypercubeRadixTopK hits")));
+
+    // Tiled contractions, region-epilogue contractions, plane tile cast, and hypercube contraction.
+    let tiled_matmul = TiledMatmulFixture::new(128, 128, 128);
+    let cube_staged_settings = ScopeSettings::Cube(CubeCompositionSettings {
+        tiled_contract: Some(CubeTiledContractSettings::Staged {
+            microkernel: CubeStagedMatmulMicrokernelSettings::DEFAULT,
+            fill_engine: CubeFillEngineKind::Auto,
+            filling_planes_count: 0,
+            store: CubeTiledStoreKind::Fragments,
+            cube_order: CubeOrder::RowMajor,
+        }),
+        ..CubeCompositionSettings::DEFAULT
+    });
+    let tiled_warm = PreparedLaunch::prepare_composable(&hw, &tiled_matmul, &cube_staged_settings)
+        .expect("CubeStaged tiled matmul warms");
+    let (tiled_hit, tiled_allocs) = count_allocations(|| {
+        PreparedLaunch::prepare_composable(&hw, &tiled_matmul, &cube_staged_settings)
+    });
+    assert_eq!(
+        tiled_allocs, 0,
+        "CubeStaged tiled matmul cache hit must perform 0 heap allocs"
+    );
+    assert!(tiled_warm.ptr_eq(&tiled_hit.expect("CubeStaged tiled matmul hits")));
+
+    let hc_matmul_settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+        contract: Some(HypercubeTiledContractSettings::Staged {
+            microkernel: HypercubeStagedMatmulMicrokernelSettings::CUBE_BOX,
+            cubes_per_worker_count: NonZeroUsize::new(2).unwrap(),
+        }),
+        ..HypercubeCompositionSettings::DEFAULT
+    });
+    let hc_matmul_warm = PreparedLaunch::prepare_composable_with_workspace(
+        &hw,
+        &tiled_matmul,
+        &hc_matmul_settings,
+        WorkspacePolicy::Unbounded,
+    )
+    .expect("HypercubeStaged tiled matmul warms");
+    let (hc_matmul_hit, hc_matmul_allocs) = count_allocations(|| {
+        PreparedLaunch::prepare_composable_with_workspace(
+            &hw,
+            &tiled_matmul,
+            &hc_matmul_settings,
+            WorkspacePolicy::Unbounded,
+        )
+    });
+    assert_eq!(
+        hc_matmul_allocs, 0,
+        "HypercubeStaged tiled matmul cache hit must perform 0 heap allocs"
+    );
+    assert!(hc_matmul_warm.ptr_eq(&hc_matmul_hit.expect("HypercubeStaged tiled matmul hits")));
+
+    let packed_matmul = PackedTiledMatmulFixture::new(4, 128, 256);
+    let plane_shuffle_settings = ScopeSettings::Plane(PlaneCompositionSettings {
+        shuffle_contract: Some(PlaneShuffleContractSettings {
+            microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(1, None),
+            plane_count: NonZeroUsize::new(4).unwrap(),
+            planes_per_worker_count: None,
+        }),
+        ..PlaneCompositionSettings::DEFAULT
+    });
+    let packed_warm =
+        PreparedLaunch::prepare_composable(&hw, &packed_matmul, &plane_shuffle_settings)
+            .expect("PlaneShuffle packed matmul warms");
+    let (packed_hit, packed_allocs) = count_allocations(|| {
+        PreparedLaunch::prepare_composable(&hw, &packed_matmul, &plane_shuffle_settings)
+    });
+    assert_eq!(
+        packed_allocs, 0,
+        "PlaneShuffle packed matmul cache hit must perform 0 heap allocs"
+    );
+    assert!(packed_warm.ptr_eq(&packed_hit.expect("PlaneShuffle packed matmul hits")));
+
+    let plane_cast = PlaneTileCastCacheFixture::new(256, 128);
+    let plane_cast_settings = ScopeSettings::Plane(PlaneCompositionSettings {
+        tile_cast: Some(PlaneTileCastSettings {
+            microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(1, None),
+            plane_count: NonZeroUsize::new(4).unwrap(),
+        }),
+        ..PlaneCompositionSettings::DEFAULT
+    });
+    let cast_warm = PreparedLaunch::prepare_composable(&hw, &plane_cast, &plane_cast_settings)
+        .expect("PlaneTileCast warms");
+    let (cast_hit, cast_allocs) = count_allocations(|| {
+        PreparedLaunch::prepare_composable(&hw, &plane_cast, &plane_cast_settings)
+    });
+    assert_eq!(
+        cast_allocs, 0,
+        "PlaneTileCast cache hit must perform 0 heap allocs"
+    );
+    assert!(cast_warm.ptr_eq(&cast_hit.expect("PlaneTileCast hits")));
+
+    let blackwell = devices::rtx_pro_6000();
+    let region_settings = ScopeSettings::Cube(CubeCompositionSettings {
+        tiled_contract: Some(CubeTiledContractSettings::Staged {
+            microkernel: CubeStagedMatmulMicrokernelSettings::in_steps(
+                (2, 4),
+                (2, 2),
+                Pipelining::DOUBLE,
+            )
+            .stage_steps(2),
+            fill_engine: CubeFillEngineKind::Auto,
+            filling_planes_count: 0,
+            store: CubeTiledStoreKind::Region,
+            cube_order: CubeOrder::RowMajor,
+        }),
+        ..CubeCompositionSettings::DEFAULT
+    });
+    for (label, with_amax, nvfp4) in [
+        ("float", false, false),
+        ("amax", true, false),
+        ("nvfp4", false, true),
+    ] {
+        let region_fixture = RegionContractCacheFixture::new(64, 128, 256, with_amax, nvfp4);
+        let warm =
+            PreparedLaunch::prepare_composable(&blackwell, &region_fixture, &region_settings)
+                .unwrap_or_else(|e| panic!("CubeRegionContract {label} warms: {e:?}"));
+        let (hit, allocs) = count_allocations(|| {
+            PreparedLaunch::prepare_composable(&blackwell, &region_fixture, &region_settings)
+        });
+        assert_eq!(
+            allocs, 0,
+            "CubeRegionContract {label} cache hit must perform 0 heap allocs"
+        );
+        assert!(warm.ptr_eq(&hit.expect("CubeRegionContract hits")));
+    }
+
+    // Cache isolation: warming TMA-store with `contract = None` must NOT allow a subsequent
+    // call with `Some(&SinkContract::default())` to succeed from cache.
+    let tma_store_settings = ScopeSettings::Cube(CubeCompositionSettings {
+        tiled_contract: Some(CubeTiledContractSettings::Staged {
+            microkernel: CubeStagedMatmulMicrokernelSettings::boxed(
+                cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings::grid(
+                    2, 4, 4,
+                ),
+                cubek_microkernel::matmul::cube::MatmulPlaneLayout::new(2, 2),
+            )
+            .pipelined(Pipelining::TRIPLE),
+            fill_engine: CubeFillEngineKind::Tma,
+            filling_planes_count: 1,
+            store: CubeTiledStoreKind::Tma,
+            cube_order: CubeOrder::RowMajor,
+        }),
+        ..CubeCompositionSettings::DEFAULT
+    });
+    let tma_fixture = TiledMatmulFixture::col_rhs(128, 128, 128);
+    PreparedLaunch::prepare_composable(&hw, &tma_fixture, &tma_store_settings)
+        .expect("TMA-store warms without sink contract");
+    let sink_contract = SinkContract::default();
+    let tma_sink_err = PreparedLaunch::prepare_composable_with_contract(
+        &hw,
+        &tma_fixture,
+        &tma_store_settings,
+        WorkspacePolicy::Absent,
+        Some(&sink_contract),
+    )
+    .expect_err("TMA-store warmed without contract must still decline SinkContract");
+    assert_eq!(tma_sink_err, SinkError::SinkUnsupported.into_decline());
+
+    // Cache isolation: warming HypercubeStaged with WorkspacePolicy::Unbounded must NOT allow
+    // Absent or tiny Bounded workspaces to bypass validation.
+    let hc_absent_err = PreparedLaunch::prepare_composable_with_workspace(
+        &hw,
+        &tiled_matmul,
+        &hc_matmul_settings,
+        WorkspacePolicy::Absent,
+    )
+    .expect_err("HypercubeStaged must still decline WorkspacePolicy::Absent after warm");
+    assert_eq!(hc_absent_err, MATMUL_WORKSPACE_REQUIRED);
+
+    let tiny = WorkspaceBudget {
+        value_count: 1,
+        index_count: 0,
+        arrival_count: 1,
+        partials_start_bytes: 0,
+        partial_indices_start_bytes: 0,
+        arrivals_start_bytes: 0,
+    };
+    let hc_tiny_err = PreparedLaunch::prepare_composable_with_workspace(
+        &hw,
+        &tiled_matmul,
+        &hc_matmul_settings,
+        WorkspacePolicy::Bounded(tiny),
+    )
+    .expect_err("HypercubeStaged must still decline tiny Bounded workspace after warm");
+    assert_eq!(hc_tiny_err, MATMUL_WORKSPACE_TOO_SMALL);
+}
+
+struct TiledMatmulFixture {
+    m: usize,
+    n: usize,
+    k: usize,
+    rhs_col: bool,
+    lhs_align: ElemAlignment,
+    rhs_align: ElemAlignment,
+    out_align: ElemAlignment,
+}
+
+impl TiledMatmulFixture {
+    fn new(m: usize, n: usize, k: usize) -> Self {
+        Self {
+            m,
+            n,
+            k,
+            rhs_col: false,
+            lhs_align: ElemAlignment::dense_rows(k),
+            rhs_align: ElemAlignment::dense_rows(n),
+            out_align: ElemAlignment::dense_rows(n),
+        }
+    }
+
+    fn col_rhs(m: usize, n: usize, k: usize) -> Self {
+        Self {
+            m,
+            n,
+            k,
+            rhs_col: true,
+            lhs_align: ElemAlignment::dense_rows(k),
+            rhs_align: ElemAlignment::dense_rows(k),
+            out_align: ElemAlignment::dense_rows(n),
+        }
+    }
+}
+
+impl Composable for TiledMatmulFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        recorder.dims(&[(M, self.m), (N, self.n), (K, self.k)]);
+        let lhs = recorder.input(&[M, K]);
+        let rhs = match self.rhs_col {
+            true => recorder.input(&[N, K]),
+            false => recorder.input(&[K, N]),
+        };
+        let out = recorder.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        recorder.output(out);
+        recorder.bind(
+            OperandBindingSpec::plain(lhs, F16)
+                .with_inner_dim(K)
+                .with_placement(Placement {
+                    elem_alignment: self.lhs_align,
+                    start_bytes: 0,
+                }),
+        );
+        let rhs_inner = match self.rhs_col {
+            true => K,
+            false => N,
+        };
+        recorder.bind(
+            OperandBindingSpec::plain(rhs, F16)
+                .with_inner_dim(rhs_inner)
+                .with_placement(Placement {
+                    elem_alignment: self.rhs_align,
+                    start_bytes: 0,
+                }),
+        );
+        recorder.bind(
+            OperandBindingSpec::plain(out, F16)
+                .with_inner_dim(N)
+                .with_placement(Placement {
+                    elem_alignment: self.out_align,
+                    start_bytes: 0,
+                }),
+        );
+    }
+}
+
+struct PackedTiledMatmulFixture {
+    m: usize,
+    n: usize,
+    k: usize,
+    scheme: QuantScheme,
+    order: TileOrder,
+    lhs_align: ElemAlignment,
+    out_align: ElemAlignment,
+}
+
+impl PackedTiledMatmulFixture {
+    fn new(m: usize, n: usize, k: usize) -> Self {
+        let scheme = tile_order::nvfp4_scheme();
+        let order = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 128x8 tile order");
+        Self {
+            m,
+            n,
+            k,
+            scheme,
+            order,
+            lhs_align: ElemAlignment::dense_rows(k),
+            out_align: ElemAlignment::dense_rows(n),
+        }
+    }
+}
+
+impl Composable for PackedTiledMatmulFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        recorder.dims(&[(M, self.m), (N, self.n), (K, self.k)]);
+        let lhs = recorder.input(&[M, K]);
+        let rhs = recorder.input(&[K, N]);
+        let out = recorder.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        recorder.output(out);
+        recorder.bind(
+            OperandBindingSpec::plain(lhs, F16)
+                .with_inner_dim(K)
+                .with_placement(Placement {
+                    elem_alignment: self.lhs_align,
+                    start_bytes: 0,
+                }),
+        );
+        recorder.bind(
+            OperandBindingSpec::stored(rhs, F16, self.scheme)
+                .with_inner_dim(K)
+                .with_tile_order(self.order)
+                .with_stored_tile(StoredTileSpec {
+                    tile_row_count: 8,
+                    tile_col_count: 128,
+                }),
+        );
+        recorder.bind(
+            OperandBindingSpec::plain(out, F16)
+                .with_inner_dim(N)
+                .with_placement(Placement {
+                    elem_alignment: self.out_align,
+                    start_bytes: 0,
+                }),
+        );
+    }
+}
+
+struct PlaneTileCastCacheFixture {
+    k: usize,
+    n: usize,
+    scheme: QuantScheme,
+    order: TileOrder,
+    out_align: ElemAlignment,
+}
+
+impl PlaneTileCastCacheFixture {
+    fn new(k: usize, n: usize) -> Self {
+        let scheme = tile_order::nvfp4_scheme();
+        let order = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 128x8 tile order");
+        Self {
+            k,
+            n,
+            scheme,
+            order,
+            out_align: ElemAlignment::dense_rows(n),
+        }
+    }
+}
+
+impl Composable for PlaneTileCastCacheFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        recorder.dims(&[(K, self.k), (N, self.n)]);
+        let packed = recorder.input(&[K, N]);
+        let out = recorder.map(MapOp::Cast, &[packed]);
+        recorder.output(out);
+        recorder.bind(
+            OperandBindingSpec::stored(packed, F16, self.scheme)
+                .with_inner_dim(K)
+                .with_tile_order(self.order),
+        );
+        recorder.bind(
+            OperandBindingSpec::plain(out, F16)
+                .with_inner_dim(N)
+                .with_placement(Placement {
+                    elem_alignment: self.out_align,
+                    start_bytes: 0,
+                }),
+        );
+    }
+}
+
+struct RegionContractCacheFixture {
+    m: usize,
+    n_half: usize,
+    k: usize,
+    with_amax: bool,
+    nvfp4: bool,
+    scheme: QuantScheme,
+    target_scheme: QuantScheme,
+    order: TileOrder,
+    lhs_align: ElemAlignment,
+    out_align: ElemAlignment,
+}
+
+impl RegionContractCacheFixture {
+    fn new(m: usize, n_half: usize, k: usize, with_amax: bool, nvfp4: bool) -> Self {
+        let scheme = tile_order::nvfp4_scheme();
+        let target_scheme = QuantScheme::nvfp4();
+        let order = TileOrder::laid(&scheme, TileWords::RowByRow, (128, 8))
+            .expect("NVFP4 tile order")
+            .in_roles(ColumnRoles::Pairs);
+        Self {
+            m,
+            n_half,
+            k,
+            with_amax,
+            nvfp4,
+            scheme,
+            target_scheme,
+            order,
+            lhs_align: ElemAlignment::dense_rows(k),
+            out_align: ElemAlignment::dense_rows(n_half),
+        }
+    }
+}
+
+impl Composable for RegionContractCacheFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        recorder.dims(&[(M, self.m), (S, 2), (N, self.n_half), (K, self.k)]);
+        let lhs = recorder.input(&[M, K]);
+        let rhs = recorder.input(&[K, S, N]);
+        recorder.set_roles(rhs, ColumnRoles::Pairs);
+        let proj = recorder.contract(lhs, rhs, Semiring::SumProd, &[K]);
+        recorder.set_roles(proj, ColumnRoles::Pairs);
+        let gate = recorder.restrict(proj, S, 0);
+        let up = recorder.restrict(proj, S, 1);
+        let silu = recorder.map(MapOp::Silu, &[gate]);
+        let gated = recorder.map(MapOp::Mul, &[silu, up]);
+        recorder.bind(
+            OperandBindingSpec::plain(lhs, F16)
+                .with_inner_dim(K)
+                .with_placement(Placement {
+                    elem_alignment: self.lhs_align,
+                    start_bytes: 0,
+                }),
+        );
+        recorder.bind(
+            OperandBindingSpec::stored(rhs, F16, self.scheme)
+                .with_inner_dim(K)
+                .with_tile_order(self.order)
+                .with_stored_tile(StoredTileSpec {
+                    tile_row_count: 8,
+                    tile_col_count: 128,
+                }),
+        );
+        if self.nvfp4 {
+            let q = recorder.map(
+                MapOp::QuantizeTo {
+                    target_scheme: self.target_scheme,
+                },
+                &[gated],
+            );
+            recorder.output(q);
+            recorder.bind(OperandBindingSpec::stored(q, F16, self.target_scheme));
+        } else {
+            recorder.output(gated);
+            recorder.bind(
+                OperandBindingSpec::plain(gated, F16)
+                    .with_inner_dim(N)
+                    .with_placement(Placement {
+                        elem_alignment: self.out_align,
+                        start_bytes: 0,
+                    }),
+            );
+            if self.with_amax {
+                let amax = recorder.reduce(gated, Algebra::MaxAbs, &[M, N]);
+                recorder.output(amax);
+                recorder.bind_plain(amax, F32);
+            }
+        }
+    }
 }

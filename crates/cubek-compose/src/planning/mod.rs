@@ -14,8 +14,10 @@ mod validator;
 
 pub use ir::{
     AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel,
-    CubeStagedContractNode, CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel,
-    MicrokernelComposition, MicrokernelNode, PlaneWindowContractNode, ReduceMicrokernel,
+    CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode, CubeWindowContractNode,
+    DomainTransformMicrokernel, HypercubeShuffleContractNode, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode, Nvfp4OutputLayoutKind, PlaneWindowContractNode,
+    ReduceMicrokernel, RegionEpilogue,
 };
 pub use node::{ProblemCompositionParts, ProblemNode};
 pub use stage::StageProblem;

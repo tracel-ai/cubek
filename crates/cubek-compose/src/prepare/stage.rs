@@ -13,10 +13,16 @@ use cubek_std::routine::Grid;
 use cubek_std::sink::{SinkContract, SinkOutputShape};
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::StagePlan;
-use crate::prepare::contract::{ContractPreparer, ContractSpecs};
+use crate::prepare::contract::{
+    ContractPreparer, ContractSpecs, CubeShuffleContractPreparer, CubeStagedContractPreparer,
+    HypercubeContractPreparer, PlaneContractPreparer, TiledContractSpecs, UnitContractPreparer,
+};
 use crate::prepare::domain_transform::{DomainTransformPreparer, DomainTransformSpecs};
-use crate::prepare::map::{GenerateSpecs, MapPreparer, MapSpecs, TileCastSpecs, UnitCodecSpecs};
+use crate::prepare::map::{
+    GenerateSpecs, MapPreparer, MapSpecs, PlaneTileCastSpecs, TileCastSpecs, UnitCodecSpecs,
+};
 use crate::prepare::radix_top_k::{MAX_REGISTER_TOP_K_COUNT, RadixTopKPreparer, RadixTopKSpecs};
 use crate::prepare::reduce::{ReducePreparer, ReduceSpecs};
 use crate::prepare::resampled::{ResampledReducePreparer, ResampledReduceSpecs};
@@ -25,8 +31,8 @@ use crate::prepare::window_reduce::{WindowReducePreparer, WindowReduceSpecs};
 use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
 use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
 use crate::settings::{
-    CubeCompositionSettings, CubeTopKMethod, HypercubeCompositionSettings,
-    PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
+    CubeCompositionSettings, CubeTiledContractSettings, CubeTopKMethod,
+    HypercubeCompositionSettings, PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
 };
 
 const DEFAULT_UNIT_COUNTS: [u32; 3] = [128, 64, 256];
@@ -40,6 +46,7 @@ const REGISTER_TOP_K_UNSUPPORTED: &str =
 
 enum StageKind {
     Contract(ContractSpecs),
+    TiledContract(Box<TiledContractSpecs>),
     WindowReduce(WindowReduceSpecs),
     ResampledReduce(ResampledReduceSpecs),
     DomainTransform(DomainTransformSpecs),
@@ -50,6 +57,7 @@ enum StageKind {
     Generate(GenerateSpecs),
     UnitCodec(UnitCodecSpecs),
     TileCast(TileCastSpecs),
+    PlaneTileCast(PlaneTileCastSpecs),
     PointwiseMap,
     Unsupported,
 }
@@ -58,8 +66,11 @@ impl StageKind {
     fn classify(stage: &StagePlan) -> Self {
         let problem = &stage.problem;
         if problem.has_contraction() {
-            return match ContractSpecs::extract(stage) {
-                Ok(specs) => Self::Contract(specs),
+            if let Ok(specs) = ContractSpecs::extract(stage) {
+                return Self::Contract(specs);
+            }
+            return match TiledContractSpecs::extract(stage) {
+                Ok(specs) => Self::TiledContract(Box::new(specs)),
                 Err(_) => Self::Unsupported,
             };
         }
@@ -97,6 +108,9 @@ impl StageKind {
             if let Ok(specs) = TileCastSpecs::extract(stage) {
                 return Self::TileCast(specs);
             }
+            if let Ok(specs) = PlaneTileCastSpecs::extract(stage) {
+                return Self::PlaneTileCast(specs);
+            }
             return Self::PointwiseMap;
         }
         Self::Unsupported
@@ -119,6 +133,15 @@ pub struct PreparedStage {
     pub operand_widths: Option<[usize; 3]>,
     /// Whether the prepared launch forces output overhang masking regardless of extent.
     pub masks_out: bool,
+    /// Whether the prepared launch stores its output through TMA bulk tensor copies rather than a
+    /// general buffer or external sink.
+    pub uses_tma_store: bool,
+    /// Whether the prepared launch can write directly into a caller-supplied external sink.
+    pub supports_sink: bool,
+    /// Whether the prepared launch drains each cube's region whole for region handoff.
+    pub supports_region_handoff: bool,
+    /// Settled binding metadata for tiled-contraction launches, when applicable.
+    pub contract_meta: Option<Box<ContractBindMeta>>,
     /// Total non-retained scratch workspace required by the stage, in bytes.
     pub workspace_bytes: usize,
     /// Structured scratch buffer layout for multi-cube split stages, when required.
@@ -194,6 +217,20 @@ impl PreparedStage {
         }
         let effective_contract = contract.or(stage.sink_contract.as_ref());
         match (StageKind::classify(stage), settings) {
+            (
+                StageKind::TiledContract(specs),
+                ScopeSettings::Unit(UnitCompositionSettings {
+                    contract: Some(contract_settings),
+                    ..
+                }),
+            ) => UnitContractPreparer::prepare(
+                hw,
+                stage,
+                &specs,
+                contract_settings,
+                effective_contract,
+                include_estimate,
+            ),
             (StageKind::Selection, ScopeSettings::Unit(unit)) => {
                 if RadixTopKSpecs::has_runtime_k(stage) {
                     return Err(Decline::Unserved {
@@ -260,6 +297,34 @@ impl PreparedStage {
                     include_estimate,
                 )
             }
+            (
+                StageKind::TiledContract(specs),
+                ScopeSettings::Plane(PlaneCompositionSettings {
+                    shuffle_contract: Some(shuffle_settings),
+                    ..
+                }),
+            ) => PlaneContractPreparer::prepare(
+                hw,
+                stage,
+                &specs,
+                shuffle_settings,
+                effective_contract,
+                include_estimate,
+            ),
+            (
+                StageKind::PlaneTileCast(specs),
+                ScopeSettings::Plane(PlaneCompositionSettings {
+                    tile_cast: Some(cast_settings),
+                    ..
+                }),
+            ) => MapPreparer::prepare_plane_tile_cast(
+                hw,
+                stage,
+                &specs,
+                cast_settings,
+                effective_contract,
+                include_estimate,
+            ),
             (StageKind::Selection, ScopeSettings::Plane(plane)) => {
                 if RadixTopKSpecs::has_runtime_k(stage) {
                     return Err(Decline::Unserved {
@@ -300,6 +365,58 @@ impl PreparedStage {
                     include_estimate,
                 )
             }
+            (
+                StageKind::TiledContract(specs),
+                ScopeSettings::Cube(CubeCompositionSettings {
+                    tiled_contract: Some(tiled_settings),
+                    ..
+                }),
+            ) => match tiled_settings {
+                CubeTiledContractSettings::Staged {
+                    microkernel,
+                    fill_engine,
+                    filling_planes_count,
+                    store,
+                    cube_order,
+                } => CubeStagedContractPreparer::prepare_staged(
+                    hw,
+                    stage,
+                    &specs,
+                    microkernel,
+                    *fill_engine,
+                    *filling_planes_count,
+                    *store,
+                    *cube_order,
+                    effective_contract,
+                    include_estimate,
+                ),
+                CubeTiledContractSettings::StagedWgmma {
+                    microkernel,
+                    cube_order,
+                } => CubeStagedContractPreparer::prepare_wgmma(
+                    hw,
+                    stage,
+                    &specs,
+                    microkernel,
+                    *cube_order,
+                    effective_contract,
+                    include_estimate,
+                ),
+                CubeTiledContractSettings::Shuffle {
+                    microkernel,
+                    cubes_per_worker_count,
+                    store,
+                } => CubeShuffleContractPreparer::prepare(
+                    hw,
+                    stage,
+                    &specs,
+                    microkernel,
+                    *cubes_per_worker_count,
+                    *store,
+                    effective_contract,
+                    include_estimate,
+                ),
+            },
             (StageKind::WindowReduce(specs), ScopeSettings::Cube(cube)) => {
                 WindowReducePreparer::prepare_cube(
                     hw,
@@ -356,6 +473,21 @@ impl PreparedStage {
                     include_estimate,
                 )
             }
+            (
+                StageKind::TiledContract(specs),
+                ScopeSettings::Hypercube(HypercubeCompositionSettings {
+                    contract: Some(hc_settings),
+                    ..
+                }),
+            ) => HypercubeContractPreparer::prepare(
+                hw,
+                stage,
+                &specs,
+                hc_settings,
+                workspace,
+                effective_contract,
+                include_estimate,
+            ),
             (StageKind::Selection, ScopeSettings::Hypercube(hc)) => prepare_hypercube_selection(
                 hw,
                 stage,
@@ -481,6 +613,29 @@ impl PreparedStage {
     }
 }
 
+fn prepare_selection(
+    specs: &RadixTopKSpecs,
+    method: CubeTopKMethod,
+    order: TopKOrder,
+    nan_order: NanOrder,
+    run_radix: impl FnOnce() -> Result<PreparedStage, Decline>,
+    run_register: impl FnOnce() -> Result<PreparedStage, Decline>,
+) -> Result<PreparedStage, Decline> {
+    let requires_radix = specs.has_runtime_k
+        || specs.slot_count > MAX_REGISTER_TOP_K_COUNT
+        || order != TopKOrder::Score
+        || nan_order != NanOrder::Highest;
+    match method {
+        CubeTopKMethod::Radix => run_radix(),
+        CubeTopKMethod::Register if requires_radix => Err(Decline::Unserved {
+            why: REGISTER_TOP_K_UNSUPPORTED,
+        }),
+        CubeTopKMethod::Register => run_register(),
+        CubeTopKMethod::Auto if requires_radix => run_radix(),
+        CubeTopKMethod::Auto => run_register().or_else(|_| run_radix()),
+    }
+}
+
 fn prepare_cube_selection(
     hw: &Hardware,
     stage: &StagePlan,
@@ -489,41 +644,14 @@ fn prepare_cube_selection(
     include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
     let specs = RadixTopKSpecs::extract(stage)?;
-    let requires_radix = specs.has_runtime_k
-        || specs.slot_count > MAX_REGISTER_TOP_K_COUNT
-        || cube.top_k_order != TopKOrder::Score
-        || cube.top_k_nan_order != NanOrder::Highest;
-    match cube.top_k_method {
-        CubeTopKMethod::Radix => {
-            RadixTopKPreparer::prepare_cube(hw, stage, &specs, cube, contract, include_estimate)
-        }
-        CubeTopKMethod::Register => {
-            if requires_radix {
-                return Err(Decline::Unserved {
-                    why: REGISTER_TOP_K_UNSUPPORTED,
-                });
-            }
-            ReducePreparer::prepare_cube(hw, stage, cube, contract, include_estimate)
-        }
-        CubeTopKMethod::Auto => {
-            if requires_radix {
-                RadixTopKPreparer::prepare_cube(hw, stage, &specs, cube, contract, include_estimate)
-            } else {
-                ReducePreparer::prepare_cube(hw, stage, cube, contract, include_estimate).or_else(
-                    |_| {
-                        RadixTopKPreparer::prepare_cube(
-                            hw,
-                            stage,
-                            &specs,
-                            cube,
-                            contract,
-                            include_estimate,
-                        )
-                    },
-                )
-            }
-        }
-    }
+    prepare_selection(
+        &specs,
+        cube.top_k_method,
+        cube.top_k_order,
+        cube.top_k_nan_order,
+        || RadixTopKPreparer::prepare_cube(hw, stage, &specs, cube, contract, include_estimate),
+        || ReducePreparer::prepare_cube(hw, stage, cube, contract, include_estimate),
+    )
 }
 
 fn prepare_hypercube_selection(
@@ -535,62 +663,24 @@ fn prepare_hypercube_selection(
     include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
     let specs = RadixTopKSpecs::extract(stage)?;
-    let requires_radix = specs.has_runtime_k
-        || specs.slot_count > MAX_REGISTER_TOP_K_COUNT
-        || hc.top_k_order != TopKOrder::Score
-        || hc.top_k_nan_order != NanOrder::Highest;
-    match hc.top_k_method {
-        CubeTopKMethod::Radix => RadixTopKPreparer::prepare_hypercube(
-            hw,
-            stage,
-            &specs,
-            hc,
-            workspace,
-            contract,
-            include_estimate,
-        ),
-        CubeTopKMethod::Register => {
-            if requires_radix {
-                return Err(Decline::Unserved {
-                    why: REGISTER_TOP_K_UNSUPPORTED,
-                });
-            }
-            ReducePreparer::prepare_hypercube(hw, stage, hc, workspace, contract, include_estimate)
-        }
-        CubeTopKMethod::Auto => {
-            if requires_radix {
-                RadixTopKPreparer::prepare_hypercube(
-                    hw,
-                    stage,
-                    &specs,
-                    hc,
-                    workspace,
-                    contract,
-                    include_estimate,
-                )
-            } else {
-                ReducePreparer::prepare_hypercube(
-                    hw,
-                    stage,
-                    hc,
-                    workspace,
-                    contract,
-                    include_estimate,
-                )
-                .or_else(|_| {
-                    RadixTopKPreparer::prepare_hypercube(
-                        hw,
-                        stage,
-                        &specs,
-                        hc,
-                        workspace,
-                        contract,
-                        include_estimate,
-                    )
-                })
-            }
-        }
-    }
+    prepare_selection(
+        &specs,
+        hc.top_k_method,
+        hc.top_k_order,
+        hc.top_k_nan_order,
+        || {
+            RadixTopKPreparer::prepare_hypercube(
+                hw,
+                stage,
+                &specs,
+                hc,
+                workspace,
+                contract,
+                include_estimate,
+            )
+        },
+        || ReducePreparer::prepare_hypercube(hw, stage, hc, workspace, contract, include_estimate),
+    )
 }
 
 fn selection_cube_settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {

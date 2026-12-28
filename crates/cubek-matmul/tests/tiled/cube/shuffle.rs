@@ -4,8 +4,8 @@
 use core::num::NonZeroUsize;
 
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, CubeStagedMatmulRoutine,
-    HypercubeShuffleLastArrivalMatmulRoutine, LoadingSchedule, PlaneShuffleMatmulRoutine,
+    CubeShuffleMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
+    HypercubeShuffleLastArrivalMatmulRoutineSettings, LoadingSchedule,
     PlaneShuffleMatmulRoutineSettings,
 };
 use cubek_microkernel::matmul::cube::{
@@ -24,14 +24,20 @@ use crate::tiled::packed::{PackedFormat, PackedProduct, Stored, answered};
 
 #[test]
 fn every_cube_shuffle_setting_matches_the_host() {
-    let shuffle = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
-    shuffle.check(shuffle.at_every_setting(&Product::few_rows()));
+    let shuffle = ByRoutine::new(Declines::AsItStates);
+    shuffle.check(shuffle.at(
+        CubeShuffleMatmulRoutineSettings::list(shuffle.hw()),
+        &Product::few_rows(),
+    ));
 }
 
 #[test]
 fn every_cube_shuffle_setting_sums_i32_exactly() {
-    let shuffle = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
-    shuffle.check(shuffle.at_every_setting(&Product::integers(4)));
+    let shuffle = ByRoutine::new(Declines::AsItStates);
+    shuffle.check(shuffle.at(
+        CubeShuffleMatmulRoutineSettings::list(shuffle.hw()),
+        &Product::integers(4),
+    ));
 }
 
 /// `PlaneFragmentRowsAlong::N` fragments against an NVFP4 tiled weight match the `f64` host
@@ -80,7 +86,7 @@ fn rows_along_n_fragments_match_the_host_on_nvfp4_tiles() {
             cubes_per_worker: NonZeroUsize::new(2),
         },
     ];
-    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    let cube = ByRoutine::new(Declines::AsItStates);
     cube.check(cube.at(settings, &products));
 }
 
@@ -111,7 +117,7 @@ fn every_listed_packed_setting_matches_the_host_past_one_fragment_of_rows() {
     // `N = 80` narrows a staged cube's grid the same way.
     let uneven = [PackedProduct::of(Stored::Bf16, rows).m(32).n(80).k(256)];
     let fragments = |hw: &Hardware| {
-        CubeShuffleMatmulRoutine::packed_settings(hw)
+        CubeShuffleMatmulRoutineSettings::packed_list(hw)
             .into_iter()
             .filter(|settings| {
                 matches!(
@@ -122,17 +128,12 @@ fn every_listed_packed_setting_matches_the_host_past_one_fragment_of_rows() {
             .collect()
     };
     let lists = [
-        answered(CubeShuffleMatmulRoutine, fragments, &products),
+        answered(fragments, &products),
         answered(
-            HypercubeShuffleLastArrivalMatmulRoutine,
-            HypercubeShuffleLastArrivalMatmulRoutine::packed_settings,
+            HypercubeShuffleLastArrivalMatmulRoutineSettings::packed_list,
             &products,
         ),
-        answered(
-            CubeStagedMatmulRoutine,
-            CubeStagedMatmulRoutine::packed_settings,
-            &uneven,
-        ),
+        answered(CubeStagedMatmulRoutineSettings::packed_list, &uneven),
     ];
     let wrong: Vec<&str> = lists
         .iter()
@@ -170,7 +171,7 @@ fn compact_persistent_cube_shuffle_matches_the_host() {
         return;
     }
     let products = nvfp4_few_row_products(5);
-    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    let cube = ByRoutine::new(Declines::AsItStates);
     let cube_settings = [
         LoadingSchedule::ONE_TILE_COMPACT_PERSISTENT.settings(),
         LoadingSchedule::ONE_TILE_COMPACT_WIDE.settings(),
@@ -212,7 +213,7 @@ fn plane_shuffle_by_block_one_tile_matches_the_host() {
             planes_per_worker: NonZeroUsize::new(48),
         },
     ];
-    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let plane = ByRoutine::new(Declines::AsItStates);
     plane.check(plane.at(plane_settings, &products));
 }
 
@@ -249,7 +250,7 @@ fn multi_row_fragments_match_the_host_on_nvfp4_tiles() {
             cubes_per_worker: cpw.and_then(NonZeroUsize::new),
         }
     };
-    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    let cube = ByRoutine::new(Declines::AsItStates);
 
     let products_17_25_32 = products_for(&[17, 25, 32]);
     let settings_rows_m = [
@@ -311,7 +312,7 @@ fn wide_load_and_streaming_shuffle_match_the_host_on_nvfp4_tiles() {
             cubes_per_worker: cpw.and_then(NonZeroUsize::new),
         }
     };
-    let cube = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    let cube = ByRoutine::new(Declines::AsItStates);
 
     // Single-fragment along M (`M ∈ {1, 8, 16}`): `depth = 8` (32-element / 128-bit weight loads)
     // across `along_n ∈ {1, 2, 4}` and `planes ∈ {5, 8}`, both uncapped and persistent (`cpw ∈

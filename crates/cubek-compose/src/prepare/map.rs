@@ -5,8 +5,10 @@ use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::quant::scheme::{BlockSize, QuantStore, ScaleDtype};
 use cubecl::tile::kind::Field;
-use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, Vectorization};
+use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder, UnitCube};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Levels, Partitioning, Space};
 use cubek_microkernel::map::cube::{
     CubeMapMicrokernel, CubeMapMicrokernelSettings, CubeTileCastMicrokernel,
@@ -21,20 +23,39 @@ use cubek_microkernel::map::{
     MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
     MapTileOperand, MapWorkItem, QuantCodecKind, TranscendentalForm,
 };
+use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
+use cubek_microkernel::matmul::{
+    MatmulDestination, MatmulLayout, MatmulMicrokernel, MatmulOperands, MatmulReading,
+    MatmulRowsKind,
+};
 use cubek_microkernel::row_store::{OwnerMemory, ROWS, RowStore};
 use cubek_std::Hardware;
+use cubek_std::layout::ColumnRoles;
+use cubek_std::layout::stored::{BlockScales, Operand, OuterScaleSpread, Packing, StoredInput};
+use cubek_std::matmul_dimensions::{K, N};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, Microkernel};
-use cubek_std::operand::{PrngDistribution, TensorId};
+use cubek_std::operand::{
+    InlineDims, OperandBindingSpec, PrngDistribution, ProjectionKind, TensorId,
+};
 use cubek_std::routine::CubeResources;
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use crate::planning::{MapMicrokernel, MicrokernelNode, ProblemNode, StagePlan};
-use crate::prepare::extract::{StageExtractor, StageLaunch};
+use crate::prepare::contract::plane::PlaneShufflePackedPlacement;
+use crate::prepare::contract::specs::{
+    MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED, MATMUL_STREAMED_INPUT_FLOAT, PACKED_FLOAT_ELEM,
+    PACKED_FLOAT_ELEMENTS, PACKED_WORD, TiledContractProblem,
+};
+use crate::prepare::contract::tiled_view::TiledView;
+use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
 use crate::prepare::row_store::RowStorePreparer;
 use crate::prepare::stage::PreparedStage;
 use crate::problem::{ElementaryProblem, MapOp};
-use crate::settings::{CubeCompositionSettings, PlaneCompositionSettings, UnitCompositionSettings};
+use crate::settings::{
+    CubeCompositionSettings, PlaneCompositionSettings, PlaneTileCastSettings,
+    UnitCompositionSettings,
+};
 
 const DEFAULT_VALUES_PER_LANE_COUNT: usize = 128;
 const DEFAULT_GENERATE_PLANE_COUNTS: [u32; 3] = [8, 4, 16];
@@ -44,6 +65,8 @@ const UNSUPPORTED_UNIT_CODEC: &str =
     "stage does not match a 1-D symmetric quantization or dequantization codec map";
 const UNSUPPORTED_TILE_CAST: &str =
     "stage does not match a 2-D native per-tensor f32-scaled byte tile cast";
+const UNSUPPORTED_PLANE_TILE_CAST: &str =
+    "stage does not match a 2-D packed block-scaled plane tile cast";
 const TILE_CAST_WORD_PAST_LINE: &str =
     "tile cast reads a word of values as one line, wider than this device's lines";
 
@@ -277,6 +300,7 @@ impl GenerateSpecs {
                 units_per_cube_count,
                 draws_per_unit_count: None,
                 transcendental_form: Some(mk.form),
+                ..UnitCompositionSettings::DEFAULT
             })
             .collect()
     }
@@ -807,6 +831,282 @@ impl MapPreparer {
                 microkernel.estimate(&settled_item, &(), grid.planes(), estimate);
             },
         )
+    }
+
+    /// Purely prepares a plane-scope packed tile-cast (dequantization) `stage` on `hw` under
+    /// `settings`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when the output float element is unverified, outer scales are
+    /// unsupported, the packed input cannot be placed on `hw`, or the grid, storage tiles, or
+    /// `contract` decline.
+    pub fn prepare_plane_tile_cast(
+        hw: &Hardware,
+        stage: &StagePlan,
+        specs: &PlaneTileCastSpecs,
+        settings: &PlaneTileCastSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        let out_elem = specs.out_binding.storage_elem;
+        if !PACKED_FLOAT_ELEMENTS.contains(&out_elem) {
+            return Err(MATMUL_PACKED_FLOAT_ELEMENT_UNVERIFIED);
+        }
+        let problem = specs.resolve_problem(hw)?;
+        problem.check_outer_scales()?;
+        let item = TiledView::new(&problem, MatmulRowsKind::Whole)?.work_item();
+        let planning = PlaneShuffleMatmulMicrokernel::best(hw, &item, &settings.microkernel)?;
+        let read = problem.read_as(planning.statement().planned_space);
+        let problem: &TiledContractProblem = &read;
+        let PlaneShufflePackedPlacement {
+            microkernel,
+            columns,
+            planes,
+        } = PlaneShufflePackedPlacement::new(
+            hw,
+            problem,
+            &settings.microkernel,
+            settings.plane_count,
+        )?;
+        let packing = problem
+            .inputs
+            .rhs
+            .packing()
+            .ok_or(MATMUL_STREAMED_INPUT_FLOAT)?;
+        let partitioning = TiledView::new(problem, MatmulRowsKind::Whole)?.partitioning(
+            microkernel.statement().tiling.planes(&[(columns, planes)]),
+            &[columns],
+            CubeOrder::RowMajor,
+        );
+        let widths = problem.resolve_packed_widths(hw, &packing, &partitioning);
+        let resources = CubeResources {
+            plane_width: microkernel.plane_width() as u32,
+            shared_memory: 0,
+        };
+        let grid =
+            StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
+        partitioning.check_storage_tiles(
+            problem,
+            None,
+            widths,
+            MatmulOperands::all(BlockScales::Fields),
+            &grid.launch.cube_count,
+        )?;
+        let compiled = partitioning.kernel_compiling(&[]);
+        let est_columns = partitioning.columns();
+        let launch = StageLaunch {
+            scope: Scope::Plane,
+            partitioning: partitioning.into_tile(),
+            resources,
+            lane_count: widths.out,
+            output_element_count: specs.k.saturating_mul(specs.n),
+            out_elem_size_bytes: out_elem.size(),
+            supports_sink: true,
+            workspace_layout: None,
+        };
+        let meta = StageBlueprintMeta {
+            operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
+            cube_order: CubeOrder::RowMajor,
+            compiled_partitioning: Some(compiled),
+            ..StageBlueprintMeta::default()
+        };
+        StageExtractor::new(stage).finalize_prepared_grid(
+            hw,
+            contract,
+            include_estimate,
+            grid,
+            launch,
+            &[],
+            MicrokernelNode::Map(MapMicrokernel::PlaneTileCast),
+            meta,
+            |_grid, estimate| {
+                let k = specs.k as u64;
+                let read_bytes = packing.bytes(specs.k * est_columns as usize) as u64;
+                let total_read = packing.bytes(specs.k * specs.n) as u64;
+                let out_elem_bytes = out_elem.size() as u64;
+                let total_write = (specs.k * specs.n) as u64 * out_elem_bytes;
+                estimate.staging = Some(CubeStaging {
+                    shared_reads: 0,
+                    shared_writes: 0,
+                    operations: (est_columns * k) as f64,
+                    reads: vec![GlobalStream {
+                        bytes: read_bytes,
+                        run_bytes: (read_bytes / est_columns.max(1)) as usize,
+                        operand_bytes: Some(total_read),
+                    }],
+                    writes: vec![GlobalStream {
+                        bytes: est_columns * k * out_elem_bytes,
+                        run_bytes: (k * out_elem_bytes) as usize,
+                        operand_bytes: Some(total_write),
+                    }],
+                    stages: 1,
+                    slot_count: 1,
+                    pipelining: Pipelining::SINGLE,
+                    engine: CopyEngine::Units,
+                    fill: MoveFill::AsStored,
+                    drain_atomics: 0,
+                });
+            },
+        )
+    }
+}
+
+/// Extracted geometry and bindings for a plane-scope packed block-scaled tile-cast (`MapOp::Cast`)
+/// stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaneTileCastSpecs {
+    /// Contraction/inner dimension extent (`K`).
+    pub k: usize,
+    /// Column extent (`N`).
+    pub n: usize,
+    /// Packed source binding specification.
+    pub in_binding: OperandBindingSpec,
+    /// Decoded float output binding specification.
+    pub out_binding: OperandBindingSpec,
+}
+
+impl PlaneTileCastSpecs {
+    /// Structurally extracts a single-node 2-D packed `MapOp::Cast` stage over `(K, N)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if `stage` is not a single-input, single-output packed
+    /// `MapOp::Cast` stage over `(K, N)` writing a plain output.
+    pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
+        let extractor = StageExtractor::new(stage);
+        let node = extractor.single_node(UNSUPPORTED_PLANE_TILE_CAST)?;
+        let ElementaryProblem::Map(MapOp::Cast) = node.problem else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_PLANE_TILE_CAST,
+            });
+        };
+        let ([in_id], [out_id]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_PLANE_TILE_CAST,
+            });
+        };
+        let in_op = extractor.extract_operand(*in_id, UNSUPPORTED_PLANE_TILE_CAST)?;
+        let out_op = extractor.extract_operand(*out_id, UNSUPPORTED_PLANE_TILE_CAST)?;
+        if in_op.spec.projection != ProjectionKind::Direct
+            || out_op.spec.projection != ProjectionKind::Direct
+            || in_op.spec.roles != ColumnRoles::Single
+        {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_PLANE_TILE_CAST,
+            });
+        }
+        let in_binding = *in_op.binding_or(UNSUPPORTED_PLANE_TILE_CAST)?;
+        let out_binding = *out_op.binding_or(UNSUPPORTED_PLANE_TILE_CAST)?;
+        if in_binding.scheme.store == QuantStore::Native
+            || out_binding.scheme.store != QuantStore::Native
+        {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_PLANE_TILE_CAST,
+            });
+        }
+        let space = stage.problem.space();
+        if !space.contains(K)
+            || !space.contains(N)
+            || !in_op.spec.dims.contains(&K)
+            || !in_op.spec.dims.contains(&N)
+        {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_PLANE_TILE_CAST,
+            });
+        }
+        Ok(Self {
+            k: space.extent(K),
+            n: space.extent(N),
+            in_binding,
+            out_binding,
+        })
+    }
+}
+
+impl PlaneTileCastSpecs {
+    fn resolve_problem(&self, hw: &Hardware) -> Result<TiledContractProblem, Decline> {
+        let out_elem = self.out_binding.storage_elem;
+        let lined_dim = self
+            .in_binding
+            .inner_dim
+            .or_else(|| Operand::dimension_of(&self.in_binding.scheme, [K, N]))
+            .or_else(|| Operand::dimension_of(&self.in_binding.scheme, [N, K]))
+            .unwrap_or(K);
+        let mut operand = Operand::of_scheme(&self.in_binding.scheme, lined_dim, [K, N])
+            .or_else(|| Operand::of_scheme(&self.in_binding.scheme, lined_dim, [N, K]))
+            .ok_or(Decline::Unserved {
+                why: UNSUPPORTED_PLANE_TILE_CAST,
+            })?;
+        if let Some(order) = self.in_binding.tile_order {
+            operand = operand
+                .in_tile_order(order, N, hw.load_values(PACKED_WORD))
+                .ok_or(Decline::Unserved {
+                    why: UNSUPPORTED_PLANE_TILE_CAST,
+                })?;
+        }
+        let packing = Packing {
+            operand,
+            scheme: self.in_binding.scheme,
+        };
+        let mut rhs_input = StoredInput::packed(packing, out_elem);
+        if self.in_binding.outer_scale_spread != OuterScaleSpread::Absent {
+            rhs_input.outer_spread = self.in_binding.outer_scale_spread;
+        }
+        let lhs_align = ElemAlignment::dense_rows(self.k);
+        let out_align = self.out_binding.placement.elem_alignment;
+        let out_buffer_align = self.out_binding.buffer_alignment.unwrap_or(out_align);
+        let elem_alignments = MatmulOperands {
+            lhs: lhs_align,
+            rhs: ElemAlignment::ONE,
+            out: out_align,
+        };
+        let buffer_alignments = MatmulOperands {
+            lhs: lhs_align,
+            rhs: ElemAlignment::ONE,
+            out: out_buffer_align,
+        };
+        let start_bytes = MatmulOperands {
+            lhs: 0,
+            rhs: 0,
+            out: self.out_binding.placement.start_bytes,
+        };
+        Ok(TiledContractProblem {
+            batches: Vec::new(),
+            stated_rows: 1,
+            n: self.n,
+            k: self.k,
+            elements: MatmulOperands {
+                lhs: out_elem,
+                rhs: PACKED_FLOAT_ELEM,
+                out: out_elem,
+            },
+            sum_elem: cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F32),
+            batches_held: MatmulOperands::all(1),
+            elem_alignments,
+            buffer_alignments,
+            start_bytes,
+            layouts: MatmulOperands {
+                lhs: MatmulLayout::Row,
+                rhs: MatmulLayout::of_packing(
+                    &packing,
+                    cubek_microkernel::matmul::MatmulOperand::Rhs,
+                ),
+                out: MatmulLayout::Row,
+            },
+            stored_tiles: MatmulOperands::all(None),
+            destination: MatmulDestination::Buffer,
+            inputs: MatmulOperands {
+                lhs: StoredInput::plain(out_elem),
+                rhs: rhs_input,
+                out: StoredInput::plain(out_elem),
+            },
+            index: None,
+            roles: ColumnRoles::Single,
+            reading: MatmulReading::AsStored,
+            static_dims: InlineDims::default(),
+            epilogue: None,
+        })
     }
 }
 

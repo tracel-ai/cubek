@@ -7,7 +7,7 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::TileTensorLaunch;
 use cubecl::tile::kind::Write;
 use cubecl::tile::launch::{
-    Buffered, Decline, DestinationLaunch, StoredTileOperand, TileOperand, TmaStored, Unbound,
+    Buffered, Decline, DestinationLaunch, StoredTileOperand, TileOperand, Unbound,
 };
 use cubecl::tile::layout::ElemAlignment;
 use cubek_microkernel::arrival::HypercubeArrivalGate;
@@ -41,7 +41,6 @@ enum SinkTarget {
     Unit,
     Plane,
     Cube,
-    CubeTma(Box<TileTensorLaunch>),
     Hypercube(Box<HypercubeExchange>),
 }
 
@@ -73,10 +72,7 @@ impl SinkLauncher {
         let target = match binding.scope {
             Scope::Unit => SinkTarget::Unit,
             Scope::Plane => SinkTarget::Plane,
-            Scope::Cube | Scope::PlaneGroup(_) => match binding.tma_output {
-                Some(tma) => SinkTarget::CubeTma(Box::new(tma)),
-                None => SinkTarget::Cube,
-            },
+            Scope::Cube | Scope::PlaneGroup(_) => SinkTarget::Cube,
             Scope::Hypercube => validate_hypercube_exchange(hw, binding.hypercube)?,
             Scope::UnitGroup(_) | Scope::CubeGroup(_) => {
                 return Err(Decline::Broken {
@@ -160,31 +156,23 @@ impl SinkLauncher {
                     self.blueprint,
                     self.elements,
                 ),
-                SinkTarget::CubeTma(tma_out) => {
-                    CubeRoutine::launch::<TmaStored, StoredTileOperand>(
+                SinkTarget::Hypercube(exchange) => {
+                    HypercubeRoutine::launch::<O, StoredTileOperand>(
                         &self.client,
                         &self.grid,
                         width,
                         self.operands,
                         None,
-                        *tma_out,
+                        sink(self.unbound),
                         None,
+                        None,
+                        Some(exchange.slots),
+                        Some(zero_arrival_counters(&self.client, exchange.arrivals)),
                         self.partitioning,
                         self.blueprint,
                         self.elements,
                     )
                 }
-                SinkTarget::Hypercube(exchange) => launch_hypercube_sink::<O>(
-                    &self.client,
-                    &self.grid,
-                    width,
-                    self.operands,
-                    sink(self.unbound),
-                    *exchange,
-                    self.partitioning,
-                    self.blueprint,
-                    self.elements,
-                ),
             }
         }
     }
@@ -294,42 +282,6 @@ fn validate_hypercube_exchange(
         cause: None,
     })?;
     Ok(SinkTarget::Hypercube(Box::new(exchange)))
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwards hypercube sink launch arguments straight to HypercubeRoutine::launch"
-)]
-unsafe fn launch_hypercube_sink<O: DestinationLaunch>(
-    client: &Client,
-    grid: &Grid,
-    width: usize,
-    operands: KernelOperandsLaunch,
-    out: O::Operand,
-    exchange: HypercubeExchange,
-    partitioning: PartitioningArg,
-    blueprint: CompositionBlueprint,
-    elements: [ElemType; 4],
-) {
-    let arrivals = zero_arrival_counters(client, exchange.arrivals);
-    // SAFETY: caller validated the hypercube exchange and `zero_arrival_counters` zeroed `arrivals`.
-    unsafe {
-        HypercubeRoutine::launch::<O, StoredTileOperand>(
-            client,
-            grid,
-            width,
-            operands,
-            None,
-            out,
-            None,
-            None,
-            Some(exchange.slots),
-            Some(arrivals),
-            partitioning,
-            blueprint,
-            elements,
-        );
-    }
 }
 
 struct ArrivalZeroProblem {
