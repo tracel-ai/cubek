@@ -19,12 +19,19 @@ use cubek_test_utils::{
 
 use crate::attention::{AttentionCase, DECODE, PROMPT, PROMPT_WIDE};
 
-/// Bits per coordinate of the codes, keys and values alike.
-const BITS: u32 = 4;
+const FOUR_BITS: KvBitWidths = KvBitWidths {
+    key_bits: 4,
+    value_bits: 4,
+};
+const EIGHT_BIT_KEYS_FOUR_BIT_VALUES: KvBitWidths = KvBitWidths {
+    key_bits: 8,
+    value_bits: 4,
+};
 
-/// One side of a packed cache: `rows` vectors of `width` codes, each a `BITS`-wide index into
+/// One side of a packed cache: `rows` vectors of `width` codes, each a `bits`-wide index into
 /// `codebook`, packed low first into `u32` words, and scaled by its row's norm.
 struct PackedSide {
+    bits: u32,
     words: Vec<u32>,
     norms: Vec<f32>,
     codebook: Vec<f32>,
@@ -32,20 +39,21 @@ struct PackedSide {
 }
 
 impl PackedSide {
-    fn new(rows: usize, width: usize, salt: usize) -> Self {
-        let entries = 1usize << BITS;
-        let per_word = 32 / BITS as usize;
+    fn new(bits: u32, rows: usize, width: usize, salt: usize) -> Self {
+        let entries = 1usize << bits;
+        let per_word = 32 / bits as usize;
         let codes: Vec<u32> = (0..rows * width)
             .map(|i| ((i * 7 + i / width * 3 + salt * 13) % entries) as u32)
             .collect();
         Self {
+            bits,
             words: codes
                 .chunks(per_word)
                 .map(|fields| {
                     fields
                         .iter()
                         .enumerate()
-                        .map(|(at, &code)| code << (at as u32 * BITS))
+                        .map(|(at, &code)| code << (at as u32 * bits))
                         .sum()
                 })
                 .collect(),
@@ -65,7 +73,7 @@ impl PackedSide {
             words: &self.words,
             norms: &self.norms,
             codebook: &self.codebook,
-            bits: BITS,
+            bits: self.bits,
             coords: self.width,
         }
     }
@@ -73,7 +81,7 @@ impl PackedSide {
     /// The side on the device as `[b, kv, s, ·]` buffers: the words, the norms and the codebook in
     /// `f32`.
     fn operand(&self, client: &Client, case: &AttentionCase) -> PackedAttentionOperand {
-        let per_word = 32 / BITS as usize;
+        let per_word = 32 / self.bits as usize;
         let words = &self.words;
         let rows = [case.batch, case.kv_heads, case.seq_kv];
         let on_device = |shape: Vec<usize>, bytes: &[u8], element: ElemType| {
@@ -103,9 +111,10 @@ impl PackedSide {
     }
 }
 
-/// Every setting of `kernel` on `case` over a packed cache, against the host's attention over the
-/// decoded rows: a broken setting fails, and one this device declines reports a skip.
-fn check_packed(case: AttentionCase, kernel: AttentionKernel) {
+/// Every setting of `kernel` on `case` over a cache packed in codes of `bits`, against the host's
+/// attention over the decoded rows: a broken setting fails, and one this device declines reports a
+/// skip.
+fn check_packed(case: AttentionCase, kernel: AttentionKernel, bits: KvBitWidths) {
     let client: Client = cubecl::test_device().client();
     let hw = Hardware::from_client(&client);
     let AttentionCase {
@@ -121,8 +130,8 @@ fn check_packed(case: AttentionCase, kernel: AttentionKernel) {
     let group = heads / kv_heads;
     let rows = batch * kv_heads * seq_kv;
     let (keys, values) = (
-        PackedSide::new(rows, head_dim, 1),
-        PackedSide::new(rows, val_dim, 2),
+        PackedSide::new(bits.key_bits, rows, head_dim, 1),
+        PackedSide::new(bits.value_bits, rows, val_dim, 2),
     );
     let wobble = |i: usize| ((i * 2654435761 + 40503) % 2048) as f32 / 1024. - 1.;
     let cells = batch * heads * seq_q * head_dim;
@@ -172,10 +181,7 @@ fn check_packed(case: AttentionCase, kernel: AttentionKernel) {
         let cache = PackedAttentionCache::new(
             keys.operand(&client, &case),
             values.operand(&client, &case),
-            KvBitWidths {
-                key_bits: BITS,
-                value_bits: BITS,
-            },
+            bits,
             None,
         );
         let (result, out_buffer) = PlainTensor::empty_contiguous(
@@ -224,31 +230,41 @@ fn check_packed(case: AttentionCase, kernel: AttentionKernel) {
 
 #[test]
 fn the_staged_cube_reads_a_packed_cache_as_the_host_decodes_it() {
-    check_packed(PROMPT, AttentionKernel::CubeStaged);
+    check_packed(PROMPT, AttentionKernel::CubeStaged, FOUR_BITS);
 }
 
 #[test]
 fn every_staged_cube_setting_reads_a_packed_cache_at_a_head_dim_of_128() {
-    check_packed(PROMPT_WIDE, AttentionKernel::CubeStaged);
+    check_packed(PROMPT_WIDE, AttentionKernel::CubeStaged, FOUR_BITS);
 }
 
 /// A decode step at a head dim of 256, over keys that fill neither the last step nor every cube.
+const DECODE_WIDE: AttentionCase = AttentionCase {
+    batch: 1,
+    heads: 16,
+    kv_heads: 4,
+    seq_q: 1,
+    seq_kv: 1187,
+    head_dim: 256,
+    val_dim: 256,
+    ..DECODE
+};
+
 #[test]
 fn every_hypercube_shuffle_setting_reads_a_packed_cache_as_the_host_decodes_it() {
-    let decode = AttentionCase {
-        batch: 1,
-        heads: 16,
-        kv_heads: 4,
-        seq_q: 1,
-        seq_kv: 1187,
-        head_dim: 256,
-        val_dim: 256,
-        ..DECODE
-    };
     for kernel in [
         AttentionKernel::HypercubeLastArrivalShuffle,
         AttentionKernel::HypercubeShufflePartial,
     ] {
-        check_packed(decode, kernel);
+        check_packed(DECODE_WIDE, kernel, FOUR_BITS);
     }
+}
+
+#[test]
+fn every_last_arrival_shuffle_setting_reads_keys_wider_than_their_values() {
+    check_packed(
+        DECODE_WIDE,
+        AttentionKernel::HypercubeLastArrivalShuffle,
+        EIGHT_BIT_KEYS_FOUR_BIT_VALUES,
+    );
 }
