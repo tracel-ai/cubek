@@ -66,6 +66,8 @@ pub(crate) enum Storage {
     ChannelsFirstPadded,
     /// Channels innermost, every element two apart.
     Gapped,
+    /// Channels innermost, a gap one position wide after each row of the innermost spatial axis.
+    GappedRows,
     /// Contiguous, channels innermost, starting one element past its buffer's start.
     Offset,
 }
@@ -488,6 +490,9 @@ impl<const N: usize> Conv<N> {
             size *= shape[axis];
             if padded && Some(&axis) == order.last() {
                 size = size.next_multiple_of(8);
+            }
+            if storage == Storage::GappedRows && rank > 2 && axis == rank - 2 {
+                size += strides[axis];
             }
         }
         if padded {
