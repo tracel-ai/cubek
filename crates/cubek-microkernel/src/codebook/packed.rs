@@ -1,4 +1,4 @@
-use crate::codebook::base::lines_per_row;
+use crate::codebook::base::{add_dot, lines_per_row};
 use crate::codebook::{
     CodebookResidency, CodebookStepReader, CodebookStepReaderExpand, HeldRows, LineDeal, StepWalk,
 };
@@ -37,9 +37,9 @@ pub struct PackedCodebookStepReader {
 #[derive(CubeType)]
 pub struct PackedStepLines {
     /// Each step's lines, zeros for a step past the active ones.
-    lines: Sequence<HeldLines>,
+    pub lines: Sequence<HeldLines>,
     /// The same words as the fix-up reads them, none without it.
-    residuals: Sequence<HeldLines>,
+    pub residuals: Sequence<HeldLines>,
 }
 
 #[cube]
@@ -51,6 +51,10 @@ impl PackedCodebookStepReader {
 
     /// This reader, its codebooks read from `residency`: what a cube takes once, before its walk.
     /// Its units synchronize after each copy they fill.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every unit of the cube calls it.
     pub fn with_codebooks_in(
         &self,
         #[comptime] residency: CodebookResidency,
@@ -97,6 +101,8 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
         #[unroll]
         for c in 0..steps_in_flight {
             let at = c * teams + walk.team;
+            // Hot path: the caller's `!checked` assumption puts every step before
+            // `walk.active_step_count`, so none is tested.
             let seen = if checked {
                 ((first_step + at) as u32) < walk.active_step_count
             } else {
@@ -106,8 +112,7 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
             #[comptime]
             match &self.fixup {
                 ComptimeOption::Some(fixup) => {
-                    let signs = fixup.at(step).decoded::<f32, N>();
-                    residuals.push(signs.hold_again(&held, at, seen));
+                    residuals.push(hold_residual::<N>(fixup, step, &held, at, seen))
                 }
                 ComptimeOption::None => {}
             }
@@ -148,22 +153,16 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
 
             #[comptime]
             match &self.fixup {
-                ComptimeOption::Some(fixup) => {
-                    let signs = fixup.decoded::<f32, N>();
-                    let fixed = dots_of_part::<EA, N>(
-                        &signs,
-                        held.residuals.index(c),
-                        queries,
-                        1usize,
-                        first_row,
-                        met_row_count,
-                    );
-                    #[unroll]
-                    for r in 0..met_row_count {
-                        let dot = r * steps_in_flight + c;
-                        dots[dot] = Monoid::Sum.combine::<EA>(dots[dot], fixed[r]);
-                    }
-                }
+                ComptimeOption::Some(fixup) => add_residual_dots::<EA, N>(
+                    &mut dots,
+                    fixup,
+                    held.residuals.index(c),
+                    queries,
+                    walk,
+                    c,
+                    first_row,
+                    met_row_count,
+                ),
                 ComptimeOption::None => {}
             }
         }
@@ -235,6 +234,43 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
     }
 }
 
+/// The lines `held` of step `at` of `step` as `fixup` reads their words.
+#[cube]
+fn hold_residual<N: Size>(
+    fixup: &Tile,
+    step: &Region,
+    held: &HeldLines,
+    at: usize,
+    seen: bool,
+) -> HeldLines {
+    let signs = fixup.at(step).decoded::<f32, N>();
+    signs.hold_again(held, at, seen)
+}
+
+/// Into `dots`, a dot a step in flight, a row's together, those of step `in_flight`'s lines
+/// `residual`, looked up as `fixup` reads them, with the second part of each of the
+/// `met_row_count` rows of `queries` from `first_row` on.
+#[cube]
+fn add_residual_dots<EA: Float, N: Size>(
+    dots: &mut Array<EA>,
+    fixup: &Tile,
+    residual: &HeldLines,
+    queries: &HeldRows<EA, N>,
+    walk: &StepWalk,
+    #[comptime] in_flight: usize,
+    #[comptime] first_row: usize,
+    #[comptime] met_row_count: usize,
+) {
+    let steps_in_flight = comptime!(walk.steps_in_flight_count);
+    let signs = fixup.decoded::<f32, N>();
+    let fixed = dots_of_part::<EA, N>(&signs, residual, queries, 1usize, first_row, met_row_count);
+    #[unroll]
+    for r in 0..met_row_count {
+        let dot = r * steps_in_flight + in_flight;
+        dots[dot] = Monoid::Sum.combine::<EA>(dots[dot], fixed[r]);
+    }
+}
+
 /// The dot of one step's lines `held`, looked up as `codes` reads them, with part `part` of each of
 /// the `met_row_count` rows of `queries` from `first_row` on.
 #[cube]
@@ -259,9 +295,7 @@ fn dots_of_part<EA: Float, N: Size>(
         #[unroll]
         for r in 0..met_row_count {
             let query = queries.lines[(first_row + r) * lines_per_unit + part * run + p];
-            let products = Monoid::Prod.combine::<Vector<EA, N>>(query, line);
-            let dot = Monoid::reduce::<EA, N>(products, N::value(), Monoid::Sum);
-            dots[r] = Monoid::Sum.combine::<EA>(dots[r], dot);
+            dots[r] = add_dot::<EA, N>(dots[r], query, line);
         }
     }
     dots

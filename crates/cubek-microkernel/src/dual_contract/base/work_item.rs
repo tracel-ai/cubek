@@ -50,6 +50,10 @@ pub enum DualContractCacheKind {
 }
 
 /// The codes a packed cache stores its keys and values as.
+///
+/// # Assumptions
+///
+/// - `key_lookups` is not zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PackedCodes {
     pub key_bits: u32,
@@ -61,7 +65,7 @@ pub struct PackedCodes {
 
 impl PackedCodes {
     /// Bits the codes of `coords` elements of a key's head dim take.
-    pub(crate) fn key_code_bits(self, coords: usize) -> usize {
+    pub(crate) fn code_bits_of_key_coords(self, coords: usize) -> usize {
         coords.div_ceil(self.key_lookups) * self.key_bits as usize
     }
 
@@ -73,7 +77,7 @@ impl PackedCodes {
     }
 
     /// Bits the codes of `coords` elements of a value take.
-    pub(crate) fn value_code_bits(self, coords: usize) -> usize {
+    pub(crate) fn code_bits_of_value_coords(self, coords: usize) -> usize {
         coords * self.value_bits as usize
     }
 }
@@ -281,10 +285,10 @@ impl DualContractWorkItem {
     pub(crate) fn stored_bytes(&self, operand: DualContractOperand, elements: usize) -> usize {
         match (operand, self.cache) {
             (DualContractOperand::Rhs0, DualContractCacheKind::Packed(codes)) => {
-                codes.key_code_bits(elements).div_ceil(8)
+                codes.code_bits_of_key_coords(elements).div_ceil(8)
             }
             (DualContractOperand::Rhs1, DualContractCacheKind::Packed(codes)) => {
-                codes.value_code_bits(elements).div_ceil(8)
+                codes.code_bits_of_value_coords(elements).div_ceil(8)
             }
             _ => elements * self.elements.get(operand).size(),
         }

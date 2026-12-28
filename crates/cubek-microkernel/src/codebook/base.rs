@@ -1,6 +1,6 @@
 use crate::codebook::{HeldRows, LineDeal};
 use cubecl::tile::layout::PageEntry;
-use cubecl::tile::{Dimension, Region, Tile};
+use cubecl::tile::{Dimension, Monoid, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// Where one unit stands in a step walk: its team and lane within the team, the count of active
@@ -40,6 +40,9 @@ pub struct StepWalk {
 /// - When `!checked`, every step `step.origin(walk.step_dim) + c * walk.team_count + walk.team`
 ///   for `c in 0..walk.steps_in_flight_count` satisfies `< walk.active_step_count` and lies in
 ///   bounds of the underlying storage.
+/// - What `partial_dots` and `add_weighted` take as `held`, this reader's `read_step` returned
+///   under the same `walk`, and their rows are dealt to the walk's teams as `deal` states.
+/// - In `partial_dots`, `queries` holds the rows up to `first_row + met_row_count`.
 ///
 /// # Guarantees
 ///
@@ -110,4 +113,12 @@ pub fn lines_per_row<N: Size>(operand: &Tile) -> comptime_type!(usize) {
         let space = operand.space();
         space.extent_at(space.rank() - 1) / width
     })
+}
+
+/// `dot` with the products of `query` and `line` summed into it.
+#[cube]
+pub fn add_dot<EA: Float, N: Size>(dot: EA, query: Vector<EA, N>, line: Vector<EA, N>) -> EA {
+    let products = Monoid::Prod.combine::<Vector<EA, N>>(query, line);
+    let sum = Monoid::reduce::<EA, N>(products, N::value(), Monoid::Sum);
+    Monoid::Sum.combine::<EA>(dot, sum)
 }

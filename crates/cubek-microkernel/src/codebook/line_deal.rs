@@ -29,6 +29,11 @@ impl LineDeal {
 }
 
 /// Rows of `line_count` lines, each dealt alike to the units of a team.
+///
+/// # Assumptions
+///
+/// - `line_count` and `units_per_step_count` are not zero, and the parts of a
+///   [`LineDeal::Runs`] divide `line_count`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct DealtRows {
     pub row_count: usize,
@@ -89,6 +94,10 @@ impl<EA: Float, N: Size> HeldRows<EA, N> {
 
 /// [`HeldRows::line`] of a row of `line_count` lines dealt `part_line_count` at a time in runs of
 /// `run_line_count`, `shared_evenly` where every unit holds a whole run of each part.
+///
+/// # Assumptions
+///
+/// - `lane` is a unit of the team, and `slot` one of the lines it has room for.
 #[cube(harness)]
 fn dealt_line(
     lane: usize,

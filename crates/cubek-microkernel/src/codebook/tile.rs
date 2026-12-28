@@ -1,4 +1,4 @@
-use crate::codebook::base::lines_per_row;
+use crate::codebook::base::{add_dot, lines_per_row};
 use crate::codebook::{CodebookStepReader, CodebookStepReaderExpand, HeldRows, LineDeal, StepWalk};
 use core::marker::PhantomData;
 use cubecl::tile::layout::PageEntry;
@@ -97,12 +97,9 @@ impl<E: Float, N: Size> CodebookStepReader<N> for TileStepReader<E> {
                 let mut dot = Monoid::identity::<EA>(Monoid::Sum);
                 #[unroll]
                 for p in 0..lines_per_unit {
-                    let products = Monoid::Prod.combine::<Vector<EA, N>>(
-                        queries.lines[(first_row + r) * lines_per_unit + p],
-                        Vector::cast_from(held[c * lines_per_unit + p]),
-                    );
-                    let of_line = Monoid::reduce::<EA, N>(products, N::value(), Monoid::Sum);
-                    dot = Monoid::Sum.combine::<EA>(dot, of_line);
+                    let query = queries.lines[(first_row + r) * lines_per_unit + p];
+                    let line = Vector::<EA, N>::cast_from(held[c * lines_per_unit + p]);
+                    dot = add_dot::<EA, N>(dot, query, line);
                 }
                 dots[r * steps_in_flight + c] = dot;
             }

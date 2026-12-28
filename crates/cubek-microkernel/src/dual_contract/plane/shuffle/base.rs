@@ -4,8 +4,8 @@ use crate::codebook::{CodebookStepReader, LineDeal};
 use crate::dual_contract::plane::PlaneShuffleDualContractMicrokernelSettings;
 use crate::dual_contract::{
     CacheOrder, DualContractCacheKind, DualContractMicrokernel, DualContractOperand,
-    DualContractOperands, DualContractStagingCount, DualContractWorkItem, G, Q, S, StepRange,
-    VisibleSteps,
+    DualContractOperands, DualContractStagingCount, DualContractWorkItem, G, PackedCodes, Q, S,
+    StepRange, VisibleSteps,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{CopyEngine, MoveFill, VectorRequirement, Vectorization};
@@ -342,14 +342,7 @@ fn registers_per_unit(
     let units_per_key = settings.units_per_key.get();
     let held = settings.seq_q.get() * ((item.head_dim + item.val_dim).div_ceil(units_per_key) + 2);
     let step_bytes = match item.cache {
-        DualContractCacheKind::Packed(codes) => {
-            let word_bytes =
-                |code_bits: usize| code_bits.div_ceil(u32::BITS as usize) * size_of::<u32>();
-            word_bytes(codes.key_code_bits(item.head_dim.div_ceil(units_per_key)))
-                + word_bytes(codes.value_code_bits(item.val_dim.div_ceil(units_per_key)))
-                + 2 * size_of::<f32>()
-                + settings.seq_q.get() * item.sum.size()
-        }
+        DualContractCacheKind::Packed(codes) => packed_step_bytes(settings, item, codes),
         DualContractCacheKind::Sequences | DualContractCacheKind::Pages { .. } => {
             item.head_dim.div_ceil(units_per_key) * item.elements.rhs0.size()
                 + item.val_dim.div_ceil(units_per_key) * item.elements.rhs1.size()
@@ -359,10 +352,26 @@ fn registers_per_unit(
     (held * item.sum.size() + in_flight).div_ceil(4) as u32
 }
 
+/// Bytes one unit at `settings` keeps of each key in flight of a cache packed as `codes`: the words
+/// that store its lines of the key and of the value, their two norms, and the key's dot with every
+/// row.
+fn packed_step_bytes(
+    settings: PlaneShuffleDualContractMicrokernelSettings,
+    item: &DualContractWorkItem,
+    codes: PackedCodes,
+) -> usize {
+    let units_per_key = settings.units_per_key.get();
+    let word_bytes = |code_bits: usize| code_bits.div_ceil(u32::BITS as usize) * size_of::<u32>();
+    word_bytes(codes.code_bits_of_key_coords(item.head_dim.div_ceil(units_per_key)))
+        + word_bytes(codes.code_bits_of_value_coords(item.val_dim.div_ceil(units_per_key)))
+        + 2 * size_of::<f32>()
+        + settings.seq_q.get() * item.sum.size()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dual_contract::{DualContractReading, PackedCodes};
+    use crate::dual_contract::DualContractReading;
     use cubecl::ir::{ElemType, FloatKind};
 
     /// A unit's values in flight count at the value's element: an `e4m3` cache's keys beside
