@@ -1,7 +1,6 @@
-//! Which random routine fills an output, and at what settings.
+//! Which random kernel fills an output, and at what settings.
 
-use crate::kernels::{PlaneRandomRoutine, RandomKernel, RandomStrategy, UnitRandomRoutine};
-use cubek_std::routine::Routine;
+use crate::kernels::{RandomKernel, RandomStrategy};
 use cubek_std::{Hardware, UnitDispatch};
 
 /// The kernel `strategy` runs on `hw`.
@@ -13,11 +12,7 @@ use cubek_std::{Hardware, UnitDispatch};
 pub fn select(strategy: RandomStrategy, hw: &Hardware) -> RandomKernel {
     match (strategy, hw.unit_dispatch()) {
         (RandomStrategy::Specific(kernel), _) => kernel,
-        (RandomStrategy::Selected, UnitDispatch::Sweeping { .. }) => {
-            RandomKernel::Unit(UnitRandomRoutine::settings(hw)[0])
-        }
-        (RandomStrategy::Selected, UnitDispatch::Spread) => {
-            RandomKernel::Plane(PlaneRandomRoutine::settings(hw)[0])
-        }
+        (RandomStrategy::Selected, UnitDispatch::Sweeping { .. }) => RandomKernel::default_unit(hw),
+        (RandomStrategy::Selected, UnitDispatch::Spread) => RandomKernel::default_plane(hw),
     }
 }

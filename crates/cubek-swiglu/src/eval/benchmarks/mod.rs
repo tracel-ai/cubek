@@ -1,5 +1,5 @@
 //! The `swiglu` benchmark category: standalone SwiGLU (plain and encoded NVFP4) and fused gated
-//! matmul (`CubeStagedGatedProductRoutine`, float and NVFP4).
+//! matmul (`GatedCandidate`, float and NVFP4).
 
 mod benchmark;
 mod category;

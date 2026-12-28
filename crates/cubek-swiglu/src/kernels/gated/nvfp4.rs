@@ -5,44 +5,33 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::quant::scheme::QuantScheme;
 use cubecl::server::Handle;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::swiglu::cube::{
-    Nvfp4OutputLayoutArgs, RowsNvfp4LayoutLaunch, TileOrderNvfp4LayoutLaunch,
-};
 
 /// Declined when a cube's role column extent is not a multiple of 64 (4 NVFP4 blocks = 1 `u32`
 /// scale word).
-pub const GATED_NVFP4_BOX_N_UNALIGNED: Decline = Decline::Unserved {
-    why: "fused gated SwiGLU + NVFP4 requires each cube's role width to be a multiple of 64",
-};
+pub const GATED_NVFP4_BOX_N_UNALIGNED: Decline = cubek_compose::REGION_NVFP4_BOX_N_UNALIGNED;
 
 /// Declined when the output width or layout cannot hold whole 64-element NVFP4 scale words.
-pub const GATED_NVFP4_LAYOUT_UNSERVED: Decline = Decline::Unserved {
-    why: "fused gated SwiGLU + NVFP4 requires columns to be a multiple of 64 and aligned output tiles",
-};
+pub const GATED_NVFP4_LAYOUT_UNSERVED: Decline = cubek_compose::REGION_NVFP4_LAYOUT_UNSERVED;
 
 /// Declined when the product is written in an element other than `f32`, `f16` or `bf16`, the
 /// floats the NVFP4 sink gates.
-pub const GATED_NVFP4_OUT_ELEMENT_UNSERVED: Decline = Decline::Unserved {
-    why: "fused gated SwiGLU + NVFP4 gates a product written in f32, f16 or bf16",
-};
+pub const GATED_NVFP4_OUT_ELEMENT_UNSERVED: Decline =
+    cubek_compose::REGION_NVFP4_OUT_ELEMENT_UNSERVED;
 
 /// Declined on a device that does not convert to `e2m1x2`, which the NVFP4 sink stores its values
 /// in.
-pub const GATED_NVFP4_NEEDS_E2M1_CONVERSION: Decline = Decline::Unserved {
-    why: "fused gated SwiGLU + NVFP4 converts its values to e2m1x2, and this device has no such conversion",
-};
+pub const GATED_NVFP4_NEEDS_E2M1_CONVERSION: Decline =
+    cubek_compose::REGION_NVFP4_NEEDS_E2M1_CONVERSION;
 
 /// Declined on a device that does not convert to `e4m3`, which the NVFP4 sink stores its block
 /// scales in.
-pub const GATED_NVFP4_NEEDS_E4M3_CONVERSION: Decline = Decline::Unserved {
-    why: "fused gated SwiGLU + NVFP4 converts its block scales to e4m3, and this device has no such conversion",
-};
+pub const GATED_NVFP4_NEEDS_E4M3_CONVERSION: Decline =
+    cubek_compose::REGION_NVFP4_NEEDS_E4M3_CONVERSION;
 
 /// Declined when the launch's planes are not whole groups of the lanes that quantize one
 /// 64-value group (8), which meet through the plane.
-pub const GATED_NVFP4_PLANE_WIDTH_UNALIGNED: Decline = Decline::Unserved {
-    why: "fused gated SwiGLU + NVFP4 quantizes each 64-value group across 8 lanes of one plane, so its plane width is a positive multiple of 8",
-};
+pub const GATED_NVFP4_PLANE_WIDTH_UNALIGNED: Decline =
+    cubek_compose::REGION_NVFP4_PLANE_WIDTH_UNALIGNED;
 
 /// Declined when an NVFP4 output or calibration-bound buffer is misaligned or too small for the
 /// declared layout, or when the bound is stated in an element other than `f32`, `f16` or `bf16`.
@@ -107,9 +96,7 @@ impl Nvfp4LayoutSpec {
                 tile_rows,
                 strip_words,
                 ..
-            } => (tile_rows > 0)
-                .then(|| (rows / tile_rows).checked_mul(strip_words))
-                .flatten(),
+            } => checked_tile_words(rows, tile_rows, strip_words),
         }
     }
 
@@ -127,9 +114,7 @@ impl Nvfp4LayoutSpec {
                 tile_rows,
                 strip_scale_words,
                 ..
-            } => (tile_rows > 0)
-                .then(|| (rows / tile_rows).checked_mul(strip_scale_words))
-                .flatten(),
+            } => checked_tile_words(rows, tile_rows, strip_scale_words),
         }
     }
 
@@ -264,34 +249,36 @@ impl Nvfp4LayoutSpec {
         Ok(())
     }
 
-    pub(crate) fn into_launch_args(self) -> Nvfp4OutputLayoutArgs {
-        match self {
+    /// Returns `(stride_words, stride_scale_words)` encoded into runtime `u32` scalars `2` and `3`
+    /// for fused region NVFP4 launches.
+    pub(crate) fn stride_words_pair(self) -> (u32, u32) {
+        let (words, scale_words) = match self {
             Self::Rows {
                 row_words,
                 row_scale_words,
                 ..
-            } => Nvfp4OutputLayoutArgs::Rows(RowsNvfp4LayoutLaunch::new(
-                u32::try_from(row_words).expect("validated row_words fits in u32"),
-                u32::try_from(row_scale_words).expect("validated row_scale_words fits in u32"),
-            )),
+            } => (row_words, row_scale_words),
             Self::TileOrder {
-                tile_k,
-                tile_rows,
                 strip_words,
                 strip_scale_words,
                 ..
-            } => Nvfp4OutputLayoutArgs::TileOrder(TileOrderNvfp4LayoutLaunch::new(
-                tile_k,
-                tile_rows,
-                u32::try_from(strip_words).expect("validated strip_words fits in u32"),
-                u32::try_from(strip_scale_words).expect("validated strip_scale_words fits in u32"),
-            )),
-        }
+            } => (strip_words, strip_scale_words),
+        };
+        (
+            u32::try_from(words).expect("validated word stride fits in u32"),
+            u32::try_from(scale_words).expect("validated scale-word stride fits in u32"),
+        )
     }
 }
 
+fn checked_tile_words(rows: usize, tile_rows: usize, strip_words: usize) -> Option<usize> {
+    (tile_rows > 0)
+        .then(|| (rows / tile_rows).checked_mul(strip_words))
+        .flatten()
+}
+
 /// The float element an NVFP4 sink's calibration bound holds, which picks the
-/// [`BoundScalar`](cubek_microkernel::swiglu::cube::BoundScalar) its launch binds.
+/// [`BoundScalar`](cubek_microkernel::row_store::BoundScalar) its launch binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundElement {
     F32,

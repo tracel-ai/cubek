@@ -1,9 +1,11 @@
-//! Cube routines: a cube owns a box of the output and stages it for its planes
-//! ([`CubeStagedMatmulRoutine`]), or every row of a run of the output's columns, its planes
-//! splitting `K` ([`CubeShuffleMatmulRoutine`]).
+//! Cube-scope matmul settings.
 
 mod shuffle;
-mod staged;
+pub mod staged;
 
 pub use shuffle::*;
-pub use staged::*;
+pub use staged::{
+    CubeStagedFillerMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
+    CubeStagedRegionMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
+    CubeStagedWgmmaMatmulRoutineSettings, MATMUL_BLOCK_SCALED_STEP_UNWHOLE, MatmulRegionSpec,
+};

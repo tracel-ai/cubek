@@ -7,8 +7,8 @@
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::StoredTileOperand;
 use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MapMicrokernel, RawOutputsLaunch, RawTensorLaunch,
-    VoidDestination, unit_composition_kernel,
+    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
+    RawTensorLaunch, VoidDestination, unit_composition_kernel,
 };
 use cubek_std::scope::Scope;
 
@@ -256,7 +256,10 @@ impl UnitConvertQueryAttentionRoutine {
             [query.elem(), converted.elem()],
         );
         let (cube_count, cube_dim) = (grid.launch.cube_count.clone(), grid.launch.cube_dim);
-        let composed = CompositionBlueprint::for_map(Scope::Unit, MapMicrokernel::UnitConvertQuery);
+        let composed = CompositionBlueprint::for_attention(
+            Scope::Unit,
+            AttentionMicrokernel::UnitConvertQuery,
+        );
         let (src_elem, dst_elem) = (query.elem(), converted.elem());
         let operands = KernelOperandsLaunch::raw_inputs(
             RawTensorLaunch::scalar(read.binding().clone().into_tensor_arg(), src_elem),
@@ -269,11 +272,15 @@ impl UnitConvertQueryAttentionRoutine {
         ));
         // SAFETY: every unit past the problem's elements writes nothing; each reads `query` at its
         // own coordinate through its strides and writes its own element of `converted`.
+        let address_type = operands
+            .required_address_type()
+            .max(raw_out.required_address_type());
         Ok(move || unsafe {
             unit_composition_kernel::launch_unchecked::<VoidDestination, StoredTileOperand>(
                 client,
                 cube_count,
                 cube_dim,
+                address_type,
                 1,
                 operands,
                 ComptimeOptionArgs::None,

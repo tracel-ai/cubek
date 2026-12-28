@@ -14,10 +14,11 @@ use cubecl::zspace::metadata::Metadata;
 use cubecl::zspace::{Shape, Strides, shape};
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
-    CubeShuffleRegionMatmulRoutineSettings, CubeStagedMatmulRoutine,
-    CubeStagedTmaStoredMatmulRoutine, CubeStagedTmaStoredMatmulRoutineSettings, MatmulRoutine,
+    CandidateGroup, CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
+    MatmulCandidate, MatmulTensors,
 };
 use cubek_matmul::tiled::storage;
+use cubek_microkernel::matmul::MatmulRowsKind;
 use cubek_microkernel::matmul::cube::CubeShuffleMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneFragmentRowsAlong;
 use cubek_std::Hardware;
@@ -25,12 +26,10 @@ use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::Operand;
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, M, N};
-use cubek_std::routine::Routine;
 use cubek_swiglu::kernels::{
-    BoundElement, CubeShuffleGatedProductRoutine, CubeShuffleGatedProductRoutineSettings,
-    CubeStagedGatedProductRoutine, CubeSwigluRoutine, GateActivation, GatedEpilogue, GatedOutput,
-    GatedOutputFormat, GatedProductCall, GatedQuantizedLayout, GatedQuantizedOutput, GatedSink,
-    Nvfp4LayoutSpec, SwigluCall, SwigluRoutineCandidate,
+    BoundElement, GateActivation, GatedCandidate, GatedEpilogue, GatedOutput, GatedOutputFormat,
+    GatedProductCall, GatedQuantizedLayout, GatedQuantizedOutput, GatedRoutineSettings, GatedSink,
+    Nvfp4LayoutSpec, SwigluCall, SwigluCandidate,
 };
 use cubek_test_utils::{HostData, HostDataType, InputDataType, TestInput};
 
@@ -68,23 +67,31 @@ fn the_gated_product_matches_the_product_then_swiglu() {
     let mut matched = 0;
     for rows in ROWS {
         let activation = nvfp4_matrix(&client, rows, K_EXTENT, 3 + rows, M, |row| row);
-        for settings in CubeStagedGatedProductRoutine::settings(&hw) {
+        for candidate in GatedCandidate::staged_list(&hw) {
+            let GatedRoutineSettings::Staged {
+                microkernel,
+                filling_planes_count,
+                cube_order,
+            } = candidate.settings()
+            else {
+                unreachable!("staged_list yields Staged settings");
+            };
             let call = gated_call(&client, &activation, &weight, rows, ROLE);
-            let prepared = call.problem().and_then(|problem| {
-                CubeStagedGatedProductRoutine::prepare(&hw, &problem, &settings)
-            });
-            let (blueprint, grid) = match prepared {
+            let prepared = match call
+                .problem()
+                .and_then(|problem| candidate.prepare(&problem))
+            {
                 Ok(prepared) => prepared,
                 Err(decline) if !decline.is_broken() => {
-                    println!("skipped {settings} at {rows} rows: {decline}");
+                    println!("skipped {candidate} at {rows} rows: {decline}");
                     continue;
                 }
-                Err(decline) => panic!("{settings} at {rows} rows is broken: {decline:?}"),
+                Err(decline) => panic!("{candidate} at {rows} rows is broken: {decline:?}"),
             };
             let plain_settings = CubeStagedTmaStoredMatmulRoutineSettings {
-                microkernel: settings.product.microkernel,
-                filling_planes: settings.product.filling_planes,
-                cube_order: settings.product.cube_order,
+                microkernel,
+                filling_planes: filling_planes_count,
+                cube_order,
             };
             let expected = match product_then_swiglu(
                 &hw,
@@ -97,16 +104,16 @@ fn the_gated_product_matches_the_product_then_swiglu() {
             ) {
                 Ok(expected) => expected,
                 Err(decline) if !decline.is_broken() => {
-                    println!("skipped {settings} at {rows} rows, no plain product: {decline}");
+                    println!("skipped {candidate} at {rows} rows, no plain product: {decline}");
                     continue;
                 }
                 Err(decline) => {
-                    panic!("the plain product at {settings} is broken: {decline:?}")
+                    panic!("the plain product at {candidate} is broken: {decline:?}")
                 }
             };
-            CubeStagedGatedProductRoutine
-                .launch(&call, blueprint, grid)
-                .unwrap_or_else(|decline| panic!("{settings} at {rows} rows: {decline:?}"));
+            candidate
+                .launch_prepared(&call, &prepared)
+                .unwrap_or_else(|decline| panic!("{candidate} at {rows} rows: {decline:?}"));
             let GatedOutput::Half { half, .. } = call.output else {
                 unreachable!("gated_call builds a Half output");
             };
@@ -116,7 +123,7 @@ fn the_gated_product_matches_the_product_then_swiglu() {
                 &gated,
                 &expected,
                 rows,
-                &format!("{settings} at {rows} rows"),
+                &format!("{candidate} at {rows} rows"),
             );
             matched += 1;
         }
@@ -136,7 +143,7 @@ fn the_gated_product_records_exact_amax_while_gating() {
     let mut matched = 0;
     for rows in [1usize, 37, 65, 512] {
         let activation = nvfp4_matrix(&client, rows, K_EXTENT, 3 + rows, M, |row| row);
-        for settings in CubeStagedGatedProductRoutine::settings(&hw) {
+        for candidate in GatedCandidate::staged_list(&hw) {
             let amax = TestInput::builder(client.clone(), shape![1])
                 .dtype(ElemType::Float(FloatKind::F32))
                 .zeros()
@@ -148,17 +155,17 @@ fn the_gated_product_records_exact_amax_while_gating() {
             {
                 *slot = Some(amax.clone());
             }
-            let prepared = call.problem().and_then(|problem| {
-                CubeStagedGatedProductRoutine::prepare(&hw, &problem, &settings)
-            });
-            let (blueprint, grid) = match prepared {
+            let prepared = match call
+                .problem()
+                .and_then(|problem| candidate.prepare(&problem))
+            {
                 Ok(prepared) => prepared,
                 Err(decline) if !decline.is_broken() => continue,
-                Err(decline) => panic!("{settings} at {rows} rows is broken: {decline:?}"),
+                Err(decline) => panic!("{candidate} at {rows} rows is broken: {decline:?}"),
             };
-            CubeStagedGatedProductRoutine
-                .launch(&call, blueprint, grid)
-                .unwrap_or_else(|decline| panic!("{settings} at {rows} rows: {decline:?}"));
+            candidate
+                .launch_prepared(&call, &prepared)
+                .unwrap_or_else(|decline| panic!("{candidate} at {rows} rows: {decline:?}"));
             let GatedOutput::Half { half, .. } = call.output else {
                 unreachable!("gated_call builds a Half output");
             };
@@ -171,13 +178,13 @@ fn the_gated_product_records_exact_amax_while_gating() {
             }
             assert!(
                 expected_max > 0.0,
-                "{settings} at {rows} rows: expected non-trivial gated output"
+                "{candidate} at {rows} rows: expected non-trivial gated output"
             );
             let got = HostData::from_tensor_handle(&client, amax, HostDataType::F32).get_f32(&[0]);
             assert_eq!(
                 got.to_bits(),
                 expected_max.to_bits(),
-                "{settings} at {rows} rows: amax {got} != expected {expected_max}"
+                "{candidate} at {rows} rows: amax {got} != expected {expected_max}"
             );
             matched += 1;
         }
@@ -212,17 +219,20 @@ fn the_gated_f16_packed_product_matches_the_product_then_swiglu() {
             .dtype(F16)
             .zeros()
             .generate_without_host_data();
-        let plain_settings = CubeStagedMatmulRoutine::packed_settings(&hw);
+        let plain_settings = CubeStagedMatmulRoutineSettings::packed_list(&hw);
         let mut plain_ok = false;
-        for s in &plain_settings {
-            match CubeStagedMatmulRoutine::launch_into(
-                &hw,
-                &client,
-                activation.clone(),
-                alone.clone(),
-                PlainTensor::from_handle(both.clone()),
-                s,
-            ) {
+        let plain_tensors = MatmulTensors::writing_into(
+            &client,
+            activation.clone(),
+            alone.clone(),
+            PlainTensor::from_handle(both.clone()),
+            MatmulRowsKind::Tiled,
+        )
+        .expect("plain reference tensors bind");
+        for &s in &plain_settings {
+            match MatmulCandidate::from_settings(hw.clone(), s.into(), CandidateGroup::Packed)
+                .launch(&plain_tensors)
+            {
                 Ok(()) => {
                     plain_ok = true;
                     break;
@@ -239,22 +249,28 @@ fn the_gated_f16_packed_product_matches_the_product_then_swiglu() {
         let expected_handle =
             run_swiglu(&hw, &client, both).expect("SwiGLU launches on plain output");
         let expected = HostData::from_tensor_handle(&client, expected_handle, HostDataType::F32);
-        for settings in CubeStagedGatedProductRoutine::settings(&hw) {
-            if settings.product.filling_planes > 0 {
+        for candidate in GatedCandidate::staged_list(&hw) {
+            if matches!(
+                candidate.settings(),
+                GatedRoutineSettings::Staged {
+                    filling_planes_count,
+                    ..
+                } if filling_planes_count > 0
+            ) {
                 continue;
             }
             let call = gated_call(&client, &activation, &weight, rows, role);
-            let prepared = call.problem().and_then(|problem| {
-                CubeStagedGatedProductRoutine::prepare(&hw, &problem, &settings)
-            });
-            let (blueprint, grid) = match prepared {
+            let prepared = match call
+                .problem()
+                .and_then(|problem| candidate.prepare(&problem))
+            {
                 Ok(prepared) => prepared,
                 Err(decline) if !decline.is_broken() => continue,
-                Err(decline) => panic!("{settings} at {rows} rows is broken: {decline:?}"),
+                Err(decline) => panic!("{candidate} at {rows} rows is broken: {decline:?}"),
             };
-            CubeStagedGatedProductRoutine
-                .launch(&call, blueprint, grid)
-                .unwrap_or_else(|decline| panic!("{settings} at {rows} rows: {decline:?}"));
+            candidate
+                .launch_prepared(&call, &prepared)
+                .unwrap_or_else(|decline| panic!("{candidate} at {rows} rows: {decline:?}"));
             let GatedOutput::Half { half, .. } = call.output else {
                 unreachable!("gated_call builds a Half output");
             };
@@ -264,7 +280,7 @@ fn the_gated_f16_packed_product_matches_the_product_then_swiglu() {
                     let (a, e) = (gated.get_f32(&[row, col]), expected.get_f32(&[row, col]));
                     assert!(
                         (a - e).abs() <= 2e-2 * e.abs().max(1.0),
-                        "{settings} at {rows} rows: [{row}, {col}] is {a}, expected {e}"
+                        "{candidate} at {rows} rows: [{row}, {col}] is {a}, expected {e}"
                     );
                 }
             }
@@ -276,7 +292,7 @@ fn the_gated_f16_packed_product_matches_the_product_then_swiglu() {
     }
 }
 
-/// `CubeShuffleGatedProductRoutine` over an `f16` activation and paired NVFP4 tile-order weight
+/// `GatedCandidate` shuffle schedules over an `f16` activation and paired NVFP4 tile-order weight
 /// matches an exact `f32` CPU reference across `b ∈ {1, 5, 8, 16, 25, 32}`, both `Swiglu` and
 /// `SwigluAmax` sinks, and both uncapped and persistent (`cubes_per_worker = 2`) schedules.
 #[test]
@@ -286,12 +302,18 @@ fn cube_shuffle_gated_product_matches_reference() {
     let k = 512usize;
     let role = 64usize;
     let weight = weight_in(&client, k, 2 * role, ColumnRoles::Pairs);
-    let settings: Vec<_> = CubeShuffleGatedProductRoutine::settings(&hw)
+    let candidates: Vec<_> = GatedCandidate::shuffle_list(&hw)
         .into_iter()
-        .filter(|s| {
+        .filter(|c| {
             matches!(
-                s.product.cubes_per_worker.map(core::num::NonZeroUsize::get),
-                None | Some(2)
+                c.settings(),
+                GatedRoutineSettings::Shuffle {
+                    cubes_per_worker_count,
+                    ..
+                } if matches!(
+                    cubes_per_worker_count.map(core::num::NonZeroUsize::get),
+                    None | Some(2)
+                )
             )
         })
         .collect();
@@ -314,7 +336,7 @@ fn cube_shuffle_gated_product_matches_reference() {
         let expected = cpu_gated_reference(&act_values, &weight_f32, rows, role, k);
 
         for with_amax in [false, true] {
-            for setting in &settings {
+            for candidate in &candidates {
                 let amax = with_amax.then(|| {
                     TestInput::builder(client.clone(), shape![1])
                         .dtype(ElemType::Float(FloatKind::F32))
@@ -328,20 +350,20 @@ fn cube_shuffle_gated_product_matches_reference() {
                 {
                     *slot = amax.clone();
                 }
-                let prepared = call.problem().and_then(|problem| {
-                    CubeShuffleGatedProductRoutine::prepare(&hw, &problem, setting)
-                });
-                let (blueprint, grid) = match prepared {
+                let prepared = match call
+                    .problem()
+                    .and_then(|problem| candidate.prepare(&problem))
+                {
                     Ok(prepared) => prepared,
                     Err(decline) if !decline.is_broken() => continue,
                     Err(decline) => {
-                        panic!("{setting} (b={rows}, amax={with_amax}) is broken: {decline:?}")
+                        panic!("{candidate} (b={rows}, amax={with_amax}) is broken: {decline:?}")
                     }
                 };
-                CubeShuffleGatedProductRoutine
-                    .launch(&call, blueprint, grid)
+                candidate
+                    .launch_prepared(&call, &prepared)
                     .unwrap_or_else(|decline| {
-                        panic!("{setting} (b={rows}, amax={with_amax}): {decline:?}")
+                        panic!("{candidate} (b={rows}, amax={with_amax}): {decline:?}")
                     });
                 let GatedOutput::Half { half, .. } = call.output else {
                     unreachable!("gated_call builds a Half output");
@@ -355,21 +377,21 @@ fn cube_shuffle_gated_product_matches_reference() {
                         expected_max = expected_max.max(actual.abs());
                         assert!(
                             (actual - ref_val).abs() <= 2e-2 * ref_val.abs().max(1.0),
-                            "{setting} (b={rows}, amax={with_amax}): [{row}, {col}] is {actual}, expected {ref_val}"
+                            "{candidate} (b={rows}, amax={with_amax}): [{row}, {col}] is {actual}, expected {ref_val}"
                         );
                     }
                 }
                 if let Some(amax) = amax {
                     assert!(
                         expected_max > 0.0,
-                        "{setting} (b={rows}): expected non-trivial gated output"
+                        "{candidate} (b={rows}): expected non-trivial gated output"
                     );
                     let got = HostData::from_tensor_handle(&client, amax, HostDataType::F32)
                         .get_f32(&[0]);
                     assert_eq!(
                         got.to_bits(),
                         expected_max.to_bits(),
-                        "{setting} (b={rows}): amax {got} != expected {expected_max}"
+                        "{candidate} (b={rows}): amax {got} != expected {expected_max}"
                     );
                 }
                 matched += 1;
@@ -413,27 +435,26 @@ fn cube_shuffle_dual_role_nvfp4_fragment_grids_match_reference() {
         let expected = cpu_gated_reference(&act_values, &weight_f32, rows, role, k);
 
         for cubes_per_worker in [None, core::num::NonZeroUsize::new(2)] {
-            let setting = CubeShuffleGatedProductRoutineSettings {
-                product: CubeShuffleRegionMatmulRoutineSettings {
-                    microkernel: CubeShuffleMatmulMicrokernelSettings::fragments_grid(
-                        along_m, along_n, 8, 4, rows_along,
-                    ),
-                    cubes_per_worker,
-                },
-            };
+            let setting = GatedRoutineSettings::shuffle(
+                CubeShuffleMatmulMicrokernelSettings::fragments_grid(
+                    along_m, along_n, 8, 4, rows_along,
+                ),
+                cubes_per_worker,
+            );
+            let candidate = GatedCandidate::new(setting, &hw);
             let call = gated_call(&client, &activation, &weight, rows, role);
-            let prepared = call.problem().and_then(|problem| {
-                CubeShuffleGatedProductRoutine::prepare(&hw, &problem, &setting)
-            });
-            let (blueprint, grid) = match prepared {
+            let prepared = match call
+                .problem()
+                .and_then(|problem| candidate.prepare(&problem))
+            {
                 Ok(prepared) => prepared,
                 Err(decline) if !decline.is_broken() => continue,
-                Err(decline) => panic!("{setting} (m={rows}, n={role}) is broken: {decline:?}"),
+                Err(decline) => panic!("{candidate} (m={rows}, n={role}) is broken: {decline:?}"),
             };
-            CubeShuffleGatedProductRoutine
-                .launch(&call, blueprint, grid)
+            candidate
+                .launch_prepared(&call, &prepared)
                 .unwrap_or_else(|decline| {
-                    panic!("{setting} (m={rows}, n={role}) failed launch: {decline:?}")
+                    panic!("{candidate} (m={rows}, n={role}) failed launch: {decline:?}")
                 });
             let GatedOutput::Half { half, .. } = call.output else {
                 unreachable!("gated_call builds a Half output");
@@ -445,7 +466,7 @@ fn cube_shuffle_dual_role_nvfp4_fragment_grids_match_reference() {
                     let ref_val = expected[row * role + col];
                     assert!(
                         (actual - ref_val).abs() <= 2e-2 * ref_val.abs().max(1.0),
-                        "{setting} (m={rows}, n={role}): [{row}, {col}] is {actual}, expected {ref_val}"
+                        "{candidate} (m={rows}, n={role}): [{row}, {col}] is {actual}, expected {ref_val}"
                     );
                 }
             }
@@ -455,6 +476,124 @@ fn cube_shuffle_dual_role_nvfp4_fragment_grids_match_reference() {
 
     if matched == 0 {
         println!("skipped: the device declined every dual-role NVFP4 fragment grid as Unsupported");
+    }
+}
+
+mod direct_buffer_sink {
+    use cubecl::tile::launch::{Destination, DestinationLaunch};
+    use cubecl::tile::{Partitioning, Tile, TileTensor, TileTensorLaunch};
+    use cubecl::{self as cubecl, cube, prelude::*};
+
+    /// Minimal [`DestinationLaunch`] sink writing directly into a caller-bound `TileTensorLaunch`
+    /// constructed from `Unbound`.
+    pub struct DirectBufferSink;
+
+    #[cube]
+    impl Destination for DirectBufferSink {
+        type Arg<E: Numeric> = TileTensor<'static>;
+        type Served<E: Numeric> = Tile;
+
+        fn serve<E: Numeric, V: Size>(arg: &mut Self::Arg<E>, partitioning: &Partitioning) -> Tile {
+            arg.tile_mut(partitioning)
+        }
+    }
+
+    impl DestinationLaunch for DirectBufferSink {
+        type Operand = TileTensorLaunch;
+
+        fn arg<E: Numeric>(operand: Self::Operand) -> TileTensorLaunch {
+            operand
+        }
+    }
+}
+
+/// `GatedCandidate::prepare_sink_unbound` prepares a `GatedProductSink` for float SwiGLU and
+/// writes the same result through `SinkLaunch::launch` as a direct gated launch.
+#[test]
+fn gated_product_sink_matches_direct_launch() {
+    use cubecl::tile::TileTensorLaunch;
+    use cubecl::tile::launch::SinkLaunch;
+    use cubek_std::sink::SinkContract;
+    use direct_buffer_sink::DirectBufferSink;
+
+    let client = cubecl::test_device().client();
+    let hw = Hardware::from_client(&client);
+    let k = 512usize;
+    let role = 64usize;
+    let rows = 8usize;
+    let weight = weight_in(&client, k, 2 * role, ColumnRoles::Pairs);
+    let act_values: Vec<f32> = (0..rows * k)
+        .map(|i| ((hashed(i, 73) % 16) as f32 - 8.0) / 16.0)
+        .collect();
+    let act_handle = TestInput::builder(client.clone(), shape![rows, k])
+        .dtype(F16)
+        .custom(act_values)
+        .generate_without_host_data();
+    let activation = StoredTensor::plain(PlainTensor::from_handle(act_handle));
+
+    let mut tested_staged = false;
+    let mut tested_shuffle = false;
+    for candidate in GatedCandidate::list(&hw) {
+        let is_staged = matches!(candidate.settings(), GatedRoutineSettings::Staged { .. });
+        if (is_staged && tested_staged) || (!is_staged && tested_shuffle) {
+            continue;
+        }
+        let sink = match candidate.prepare_sink_unbound(
+            &client,
+            activation.clone(),
+            weight.clone(),
+            F16,
+            SinkContract::default(),
+        ) {
+            Ok(sink) => sink,
+            Err(decline) if !decline.is_broken() => continue,
+            Err(decline) => panic!("{candidate} sink prepare is broken: {decline:?}"),
+        };
+        assert_eq!(sink.elements(), rows * role);
+        let direct_call = gated_call(&client, &activation, &weight, rows, role);
+        candidate
+            .launch(&direct_call)
+            .unwrap_or_else(|decline| panic!("{candidate} direct launch failed: {decline:?}"));
+        let GatedOutput::Half { half: direct, .. } = direct_call.output else {
+            unreachable!("gated_call builds Half output");
+        };
+        let sink_out = TestInput::builder(client.clone(), shape![rows, role])
+            .dtype(F16)
+            .zeros()
+            .generate_without_host_data();
+        let mut binding = PlainTensor::from_handle(sink_out.clone()).binding().clone();
+        sink.launch::<DirectBufferSink>(|unbound| {
+            binding.shape = unbound.geometry.shape().iter().copied().collect();
+            binding.strides = unbound.geometry.strides().iter().copied().collect();
+            TileTensorLaunch::new(
+                binding.into_tensor_arg(),
+                F16,
+                unbound.vector_value_count,
+                unbound.spec,
+            )
+        });
+        let expected = HostData::from_tensor_handle(&client, direct, HostDataType::F32);
+        let actual = HostData::from_tensor_handle(&client, sink_out, HostDataType::F32);
+        for row in 0..rows {
+            for col in 0..role {
+                assert_eq!(
+                    actual.get_f32(&[row, col]).to_bits(),
+                    expected.get_f32(&[row, col]).to_bits(),
+                    "{candidate}: sink output [{row}, {col}] differs from direct launch"
+                );
+            }
+        }
+        if is_staged {
+            tested_staged = true;
+        } else {
+            tested_shuffle = true;
+        }
+        if tested_staged && tested_shuffle {
+            break;
+        }
+    }
+    if !tested_staged && !tested_shuffle {
+        println!("skipped: the device declined every gated sink candidate as Unsupported");
     }
 }
 
@@ -540,22 +679,23 @@ fn product_then_swiglu(
         .dtype(F16)
         .zeros()
         .generate_without_host_data();
-    CubeStagedTmaStoredMatmulRoutine::launch_into(
-        hw,
+    let tensors = MatmulTensors::writing_into(
         client,
         activation.clone(),
         weight.clone(),
         PlainTensor::from_handle(both.clone()),
-        settings,
+        MatmulRowsKind::Tiled,
     )?;
+    MatmulCandidate::from_settings(hw.clone(), (*settings).into(), CandidateGroup::Either)
+        .launch(&tensors)?;
     run_swiglu(hw, client, both)
 }
 
 fn run_swiglu(hw: &Hardware, client: &Client, both: TensorHandle) -> Result<TensorHandle, Decline> {
-    let swiglu = SwigluRoutineCandidate::list(CubeSwigluRoutine, hw)
+    let swiglu = SwigluCandidate::list(hw)
         .into_iter()
         .next()
-        .expect("the cube SwiGLU lists a setting");
+        .expect("SwiGLU lists a candidate");
     swiglu.launch(&SwigluCall {
         client: client.clone(),
         both: PlainTensor::from_handle(both),
@@ -803,18 +943,26 @@ fn check_gated_nvfp4_case(
     scales_len: usize,
 ) -> usize {
     let mut matched = 0usize;
-    for settings in CubeStagedGatedProductRoutine::settings(hw) {
+    for candidate in GatedCandidate::staged_list(hw) {
+        let GatedRoutineSettings::Staged {
+            microkernel,
+            filling_planes_count,
+            cube_order,
+        } = candidate.settings()
+        else {
+            unreachable!("staged_list yields Staged settings");
+        };
         let plain_settings = CubeStagedTmaStoredMatmulRoutineSettings {
-            microkernel: settings.product.microkernel,
-            filling_planes: settings.product.filling_planes,
-            cube_order: settings.product.cube_order,
+            microkernel,
+            filling_planes: filling_planes_count,
+            cube_order,
         };
         let expected =
             match product_then_swiglu(hw, client, activation, alone, rows, n_half, &plain_settings)
             {
                 Ok(expected) => expected,
                 Err(decline) if !decline.is_broken() => continue,
-                Err(decline) => panic!("plain product at {settings} is broken: {decline:?}"),
+                Err(decline) => panic!("plain product at {candidate} is broken: {decline:?}"),
             };
         let expected_host = HostData::from_tensor_handle(client, expected, HostDataType::F32);
         let mut bound_val = 0.0f32;
@@ -846,24 +994,24 @@ fn check_gated_nvfp4_case(
                 layout,
             }),
         };
-        let prepared = call
+        let prepared = match call
             .problem()
-            .and_then(|problem| CubeStagedGatedProductRoutine::prepare(hw, &problem, &settings));
-        let (blueprint, grid) = match prepared {
+            .and_then(|problem| candidate.prepare(&problem))
+        {
             Ok(prepared) => prepared,
             Err(decline) if !decline.is_broken() => continue,
-            Err(decline) => panic!("{settings} ({layout:?}) is broken: {decline:?}"),
+            Err(decline) => panic!("{candidate} ({layout:?}) is broken: {decline:?}"),
         };
-        CubeStagedGatedProductRoutine
-            .launch(&call, blueprint, grid)
-            .unwrap_or_else(|decline| panic!("{settings} ({layout:?}): {decline:?}"));
+        candidate
+            .launch_prepared(&call, &prepared)
+            .unwrap_or_else(|decline| panic!("{candidate} ({layout:?}): {decline:?}"));
 
         let global_bytes = client.read_one(out_global).expect("read global scale");
         let actual_global = f32::from_le_bytes(global_bytes[..4].try_into().unwrap());
         let expected_global = ((bound_val * 2.0 / 12.0) / 448.0).max(f32::MIN_POSITIVE);
         assert!(
             (actual_global - expected_global).abs() <= expected_global * 1e-5 + 1e-7,
-            "{settings}: global scale {actual_global} vs {expected_global}"
+            "{candidate}: global scale {actual_global} vs {expected_global}"
         );
         let words_bytes = client.read_one(out_words).expect("read words");
         let scales_bytes = client.read_one(out_scales).expect("read scales");
@@ -887,7 +1035,7 @@ fn check_gated_nvfp4_case(
             &scales,
             actual_global,
             layout,
-            &format!("{settings} ({layout:?})"),
+            &format!("{candidate} ({layout:?})"),
         );
         matched += 1;
     }

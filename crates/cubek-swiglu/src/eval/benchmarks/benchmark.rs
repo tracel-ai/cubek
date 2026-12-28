@@ -7,6 +7,7 @@ use cubecl::{
     tile::{kind::Field, layout::Stagger},
     zspace::Shape,
 };
+use cubek_compose::PreparedLaunch;
 use cubek_matmul::{
     kernels::tensor::{PlainTensor, StoredTensor},
     tiled::storage::{self, StoredValues, stored_tile, tile_words},
@@ -20,14 +21,10 @@ use cubek_std::{
         tile_order::{self, TileOrder, nvfp4_row_scheme},
     },
     matmul_dimensions::{K, M, N},
-    routine::{Grid, Routine},
 };
 use cubek_test_utils::{Nvfp4Out, RunSamples, TestInput};
 
-use crate::kernels::{
-    CubeStagedGatedProductRoutine, CubeSwigluRoutine, GatedOutput, GatedProductCall, SwigluCall,
-    SwigluRoutineCandidate,
-};
+use crate::kernels::{GatedCandidate, GatedOutput, GatedProductCall, SwigluCall, SwigluCandidate};
 
 use super::{SwigluKind, SwigluSpec, SwigluStrategy};
 
@@ -105,14 +102,14 @@ enum SwigluOut {
 #[derive(Clone)]
 enum SwigluInputs {
     Standalone {
-        candidate: SwigluRoutineCandidate<CubeSwigluRoutine>,
+        candidate: SwigluCandidate,
         both: TensorHandle,
         out: SwigluOut,
     },
     Gated {
+        candidate: GatedCandidate,
         call: Box<GatedProductCall>,
-        blueprint: Box<<CubeStagedGatedProductRoutine as Routine>::Blueprint>,
-        grid: Grid,
+        prepared: PreparedLaunch,
     },
 }
 
@@ -231,10 +228,10 @@ fn prepare_standalone(
     spec: SwigluSpec,
     out: SwigluOut,
 ) -> Result<SwigluInputs, String> {
-    let candidate = SwigluRoutineCandidate::list(CubeSwigluRoutine, hw)
+    let candidate = SwigluCandidate::list(hw)
         .into_iter()
         .next()
-        .ok_or_else(|| "CubeSwigluRoutine lists no candidate".to_string())?;
+        .ok_or_else(|| "SwigluCandidate lists no candidate".to_string())?;
     let both = uniform(
         client,
         vec![spec.rows, 2 * spec.dim],
@@ -266,12 +263,19 @@ fn prepare_gated_call(
         output: GatedOutput::Half { half, amax: None },
     });
     let problem = call.problem().map_err(|e| format!("{e}"))?;
-    let (blueprint, grid) = CubeStagedGatedProductRoutine::prepare_first_served(hw, &problem)
-        .map_err(|e| format!("{e}"))?;
+    let (candidate, prepared) = GatedCandidate::staged_list(hw)
+        .into_iter()
+        .find_map(|candidate| {
+            candidate
+                .prepare(&problem)
+                .ok()
+                .map(|prepared| (candidate, prepared))
+        })
+        .ok_or_else(|| "no staged gated candidate served the benchmark problem".to_string())?;
     Ok(SwigluInputs::Gated {
+        candidate,
         call,
-        blueprint: Box::new(blueprint),
-        grid,
+        prepared,
     })
 }
 
@@ -310,7 +314,7 @@ fn prepare_gated_nvfp4(
 
 fn execute_standalone(
     client: &Client,
-    candidate: SwigluRoutineCandidate<CubeSwigluRoutine>,
+    candidate: SwigluCandidate,
     both: TensorHandle,
     out: SwigluOut,
 ) -> Result<(), String> {
@@ -367,11 +371,11 @@ impl Benchmark for SwigluBench {
                 out,
             } => execute_standalone(&self.client, candidate, both, out),
             SwigluInputs::Gated {
+                candidate,
                 call,
-                blueprint,
-                grid,
-            } => CubeStagedGatedProductRoutine
-                .launch(&call, *blueprint, grid)
+                prepared,
+            } => candidate
+                .launch_prepared(&call, &prepared)
                 .map_err(|e| format!("{e}")),
         }
     }

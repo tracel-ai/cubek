@@ -6,8 +6,8 @@ use cubecl::prelude::ComptimeOptionArgs;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::StoredTileOperand;
 use cubek_compose::{
-    CompositionBlueprint, KernelOperandsLaunch, MapMicrokernel, RawOutputsLaunch, RawTensorLaunch,
-    VoidDestination, unit_composition_kernel,
+    AttentionMicrokernel, CompositionBlueprint, KernelOperandsLaunch, RawOutputsLaunch,
+    RawTensorLaunch, VoidDestination, unit_composition_kernel,
 };
 use cubek_std::scope::Scope;
 
@@ -184,7 +184,8 @@ impl UnitBlockPagesAttentionRoutine {
                 partitioning.space().clone(),
             )
         })?;
-        let composed = CompositionBlueprint::for_map(Scope::Unit, MapMicrokernel::UnitBlockPages);
+        let composed =
+            CompositionBlueprint::for_attention(Scope::Unit, AttentionMicrokernel::UnitBlockPages);
         let operands = KernelOperandsLaunch::raw_inputs(
             RawTensorLaunch::u32(args.blocks.binding().clone().into_tensor_arg()),
             Some(RawTensorLaunch::u32(
@@ -203,11 +204,15 @@ impl UnitBlockPagesAttentionRoutine {
         let u32_elem = ElemType::UInt(UIntKind::U32);
         // SAFETY: every unit past `block_pages.len()` writes nothing; each writes its own entry
         // and clamps its page column and pool page index.
+        let address_type = operands
+            .required_address_type()
+            .max(raw_out.required_address_type());
         unsafe {
             unit_composition_kernel::launch_unchecked::<VoidDestination, StoredTileOperand>(
                 client,
                 grid.launch.cube_count.clone(),
                 grid.launch.cube_dim,
+                address_type,
                 1,
                 operands,
                 ComptimeOptionArgs::None,

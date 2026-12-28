@@ -15,7 +15,7 @@
 //!   `PlaneShuffleMatmulMicrokernel`, `PlaneWindowMatmulMicrokernel`,
 //!   `CubeStagedMatmulMicrokernel`, `CubeShuffleMatmulMicrokernel`,
 //!   `HypercubeStagedMatmulMicrokernel`, `CubeStagedMatmulResolved`, `CubeShuffleMatmulResolved`,
-//!   `HypercubeStagedMatmulResolved`, and `MatmulMicrokernel`.
+//!   `HypercubeStagedMatmulResolved`, `BiasEpilogue`, and `MatmulMicrokernel`.
 //! - `attention`: `UnitAttentionMicrokernel`, `PlaneFragmentAttentionMicrokernel`,
 //!   `PlaneShuffleAttentionMicrokernel`, `CubeStagedAttentionMicrokernel`,
 //!   `CubeUnstagedAttentionMicrokernel`, `HypercubeStagedAttentionMicrokernel`,
@@ -37,17 +37,16 @@
 //!   `UnitGroupColumnWriteMicrokernel`, `UnitPartialStoreMicrokernel`, and
 //!   `ReduceCarrierFamily` (`ValuesReduceCarrierFamily`, `IndexedReduceCarrierFamily`,
 //!   `TopKReduceCarrierFamily`, `TopValuesReduceCarrierFamily`).
+//! - `radix_top_k`: `CubeRadixTopKMicrokernel`, `HypercubeRadixTopKMicrokernel`, and `OrderKey`.
 //! - `zero`: `UnitDirectZeroMicrokernel`.
-//! - `rms_norm`: `CubeGroupsRmsNormMicrokernel`.
-//! - `swiglu`: `CubeRegionSwigluMicrokernel` and
-//!   `CubeRegionNvfp4SwigluMicrokernel` (quantizing to `Nvfp4Packing`).
-//! - `map`: `CubeMapMicrokernel`.
+//! - `map`: `UnitMapMicrokernel`, `PlaneMapMicrokernel`, `CubeMapMicrokernel`,
+//!   `CubeRegionMapMicrokernel`, `CubeRegionNvfp4MapMicrokernel`, `CubeTileCastMicrokernel`,
+//!   `PrngState`, `LinearFilter`, `CubicFilter`, and `LanczosFilter`.
 //! - `row_reduce`: `PlaneRowReduceMicrokernel`, `CubeRowReduceMicrokernel`, and
 //!   `CubeGroupsRowReduceMicrokernel`.
-//! - `row_store`: `CubeStore` and `OwnerLines`.
-//! - `interpolate`: `CubeInterpolateMicrokernel`.
 //! - `window_reduce`: `CubeWindowReduceMicrokernel`.
-//! - `random`: `Distribution`, `PrngState`, `UnitRandomMicrokernel`, and `PlaneRandomMicrokernel`.
+//! - `fft`: `CubeFftMicrokernel` and `UnitFftMicrokernel`.
+//! - `row_store`: `CubeStore`, `OwnerLines`, and `Nvfp4Packing`.
 //!
 //! A folder per problem, behind its family's feature: what the problem is in its `base`, beside a
 //! folder per scope. What every family shares, as the ring a staged walk holds its stages in, is
@@ -60,26 +59,22 @@ pub mod arrival;
 pub mod attention;
 #[cfg(feature = "attention-backward")]
 pub mod attention_backward;
-#[cfg(feature = "interpolate")]
-pub mod interpolate;
+#[cfg(feature = "fft")]
+pub mod fft;
 #[cfg(feature = "map")]
 pub mod map;
 #[cfg(feature = "matmul")]
 pub mod matmul;
-#[cfg(feature = "random")]
-pub mod random;
+#[cfg(feature = "radix-top-k")]
+pub mod radix_top_k;
 #[cfg(feature = "reduce")]
 pub mod reduce;
-#[cfg(feature = "rms-norm")]
-pub mod rms_norm;
 #[cfg(feature = "row-reduce")]
 pub mod row_reduce;
 #[cfg(feature = "row-store")]
 pub mod row_store;
 #[cfg(feature = "split-keys-merge")]
 pub mod split_keys_merge;
-#[cfg(feature = "swiglu")]
-pub mod swiglu;
 #[cfg(feature = "window-reduce")]
 pub mod window_reduce;
 #[cfg(feature = "zero")]

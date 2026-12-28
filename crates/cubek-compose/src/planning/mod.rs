@@ -13,8 +13,11 @@ mod topological;
 mod validator;
 
 pub use ir::{
-    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MapMicrokernel,
-    MicrokernelComposition, MicrokernelNode, ReduceMicrokernel,
+    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel,
+    CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode, CubeWindowContractNode,
+    DomainTransformMicrokernel, HypercubeShuffleContractNode, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode, Nvfp4OutputLayoutKind, PlaneWindowContractNode,
+    ReduceMicrokernel, RegionEpilogue,
 };
 pub use node::{ProblemCompositionParts, ProblemNode};
 pub use stage::StageProblem;

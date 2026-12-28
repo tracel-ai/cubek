@@ -1,105 +1,319 @@
-//! Public prepared-launch facade ([`PreparedLaunch`]) and runtime payload ([`LaunchOperands`]).
+//! Public prepared-launch facade ([`PreparedLaunch`]), runtime payload ([`LaunchOperands`]),
+//! and hypercube merge bundle ([`HypercubeMergeArgs`]).
+
+use std::sync::Arc;
 
 use cubecl::client::Client;
-use cubecl::ir::ElemType;
-use cubecl::prelude::BufferArg;
-use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Decline, DestinationLaunch};
+use cubecl::ir::{AddressType, ElemType};
+use cubecl::prelude::{BufferArg, ComptimeOptionArgs, LaunchArg};
+use cubecl::tile::launch::{Decline, DestinationLaunch, StoredTileOperand, TileOperand};
+use cubecl::tile::{Launcher, Space, TileTensorLaunch};
+use cubek_std::Hardware;
+use cubek_std::microkernel::KernelEstimate;
 use cubek_std::routine::Grid;
 use cubek_std::scope::Scope;
-use cubek_std::sink::SinkOutputShape;
+use cubek_std::sink::{SinkContract, SinkOutputShape};
 use cubek_std::tensor::PlainTensor;
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::contract_meta::ContractBindMeta;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
+use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::launch::sink_launcher::SinkLauncher;
+use crate::plan::ExecutionPlan;
 use crate::prepare::PreparedStage;
+use crate::prepare::cache::StageCacheResolver;
+use crate::prepare::contract::cube_staged::CubeStagedContractPreparer;
+use crate::prepare::contract::specs::TiledContractSpecs;
+use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
+use crate::problem::{Composable, CompositionRecorder};
+use crate::routines::HypercubeRoutine;
+use crate::settings::{CubeCompositionSettings, CubeTiledContractSettings, ScopeSettings};
 
 const WORKSPACE_TOO_SMALL: &str =
     "caller-supplied workspace buffer holds fewer bytes than PreparedLaunch::workspace_bytes";
 const ZERO_OUTPUT_WIDTH: &str = "prepared launch output vector width is at least one element";
+const OUTPUT_WIDTH_MISMATCH: &str =
+    "prepared launch output vector width matches PreparedLaunch::width";
 const EMPTY_COMPOSITION: &str = "prepared launch blueprint contains at least one microkernel node";
 const HYPERCUBE_NEEDS_MERGE_ARGS: &str =
     "hypercube prepared launch requires execute_hypercube with bound scratch slots and arrivals";
+const HYPERCUBE_MISSING_PARTIAL_INDICES: &str =
+    "indexed last-arrival hypercube launch requires aux_out1 partial indices";
+const HYPERCUBE_MISSING_SPLIT_SCALARS: &str =
+    "last-arrival hypercube launch requires u32_scalar0 (part count) and u32_scalar1 (value count)";
 const UNSUPPORTED_EXECUTE_SCOPE: &str =
     "prepared launch scope is not served by a composition kernel";
 
-/// Runtime operand payload supplied to [`PreparedLaunch::execute`].
+/// Runtime operand payload supplied to [`PreparedLaunch::execute`],
+/// [`PreparedLaunch::execute_with_input`], or [`PreparedLaunch::execute_hypercube`].
 pub struct LaunchOperands {
     /// Partitioning argument carrying runtime extents and strides.
     pub partitioning: PartitioningArg,
     /// Bound fixed-slot runtime operand bundle.
     pub operands: KernelOperandsLaunch,
-    /// Element types `[accum, lhs, rhs, out]` defining the kernel's numeric type parameters.
+    /// Element types `[accum, lhs, rhs, out]` defining the kernel's numeric type parameters;
+    /// `elements[1]` also supplies the fallback float compute element for nullary pointwise maps.
     pub elements: [ElemType; 4],
     /// Output vector width bound at the destination, in elements.
     pub output_width_count: usize,
 }
 
-/// Validated, client-independent composition launch ready to execute on a matching device.
+/// Optional scratch exchange and auxiliary output bindings passed to
+/// [`PreparedLaunch::execute_hypercube`].
+#[derive(Default)]
+pub struct HypercubeMergeArgs {
+    /// Optional primary auxiliary output tensor (such as reduction indices).
+    pub aux_out0: Option<TileTensorLaunch>,
+    /// Optional secondary auxiliary output tensor (such as partial reduction indices).
+    pub aux_out1: Option<TileTensorLaunch>,
+    /// Optional scratch partial-value tensor (present for last-arrival merges, absent for atomics).
+    pub slots: Option<TileTensorLaunch>,
+    /// Optional zeroed atomic arrival-counter buffer (present for last-arrival merges, absent for
+    /// atomics).
+    pub arrivals: Option<BufferArg>,
+}
+
+impl HypercubeMergeArgs {
+    /// Returns an empty merge bundle for hypercube launches that need no scratch partials or
+    /// auxiliary outputs (such as atomic reductions).
+    pub fn empty() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Debug)]
+struct PreparedLaunchInner {
+    blueprint: CompositionBlueprint,
+    concrete_space: Space,
+    grid: Grid,
+    output_shape: SinkOutputShape,
+    operand_widths: Option<[usize; 3]>,
+    masks_out: bool,
+    uses_tma_store: bool,
+    supports_sink: bool,
+    supports_region_handoff: bool,
+    contract_meta: Option<Box<ContractBindMeta>>,
+    workspace_bytes: usize,
+    workspace_layout: Option<WorkspaceLayout>,
+    estimate: Option<KernelEstimate>,
+}
+
+/// Shared, validated, client-independent composition launch ready to execute on a matching device.
+///
+/// Cloning a [`PreparedLaunch`] bumps an internal [`Arc`] reference count with zero allocation and
+/// preserves the cached tile [`Launcher`] stored inside [`Grid`].
 ///
 /// # Assumptions
 ///
-/// - Operands supplied to [`execute`](Self::execute) match the [`CompositionBlueprint`] and
+/// - Operands supplied to [`execute`](Self::execute), [`execute_with_input`](Self::execute_with_input),
+///   or [`execute_hypercube`](Self::execute_hypercube) match the [`CompositionBlueprint`] and
 ///   [`Grid`] this launch was prepared for.
-/// - Any supplied `workspace` lives on the same [`Client`] passed to [`execute`](Self::execute).
+/// - Any supplied `workspace` lives on the same [`Client`] passed to execution.
 ///
 /// # Guarantees
 ///
-/// - [`execute`](Self::execute) returns [`Decline::Broken`] before launching on the device if the
-///   workspace is smaller than [`workspace_bytes`](Self::workspace_bytes), if `output_width_count`
-///   is zero, or if the blueprint carries no nodes.
+/// - Execution methods return [`Decline::Broken`] before launching on the device if the workspace
+///   is smaller than [`workspace_bytes`](Self::workspace_bytes), if `output_width_count` is zero,
+///   if the blueprint carries no nodes, or if a last-arrival hypercube launch omits its scratch
+///   `slots` or `arrivals`.
 #[derive(Debug, Clone)]
 pub struct PreparedLaunch {
-    blueprint: CompositionBlueprint,
-    grid: Grid,
-    output_shape: SinkOutputShape,
-    workspace_bytes: usize,
+    inner: Arc<PreparedLaunchInner>,
 }
 
 impl PreparedLaunch {
-    /// Constructs a prepared cube-scope launch directly from validated parts.
-    pub fn from_cube_parts(
-        blueprint: CompositionBlueprint,
-        grid: Grid,
-        output_shape: SinkOutputShape,
-        workspace_bytes: usize,
-    ) -> Self {
-        Self {
-            blueprint,
-            grid,
-            output_shape,
-            workspace_bytes,
-        }
+    /// Resolves `problem` on `hw` at `settings` through the zero-allocation structural planner
+    /// cache with [`WorkspacePolicy::Absent`], no explicit [`SinkContract`], and no analytical
+    /// estimate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when description, planning, or scope-routine preparation declines.
+    #[inline]
+    pub fn prepare_composable<P: Composable + ?Sized>(
+        hw: &Hardware,
+        problem: &P,
+        settings: &ScopeSettings,
+    ) -> Result<Self, Decline> {
+        StageCacheResolver::new().resolve(
+            hw,
+            problem,
+            settings,
+            WorkspacePolicy::Absent,
+            None,
+            false,
+        )
+    }
+
+    /// Resolves `problem` on `hw` at `settings` and explicit `workspace` policy through the
+    /// structural planner cache without computing an analytical estimate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when description, planning, workspace admission, or scope-routine
+    /// preparation declines.
+    #[inline]
+    pub fn prepare_composable_with_workspace<P: Composable + ?Sized>(
+        hw: &Hardware,
+        problem: &P,
+        settings: &ScopeSettings,
+        workspace: WorkspacePolicy,
+    ) -> Result<Self, Decline> {
+        StageCacheResolver::new().resolve(hw, problem, settings, workspace, None, false)
+    }
+
+    /// Resolves `problem` on `hw` at `settings`, explicit `workspace` policy, and optional
+    /// [`SinkContract`] through the structural planner cache without computing an analytical
+    /// estimate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when description, planning, sink-contract validation, or scope-routine
+    /// preparation declines.
+    #[inline]
+    pub fn prepare_composable_with_contract<P: Composable + ?Sized>(
+        hw: &Hardware,
+        problem: &P,
+        settings: &ScopeSettings,
+        workspace: WorkspacePolicy,
+        contract: Option<&SinkContract>,
+    ) -> Result<Self, Decline> {
+        StageCacheResolver::new().resolve(hw, problem, settings, workspace, contract, false)
+    }
+
+    /// Resolves `problem` on `hw` at `settings`, `workspace`, and optional `contract` through the
+    /// structural planner cache, including its analytical [`KernelEstimate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when description, planning, or scope-routine preparation declines.
+    #[inline]
+    pub fn prepare_composable_estimated<P: Composable + ?Sized>(
+        hw: &Hardware,
+        problem: &P,
+        settings: &ScopeSettings,
+        workspace: WorkspacePolicy,
+        contract: Option<&SinkContract>,
+    ) -> Result<Self, Decline> {
+        StageCacheResolver::new().resolve(hw, problem, settings, workspace, contract, true)
+    }
+
+    /// Probes per-unit register requirements for a staged tiled contraction `problem` on `hw`
+    /// under `settings`, bypassing TMA fill/store layout checks on synthetic probe problems while
+    /// preserving exact `filling_planes_count`, shared-memory, and grid validation.
+    ///
+    /// Returns `None` if `settings` is not a cube staged tiled contraction or if placement/grid
+    /// checks decline.
+    pub fn probe_cube_staged_registers<P: Composable + ?Sized>(
+        hw: &Hardware,
+        problem: &P,
+        settings: &ScopeSettings,
+    ) -> Option<u32> {
+        probe_cube_staged_registers_inner(hw, problem, settings)
+    }
+
+    /// Returns whether two handles share the exact same underlying cached preparation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Borrows the compile-time blueprint crossed into the launch.
     pub fn blueprint(&self) -> &CompositionBlueprint {
-        &self.blueprint
+        &self.inner.blueprint
+    }
+
+    /// Borrows the concrete coordinate space used to settle the tile launcher.
+    pub fn concrete_space(&self) -> &Space {
+        &self.inner.concrete_space
     }
 
     /// Borrows the validated launch grid.
     pub fn grid(&self) -> &Grid {
-        &self.grid
+        &self.inner.grid
+    }
+
+    /// Returns the tile [`Launcher`] cached on this launch's [`Grid`] for `client`, settling its
+    /// partitioning once per device service id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] if the tile engine refuses to build a launcher for `client`.
+    pub fn launcher(&self, client: &Client) -> Result<Launcher, Decline> {
+        self.inner.grid.launcher(client, || {
+            (
+                self.inner.blueprint.partitioning().clone(),
+                self.inner.concrete_space.clone(),
+            )
+        })
     }
 
     /// Returns the output shape and dispatch grid geometry.
     pub fn output_shape(&self) -> SinkOutputShape {
-        self.output_shape.clone()
+        self.inner.output_shape.clone()
+    }
+
+    /// Returns the settled output vector width in elements.
+    pub fn width(&self) -> usize {
+        self.inner.output_shape.width_count
+    }
+
+    /// Returns settled `[in0, in1, out]` operand vector widths when prepared by a multi-operand
+    /// contraction stage.
+    pub fn operand_widths(&self) -> Option<[usize; 3]> {
+        self.inner.operand_widths
+    }
+
+    /// Returns whether the prepared launch requires the output operand to be bound with an
+    /// overhang mask regardless of spatial extent.
+    pub fn masks_out(&self) -> bool {
+        self.inner.masks_out
+    }
+
+    /// Returns whether the prepared launch stores its output via TMA bulk tensor copies
+    /// (`execute::<TmaStored>`) rather than a general buffer or external sink.
+    pub fn uses_tma_store(&self) -> bool {
+        self.inner.uses_tma_store
+    }
+
+    /// Returns whether the prepared launch can write directly into a caller-supplied external sink.
+    pub fn supports_sink(&self) -> bool {
+        self.inner.supports_sink
+    }
+
+    /// Returns whether the prepared launch drains each cube's whole output box for region handoff.
+    pub fn supports_region_handoff(&self) -> bool {
+        self.inner.supports_region_handoff
+    }
+
+    /// Borrows the pure tiled-contraction binding metadata settled during preparation, when
+    /// applicable.
+    pub fn contract_meta(&self) -> Option<&ContractBindMeta> {
+        self.inner.contract_meta.as_deref()
     }
 
     /// Returns the sum of non-retained scratch buffer bytes required by this launch.
     pub fn workspace_bytes(&self) -> usize {
-        self.workspace_bytes
+        self.inner.workspace_bytes
     }
 
-    /// Validates launch preconditions and dispatches the composition kernel into `out` on `client`.
+    /// Returns the structured scratch layout required by a multi-cube split launch, if any.
+    pub fn workspace_layout(&self) -> Option<WorkspaceLayout> {
+        self.inner.workspace_layout
+    }
+
+    /// Borrows the analytical [`KernelEstimate`] computed during preparation, if requested.
+    pub fn estimate(&self) -> Option<&KernelEstimate> {
+        self.inner.estimate.as_ref()
+    }
+
+    /// Validates launch preconditions and dispatches a unit, plane, or cube composition kernel
+    /// into `out` on `client`.
     ///
     /// # Errors
     ///
-    /// Returns [`Decline::Broken`] before launching when `workspace` has fewer bytes than
-    /// [`workspace_bytes`](Self::workspace_bytes), when `operands.output_width_count` is zero, or
-    /// when the blueprint contains no nodes.
+    /// Returns [`Decline::Broken`] before launching when preconditions fail or the scope is not
+    /// served by direct execution.
     pub fn execute<O: DestinationLaunch>(
         &self,
         client: &Client,
@@ -107,99 +321,319 @@ impl PreparedLaunch {
         out: O::Operand,
         workspace: Option<&PlainTensor>,
     ) -> Result<(), Decline> {
-        check_execute_preconditions(
-            self.workspace_bytes,
-            workspace,
-            operands.output_width_count,
-            self.blueprint.step_count() == 0,
-        )?;
-        match self.blueprint.scope() {
-            scope @ (Scope::Unit | Scope::Plane | Scope::Cube) => {
-                SinkLauncher::launch_direct::<O>(
-                    scope,
-                    client,
-                    &self.grid,
-                    operands.output_width_count,
-                    operands.operands,
-                    out,
-                    operands.partitioning,
-                    self.blueprint.clone(),
-                    operands.elements,
-                );
-            }
-            Scope::Hypercube => {
-                return Err(Decline::Broken {
-                    condition: HYPERCUBE_NEEDS_MERGE_ARGS,
-                    cause: None,
-                });
-            }
-            _ => {
-                return Err(Decline::Broken {
-                    condition: UNSUPPORTED_EXECUTE_SCOPE,
-                    cause: None,
-                });
-            }
-        }
-        Ok(())
+        self.execute_with_input::<O, StoredTileOperand>(
+            client, operands, None, out, None, workspace,
+        )
     }
 
-    /// Validates launch preconditions and dispatches a hypercube-scope composition kernel with
-    /// bound scratch `slots` and zeroed `arrivals` into `out` on `client`.
+    /// Validates launch preconditions and dispatches a unit, plane, or cube composition kernel
+    /// with an optional caller-bound [`TileOperand`] input and optional auxiliary writable output
+    /// into `out` on `client`.
     ///
     /// # Errors
     ///
     /// Returns [`Decline::Broken`] before launching when preconditions fail or the blueprint's
-    /// scope is not [`Scope::Hypercube`].
+    /// scope requires [`execute_hypercube`](Self::execute_hypercube).
     #[allow(
         clippy::too_many_arguments,
-        reason = "forwards runtime operand bundle, destination, scratch slots, and arrival buffer"
+        reason = "forwards runtime operand bundle, optional unbound input, destination, auxiliary output, and workspace"
     )]
-    pub fn execute_hypercube<O: DestinationLaunch>(
+    pub fn execute_with_input<O: DestinationLaunch, I: TileOperand>(
         &self,
         client: &Client,
         operands: LaunchOperands,
+        unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
         out: O::Operand,
-        slots: TileTensorLaunch,
-        arrivals: BufferArg,
+        aux_out: Option<TileTensorLaunch>,
         workspace: Option<&PlainTensor>,
     ) -> Result<(), Decline> {
-        check_execute_preconditions(
-            self.workspace_bytes,
-            workspace,
-            operands.output_width_count,
-            self.blueprint.step_count() == 0,
-        )?;
-        if self.blueprint.scope() != Scope::Hypercube {
-            return Err(Decline::Broken {
-                condition: UNSUPPORTED_EXECUTE_SCOPE,
-                cause: None,
-            });
-        }
-        SinkLauncher::launch_hypercube_direct::<O>(
+        self.execute_raw::<O, I>(client, operands, unbound_in, out, aux_out, None, workspace)
+    }
+
+    /// Validates launch preconditions and dispatches a unit, plane, or cube composition kernel
+    /// with optional caller-bound [`TileOperand`] input, auxiliary tile output, and writable
+    /// [`RawOutputsLaunch`] bundle into `out` on `client`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Broken`] before launching when preconditions fail or the blueprint's
+    /// scope requires [`execute_hypercube`](Self::execute_hypercube).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards runtime operand bundle, optional unbound input, destination, auxiliary output, raw outputs, and workspace"
+    )]
+    pub fn execute_raw<O: DestinationLaunch, I: TileOperand>(
+        &self,
+        client: &Client,
+        operands: LaunchOperands,
+        unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
+        out: O::Operand,
+        aux_out: Option<TileTensorLaunch>,
+        raw_outputs: Option<RawOutputsLaunch>,
+        workspace: Option<&PlainTensor>,
+    ) -> Result<(), Decline> {
+        execute_raw_inner::<O, I>(
+            &self.inner,
             client,
-            &self.grid,
-            operands.output_width_count,
-            operands.operands,
+            operands,
+            unbound_in,
             out,
-            slots,
-            arrivals,
-            operands.partitioning,
-            self.blueprint.clone(),
-            operands.elements,
-        );
-        Ok(())
+            aux_out,
+            raw_outputs,
+            workspace,
+        )
+    }
+
+    /// Validates launch preconditions and dispatches a hypercube-scope composition kernel into
+    /// `out` on `client`, supporting both last-arrival merges (with bound `slots` and `arrivals`
+    /// in `merge`) and atomic hypercube launches (with [`HypercubeMergeArgs::empty`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Broken`] before launching when preconditions fail, the blueprint's
+    /// scope is not [`Scope::Hypercube`], `output_width_count` disagrees with [`width`](Self::width),
+    /// or a last-arrival launch omits `slots`, `arrivals`, required partial indices, or split
+    /// scalars.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards runtime operand bundle, optional unbound input, destination, merge args, and workspace"
+    )]
+    pub fn execute_hypercube<O: DestinationLaunch, I: TileOperand>(
+        &self,
+        client: &Client,
+        operands: LaunchOperands,
+        unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
+        out: O::Operand,
+        merge: HypercubeMergeArgs,
+        workspace: Option<&PlainTensor>,
+    ) -> Result<(), Decline> {
+        execute_hypercube_inner::<O, I>(
+            &self.inner,
+            client,
+            operands,
+            unbound_in,
+            out,
+            merge,
+            workspace,
+        )
     }
 }
 
 impl PreparedLaunch {
+    /// Wraps a purely prepared [`PreparedStage`] in a shared [`PreparedLaunch`] handle.
     pub(crate) fn from_stage(stage: PreparedStage) -> Self {
         Self {
-            blueprint: stage.blueprint,
-            grid: stage.grid,
-            output_shape: stage.output_shape,
-            workspace_bytes: stage.workspace_bytes,
+            inner: Arc::new(PreparedLaunchInner {
+                blueprint: stage.blueprint,
+                concrete_space: stage.concrete_space,
+                grid: stage.grid,
+                output_shape: stage.output_shape,
+                operand_widths: stage.operand_widths,
+                masks_out: stage.masks_out,
+                uses_tma_store: stage.uses_tma_store,
+                supports_sink: stage.supports_sink,
+                supports_region_handoff: stage.supports_region_handoff,
+                contract_meta: stage.contract_meta,
+                workspace_bytes: stage.workspace_bytes,
+                workspace_layout: stage.workspace_layout,
+                estimate: stage.estimate,
+            }),
         }
     }
+}
+
+fn probe_cube_staged_registers_inner<P: Composable + ?Sized>(
+    hw: &Hardware,
+    problem: &P,
+    settings: &ScopeSettings,
+) -> Option<u32> {
+    let ScopeSettings::Cube(CubeCompositionSettings {
+        tiled_contract:
+            Some(CubeTiledContractSettings::Staged {
+                microkernel,
+                fill_engine,
+                filling_planes_count,
+                store,
+                ..
+            }),
+        ..
+    }) = settings
+    else {
+        return None;
+    };
+    let mut recorder = CompositionRecorder::new_materializer();
+    problem.describe(&mut recorder);
+    let (composition, bindings) = recorder.into_materialized().ok()?;
+    let plan = ExecutionPlan::plan(hw, composition, &bindings).ok()?;
+    let stage = plan.stages().first()?;
+    let specs = TiledContractSpecs::extract(stage).ok()?;
+    CubeStagedContractPreparer::probe_registers(
+        hw,
+        &specs,
+        microkernel,
+        *fill_engine,
+        *filling_planes_count,
+        *store,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "delegated raw execution precondition check and dispatch"
+)]
+fn execute_raw_inner<O: DestinationLaunch, I: TileOperand>(
+    inner: &PreparedLaunchInner,
+    client: &Client,
+    operands: LaunchOperands,
+    unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
+    out: O::Operand,
+    aux_out: Option<TileTensorLaunch>,
+    raw_outputs: Option<RawOutputsLaunch>,
+    workspace: Option<&PlainTensor>,
+) -> Result<(), Decline> {
+    check_execute_preconditions(
+        inner.workspace_bytes,
+        workspace,
+        operands.output_width_count,
+        inner.blueprint.step_count() == 0,
+    )?;
+    let max_elem_bytes = operands
+        .elements
+        .iter()
+        .map(|e| e.size().max(1))
+        .max()
+        .unwrap_or(1);
+    let address_type =
+        AddressType::from_len(inner.concrete_space.cells().saturating_mul(max_elem_bytes))
+            .max(operands.operands.required_address_type())
+            .max(
+                raw_outputs
+                    .as_ref()
+                    .map_or(AddressType::U32, RawOutputsLaunch::required_address_type),
+            );
+    // SAFETY: `inner.grid` and `inner.blueprint` were produced by preparation,
+    // `check_execute_preconditions` validated width/workspace/steps, and `PreparedLaunch`'s
+    // Assumptions guarantee operands match the prepared partitioning and blueprint.
+    unsafe {
+        SinkLauncher::launch_scope::<O, I>(
+            inner.blueprint.scope(),
+            client,
+            &inner.grid,
+            address_type,
+            operands.output_width_count,
+            operands.operands,
+            unbound_in,
+            out,
+            aux_out,
+            raw_outputs,
+            operands.partitioning,
+            inner.blueprint.clone(),
+            operands.elements,
+        )
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "delegated hypercube precondition check and dispatch"
+)]
+fn execute_hypercube_inner<O: DestinationLaunch, I: TileOperand>(
+    inner: &PreparedLaunchInner,
+    client: &Client,
+    operands: LaunchOperands,
+    unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
+    out: O::Operand,
+    merge: HypercubeMergeArgs,
+    workspace: Option<&PlainTensor>,
+) -> Result<(), Decline> {
+    let required_plain_bytes = match merge.slots.is_some() {
+        true => 0,
+        false => inner.workspace_bytes,
+    };
+    check_execute_preconditions(
+        required_plain_bytes,
+        workspace,
+        operands.output_width_count,
+        inner.blueprint.step_count() == 0,
+    )?;
+    check_hypercube_preconditions(inner, &operands, &merge)?;
+    // SAFETY: `inner.grid` and `inner.blueprint` were produced by preparation,
+    // `check_hypercube_preconditions` validated scope, width, merge buffers, and split scalars,
+    // and `PreparedLaunch`'s Assumptions guarantee operands match the prepared partitioning.
+    unsafe {
+        HypercubeRoutine::launch::<O, I>(
+            client,
+            &inner.grid,
+            operands.output_width_count,
+            operands.operands,
+            unbound_in,
+            out,
+            merge.aux_out0,
+            merge.aux_out1,
+            merge.slots,
+            merge.arrivals,
+            operands.partitioning,
+            inner.blueprint.clone(),
+            operands.elements,
+        );
+    }
+    Ok(())
+}
+
+fn check_hypercube_preconditions(
+    inner: &PreparedLaunchInner,
+    operands: &LaunchOperands,
+    merge: &HypercubeMergeArgs,
+) -> Result<(), Decline> {
+    if inner.blueprint.scope() != Scope::Hypercube {
+        return Err(Decline::Broken {
+            condition: UNSUPPORTED_EXECUTE_SCOPE,
+            cause: None,
+        });
+    }
+    if operands.output_width_count != inner.output_shape.width_count {
+        return Err(Decline::Broken {
+            condition: OUTPUT_WIDTH_MISMATCH,
+            cause: None,
+        });
+    }
+    let Some(layout) = inner.workspace_layout else {
+        return Ok(());
+    };
+    if merge.slots.is_none() || merge.arrivals.is_none() {
+        return Err(Decline::Broken {
+            condition: HYPERCUBE_NEEDS_MERGE_ARGS,
+            cause: None,
+        });
+    }
+    if layout.index_count > 0 && merge.aux_out1.is_none() {
+        return Err(Decline::Broken {
+            condition: HYPERCUBE_MISSING_PARTIAL_INDICES,
+            cause: None,
+        });
+    }
+    let is_contract = matches!(
+        inner.blueprint.node_at(0),
+        Some(crate::planning::MicrokernelNode::Contract(_))
+    );
+    if is_contract {
+        return Ok(());
+    }
+    let is_radix_top_k = matches!(
+        inner.blueprint.node_at(0),
+        Some(crate::planning::MicrokernelNode::Reduce(
+            crate::planning::ReduceMicrokernel::HypercubeRadixTopK(_)
+        ))
+    );
+    if matches!(operands.operands.u32_scalar0, ComptimeOptionArgs::None)
+        || (!is_radix_top_k && matches!(operands.operands.u32_scalar1, ComptimeOptionArgs::None))
+    {
+        return Err(Decline::Broken {
+            condition: HYPERCUBE_MISSING_SPLIT_SCALARS,
+            cause: None,
+        });
+    }
+    Ok(())
 }
 
 fn check_execute_preconditions(

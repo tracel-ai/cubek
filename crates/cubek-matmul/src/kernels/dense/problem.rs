@@ -1,17 +1,20 @@
 use crate::kernels::dense::workspace::{MatmulReading, MatmulWorkspaceCapacity};
+use crate::kernels::problem_describer::MatmulProblemDescriber;
 use crate::kernels::tensor::{PlainTensor, PlainTensorMatmulExt};
 use core::num::NonZeroUsize;
 use std::borrow::Cow;
 
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::tile::Geometry;
-use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
+use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::{Dimension, Indexing, Semiring, Space};
+use cubecl::tile::{Dimension, Indexing};
 use cubecl::tune::Work;
 use cubecl::zspace::metadata::Metadata;
-use cubek_compose::Composable;
-use cubek_compose::problem::ProblemComposition;
+use cubek_compose::{
+    Composable, CompositionRecorder, MATMUL_INDEX_UNREAD, MATMUL_ROLES_UNSUPPORTED,
+    MATMUL_SCALE_WORDS_IN_TILES,
+};
 use cubek_microkernel::matmul::{
     MatmulBlocks, MatmulBuffers, MatmulDestination, MatmulDim, MatmulDimensions, MatmulLayout,
     MatmulOperand, MatmulOperands, MatmulStoredTile,
@@ -20,17 +23,14 @@ use cubek_std::layout::stored::{BlockScales, OuterScale, OuterScaleSpread, Packi
 use cubek_std::layout::tile_order::TileOrder;
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 use cubek_std::matmul_dimensions::{EXPERT, K, M, N, batch_dimension};
-use cubek_std::operand::OperandBindingSpec;
 use cubek_std::routine::EstimatedProblem;
-
-const UNEXPECTED_COMPOSITION_SHAPE: &str =
-    "matmul composition did not match expected operand arity";
 
 /// `out[b] = lhs[b] · rhs[b]` for every batch `b`, as the host describes it, each input as it is
 /// stored ([`inputs`](Self::inputs)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatmulRoutineProblem {
     /// The output's batch extents, outermost first. An operand of extent one there is broadcast.
+    /// Arrival Usage.
     pub batches: Vec<usize>,
     /// The lhs's rows as the problem was stated, which mean one batch's rows for a problem read
     /// off a tuning key, and every row, its batches already merged, for one read off tensors that
@@ -286,9 +286,9 @@ impl MatmulRoutineProblem {
     ///
     /// [`MATMUL_PACKED_UNREAD`], for a packed operand.
     pub fn check_plain(&self) -> Result<(), Decline> {
-        match self.packings() == MatmulOperands::all(None) {
-            true => Ok(()),
-            false => Err(MATMUL_PACKED_UNREAD),
+        match self.is_packed() {
+            false => Ok(()),
+            true => Err(MATMUL_PACKED_UNREAD),
         }
     }
 
@@ -575,6 +575,22 @@ impl MatmulRoutineProblem {
         self.inputs.map(|_, input| input.packing())
     }
 
+    /// Whether any operand is stored packed under block scales.
+    pub fn is_packed(&self) -> bool {
+        self.packings() != MatmulOperands::all(None)
+    }
+
+    /// Whether both `lhs` and `rhs` are stored packed under block scales.
+    pub fn is_both_packed(&self) -> bool {
+        let packings = self.packings();
+        packings.lhs.is_some() && packings.rhs.is_some()
+    }
+
+    /// Whether `rhs` is stored packed under block scales.
+    pub fn has_packed_rhs(&self) -> bool {
+        self.inputs.rhs.packing().is_some()
+    }
+
     /// The element a packed operand's words unpack into, so nothing rounds before the sum.
     pub const PACKED: ElemType = ElemType::Float(cubecl::ir::FloatKind::F32);
 
@@ -666,39 +682,6 @@ impl MatmulRoutineProblem {
         }
     }
 
-    /// What each operand asks of a read of it, bound in the order `orders` says: to lie inside a
-    /// run its layout aligns; a view starting partway into its buffer, to line up with where it
-    /// starts; and an operand a table places along its innermost dimension, to bring one value,
-    /// which an entry places.
-    pub fn require_reads(
-        &self,
-        orders: MatmulOperands<BindingOrder>,
-        vectorization: &mut Vectorization<MatmulOperand>,
-    ) {
-        for operand in MatmulOperand::ALL {
-            vectorization.require(VectorRequirement::Aligned {
-                operand,
-                alignment: self.alignment(operand, orders.get(operand)),
-            });
-            vectorization.require(VectorRequirement::Aligned {
-                operand,
-                alignment: ElemAlignment::at_start(
-                    self.start_bytes.get(operand),
-                    self.elements.get(operand).size(),
-                ),
-            });
-            let innermost = MatmulDimensions::MNK.of(orders.innermost(operand));
-            let indexed_along_a_line = self
-                .placements()
-                .get_ref(operand)
-                .as_ref()
-                .is_some_and(|placement| placement.indexing().dimension() == innermost);
-            if indexed_along_a_line {
-                vectorization.require(VectorRequirement::Elementwise { operand });
-            }
-        }
-    }
-
     /// Where each operand's buffer starts and how it is aligned over the order `orders` binds it
     /// in ([`alignment`](Self::alignment)).
     pub fn buffers(&self, orders: MatmulOperands<BindingOrder>) -> MatmulBuffers {
@@ -764,9 +747,9 @@ impl MatmulRoutineProblem {
     /// The dimensions the product is stated over: matmul's own, or those inside a packed input's
     /// blocks.
     pub fn dimensions(&self) -> MatmulDimensions {
-        match self.packings() == MatmulOperands::all(None) {
-            true => MatmulDimensions::MNK,
-            false => MatmulDimensions::INSIDE_BLOCKS,
+        match self.is_packed() {
+            false => MatmulDimensions::MNK,
+            true => MatmulDimensions::INSIDE_BLOCKS,
         }
     }
 
@@ -798,6 +781,16 @@ impl MatmulRoutineProblem {
     /// The dimensions `dims` batch dims are labelled with, outermost first: past `M`, `N` and `K`.
     pub fn batch_dimensions_of(dims: usize) -> Vec<Dimension> {
         (0..dims).map(batch_dimension).collect()
+    }
+
+    /// Selects an exact subset of batch dimensions in `batches` (`len <= 16`) whose product equals
+    /// `held`, writing their [`Dimension`] labels into `out` without heap allocation.
+    pub fn select_batch_dims(
+        batches: &[usize],
+        held: usize,
+        out: &mut [Dimension],
+    ) -> Option<usize> {
+        MatmulProblemDescriber::select_batch_dims(batches, held, out)
     }
 
     /// Distinct bytes each operand holds across the launch, counting broadcast operands once and
@@ -939,7 +932,7 @@ impl MatmulRoutineProblem {
 
     /// The element its packed inputs are decoded in: the float input's, the output's where both
     /// are packed.
-    fn decoded_element(&self) -> ElemType {
+    pub(crate) fn decoded_element(&self) -> ElemType {
         [MatmulOperand::Lhs, MatmulOperand::Rhs]
             .into_iter()
             .find(|&input| self.inputs.get(input).packing().is_none())
@@ -1021,54 +1014,8 @@ impl MatmulRoutineProblem {
 }
 
 impl Composable for MatmulRoutineProblem {
-    fn to_composition(&self) -> ProblemComposition {
-        let mut extents = Vec::with_capacity(self.batches.len() + 3);
-        let mut batch_dims = Vec::with_capacity(self.batches.len());
-        for (index, &extent) in self.batches.iter().enumerate() {
-            let dim = batch_dimension(index);
-            batch_dims.push(dim);
-            extents.push((dim, extent));
-        }
-        extents.push((M, self.stated_rows));
-        extents.push((N, self.n));
-        extents.push((K, self.k));
-
-        let lhs_inner = match self.layouts.lhs {
-            MatmulLayout::Col => [K, M],
-            MatmulLayout::Row | MatmulLayout::Strided => [M, K],
-        };
-        let rhs_inner = match self.layouts.rhs {
-            MatmulLayout::Col => [N, K],
-            MatmulLayout::Row | MatmulLayout::Strided => [K, N],
-        };
-        let with_batches =
-            |inner: [Dimension; 2]| batch_dims.iter().copied().chain(inner).collect::<Vec<_>>();
-        let mut composition = ProblemComposition::new(Space::new(&extents));
-        let lhs = composition.input(&with_batches(lhs_inner));
-        let rhs = composition.input(&with_batches(rhs_inner));
-        composition.set_roles(rhs, self.roles);
-        let out = composition.contract(lhs, rhs, Semiring::SumProd, &[K]);
-        composition.output(out);
-        composition
-    }
-
-    fn to_bindings(
-        &self,
-        composition: &ProblemComposition,
-    ) -> Result<Vec<OperandBindingSpec>, Decline> {
-        let [_, _] = *composition.inputs() else {
-            return Err(Decline::Broken {
-                condition: UNEXPECTED_COMPOSITION_SHAPE,
-                cause: None,
-            });
-        };
-        let [_] = *composition.outputs() else {
-            return Err(Decline::Broken {
-                condition: UNEXPECTED_COMPOSITION_SHAPE,
-                cause: None,
-            });
-        };
-        Ok(Vec::new())
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        MatmulProblemDescriber::describe(self, recorder, None);
     }
 }
 
@@ -1127,18 +1074,6 @@ pub const MATMUL_GROUPED_ROWS_UNREAD: Decline = Decline::Unserved {
     why: "this routine's planes cut the rows, which a table ending row groups places whole",
 };
 
-/// What a launch declines whatever the device: a cube's box holding other rows than a row group,
-/// which no level cuts.
-pub const MATMUL_BOX_OTHER_THAN_ROW_GROUP: Decline = Decline::Unserved {
-    why: "a cube's box holds exactly `max_rows` rows, one row group, which no level cuts",
-};
-
-/// What a launch declines whatever the device: grouped rows under a swizzled cube order, whose
-/// walk takes the cubes in bands of cut rows.
-pub const MATMUL_GROUPED_ROWS_SWIZZLED: Decline = Decline::Unserved {
-    why: "a swizzled cube order walks bands of rows the cubes cut, and grouped rows are never cut",
-};
-
 /// What a launch declines whatever the device: grouped rows over an lhs stored in tiles, which a
 /// row group is not placed over.
 pub const MATMUL_GROUPED_ROWS_OVER_TILED_LHS: Decline = Decline::Unserved {
@@ -1160,87 +1095,6 @@ pub const MATMUL_SOURCE_ROWS_NOT_ONE_PER_GROUP_ROW: Decline = Decline::Unserved 
 /// What a launch declines whatever the device: grouped rows written anywhere but a buffer.
 pub const MATMUL_GROUPED_ROWS_BUFFER_ONLY: Decline = Decline::Unserved {
     why: "grouped rows are written into a buffer, which masks their end; a sink or an accumulating destination cannot",
-};
-
-/// What a routine whose kernel walks no indexed input declines: a product whose inputs read a
-/// table, which the routines walking within their inputs serve.
-pub const MATMUL_INDEX_UNREAD: Decline = Decline::Unserved {
-    why: "this routine's kernel walks no indexed input; a routed or grouped product runs on the \
-          routines that walk within it",
-};
-
-/// What a fill the TMA engine delivers declines: a product whose inputs read a table, which a
-/// tensor map, addressing its tensor whole, does not.
-pub const MATMUL_INDEX_UNREAD_BY_TMA: Decline = Decline::Unserved {
-    why: "a tensor map reads no table; an indexed input is staged by the cube's units",
-};
-
-/// What a routine reading a single matrix along `N` declines for a weight holding paired column
-/// roles (`ColumnRoles::Pairs`).
-pub const MATMUL_ROLES_UNSUPPORTED: Decline = Decline::Unserved {
-    why: "this routine reads a single column role; paired column roles run on the region-handoff routine",
-};
-
-/// What a last-arrival routine declines when no caller-owned scratch workspace is supplied.
-pub const MATMUL_WORKSPACE_REQUIRED: Decline = Decline::Unserved {
-    why: "the last-arrival routine requires a caller-owned MatmulWorkspace sized via MatmulWorkspace::bytes_for",
-};
-
-/// What a last-arrival routine declines when the supplied scratch workspace is too small for the
-/// launch's arrival slots or counters.
-pub const MATMUL_WORKSPACE_TOO_SMALL: Decline = Decline::Unserved {
-    why: "the supplied MatmulWorkspace is smaller than the launch requires",
-};
-
-/// What a last-arrival routine declines on devices lacking global `Atomic<u32>` add/load-store.
-pub const MATMUL_ATOMIC_U32_UNSUPPORTED: Decline = Decline::Unserved {
-    why: "the last-arrival routine requires global Atomic<u32> add and load-store support",
-};
-
-/// What a fixed-grid routine declines on empty (`0`-extent) products.
-pub const MATMUL_ZERO_EXTENT_UNSUPPORTED: Decline = Decline::Unserved {
-    why: "a fixed-grid last-arrival launch declines zero-extent products",
-};
-
-/// What a launch taking its block scales as words copied by the units declines: scales kept in
-/// tiles of their own ([`TileOrder::scales_in_tiles`]). The units bind the words from the rows a
-/// matrix in rows keeps them in; only the TMA engine lands the tiles whole.
-pub const MATMUL_SCALE_WORDS_IN_TILES: Decline = Decline::Unserved {
-    why: "this launch's units copy its block scales as words of their rows, and this matrix keeps \
-          them in tiles of their own, which only the TMA engine lands",
-};
-
-/// What a fill or a store the TMA engine moves declines: an operand of rows one element wide
-/// ([`rows_one_element_wide`](MatmulRoutineProblem::rows_one_element_wide)), whose rows a tensor
-/// map cannot step between, so the cube's units move them.
-pub const MATMUL_ONE_ELEMENT_ROWS_UNMOVED_BY_TMA: Decline = Decline::Unserved {
-    why: "a tensor map steps between rows by whole 16-byte lines, and this operand's rows are one \
-          element wide; the cube's units move them",
-};
-
-/// What a launch whose stages the TMA engine would fill declines where the tile, handed the tensor
-/// map the launch would bind over a plain input, would move that input by another engine: the
-/// launch binds tensor maps only where the tile reads them as it lands them.
-pub const MATMUL_TILE_LANDS_NO_TMA_BOX: Decline = Decline::Unserved {
-    why: "the tile moves this input by another engine than the TMA engine through the tensor map \
-          the launch would bind over it",
-};
-
-/// What a launch over a packed input declines where its levels reach past the end of `K`: the
-/// input is bound a whole read wide along `K`, and a mask checks its lines only for an NVFP4 pair
-/// in rows whose planes store their own fragments.
-pub const MATMUL_PACKED_WALK_PAST_K: Decline = Decline::Unserved {
-    why: "a packed input is read a whole read wide along k, which no mask checks, and this \
-          launch's levels reach past the end of k",
-};
-
-/// What a launch over a storage-tiled packed input declines where a partitioning level's static
-/// window matches a contiguous storage tile and the launch overhangs a dimension that operand
-/// addresses: inside its storage tile a window is read as one unmasked run, so binding refuses
-/// the launch ([`Decline::CheckedInsideStorageTile`]).
-pub const MATMUL_STORAGE_TILE_OVERHANGS: Decline = Decline::Unserved {
-    why: "a storage-tiled packed input is read as one unmasked run at a matching partitioning \
-          level, and this launch overhangs a dimension it addresses",
 };
 
 #[cfg(test)]
@@ -1451,5 +1305,38 @@ mod tests {
         assert_eq!(problem.inputs.out, StoredInput::plain(bf16));
         assert_eq!(problem.destination, MatmulDestination::Sink);
         assert_eq!(problem.start_bytes.out, 0);
+    }
+
+    #[test]
+    fn select_batch_dims_uses_exact_subset_backtracking() {
+        let mut out = [Dimension(0); 16];
+        let count = MatmulRoutineProblem::select_batch_dims(&[2, 4], 4, &mut out)
+            .expect("[2, 4] has exact subset product 4");
+        assert_eq!(&out[..count], &[batch_dimension(1)]);
+
+        let count = MatmulRoutineProblem::select_batch_dims(&[2, 4], 2, &mut out)
+            .expect("[2, 4] has exact subset product 2");
+        assert_eq!(&out[..count], &[batch_dimension(0)]);
+
+        let count = MatmulRoutineProblem::select_batch_dims(&[2, 3, 5], 15, &mut out)
+            .expect("[2, 3, 5] has exact subset product 15");
+        assert_eq!(&out[..count], &[batch_dimension(1), batch_dimension(2)]);
+
+        assert!(
+            MatmulRoutineProblem::select_batch_dims(&[2, 4], 3, &mut out).is_none(),
+            "unfactorable held count returns None"
+        );
+
+        let f16 = ElemType::Float(FloatKind::F16);
+        let mut p4 = MatmulRoutineProblem::dense(32, 64, 64, f16);
+        p4.batches = vec![2, 4];
+        p4.batches_held = MatmulOperands {
+            lhs: 4,
+            rhs: 8,
+            out: 8,
+        };
+        let mut p2 = p4.clone();
+        p2.batches_held.lhs = 2;
+        assert_eq!(p4.operand_bytes().lhs, 2 * p2.operand_bytes().lhs);
     }
 }

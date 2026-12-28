@@ -3,7 +3,7 @@
 //! destination buffer.
 
 use cubecl::tile::launch::{
-    Destination, OpenedDestination, OpenedDestinationExpand, ServedDestination,
+    Destination, DestinationLaunch, OpenedDestination, OpenedDestinationExpand, ServedDestination,
     ServedDestinationExpand,
 };
 use cubecl::tile::{Partitioning, Region, Tile};
@@ -26,6 +26,14 @@ impl Destination for VoidDestination {
         _partitioning: &Partitioning,
     ) -> VoidServedDestination {
         VoidServedDestination {}
+    }
+}
+
+impl DestinationLaunch for VoidDestination {
+    type Operand = ();
+
+    fn arg<E: Numeric>(_operand: ()) -> ComptimeOptionArgs<u32> {
+        ComptimeOptionArgs::None
     }
 }
 

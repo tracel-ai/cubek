@@ -15,7 +15,7 @@ workspace = true
 
 [features]
 default = ["std", "cubecl/default"]
-std = ["cubecl/std", "thiserror/std"]
+std = ["cubecl/std", "cubek-compose/std", "thiserror/std"]
 
 heavy = []
 extended = ["heavy"]
@@ -28,14 +28,13 @@ cpu-reference = ["dep:cubek-test-utils"]
 benchmarks = ["cpu-reference", "cubecl/test-runtime"]
 
 [dependencies]
-cubek-microkernel = { workspace = true, features = ["interpolate"] }
+cubek-compose = { workspace = true }
 cubek-std = { workspace = true }
 cubek-test-utils = { workspace = true, optional = true }
 
 cubecl = { workspace = true, features = ["tile"] }
 cubecl-common = { workspace = true }
 
-half = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 

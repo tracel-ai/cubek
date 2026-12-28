@@ -33,10 +33,10 @@ use cubecl::tile::kind::Field;
 use cubecl::zspace::Shape;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeShuffleMatmulRoutineSettings, LoadingSchedule, MatmulRoutine,
-    PlaneShuffleMatmulRoutine,
+    CubeShuffleMatmulRoutineSettings, LoadingSchedule, PlaneShuffleMatmulRoutineSettings,
 };
 use cubek_matmul::tiled::storage;
+use cubek_matmul::{Matmul, MatmulStrategy};
 use cubek_std::Hardware;
 use cubek_std::layout::stored::Operand;
 use cubek_std::layout::tile_order::nvfp4_row_scheme as nvfp4_scheme;
@@ -319,37 +319,35 @@ fn candidates<'a>(hw: &'a Hardware, client: &'a Client) -> Vec<(String, Launch<'
     let mut out: Vec<(String, Launch<'a>)> = Vec::new();
     let plane_settings = match std::env::var("NVFP4_EXPLORE").as_deref() {
         Ok("planes") => explored_planes(),
-        _ => PlaneShuffleMatmulRoutine::packed_settings(hw),
+        _ => PlaneShuffleMatmulRoutineSettings::packed_list(hw),
     };
     for settings in plane_settings {
         let launch: Launch<'a> = Box::new(move |d: &Device| {
-            PlaneShuffleMatmulRoutine::launch_into(
-                hw,
-                client,
-                StoredTensor::plain(d.x.clone()),
-                d.weight.clone(),
-                d.out(),
-                &settings,
-            )
-            .map_err(|e| format!("{e:?}"))
+            Matmul::new(MatmulStrategy::Configured(settings.into()))
+                .execute(
+                    client,
+                    StoredTensor::plain(d.x.clone()),
+                    d.weight.clone(),
+                    d.out(),
+                )
+                .map_err(|e| format!("{e:?}"))
         });
         out.push((settings.to_string(), launch));
     }
     let cube_settings = match std::env::var_os("NVFP4_EXPLORE") {
         Some(_) => explored(),
-        None => CubeShuffleMatmulRoutine::packed_settings(hw),
+        None => CubeShuffleMatmulRoutineSettings::packed_list(hw),
     };
     for settings in cube_settings {
         let launch: Launch<'a> = Box::new(move |d: &Device| {
-            CubeShuffleMatmulRoutine::launch_into(
-                hw,
-                client,
-                StoredTensor::plain(d.x.clone()),
-                d.weight.clone(),
-                d.out(),
-                &settings,
-            )
-            .map_err(|e| format!("{e:?}"))
+            Matmul::new(MatmulStrategy::Configured(settings.into()))
+                .execute(
+                    client,
+                    StoredTensor::plain(d.x.clone()),
+                    d.weight.clone(),
+                    d.out(),
+                )
+                .map_err(|e| format!("{e:?}"))
         });
         out.push((settings.to_string(), launch));
     }

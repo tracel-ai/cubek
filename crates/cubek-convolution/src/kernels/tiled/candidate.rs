@@ -107,12 +107,12 @@ mod tests {
     use crate::kernels::tiled::routines::test_support::{
         cmma_8x32_only, dense, nvidia, nvidia_tf32,
     };
-    use crate::kernels::tiled::{ConvBias, ConvProblem, ConvRoutine, CubeStagedConvRoutine};
+    use crate::kernels::tiled::{ConvBias, ConvProblem};
+    use cubek_compose::PreparedLaunch;
     use cubek_matmul::kernels::MatmulReading;
     use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
     use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings as Fragments;
     use cubek_std::devices::topology;
-    use cubek_std::routine::Routine;
 
     const ROW_COUNT: usize = 8;
     const FRAGMENT_COUNT: usize = 16;
@@ -269,12 +269,11 @@ mod tests {
             let key = CubeStagedConvTuneKey::of_problem(&problem, &hw);
             for candidate in CubeStagedConvCandidate::list(&hw) {
                 let settings = candidate.settings();
-                let problem = CubeStagedConvRoutine::flatten_problem(problem.clone(), settings);
-                let real = CubeStagedConvRoutine::prepare(&hw, &problem, settings)
+                let problem = problem.clone().with_flatten(settings.flatten);
+                let scope_settings = settings.to_scope_settings();
+                let real = PreparedLaunch::prepare_composable(&hw, &problem, &scope_settings)
                     .ok()
-                    .map(|(blueprint, grid)| {
-                        CubeStagedConvPrepared::new(&problem, blueprint, grid.launch.cube_dim)
-                    });
+                    .map(|prepared| CubeStagedConvPrepared::new(&problem, &prepared));
                 assert_eq!(real, candidate.prepared(&key), "{settings}");
             }
         }

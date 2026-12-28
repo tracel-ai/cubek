@@ -42,14 +42,16 @@ pub fn strix_halo() -> Hardware {
 /// fabricates for exactly that case: the device that turns `plane_size_max > 1` into silent
 /// garbage.
 pub fn wgpu_no_subgroups() -> Hardware {
-    hardware(device(HardwareProperties {
+    let mut device = device(HardwareProperties {
         plane_size_min: 8,
         plane_size_max: 128,
         max_units_per_cube: 256,
         max_cube_dim: (256, 256, 64),
         max_cube_count: (65535, 65535, 65535),
         ..gpu(32, 16 * 1024)
-    }))
+    });
+    shared_u32_atomic_counters(&mut device);
+    hardware(device)
 }
 
 /// An adapter that supports planes but reports a range: AMD RDNA, which runs wave32 or wave64
@@ -64,6 +66,7 @@ pub fn rdna_range() -> Hardware {
     device.features.plane = Plane::Ops.into();
     device.features.device_memory_scope = true;
     u32_atomic_counters(&mut device);
+    shared_u32_atomic_counters(&mut device);
     hardware(device)
 }
 
@@ -231,6 +234,7 @@ pub fn cpu_12() -> Hardware {
     });
     device.io_width_override = Some(512);
     u32_atomic_counters(&mut device);
+    shared_u32_atomic_counters(&mut device);
     f32_atomic_add(&mut device);
     shared_f32_atomic_add(&mut device);
     hardware(device)
@@ -243,6 +247,7 @@ pub fn lacking_every_feature(mut hw: Hardware) -> Hardware {
     features.plane.clear();
     features.device_memory_scope = false;
     features.types.atomic.clear();
+    features.types.shared_atomic.clear();
     hw
 }
 
@@ -544,6 +549,13 @@ fn standard_scalar_types(device: &mut DeviceProperties) {
 
 fn u32_atomic_counters(device: &mut DeviceProperties) {
     device.register_atomic_type_usage(
+        Type::atomic(ElemType::UInt(UIntKind::U32)),
+        AtomicUsage::Add | AtomicUsage::LoadStore,
+    );
+}
+
+fn shared_u32_atomic_counters(device: &mut DeviceProperties) {
+    device.register_shared_atomic_type_usage(
         Type::atomic(ElemType::UInt(UIntKind::U32)),
         AtomicUsage::Add | AtomicUsage::LoadStore,
     );

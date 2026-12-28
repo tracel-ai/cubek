@@ -12,17 +12,18 @@ use cubecl::{
     tile::launch::Decline,
     zspace::Shape,
 };
+use cubek_matmul::Matmul;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_matmul::kernels::{
-    CubeShuffleMatmulRoutine, CubeStagedMatmulRoutine, CubeStagedMatmulRoutineSettings,
-    HypercubeLastArrivalMatmulRoutine, MATMUL_BLOCK_SCALED_STEP_UNWHOLE,
+    CubeShuffleMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
+    HypercubeLastArrivalMatmulRoutineSettings, MATMUL_BLOCK_SCALED_STEP_UNWHOLE,
     MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED, MATMUL_PACKED_WALK_PAST_K,
-    MatmulIndexTable, MatmulRoutine, PlaneShuffleMatmulRoutine, PlaneShuffleMatmulRoutineSettings,
-    RowGroups,
+    MATMUL_ROW_SCALES_IN_A_RING, MatmulIndexTable, MatmulPrepared, MatmulRoutineSettings,
+    MatmulTensors, PLANE_SHUFFLE_PERSISTENT_BATCHED, PlaneShuffleMatmulRoutineSettings, RowGroups,
 };
 use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernel;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernel;
-use cubek_microkernel::matmul::{MATMUL_READS_UNCLOSED, MatmulMicrokernel, MatmulOperand};
+use cubek_microkernel::matmul::{MATMUL_READS_UNCLOSED, MatmulOperand};
 use cubek_std::microkernel::Microkernel;
 use cubek_std::{Hardware, NVFP4_BLOCK, block_scaled_nvfp4};
 use cubek_test_utils::{
@@ -33,7 +34,7 @@ use half::f16;
 use crate::matmul::Declines;
 use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
 use crate::tiled::packed::{PackedFormat, PackedSlabs, PackedSlabsSpec};
-use crate::tiled::{ByRoutine, RoutineProduct, upload};
+use crate::tiled::{ByRoutine, RoutineProduct, upload, used_workspace, uses_workspace};
 
 const SLABS: usize = 4;
 const N: usize = 96;
@@ -135,25 +136,29 @@ fn slab_table(
 }
 
 impl RoutineProduct for GroupedRowsProduct {
-    fn launch<R, M, SM>(
+    fn launch(
         &self,
-        routine: &R,
         hw: &Hardware,
         client: &Client,
-        settings: &R::Settings,
-    ) -> Result<TensorHandle, Decline>
-    where
-        R: MatmulRoutine<M, SM>,
-        M: MatmulMicrokernel,
-    {
+        settings: MatmulRoutineSettings,
+    ) -> Result<TensorHandle, Decline> {
         let rows = self.rows();
         let lhs = upload(client, &[rows, self.k], &self.activation());
         let rhs = PackedSlabs::new(client, self.stack()).stack();
         let table = slab_table(client, &self.groups(), self.max_rows, None);
         let (out, bound) = Self::poisoned(client, Shape::from(vec![rows, N]), lhs.elem());
-        let _ = routine;
         let lhs = StoredTensor::plain(lhs);
-        R::launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
+        let tensors = MatmulTensors::indexed(client, lhs, rhs, table, bound, settings.rows_kind())?;
+        let tensors = if uses_workspace(settings) {
+            match Matmul::workspace_bytes_for_problem(hw, &tensors.problem()) {
+                Some(bytes) => tensors.with_workspace(used_workspace(client, bytes)),
+                None => tensors,
+            }
+        } else {
+            tensors
+        };
+        let prepared = MatmulPrepared::prepare(hw, &tensors.problem(), settings)?;
+        prepared.launch(&tensors)?;
         Ok(out)
     }
 
@@ -201,18 +206,18 @@ impl RoutineProduct for GroupedRowsProduct {
 /// included, or for a capped launch, which takes no batches.
 #[test]
 fn plane_shuffle_settings_write_only_the_rows_of_each_row_group() {
-    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let shuffle = ByRoutine::new(Declines::AsItStates);
     let products = [128, 160].map(|k| GroupedRowsProduct {
         format: PackedFormat::Nvfp4,
         k,
         max_rows: 4,
     });
-    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
+    let settings = PlaneShuffleMatmulRoutineSettings::indexed_packed_list(shuffle.hw());
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
         plane_shuffle_declines,
-        |why| *why == PlaneShuffleMatmulRoutine::PERSISTENT_BATCHED,
+        |why| *why == PLANE_SHUFFLE_PERSISTENT_BATCHED,
     );
 }
 
@@ -220,7 +225,7 @@ fn plane_shuffle_settings_write_only_the_rows_of_each_row_group() {
 /// box launch: at least one must, and each that does writes only the rows of each row group.
 #[test]
 fn cube_staged_writes_only_the_rows_of_each_row_group_a_box_holds() {
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let staged = ByRoutine::new(Declines::AsItStates);
     let products = [16, 32, 64, 128].map(|max_rows| GroupedRowsProduct {
         format: PackedFormat::Nvfp4,
         k: 128,
@@ -239,13 +244,13 @@ fn cube_staged_writes_only_the_rows_of_each_row_group_a_box_holds() {
 /// as it reads them: each row group reads its slab's scales.
 #[test]
 fn plane_shuffle_row_groups_read_their_slabs_row_scales() {
-    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let shuffle = ByRoutine::new(Declines::AsItStates);
     let products = [128, 160].map(|k| GroupedRowsProduct {
         format: PackedFormat::Nvfp4RowFactoredWide,
         k,
         max_rows: 4,
     });
-    let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
+    let settings = PlaneShuffleMatmulRoutineSettings::indexed_packed_list(shuffle.hw());
     attempt_and_settle(
         &shuffle,
         shuffle.at(settings, &products),
@@ -257,7 +262,7 @@ fn plane_shuffle_row_groups_read_their_slabs_row_scales() {
 /// [`plane_shuffle_row_groups_read_their_slabs_row_scales`] for the staged cube.
 #[test]
 fn cube_staged_row_groups_read_their_slabs_row_scales() {
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let staged = ByRoutine::new(Declines::AsItStates);
     let products = [16, 32, 64, 128].map(|max_rows| GroupedRowsProduct {
         format: PackedFormat::Nvfp4RowFactoredWide,
         k: 128,
@@ -309,17 +314,12 @@ impl RoutedProduct {
 }
 
 impl RoutineProduct for RoutedProduct {
-    fn launch<R, M, SM>(
+    fn launch(
         &self,
-        routine: &R,
         hw: &Hardware,
         client: &Client,
-        settings: &R::Settings,
-    ) -> Result<TensorHandle, Decline>
-    where
-        R: MatmulRoutine<M, SM>,
-        M: MatmulMicrokernel,
-    {
+        settings: MatmulRoutineSettings,
+    ) -> Result<TensorHandle, Decline> {
         let batches = self.batches();
         let lhs = upload(client, &[batches, self.rows, self.k], &self.activation());
         let rhs = PackedSlabs::new(client, self.stack()).stack();
@@ -331,7 +331,9 @@ impl RoutineProduct for RoutedProduct {
         let shape = Shape::from(vec![batches, self.rows, N]);
         let (out, bound) = Self::poisoned(client, shape, lhs.elem());
         let lhs = StoredTensor::plain(lhs);
-        R::launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
+        let tensors = MatmulTensors::indexed(client, lhs, rhs, table, bound, settings.rows_kind())?;
+        let prepared = MatmulPrepared::prepare(hw, &tensors.problem(), settings)?;
+        prepared.launch(&tensors)?;
         Ok(out)
     }
 
@@ -386,9 +388,9 @@ fn routed_products(format: PackedFormat) -> [RoutedProduct; 2] {
 /// table: each batch multiplies in its own slab's scales, and each format launches.
 #[test]
 fn plane_shuffle_routed_batches_read_their_slabs_scales() {
-    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let shuffle = ByRoutine::new(Declines::AsItStates);
     for format in ROUTED_FORMATS {
-        let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
+        let settings = PlaneShuffleMatmulRoutineSettings::indexed_packed_list(shuffle.hw());
         attempt_and_settle(
             &shuffle,
             shuffle.at(settings, &routed_products(format)),
@@ -400,14 +402,14 @@ fn plane_shuffle_routed_batches_read_their_slabs_scales() {
 
 /// What the plane shuffle declines over a table: a capped launch, which walks no batches.
 fn capped_launch_declines(why: &Decline) -> bool {
-    *why == PlaneShuffleMatmulRoutine::PERSISTENT_BATCHED
+    *why == PLANE_SHUFFLE_PERSISTENT_BATCHED
 }
 
 /// The settings the staged cube races on the test device against a stack it decodes: its packed
 /// settings, the one-step boxes among them.
 fn cube_staged_packed_settings() -> Vec<CubeStagedMatmulRoutineSettings> {
     let hw = Hardware::from_client(&cubecl::test_device().client());
-    CubeStagedMatmulRoutine::packed_settings(&hw)
+    CubeStagedMatmulRoutineSettings::packed_list(&hw)
 }
 
 /// What the staged cube's packed settings decline over a small stack read in row groups: a box
@@ -431,17 +433,14 @@ fn over_stack_of(
     format: PackedFormat,
     declines: fn(&Decline) -> bool,
 ) -> impl Fn(&Decline) -> bool {
-    move |why| {
-        declines(why)
-            || (format.scaled_by_row() && *why == CubeStagedMatmulRoutine::ROW_SCALES_IN_A_RING)
-    }
+    move |why| declines(why) || (format.scaled_by_row() && *why == MATMUL_ROW_SCALES_IN_A_RING)
 }
 
 /// [`plane_shuffle_routed_batches_read_their_slabs_scales`] for the staged cube, at its packed
 /// settings.
 #[test]
 fn cube_staged_routed_batches_read_their_slabs_scales() {
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let staged = ByRoutine::new(Declines::AsItStates);
     for format in ROUTED_FORMATS {
         attempt_and_settle(
             &staged,
@@ -735,17 +734,12 @@ impl GatheredRowsProduct {
 }
 
 impl RoutineProduct for GatheredRowsProduct {
-    fn launch<R, M, SM>(
+    fn launch(
         &self,
-        routine: &R,
         hw: &Hardware,
         client: &Client,
-        settings: &R::Settings,
-    ) -> Result<TensorHandle, Decline>
-    where
-        R: MatmulRoutine<M, SM>,
-        M: MatmulMicrokernel,
-    {
+        settings: MatmulRoutineSettings,
+    ) -> Result<TensorHandle, Decline> {
         let lhs = self.lhs(client);
         let rhs = self.stack(client);
         let groups = self.groups();
@@ -761,8 +755,9 @@ impl RoutineProduct for GatheredRowsProduct {
             GatheredElement::F16 => ElemType::Float(FloatKind::F16),
         };
         let (out, bound) = Self::poisoned(client, Shape::from(vec![self.rows(), N]), element);
-        let _ = routine;
-        R::launch_indexed_into(hw, client, lhs, rhs, table, bound, settings)?;
+        let tensors = MatmulTensors::indexed(client, lhs, rhs, table, bound, settings.rows_kind())?;
+        let prepared = MatmulPrepared::prepare(hw, &tensors.problem(), settings)?;
+        prepared.launch(&tensors)?;
         Ok(out)
     }
 
@@ -810,7 +805,7 @@ impl RoutineProduct for GatheredRowsProduct {
 /// each group's end.
 #[test]
 fn plane_shuffle_gathers_the_rows_of_each_row_group() {
-    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let shuffle = ByRoutine::new(Declines::AsItStates);
     let shapes = [
         (128, SourcePadding::InRange),
         (160, SourcePadding::InRange),
@@ -842,7 +837,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group() {
 /// and nothing else.
 #[test]
 fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds() {
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let staged = ByRoutine::new(Declines::AsItStates);
     let products = [GatheredElement::F32, GatheredElement::F16]
         .into_iter()
         .flat_map(|element| {
@@ -876,7 +871,7 @@ const GATHERED_FORMATS: [PackedFormat; 3] = [
 /// group and nothing else.
 #[test]
 fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
-    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let shuffle = ByRoutine::new(Declines::AsItStates);
     for format in GATHERED_FORMATS {
         let products = [128, 160].map(|k| GatheredRowsProduct {
             stack: GatheredStack::Packed(format),
@@ -885,7 +880,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
             padding: SourcePadding::InRange,
             scale_pitch_bytes: None,
         });
-        let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
+        let settings = PlaneShuffleMatmulRoutineSettings::indexed_packed_list(shuffle.hw());
         attempt_and_settle(
             &shuffle,
             shuffle.at(settings, &products),
@@ -900,7 +895,7 @@ fn plane_shuffle_gathers_the_rows_of_each_row_group_over_a_packed_stack() {
 /// each that does writes the gathered rows of each row group and nothing else.
 #[test]
 fn cube_staged_gathers_the_rows_of_each_row_group_a_box_holds_over_a_packed_stack() {
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let staged = ByRoutine::new(Declines::AsItStates);
     for format in [PackedFormat::Nvfp4, PackedFormat::Nvfp4RowFactored] {
         let products = [16, 32, 64, 128].map(|max_rows| GatheredRowsProduct {
             stack: GatheredStack::Packed(format),
@@ -961,31 +956,31 @@ fn skip_refused_by_device(refused: &[Decline], lacking: fn(&Decline) -> bool) {
     TestOutcome::Validated(skipped).enforce();
 }
 
-/// Grouped rows over an NVFP4 stack on `CubeShuffleMatmulRoutine`: settings that admit grouped
-/// rows match the host reference, and unsupported settings skip cleanly.
+/// Grouped rows over an NVFP4 stack on `CubeShuffleMatmulRoutineSettings`: settings that admit
+/// grouped rows match the host reference, and unsupported settings skip cleanly.
 #[test]
 fn cube_shuffle_grouped_rows_answer_or_decline() {
-    let shuffle = ByRoutine::new(CubeShuffleMatmulRoutine, Declines::AsItStates);
+    let shuffle = ByRoutine::new(Declines::AsItStates);
     let products = [128, 160].map(|k| GroupedRowsProduct {
         format: PackedFormat::Nvfp4,
         k,
         max_rows: 4,
     });
-    let settings = CubeShuffleMatmulRoutine::packed_settings(shuffle.hw());
+    let settings = CubeShuffleMatmulRoutineSettings::packed_list(shuffle.hw());
     shuffle.check(shuffle.at(settings, &products));
 }
 
-/// Grouped rows over an NVFP4 stack on `HypercubeLastArrivalMatmulRoutine`: settings that admit
-/// grouped rows match the host reference, and unsupported settings skip cleanly.
+/// Grouped rows over an NVFP4 stack on `HypercubeLastArrivalMatmulRoutineSettings`: settings that
+/// admit grouped rows match the host reference, and unsupported settings skip cleanly.
 #[test]
 fn hypercube_last_arrival_grouped_rows_answer_or_decline() {
-    let hypercube = ByRoutine::new(HypercubeLastArrivalMatmulRoutine, Declines::AsItStates);
+    let hypercube = ByRoutine::new(Declines::AsItStates);
     let products = [16, 32, 64, 128].map(|max_rows| GroupedRowsProduct {
         format: PackedFormat::Nvfp4,
         k: 128,
         max_rows,
     });
-    let settings = HypercubeLastArrivalMatmulRoutine::packed_settings(hypercube.hw());
+    let settings = HypercubeLastArrivalMatmulRoutineSettings::packed_list(hypercube.hw());
     hypercube.check(hypercube.at(settings, &products));
 }
 
@@ -1039,9 +1034,9 @@ fn packed_rows_products(stack: GatheredStack) -> [GatheredRowsProduct; 3] {
 /// Every packed product the plane shuffle holds the rows of launches some setting: one refused of
 /// all of them reads nothing.
 fn every_packed_product_launches(stack: impl Fn(PackedFormat) -> GatheredStack) {
-    let shuffle = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let shuffle = ByRoutine::new(Declines::AsItStates);
     for format in PACKED_ROWS_FORMATS {
-        let settings = PlaneShuffleMatmulRoutine::indexed_packed_settings(shuffle.hw());
+        let settings = PlaneShuffleMatmulRoutineSettings::indexed_packed_list(shuffle.hw());
         let held = packed_rows_products(stack(format))
             .into_iter()
             .filter(|product| product.max_rows <= PlaneShuffleMatmulMicrokernel::MAX_ROWS);
@@ -1100,7 +1095,7 @@ const STACKS_BESIDE_FP8_ROWS: [PackedFormat; 3] = [
 /// Rows of `e4m3` staged beside a stack of each format match the host reference wherever a setting
 /// launches, and beside NVFP4 one does where the device contracts `e4m3` a scale block at a time.
 fn cube_staged_reads_fp8_rows(stack: impl Fn(PackedFormat) -> GatheredStack) {
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let staged = ByRoutine::new(Declines::AsItStates);
     for format in STACKS_BESIDE_FP8_ROWS {
         let products = packed_rows_products(stack(format));
         let (launched, refused) =
@@ -1123,12 +1118,12 @@ fn cube_staged_reads_fp8_rows(stack: impl Fn(PackedFormat) -> GatheredStack) {
 }
 
 fn cube_staged_reads_packed_rows(stack: impl Fn(PackedFormat) -> GatheredStack) {
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let staged = ByRoutine::new(Declines::AsItStates);
     for format in PACKED_ROWS_FORMATS {
         let hw = Hardware::from_client(&cubecl::test_device().client());
         let settings = [
             cube_staged_packed_settings(),
-            CubeStagedMatmulRoutine::block_scaled_settings(&hw),
+            CubeStagedMatmulRoutineSettings::block_scaled_list(&hw),
         ]
         .concat();
         attempt_and_settle(
@@ -1159,8 +1154,8 @@ fn cube_staged_reads_rows_through_the_table_over_padded_scales(
     k: usize,
     padded_row_bytes: usize,
 ) {
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
-    let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
+    let staged = ByRoutine::new(Declines::AsItStates);
+    let settings = CubeStagedMatmulRoutineSettings::block_scaled_list(staged.hw());
     if settings.is_empty() {
         TestOutcome::Validated(ValidationResult::Skipped(
             "the device holds no block-scaled matrix instruction".to_string(),
@@ -1213,7 +1208,7 @@ fn cube_staged_reads_mxfp4_rows_through_the_table_over_scales_padded_to_128_byte
 /// the ones past a row group.
 #[test]
 fn cube_staged_reads_nvfp4_rows_where_k_ends_inside_a_stage() {
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let staged = ByRoutine::new(Declines::AsItStates);
     if !block_scaled_nvfp4(staged.hw()) {
         TestOutcome::Validated(ValidationResult::Skipped(
             "needs an NVFP4 matrix instruction; the device offers none".to_string(),
@@ -1221,7 +1216,7 @@ fn cube_staged_reads_nvfp4_rows_where_k_ends_inside_a_stage() {
         .enforce();
         return;
     }
-    let settings = CubeStagedMatmulRoutine::block_scaled_settings(staged.hw());
+    let settings = CubeStagedMatmulRoutineSettings::block_scaled_list(staged.hw());
     for stack in [GatheredStack::PackedRows, GatheredStack::PackedPool] {
         let product = [GatheredRowsProduct {
             stack: stack(PackedFormat::Nvfp4),
