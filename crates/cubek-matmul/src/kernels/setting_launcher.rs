@@ -203,7 +203,9 @@ impl MatmulSettingLauncher {
     pub fn sink_contract_for_settings(settings: MatmulRoutineSettings) -> SinkContract {
         let requires_whole_planes = !matches!(
             settings,
-            MatmulRoutineSettings::UnitRegisters(_) | MatmulRoutineSettings::UnitWholeK(_)
+            MatmulRoutineSettings::UnitRegisters(_)
+                | MatmulRoutineSettings::UnitWholeK(_)
+                | MatmulRoutineSettings::CubeStagedRegisters(_)
         );
         SinkContract {
             requires_uniform_control_flow: true,

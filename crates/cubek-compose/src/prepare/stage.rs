@@ -17,7 +17,8 @@ use crate::launch::bind_meta::StageBindMeta;
 use crate::planning::StagePlan;
 use crate::prepare::contract::{
     ContractPreparer, ContractSpecs, CubeShuffleContractPreparer, CubeStagedContractPreparer,
-    HypercubeContractPreparer, PlaneContractPreparer, TiledContractSpecs, UnitContractPreparer,
+    CubeStagedRegistersContractPreparer, HypercubeContractPreparer, PlaneContractPreparer,
+    TiledContractSpecs, UnitContractPreparer,
 };
 use crate::prepare::domain_transform::{DomainTransformPreparer, DomainTransformSpecs};
 use crate::prepare::dual_contract::{DualContractPreparer, DualContractSpecs};
@@ -559,6 +560,16 @@ impl PreparedStage {
                     effective_contract,
                     include_estimate,
                 ),
+                CubeTiledContractSettings::StagedRegisters { microkernel } => {
+                    CubeStagedRegistersContractPreparer::prepare(
+                        hw,
+                        stage,
+                        &specs,
+                        microkernel,
+                        effective_contract,
+                        include_estimate,
+                    )
+                }
                 CubeTiledContractSettings::Shuffle {
                     microkernel,
                     cubes_per_worker_count,

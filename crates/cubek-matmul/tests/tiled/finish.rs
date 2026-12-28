@@ -14,10 +14,11 @@ use cubek_compose::{HypercubeMergeArgs, KernelOperandsLaunch, LaunchOperands};
 use cubek_matmul::Matmul;
 use cubek_matmul::kernels::{
     CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
-    CubeStagedMatmulRoutineSettings, CubeStagedWgmmaMatmulRoutineSettings,
-    HypercubeLastArrivalMatmulRoutineSettings, MatmulPrepared, MatmulRoutineSettings,
-    MatmulTensors, MatmulWorkspace, PlaneShuffleMatmulRoutineSettings,
-    UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
+    CubeStagedMatmulRoutineSettings, CubeStagedRegistersMatmulRoutineSettings,
+    CubeStagedWgmmaMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
+    MatmulPrepared, MatmulRoutineSettings, MatmulTensors, MatmulWorkspace,
+    PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings,
+    UnitWholeKMatmulRoutineSettings,
     tensor::{PlainTensor, StoredTensor},
 };
 use cubek_std::Hardware;
@@ -278,6 +279,16 @@ fn every_routine_finishes_every_unit() {
             "CubeStagedWgmma",
             list(
                 CubeStagedWgmmaMatmulRoutineSettings::list(&hw)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
+            MANY_ROWS,
+        ),
+        finishes(
+            "CubeStagedRegisters",
+            list(
+                CubeStagedRegistersMatmulRoutineSettings::list(&hw)
                     .into_iter()
                     .map(Into::into)
                     .collect(),

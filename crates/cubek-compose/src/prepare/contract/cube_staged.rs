@@ -502,15 +502,25 @@ impl CubeStagedContractPreparer {
         orders: MatmulOperands<BindingOrder>,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
+        for operand in MatmulOperand::ALL {
+            Self::require_read(problem, operand, orders, vectorization);
+        }
+    }
+
+    /// Registers the requirements of [`require_reads`](Self::require_reads) for `operand` alone.
+    pub fn require_read(
+        problem: &TiledContractProblem,
+        operand: MatmulOperand,
+        orders: MatmulOperands<BindingOrder>,
+        vectorization: &mut Vectorization<MatmulOperand>,
+    ) {
+        Self::require_alignment(problem, operand, orders.get(operand), vectorization);
         let indexed = problem
             .index
             .map(|idx| idx.indexed_dimensions(problem.dimensions().m));
-        for operand in MatmulOperand::ALL {
-            Self::require_alignment(problem, operand, orders.get(operand), vectorization);
-            let innermost = MatmulDimensions::MNK.of(orders.innermost(operand));
-            if indexed.is_some_and(|dims| dims.get(operand) == Some(innermost)) {
-                vectorization.require(VectorRequirement::Elementwise { operand });
-            }
+        let innermost = MatmulDimensions::MNK.of(orders.innermost(operand));
+        if indexed.is_some_and(|dims| dims.get(operand) == Some(innermost)) {
+            vectorization.require(VectorRequirement::Elementwise { operand });
         }
     }
 }

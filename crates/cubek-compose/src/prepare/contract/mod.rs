@@ -4,6 +4,7 @@
 pub mod block_scaled;
 pub mod cube_shuffle;
 pub mod cube_staged;
+pub mod cube_staged_registers;
 pub mod epilogue;
 pub mod hypercube;
 pub mod plane;
@@ -18,6 +19,7 @@ mod tests;
 
 pub use cube_shuffle::CubeShuffleContractPreparer;
 pub use cube_staged::CubeStagedContractPreparer;
+pub use cube_staged_registers::CubeStagedRegistersContractPreparer;
 pub use hypercube::HypercubeContractPreparer;
 pub use plane::PlaneContractPreparer;
 pub use specs::TiledContractSpecs;

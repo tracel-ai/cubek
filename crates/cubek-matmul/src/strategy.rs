@@ -33,6 +33,9 @@ pub enum MatmulKernel {
     CubeStagedTmaStored,
     /// Cube-level staged matmul using plane-group MMA (`wgmma`).
     CubeStagedWgmma,
+    /// Cube-level staged matmul contracting in each unit's registers, for devices without a matrix
+    /// instruction.
+    CubeStagedRegisters,
     /// Hypercube last-arrival matmul sharing output boxes across cubes (requires `MatmulWorkspace`).
     HypercubeLastArrival,
     /// Few-rows packed hypercube shuffle last-arrival matmul sharing K across cubes (requires
@@ -55,6 +58,7 @@ impl Display for MatmulKernel {
             Self::CubeStagedFiller => f.write_str("cube_staged_filler"),
             Self::CubeStagedTmaStored => f.write_str("cube_staged_tma_stored"),
             Self::CubeStagedWgmma => f.write_str("cube_staged_wgmma"),
+            Self::CubeStagedRegisters => f.write_str("cube_staged_registers"),
             Self::HypercubeLastArrival => f.write_str("hypercube_last_arrival"),
             Self::HypercubeShuffleLastArrival => f.write_str("hypercube_shuffle_last_arrival"),
             Self::BlockScaledTensorCores => f.write_str("block_scaled_tensor_cores"),

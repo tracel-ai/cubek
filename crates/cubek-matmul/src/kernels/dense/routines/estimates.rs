@@ -3,12 +3,13 @@
 
 use crate::kernels::{
     CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
-    CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
-    CubeStagedWgmmaMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
-    HypercubeShuffleLastArrivalMatmulRoutineSettings, MatmulDequantizeProblem, MatmulDequantizer,
-    MatmulPrepared, MatmulRoutineProblem, MatmulRoutineSettings, MatmulWorkspaceCapacity,
-    PlaneDequantizeMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings,
-    UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
+    CubeStagedMatmulRoutineSettings, CubeStagedRegistersMatmulRoutineSettings,
+    CubeStagedTmaStoredMatmulRoutineSettings, CubeStagedWgmmaMatmulRoutineSettings,
+    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
+    MatmulDequantizeProblem, MatmulDequantizer, MatmulPrepared, MatmulRoutineProblem,
+    MatmulRoutineSettings, MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutineSettings,
+    PlaneShuffleMatmulRoutineSettings, UnitRegistersMatmulRoutineSettings,
+    UnitWholeKMatmulRoutineSettings,
 };
 use cubecl::features::{MmaConfig, WgmmaConfig, WgmmaElems};
 use cubecl::ir::{ElemType, FloatKind};
@@ -132,6 +133,11 @@ fn many_rows_routines_estimate_every_setting_whole() {
     assert_estimates_whole(&hw, &CubeStagedMatmulRoutineSettings::list(&hw), &problems);
     assert_estimates_whole(
         &hw,
+        &CubeStagedRegistersMatmulRoutineSettings::list(&hw),
+        &problems,
+    );
+    assert_estimates_whole(
+        &hw,
         &HypercubeLastArrivalMatmulRoutineSettings::list(&hw),
         &problems,
     );
@@ -232,6 +238,11 @@ fn packed_routines_estimate_every_setting_whole() {
     assert_estimates_whole(
         &hw,
         &CubeStagedMatmulRoutineSettings::packed_list(&hw),
+        &many_rows,
+    );
+    assert_estimates_whole(
+        &hw,
+        &CubeStagedRegistersMatmulRoutineSettings::list(&hw),
         &many_rows,
     );
     assert_estimates_whole(

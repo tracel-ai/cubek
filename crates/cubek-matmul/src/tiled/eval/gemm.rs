@@ -47,6 +47,11 @@ pub fn strategies() -> Vec<CatalogEntry<MatmulStrategy>> {
             MatmulKernel::CubeStagedWgmma.into(),
         ),
         CatalogEntry::new(
+            "cube_staged_registers",
+            "CubeStagedRegisters (tile-DSL)",
+            MatmulKernel::CubeStagedRegisters.into(),
+        ),
+        CatalogEntry::new(
             "hypercube_last_arrival",
             "HypercubeLastArrival (tile-DSL)",
             MatmulKernel::HypercubeLastArrival.into(),

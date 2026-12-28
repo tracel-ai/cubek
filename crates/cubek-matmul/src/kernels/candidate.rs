@@ -5,12 +5,12 @@ use crate::kernels::setting_launcher::MatmulSettingLauncher;
 use crate::kernels::tensor::{StoredRead, StoredTensor};
 use crate::kernels::{
     CandidateGroup, CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
-    CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
-    CubeStagedWgmmaMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
-    HypercubeShuffleLastArrivalMatmulRoutineSettings, MatmulKey, MatmulPrepared, MatmulRace,
-    MatmulRoutineSettings, MatmulSink, MatmulSinkOutput, MatmulTensors, MatmulWorkspace,
-    PlaneShuffleMatmulRoutineSettings, TensorDequantizer, UnitRegistersMatmulRoutineSettings,
-    UnitWholeKMatmulRoutineSettings,
+    CubeStagedMatmulRoutineSettings, CubeStagedRegistersMatmulRoutineSettings,
+    CubeStagedTmaStoredMatmulRoutineSettings, CubeStagedWgmmaMatmulRoutineSettings,
+    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
+    MatmulKey, MatmulPrepared, MatmulRace, MatmulRoutineSettings, MatmulSink, MatmulSinkOutput,
+    MatmulTensors, MatmulWorkspace, PlaneShuffleMatmulRoutineSettings, TensorDequantizer,
+    UnitRegistersMatmulRoutineSettings, UnitWholeKMatmulRoutineSettings,
 };
 use cubecl::tile::launch::Decline;
 use cubek_microkernel::matmul::MatmulOperand;
@@ -203,6 +203,10 @@ impl MatmulCandidate {
         push_settings(&mut float, CubeStagedWgmmaMatmulRoutineSettings::list(hw));
         push_settings(
             &mut float,
+            CubeStagedRegistersMatmulRoutineSettings::list(hw),
+        );
+        push_settings(
+            &mut float,
             HypercubeLastArrivalMatmulRoutineSettings::list(hw),
         );
         push_settings(&mut float, UnitRegistersMatmulRoutineSettings::list(hw));
@@ -215,6 +219,10 @@ impl MatmulCandidate {
         push_settings(
             &mut packed,
             CubeStagedFillerMatmulRoutineSettings::packed_list(hw),
+        );
+        push_settings(
+            &mut packed,
+            CubeStagedRegistersMatmulRoutineSettings::list(hw),
         );
         push_settings(
             &mut packed,
@@ -283,6 +291,10 @@ fn list_all_candidates(hw: &Hardware) -> Vec<MatmulCandidate> {
     push_settings(&mut float, CubeStagedWgmmaMatmulRoutineSettings::list(hw));
     push_settings(
         &mut float,
+        CubeStagedRegistersMatmulRoutineSettings::list(hw),
+    );
+    push_settings(
+        &mut float,
         HypercubeLastArrivalMatmulRoutineSettings::list(hw),
     );
 
@@ -306,6 +318,10 @@ fn list_all_candidates(hw: &Hardware) -> Vec<MatmulCandidate> {
     push_settings(
         &mut packed,
         CubeStagedFillerMatmulRoutineSettings::packed_list(hw),
+    );
+    push_settings(
+        &mut packed,
+        CubeStagedRegistersMatmulRoutineSettings::list(hw),
     );
     push_settings(
         &mut packed,

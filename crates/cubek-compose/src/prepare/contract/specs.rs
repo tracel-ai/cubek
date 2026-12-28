@@ -95,9 +95,9 @@ pub const MATMUL_GROUPED_ROWS_BUFFER_ONLY: Decline = Decline::Unserved {
     why: "grouped rows write directly into a buffer, not through an attached sink",
 };
 
-/// Declined when a unit routine receives grouped rows.
+/// Declined when a routine whose units contract in registers receives grouped rows.
 pub const MATMUL_GROUPED_ROWS_UNREAD: Decline = Decline::Unserved {
-    why: "grouped rows are not read by unit contraction routines",
+    why: "grouped rows are not read by contraction routines whose units compute in registers",
 };
 
 /// Declined when grouped rows request a non-row-major cube order.
@@ -686,6 +686,7 @@ impl TiledContractProblem {
         ContractBindMeta {
             fill_engine: CopyEngine::Units,
             orders: statement.orders,
+            lines: statement.lines,
             block_scales: MatmulOperands::all(BlockScales::Fields),
             tma_block_scales: statement.block_scales,
             outer_scale: statement.outer_scale,
