@@ -8,7 +8,7 @@ use cubecl::zspace::Tiling;
 use cubecl::zspace::metadata::Metadata;
 use cubecl_common::e4m3;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
-use cubek_matmul::kernels::{CubeStagedMatmulRoutine, PlaneShuffleMatmulRoutine};
+use cubek_matmul::kernels::{CubeStagedMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings};
 use cubek_matmul::tiled::storage::{matrix_storage, tile};
 use cubek_std::Hardware;
 use cubek_std::matmul_dimensions::{K, M};
@@ -197,9 +197,9 @@ fn rows_of_fp8_answer_beside_mxfp8_e5m2() {
 #[test]
 fn rows_of_fp8_answer_a_decode_step() {
     let products = [projection(Fp8Layout::Rows).m(4).n(96).k(512)];
-    let plane = ByRoutine::new(PlaneShuffleMatmulRoutine, Declines::AsItStates);
+    let plane = ByRoutine::new(Declines::AsItStates);
     plane.check(plane.at(
-        PlaneShuffleMatmulRoutine::packed_settings(plane.hw()),
+        PlaneShuffleMatmulRoutineSettings::packed_list(plane.hw()),
         &products,
     ));
 }
@@ -207,9 +207,9 @@ fn rows_of_fp8_answer_a_decode_step() {
 /// `products` at every packed setting of the staged cube: every setting that admits a product must
 /// match the host reference, and a device that declines every setting skips cleanly.
 fn check_staged(products: &[PackedProduct]) {
-    let staged = ByRoutine::new(CubeStagedMatmulRoutine, Declines::AsItStates);
+    let staged = ByRoutine::new(Declines::AsItStates);
     let cases = staged.at(
-        CubeStagedMatmulRoutine::packed_settings(staged.hw()),
+        CubeStagedMatmulRoutineSettings::packed_list(staged.hw()),
         products,
     );
     staged.check(cases);

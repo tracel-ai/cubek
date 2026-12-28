@@ -288,6 +288,8 @@ mod cube {
         offset: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::Offset);
         channels_first_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::ChannelsFirst);
         gapped_whole_boxes: conv(2, (64, 64), [4, 64], [3, 3], SAME).stored(Storage::Gapped);
+        gapped_rows: conv(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
+        overhanging_filters_over_gapped_rows: conv(2, (64, 12), [20, 20], [3, 3], SAME).stored(Storage::GappedRows);
         conv_3d_asymmetric: conv(2, (32, 32), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
     }
 
@@ -492,6 +494,13 @@ mod cube {
         conv_3d_stride_2: conv(2, (32, 32), [5, 6, 7], [3, 3, 3], STRIDE_2_3D);
     }
 
+    cube_flattened! {
+        data_grad_flattened, BackwardData;
+        gapped_rows: conv(2, (32, 64), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
+        overhanging_channels_over_gapped_rows: conv(2, (12, 64), [20, 20], [3, 3], SAME).stored(Storage::GappedRows);
+        groups_2_over_gapped_rows: conv(2, (64, 64), [9, 9], [3, 3], SAME).groups(2).stored(Storage::GappedRows);
+    }
+
     cube! {
         data_grad_groups, BackwardData;
         groups_2_of_32: conv(2, (64, 64), [6, 12], [3, 3], SAME).groups(2);
@@ -618,6 +627,7 @@ mod plane_window {
         stride_2: conv32(2, (64, 32), [12, 15], [3, 3], STRIDE_2);
         dilation_2: conv32(2, (64, 32), [12, 12], [3, 3], DILATION_2);
         no_padding: conv32(2, (64, 32), [5, 40], [3, 3], VALID);
+        gapped_rows: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
         overhanging_channels: conv32(2, (12, 16), [9, 9], [3, 3], SAME);
         overhanging_filters: conv32(2, (64, 10), [9, 9], [3, 3], SAME);
         channels_1: conv32(1, (1, 16), [12, 12], [3, 3], SAME);
@@ -697,6 +707,8 @@ mod plane_window {
         stride_3_above_kernel: conv32(2, (64, 32), [11, 10], [2, 2], window([3, 3], [0, 0], [1, 1]));
         same_3x3: conv32(2, (64, 32), [6, 12], [3, 3], SAME);
         no_padding: conv32(2, (32, 32), [7, 12], [3, 3], VALID);
+        gapped_rows: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
+        channels_first: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
         dilation_2: conv32(2, (64, 32), [8, 17], [3, 3], DILATION_2);
         overhanging_channels_and_filters: conv32(2, (40, 12), [9, 11], [3, 3], SAME);
         non_square_kernel: conv32(2, (32, 24), [6, 12], [5, 3], window([1, 1], [2, 1], [1, 1]));

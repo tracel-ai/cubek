@@ -8,5 +8,5 @@ mod strategy;
 
 pub use benchmark::bench;
 pub use category::Category;
-pub use problem::{AttentionCacheKind, AttentionDtype, AttentionSpec, problems};
+pub use problem::{AttentionDtype, AttentionSpec, DualContractCacheKind, problems};
 pub use strategy::strategies;

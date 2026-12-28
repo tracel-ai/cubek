@@ -12,6 +12,7 @@ use cubek_std::sink::SinkContract;
 use super::kernel::cube_composition_kernel;
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
+use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::planning::StagePlan;
 use crate::prepare::PreparedStage;
 use crate::prepare::workspace::WorkspacePolicy;
@@ -79,6 +80,48 @@ impl CubeRoutine {
     ) {
         // SAFETY: caller upholds this function's `# Safety` contract.
         unsafe {
+            Self::launch_with_raw::<O, I>(
+                client,
+                grid,
+                output_width_count,
+                operands,
+                unbound_in,
+                out,
+                aux_out,
+                None,
+                partitioning,
+                blueprint,
+                elements,
+            );
+        }
+    }
+
+    /// Dispatches a validated cube-scope composition launch onto `client` with optional writable
+    /// [`RawOutputsLaunch`].
+    ///
+    /// # Safety
+    ///
+    /// - As [`launch`](Self::launch), plus every writable raw buffer in `raw_outputs` must match
+    ///   `blueprint` and not alias read-only inputs.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards validated scope launch arguments straight to cube_composition_kernel"
+    )]
+    pub unsafe fn launch_with_raw<O: DestinationLaunch, I: TileOperand>(
+        client: &Client,
+        grid: &Grid,
+        output_width_count: usize,
+        operands: KernelOperandsLaunch,
+        unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
+        out: O::Operand,
+        aux_out: Option<TileTensorLaunch>,
+        raw_outputs: Option<RawOutputsLaunch>,
+        partitioning: PartitioningArg,
+        blueprint: CompositionBlueprint,
+        elements: [ElemType; 4],
+    ) {
+        // SAFETY: caller upholds this function's `# Safety` contract.
+        unsafe {
             cube_composition_kernel::launch_unchecked::<O, I>(
                 client,
                 grid.launch.cube_count.clone(),
@@ -88,7 +131,7 @@ impl CubeRoutine {
                 ComptimeOptionArgs::from(unbound_in),
                 O::arg(out),
                 ComptimeOptionArgs::from(aux_out.map(Box::new)),
-                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::from(raw_outputs),
                 partitioning,
                 blueprint,
                 elements,

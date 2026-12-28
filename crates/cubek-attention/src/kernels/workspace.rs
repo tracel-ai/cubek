@@ -5,27 +5,22 @@ use crate::kernels::AttentionRoutineProblem;
 use cubecl::client::Client;
 use cubecl::server::Handle;
 use cubecl::tile::launch::Decline;
+use cubek_compose::{
+    DUAL_CONTRACT_WORKSPACE_ABSENT, DUAL_CONTRACT_WORKSPACE_PAST_DEVICE,
+    DUAL_CONTRACT_WORKSPACE_SHORT,
+};
 
-/// What a routine that keeps partials, counters or a converted query in the caller's workspace
+/// What a schedule that keeps partials, counters or a converted query in the caller's workspace
 /// declines where none is attached.
-pub const ATTENTION_WORKSPACE_ABSENT: Decline = Decline::Unserved {
-    why: "this routine keeps partials, counters or a converted query in a caller workspace, and \
-          none is attached",
-};
+pub const ATTENTION_WORKSPACE_ABSENT: Decline = DUAL_CONTRACT_WORKSPACE_ABSENT;
 
-/// What a routine that keeps partials, counters or a converted query in the caller's workspace
+/// What a schedule that keeps partials, counters or a converted query in the caller's workspace
 /// declines where the attached one is too small.
-pub const ATTENTION_WORKSPACE_SHORT: Decline = Decline::Unserved {
-    why: "the attached workspace holds fewer bytes than this launch's partials, counters or \
-          converted query",
-};
+pub const ATTENTION_WORKSPACE_SHORT: Decline = DUAL_CONTRACT_WORKSPACE_SHORT;
 
-/// What a routine that keeps partials, counters or a converted query in the caller's workspace
+/// What a schedule that keeps partials, counters or a converted query in the caller's workspace
 /// declines where one of its buffers exceeds the device's largest single allocation.
-pub const ATTENTION_WORKSPACE_PAST_DEVICE: Decline = Decline::Unserved {
-    why: "this launch's partials, counters or converted query exceed the device's largest single \
-          allocation",
-};
+pub const ATTENTION_WORKSPACE_PAST_DEVICE: Decline = DUAL_CONTRACT_WORKSPACE_PAST_DEVICE;
 
 /// Bytes each region of the partials starts at a multiple of: a binding's offset into its buffer
 /// is aligned so on every backend.

@@ -57,6 +57,21 @@ impl RawTensorLaunch {
     pub fn f32(tensor: TensorArg) -> Self {
         Self::scalar(tensor, ElemType::Float(cubecl::ir::FloatKind::F32))
     }
+
+    /// Returns the [`AddressType`] required to address every element of this tensor without 32-bit
+    /// overflow.
+    pub fn required_address_type(&self) -> AddressType {
+        let max_offset = self
+            .tensor
+            .shape()
+            .iter()
+            .zip(self.tensor.strides().iter())
+            .fold(1usize, |acc, (&dim, &stride)| {
+                acc.saturating_add(dim.saturating_sub(1).saturating_mul(stride))
+            });
+        let span = max_offset.max(self.tensor.size());
+        AddressType::from_len(span.saturating_mul(self.elem.size().max(1)))
+    }
 }
 
 /// Compile-time specialization key for a [`RawTensor`].
@@ -70,6 +85,10 @@ pub struct RawTensorCompilationArg {
     pub elem: ElemType,
     /// Vector width in scalar elements per line.
     pub vector_size: usize,
+    /// Number of logical dimensions of the tensor.
+    pub rank: usize,
+    /// Whether the tensor has contiguous row-major strides.
+    pub is_contiguous: bool,
 }
 
 /// Kernel-side handle for a dynamically typed raw tensor.
@@ -84,6 +103,8 @@ pub struct RawTensorExpand {
     buffer: Value,
     elem: ElemType,
     vector_size: usize,
+    rank: usize,
+    is_contiguous: bool,
 }
 
 impl CubeType for RawTensor {
@@ -131,8 +152,11 @@ impl LaunchArg for RawTensor {
     type CompilationArg = RawTensorCompilationArg;
 
     fn register(arg: Self::RuntimeArg, launcher: &mut KernelLauncher) -> Self::CompilationArg {
+        let rank = arg.tensor.shape().len();
+        let is_contiguous =
+            cubecl::std::tensor::is_contiguous(arg.tensor.shape(), arg.tensor.strides());
         let len = arg.tensor.size() / arg.vector_size;
-        let meta_arg = TensorMetaLaunch::new(len, arg.tensor.shape().len());
+        let meta_arg = TensorMetaLaunch::new(len, rank);
         let line_size = arg.elem.size() * arg.vector_size;
         let buffer = match &arg.tensor {
             TensorArg::Handle { .. } => BufferCompilationArg { inplace: None },
@@ -147,6 +171,8 @@ impl LaunchArg for RawTensor {
             buffer,
             elem: arg.elem,
             vector_size: arg.vector_size,
+            rank,
+            is_contiguous,
         }
     }
 
@@ -169,6 +195,8 @@ impl LaunchArg for RawTensor {
             buffer,
             elem: arg.elem,
             vector_size: arg.vector_size,
+            rank: arg.rank,
+            is_contiguous: arg.is_contiguous,
         }
     }
 }
@@ -183,6 +211,16 @@ impl RawTensor {
     /// Returns the compile-time vector width in scalar elements per line of this tensor.
     pub fn vector_size(&self) -> comptime_type!(usize) {
         intrinsic!(|_| self.vector_size)
+    }
+
+    /// Returns the compile-time rank of this tensor.
+    pub fn rank(&self) -> comptime_type!(usize) {
+        intrinsic!(|_| self.rank)
+    }
+
+    /// Returns whether this tensor has contiguous row-major strides at compile time.
+    pub fn is_contiguous(&self) -> comptime_type!(bool) {
+        intrinsic!(|_| self.is_contiguous)
     }
 
     /// Reinterprets this tensor as a read-only [`Tensor`] of `C`.

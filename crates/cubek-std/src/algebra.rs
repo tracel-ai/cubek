@@ -1,4 +1,5 @@
-//! Combining algebras for reductions, scans, and scatters: [`Algebra`] and [`RecurrenceRule`].
+//! Combining algebras for reductions, scans, and scatters: [`Algebra`], [`RecurrenceRule`],
+//! [`TopKOrder`], and [`NanOrder`].
 //!
 //! Contraction semirings reuse [`cubecl::tile::Semiring`], and standard monoid reductions reuse
 //! [`cubecl::tile::Monoid`] via [`Algebra::Monoid`].
@@ -12,6 +13,30 @@ pub enum RecurrenceRule {
     Delta,
     /// Additive linear state update.
     Additive,
+}
+
+/// Output ordering applied to selected top-`k` elements.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum TopKOrder {
+    /// Ordered by score descending (with lowest index breaking ties).
+    #[default]
+    Score,
+    /// Ordered by original element index ascending.
+    Index,
+}
+
+/// Total ordering convention for IEEE floating-point NaN values during selection.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum NanOrder {
+    /// Treats NaN as greater than every finite value and `+inf`.
+    #[default]
+    Highest,
+    /// Treats NaN as less than every finite value and `-inf`.
+    Lowest,
 }
 
 /// Associative combining rule used to merge values along one or more dimensions.
@@ -58,7 +83,7 @@ impl From<Monoid> for Algebra {
 
 #[cfg(test)]
 mod tests {
-    use super::{Algebra, RecurrenceRule};
+    use super::{Algebra, NanOrder, RecurrenceRule, TopKOrder};
 
     #[test]
     fn recurrence_rules_distinguish_linear_recurrence() {
@@ -72,5 +97,11 @@ mod tests {
     fn streaming_bridge_identifies_rescaling_rules() {
         assert!(Algebra::OnlineSoftmax.is_streaming_bridge());
         assert!(!Algebra::Monoid(cubecl::tile::Monoid::Sum).is_streaming_bridge());
+    }
+
+    #[test]
+    fn top_k_and_nan_orders_are_distinct() {
+        assert_ne!(TopKOrder::Score, TopKOrder::Index);
+        assert_ne!(NanOrder::Highest, NanOrder::Lowest);
     }
 }

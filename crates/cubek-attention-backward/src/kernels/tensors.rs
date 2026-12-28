@@ -1,20 +1,15 @@
-//! The tensors of one backward pass, and how a walk binds them.
+//! The tensors of one backward pass.
 
-use crate::kernels::{
-    AttentionBackwardBinding, AttentionBackwardGradients, AttentionBackwardProblem,
-    AttentionBackwardWalk,
-};
+use crate::kernels::{AttentionBackwardGradients, AttentionBackwardProblem};
 use cubecl::client::Client;
 use cubecl::ir::{ElemType, FloatKind};
-use cubecl::tile::Launcher;
-use cubecl::tile::launch::{Bound, Decline, Grid as LaunchGrid};
+use cubecl::tile::launch::Decline;
 use cubecl::zspace::metadata::Metadata;
-use cubek_microkernel::attention::{AttentionVisibility, G};
-use cubek_microkernel::attention_backward::{AttentionBackwardOperand, AttentionBackwardOperands};
-use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
+use cubek_compose::settings::DualContractGradOperands;
+use cubek_std::band::BandVisibility as AttentionVisibility;
 use cubek_std::tensor::{ELEMENT_NOT_ON_DEVICE, PlainTensor};
 
-/// What a backward pass declines before preparing anything: an element the routines do not
+/// What a backward pass declines before preparing anything: an element the strategies do not
 /// take, inputs of two elements, or a logsumexp not stored in `f32`.
 pub const ATTENTION_BACKWARD_ELEMENT_UNVERIFIED: Decline = Decline::Unserved {
     why: "attention's backward pass takes f32, f16 and bf16 inputs of one element, and an f32 \
@@ -33,7 +28,7 @@ pub struct AttentionBackwardTensors {
     client: Client,
     /// The tensors as the kernels read and write them, `[b, kv, g, q, ·]` for a query's,
     /// `[b, kv, s, ·]` for a key's.
-    views: AttentionBackwardOperands<PlainTensor>,
+    views: DualContractGradOperands<PlainTensor>,
     gradients: AttentionBackwardGradients,
     scale: f32,
     visibility: AttentionVisibility,
@@ -61,7 +56,7 @@ impl AttentionBackwardTensors {
     /// # Errors
     ///
     /// [`ATTENTION_BACKWARD_ELEMENT_UNVERIFIED`] and [`ATTENTION_BACKWARD_GROUP_UNEVEN`]: what the
-    /// routines decline whatever the device, and [`ELEMENT_NOT_ON_DEVICE`]: an element this
+    /// strategies decline whatever the device, and [`ELEMENT_NOT_ON_DEVICE`]: an element this
     /// device's runtime does not run.
     ///
     /// [`ATTENTION_BACKWARD_GROUP_UNEVEN`]: crate::kernels::ATTENTION_BACKWARD_GROUP_UNEVEN
@@ -132,17 +127,17 @@ impl AttentionBackwardTensors {
         let grouped = |tensor: &PlainTensor| Self::grouped(tensor, group);
         Ok(Self {
             client: client.clone(),
-            views: AttentionBackwardOperands {
-                query: grouped(&query),
-                key,
-                value,
+            views: DualContractGradOperands {
+                lhs: grouped(&query),
+                rhs0: key,
+                rhs1: value,
                 out: grouped(&out),
-                out_gradient: grouped(&out_gradient),
+                out_grad: grouped(&out_gradient),
                 logsumexp: grouped(&logsumexp),
-                delta: grouped(&delta),
-                query_gradient: grouped(&query_gradient_view),
-                key_gradient: key_gradient_view,
-                value_gradient: value_gradient_view,
+                row_dot: grouped(&delta),
+                lhs_grad: grouped(&query_gradient_view),
+                rhs0_grad: key_gradient_view,
+                rhs1_grad: value_gradient_view,
             },
             gradients: AttentionBackwardGradients {
                 query: query_gradient,
@@ -157,8 +152,8 @@ impl AttentionBackwardTensors {
     /// The problem the tensors state.
     pub fn problem(&self) -> AttentionBackwardProblem {
         let views = &self.views;
-        let [batch, kv_heads, group, queries, head] = views.query.shape().dims::<5>();
-        let [_, _, keys, value] = views.value.shape().dims::<4>();
+        let [batch, kv_heads, group, queries, head] = views.lhs.shape().dims::<5>();
+        let [_, _, keys, value] = views.rhs1.shape().dims::<4>();
         AttentionBackwardProblem {
             batch,
             num_kv_heads: kv_heads,
@@ -168,7 +163,7 @@ impl AttentionBackwardTensors {
             head_dim: head,
             val_dim: value,
             visibility: self.visibility,
-            element: views.query.elem(),
+            element: views.lhs.elem(),
             elem_alignments: views.map(|_, view| view.elem_alignment()),
             start_bytes: views.map(|_, view| view.start_bytes()),
         }
@@ -179,25 +174,23 @@ impl AttentionBackwardTensors {
         &self.client
     }
 
-    /// The gradients, once both walks are launched.
+    /// The gradients, once every stage is launched.
     pub fn into_gradients(self) -> AttentionBackwardGradients {
         self.gradients
     }
 }
 
 impl AttentionBackwardTensors {
-    /// The elements the routines are verified at.
+    /// The elements the backward pass is verified at.
     pub(crate) const VERIFIED: [ElemType; 3] = [
         ElemType::Float(FloatKind::F32),
         ElemType::Float(FloatKind::F16),
         ElemType::Float(FloatKind::BF16),
     ];
-}
 
-impl AttentionBackwardTensors {
-    /// `tensor`'s heads, its second dim, split into `group` heads a key head over the same buffer:
-    /// `[b, h, ·]` viewed as `[b, h / group, group, ·]`.
-    fn grouped(tensor: &PlainTensor, group: usize) -> PlainTensor {
+    /// `tensor`'s heads, its second dim, split into `group` heads per key head over the same
+    /// buffer: `[b, h, ·]` viewed as `[b, h / group, group, ·]`.
+    pub(crate) fn grouped(tensor: &PlainTensor, group: usize) -> PlainTensor {
         let (shape, strides) = (&tensor.binding().shape, &tensor.binding().strides);
         let mut view_shape = vec![shape[0], shape[1] / group, group];
         let mut view_strides = vec![strides[0], strides[1] * group, strides[1]];
@@ -211,61 +204,8 @@ impl AttentionBackwardTensors {
         self.scale
     }
 
-    /// Every operand bound as `walk` states it: under its partitioning, at its widths, on its
-    /// grid. A walk passes its kernel the ones it reads and writes.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
-    pub(crate) fn bind<M, SM>(
-        &self,
-        walk: &AttentionBackwardWalk<M, SM>,
-    ) -> Result<AttentionBackwardBinding, Decline> {
-        let launcher = Launcher::new(
-            &self.client,
-            walk.kernel_partitioning(),
-            walk.partitioning.space(),
-            LaunchGrid::Stated {
-                cube_count: walk.grid.launch.cube_count.clone(),
-                cube_dim: walk.grid.launch.cube_dim,
-            },
-        )
-        .or_broken(ADMITTED_PLAN_RUNS)?;
-        let operands = self.views.try_map(|operand, view| {
-            launcher
-                .arg(view.binding().clone(), view.elem())
-                .dimensions(operand.dimensions())
-                .vectorize(walk.widths.get(operand))
-                .build()
-                .or_broken(ADMITTED_PLAN_RUNS)
-        })?;
-        Ok(AttentionBackwardBinding { launcher, operands })
-    }
-
-    /// `tensor`, shaped as `operand` is (`[b, h, q, ·]` like the query's gradient, `[b, kv, s, ·]`
-    /// like the keys'), bound under `binding`'s launcher as `operand` is under `walk`: a buffer a
-    /// routine allocates beside the pass's own, such as a sum it adds into.
-    ///
-    /// # Errors
-    ///
-    /// As [`bind`](Self::bind).
-    pub(crate) fn bind_beside<M, SM>(
-        &self,
-        binding: &AttentionBackwardBinding,
-        walk: &AttentionBackwardWalk<M, SM>,
-        tensor: &PlainTensor,
-        operand: AttentionBackwardOperand,
-    ) -> Result<Bound, Decline> {
-        let view = match operand.dimensions().contains(&G) {
-            true => Self::grouped(tensor, self.problem().group),
-            false => tensor.clone(),
-        };
-        binding
-            .launcher
-            .arg(view.binding().clone(), view.elem())
-            .dimensions(operand.dimensions())
-            .vectorize(walk.widths.get(operand))
-            .build()
-            .or_broken(ADMITTED_PLAN_RUNS)
+    /// The grouped views of all ten backward operands.
+    pub(crate) fn views(&self) -> &DualContractGradOperands<PlainTensor> {
+        &self.views
     }
 }

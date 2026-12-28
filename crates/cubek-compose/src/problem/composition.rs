@@ -8,7 +8,7 @@ use cubek_std::operand::{NodeId, OperandSpec, ProjectionKind, TensorId};
 
 use crate::planning::{ProblemCompositionParts, ProblemNode};
 
-use super::{ElementaryProblem, MapOp};
+use super::{DomainTransformKind, ElementaryProblem, MapOp};
 
 /// Directed acyclic graph of elementary problem nodes defined over subspaces of one shared
 /// [`Space`].
@@ -233,6 +233,54 @@ impl ProblemComposition {
             subspace_dims,
         );
         out
+    }
+
+    /// Appends a single-output irreducible domain transform node over `out_dims`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any id in `inputs` was not created by this composition, or if the operand or node
+    /// capacity assumption (`u16::MAX`) is exceeded.
+    pub fn domain_transform(
+        &mut self,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+    ) -> TensorId {
+        let subspace_dims = union_dims(&self.operands, inputs, out_dims);
+        let out = self.alloc_operand(out_dims.to_vec());
+        self.push_node(
+            ElementaryProblem::DomainTransform(kind),
+            inputs.to_vec(),
+            vec![out],
+            subspace_dims,
+        );
+        out
+    }
+
+    /// Appends a two-output irreducible domain transform node over `out_dims` (for example,
+    /// planar complex `(real, imag)` outputs).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any id in `inputs` was not created by this composition, or if the operand or node
+    /// capacity assumption (`u16::MAX`) is exceeded.
+    pub fn domain_transform_pair(
+        &mut self,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+    ) -> (TensorId, TensorId) {
+        let subspace_dims = union_dims(&self.operands, inputs, out_dims);
+        let out0 = self.alloc_operand(out_dims.to_vec());
+        let out1 = self.alloc_operand(out_dims.to_vec());
+        self.push_node(
+            ElementaryProblem::DomainTransform(kind),
+            inputs.to_vec(),
+            vec![out0, out1],
+            subspace_dims,
+        );
+        (out0, out1)
     }
 
     /// Marks `id` as an external output of this composition.
@@ -498,11 +546,7 @@ mod tests {
         pc.set_roles(rhs, ColumnRoles::Pairs);
         pc.set_projection(
             rhs,
-            ProjectionKind::Windowed {
-                stride_counts: vec![1, 1],
-                dilation_counts: vec![1, 1],
-                padding_counts: vec![0, 0],
-            },
+            ProjectionKind::windowed(vec![1, 1], vec![1, 1], vec![0, 0]),
         );
         let prod = pc.contract(lhs, rhs, Semiring::SumProd, &[K]);
         let probs = pc.reduce(prod, Algebra::OnlineSoftmax, &[N]);

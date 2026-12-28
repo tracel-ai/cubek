@@ -33,8 +33,8 @@ const NVFP4: QuantScheme = QuantScheme {
     ],
 };
 
-/// What the NVFP4 scheme fixes for a cube that gates a Region into it
-/// (`CubeRegionNvfp4SwigluMicrokernel`), each lane
+/// What the NVFP4 scheme fixes for a cube that maps a Region into it
+/// (`CubeRegionNvfp4MapMicrokernel`), each lane
 /// quantizing one `u32` word of a row's values.
 ///
 /// # Guarantees

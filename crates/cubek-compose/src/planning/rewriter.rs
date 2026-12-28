@@ -2,8 +2,10 @@
 //! into an equivalent, cheaper composition before fusion.
 
 use cubecl::tile::{Dimension, Space};
+use cubek_std::layout::ColumnRoles;
 use cubek_std::operand::{OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 
+use super::fuser::CompositionFuser;
 use super::id_map::IdMap;
 use super::id_set::IdSet;
 use super::{ProblemCompositionParts, ProblemNode};
@@ -68,6 +70,11 @@ fn drop_noop_intermediates(
         .into_iter()
         .map(|node| apply_replacements(node, &replacements))
         .collect();
+    for operand in &mut composition.operands {
+        let projection = core::mem::replace(&mut operand.projection, ProjectionKind::Direct);
+        operand.projection =
+            projection.map_auxiliary_tensor(|id| resolve_tensor(id, &replacements));
+    }
     prune_unused_operands(composition)
 }
 
@@ -147,15 +154,6 @@ fn rewrite_problem_aux_tensors(
     replacements: &IdMap<TensorId>,
 ) -> ElementaryProblem {
     match problem {
-        ElementaryProblem::Map(MapOp::AttentionMask {
-            causal,
-            window_input,
-            alibi,
-        }) => ElementaryProblem::Map(MapOp::AttentionMask {
-            causal,
-            window_input: window_input.map(|id| resolve_tensor(id, replacements)),
-            alibi,
-        }),
         ElementaryProblem::Reduce {
             algebra,
             dims,
@@ -188,55 +186,21 @@ fn prune_unused_operands(mut composition: ProblemCompositionParts) -> ProblemCom
     for node in &composition.nodes {
         used.extend(node.inputs.iter().map(TensorId::index));
         used.extend(node.outputs.iter().map(TensorId::index));
-        collect_aux_tensors(&node.problem, &mut used);
+        if let Some(aux) = CompositionFuser::problem_auxiliary_id(&node.problem) {
+            used.insert(aux.index());
+        }
     }
     for operand in &composition.operands {
-        if used.contains(operand.id.index()) {
-            collect_projection_tensor(&operand.projection, &mut used);
+        if used.contains(operand.id.index())
+            && let Some(aux) = operand.projection.auxiliary_tensor()
+        {
+            used.insert(aux.index());
         }
     }
     composition
         .operands
         .retain(|spec| used.contains(spec.id.index()));
     composition
-}
-
-fn collect_aux_tensors(problem: &ElementaryProblem, used: &mut IdSet) {
-    match problem {
-        ElementaryProblem::Map(MapOp::AttentionMask {
-            window_input: Some(id),
-            ..
-        })
-        | ElementaryProblem::Reduce {
-            runtime_k_input: Some(id),
-            ..
-        }
-        | ElementaryProblem::Scatter {
-            index_input: id, ..
-        } => {
-            used.insert(id.index());
-        }
-        _ => {}
-    }
-}
-
-fn collect_projection_tensor(projection: &ProjectionKind, used: &mut IdSet) {
-    match projection {
-        ProjectionKind::Shifted { offset_input } => {
-            used.insert(offset_input.index());
-        }
-        ProjectionKind::Indexed { table_input } | ProjectionKind::Slabbed { table_input, .. } => {
-            used.insert(table_input.index());
-        }
-        ProjectionKind::Paged {
-            page_table_input, ..
-        } => {
-            used.insert(page_table_input.index());
-        }
-        ProjectionKind::Direct
-        | ProjectionKind::Windowed { .. }
-        | ProjectionKind::Resampled { .. } => {}
-    }
 }
 
 /// Folds adjacent pairs of static, non-special, directly projected, unquantized batch dimensions
@@ -326,28 +290,82 @@ fn collect_protected_dims(
         .iter()
         .map(|dim| usize::from(dim.0))
         .collect();
+    let mul_outputs: IdSet = composition
+        .nodes
+        .iter()
+        .filter(|node| node.problem == ElementaryProblem::Map(MapOp::Mul))
+        .flat_map(|node| node.outputs.iter().map(TensorId::index))
+        .collect();
     for node in &composition.nodes {
-        collect_node_special_dims(&node.problem, &mut protected);
+        collect_node_special_dims(
+            &node.problem,
+            &node.inputs,
+            &node.subspace_dims,
+            &mul_outputs,
+            &mut protected,
+        );
     }
     for operand in &composition.operands {
-        let is_quantized = find_binding(bindings, operand.id)
-            .is_some_and(|binding| binding.scheme.levels().count() > 0);
-        if operand.projection != ProjectionKind::Direct || is_quantized {
+        let binding = find_binding(bindings, operand.id);
+        let is_quantized = binding.is_some_and(|b| b.scheme.levels().count() > 0);
+        if operand.projection != ProjectionKind::Direct
+            || operand.roles != ColumnRoles::Single
+            || is_quantized
+        {
             protected.extend(operand.dims.iter().map(|dim| usize::from(dim.0)));
+        }
+        if let Some(aux_id) = operand.projection.auxiliary_tensor()
+            && let Some(aux) = composition.operands.iter().find(|op| op.id == aux_id)
+        {
+            protected.extend(aux.dims.iter().map(|dim| usize::from(dim.0)));
+        }
+        if let Some(binding) = binding {
+            if let Some(inner_dim) = binding.inner_dim {
+                protected.insert(usize::from(inner_dim.0));
+            }
+            protected.extend(binding.static_dims.iter().map(|dim| usize::from(dim.0)));
         }
     }
     protected
 }
 
-fn collect_node_special_dims(problem: &ElementaryProblem, protected: &mut IdSet) {
+fn collect_node_special_dims(
+    problem: &ElementaryProblem,
+    inputs: &[TensorId],
+    subspace_dims: &[Dimension],
+    mul_outputs: &IdSet,
+    protected: &mut IdSet,
+) {
     match problem {
-        ElementaryProblem::Map(MapOp::Restrict { dim, .. }) => {
+        ElementaryProblem::Map(MapOp::Restrict { dim, .. } | MapOp::DivExtent { dim }) => {
             protected.insert(usize::from(dim.0));
         }
+        ElementaryProblem::Map(
+            MapOp::BandMask { .. } | MapOp::ComposePageIndex { .. } | MapOp::Cast,
+        ) => {
+            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
+        }
         ElementaryProblem::Map(_) => {}
-        ElementaryProblem::Reduce { dims, .. }
-        | ElementaryProblem::Contract { dims, .. }
-        | ElementaryProblem::Scatter { dims, .. } => {
+        ElementaryProblem::Contract { .. } => {
+            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
+        }
+        ElementaryProblem::Reduce {
+            algebra: cubek_std::algebra::Algebra::OnlineSoftmax,
+            ..
+        } => {
+            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
+        }
+        ElementaryProblem::Reduce {
+            algebra: cubek_std::algebra::Algebra::Monoid(cubecl::tile::Monoid::Sum),
+            dims,
+            ..
+        } if inputs.len() == 1
+            && mul_outputs.contains(inputs[0].index())
+            && subspace_dims.len() >= dims.len() + 2 =>
+        {
+            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
+        }
+        ElementaryProblem::Reduce { dims, .. } | ElementaryProblem::Scatter { dims, .. } => {
             protected.extend(dims.iter().map(|dim| usize::from(dim.0)));
         }
         ElementaryProblem::Scan { dim, .. } => {
@@ -360,17 +378,18 @@ fn collect_node_special_dims(problem: &ElementaryProblem, protected: &mut IdSet)
 }
 
 fn can_fold_pair(outer: Dimension, inner: Dimension, operands: &[OperandSpec]) -> bool {
-    let mut used = false;
-    for operand in operands {
-        let has_outer = operand.dims.iter().position(|&d| d == outer);
-        let has_inner = operand.dims.iter().position(|&d| d == inner);
-        match (has_outer, has_inner) {
-            (None, None) => {}
-            (Some(o), Some(i)) if o + 1 == i => used = true,
-            _ => return false,
-        }
-    }
-    used
+    operands
+        .iter()
+        .try_fold(false, |used, operand| {
+            let has_outer = operand.dims.iter().position(|&d| d == outer);
+            let has_inner = operand.dims.iter().position(|&d| d == inner);
+            match (has_outer, has_inner) {
+                (None, None) => Some(used),
+                (Some(o), Some(i)) if o + 1 == i => Some(true),
+                _ => None,
+            }
+        })
+        .unwrap_or(false)
 }
 
 fn remove_folded_dim(inner: Dimension, operands: &mut [OperandSpec], nodes: &mut [ProblemNode]) {
@@ -536,5 +555,67 @@ mod tests {
         assert!(rewritten.space().contains(K));
         assert_eq!(rewritten.space().extent(B1), 3);
         assert_eq!(rewritten.space().extent(K), 8);
+    }
+
+    #[test]
+    fn protects_div_extent_dim_in_both_adjacent_orders() {
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        for dims in [[(K, 8), (B0, 2)], [(B0, 2), (K, 8)]] {
+            let dim_ids = [dims[0].0, dims[1].0];
+            let mut comp = ProblemComposition::new(Space::new(&dims));
+            let x = comp.input(&dim_ids);
+            let scaled = comp.map(MapOp::DivExtent { dim: K }, &[x]);
+            comp.output(scaled);
+            let bindings = [
+                OperandBindingSpec::plain(x, f32_elem),
+                OperandBindingSpec::plain(scaled, f32_elem),
+            ];
+            let rewritten = CompositionRewriter::new().rewrite(comp, &bindings);
+            assert_eq!(rewritten.space().rank(), 2);
+            assert!(rewritten.space().contains(K));
+            assert!(rewritten.space().contains(B0));
+            assert_eq!(rewritten.space().extent(K), 8);
+            assert_eq!(rewritten.space().extent(B0), 2);
+        }
+    }
+
+    #[test]
+    fn protects_auxiliary_projection_table_dims_from_batch_folding() {
+        use cubek_std::matmul_dimensions::{EXPERT, M, N};
+        use cubek_std::operand::ProjectionKind;
+
+        let f32_elem = ElemType::Float(FloatKind::F32);
+        let u32_elem = ElemType::UInt(cubecl::ir::UIntKind::U32);
+        let mut comp = ProblemComposition::new(Space::new(&[
+            (B0, 2),
+            (B1, 3),
+            (M, 4),
+            (N, 8),
+            (K, 16),
+            (EXPERT, 4),
+        ]));
+        let lhs = comp.input(&[B0, B1, M, K]);
+        let routes = comp.input(&[B0, B1]);
+        let rhs = comp.input(&[EXPERT, K, N]);
+        comp.set_projection(
+            rhs,
+            ProjectionKind::Slabbed {
+                table_input: routes,
+                slab_dim: EXPERT,
+            },
+        );
+        let out = comp.contract(lhs, rhs, cubecl::tile::Semiring::SumProd, &[K]);
+        comp.output(out);
+        let bindings = [
+            OperandBindingSpec::plain(lhs, f32_elem),
+            OperandBindingSpec::plain(routes, u32_elem),
+            OperandBindingSpec::plain(rhs, f32_elem),
+            OperandBindingSpec::plain(out, f32_elem),
+        ];
+        let rewritten = CompositionRewriter::new().rewrite(comp, &bindings);
+        assert!(rewritten.space().contains(B0));
+        assert!(rewritten.space().contains(B1));
+        assert_eq!(rewritten.space().extent(B0), 2);
+        assert_eq!(rewritten.space().extent(B1), 3);
     }
 }

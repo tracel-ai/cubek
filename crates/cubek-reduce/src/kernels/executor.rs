@@ -268,6 +268,7 @@ fn dispatch_buffered<I: TileOperand>(
                 aux_out1: ws.partial_indices,
                 slots: Some(ws.partials),
                 arrivals: Some(ws.arrivals),
+                raw_outputs: None,
             },
             None,
         );

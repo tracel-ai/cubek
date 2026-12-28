@@ -6,12 +6,14 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Semiring};
 use cubek_std::algebra::Algebra;
 use cubek_std::layout::ColumnRoles;
-use cubek_std::operand::{OperandBindingSpec, ProjectionKind, TensorId};
+use cubek_std::operand::{
+    OperandBindingSpec, ProjectionKind, ResampleAxis, ResampleMode, TensorId, WindowDirection,
+};
 use cubek_std::tensor::Placement;
 
 use super::digest_encoder::{DigestEncoder, EncodedDigest};
 use super::graph_materializer::GraphMaterializer;
-use super::{MapOp, ProblemComposition};
+use super::{DomainTransformKind, MapOp, ProblemComposition};
 
 /// Private dispatch backing [`CompositionWriter`].
 ///
@@ -121,21 +123,56 @@ impl CompositionWriter {
         }
     }
 
-    /// Sets a windowed projection on operand `id` without allocating in encoding mode.
+    /// Sets a windowed projection with explicit `direction` and `is_phased` on operand `id`
+    /// without allocating in encoding mode.
     #[inline]
-    pub fn set_windowed_projection(
+    pub fn set_windowed_projection_with(
         &mut self,
         id: TensorId,
         stride_counts: &[usize],
         dilation_counts: &[usize],
         padding_counts: &[usize],
+        direction: WindowDirection,
+        is_phased: bool,
     ) {
         match &mut self.dispatch {
             CompositionWriterDispatch::Encode(e) => {
-                e.record_windowed_projection(id, stride_counts, dilation_counts, padding_counts);
+                e.record_windowed_projection(
+                    id,
+                    stride_counts,
+                    dilation_counts,
+                    padding_counts,
+                    direction,
+                    is_phased,
+                );
             }
             CompositionWriterDispatch::Materialize(m) => {
-                m.record_windowed_projection(id, stride_counts, dilation_counts, padding_counts);
+                m.record_windowed_projection(
+                    id,
+                    stride_counts,
+                    dilation_counts,
+                    padding_counts,
+                    direction,
+                    is_phased,
+                );
+            }
+        }
+    }
+
+    /// Sets a resampled projection on operand `id` without allocating in encoding mode.
+    #[inline]
+    pub fn set_resampled_projection(
+        &mut self,
+        id: TensorId,
+        mode: ResampleMode,
+        axes: &[ResampleAxis],
+    ) {
+        match &mut self.dispatch {
+            CompositionWriterDispatch::Encode(e) => {
+                e.record_resampled_projection(id, mode, axes);
+            }
+            CompositionWriterDispatch::Materialize(m) => {
+                m.record_resampled_projection(id, mode, axes);
             }
         }
     }
@@ -221,6 +258,42 @@ impl CompositionWriter {
             CompositionWriterDispatch::Encode(e) => e.record_contract(lhs, rhs, semiring, dims),
             CompositionWriterDispatch::Materialize(m) => {
                 m.record_contract(lhs, rhs, semiring, dims)
+            }
+        }
+    }
+
+    /// Appends a single-output irreducible domain transform node.
+    #[inline]
+    pub fn domain_transform(
+        &mut self,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+    ) -> TensorId {
+        match &mut self.dispatch {
+            CompositionWriterDispatch::Encode(e) => {
+                e.record_domain_transform(kind, inputs, out_dims)
+            }
+            CompositionWriterDispatch::Materialize(m) => {
+                m.record_domain_transform(kind, inputs, out_dims)
+            }
+        }
+    }
+
+    /// Appends a two-output irreducible domain transform node.
+    #[inline]
+    pub fn domain_transform_pair(
+        &mut self,
+        kind: DomainTransformKind,
+        inputs: &[TensorId],
+        out_dims: &[Dimension],
+    ) -> (TensorId, TensorId) {
+        match &mut self.dispatch {
+            CompositionWriterDispatch::Encode(e) => {
+                e.record_domain_transform_pair(kind, inputs, out_dims)
+            }
+            CompositionWriterDispatch::Materialize(m) => {
+                m.record_domain_transform_pair(kind, inputs, out_dims)
             }
         }
     }

@@ -3,13 +3,13 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
 use cubecl::tile::{Partitioning, StageStorage, Tile, TileTensor};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
+use cubek_microkernel::radix_top_k::hypercube::HypercubeRadixTopKMicrokernel;
 use cubek_microkernel::reduce::hypercube::{
     HypercubeAtomicReduceMicrokernel, HypercubeLastArrivalReduceMicrokernel,
 };
 use cubek_microkernel::reduce::{
-    IndexedReduceCarrierFamily, ReduceCarrier, ReduceCarrierFamily, TopKReduceCarrierFamily,
-    TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
+    BATCH, IndexedReduceCarrierFamily, REDUCED, ReduceCarrier, ReduceCarrierFamily,
+    TopKReduceCarrierFamily, TopValuesReduceCarrierFamily, ValuesReduceCarrierFamily,
 };
 use cubek_microkernel::row_reduce::window_optional;
 
@@ -17,15 +17,9 @@ use crate::blueprint::CompositionBlueprint;
 use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
-use crate::planning::{
-    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel, MicrokernelNode,
-    ReduceMicrokernel,
-};
-use crate::routines::attention::{
-    run_hypercube_fragment_partial_attention, run_hypercube_last_arrival_shuffle_attention,
-    run_hypercube_shuffle_partial_attention, run_hypercube_stream_fragment_attention,
-};
-use crate::routines::attention_backward::run_hypercube_attention_backward;
+use crate::planning::{ContractMicrokernel, MicrokernelNode, ReduceMicrokernel};
+use crate::routines::dual_contract::execute_hypercube_dual_contract;
+use crate::routines::dual_contract_grad::execute_hypercube_dual_grad;
 use crate::routines::reduce_input::{serve_reduce_input, split_place};
 
 /// Runs a hypercube-scope [`CompositionBlueprint`] over `operands`, coordinating split reduction
@@ -92,30 +86,46 @@ pub fn hypercube_composition_kernel<
     #[unroll]
     for node_index in 0..node_count {
         match blueprint.step_at(node_index) {
-            MicrokernelNode::Contract(ContractMicrokernel::HypercubeStaged(walk)) => {
-                let slot_tensor = slots.as_mut().unwrap();
-                let arrival_slice = arrivals.unwrap();
-                run_hypercube_staged::<EA, VO, O::Served<E>>(
+            MicrokernelNode::Contract(ContractMicrokernel::HypercubeDual(node)) => {
+                execute_hypercube_dual_contract::<EA, EL, ER, E, VO, O::Served<E>>(
                     operands,
                     &served,
-                    slot_tensor,
-                    arrival_slice,
+                    &aux0,
+                    raw_outputs,
+                    arrivals,
                     &partitioning,
-                    *walk,
+                    *node,
                     blueprint.storage().clone(),
                 );
             }
+            MicrokernelNode::Contract(ContractMicrokernel::HypercubeDualGrad(node)) => {
+                execute_hypercube_dual_grad::<EA, EL, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    raw_outputs,
+                    &partitioning,
+                    *node,
+                );
+            }
+            MicrokernelNode::Contract(contract) => run_hypercube_contract::<EA, VO, O::Served<E>>(
+                operands,
+                &served,
+                slots,
+                arrivals,
+                &partitioning,
+                contract,
+                blueprint.storage().clone(),
+            ),
             MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(microkernel)) => {
-                let slot_tensor = slots.as_mut().unwrap();
-                let arrival_slice = arrivals.unwrap();
                 run_hypercube_last_arrival_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
                     operands,
                     unbound_in,
                     &served,
                     &aux0,
                     &aux1,
-                    slot_tensor,
-                    arrival_slice,
+                    slots,
+                    arrivals,
                     &partitioning,
                     microkernel,
                 );
@@ -129,104 +139,18 @@ pub fn hypercube_composition_kernel<
                     microkernel,
                 );
             }
-            MicrokernelNode::Attention(attention) => match *attention {
-                AttentionMicrokernel::HypercubeLastArrivalShuffle {
-                    microkernel,
-                    merge,
-                    visibility,
-                    packed,
-                } => {
-                    let raw = raw_outputs.as_mut().unwrap();
-                    let arrival_slice = arrivals.unwrap();
-                    run_hypercube_last_arrival_shuffle_attention::<EA, EL, ER, E, VO>(
-                        operands,
-                        raw,
-                        arrival_slice,
-                        &partitioning,
-                        microkernel,
-                        merge,
-                        visibility,
-                        packed,
-                    );
-                }
-                AttentionMicrokernel::HypercubeShufflePartial {
-                    microkernel,
-                    cube_count,
-                    value_dim_count,
-                    visibility,
-                    packed,
-                } => {
-                    let raw = raw_outputs.as_mut().unwrap();
-                    run_hypercube_shuffle_partial_attention::<EA, EL, ER, VO>(
-                        operands,
-                        raw,
-                        &partitioning,
-                        microkernel,
-                        cube_count,
-                        value_dim_count,
-                        visibility,
-                        packed,
-                    );
-                }
-                AttentionMicrokernel::HypercubeFragmentPartial {
-                    microkernel,
-                    cube_count,
-                    visibility,
-                } => {
-                    let raw = raw_outputs.as_mut().unwrap();
-                    run_hypercube_fragment_partial_attention::<EA, ER, O::Served<E>>(
-                        operands,
-                        &served,
-                        raw,
-                        &partitioning,
-                        microkernel,
-                        cube_count,
-                        visibility,
-                        blueprint.storage().clone(),
-                    );
-                }
-                AttentionMicrokernel::HypercubeStreamFragment {
-                    microkernel,
-                    split_count,
-                    visibility,
-                } => {
-                    let raw = raw_outputs.as_mut().unwrap();
-                    let arrival_slice = arrivals.unwrap();
-                    run_hypercube_stream_fragment_attention::<EA, ER, E, O::Served<E>>(
-                        operands,
-                        &served,
-                        &aux0,
-                        raw,
-                        arrival_slice,
-                        &partitioning,
-                        microkernel,
-                        split_count,
-                        visibility,
-                        blueprint.storage().clone(),
-                    );
-                }
-                _ => {}
-            },
-            MicrokernelNode::AttentionBackward(node) => {
-                if let AttentionBackwardMicrokernel::HypercubeKeyGradient {
-                    microkernel,
-                    pipelining,
-                    visibility,
-                    atomic_kv,
-                } = *node
-                {
-                    run_hypercube_attention_backward::<EA, EL, O::Served<E>>(
-                        operands,
-                        &served,
-                        &aux0,
-                        raw_outputs,
-                        &partitioning,
-                        microkernel,
-                        pipelining,
-                        visibility,
-                        atomic_kv,
-                    );
-                }
+            MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeRadixTopK(microkernel)) => {
+                run_hypercube_radix_top_k::<EL, E, ER, O::Served<E>, I>(
+                    operands,
+                    unbound_in,
+                    &served,
+                    &aux0,
+                    &aux1,
+                    slots,
+                    arrivals,
+                    &partitioning,
+                    *microkernel,
+                );
             }
             _ => {}
         }
@@ -236,15 +160,17 @@ pub fn hypercube_composition_kernel<
 }
 
 #[cube]
-fn run_hypercube_staged<EA: Numeric, VO: Size, D: ServedDestination>(
+fn run_hypercube_contract<EA: Numeric, VO: Size, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
-    slots: &mut TileTensor<'_>,
-    arrivals: &[Atomic<u32>],
+    slots: &mut ComptimeOption<TileTensor<'static>>,
+    arrivals: ComptimeOption<&[Atomic<u32>]>,
     partitioning: &Partitioning,
-    #[comptime] walk: HypercubeStagedMatmulResolved,
+    #[comptime] contract: ContractMicrokernel,
     #[comptime] storage: StageStorage,
 ) {
+    let slot_tensor = slots.as_mut().unwrap();
+    let arrival_slice = arrivals.unwrap();
     let a = operands.input0_tile(partitioning);
     let b = operands.input1_tile(partitioning);
 
@@ -254,16 +180,29 @@ fn run_hypercube_staged<EA: Numeric, VO: Size, D: ServedDestination>(
     for i in 0..portion.touched() {
         let tile = portion.region(i);
         let (from, steps) = portion.nth_steps(i);
-
-        let merge = slots.last_arrival::<VO>(partitioning, &portion, i, arrivals);
-        walk.runtime().matmul::<EA, D>(
-            tile.over(&stages).range(from, steps),
-            &a.at(&tile),
-            &b.at(&tile),
-            merge,
-            served,
-            storage.clone(),
-        );
+        let merge = slot_tensor.last_arrival::<VO>(partitioning, &portion, i, arrival_slice);
+        let k_walk = tile.over(&stages).range(from, steps);
+        match contract.clone() {
+            ContractMicrokernel::HypercubeStaged(walk) => walk.runtime().matmul::<EA, D>(
+                k_walk,
+                &a.at(&tile),
+                &b.at(&tile),
+                merge,
+                served,
+                storage.clone(),
+            ),
+            ContractMicrokernel::HypercubeShuffle(node) => {
+                node.microkernel.runtime().matmul_portion::<EA, D>(
+                    k_walk,
+                    &a.at(&tile),
+                    &b.at(&tile),
+                    merge,
+                    served,
+                    node.reads,
+                )
+            }
+            _ => {}
+        }
     }
 }
 
@@ -282,8 +221,8 @@ fn run_hypercube_last_arrival_reduce<
     served: &D,
     indices: &ComptimeOption<Tile>,
     partial_indices: &ComptimeOption<Tile>,
-    partials: &mut TileTensor<'_>,
-    arrivals: &[Atomic<u32>],
+    partials: &mut ComptimeOption<TileTensor<'static>>,
+    arrivals: ComptimeOption<&[Atomic<u32>]>,
     partitioning: &Partitioning,
     #[comptime] microkernel: HypercubeLastArrivalReduceMicrokernel,
 ) {
@@ -292,7 +231,8 @@ fn run_hypercube_last_arrival_reduce<
     let carrier = item.operation.carrier();
     let x = serve_reduce_input::<In, I>(operands, unbound_in, partitioning);
     let o = served.tile();
-    let p = partials.tile_mut(partitioning);
+    let p = partials.as_mut().unwrap().tile_mut(partitioning);
+    let arrival_slice = arrivals.unwrap();
     let part_count = operands.u32_scalar0();
     let value_count = operands.u32_scalar1();
 
@@ -305,7 +245,7 @@ fn run_hypercube_last_arrival_reduce<
                 indices,
                 &p,
                 partial_indices,
-                arrivals,
+                arrival_slice,
                 part_count,
                 value_count,
                 partitioning,
@@ -319,7 +259,7 @@ fn run_hypercube_last_arrival_reduce<
                 indices,
                 &p,
                 partial_indices,
-                arrivals,
+                arrival_slice,
                 part_count,
                 value_count,
                 partitioning,
@@ -333,7 +273,7 @@ fn run_hypercube_last_arrival_reduce<
                 indices,
                 &p,
                 partial_indices,
-                arrivals,
+                arrival_slice,
                 part_count,
                 value_count,
                 partitioning,
@@ -355,7 +295,7 @@ fn run_hypercube_last_arrival_reduce<
                 indices,
                 &p,
                 partial_indices,
-                arrivals,
+                arrival_slice,
                 part_count,
                 value_count,
                 partitioning,
@@ -403,6 +343,55 @@ fn run_hypercube_last_arrival_carrier<
                 place.first_line,
                 value_count as usize,
             );
+    }
+}
+
+#[cube]
+fn run_hypercube_radix_top_k<
+    In: Numeric,
+    Out: Numeric,
+    Idx: Numeric,
+    D: ServedDestination,
+    I: TileOperand,
+>(
+    operands: &KernelOperands,
+    unbound_in: &ComptimeOption<I::Arg>,
+    served: &D,
+    indices: &ComptimeOption<Tile>,
+    partial_indices: &ComptimeOption<Tile>,
+    partials: &mut ComptimeOption<TileTensor<'static>>,
+    arrivals: ComptimeOption<&[Atomic<u32>]>,
+    partitioning: &Partitioning,
+    #[comptime] microkernel: HypercubeRadixTopKMicrokernel,
+) {
+    let x = serve_reduce_input::<In, I>(operands, unbound_in, partitioning);
+    let o = served.tile();
+    let p = partials.as_mut().unwrap().tile_mut(partitioning);
+    let pi = partial_indices.as_ref().unwrap();
+    let arrival_slice = arrivals.unwrap();
+    let part_count = operands.u32_scalar0() as usize;
+    let runtime_k = operands.optional_u32_scalar1();
+
+    for cube in partitioning {
+        let mut o_cube = o.at(&cube);
+        let k = if comptime!(runtime_k.is_some()) {
+            runtime_k.unwrap()
+        } else {
+            o_cube.flat::<Out, Const<1>>().shape() as u32
+        };
+        microkernel.runtime().top_k::<In, Out, Idx>(
+            &x.at(&cube),
+            &mut o_cube,
+            &window_optional(indices, &cube),
+            &mut p.at(&cube),
+            &mut pi.at(&cube),
+            arrival_slice,
+            cube.coord(BATCH),
+            cube.coord(REDUCED),
+            part_count,
+            cube.origin(REDUCED),
+            k,
+        );
     }
 }
 

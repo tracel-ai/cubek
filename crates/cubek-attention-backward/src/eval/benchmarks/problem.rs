@@ -1,4 +1,4 @@
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
+use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 use cubek_test_utils::CatalogEntry;
 
 /// One backward pass's shape: the query's `[batch, heads, seq_q, head_dim]`, the keys' and
@@ -29,7 +29,7 @@ pub fn problems() -> Vec<CatalogEntry<AttentionBackwardSpec>> {
         CatalogEntry::new(
             "bert",
             "BERT (b=8 h=12 s=128 d=64)",
-            spec(8, 12, 12, 128, 64, AttentionVisibility::Attended),
+            spec(8, 12, 12, 128, 64, AttentionVisibility::All),
         ),
         CatalogEntry::new(
             "small_causal",
@@ -41,7 +41,7 @@ pub fn problems() -> Vec<CatalogEntry<AttentionBackwardSpec>> {
                 512,
                 64,
                 AttentionVisibility::Causal {
-                    queries: QueryPlacement::Last,
+                    anchor: QueryPlacement::Last,
                 },
             ),
         ),
@@ -55,7 +55,7 @@ pub fn problems() -> Vec<CatalogEntry<AttentionBackwardSpec>> {
                 1024,
                 64,
                 AttentionVisibility::Causal {
-                    queries: QueryPlacement::Last,
+                    anchor: QueryPlacement::Last,
                 },
             ),
         ),
@@ -69,7 +69,7 @@ pub fn problems() -> Vec<CatalogEntry<AttentionBackwardSpec>> {
                 2048,
                 128,
                 AttentionVisibility::Causal {
-                    queries: QueryPlacement::Last,
+                    anchor: QueryPlacement::Last,
                 },
             ),
         ),
@@ -83,7 +83,7 @@ pub fn problems() -> Vec<CatalogEntry<AttentionBackwardSpec>> {
                 4096,
                 128,
                 AttentionVisibility::Causal {
-                    queries: QueryPlacement::Last,
+                    anchor: QueryPlacement::Last,
                 },
             ),
         ),
@@ -97,7 +97,7 @@ pub fn problems() -> Vec<CatalogEntry<AttentionBackwardSpec>> {
                 4096,
                 64,
                 AttentionVisibility::Causal {
-                    queries: QueryPlacement::Last,
+                    anchor: QueryPlacement::Last,
                 },
             ),
         ),
