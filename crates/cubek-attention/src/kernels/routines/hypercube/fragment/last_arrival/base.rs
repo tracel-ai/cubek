@@ -261,7 +261,9 @@ impl AttentionRoutine<HypercubeStagedAttentionMicrokernel, StageStorage>
 mod tests {
     use super::*;
     use crate::kernels::binder::AttentionQueryArg;
-    use crate::kernels::test_support::{cached, featureless, offering_fp8};
+    use crate::kernels::test_support::{
+        cached, expansion_scope, featureless, manual_mma_64k_lds_with_bf16, offering_fp8,
+    };
     use crate::kernels::{
         ATTENTION_WORKSPACE_ABSENT, ATTENTION_WORKSPACE_SHORT, AttentionCache, AttentionExecutor,
         AttentionKernel, AttentionQueries, AttentionScoring, AttentionTensors, AttentionVisibility,
@@ -273,11 +275,8 @@ mod tests {
     use cubecl::cmma::LdMatrixForm;
     use cubecl::frontend::{DynamicScalar, GenericSlot};
     use cubecl::ir::attributes::streaming_buffer_positions;
-    use cubecl::ir::{AddressType, ElemType, FloatKind, UIntKind, settings};
-    use cubecl::prelude::{
-        Atomic, ComptimeOption, Const, KernelBuilder, KernelLauncher, KernelSettings, LaunchArg,
-        Tensor, Vector,
-    };
+    use cubecl::ir::{ElemType, FloatKind, UIntKind};
+    use cubecl::prelude::{Atomic, ComptimeOption, Const, LaunchArg, Tensor, Vector};
     use cubecl::std::tensor::TensorHandle;
     use cubecl::tile::stage::Pipelining;
     use cubecl::tile::{Partitioning, TileTensor};
@@ -582,6 +581,111 @@ mod tests {
         }
     }
 
+    /// Prepare, bind, and expand `hypercube_last_arrival_fragment_attention_kernel` into CubeCL IR,
+    /// returning the prepared blueprint, grid, and streaming buffer positions.
+    fn expand_last_arrival_fragment(
+        hw: &Hardware,
+        binder: &AttentionBinder<'_>,
+        problem: &AttentionRoutineProblem,
+        setting: &HypercubeLastArrivalFragmentAttentionRoutineSettings,
+    ) -> (
+        HypercubeLastArrivalFragmentAttentionRoutineBlueprint,
+        Grid,
+        Vec<usize>,
+    ) {
+        let (bp, grid) =
+            HypercubeLastArrivalFragmentAttentionRoutine::prepare(hw, problem, setting)
+                .unwrap_or_else(|e| panic!("last-arrival prepare {setting}: {e:?}"));
+        let mut bind_grid = grid.clone();
+        bind_grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+        bind_grid.shared_memory = 0;
+        let kept = ArrivingSlotsAttentionWorkspaceView::carve(
+            binder,
+            HypercubeLastArrivalFragmentAttentionRoutine::kept_shape(problem, &bp),
+        )
+        .expect("arriving slots carve");
+        let [slot_out_a, slot_max_a, slot_sum_a] = kept.partials.to_args();
+        let arrivals_a = kept.to_arrivals_arg();
+        let binding = binder
+            .bind(&bp, &bind_grid, &AttentionQueryArg::AsStored)
+            .expect("last-arrival binds");
+        let (key_a, val_a) = binding.cache.into_tiles().expect("float cache");
+
+        let (mut launcher, mut builder) = expansion_scope(hw, grid.launch.cube_dim);
+        let q_c = TileTensor::register(binding.query, &mut launcher);
+        let k_c = TileTensor::register(key_a, &mut launcher);
+        let v_c = TileTensor::register(val_a, &mut launcher);
+        let o_c = TileTensor::register(binding.out, &mut launcher);
+        let lse_c = <ComptimeOption<&mut TileTensor<'static>> as LaunchArg>::register(
+            binding.logsumexp.into(),
+            &mut launcher,
+        );
+        let so_c =
+            <Tensor<Vector<f32, Const<4>>> as LaunchArg>::register(slot_out_a, &mut launcher);
+        let sm_c = <Tensor<f32> as LaunchArg>::register(slot_max_a, &mut launcher);
+        let ss_c = <Tensor<f32> as LaunchArg>::register(slot_sum_a, &mut launcher);
+        let arr_c = <[Atomic<u32>] as LaunchArg>::register(arrivals_a, &mut launcher);
+        let tbl_c = ScoreTables::register(binding.tables, &mut launcher);
+        let len_c = <Tensor<u32> as LaunchArg>::register(binding.lengths, &mut launcher);
+        let part_c = Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
+
+        let q_e = TileTensor::expand(&q_c, &mut builder);
+        let k_e = TileTensor::expand(&k_c, &mut builder);
+        let v_e = TileTensor::expand(&v_c, &mut builder);
+        let mut o_e = TileTensor::expand(&o_c, &mut builder);
+        let lse_e =
+            <ComptimeOption<&mut TileTensor<'static>> as LaunchArg>::expand(&lse_c, &mut builder);
+        let mut so_e = <Tensor<Vector<f32, Const<4>>> as LaunchArg>::expand(&so_c, &mut builder);
+        let mut sm_e = <Tensor<f32> as LaunchArg>::expand(&sm_c, &mut builder);
+        let mut ss_e = <Tensor<f32> as LaunchArg>::expand(&ss_c, &mut builder);
+        let arr_e = <[Atomic<u32>] as LaunchArg>::expand(&arr_c, &mut builder);
+        let tbl_e = ScoreTables::expand(&tbl_c, &mut builder);
+        let len_e = <Tensor<u32> as LaunchArg>::expand(&len_c, &mut builder);
+        let part_e = Partitioning::expand(&part_c, &mut builder);
+
+        let streaming =
+            streaming_buffer_positions(builder.scope.ctx(), builder.scope.state().entry_func);
+
+        let [sum, out_elem, staged, prob] = bp
+            .microkernel
+            .served(&problem.work_item())
+            .served_kernel_elements();
+        type E = DynamicScalar<GenericSlot<1>>;
+        type Es = DynamicScalar<GenericSlot<2>>;
+        type Ev = DynamicScalar<GenericSlot<3>>;
+        builder.scope.register_type::<E>(out_elem);
+        builder.scope.register_type::<Es>(staged);
+        builder.scope.register_type::<Ev>(prob);
+        let queries_e = u32::expand(&(), &mut builder);
+        let keys_e = u32::expand(&(), &mut builder);
+        let scale_e = f32::expand(&(), &mut builder);
+        hypercube_last_arrival_fragment_attention_kernel::expand::<f32, E, Es, Ev, Const<4>>(
+            &builder.scope,
+            bp.slot_width_scalars,
+            &q_e,
+            &k_e,
+            &v_e,
+            &mut o_e,
+            lse_e,
+            &mut so_e,
+            &mut sm_e,
+            &mut ss_e,
+            &arr_e,
+            &tbl_e,
+            &len_e,
+            queries_e,
+            keys_e,
+            scale_e,
+            part_e,
+            bp.microkernel,
+            setting.cubes_along_keys.get(),
+            problem.visibility,
+            bp.shared_memory.clone(),
+            [sum, out_elem, staged, prob],
+        );
+        (bp, grid, streaming)
+    }
+
     /// Expanding BOTH `hypercube_fragment_partial_attention_kernel` and
     /// `hypercube_last_arrival_fragment_attention_kernel` on Blackwell (`rtx_pro_6000`) with
     /// `planes_along_values ∈ {1, 2, 4}`, `QueryHolder::Registers`, `widths.value == 16`,
@@ -591,18 +695,6 @@ mod tests {
     fn blackwell_ir_expands_fragment_partial_and_last_arrival_across_multiwarp_and_wide_values() {
         let client = cubecl::test_device().client();
         let hw = offering_fp8();
-        let make_scope = |cube_dim: cubecl::CubeDim| {
-            let ks = KernelSettings::new(
-                settings::Dim3::new_3d(cube_dim.x, cube_dim.y, cube_dim.z),
-                settings::ExecutionMode::Checked,
-                AddressType::U32,
-            );
-            let launcher = KernelLauncher::new(ks.clone());
-            let builder = KernelBuilder::new(ks);
-            builder.scope.device_properties(hw.properties.clone());
-            builder.scope.state_mut().target_properties = (*hw.target).clone();
-            (launcher, builder)
-        };
         let zeros = |shape: &[usize], elem: ElemType| {
             PlainTensor::from_handle(TensorHandle::zeros(&client, shape.to_vec(), elem))
         };
@@ -733,7 +825,7 @@ mod tests {
                     None,
                 );
 
-                let (mut launcher, mut builder) = make_scope(grid.launch.cube_dim);
+                let (mut launcher, mut builder) = expansion_scope(&hw, grid.launch.cube_dim);
                 type Es = DynamicScalar<GenericSlot<1>>;
                 type Ev = DynamicScalar<GenericSlot<2>>;
                 type Eo = DynamicScalar<GenericSlot<3>>;
@@ -804,110 +896,11 @@ mod tests {
 
             // 2. Expand HypercubeLastArrivalFragment
             {
-                let (bp, grid) = HypercubeLastArrivalFragmentAttentionRoutine::prepare(
-                    &hw,
-                    decode_problem,
-                    &la_setting,
-                )
-                .unwrap_or_else(|e| panic!("last-arrival prepare pv={pv}: {e:?}"));
+                let (bp, _, streaming) =
+                    expand_last_arrival_fragment(&hw, &decode_binder, decode_problem, &la_setting);
                 assert_eq!(bp.widths.value, 16);
                 assert_eq!(bp.slot_width_scalars, 4);
-                let mut bind_grid = grid.clone();
-                bind_grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
-                bind_grid.shared_memory = 0;
-                let kept = ArrivingSlotsAttentionWorkspaceView::carve(
-                    &decode_binder,
-                    HypercubeLastArrivalFragmentAttentionRoutine::kept_shape(decode_problem, &bp),
-                )
-                .expect("arriving slots carve");
-                let [slot_out_a, slot_max_a, slot_sum_a] = kept.partials.to_args();
-                let arrivals_a = kept.to_arrivals_arg();
-                let binding = decode_binder
-                    .bind(&bp, &bind_grid, &AttentionQueryArg::AsStored)
-                    .expect("last-arrival binds");
-                let (key_a, val_a) = binding.cache.into_tiles().expect("float cache");
-
-                let (mut launcher, mut builder) = make_scope(grid.launch.cube_dim);
-                let q_c = TileTensor::register(binding.query, &mut launcher);
-                let k_c = TileTensor::register(key_a, &mut launcher);
-                let v_c = TileTensor::register(val_a, &mut launcher);
-                let o_c = TileTensor::register(binding.out, &mut launcher);
-                let lse_c = <ComptimeOption<&mut TileTensor<'static>> as LaunchArg>::register(
-                    binding.logsumexp.into(),
-                    &mut launcher,
-                );
-                let so_c = <Tensor<Vector<f32, Const<4>>> as LaunchArg>::register(
-                    slot_out_a,
-                    &mut launcher,
-                );
-                let sm_c = <Tensor<f32> as LaunchArg>::register(slot_max_a, &mut launcher);
-                let ss_c = <Tensor<f32> as LaunchArg>::register(slot_sum_a, &mut launcher);
-                let arr_c = <[Atomic<u32>] as LaunchArg>::register(arrivals_a, &mut launcher);
-                let tbl_c = ScoreTables::register(binding.tables, &mut launcher);
-                let len_c = <Tensor<u32> as LaunchArg>::register(binding.lengths, &mut launcher);
-                let part_c =
-                    Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
-
-                let q_e = TileTensor::expand(&q_c, &mut builder);
-                let k_e = TileTensor::expand(&k_c, &mut builder);
-                let v_e = TileTensor::expand(&v_c, &mut builder);
-                let mut o_e = TileTensor::expand(&o_c, &mut builder);
-                let lse_e = <ComptimeOption<&mut TileTensor<'static>> as LaunchArg>::expand(
-                    &lse_c,
-                    &mut builder,
-                );
-                let mut so_e =
-                    <Tensor<Vector<f32, Const<4>>> as LaunchArg>::expand(&so_c, &mut builder);
-                let mut sm_e = <Tensor<f32> as LaunchArg>::expand(&sm_c, &mut builder);
-                let mut ss_e = <Tensor<f32> as LaunchArg>::expand(&ss_c, &mut builder);
-                let arr_e = <[Atomic<u32>] as LaunchArg>::expand(&arr_c, &mut builder);
-                let tbl_e = ScoreTables::expand(&tbl_c, &mut builder);
-                let len_e = <Tensor<u32> as LaunchArg>::expand(&len_c, &mut builder);
-                let part_e = Partitioning::expand(&part_c, &mut builder);
-
-                let streaming = streaming_buffer_positions(
-                    builder.scope.ctx(),
-                    builder.scope.state().entry_func,
-                );
                 assert_eq!(streaming, vec![1, 3]);
-
-                let [sum, out_elem, staged, prob] = bp
-                    .microkernel
-                    .served(&decode_problem.work_item())
-                    .served_kernel_elements();
-                type E = DynamicScalar<GenericSlot<1>>;
-                type Es = DynamicScalar<GenericSlot<2>>;
-                type Ev = DynamicScalar<GenericSlot<3>>;
-                builder.scope.register_type::<E>(out_elem);
-                builder.scope.register_type::<Es>(staged);
-                builder.scope.register_type::<Ev>(prob);
-                let queries_e = u32::expand(&(), &mut builder);
-                let keys_e = u32::expand(&(), &mut builder);
-                let scale_e = f32::expand(&(), &mut builder);
-                hypercube_last_arrival_fragment_attention_kernel::expand::<f32, E, Es, Ev, Const<4>>(
-                    &builder.scope,
-                    bp.slot_width_scalars,
-                    &q_e,
-                    &k_e,
-                    &v_e,
-                    &mut o_e,
-                    lse_e,
-                    &mut so_e,
-                    &mut sm_e,
-                    &mut ss_e,
-                    &arr_e,
-                    &tbl_e,
-                    &len_e,
-                    queries_e,
-                    keys_e,
-                    scale_e,
-                    part_e,
-                    bp.microkernel,
-                    la_setting.cubes_along_keys.get(),
-                    decode_problem.visibility,
-                    bp.shared_memory.clone(),
-                    [sum, out_elem, staged, prob],
-                );
             }
         }
 
@@ -940,7 +933,7 @@ mod tests {
             .bind(&cube_bp, &bind_grid, &AttentionQueryArg::AsStored)
             .expect("prefill binds");
         let (key_a, val_a) = binding.cache.into_tiles().expect("float cache");
-        let (mut launcher, mut builder) = make_scope(cube_grid.launch.cube_dim);
+        let (mut launcher, mut builder) = expansion_scope(&hw, cube_grid.launch.cube_dim);
         let q_c = TileTensor::register(binding.query, &mut launcher);
         let k_c = TileTensor::register(key_a, &mut launcher);
         let v_c = TileTensor::register(val_a, &mut launcher);
@@ -967,5 +960,87 @@ mod tests {
             AttentionKernel::HypercubeLastArrivalFragment.instead_by_rule(),
             Some(AttentionKernel::HypercubeFragmentPartial)
         );
+    }
+
+    /// On 64 KiB shared-memory square-MMA hardware at `head_dim = val_dim = 512, kv_heads = 2,
+    /// heads = 16` (`bf16` Q, `e4m3` paged KV), `HypercubeLastArrivalFragment` decode (`seq_q = 1`)
+    /// has `planes_along_values ∈ {2, 4}` candidates that prepare within 64 KiB LDS and expand
+    /// cleanly into CubeCL IR.
+    #[test]
+    fn wide_head_512_decode_expands_in_64k_lds() {
+        use crate::kernels::AttentionWorkspaceBytes;
+        const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+
+        let hw = manual_mma_64k_lds_with_bf16();
+        let (batch, heads, kv_heads, head_dim, val_dim) = (1, 16, 2, 512, 512);
+        let (page_size, pages_per_seq) = (64, 4);
+        let client = cubecl::test_device().client();
+        let zeros = |shape: &[usize], elem: ElemType| {
+            PlainTensor::from_handle(TensorHandle::zeros(&client, shape.to_vec(), elem))
+        };
+        let keys = zeros(&[pages_per_seq, kv_heads, page_size, head_dim], E4M3);
+        let values = zeros(&[pages_per_seq, kv_heads, page_size, val_dim], E4M3);
+        let page_table = zeros(&[batch, pages_per_seq], U32);
+        let kv = KvSource::new(AttentionCache::float(keys, values)).paged(page_table);
+        let lengths = zeros(&[batch], U32);
+
+        let decode_queries = AttentionQueries::Dense {
+            query: zeros(&[batch, heads, 1, head_dim], BF16),
+            lengths,
+        };
+        let decode_out = zeros(&[batch, 1, heads, val_dim], BF16);
+        let decode_probe = AttentionTensors::attention(
+            &client,
+            decode_queries,
+            kv,
+            AttentionScoring::standard(AttentionVisibility::Attended),
+            decode_out,
+        )
+        .expect("decode tensors");
+
+        let listed_la = HypercubeLastArrivalFragmentAttentionRoutine::settings(&hw);
+        let decode_configs = [
+            (2usize, 2usize, Pipelining::SINGLE),
+            (2, 4, Pipelining::SINGLE),
+            (1, 2, Pipelining::DOUBLE),
+            (1, 4, Pipelining::DOUBLE),
+        ];
+        let mut ws_bytes = AttentionWorkspaceBytes::ZERO;
+        let la_settings: Vec<_> = decode_configs
+            .into_iter()
+            .map(|(seq_kv, pv, pipelining)| {
+                let setting = listed_la
+                    .iter()
+                    .copied()
+                    .find(|s| {
+                        s.cubes_along_keys.get() == 32
+                            && s.microkernel.cube.plane.seq_kv.get() == seq_kv
+                            && s.microkernel.cube.planes_along_values.get() == pv
+                            && s.microkernel.cube.pipelining == pipelining
+                            && s.microkernel.cube.heads.get() == 1
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing last-arrival seq_kv={seq_kv} pv={pv} {pipelining:?}")
+                    });
+                let prepared = AttentionExecutor::prepare(
+                    &hw,
+                    &setting.into(),
+                    &decode_probe.problem().unbounded(),
+                )
+                .unwrap_or_else(|e| panic!("executor prepare seq_kv={seq_kv} pv={pv}: {e:?}"));
+                ws_bytes = ws_bytes.covering(prepared.workspace_bytes());
+                setting
+            })
+            .collect();
+        let decode_tensors =
+            decode_probe.with_workspace(AttentionWorkspace::allocate(&client, ws_bytes));
+        let decode_problem = decode_tensors.problem();
+        let decode_binder = AttentionBinder::new(&decode_tensors);
+
+        for setting in la_settings {
+            let (_, grid, _) =
+                expand_last_arrival_fragment(&hw, &decode_binder, decode_problem, &setting);
+            assert!(grid.shared_memory <= 64 * 1024);
+        }
     }
 }

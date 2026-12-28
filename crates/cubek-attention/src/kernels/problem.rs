@@ -314,9 +314,9 @@ impl AttentionRoutineProblem {
         }
     }
 
-    /// What one query of each head costs over the first `depth_count` keys, or every key the
-    /// buffers hold where fewer: both contractions, and every operand's elements read or written
-    /// once.
+    /// What one query of each head costs over the first `depth_count` keys, bounded by both the
+    /// keys the buffers hold and any sliding window `self.visibility` imposes: both contractions,
+    /// and every operand's elements read or written once.
     ///
     /// # Guarantees
     ///
@@ -324,7 +324,11 @@ impl AttentionRoutineProblem {
     /// ([`caller_dims`](Self::caller_dims)).
     pub fn one_query_work_at_depth(&self, depth_count: usize) -> Work {
         let (batch, heads, _) = self.caller_dims();
-        let depth = depth_count.min(self.key_count);
+        let bounded = self
+            .visibility
+            .window()
+            .map_or(depth_count, |window| depth_count.min(window.get()));
+        let depth = bounded.min(self.key_count);
         let (queries, keys) = (batch * heads, batch * self.kv_head_count * depth);
         let size = |operand: AttentionOperand| self.elements.get(operand).size();
         Work {
@@ -1025,5 +1029,69 @@ mod tests {
             assert_eq!(plan.stages().len(), 1);
             assert!(plan.stages()[0].problem.has_dual_contraction());
         }
+    }
+
+    /// `one_query_work_at_depth` clamps FLOPs and KV bytes to a sliding window when `depth_count`
+    /// exceeds the window.
+    #[test]
+    fn one_query_work_clamps_to_sliding_window_above_window() {
+        const F16: ElemType = ElemType::Float(FloatKind::F16);
+        let window = core::num::NonZeroUsize::new(1024).unwrap();
+        let windowed = AttentionRoutineProblem {
+            visibility: AttentionVisibility::Recent { window },
+            ..AttentionRoutineProblem::dense((1, 8, 2), (1, 262_144), (64, 64), F16)
+        };
+        assert_eq!(
+            windowed.one_query_work_at_depth(190_272),
+            windowed.one_query_work_at_depth(1024)
+        );
+    }
+
+    /// `one_query_work_at_depth` leaves work unchanged when `depth_count` fits inside the sliding
+    /// window.
+    #[test]
+    fn one_query_work_matches_global_within_sliding_window() {
+        const F16: ElemType = ElemType::Float(FloatKind::F16);
+        let window = core::num::NonZeroUsize::new(1024).unwrap();
+        let global = AttentionRoutineProblem::dense((1, 8, 2), (1, 262_144), (64, 64), F16);
+        let windowed = AttentionRoutineProblem {
+            visibility: AttentionVisibility::Recent { window },
+            ..global.clone()
+        };
+        assert_eq!(
+            windowed.one_query_work_at_depth(512),
+            global.one_query_work_at_depth(512)
+        );
+    }
+
+    /// `one_query_work_at_depth` leaves global layers uncapped past a local layer's window.
+    #[test]
+    fn one_query_work_leaves_global_uncapped_past_window() {
+        const F16: ElemType = ElemType::Float(FloatKind::F16);
+        let window = core::num::NonZeroUsize::new(1024).unwrap();
+        let global = AttentionRoutineProblem::dense((1, 8, 2), (1, 262_144), (64, 64), F16);
+        let windowed = AttentionRoutineProblem {
+            visibility: AttentionVisibility::Recent { window },
+            ..global.clone()
+        };
+        assert!(
+            global.one_query_work_at_depth(190_272).bytes
+                > windowed.one_query_work_at_depth(190_272).bytes
+        );
+    }
+
+    /// `one_query_work_at_depth` never exceeds the buffer's `key_count`, even below the window.
+    #[test]
+    fn one_query_work_is_bounded_by_buffer_key_count() {
+        const F16: ElemType = ElemType::Float(FloatKind::F16);
+        let window = core::num::NonZeroUsize::new(1024).unwrap();
+        let windowed = AttentionRoutineProblem {
+            visibility: AttentionVisibility::Recent { window },
+            ..AttentionRoutineProblem::dense((1, 8, 2), (1, 300), (64, 64), F16)
+        };
+        assert_eq!(
+            windowed.one_query_work_at_depth(1024),
+            windowed.one_query_work_at_depth(300)
+        );
     }
 }
