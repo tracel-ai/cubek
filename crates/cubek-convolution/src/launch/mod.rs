@@ -9,5 +9,5 @@ pub use inputs::{
     ConvolutionArgs, ConvolutionInputs, SpatialExtent, SpatialPosition, SpatialWindow, TapCount,
     TapIndex,
 };
-pub use strategy::{AcceleratedTileKind, ConvAlgorithm, Strategy};
+pub use strategy::Strategy;
 pub use unit_strategy::{UnitStrategy, UnitTiling};

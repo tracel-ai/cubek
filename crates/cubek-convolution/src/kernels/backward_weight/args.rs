@@ -8,58 +8,45 @@ use cubecl::{
             chain::{Chain, ChainLaunch},
         },
     },
-    zspace::{metadata::Metadata, shape, strides},
 };
 use cubecl_ir::EnumSet;
-use cubek_matmul::multi_level::stage::SwizzleMode;
 use cubek_matmul::{
     definition::MatmulElems,
     multi_level::{
         BatchMatmulRoutine,
         args::*,
         components::global::memory::{NoopLayout, NoopLayoutLaunch, Transpose, TransposeLaunch},
-        definition::{BatchMatmulBlueprint, Blueprint},
+        definition::Blueprint,
     },
 };
-use cubek_std::{
-    InputBinding,
-    launch::tma::{remap_storage_for_tma, tma_meta_tiled},
-};
-
-use crate::kernels::forward::args::calculate_upper_corner;
+use cubek_std::InputBinding;
 
 use crate::components::{
     ConvolutionParams, ConvolutionProblem,
-    global::{
-        args::{RuntimeArgs, RuntimeArgsLaunch},
-        layout::{
-            Im2colLayout, Im2colLayoutLaunch, NhwcCheck, NhwcLayout, NhwcLayoutLaunch, OutLayout,
-            OutLayoutLaunch, TmaIm2colLayout, TmaIm2colLayoutLaunch, TmaOutGradLayout,
-            TmaOutGradLayoutLaunch, WeightLayout, WeightLayoutLaunch,
-        },
+    global::layout::{
+        Im2colLayout, Im2colLayoutLaunch, NhwcCheck, NhwcLayout, NhwcLayoutLaunch, OutLayout,
+        OutLayoutLaunch, WeightLayout, WeightLayoutLaunch,
     },
 };
 
-pub trait ConcreteArgs<A: BatchMatmulRoutine<RuntimeArgs>>:
+pub trait ConcreteArgs<A: BatchMatmulRoutine<()>>:
     MatmulArgs<
         Input<Vector<Lhs, LhsSize>, Vector<Rhs, RhsSize>, Vector<Acc, AccSize>>: ConcreteInputsFactory<A>,
         Output<Vector<Acc, AccSize>>: ConcreteOutputFactory<A>,
-        Config = RuntimeArgs,
+        Config = (),
     >
 {
     fn adjust_problem(
         client: &Client,
         problem: ConvolutionProblem,
-        selection: &A::Blueprint,
         dtypes: &MatmulElems,
     ) -> ConvolutionProblem;
 }
 
-impl<A: BatchMatmulRoutine<RuntimeArgs>> ConcreteArgs<A> for TensorArgs<RuntimeArgs> {
+impl<A: BatchMatmulRoutine<()>> ConcreteArgs<A> for TensorArgs {
     fn adjust_problem(
         client: &Client,
         mut problem: ConvolutionProblem,
-        _blueprint: &A::Blueprint,
         dtypes: &MatmulElems,
     ) -> ConvolutionProblem {
         let io_width = client.properties().io_width();
@@ -74,45 +61,20 @@ impl<A: BatchMatmulRoutine<RuntimeArgs>> ConcreteArgs<A> for TensorArgs<RuntimeA
     }
 }
 
-impl<A: BatchMatmulRoutine<RuntimeArgs, Blueprint = BatchMatmulBlueprint>> ConcreteArgs<A>
-    for TensorMapArgs<RuntimeArgs>
-{
-    fn adjust_problem(
-        _client: &Client,
-        mut problem: ConvolutionProblem,
-        blueprint: &BatchMatmulBlueprint,
-        _dtypes: &MatmulElems,
-    ) -> ConvolutionProblem {
-        let channel_align = match blueprint.swizzle_modes.rhs {
-            SwizzleMode::None => blueprint.tiling_scheme.tile_size.n() as usize,
-            _ => blueprint.tiling_scheme.elements_per_stage_along_n() as usize,
-        };
-        let padded_channels = problem.channels.next_multiple_of(channel_align);
-        let shape_n = problem.kernel_size.iter().product::<u32>() as usize * padded_channels;
-
-        problem.n = shape_n;
-        problem.padded_channels = padded_channels;
-
-        problem
-    }
-}
-
 /// Create the input runtime arguments for a matmul kernel that works on concrete inputs and
 /// output (not fused).
-pub trait ConcreteInputsFactory<A: BatchMatmulRoutine<RuntimeArgs>>: LaunchArg {
-    #[allow(clippy::too_many_arguments)]
+pub trait ConcreteInputsFactory<A: BatchMatmulRoutine<()>>: LaunchArg {
     fn create(
         input: InputBinding,
         out_grad: InputBinding,
         blueprint: &A::Blueprint,
         problem: &ConvolutionProblem,
-        dtypes: &MatmulElems,
-    ) -> (Self::RuntimeArg, RuntimeArgsLaunch);
+    ) -> Self::RuntimeArg;
 }
 
 /// Create the output runtime arguments for a matmul kernel that works on concrete inputs and
 /// output (not fused).
-pub trait ConcreteOutputFactory<A: BatchMatmulRoutine<RuntimeArgs>>: LaunchArg {
+pub trait ConcreteOutputFactory<A: BatchMatmulRoutine<()>>: LaunchArg {
     fn create(
         out: TensorBinding,
         blueprint: &A::Blueprint,
@@ -120,7 +82,7 @@ pub trait ConcreteOutputFactory<A: BatchMatmulRoutine<RuntimeArgs>>: LaunchArg {
     ) -> Self::RuntimeArg;
 }
 
-impl<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive, A: BatchMatmulRoutine<RuntimeArgs>>
+impl<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive, A: BatchMatmulRoutine<()>>
     ConcreteInputsFactory<A> for TensorInputs<Lhs, Rhs, EO>
 {
     fn create(
@@ -128,12 +90,10 @@ impl<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive, A: BatchMatmulRo
         out_grad: InputBinding,
         blueprint: &A::Blueprint,
         problem: &ConvolutionProblem,
-        _dtypes: &MatmulElems,
-    ) -> (Self::RuntimeArg, RuntimeArgsLaunch) {
+    ) -> Self::RuntimeArg {
         type LhsLayout = Chain<NhwcLayout, Transpose<OutLayout>>;
         type RhsLayout = Chain<NhwcLayout, Im2colLayout>;
 
-        let padded_channels = problem.padded_channels as u32;
         let params = ConvolutionParams::from_problem(problem);
 
         let layout_lhs = OutLayoutLaunch::from_args(problem, blueprint.lhs_global_layout_config());
@@ -156,29 +116,18 @@ impl<Lhs: CubePrimitive, Rhs: CubePrimitive, EO: CubePrimitive, A: BatchMatmulRo
             ChainLaunch::new(global, layout_rhs)
         };
 
-        let inputs = TensorInputsLaunch::new(
+        TensorInputsLaunch::new(
             VirtualLayoutLaunch::new::<NoopLayout>(NoopLayoutLaunch::new()),
             ViewArg::new_tensor::<LhsLayout>(out_grad.into_data().into_tensor_arg(), layout_lhs),
             VirtualLayoutLaunch::new::<NoopLayout>(NoopLayoutLaunch::new()),
             ViewArg::new_tensor::<RhsLayout>(input.into_data().into_tensor_arg(), layout_rhs),
             ComptimeOptionArgs::None,
             ComptimeOptionArgs::None,
-        );
-
-        let runtime_args = RuntimeArgsLaunch::new(
-            problem.k as u32,
-            problem.channels as u32,
-            padded_channels,
-            problem.operation,
-        );
-
-        (inputs, runtime_args)
+        )
     }
 }
 
-impl<EG: CubePrimitive, A: BatchMatmulRoutine<RuntimeArgs>> ConcreteOutputFactory<A>
-    for TensorOutput<EG>
-{
+impl<EG: CubePrimitive, A: BatchMatmulRoutine<()>> ConcreteOutputFactory<A> for TensorOutput<EG> {
     fn create(
         out: TensorBinding,
         blueprint: &A::Blueprint,
@@ -199,118 +148,4 @@ impl<EG: CubePrimitive, A: BatchMatmulRoutine<RuntimeArgs>> ConcreteOutputFactor
         let batch = VirtualLayoutLaunch::new::<NoopLayout>(NoopLayoutLaunch::new());
         TensorOutputLaunch::new(view, batch)
     }
-}
-
-impl<
-    Lhs: CubePrimitive,
-    Rhs: CubePrimitive,
-    EO: CubePrimitive,
-    A: BatchMatmulRoutine<RuntimeArgs, Blueprint = BatchMatmulBlueprint>,
-> ConcreteInputsFactory<A> for TensorMapInputs<Lhs, Rhs, EO>
-{
-    fn create(
-        input: InputBinding,
-        out_grad: InputBinding,
-        blueprint: &BatchMatmulBlueprint,
-        problem: &ConvolutionProblem,
-        dtypes: &MatmulElems,
-    ) -> (Self::RuntimeArg, RuntimeArgsLaunch) {
-        type LhsLayout = Transpose<TmaOutGradLayout>;
-        type RhsLayout = TmaIm2colLayout;
-
-        let tiling_scheme = blueprint.tiling_scheme;
-        let stage_m = tiling_scheme.elements_per_stage_along_m();
-        let stage_n = tiling_scheme.elements_per_stage_along_n();
-        let stage_k = tiling_scheme.elements_per_stage_along_k();
-        let tile_size_m = tiling_scheme.tile_size.m;
-        let tile_size_n = tiling_scheme.tile_size.n;
-
-        let dim_c = out_grad.shape().len() - 1;
-        let stage_size_lhs = match blueprint.swizzle_modes.lhs {
-            SwizzleMode::None => shape![stage_k as usize, tile_size_m as usize],
-            _ => shape![stage_k as usize, stage_m as usize],
-        };
-
-        let lhs_elem = remap_storage_for_tma(dtypes.lhs_stage);
-        let rhs_elem = remap_storage_for_tma(dtypes.rhs_stage);
-
-        let mut elem_stride = strides![1; 2 + problem.stride.len()];
-
-        for (i, stride) in problem.stride.iter().enumerate() {
-            elem_stride[i + 1] = *stride as usize;
-        }
-
-        let lhs_shape = shape![problem.k, problem.m];
-        let lhs_strides = strides![
-            out_grad.data().strides[dim_c - 1],
-            out_grad.data().strides[dim_c],
-        ];
-
-        let lhs_meta = tma_meta_tiled(
-            Metadata::new(lhs_shape, lhs_strides),
-            stage_size_lhs,
-            lhs_elem,
-            blueprint.swizzle_modes.lhs.into(),
-        );
-
-        let lhs = TensorMapArg {
-            tensor: out_grad.clone().into_data().into_tensor_arg(),
-            metadata: lhs_meta,
-            _kind: core::marker::PhantomData,
-        };
-
-        let channels_per_pixel = match blueprint.swizzle_modes.rhs {
-            SwizzleMode::None => tile_size_n,
-            _ => stage_n,
-        };
-
-        let rhs = TensorMapArg::new(
-            Im2colArgs {
-                pixel_box_lower_corner: calculate_lower_corner(&problem.padding),
-                pixel_box_upper_corner: calculate_upper_corner(problem),
-                channels_per_pixel,
-                pixels_per_column: stage_k,
-            },
-            input.into_data().into_tensor_arg(),
-            rhs_elem,
-        )
-        .with_elem_stride(elem_stride)
-        .with_swizzle(blueprint.swizzle_modes.rhs.into());
-
-        let padded_channels = problem.padded_channels as u32;
-        let shape_k = problem.k as u32;
-        let shape_n = problem.n as u32;
-
-        // Im2col needs extra checking because if `n` is OOB it wraps around the kernel and can load
-        // in-bounds but not in-kernel elements. Other TMA layouts are always outside the shape if
-        // any matrix dim is out of bounds.
-        let stages_rhs = A::num_stages().rhs;
-        let stages_size_n = blueprint.tiling_scheme.elements_per_stage_along_n() * stages_rhs;
-
-        let lhs_layout = TmaOutGradLayoutLaunch::from_problem(problem);
-        let lhs_layout = TransposeLaunch::new(lhs_layout);
-
-        let check_kernel = !shape_n.is_multiple_of(stages_size_n);
-        let rhs_layout = TmaIm2colLayoutLaunch::from_args(problem, check_kernel);
-
-        let inputs = TensorMapInputsLaunch::new(
-            ViewArg::new_tensor_map_tiled::<LhsLayout>(lhs, lhs_layout),
-            ViewArg::new_tensor_map_im2col::<RhsLayout, _, _>(rhs, rhs_layout),
-            ComptimeOptionArgs::None,
-            ComptimeOptionArgs::None,
-        );
-
-        let runtime_args = RuntimeArgsLaunch::new(
-            shape_k,
-            problem.channels as u32,
-            padded_channels,
-            problem.operation,
-        );
-
-        (inputs, runtime_args)
-    }
-}
-
-fn calculate_lower_corner(padding: &[i32]) -> Vec<i32> {
-    padding.iter().map(|padding| -*padding).collect()
 }

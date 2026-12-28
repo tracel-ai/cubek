@@ -1,98 +1,26 @@
 use std::fmt::Display;
 
-use serde::{Deserialize, Serialize};
+use crate::{kernels::tiled::ConvRoutineKind, launch::UnitStrategy};
 
-use crate::{definition::ConvBlueprint, kernels::tiled::ConvRoutineKind, launch::UnitStrategy};
-
-/// Top-level user-facing strategy for `launch_ref`.
-///
-/// `Specific` selects an algorithm and tile-matmul kind, letting the routine
-/// infer the rest. `Forced` bypasses inference and uses the supplied blueprint
-/// directly (the algorithm tag must still be provided so the kernel-side
-/// generic dispatch can pick the right reading-strategy implementation).
+/// How [`launch_ref`](crate::launch_ref) computes a convolution.
 #[derive(Clone, Debug)]
 pub enum Strategy {
-    /// User picks the algorithm and tile-matmul kind. Tiling/swizzle/etc. are
-    /// inferred from the problem.
-    Inferred {
-        algorithm: ConvAlgorithm,
-        tile_kind: AcceleratedTileKind,
-    },
-    /// User supplies a pre-built blueprint. The algorithm tag tells the launcher
-    /// which kernel generic to instantiate; the tiling/swizzle/etc. come from
-    /// the blueprint. The tile-matmul kind comes from the blueprint as well.
-    Forced {
-        algorithm: ConvAlgorithm,
-        blueprint: ConvBlueprint,
-    },
-    /// F32 register-tiled implicit convolution, for devices without a usable
-    /// accelerated matmul. It takes its own strategy because it has no tile-matmul
-    /// kind to pick, and its forced tilings span regimes autotune chooses from.
-    Unit(UnitStrategy),
     /// The forward, the weight backward or the data backward of a convolution over any number
     /// of spatial dims, with the channels in groups where the weight's input channels state them
     /// (not one input and one output channel a group), as one tile contraction over a gathered
     /// input, through the routine named. A forward bias is a vector of the output channels, in
     /// the output's element.
     Tile(ConvRoutineKind),
-}
-
-/// The convolution-side algorithm enum. A single value here picks one concrete
-/// `Routine` impl (see `crate::routines`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ConvAlgorithm {
-    SimpleSyncCyclic,
-    SimpleSyncStrided,
-    SimpleSyncTilewise,
-    SimpleAsyncCyclic,
-    SimpleAsyncStrided,
-    SimpleAsyncTma,
-}
-
-impl Display for ConvAlgorithm {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            ConvAlgorithm::SimpleSyncCyclic => "simple_sync_cyclic",
-            ConvAlgorithm::SimpleSyncStrided => "simple_sync_strided",
-            ConvAlgorithm::SimpleSyncTilewise => "simple_sync_tilewise",
-            ConvAlgorithm::SimpleAsyncCyclic => "simple_async_cyclic",
-            ConvAlgorithm::SimpleAsyncStrided => "simple_async_strided",
-            ConvAlgorithm::SimpleAsyncTma => "simple_async_tma",
-        };
-        f.write_str(s)
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-/// Which tile matmul to use for accelerated algorithms.
-pub enum AcceleratedTileKind {
-    #[default]
-    Cmma,
-    Mma,
-}
-
-impl Display for AcceleratedTileKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AcceleratedTileKind::Cmma => f.write_str("cmma"),
-            AcceleratedTileKind::Mma => f.write_str("mma"),
-        }
-    }
+    /// F32 register-tiled implicit convolution, for devices without a usable
+    /// accelerated matmul. Its forced tilings span regimes autotune chooses from.
+    Unit(UnitStrategy),
 }
 
 impl Display for Strategy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Strategy::Inferred {
-                algorithm,
-                tile_kind,
-            } => write!(f, "{algorithm}_{tile_kind}"),
-            Strategy::Forced {
-                algorithm,
-                blueprint: _,
-            } => write!(f, "{algorithm}_forced"),
-            Strategy::Unit(strategy) => write!(f, "{strategy}"),
-            Strategy::Tile(routine) => write!(f, "{routine}"),
+            Strategy::Tile(routine) => Display::fmt(routine, f),
+            Strategy::Unit(strategy) => Display::fmt(strategy, f),
         }
     }
 }
