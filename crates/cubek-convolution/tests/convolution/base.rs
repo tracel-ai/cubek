@@ -491,9 +491,10 @@ impl<const N: usize> Conv<N> {
             if padded && Some(&axis) == order.last() {
                 size = size.next_multiple_of(8);
             }
-            if storage == Storage::GappedRows && rank > 2 && axis == rank - 2 {
-                size += strides[axis];
-            }
+            size += match storage {
+                Storage::GappedRows if rank > 2 && axis == rank - 2 => strides[axis],
+                _ => 0,
+            };
         }
         if padded {
             size += strides[0];

@@ -1229,7 +1229,7 @@ fn settle_widths(
         });
         let innermost = specs.inner_of(operand);
         if partitioning.overhangs(innermost) {
-            let masked = match (operand, specs.underflows) {
+            vectorization.require(match (operand, specs.underflows) {
                 (MatmulOperand::Lhs, true) => VectorRequirement::Masked {
                     operand,
                     extent: MaskedExtent::Unknown,
@@ -1237,8 +1237,7 @@ fn settle_widths(
                 (MatmulOperand::Lhs, false) | (MatmulOperand::Rhs | MatmulOperand::Out, _) => {
                     VectorRequirement::masked(operand, space, innermost)
                 }
-            };
-            vectorization.require(masked);
+            });
         }
     }
     let width =
