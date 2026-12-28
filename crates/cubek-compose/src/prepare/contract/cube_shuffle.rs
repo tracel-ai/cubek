@@ -30,6 +30,7 @@ use super::epilogue::RegionEpilogueExtractor;
 use super::specs::{TiledContractProblem, TiledContractSpecs};
 use super::tiled_partitioning::TiledPartitioning;
 use super::tiled_view::TiledView;
+use crate::launch::bind_meta::StageBindMeta;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, CubeRegionContractKind, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
@@ -266,7 +267,7 @@ impl CubeShuffleContractPreparer {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
             cube_order: CubeOrder::RowMajor,
             compiled_partitioning: Some(compiled),
-            contract_meta: Some(contract_meta),
+            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(
@@ -378,7 +379,7 @@ impl CubeShuffleContractPreparer {
             operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
             cube_order: CubeOrder::RowMajor,
             compiled_partitioning: Some(compiled),
-            contract_meta: Some(contract_meta),
+            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(
@@ -530,7 +531,7 @@ impl CubeShuffleContractPreparer {
             cube_order: CubeOrder::RowMajor,
             supports_region_handoff: true,
             compiled_partitioning: Some(compiled),
-            contract_meta: Some(contract_meta),
+            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(

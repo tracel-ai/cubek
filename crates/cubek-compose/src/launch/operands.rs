@@ -1,6 +1,7 @@
 //! Fixed-slot runtime operand bundle ([`KernelOperands`]) for composition kernels.
 
 use cubecl::prelude::*;
+use cubecl::std::FastDivmod;
 use cubecl::tile::{Partitioning, Tile, TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, CubeLaunch, CubeType, cube};
 use cubek_microkernel::row_store::{BoundScalar, BoundScalarArgs};
@@ -225,6 +226,28 @@ impl KernelOperandsLaunch {
         }
     }
 
+    /// Builds launch operands for unit-scope page-index composition (`blocks`, `pages`, fast
+    /// `blocks_per_page` divisor, and `[listed, blocks_per_page, page_blocks, last_page]`).
+    pub fn index_compose(
+        blocks: RawTensorLaunch,
+        pages: RawTensorLaunch,
+        listed: u32,
+        blocks_per_page: u32,
+        page_blocks: u32,
+        last_page: u32,
+    ) -> Self {
+        Self {
+            extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
+                raw_in0: ComptimeOptionArgs::Some(blocks),
+                raw_in1: ComptimeOptionArgs::Some(pages),
+                divmod0: ComptimeOptionArgs::Some(blocks_per_page),
+                u32_scalars: sequence_arg(&[listed, blocks_per_page, page_blocks, last_page]),
+                ..ExtraOperandsInnerLaunch::empty()
+            })),
+            ..Self::empty()
+        }
+    }
+
     /// Builds launch operands carrying read-only raw tensors and runtime `u32` scalars.
     pub fn raw_inputs(
         raw_in0: RawTensorLaunch,
@@ -328,6 +351,28 @@ impl KernelOperandsLaunch {
         }
     }
 
+    /// Builds launch operands for forward dual-contraction kernels.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "packs lhs/rhs0/rhs1, optional residual fixup, mask, step bias, lengths, run ends, and scalars"
+    )]
+    pub fn dual_contract(
+        lhs: TileTensorLaunch,
+        rhs0: TileTensorLaunch,
+        rhs1: TileTensorLaunch,
+        rhs0_fixup: Option<TileTensorLaunch>,
+        mask: ComptimeOptionArgs<TileTensor<'static>>,
+        step_bias: ComptimeOptionArgs<TileTensor<'static>>,
+        lengths: RawTensorLaunch,
+        run_ends: Option<RawTensorLaunch>,
+        u32_values: &[u32],
+        scale: f32,
+    ) -> Self {
+        Self::attention(
+            lhs, rhs0, rhs1, rhs0_fixup, mask, step_bias, lengths, run_ends, u32_values, scale,
+        )
+    }
+
     /// Builds launch operands for forward attention kernels.
     #[allow(
         clippy::too_many_arguments,
@@ -360,6 +405,7 @@ impl KernelOperandsLaunch {
                 raw_in1: ComptimeOptionArgs::from(query_ends),
                 raw_in2: ComptimeOptionArgs::None,
                 bound: ComptimeOptionArgs::None,
+                divmod0: ComptimeOptionArgs::None,
                 u32_scalars: sequence_arg(u32_values),
                 f32_scalars: SequenceArg::new(),
             })),
@@ -588,6 +634,25 @@ impl KernelOperands {
     /// - `extra` and `extra.bound` are `ComptimeOption::Some` for this launch.
     pub fn nvfp4_bound(&self) -> &BoundScalar {
         self.extra.as_ref().unwrap().bound.as_ref().unwrap()
+    }
+
+    /// Returns whether the precomputed fast division/modulo slot `divmod0` is present at compile
+    /// time.
+    ///
+    /// # Assumptions
+    ///
+    /// - `extra` is `ComptimeOption::Some` for this launch.
+    pub fn has_divmod0(&self) -> comptime_type!(bool) {
+        self.extra.as_ref().unwrap().divmod0.is_some()
+    }
+
+    /// Reads the precomputed [`FastDivmod<u32>`] in slot 0.
+    ///
+    /// # Assumptions
+    ///
+    /// - `extra` and `extra.divmod0` are `ComptimeOption::Some` for this launch.
+    pub fn divmod0(&self) -> FastDivmod<u32> {
+        self.extra.as_ref().unwrap().divmod0.unwrap()
     }
 
     /// Returns whether read-only raw tensor slot 1 is present at compile time.

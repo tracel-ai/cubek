@@ -40,6 +40,7 @@ use super::specs::{
 };
 use super::tiled_partitioning::TiledPartitioning;
 use super::tiled_view::TiledView;
+use crate::launch::bind_meta::StageBindMeta;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{
     ContractMicrokernel, HypercubeShuffleContractNode, MicrokernelNode, StagePlan,
@@ -284,7 +285,7 @@ impl HypercubeContractPreparer {
             masks_out,
             cube_order: CubeOrder::RowMajor,
             compiled_partitioning: Some(compiled),
-            contract_meta: Some(contract_meta),
+            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(
@@ -429,7 +430,7 @@ impl HypercubeContractPreparer {
             masks_out,
             cube_order: CubeOrder::RowMajor,
             compiled_partitioning: Some(compiled),
-            contract_meta: Some(contract_meta),
+            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
             ..StageBlueprintMeta::default()
         };
         StageExtractor::new(stage).finalize_prepared_grid(

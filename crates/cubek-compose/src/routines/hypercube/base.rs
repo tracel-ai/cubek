@@ -12,6 +12,7 @@ use cubek_std::sink::SinkContract;
 use super::kernel::hypercube_composition_kernel;
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
+use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::planning::StagePlan;
 use crate::prepare::PreparedStage;
 use crate::prepare::workspace::WorkspacePolicy;
@@ -78,6 +79,7 @@ impl HypercubeRoutine {
         out: O::Operand,
         aux_out0: Option<TileTensorLaunch>,
         aux_out1: Option<TileTensorLaunch>,
+        raw_outputs: Option<RawOutputsLaunch>,
         slots: Option<TileTensorLaunch>,
         arrivals: Option<BufferArg>,
         partitioning: PartitioningArg,
@@ -96,7 +98,7 @@ impl HypercubeRoutine {
                 O::arg(out),
                 ComptimeOptionArgs::from(aux_out0.map(Box::new)),
                 ComptimeOptionArgs::from(aux_out1.map(Box::new)),
-                ComptimeOptionArgs::None,
+                ComptimeOptionArgs::from(raw_outputs),
                 ComptimeOptionArgs::from(slots),
                 ComptimeOptionArgs::from(arrivals),
                 partitioning,

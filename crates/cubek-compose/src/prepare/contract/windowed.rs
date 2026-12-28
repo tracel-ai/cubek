@@ -47,6 +47,7 @@ use crate::prepare::stage::PreparedStage;
 use crate::problem::{ElementaryProblem, MapOp};
 use crate::settings::{
     CubeCompositionSettings, CubeContractSettings, PlaneCompositionSettings, PlaneContractSettings,
+    PlaneStageSettings,
 };
 
 const UNSUPPORTED_CONTRACT: &str =
@@ -292,7 +293,9 @@ impl ContractSpecs {
             .into_iter()
             .map(|one_cell_block| PlaneCompositionSettings {
                 planes_per_cube_count: planes.count() as u32,
-                contract: Some(default_plane_contract_settings(hw, one_cell_block)),
+                stage: Some(PlaneStageSettings::Contract(
+                    default_plane_contract_settings(hw, one_cell_block),
+                )),
                 ..PlaneCompositionSettings::DEFAULT
             })
             .collect()
@@ -569,7 +572,7 @@ impl ContractPreparer {
             });
         }
         let plane_settings = settings
-            .contract
+            .contract()
             .unwrap_or_else(|| default_plane_contract_settings(hw, false));
         let space = stage.problem.space();
         let item = specs.work_item();

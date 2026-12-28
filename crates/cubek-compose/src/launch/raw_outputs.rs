@@ -114,6 +114,18 @@ impl RawOutputsLaunch {
         }
     }
 
+    /// Builds a bundle containing split online-softmax partial slots (`slot_out`, `slot_max`,
+    /// `slot_sum`) in `raw0..raw2`, plus optional final `out` (`raw3`) and `logsumexp` (`raw4`).
+    pub fn partial_slots(
+        slot_out: RawTensorLaunch,
+        slot_max: RawTensorLaunch,
+        slot_sum: RawTensorLaunch,
+        out: Option<RawTensorLaunch>,
+        logsumexp: Option<RawTensorLaunch>,
+    ) -> Self {
+        Self::attention_slots(slot_out, slot_max, slot_sum, out, logsumexp)
+    }
+
     /// Builds a bundle containing partial attention slots (`slot_out`, `slot_max`, `slot_sum`)
     /// in `raw0..raw3`, plus optional final `out` (`raw3`) and `logsumexp` (`raw4`).
     pub fn attention_slots(

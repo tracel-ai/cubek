@@ -38,6 +38,7 @@ use super::epilogue::RegionEpilogueExtractor;
 use super::specs::{PACKED_WORD, TiledContractProblem, TiledContractSpecs};
 use super::tiled_partitioning::TiledPartitioning;
 use super::tiled_view::TiledView;
+use crate::launch::bind_meta::StageBindMeta;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, CubeRegionContractKind, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
@@ -679,7 +680,7 @@ impl CubeStagedContractPreparer {
             uses_tma_store: is_tma_store,
             supports_region_handoff: is_region,
             compiled_partitioning: Some(compiled),
-            contract_meta: Some(contract_meta),
+            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
         };
         StageExtractor::new(stage).finalize_prepared_grid(
             hw,

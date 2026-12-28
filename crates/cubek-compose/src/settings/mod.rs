@@ -1,12 +1,17 @@
 //! Scope-prefixed tunable settings: [`UnitCompositionSettings`], [`UnitContractSettings`],
 //! [`PlaneCompositionSettings`], [`PlaneContractSettings`], [`PlaneShuffleContractSettings`],
-//! [`PlaneTileCastSettings`], [`CubeCompositionSettings`], [`CubeContractSettings`],
+//! [`PlaneTileCastSettings`], [`OnlineSoftmaxMergeSettings`], [`RowDotSettings`],
+//! [`PlaneCopyCastSettings`], [`CubeCompositionSettings`], [`CubeContractSettings`],
 //! [`CubeFillEngineKind`], [`CubeTiledStoreKind`], [`CubeShuffleStoreKind`],
 //! [`CubeTiledContractSettings`], [`CubeRowReduceMode`], [`CubeTopKMethod`],
 //! [`HypercubeCompositionSettings`], [`HypercubeReduceMode`], [`HypercubeTiledContractSettings`],
-//! and [`ScopeSettings`].
+//! [`DualContractRowOrder`], [`UnitDualContractSettings`], [`CubeDualContractSettings`],
+//! [`HypercubeDualContractSettings`], [`UnitDualContractGradSettings`],
+//! [`PlaneDualContractGradSettings`], [`CubeDualContractGradSettings`],
+//! [`HypercubeDualContractGradSettings`], and [`ScopeSettings`].
 
 mod cube;
+mod dual_contract;
 mod hypercube;
 mod plane;
 mod scope;
@@ -16,12 +21,18 @@ pub use cube::{
     CubeCompositionSettings, CubeContractSettings, CubeFillEngineKind, CubeRowReduceMode,
     CubeShuffleStoreKind, CubeTiledContractSettings, CubeTiledStoreKind, CubeTopKMethod,
 };
+pub use dual_contract::{
+    CubeDualContractGradSettings, CubeDualContractSettings, DualContractRowOrder,
+    HypercubeDualContractGradSettings, HypercubeDualContractSettings,
+    PlaneDualContractGradSettings, UnitDualContractGradSettings, UnitDualContractSettings,
+};
 pub use hypercube::{
     HypercubeCompositionSettings, HypercubeReduceMode, HypercubeTiledContractSettings,
 };
 pub use plane::{
-    PlaneCompositionSettings, PlaneContractSettings, PlaneShuffleContractSettings,
-    PlaneTileCastSettings,
+    OnlineSoftmaxMergeSettings, PlaneCompositionSettings, PlaneContractSettings,
+    PlaneCopyCastSettings, PlaneShuffleContractSettings, PlaneStageSettings, PlaneTileCastSettings,
+    RowDotSettings,
 };
 pub use scope::ScopeSettings;
 pub use unit::{UnitCompositionSettings, UnitContractSettings};

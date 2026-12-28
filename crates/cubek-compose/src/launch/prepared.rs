@@ -16,6 +16,9 @@ use cubek_std::sink::{SinkContract, SinkOutputShape};
 use cubek_std::tensor::PlainTensor;
 
 use crate::blueprint::CompositionBlueprint;
+use crate::launch::bind_meta::{
+    DualContractBindMeta, DualContractGradBindMeta, OnlineSoftmaxMergeBindMeta, StageBindMeta,
+};
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
@@ -42,6 +45,10 @@ const HYPERCUBE_MISSING_PARTIAL_INDICES: &str =
     "indexed last-arrival hypercube launch requires aux_out1 partial indices";
 const HYPERCUBE_MISSING_SPLIT_SCALARS: &str =
     "last-arrival hypercube launch requires u32_scalar0 (part count) and u32_scalar1 (value count)";
+const HYPERCUBE_MISSING_RAW_OUTPUTS: &str =
+    "hypercube dual-contraction launch requires bound raw_outputs";
+const HYPERCUBE_MISSING_ARRIVALS: &str =
+    "last-arrival hypercube dual-contraction launch requires zeroed arrival counters";
 const UNSUPPORTED_EXECUTE_SCOPE: &str =
     "prepared launch scope is not served by a composition kernel";
 
@@ -70,8 +77,11 @@ pub struct HypercubeMergeArgs {
     /// Optional scratch partial-value tensor (present for last-arrival merges, absent for atomics).
     pub slots: Option<TileTensorLaunch>,
     /// Optional zeroed atomic arrival-counter buffer (present for last-arrival merges, absent for
-    /// atomics).
+    /// atomics and partial-only stages).
     pub arrivals: Option<BufferArg>,
+    /// Optional writable raw tensor and atomic output bundle (for raw-output hypercube scratch or
+    /// atomic gradient accumulation).
+    pub raw_outputs: Option<RawOutputsLaunch>,
 }
 
 impl HypercubeMergeArgs {
@@ -93,7 +103,7 @@ struct PreparedLaunchInner {
     uses_tma_store: bool,
     supports_sink: bool,
     supports_region_handoff: bool,
-    contract_meta: Option<Box<ContractBindMeta>>,
+    bind_meta: Option<Box<StageBindMeta>>,
     workspace_bytes: usize,
     workspace_layout: Option<WorkspaceLayout>,
     estimate: Option<KernelEstimate>,
@@ -289,7 +299,37 @@ impl PreparedLaunch {
     /// Borrows the pure tiled-contraction binding metadata settled during preparation, when
     /// applicable.
     pub fn contract_meta(&self) -> Option<&ContractBindMeta> {
-        self.inner.contract_meta.as_deref()
+        match self.inner.bind_meta.as_deref() {
+            Some(StageBindMeta::Contract(meta)) => Some(meta),
+            _ => None,
+        }
+    }
+
+    /// Borrows the pure forward dual-contraction binding metadata settled during preparation, when
+    /// applicable.
+    pub fn dual_contract_meta(&self) -> Option<&DualContractBindMeta> {
+        match self.inner.bind_meta.as_deref() {
+            Some(StageBindMeta::DualContract(meta)) => Some(meta),
+            _ => None,
+        }
+    }
+
+    /// Borrows the pure adjoint dual-contraction gradient binding metadata settled during
+    /// preparation, when applicable.
+    pub fn dual_contract_grad_meta(&self) -> Option<&DualContractGradBindMeta> {
+        match self.inner.bind_meta.as_deref() {
+            Some(StageBindMeta::DualContractGrad(meta)) => Some(meta),
+            _ => None,
+        }
+    }
+
+    /// Borrows the pure online-softmax partial-state merge binding metadata settled during
+    /// preparation, when applicable.
+    pub fn online_softmax_merge_meta(&self) -> Option<&OnlineSoftmaxMergeBindMeta> {
+        match self.inner.bind_meta.as_deref() {
+            Some(StageBindMeta::OnlineSoftmaxMerge(meta)) => Some(meta),
+            _ => None,
+        }
     }
 
     /// Returns the sum of non-retained scratch buffer bytes required by this launch.
@@ -433,7 +473,7 @@ impl PreparedLaunch {
                 uses_tma_store: stage.uses_tma_store,
                 supports_sink: stage.supports_sink,
                 supports_region_handoff: stage.supports_region_handoff,
-                contract_meta: stage.contract_meta,
+                bind_meta: stage.bind_meta,
                 workspace_bytes: stage.workspace_bytes,
                 workspace_layout: stage.workspace_layout,
                 estimate: stage.estimate,
@@ -546,7 +586,7 @@ fn execute_hypercube_inner<O: DestinationLaunch, I: TileOperand>(
     merge: HypercubeMergeArgs,
     workspace: Option<&PlainTensor>,
 ) -> Result<(), Decline> {
-    let required_plain_bytes = match merge.slots.is_some() {
+    let required_plain_bytes = match merge.slots.is_some() || merge.raw_outputs.is_some() {
         true => 0,
         false => inner.workspace_bytes,
     };
@@ -556,7 +596,12 @@ fn execute_hypercube_inner<O: DestinationLaunch, I: TileOperand>(
         operands.output_width_count,
         inner.blueprint.step_count() == 0,
     )?;
-    check_hypercube_preconditions(inner, &operands, &merge)?;
+    check_hypercube_preconditions(
+        inner,
+        operands.output_width_count,
+        &operands.operands,
+        &merge,
+    )?;
     // SAFETY: `inner.grid` and `inner.blueprint` were produced by preparation,
     // `check_hypercube_preconditions` validated scope, width, merge buffers, and split scalars,
     // and `PreparedLaunch`'s Assumptions guarantee operands match the prepared partitioning.
@@ -570,6 +615,7 @@ fn execute_hypercube_inner<O: DestinationLaunch, I: TileOperand>(
             out,
             merge.aux_out0,
             merge.aux_out1,
+            merge.raw_outputs,
             merge.slots,
             merge.arrivals,
             operands.partitioning,
@@ -582,7 +628,8 @@ fn execute_hypercube_inner<O: DestinationLaunch, I: TileOperand>(
 
 fn check_hypercube_preconditions(
     inner: &PreparedLaunchInner,
-    operands: &LaunchOperands,
+    output_width_count: usize,
+    operands: &KernelOperandsLaunch,
     merge: &HypercubeMergeArgs,
 ) -> Result<(), Decline> {
     if inner.blueprint.scope() != Scope::Hypercube {
@@ -591,11 +638,43 @@ fn check_hypercube_preconditions(
             cause: None,
         });
     }
-    if operands.output_width_count != inner.output_shape.width_count {
+    if output_width_count != inner.output_shape.width_count {
         return Err(Decline::Broken {
             condition: OUTPUT_WIDTH_MISMATCH,
             cause: None,
         });
+    }
+    if let Some(crate::planning::MicrokernelNode::Contract(
+        crate::planning::ContractMicrokernel::HypercubeDual(node),
+    )) = inner.blueprint.node_at(0)
+    {
+        if merge.raw_outputs.is_none() {
+            return Err(Decline::Broken {
+                condition: HYPERCUBE_MISSING_RAW_OUTPUTS,
+                cause: None,
+            });
+        }
+        if node.needs_arrivals() && merge.arrivals.is_none() {
+            return Err(Decline::Broken {
+                condition: HYPERCUBE_MISSING_ARRIVALS,
+                cause: None,
+            });
+        }
+        return Ok(());
+    }
+    if matches!(
+        inner.blueprint.node_at(0),
+        Some(crate::planning::MicrokernelNode::Contract(
+            crate::planning::ContractMicrokernel::HypercubeDualGrad(_)
+        ))
+    ) {
+        if merge.raw_outputs.is_none() {
+            return Err(Decline::Broken {
+                condition: HYPERCUBE_MISSING_RAW_OUTPUTS,
+                cause: None,
+            });
+        }
+        return Ok(());
     }
     let Some(layout) = inner.workspace_layout else {
         return Ok(());
@@ -625,8 +704,8 @@ fn check_hypercube_preconditions(
             crate::planning::ReduceMicrokernel::HypercubeRadixTopK(_)
         ))
     );
-    if matches!(operands.operands.u32_scalar0, ComptimeOptionArgs::None)
-        || (!is_radix_top_k && matches!(operands.operands.u32_scalar1, ComptimeOptionArgs::None))
+    if matches!(operands.u32_scalar0, ComptimeOptionArgs::None)
+        || (!is_radix_top_k && matches!(operands.u32_scalar1, ComptimeOptionArgs::None))
     {
         return Err(Decline::Broken {
             condition: HYPERCUBE_MISSING_SPLIT_SCALARS,
@@ -662,4 +741,175 @@ fn check_execute_preconditions(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+    use core::num::NonZeroUsize;
+
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::{Semiring, Space};
+    use cubek_microkernel::dual_contract::hypercube::HypercubeUnstagedDualContractMicrokernelSettings;
+    use cubek_microkernel::dual_contract::{B, D, DV, G, KV, Q, S};
+    use cubek_std::algebra::Algebra;
+    use cubek_std::devices;
+    use cubek_std::operand::OperandBindingSpec;
+
+    use super::{
+        HYPERCUBE_MISSING_ARRIVALS, HYPERCUBE_MISSING_RAW_OUTPUTS, HypercubeMergeArgs,
+        PreparedLaunch, check_hypercube_preconditions,
+    };
+    use crate::launch::bind_meta::StageBindMeta;
+    use crate::launch::operands::KernelOperandsLaunch;
+    use crate::launch::raw_outputs::RawOutputsLaunch;
+    use crate::plan::ExecutionPlan;
+    use crate::prepare::stage::PreparedStage;
+    use crate::prepare::workspace::WorkspacePolicy;
+    use crate::problem::{MapOp, ProblemComposition};
+    use crate::settings::{
+        HypercubeCompositionSettings, HypercubeDualContractSettings, ScopeSettings,
+    };
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+
+    #[test]
+    fn stage_bind_meta_box_is_pointer_sized_and_hypercube_preconditions_check_raw_outputs_and_arrivals()
+     {
+        assert_eq!(size_of::<Option<Box<StageBindMeta>>>(), size_of::<usize>());
+
+        let h100 = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[
+            (B, 1),
+            (KV, 2),
+            (G, 2),
+            (Q, 1),
+            (S, 1024),
+            (D, 64),
+            (DV, 64),
+        ]));
+        let q = pc.input(&[B, KV, G, Q, D]);
+        let k = pc.input(&[B, KV, S, D]);
+        let v = pc.input(&[B, KV, S, DV]);
+        let scale = pc.scalar();
+        let scores = pc.contract(q, k, Semiring::SumProd, &[D]);
+        let scaled = pc.map(MapOp::Mul, &[scores, scale]);
+        let probs = pc.reduce_into(
+            scaled,
+            Algebra::OnlineSoftmax,
+            &[S],
+            &[B, KV, G, Q, S],
+            None,
+        );
+        let out = pc.contract(probs, v, Semiring::SumProd, &[S]);
+        pc.output(out);
+        let bindings = [
+            OperandBindingSpec::plain(q, F16).with_inner_dim(D),
+            OperandBindingSpec::plain(k, F16).with_inner_dim(D),
+            OperandBindingSpec::plain(v, F16).with_inner_dim(DV),
+            OperandBindingSpec::plain(out, F16).with_inner_dim(DV),
+        ];
+        let stage = ExecutionPlan::plan(&h100, pc, &bindings)
+            .expect("plan compiles")
+            .stages()[0]
+            .clone();
+
+        let partial_settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            dual_contract: Some(HypercubeDualContractSettings::PartialUnstaged {
+                microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
+                cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+        let partial_launch = PreparedLaunch::from_stage(
+            PreparedStage::prepare(
+                &h100,
+                &stage,
+                &partial_settings,
+                WorkspacePolicy::Unbounded,
+                None,
+                false,
+            )
+            .expect("partial launch prepares"),
+        );
+
+        let la_settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
+            dual_contract: Some(HypercubeDualContractSettings::LastArrivalUnstaged {
+                microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
+                cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        });
+        let la_launch = PreparedLaunch::from_stage(
+            PreparedStage::prepare(
+                &h100,
+                &stage,
+                &la_settings,
+                WorkspacePolicy::Unbounded,
+                None,
+                false,
+            )
+            .expect("last-arrival launch prepares"),
+        );
+
+        let empty_ops = KernelOperandsLaunch::empty();
+
+        // Missing raw_outputs fails for both Partial and LastArrival.
+        let missing_raw = HypercubeMergeArgs {
+            slots: None,
+            arrivals: None,
+            aux_out0: None,
+            aux_out1: None,
+            raw_outputs: None,
+        };
+        let err = check_hypercube_preconditions(
+            &partial_launch.inner,
+            partial_launch.output_shape().width_count,
+            &empty_ops,
+            &missing_raw,
+        )
+        .expect_err("missing raw_outputs must fail");
+        assert!(matches!(
+            err,
+            cubecl::tile::launch::Decline::Broken {
+                condition: HYPERCUBE_MISSING_RAW_OUTPUTS,
+                ..
+            }
+        ));
+
+        // Partial succeeds with raw_outputs and NO arrivals!
+        let with_raw_no_arrivals = HypercubeMergeArgs {
+            slots: None,
+            arrivals: None,
+            aux_out0: None,
+            aux_out1: None,
+            raw_outputs: Some(RawOutputsLaunch::empty()),
+        };
+        assert!(
+            check_hypercube_preconditions(
+                &partial_launch.inner,
+                partial_launch.output_shape().width_count,
+                &empty_ops,
+                &with_raw_no_arrivals,
+            )
+            .is_ok(),
+            "Partial hypercube dual contraction must not require arrivals"
+        );
+
+        // LastArrival fails when arrivals is None even if raw_outputs is present.
+        let err_la = check_hypercube_preconditions(
+            &la_launch.inner,
+            la_launch.output_shape().width_count,
+            &empty_ops,
+            &with_raw_no_arrivals,
+        )
+        .expect_err("LastArrival without arrivals must fail");
+        assert!(matches!(
+            err_la,
+            cubecl::tile::launch::Decline::Broken {
+                condition: HYPERCUBE_MISSING_ARRIVALS,
+                ..
+            }
+        ));
+    }
 }

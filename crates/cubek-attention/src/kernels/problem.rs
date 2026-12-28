@@ -394,7 +394,7 @@ impl Composable for AttentionRoutineProblem {
         };
 
         let scores = recorder.contract(query, key, Semiring::SumProd, &[D]);
-        let (softmax_in, window) = apply_visibility_mask(recorder, scores, self.visibility);
+        let softmax_in = apply_visibility_mask(recorder, scores, self.visibility);
         let probs = recorder.reduce(softmax_in, Algebra::OnlineSoftmax, &[S]);
         let out = recorder.contract(probs, value, Semiring::SumProd, &[S]);
         recorder.output(out).dynamic(&[B, Q, S]);
@@ -410,8 +410,8 @@ impl Composable for AttentionRoutineProblem {
             .bind(k_binding)
             .bind(v_binding)
             .bind_plain(out, self.elements.out);
-        for extra_id in [table, window].into_iter().flatten() {
-            recorder.bind_plain(extra_id, ElemType::UInt(UIntKind::U32));
+        if let Some(table_id) = table {
+            recorder.bind_plain(table_id, ElemType::UInt(UIntKind::U32));
         }
     }
 }
@@ -459,20 +459,15 @@ fn apply_visibility_mask(
     recorder: &mut CompositionRecorder,
     scores: TensorId,
     visibility: AttentionVisibility,
-) -> (TensorId, Option<TensorId>) {
-    if !visibility.is_causal() && visibility.window_count().is_none() {
-        return (scores, None);
-    }
-    let window_input = visibility.window_count().map(|_| recorder.scalar());
-    let masked = recorder.map(
-        MapOp::AttentionMask {
-            causal: visibility.is_causal(),
-            window_input,
-            alibi: false,
+) -> TensorId {
+    recorder.map(
+        MapOp::BandMask {
+            visibility,
+            has_external_mask: false,
+            has_lengths: true,
         },
         &[scores],
-    );
-    (masked, window_input)
+    )
 }
 
 #[cfg(test)]

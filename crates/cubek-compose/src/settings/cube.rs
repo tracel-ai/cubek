@@ -11,6 +11,8 @@ use cubek_microkernel::matmul::cube::{
 };
 use cubek_std::algebra::{NanOrder, TopKOrder};
 
+use super::dual_contract::{CubeDualContractGradSettings, CubeDualContractSettings};
+
 /// Cube-scope fused row-reduction variant selected by [`CubeCompositionSettings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CubeRowReduceMode {
@@ -157,6 +159,10 @@ pub struct CubeCompositionSettings {
     /// Contraction layout settings for cube-scope tiled contractions (staged, WGMMA, or shuffle),
     /// when applicable.
     pub tiled_contract: Option<CubeTiledContractSettings>,
+    /// Dual-contraction knobs for cube-scope forward dual contractions, when applicable.
+    pub dual_contract: Option<CubeDualContractSettings>,
+    /// Dual-contraction-gradient knobs for cube-scope staged adjoint walks, when applicable.
+    pub dual_contract_grad: Option<CubeDualContractGradSettings>,
 }
 
 impl CubeCompositionSettings {
@@ -176,6 +182,8 @@ impl CubeCompositionSettings {
         top_k_nan_order: NanOrder::Highest,
         contract: None,
         tiled_contract: None,
+        dual_contract: None,
+        dual_contract_grad: None,
     };
 }
 

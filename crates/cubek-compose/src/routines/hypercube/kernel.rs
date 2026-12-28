@@ -26,6 +26,8 @@ use crate::routines::attention::{
     run_hypercube_shuffle_partial_attention, run_hypercube_stream_fragment_attention,
 };
 use crate::routines::attention_backward::run_hypercube_attention_backward;
+use crate::routines::dual_contract::execute_hypercube_dual_contract;
+use crate::routines::dual_contract_grad::execute_hypercube_dual_grad;
 use crate::routines::reduce_input::{serve_reduce_input, split_place};
 
 /// Runs a hypercube-scope [`CompositionBlueprint`] over `operands`, coordinating split reduction
@@ -92,6 +94,28 @@ pub fn hypercube_composition_kernel<
     #[unroll]
     for node_index in 0..node_count {
         match blueprint.step_at(node_index) {
+            MicrokernelNode::Contract(ContractMicrokernel::HypercubeDual(node)) => {
+                execute_hypercube_dual_contract::<EA, EL, ER, E, VO, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    raw_outputs,
+                    arrivals,
+                    &partitioning,
+                    *node,
+                    blueprint.storage().clone(),
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::HypercubeDualGrad(node)) => {
+                execute_hypercube_dual_grad::<EA, EL, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    raw_outputs,
+                    &partitioning,
+                    *node,
+                );
+            }
             MicrokernelNode::Contract(contract) => run_hypercube_contract::<EA, VO, O::Served<E>>(
                 operands,
                 &served,

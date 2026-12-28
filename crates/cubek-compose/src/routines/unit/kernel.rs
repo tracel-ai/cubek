@@ -7,7 +7,9 @@ use cubecl::tile::{Dimension, Partitioning, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::fft::unit::UnitFftMicrokernel;
 use cubek_microkernel::map::QuantCodecKind;
-use cubek_microkernel::map::unit::{UnitMapMicrokernel, UnitMapMode};
+use cubek_microkernel::map::unit::{
+    UnitIndexComposeMicrokernel, UnitMapMicrokernel, UnitMapMode, UnitStridedCastMicrokernel,
+};
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
 use cubek_microkernel::reduce::{
@@ -29,6 +31,8 @@ use crate::routines::attention::{
     run_unit_attention, run_unit_block_pages, run_unit_convert_query,
 };
 use crate::routines::attention_backward::run_unit_attention_backward;
+use crate::routines::dual_contract::{elem_type_of, execute_unit_dual_contract};
+use crate::routines::dual_contract_grad::execute_unit_dual_grad;
 use crate::routines::reduce_input::serve_reduce_input;
 
 /// Runs a unit-scope [`CompositionBlueprint`] over `operands`, delivering its output through
@@ -94,6 +98,24 @@ pub fn unit_composition_kernel<
             MicrokernelNode::Contract(ContractMicrokernel::UnitWholeK(microkernel)) => {
                 run_unit_whole_k::<EA, O::Served<E>>(operands, &served, &partitioning, microkernel);
             }
+            MicrokernelNode::Contract(ContractMicrokernel::UnitDual(node)) => {
+                execute_unit_dual_contract::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    *node,
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::UnitDualGrad(node)) => {
+                execute_unit_dual_grad::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    *node,
+                );
+            }
             MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(microkernel)) => {
                 run_unit_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
                     operands,
@@ -122,6 +144,12 @@ pub fn unit_composition_kernel<
                     dim,
                     items_per_unit,
                 );
+            }
+            MicrokernelNode::Map(MapMicrokernel::UnitStridedCast(_)) => {
+                run_unit_strided_cast::<EL, E>(operands, raw_outputs, &partitioning);
+            }
+            MicrokernelNode::Map(MapMicrokernel::UnitIndexCompose(_)) => {
+                run_unit_index_compose(operands, raw_outputs, &partitioning);
             }
             MicrokernelNode::DomainTransform(domain) =>
             {
@@ -603,6 +631,103 @@ fn run_unit_dequantize(
                 );
         }
         QuantStore::PackedNative(_) => {}
+    }
+}
+
+#[cube]
+fn run_unit_strided_cast<ES: Numeric, ED: Numeric>(
+    operands: &KernelOperands,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+    partitioning: &Partitioning,
+) {
+    let define!(Src) = elem_type_of::<ES>();
+    let define!(Dst) = elem_type_of::<ED>();
+    let src = operands.raw_input0().as_tensor::<Src>();
+    let mut dst = raw_outputs
+        .as_mut()
+        .unwrap()
+        .raw0
+        .as_mut()
+        .unwrap()
+        .as_owned::<Dst>();
+    let elements = operands.u32_scalar(0usize) as usize;
+    run_unit_strided_cast_loop::<Src, Dst>(src, &mut dst, elements, partitioning);
+}
+
+#[cube]
+fn run_unit_strided_cast_loop<Src: Float, Dst: Float>(
+    src: &Tensor<Src>,
+    dst: &mut Tensor<Dst>,
+    elements: usize,
+    partitioning: &Partitioning,
+) {
+    let dim = comptime!(Dimension(0));
+    for unit in partitioning {
+        let element = unit.origin(dim);
+        if element < elements {
+            UnitStridedCastMicrokernel::strided_cast::<Src, Dst>(src, dst, element);
+        }
+    }
+}
+
+#[cube]
+fn run_unit_index_compose(
+    operands: &KernelOperands,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+    partitioning: &Partitioning,
+) {
+    let dim = comptime!(Dimension(0));
+    let blocks = operands.raw_input0().as_tensor::<u32>();
+    let pages = operands.raw_input1().as_tensor::<u32>();
+    let mut out = raw_outputs
+        .as_mut()
+        .unwrap()
+        .raw0
+        .as_mut()
+        .unwrap()
+        .as_owned::<u32>();
+    let listed = operands.u32_scalar(0usize);
+    let page_blocks = operands.u32_scalar(2usize);
+    let last_page = operands.u32_scalar(3usize);
+    let total = out.len();
+
+    if operands.has_divmod0() {
+        let blocks_per_page = operands.divmod0();
+        for unit in partitioning {
+            let entry = unit.origin(dim);
+            if entry < total {
+                let entry_u32 = entry as u32;
+                let sequence = (entry_u32 / listed) as usize;
+                let slot = (entry_u32 % listed) as usize;
+                UnitIndexComposeMicrokernel::index_compose(
+                    blocks,
+                    pages,
+                    &mut out,
+                    sequence,
+                    slot,
+                    blocks_per_page,
+                    page_blocks,
+                    last_page,
+                );
+            }
+        }
+    } else {
+        let blocks_per_page = operands.u32_scalar(1usize);
+        for unit in partitioning {
+            let entry = unit.origin(dim);
+            if entry < total {
+                let entry_u32 = entry as u32;
+                let sequence = (entry_u32 / listed) as usize;
+                let slot = (entry_u32 % listed) as usize;
+                let block = blocks[sequence * blocks.stride(0) + slot * blocks.stride(1)];
+                let column = ((block / blocks_per_page) as usize).min(pages.shape(1) - 1);
+                let within = block % blocks_per_page;
+                let page =
+                    pages[sequence * pages.stride(0) + column * pages.stride(1)].min(last_page);
+                let at = sequence * out.stride(0) + slot * out.stride(1);
+                out[at] = page * page_blocks + within;
+            }
+        }
     }
 }
 

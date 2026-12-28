@@ -2,7 +2,7 @@
 
 use core::num::NonZeroUsize;
 use cubek_compose::settings::{
-    PlaneCompositionSettings, PlaneShuffleContractSettings, ScopeSettings,
+    PlaneCompositionSettings, PlaneShuffleContractSettings, PlaneStageSettings, ScopeSettings,
 };
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernelSettings;
 use cubek_std::Hardware;
@@ -120,11 +120,13 @@ impl PlaneShuffleMatmulRoutineSettings {
     /// Converts these settings into the [`ScopeSettings`] accepted by `cubek-compose`.
     pub const fn scope_settings(self) -> ScopeSettings {
         ScopeSettings::Plane(PlaneCompositionSettings {
-            shuffle_contract: Some(PlaneShuffleContractSettings {
-                microkernel: self.microkernel,
-                plane_count: self.planes,
-                planes_per_worker_count: self.planes_per_worker,
-            }),
+            stage: Some(PlaneStageSettings::ShuffleContract(
+                PlaneShuffleContractSettings {
+                    microkernel: self.microkernel,
+                    plane_count: self.planes,
+                    planes_per_worker_count: self.planes_per_worker,
+                },
+            )),
             ..PlaneCompositionSettings::DEFAULT
         })
     }

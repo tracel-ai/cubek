@@ -15,7 +15,9 @@ use cubecl::tile::launch::{Buffered, Decline};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::zspace::metadata::Metadata;
 use cubek_compose::problem::MapOp;
-use cubek_compose::settings::{PlaneCompositionSettings, PlaneTileCastSettings, ScopeSettings};
+use cubek_compose::settings::{
+    PlaneCompositionSettings, PlaneStageSettings, PlaneTileCastSettings, ScopeSettings,
+};
 use cubek_compose::{
     Composable, CompositionRecorder, KernelOperandsLaunch, LaunchOperands, PreparedLaunch,
     WorkspacePolicy,
@@ -53,10 +55,10 @@ impl PlaneDequantizeMatmulRoutineSettings {
     /// Converts these settings into the [`ScopeSettings`] accepted by `cubek-compose`.
     pub const fn scope_settings(self) -> ScopeSettings {
         ScopeSettings::Plane(PlaneCompositionSettings {
-            tile_cast: Some(PlaneTileCastSettings {
+            stage: Some(PlaneStageSettings::TileCast(PlaneTileCastSettings {
                 microkernel: self.microkernel,
                 plane_count: self.planes,
-            }),
+            })),
             ..PlaneCompositionSettings::DEFAULT
         })
     }

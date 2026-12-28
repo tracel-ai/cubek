@@ -154,15 +154,6 @@ fn rewrite_problem_aux_tensors(
     replacements: &IdMap<TensorId>,
 ) -> ElementaryProblem {
     match problem {
-        ElementaryProblem::Map(MapOp::AttentionMask {
-            causal,
-            window_input,
-            alibi,
-        }) => ElementaryProblem::Map(MapOp::AttentionMask {
-            causal,
-            window_input: window_input.map(|id| resolve_tensor(id, replacements)),
-            alibi,
-        }),
         ElementaryProblem::Reduce {
             algebra,
             dims,
@@ -334,6 +325,14 @@ fn collect_node_special_dims(
     match problem {
         ElementaryProblem::Map(MapOp::Restrict { dim, .. } | MapOp::DivExtent { dim }) => {
             protected.insert(usize::from(dim.0));
+        }
+        ElementaryProblem::Map(MapOp::BandMask { .. } | MapOp::ComposePageIndex { .. }) => {
+            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
+        }
+        ElementaryProblem::Map(MapOp::Cast) => {
+            if let Some(&trailing) = subspace_dims.last() {
+                protected.insert(usize::from(trailing.0));
+            }
         }
         ElementaryProblem::Map(_) => {}
         ElementaryProblem::Contract { .. } => {

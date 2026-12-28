@@ -166,6 +166,7 @@ impl SinkLauncher {
                         sink(self.unbound),
                         None,
                         None,
+                        None,
                         Some(exchange.slots),
                         Some(zero_arrival_counters(&self.client, exchange.arrivals)),
                         self.partitioning,

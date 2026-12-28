@@ -36,19 +36,25 @@ mod select;
 pub use blueprint::{CompositionBlueprint, SharedBlueprint};
 pub use candidate::Candidate;
 pub use launch::{
-    AtomicDestination, BoxedTileTensor, ContractBindMeta, ExtraOperands,
+    AtomicDestination, BoxedTileTensor, ContractBindMeta, DualContractBindMeta,
+    DualContractGradBindMeta, DualContractOperandBinding, ExtraOperands,
     ExtraOperandsInnerCompilationArg, ExtraOperandsInnerLaunch, HypercubeExchange,
-    HypercubeMergeArgs, KernelOperands, KernelOperandsLaunch, LaunchOperands, PartitioningArg,
-    PreparedLaunch, PreparedSink, RawOutputs, RawOutputsInnerCompilationArg, RawOutputsLaunch,
-    RawTensor, RawTensorLaunch, SinkBinding, SinkOperands, SinkValidationInput, VoidDestination,
+    HypercubeMergeArgs, KernelOperands, KernelOperandsLaunch, LaunchOperands,
+    OnlineSoftmaxMergeBindMeta, PartitioningArg, PreparedLaunch, PreparedSink, RawOutputs,
+    RawOutputsInnerCompilationArg, RawOutputsLaunch, RawTensor, RawTensorLaunch, SinkBinding,
+    SinkOperands, SinkValidationInput, StageBindMeta, VoidDestination,
 };
 pub use plan::ExecutionPlan;
 pub use planning::{
     AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel,
+    CubeDualContractGradKind, CubeDualContractGradNode, CubeDualContractKind, CubeDualContractNode,
     CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode, CubeWindowContractNode,
-    DomainTransformMicrokernel, HypercubeShuffleContractNode, MapMicrokernel,
-    MicrokernelComposition, MicrokernelNode, Nvfp4OutputLayoutKind, PlaneWindowContractNode,
-    ReduceMicrokernel, RegionEpilogue, StagePlan, StageProblem,
+    DomainTransformMicrokernel, HypercubeDualContractGradNode, HypercubeDualContractKind,
+    HypercubeDualContractNode, HypercubeShuffleContractNode, MapMicrokernel,
+    MicrokernelComposition, MicrokernelNode, Nvfp4OutputLayoutKind, PlaneDualContractGradKind,
+    PlaneDualContractGradNode, PlaneWindowContractNode, ReduceMicrokernel, RegionEpilogue,
+    StagePlan, StageProblem, UnitDualContractGradKind, UnitDualContractGradNode,
+    UnitDualContractNode,
 };
 pub use prepare::contract::block_scaled::{
     BlockScaledStep, MATMUL_BLOCK_SCALED_STEP_UNWHOLE, MATMUL_SCALE_WORDS_IN_TILES,
@@ -73,6 +79,17 @@ pub use prepare::contract::specs::{
     MATMUL_INDEX_UNREAD, MATMUL_PACKED_WALK_PAST_K, MATMUL_ROLES_UNSUPPORTED,
     MATMUL_STORAGE_TILE_OVERHANGS, MATMUL_WORKSPACE_REQUIRED, MATMUL_WORKSPACE_TOO_SMALL,
     MATMUL_ZERO_EXTENT_UNSUPPORTED,
+};
+pub use prepare::dual_contract::{
+    DUAL_CONTRACT_EXTENT_EMPTY, DUAL_CONTRACT_ONE_CUBE, DUAL_CONTRACT_PACKED_QUERIES_UNREAD,
+    DUAL_CONTRACT_PACKED_UNREAD, DUAL_CONTRACT_STAGED_FIXUP_UNREAD,
+    DUAL_CONTRACT_STAGED_PACKED_TRANSPOSED, DUAL_CONTRACT_STREAM_SCORE_RUNS,
+    DUAL_CONTRACT_STREAM_UNSIZED, DUAL_CONTRACT_WORD_ALIGNMENT_UNMET,
+    DUAL_CONTRACT_WORKSPACE_ABSENT, DUAL_CONTRACT_WORKSPACE_PAST_DEVICE,
+    DUAL_CONTRACT_WORKSPACE_SHORT,
+};
+pub use prepare::dual_contract_grad::{
+    DUAL_CONTRACT_GRAD_NO_ATOMIC_ADD, DUAL_CONTRACT_GRAD_ONE_HEAD_GROUP,
 };
 pub use prepare::row_reduce::ENCODED_STORE_NEEDS_CUBE;
 pub use prepare::{WorkspaceBudget, WorkspaceLayout, WorkspacePolicy};

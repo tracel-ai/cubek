@@ -1377,6 +1377,7 @@ mod tests {
                             aux_out1: Some(pi_b.arg()),
                             slots: Some(p_b.arg()),
                             arrivals: Some(arrivals_arg),
+                            raw_outputs: None,
                         },
                         None,
                     )

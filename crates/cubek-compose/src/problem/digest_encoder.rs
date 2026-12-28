@@ -9,6 +9,7 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Dimension, Monoid, Semiring};
 use cubek_std::algebra::Algebra;
+use cubek_std::band::{BandAnchor, BandVisibility};
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::OuterScaleSpread;
 use cubek_std::operand::{
@@ -151,15 +152,19 @@ impl DigestEncoder {
             ProjectionKind::RunDelimited {
                 ends_input,
                 run_dim,
-                // `total_extent_count` sizes the launch grid only and never enters the compiled
-                // blueprint, so dynamic run totals share one cached blueprint.
-                total_extent_count: _,
-            } => self.push_tag_id_pair_word(
-                TAG_PROJ_RUN_DELIMITED,
-                id,
-                *ends_input,
-                u64::from(run_dim.0),
-            ),
+                // `total_extent_count` sizes the launch grid (never the compiled blueprint), so
+                // the host stage cache distinguishes different total run counts while sharing one
+                // compiled blueprint across dynamic extents.
+                total_extent_count,
+            } => {
+                self.push_tag_id_pair_word(
+                    TAG_PROJ_RUN_DELIMITED,
+                    id,
+                    *ends_input,
+                    u64::from(run_dim.0),
+                );
+                self.push_word(total_extent_count.map_or(0u64, |count| (count as u64) + 1));
+            }
             ProjectionKind::Paged {
                 page_table_input,
                 page_size_count,
@@ -719,18 +724,42 @@ fn encode_non_quant_map_op(op: MapOp) -> (u64, u64, Option<u64>) {
     match op {
         MapOp::Restrict { dim, index } => (9, u64::from(dim.0), Some(index as u64)),
         MapOp::DivExtent { dim } => (10, u64::from(dim.0), None),
-        MapOp::AttentionMask {
-            causal,
-            window_input,
-            alibi,
-        } => (
-            13,
-            u64::from(causal) | (u64::from(alibi) << 1) | (encode_opt_tensor(window_input) << 8),
-            None,
-        ),
+        MapOp::BandMask {
+            visibility,
+            has_external_mask,
+            has_lengths,
+        } => {
+            let (vis_tag, window_word) = encode_band_visibility(visibility);
+            let flags =
+                vis_tag | (u64::from(has_external_mask) << 4) | (u64::from(has_lengths) << 5);
+            (13, flags, window_word)
+        }
+        MapOp::ComposePageIndex { block_size_count } => (21, 0, Some(block_size_count as u64)),
         MapOp::QuantizeTo { .. } => (MAP_OP_QUANTIZE_TO, 0, None),
         MapOp::Generate(dist) => (20, dist as u64, None),
         _ => (0, 0, None),
+    }
+}
+
+#[inline(always)]
+const fn encode_band_visibility(visibility: BandVisibility) -> (u64, Option<u64>) {
+    match visibility {
+        BandVisibility::All => (0, None),
+        BandVisibility::Causal {
+            anchor: BandAnchor::First,
+        } => (1, None),
+        BandVisibility::Causal {
+            anchor: BandAnchor::Last,
+        } => (2, None),
+        BandVisibility::Window {
+            window_count,
+            anchor: BandAnchor::First,
+        } => (3, Some(window_count.get() as u64)),
+        BandVisibility::Window {
+            window_count,
+            anchor: BandAnchor::Last,
+        } => (4, Some(window_count.get() as u64)),
+        BandVisibility::Trailing { window_count } => (5, Some(window_count.get() as u64)),
     }
 }
 
@@ -1153,8 +1182,10 @@ mod tests {
             finish_cacheable(enc)
         };
         assert_ne!(run_delim_digest(R, None), run_delim_digest(D, None));
-        assert_eq!(run_delim_digest(R, None), run_delim_digest(R, Some(64)));
-        assert_eq!(
+        // `total_extent_count` sizes the cached launch `Grid` (while `CompositionBlueprint` omits
+        // it), so distinct totals produce distinct host-cache digests.
+        assert_ne!(run_delim_digest(R, None), run_delim_digest(R, Some(64)));
+        assert_ne!(
             run_delim_digest(R, Some(64)),
             run_delim_digest(R, Some(512))
         );

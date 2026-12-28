@@ -26,8 +26,10 @@ use cubek_microkernel::map::cube::{
     CubeMapMicrokernel, CubeRegionMapMicrokernel, CubeRegionNvfp4MapMicrokernel,
     CubeTileCastMicrokernel,
 };
-use cubek_microkernel::map::plane::PlaneMapMicrokernel;
-use cubek_microkernel::map::unit::UnitMapMicrokernel;
+use cubek_microkernel::map::plane::{PlaneCopyCastMicrokernel, PlaneMapMicrokernel};
+use cubek_microkernel::map::unit::{
+    UnitIndexComposeMicrokernel, UnitMapMicrokernel, UnitStridedCastMicrokernel,
+};
 use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
 use cubek_microkernel::matmul::plane::{
@@ -50,9 +52,11 @@ use cubek_microkernel::row_reduce::cube::{
     CubeGroupsRowReduceMicrokernel, CubeRowReduceMicrokernel,
 };
 use cubek_microkernel::row_reduce::plane::PlaneRowReduceMicrokernel;
+use cubek_microkernel::row_reduce::plane::dot::PlaneRowDotMicrokernel;
 use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::window_reduce::cube::CubeWindowReduceMicrokernel;
 use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
+use cubek_std::band::BandVisibility;
 use cubek_std::band::BandVisibility as AttentionVisibility;
 use cubek_std::operand::{ResampleMode, ResampleRational};
 use cubek_std::scope::Scope;
@@ -180,6 +184,189 @@ pub struct HypercubeShuffleContractNode {
     pub reads: MatmulOperands<MatmulRead>,
 }
 
+/// Unit-scope forward dual-contraction payload carrying its resolved microkernel and band
+/// visibility.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnitDualContractNode {
+    /// Resolved unit dual-contraction microkernel.
+    pub microkernel: UnitDualContractMicrokernel,
+    /// Which steps along the step axis each row sees.
+    pub visibility: BandVisibility,
+}
+
+/// Cube-scope forward dual-contraction algorithm variant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CubeDualContractKind {
+    /// Staged cube dual contraction with plane fragments reading shared-memory stages.
+    Staged(Box<CubeStagedDualContractMicrokernel>),
+    /// Unstaged cube dual contraction with plane shuffles reading steps directly.
+    Unstaged {
+        /// Resolved cube unstaged dual-contraction microkernel.
+        microkernel: CubeUnstagedDualContractMicrokernel,
+        /// Value feature dimension extent in elements.
+        value_dim_count: usize,
+    },
+}
+
+/// Cube-scope forward dual-contraction payload carrying its algorithm kind, band visibility, and
+/// ragged-query compact routing flag.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CubeDualContractNode {
+    /// Staged or unstaged cube dual-contraction walk.
+    pub kind: CubeDualContractKind,
+    /// Which steps along the step axis each row sees.
+    pub visibility: BandVisibility,
+    /// Whether cubes index compacted `(batch, row_block)` tiles routed via `ends`.
+    pub compact: bool,
+}
+
+/// Hypercube-scope forward dual-contraction algorithm variant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HypercubeDualContractKind {
+    /// Unstaged hypercube dual contraction merged in one launch on the last arriving cube.
+    LastArrivalUnstaged {
+        /// Resolved hypercube unstaged dual-contraction microkernel.
+        microkernel: HypercubeUnstagedDualContractMicrokernel,
+        /// Resolved hypercube online-softmax merge microkernel.
+        merge: HypercubeOnlineSoftmaxMergeMicrokernel,
+        /// Whether steps are decoded from a codebook-packed cache.
+        packed: bool,
+    },
+    /// Unstaged hypercube dual contraction writing partial slots for a separate merge launch.
+    PartialUnstaged {
+        /// Resolved hypercube unstaged dual-contraction microkernel.
+        microkernel: HypercubeUnstagedDualContractMicrokernel,
+        /// Number of cubes splitting each row box along the step axis.
+        cube_count: usize,
+        /// Value feature dimension extent in elements.
+        value_dim_count: usize,
+        /// Whether steps are decoded from a codebook-packed cache.
+        packed: bool,
+    },
+    /// Staged hypercube dual contraction writing partial slots for a separate merge launch.
+    PartialStaged {
+        /// Resolved hypercube staged dual-contraction microkernel.
+        microkernel: HypercubeStagedDualContractMicrokernel,
+        /// Number of cubes splitting each row box along the step axis.
+        cube_count: usize,
+    },
+    /// Staged hypercube dual contraction merged in one launch on the last arriving cube.
+    LastArrivalStaged {
+        /// Resolved hypercube staged dual-contraction microkernel.
+        microkernel: HypercubeStagedDualContractMicrokernel,
+        /// Number of cubes splitting each row box along the step axis.
+        cube_count: usize,
+    },
+    /// Streaming staged hypercube dual contraction sharing all boxes' step runs across cubes.
+    StreamStaged {
+        /// Resolved hypercube staged dual-contraction microkernel.
+        microkernel: HypercubeStagedDualContractMicrokernel,
+        /// Maximum number of runs sharing one row box's slots.
+        split_count: usize,
+    },
+}
+
+/// Hypercube-scope forward dual-contraction payload carrying its algorithm kind and band
+/// visibility.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HypercubeDualContractNode {
+    /// Selected hypercube dual-contraction algorithm variant.
+    pub kind: HypercubeDualContractKind,
+    /// Which steps along the step axis each row sees.
+    pub visibility: BandVisibility,
+}
+
+impl HypercubeDualContractNode {
+    /// Returns whether this hypercube dual-contraction variant synchronizes via atomic arrival
+    /// counters inside its own launch.
+    pub const fn needs_arrivals(&self) -> bool {
+        matches!(
+            self.kind,
+            HypercubeDualContractKind::LastArrivalUnstaged { .. }
+                | HypercubeDualContractKind::LastArrivalStaged { .. }
+                | HypercubeDualContractKind::StreamStaged { .. }
+        )
+    }
+}
+
+/// Unit-scope adjoint dual-contraction walk direction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UnitDualContractGradKind {
+    /// Row-owned gradient walk (`dLhs` and fused `row_dot`).
+    RowGrad(UnitRowGradMicrokernel),
+    /// Column-owned gradient walk (`dRhs0` and `dRhs1`).
+    ColGrad(UnitColGradMicrokernel),
+}
+
+/// Unit-scope recomputed-probability adjoint dual-contraction payload.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnitDualContractGradNode {
+    /// Row- or column-owned unit gradient microkernel.
+    pub kind: UnitDualContractGradKind,
+    /// Which steps along the step axis each row sees.
+    pub visibility: BandVisibility,
+}
+
+/// Plane-scope adjoint dual-contraction walk direction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PlaneDualContractGradKind {
+    /// Row-owned fragment gradient walk (`dLhs` and fused `row_dot`).
+    RowGrad(Box<PlaneRowGradMicrokernel>),
+    /// Column-owned fragment gradient walk (`dRhs0` and `dRhs1`).
+    ColGrad(Box<PlaneColGradMicrokernel>),
+}
+
+/// Plane-scope recomputed-probability adjoint dual-contraction payload.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlaneDualContractGradNode {
+    /// Row- or column-owned plane fragment gradient microkernel.
+    pub kind: PlaneDualContractGradKind,
+    /// Stage pipelining schedule per plane.
+    pub pipelining: Pipelining,
+    /// Number of planes grouped into each cube.
+    pub plane_count: usize,
+    /// Which steps along the step axis each row sees.
+    pub visibility: BandVisibility,
+}
+
+/// Cube-scope adjoint dual-contraction walk direction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CubeDualContractGradKind {
+    /// Row-owned staged gradient walk (`dLhs` and fused `row_dot`).
+    RowGrad(Box<CubeRowGradMicrokernel>),
+    /// Column-owned staged gradient walk (`dRhs0` and `dRhs1`), direct or atomic-summed.
+    ColGrad {
+        /// Resolved cube column-gradient microkernel.
+        microkernel: Box<CubeColGradMicrokernel>,
+        /// Whether column gradients accumulate atomically in `f32`.
+        atomic_sum: bool,
+    },
+}
+
+/// Cube-scope recomputed-probability adjoint dual-contraction payload.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CubeDualContractGradNode {
+    /// Row- or column-owned cube staged gradient microkernel.
+    pub kind: CubeDualContractGradKind,
+    /// Shared-memory stage pipelining schedule.
+    pub pipelining: Pipelining,
+    /// Which steps along the step axis each row sees.
+    pub visibility: BandVisibility,
+}
+
+/// Hypercube-scope joint recomputed-probability adjoint dual-contraction payload.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HypercubeDualContractGradNode {
+    /// Resolved hypercube column/row joint gradient microkernel.
+    pub microkernel: HypercubeColGradMicrokernel,
+    /// Shared-memory stage pipelining schedule.
+    pub pipelining: Pipelining,
+    /// Which steps along the step axis each row sees.
+    pub visibility: BandVisibility,
+    /// Whether column gradients also accumulate atomically in `f32` (group heads split apart).
+    pub atomic_kv: bool,
+}
+
 /// Resolved contraction microkernel selected during launch preparation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ContractMicrokernel {
@@ -212,6 +399,20 @@ pub enum ContractMicrokernel {
     HypercubeStaged(Box<HypercubeStagedMatmulResolved>),
     /// Hypercube-scope shuffle contraction merged across cubes via last arrival.
     HypercubeShuffle(Box<HypercubeShuffleContractNode>),
+    /// Unit-scope streaming forward dual contraction.
+    UnitDual(Box<UnitDualContractNode>),
+    /// Cube-scope streaming forward dual contraction (staged or unstaged).
+    CubeDual(Box<CubeDualContractNode>),
+    /// Hypercube-scope split-step forward dual contraction (partial, last-arrival, or stream).
+    HypercubeDual(Box<HypercubeDualContractNode>),
+    /// Unit-scope recomputed-probability adjoint dual contraction (`RowGrad` or `ColGrad`).
+    UnitDualGrad(Box<UnitDualContractGradNode>),
+    /// Plane-scope recomputed-probability adjoint dual contraction (`RowGrad` or `ColGrad`).
+    PlaneDualGrad(Box<PlaneDualContractGradNode>),
+    /// Cube-scope recomputed-probability adjoint dual contraction (`RowGrad` or `ColGrad`).
+    CubeDualGrad(Box<CubeDualContractGradNode>),
+    /// Hypercube-scope joint recomputed-probability adjoint dual contraction.
+    HypercubeDualGrad(Box<HypercubeDualContractGradNode>),
 }
 
 /// Resolved reduction microkernel selected during launch preparation.
@@ -250,6 +451,10 @@ pub enum ReduceMicrokernel {
     CubeRadixTopK(Box<CubeRadixTopKMicrokernel>),
     /// Hypercube-scope multi-cube split radix-histogram top-`k` selection merged by last arrival.
     HypercubeRadixTopK(Box<HypercubeRadixTopKMicrokernel>),
+    /// Plane-scope online-softmax merge of split partial states into final outputs.
+    PlaneOnlineSoftmaxMerge(Box<PlaneOnlineSoftmaxMergeMicrokernel>),
+    /// Plane-scope unit-per-row 2-input dot-product reduction (`sum_d(a * b)`).
+    PlaneRowDot(PlaneRowDotMicrokernel),
 }
 
 impl ReduceMicrokernel {
@@ -305,6 +510,12 @@ pub enum MapMicrokernel {
     },
     /// Cube-scope tile cast decoding scaled fields directly via `Tile::dequantize_from`.
     CubeTileCast(CubeTileCastMicrokernel),
+    /// Unit-scope strided floating-point element cast into a contiguous destination.
+    UnitStridedCast(UnitStridedCastMicrokernel),
+    /// Unit-scope logical-to-physical page-index composition.
+    UnitIndexCompose(UnitIndexComposeMicrokernel),
+    /// Plane-scope 1- or 2-buffer floating-point tile copy-cast (omits any unused group axis).
+    PlaneCopyCast(PlaneCopyCastMicrokernel),
 }
 
 /// Resolved forward attention, split-keys merge, or attention helper microkernel selected during

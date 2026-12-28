@@ -35,6 +35,8 @@ use crate::planning::{
 use crate::routines::attention::{elem_of, run_cube_shuffle_attention, run_cube_staged_attention};
 use crate::routines::attention_backward::run_cube_attention_backward;
 use crate::routines::cube::region_destination::RegionMapServedDestination;
+use crate::routines::dual_contract::execute_cube_dual_contract;
+use crate::routines::dual_contract_grad::execute_cube_dual_grad;
 use crate::routines::reduce_input::serve_reduce_input;
 
 /// Runs a cube-scope [`CompositionBlueprint`] over `operands`, delivering its output through
@@ -132,6 +134,26 @@ pub fn cube_composition_kernel<
             }
             MicrokernelNode::Contract(ContractMicrokernel::CubeWindow(node)) => {
                 run_cube_window_contract::<O::Served<E>>(operands, &served, &partitioning, *node);
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeDual(node)) => {
+                execute_cube_dual_contract::<EA, EL, ER, E, VO, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    *node,
+                    blueprint.storage().clone(),
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeDualGrad(node)) => {
+                execute_cube_dual_grad::<EA, EL, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    raw_outputs,
+                    &partitioning,
+                    *node,
+                );
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, store }) => {
                 let stage = comptime!(

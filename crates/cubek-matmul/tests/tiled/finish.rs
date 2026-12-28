@@ -182,6 +182,7 @@ fn finishes(
                     aux_out1: None,
                     slots: Some(merge.slots.arg()),
                     arrivals: Some(arrivals),
+                    raw_outputs: None,
                 },
                 None,
             )
