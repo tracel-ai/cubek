@@ -28,6 +28,9 @@ const SCALE_WORDS_OF_WHOLE_ROWS: &str =
 const RUNS_OF_WHOLE_ROWS: &str =
     "a matrix bound in runs of K lies in rows along K, and no window of rows reads it";
 
+/// What should hold of a matrix bound as the words its codes lie in.
+const WORDS_IN_ROWS_ALONG_K: &str = "a matrix bound in whole words lies in rows along K";
+
 /// What should hold of a block-scale row pitch bound as whole `u32` words.
 const SCALE_WORDS_PITCH_ALIGNED: &str =
     "block scales bound as u32 words must have a 4-byte-aligned row pitch";
@@ -245,6 +248,75 @@ pub fn bind_along_k(
     .arg();
     let outer_scales = outer_scales(tensor, launcher, &dimensions, K)?;
     Ok(under_scales(words, block_scales, outer_scales, outer))
+}
+
+/// Binds a [`StoredTensor`] packed along `K` as the words its codes lie in, each line `width` of
+/// them and each block scale read alone.
+///
+/// # Assumptions
+///
+/// - `tensor` lies in rows along `K`, and `width` divides the words one scale covers.
+/// - `launcher`'s space and `operand` count `K` in words.
+///
+/// # Errors
+///
+/// [`Decline::Broken`] where `tensor` lies otherwise, or where the tile engine refuses what the
+/// routine prepared.
+pub fn bind_whole_words(
+    tensor: &StoredTensor,
+    launcher: &Launcher,
+    operand: Operand,
+    width: usize,
+    outer: OuterScale,
+) -> Result<TileTensorLaunch, Decline> {
+    let packed = packed_ref(tensor);
+    let across = view::other_dimension(tensor, K);
+    if packed.lined != K || packed.tiles.is_some() {
+        return Breakable::broken(WORDS_IN_ROWS_ALONG_K);
+    }
+    let rows = view::stored_rows(tensor);
+    let word_count = tensor.matrix_extent(K) / packed.scheme.num_quants();
+    let [(blocks_dimension, block_count), (inside, block_word_count)] =
+        operand.dimensions(K, word_count);
+    let words = packed.words.rows(rows, word_count);
+    let words = TensorBinding {
+        shape: [rows, block_count, block_word_count].into(),
+        strides: [words.strides[0], block_word_count, 1].into(),
+        ..words
+    };
+    let axes = view::stack_dim(tensor)
+        .axis(view::rows_dim(tensor, across))
+        .axis(PhysicalAxisMap::of(blocks_dimension))
+        .axis(PhysicalAxisMap::of(inside))
+        .build();
+    let words = launcher
+        .arg(view::per_slab(tensor, words), WORD)
+        .gathered(axes)
+        .words(packed.scheme.value)
+        .vectorize(width)
+        .build()
+        .or_broken(ADMITTED_PLAN_RUNS)?
+        .arg();
+    let block_scales = scales_alone(
+        tensor,
+        launcher,
+        (rows, block_count),
+        view::rows_dim(tensor, across),
+        blocks_dimension,
+        &[],
+        false,
+    )
+    .build()
+    .or_broken(ADMITTED_PLAN_RUNS)?
+    .arg();
+    let dimensions = [blocked(across).1, blocks_dimension, inside];
+    let outer_scales = outer_scales(tensor, launcher, &dimensions, K)?;
+    Ok(under_scales(
+        shifted(tensor, words),
+        shifted(tensor, block_scales),
+        outer_scales,
+        outer,
+    ))
 }
 
 fn bind_tiled_words<'l>(

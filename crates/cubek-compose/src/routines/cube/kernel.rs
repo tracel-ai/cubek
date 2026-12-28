@@ -9,7 +9,8 @@ use cubek_microkernel::fft::cube::CubeFftMicrokernel;
 use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeTileCastMicrokernel};
 use cubek_microkernel::map::procedural::separable_weights;
 use cubek_microkernel::matmul::cube::{
-    CubeShuffleMatmulResolved, CubeStagedMatmulResolved, CubeStagedRegistersMatmulResolved,
+    CubeShuffleMatmulResolved, CubeStagedIntegerMatmulResolved, CubeStagedMatmulResolved,
+    CubeStagedRegistersMatmulResolved,
 };
 use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue, MatmulOperands, MatmulRead};
 use cubek_microkernel::radix_top_k::cube::CubeRadixTopKMicrokernel;
@@ -101,6 +102,15 @@ pub fn cube_composition_kernel<
             }
             MicrokernelNode::Contract(ContractMicrokernel::CubeStagedRegisters(walk)) => {
                 run_cube_staged_registers::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    walk,
+                    blueprint.storage().clone(),
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeStagedInteger(walk)) => {
+                run_cube_staged_integer::<EA, O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
@@ -288,6 +298,30 @@ fn run_cube_staged_registers<EA: Numeric, D: ServedDestination>(
     served: &D,
     partitioning: &Partitioning,
     #[comptime] walk: CubeStagedRegistersMatmulResolved,
+    #[comptime] storage: StageStorage,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+
+    for cube in partitioning {
+        let b_cube = b.at(&cube);
+        walk.runtime().matmul::<EA, D>(
+            cube.walk_within(&b_cube),
+            &a.at(&cube),
+            &b_cube,
+            served,
+            &cube,
+            storage.clone(),
+        );
+    }
+}
+
+#[cube]
+fn run_cube_staged_integer<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] walk: CubeStagedIntegerMatmulResolved,
     #[comptime] storage: StageStorage,
 ) {
     let a = operands.input0_tile(partitioning);

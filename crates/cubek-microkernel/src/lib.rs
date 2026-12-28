@@ -13,8 +13,9 @@
 //! - `codebook`: `CodebookStepReader`, `TileStepReader`, and `PackedCodebookStepReader`.
 //! - `matmul`: `UnitRegistersMatmulMicrokernel`, `PlaneFragmentMatmulMicrokernel`,
 //!   `PlaneShuffleMatmulMicrokernel`, `PlaneWindowMatmulMicrokernel`,
-//!   `CubeStagedMatmulMicrokernel`, `CubeShuffleMatmulMicrokernel`,
-//!   `HypercubeStagedMatmulMicrokernel`, `CubeStagedMatmulResolved`, `CubeShuffleMatmulResolved`,
+//!   `CubeStagedMatmulMicrokernel`, `CubeStagedIntegerMatmulMicrokernel`,
+//!   `CubeShuffleMatmulMicrokernel`, `HypercubeStagedMatmulMicrokernel`,
+//!   `CubeStagedMatmulResolved`, `CubeStagedIntegerMatmulResolved`, `CubeShuffleMatmulResolved`,
 //!   `HypercubeStagedMatmulResolved`, `BiasEpilogue`, and `MatmulMicrokernel`.
 //! - `dual_contract`: `UnitDualContractMicrokernel`, `PlaneFragmentDualContractMicrokernel`,
 //!   `PlaneShuffleDualContractMicrokernel`, `CubeStagedDualContractMicrokernel`,

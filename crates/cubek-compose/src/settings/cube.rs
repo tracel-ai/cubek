@@ -7,8 +7,8 @@ use core::num::NonZeroUsize;
 
 use cubecl::tile::space::CubeOrder;
 use cubek_microkernel::matmul::cube::{
-    CubeShuffleMatmulMicrokernelSettings, CubeStagedMatmulMicrokernelSettings,
-    CubeStagedRegistersMatmulMicrokernelSettings,
+    CubeShuffleMatmulMicrokernelSettings, CubeStagedIntegerMatmulMicrokernelSettings,
+    CubeStagedMatmulMicrokernelSettings, CubeStagedRegistersMatmulMicrokernelSettings,
 };
 use cubek_std::algebra::{NanOrder, TopKOrder};
 
@@ -122,6 +122,12 @@ pub enum CubeTiledContractSettings {
     StagedRegisters {
         /// Underlying microkernel knobs.
         microkernel: CubeStagedRegistersMatmulMicrokernelSettings,
+    },
+    /// Cube-scope staged contraction of two inputs in 8-bit integers by packed dot products, for
+    /// devices without a matrix instruction.
+    StagedInteger {
+        /// Underlying microkernel knobs.
+        microkernel: CubeStagedIntegerMatmulMicrokernelSettings,
     },
     /// Cube-scope shuffle contraction splitting `K` across a cube's planes.
     Shuffle {

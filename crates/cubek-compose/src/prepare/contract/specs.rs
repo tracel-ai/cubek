@@ -733,7 +733,7 @@ impl TiledContractProblem {
         self.sum_elem
     }
 
-    /// Returns a clone with packed operands restated to match `planned`, or borrows `self` when
+    /// Returns a clone with packed operands and `k` restated to match `planned`, or borrows `self` when
     /// unchanged.
     pub fn read_as(&self, planned: Option<MatmulBlocks>) -> Cow<'_, Self> {
         let Some(planned) = planned else {
@@ -748,10 +748,11 @@ impl TiledContractProblem {
                 },
                 None => input,
             });
-        match inputs == self.inputs {
+        match inputs == self.inputs && planned.k == self.k {
             true => Cow::Borrowed(self),
             false => Cow::Owned(Self {
                 inputs,
+                k: planned.k,
                 ..self.clone()
             }),
         }

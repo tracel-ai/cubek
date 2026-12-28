@@ -64,6 +64,7 @@ pub use prepare::contract::cube_staged::{
     MATMUL_ROW_SCALES_IN_A_RING, MATMUL_TILE_LANDS_NO_TMA_BOX, REGION_OUTER_SCALES_BY_COLUMN,
     REGION_SCALES_NOT_IN_TILES,
 };
+pub use prepare::contract::cube_staged_integer::MATMUL_SLAB_ROW_SCALES_UNFACTORED;
 pub use prepare::contract::cube_staged_registers::{MATMUL_RUNS_WITHIN_A_STEP, MATMUL_WORDS_SPLIT};
 pub use prepare::contract::epilogue::{
     REGION_AMAX_ATOMIC_UNSUPPORTED, REGION_NVFP4_BOX_N_UNALIGNED, REGION_NVFP4_LAYOUT_UNSERVED,
