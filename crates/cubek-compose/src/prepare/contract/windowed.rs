@@ -107,7 +107,7 @@ pub struct ContractSpecs {
     pub inner_lhs: Dimension,
     /// Innermost contiguous physical dimension of `rhs`.
     pub inner_rhs: Dimension,
-    /// Innermost physical dimension of `out`, contiguous as far as `out`'s alignment says.
+    /// Innermost physical dimension of `out`, whose alignment says whether it is contiguous.
     pub inner_out: Dimension,
     /// Whether one step leads from each line of `out` to the next, as its binding says by naming an
     /// inner dimension. Only an instruction storing a whole tile needs it.
