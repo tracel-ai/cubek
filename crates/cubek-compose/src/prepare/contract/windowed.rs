@@ -109,9 +109,9 @@ pub struct ContractSpecs {
     pub inner_rhs: Dimension,
     /// Innermost physical dimension of `out`, whose alignment says whether it is contiguous.
     pub inner_out: Dimension,
-    /// Whether one step leads from each line of `out` to the next, as its binding says by naming an
-    /// inner dimension. Only an instruction storing a whole tile needs it.
-    pub out_steps_evenly: bool,
+    /// Whether an instruction may store a whole tile into `out`: its binding names an inner
+    /// dimension only where one step leads from each line to the next.
+    pub out_stores_whole_tiles: bool,
     /// Buffer element alignments for `[lhs, rhs, out]`.
     pub alignments: MatmulOperands<ElemAlignment>,
     /// Buffer view byte offsets for `[lhs, rhs, out]`.
@@ -237,7 +237,7 @@ impl ContractSpecs {
         let inner_lhs = inner_dim_or_last(lhs_binding.inner_dim, &lhs_dims)?;
         let inner_rhs = inner_dim_or_last(rhs_binding.inner_dim, &rhs_dims)?;
         let inner_out = inner_dim_or_last(out_binding.inner_dim, &out_op.spec.dims)?;
-        let out_steps_evenly = out_binding.inner_dim.is_some();
+        let out_stores_whole_tiles = out_binding.inner_dim.is_some();
 
         let elements = MatmulOperands {
             lhs: lhs_binding.storage_elem,
@@ -281,7 +281,7 @@ impl ContractSpecs {
             inner_lhs,
             inner_rhs,
             inner_out,
-            out_steps_evenly,
+            out_stores_whole_tiles,
             alignments,
             start_bytes,
             rounded_tf32,
@@ -330,7 +330,7 @@ impl ContractSpecs {
         MatmulOperands {
             lhs: layout_of(MatmulOperand::Lhs),
             rhs: layout_of(MatmulOperand::Rhs),
-            out: match self.out_steps_evenly {
+            out: match self.out_stores_whole_tiles {
                 true => layout_of(MatmulOperand::Out),
                 false => MatmulLayout::Strided,
             },
