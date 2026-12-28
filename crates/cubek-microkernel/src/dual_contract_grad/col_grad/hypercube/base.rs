@@ -30,7 +30,7 @@ use cubek_std::microkernel::{CubePlanes, KernelEstimate, Microkernel, UnitWork};
 ///
 /// # Guarantees
 ///
-/// - [`key_gradient`](Self::key_gradient) writes both of its own gradients whole, never adding
+/// - [`col_grad`](Self::col_grad) writes both of its own gradients whole, never adding
 ///   into what the tiles held, and only adds into the query's gradient.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HypercubeColGradMicrokernel {
@@ -59,19 +59,19 @@ pub enum RowGradMeeting {
 
 #[cube]
 impl HypercubeColGradMicrokernel {
-    /// One cube's keys of one key head, as [`CubeColGradMicrokernel::key_gradient`] walks
+    /// One cube's keys of one key head, as [`CubeColGradMicrokernel::col_grad`] walks
     /// them, each stage then sharing its queries' part of the query's gradient. Run by every unit
     /// of one cube together, which reads every input tile.
     ///
     /// # Assumptions
     ///
-    /// - The assumptions of [`CubeColGradMicrokernel::key_gradient`].
+    /// - The assumptions of [`CubeColGradMicrokernel::col_grad`].
     /// - `query_gradient` is windowed to `cube`, and adds atomically.
     ///
     /// # Guarantees
     ///
     /// - `key_gradient` and `value_gradient` hold what
-    ///   [`CubeColGradMicrokernel::key_gradient`] writes.
+    ///   [`CubeColGradMicrokernel::col_grad`] writes.
     /// - `query_gradient` gains `scale · score_gradient · key` for each stage's queries, added
     ///   atomically, as every cube that sees those queries adds.
     /// - Every unit of the cube reaches each cube barrier: the cube walks one count of steps.

@@ -9,35 +9,17 @@ use cubecl::tile::{Partitioning, StageStorage};
 use cubek_std::scope::Scope;
 
 use crate::digest::DigestHasher;
-use crate::planning::{
-    AttentionBackwardMicrokernel, AttentionMicrokernel, MicrokernelComposition, MicrokernelNode,
-};
+use crate::planning::{MicrokernelComposition, MicrokernelNode};
 
 const SINGLE_TILE_SLOT_COUNT: u16 = 1;
 const DEFAULT_UNROLL_COUNT: u8 = 1;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-enum CompositionBlueprintData {
-    /// Full prepared-stage blueprint carrying its partitioning and multi-step composition.
-    Stage {
-        partitioning: Box<Partitioning>,
-        composition: MicrokernelComposition,
-        storage: StageStorage,
-        reduction_unroll_count: u8,
-    },
-    /// Lightweight forward-attention kernel dispatch with the large descriptor boxed.
-    Attention {
-        scope: Scope,
-        attention: Box<AttentionMicrokernel>,
-        storage: StageStorage,
-        tile_slot_count: u16,
-        reduction_unroll_count: u8,
-    },
-    /// Lightweight attention-backward kernel dispatch with the large descriptor boxed.
-    AttentionBackward {
-        scope: Scope,
-        backward: Box<AttentionBackwardMicrokernel>,
-    },
+struct CompositionBlueprintData {
+    partitioning: Box<Partitioning>,
+    composition: MicrokernelComposition,
+    storage: StageStorage,
+    reduction_unroll_count: u8,
 }
 
 struct CompositionBlueprintInner {
@@ -67,15 +49,12 @@ impl SharedBlueprint {
         storage: StageStorage,
         reduction_unroll_count: u8,
     ) -> Self {
-        Self::from_data(CompositionBlueprintData::Stage {
+        let data = CompositionBlueprintData {
             partitioning: Box::new(partitioning),
             composition,
             storage,
             reduction_unroll_count,
-        })
-    }
-
-    fn from_data(data: CompositionBlueprintData) -> Self {
+        };
         let mut hasher = DigestHasher::new();
         hasher.hash_value(&data);
         let stable_hash = hasher.finish_u128();
@@ -85,54 +64,23 @@ impl SharedBlueprint {
     }
 
     /// Borrows the partitioning of the stage space into nested scope levels.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called on a lightweight node-only dispatch blueprint constructed without a stage
-    /// partitioning.
     pub fn partitioning(&self) -> &Partitioning {
-        match &self.inner.data {
-            CompositionBlueprintData::Stage { partitioning, .. } => partitioning,
-            _ => panic!("SharedBlueprint::partitioning called on a node-only blueprint"),
-        }
+        &self.inner.data.partitioning
     }
 
     /// Borrows the compile-time microkernel sequence executed within the owning scope.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called on a lightweight node-only dispatch blueprint; use
-    /// [`CompositionBlueprint::scope`], [`CompositionBlueprint::step_count`], and
-    /// [`CompositionBlueprint::step_at`] for uniform access across all representations.
     pub fn composition(&self) -> &MicrokernelComposition {
-        match &self.inner.data {
-            CompositionBlueprintData::Stage { composition, .. } => composition,
-            _ => panic!("SharedBlueprint::composition called on a node-only blueprint"),
-        }
+        &self.inner.data.composition
     }
 
     /// Borrows the shared-memory or register stage layout used by the launch.
     pub fn storage(&self) -> &StageStorage {
-        match &self.inner.data {
-            CompositionBlueprintData::Stage { storage, .. }
-            | CompositionBlueprintData::Attention { storage, .. } => storage,
-            CompositionBlueprintData::AttentionBackward { .. } => &StageStorage::STRIDED,
-        }
+        &self.inner.data.storage
     }
 
     /// Returns the bounded loop unroll count along the reduction dimension.
     pub fn reduction_unroll_count(&self) -> u8 {
-        match &self.inner.data {
-            CompositionBlueprintData::Stage {
-                reduction_unroll_count,
-                ..
-            }
-            | CompositionBlueprintData::Attention {
-                reduction_unroll_count,
-                ..
-            } => *reduction_unroll_count,
-            CompositionBlueprintData::AttentionBackward { .. } => DEFAULT_UNROLL_COUNT,
-        }
+        self.inner.data.reduction_unroll_count
     }
 
     /// Returns the precomputed 128-bit digest of this blueprint's compile-time payload.
@@ -172,47 +120,22 @@ impl Hash for SharedBlueprint {
 
 impl fmt::Debug for SharedBlueprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.inner.data {
-            CompositionBlueprintData::Stage {
-                partitioning,
-                composition,
-                storage,
-                reduction_unroll_count,
-            } => f
-                .debug_struct("SharedBlueprint")
-                .field("partitioning", partitioning)
-                .field("composition", composition)
-                .field("storage", storage)
-                .field("reduction_unroll_count", reduction_unroll_count)
-                .finish(),
-            CompositionBlueprintData::Attention {
-                scope,
-                attention,
-                storage,
-                tile_slot_count,
-                reduction_unroll_count,
-            } => f
-                .debug_struct("SharedBlueprint")
-                .field("scope", scope)
-                .field("attention", attention)
-                .field("storage", storage)
-                .field("tile_slot_count", tile_slot_count)
-                .field("reduction_unroll_count", reduction_unroll_count)
-                .finish(),
-            CompositionBlueprintData::AttentionBackward { scope, backward } => f
-                .debug_struct("SharedBlueprint")
-                .field("scope", scope)
-                .field("backward", backward)
-                .finish(),
-        }
+        f.debug_struct("SharedBlueprint")
+            .field("partitioning", &self.inner.data.partitioning)
+            .field("composition", &self.inner.data.composition)
+            .field("storage", &self.inner.data.storage)
+            .field(
+                "reduction_unroll_count",
+                &self.inner.data.reduction_unroll_count,
+            )
+            .finish()
     }
 }
 
 /// Compile-time decisions crossed into a composition kernel launch.
 ///
-/// Holds exclusively the partitioning (when prepared from a stage), microkernel composition, stage
-/// storage layout, and reduction unroll count — omitting runtime extents, vector widths, cube
-/// order, and raw settings.
+/// Holds exclusively the stage partitioning, microkernel composition, stage storage layout, and
+/// reduction unroll count — omitting runtime extents, vector widths, cube order, and raw settings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompositionBlueprint {
     /// Shared immutable blueprint payload with precomputed 128-bit digest.
@@ -273,84 +196,24 @@ impl CompositionBlueprint {
         )
     }
 
-    /// Constructs a forward-attention kernel dispatch blueprint with strided storage, omitting a
-    /// duplicate `Partitioning` and boxing the attention descriptor.
-    pub fn for_attention(scope: Scope, attention: AttentionMicrokernel) -> Self {
-        Self::for_attention_with(
-            scope,
-            attention,
-            StageStorage::STRIDED,
-            SINGLE_TILE_SLOT_COUNT,
-            DEFAULT_UNROLL_COUNT,
-        )
-    }
-
-    /// Constructs a forward-attention kernel dispatch blueprint with explicit storage, tile-slot
-    /// count, and reduction unroll count, omitting a duplicate `Partitioning`.
-    pub fn for_attention_with(
-        scope: Scope,
-        attention: AttentionMicrokernel,
-        storage: StageStorage,
-        tile_slot_count: u16,
-        reduction_unroll_count: u8,
-    ) -> Self {
-        Self {
-            shared: SharedBlueprint::from_data(CompositionBlueprintData::Attention {
-                scope,
-                attention: Box::new(attention),
-                storage,
-                tile_slot_count,
-                reduction_unroll_count,
-            }),
-        }
-    }
-
-    /// Constructs an attention-backward kernel dispatch blueprint omitting a duplicate
-    /// `Partitioning` and boxing the backward descriptor.
-    pub fn for_attention_backward(scope: Scope, backward: AttentionBackwardMicrokernel) -> Self {
-        Self {
-            shared: SharedBlueprint::from_data(CompositionBlueprintData::AttentionBackward {
-                scope,
-                backward: Box::new(backward),
-            }),
-        }
-    }
-
     /// Borrows the partitioning of the stage space into nested scope levels.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called on a lightweight node-only dispatch blueprint constructed without a stage
-    /// partitioning.
     pub fn partitioning(&self) -> &Partitioning {
         self.shared.partitioning()
     }
 
     /// Borrows the compile-time microkernel sequence executed within the owning scope.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called on a lightweight node-only dispatch blueprint.
     pub fn composition(&self) -> &MicrokernelComposition {
         self.shared.composition()
     }
 
     /// Returns the execution [`Scope`] owning this blueprint.
     pub fn scope(&self) -> Scope {
-        match &self.shared.inner.data {
-            CompositionBlueprintData::Stage { composition, .. } => composition.scope,
-            CompositionBlueprintData::Attention { scope, .. }
-            | CompositionBlueprintData::AttentionBackward { scope, .. } => *scope,
-        }
+        self.shared.inner.data.composition.scope
     }
 
     /// Returns the number of microkernel steps in this blueprint.
     pub fn step_count(&self) -> usize {
-        match &self.shared.inner.data {
-            CompositionBlueprintData::Stage { composition, .. } => composition.steps.len(),
-            CompositionBlueprintData::Attention { .. }
-            | CompositionBlueprintData::AttentionBackward { .. } => 1,
-        }
+        self.shared.inner.data.composition.steps.len()
     }
 
     /// Returns the microkernel node at `index`.
@@ -363,26 +226,12 @@ impl CompositionBlueprint {
     ///
     /// Panics if `index >= self.step_count()`, violating its Assumption.
     pub fn step_at(&self, index: usize) -> MicrokernelNode {
-        match &self.shared.inner.data {
-            CompositionBlueprintData::Stage { composition, .. } => composition.steps[index].clone(),
-            CompositionBlueprintData::Attention { attention, .. } => {
-                assert_eq!(index, 0, "node-only blueprint has exactly one step");
-                MicrokernelNode::Attention(attention.clone())
-            }
-            CompositionBlueprintData::AttentionBackward { backward, .. } => {
-                assert_eq!(index, 0, "node-only blueprint has exactly one step");
-                MicrokernelNode::AttentionBackward(backward.clone())
-            }
-        }
+        self.shared.inner.data.composition.steps[index].clone()
     }
 
-    /// Borrows the microkernel node at `index`, if present on a prepared-stage blueprint.
+    /// Borrows the microkernel node at `index`, when `index < self.step_count()`.
     pub fn node_at(&self, index: usize) -> Option<&MicrokernelNode> {
-        match &self.shared.inner.data {
-            CompositionBlueprintData::Stage { composition, .. } => composition.steps.get(index),
-            CompositionBlueprintData::Attention { .. }
-            | CompositionBlueprintData::AttentionBackward { .. } => None,
-        }
+        self.shared.inner.data.composition.steps.get(index)
     }
 
     /// Borrows the shared-memory or register stage layout used by the launch.
@@ -404,9 +253,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::CompositionBlueprint;
-    use crate::planning::{
-        AttentionMicrokernel, MapMicrokernel, MicrokernelComposition, MicrokernelNode,
-    };
+    use crate::planning::{MapMicrokernel, MicrokernelComposition, MicrokernelNode};
     use cubecl::tile::{Dimension, Levels, Partitioning, Space, StageStorage};
     use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
     use cubek_std::scope::Scope;
@@ -466,26 +313,5 @@ mod tests {
         let b2 = sample_blueprint(16, 2);
         assert_ne!(b1, b2);
         assert_ne!(b1.shared.digest(), b2.shared.digest());
-    }
-
-    #[test]
-    fn node_only_attention_blueprint_hashes_and_exposes_step_without_partitioning() {
-        let a = CompositionBlueprint::for_attention(
-            Scope::Unit,
-            AttentionMicrokernel::UnitConvertQuery,
-        );
-        let b = CompositionBlueprint::for_attention(
-            Scope::Unit,
-            AttentionMicrokernel::UnitConvertQuery,
-        );
-        assert_eq!(a.scope(), Scope::Unit);
-        assert_eq!(a.step_count(), 1);
-        assert_eq!(
-            a.step_at(0),
-            MicrokernelNode::Attention(Box::new(AttentionMicrokernel::UnitConvertQuery))
-        );
-        assert_eq!(a, b);
-        assert_eq!(hash_of(&a), hash_of(&b));
-        assert_ne!(a, sample_blueprint(16, 1));
     }
 }

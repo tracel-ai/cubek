@@ -23,7 +23,7 @@ impl PackedQueryGrid {
     /// # Assumptions
     ///
     /// - `row_block >= 1` and `group_block >= 1`.
-    pub fn for_specs(
+    pub(crate) fn from_specs(
         hw: &Hardware,
         specs: &DualContractSpecs,
         row_block: usize,

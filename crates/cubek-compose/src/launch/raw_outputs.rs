@@ -123,18 +123,6 @@ impl RawOutputsLaunch {
         out: Option<RawTensorLaunch>,
         logsumexp: Option<RawTensorLaunch>,
     ) -> Self {
-        Self::attention_slots(slot_out, slot_max, slot_sum, out, logsumexp)
-    }
-
-    /// Builds a bundle containing partial attention slots (`slot_out`, `slot_max`, `slot_sum`)
-    /// in `raw0..raw3`, plus optional final `out` (`raw3`) and `logsumexp` (`raw4`).
-    pub fn attention_slots(
-        slot_out: RawTensorLaunch,
-        slot_max: RawTensorLaunch,
-        slot_sum: RawTensorLaunch,
-        out: Option<RawTensorLaunch>,
-        logsumexp: Option<RawTensorLaunch>,
-    ) -> Self {
         Self {
             inner: Box::new(RawOutputsInnerLaunch {
                 raw0: ComptimeOptionArgs::Some(slot_out),

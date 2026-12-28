@@ -159,7 +159,7 @@ impl CubeUnstagedDualContractMicrokernel {
     ///
     /// # Guarantees
     ///
-    /// - Counts every byte its [`attention`](Self::attention) task declares in shared memory.
+    /// - Counts every byte its [`dual_contract`](Self::dual_contract) task declares in shared memory.
     pub fn shared_memory(&self, item: &DualContractWorkItem) -> usize {
         self.plan().shared_memory(item)
     }

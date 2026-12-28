@@ -1,8 +1,6 @@
 //! Canonical execution-scope routines ([`UnitRoutine`], [`PlaneRoutine`], [`CubeRoutine`],
 //! [`HypercubeRoutine`]) and their scope launch kernels.
 
-mod attention;
-mod attention_backward;
 mod cube;
 mod dual_contract;
 mod dual_contract_grad;

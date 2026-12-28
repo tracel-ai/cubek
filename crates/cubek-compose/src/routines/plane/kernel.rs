@@ -21,11 +21,9 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, MapMicrokernel, MicrokernelNode,
-    PlaneWindowContractNode, ReduceMicrokernel,
+    ContractMicrokernel, MapMicrokernel, MicrokernelNode, PlaneWindowContractNode,
+    ReduceMicrokernel,
 };
-use crate::routines::attention::{elem_of, run_plane_split_keys_merge};
-use crate::routines::attention_backward::run_plane_attention_backward;
 use crate::routines::dual_contract::{elem_type_of, execute_plane_online_softmax_merge};
 use crate::routines::dual_contract_grad::execute_plane_dual_grad;
 use crate::routines::reduce_input::serve_reduce_input;
@@ -148,20 +146,6 @@ pub fn plane_composition_kernel<
                     &aux0,
                     &partitioning,
                     microkernel,
-                );
-            }
-            MicrokernelNode::Attention(attention) => {
-                if let AttentionMicrokernel::PlaneSplitKeysMerge(merge) = *attention {
-                    run_plane_split_keys_merge::<EA, E, VO>(raw_outputs, &partitioning, merge);
-                }
-            }
-            MicrokernelNode::AttentionBackward(node) => {
-                run_plane_attention_backward::<EA, EL, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    &partitioning,
-                    *node,
                 );
             }
             _ => {}
@@ -320,7 +304,7 @@ fn run_plane_window_contract<E: Numeric, D: ServedDestination>(
     partitioning: &Partitioning,
     #[comptime] node: PlaneWindowContractNode,
 ) {
-    let define!(EO) = elem_of::<E>();
+    let define!(EO) = elem_type_of::<E>();
     let input = operands.input0_tile(partitioning);
     let rhs = operands.input1_tile(partitioning);
     let out = served.tile();

@@ -24,13 +24,9 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, DomainTransformMicrokernel, MapMicrokernel,
-    MicrokernelNode, ReduceMicrokernel,
+    ContractMicrokernel, DomainTransformMicrokernel, MapMicrokernel, MicrokernelNode,
+    ReduceMicrokernel,
 };
-use crate::routines::attention::{
-    run_unit_attention, run_unit_block_pages, run_unit_convert_query,
-};
-use crate::routines::attention_backward::run_unit_attention_backward;
 use crate::routines::dual_contract::{elem_type_of, execute_unit_dual_contract};
 use crate::routines::dual_contract_grad::execute_unit_dual_grad;
 use crate::routines::reduce_input::serve_reduce_input;
@@ -172,37 +168,6 @@ pub fn unit_composition_kernel<
                     }
                     DomainTransformMicrokernel::CubeFft(_) => {}
                 }
-            }
-            MicrokernelNode::Attention(attention) => match *attention {
-                AttentionMicrokernel::Unit {
-                    microkernel,
-                    visibility,
-                } => {
-                    run_unit_attention::<EA, O::Served<E>>(
-                        operands,
-                        &served,
-                        &aux0,
-                        &partitioning,
-                        microkernel,
-                        visibility,
-                    );
-                }
-                AttentionMicrokernel::UnitBlockPages => {
-                    run_unit_block_pages(operands, raw_outputs, &partitioning);
-                }
-                AttentionMicrokernel::UnitConvertQuery => {
-                    run_unit_convert_query::<EL, E>(operands, raw_outputs, &partitioning);
-                }
-                _ => {}
-            },
-            MicrokernelNode::AttentionBackward(node) => {
-                run_unit_attention_backward::<EA, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    &partitioning,
-                    *node,
-                );
             }
             _ => {}
         }

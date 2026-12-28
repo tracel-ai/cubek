@@ -28,14 +28,12 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode,
-    CubeStagedContractNode, CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel,
-    MicrokernelNode, ReduceMicrokernel,
+    ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode,
+    CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel, MicrokernelNode,
+    ReduceMicrokernel,
 };
-use crate::routines::attention::{elem_of, run_cube_shuffle_attention, run_cube_staged_attention};
-use crate::routines::attention_backward::run_cube_attention_backward;
 use crate::routines::cube::region_destination::RegionMapServedDestination;
-use crate::routines::dual_contract::execute_cube_dual_contract;
+use crate::routines::dual_contract::{elem_type_of, execute_cube_dual_contract};
 use crate::routines::dual_contract_grad::execute_cube_dual_grad;
 use crate::routines::reduce_input::serve_reduce_input;
 
@@ -242,81 +240,11 @@ pub fn cube_composition_kernel<
                     *microkernel,
                 );
             }
-            MicrokernelNode::Attention(attention) => {
-                run_cube_attention::<EA, EL, ER, E, VO, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    &partitioning,
-                    *attention,
-                    blueprint.storage().clone(),
-                );
-            }
-            MicrokernelNode::AttentionBackward(node) => {
-                run_cube_attention_backward::<EA, EL, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    raw_outputs,
-                    &partitioning,
-                    *node,
-                );
-            }
             _ => {}
         }
     }
 
     served.finish();
-}
-
-#[cube]
-fn run_cube_attention<
-    EA: Numeric,
-    EL: Numeric,
-    ER: Numeric,
-    E: Numeric,
-    VO: Size,
-    D: ServedDestination,
->(
-    operands: &KernelOperands,
-    served: &D,
-    aux0: &ComptimeOption<Tile>,
-    partitioning: &Partitioning,
-    #[comptime] attention: AttentionMicrokernel,
-    #[comptime] storage: StageStorage,
-) {
-    match attention {
-        AttentionMicrokernel::CubeStaged {
-            microkernel,
-            visibility,
-            compact,
-        } => run_cube_staged_attention::<EA, ER, D>(
-            operands,
-            served,
-            aux0,
-            partitioning,
-            microkernel,
-            visibility,
-            compact,
-            storage,
-        ),
-        AttentionMicrokernel::CubeShuffle {
-            microkernel,
-            value_dim_count,
-            visibility,
-            compact,
-        } => run_cube_shuffle_attention::<EA, EL, ER, E, VO, D>(
-            operands,
-            served,
-            aux0,
-            partitioning,
-            microkernel,
-            value_dim_count,
-            visibility,
-            compact,
-        ),
-        _ => {}
-    }
 }
 
 #[cube]
@@ -351,7 +279,7 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
     #[comptime] node: CubeStagedContractNode,
     #[comptime] storage: StageStorage,
 ) {
-    let define!(EO) = elem_of::<E>();
+    let define!(EO) = elem_type_of::<E>();
     let input = operands.input0_tile(partitioning);
     let rhs = operands.input1_tile(partitioning);
     let out = served.tile();

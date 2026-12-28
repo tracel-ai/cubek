@@ -46,15 +46,14 @@ pub use launch::{
 };
 pub use plan::ExecutionPlan;
 pub use planning::{
-    AttentionBackwardMicrokernel, AttentionMicrokernel, ContractMicrokernel,
-    CubeDualContractGradKind, CubeDualContractGradNode, CubeDualContractKind, CubeDualContractNode,
-    CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode, CubeWindowContractNode,
-    DomainTransformMicrokernel, HypercubeDualContractGradNode, HypercubeDualContractKind,
-    HypercubeDualContractNode, HypercubeShuffleContractNode, MapMicrokernel,
-    MicrokernelComposition, MicrokernelNode, Nvfp4OutputLayoutKind, PlaneDualContractGradKind,
-    PlaneDualContractGradNode, PlaneWindowContractNode, ReduceMicrokernel, RegionEpilogue,
-    StagePlan, StageProblem, UnitDualContractGradKind, UnitDualContractGradNode,
-    UnitDualContractNode,
+    ContractMicrokernel, CubeDualContractGradKind, CubeDualContractGradNode, CubeDualContractKind,
+    CubeDualContractNode, CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode,
+    CubeWindowContractNode, DomainTransformMicrokernel, HypercubeDualContractGradNode,
+    HypercubeDualContractKind, HypercubeDualContractNode, HypercubeShuffleContractNode,
+    MapMicrokernel, MicrokernelComposition, MicrokernelNode, Nvfp4OutputLayoutKind,
+    PlaneDualContractGradKind, PlaneDualContractGradNode, PlaneWindowContractNode,
+    ReduceMicrokernel, RegionEpilogue, StagePlan, StageProblem, UnitDualContractGradKind,
+    UnitDualContractGradNode, UnitDualContractNode,
 };
 pub use prepare::contract::block_scaled::{
     BlockScaledStep, MATMUL_BLOCK_SCALED_STEP_UNWHOLE, MATMUL_SCALE_WORDS_IN_TILES,

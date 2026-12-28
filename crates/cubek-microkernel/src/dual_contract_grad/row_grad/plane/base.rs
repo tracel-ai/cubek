@@ -41,7 +41,7 @@ mod microkernel;
 ///
 /// # Guarantees
 ///
-/// - [`query_gradient`](Self::query_gradient) writes the dot products and the query's gradient
+/// - [`row_grad`](Self::row_grad) writes the dot products and the query's gradient
 ///   whole, never adding into what the tiles held.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneRowGradMicrokernel {

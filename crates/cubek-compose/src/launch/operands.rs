@@ -368,41 +368,19 @@ impl KernelOperandsLaunch {
         u32_values: &[u32],
         scale: f32,
     ) -> Self {
-        Self::attention(
-            lhs, rhs0, rhs1, rhs0_fixup, mask, step_bias, lengths, run_ends, u32_values, scale,
-        )
-    }
-
-    /// Builds launch operands for forward attention kernels.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "packs Q/K/V, optional fixup, mask, distance bias, lengths, query_ends, and scalars"
-    )]
-    pub fn attention(
-        query: TileTensorLaunch,
-        key: TileTensorLaunch,
-        value: TileTensorLaunch,
-        key_fixup: Option<TileTensorLaunch>,
-        mask: ComptimeOptionArgs<TileTensor<'static>>,
-        distance_bias: ComptimeOptionArgs<TileTensor<'static>>,
-        lengths: RawTensorLaunch,
-        query_ends: Option<RawTensorLaunch>,
-        u32_values: &[u32],
-        scale: f32,
-    ) -> Self {
         Self {
-            in0: ComptimeOptionArgs::Some(query),
-            in1: ComptimeOptionArgs::Some(key),
+            in0: ComptimeOptionArgs::Some(lhs),
+            in1: ComptimeOptionArgs::Some(rhs0),
             f32_scalar: ComptimeOptionArgs::Some(scale),
             u32_scalar0: ComptimeOptionArgs::None,
             u32_scalar1: ComptimeOptionArgs::None,
             extra: ComptimeOptionArgs::Some(Box::new(ExtraOperandsInnerLaunch {
-                in2: ComptimeOptionArgs::Some(value),
-                in3: ComptimeOptionArgs::from(key_fixup),
+                in2: ComptimeOptionArgs::Some(rhs1),
+                in3: ComptimeOptionArgs::from(rhs0_fixup),
                 in4: mask,
-                in5: distance_bias,
+                in5: step_bias,
                 raw_in0: ComptimeOptionArgs::Some(lengths),
-                raw_in1: ComptimeOptionArgs::from(query_ends),
+                raw_in1: ComptimeOptionArgs::from(run_ends),
                 raw_in2: ComptimeOptionArgs::None,
                 bound: ComptimeOptionArgs::None,
                 divmod0: ComptimeOptionArgs::None,

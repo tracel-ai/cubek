@@ -1,6 +1,5 @@
 //! Closed compile-time microkernel composition IR ([`ContractMicrokernel`],
-//! [`ReduceMicrokernel`], [`MapMicrokernel`], [`DomainTransformMicrokernel`],
-//! [`AttentionMicrokernel`], [`AttentionBackwardMicrokernel`], [`MicrokernelNode`],
+//! [`ReduceMicrokernel`], [`MapMicrokernel`], [`DomainTransformMicrokernel`], [`MicrokernelNode`],
 //! [`MicrokernelComposition`]).
 
 use cubecl::ir::{ElemType, IntKind, UIntKind};
@@ -57,7 +56,6 @@ use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::window_reduce::cube::CubeWindowReduceMicrokernel;
 use cubek_microkernel::zero::unit::UnitDirectZeroMicrokernel;
 use cubek_std::band::BandVisibility;
-use cubek_std::band::BandVisibility as AttentionVisibility;
 use cubek_std::operand::{ResampleMode, ResampleRational};
 use cubek_std::scope::Scope;
 
@@ -518,173 +516,6 @@ pub enum MapMicrokernel {
     PlaneCopyCast(PlaneCopyCastMicrokernel),
 }
 
-/// Resolved forward attention, split-keys merge, or attention helper microkernel selected during
-/// launch preparation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
-)]
-pub enum AttentionMicrokernel {
-    /// Unit-scope composition of listed block indices with a cache page table.
-    UnitBlockPages,
-    /// Unit-scope strided-to-contiguous query element conversion.
-    UnitConvertQuery,
-    /// Unit-scope attention where each unit owns whole query rows.
-    Unit {
-        /// Resolved unit attention microkernel.
-        microkernel: UnitDualContractMicrokernel,
-        /// Which attended keys each query sees.
-        visibility: AttentionVisibility,
-    },
-    /// Cube-scope staged attention with plane fragments reading shared-memory stages.
-    CubeStaged {
-        /// Resolved cube staged attention microkernel.
-        microkernel: CubeStagedDualContractMicrokernel,
-        /// Which attended keys each query sees.
-        visibility: AttentionVisibility,
-        /// Whether cubes index compacted `(sequence, q_block)` tiles routed via `query_ends`.
-        compact: bool,
-    },
-    /// Cube-scope unstaged attention with planes of shuffles reading keys directly.
-    CubeShuffle {
-        /// Resolved cube unstaged attention microkernel.
-        microkernel: CubeUnstagedDualContractMicrokernel,
-        /// Value head dimension extent in elements.
-        value_dim_count: usize,
-        /// Which attended keys each query sees.
-        visibility: AttentionVisibility,
-        /// Whether cubes index compacted `(sequence, q_block)` tiles routed via `query_ends`.
-        compact: bool,
-    },
-    /// Hypercube-scope unstaged attention where the last cube to arrive merges its box's slots.
-    HypercubeLastArrivalShuffle {
-        /// Resolved hypercube unstaged attention microkernel.
-        microkernel: HypercubeUnstagedDualContractMicrokernel,
-        /// Resolved hypercube split-keys merge microkernel.
-        merge: HypercubeOnlineSoftmaxMergeMicrokernel,
-        /// Which attended keys each query sees.
-        visibility: AttentionVisibility,
-        /// Whether keys and values are read from a packed codebook cache.
-        packed: bool,
-    },
-    /// Hypercube-scope unstaged attention leaving partial outputs in slots for a merge pass.
-    HypercubeShufflePartial {
-        /// Resolved hypercube unstaged attention microkernel.
-        microkernel: HypercubeUnstagedDualContractMicrokernel,
-        /// Number of cubes splitting each box's keys.
-        cube_count: usize,
-        /// Value head dimension extent in elements.
-        value_dim_count: usize,
-        /// Which attended keys each query sees.
-        visibility: AttentionVisibility,
-        /// Whether keys and values are read from a packed codebook cache.
-        packed: bool,
-    },
-    /// Hypercube-scope staged attention leaving partial outputs in slots for a merge pass.
-    HypercubeFragmentPartial {
-        /// Resolved hypercube staged attention microkernel.
-        microkernel: HypercubeStagedDualContractMicrokernel,
-        /// Number of cubes splitting each box's keys.
-        cube_count: usize,
-        /// Which attended keys each query sees.
-        visibility: AttentionVisibility,
-    },
-    /// Hypercube-scope streaming staged attention sharing all boxes' key steps across cubes.
-    HypercubeStreamFragment {
-        /// Resolved hypercube staged attention microkernel.
-        microkernel: HypercubeStagedDualContractMicrokernel,
-        /// Maximum number of runs sharing one box's slots.
-        split_count: usize,
-        /// Which attended keys each query sees.
-        visibility: AttentionVisibility,
-    },
-    /// Plane-scope merge of split-keys attention partials into the final output.
-    PlaneSplitKeysMerge(PlaneOnlineSoftmaxMergeMicrokernel),
-}
-
-/// Resolved attention backward-pass microkernel selected during launch preparation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "compile-time IR stays Copy to avoid per-node heap allocations inside blueprints"
-)]
-pub enum AttentionBackwardMicrokernel {
-    /// Unit-scope query gradient and output-gradient dot product (`delta`).
-    UnitQueryGradient {
-        /// Resolved unit query-gradient microkernel.
-        microkernel: UnitRowGradMicrokernel,
-        /// Which keys each query sees.
-        visibility: AttentionVisibility,
-    },
-    /// Unit-scope key and value gradients.
-    UnitKeyGradient {
-        /// Resolved unit key-gradient microkernel.
-        microkernel: UnitColGradMicrokernel,
-        /// Which keys each query sees.
-        visibility: AttentionVisibility,
-    },
-    /// Plane-scope fragment query gradient and `delta`.
-    PlaneFragmentQueryGradient {
-        /// Resolved plane query-gradient microkernel.
-        microkernel: PlaneRowGradMicrokernel,
-        /// Stage pipelining schedule.
-        pipelining: Pipelining,
-        /// Number of planes per cube.
-        plane_count: usize,
-        /// Which keys each query sees.
-        visibility: AttentionVisibility,
-    },
-    /// Plane-scope fragment key and value gradients.
-    PlaneFragmentKeyGradient {
-        /// Resolved plane key-gradient microkernel.
-        microkernel: PlaneColGradMicrokernel,
-        /// Stage pipelining schedule.
-        pipelining: Pipelining,
-        /// Number of planes per cube.
-        plane_count: usize,
-        /// Which keys each query sees.
-        visibility: AttentionVisibility,
-    },
-    /// Plane-scope dot product of attention output with its gradient (`delta`).
-    PlaneDelta,
-    /// Plane-scope cast of atomic key and value gradient sums (first head of each group only).
-    PlaneCastKeyGradient,
-    /// Plane-scope cast of atomic query gradient sum to the target element.
-    PlaneCastQueryGradient,
-    /// Cube-scope staged query gradient and `delta`.
-    CubeStagedQueryGradient {
-        /// Resolved cube query-gradient microkernel.
-        microkernel: CubeRowGradMicrokernel,
-        /// Stage pipelining schedule.
-        pipelining: Pipelining,
-        /// Which keys each query sees.
-        visibility: AttentionVisibility,
-    },
-    /// Cube-scope staged key and value gradients (direct or atomic-summed across group heads).
-    CubeStagedKeyGradient {
-        /// Resolved cube key-gradient microkernel.
-        microkernel: CubeColGradMicrokernel,
-        /// Stage pipelining schedule.
-        pipelining: Pipelining,
-        /// Which keys each query sees.
-        visibility: AttentionVisibility,
-        /// Whether key and value gradients accumulate into `f32` atomic outputs.
-        atomic_sum: bool,
-    },
-    /// Hypercube-scope staged key/value gradients with atomic query-gradient accumulation.
-    HypercubeKeyGradient {
-        /// Resolved hypercube key-gradient microkernel.
-        microkernel: HypercubeColGradMicrokernel,
-        /// Stage pipelining schedule.
-        pipelining: Pipelining,
-        /// Which keys each query sees.
-        visibility: AttentionVisibility,
-        /// Whether key and value gradients also accumulate into `f32` atomic outputs.
-        atomic_kv: bool,
-    },
-}
-
 /// Resolved domain-transform microkernel selected during launch preparation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DomainTransformMicrokernel {
@@ -705,10 +536,6 @@ pub enum MicrokernelNode {
     Contract(ContractMicrokernel),
     /// Runs a resolved domain-transform microkernel.
     DomainTransform(Box<DomainTransformMicrokernel>),
-    /// Runs a resolved forward attention or split-keys merge microkernel.
-    Attention(Box<AttentionMicrokernel>),
-    /// Runs a resolved attention backward-pass microkernel.
-    AttentionBackward(Box<AttentionBackwardMicrokernel>),
 }
 
 /// Compile-time sequence of [`MicrokernelNode`]s executed at one [`Scope`].

@@ -28,7 +28,7 @@ mod microkernel;
 ///
 /// # Guarantees
 ///
-/// - [`key_gradient`](Self::key_gradient) writes both gradients whole, never adding into what
+/// - [`col_grad`](Self::col_grad) writes both gradients whole, never adding into what
 ///   the tiles held.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeColGradMicrokernel {

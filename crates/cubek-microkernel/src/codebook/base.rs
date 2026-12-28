@@ -32,7 +32,7 @@ pub struct StepWalk {
 ///
 /// # Assumptions
 ///
-/// - In [`read_step`](Self::read_step), `walk.team < walk.team_count` and
+/// - In `read_step`, `walk.team < walk.team_count` and
 ///   `walk.lane < walk.units_per_step_count`.
 /// - When `!checked`, every step `step.origin(walk.step_dim) + c * walk.team_count + walk.team`
 ///   for `c in 0..walk.steps_in_flight_count` satisfies `< walk.active_step_count` and lies in
@@ -40,7 +40,7 @@ pub struct StepWalk {
 ///
 /// # Guarantees
 ///
-/// - [`read_step`](Self::read_step) returns
+/// - `read_step` returns
 ///   `walk.steps_in_flight_count * line_count.div_ceil(walk.units_per_step_count)` vectors.
 /// - Every line `>= line_count` reads zero; when `checked`, every step `>= walk.active_step_count`
 ///   reads zero.

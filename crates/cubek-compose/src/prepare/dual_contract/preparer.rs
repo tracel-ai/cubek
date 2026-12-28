@@ -481,7 +481,7 @@ fn prepare_cube_staged(
         return Err(DUAL_CONTRACT_STAGED_PACKED_TRANSPOSED);
     }
     let packed_grid =
-        PackedQueryGrid::for_specs(hw, specs, microkernel.seq_q(), microkernel.layout().heads);
+        PackedQueryGrid::from_specs(hw, specs, microkernel.seq_q(), microkernel.layout().heads);
     let partitioning = match packed_grid {
         PackedQueryGrid::FromPartitioning => DualContractPartitioning::new(
             specs.space(),
@@ -592,7 +592,7 @@ fn prepare_cube_unstaged(
     let item = specs.work_item();
     let microkernel = CubeUnstagedDualContractMicrokernel::best(hw, &item, mk_settings)?;
     let packed_grid =
-        PackedQueryGrid::for_specs(hw, specs, microkernel.seq_q(), microkernel.layout().heads);
+        PackedQueryGrid::from_specs(hw, specs, microkernel.seq_q(), microkernel.layout().heads);
     let partitioning = match packed_grid {
         PackedQueryGrid::FromPartitioning => DualContractPartitioning::new(
             specs.space(),
