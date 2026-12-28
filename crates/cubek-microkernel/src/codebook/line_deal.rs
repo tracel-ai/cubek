@@ -12,38 +12,98 @@ pub enum LineDeal {
 }
 
 impl LineDeal {
-    /// The most lines of a row of `lines` one unit of `units_per_step` holds.
-    pub fn lines_per_unit(self, lines: usize, units_per_step: usize) -> usize {
+    /// Lines a row of `lines` is dealt at a time: a part of it, or a line for each of `units` in
+    /// turn.
+    fn part_line_count(self, lines: usize, units: usize) -> usize {
         match self {
-            Self::InTurn => lines.div_ceil(units_per_step),
-            Self::Runs { parts } => parts * (lines / parts).div_ceil(units_per_step),
+            Self::InTurn => units,
+            Self::Runs { parts } => lines / parts,
         }
+    }
+
+    /// Neighbouring lines of each part of a row of `lines` that one of `units` holds, the last of
+    /// them fewer where the units do not divide the part.
+    pub(crate) fn run_line_count(self, lines: usize, units: usize) -> usize {
+        self.part_line_count(lines, units).div_ceil(units)
     }
 }
 
-/// The line of a row of `lines` that unit `lane` of its team of `units_per_step` holds in `slot`,
-/// `lines` or past it where it holds none.
+/// Rows of `line_count` lines, each dealt alike to the units of a team.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct DealtRows {
+    pub row_count: usize,
+    pub line_count: usize,
+    pub deal: LineDeal,
+    pub units_per_step_count: usize,
+}
+
+impl DealtRows {
+    /// Lines of each part of a row.
+    pub(crate) fn part_line_count(self) -> usize {
+        self.deal
+            .part_line_count(self.line_count, self.units_per_step_count)
+    }
+
+    /// Neighbouring lines of each part one unit holds.
+    pub(crate) fn run_line_count(self) -> usize {
+        self.deal
+            .run_line_count(self.line_count, self.units_per_step_count)
+    }
+
+    /// The most lines of a row one unit holds.
+    pub(crate) fn lines_per_unit(self) -> usize {
+        self.line_count.div_ceil(self.part_line_count()) * self.run_line_count()
+    }
+
+    /// Whether the units share each part evenly, every one holding a line in every slot.
+    fn shares_evenly(self) -> bool {
+        self.part_line_count()
+            .is_multiple_of(self.units_per_step_count)
+    }
+}
+
+/// Rows in one unit's registers: of each, the lines its deal gives the unit, a row's together.
+#[derive(CubeType)]
+pub struct HeldRows<EA: Float, N: Size> {
+    pub lines: Array<Vector<EA, N>>,
+    #[cube(comptime)]
+    pub rows: DealtRows,
+}
+
+#[cube]
+impl<EA: Float, N: Size> HeldRows<EA, N> {
+    /// The line of a row that unit `lane` of its team holds in `slot`, past the row's lines where
+    /// it holds none.
+    pub(crate) fn line(&self, lane: usize, slot: usize) -> usize {
+        let rows = comptime!(self.rows);
+        dealt_line(
+            lane,
+            slot,
+            rows.part_line_count(),
+            rows.run_line_count(),
+            rows.line_count,
+            rows.shares_evenly(),
+        )
+    }
+}
+
+/// [`HeldRows::line`] of a row of `line_count` lines dealt `part_line_count` at a time in runs of
+/// `run_line_count`, `shared_evenly` where every unit holds a whole run of each part.
 #[cube(harness)]
-pub fn dealt_line(
+fn dealt_line(
     lane: usize,
-    #[comptime] slot: usize,
-    #[comptime] deal: LineDeal,
-    #[comptime] lines: usize,
-    #[comptime] units_per_step: usize,
+    slot: usize,
+    part_line_count: usize,
+    run_line_count: usize,
+    line_count: usize,
+    #[comptime] shared_evenly: bool,
 ) -> usize {
-    match deal {
-        LineDeal::InTurn => lane + slot * units_per_step,
-        LineDeal::Runs { parts } => {
-            let part_lines = comptime!(lines / parts);
-            let run = part_lines.div_ceil(units_per_step);
-            let line = lane * run + slot % run;
-            let first = slot / run * part_lines;
-            if part_lines.is_multiple_of(units_per_step) {
-                first + line
-            } else {
-                select(line < part_lines, first + line, lines)
-            }
-        }
+    let line_in_part = lane * run_line_count + slot % run_line_count;
+    let line = slot / run_line_count * part_line_count + line_in_part;
+    if shared_evenly {
+        line
+    } else {
+        select(line_in_part < part_line_count, line, line_count)
     }
 }
 
@@ -53,16 +113,23 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    /// The lines each of `units_per_step` units holds of a row of `lines`, one list a unit, the
-    /// lines past the row left out.
-    fn dealt(deal: LineDeal, lines: usize, units_per_step: usize) -> Vec<Vec<usize>> {
-        (0..units_per_step)
+    /// The lines each unit holds of one of `rows`, one list a unit, the lines past the row left
+    /// out.
+    fn dealt(rows: DealtRows) -> Vec<Vec<usize>> {
+        (0..rows.units_per_step_count)
             .map(|lane| {
-                (0..deal.lines_per_unit(lines, units_per_step))
+                (0..rows.lines_per_unit())
                     .map(|slot| {
-                        dealt_line::harness::<TestRuntime>(lane, slot, deal, lines, units_per_step)
+                        dealt_line::harness::<TestRuntime>(
+                            lane,
+                            slot,
+                            rows.part_line_count(),
+                            rows.run_line_count(),
+                            rows.line_count,
+                            rows.shares_evenly(),
+                        )
                     })
-                    .filter(|line| *line < lines)
+                    .filter(|line| *line < rows.line_count)
                     .collect()
             })
             .collect()
@@ -70,9 +137,14 @@ mod tests {
 
     #[test]
     fn a_run_holds_neighbouring_lines_of_each_part() {
-        let deal = LineDeal::Runs { parts: 2 };
+        let rows = DealtRows {
+            row_count: 1,
+            line_count: 16,
+            deal: LineDeal::Runs { parts: 2 },
+            units_per_step_count: 4,
+        };
         assert_eq!(
-            dealt(deal, 16, 4),
+            dealt(rows),
             [[0, 1, 8, 9], [2, 3, 10, 11], [4, 5, 12, 13], [6, 7, 14, 15]]
         );
     }
@@ -85,7 +157,13 @@ mod tests {
             LineDeal::Runs { parts: 1 },
             LineDeal::Runs { parts: 2 },
         ] {
-            let mut held = dealt(deal, 20, 8).concat();
+            let rows = DealtRows {
+                row_count: 1,
+                line_count: 20,
+                deal,
+                units_per_step_count: 8,
+            };
+            let mut held = dealt(rows).concat();
             held.sort_unstable();
             assert_eq!(held, (0..20).collect::<Vec<_>>(), "{deal:?}");
         }

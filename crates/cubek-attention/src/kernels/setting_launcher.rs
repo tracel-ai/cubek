@@ -1435,44 +1435,6 @@ mod tests {
         );
     }
 
-    /// A cube of the hypercube shuffles holds a copy of every codebook a packed cache is read
-    /// through, the keys', their fix-up's and the values', beside the word it merges on: a device
-    /// a byte short of them declines.
-    #[test]
-    fn a_packed_cache_takes_shared_memory_for_its_codebooks() {
-        use crate::kernels::test_support::{packed_layout, qwen};
-        use crate::kernels::{
-            AttentionCacheLayout, HypercubeShuffleAttentionRoutineSettings, KeyFixup,
-        };
-
-        let entries = 3 << 8;
-        let bytes = entries * size_of::<f32>() + size_of::<u32>();
-        let decode = qwen(1, 4096).unbounded();
-        let packed = AttentionRoutineProblem {
-            head_dim_count: 2 * decode.value_dim_count,
-            cache: AttentionCacheLayout::Packed {
-                layout: packed_layout(8, 8, KeyFixup::Qjl),
-                page_size: None,
-            },
-            ..decode
-        };
-        let prepares_in = |max_shared_memory_size| {
-            let mut hw = devices::m2_pro();
-            devices::topology(&mut hw).max_shared_memory_size = max_shared_memory_size;
-            AttentionSettingLauncher::prepare(
-                &hw,
-                &packed,
-                AttentionRoutineSettings::HypercubeLastArrivalShuffle(
-                    HypercubeShuffleAttentionRoutineSettings::DEFAULT,
-                ),
-            )
-            .is_ok()
-        };
-
-        assert!(prepares_in(bytes));
-        assert!(!prepares_in(bytes - 1));
-    }
-
     /// A decode step's cache is cut across two to sixty-four cubes on a device of tight registers.
     #[test]
     fn a_decode_step_reaches_every_split_of_its_keys() {

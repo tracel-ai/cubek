@@ -1,5 +1,5 @@
 use crate::codebook::{
-    CodebookStepReader, CodebookStepReaderExpand, HeldRows, LineDeal, StepWalk, dealt_line,
+    CodebookStepReader, CodebookStepReaderExpand, DealtRows, HeldRows, StepWalk,
 };
 use crate::dual_contract::plane::PlaneShuffleDualContractMicrokernel;
 use crate::dual_contract::{D, G, Q, S, StepRange, StepSpan, VisibleSteps};
@@ -12,43 +12,15 @@ use cubecl::{self as cubecl, cube, prelude::*};
 /// row's query and unnormalized output, and its team's running max and sum of every row.
 ///
 /// A unit is team `unit / units_per_key` and holds the lines of each row that its operand deals it
-/// ([`LineDeal`]): of the query as the keys', of the output as the values'.
+/// ([`HeldRows`]): of the query as the keys', of the output as the values'.
 #[derive(CubeType)]
 pub struct PlaneShuffleDualContract<EA: Float, N: Size> {
-    query: Array<Vector<EA, N>>,
-    sum: Array<Vector<EA, N>>,
+    query: HeldRows<EA, N>,
+    sum: HeldRows<EA, N>,
     max: Array<EA>,
     total: Array<EA>,
     #[cube(comptime)]
     microkernel: PlaneShuffleDualContractMicrokernel,
-    #[cube(comptime)]
-    query_rows: DealtRow,
-    #[cube(comptime)]
-    output_rows: DealtRow,
-}
-
-/// A row's lines, dealt to the units of a team.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct DealtRow {
-    line_count: usize,
-    deal: LineDeal,
-    units_per_key: usize,
-}
-
-impl DealtRow {
-    fn lines_per_unit(self) -> usize {
-        self.deal
-            .lines_per_unit(self.line_count, self.units_per_key)
-    }
-
-    /// `rows` rows like this one as a unit of `microkernel` meets its keys with them.
-    fn held(self, rows: usize, microkernel: PlaneShuffleDualContractMicrokernel) -> HeldRows {
-        HeldRows {
-            row_count: rows,
-            steps_in_flight_count: microkernel.keys_in_flight(),
-            lines_per_unit: self.lines_per_unit(),
-        }
-    }
 }
 
 #[cube]
@@ -83,17 +55,19 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         let width = query.vector_size();
         let (key_deal, value_deal) = (keys.deal(), values.deal());
         let units_per_key = microkernel.units_per_key();
-        let query_rows = comptime!(DealtRow {
+        let rows = microkernel.seq_q();
+        let query_rows = comptime!(DealtRows {
+            row_count: rows,
             line_count: query.space().extent(D) / width,
             deal: key_deal,
-            units_per_key,
+            units_per_step_count: units_per_key,
         });
-        let output_rows = comptime!(DealtRow {
+        let output_rows = comptime!(DealtRows {
+            row_count: rows,
             line_count: val_dim / width,
             deal: value_deal,
-            units_per_key,
+            units_per_step_count: units_per_key,
         });
-        let rows = microkernel.seq_q();
         let per_head = query_rows.lines_per_unit();
         let per_value = output_rows.lines_per_unit();
 
@@ -112,13 +86,17 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         }
 
         let mut shuffle = PlaneShuffleDualContract::<EA, N> {
-            query: Array::<Vector<EA, N>>::new(rows * per_head),
-            sum,
+            query: HeldRows::<EA, N> {
+                lines: Array::<Vector<EA, N>>::new(rows * per_head),
+                rows: query_rows,
+            },
+            sum: HeldRows::<EA, N> {
+                lines: sum,
+                rows: output_rows,
+            },
             max,
             total,
             microkernel,
-            query_rows,
-            output_rows,
         };
 
         for plane in walk.planes() {
@@ -156,7 +134,6 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         #[comptime] checked: bool,
     ) {
         let microkernel = comptime!(self.microkernel);
-        let (query_rows, output_rows) = comptime!((self.query_rows, self.output_rows));
         let rows = microkernel.seq_q();
         let teams = microkernel.teams();
         let in_flight = microkernel.keys_in_flight();
@@ -177,8 +154,8 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
             step_dim: S,
         };
 
-        let key_reads = keys.read_step(plane, &walk, query_rows.line_count, checked);
-        let value_reads = values.read_step(plane, &walk, output_rows.line_count, checked);
+        let key_reads = keys.read_step(plane, &walk, checked);
+        let value_reads = values.read_step(plane, &walk, checked);
         let value_scale = EA::cast_from(values.per_tensor_scale());
 
         let team_share = comptime!(UnitShare::Group {
@@ -194,12 +171,8 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         #[unroll]
         for met in 0..comptime!(rows / together) {
             let first_row = comptime!(met * together);
-            let partial_dots = keys.partial_dots::<EA>(
-                &key_reads,
-                &self.query,
-                first_row,
-                comptime!(query_rows.held(together, microkernel)),
-            );
+            let partial_dots =
+                keys.partial_dots::<EA>(&key_reads, &self.query, &walk, first_row, together);
             #[unroll]
             for t in 0..comptime!(together) {
                 let r = first_row + t;
@@ -251,13 +224,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
             }
         }
 
-        values.add_weighted::<EA>(
-            &value_reads,
-            &weights,
-            &corrections,
-            &mut self.sum,
-            output_rows.held(rows, microkernel),
-        );
+        values.add_weighted::<EA>(&value_reads, &weights, &corrections, &mut self.sum, &walk);
     }
 
     /// The teams merged (`close`), then each plane's rows of `region` divided and written into
@@ -331,7 +298,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
     /// pre-scaled by `score_scale` so every score dot-product lands directly in log2-space.
     fn load_query<E: Float>(&mut self, query: &Tile, score_scale: EA) {
         let microkernel = comptime!(self.microkernel);
-        let query_rows = comptime!(self.query_rows);
+        let query_rows = comptime!(self.query.rows);
         let head_lines = query_rows.line_count;
         let per_head = query_rows.lines_per_unit();
 
@@ -343,13 +310,13 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         for r in 0..microkernel.seq_q() {
             #[unroll]
             for p in 0..per_head {
-                let line = held_line_of_row(lane, p, query_rows);
+                let line = self.query.line(lane, p);
                 let mut held = Vector::<EA, N>::cast_from(0u32);
                 if line < head_lines {
                     held = Vector::<EA, N>::cast_from(read.read(r * head_lines + line)) * scale_vec;
                 }
 
-                self.query[r * per_head + p] = held;
+                self.query.lines[r * per_head + p] = held;
             }
         }
     }
@@ -362,7 +329,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         let rows = microkernel.seq_q();
         if microkernel.teams() > 1 {
             let units_per_key = microkernel.units_per_key();
-            let per_value = comptime!(self.output_rows.lines_per_unit());
+            let per_value = comptime!(self.sum.rows.lines_per_unit());
             let teams = comptime!(UnitShare::Group {
                 unit_bits: (microkernel.units() - 1) & !(units_per_key - 1)
             });
@@ -386,8 +353,8 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
 
                 #[unroll]
                 for p in 0..per_value {
-                    self.sum[r * per_value + p] = teams.reduce::<Vector<EA, N>>(
-                        self.sum[r * per_value + p] * Vector::cast_from(weight),
+                    self.sum.lines[r * per_value + p] = teams.reduce::<Vector<EA, N>>(
+                        self.sum.lines[r * per_value + p] * Vector::cast_from(weight),
                         Monoid::Sum,
                     );
                 }
@@ -419,7 +386,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
         rows: usize,
     ) {
         let microkernel = comptime!(self.microkernel);
-        let output_rows = comptime!(self.output_rows);
+        let output_rows = comptime!(self.sum.rows);
         let value_lines = output_rows.line_count;
         let units_per_key = microkernel.units_per_key();
         let per_value = output_rows.lines_per_unit();
@@ -433,9 +400,9 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
                 if unit < units_per_key {
                     #[unroll]
                     for p in 0..per_value {
-                        let line = held_line_of_row(unit, p, output_rows);
+                        let line = self.sum.line(unit, p);
                         if line < value_lines {
-                            out[slot * value_lines + line] = self.sum[r * per_value + p];
+                            out[slot * value_lines + line] = self.sum.lines[r * per_value + p];
                         }
                     }
                 }
@@ -453,7 +420,7 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
     /// writes zeros.
     fn store_rows<E: Float>(&self, out: &mut Tile) {
         let microkernel = comptime!(self.microkernel);
-        let output_rows = comptime!(self.output_rows);
+        let output_rows = comptime!(self.sum.rows);
         let value_lines = output_rows.line_count;
         let units_per_key = microkernel.units_per_key();
         let per_value = output_rows.lines_per_unit();
@@ -473,12 +440,12 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
 
                 #[unroll]
                 for p in 0..per_value {
-                    let line = held_line_of_row(unit, p, output_rows);
+                    let line = self.sum.line(unit, p);
                     if line < value_lines {
                         lines.write(
                             r * value_lines + line,
                             Vector::cast_from(
-                                self.sum[r * per_value + p] * Vector::cast_from(recip),
+                                self.sum.lines[r * per_value + p] * Vector::cast_from(recip),
                             ),
                         );
                     }
@@ -486,13 +453,6 @@ impl<EA: Float, N: Size> PlaneShuffleDualContract<EA, N> {
             }
         }
     }
-}
-
-/// The line of `row` that unit `lane` of its team holds in `slot`, past the row's lines where it
-/// holds none.
-#[cube]
-fn held_line_of_row(lane: usize, #[comptime] slot: usize, #[comptime] row: DealtRow) -> usize {
-    dealt_line(lane, slot, row.deal, row.line_count, row.units_per_key)
 }
 
 /// Each of `scores`, of the keys `first`, `first + teams` and on, summed with its distance bias,

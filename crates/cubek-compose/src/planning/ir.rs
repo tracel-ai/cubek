@@ -5,6 +5,7 @@
 use cubecl::ir::{ElemType, IntKind, UIntKind};
 use cubecl::tile::Dimension;
 use cubecl::tile::stage::Pipelining;
+use cubek_microkernel::codebook::CodebookResidency;
 use cubek_microkernel::dual_contract::cube::{
     CubeStagedDualContractMicrokernel, CubeUnstagedDualContractMicrokernel,
 };
@@ -225,8 +226,8 @@ pub enum HypercubeDualContractKind {
         microkernel: HypercubeUnstagedDualContractMicrokernel,
         /// Resolved hypercube online-softmax merge microkernel.
         merge: HypercubeOnlineSoftmaxMergeMicrokernel,
-        /// Whether steps are decoded from a codebook-packed cache.
-        packed: bool,
+        /// Where steps look their codes up, for a codebook-packed cache.
+        codebooks: Option<CodebookResidency>,
     },
     /// Unstaged hypercube dual contraction writing partial slots for a separate merge launch.
     PartialUnstaged {
@@ -234,8 +235,8 @@ pub enum HypercubeDualContractKind {
         microkernel: HypercubeUnstagedDualContractMicrokernel,
         /// Number of cubes splitting each row box along the step axis.
         cube_count: usize,
-        /// Whether steps are decoded from a codebook-packed cache.
-        packed: bool,
+        /// Where steps look their codes up, for a codebook-packed cache.
+        codebooks: Option<CodebookResidency>,
     },
     /// Staged hypercube dual contraction writing partial slots for a separate merge launch.
     PartialStaged {

@@ -16,4 +16,15 @@ pub trait DualContractMicrokernel:
     fn served(&self, item: &DualContractWorkItem) -> DualContractWorkItem {
         *item
     }
+
+    /// Words one unit reads side by side of a row of `operand`, a side of a packed cache whose
+    /// codes it looks up in lines of `width` elements. One, unless its units hold runs of lines.
+    fn words_per_run(
+        &self,
+        _item: &DualContractWorkItem,
+        _operand: DualContractOperand,
+        _width: usize,
+    ) -> usize {
+        1
+    }
 }

@@ -1,6 +1,6 @@
-use crate::codebook::LineDeal;
+use crate::codebook::{HeldRows, LineDeal};
 use cubecl::tile::layout::PageEntry;
-use cubecl::tile::{Dimension, Region};
+use cubecl::tile::{Dimension, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// Where one unit stands in a step walk: its team and lane within the team, the count of active
@@ -28,15 +28,6 @@ pub struct StepWalk {
     pub step_dim: Dimension,
 }
 
-/// The rows a unit meets its lines of the steps in flight with: `row_count` rows, each of
-/// `steps_in_flight_count` steps meeting each in `lines_per_unit` lines.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct HeldRows {
-    pub row_count: usize,
-    pub steps_in_flight_count: usize,
-    pub lines_per_unit: usize,
-}
-
 /// Strategy for reading one step's vector lines from a dense tile or codebook-packed buffer,
 /// issuing every load before any is consumed, and holding them its storage's way until the unit
 /// dots them with its queries ([`CodebookStepReader::partial_dots`]) or adds them to its outputs
@@ -52,7 +43,7 @@ pub struct HeldRows {
 ///
 /// # Guarantees
 ///
-/// - `read_step` reads no line `>= line_count` and, when `checked`, none of a step
+/// - `read_step` reads no line past its operand's row and, when `checked`, none of a step
 ///   `>= walk.active_step_count`: such a step scores zero and adds nothing.
 #[cube]
 pub trait CodebookStepReader<N: Size>: CubeType + Sized {
@@ -64,13 +55,7 @@ pub trait CodebookStepReader<N: Size>: CubeType + Sized {
     fn deal(&self) -> comptime_type!(LineDeal);
 
     /// Reads this unit's lines for each step its team owns in `step`.
-    fn read_step(
-        &self,
-        step: &Region,
-        walk: &StepWalk,
-        #[comptime] line_count: usize,
-        #[comptime] checked: bool,
-    ) -> Self::Held;
+    fn read_step(&self, step: &Region, walk: &StepWalk, #[comptime] checked: bool) -> Self::Held;
 
     /// How many of a plane's `row_count` rows one call of
     /// [`partial_dots`](CodebookStepReader::partial_dots) meets, a divisor of them: every row where
@@ -78,28 +63,28 @@ pub trait CodebookStepReader<N: Size>: CubeType + Sized {
     /// would only wait in registers.
     fn rows_met_together(&self, #[comptime] row_count: usize) -> comptime_type!(usize);
 
-    /// This unit's part of each step's dot with each of the `shape.row_count` rows of `queries`
-    /// from `first_row` on, which holds each row's lines together as
-    /// [`deal`](CodebookStepReader::deal) deals them: `steps_in_flight_count` dots a row, a row's
-    /// together, without the [per-tensor scale](CodebookStepReader::per_tensor_scale).
+    /// This unit's part of the dot of each of the walk's steps in flight with each of the
+    /// `met_row_count` rows of `queries` from `first_row` on: a dot a step, a row's together,
+    /// without the [per-tensor scale](CodebookStepReader::per_tensor_scale).
     fn partial_dots<EA: Float>(
         &self,
         held: &Self::Held,
-        queries: &Array<Vector<EA, N>>,
+        queries: &HeldRows<EA, N>,
+        walk: &StepWalk,
         #[comptime] first_row: usize,
-        #[comptime] shape: HeldRows,
+        #[comptime] met_row_count: usize,
     ) -> Array<EA>;
 
     /// Each row of `sums` times its entry of `corrections`, with the lines `held` added, each
-    /// under its entry of `weights`, `steps_in_flight_count` weights a row, a row's together, and
-    /// without the [per-tensor scale](CodebookStepReader::per_tensor_scale).
+    /// under its entry of `weights`, a weight a step in flight, a row's together, and without the
+    /// [per-tensor scale](CodebookStepReader::per_tensor_scale).
     fn add_weighted<EA: Float>(
         &self,
         held: &Self::Held,
         weights: &Array<EA>,
         corrections: &Array<EA>,
-        sums: &mut Array<Vector<EA, N>>,
-        #[comptime] shape: HeldRows,
+        sums: &mut HeldRows<EA, N>,
+        walk: &StepWalk,
     );
 
     /// Per-tensor scale factor factored out of the stored operand (`1.0` when unscaled or read
@@ -115,4 +100,14 @@ pub trait CodebookStepReader<N: Size>: CubeType + Sized {
 
     /// Binds a prefetched page-table `entry` to subsequent cuts of this reader.
     fn with_page_entry(&self, entry: &PageEntry) -> Self;
+}
+
+/// Lines of `N` elements in a row of `operand`, which run along its innermost dimension.
+#[cube]
+pub fn lines_per_row<N: Size>(operand: &Tile) -> comptime_type!(usize) {
+    let width = N::value();
+    comptime!({
+        let space = operand.space();
+        space.extent_at(space.rank() - 1) / width
+    })
 }

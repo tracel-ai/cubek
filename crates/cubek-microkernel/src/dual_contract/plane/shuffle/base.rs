@@ -1,6 +1,6 @@
 mod microkernel;
 
-use crate::codebook::CodebookStepReader;
+use crate::codebook::{CodebookStepReader, LineDeal};
 use crate::dual_contract::plane::PlaneShuffleDualContractMicrokernelSettings;
 use crate::dual_contract::{
     CacheOrder, DualContractCacheKind, DualContractMicrokernel, DualContractOperand,
@@ -24,8 +24,8 @@ use cubek_std::microkernel::{
 /// What few rows against many keys want, a decode step's above all: the rows are too few to fill
 /// a matrix instruction, and each key is read by one plane only, so staging it buys nothing. The
 /// plane's units form teams of [`units_per_key`](PlaneShuffleDualContractMicrokernelSettings) units,
-/// each team scoring its own keys of every step: a unit holds every `units_per_key`-th line of
-/// each row's query and output, a key's score is its team's partial dots summed across the team,
+/// each team scoring its own keys of every step: a unit holds the lines of each row's query and
+/// output its operand deals it, a key's score is its team's partial dots summed across the team,
 /// and every team keeps its own softmax state until `close` merges them.
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneShuffleDualContractMicrokernel {
@@ -215,6 +215,25 @@ impl DualContractMicrokernel for PlaneShuffleDualContractMicrokernel {
     /// A unit reads a key's lines along the head dim and a value's along the value dim.
     fn cache_order(&self) -> CacheOrder {
         CacheOrder::AS_STORED
+    }
+
+    /// Its run of each part of a row that is looked up in a codebook of its own.
+    fn words_per_run(
+        &self,
+        item: &DualContractWorkItem,
+        operand: DualContractOperand,
+        width: usize,
+    ) -> usize {
+        let DualContractCacheKind::Packed(codes) = item.cache else {
+            return 1;
+        };
+        let (elements, lookups, code_bits) = match operand {
+            DualContractOperand::Rhs0 => (item.head_dim, codes.key_lookups, codes.key_bits),
+            _ => (item.val_dim, 1, codes.value_bits),
+        };
+        let deal = LineDeal::Runs { parts: lookups };
+        let run = deal.run_line_count(elements / width, self.units_per_key) * width;
+        (run * code_bits as usize / u32::BITS as usize).max(1)
     }
 }
 

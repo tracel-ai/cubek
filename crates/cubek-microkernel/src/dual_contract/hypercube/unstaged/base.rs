@@ -201,6 +201,16 @@ impl DualContractMicrokernel for HypercubeUnstagedDualContractMicrokernel {
     fn served(&self, item: &DualContractWorkItem) -> DualContractWorkItem {
         self.cube.served(item)
     }
+
+    /// Its cube's.
+    fn words_per_run(
+        &self,
+        item: &DualContractWorkItem,
+        operand: DualContractOperand,
+        width: usize,
+    ) -> usize {
+        self.cube.words_per_run(item, operand, width)
+    }
 }
 
 /// `cube`'s plane, what of it is not a plane of one head, and the steps a page holds where it

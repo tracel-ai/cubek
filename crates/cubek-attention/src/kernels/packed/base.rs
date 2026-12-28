@@ -4,10 +4,11 @@
 use crate::kernels::{KvSource, PACKED_WIDTH_UNREAD, PackedCacheBinding};
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::tile::kind::Field;
-use cubecl::tile::launch::Decline;
+use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
+use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Dimension, Indexing, Launcher, TileSpec, TileTensorLaunch};
 use cubecl::zspace::metadata::Metadata;
-use cubek_compose::settings::{B, D, DV, KV, PackedCodes, S};
+use cubek_compose::settings::{B, D, DV, DualContractOperands, KV, PackedCodes, S};
 use cubek_std::routine::Breakable;
 use cubek_std::tensor::PlainTensor;
 use serde::{Deserialize, Serialize};
@@ -232,6 +233,8 @@ impl PackedAttentionCache {
     /// values along `DV`, and the keys' fix-up, the same words read through the sign codebook
     /// under the residual lengths, where they carry one. Every operand is read through `pages`
     /// where it is the cache's page table ([`KvSource::pages`](crate::kernels::KvSource::pages)).
+    /// The keys and the values are served as many values a load as `widths` settled for them, or
+    /// as their layout allows.
     ///
     /// # Errors
     ///
@@ -241,12 +244,16 @@ impl PackedAttentionCache {
         &self,
         launcher: &Launcher,
         source: &KvSource,
+        widths: DualContractOperands<usize>,
     ) -> Result<PackedCacheBinding, Decline> {
+        let (key_width, value_width) = (widths.rhs0, widths.rhs1);
         Ok(PackedCacheBinding {
-            key: self.key.bind(launcher, self.bits.key_bits, D, source)?,
+            key: self
+                .key
+                .bind(launcher, self.bits.key_bits, D, source, key_width)?,
             value: self
                 .value
-                .bind(launcher, self.bits.value_bits, DV, source)?,
+                .bind(launcher, self.bits.value_bits, DV, source, value_width)?,
             fixup: self
                 .fixup
                 .as_ref()
@@ -256,7 +263,7 @@ impl PackedAttentionCache {
                         norms: fixup.errs.clone(),
                         codebook: fixup.sign_codebook.clone(),
                     };
-                    fixup.bind(launcher, self.bits.key_bits, D, source)
+                    fixup.bind(launcher, self.bits.key_bits, D, source, key_width)
                 })
                 .transpose()?,
         })
@@ -268,8 +275,8 @@ const CODEBOOK: Dimension = Dimension(7);
 
 impl PackedAttentionOperand {
     /// The operand bound under `launcher` along `[B, KV, S, head]`: its words' `bits`-wide fields
-    /// indices into its codebook, each vector under its norm. Bound a word a line, the width a
-    /// decoding read takes. The norms are paged by `pages` before the words are stated under
+    /// indices into its codebook, each vector under its norm, served at most `widest` values a
+    /// load, as its words lie. The norms are paged by `pages` before the words are stated under
     /// them, as a pool's scales must be.
     fn bind(
         &self,
@@ -277,6 +284,7 @@ impl PackedAttentionOperand {
         bits: u32,
         head: Dimension,
         source: &KvSource,
+        widest: usize,
     ) -> Result<TileTensorLaunch, Decline> {
         let dimensions = [B, KV, S, head];
         // A norm per vector, `[b, kv, s, 1]`, scales the vector along `[b, kv, s]`.
@@ -312,7 +320,7 @@ impl PackedAttentionOperand {
         let words = launcher
             .arg(values.into_binding(), ElemType::UInt(UIntKind::U32))
             .dimensions(&dimensions)
-            .vectorize(1)
+            .vectorize(self.words_per_load(head, widest / per_word) * per_word)
             .packed(Field::Index {
                 bits: bits as usize,
             })
@@ -323,6 +331,23 @@ impl PackedAttentionOperand {
             .or_broken(CHECKED_BY_ATTENTION)?
             .scales(norms);
         paged(words, source)
+    }
+}
+
+impl PackedAttentionOperand {
+    /// The most words, up to `widest`, a load along `head` brings of one row and no other.
+    fn words_per_load(&self, head: Dimension, widest: usize) -> usize {
+        let mut vectorization = Vectorization::new();
+        for alignment in [
+            self.words.elem_alignment(),
+            ElemAlignment::at_start(self.words.start_bytes(), WORD.size()),
+        ] {
+            vectorization.require(VectorRequirement::Aligned {
+                operand: head,
+                alignment,
+            });
+        }
+        vectorization.width(head, |_| widest)
     }
 }
 

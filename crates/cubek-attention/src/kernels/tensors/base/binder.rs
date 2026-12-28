@@ -253,7 +253,7 @@ impl<'a> AttentionBinder<'a> {
                 key, value, scales, ..
             } => self.bind_float_cache(key, value, scales, meta, &read_side)?,
             AttentionCache::Packed(cache) => {
-                AttentionCacheBinding::Packed(cache.bind(&launcher, &self.tensors.kv)?)
+                AttentionCacheBinding::Packed(cache.bind(&launcher, &self.tensors.kv, widths)?)
             }
         };
         let out = arg(

@@ -5,10 +5,11 @@
 mod base;
 mod line_deal;
 mod packed;
+mod residency;
 mod tile;
 
-pub use base::{CodebookStepReader, CodebookStepReaderExpand, HeldRows, StepWalk};
-pub use line_deal::LineDeal;
-pub(crate) use line_deal::dealt_line;
+pub use base::{CodebookStepReader, CodebookStepReaderExpand, StepWalk};
+pub use line_deal::{DealtRows, HeldRows, LineDeal};
 pub use packed::PackedCodebookStepReader;
+pub use residency::CodebookResidency;
 pub use tile::TileStepReader;
