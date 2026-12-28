@@ -107,10 +107,10 @@ pub struct ContractSpecs {
     pub inner_lhs: Dimension,
     /// Innermost contiguous physical dimension of `rhs`.
     pub inner_rhs: Dimension,
-    /// Innermost physical dimension of `out`, whose alignment says whether it is contiguous.
+    /// Dimension the lines of `out` run along, contiguous as far as `out`'s alignment says.
     pub inner_out: Dimension,
-    /// Whether an instruction may store a whole tile into `out`: its binding names an inner
-    /// dimension only where one step leads from each line to the next.
+    /// Whether the layout of `out` may let an instruction store a whole tile into it. It never does
+    /// where the binding names no inner dimension: the lines may then be unevenly spaced.
     pub out_stores_whole_tiles: bool,
     /// Buffer element alignments for `[lhs, rhs, out]`.
     pub alignments: MatmulOperands<ElemAlignment>,

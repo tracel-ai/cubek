@@ -498,6 +498,7 @@ mod cube {
         data_grad_flattened, BackwardData;
         gapped_rows: conv(2, (32, 64), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
         overhanging_channels_over_gapped_rows: conv(2, (12, 64), [20, 20], [3, 3], SAME).stored(Storage::GappedRows);
+        groups_2_over_gapped_rows: conv(2, (64, 64), [9, 9], [3, 3], SAME).groups(2).stored(Storage::GappedRows);
     }
 
     cube! {
@@ -707,6 +708,7 @@ mod plane_window {
         same_3x3: conv32(2, (64, 32), [6, 12], [3, 3], SAME);
         no_padding: conv32(2, (32, 32), [7, 12], [3, 3], VALID);
         gapped_rows: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::GappedRows);
+        channels_first: conv32(2, (64, 32), [6, 7], [3, 3], SAME).stored(Storage::ChannelsFirst);
         dilation_2: conv32(2, (64, 32), [8, 17], [3, 3], DILATION_2);
         overhanging_channels_and_filters: conv32(2, (40, 12), [9, 11], [3, 3], SAME);
         non_square_kernel: conv32(2, (32, 24), [6, 12], [5, 3], window([1, 1], [2, 1], [1, 1]));
