@@ -2,7 +2,6 @@
 
 use crate::kernels::binder::AttentionBackwardBinder;
 use crate::kernels::schedule_mapper::AttentionBackwardScheduleMapper;
-use crate::kernels::strategies::base::non_lead;
 use crate::kernels::{
     AttentionBackwardLaunch, AttentionBackwardLhsGradProblem, AttentionBackwardProblem,
     AttentionBackwardRhsGradProblem, AttentionBackwardTensors,
@@ -63,14 +62,14 @@ impl AttentionBackwardLaunch for UnitAttentionBackward {
     /// cube as full as the device holds ([`Hardware::full_cube_planes`]).
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = UnitAttentionBackwardSettings::DEFAULT;
-        let queries = non_lead(
+        let queries = AttentionBackwardScheduleMapper::non_lead(
             UnitDualContractGradSettings::listed_row_microkernels(hw),
             |query_gradient| Self::Settings {
                 query_gradient,
                 ..lead
             },
         );
-        let keys = non_lead(
+        let keys = AttentionBackwardScheduleMapper::non_lead(
             UnitDualContractGradSettings::listed_col_microkernels(hw),
             |key_gradient| Self::Settings {
                 key_gradient,

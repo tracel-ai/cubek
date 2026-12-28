@@ -9,7 +9,7 @@ use crate::online_softmax_merge::SplitStateBox;
 use cubecl::tile::{Region, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// The body of [`CubeUnstagedDualContractMicrokernel::attention`].
+/// The body of [`CubeUnstagedDualContractMicrokernel::dual_contract`].
 #[cube]
 pub fn cube_unstaged_dual_contract_microkernel<
     EA: Float,
@@ -62,7 +62,7 @@ pub fn cube_unstaged_dual_contract_microkernel<
     }
 }
 
-/// The body of [`CubeUnstagedDualContractMicrokernel::attention_partial`]: the cube's run walked
+/// The body of [`CubeUnstagedDualContractMicrokernel::dual_contract_partial`]: the cube's run walked
 /// with planes that read their keys where they lie (`unstaged_walk`), then each plane's partial left
 /// in its slot.
 #[cube]
@@ -178,7 +178,7 @@ fn unstaged_walk<
 
 /// Each plane holding its rows alone, one plane along the keys. Over steps, the plane shuffle's
 /// own task
-/// ([`attention`](crate::dual_contract::plane::PlaneShuffleDualContractMicrokernel::attention)) on the
+/// ([`dual_contract`](crate::dual_contract::plane::PlaneShuffleDualContractMicrokernel::dual_contract)) on the
 /// cube's region, each plane its window of it; over pages, the cube's walk of them, then each
 /// plane's rows stored.
 #[cube]

@@ -79,11 +79,11 @@ const fn nonzero_count(count: usize) -> NonZeroUsize {
 
 /// Crate-private behavior struct mapping attention settings and workspace capacities to
 /// `cubek-compose` [`ScopeSettings`] and [`WorkspacePolicy`].
-pub(crate) struct AttentionScheduleMapper;
+pub struct AttentionScheduleMapper;
 
 impl AttentionScheduleMapper {
     /// Maps one [`AttentionRoutineSettings`] variant to its corresponding [`ScopeSettings`].
-    pub(crate) fn map_settings(settings: AttentionRoutineSettings) -> ScopeSettings {
+    pub fn map_settings(settings: AttentionRoutineSettings) -> ScopeSettings {
         match settings {
             AttentionRoutineSettings::Unit(s) => ScopeSettings::Unit(UnitCompositionSettings {
                 dual_contract: Some(UnitDualContractSettings {
@@ -159,7 +159,7 @@ impl AttentionScheduleMapper {
     }
 
     /// Maps an attention [`QueryOrder`] to [`DualContractRowOrder`].
-    pub(crate) const fn map_row_order(order: QueryOrder) -> DualContractRowOrder {
+    pub const fn map_row_order(order: QueryOrder) -> DualContractRowOrder {
         match order {
             QueryOrder::InOrder => DualContractRowOrder::InOrder,
             QueryOrder::LastFirst => DualContractRowOrder::LastFirst,
@@ -168,9 +168,7 @@ impl AttentionScheduleMapper {
 
     /// Translates an optional [`AttentionWorkspaceBytes`] capacity into `cubek-compose`'s
     /// [`WorkspacePolicy`].
-    pub(crate) fn map_workspace_policy(
-        workspace: Option<AttentionWorkspaceBytes>,
-    ) -> WorkspacePolicy {
+    pub fn map_workspace_policy(workspace: Option<AttentionWorkspaceBytes>) -> WorkspacePolicy {
         let Some(cap) = workspace else {
             return WorkspacePolicy::Absent;
         };
@@ -190,7 +188,7 @@ impl AttentionScheduleMapper {
     }
 
     /// Maps a unit-scope query-cast helper launch to its [`ScopeSettings`].
-    pub(crate) const fn map_query_cast_settings() -> ScopeSettings {
+    pub const fn map_query_cast_settings() -> ScopeSettings {
         ScopeSettings::Unit(UnitCompositionSettings {
             units_per_cube_count: DEFAULT_HELPER_UNITS_PER_CUBE,
             ..UnitCompositionSettings::DEFAULT
@@ -198,7 +196,7 @@ impl AttentionScheduleMapper {
     }
 
     /// Maps a unit-scope page-index composition helper launch to its [`ScopeSettings`].
-    pub(crate) const fn map_page_compose_settings() -> ScopeSettings {
+    pub const fn map_page_compose_settings() -> ScopeSettings {
         ScopeSettings::Unit(UnitCompositionSettings {
             units_per_cube_count: DEFAULT_HELPER_UNITS_PER_CUBE,
             ..UnitCompositionSettings::DEFAULT
@@ -206,7 +204,7 @@ impl AttentionScheduleMapper {
     }
 
     /// Maps a plane-scope split-keys online-softmax merge launch to its [`ScopeSettings`].
-    pub(crate) const fn map_split_merge_settings(slot_width_scalars: usize) -> ScopeSettings {
+    pub const fn map_split_merge_settings(slot_width_scalars: usize) -> ScopeSettings {
         ScopeSettings::Plane(PlaneCompositionSettings {
             planes_per_cube_count: 1,
             stage: Some(PlaneStageSettings::OnlineSoftmaxMerge(
@@ -219,7 +217,7 @@ impl AttentionScheduleMapper {
     }
 
     /// Lists all candidate settings for `kernel` on `hw`, lead first.
-    pub(crate) fn map_kernel_settings(
+    pub fn map_kernel_settings(
         hw: &Hardware,
         kernel: AttentionKernel,
     ) -> Vec<AttentionRoutineSettings> {
@@ -277,7 +275,7 @@ impl AttentionScheduleMapper {
                 AttentionRoutineSettings::HypercubeShufflePartial,
             ),
             AttentionKernel::HypercubeLastArrivalFragment => {
-                if HypercubeDualContractSettings::admits_last_arrival(hw).is_err() {
+                if !HypercubeDualContractSettings::supports_last_arrival(hw) {
                     return Vec::new();
                 }
                 let microkernels =
@@ -312,7 +310,7 @@ impl AttentionScheduleMapper {
                 )
             }
             AttentionKernel::HypercubeStreamFragment => {
-                if HypercubeDualContractSettings::admits_last_arrival(hw).is_err()
+                if !HypercubeDualContractSettings::supports_last_arrival(hw)
                     || hw.workers().is_none()
                 {
                     return Vec::new();
@@ -354,7 +352,7 @@ fn list_hypercube_shuffle_settings(
     last_arrival: bool,
     wrap: impl Fn(HypercubeShuffleAttentionRoutineSettings) -> AttentionRoutineSettings,
 ) -> Vec<AttentionRoutineSettings> {
-    if last_arrival && HypercubeDualContractSettings::admits_last_arrival(hw).is_err() {
+    if last_arrival && !HypercubeDualContractSettings::supports_last_arrival(hw) {
         return Vec::new();
     }
     let lead = HypercubeShuffleAttentionRoutineSettings::DEFAULT;

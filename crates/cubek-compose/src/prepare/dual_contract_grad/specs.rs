@@ -205,6 +205,17 @@ impl DualContractGradSpecs {
             rhs1_grad: d_rhs1_id,
         };
         let binding_of = |op| ids.get(op).and_then(|id| extractor.binding(id));
+        let elem_ok = DualContractGradOperand::ALL.into_iter().all(|op| {
+            binding_of(op).is_none_or(|binding| match op {
+                DualContractGradOperand::Logsumexp | DualContractGradOperand::RowDot => {
+                    binding.storage_elem == Self::SUM
+                }
+                _ => binding.storage_elem == element,
+            })
+        });
+        if !elem_ok {
+            return Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE);
+        }
         let elem_alignments = DualContractGradOperands::from_fn(|op| {
             binding_of(op).map_or(ElemAlignment::ONE, |b| b.placement.elem_alignment)
         });
@@ -302,5 +313,85 @@ impl DualContractGradSpecs {
                 .saturating_mul(self.key_count)
                 .saturating_mul(self.head_dim_count),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DualContractGradSpecs, UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE};
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::{Semiring, Space};
+    use cubek_microkernel::dual_contract::{B, D, DV, G, KV, Q, S};
+    use cubek_std::devices;
+    use cubek_std::operand::OperandBindingSpec;
+
+    use crate::plan::ExecutionPlan;
+    use crate::problem::{MapOp, ProblemComposition};
+
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const BF16: ElemType = ElemType::Float(FloatKind::BF16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn col_grad_stage(rhs0_elem: ElemType, lse_elem: ElemType) -> crate::planning::StagePlan {
+        let h100 = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[
+            (B, 1),
+            (KV, 2),
+            (G, 2),
+            (Q, 32),
+            (S, 32),
+            (D, 64),
+            (DV, 64),
+        ]));
+        let q = pc.input(&[B, KV, G, Q, D]);
+        let k = pc.input(&[B, KV, S, D]);
+        let v = pc.input(&[B, KV, S, DV]);
+        let d_o = pc.input(&[B, KV, G, Q, DV]);
+        let lse = pc.input(&[B, KV, G, Q]);
+        let delta = pc.input(&[B, KV, G, Q]);
+        let scale = pc.scalar();
+        let raw_scores = pc.contract(q, k, Semiring::SumProd, &[D]);
+        let scaled = pc.map(MapOp::Mul, &[raw_scores, scale]);
+        let shifted = pc.map(MapOp::Sub, &[scaled, lse]);
+        let p = pc.map(MapOp::Exp2, &[shifted]);
+        let d_p = pc.contract(d_o, v, Semiring::SumProd, &[DV]);
+        let centered = pc.map(MapOp::Sub, &[d_p, delta]);
+        let d_s_raw = pc.map(MapOp::Mul, &[p, centered]);
+        let d_s = pc.map(MapOp::Mul, &[d_s_raw, scale]);
+        let d_k = pc.contract(d_s, q, Semiring::SumProd, &[G, Q]);
+        let d_v = pc.contract(p, d_o, Semiring::SumProd, &[G, Q]);
+        pc.output(d_k).output(d_v);
+        let bindings = [
+            OperandBindingSpec::plain(q, F16).with_inner_dim(D),
+            OperandBindingSpec::plain(k, rhs0_elem).with_inner_dim(D),
+            OperandBindingSpec::plain(v, F16).with_inner_dim(DV),
+            OperandBindingSpec::plain(d_o, F16).with_inner_dim(DV),
+            OperandBindingSpec::plain(lse, lse_elem),
+            OperandBindingSpec::plain(delta, F32),
+            OperandBindingSpec::plain(d_k, F16).with_inner_dim(D),
+            OperandBindingSpec::plain(d_v, F16).with_inner_dim(DV),
+        ];
+        ExecutionPlan::plan(&h100, pc, &bindings)
+            .expect("plan compiles")
+            .stages()[0]
+            .clone()
+    }
+
+    #[test]
+    fn extract_declines_mixed_storage_or_non_f32_summary_elements() {
+        let uniform = col_grad_stage(F16, F32);
+        assert!(DualContractGradSpecs::extract(&uniform).is_ok());
+
+        let mixed_cache = col_grad_stage(BF16, F32);
+        assert_eq!(
+            DualContractGradSpecs::extract(&mixed_cache),
+            Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)
+        );
+
+        let non_f32_lse = col_grad_stage(F16, F16);
+        assert_eq!(
+            DualContractGradSpecs::extract(&non_f32_lse),
+            Err(UNSUPPORTED_DUAL_CONTRACT_GRAD_DECLINE)
+        );
     }
 }

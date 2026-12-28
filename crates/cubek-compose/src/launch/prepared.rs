@@ -46,9 +46,13 @@ const HYPERCUBE_MISSING_PARTIAL_INDICES: &str =
 const HYPERCUBE_MISSING_SPLIT_SCALARS: &str =
     "last-arrival hypercube launch requires u32_scalar0 (part count) and u32_scalar1 (value count)";
 const HYPERCUBE_MISSING_RAW_OUTPUTS: &str =
-    "hypercube dual-contraction launch requires bound raw_outputs";
+    "hypercube launch requires bound raw_outputs slots matching its microkernel node";
 const HYPERCUBE_MISSING_ARRIVALS: &str =
     "last-arrival hypercube dual-contraction launch requires zeroed arrival counters";
+const MISSING_RAW_OUTPUT_SLOTS: &str =
+    "launch requires bound raw_outputs slots matching its microkernel node";
+const MISSING_AUX_OUTPUT: &str =
+    "launch requires a bound auxiliary output tensor for its microkernel node";
 const UNSUPPORTED_EXECUTE_SCOPE: &str =
     "prepared launch scope is not served by a composition kernel";
 
@@ -537,6 +541,7 @@ fn execute_raw_inner<O: DestinationLaunch, I: TileOperand>(
         operands.output_width_count,
         inner.blueprint.step_count() == 0,
     )?;
+    check_raw_node_preconditions(inner, aux_out.is_some(), raw_outputs.as_ref())?;
     let max_elem_bytes = operands
         .elements
         .iter()
@@ -648,7 +653,14 @@ fn check_hypercube_preconditions(
         crate::planning::ContractMicrokernel::HypercubeDual(node),
     )) = inner.blueprint.node_at(0)
     {
-        if merge.raw_outputs.is_none() {
+        let needs_raw3 = matches!(
+            node.kind,
+            crate::planning::HypercubeDualContractKind::LastArrivalUnstaged { .. }
+        );
+        let raw_ok = merge.raw_outputs.as_ref().is_some_and(|raw| {
+            raw.has_raw0() && raw.has_raw1() && raw.has_raw2() && (!needs_raw3 || raw.has_raw3())
+        });
+        if !raw_ok {
             return Err(Decline::Broken {
                 condition: HYPERCUBE_MISSING_RAW_OUTPUTS,
                 cause: None,
@@ -662,15 +674,23 @@ fn check_hypercube_preconditions(
         }
         return Ok(());
     }
-    if matches!(
-        inner.blueprint.node_at(0),
-        Some(crate::planning::MicrokernelNode::Contract(
-            crate::planning::ContractMicrokernel::HypercubeDualGrad(_)
-        ))
-    ) {
-        if merge.raw_outputs.is_none() {
+    if let Some(crate::planning::MicrokernelNode::Contract(
+        crate::planning::ContractMicrokernel::HypercubeDualGrad(node),
+    )) = inner.blueprint.node_at(0)
+    {
+        let raw_ok = merge
+            .raw_outputs
+            .as_ref()
+            .is_some_and(|raw| raw.has_atomic0() && (!node.atomic_kv || raw.has_atomic1()));
+        if !raw_ok {
             return Err(Decline::Broken {
                 condition: HYPERCUBE_MISSING_RAW_OUTPUTS,
+                cause: None,
+            });
+        }
+        if !node.atomic_kv && merge.aux_out0.is_none() {
+            return Err(Decline::Broken {
+                condition: MISSING_AUX_OUTPUT,
                 cause: None,
             });
         }
@@ -743,6 +763,63 @@ fn check_execute_preconditions(
     Ok(())
 }
 
+fn check_raw_node_preconditions(
+    inner: &PreparedLaunchInner,
+    has_aux_out: bool,
+    raw_outputs: Option<&RawOutputsLaunch>,
+) -> Result<(), Decline> {
+    match inner.blueprint.node_at(0) {
+        Some(crate::planning::MicrokernelNode::Reduce(
+            crate::planning::ReduceMicrokernel::PlaneOnlineSoftmaxMerge(_),
+        )) => {
+            let ok = raw_outputs.is_some_and(|raw| {
+                raw.has_raw0() && raw.has_raw1() && raw.has_raw2() && raw.has_raw3()
+            });
+            match ok {
+                true => Ok(()),
+                false => Err(Decline::Broken {
+                    condition: MISSING_RAW_OUTPUT_SLOTS,
+                    cause: None,
+                }),
+            }
+        }
+        Some(crate::planning::MicrokernelNode::Contract(
+            crate::planning::ContractMicrokernel::CubeDualGrad(node),
+        )) => match node.kind {
+            crate::planning::CubeDualContractGradKind::ColGrad {
+                atomic_sum: true, ..
+            } => match raw_outputs.is_some_and(RawOutputsLaunch::has_atomic0) {
+                true => Ok(()),
+                false => Err(Decline::Broken {
+                    condition: MISSING_RAW_OUTPUT_SLOTS,
+                    cause: None,
+                }),
+            },
+            crate::planning::CubeDualContractGradKind::RowGrad(_)
+            | crate::planning::CubeDualContractGradKind::ColGrad {
+                atomic_sum: false, ..
+            } => match has_aux_out {
+                true => Ok(()),
+                false => Err(Decline::Broken {
+                    condition: MISSING_AUX_OUTPUT,
+                    cause: None,
+                }),
+            },
+        },
+        Some(crate::planning::MicrokernelNode::Contract(
+            crate::planning::ContractMicrokernel::UnitDualGrad(_)
+            | crate::planning::ContractMicrokernel::PlaneDualGrad(_),
+        )) => match has_aux_out {
+            true => Ok(()),
+            false => Err(Decline::Broken {
+                condition: MISSING_AUX_OUTPUT,
+                cause: None,
+            }),
+        },
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::mem::size_of;
@@ -758,20 +835,33 @@ mod tests {
 
     use super::{
         HYPERCUBE_MISSING_ARRIVALS, HYPERCUBE_MISSING_RAW_OUTPUTS, HypercubeMergeArgs,
-        PreparedLaunch, check_hypercube_preconditions,
+        MISSING_AUX_OUTPUT, MISSING_RAW_OUTPUT_SLOTS, PreparedLaunch,
+        check_hypercube_preconditions, check_raw_node_preconditions,
     };
     use crate::launch::bind_meta::StageBindMeta;
     use crate::launch::operands::KernelOperandsLaunch;
     use crate::launch::raw_outputs::RawOutputsLaunch;
+    use crate::launch::raw_tensor::RawTensorLaunch;
     use crate::plan::ExecutionPlan;
     use crate::prepare::stage::PreparedStage;
     use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
     use crate::settings::{
-        HypercubeCompositionSettings, HypercubeDualContractSettings, ScopeSettings,
+        CubeCompositionSettings, CubeDualContractGradSettings, HypercubeCompositionSettings,
+        HypercubeDualContractGradSettings, HypercubeDualContractSettings, PlaneCompositionSettings,
+        ScopeSettings,
     };
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+
+    fn dummy_raw() -> RawTensorLaunch {
+        RawTensorLaunch::f32(cubecl::prelude::TensorArg::Alias {
+            input_pos: 0,
+            strides: cubecl::zspace::Strides::from([1]),
+            shape: cubecl::zspace::Shape::from([1]),
+        })
+    }
 
     #[test]
     fn stage_bind_meta_box_is_pointer_sized_and_hypercube_preconditions_check_raw_outputs_and_arrivals()
@@ -877,31 +967,89 @@ mod tests {
             }
         ));
 
-        // Partial succeeds with raw_outputs and NO arrivals!
-        let with_raw_no_arrivals = HypercubeMergeArgs {
+        // Empty RawOutputsLaunch fails because raw0..raw2 are absent.
+        let empty_raw = HypercubeMergeArgs {
             slots: None,
             arrivals: None,
             aux_out0: None,
             aux_out1: None,
             raw_outputs: Some(RawOutputsLaunch::empty()),
         };
+        let err_empty = check_hypercube_preconditions(
+            &partial_launch.inner,
+            partial_launch.output_shape().width_count,
+            &empty_ops,
+            &empty_raw,
+        )
+        .expect_err("empty raw_outputs must fail when raw0..raw2 are required");
+        assert!(matches!(
+            err_empty,
+            cubecl::tile::launch::Decline::Broken {
+                condition: HYPERCUBE_MISSING_RAW_OUTPUTS,
+                ..
+            }
+        ));
+
+        // Partial succeeds with raw0..raw2 bound and NO arrivals.
+        let with_slots_no_arrivals = HypercubeMergeArgs {
+            slots: None,
+            arrivals: None,
+            aux_out0: None,
+            aux_out1: None,
+            raw_outputs: Some(RawOutputsLaunch::partial_slots(
+                dummy_raw(),
+                dummy_raw(),
+                dummy_raw(),
+                None,
+                None,
+            )),
+        };
         assert!(
             check_hypercube_preconditions(
                 &partial_launch.inner,
                 partial_launch.output_shape().width_count,
                 &empty_ops,
-                &with_raw_no_arrivals,
+                &with_slots_no_arrivals,
             )
             .is_ok(),
-            "Partial hypercube dual contraction must not require arrivals"
+            "Partial hypercube dual contraction must not require arrivals or raw3"
         );
 
-        // LastArrival fails when arrivals is None even if raw_outputs is present.
+        // LastArrivalUnstaged without raw3 fails with HYPERCUBE_MISSING_RAW_OUTPUTS.
+        let err_la_no_out = check_hypercube_preconditions(
+            &la_launch.inner,
+            la_launch.output_shape().width_count,
+            &empty_ops,
+            &with_slots_no_arrivals,
+        )
+        .expect_err("LastArrivalUnstaged without raw3 must fail");
+        assert!(matches!(
+            err_la_no_out,
+            cubecl::tile::launch::Decline::Broken {
+                condition: HYPERCUBE_MISSING_RAW_OUTPUTS,
+                ..
+            }
+        ));
+
+        // LastArrivalUnstaged with raw0..raw3 bound but arrivals None fails with HYPERCUBE_MISSING_ARRIVALS.
+        let with_raw3_no_arrivals = HypercubeMergeArgs {
+            slots: None,
+            arrivals: None,
+            aux_out0: None,
+            aux_out1: None,
+            raw_outputs: Some(RawOutputsLaunch::partial_slots(
+                dummy_raw(),
+                dummy_raw(),
+                dummy_raw(),
+                Some(dummy_raw()),
+                None,
+            )),
+        };
         let err_la = check_hypercube_preconditions(
             &la_launch.inner,
             la_launch.output_shape().width_count,
             &empty_ops,
-            &with_raw_no_arrivals,
+            &with_raw3_no_arrivals,
         )
         .expect_err("LastArrival without arrivals must fail");
         assert!(matches!(
@@ -910,6 +1058,240 @@ mod tests {
                 condition: HYPERCUBE_MISSING_ARRIVALS,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn raw_and_hypercube_preconditions_validate_slots_atomics_and_aux_outputs() {
+        use cubecl::features::MmaConfig;
+        use cubecl::tile::stage::Pipelining;
+        use cubecl::tile::{Dimension, Monoid};
+        use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernelSettings;
+
+        let shape = |(m, n, k)| MmaConfig {
+            a_type: F16,
+            b_type: F16,
+            cd_type: F32,
+            m,
+            n,
+            k,
+        };
+        let h100 = devices::offering_mma(
+            devices::offering_cmma(
+                devices::bare_h100(),
+                [(16, 16, 16), (32, 8, 16), (8, 32, 16)].map(shape),
+            ),
+            [shape((16, 8, 16))],
+        );
+
+        // 1. PlaneOnlineSoftmaxMerge requires raw0..raw3.
+        const SPLIT: Dimension = Dimension(9);
+        let mut merge_pc = ProblemComposition::new(Space::new(&[
+            (B, 1),
+            (KV, 2),
+            (G, 2),
+            (Q, 1),
+            (SPLIT, 4),
+            (DV, 64),
+        ]));
+        let partials = merge_pc.input(&[B, KV, G, Q, SPLIT, DV]);
+        let merged = merge_pc.reduce_into(
+            partials,
+            Algebra::OnlineSoftmax,
+            &[SPLIT],
+            &[B, KV, G, Q, DV],
+            None,
+        );
+        merge_pc.output(merged);
+        let merge_stage = ExecutionPlan::plan(
+            &h100,
+            merge_pc,
+            &[
+                OperandBindingSpec::plain(partials, F32),
+                OperandBindingSpec::plain(merged, F16),
+            ],
+        )
+        .expect("merge plan")
+        .stages()[0]
+            .clone();
+        let merge_launch = PreparedLaunch::from_stage(
+            PreparedStage::prepare(
+                &h100,
+                &merge_stage,
+                &ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect("merge prepares"),
+        );
+        let missing_raw3 =
+            RawOutputsLaunch::partial_slots(dummy_raw(), dummy_raw(), dummy_raw(), None, None);
+        let with_raw3 = RawOutputsLaunch::partial_slots(
+            dummy_raw(),
+            dummy_raw(),
+            dummy_raw(),
+            Some(dummy_raw()),
+            None,
+        );
+        assert!(matches!(
+            check_raw_node_preconditions(&merge_launch.inner, false, Some(&missing_raw3)),
+            Err(cubecl::tile::launch::Decline::Broken {
+                condition: MISSING_RAW_OUTPUT_SLOTS,
+                ..
+            })
+        ));
+        assert!(check_raw_node_preconditions(&merge_launch.inner, false, Some(&with_raw3)).is_ok());
+
+        // 2. CubeDualGrad ColGrad direct requires aux_out; atomic_sum requires raw_outputs.atomic0.
+        let build_grad_stage = |joint: bool| {
+            let mut pc = ProblemComposition::new(Space::new(&[
+                (B, 1),
+                (KV, 2),
+                (G, 2),
+                (Q, 64),
+                (S, 64),
+                (D, 64),
+                (DV, 64),
+            ]));
+            let q = pc.input(&[B, KV, G, Q, D]);
+            let k = pc.input(&[B, KV, S, D]);
+            let v = pc.input(&[B, KV, S, DV]);
+            let d_o = pc.input(&[B, KV, G, Q, DV]);
+            let lse = pc.input(&[B, KV, G, Q]);
+            let delta = pc.input(&[B, KV, G, Q]);
+            let scale = pc.scalar();
+            let raw_scores = pc.contract(q, k, Semiring::SumProd, &[D]);
+            let scaled = pc.map(MapOp::Mul, &[raw_scores, scale]);
+            let shifted = pc.map(MapOp::Sub, &[scaled, lse]);
+            let p = pc.map(MapOp::Exp2, &[shifted]);
+            let d_p = pc.contract(d_o, v, Semiring::SumProd, &[DV]);
+            let centered = pc.map(MapOp::Sub, &[d_p, delta]);
+            let d_s_raw = pc.map(MapOp::Mul, &[p, centered]);
+            let d_s = pc.map(MapOp::Mul, &[d_s_raw, scale]);
+            let d_k = pc.contract(d_s, q, Semiring::SumProd, &[G, Q]);
+            let d_v = pc.contract(p, d_o, Semiring::SumProd, &[G, Q]);
+            let mut bindings = vec![
+                OperandBindingSpec::plain(q, F16).with_inner_dim(D),
+                OperandBindingSpec::plain(k, F16).with_inner_dim(D),
+                OperandBindingSpec::plain(v, F16).with_inner_dim(DV),
+                OperandBindingSpec::plain(d_o, F16).with_inner_dim(DV),
+                OperandBindingSpec::plain(lse, F32),
+                OperandBindingSpec::plain(delta, F32),
+                OperandBindingSpec::plain(d_k, F16).with_inner_dim(D),
+                OperandBindingSpec::plain(d_v, F16).with_inner_dim(DV),
+            ];
+            pc.output(d_k).output(d_v);
+            if joint {
+                let d_q = pc.contract(d_s, k, Semiring::SumProd, &[S]);
+                pc.output(d_q);
+                bindings.push(OperandBindingSpec::plain(d_q, F16).with_inner_dim(D));
+            }
+            let _ = Monoid::Sum;
+            ExecutionPlan::plan(&h100, pc, &bindings)
+                .expect("grad plan")
+                .stages()[0]
+                .clone()
+        };
+
+        let col_stage = build_grad_stage(false);
+        let cube_direct = PreparedLaunch::from_stage(
+            PreparedStage::prepare(
+                &h100,
+                &col_stage,
+                &ScopeSettings::Cube(CubeCompositionSettings {
+                    dual_contract_grad: Some(CubeDualContractGradSettings::Col {
+                        microkernel: CubeColGradMicrokernelSettings::DEFAULT,
+                        pipelining: Pipelining::SINGLE,
+                        heads_apart: false,
+                    }),
+                    ..CubeCompositionSettings::DEFAULT
+                }),
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect("cube direct col grad prepares"),
+        );
+        assert!(matches!(
+            check_raw_node_preconditions(&cube_direct.inner, false, None),
+            Err(cubecl::tile::launch::Decline::Broken {
+                condition: MISSING_AUX_OUTPUT,
+                ..
+            })
+        ));
+        assert!(check_raw_node_preconditions(&cube_direct.inner, true, None).is_ok());
+
+        let cube_atomic = PreparedLaunch::from_stage(
+            PreparedStage::prepare(
+                &h100,
+                &col_stage,
+                &ScopeSettings::Cube(CubeCompositionSettings {
+                    dual_contract_grad: Some(CubeDualContractGradSettings::Col {
+                        microkernel: CubeColGradMicrokernelSettings::DEFAULT,
+                        pipelining: Pipelining::SINGLE,
+                        heads_apart: true,
+                    }),
+                    ..CubeCompositionSettings::DEFAULT
+                }),
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect("cube atomic col grad prepares"),
+        );
+        assert!(matches!(
+            check_raw_node_preconditions(
+                &cube_atomic.inner,
+                false,
+                Some(&RawOutputsLaunch::empty())
+            ),
+            Err(cubecl::tile::launch::Decline::Broken {
+                condition: MISSING_RAW_OUTPUT_SLOTS,
+                ..
+            })
+        ));
+
+        // 3. HypercubeDualGrad requires atomic0 (+ atomic1 when atomic_kv, or aux_out0 when !atomic_kv).
+        let joint_stage = build_grad_stage(true);
+        let hc_joint = PreparedLaunch::from_stage(
+            HypercubeDualContractGradSettings::listed_microkernels(&h100)
+                .into_iter()
+                .find_map(|microkernel| {
+                    PreparedStage::prepare(
+                        &h100,
+                        &joint_stage,
+                        &ScopeSettings::Hypercube(HypercubeCompositionSettings {
+                            dual_contract_grad: Some(HypercubeDualContractGradSettings {
+                                microkernel,
+                                pipelining: Pipelining::SINGLE,
+                                heads_apart: true,
+                            }),
+                            ..HypercubeCompositionSettings::DEFAULT
+                        }),
+                        WorkspacePolicy::Absent,
+                        None,
+                        false,
+                    )
+                    .ok()
+                })
+                .expect("at least one listed hypercube joint grad setting prepares"),
+        );
+        let empty_ops = KernelOperandsLaunch::empty();
+        assert!(matches!(
+            check_hypercube_preconditions(
+                &hc_joint.inner,
+                hc_joint.output_shape().width_count,
+                &empty_ops,
+                &HypercubeMergeArgs {
+                    raw_outputs: Some(RawOutputsLaunch::empty()),
+                    ..HypercubeMergeArgs::empty()
+                },
+            ),
+            Err(cubecl::tile::launch::Decline::Broken {
+                condition: HYPERCUBE_MISSING_RAW_OUTPUTS,
+                ..
+            })
         ));
     }
 }

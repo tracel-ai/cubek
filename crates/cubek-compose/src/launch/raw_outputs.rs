@@ -203,6 +203,32 @@ impl RawOutputsLaunch {
     }
 }
 
+impl RawOutputsLaunch {
+    pub(crate) fn has_raw0(&self) -> bool {
+        matches!(self.inner.raw0, ComptimeOptionArgs::Some(_))
+    }
+
+    pub(crate) fn has_raw1(&self) -> bool {
+        matches!(self.inner.raw1, ComptimeOptionArgs::Some(_))
+    }
+
+    pub(crate) fn has_raw2(&self) -> bool {
+        matches!(self.inner.raw2, ComptimeOptionArgs::Some(_))
+    }
+
+    pub(crate) fn has_raw3(&self) -> bool {
+        matches!(self.inner.raw3, ComptimeOptionArgs::Some(_))
+    }
+
+    pub(crate) fn has_atomic0(&self) -> bool {
+        matches!(self.inner.atomic0, ComptimeOptionArgs::Some(_))
+    }
+
+    pub(crate) fn has_atomic1(&self) -> bool {
+        matches!(self.inner.atomic1, ComptimeOptionArgs::Some(_))
+    }
+}
+
 /// Compile-time specialization key for [`RawOutputs`].
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct RawOutputsInnerCompilationArg {

@@ -33,9 +33,10 @@ impl HypercubeRoutine {
     ///
     /// # Errors
     ///
-    /// Returns [`Decline::Unserved`] when `stage` is not a supported split reduction, when `hw`
-    /// lacks cube-meeting or required atomic support, when `workspace` cannot hold the split
-    /// partials, or when `contract` is violated.
+    /// Returns [`Decline::Unserved`] when `stage` is not a supported hypercube stage (split
+    /// reduction, split contraction, forward dual contraction, or joint adjoint dual contraction),
+    /// when `hw` lacks cube-meeting or required atomic support, when `workspace` cannot hold the
+    /// split partials, or when `contract` is violated.
     pub fn prepare(
         hw: &Hardware,
         stage: &StagePlan,

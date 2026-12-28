@@ -3,10 +3,9 @@
 
 use crate::kernels::binder::AttentionBackwardBinder;
 use crate::kernels::schedule_mapper::AttentionBackwardScheduleMapper;
-use crate::kernels::strategies::base::non_lead;
 use crate::kernels::{
     AttentionBackwardLaunch, AttentionBackwardLhsGradProblem, AttentionBackwardProblem,
-    AttentionBackwardRhsGradProblem, AttentionBackwardTensors, fragments_ahead,
+    AttentionBackwardRhsGradProblem, AttentionBackwardTensors,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
@@ -67,14 +66,14 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
     /// two planes a cube, and two stages in flight.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = PlaneFragmentAttentionBackwardSettings::DEFAULT;
-        let queries = non_lead(
+        let queries = AttentionBackwardScheduleMapper::non_lead(
             PlaneDualContractGradSettings::listed_row_microkernels(hw),
             |query_gradient| Self::Settings {
                 query_gradient,
                 ..lead
             },
         );
-        let keys = non_lead(
+        let keys = AttentionBackwardScheduleMapper::non_lead(
             PlaneDualContractGradSettings::listed_col_microkernels(hw),
             |key_gradient| Self::Settings {
                 key_gradient,
@@ -83,9 +82,10 @@ impl AttentionBackwardLaunch for PlaneFragmentAttentionBackward {
         );
         let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
         // The lead's ring and two stages in flight, each with its fragments loaded ahead.
-        let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE], |pipelining| {
-            Self::Settings { pipelining, ..lead }
-        });
+        let ahead = AttentionBackwardScheduleMapper::fragments_ahead(
+            [lead.pipelining, Pipelining::DOUBLE],
+            |pipelining| Self::Settings { pipelining, ..lead },
+        );
         core::iter::once(lead)
             .chain(queries)
             .chain(keys)

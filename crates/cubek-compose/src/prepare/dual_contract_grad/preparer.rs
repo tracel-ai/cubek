@@ -70,11 +70,11 @@ const DEFAULT_PLANE_COUNT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
 /// Pure launch preparer for recomputed-probability adjoint dual-contraction stages (`RowGrad`,
 /// `ColGrad`, and `JointGrad`) across unit, plane, cube, and hypercube scopes.
-pub(crate) struct DualContractGradPreparer;
+pub struct DualContractGradPreparer;
 
 impl DualContractGradPreparer {
     /// Lists baseline unit-scope settings for `specs` on `hw`.
-    pub(crate) fn unit_settings(
+    pub fn unit_settings(
         _hw: &Hardware,
         specs: &DualContractGradSpecs,
     ) -> Vec<UnitCompositionSettings> {
@@ -96,7 +96,7 @@ impl DualContractGradPreparer {
     }
 
     /// Lists baseline plane-scope settings for `specs` on `hw`.
-    pub(crate) fn plane_settings(
+    pub fn plane_settings(
         hw: &Hardware,
         specs: &DualContractGradSpecs,
     ) -> Vec<PlaneCompositionSettings> {
@@ -123,7 +123,7 @@ impl DualContractGradPreparer {
     }
 
     /// Lists baseline cube-scope settings for `specs` on `hw`.
-    pub(crate) fn cube_settings(
+    pub fn cube_settings(
         hw: &Hardware,
         specs: &DualContractGradSpecs,
     ) -> Vec<CubeCompositionSettings> {
@@ -157,7 +157,7 @@ impl DualContractGradPreparer {
     }
 
     /// Lists baseline hypercube-scope settings for `specs` on `hw`.
-    pub(crate) fn hypercube_settings(
+    pub fn hypercube_settings(
         hw: &Hardware,
         specs: &DualContractGradSpecs,
     ) -> Vec<HypercubeCompositionSettings> {
@@ -186,7 +186,7 @@ impl DualContractGradPreparer {
     }
 
     /// Prepares a unit-scope adjoint dual-contraction stage (`RowGrad` or `ColGrad`) on `hw`.
-    pub(crate) fn prepare_unit(
+    pub fn prepare_unit(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &DualContractGradSpecs,
@@ -297,7 +297,7 @@ impl DualContractGradPreparer {
 
     /// Prepares a plane-scope fragment adjoint dual-contraction stage (`RowGrad` or `ColGrad`) on
     /// `hw`.
-    pub(crate) fn prepare_plane(
+    pub fn prepare_plane(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &DualContractGradSpecs,
@@ -344,7 +344,7 @@ impl DualContractGradPreparer {
                 let (grid, resources, ring) = WalkStages {
                     stage: specs.stage_operands(S, microkernel.seq_kv()),
                     pipelining,
-                    copies: planes,
+                    copy_count: planes,
                     window_bytes: microkernel.window_bytes(&item),
                     body_bytes: 0,
                 }
@@ -396,7 +396,7 @@ impl DualContractGradPreparer {
                 let (grid, resources, ring) = WalkStages {
                     stage: specs.stage_operands(Q, microkernel.seq_q()),
                     pipelining,
-                    copies: planes,
+                    copy_count: planes,
                     window_bytes: microkernel.window_bytes(&item),
                     body_bytes: 0,
                 }
@@ -442,7 +442,7 @@ impl DualContractGradPreparer {
 
     /// Prepares a cube-scope staged adjoint dual-contraction stage (`RowGrad` or `ColGrad`) on
     /// `hw`.
-    pub(crate) fn prepare_cube(
+    pub fn prepare_cube(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &DualContractGradSpecs,
@@ -489,7 +489,7 @@ impl DualContractGradPreparer {
                 let (grid, resources, ring) = WalkStages {
                     stage: specs.stage_operands(S, microkernel.seq_kv()),
                     pipelining,
-                    copies: 1,
+                    copy_count: 1,
                     window_bytes: microkernel.window_bytes(&item),
                     body_bytes: 0,
                 }
@@ -542,7 +542,7 @@ impl DualContractGradPreparer {
                 let (grid, resources, ring) = WalkStages {
                     stage: specs.stage_operands(Q, microkernel.seq_q()),
                     pipelining,
-                    copies: 1,
+                    copy_count: 1,
                     window_bytes: microkernel.window_bytes(&item),
                     body_bytes: 0,
                 }
@@ -595,7 +595,7 @@ impl DualContractGradPreparer {
     }
 
     /// Prepares a hypercube-scope joint adjoint dual-contraction stage (`JointGrad`) on `hw`.
-    pub(crate) fn prepare_hypercube(
+    pub fn prepare_hypercube(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &DualContractGradSpecs,
@@ -628,7 +628,7 @@ impl DualContractGradPreparer {
         let (grid, resources, ring) = WalkStages {
             stage: specs.stage_operands(Q, microkernel.seq_q()),
             pipelining,
-            copies: 1,
+            copy_count: 1,
             window_bytes: microkernel.window_bytes(&item),
             body_bytes: microkernel.share_bytes(&item),
         }
@@ -822,7 +822,7 @@ fn cube_col_walk_count(
     let base_sharing = WalkSharing::col_walk(planes, windows);
     let sharing = WalkSharing {
         window_bytes: base_sharing.window_bytes + extra_window_bytes,
-        drain_atomics,
+        drain_atomic_count: drain_atomics,
         ..base_sharing
     };
     let count = WalkCount::col_walk(
@@ -837,11 +837,11 @@ fn cube_col_walk_count(
         .reads
         .into_iter()
         .map(|read| super::estimate::WalkStream {
-            movers: match read.operand {
+            mover_count: match read.operand {
                 DualContractGradOperand::Logsumexp | DualContractGradOperand::RowDot => {
                     planes as u64
                 }
-                _ => read.movers,
+                _ => read.mover_count,
             },
             ..read
         })
@@ -915,7 +915,9 @@ where
         },
         |grid, est| {
             microkernel.estimate(item, &(), grid.planes(), est);
-            count.populate(specs, est);
+            let (demand, staging) = count.to_work_and_staging(specs, est.cubes);
+            est.demand = Some(demand);
+            est.staging = Some(staging);
         },
     )
 }

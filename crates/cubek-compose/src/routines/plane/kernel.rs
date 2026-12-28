@@ -111,14 +111,8 @@ pub fn plane_composition_kernel<
             MicrokernelNode::Map(MapMicrokernel::PlaneTileCast) => {
                 run_plane_tile_cast::<O::Served<E>>(operands, &served, &partitioning);
             }
-            MicrokernelNode::Map(MapMicrokernel::PlaneCopyCast(microkernel)) => {
-                run_plane_copy_cast::<O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    &partitioning,
-                    microkernel,
-                );
+            MicrokernelNode::Map(MapMicrokernel::PlaneCopyCast(_)) => {
+                run_plane_copy_cast::<O::Served<E>>(operands, &served, &aux0, &partitioning);
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::PlaneOnlineSoftmaxMerge(microkernel)) => {
                 execute_plane_online_softmax_merge::<EA, E, VO>(
@@ -205,15 +199,12 @@ fn run_plane_copy_cast<D: ServedDestination>(
     served: &D,
     dst1: &ComptimeOption<Tile>,
     partitioning: &Partitioning,
-    #[comptime] microkernel: PlaneCopyCastMicrokernel,
 ) {
     let src0 = operands.input0_tile(partitioning);
     let src1 = operands.optional_input1_tile(partitioning);
     let dst0 = served.tile();
     for plane in partitioning {
-        microkernel
-            .runtime()
-            .copy_cast(&plane, &src0, &dst0, &src1, dst1);
+        PlaneCopyCastMicrokernel::copy_cast(&plane, &src0, &dst0, &src1, dst1);
     }
 }
 

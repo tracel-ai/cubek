@@ -2,43 +2,39 @@
 
 use core::num::NonZeroUsize;
 
-use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
-pub use cubek_microkernel::dual_contract::cube::{
+use cubek_microkernel::dual_contract::cube::{
     CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,
 };
-pub use cubek_microkernel::dual_contract::hypercube::{
+use cubek_microkernel::dual_contract::hypercube::{
     HypercubeStagedDualContractMicrokernelSettings,
     HypercubeUnstagedDualContractMicrokernelSettings,
 };
-pub use cubek_microkernel::dual_contract::plane::PlaneShuffleDualContractMicrokernelSettings;
-pub use cubek_microkernel::dual_contract::plane::ScoreHolder;
-use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernel;
-pub use cubek_microkernel::dual_contract::unit::UnitDualContractMicrokernelSettings;
-pub use cubek_microkernel::dual_contract::{
-    B, CacheLines, CacheOrder, D, DV, DualContractCacheKind, DualContractOperand,
-    DualContractOperands, DualContractReading, DualContractWorkItem, G, KV, Q, S,
+use cubek_microkernel::dual_contract::unit::{
+    UnitDualContractMicrokernel, UnitDualContractMicrokernelSettings,
 };
-use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernel;
-pub use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::col_grad::hypercube::HypercubeColGradMicrokernel;
-pub use cubek_microkernel::dual_contract_grad::col_grad::hypercube::HypercubeColGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::col_grad::plane::PlaneColGradMicrokernel;
-pub use cubek_microkernel::dual_contract_grad::col_grad::plane::PlaneColGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::col_grad::unit::UnitColGradMicrokernel;
-pub use cubek_microkernel::dual_contract_grad::col_grad::unit::UnitColGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::row_grad::cube::CubeRowGradMicrokernel;
-pub use cubek_microkernel::dual_contract_grad::row_grad::cube::CubeRowGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::row_grad::plane::PlaneRowGradMicrokernel;
-pub use cubek_microkernel::dual_contract_grad::row_grad::plane::PlaneRowGradMicrokernelSettings;
-use cubek_microkernel::dual_contract_grad::row_grad::unit::UnitRowGradMicrokernel;
-pub use cubek_microkernel::dual_contract_grad::row_grad::unit::UnitRowGradMicrokernelSettings;
-pub use cubek_microkernel::dual_contract_grad::{
-    DualContractGradOperand, DualContractGradOperands,
+use cubek_microkernel::dual_contract_grad::col_grad::cube::{
+    CubeColGradMicrokernel, CubeColGradMicrokernelSettings,
 };
-pub use cubek_microkernel::map::plane::PlaneCopyCastMicrokernelSettings;
+use cubek_microkernel::dual_contract_grad::col_grad::hypercube::{
+    HypercubeColGradMicrokernel, HypercubeColGradMicrokernelSettings,
+};
+use cubek_microkernel::dual_contract_grad::col_grad::plane::{
+    PlaneColGradMicrokernel, PlaneColGradMicrokernelSettings,
+};
+use cubek_microkernel::dual_contract_grad::col_grad::unit::{
+    UnitColGradMicrokernel, UnitColGradMicrokernelSettings,
+};
+use cubek_microkernel::dual_contract_grad::row_grad::cube::{
+    CubeRowGradMicrokernel, CubeRowGradMicrokernelSettings,
+};
+use cubek_microkernel::dual_contract_grad::row_grad::plane::{
+    PlaneRowGradMicrokernel, PlaneRowGradMicrokernelSettings,
+};
+use cubek_microkernel::dual_contract_grad::row_grad::unit::{
+    UnitRowGradMicrokernel, UnitRowGradMicrokernelSettings,
+};
 use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
-pub use cubek_microkernel::row_reduce::plane::dot::PlaneRowDotMicrokernelSettings;
 use cubek_std::Hardware;
 use cubek_std::microkernel::Microkernel;
 
@@ -128,14 +124,9 @@ pub enum HypercubeDualContractSettings {
 }
 
 impl HypercubeDualContractSettings {
-    /// Checks whether `hw` supports last-arrival cube merges within one launch.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DUAL_CONTRACT_CUBES_UNMET`](crate::DUAL_CONTRACT_CUBES_UNMET) when cubes cannot
-    /// observe one another's stores within a launch.
-    pub fn admits_last_arrival(hw: &Hardware) -> Result<(), Decline> {
-        HypercubeOnlineSoftmaxMergeMicrokernel::runs_on(hw)
+    /// Returns whether `hw` supports last-arrival cube merges within one launch.
+    pub fn supports_last_arrival(hw: &Hardware) -> bool {
+        HypercubeOnlineSoftmaxMergeMicrokernel::runs_on(hw).is_ok()
     }
 }
 

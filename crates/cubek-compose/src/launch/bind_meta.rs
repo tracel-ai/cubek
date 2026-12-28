@@ -152,3 +152,162 @@ pub enum StageBindMeta {
     /// Settled metadata for a plane-scope online-softmax partial-state merge stage.
     OnlineSoftmaxMerge(OnlineSoftmaxMergeBindMeta),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::DualContractOperandBinding;
+    use cubecl::features::MmaConfig;
+    use cubecl::ir::{ElemType, FloatKind};
+    use cubecl::tile::layout::ElemAlignment;
+    use cubecl::tile::{Semiring, Space};
+    use cubek_microkernel::dual_contract::cube::CubeStagedDualContractMicrokernelSettings;
+    use cubek_microkernel::dual_contract::{B, D, DV, DualContractOperand, G, KV, Q, S};
+    use cubek_std::algebra::Algebra;
+    use cubek_std::devices;
+    use cubek_std::operand::OperandBindingSpec;
+    use cubek_std::tensor::Placement;
+
+    use crate::launch::prepared::PreparedLaunch;
+    use crate::plan::ExecutionPlan;
+    use crate::problem::{MapOp, ProblemComposition};
+    use crate::routines::CubeRoutine;
+    use crate::settings::{
+        CubeCompositionSettings, CubeDualContractSettings, DualContractRowOrder,
+    };
+
+    /// `DualContractOperandBinding::of` separates direct bindings, `u32` word-packed cache sides
+    /// and word-sized queries, and workspace-converted narrow queries.
+    #[test]
+    fn operand_binding_kind_classifies_plain_packed_and_converted() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let tf32 = ElemType::Float(FloatKind::TF32);
+
+        assert_eq!(
+            DualContractOperandBinding::of(DualContractOperand::Out, f16, bf16),
+            DualContractOperandBinding::Plain(f16)
+        );
+        assert_eq!(
+            DualContractOperandBinding::of(DualContractOperand::Rhs0, bf16, bf16),
+            DualContractOperandBinding::Plain(bf16)
+        );
+        assert_eq!(
+            DualContractOperandBinding::of(DualContractOperand::Lhs, f16, e4m3),
+            DualContractOperandBinding::ConvertedLhs(e4m3)
+        );
+        assert_eq!(
+            DualContractOperandBinding::of(DualContractOperand::Lhs, f32, tf32),
+            DualContractOperandBinding::PackedWords(FloatKind::F32)
+        );
+        assert_eq!(
+            DualContractOperandBinding::of(DualContractOperand::Rhs0, e4m3, bf16),
+            DualContractOperandBinding::PackedWords(FloatKind::E4M3)
+        );
+        assert_eq!(
+            DualContractOperandBinding::of(DualContractOperand::Rhs1, e4m3, bf16)
+                .packed_word_element_count(),
+            Some(4)
+        );
+        assert_eq!(
+            DualContractOperandBinding::of(DualContractOperand::Rhs0, f32, tf32)
+                .packed_word_element_count(),
+            Some(1)
+        );
+        assert_eq!(
+            DualContractOperandBinding::Plain(bf16).packed_word_element_count(),
+            None
+        );
+        assert_eq!(
+            DualContractOperandBinding::PackedWords(FloatKind::F64).packed_word_element_count(),
+            None
+        );
+        assert_eq!(
+            DualContractOperandBinding::PackedWords(FloatKind::TF32).packed_word_element_count(),
+            None
+        );
+        assert_eq!(
+            DualContractOperandBinding::ConvertedLhs(e4m3).packed_word_element_count(),
+            None
+        );
+    }
+
+    /// When a routine widens `f16` queries ahead to `f32`, the query's line width stays within
+    /// `f32`'s vector ceiling rather than `f16`'s wider one.
+    #[test]
+    fn a_widened_query_stays_within_the_served_elements_ceiling() {
+        let f16 = ElemType::Float(FloatKind::F16);
+        let f32 = ElemType::Float(FloatKind::F32);
+        let hw = devices::offering_cmma(
+            devices::bare_h100(),
+            [MmaConfig {
+                a_type: f32,
+                b_type: f32,
+                cd_type: f32,
+                m: 16,
+                n: 16,
+                k: 16,
+            }],
+        );
+        let mut pc = ProblemComposition::new(Space::new(&[
+            (B, 1),
+            (KV, 1),
+            (G, 4),
+            (Q, 32),
+            (S, 64),
+            (D, 128),
+            (DV, 128),
+        ]));
+        let q = pc.input(&[B, KV, G, Q, D]);
+        let k = pc.input(&[B, KV, S, D]);
+        let v = pc.input(&[B, KV, S, DV]);
+        let scale = pc.scalar();
+        let raw_scores = pc.contract(q, k, Semiring::SumProd, &[D]);
+        let scaled = pc.map(MapOp::Mul, &[raw_scores, scale]);
+        let probs = pc.reduce_into(
+            scaled,
+            Algebra::OnlineSoftmax,
+            &[S],
+            &[B, KV, G, Q, S],
+            None,
+        );
+        let out = pc.contract(probs, v, Semiring::SumProd, &[S]);
+        pc.output(out);
+        let place = Placement {
+            elem_alignment: ElemAlignment::dense_rows(128),
+            start_bytes: 0,
+        };
+        let bindings = [
+            OperandBindingSpec::plain(q, f16)
+                .with_inner_dim(D)
+                .with_placement(place),
+            OperandBindingSpec::plain(k, f32)
+                .with_inner_dim(D)
+                .with_placement(place),
+            OperandBindingSpec::plain(v, f32)
+                .with_inner_dim(DV)
+                .with_placement(place),
+            OperandBindingSpec::plain(out, f16)
+                .with_inner_dim(DV)
+                .with_placement(place),
+        ];
+        let stage = ExecutionPlan::plan(&hw, pc, &bindings)
+            .expect("plan compiles")
+            .stages()[0]
+            .clone();
+        let settings = CubeCompositionSettings {
+            dual_contract: Some(CubeDualContractSettings::Staged {
+                microkernel: CubeStagedDualContractMicrokernelSettings::DEFAULT,
+                row_order: DualContractRowOrder::InOrder,
+            }),
+            ..CubeCompositionSettings::DEFAULT
+        };
+        let prepared = CubeRoutine::prepare(&hw, &stage, &settings, None, false)
+            .expect("f32 cmma should serve an f16 query converted to f32");
+        let launch = PreparedLaunch::from_stage(prepared);
+        let meta = launch.dual_contract_meta().expect("dual contract meta");
+        assert_eq!(meta.converted_lhs_elem, Some(f32));
+        assert!(meta.widths.lhs <= hw.vector_ceiling(f32));
+    }
+}

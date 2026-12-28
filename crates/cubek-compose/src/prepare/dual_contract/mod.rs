@@ -6,7 +6,8 @@ pub mod partitioning;
 pub mod preparer;
 pub mod specs;
 
-pub(crate) use preparer::DualContractPreparer;
+pub use packed_grid::PackedQueryGrid;
+pub use preparer::DualContractPreparer;
 pub use specs::{
     DUAL_CONTRACT_CUBES_UNMET, DUAL_CONTRACT_EXTENT_EMPTY, DUAL_CONTRACT_ONE_CUBE,
     DUAL_CONTRACT_PACKED_QUERIES_UNREAD, DUAL_CONTRACT_PACKED_UNREAD,

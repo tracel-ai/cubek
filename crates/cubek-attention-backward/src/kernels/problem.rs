@@ -120,16 +120,27 @@ impl AttentionBackwardProblem {
             _ => self.element,
         })
     }
+
+    /// Bytes `operand` holds over the whole problem, stored at `element`.
+    pub(crate) fn bytes_of(&self, operand: DualContractGradOperand, element: ElemType) -> usize {
+        let space = self.space();
+        let elements: usize = operand
+            .dimensions()
+            .iter()
+            .map(|&dimension| space.extent(dimension))
+            .product();
+        elements * element.size()
+    }
 }
 
 /// Pure single-stage description of the row dot product `delta[b, kv, g, q] = sum_dv(out * d_out)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttentionBackwardDeltaProblem {
-    pub batch: usize,
-    pub num_kv_heads: usize,
-    pub group: usize,
-    pub seq_q: usize,
-    pub val_dim: usize,
+    pub batch_count: usize,
+    pub kv_head_count: usize,
+    pub group_count: usize,
+    pub query_count: usize,
+    pub value_dim_count: usize,
     pub element: ElemType,
     pub out_alignment: ElemAlignment,
     pub out_start_bytes: u64,
@@ -143,11 +154,11 @@ impl AttentionBackwardDeltaProblem {
     /// Extracts the standalone delta row-dot stage view from `problem`.
     pub fn from_problem(problem: &AttentionBackwardProblem) -> Self {
         Self {
-            batch: problem.batch,
-            num_kv_heads: problem.num_kv_heads,
-            group: problem.group,
-            seq_q: problem.seq_q,
-            val_dim: problem.val_dim,
+            batch_count: problem.batch,
+            kv_head_count: problem.num_kv_heads,
+            group_count: problem.group,
+            query_count: problem.seq_q,
+            value_dim_count: problem.val_dim,
             element: problem.element,
             out_alignment: problem.elem_alignments.out,
             out_start_bytes: problem.start_bytes.out,
@@ -162,11 +173,11 @@ impl AttentionBackwardDeltaProblem {
 impl Composable for AttentionBackwardDeltaProblem {
     fn describe(&self, recorder: &mut CompositionRecorder) {
         recorder.dims(&[
-            (B, self.batch),
-            (KV, self.num_kv_heads),
-            (G, self.group),
-            (Q, self.seq_q),
-            (DV, self.val_dim),
+            (B, self.batch_count),
+            (KV, self.kv_head_count),
+            (G, self.group_count),
+            (Q, self.query_count),
+            (DV, self.value_dim_count),
         ]);
         let out = recorder.input(&[B, KV, G, Q, DV]);
         let out_grad = recorder.input(&[B, KV, G, Q, DV]);
@@ -369,13 +380,13 @@ pub enum AttentionBackwardCopyCastKind {
 /// the stored gradient buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttentionBackwardCopyCastProblem {
-    pub batch: usize,
-    pub num_kv_heads: usize,
-    pub group: usize,
-    pub seq_q: usize,
-    pub seq_kv: usize,
-    pub head_dim: usize,
-    pub val_dim: usize,
+    pub batch_count: usize,
+    pub kv_head_count: usize,
+    pub group_count: usize,
+    pub query_count: usize,
+    pub key_count: usize,
+    pub head_dim_count: usize,
+    pub value_dim_count: usize,
     pub dst_elem: ElemType,
     pub kind: AttentionBackwardCopyCastKind,
 }
@@ -384,13 +395,13 @@ impl AttentionBackwardCopyCastProblem {
     /// Builds the single-buffer copy-cast view for the accumulated query gradient sum.
     pub fn query_gradient(problem: &AttentionBackwardProblem) -> Self {
         Self {
-            batch: problem.batch,
-            num_kv_heads: problem.num_kv_heads,
-            group: problem.group,
-            seq_q: problem.seq_q,
-            seq_kv: problem.seq_kv,
-            head_dim: problem.head_dim,
-            val_dim: problem.val_dim,
+            batch_count: problem.batch,
+            kv_head_count: problem.num_kv_heads,
+            group_count: problem.group,
+            query_count: problem.seq_q,
+            key_count: problem.seq_kv,
+            head_dim_count: problem.head_dim,
+            value_dim_count: problem.val_dim,
             dst_elem: problem.element,
             kind: AttentionBackwardCopyCastKind::QueryGradient {
                 dst_alignment: problem.elem_alignments.lhs_grad,
@@ -403,13 +414,13 @@ impl AttentionBackwardCopyCastProblem {
     /// the unused head-group axis `G`.
     pub fn key_gradients(problem: &AttentionBackwardProblem) -> Self {
         Self {
-            batch: problem.batch,
-            num_kv_heads: problem.num_kv_heads,
-            group: problem.group,
-            seq_q: problem.seq_q,
-            seq_kv: problem.seq_kv,
-            head_dim: problem.head_dim,
-            val_dim: problem.val_dim,
+            batch_count: problem.batch,
+            kv_head_count: problem.num_kv_heads,
+            group_count: problem.group,
+            query_count: problem.seq_q,
+            key_count: problem.seq_kv,
+            head_dim_count: problem.head_dim,
+            value_dim_count: problem.val_dim,
             dst_elem: problem.element,
             kind: AttentionBackwardCopyCastKind::KeyValueGradients {
                 key_dst_alignment: problem.elem_alignments.rhs0_grad,
@@ -429,16 +440,16 @@ impl Composable for AttentionBackwardCopyCastProblem {
                 dst_start_bytes,
             } => {
                 recorder.dims(&[
-                    (B, self.batch),
-                    (KV, self.num_kv_heads),
-                    (G, self.group),
-                    (Q, self.seq_q),
-                    (D, self.head_dim),
+                    (B, self.batch_count),
+                    (KV, self.kv_head_count),
+                    (G, self.group_count),
+                    (Q, self.query_count),
+                    (D, self.head_dim_count),
                 ]);
                 let src = recorder.input(&[B, KV, G, Q, D]);
                 let dst = recorder.map(MapOp::Cast, &[src]);
                 recorder.output(dst).dynamic(&[B, KV, Q]);
-                bind_dense_sum(recorder, src, D, self.head_dim);
+                bind_dense_sum(recorder, src, D, self.head_dim_count);
                 bind_placed(
                     recorder,
                     dst,
@@ -455,19 +466,19 @@ impl Composable for AttentionBackwardCopyCastProblem {
                 value_dst_start_bytes,
             } => {
                 recorder.dims(&[
-                    (B, self.batch),
-                    (KV, self.num_kv_heads),
-                    (S, self.seq_kv),
-                    (D, self.head_dim),
-                    (DV, self.val_dim),
+                    (B, self.batch_count),
+                    (KV, self.kv_head_count),
+                    (S, self.key_count),
+                    (D, self.head_dim_count),
+                    (DV, self.value_dim_count),
                 ]);
                 let key_src = recorder.input(&[B, KV, S, D]);
                 let value_src = recorder.input(&[B, KV, S, DV]);
                 let key_dst = recorder.map(MapOp::Cast, &[key_src]);
                 let value_dst = recorder.map(MapOp::Cast, &[value_src]);
                 record_stage_outputs(recorder, &[key_dst, value_dst], &[B, KV, S]);
-                bind_dense_sum(recorder, key_src, D, self.head_dim);
-                bind_dense_sum(recorder, value_src, DV, self.val_dim);
+                bind_dense_sum(recorder, key_src, D, self.head_dim_count);
+                bind_dense_sum(recorder, value_src, DV, self.value_dim_count);
                 bind_placed(
                     recorder,
                     key_dst,

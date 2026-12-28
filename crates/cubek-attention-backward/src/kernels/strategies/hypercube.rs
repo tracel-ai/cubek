@@ -3,11 +3,10 @@
 
 use crate::kernels::binder::AttentionBackwardBinder;
 use crate::kernels::schedule_mapper::AttentionBackwardScheduleMapper;
-use crate::kernels::strategies::base::non_lead;
 use crate::kernels::{
     AttentionBackwardCopyCastProblem, AttentionBackwardDeltaProblem,
     AttentionBackwardJointGradProblem, AttentionBackwardLaunch, AttentionBackwardProblem,
-    AttentionBackwardTensors, KeyHeads, KeyHeadsBlueprint, QueryGradientSum, fragments_ahead,
+    AttentionBackwardTensors, KeyHeads, KeyHeadsBlueprint, QueryGradientSum,
 };
 use cubecl::tile::launch::Decline;
 use cubecl::tile::stage::Pipelining;
@@ -73,7 +72,7 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
     /// apart.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = HypercubeAttentionBackwardSettings::DEFAULT;
-        let keys = non_lead(
+        let keys = AttentionBackwardScheduleMapper::non_lead(
             HypercubeDualContractGradSettings::listed_microkernels(hw),
             |key_gradient| Self::Settings {
                 key_gradient,
@@ -82,9 +81,10 @@ impl AttentionBackwardLaunch for HypercubeAttentionBackward {
         );
         let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
         // The lead's ring and two stages in flight, each with its fragments loaded ahead.
-        let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE], |pipelining| {
-            Self::Settings { pipelining, ..lead }
-        });
+        let ahead = AttentionBackwardScheduleMapper::fragments_ahead(
+            [lead.pipelining, Pipelining::DOUBLE],
+            |pipelining| Self::Settings { pipelining, ..lead },
+        );
         // A key walk holding its score in fragments runs nothing but its products between two
         // fills, so its next stage lands under them: each such setting with two stages in flight.
         let score_holding: Vec<_> = HypercubeDualContractGradSettings::listed_microkernels(hw)

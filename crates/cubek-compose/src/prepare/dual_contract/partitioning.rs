@@ -220,10 +220,9 @@ impl DualContractPartitioning {
     pub fn as_tile(&self) -> &Partitioning {
         &self.partitioning
     }
-}
 
-impl DualContractPartitioning {
-    pub(crate) fn space_with_extent(space: &Space, target: Dimension, value: usize) -> Space {
+    /// Returns a copy of `space` with `target`'s extent replaced by `value`.
+    pub fn space_with_extent(space: &Space, target: Dimension, value: usize) -> Space {
         Space::new(
             &space
                 .extents()
@@ -231,7 +230,9 @@ impl DualContractPartitioning {
                 .collect::<Vec<_>>(),
         )
     }
+}
 
+impl DualContractPartitioning {
     fn computed(
         partitioning: Partitioning,
         cube_space: Space,
@@ -322,5 +323,90 @@ impl DualContractPartitioning {
             })
             .flatten()
             .nth(outer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubek_microkernel::dual_contract::{D, DV};
+
+    fn problem_space(
+        batch: usize,
+        kv_heads: usize,
+        group: usize,
+        queries: usize,
+        keys: usize,
+    ) -> Space {
+        Space::new(&[
+            (B, batch),
+            (KV, kv_heads),
+            (G, group),
+            (Q, queries),
+            (S, keys),
+            (D, 128),
+            (DV, 128),
+        ])
+    }
+
+    fn shared(batch: usize) -> DualContractPartitioning {
+        let space = problem_space(batch, 8, 4, 1, 4096);
+        let step = Levels::leaf(&[(S, 32), (Q, 8), (G, 1)]);
+        DualContractPartitioning::shared(space, step, NonZeroUsize::new(132).unwrap())
+    }
+
+    #[test]
+    fn the_slots_of_a_few_boxes_round_up_to_a_power_of_two() {
+        let partitioning = shared(1);
+        let slots = partitioning.split_count();
+        assert!(slots.is_power_of_two(), "{slots}");
+        assert!(
+            (132usize.div_ceil(32) + 1..=2 * 132).contains(&slots),
+            "{slots}"
+        );
+    }
+
+    #[test]
+    fn the_slots_of_more_boxes_than_cubes_are_two() {
+        assert_eq!(shared(200).split_count(), 2);
+    }
+
+    #[test]
+    fn split_steps_packed_rows_unpaged_distributes_steps_across_cubes() {
+        let space = problem_space(2, 2, 2, 16, 1024);
+        let step = Levels::leaf(&[(S, 32), (Q, 8), (G, 1)]);
+        let cubes = NonZeroUsize::new(4).unwrap();
+        let partitioning = DualContractPartitioning::split_steps_packed_rows(
+            space,
+            step,
+            None,
+            cubes,
+            DualContractRowOrder::InOrder,
+        );
+
+        assert_eq!(partitioning.stage().extent(S), 32);
+        assert_eq!(partitioning.cube_space().extent(S), 256);
+        assert_eq!(partitioning.cubes_along_steps(), cubes);
+        assert_eq!(partitioning.split_count(), 4);
+    }
+
+    #[test]
+    fn split_steps_packed_rows_paged_walks_steps_inside_pages() {
+        let space = problem_space(2, 2, 2, 16, 1024);
+        let step = Levels::leaf(&[(S, 32), (Q, 8), (G, 1)]);
+        let page_steps = NonZeroUsize::new(4).unwrap();
+        let cubes = NonZeroUsize::new(4).unwrap();
+        let partitioning = DualContractPartitioning::split_steps_packed_rows(
+            space,
+            step,
+            Some(page_steps),
+            cubes,
+            DualContractRowOrder::LastFirst,
+        );
+
+        assert_eq!(partitioning.stage().extent(S), 32);
+        assert_eq!(partitioning.cube_space().extent(S), 256);
+        assert_eq!(partitioning.cubes_along_steps(), cubes);
+        assert_eq!(partitioning.split_count(), 4);
     }
 }

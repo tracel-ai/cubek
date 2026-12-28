@@ -18,7 +18,7 @@ pub struct WalkStages {
     /// Requested ring pipelining depth.
     pub pipelining: Pipelining,
     /// Number of independent ring copies per cube (`planes` for plane scope, `1` for cube scope).
-    pub copies: usize,
+    pub copy_count: usize,
     /// Per-copy shared-memory window bytes beside the ring.
     pub window_bytes: usize,
     /// Per-copy shared-memory bytes declared inside each expanded ring body.
@@ -50,7 +50,7 @@ impl WalkStages {
         let ring = RingLayout::new(room, self.pipelining, StagedOperand::ring_fill(&stage));
         let resources = CubeResources {
             plane_width,
-            shared_memory: self.copies
+            shared_memory: self.copy_count
                 * (ring.bytes() + self.window_bytes + ring.body_count() * self.body_bytes),
         };
         let grid = StageExtractor::grid_for_contract(hw, partitioning, resources, contract)?;

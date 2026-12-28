@@ -28,7 +28,7 @@ const PREPARED_REQUIRES_KEY_SUMS: &str =
 
 /// Crate-private behavior struct preparing, estimating, binding, and dispatching attention
 /// backward stages through `cubek-compose`'s [`PreparedLaunch`].
-pub(crate) struct AttentionBackwardBinder;
+pub struct AttentionBackwardBinder;
 
 impl AttentionBackwardBinder {
     /// Prepares a single-stage `Composable` backward view on `hw` at `settings` through the
@@ -37,7 +37,7 @@ impl AttentionBackwardBinder {
     /// # Errors
     ///
     /// Returns [`Decline`] when planning or scope-routine preparation declines on `hw`.
-    pub(crate) fn prepare_stage<P: Composable>(
+    pub fn prepare_stage<P: Composable>(
         hw: &Hardware,
         problem: &P,
         settings: &ScopeSettings,
@@ -52,7 +52,7 @@ impl AttentionBackwardBinder {
     }
 
     /// Reads the analytical [`KernelEstimate`] carried on `launch`.
-    pub(crate) fn estimate_stage(launch: &PreparedLaunch) -> KernelEstimate {
+    pub fn estimate_stage(launch: &PreparedLaunch) -> KernelEstimate {
         launch
             .estimate()
             .cloned()
@@ -61,7 +61,7 @@ impl AttentionBackwardBinder {
 
     /// Wraps `walk` into a [`KeyHeadsBlueprint`], preparing the follow-up key/value copy-cast when
     /// `key_heads` is [`KeyHeads::Apart`].
-    pub(crate) fn prepare_key_heads(
+    pub fn prepare_key_heads(
         hw: &Hardware,
         problem: &AttentionBackwardProblem,
         key_heads: KeyHeads,
@@ -80,7 +80,7 @@ impl AttentionBackwardBinder {
 
     /// Dispatches the key walk via `launch_walk`, allocating zeroed [`KeyGradientSums`] and
     /// running the follow-up copy-cast when heads are apart.
-    pub(crate) fn dispatch_key_heads(
+    pub fn dispatch_key_heads(
         keys: &KeyHeadsBlueprint,
         tensors: &AttentionBackwardTensors,
         launch_walk: impl FnOnce(&PreparedLaunch, Option<&KeyGradientSums>) -> Result<(), Decline>,
@@ -96,7 +96,7 @@ impl AttentionBackwardBinder {
     }
 
     /// Returns the analytical [`KernelEstimate`]s of `keys`' stages in launch order.
-    pub(crate) fn key_heads_estimates(keys: &KeyHeadsBlueprint) -> [Option<KernelEstimate>; 2] {
+    pub fn key_heads_estimates(keys: &KeyHeadsBlueprint) -> [Option<KernelEstimate>; 2] {
         match keys {
             KeyHeadsBlueprint::Together(walk) => [Some(Self::estimate_stage(walk)), None],
             KeyHeadsBlueprint::Apart { sums: walk, cast } => [
@@ -112,7 +112,7 @@ impl AttentionBackwardBinder {
     ///
     /// Returns [`Decline::Broken`] if `prepared` lacks adjoint metadata or binding/launch
     /// preconditions fail.
-    pub(crate) fn bind_and_launch_row_grad(
+    pub fn bind_and_launch_row_grad(
         tensors: &AttentionBackwardTensors,
         prepared: &PreparedLaunch,
     ) -> Result<(), Decline> {
@@ -167,7 +167,7 @@ impl AttentionBackwardBinder {
     ///
     /// Returns [`Decline::Broken`] if `prepared` lacks adjoint metadata, `key_sums` is missing for
     /// an atomic launch, or binding/launch preconditions fail.
-    pub(crate) fn bind_and_launch_col_grad(
+    pub fn bind_and_launch_col_grad(
         tensors: &AttentionBackwardTensors,
         prepared: &PreparedLaunch,
         key_sums: Option<&KeyGradientSums>,
@@ -218,7 +218,7 @@ impl AttentionBackwardBinder {
     ///
     /// Returns [`Decline::Broken`] if `prepared` lacks adjoint metadata, `key_sums` is missing for
     /// a heads-apart launch, or binding/launch preconditions fail.
-    pub(crate) fn bind_and_launch_joint_grad(
+    pub fn bind_and_launch_joint_grad(
         tensors: &AttentionBackwardTensors,
         prepared: &PreparedLaunch,
         key_sums: Option<&KeyGradientSums>,
@@ -285,7 +285,7 @@ impl AttentionBackwardBinder {
     ///
     /// Returns [`Decline::Broken`] if `prepared` lacks settled operand widths or binding/launch
     /// preconditions fail.
-    pub(crate) fn bind_and_launch_delta(
+    pub fn bind_and_launch_delta(
         tensors: &AttentionBackwardTensors,
         prepared: &PreparedLaunch,
     ) -> Result<(), Decline> {
@@ -324,7 +324,7 @@ impl AttentionBackwardBinder {
     ///
     /// Returns [`Decline::Broken`] if `prepared` lacks settled operand widths or binding/launch
     /// preconditions fail.
-    pub(crate) fn bind_and_launch_cast_query(
+    pub fn bind_and_launch_cast_query(
         tensors: &AttentionBackwardTensors,
         prepared: &PreparedLaunch,
         query_sum: &QueryGradientSum,
@@ -365,7 +365,7 @@ impl AttentionBackwardBinder {
     ///
     /// Returns [`Decline::Broken`] if `prepared` lacks settled operand widths or binding/launch
     /// preconditions fail.
-    pub(crate) fn bind_and_launch_cast_keys(
+    pub fn bind_and_launch_cast_keys(
         tensors: &AttentionBackwardTensors,
         prepared: &PreparedLaunch,
         key_sums: &KeyGradientSums,

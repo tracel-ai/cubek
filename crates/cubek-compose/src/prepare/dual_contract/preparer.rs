@@ -63,11 +63,11 @@ const DEFAULT_UNSTAGED_SPLITS_COUNT: NonZeroUsize = NonZeroUsize::MIN.saturating
 
 /// Pure launch preparer for forward streaming dual-contraction stages across unit, cube, and
 /// hypercube scopes.
-pub(crate) struct DualContractPreparer;
+pub struct DualContractPreparer;
 
 impl DualContractPreparer {
     /// Lists baseline unit-scope settings for a forward dual-contraction stage on `hw`.
-    pub(crate) fn unit_settings(hw: &Hardware) -> Vec<UnitCompositionSettings> {
+    pub fn unit_settings(hw: &Hardware) -> Vec<UnitCompositionSettings> {
         let full_planes = NonZeroUsize::MIN.saturating_add(hw.full_cube_planes().saturating_sub(1));
         UnitDualContractMicrokernel::settings(hw)
             .into_iter()
@@ -89,7 +89,7 @@ impl DualContractPreparer {
     }
 
     /// Lists baseline cube-scope settings for a forward dual-contraction stage on `hw`.
-    pub(crate) fn cube_settings(hw: &Hardware) -> Vec<CubeCompositionSettings> {
+    pub fn cube_settings(hw: &Hardware) -> Vec<CubeCompositionSettings> {
         let wrap = |dual_contract| CubeCompositionSettings {
             dual_contract: Some(dual_contract),
             ..CubeCompositionSettings::DEFAULT
@@ -116,7 +116,7 @@ impl DualContractPreparer {
     }
 
     /// Lists baseline hypercube-scope settings for a forward dual-contraction stage on `hw`.
-    pub(crate) fn hypercube_settings(hw: &Hardware) -> Vec<HypercubeCompositionSettings> {
+    pub fn hypercube_settings(hw: &Hardware) -> Vec<HypercubeCompositionSettings> {
         let has_merge = HypercubeOnlineSoftmaxMergeMicrokernel::runs_on(hw).is_ok();
         let last_arrival = has_merge.then_some([
             HypercubeDualContractSettings::LastArrivalUnstaged {
@@ -162,7 +162,7 @@ impl DualContractPreparer {
     ///
     /// Returns [`Decline`] when extents or elements are unsupported, the cache is codebook-packed,
     /// rows are ragged `RunDelimited`, or the microkernel or launch grid declines on `hw`.
-    pub(crate) fn prepare_unit(
+    pub fn prepare_unit(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &DualContractSpecs,
@@ -274,7 +274,7 @@ impl DualContractPreparer {
     ///
     /// Returns [`Decline`] when settings mismatch, operands or cache formats are unsupported, or
     /// the microkernel, word bindings, or launch grid decline on `hw`.
-    pub(crate) fn prepare_cube(
+    pub fn prepare_cube(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &DualContractSpecs,
@@ -327,7 +327,7 @@ impl DualContractPreparer {
         clippy::too_many_arguments,
         reason = "hypercube dual-contract preparation requires hardware, stage, specs, settings, workspace, contract, and estimate flag"
     )]
-    pub(crate) fn prepare_hypercube(
+    pub fn prepare_hypercube(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &DualContractSpecs,
@@ -439,14 +439,17 @@ fn prepare_cube_staged(
         PackedQueryGrid::from_specs(hw, specs, microkernel.seq_q(), microkernel.layout().heads)
             .into_cube_partitioning(specs, microkernel.tiling(), None, row_order);
     let storage = microkernel.stage_storage(partitioning.stage());
-    let extra_smem = contract.map_or(0, |c| c.extra_shared_memory_bytes);
     let resources = CubeResources {
         plane_width: hw.plane_dim()?,
-        shared_memory: microkernel
-            .shared_memory(hw, &item, &storage)
-            .saturating_add(extra_smem),
+        shared_memory: microkernel.shared_memory(hw, &item, &storage),
     };
-    let grid = Grid::with_cube_count(hw, partitioning.as_tile(), resources, cube_count)?;
+    let grid_resources = CubeResources {
+        shared_memory: resources
+            .shared_memory
+            .saturating_add(contract.map_or(0, |c| c.extra_shared_memory_bytes)),
+        ..resources
+    };
+    let grid = Grid::with_cube_count(hw, partitioning.as_tile(), grid_resources, cube_count)?;
     let (widths, bindings, served) = settle_widths(hw, specs, &microkernel, &partitioning, None);
     admit_word_bindings(widths, bindings)?;
 
@@ -507,12 +510,17 @@ fn prepare_cube_unstaged(
                 microkernel.page_steps(),
                 row_order,
             );
-    let extra_smem = contract.map_or(0, |c| c.extra_shared_memory_bytes);
     let resources = CubeResources {
         plane_width: hw.plane_dim()?,
-        shared_memory: microkernel.shared_memory(&item).saturating_add(extra_smem),
+        shared_memory: microkernel.shared_memory(&item),
     };
-    let grid = Grid::with_cube_count(hw, partitioning.as_tile(), resources, cube_count)?;
+    let grid_resources = CubeResources {
+        shared_memory: resources
+            .shared_memory
+            .saturating_add(contract.map_or(0, |c| c.extra_shared_memory_bytes)),
+        ..resources
+    };
+    let grid = Grid::with_cube_count(hw, partitioning.as_tile(), grid_resources, cube_count)?;
     let (widths, bindings, served) = settle_widths(hw, specs, &microkernel, &partitioning, None);
     let [sum, eq, ek, _ev, eo] = item.operand_elements();
     let meta = single_launch_meta(
@@ -538,10 +546,7 @@ fn prepare_cube_unstaged(
         StageStorage::STRIDED,
         meta,
         cube_dual_node(
-            CubeDualContractKind::Unstaged {
-                microkernel,
-                value_dim_count: specs.value_dim_count,
-            },
+            CubeDualContractKind::Unstaged { microkernel },
             specs.visibility,
             compact,
         ),
@@ -635,7 +640,6 @@ fn prepare_hypercube_unstaged(
         false => HypercubeDualContractKind::PartialUnstaged {
             microkernel,
             cube_count: merge.plane().splits(),
-            value_dim_count: merge.plane().val_dim(),
             packed,
         },
     };
@@ -1421,6 +1425,10 @@ mod tests {
         );
         assert_eq!(specs.cache, DualContractCacheLayout::Sequences);
         assert_eq!(specs.queries, DualContractQueryLayout::Dense);
+        assert_eq!(
+            specs.reading,
+            cubek_microkernel::dual_contract::DualContractReading::AsStored
+        );
 
         let paged = ForwardBuilder {
             visibility: BandVisibility::Window {

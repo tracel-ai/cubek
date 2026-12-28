@@ -8,7 +8,8 @@ use crate::kernels::{
 use crate::{Attention, AttentionStrategy};
 use cubecl::client::Client;
 use cubecl::features::{MmaConfig, TypeUsage};
-use cubecl::ir::FloatKind;
+use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+use cubecl::ir::{FloatKind, TargetProperties};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
@@ -95,6 +96,24 @@ pub fn offering_fp8() -> Hardware {
     devices::topology(&mut hw).max_vector_size = usize::MAX;
     hw
 }
+
+/// `hw` lacking every feature an attention routine reads: no planes, no stores reaching other
+/// cubes within a launch, no atomics, no matrix instruction and no copy engine.
+pub fn featureless(hw: Hardware) -> Hardware {
+    let mut hw = devices::without_matrix_instructions(devices::lacking_every_feature(hw));
+    devices::features(&mut hw).copy_async = false;
+    devices::features(&mut hw).matmul.ldmatrix_forms.clear();
+    hw
+}
+
+/// The caches an FP8 setting stores, keys and values: `e4m3` keys, `e4m3` values, and both.
+pub const FP8_CACHES: [(ElemType, ElemType); 3] = {
+    let (f16, e4m3) = (
+        ElemType::Float(FloatKind::F16),
+        ElemType::Float(FloatKind::E4M3),
+    );
+    [(e4m3, f16), (f16, e4m3), (e4m3, e4m3)]
+};
 
 /// A decode step, a prompt whose queries divide nothing, a wide group over a long cache, and a
 /// head dim of 128 in `f32`, the widest the leads are checked at.
@@ -301,4 +320,45 @@ pub fn assert_past_reads_as_within<C: core::fmt::Debug + Copy>(
     for (case, why) in declined {
         TestOutcome::refused(&case, &why).enforce();
     }
+}
+
+/// A 64 KiB shared-memory device offering 16×16×{16, 32} `f16` and `e4m3` CMMA and manual MMA
+/// under RDNA4 WMMA target properties.
+pub fn manual_mma_64k_lds() -> Hardware {
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+    const SHARED_MEMORY_BYTES: usize = 64 * 1024;
+    let squares = [F16, E4M3].map(|element| {
+        [16, 32].map(|k| MmaConfig {
+            a_type: element,
+            b_type: element,
+            cd_type: F32,
+            m: 16,
+            n: 16,
+            k,
+        })
+    });
+    let squares = squares.as_flattened();
+    let hw = devices::offering_cmma(devices::bare_h100(), squares.to_vec());
+    let mut hw = storing_fp8(devices::offering_mma(hw, squares.to_vec()));
+    devices::topology(&mut hw).max_shared_memory_size = SHARED_MEMORY_BYTES;
+    let target = TargetProperties {
+        mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
+    };
+    Hardware::new(hw.properties, &target)
+}
+
+/// Six query heads sharing one key head at head dim 256 over an `e4m3` KV cache with 8 queries
+/// and 4096 keys.
+pub fn fp8_verify_head_dim_256() -> AttentionRoutineProblem {
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
+    let heads = (1, 6, 1);
+    let positions = (8, 4096);
+    let dims = (256, 256);
+    let mut problem = AttentionRoutineProblem::dense(heads, positions, dims, F16);
+    problem.elements.rhs0 = E4M3;
+    problem.elements.rhs1 = E4M3;
+    problem
 }

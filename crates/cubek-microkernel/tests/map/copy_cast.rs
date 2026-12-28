@@ -42,14 +42,13 @@ fn plane_copy_cast_kernel(
     src1: ComptimeOption<&TileTensor<'static>>,
     dst1: ComptimeOption<&mut TileTensor<'static>>,
     partitioning: Partitioning,
-    #[comptime] microkernel: PlaneCopyCastMicrokernel,
 ) {
     let s0 = src0.tile(&partitioning);
     let d0 = dst0.tile_mut(&partitioning);
     let s1 = src1.map(|t| t.tile(&partitioning));
     let d1 = dst1.map(|t| t.tile_mut(&partitioning));
     for plane in &partitioning {
-        microkernel.runtime().copy_cast(&plane, &s0, &d0, &s1, &d1);
+        PlaneCopyCastMicrokernel::copy_cast(&plane, &s0, &d0, &s1, &d1);
     }
 }
 
@@ -180,7 +179,6 @@ impl ScopeChecker for PlaneCopyCastChecker {
                 src1_arg,
                 dst1_arg,
                 launcher.partitioning_arg(),
-                microkernel,
             );
         }
         Ok(written)

@@ -457,8 +457,8 @@ impl PlaneFragmentDualContractMicrokernel {
     }
 
     /// What its host functions compute from its resolved values.
-    fn plan(&self) -> PlaneFragmentAttentionPlan<'_> {
-        PlaneFragmentAttentionPlan { plane: self }
+    fn plan(&self) -> PlaneFragmentDualContractPlan<'_> {
+        PlaneFragmentDualContractPlan { plane: self }
     }
 
     /// [`candidates`](Microkernel::candidates) with the operands read in `read`: for each place
@@ -662,11 +662,11 @@ impl PlaneFragmentAttentionReading {
 }
 
 /// What the plane fragments' host functions compute from its resolved values.
-struct PlaneFragmentAttentionPlan<'a> {
+struct PlaneFragmentDualContractPlan<'a> {
     pub plane: &'a PlaneFragmentDualContractMicrokernel,
 }
 
-impl PlaneFragmentAttentionPlan<'_> {
+impl PlaneFragmentDualContractPlan<'_> {
     /// [`PlaneFragmentDualContractMicrokernel`]'s [`vectorize`](Microkernel::vectorize).
     fn vectorize(&self, vectorization: &mut Vectorization<DualContractOperand>) {
         if self.plane.value_pairs_b8 {

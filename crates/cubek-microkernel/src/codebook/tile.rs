@@ -18,11 +18,11 @@ use cubecl::{self as cubecl, cube, prelude::*};
 #[expand(derive(Clone))]
 pub struct TileStepReader<E: Float> {
     /// Operand tile with its whole-tensor scale factored out.
-    pub tile: Tile,
-    /// Whole-tensor scale factored out of [`tile`](Self::tile), or `1.0` when unscaled.
-    pub scale: f32,
+    tile: Tile,
+    /// Whole-tensor scale factored out of `tile`, or `1.0` when unscaled.
+    scale: f32,
     #[cube(comptime)]
-    pub element: PhantomData<E>,
+    element: PhantomData<E>,
 }
 
 #[cube]

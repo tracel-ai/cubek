@@ -168,6 +168,37 @@ impl<'a> AttentionBinder<'a> {
         let launcher = prepared
             .launcher(&self.tensors.client)
             .or_broken(ADMITTED_PLAN_RUNS)?;
+        self.bind_with_launcher(launcher, meta, query)
+    }
+
+    /// Binds every operand of `prepared` using a caller-supplied `grid` (used by IR-expansion
+    /// tests that prepare against a synthetic target device while building tensor handles on the
+    /// test client).
+    #[cfg(test)]
+    pub fn bind_for_grid(
+        &self,
+        prepared: &PreparedLaunch,
+        grid: &cubek_std::routine::Grid,
+        meta: &DualContractBindMeta,
+        query: &AttentionQueryArg,
+    ) -> Result<AttentionBinding, Decline> {
+        let launcher = grid
+            .launcher(&self.tensors.client, || {
+                (
+                    prepared.blueprint().partitioning().clone(),
+                    prepared.concrete_space().clone(),
+                )
+            })
+            .or_broken(ADMITTED_PLAN_RUNS)?;
+        self.bind_with_launcher(launcher, meta, query)
+    }
+
+    fn bind_with_launcher(
+        &self,
+        launcher: cubecl::tile::Launcher,
+        meta: &DualContractBindMeta,
+        query: &AttentionQueryArg,
+    ) -> Result<AttentionBinding, Decline> {
         let widths = meta.widths;
         let problem = &self.tensors.problem;
         let arg = |tensor: &PlainTensor,

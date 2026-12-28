@@ -233,7 +233,7 @@ impl Microkernel for CubeUnstagedDualContractMicrokernel {
 
 #[cube]
 impl CubeUnstagedDualContractMicrokernel {
-    /// [`HypercubeUnstagedDualContractMicrokernel::attention_partial`](crate::dual_contract::hypercube::HypercubeUnstagedDualContractMicrokernel::attention_partial)
+    /// [`HypercubeUnstagedDualContractMicrokernel::dual_contract_partial`](crate::dual_contract::hypercube::HypercubeUnstagedDualContractMicrokernel::dual_contract_partial)
     /// on this cube.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dual_contract_partial<
@@ -318,17 +318,17 @@ impl CubeUnstagedDualContractMicrokernel {
     }
 
     /// What its host functions compute from its resolved values.
-    fn plan(&self) -> CubeUnstagedAttentionPlan<'_> {
-        CubeUnstagedAttentionPlan { cube: self }
+    fn plan(&self) -> CubeUnstagedDualContractPlan<'_> {
+        CubeUnstagedDualContractPlan { cube: self }
     }
 }
 
 /// What the unstaged cube's host functions compute from its resolved values.
-struct CubeUnstagedAttentionPlan<'a> {
+struct CubeUnstagedDualContractPlan<'a> {
     pub cube: &'a CubeUnstagedDualContractMicrokernel,
 }
 
-impl CubeUnstagedAttentionPlan<'_> {
+impl CubeUnstagedDualContractPlan<'_> {
     /// [`CubeUnstagedDualContractMicrokernel::region_keys`].
     fn region_keys(&self) -> usize {
         self.cube.seq_kv() * self.cube.page_steps.map_or(1, NonZeroUsize::get)

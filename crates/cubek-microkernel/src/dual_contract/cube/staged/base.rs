@@ -320,7 +320,7 @@ impl Microkernel for CubeStagedDualContractMicrokernel {
 
 #[cube]
 impl CubeStagedDualContractMicrokernel {
-    /// [`HypercubeStagedDualContractMicrokernel::attention_partial`](crate::dual_contract::hypercube::HypercubeStagedDualContractMicrokernel::attention_partial)
+    /// [`HypercubeStagedDualContractMicrokernel::dual_contract_partial`](crate::dual_contract::hypercube::HypercubeStagedDualContractMicrokernel::dual_contract_partial)
     /// on this cube, one plane along its keys.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dual_contract_partial<EA: Float, EV: Float, N: Size>(
@@ -365,7 +365,7 @@ impl CubeStagedDualContractMicrokernel {
         )
     }
 
-    /// [`HypercubeStagedDualContractMicrokernel::attention_last_arrival`](crate::dual_contract::hypercube::HypercubeStagedDualContractMicrokernel::attention_last_arrival)
+    /// [`HypercubeStagedDualContractMicrokernel::dual_contract_last_arrival`](crate::dual_contract::hypercube::HypercubeStagedDualContractMicrokernel::dual_contract_last_arrival)
     /// on this cube, one plane along its keys.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dual_contract_last_arrival<EA: Float, EV: Float, E: Float, N: Size>(
@@ -414,7 +414,7 @@ impl CubeStagedDualContractMicrokernel {
         )
     }
 
-    /// [`HypercubeStagedDualContractMicrokernel::attention_shared`](crate::dual_contract::hypercube::HypercubeStagedDualContractMicrokernel::attention_shared)
+    /// [`HypercubeStagedDualContractMicrokernel::dual_contract_shared`](crate::dual_contract::hypercube::HypercubeStagedDualContractMicrokernel::dual_contract_shared)
     /// on this cube, one plane along its keys.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dual_contract_shared<EA: Float, EV: Float, E: Float, N: Size>(
@@ -564,8 +564,8 @@ impl CubeStagedDualContractMicrokernel {
     }
 
     /// What its host functions compute from its resolved values.
-    fn plan(&self) -> CubeStagedAttentionPlan<'_> {
-        CubeStagedAttentionPlan { cube: self }
+    fn plan(&self) -> CubeStagedDualContractPlan<'_> {
+        CubeStagedDualContractPlan { cube: self }
     }
 
     /// This cube as the tile runs it on `hw` for `item`: its ring laid out as the tile lays it,
@@ -591,11 +591,11 @@ impl CubeStagedDualContractMicrokernel {
 }
 
 /// What the staged cube's host functions compute from its resolved values.
-struct CubeStagedAttentionPlan<'a> {
+struct CubeStagedDualContractPlan<'a> {
     pub cube: &'a CubeStagedDualContractMicrokernel,
 }
 
-impl CubeStagedAttentionPlan<'_> {
+impl CubeStagedDualContractPlan<'_> {
     /// [`CubeStagedDualContractMicrokernel::tiling`].
     fn tiling(&self) -> Levels {
         self.cube

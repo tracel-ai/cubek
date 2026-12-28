@@ -421,7 +421,7 @@ pub fn execute_hypercube_dual_grad<EA: Numeric, EL: Numeric, D: ServedDestinatio
     let define!(Stage) = elem_type_of::<EL>();
     let rhs0_grad = served.tile();
     let raw = raw_outputs.as_mut().unwrap();
-    if comptime!(node.atomic_kv) {
+    if node.atomic_kv {
         let rhs1_grad = atomic_tile(&mut raw.atomic0, partitioning);
         let lhs_grad = atomic_tile(&mut raw.atomic1, partitioning);
         execute_hypercube_col_grad::<f32, Stage>(

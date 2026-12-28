@@ -168,6 +168,8 @@ pub struct DualContractSpecs {
     pub cache: DualContractCacheLayout,
     /// Physical row layout (`Dense` or `RunDelimited`).
     pub queries: DualContractQueryLayout,
+    /// Whether `f32` inputs may round to `tf32` on tensor-core instructions.
+    pub reading: DualContractReading,
 }
 
 impl DualContractSpecs {
@@ -241,6 +243,12 @@ impl DualContractSpecs {
             _ => DualContractQueryLayout::Dense,
         };
 
+        let rounded = lhs_b.rounded_tf32 || rhs0_b.rounded_tf32 || rhs1_b.rounded_tf32;
+        let reading = match rounded {
+            true => DualContractReading::Rounded,
+            false => DualContractReading::AsStored,
+        };
+
         let space = stage.problem.space();
         Ok(Self {
             batch_count: space.extent(B),
@@ -271,6 +279,7 @@ impl DualContractSpecs {
             },
             cache,
             queries,
+            reading,
         })
     }
 
@@ -321,7 +330,7 @@ impl DualContractSpecs {
         DualContractWorkItem {
             elements: self.elements,
             sum: Self::SUM,
-            reading: DualContractReading::Rounded,
+            reading: self.reading,
             cache: self.cache.kind(),
             group: self.group_count,
             head_dim: self.head_dim_count,
@@ -397,32 +406,48 @@ impl DualContractSpecs {
             ),
         }
     }
-}
 
-impl DualContractSpecs {
-    pub(crate) fn is_packed_cache(&self) -> bool {
+    /// Returns whether the cache operands are stored as codebook-packed words.
+    pub fn is_packed_cache(&self) -> bool {
         matches!(self.cache.kind(), DualContractCacheKind::Packed)
     }
 
-    pub(crate) fn is_ragged_queries(&self) -> bool {
+    /// Returns whether left-hand rows use ragged `RunDelimited` layout.
+    pub fn is_ragged_queries(&self) -> bool {
         self.ragged_total_count().is_some()
     }
 
-    pub(crate) fn admit_float_cache(&self) -> Result<(), Decline> {
+    /// Validates that the cache is stored as floating-point tensors rather than codebook words.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DUAL_CONTRACT_PACKED_UNREAD`] when the cache is codebook-packed.
+    pub fn admit_float_cache(&self) -> Result<(), Decline> {
         match self.is_packed_cache() {
             true => Err(DUAL_CONTRACT_PACKED_UNREAD),
             false => Ok(()),
         }
     }
 
-    pub(crate) fn admit_dense_queries(&self) -> Result<(), Decline> {
+    /// Validates that left-hand rows are dense rather than ragged `RunDelimited`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DUAL_CONTRACT_PACKED_QUERIES_UNREAD`] when rows are ragged.
+    pub fn admit_dense_queries(&self) -> Result<(), Decline> {
         match self.is_ragged_queries() {
             true => Err(DUAL_CONTRACT_PACKED_QUERIES_UNREAD),
             false => Ok(()),
         }
     }
 
-    pub(crate) fn admit_staged_cache(&self) -> Result<bool, Decline> {
+    /// Validates staged cube cache support, returning `true` when codebook-packed without QJL
+    /// residual fixup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DUAL_CONTRACT_STAGED_FIXUP_UNREAD`] when a codebook cache carries QJL fixup.
+    pub fn admit_staged_cache(&self) -> Result<bool, Decline> {
         match self.cache {
             DualContractCacheLayout::Packed {
                 has_qjl_residual: true,

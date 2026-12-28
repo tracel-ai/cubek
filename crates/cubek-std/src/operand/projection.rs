@@ -89,8 +89,9 @@ pub enum ProjectionKind {
         /// Dimension partitioned into variable-length runs.
         run_dim: Dimension,
         /// Total extent across all runs along `run_dim`, when known on the host for launch-grid
-        /// sizing. Excluded from structural compilation digests so dynamic run totals never trigger
-        /// kernel recompilation.
+        /// sizing. Excluded from compiled `CompositionBlueprint`s while included in
+        /// `StageCacheResolver` grid digests so dynamic run totals update the launch grid without
+        /// triggering kernel recompilation.
         total_extent_count: Option<usize>,
     },
     /// Coordinates resolved through a page table of fixed-size pages.

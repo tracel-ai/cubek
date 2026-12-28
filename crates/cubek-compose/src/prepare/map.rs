@@ -668,7 +668,7 @@ pub struct CopyCastBufferPair {
     /// Innermost column dimension of this pair.
     pub col_dim: Dimension,
     /// Extent along [`col_dim`](Self::col_dim).
-    pub col_extent: usize,
+    pub col_extent_count: usize,
     /// Source floating-point element type.
     pub src_elem: ElemType,
     /// Destination floating-point element type.
@@ -681,6 +681,7 @@ pub struct CopyCastBufferPair {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaneCopyCastSpecs {
     /// Leading outer dimensions shared by all cast buffers (omitting any unused group axis).
+    /// Arrival Usage.
     pub outer_dims: Vec<(Dimension, usize)>,
     /// Row dimension partitioned across planes.
     pub row_dim: Dimension,
@@ -753,7 +754,7 @@ impl PlaneCopyCastSpecs {
             .iter()
             .fold(self.row_count, |acc, &(_, ext)| acc.saturating_mul(ext));
         Some(UnitStridedCastSpecs {
-            element_count: rows.saturating_mul(self.primary.col_extent),
+            element_count: rows.saturating_mul(self.primary.col_extent_count),
             src_elem: self.primary.src_elem,
             dst_elem: self.primary.dst_elem,
         })
@@ -764,11 +765,11 @@ impl PlaneCopyCastSpecs {
     pub fn work_space(&self) -> Space {
         let mut dims = self.outer_dims.clone();
         dims.push((self.row_dim, self.row_count));
-        dims.push((self.primary.col_dim, self.primary.col_extent));
+        dims.push((self.primary.col_dim, self.primary.col_extent_count));
         if let Some(pair1) = self.paired
             && pair1.col_dim != self.primary.col_dim
         {
-            dims.push((pair1.col_dim, pair1.col_extent));
+            dims.push((pair1.col_dim, pair1.col_extent_count));
         }
         Space::new(&dims)
     }
@@ -841,7 +842,7 @@ fn extract_cast_pair<'a>(
             src_id: *src_id,
             dst_id: *dst_id,
             col_dim: *col_dim,
-            col_extent: space.extent(*col_dim),
+            col_extent_count: space.extent(*col_dim),
             src_elem: src_bind.storage_elem,
             dst_elem: dst_bind.storage_elem,
         },
@@ -1499,17 +1500,20 @@ impl MapPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
+        if specs.total_rows() == 0 {
+            return Err(cubek_microkernel::map::plane::COPY_CAST_NO_EXTENT);
+        }
         let col1 = specs.paired.and_then(|pair1| {
             if pair1.col_dim == specs.primary.col_dim {
                 None
             } else {
-                Some((pair1.col_dim, pair1.col_extent))
+                Some((pair1.col_dim, pair1.col_extent_count))
             }
         });
         let item = PlaneCopyCastWorkItem {
             row_dim: specs.row_dim,
             col0_dim: specs.primary.col_dim,
-            col0_extent_count: specs.primary.col_extent,
+            col0_extent_count: specs.primary.col_extent_count,
             col1,
         };
         let mk_settings = settings
@@ -1608,10 +1612,10 @@ impl MapPreparer {
         };
         let grid = StageExtractor::grid_for_contract(hw, &partitioning, resources, contract)?;
         let total_rows = specs.total_rows();
-        let out_elems0 = total_rows.saturating_mul(specs.primary.col_extent);
+        let out_elems0 = total_rows.saturating_mul(specs.primary.col_extent_count);
         let out_elems1 = specs
             .paired
-            .map_or(0, |p| total_rows.saturating_mul(p.col_extent));
+            .map_or(0, |p| total_rows.saturating_mul(p.col_extent_count));
         let cube_rows = partitioning
             .box_of(ComputeScope::Plane)
             .extent(specs.row_dim)
@@ -1651,28 +1655,28 @@ impl MapPreparer {
                     out_elems0 * (specs.primary.src_elem.size() + specs.primary.dst_elem.size());
                 let mut reads = vec![GlobalStream::new(
                     cube_rows
-                        * specs.primary.col_extent as u64
+                        * specs.primary.col_extent_count as u64
                         * specs.primary.src_elem.size() as u64,
-                    specs.primary.col_extent * specs.primary.src_elem.size(),
+                    specs.primary.col_extent_count * specs.primary.src_elem.size(),
                 )];
                 let mut writes = vec![GlobalStream::new(
                     cube_rows
-                        * specs.primary.col_extent as u64
+                        * specs.primary.col_extent_count as u64
                         * specs.primary.dst_elem.size() as u64,
-                    specs.primary.col_extent * specs.primary.dst_elem.size(),
+                    specs.primary.col_extent_count * specs.primary.dst_elem.size(),
                 )];
-                let mut cube_ops = cube_rows * specs.primary.col_extent as u64;
+                let mut cube_ops = cube_rows * specs.primary.col_extent_count as u64;
                 if let Some(pair1) = specs.paired {
                     total_bytes += out_elems1 * (pair1.src_elem.size() + pair1.dst_elem.size());
                     reads.push(GlobalStream::new(
-                        cube_rows * pair1.col_extent as u64 * pair1.src_elem.size() as u64,
-                        pair1.col_extent * pair1.src_elem.size(),
+                        cube_rows * pair1.col_extent_count as u64 * pair1.src_elem.size() as u64,
+                        pair1.col_extent_count * pair1.src_elem.size(),
                     ));
                     writes.push(GlobalStream::new(
-                        cube_rows * pair1.col_extent as u64 * pair1.dst_elem.size() as u64,
-                        pair1.col_extent * pair1.dst_elem.size(),
+                        cube_rows * pair1.col_extent_count as u64 * pair1.dst_elem.size() as u64,
+                        pair1.col_extent_count * pair1.dst_elem.size(),
                     ));
-                    cube_ops += cube_rows * pair1.col_extent as u64;
+                    cube_ops += cube_rows * pair1.col_extent_count as u64;
                 }
                 estimate.demand = Some(Work {
                     bytes: total_bytes,

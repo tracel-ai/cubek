@@ -13,14 +13,15 @@ use cubek_compose::settings::{
     PlaneStageSettings, RowDotSettings, ScopeSettings, UnitColGradMicrokernelSettings,
     UnitCompositionSettings, UnitDualContractGradSettings, UnitRowGradMicrokernelSettings,
 };
+use cubek_std::microkernel::FRAGMENTS_AHEAD;
 
 /// Crate-private behavior struct mapping attention-backward strategy knobs onto `cubek-compose`
 /// [`ScopeSettings`].
-pub(crate) struct AttentionBackwardScheduleMapper;
+pub struct AttentionBackwardScheduleMapper;
 
 impl AttentionBackwardScheduleMapper {
     /// Maps unit row-gradient (`dQ`, `delta`) settings onto [`ScopeSettings::Unit`].
-    pub(crate) const fn map_unit_row(
+    pub const fn map_unit_row(
         microkernel: UnitRowGradMicrokernelSettings,
         plane_count: NonZeroUsize,
     ) -> ScopeSettings {
@@ -34,7 +35,7 @@ impl AttentionBackwardScheduleMapper {
     }
 
     /// Maps unit column-gradient (`dK`, `dV`) settings onto [`ScopeSettings::Unit`].
-    pub(crate) const fn map_unit_col(
+    pub const fn map_unit_col(
         microkernel: UnitColGradMicrokernelSettings,
         plane_count: NonZeroUsize,
     ) -> ScopeSettings {
@@ -48,7 +49,7 @@ impl AttentionBackwardScheduleMapper {
     }
 
     /// Maps plane fragment row-gradient (`dQ`, `delta`) settings onto [`ScopeSettings::Plane`].
-    pub(crate) const fn map_plane_row(
+    pub const fn map_plane_row(
         microkernel: PlaneRowGradMicrokernelSettings,
         plane_count: NonZeroUsize,
         pipelining: Pipelining,
@@ -66,7 +67,7 @@ impl AttentionBackwardScheduleMapper {
     }
 
     /// Maps plane fragment column-gradient (`dK`, `dV`) settings onto [`ScopeSettings::Plane`].
-    pub(crate) const fn map_plane_col(
+    pub const fn map_plane_col(
         microkernel: PlaneColGradMicrokernelSettings,
         plane_count: NonZeroUsize,
         pipelining: Pipelining,
@@ -84,7 +85,7 @@ impl AttentionBackwardScheduleMapper {
     }
 
     /// Maps cube staged row-gradient (`dQ`, `delta`) settings onto [`ScopeSettings::Cube`].
-    pub(crate) const fn map_cube_row(
+    pub const fn map_cube_row(
         microkernel: CubeRowGradMicrokernelSettings,
         pipelining: Pipelining,
     ) -> ScopeSettings {
@@ -98,7 +99,7 @@ impl AttentionBackwardScheduleMapper {
     }
 
     /// Maps cube staged column-gradient (`dK`, `dV`) settings onto [`ScopeSettings::Cube`].
-    pub(crate) const fn map_cube_col(
+    pub const fn map_cube_col(
         microkernel: CubeColGradMicrokernelSettings,
         pipelining: Pipelining,
         key_heads: KeyHeads,
@@ -115,7 +116,7 @@ impl AttentionBackwardScheduleMapper {
 
     /// Maps hypercube joint-gradient (`dK`, `dV`, atomic `dQ`) settings onto
     /// [`ScopeSettings::Hypercube`].
-    pub(crate) const fn map_hypercube_joint(
+    pub const fn map_hypercube_joint(
         microkernel: HypercubeColGradMicrokernelSettings,
         pipelining: Pipelining,
         key_heads: KeyHeads,
@@ -131,7 +132,7 @@ impl AttentionBackwardScheduleMapper {
     }
 
     /// Maps standalone plane row-dot (`delta`) settings onto [`ScopeSettings::Plane`].
-    pub(crate) const fn map_delta(microkernel: PlaneRowDotMicrokernelSettings) -> ScopeSettings {
+    pub const fn map_delta(microkernel: PlaneRowDotMicrokernelSettings) -> ScopeSettings {
         ScopeSettings::Plane(PlaneCompositionSettings {
             planes_per_cube_count: 1,
             stage: Some(PlaneStageSettings::RowDot(RowDotSettings { microkernel })),
@@ -140,11 +141,29 @@ impl AttentionBackwardScheduleMapper {
     }
 
     /// Maps plane copy-cast settings onto [`ScopeSettings::Plane`].
-    pub(crate) const fn map_copy_cast() -> ScopeSettings {
+    pub const fn map_copy_cast() -> ScopeSettings {
         ScopeSettings::Plane(PlaneCompositionSettings {
             planes_per_cube_count: 1,
             stage: Some(PlaneStageSettings::CopyCast(PlaneCopyCastSettings::DEFAULT)),
             ..PlaneCompositionSettings::DEFAULT
         })
+    }
+
+    /// The settings `settings` makes of each of `rings` with its products' fragments loaded ahead
+    /// ([`FRAGMENTS_AHEAD`]), each ring's whole load left to the race's other settings.
+    pub fn fragments_ahead<S>(
+        rings: [Pipelining; 2],
+        settings: impl Fn(Pipelining) -> S,
+    ) -> Vec<S> {
+        rings
+            .into_iter()
+            .flat_map(|ring| FRAGMENTS_AHEAD.map(|fragments| ring.with_fragments(fragments)))
+            .map(settings)
+            .collect()
+    }
+
+    /// Maps every non-lead microkernel setting in `items` (skipping the first) with `build`.
+    pub fn non_lead<T, S>(items: Vec<T>, build: impl Fn(T) -> S) -> impl Iterator<Item = S> {
+        items.into_iter().skip(1).map(build)
     }
 }

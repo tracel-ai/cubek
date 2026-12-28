@@ -60,6 +60,7 @@ pub const ENCODED_STORE_NEEDS_CUBE: &str =
     "plane row reduction requires a plain output store; encoded stores require cube scope";
 const UNSUPPORTED_ROW_DOT: &str =
     "stage does not match a float Map(Mul) -> Reduce(Sum) trailing-dimension row dot product";
+const EMPTY_ROW_DOT_ROWS: &str = "row dot product requires non-zero row extents";
 
 const PROLOGUE_INPUT_COUNT: usize = 1;
 const SCALAR_POST_INPUT_COUNT: usize = 3;
@@ -232,6 +233,7 @@ impl RowReduceSpecs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowDotSpecs {
     /// Leading batch/head dimensions preserved intact in the output.
+    /// Arrival Usage.
     pub outer_dims: Vec<(Dimension, usize)>,
     /// Row dimension partitioned across units within each plane.
     pub row_dim: Dimension,
@@ -404,6 +406,11 @@ impl RowReducePreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
+        if specs.total_rows() == 0 {
+            return Err(Decline::Unserved {
+                why: EMPTY_ROW_DOT_ROWS,
+            });
+        }
         let item = RowDotWorkItem {
             row_dim: specs.row_dim,
             reduce_dim: specs.reduce_dim,

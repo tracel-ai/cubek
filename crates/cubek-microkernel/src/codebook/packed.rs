@@ -5,14 +5,15 @@ use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
 /// Step reader that decodes packed codebook words on the fly via [`Tile::decoded`], with an
-/// optional QJL sign-codebook residual tile (`fixup`) appended as the second half of each row.
+/// optional QJL sign-codebook residual tile appended as the second half of each row.
 ///
 /// # Assumptions
 ///
-/// - `tile` (and `fixup` when present) carry codebook-packed words and per-row norms readable
-///   through [`Tile::decoded`].
-/// - When `fixup` is present, `line_count` passed to [`CodebookStepReader::read_step`] is even,
-///   with the first half addressing `tile` and the second half addressing `fixup`.
+/// - The primary tile (and optional residual tile) carry codebook-packed words and per-row norms
+///   readable through [`Tile::decoded`].
+/// - When a residual tile is present, `line_count` passed to [`CodebookStepReader::read_step`] is
+///   even, with the first half addressing the primary tile and the second half addressing the
+///   residual tile.
 ///
 /// # Guarantees
 ///
@@ -21,9 +22,17 @@ use cubecl::{self as cubecl, cube, prelude::*};
 #[derive(CubeType, Clone)]
 pub struct PackedCodebookStepReader {
     /// Primary codebook-packed operand tile.
-    pub tile: Tile,
+    tile: Tile,
     /// Optional QJL residual sign-codebook tile sharing the same packed words and page table.
-    pub fixup: ComptimeOption<Tile>,
+    fixup: ComptimeOption<Tile>,
+}
+
+#[cube]
+impl PackedCodebookStepReader {
+    /// Constructs a packed codebook step reader over `tile` and an optional QJL residual `fixup`.
+    pub fn new(tile: Tile, fixup: ComptimeOption<Tile>) -> PackedCodebookStepReader {
+        PackedCodebookStepReader { tile, fixup }
+    }
 }
 
 #[cube]
@@ -39,16 +48,13 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
     ) -> Array<Vector<f32, N>> {
         let qjl = self.fixup.is_some();
         let window = self.tile.at(step);
-
-        // Without a fix-up, the operand stands in for it and is never read through it.
-        let fixup = if comptime!(qjl) {
-            self.fixup.clone().unwrap().at(step)
-        } else {
-            window.clone()
-        };
+        let fixup = resolve_fixup(&window, &self.fixup, step, qjl);
 
         let (read, fixup) = (window.decoded::<f32, N>(), fixup.decoded::<f32, N>());
-        let half = comptime!(if qjl { line_count / 2 } else { line_count });
+        let half = comptime!(match qjl {
+            true => line_count / 2,
+            false => line_count,
+        });
 
         // Where the units' lines tile the row exactly, every line a unit takes lies in it: only
         // the step is tested, once, and a step's lines are read in one block, sharing its row.
@@ -99,6 +105,22 @@ impl<N: Size> CodebookStepReader<N> for PackedCodebookStepReader {
             tile: self.tile.at(region),
             fixup: self.fixup.clone().map(|fixup| fixup.at(region)),
         }
+    }
+}
+
+/// Windows the QJL fix-up tile to `step` when present, or aliases `window` (never read when
+/// `!qjl`).
+#[cube]
+fn resolve_fixup(
+    window: &Tile,
+    fixup: &ComptimeOption<Tile>,
+    step: &Region,
+    #[comptime] qjl: bool,
+) -> Tile {
+    if qjl {
+        fixup.clone().unwrap().at(step)
+    } else {
+        window.clone()
     }
 }
 

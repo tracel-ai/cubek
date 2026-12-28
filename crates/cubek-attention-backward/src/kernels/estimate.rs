@@ -1,7 +1,6 @@
 //! Whole-problem demand for [`AttentionBackwardProblem`] and estimation invariant tests.
 
 use crate::kernels::AttentionBackwardProblem;
-use cubecl::ir::ElemType;
 use cubecl::tune::Work;
 use cubek_compose::settings::DualContractGradOperand;
 use cubek_std::routine::EstimatedProblem;
@@ -22,19 +21,6 @@ impl EstimatedProblem for AttentionBackwardProblem {
     }
 }
 
-impl AttentionBackwardProblem {
-    /// Bytes `operand` holds over the whole problem, stored at `element`.
-    fn bytes_of(&self, operand: DualContractGradOperand, element: ElemType) -> usize {
-        let space = self.space();
-        let elements: usize = operand
-            .dimensions()
-            .iter()
-            .map(|&dimension| space.extent(dimension))
-            .product();
-        elements * element.size()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -49,7 +35,7 @@ mod tests {
     };
     use core::num::NonZeroUsize;
     use cubecl::features::MmaConfig;
-    use cubecl::ir::{FloatKind, Type};
+    use cubecl::ir::{ElemType, FloatKind, Type};
     use cubecl::tile::stage::Pipelining;
     use cubek_compose::settings::{CubeColGradMicrokernelSettings, UnitRowGradMicrokernelSettings};
     use cubek_std::band::BandVisibility as AttentionVisibility;

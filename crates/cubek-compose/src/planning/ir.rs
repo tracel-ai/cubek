@@ -201,8 +201,6 @@ pub enum CubeDualContractKind {
     Unstaged {
         /// Resolved cube unstaged dual-contraction microkernel.
         microkernel: CubeUnstagedDualContractMicrokernel,
-        /// Value feature dimension extent in elements.
-        value_dim_count: usize,
     },
 }
 
@@ -236,8 +234,6 @@ pub enum HypercubeDualContractKind {
         microkernel: HypercubeUnstagedDualContractMicrokernel,
         /// Number of cubes splitting each row box along the step axis.
         cube_count: usize,
-        /// Value feature dimension extent in elements.
-        value_dim_count: usize,
         /// Whether steps are decoded from a codebook-packed cache.
         packed: bool,
     },

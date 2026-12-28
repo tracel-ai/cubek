@@ -135,11 +135,11 @@ impl OnlineSoftmaxMergeSpecs {
 }
 
 /// Pure launch preparer for plane-scope standalone online-softmax partial-state merge stages.
-pub(crate) struct OnlineSoftmaxMergePreparer;
+pub struct OnlineSoftmaxMergePreparer;
 
 impl OnlineSoftmaxMergePreparer {
     /// Lists plane-scope settings for a standalone online-softmax merge stage on `hw`.
-    pub(crate) fn plane_settings(hw: &Hardware) -> Vec<PlaneCompositionSettings> {
+    pub fn plane_settings(hw: &Hardware) -> Vec<PlaneCompositionSettings> {
         if hw.plane_dim().is_err() {
             return Vec::new();
         }
@@ -158,7 +158,7 @@ impl OnlineSoftmaxMergePreparer {
     ///
     /// Returns [`Decline`] when any extent is zero, `hw` lacks a committed plane width, or the
     /// launch grid or `contract` declines on `hw`.
-    pub(crate) fn prepare_plane(
+    pub fn prepare_plane(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &OnlineSoftmaxMergeSpecs,
@@ -366,5 +366,43 @@ mod tests {
         )
         .expect_err("declines without committed plane width");
         assert!(!err.is_broken());
+    }
+
+    #[test]
+    fn extract_preserves_batch_head_group_query_dims_without_dynamic_marking() {
+        let h100 = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[
+            (B, 2),
+            (KV, 4),
+            (G, 2),
+            (Q, 1),
+            (SPLIT, 8),
+            (DV, 64),
+        ]));
+        let partials = pc.input(&[B, KV, G, Q, SPLIT, DV]);
+        let out = pc.reduce_into(
+            partials,
+            Algebra::OnlineSoftmax,
+            &[SPLIT],
+            &[B, KV, G, Q, DV],
+            None,
+        );
+        pc.output(out);
+        let bindings = [
+            OperandBindingSpec::plain(partials, F32),
+            OperandBindingSpec::plain(out, F16),
+        ];
+        let plan = ExecutionPlan::plan(&h100, pc, &bindings).expect("plan compiles");
+        let specs = super::OnlineSoftmaxMergeSpecs::extract(&plan.stages()[0])
+            .expect("online softmax merge specs extract");
+        assert_eq!(
+            (
+                specs.batch_count,
+                specs.kv_head_count,
+                specs.group_count,
+                specs.query_count
+            ),
+            (2, 4, 2, 1)
+        );
     }
 }

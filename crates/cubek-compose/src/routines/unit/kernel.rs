@@ -31,6 +31,9 @@ use crate::routines::dual_contract::{elem_type_of, execute_unit_dual_contract};
 use crate::routines::dual_contract_grad::execute_unit_dual_grad;
 use crate::routines::reduce_input::serve_reduce_input;
 
+/// Sole 1-D work dimension for flat unit-scope helper kernels (`strided_cast`, `index_compose`).
+const HELPER_1D_DIM: Dimension = Dimension(0);
+
 /// Runs a unit-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
 ///
@@ -626,9 +629,8 @@ fn run_unit_strided_cast_loop<Src: Float, Dst: Float>(
     elements: usize,
     partitioning: &Partitioning,
 ) {
-    let dim = comptime!(Dimension(0));
     for unit in partitioning {
-        let element = unit.origin(dim);
+        let element = unit.origin(HELPER_1D_DIM);
         if element < elements {
             UnitStridedCastMicrokernel::strided_cast::<Src, Dst>(src, dst, element);
         }
@@ -641,7 +643,6 @@ fn run_unit_index_compose(
     raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
 ) {
-    let dim = comptime!(Dimension(0));
     let blocks = operands.raw_input0().as_tensor::<u32>();
     let pages = operands.raw_input1().as_tensor::<u32>();
     let mut out = raw_outputs
@@ -654,44 +655,92 @@ fn run_unit_index_compose(
     let listed = operands.u32_scalar(0usize);
     let page_blocks = operands.u32_scalar(2usize);
     let last_page = operands.u32_scalar(3usize);
-    let total = out.len();
 
     if operands.has_divmod0() {
-        let blocks_per_page = operands.divmod0();
-        for unit in partitioning {
-            let entry = unit.origin(dim);
-            if entry < total {
-                let entry_u32 = entry as u32;
-                let sequence = (entry_u32 / listed) as usize;
-                let slot = (entry_u32 % listed) as usize;
-                UnitIndexComposeMicrokernel::index_compose(
-                    blocks,
-                    pages,
-                    &mut out,
-                    sequence,
-                    slot,
-                    blocks_per_page,
-                    page_blocks,
-                    last_page,
-                );
-            }
-        }
+        run_unit_index_compose_fast(
+            blocks,
+            pages,
+            &mut out,
+            listed,
+            operands.divmod0(),
+            page_blocks,
+            last_page,
+            partitioning,
+        );
     } else {
-        let blocks_per_page = operands.u32_scalar(1usize);
-        for unit in partitioning {
-            let entry = unit.origin(dim);
-            if entry < total {
-                let entry_u32 = entry as u32;
-                let sequence = (entry_u32 / listed) as usize;
-                let slot = (entry_u32 % listed) as usize;
-                let block = blocks[sequence * blocks.stride(0) + slot * blocks.stride(1)];
-                let column = ((block / blocks_per_page) as usize).min(pages.shape(1) - 1);
-                let within = block % blocks_per_page;
-                let page =
-                    pages[sequence * pages.stride(0) + column * pages.stride(1)].min(last_page);
-                let at = sequence * out.stride(0) + slot * out.stride(1);
-                out[at] = page * page_blocks + within;
-            }
+        run_unit_index_compose_plain(
+            blocks,
+            pages,
+            &mut out,
+            listed,
+            operands.u32_scalar(1usize),
+            page_blocks,
+            last_page,
+            partitioning,
+        );
+    }
+}
+
+#[cube]
+fn run_unit_index_compose_fast(
+    blocks: &Tensor<u32>,
+    pages: &Tensor<u32>,
+    out: &mut Tensor<u32>,
+    listed: u32,
+    blocks_per_page: cubecl::std::FastDivmod<u32>,
+    page_blocks: u32,
+    last_page: u32,
+    partitioning: &Partitioning,
+) {
+    let total = out.len();
+    for unit in partitioning {
+        let entry = unit.origin(HELPER_1D_DIM);
+        if entry < total {
+            let entry_u32 = entry as u32;
+            let sequence = (entry_u32 / listed) as usize;
+            let slot = (entry_u32 % listed) as usize;
+            UnitIndexComposeMicrokernel::index_compose(
+                blocks,
+                pages,
+                out,
+                sequence,
+                slot,
+                blocks_per_page,
+                page_blocks,
+                last_page,
+            );
+        }
+    }
+}
+
+#[cube]
+fn run_unit_index_compose_plain(
+    blocks: &Tensor<u32>,
+    pages: &Tensor<u32>,
+    out: &mut Tensor<u32>,
+    listed: u32,
+    blocks_per_page: u32,
+    page_blocks: u32,
+    last_page: u32,
+    partitioning: &Partitioning,
+) {
+    let total = out.len();
+    for unit in partitioning {
+        let entry = unit.origin(HELPER_1D_DIM);
+        if entry < total {
+            let entry_u32 = entry as u32;
+            let sequence = (entry_u32 / listed) as usize;
+            let slot = (entry_u32 % listed) as usize;
+            UnitIndexComposeMicrokernel::index_compose_plain(
+                blocks,
+                pages,
+                out,
+                sequence,
+                slot,
+                blocks_per_page,
+                page_blocks,
+                last_page,
+            );
         }
     }
 }

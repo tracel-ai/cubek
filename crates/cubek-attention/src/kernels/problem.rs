@@ -403,6 +403,7 @@ impl Composable for AttentionRoutineProblem {
         let binding = |id: TensorId, op: DualContractOperand, inner_dim: Dimension| {
             OperandBindingSpec::plain(id, self.elements.get(op))
                 .with_inner_dim(inner_dim)
+                .with_rounded_tf32(op != DualContractOperand::Out)
                 .with_placement(Placement {
                     elem_alignment: self.elem_alignments.get(op),
                     start_bytes: self.start_bytes.get(op),

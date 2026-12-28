@@ -2,7 +2,7 @@ use core::fmt::{self, Display};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::{Dimension, Levels, Region, Tile};
-use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
+use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
     ArithmeticInstruction, CubePlanes, KernelEstimate, Microkernel, UnitWork,
@@ -110,10 +110,9 @@ impl Display for PlaneCopyCastMicrokernelSettings {
 /// - Every cell of `dst0` in `plane` holds the element cast of `src0`, and when `src1`/`dst1` are
 ///   present, every cell of `dst1` in `plane` holds the element cast of `src1`.
 /// - Issues no barrier and runs on every device with a dispatch plane size.
-#[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PlaneCopyCastMicrokernel {
     /// Number of rows copied per plane.
-    #[cube(comptime)]
     row_count: NonZeroUsize,
 }
 
@@ -150,7 +149,6 @@ impl PlaneCopyCastMicrokernel {
     /// Copies and casts `src0` into `dst0` over `plane`, and when `src1`/`dst1` are present,
     /// copies and casts `src1` into `dst1` over the same `plane`.
     pub fn copy_cast(
-        &self,
         plane: &Region,
         src0: &Tile,
         dst0: &Tile,

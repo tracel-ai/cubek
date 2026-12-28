@@ -58,7 +58,7 @@ impl StepRun {
     }
 }
 
-/// The body of [`CubeStagedDualContractMicrokernel::attention`].
+/// The body of [`CubeStagedDualContractMicrokernel::dual_contract`].
 #[cube]
 pub fn cube_staged_dual_contract_microkernel<EA: Float, EV: Float>(
     cube: &Region,
@@ -91,7 +91,7 @@ pub fn cube_staged_dual_contract_microkernel<EA: Float, EV: Float>(
     store_box_rows(&mut planes, cube, out, logsumexp);
 }
 
-/// The body of [`CubeStagedDualContractMicrokernel::attention_partial`]: the cube's run walked with
+/// The body of [`CubeStagedDualContractMicrokernel::dual_contract_partial`]: the cube's run walked with
 /// planes that read its stage (`staged_walk`), then each plane's partial left in its slot.
 #[cube]
 pub fn cube_staged_dual_contract_partial_microkernel<EA: Float, EV: Float, N: Size>(
@@ -144,7 +144,7 @@ pub fn cube_staged_dual_contract_partial_microkernel<EA: Float, EV: Float, N: Si
     )
 }
 
-/// The body of [`CubeStagedDualContractMicrokernel::attention_last_arrival`]: the cube's interleaved
+/// The body of [`CubeStagedDualContractMicrokernel::dual_contract_last_arrival`]: the cube's interleaved
 /// run walked with planes that read its stage (`staged_walk`), then its rows written directly into
 /// `out` when `turn.active_cube_count == 1`, else stored into its slot for the box's last-arriving
 /// cube to merge and reset the box's arrival counter.
@@ -218,7 +218,7 @@ pub fn cube_staged_dual_contract_last_arrival_microkernel<
     }
 }
 
-/// The body of [`CubeStagedDualContractMicrokernel::attention_shared`]: the cube's run walked with
+/// The body of [`CubeStagedDualContractMicrokernel::dual_contract_shared`]: the cube's run walked with
 /// planes that read its stage (`staged_walk`), then its rows normalized into the box's output where
 /// it is the box's only holder, else left in its slot for the last holder to merge.
 #[cube]

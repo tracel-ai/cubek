@@ -5,7 +5,7 @@ use crate::dual_contract::{Q, StepRange, VisibleSteps};
 use cubecl::tile::{Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// The body of [`PlaneShuffleDualContractMicrokernel::attention`].
+/// The body of [`PlaneShuffleDualContractMicrokernel::dual_contract`].
 #[cube]
 pub fn plane_shuffle_dual_contract_microkernel<
     EA: Float,

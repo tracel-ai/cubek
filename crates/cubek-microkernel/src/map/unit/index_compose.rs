@@ -100,9 +100,10 @@ impl Microkernel for UnitIndexComposeMicrokernel {
 
 #[cube]
 impl UnitIndexComposeMicrokernel {
-    /// Composes `out[sequence, slot]` from `blocks[sequence, slot]` and `pages[sequence, ..]`:
-    /// splits `block` by `blocks_per_page` into `(column, within)`, clamps `column` to the
-    /// sequence's page table and `page` to `last_page`, and writes `page * page_blocks + within`.
+    /// Composes `out[sequence, slot]` from `blocks[sequence, slot]` and `pages[sequence, ..]`
+    /// using precomputed [`FastDivmod`] division by `blocks_per_page`: splits `block` into
+    /// `(column, within)`, clamps `column` to the sequence's page table and `page` to `last_page`,
+    /// and writes `page * page_blocks + within`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the three tables, the entry's place and the three counts it is composed from"
@@ -119,11 +120,69 @@ impl UnitIndexComposeMicrokernel {
     ) {
         let block = blocks[sequence * blocks.stride(0) + slot * blocks.stride(1)];
         let (column, within) = blocks_per_page.div_mod(block);
-        let column = (column as usize).min(pages.shape(1) - 1);
-        let page = pages[sequence * pages.stride(0) + column * pages.stride(1)].min(last_page);
-        let at = sequence * out.stride(0) + slot * out.stride(1);
-        out[at] = page * page_blocks + within;
+        write_composed_entry(
+            pages,
+            out,
+            sequence,
+            slot,
+            column,
+            within,
+            page_blocks,
+            last_page,
+        );
     }
+
+    /// As [`index_compose`](Self::index_compose), dividing `block` by a runtime `u32`
+    /// `blocks_per_page` when no precomputed [`FastDivmod`] is supplied.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the three tables, the entry's place and the three counts it is composed from"
+    )]
+    pub fn index_compose_plain(
+        blocks: &Tensor<u32>,
+        pages: &Tensor<u32>,
+        out: &mut Tensor<u32>,
+        sequence: usize,
+        slot: usize,
+        blocks_per_page: u32,
+        page_blocks: u32,
+        last_page: u32,
+    ) {
+        let block = blocks[sequence * blocks.stride(0) + slot * blocks.stride(1)];
+        let column = block / blocks_per_page;
+        let within = block % blocks_per_page;
+        write_composed_entry(
+            pages,
+            out,
+            sequence,
+            slot,
+            column,
+            within,
+            page_blocks,
+            last_page,
+        );
+    }
+}
+
+#[cube]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "page table, output table, entry coordinates, split block indices, and bounds"
+)]
+fn write_composed_entry(
+    pages: &Tensor<u32>,
+    out: &mut Tensor<u32>,
+    sequence: usize,
+    slot: usize,
+    column: u32,
+    within: u32,
+    page_blocks: u32,
+    last_page: u32,
+) {
+    let column = (column as usize).min(pages.shape(1) - 1);
+    let page = pages[sequence * pages.stride(0) + column * pages.stride(1)].min(last_page);
+    let at = sequence * out.stride(0) + slot * out.stride(1);
+    out[at] = page * page_blocks + within;
 }
 
 #[cfg(test)]

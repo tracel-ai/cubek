@@ -130,8 +130,8 @@ impl UnitDualContractMicrokernel {
     }
 
     /// What its host functions compute from its resolved values.
-    fn plan(&self) -> UnitAttentionPlan<'_> {
-        UnitAttentionPlan { unit: self }
+    fn plan(&self) -> UnitDualContractPlan<'_> {
+        UnitDualContractPlan { unit: self }
     }
 }
 
@@ -229,11 +229,11 @@ impl DualContractMicrokernel for UnitDualContractMicrokernel {
 }
 
 /// What the unit's host functions compute from its resolved values.
-struct UnitAttentionPlan<'a> {
+struct UnitDualContractPlan<'a> {
     pub unit: &'a UnitDualContractMicrokernel,
 }
 
-impl UnitAttentionPlan<'_> {
+impl UnitDualContractPlan<'_> {
     /// [`UnitDualContractMicrokernel::step_tiling`].
     fn step_tiling(&self) -> Levels {
         let unit = self.unit;

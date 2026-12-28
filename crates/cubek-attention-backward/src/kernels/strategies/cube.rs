@@ -3,11 +3,9 @@
 
 use crate::kernels::binder::AttentionBackwardBinder;
 use crate::kernels::schedule_mapper::AttentionBackwardScheduleMapper;
-use crate::kernels::strategies::base::non_lead;
 use crate::kernels::{
     AttentionBackwardLaunch, AttentionBackwardLhsGradProblem, AttentionBackwardProblem,
     AttentionBackwardRhsGradProblem, AttentionBackwardTensors, KeyHeads, KeyHeadsBlueprint,
-    fragments_ahead,
 };
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
@@ -73,14 +71,14 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
     /// apart.
     fn settings(&self, hw: &Hardware) -> Vec<Self::Settings> {
         let lead = CubeStagedAttentionBackwardSettings::DEFAULT;
-        let queries = non_lead(
+        let queries = AttentionBackwardScheduleMapper::non_lead(
             CubeDualContractGradSettings::listed_row_microkernels(hw),
             |query_gradient| Self::Settings {
                 query_gradient,
                 ..lead
             },
         );
-        let keys = non_lead(
+        let keys = AttentionBackwardScheduleMapper::non_lead(
             CubeDualContractGradSettings::listed_col_microkernels(hw),
             |key_gradient| Self::Settings {
                 key_gradient,
@@ -89,9 +87,10 @@ impl AttentionBackwardLaunch for CubeStagedAttentionBackward {
         );
         let rings = [Pipelining::DOUBLE].map(|pipelining| Self::Settings { pipelining, ..lead });
         // The lead's ring and two stages in flight, each with its fragments loaded ahead.
-        let ahead = fragments_ahead([lead.pipelining, Pipelining::DOUBLE], |pipelining| {
-            Self::Settings { pipelining, ..lead }
-        });
+        let ahead = AttentionBackwardScheduleMapper::fragments_ahead(
+            [lead.pipelining, Pipelining::DOUBLE],
+            |pipelining| Self::Settings { pipelining, ..lead },
+        );
         // A key walk holding its score in fragments runs nothing but its products between two
         // fills, so its next stage lands under them: each such setting with two stages in
         // flight.

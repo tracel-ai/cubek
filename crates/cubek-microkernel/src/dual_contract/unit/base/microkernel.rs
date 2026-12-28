@@ -4,8 +4,8 @@ use cubecl::tile::ops::softmax::OnlineSoftmax;
 use cubecl::tile::{Region, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 
-/// The body of [`UnitDualContractMicrokernel::attention`](super::UnitDualContractMicrokernel::attention):
-/// each step taken into the rows by `unit_attention_step`, then the rows normalized and drained.
+/// The body of [`UnitDualContractMicrokernel::dual_contract`](super::UnitDualContractMicrokernel::dual_contract):
+/// each step taken into the rows by `unit_dual_contract_step`, then the rows normalized and drained.
 /// The scale each side shares whole is factored out of it ([`Tile::factor`]) and applied once: the
 /// keys' to every score the softmax reads, the values' to the output as it drains.
 #[cube]
@@ -30,7 +30,7 @@ pub fn unit_dual_contract_microkernel<EA: Float>(
     let mut softmax = OnlineSoftmax::<EA>::along(bias, S);
 
     for step in rows.walk().range(steps.first_step, steps.step_count) {
-        unit_attention_step::<EA>(
+        unit_dual_contract_step::<EA>(
             &step,
             &mut sum.at(&step),
             &mut softmax,
@@ -63,7 +63,7 @@ pub fn unit_dual_contract_microkernel<EA: Float>(
 /// `value` and `bias` are windowed to it, wherever the keys and values lie. The keys' per-tensor
 /// scale is taken out of them, and the softmax reads the score under it.
 #[cube]
-fn unit_attention_step<EA: Float>(
+fn unit_dual_contract_step<EA: Float>(
     step: &Region,
     sum: &mut Tile,
     softmax: &mut OnlineSoftmax<EA>,
