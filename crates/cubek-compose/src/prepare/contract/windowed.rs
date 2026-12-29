@@ -49,8 +49,8 @@ use crate::prepare::extract::{StageExtractor, StageLaunch};
 use crate::prepare::stage::PreparedStage;
 use crate::problem::{ElementaryProblem, MapOp};
 use crate::settings::{
-    CubeCompositionSettings, CubeContractSettings, PlaneCompositionSettings, PlaneContractSettings,
-    PlaneStageSettings,
+    CubeCompositionSettings, CubeContractSettings, CubeWindowedContractSettings,
+    PlaneCompositionSettings, PlaneContractSettings, PlaneStageSettings,
 };
 
 const UNSUPPORTED_CONTRACT: &str =
@@ -318,7 +318,7 @@ impl ContractSpecs {
         vec![CubeCompositionSettings {
             planes_per_cube_count: (contract.microkernel.planes.count()
                 * contract.across_plane_count.get()) as u32,
-            contract: Some(contract),
+            contract: Some(CubeWindowedContractSettings::Staged(contract)),
             ..CubeCompositionSettings::DEFAULT
         }]
     }
@@ -402,7 +402,8 @@ impl ContractPreparer {
     /// # Errors
     ///
     /// Returns [`Decline`] when flattening, depthwise grouping, across-plane layout, stage layout,
-    /// instruction availability, shared memory, grid limits, or `contract` refuse the launch.
+    /// instruction availability, shared memory, grid limits, or `contract` refuse the launch, or,
+    /// for a contraction in the units' registers, when [`CubeUnitsPreparer::prepare`] does.
     pub fn prepare_cube(
         hw: &Hardware,
         stage: &StagePlan,
@@ -411,15 +412,15 @@ impl ContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        if let Some(units) = &settings.units_contract {
-            return CubeUnitsPreparer::new(hw, specs, units).prepare(
-                stage,
-                contract,
-                include_estimate,
-            );
-        }
         let cube_settings = match settings.contract {
-            Some(c) => c,
+            Some(CubeWindowedContractSettings::Units(units)) => {
+                return CubeUnitsPreparer::new(hw, specs, &units).prepare(
+                    stage,
+                    contract,
+                    include_estimate,
+                );
+            }
+            Some(CubeWindowedContractSettings::Staged(staged)) => staged,
             None => default_cube_contract_settings(hw).ok_or(Decline::Unserved {
                 why: INSTRUCTION_UNOFFERED,
             })?,

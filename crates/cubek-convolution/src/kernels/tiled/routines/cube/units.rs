@@ -1,5 +1,7 @@
 use core::num::NonZeroUsize;
-use cubek_compose::settings::{CubeCompositionSettings, CubeUnitsContractSettings, ScopeSettings};
+use cubek_compose::settings::{
+    CubeCompositionSettings, CubeUnitsContractSettings, CubeWindowedContractSettings, ScopeSettings,
+};
 use cubek_microkernel::matmul::cube::{MatmulPlaneLayout, MatmulUnitLayout};
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernelSettings;
 use cubek_std::Hardware;
@@ -88,12 +90,14 @@ impl CubeUnitsConvSettings {
     pub(crate) fn to_scope_settings(self) -> ScopeSettings {
         ScopeSettings::Cube(CubeCompositionSettings {
             planes_per_cube_count: self.planes.count() as u32,
-            units_contract: Some(CubeUnitsContractSettings {
-                block: self.block,
-                units: self.units,
-                planes: self.planes,
-                stage_step_count: self.stage_steps,
-            }),
+            contract: Some(CubeWindowedContractSettings::Units(
+                CubeUnitsContractSettings {
+                    block: self.block,
+                    units: self.units,
+                    planes: self.planes,
+                    stage_step_count: self.stage_steps,
+                },
+            )),
             ..CubeCompositionSettings::DEFAULT
         })
     }
@@ -181,6 +185,34 @@ mod tests {
         assert!(ConvLauncher::prepare_first_cube_units(&hw, &biased).is_err());
         let committed = devices::bare_h100();
         assert!(ConvLauncher::prepare_first_cube_units(&committed, &biased).is_ok());
+    }
+
+    /// Why `settings` decline the forward on `hw`.
+    fn declined(hw: &Hardware, settings: CubeUnitsConvSettings) -> String {
+        let problem = on(ConvolutionOperation::Forward);
+        let scope = settings.to_scope_settings();
+        match PreparedLaunch::prepare_composable(hw, &problem, &scope) {
+            Ok(_) => panic!("{settings} was served"),
+            Err(why) => format!("{why:?}"),
+        }
+    }
+
+    #[test]
+    fn a_setting_larger_than_a_cube_is_declined() {
+        let hw = devices::bare_h100();
+        let settings = CubeUnitsConvSettings {
+            planes: MatmulPlaneLayout::new(64, 64),
+            ..CubeUnitsConvSettings::list(&hw)[0]
+        };
+        assert!(declined(&hw, settings).contains("more units than a cube"));
+    }
+
+    #[test]
+    fn a_stage_past_the_shared_memory_is_declined() {
+        let mut hw = devices::bare_h100();
+        let settings = CubeUnitsConvSettings::list(&hw)[0];
+        devices::topology(&mut hw).max_shared_memory_size = 1024;
+        assert!(declined(&hw, settings).contains("more shared memory"));
     }
 
     #[test]

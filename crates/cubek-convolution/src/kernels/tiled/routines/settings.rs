@@ -1,7 +1,9 @@
 use crate::kernels::tiled::ConvFlatten;
 use core::num::NonZeroUsize;
 use cubecl::tile::stage::Pipelining;
-use cubek_compose::settings::{CubeCompositionSettings, CubeContractSettings, ScopeSettings};
+use cubek_compose::settings::{
+    CubeCompositionSettings, CubeContractSettings, CubeWindowedContractSettings, ScopeSettings,
+};
 use cubek_microkernel::matmul::cube::{CubeStagedMatmulMicrokernelSettings, MatmulPlaneLayout};
 use cubek_microkernel::matmul::plane::PlaneFragmentMatmulMicrokernelSettings;
 use cubek_std::microkernel::StageLayout;
@@ -123,14 +125,14 @@ impl CubeStagedConvSettings {
     pub(crate) fn to_scope_settings(self) -> ScopeSettings {
         ScopeSettings::Cube(CubeCompositionSettings {
             planes_per_cube_count: self.planes() as u32,
-            contract: Some(CubeContractSettings {
+            contract: Some(CubeWindowedContractSettings::Staged(CubeContractSettings {
                 microkernel: self.microkernel,
                 instruction_row_count: self.rows,
                 across_plane_count: self.across,
                 stage_step_count: self.stage_steps,
                 vector_width_one: matches!(self.vectors, CubeStagedConvVectors::One),
                 flatten_spatial: self.flatten == ConvFlatten::Flattened,
-            }),
+            })),
             ..CubeCompositionSettings::DEFAULT
         })
     }

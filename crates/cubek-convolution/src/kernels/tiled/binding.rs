@@ -1,11 +1,11 @@
 use super::tensors::ConvOperands;
+use super::tensors::axes::Axis;
 use super::{ConvPhasing, ConvProblem, ConvTensors};
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::kind::{Boundary, Write};
 use cubecl::tile::launch::{Arg, Bound, BoundaryPolicy, Buffered, Decline, Labelled};
 use cubecl::tile::{Dimension, Launcher, Partitioning, TileTensorLaunch};
-use cubecl::zspace::{Shape, Strides};
 use cubek_compose::{
     ContractMicrokernel, KernelOperandsLaunch, LaunchOperands, MicrokernelNode, PreparedLaunch,
 };
@@ -76,18 +76,19 @@ fn bounded_extents_for(prepared: &PreparedLaunch) -> Vec<u32> {
 /// # Assumptions
 ///
 /// - `operand` has one axis a label, and `axis` is one of them.
+///
+/// # Errors
+///
+/// [`ConvDecline::PermutedTiled`](super::ConvDecline::PermutedTiled), where `operand` is tiled.
 fn last_axis_at(
     axis: usize,
-    mut operand: TensorBinding,
+    operand: TensorBinding,
     mut labels: Vec<Dimension>,
-) -> (TensorBinding, Vec<Dimension>) {
-    let (mut shape, mut strides) = (operand.shape.to_vec(), operand.strides.to_vec());
-    shape[axis..].rotate_right(1);
-    strides[axis..].rotate_right(1);
+) -> Result<(TensorBinding, Vec<Dimension>), Decline> {
+    Axis::refuse_tiled(&operand)?;
     labels[axis..].rotate_right(1);
-    operand.shape = Shape::from(shape);
-    operand.strides = Strides::new(&strides);
-    (operand, labels)
+    let operand = Axis::rewrite(operand, |axes| axes[axis..].rotate_right(1));
+    Ok((operand, labels))
 }
 
 impl ConvBinding {
@@ -155,7 +156,8 @@ impl ConvBinding {
     ///
     /// # Errors
     ///
-    /// A width the binding cannot serve one of the operands at.
+    /// A width the binding cannot serve one of the operands at, or a tiled output `prepared` writes
+    /// transposed.
     pub fn bind(
         launcher: Launcher,
         operands: ConvOperands,
@@ -195,7 +197,7 @@ impl ConvBinding {
         let phased = roles.phasing != ConvPhasing::Whole;
         let (rhs_axes, out_axes) = (roles.rhs_axes(), roles.out_axes());
         let (out_buffer, out_axes) = match Self::is_transposed(prepared) {
-            true => last_axis_at(out_axes.len() - 2, operands.out, out_axes),
+            true => last_axis_at(out_axes.len() - 2, operands.out, out_axes)?,
             false => (operands.out, out_axes),
         };
         let weight = launcher.arg(operands.rhs, rhs.bound());

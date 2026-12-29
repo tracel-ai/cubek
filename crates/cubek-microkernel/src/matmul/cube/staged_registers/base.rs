@@ -34,6 +34,10 @@ use cubek_std::{Hardware, UNIT_REGISTERS};
 /// Its stages of the rhs lie along `N`, the direction a unit's products share an lhs value in, a
 /// col rhs's too: its fill reads runs of `K` and lands each across the rows of the stage
 /// ([`MatmulLines::WordsAlongK`]).
+///
+/// It contracts along `K` alone:
+/// [`CubeUnitsMatmulMicrokernel`](crate::matmul::cube::CubeUnitsMatmulMicrokernel) walks several
+/// contracted dimensions, as a convolution's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeStagedRegistersMatmulMicrokernel {
     plan: CubeStagedRegistersPlan,

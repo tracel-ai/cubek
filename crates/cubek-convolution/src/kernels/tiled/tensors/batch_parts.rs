@@ -1,3 +1,4 @@
+use super::axes::Axis;
 use super::{ConvOperands, ConvTensors};
 use crate::components::ConvolutionOperation;
 use crate::kernels::tiled::ConvGrouping;
@@ -6,8 +7,10 @@ use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::TensorBinding;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::tile::launch::Decline;
-use cubecl::zspace::{Shape, Strides};
 use cubek_reduce::{Reduce, ReduceElements, ReduceOperation, ReduceStrategy, ReduceTensors};
+
+/// Parts a weight gradient is cut into at most.
+const MAX_PART_COUNT: usize = 64;
 
 /// The bytes the partial gradients of one weight gradient take at most.
 const MAX_PARTIAL_BYTES: usize = 128 * 1024 * 1024;
@@ -24,7 +27,7 @@ const PARTS_NOT_SUMMED: Decline = Decline::Unserved {
 /// a group of one grouped convolution, and the `f32` gradients summed into the whole one.
 pub struct BatchParts {
     /// The grouped convolution writing one gradient a part.
-    pub tensors: ConvTensors,
+    tensors: ConvTensors,
     /// The gradients of the parts, `[parts, co, taps.., ci]`.
     partials: TensorBinding,
     /// The whole gradient, `[1, co, taps.., ci]`.
@@ -34,10 +37,10 @@ pub struct BatchParts {
 }
 
 impl BatchParts {
-    /// The parts of `tensors` with `rows` output positions each, or more: as many as the batch
-    /// divides into, up to `most`. `None` where that is a single one, where the parts would be summed in less
-    /// precision than the gradient holds, or where the tensors are no weight gradient of one group.
-    pub fn of(tensors: &ConvTensors, rows: NonZeroUsize, most: NonZeroUsize) -> Option<Self> {
+    /// The parts of `tensors` with `position_count` output positions each, or more. `None` where
+    /// that is a single one, where the parts would be summed in less precision than the gradient
+    /// holds, or where the tensors are no weight gradient of one group in plain layouts.
+    pub fn of(tensors: &ConvTensors, position_count: NonZeroUsize) -> Option<Self> {
         let operands = tensors.operands();
         if tensors.operation() != (ConvolutionOperation::BackwardWeight, ConvGrouping::Whole)
             || tensors.output_element().size() > PARTIAL.size()
@@ -49,10 +52,11 @@ impl BatchParts {
         let weight_grad = filters_first(operands.out.clone());
         let elements: usize = weight_grad.shape.iter().product();
         let positions: usize = (operands.rhs.shape.iter().rev().skip(1)).product();
-        let held = MAX_PARTIAL_BYTES / (elements * PARTIAL.size()).max(1);
-        let most = most.get().min(held).min(positions / rows).max(1);
-        let batch = operands.rhs.shape[0];
-        let count = 1 << most.ilog2().min(batch.trailing_zeros());
+        let count = part_count(
+            operands.rhs.shape[0],
+            positions / position_count,
+            elements * PARTIAL.size(),
+        );
         if count == 1 {
             return None;
         }
@@ -71,6 +75,11 @@ impl BatchParts {
             weight_grad,
             element: tensors.output_element(),
         })
+    }
+
+    /// The grouped convolution writing one gradient a part.
+    pub fn tensors(&self) -> &ConvTensors {
+        &self.tensors
     }
 
     /// Sums the parts into the whole gradient.
@@ -95,31 +104,18 @@ impl BatchParts {
     }
 }
 
-/// `tensor` with its axes, as `(extent, stride)`, rewritten by `rewrite`.
-fn rewritten(
-    mut tensor: TensorBinding,
-    rewrite: impl FnOnce(&mut Vec<(usize, usize)>),
-) -> TensorBinding {
-    let mut axes: Vec<_> = (tensor.shape.iter().copied())
-        .zip(tensor.strides.iter().copied())
-        .collect();
-    rewrite(&mut axes);
-    let (shape, strides): (Vec<_>, Vec<_>) = axes.into_iter().unzip();
-    tensor.shape = Shape::from(shape);
-    tensor.strides = Strides::new(&strides);
-    tensor
-}
-
-/// The batch axis `batch` cut into `count` groups: the group's axis, and the batch of one.
-fn cut((batch, stride): (usize, usize), count: usize) -> [(usize, usize); 2] {
-    let held = batch / count;
-    [(count, stride * held), (held, stride)]
+/// The most parts, a power of two, that divide `batch`, number `wanted` at most and take no more
+/// than [`MAX_PARTIAL_BYTES`] at `part_bytes` each.
+fn part_count(batch: usize, wanted: usize, part_bytes: usize) -> usize {
+    let held = MAX_PARTIAL_BYTES / part_bytes.max(1);
+    let most = MAX_PART_COUNT.min(held).min(wanted).max(1);
+    1 << most.ilog2().min(batch.trailing_zeros())
 }
 
 /// A `[batch, outs.., channels]` activation as `count` groups `[batch, outs.., group, channels]`.
 fn grouped_before_channels(tensor: TensorBinding, count: usize) -> TensorBinding {
-    rewritten(tensor, |axes| {
-        let [group, batch] = cut(axes[0], count);
+    Axis::rewrite(tensor, |axes| {
+        let [group, batch] = axes[0].cut(count);
         axes[0] = batch;
         axes.insert(axes.len() - 1, group);
     })
@@ -127,22 +123,55 @@ fn grouped_before_channels(tensor: TensorBinding, count: usize) -> TensorBinding
 
 /// A `[batch, outs.., channels]` activation as `count` groups `[group, batch, outs.., channels]`.
 fn grouped_first(tensor: TensorBinding, count: usize) -> TensorBinding {
-    rewritten(tensor, |axes| {
-        axes.splice(0..1, cut(axes[0], count));
+    Axis::rewrite(tensor, |axes| {
+        axes.splice(0..1, axes[0].cut(count));
     })
 }
 
 /// A `[taps.., ci, co]` view of a gradient as `[1, co, taps.., ci]`.
 fn filters_first(tensor: TensorBinding) -> TensorBinding {
-    rewritten(tensor, |axes| {
+    Axis::rewrite(tensor, |axes| {
         axes.rotate_right(1);
-        let span = axes[0].0 * axes[0].1;
-        axes.insert(0, (1, span));
+        let span = axes[0].extent * axes[0].stride;
+        axes.insert(
+            0,
+            Axis {
+                extent: 1,
+                stride: span,
+            },
+        );
     })
 }
 
 /// The `[parts, co, taps.., ci]` gradients as the `[parts, taps.., ci, co]` a grouped weight
 /// gradient writes.
 fn filters_last(tensor: TensorBinding) -> TensorBinding {
-    rewritten(tensor, |axes| axes[1..].rotate_left(1))
+    Axis::rewrite(tensor, |axes| axes[1..].rotate_left(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SMALL: usize = 1024;
+
+    #[test]
+    fn a_batch_is_cut_into_the_powers_of_two_that_divide_it() {
+        assert_eq!(part_count(16, 64, SMALL), 16);
+        assert_eq!(part_count(24, 64, SMALL), 8);
+        assert_eq!(part_count(7, 64, SMALL), 1);
+    }
+
+    #[test]
+    fn parts_are_no_more_than_wanted_nor_than_the_most() {
+        assert_eq!(part_count(16, 5, SMALL), 4);
+        assert_eq!(part_count(16, 0, SMALL), 1);
+        assert_eq!(part_count(256, 256, SMALL), MAX_PART_COUNT);
+    }
+
+    #[test]
+    fn partial_gradients_keep_within_their_memory() {
+        assert_eq!(part_count(64, 64, MAX_PARTIAL_BYTES / 4), 4);
+        assert_eq!(part_count(64, 64, MAX_PARTIAL_BYTES + 1), 1);
+    }
 }
