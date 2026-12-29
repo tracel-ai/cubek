@@ -12,10 +12,10 @@ use cubek_microkernel::matmul::plane::{
 };
 use cubek_microkernel::matmul::{
     MatmulMicrokernel, MatmulOperand, MatmulOperands, MatmulOutputWrite, MatmulRowsKind,
+    MatmulWorkItem,
 };
 use cubek_std::Hardware;
-use cubek_std::layout::BindingOrder;
-use cubek_std::layout::stored::{BlockScales, Packing};
+use cubek_std::layout::stored::Packing;
 use cubek_std::matmul_dimensions::{K, M, N, blocked};
 use cubek_std::microkernel::{CubeStaging, GlobalStream, KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
@@ -24,8 +24,8 @@ use cubek_std::selector::divisor_at_most;
 use cubek_std::sink::SinkContract;
 
 use super::specs::{MATMUL_STREAMED_INPUT_FLOAT, TiledContractProblem, TiledContractSpecs};
+use super::tiled_partitioning::TiledPartitioning;
 use super::tiled_view::TiledView;
-use crate::launch::bind_meta::StageBindMeta;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor};
@@ -80,9 +80,7 @@ impl PlaneShufflePackedPlacement {
         microkernel_settings: &PlaneShuffleMatmulMicrokernelSettings,
         planes_target: NonZeroUsize,
     ) -> Result<Self, Decline> {
-        if problem.rhs_packing().is_none() {
-            return Err(MATMUL_STREAMED_INPUT_FLOAT);
-        }
+        problem.require_rhs_packing(MATMUL_STREAMED_INPUT_FLOAT)?;
         let view = TiledView::new(problem, MatmulRowsKind::Whole)?;
         view.check_reads(hw)?;
         let microkernel =
@@ -176,34 +174,19 @@ impl PlaneContractPreparer {
         let compiled = partitioning.compiled_for(problem, None);
         let est_cube = partitioning.cube_space().space;
         let est_leaf = partitioning.leaf();
-        let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
-        let contract_meta = Box::new(ContractBindMeta {
-            streaming_rhs: true,
-            ..problem.base_bind_meta(
-                &microkernel.statement(),
-                item.kernel_elements(),
-                MatmulRowsKind::Whole,
-                &partitioning,
-            )
-        });
-        let launch = problem.stage_launch(Scope::Plane, partitioning, resources, widths.out);
-        let meta = StageBlueprintMeta {
-            operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
-            masks_out,
-            cube_order: CubeOrder::RowMajor,
-            compiled_partitioning: Some(compiled),
-            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
-            ..StageBlueprintMeta::default()
-        };
-        StageExtractor::new(stage).finalize_prepared_grid(
+        finalize_plane_shuffle(
             hw,
+            stage,
+            problem,
+            &item,
+            microkernel,
+            partitioning,
+            resources,
+            grid,
+            widths,
+            compiled,
             contract,
             include_estimate,
-            grid,
-            launch,
-            &[],
-            MicrokernelNode::Contract(ContractMicrokernel::PlaneShuffle(Box::new(microkernel))),
-            meta,
             |grid, estimate| {
                 estimate_plane_float(
                     problem,
@@ -249,10 +232,8 @@ impl PlaneContractPreparer {
             settings.plane_count,
         )?;
         let view = TiledView::new(problem, MatmulRowsKind::Whole)?;
-        if settings.planes_per_worker_count.is_some()
-            && !view.distributed_batch_dimensions().is_empty()
-        {
-            return Err(PLANE_SHUFFLE_PERSISTENT_BATCHED);
+        if settings.planes_per_worker_count.is_some() {
+            view.check_unbatched(PLANE_SHUFFLE_PERSISTENT_BATCHED)?;
         }
         let order = PlaneOrder::new(&[(columns, planes)], CubeOrder::RowMajor);
         let order = match (settings.planes_per_worker_count, hw.workers()) {
@@ -275,11 +256,10 @@ impl PlaneContractPreparer {
         let grid =
             StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
         let blocks = view.blocks();
-        partitioning.check_storage_tiles(
+        partitioning.check_field_storage_tiles(
             problem,
             blocks.as_ref(),
             widths,
-            MatmulOperands::all(BlockScales::Fields),
             &grid.launch.cube_count,
         )?;
         let compiled = partitioning.compiled_for(problem, blocks.as_ref());
@@ -287,34 +267,19 @@ impl PlaneContractPreparer {
         let est_rows = view.rows();
         let est_leaf = partitioning.leaf();
         let est_box_columns = partitioning.columns();
-        let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
-        let contract_meta = Box::new(ContractBindMeta {
-            streaming_rhs: true,
-            ..problem.base_bind_meta(
-                &microkernel.statement(),
-                item.kernel_elements(),
-                MatmulRowsKind::Whole,
-                &partitioning,
-            )
-        });
-        let launch = problem.stage_launch(Scope::Plane, partitioning, resources, widths.out);
-        let meta = StageBlueprintMeta {
-            operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
-            masks_out,
-            cube_order: CubeOrder::RowMajor,
-            compiled_partitioning: Some(compiled),
-            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
-            ..StageBlueprintMeta::default()
-        };
-        StageExtractor::new(stage).finalize_prepared_grid(
+        finalize_plane_shuffle(
             hw,
+            stage,
+            problem,
+            &item,
+            microkernel,
+            partitioning,
+            resources,
+            grid,
+            widths,
+            compiled,
             contract,
             include_estimate,
-            grid,
-            launch,
-            &[],
-            MicrokernelNode::Contract(ContractMicrokernel::PlaneShuffle(Box::new(microkernel))),
-            meta,
             |grid, estimate| {
                 estimate_plane_packed(
                     problem,
@@ -330,6 +295,51 @@ impl PlaneContractPreparer {
             },
         )
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared finalization for float and packed plane-shuffle contraction stages"
+)]
+fn finalize_plane_shuffle(
+    hw: &Hardware,
+    stage: &StagePlan,
+    problem: &TiledContractProblem,
+    item: &MatmulWorkItem,
+    microkernel: PlaneShuffleMatmulMicrokernel,
+    partitioning: TiledPartitioning,
+    resources: CubeResources,
+    grid: Grid,
+    widths: MatmulOperands<usize>,
+    compiled: cubecl::tile::Partitioning,
+    contract: Option<&SinkContract>,
+    include_estimate: bool,
+    estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
+) -> Result<PreparedStage, Decline> {
+    let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
+    let contract_meta = ContractBindMeta {
+        streaming_rhs: true,
+        ..problem.item_bind_meta(&microkernel, item, MatmulRowsKind::Whole, &partitioning)
+    };
+    let launch = problem.stage_launch(Scope::Plane, partitioning, resources, widths.out);
+    let meta = StageBlueprintMeta {
+        masks_out,
+        ..StageBlueprintMeta::default()
+    };
+    problem.finalize_prepared(
+        hw,
+        stage,
+        contract,
+        include_estimate,
+        grid,
+        launch,
+        widths,
+        compiled,
+        contract_meta,
+        MicrokernelNode::Contract(ContractMicrokernel::PlaneShuffle(Box::new(microkernel))),
+        meta,
+        estimate_fn,
+    )
 }
 
 fn estimate_plane_float(
@@ -353,10 +363,11 @@ fn estimate_plane_float(
             operand_bytes: Some(totals.get(operand)),
         }
     };
-    let rhs_run = match microkernel.statement().orders.rhs {
-        BindingOrder::InBufferOrder => k,
-        BindingOrder::Stated => columns / grid.planes().count as u64,
-    };
+    let rhs_run = TiledContractProblem::rhs_run_for(
+        microkernel.statement().orders.rhs,
+        k as usize,
+        (columns / grid.planes().count as u64) as usize,
+    ) as u64;
     estimate.staging = Some(CubeStaging {
         shared_reads: 0,
         shared_writes: 0,

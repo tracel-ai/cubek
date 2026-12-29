@@ -31,20 +31,20 @@ use cubek_microkernel::matmul::{
     MatmulRows, MatmulStage, MatmulWorkItem,
 };
 use cubek_std::microkernel::{CubeStaging, GlobalStream, Microkernel, OperandSource, StageLayout};
-use cubek_std::operand::{ProjectionKind, WindowDirection};
+use cubek_std::operand::WindowDirection;
 use cubek_std::routine::CubeResources;
 use cubek_std::scope::Scope;
-use cubek_std::selector::divisor_at_most;
 use cubek_std::sink::SinkContract;
 use cubek_std::{Hardware, Instructions, UnitDispatch, manual_mma};
 
+use super::unit::UnitContractPreparer;
 use crate::planning::{
     ContractMicrokernel, CubeStagedContractNode, MicrokernelNode, PlaneWindowContractNode,
     StagePlan,
 };
-use crate::prepare::extract::{StageExtractor, StageLaunch};
+use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
 use crate::prepare::stage::PreparedStage;
-use crate::problem::{ElementaryProblem, MapOp};
+use crate::problem::MapOp;
 use crate::settings::{
     CubeCompositionSettings, CubeContractSettings, PlaneCompositionSettings, PlaneContractSettings,
     PlaneStageSettings,
@@ -89,35 +89,26 @@ pub struct ContractSpecs {
     pub rhs_dims: Vec<Dimension>,
     /// Runtime-dynamic dimensions left free in the compiled blueprint partitioning. Arrival Usage.
     pub dynamic_dims: Vec<Dimension>,
-    /// Dimension across where `rhs` also varies (e.g. groups in a flattened grouped contraction).
-    pub rhs_across: Option<Dimension>,
-    /// Whether `n` is present in `lhs` (elementwise-in-`n` / depthwise contraction).
-    pub is_depthwise: bool,
     /// Whether batch and spatial output dimensions have been flattened into one combined axis.
     pub is_flattened: bool,
     /// Whether `lhs` reads can fall before the start of the gathered buffer (padding or gradient).
     pub underflows: bool,
-    /// Whether stride phases are split into disjoint phase groups (`rhs`/`out` gathered).
-    pub is_phased: bool,
     /// Storage element types for `[lhs, rhs, out]`.
     pub elements: MatmulOperands<ElemType>,
     /// Accumulation element type used during contraction.
     pub sum_elem: ElemType,
-    /// Innermost contiguous physical dimension of `lhs`.
-    pub inner_lhs: Dimension,
-    /// Innermost contiguous physical dimension of `rhs`.
-    pub inner_rhs: Dimension,
-    /// Dimension the lines of `out` run along, contiguous as far as `out`'s alignment says.
-    pub inner_out: Dimension,
-    /// Whether the layout of `out` may let an instruction store a whole tile into it. It never does
-    /// where the binding names no inner dimension: the lines may then be unevenly spaced.
-    pub out_stores_whole_tiles: bool,
+    /// Innermost contiguous physical dimension for `[lhs, rhs, out]`.
+    pub inner: MatmulOperands<Dimension>,
+    /// Contiguity layout for `[lhs, rhs, out]`.
+    pub layouts: MatmulOperands<MatmulLayout>,
+    /// Operand sources (`Direct` vs `Gathered`) for `[lhs, rhs, out]`.
+    pub sources: MatmulOperands<OperandSource>,
     /// Buffer element alignments for `[lhs, rhs, out]`.
     pub alignments: MatmulOperands<ElemAlignment>,
     /// Buffer view byte offsets for `[lhs, rhs, out]`.
     pub start_bytes: MatmulOperands<u64>,
-    /// Whether `f32` inputs may round to `tf32` on tensor-core instructions.
-    pub rounded_tf32: bool,
+    /// Input reading precision (`AsStored` or `Rounded`).
+    pub reading: MatmulReading,
     /// Optional explicit stage-read conversion element requested on both inputs.
     pub forced_read_elem: Option<ElemType>,
     /// Optional fused post-contraction epilogue (such as per-channel bias addition).
@@ -132,35 +123,30 @@ impl ContractSpecs {
     ///
     /// Matches a single `Contract(lhs, rhs, Semiring::SumProd, contracted_dims)` node optionally
     /// followed by a `Map(MapOp::Add, &[prod, bias])` bias epilogue where `lhs` carries
-    /// [`ProjectionKind::Windowed`].
+    /// [`ProjectionKind::Windowed`](cubek_std::operand::ProjectionKind::Windowed).
     ///
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] if `stage` does not match that structure.
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
+        let unsupported = || Decline::Unserved {
+            why: UNSUPPORTED_CONTRACT,
+        };
         let extractor = StageExtractor::new(stage);
         let (contract_node, bias_id, out_id) = extract_contract_nodes(stage)?;
 
-        if stage.problem.outputs() != [out_id] {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_CONTRACT,
-            });
+        if !stage.problem.has_only_output(out_id) {
+            return Err(unsupported());
         }
-        let ElementaryProblem::Contract {
-            semiring: Semiring::SumProd,
-            dims: contracted_dims,
-            ..
-        } = &contract_node.problem
-        else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_CONTRACT,
-            });
-        };
-        let [lhs_id, rhs_id] = *contract_node.inputs.as_slice() else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_CONTRACT,
-            });
-        };
+        let contract = contract_node
+            .problem
+            .as_contract()
+            .ok_or_else(unsupported)?;
+        let (lhs_id, rhs_id, _) = contract_node.binary_io().ok_or_else(unsupported)?;
+        if contract.semiring != Semiring::SumProd {
+            return Err(unsupported());
+        }
+        let contracted_dims = contract.dims;
 
         let lhs_op = extractor.extract_operand(lhs_id, UNSUPPORTED_CONTRACT)?;
         let rhs_op = extractor.extract_operand(rhs_id, UNSUPPORTED_CONTRACT)?;
@@ -169,25 +155,12 @@ impl ContractSpecs {
         let rhs_binding = rhs_op.binding_or(UNSUPPORTED_CONTRACT)?;
         let out_binding = out_op.binding_or(UNSUPPORTED_CONTRACT)?;
 
-        let ProjectionKind::Windowed {
-            stride_counts,
-            dilation_counts,
-            padding_counts,
-            direction,
-            is_phased,
-        } = &lhs_op.spec.projection
-        else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_CONTRACT,
-            });
-        };
-        if stride_counts.is_empty()
-            || stride_counts.len() != dilation_counts.len()
-            || stride_counts.len() != padding_counts.len()
+        let win = lhs_op.windowed_projection(UNSUPPORTED_CONTRACT)?;
+        if win.stride_counts.is_empty()
+            || win.stride_counts.len() != win.dilation_counts.len()
+            || win.stride_counts.len() != win.padding_counts.len()
         {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_CONTRACT,
-            });
+            return Err(unsupported());
         }
 
         let space = stage.problem.space();
@@ -196,18 +169,15 @@ impl ContractSpecs {
             .filter(|dim| !contracted_dims.contains(dim))
             .collect();
         let [before_free @ .., m, n] = free_dims.as_slice() else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_CONTRACT,
-            });
+            return Err(unsupported());
         };
-        let (outer, across) = match before_free {
-            [outer @ .., across] => (outer.to_vec(), Some(*across)),
-            [] => (Vec::new(), None),
-        };
-        let [before_contracted @ .., k] = contracted_dims.as_slice() else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_CONTRACT,
+        let (outer, across) = before_free
+            .split_last()
+            .map_or((Vec::new(), None), |(&across, outer)| {
+                (outer.to_vec(), Some(across))
             });
+        let [before_contracted @ .., k] = contracted_dims else {
+            return Err(unsupported());
         };
         let beside = before_contracted.last().copied();
         let dimensions = MatmulDimensions {
@@ -218,14 +188,13 @@ impl ContractSpecs {
 
         let lhs_dims = lhs_op.spec.dims.clone();
         let rhs_dims = rhs_op.spec.dims.clone();
-        let is_depthwise = lhs_dims.contains(&dimensions.n);
         let has_group_dim = free_dims
             .iter()
             .any(|&d| d != dimensions.n && lhs_dims.contains(&d) && rhs_dims.contains(&d));
-        let is_flattened = lhs_dims.len() == stride_counts.len() + 2 + usize::from(has_group_dim);
+        let is_flattened =
+            lhs_dims.len() == win.stride_counts.len() + 2 + usize::from(has_group_dim);
         let underflows =
-            *direction == WindowDirection::Gradient || padding_counts.iter().any(|&p| p > 0);
-        let rhs_across = across.filter(|d| rhs_dims.contains(d));
+            win.direction == WindowDirection::Gradient || win.padding_counts.iter().any(|&p| p > 0);
         let (epilogue, bias_dims) = extract_bias_epilogue(
             &extractor,
             bias_id,
@@ -234,57 +203,58 @@ impl ContractSpecs {
             out_binding.storage_elem,
         )?;
 
-        let inner_lhs = inner_dim_or_last(lhs_binding.inner_dim, &lhs_dims)?;
-        let inner_rhs = inner_dim_or_last(rhs_binding.inner_dim, &rhs_dims)?;
-        let inner_out = inner_dim_or_last(out_binding.inner_dim, &out_op.spec.dims)?;
-        let out_stores_whole_tiles = out_binding.inner_dim.is_some();
-
-        let elements = MatmulOperands {
-            lhs: lhs_binding.storage_elem,
-            rhs: rhs_binding.storage_elem,
-            out: out_binding.storage_elem,
+        let inner = MatmulOperands {
+            lhs: inner_dim_or_last(lhs_binding.inner_dim, &lhs_dims)?,
+            rhs: inner_dim_or_last(rhs_binding.inner_dim, &rhs_dims)?,
+            out: inner_dim_or_last(out_binding.inner_dim, &out_op.spec.dims)?,
         };
+        let layouts = resolve_window_layouts(dimensions, inner, out_binding.inner_dim.is_some());
+        let phased = match win.is_phased {
+            false => OperandSource::Direct,
+            true => OperandSource::Gathered,
+        };
+        let sources = MatmulOperands {
+            lhs: OperandSource::Gathered,
+            rhs: phased,
+            out: phased,
+        };
+        let bindings = MatmulOperands {
+            lhs: lhs_binding,
+            rhs: rhs_binding,
+            out: out_binding,
+        };
+        let elements = bindings.map(|_, b| b.storage_elem);
         let sum_elem = out_binding.accumulator_elem.unwrap_or(elements.out);
-        let alignments = MatmulOperands {
-            lhs: lhs_binding.placement.elem_alignment,
-            rhs: rhs_binding.placement.elem_alignment,
-            out: out_binding.placement.elem_alignment,
+        let alignments = bindings.map(|_, b| b.placement.elem_alignment);
+        let start_bytes = bindings.map(|_, b| b.placement.start_bytes);
+        let reading = match lhs_binding.rounded_tf32 && rhs_binding.rounded_tf32 {
+            true => MatmulReading::Rounded,
+            false => MatmulReading::AsStored,
         };
-        let start_bytes = MatmulOperands {
-            lhs: lhs_binding.placement.start_bytes,
-            rhs: rhs_binding.placement.start_bytes,
-            out: out_binding.placement.start_bytes,
-        };
-        let rounded_tf32 = lhs_binding.rounded_tf32 && rhs_binding.rounded_tf32;
-        let forced_read_elem = match (lhs_binding.accumulator_elem, rhs_binding.accumulator_elem) {
-            (Some(lhs_read), Some(rhs_read)) if lhs_read == rhs_read => Some(lhs_read),
-            _ => None,
-        };
+        let forced_read_elem = lhs_binding
+            .accumulator_elem
+            .filter(|&lhs_read| rhs_binding.accumulator_elem == Some(lhs_read));
 
         Ok(Self {
             free_dims,
             outer,
             across,
-            contracted_dims: contracted_dims.clone(),
+            contracted_dims: contracted_dims.to_vec(),
             beside,
             dimensions,
             lhs_dims,
             rhs_dims,
             dynamic_dims: stage.problem.dynamic_dims().to_vec(),
-            rhs_across,
-            is_depthwise,
             is_flattened,
             underflows,
-            is_phased: *is_phased,
             elements,
             sum_elem,
-            inner_lhs,
-            inner_rhs,
-            inner_out,
-            out_stores_whole_tiles,
+            inner,
+            layouts,
+            sources,
             alignments,
             start_bytes,
-            rounded_tf32,
+            reading,
             forced_read_elem,
             epilogue,
             bias_dims,
@@ -322,55 +292,29 @@ impl ContractSpecs {
 }
 
 impl ContractSpecs {
-    fn layouts(&self) -> MatmulOperands<MatmulLayout> {
-        let layout_of = |operand: MatmulOperand| {
-            let along = self.dimensions.dim(self.inner_of(operand));
-            MatmulLayout::along(along.map(|d| MatmulDimensions::MNK.of(d)), operand)
-        };
-        MatmulOperands {
-            lhs: layout_of(MatmulOperand::Lhs),
-            rhs: layout_of(MatmulOperand::Rhs),
-            out: match self.out_stores_whole_tiles {
-                true => layout_of(MatmulOperand::Out),
-                false => MatmulLayout::Strided,
-            },
-        }
+    fn is_depthwise(&self) -> bool {
+        self.lhs_dims.contains(&self.dimensions.n)
     }
 
-    fn sources(&self) -> MatmulOperands<OperandSource> {
-        let phased = match self.is_phased {
-            false => OperandSource::Direct,
-            true => OperandSource::Gathered,
-        };
-        MatmulOperands {
-            lhs: OperandSource::Gathered,
-            rhs: phased,
-            out: phased,
-        }
+    fn rhs_across(&self) -> Option<Dimension> {
+        self.across.filter(|d| self.rhs_dims.contains(d))
+    }
+
+    fn is_direct_output(&self) -> bool {
+        self.sources.out == OperandSource::Direct
     }
 
     fn work_item(&self) -> MatmulWorkItem {
         MatmulWorkItem {
             elements: self.elements,
             sum: self.sum_elem,
-            layouts: self.layouts(),
+            layouts: self.layouts,
             blocks: None,
             rows: MatmulRows::Tiled,
             destination: MatmulDestination::Buffer,
             dimensions: self.dimensions,
-            reading: match self.rounded_tf32 {
-                true => MatmulReading::Rounded,
-                false => MatmulReading::AsStored,
-            },
-            sources: self.sources(),
-        }
-    }
-
-    fn inner_of(&self, operand: MatmulOperand) -> Dimension {
-        match operand {
-            MatmulOperand::Lhs => self.inner_lhs,
-            MatmulOperand::Rhs => self.inner_rhs,
-            MatmulOperand::Out => self.inner_out,
+            reading: self.reading,
+            sources: self.sources,
         }
     }
 
@@ -408,35 +352,13 @@ impl ContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        let cube_settings = match settings.contract {
-            Some(c) => c,
-            None => default_cube_contract_settings(hw).ok_or(Decline::Unserved {
+        let cube_settings = settings
+            .contract
+            .or_else(|| default_cube_contract_settings(hw))
+            .ok_or(Decline::Unserved {
                 why: INSTRUCTION_UNOFFERED,
-            })?,
-        };
-        if specs.is_flattened != cube_settings.flatten_spatial {
-            return Err(Decline::Unserved {
-                why: FLATTEN_ELSEWHERE,
-            });
-        }
-        if specs.is_depthwise {
-            return Err(Decline::Unserved {
-                why: DEPTHWISE_UNSERVED,
-            });
-        }
-        if cube_settings.across_plane_count.get() > 1 && specs.across.is_none() {
-            return Err(Decline::Unserved {
-                why: NOTHING_ACROSS,
-            });
-        }
-        if matches!(
-            cube_settings.microkernel.stage_layout,
-            StageLayout::Strided | StageLayout::PaddedRows
-        ) {
-            return Err(Decline::Unserved {
-                why: STAGE_NOT_IN_TILES,
-            });
-        }
+            })?;
+        check_cube_contract_preconditions(specs, &cube_settings)?;
 
         let (plane, reads) = pick_plane_instruction(hw, specs, &cube_settings)?;
         let space = stage.problem.space();
@@ -466,7 +388,7 @@ impl ContractPreparer {
             true => MatmulOutputWrite::Masked,
             false => microkernel.output_write(item.layouts.out),
         };
-        let masks_out = matches!(output_write, MatmulOutputWrite::Masked);
+        let masks_out = output_write == MatmulOutputWrite::Masked;
         let contracting_planes = cube_settings.microkernel.planes.count()
             * cube_settings.across_plane_count.get()
             * plane.instruction().planes();
@@ -481,9 +403,9 @@ impl ContractPreparer {
 
         let mut vectorization = Vectorization::new();
         require_fill_runs(&runs, &mut vectorization);
-        let out_layout = match !specs.is_phased
+        let out_layout = match specs.is_direct_output()
             && specs.epilogue == ContractEpilogue::None
-            && specs.inner_out == specs.dimensions.n
+            && specs.inner.out == specs.dimensions.n
         {
             true => MatrixLayout::RowMajor,
             false => MatrixLayout::Undefined,
@@ -510,29 +432,34 @@ impl ContractPreparer {
         let stage_box = block.stage(specs);
         let resolved_mk = resolved.microkernel;
 
-        StageExtractor::new(stage).finalize_stage_with(
+        let launch = StageLaunch {
+            scope: Scope::Cube,
+            partitioning,
+            resources: CubeResources {
+                plane_width: resolved.plane_width,
+                shared_memory: resolved.shared_memory_bytes,
+            },
+            lane_count: widths.out,
+            output_element_count,
+            out_elem_size_bytes: specs.elements.out.size().max(1),
+            supports_sink: false,
+            workspace_layout: None,
+        };
+        let meta = StageBlueprintMeta {
+            storage,
+            tile_slot_count,
+            operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
+            masks_out,
+            ..StageBlueprintMeta::default()
+        };
+        StageExtractor::new(stage).finalize_stage_meta(
             hw,
             contract,
             include_estimate,
-            StageLaunch {
-                scope: Scope::Cube,
-                partitioning,
-                resources: CubeResources {
-                    plane_width: resolved.plane_width,
-                    shared_memory: resolved.shared_memory_bytes,
-                },
-                lane_count: widths.out,
-                output_element_count,
-                out_elem_size_bytes: specs.elements.out.size().max(1),
-                supports_sink: false,
-                workspace_layout: None,
-            },
+            launch,
             &specs.dynamic_dims,
             node,
-            storage,
-            tile_slot_count,
-            Some([widths.lhs, widths.rhs, widths.out]),
-            masks_out,
+            meta,
             |grid, estimate| {
                 estimate.staging = Some(CubeStaging {
                     slot_count: resolved_mk.estimated_ring(&item, &stage_box).slot_count as u32,
@@ -569,7 +496,7 @@ impl ContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        if specs.is_depthwise && specs.epilogue != ContractEpilogue::None {
+        if specs.is_depthwise() && specs.epilogue != ContractEpilogue::None {
             return Err(Decline::Unserved {
                 why: DEPTHWISE_UNSERVED,
             });
@@ -599,17 +526,13 @@ impl ContractPreparer {
         };
         let microkernel = UnitRegistersMatmulMicrokernel::best(hw, &item, &mk_settings)?;
         let planes = plane_settings.planes;
-        let plane_width = (hw.properties.hardware.max_units_per_cube / planes.count() as u32)
-            .min(hw.dispatch_plane_size())
-            .max(1);
-        let n_extent = space.extent(specs.dimensions.n);
-        let blocks = match plane_width == 1 && n_extent.is_multiple_of(mk_settings.columns.get()) {
-            true => divisor_at_most(
-                n_extent / mk_settings.columns,
-                plane_settings.blocks_per_plane_count.get(),
-            ),
-            false => plane_settings.blocks_per_plane_count.get(),
-        };
+        let plane_width = UnitContractPreparer::plane_width_for(hw, planes.count());
+        let blocks = UnitContractPreparer::fitted_blocks_per_plane(
+            mk_settings.columns.get(),
+            plane_settings.blocks_per_plane_count.get(),
+            space.extent(specs.dimensions.n),
+            plane_width,
+        );
         let order = plane_order(
             hw,
             space,
@@ -641,36 +564,16 @@ impl ContractPreparer {
             .iter()
             .map(|&d| space.extent(d))
             .product();
-        let along_dim = |dimension: Dimension| match specs.dimensions.dim(dimension) {
-            Some(MatmulDim::K) => b_depth,
-            Some(MatmulDim::M) => b_rows,
-            Some(MatmulDim::N) => b_cols,
-            None => 1,
-        };
-        let runs = MatmulOperands {
-            lhs: along_dim(specs.inner_lhs),
-            rhs: along_dim(specs.inner_rhs),
-            out: along_dim(specs.inner_out),
-        };
+        let runs = specs
+            .inner
+            .map(|_, dimension| match specs.dimensions.dim(dimension) {
+                Some(MatmulDim::K) => b_depth,
+                Some(MatmulDim::M) => b_rows,
+                Some(MatmulDim::N) => b_cols,
+                None => 1,
+            });
 
-        let vectorization = plane_window_vectorization(space, specs, &microkernel, &runs);
-        let initial = settle_widths(hw, specs, &partitioning, vectorization.clone());
-        let widths = match LhsVectorDimension::of(
-            &space.subspace(&specs.lhs_dims),
-            &space.subspace(&specs.rhs_dims),
-            &space.subspace(&specs.free_dims),
-            initial.lhs,
-        ) {
-            Ok(_) => initial,
-            Err(_) => {
-                let mut narrowed = vectorization;
-                narrowed.require(VectorRequirement::Elementwise {
-                    operand: MatmulOperand::Lhs,
-                });
-                settle_widths(hw, specs, &partitioning, narrowed)
-            }
-        };
-
+        let widths = settle_plane_widths(hw, space, specs, &microkernel, &runs, &partitioning);
         let window_mk =
             PlaneWindowMatmulMicrokernel::from_block(microkernel.software_matmul().split_edge());
         let node = MicrokernelNode::Contract(ContractMicrokernel::PlaneWindow(Box::new(
@@ -681,31 +584,31 @@ impl ContractPreparer {
                 bias_dims: specs.bias_dims.clone(),
             },
         )));
-        let output_element_count = specs.output_element_count(space);
-
-        StageExtractor::new(stage).finalize_stage_with(
+        let launch = StageLaunch {
+            scope: Scope::Plane,
+            partitioning,
+            resources: CubeResources {
+                plane_width,
+                shared_memory: 0,
+            },
+            lane_count: widths.out,
+            output_element_count: specs.output_element_count(space),
+            out_elem_size_bytes: specs.elements.out.size().max(1),
+            supports_sink: false,
+            workspace_layout: None,
+        };
+        let meta = StageBlueprintMeta {
+            operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
+            ..StageBlueprintMeta::default()
+        };
+        StageExtractor::new(stage).finalize_stage_meta(
             hw,
             contract,
             include_estimate,
-            StageLaunch {
-                scope: Scope::Plane,
-                partitioning,
-                resources: CubeResources {
-                    plane_width,
-                    shared_memory: 0,
-                },
-                lane_count: widths.out,
-                output_element_count,
-                out_elem_size_bytes: specs.elements.out.size().max(1),
-                supports_sink: false,
-                workspace_layout: None,
-            },
+            launch,
             &specs.dynamic_dims,
             node,
-            StageStorage::STRIDED,
-            1,
-            Some([widths.lhs, widths.rhs, widths.out]),
-            false,
+            meta,
             |grid, estimate| {
                 estimate.staging = Some(cube_staging(
                     &block,
@@ -719,6 +622,82 @@ impl ContractPreparer {
             },
         )
     }
+}
+
+fn check_cube_contract_preconditions(
+    specs: &ContractSpecs,
+    cube_settings: &CubeContractSettings,
+) -> Result<(), Decline> {
+    if specs.is_flattened != cube_settings.flatten_spatial {
+        return Err(Decline::Unserved {
+            why: FLATTEN_ELSEWHERE,
+        });
+    }
+    if specs.is_depthwise() {
+        return Err(Decline::Unserved {
+            why: DEPTHWISE_UNSERVED,
+        });
+    }
+    if cube_settings.across_plane_count.get() > 1 && specs.across.is_none() {
+        return Err(Decline::Unserved {
+            why: NOTHING_ACROSS,
+        });
+    }
+    if matches!(
+        cube_settings.microkernel.stage_layout,
+        StageLayout::Strided | StageLayout::PaddedRows
+    ) {
+        return Err(Decline::Unserved {
+            why: STAGE_NOT_IN_TILES,
+        });
+    }
+    Ok(())
+}
+
+fn resolve_window_layouts(
+    dimensions: MatmulDimensions,
+    inner: MatmulOperands<Dimension>,
+    out_stores_whole_tiles: bool,
+) -> MatmulOperands<MatmulLayout> {
+    let layout_of = |operand: MatmulOperand, dim: Dimension| {
+        let along = dimensions.dim(dim);
+        MatmulLayout::along(along.map(|d| MatmulDimensions::MNK.of(d)), operand)
+    };
+    let layouts = inner.map(layout_of);
+    MatmulOperands {
+        out: match out_stores_whole_tiles {
+            true => layouts.out,
+            false => MatmulLayout::Strided,
+        },
+        ..layouts
+    }
+}
+
+fn settle_plane_widths(
+    hw: &Hardware,
+    space: &Space,
+    specs: &ContractSpecs,
+    microkernel: &UnitRegistersMatmulMicrokernel,
+    runs: &MatmulOperands<usize>,
+    partitioning: &Partitioning,
+) -> MatmulOperands<usize> {
+    let vectorization = plane_window_vectorization(space, specs, microkernel, runs);
+    let initial = settle_widths(hw, specs, partitioning, vectorization.clone());
+    if LhsVectorDimension::of(
+        &space.subspace(&specs.lhs_dims),
+        &space.subspace(&specs.rhs_dims),
+        &space.subspace(&specs.free_dims),
+        initial.lhs,
+    )
+    .is_ok()
+    {
+        return initial;
+    }
+    let mut narrowed = vectorization;
+    narrowed.require(VectorRequirement::Elementwise {
+        operand: MatmulOperand::Lhs,
+    });
+    settle_widths(hw, specs, partitioning, narrowed)
 }
 
 fn extract_contract_nodes(
@@ -736,31 +715,24 @@ fn extract_contract_nodes(
     };
     match stage.problem.nodes() {
         [contract_node] => {
-            let [out_id] = *contract_node.outputs.as_slice() else {
-                return Err(decline());
-            };
+            let out_id = contract_node.sole_output().ok_or_else(decline)?;
             Ok((contract_node, None, out_id))
         }
         [contract_node, add_node] => {
-            if add_node.problem != ElementaryProblem::Map(MapOp::Add) {
+            if add_node.problem.as_map() != Some(MapOp::Add) {
                 return Err(decline());
             }
-            let ([prod_id], [a, b], [out_id]) = (
-                contract_node.outputs.as_slice(),
-                add_node.inputs.as_slice(),
-                add_node.outputs.as_slice(),
-            ) else {
-                return Err(decline());
-            };
-            let bias_id = match (*a == *prod_id, *b == *prod_id) {
-                (true, false) => *b,
-                (false, true) => *a,
+            let prod_id = contract_node.sole_output().ok_or_else(decline)?;
+            let (a, b, out_id) = add_node.binary_io().ok_or_else(decline)?;
+            let bias_id = match (a == prod_id, b == prod_id) {
+                (true, false) => b,
+                (false, true) => a,
                 _ => return Err(decline()),
             };
             if !stage.problem.inputs().contains(&bias_id) {
                 return Err(decline());
             }
-            Ok((contract_node, Some(bias_id), *out_id))
+            Ok((contract_node, Some(bias_id), out_id))
         }
         _ => Err(decline()),
     }
@@ -778,13 +750,14 @@ fn extract_bias_epilogue(
     };
     let bias_op = extractor.extract_operand(id, UNSUPPORTED_CONTRACT)?;
     let bias_binding = bias_op.binding_or(UNSUPPORTED_CONTRACT)?;
-    let Some(&channel_dim) = bias_op.spec.dims.last() else {
+    let dims = bias_op.non_scalar_dims(UNSUPPORTED_CONTRACT)?;
+    let Some(&channel_dim) = dims.last() else {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_CONTRACT,
         });
     };
     if channel_dim != dimensions.n
-        || !bias_op.spec.dims.iter().all(|dim| free_dims.contains(dim))
+        || !dims.iter().all(|dim| free_dims.contains(dim))
         || bias_binding.storage_elem != out_elem
     {
         return Err(Decline::Unserved {
@@ -793,7 +766,7 @@ fn extract_bias_epilogue(
     }
     Ok((
         ContractEpilogue::BiasAdd { dim: channel_dim },
-        bias_op.spec.dims.clone(),
+        dims.to_vec(),
     ))
 }
 
@@ -903,7 +876,7 @@ impl ContractBlock {
 
     fn stage(&self, specs: &ContractSpecs) -> MatmulStage {
         let dimensions = specs.dimensions;
-        match specs.rhs_across {
+        match specs.rhs_across() {
             Some(across) => MatmulStage::new(
                 Space::new(&[
                     (dimensions.m, self.rows),
@@ -994,7 +967,7 @@ impl<'a> ContractTiles<'a> {
         let [(_, row_cells), (_, column_cells), (_, depth_cells)] = plane.instruction().shape();
         let instruction = (row_cells, column_cells, depth_cells);
         let step = ContractStep::new(space, specs, depth_cells);
-        let run = |operand| match specs.dimensions.dim(specs.inner_of(operand)) {
+        let run = |operand| match specs.dimensions.dim(specs.inner.get(operand)) {
             Some(MatmulDim::M) => row_cells,
             Some(MatmulDim::N) => column_cells,
             Some(MatmulDim::K) => step.cells(),
@@ -1021,7 +994,7 @@ impl<'a> ContractTiles<'a> {
 
     fn rhs_block_count(&self) -> usize {
         self.specs
-            .rhs_across
+            .rhs_across()
             .map_or(1, |_| self.settings.across_plane_count.get())
     }
 
@@ -1120,7 +1093,7 @@ impl<'a> ContractTiles<'a> {
     }
 
     fn runs(&self, block: &ContractBlock) -> MatmulOperands<usize> {
-        let out = match self.specs.dimensions.dim(self.specs.inner_out) {
+        let out = match self.specs.dimensions.dim(self.specs.inner.out) {
             Some(MatmulDim::M) => block.rows,
             Some(MatmulDim::N) => block.columns,
             Some(MatmulDim::K) | None => 1,
@@ -1131,30 +1104,19 @@ impl<'a> ContractTiles<'a> {
     fn levels(&self, stage: (Dimension, usize)) -> Vec<Level> {
         let dimensions = self.specs.dimensions;
         let planes = self.settings.microkernel.planes;
-        let across = self.specs.across;
         let grid = match self.specs.is_flattened && self.specs.dynamic_dims.contains(&dimensions.m)
         {
             true => [dimensions.m, dimensions.n],
             false => [dimensions.n, dimensions.m],
         };
-        let (plane_tiles, cubes) = match across {
-            Some(a) => (
-                [
-                    (dimensions.m, planes.along_m.get()),
-                    (dimensions.n, planes.along_n.get()),
-                    (a, self.settings.across_plane_count.get()),
-                ],
-                [grid[0], grid[1], a],
-            ),
-            None => (
-                [
-                    (dimensions.m, planes.along_m.get()),
-                    (dimensions.n, planes.along_n.get()),
-                    (dimensions.m, 1),
-                ],
-                [grid[0], grid[1], dimensions.m],
-            ),
-        };
+        let across = self.specs.across;
+        let extra = across.unwrap_or(dimensions.m);
+        let plane_tiles = [
+            (dimensions.m, planes.along_m.get()),
+            (dimensions.n, planes.along_n.get()),
+            (extra, self.settings.across_plane_count.get()),
+        ];
+        let cubes = [grid[0], grid[1], extra];
         let count = 2 + usize::from(across.is_some());
         self.leaf(stage)
             .planes(&plane_tiles[..count])
@@ -1167,18 +1129,18 @@ impl<'a> ContractTiles<'a> {
     fn leaf(&self, stage: (Dimension, usize)) -> Levels {
         let dimensions = self.specs.dimensions;
         let fragments = self.settings.microkernel.plane;
+        let all = [
+            (dimensions.m, self.instruction.0),
+            (dimensions.n, self.instruction.1),
+            (dimensions.k, self.step.cells()),
+            (
+                self.specs.beside.unwrap_or(dimensions.k),
+                self.step.beside(),
+            ),
+        ];
         let leaf_levels = match self.specs.beside {
-            Some(dim) => Levels::leaf(&[
-                (dimensions.m, self.instruction.0),
-                (dimensions.n, self.instruction.1),
-                (dim, self.step.beside()),
-                (dimensions.k, self.step.cells()),
-            ]),
-            None => Levels::leaf(&[
-                (dimensions.m, self.instruction.0),
-                (dimensions.n, self.instruction.1),
-                (dimensions.k, self.step.cells()),
-            ]),
+            Some(dim) => Levels::leaf(&[all[0], all[1], (dim, self.step.beside()), all[2]]),
+            None => Levels::leaf(&all[..3]),
         };
         leaf_levels
             .walk(&[
@@ -1214,7 +1176,6 @@ fn settle_widths(
     partitioning: &Partitioning,
     mut vectorization: Vectorization<MatmulOperand>,
 ) -> MatmulOperands<usize> {
-    let space = partitioning.space();
     for operand in MatmulOperand::ALL {
         vectorization.require(VectorRequirement::Aligned {
             operand,
@@ -1227,26 +1188,24 @@ fn settle_widths(
                 specs.elements.get(operand).size(),
             ),
         });
-        let innermost = specs.inner_of(operand);
-        if partitioning.overhangs(innermost) {
-            vectorization.require(match (operand, specs.underflows) {
-                (MatmulOperand::Lhs, true) => VectorRequirement::Masked {
-                    operand,
-                    extent: MaskedExtent::Unknown,
-                },
-                (MatmulOperand::Lhs, false) | (MatmulOperand::Rhs | MatmulOperand::Out, _) => {
-                    VectorRequirement::masked(operand, space, innermost)
-                }
+        let innermost = specs.inner.get(operand);
+        if operand == MatmulOperand::Lhs && specs.underflows && partitioning.overhangs(innermost) {
+            vectorization.require(VectorRequirement::Masked {
+                operand,
+                extent: MaskedExtent::Unknown,
             });
+            continue;
         }
+        StageExtractor::apply_overhang_masks(
+            &mut vectorization,
+            partitioning,
+            innermost,
+            &[operand],
+        );
     }
-    let width =
-        |operand| vectorization.width(operand, |_| hw.vector_ceiling(specs.elements.get(operand)));
-    MatmulOperands {
-        lhs: width(MatmulOperand::Lhs),
-        rhs: width(MatmulOperand::Rhs),
-        out: width(MatmulOperand::Out),
-    }
+    specs
+        .elements
+        .map(|operand, elem| vectorization.width(operand, |_| hw.vector_ceiling(elem)))
 }
 
 fn values_walked(
@@ -1312,7 +1271,7 @@ fn plane_block_size(
     }
     let registers = hw.vector_registers(sum);
     let budget = registers.count().saturating_sub(RESERVED_REGISTER_COUNT);
-    let is_outer = matches!(lhs_layout, MatmulLayout::Col);
+    let is_outer = lhs_layout == MatmulLayout::Col;
     let (rows, columns): (&[usize], Vec<usize>) = match is_outer {
         false => (&[1, 2, 3, 4], (1..=MOST_ALONG_BLOCK_COUNT).collect()),
         true => (
@@ -1374,23 +1333,13 @@ fn plane_order(
                     )
                 })
                 .unwrap_or((1, 1));
-            match specs.across {
-                Some(across) => PlaneOrder::new(
-                    &[
-                        (dimensions.m, row_count),
-                        (dimensions.n, planes.along_n.get()),
-                        (across, across_count),
-                    ],
-                    cube_order,
-                ),
-                None => PlaneOrder::new(
-                    &[
-                        (dimensions.m, row_count),
-                        (dimensions.n, planes.along_n.get()),
-                    ],
-                    cube_order,
-                ),
-            }
+            let tiles = [
+                (dimensions.m, row_count),
+                (dimensions.n, planes.along_n.get()),
+                (specs.across.unwrap_or(dimensions.m), across_count),
+            ];
+            let count = 2 + usize::from(specs.across.is_some());
+            PlaneOrder::new(&tiles[..count], cube_order)
         }
     }
 }
@@ -1404,11 +1353,11 @@ fn plane_window_vectorization(
     let mut vectorization = Vectorization::new();
     require_fill_runs(runs, &mut vectorization);
     let dimensions = specs.dimensions;
-    let lhs_dim = dimensions.dim(specs.inner_lhs);
-    let rhs_dim = dimensions.dim(specs.inner_rhs);
-    let out_dim = dimensions.dim(specs.inner_out);
+    let lhs_dim = dimensions.dim(specs.inner.lhs);
+    let rhs_dim = dimensions.dim(specs.inner.rhs);
+    let out_dim = dimensions.dim(specs.inner.out);
     let out_beside_rhs =
-        !specs.is_phased && rhs_dim == Some(MatmulDim::N) && out_dim == Some(MatmulDim::N);
+        specs.is_direct_output() && rhs_dim == Some(MatmulDim::N) && out_dim == Some(MatmulDim::N);
     let requirements = [
         (lhs_dim == Some(MatmulDim::K)).then(|| VectorRequirement::Access {
             operand: MatmulOperand::Lhs,

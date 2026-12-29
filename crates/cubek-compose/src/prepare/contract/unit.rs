@@ -16,7 +16,6 @@ use cubek_microkernel::matmul::{
     MatmulOutputWrite, MatmulRowsKind, MatmulStagingCount, MatmulWorkItem,
 };
 use cubek_std::Hardware;
-use cubek_std::layout::BindingOrder;
 use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_std::microkernel::{KernelEstimate, Microkernel};
 use cubek_std::routine::{CubeResources, Grid};
@@ -25,10 +24,9 @@ use cubek_std::selector::divisor_at_most;
 use cubek_std::sink::SinkContract;
 
 use super::cube_staged::CubeStagedContractPreparer;
-use super::specs::{MATMUL_GROUPED_ROWS_UNREAD, TiledContractProblem, TiledContractSpecs};
+use super::specs::{TiledContractProblem, TiledContractSpecs};
 use super::tiled_partitioning::TiledPartitioning;
 use super::tiled_view::TiledView;
-use crate::launch::bind_meta::StageBindMeta;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor};
 use crate::prepare::stage::PreparedStage;
@@ -89,6 +87,27 @@ impl UnitContractPreparer {
             ),
         }
     }
+
+    /// Clamps `hw.dispatch_plane_size()` so `planes` planes fit within `max_units_per_cube`.
+    pub fn plane_width_for(hw: &Hardware, planes: usize) -> u32 {
+        (hw.properties.hardware.max_units_per_cube / planes as u32)
+            .min(hw.dispatch_plane_size())
+            .max(1)
+    }
+
+    /// Shrinks `setting` to a divisor of `n / columns` when running single-lane planes over an
+    /// exact column multiple.
+    pub fn fitted_blocks_per_plane(
+        columns: usize,
+        setting: usize,
+        n: usize,
+        plane_width: u32,
+    ) -> usize {
+        match plane_width == 1 && n.is_multiple_of(columns) {
+            true => divisor_at_most(n / columns, setting),
+            false => setting,
+        }
+    }
 }
 
 impl UnitContractPreparer {
@@ -109,9 +128,7 @@ impl UnitContractPreparer {
     ) -> Result<PreparedStage, Decline> {
         problem.check_plain()?;
         problem.check_single_role()?;
-        if problem.grouped_rows().is_some() {
-            return Err(MATMUL_GROUPED_ROWS_UNREAD);
-        }
+        problem.check_ungrouped()?;
         let view = TiledView::new(problem, MatmulRowsKind::Tiled)?;
         let item = view.work_item();
         let initial = UnitRegistersMatmulMicrokernel::best(hw, &item, &microkernel_settings)?;
@@ -120,14 +137,13 @@ impl UnitContractPreparer {
             initial.region(),
         );
         let counted = UnitRegistersMatmulMicrokernelSettings {
-            rows: NonZeroUsize::new(region.along(M)).expect("region reaches at least one row"),
-            columns: NonZeroUsize::new(region.along(N))
-                .expect("region reaches at least one column"),
-            depth: NonZeroUsize::new(region.along(K)).expect("region reaches at least one k"),
+            rows: nonzero_or_min(region.along(M)),
+            columns: nonzero_or_min(region.along(N)),
+            depth: nonzero_or_min(region.along(K)),
         };
         let microkernel = UnitRegistersMatmulMicrokernel::best(hw, &item, &counted)?;
-        let plane_width = unit_plane_width(hw, planes.count());
-        let blocks_per_plane = fitted_blocks_per_plane(
+        let plane_width = Self::plane_width_for(hw, planes.count());
+        let blocks_per_plane = Self::fitted_blocks_per_plane(
             counted.columns.get(),
             blocks_per_plane_count.get(),
             problem.n,
@@ -185,7 +201,7 @@ impl UnitContractPreparer {
         );
         let microkernel = UnitRegistersMatmulMicrokernel::best(hw, &item, &mk_settings)?;
         let planes = plane_count.get();
-        let plane_width = unit_plane_width(hw, planes);
+        let plane_width = Self::plane_width_for(hw, planes);
         let partitioning = view.plane_partitioning(
             microkernel
                 .statement()
@@ -244,28 +260,23 @@ fn finalize_unit_contract(
         .distributed(N)
         .expect("unit contraction distributes blocks to a plane's units");
     let masks_out = microkernel.output_write(problem.layouts.out) == MatmulOutputWrite::Masked;
-    let contract_meta = Box::new(problem.base_bind_meta(
-        &microkernel.statement(),
-        item.kernel_elements(),
-        rows_kind,
-        &partitioning,
-    ));
+    let contract_meta = problem.item_bind_meta(&microkernel, item, rows_kind, &partitioning);
     let launch = problem.stage_launch(Scope::Unit, partitioning, resources, widths.out);
     let meta = StageBlueprintMeta {
-        operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
         masks_out,
         cube_order,
-        compiled_partitioning: Some(compiled),
-        bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
         ..StageBlueprintMeta::default()
     };
-    StageExtractor::new(stage).finalize_prepared_grid(
+    problem.finalize_prepared(
         hw,
+        stage,
         contract,
         include_estimate,
         grid,
         launch,
-        &[],
+        widths,
+        compiled,
+        contract_meta,
         MicrokernelNode::Contract(contract_node),
         meta,
         |grid, estimate| {
@@ -284,16 +295,10 @@ fn finalize_unit_contract(
     )
 }
 
-fn unit_plane_width(hw: &Hardware, planes: usize) -> u32 {
-    (hw.properties.hardware.max_units_per_cube / planes as u32)
-        .min(hw.dispatch_plane_size())
-        .max(1)
-}
-
-fn fitted_blocks_per_plane(columns: usize, setting: usize, n: usize, plane_width: u32) -> usize {
-    match plane_width == 1 && n.is_multiple_of(columns) {
-        true => divisor_at_most(n / columns, setting),
-        false => setting,
+const fn nonzero_or_min(count: usize) -> NonZeroUsize {
+    match NonZeroUsize::new(count) {
+        Some(n) => n,
+        None => NonZeroUsize::MIN,
     }
 }
 
@@ -335,8 +340,8 @@ fn whole_k_microkernel_settings(
     };
     UnitRegistersMatmulMicrokernelSettings {
         rows: NonZeroUsize::MIN,
-        columns: NonZeroUsize::new(columns).expect("columns is positive"),
-        depth: NonZeroUsize::new(depth).expect("depth is positive"),
+        columns: nonzero_or_min(columns),
+        depth: nonzero_or_min(depth),
     }
 }
 
@@ -359,10 +364,11 @@ fn estimate_unit(
     let (rhs_run, rhs_readers) = match rows_kind {
         MatmulRowsKind::Tiled => (plane_row, (cube.extent(M) / block.extent(M)) as u64),
         MatmulRowsKind::Whole => (
-            match microkernel.statement().orders.rhs {
-                BindingOrder::InBufferOrder => cube.extent(K),
-                BindingOrder::Stated => plane_row,
-            },
+            TiledContractProblem::rhs_run_for(
+                microkernel.statement().orders.rhs,
+                cube.extent(K),
+                plane_row,
+            ),
             1,
         ),
     };
