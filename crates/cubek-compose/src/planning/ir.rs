@@ -30,7 +30,10 @@ use cubek_microkernel::map::plane::{PlaneCopyCastMicrokernel, PlaneMapMicrokerne
 use cubek_microkernel::map::unit::{
     UnitIndexComposeMicrokernel, UnitMapMicrokernel, UnitStridedCastMicrokernel,
 };
-use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
+use cubek_microkernel::matmul::cube::{
+    CubeShuffleMatmulResolved, CubeStagedIntegerMatmulResolved, CubeStagedMatmulResolved,
+    CubeStagedRegistersMatmulResolved,
+};
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulResolved;
 use cubek_microkernel::matmul::plane::{
     PlaneShuffleMatmulMicrokernel, PlaneWindowMatmulMicrokernel,
@@ -382,6 +385,10 @@ pub enum ContractMicrokernel {
     },
     /// Cube-scope staged contraction microkernel resolved against its cube box and ring room.
     CubeStaged(Box<CubeStagedMatmulResolved>),
+    /// Cube-scope staged contraction whose units contract in their registers.
+    CubeStagedRegisters(CubeStagedRegistersMatmulResolved),
+    /// Cube-scope staged contraction of 8-bit integers by packed dot products.
+    CubeStagedInteger(CubeStagedIntegerMatmulResolved),
     /// Cube-scope staged contraction carrying a fused post-contraction epilogue.
     CubeStagedEpilogue(Box<CubeStagedContractNode>),
     /// Cube-scope contraction draining a whole shared-memory region into a fused region epilogue.

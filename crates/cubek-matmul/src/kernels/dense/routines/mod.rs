@@ -12,8 +12,9 @@ mod tests;
 
 pub use cube::{
     CubeShuffleMatmulRoutineSettings, CubeShuffleRegionMatmulRoutineSettings,
-    CubeStagedFillerMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
-    CubeStagedRegionMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
+    CubeStagedFillerMatmulRoutineSettings, CubeStagedIntegerMatmulRoutineSettings,
+    CubeStagedMatmulRoutineSettings, CubeStagedRegionMatmulRoutineSettings,
+    CubeStagedRegistersMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
     CubeStagedWgmmaMatmulRoutineSettings, LoadingSchedule, MATMUL_BLOCK_SCALED_STEP_UNWHOLE,
     MatmulRegionSpec,
 };
