@@ -78,7 +78,7 @@ fn contract_stage(
                 (sum_plane.at(&unit), a_plane.at(&unit), b_plane.at(&unit));
             let steps = unit.walk();
             let total = steps.total();
-            let first = match comptime!(staggered) {
+            let first = match staggered {
                 Some(dimension) => unit.coord(dimension) % total,
                 None => 0,
             };
