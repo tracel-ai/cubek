@@ -9,8 +9,6 @@ pub use cubek_fft::eval::benchmarks as fft;
 pub use cubek_interpolate::eval::benchmarks as interpolate;
 pub use cubek_matmul::eval::benchmarks::gemm;
 pub use cubek_matmul::eval::benchmarks::gemm_cpu;
-pub use cubek_matmul::multi_level::eval::gemv;
-pub use cubek_matmul::multi_level::eval::quantized_matmul;
 pub use cubek_matmul::tiled::eval::tiled_matmul;
 pub use cubek_pool::eval::benchmarks as pool;
 pub use cubek_quant::eval::benchmarks as quant;
@@ -39,13 +37,11 @@ pub fn all() -> &'static [&'static dyn BenchmarkCategory] {
         &crate::fft::Category,
         &crate::gemm::GemmCategory,
         &crate::gemm_cpu::GemmCpuCategory,
-        &crate::gemv::Category,
         &crate::interpolate::Category,
         &crate::interpolate::CpuCategory,
         &crate::memcpy_async::Category,
         &crate::pool::Category,
         &crate::quant::Category,
-        &crate::quantized_matmul::Category,
         &crate::random::Category,
         &crate::reduce::ReduceCategory,
         &crate::rms_norm::Category,

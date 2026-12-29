@@ -3,7 +3,7 @@
 
 use cubecl::prelude::*;
 
-use crate::definition::{MatmulIdent, MatmulPrecision, MatrixPrecision};
+use crate::definition::{MatmulPrecision, MatrixPrecision};
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct MatmulElems {
@@ -76,52 +76,11 @@ impl MatmulElems {
         }
     }
 
-    pub fn global(&self, ident: MatmulIdent) -> ElemType {
-        match ident {
-            MatmulIdent::Lhs => self.lhs_global,
-            MatmulIdent::Rhs => self.rhs_global,
-            MatmulIdent::Out => self.acc_global,
-        }
-    }
-
-    pub fn stage(&self, ident: MatmulIdent) -> ElemType {
-        match ident {
-            MatmulIdent::Lhs => self.lhs_stage,
-            MatmulIdent::Rhs => self.rhs_stage,
-            MatmulIdent::Out => self.acc_stage,
-        }
-    }
-
-    pub fn register(&self, ident: MatmulIdent) -> ElemType {
-        match ident {
-            MatmulIdent::Lhs => self.lhs_register,
-            MatmulIdent::Rhs => self.rhs_register,
-            MatmulIdent::Out => self.acc_register,
-        }
-    }
-
     pub fn as_global_elems(&self) -> MatmulGlobalElems {
         MatmulGlobalElems {
             lhs: self.lhs_global,
             rhs: self.rhs_global,
             out: self.acc_global,
         }
-    }
-
-    /// Returns a copy whose stage element types match the global element types.
-    ///
-    /// Keeping stage equal to global enables direct TMA transfers and narrower output stages.
-    pub fn with_adjusted_stage_dtypes(mut self) -> Self {
-        self.lhs_stage = self.lhs_global;
-        self.rhs_stage = self.rhs_global;
-        self.acc_stage = self.acc_global;
-        self
-    }
-}
-
-#[cfg(feature = "multi-level")]
-impl MatmulElems {
-    pub(crate) fn adjust_stage_dtypes(&mut self) {
-        *self = self.clone().with_adjusted_stage_dtypes();
     }
 }

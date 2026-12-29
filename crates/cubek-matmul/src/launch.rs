@@ -12,7 +12,7 @@ use crate::{
 mod complex;
 pub use complex::{ComplexMatmulOptions, launch_c32_ref};
 
-/// Launches a matrix multiplication kernel via [`Matmul::execute_bindings`].
+/// Launches a matrix multiplication kernel via [`Matmul::execute_bindings`], under its assumptions.
 ///
 /// # Errors
 ///

@@ -823,8 +823,7 @@ impl CubeStagedMatmulPlan {
     /// loads them; then every plane microkernel this device offers for `item`, at the settings'
     /// layout and requests.
     ///
-    /// Rounded first, as the multi-level routines promote an `f32` product to tf32 where they
-    /// may: on a device whose matrix instructions take no `f32`, no exact plane runs.
+    /// Rounded first, as the caller allowed: on a device whose matrix instructions take no `f32`, no exact plane runs.
     fn as_stored_candidates(
         hw: &Hardware,
         item: &MatmulWorkItem,

@@ -2,8 +2,6 @@
 //! [`MatmulRoutineProblem`] and [`MatmulDequantizeProblem`] across `Unit`, `Plane`, `CubeStaged`,
 //! `CubeShuffle`, `Hypercube`, and `PlaneTileCast`.
 
-#![cfg(feature = "tiled")]
-
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
 use std::alloc::System;

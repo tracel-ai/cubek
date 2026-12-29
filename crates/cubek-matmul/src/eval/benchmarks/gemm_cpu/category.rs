@@ -3,9 +3,8 @@ use cubek_test_utils::{CatalogEntry, CategoryWork, RunSamples};
 use crate::eval::benchmarks::gemm::{self, GemmCategory, GemmProblem};
 use crate::strategy::Strategy;
 
-/// CPU GEMM strategies compared in this category: the tiled unit-registers `cpu_gemm`
-/// routine against the multi-level `simple_unit_max` baseline.
-const STRATEGIES: &[&str] = &["simple_unit_max", "cpu_gemm"];
+/// The CPU GEMM strategies of this category.
+const STRATEGIES: &[&str] = &["cpu_gemm"];
 
 /// Row/row shapes representative of CPU GEMM throughput.
 const SHAPES: &[&str] = &["rect_1x512x512x512", "square_2x1024", "square_1x1536"];

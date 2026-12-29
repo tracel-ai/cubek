@@ -62,11 +62,9 @@ interpolate = ["cubek-interpolate", "compose"]
 pool = ["cubek-pool", "compose"]
 convolution = ["cubek-convolution", "compose"]
 compose = ["cubek-compose", "stdlib"]
-matmul = ["cubek-matmul", "stdlib"]
-# The two matmul kernel architectures, each usable without the other. Both ride
-# `cubek-matmul`'s own default; these are for builds that want only one.
-matmul-tiled = ["cubek-matmul?/tiled", "compose"]
-matmul-multi-level = ["cubek-matmul?/multi-level"]
+matmul = ["cubek-matmul", "compose"]
+# Another name of `matmul`, for the callers that ask for it.
+matmul-tiled = ["matmul"]
 # The microkernels the kernels are built from, for a caller writing kernels of its own.
 microkernel = ["cubek-microkernel", "stdlib"]
 attention-tiled = ["cubek-attention?/tiled", "compose"]

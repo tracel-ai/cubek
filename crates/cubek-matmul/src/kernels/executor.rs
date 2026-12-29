@@ -113,12 +113,6 @@ impl MatmulExecutor {
             MatmulStrategy::Configured(settings) => {
                 MatmulSettingLauncher::launch(&hw, tensors, *settings)?;
             }
-            #[cfg(feature = "multi-level")]
-            MatmulStrategy::MultiLevel(_) => {
-                return Err(MatmulError::UnsupportedLayout(
-                    "multi-level strategy requires execute_bindings, not MatmulTensors",
-                ));
-            }
         }
         Ok(())
     }
@@ -484,7 +478,6 @@ fn matmul_error_to_setup(err: MatmulError) -> MatmulSetupError {
     match err {
         MatmulError::Declined(decline) => MatmulSetupError::from(decline),
         MatmulError::Setup(setup) => setup,
-        other => MatmulSetupError::InvalidConfig(Box::new(other.to_string())),
     }
 }
 

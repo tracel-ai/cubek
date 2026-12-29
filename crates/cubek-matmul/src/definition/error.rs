@@ -1,7 +1,4 @@
-use cubecl::{
-    CubeCount, CubeDim, VectorizationError, client::Client, features::Plane, ir::ElemType,
-    server::LaunchError, tile::launch::Decline,
-};
+use cubecl::{CubeCount, CubeDim, VectorizationError, server::LaunchError, tile::launch::Decline};
 use cubek_std::{InvalidConfigError, storage::StorageError};
 use std::fmt::{Debug, Display};
 
@@ -31,16 +28,6 @@ impl From<LaunchError> for MatmulSetupError {
     }
 }
 
-/// Refuse a plane of several units on a device without plane operations.
-pub fn require_plane_ops(client: &Client, plane_dim: usize) -> Result<(), MatmulSetupError> {
-    if plane_dim > 1 && !client.properties().features.plane.contains(Plane::Ops) {
-        return Err(MatmulSetupError::Unavailable(
-            MatmulAvailabilityError::PlaneOpsUnavailable,
-        ));
-    }
-    Ok(())
-}
-
 /// A specific feature required for matmul is not available in the current runtime or hardware.
 pub enum MatmulAvailabilityError {
     /// The requested cube count exceeds what the runtime or hardware supports.
@@ -48,31 +35,6 @@ pub enum MatmulAvailabilityError {
 
     /// The requested cube dimensions are too large for the current runtime or hardware.
     CubeDimTooBig(CubeDim),
-
-    /// The requested plane dimension is not supported.
-    PlaneDimUnsupported { plane_dim: u32 },
-
-    /// The required data types for input or output are not supported.
-    TypesUnavailable {
-        lhs: ElemType,
-        rhs: ElemType,
-        output: ElemType,
-    },
-
-    /// The required CMMA instruction is not supported for the given element types and shape.
-    CmmaInstructionUnavailable {
-        lhs: ElemType,
-        rhs: ElemType,
-        output: ElemType,
-        /// The instruction shape, as `(m, n, k)`.
-        size: Option<(u32, u32, u32)>,
-    },
-
-    /// Impossible to find a supported tile size for the problem.
-    TileSizeNotFound,
-
-    /// TMA (Tensor Memory Access) is not available in the runtime.
-    TmaUnavailable,
 
     /// Plane operations like plane_sum are unavailable.
     PlaneOpsUnavailable,
@@ -194,44 +156,8 @@ impl Debug for MatmulAvailabilityError {
             MatmulAvailabilityError::CubeDimTooBig(dim) => {
                 write!(f, "Cube dim too big {dim:?}")
             }
-            MatmulAvailabilityError::PlaneDimUnsupported { plane_dim } => {
-                write!(
-                    f,
-                    "Plane dimension unsupported: {plane_dim}. Only 32 & 64 are supported."
-                )
-            }
-            MatmulAvailabilityError::TypesUnavailable { lhs, rhs, output } => {
-                write!(
-                    f,
-                    "Types lhs={lhs:?}, rhs={rhs:?} and/or output={output:?} not supported.",
-                )
-            }
-            MatmulAvailabilityError::CmmaInstructionUnavailable {
-                lhs,
-                rhs,
-                output,
-                size: Some((m, n, k)),
-            } => write!(
-                f,
-                "Cmma on lhs {lhs:?} rhs {rhs:?} and output {output:?} with shape m={m:?}, n={n:?}, k={k:?} not supported.",
-            ),
-            MatmulAvailabilityError::CmmaInstructionUnavailable {
-                lhs,
-                rhs,
-                output,
-                size: None,
-            } => write!(
-                f,
-                "Cmma on inputs lhs {lhs:?} rhs {rhs:?} and output {output:?} not supported.",
-            ),
-            MatmulAvailabilityError::TmaUnavailable => {
-                write!(f, "TMA is not available.")
-            }
             MatmulAvailabilityError::PlaneOpsUnavailable => {
                 write!(f, "Plane-wide operations like plane_sum are not available.")
-            }
-            MatmulAvailabilityError::TileSizeNotFound => {
-                write!(f, "No tile size is available for the problem.")
             }
             MatmulAvailabilityError::SharedMemoryTooBig {
                 requested,

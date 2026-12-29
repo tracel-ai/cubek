@@ -1,8 +1,6 @@
 mod base;
 mod inputs;
 mod strategy;
-pub(crate) mod unit;
-mod unit_strategy;
 
 pub use base::launch_ref;
 pub use inputs::{
@@ -10,4 +8,3 @@ pub use inputs::{
     TapIndex,
 };
 pub use strategy::Strategy;
-pub use unit_strategy::{UnitStrategy, UnitTiling};

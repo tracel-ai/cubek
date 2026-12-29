@@ -5,7 +5,7 @@ use cubek_std::Hardware;
 use crate::{
     components::ConvSetupError,
     kernels::tiled::ConvTensors,
-    launch::{ConvolutionArgs, ConvolutionInputs, Strategy, unit},
+    launch::{ConvolutionArgs, ConvolutionInputs, Strategy},
 };
 
 /// Launches the pass `inputs` states, through `strategy`.
@@ -29,6 +29,5 @@ pub fn launch_ref<const N_SPATIAL: usize>(
     match strategy {
         Strategy::Tile(routine) => Ok(routine.launch_on(&hw, tensors(inputs)?)?),
         Strategy::SplitTile(split) => Ok(split.launch_on(&hw, tensors(inputs)?)?),
-        Strategy::Unit(strategy) => unit::launch(*strategy, client, inputs, args, dtypes),
     }
 }

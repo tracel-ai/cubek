@@ -2,12 +2,12 @@ use cubek_test_utils::CatalogEntry;
 
 use super::settings;
 use crate::{
-    Strategy, UnitStrategy, UnitTiling,
+    Strategy,
     kernels::tiled::{ConvRoutineKind, CubeStagedConvSettings},
 };
 
 const PLANE_WINDOW_LABEL: &str = "Plane window, at the device's settings";
-const UNIT_BALANCED_LABEL: &str = "Unit / balanced tiling";
+const UNITS_LABEL: &str = "Cube units / first listed setting";
 const FIRST_SERVED_LABEL: &str = "Cube staged / first listed setting that serves";
 
 /// The settings pinned, beside the row at the first setting that serves: the base setting at both
@@ -47,15 +47,15 @@ fn plane_window() -> CatalogEntry<Strategy> {
     CatalogEntry::new(strategy.to_string(), PLANE_WINDOW_LABEL, strategy)
 }
 
-/// The register-tiled `f32` convolution at its balanced tiling, which a device with no matrix
-/// instruction runs.
-fn unit_balanced() -> CatalogEntry<Strategy> {
-    let strategy = Strategy::Unit(UnitStrategy::Fixed(UnitTiling::BALANCED));
-    CatalogEntry::new(strategy.to_string(), UNIT_BALANCED_LABEL, strategy)
+/// The units' registers at the first of their settings that serves the convolution, which a device
+/// with no matrix instruction runs.
+fn cube_units() -> CatalogEntry<Strategy> {
+    let strategy = Strategy::Tile(ConvRoutineKind::CubeUnits(None));
+    CatalogEntry::new(strategy.to_string(), UNITS_LABEL, strategy)
 }
 
 pub fn strategies() -> Vec<CatalogEntry<Strategy>> {
-    let mut strategies = vec![cube_staged(None), plane_window(), unit_balanced()];
+    let mut strategies = vec![cube_staged(None), plane_window(), cube_units()];
     strategies.extend(
         PINNED
             .into_iter()

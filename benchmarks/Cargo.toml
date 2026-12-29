@@ -66,10 +66,6 @@ name = "gemm_cpu"
 
 [[bench]]
 harness = false
-name = "gemv"
-
-[[bench]]
-harness = false
 name = "interpolate"
 
 [[bench]]
@@ -111,10 +107,6 @@ name = "contiguous"
 [[bench]]
 harness = false
 name = "fft"
-
-[[bench]]
-harness = false
-name = "quantized_matmul"
 
 [[bench]]
 harness = false
