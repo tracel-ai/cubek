@@ -14,12 +14,14 @@ use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward, LOOKAHEADS,
-    PROMPT, PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512, PROMPT_MASKED, PROMPT_PAGED_F32,
-    PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WIDE_FP8_KEYS_PER_TENSOR, PROMPT_WINDOWED_FIRST_LONG,
-    PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE,
-    PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE,
-    PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
+    AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward,
+    LOOKAHEAD_BESIDE_A_DISTANCE_BIAS, LOOKAHEAD_BESIDE_A_MASK, LOOKAHEAD_IN_ONE_ROW,
+    LOOKAHEAD_OVER_UNEQUAL_RUNS, LOOKAHEADS, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512,
+    PROMPT_MASKED, PROMPT_PAGED_F32, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WIDE_FP8_KEYS_PER_TENSOR,
+    PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS,
+    PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED,
+    PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR,
+    PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 
@@ -363,4 +365,28 @@ fn the_cube_staged_routine_sees_its_lookahead_over_queries_end_to_end() {
         ..case
     });
     forward.check(forward.at_its_lead(&end_to_end));
+}
+
+#[test]
+fn the_cube_staged_routine_packs_unequal_runs_under_a_lookahead() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&[LOOKAHEAD_OVER_UNEQUAL_RUNS]));
+}
+
+#[test]
+fn the_cube_staged_routine_takes_a_lookahead_beside_a_mask() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&[LOOKAHEAD_BESIDE_A_MASK]));
+}
+
+#[test]
+fn the_cube_staged_routine_takes_a_lookahead_beside_a_distance_bias() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&[LOOKAHEAD_BESIDE_A_DISTANCE_BIAS]));
+}
+
+#[test]
+fn the_cube_staged_routine_reads_one_lookahead_row_for_every_sequence() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&[LOOKAHEAD_IN_ONE_ROW]));
 }

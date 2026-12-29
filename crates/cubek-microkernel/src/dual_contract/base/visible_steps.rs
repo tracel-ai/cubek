@@ -646,7 +646,8 @@ impl VisibleSteps {
     /// # Guarantees
     ///
     /// Returns a normalized [`StepRange`] with
-    /// `first_step + step_count <= self.seq_q.div_ceil(queries_per_step)`.
+    /// `first_step + step_count <= self.seq_q.div_ceil(queries_per_step)`, taking no lookahead
+    /// into account.
     ///
     /// # Panics
     ///
@@ -683,7 +684,9 @@ impl VisibleSteps {
     /// # Guarantees
     ///
     /// For every query box of `region_query_count` queries on a sequence with `attended` keys,
-    /// `visible.key_steps(region, region_query_count, keys_per_step).step_count <= result`.
+    /// `visible.key_steps(region, region_query_count, keys_per_step).step_count <= result`, where
+    /// `visible` has no [lookahead](VisibleSteps::with_lookahead). A caller with one passes
+    /// [`BandVisibility::All`].
     ///
     /// # Panics
     ///
@@ -2639,9 +2642,11 @@ mod tests {
             window_count: NonZeroUsize::new(5).unwrap(),
             anchor: BandAnchor::Last,
         };
+        let counts = [6, 0, 0, 0, 0, 0, 0, 0];
 
-        let out = run_lookahead([6, 0, 0, 0, 0, 0, 0, 0], 0, 87, windowed);
+        let before = run_lookahead(counts, 0, 87, windowed);
+        let opening = run_lookahead(counts, 0, 88, windowed);
 
-        assert_eq!(out[4], 0);
+        assert_eq!((before[4], opening[4], opening[0]), (0, 1, 88));
     }
 }

@@ -4,11 +4,11 @@ use cubek_attention::AttentionKernel;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    DECODE_WINDOWED_LONG_PAGED, DECODES, DECODES_DISTANCE, DECODES_WIDE_FP8,
+    AttentionCase, DECODE_WINDOWED_LONG_PAGED, DECODES, DECODES_DISTANCE, DECODES_WIDE_FP8,
     DECODES_WIDE_PAGED_DISTANCE, DECODES_WIDE_PER_TENSOR, DECODES_WINDOWED_LONG_DISTANCE, Forward,
-    LOOKAHEADS, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED,
-    PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PER_TENSOR,
-    PROMPTS_WINDOWED_LONG_DISTANCE,
+    LOOKAHEAD_OVER_UNEQUAL_RUNS, LOOKAHEADS, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG,
+    PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8,
+    PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 
 /// The cube shuffle routine's lead on every prompt and decode case.
@@ -81,4 +81,15 @@ fn cube_shuffle_windowed_long_matches_the_host() {
 fn the_cube_shuffle_routine_sees_its_lookahead() {
     let forward = Forward::new(AttentionKernel::CubeShuffle);
     forward.check(forward.at_its_lead(&LOOKAHEADS));
+}
+
+#[test]
+fn the_cube_shuffle_routine_sees_its_lookahead_over_queries_end_to_end() {
+    let forward = Forward::new(AttentionKernel::CubeShuffle);
+    let end_to_end = LOOKAHEADS.map(|case| AttentionCase {
+        end_to_end: true,
+        ..case
+    });
+    forward.check(forward.at_its_lead(&end_to_end));
+    forward.check(forward.at_its_lead(&[LOOKAHEAD_OVER_UNEQUAL_RUNS]));
 }
