@@ -20,6 +20,7 @@ mod unit;
 pub use cube::{
     CubeCompositionSettings, CubeContractSettings, CubeFillEngineKind, CubeRowReduceMode,
     CubeShuffleStoreKind, CubeTiledContractSettings, CubeTiledStoreKind, CubeTopKMethod,
+    CubeUnitsContractSettings,
 };
 pub use cubek_microkernel::dual_contract::cube::{
     CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,

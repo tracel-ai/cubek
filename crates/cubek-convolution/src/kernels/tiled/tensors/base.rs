@@ -164,6 +164,42 @@ impl ConvTensors {
         self.operands
     }
 
+    /// The buffers these tensors bind, each as its role views it.
+    pub(crate) fn operands(&self) -> &ConvOperands {
+        &self.operands
+    }
+
+    /// The operation these tensors are of, and how their channels are split.
+    pub(crate) fn operation(&self) -> (ConvolutionOperation, ConvGrouping) {
+        (self.operation, self.grouping)
+    }
+
+    /// The element of the output.
+    pub(crate) fn output_element(&self) -> ElemType {
+        self.dtypes.acc_global
+    }
+
+    /// This convolution as `group_count` groups over `operands`, viewed as a grouped one's are,
+    /// summed and written in `sum`.
+    pub(crate) fn regrouped(
+        &self,
+        group_count: usize,
+        operands: ConvOperands,
+        sum: ElemType,
+    ) -> Self {
+        Self {
+            grouping: ConvGrouping::Grouped(group_count),
+            operands,
+            dtypes: MatmulElems {
+                acc_global: sum,
+                acc_stage: sum,
+                acc_register: sum,
+                ..self.dtypes
+            },
+            ..self.clone()
+        }
+    }
+
     /// The problem these tensors state. Their shapes are already the roles' views, as the checks
     /// that built them read each dim through those views.
     pub(crate) fn problem(&self) -> ConvProblem {

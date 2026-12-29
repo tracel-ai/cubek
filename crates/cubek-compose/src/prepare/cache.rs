@@ -346,6 +346,7 @@ fn hash_cube_settings(hasher: &mut DigestHasher, c: &CubeCompositionSettings) {
             | (u64::from(c.tiled_contract.is_some()) << 13)
             | (u64::from(c.dual_contract.is_some()) << 14)
             | (u64::from(c.dual_contract_grad.is_some()) << 15)
+            | (u64::from(c.units_contract.is_some()) << 48)
             | (u64::from(c.planes_per_cube_count) << 16),
     );
     let lo = c.units_per_group_count.map_or(0, |n| n.get() as u64)
@@ -361,6 +362,7 @@ fn hash_cube_settings(hasher: &mut DigestHasher, c: &CubeCompositionSettings) {
     if let Some(contract) = &c.contract {
         hasher.hash_value(contract);
     }
+    (c.units_contract.iter()).for_each(|units_contract| hasher.hash_value(units_contract));
     if let Some(tiled_contract) = &c.tiled_contract {
         hasher.hash_value(tiled_contract);
     }
@@ -644,16 +646,17 @@ mod tests {
         use crate::settings::{
             CubeContractSettings, CubeFillEngineKind, CubeShuffleStoreKind,
             CubeTiledContractSettings, CubeTiledStoreKind, CubeTopKMethod,
-            HypercubeCompositionSettings, HypercubeTiledContractSettings, PlaneContractSettings,
-            PlaneShuffleContractSettings, PlaneStageSettings, PlaneTileCastSettings,
-            UnitCompositionSettings, UnitContractSettings,
+            CubeUnitsContractSettings, HypercubeCompositionSettings,
+            HypercubeTiledContractSettings, PlaneContractSettings, PlaneShuffleContractSettings,
+            PlaneStageSettings, PlaneTileCastSettings, UnitCompositionSettings,
+            UnitContractSettings,
         };
         use core::num::NonZeroUsize;
         use cubecl::tile::space::CubeOrder;
         use cubek_microkernel::map::TranscendentalForm;
         use cubek_microkernel::matmul::cube::{
             CubeShuffleMatmulMicrokernelSettings, CubeStagedMatmulMicrokernelSettings,
-            MatmulPlaneLayout,
+            MatmulPlaneLayout, MatmulUnitLayout,
         };
         use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
         use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernelSettings;
@@ -742,6 +745,19 @@ mod tests {
             top_k_nan_order: cubek_std::algebra::NanOrder::Lowest,
             ..CubeCompositionSettings::DEFAULT
         });
+        let units_contract = |stage_step_count| {
+            ScopeSettings::Cube(CubeCompositionSettings {
+                units_contract: Some(CubeUnitsContractSettings {
+                    block: UnitRegistersMatmulMicrokernelSettings::DOUBLE_ROWS,
+                    units: MatmulUnitLayout::new(8, 4),
+                    planes: MatmulPlaneLayout::new(1, 2),
+                    stage_step_count: NonZeroUsize::new(stage_step_count).unwrap(),
+                }),
+                ..CubeCompositionSettings::DEFAULT
+            })
+        };
+        assert_ne!(digest_of(&c0), digest_of(&units_contract(4)));
+        assert_ne!(digest_of(&units_contract(2)), digest_of(&units_contract(4)));
         assert_ne!(digest_of(&c0), digest_of(&c1));
         assert_ne!(digest_of(&c0), digest_of(&c2));
         assert_ne!(digest_of(&c0), digest_of(&c3));

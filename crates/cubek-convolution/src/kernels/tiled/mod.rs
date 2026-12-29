@@ -20,6 +20,7 @@ mod problem;
 mod roles;
 mod routines;
 mod spatial;
+mod split;
 mod tensors;
 
 pub use candidate::CubeStagedConvCandidate;
@@ -29,8 +30,9 @@ pub use partitioning::ConvCoverage;
 pub use prepared::CubeStagedConvPrepared;
 pub use problem::ConvBias;
 pub use roles::ConvFlatten;
-pub use routines::{ConvRoutineKind, CubeStagedConvSettings};
+pub use routines::{ConvRoutineKind, CubeStagedConvSettings, CubeUnitsConvSettings};
 pub use spatial::SpatialDim;
+pub use split::SplitWeightGrad;
 pub use tensors::ConvTensors;
 
 pub(crate) use binding::ConvBinding;

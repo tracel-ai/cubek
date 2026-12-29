@@ -291,7 +291,7 @@ impl ConvProblem {
             MatmulOperands {
                 lhs: ElemAlignment::from(&operands.input),
                 rhs: ElemAlignment::from(&operands.rhs),
-                out: ElemAlignment::from(&operands.out),
+                out: Self::alignment_along(&operands.out, &roles.out_axes(), roles.inner.out),
             },
             MatmulOperands {
                 lhs: start(&operands.input),
@@ -343,6 +343,16 @@ impl ConvProblem {
     pub fn with_flatten(mut self, flatten: ConvFlatten) -> Self {
         self.flatten = flatten;
         self
+    }
+
+    /// This problem with its batch and output positions flattened wherever it is
+    /// [`flattenable`](Self::flattenable).
+    pub fn flattened_where_it_can(self) -> Self {
+        let flatten = match self.flattenable() {
+            true => ConvFlatten::Flattened,
+            false => ConvFlatten::Unflattened,
+        };
+        self.with_flatten(flatten)
     }
 
     /// Whether the batch and the output positions can run flattened into one dimension: not in a
@@ -599,6 +609,26 @@ impl ConvProblem {
             ),
             _ => ConvGrouping::from_group_count(self.group_count),
         }
+    }
+
+    /// The alignment of `tensor`, viewed over `axes`, to lines along `inner`: a weight gradient is
+    /// viewed filters last, and its lines run along the input channels before them.
+    fn alignment_along(
+        tensor: &TensorBinding,
+        axes: &[Dimension],
+        inner: Dimension,
+    ) -> ElemAlignment {
+        if tensor.tiling.is_tiled() {
+            return ElemAlignment::from(tensor);
+        }
+        let along = |&axis: &usize| axes[axis] == inner;
+        let order = (0..axes.len())
+            .filter(|axis| !along(axis))
+            .chain((0..axes.len()).filter(along));
+        let (shape, strides): (Vec<_>, Vec<_>) = order
+            .map(|axis| (tensor.shape[axis], tensor.strides[axis]))
+            .unzip();
+        ElemAlignment::new(&shape, &strides)
     }
 
     /// How each operand's buffer lies ([`ConvRoles::layouts`]), a row output strided where its rows

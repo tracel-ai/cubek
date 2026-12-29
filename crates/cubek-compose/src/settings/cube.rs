@@ -9,7 +9,9 @@ use cubecl::tile::space::CubeOrder;
 use cubek_microkernel::matmul::cube::{
     CubeShuffleMatmulMicrokernelSettings, CubeStagedIntegerMatmulMicrokernelSettings,
     CubeStagedMatmulMicrokernelSettings, CubeStagedRegistersMatmulMicrokernelSettings,
+    MatmulPlaneLayout, MatmulUnitLayout,
 };
+use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernelSettings;
 use cubek_std::algebra::{NanOrder, TopKOrder};
 
 use super::dual_contract::{CubeDualContractGradSettings, CubeDualContractSettings};
@@ -91,6 +93,20 @@ pub struct CubeContractSettings {
     pub flatten_spatial: bool,
 }
 
+/// Tunable knobs for a cube-scope windowed contraction whose units each contract a block in their
+/// registers out of shared stages, for elements the device has no matrix instruction for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CubeUnitsContractSettings {
+    /// The block each unit holds.
+    pub block: UnitRegistersMatmulMicrokernelSettings,
+    /// Units a plane lays along the rows and the columns.
+    pub units: MatmulUnitLayout,
+    /// Planes a cube lays along the rows and the columns.
+    pub planes: MatmulPlaneLayout,
+    /// Block steps of the contraction one stage holds at most.
+    pub stage_step_count: NonZeroUsize,
+}
+
 /// Tunable knobs for a cube-scope tiled contraction launch (staged, WGMMA, staged for registers,
 /// or shuffle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -170,6 +186,9 @@ pub struct CubeCompositionSettings {
     pub top_k_nan_order: NanOrder,
     /// Contraction layout settings for cube-staged windowed contractions, when applicable.
     pub contract: Option<CubeContractSettings>,
+    /// Layout of a windowed contraction in the units' registers, taken over
+    /// [`contract`](Self::contract) where present.
+    pub units_contract: Option<CubeUnitsContractSettings>,
     /// Contraction layout settings for cube-scope tiled contractions (staged, WGMMA, or shuffle),
     /// when applicable.
     pub tiled_contract: Option<CubeTiledContractSettings>,
@@ -195,6 +214,7 @@ impl CubeCompositionSettings {
         top_k_order: TopKOrder::Score,
         top_k_nan_order: NanOrder::Highest,
         contract: None,
+        units_contract: None,
         tiled_contract: None,
         dual_contract: None,
         dual_contract_grad: None,

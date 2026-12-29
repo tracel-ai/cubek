@@ -24,6 +24,11 @@ impl MatmulUnitLayout {
             along_n: NonZeroUsize::new(along_n).expect("a layout holds at least one unit along n"),
         }
     }
+
+    /// The units one plane holds.
+    pub fn count(&self) -> usize {
+        self.along_m.get() * self.along_n.get()
+    }
 }
 
 impl core::fmt::Display for MatmulUnitLayout {

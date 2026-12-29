@@ -4,7 +4,7 @@ use cubek_std::Hardware;
 
 use crate::{
     components::ConvSetupError,
-    kernels::tiled::{ConvLauncher, ConvRoutineKind, ConvTensors},
+    kernels::tiled::ConvTensors,
     launch::{ConvolutionArgs, ConvolutionInputs, Strategy, unit},
 };
 
@@ -24,25 +24,11 @@ pub fn launch_ref<const N_SPATIAL: usize>(
     args: ConvolutionArgs<N_SPATIAL>,
     dtypes: MatmulElems,
 ) -> Result<(), ConvSetupError> {
+    let hw = Hardware::from_client(client);
+    let tensors = |inputs| ConvTensors::of(client, inputs, &args.windows(), dtypes.clone());
     match strategy {
-        Strategy::Tile(routine) => launch_tile(routine, client, inputs, args, dtypes),
+        Strategy::Tile(routine) => Ok(routine.launch_on(&hw, tensors(inputs)?)?),
+        Strategy::SplitTile(split) => Ok(split.launch_on(&hw, tensors(inputs)?)?),
         Strategy::Unit(strategy) => unit::launch(*strategy, client, inputs, args, dtypes),
     }
-}
-
-/// `inputs` launched by the tiled `routine`.
-#[allow(
-    clippy::result_large_err,
-    reason = "the launch error carries the refusal; boxing it would change every launch fn's signature"
-)]
-fn launch_tile<const N_SPATIAL: usize>(
-    routine: &ConvRoutineKind,
-    client: &Client,
-    inputs: ConvolutionInputs,
-    args: ConvolutionArgs<N_SPATIAL>,
-    dtypes: MatmulElems,
-) -> Result<(), ConvSetupError> {
-    let tensors = ConvTensors::of(client, inputs, &args.windows(), dtypes)?;
-    let hw = Hardware::from_client(client);
-    Ok(ConvLauncher::new(*routine).launch(&hw, tensors)?)
 }

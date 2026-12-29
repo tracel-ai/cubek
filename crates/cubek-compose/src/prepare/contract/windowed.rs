@@ -1,6 +1,8 @@
 //! Pure structural extraction and cube-/plane-scope launch preparation for windowed contractions
 //! (such as tiled convolutions) with optional per-channel bias epilogue.
 
+mod units;
+
 use core::cmp::Reverse;
 use core::num::NonZeroUsize;
 
@@ -38,6 +40,7 @@ use cubek_std::selector::divisor_at_most;
 use cubek_std::sink::SinkContract;
 use cubek_std::{Hardware, Instructions, UnitDispatch, manual_mma};
 
+use self::units::CubeUnitsPreparer;
 use crate::planning::{
     ContractMicrokernel, CubeStagedContractNode, MicrokernelNode, PlaneWindowContractNode,
     StagePlan,
@@ -408,6 +411,13 @@ impl ContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
+        if let Some(units) = &settings.units_contract {
+            return CubeUnitsPreparer::new(hw, specs, units).prepare(
+                stage,
+                contract,
+                include_estimate,
+            );
+        }
         let cube_settings = match settings.contract {
             Some(c) => c,
             None => default_cube_contract_settings(hw).ok_or(Decline::Unserved {

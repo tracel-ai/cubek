@@ -9,8 +9,8 @@ use cubek_microkernel::fft::cube::CubeFftMicrokernel;
 use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeTileCastMicrokernel};
 use cubek_microkernel::map::procedural::separable_weights;
 use cubek_microkernel::matmul::cube::{
-    CubeShuffleMatmulResolved, CubeStagedIntegerMatmulResolved, CubeStagedMatmulResolved,
-    CubeStagedRegistersMatmulResolved,
+    CubeShuffleMatmulResolved, CubeStagedDrain, CubeStagedIntegerMatmulResolved,
+    CubeStagedMatmulResolved, CubeStagedRegistersMatmulResolved,
 };
 use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue, MatmulOperands, MatmulRead};
 use cubek_microkernel::radix_top_k::cube::CubeRadixTopKMicrokernel;
@@ -32,8 +32,8 @@ use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
     ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode,
-    CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel, MicrokernelNode,
-    ReduceMicrokernel,
+    CubeUnitsContractNode, CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel,
+    MicrokernelNode, ReduceMicrokernel,
 };
 use crate::routines::cube::region_destination::RegionMapServedDestination;
 use crate::routines::dual_contract::{elem_type_of, execute_cube_dual_contract};
@@ -120,6 +120,15 @@ pub fn cube_composition_kernel<
             }
             MicrokernelNode::Contract(ContractMicrokernel::CubeStagedEpilogue(node)) => {
                 run_cube_staged_epilogue::<EA, E, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    *node,
+                    blueprint.storage().clone(),
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeUnits(node)) => {
+                run_cube_units::<EA, E, O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
@@ -383,6 +392,89 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
             }
             ContractEpilogue::None => {}
         }
+    }
+}
+
+#[cube]
+fn run_cube_units<EA: Numeric, E: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] node: CubeUnitsContractNode,
+    #[comptime] storage: StageStorage,
+) {
+    let define!(EO) = elem_type_of::<E>();
+    let a = match node.is_transposed {
+        true => operands.input1_tile(partitioning),
+        false => operands.input0_tile(partitioning),
+    };
+    let b = match node.is_transposed {
+        true => operands.input0_tile(partitioning),
+        false => operands.input1_tile(partitioning),
+    };
+    let out = served.tile();
+    let bias = bias_of::<EO>(
+        operands,
+        partitioning,
+        node.epilogue,
+        node.bias_dims.clone(),
+    );
+
+    for cube in partitioning {
+        node.microkernel.runtime().matmul::<EA, D>(
+            cube.walk(),
+            &a.at(&cube),
+            &b.at(&cube),
+            served,
+            &cube,
+            storage.clone(),
+        );
+        add_bias::<EO>(
+            &bias,
+            &out,
+            &cube,
+            node.epilogue,
+            CubeStagedDrain::EachPlane,
+        );
+    }
+}
+
+/// The tile of the values `epilogue` adds, one an output channel, where it adds any.
+#[cube]
+fn bias_of<EO: Float>(
+    operands: &KernelOperands,
+    partitioning: &Partitioning,
+    #[comptime] epilogue: ContractEpilogue,
+    #[comptime] bias_dims: Vec<Dimension>,
+) -> ComptimeOption<Tile> {
+    match epilogue {
+        ContractEpilogue::BiasAdd { dim } => {
+            ComptimeOption::new_Some(comptime!(BiasEpilogue::new(dim)).runtime().bias_tile::<EO>(
+                operands.input2_tensor(),
+                partitioning,
+                bias_dims,
+            ))
+        }
+        ContractEpilogue::None => ComptimeOption::new_None(),
+    }
+}
+
+/// Adds `bias` to the cells of `cube` in `out`, once `drain` has written them, where `epilogue`
+/// adds one.
+#[cube]
+fn add_bias<EO: Float>(
+    bias: &ComptimeOption<Tile>,
+    out: &Tile,
+    cube: &Region,
+    #[comptime] epilogue: ContractEpilogue,
+    #[comptime] drain: CubeStagedDrain,
+) {
+    #[comptime]
+    match epilogue {
+        ContractEpilogue::BiasAdd { dim } => comptime!(BiasEpilogue::new(dim))
+            .runtime()
+            .apply_cube_bias::<EO>(bias, out, cube, drain),
+        ContractEpilogue::None => {}
     }
 }
 

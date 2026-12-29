@@ -89,7 +89,7 @@ fn flattened() -> ConvRoutineKind {
 /// The element `routine` serves on most devices.
 fn element(routine: ConvRoutineKind) -> ElemType {
     match routine {
-        ConvRoutineKind::PlaneWindow => F32,
+        ConvRoutineKind::PlaneWindow | ConvRoutineKind::CubeUnits(_) => F32,
         ConvRoutineKind::CubeStaged(_) => F16,
     }
 }
@@ -221,4 +221,14 @@ fn a_strided_data_grad_is_zero_at_the_positions_no_window_reads() {
 fn a_strided_data_grad_padded_more_after_its_input_matches_the_host() {
     let conv = Conv::of(F16).kernel([4]).stride([2]).padding([(1, 3)]);
     check_conv(CUBE, Pass::BackwardData, [37], conv);
+}
+
+#[test]
+fn a_cube_units_forward_of_windows_end_to_end_reads_zero_past_the_input() {
+    check_end_to_end(ConvRoutineKind::CubeUnits(None), Pass::Forward, 4);
+}
+
+#[test]
+fn a_cube_units_weight_grad_of_windows_end_to_end_reads_zero_past_the_input() {
+    check_end_to_end(ConvRoutineKind::CubeUnits(None), Pass::BackwardWeight, 4);
 }

@@ -1,6 +1,6 @@
 use crate::kernels::tiled::{
     ConvBinding, ConvProblem, ConvRoutineKind, ConvTensors, CubeStagedConvSettings,
-    routines::CubeStagedConvSettingsLister,
+    CubeUnitsConvSettings, routines::CubeStagedConvSettingsLister,
 };
 use cubecl::tile::launch::Decline;
 use cubek_compose::PreparedLaunch;
@@ -44,6 +44,7 @@ impl ConvLauncher {
                 let prepared = Self::prepare_first_cube_staged(hw, &problem)?;
                 ConvBinding::execute_conv_launch(&prepared, &problem, tensors)
             }
+            ConvRoutineKind::CubeUnits(pinned) => Self::launch_cube_units(hw, tensors, pinned),
             ConvRoutineKind::PlaneWindow => {
                 let problem = tensors.problem();
                 let prepared = Self::prepare_first_plane_window(hw, &problem)?;
@@ -69,6 +70,20 @@ impl ConvLauncher {
         )
     }
 
+    /// Lists the settings of the units' registers for `hw` and returns the first that prepares
+    /// `problem`.
+    pub fn prepare_first_cube_units(
+        hw: &Hardware,
+        problem: &ConvProblem,
+    ) -> Result<PreparedLaunch, Decline> {
+        first_served(
+            CubeUnitsConvSettings::list(hw).into_iter().map(|settings| {
+                PreparedLaunch::prepare_composable(hw, problem, &settings.to_scope_settings())
+            }),
+            ROUTINE_LISTS_NO_SETTING,
+        )
+    }
+
     /// Lists plane-window settings for `hw` and returns the first that prepares `problem`.
     pub fn prepare_first_plane_window(
         hw: &Hardware,
@@ -81,5 +96,24 @@ impl ConvLauncher {
                 .map(|scope| PreparedLaunch::prepare_composable(hw, problem, scope)),
             ROUTINE_LISTS_NO_SETTING,
         )
+    }
+}
+
+impl ConvLauncher {
+    /// `tensors` launched in the units' registers, flattened wherever they can be: at `pinned`, or
+    /// at the first setting that serves.
+    fn launch_cube_units(
+        hw: &Hardware,
+        tensors: ConvTensors,
+        pinned: Option<CubeUnitsConvSettings>,
+    ) -> Result<(), Decline> {
+        let problem = tensors.problem().flattened_where_it_can();
+        let prepared = match pinned {
+            Some(pinned) => {
+                PreparedLaunch::prepare_composable(hw, &problem, &pinned.to_scope_settings())
+            }
+            None => Self::prepare_first_cube_units(hw, &problem),
+        }?;
+        ConvBinding::execute_conv_launch(&prepared, &problem, tensors)
     }
 }

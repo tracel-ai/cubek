@@ -3,6 +3,7 @@ mod shuffle;
 mod staged;
 mod staged_integer;
 mod staged_registers;
+mod units;
 
 pub use base::MatmulCubeSpace;
 pub use shuffle::{
@@ -24,3 +25,4 @@ pub use staged_registers::{
     CubeStagedRegistersMatmulMicrokernel, CubeStagedRegistersMatmulMicrokernelSettings,
     CubeStagedRegistersMatmulResolution, CubeStagedRegistersMatmulResolved, MatmulUnitLayout,
 };
+pub use units::CubeUnitsMatmulMicrokernel;
