@@ -385,12 +385,16 @@ impl VisibleSteps {
 
     /// The same queries, each also seeing as many keys past its own position as its entry of
     /// `counts` says, where there are counts: `[b, q]`, or `[1, Σ q_b]` for queries lying end to
-    /// end. A count only widens, the window still opening at the query's position.
+    /// end.
     ///
     /// # Assumptions
     ///
     /// - `self` comes from [`new`](VisibleSteps::new), under a causal visibility.
     /// - `counts` holds `u32` and at least one entry.
+    ///
+    /// # Guarantees
+    ///
+    /// A count only widens, the window still opening at the query's position.
     ///
     /// # Panics
     ///
@@ -512,7 +516,8 @@ impl VisibleSteps {
     /// # Assumptions
     ///
     /// `region` spans `Q`, `region_query_count > 0`, and
-    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`.
+    /// `region.origin(Q) + region_query_count + self.queries_end as usize + self.attended as usize
+    /// <= usize::MAX`.
     ///
     /// # Guarantees
     ///
@@ -544,7 +549,8 @@ impl VisibleSteps {
     /// # Assumptions
     ///
     /// `region` spans `Q`, `region_query_count > 0`, and
-    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`.
+    /// `region.origin(Q) + region_query_count + self.queries_end as usize + self.attended as usize
+    /// <= usize::MAX`.
     ///
     /// # Guarantees
     ///
@@ -578,7 +584,8 @@ impl VisibleSteps {
     /// # Assumptions
     ///
     /// `region` spans `Q`, `region_query_count > 0`, `keys_per_step > 0`,
-    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`, and
+    /// `region.origin(Q) + region_query_count + self.queries_end as usize + self.attended as usize
+    /// <= usize::MAX`, and
     /// `self.attended as usize + (keys_per_step - 1) <= usize::MAX`.
     ///
     /// # Guarantees
@@ -608,7 +615,8 @@ impl VisibleSteps {
     ///
     /// `region` spans `Q`, `run` spans `S` with `run.position(S) < turn_count`,
     /// `region_query_count > 0`, `keys_per_step > 0`, `turn_count > 0`,
-    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`,
+    /// `region.origin(Q) + region_query_count + self.queries_end as usize + self.attended as usize
+    /// <= usize::MAX`,
     /// `self.attended as usize + (keys_per_step - 1) <= usize::MAX`, and
     /// `(self.attended as usize).div_ceil(keys_per_step) + (turn_count - 1) <= usize::MAX`.
     ///
@@ -679,14 +687,13 @@ impl VisibleSteps {
     /// # Assumptions
     ///
     /// `attended <= u32::MAX as usize`, `region_query_count > 0`, `keys_per_step > 0`, and
-    /// `attended + (keys_per_step - 1) <= usize::MAX`.
+    /// `attended + (keys_per_step - 1) <= usize::MAX`. Where the boxes walked have a
+    /// [lookahead](VisibleSteps::with_lookahead), `visibility` is [`BandVisibility::All`].
     ///
     /// # Guarantees
     ///
     /// For every query box of `region_query_count` queries on a sequence with `attended` keys,
-    /// `visible.key_steps(region, region_query_count, keys_per_step).step_count <= result`, where
-    /// `visible` has no [lookahead](VisibleSteps::with_lookahead). A caller with one passes
-    /// [`BandVisibility::All`].
+    /// `visible.key_steps(region, region_query_count, keys_per_step).step_count <= result`.
     ///
     /// # Panics
     ///
@@ -712,7 +719,8 @@ impl VisibleSteps {
     ///
     /// `partitioning` spans `[G, Q, S]`, `region` spans `Q`, `region_query_count > 0`,
     /// `step_key_count > 0`, and
-    /// `region.origin(Q) + region_query_count + self.queries_end as usize <= usize::MAX`.
+    /// `region.origin(Q) + region_query_count + self.queries_end as usize + self.attended as usize
+    /// <= usize::MAX`.
     ///
     /// # Guarantees
     ///
@@ -1191,7 +1199,7 @@ fn window_start_limit(
 /// in-bounds queries in `[q_origin, q_origin + region_query_count)`.
 ///
 /// Assumes `region_query_count > 0` and
-/// `q_origin + region_query_count + queries_end <= usize::MAX`.
+/// `q_origin + region_query_count + queries_end + attended <= usize::MAX`.
 #[cube]
 #[allow(
     clippy::too_many_arguments,
@@ -1207,8 +1215,8 @@ fn query_box_key_span(
     #[comptime] visibility: BandVisibility,
     #[comptime] intersect: bool,
 ) -> StepSpan {
-    // Hot path: assumes `q_origin + region_query_count + queries_end <= usize::MAX`; runtime check
-    // omitted to avoid device-side traps on every query box.
+    // Hot path: assumes `q_origin + region_query_count + queries_end + attended <= usize::MAX`;
+    // runtime check omitted to avoid device-side traps on every query box.
     let in_bounds = past(seq_q, q_origin).min(region_query_count);
     let q_end = q_origin + in_bounds;
     let first_reach = q_origin + 1usize + queries_end;
@@ -1239,7 +1247,7 @@ fn query_box_key_span(
 /// Union of visible keys for the in-bounds queries in `[q_origin, q_origin + region_query_count)`.
 ///
 /// Assumes `region_query_count > 0` and
-/// `q_origin + region_query_count + queries_end <= usize::MAX`.
+/// `q_origin + region_query_count + queries_end + attended <= usize::MAX`.
 #[cube]
 #[allow(
     clippy::too_many_arguments,
@@ -1270,7 +1278,7 @@ fn visible_key_span(
 /// `[q_origin, q_origin + region_query_count)` when no explicit mask is present.
 ///
 /// Assumes `region_query_count > 0` and
-/// `q_origin + region_query_count + queries_end <= usize::MAX`.
+/// `q_origin + region_query_count + queries_end + attended <= usize::MAX`.
 #[cube]
 #[allow(
     clippy::too_many_arguments,
@@ -2516,6 +2524,12 @@ mod tests {
     /// One sequence's eight queries, the last of `attended` keys, under `counts`: the union and
     /// the intersection of the keys the box of the first four sees, then whether query `query`
     /// sees key `key`.
+    ///
+    /// Its operands' leaves:
+    /// - `counts`: the eight queries' counts, `[1, 8]`.
+    /// - `out`: the union's start and end, the intersection's, then whether the key is seen.
+    /// - `attended`: the keys the sequence attends.
+    /// - `query`, `key`: the pair asked about.
     #[cube(launch)]
     fn lookahead_kernel(
         counts: OwnedTensor<u32>,

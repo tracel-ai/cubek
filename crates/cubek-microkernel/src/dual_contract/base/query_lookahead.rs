@@ -24,7 +24,6 @@ impl QueryLookahead {
     ///
     /// A query past the columns, as a padded box holds, reads the last.
     pub fn at(&self, query: u32, attended: u32) -> u32 {
-        // Hot path: assumes `query` has a column; capped to the last rather than checked.
         QueryLookahead::entry(
             &self.counts,
             self.sequence,
@@ -48,10 +47,9 @@ impl QueryLookahead {
         #[comptime] intersect: bool,
     ) -> usize {
         let cap = attended as u32;
-        let mut reach = q_origin + 1usize + queries_end + self.at(q_origin as u32, cap) as usize;
+        let mut reach = self.reach(q_origin, queries_end, cap);
         for j in 1..query_count {
-            let query = q_origin + j;
-            let next = query + 1usize + queries_end + self.at(query as u32, cap) as usize;
+            let next = self.reach(q_origin + j, queries_end, cap);
             if comptime!(intersect) {
                 reach = reach.min(next);
             } else {
@@ -64,6 +62,11 @@ impl QueryLookahead {
 
 #[cube]
 impl QueryLookahead {
+    /// The exclusive reach of query `query` alone.
+    fn reach(&self, query: usize, queries_end: usize, attended: u32) -> usize {
+        query + 1usize + queries_end + self.at(query as u32, attended) as usize
+    }
+
     /// Entry `[row, column]` of `counts`, each capped to the last there is.
     fn entry(counts: &Tensor<u32>, row: usize, column: usize) -> u32 {
         let row = row.min(counts.shape(0) - 1);

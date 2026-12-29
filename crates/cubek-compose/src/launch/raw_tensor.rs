@@ -250,14 +250,17 @@ impl RawTensor {
     pub fn as_owned<C: CubePrimitive>(&mut self) -> OwnedTensor<C> {
         self.as_owned_read::<C>()
     }
+}
 
+#[cube]
+impl RawTensor {
     /// Reinterprets this tensor as an [`OwnedTensor`] of `C` a struct can hold, for reads only.
     ///
     /// # Assumptions
     ///
     /// - The runtime buffer was registered with the exact element type and vector width of `C`.
     /// - Nothing is written through the result.
-    pub fn as_owned_read<C: CubePrimitive>(&self) -> OwnedTensor<C> {
+    pub(crate) fn as_owned_read<C: CubePrimitive>(&self) -> OwnedTensor<C> {
         intrinsic!(|scope| {
             let len = expand_buffer_length_native(scope, self.buffer);
             let lines = slice::from_raw_parts::<C>(

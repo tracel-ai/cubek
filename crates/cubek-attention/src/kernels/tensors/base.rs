@@ -536,8 +536,8 @@ impl AttentionTensors {
     /// # Assumptions
     ///
     /// - `counts` lies on [`client`](Self::client).
-    /// - Every backward pass reads the logsumexp of an attention given no lookahead: it recomputes
-    ///   the probabilities without one.
+    /// - A backward pass reads only the logsumexp of an attention given no lookahead: it
+    ///   recomputes the probabilities without one.
     ///
     /// # Guarantees
     ///

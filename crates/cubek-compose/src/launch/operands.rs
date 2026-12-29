@@ -658,29 +658,6 @@ impl KernelOperands {
             .map(|raw| raw.as_tensor::<u32>())
     }
 
-    /// Returns whether read-only raw tensor slot 2 is present at compile time.
-    ///
-    /// # Assumptions
-    ///
-    /// - `extra` is `ComptimeOption::Some` for this launch.
-    pub fn has_raw_input2(&self) -> comptime_type!(bool) {
-        self.extra.as_ref().unwrap().raw_in2.is_some()
-    }
-
-    /// The optional read-only raw tensor in slot 2 as an owned `u32` tensor.
-    ///
-    /// # Assumptions
-    ///
-    /// - `extra` is `ComptimeOption::Some` and, when present, `extra.raw_in2` holds `u32` elements.
-    pub fn optional_raw_input2_u32(&self) -> ComptimeOption<OwnedTensor<u32>> {
-        self.extra
-            .as_ref()
-            .unwrap()
-            .raw_in2
-            .as_ref()
-            .map(|raw| raw.as_owned_read::<u32>())
-    }
-
     /// Reads the runtime `f32` scalar leaf.
     ///
     /// # Assumptions
@@ -753,6 +730,32 @@ impl KernelOperands {
         } else {
             *self.extra.as_ref().unwrap().u32_scalars.index(index)
         }
+    }
+}
+
+#[cube]
+impl KernelOperands {
+    /// Returns whether read-only raw tensor slot 2 is present at compile time.
+    ///
+    /// # Assumptions
+    ///
+    /// - `extra` is `ComptimeOption::Some` for this launch.
+    pub(crate) fn has_raw_input2(&self) -> comptime_type!(bool) {
+        self.extra.as_ref().unwrap().raw_in2.is_some()
+    }
+
+    /// The optional read-only raw tensor in slot 2 as an owned `u32` tensor.
+    ///
+    /// # Assumptions
+    ///
+    /// - `extra` is `ComptimeOption::Some` and, when present, `extra.raw_in2` holds `u32` elements.
+    pub(crate) fn optional_raw_input2_u32(&self) -> ComptimeOption<OwnedTensor<u32>> {
+        self.extra
+            .as_ref()
+            .unwrap()
+            .raw_in2
+            .as_ref()
+            .map(|raw| raw.as_owned_read::<u32>())
     }
 }
 
