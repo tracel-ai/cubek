@@ -36,6 +36,7 @@ fn a_transposed_packed_matrix_is_read_as_the_matrix_it_views() {
         Stored::PackedViewedTransposed {
             format: PackedFormat::Nvfp4,
             seed: 3,
+            scale_pitch_bytes: None,
         },
     )
     .m(4)
@@ -50,6 +51,75 @@ fn a_transposed_packed_matrix_is_read_as_the_matrix_it_views() {
     cube.check(cube.at(
         CubeShuffleMatmulRoutineSettings::packed_list(cube.hw()),
         &[head],
+    ));
+}
+
+/// Weights whose rows of scales an allocator pitched, read where they lie, answer as dense ones
+/// do: block scales a word or more apart, one outer scale a row, and MXFP4 at `K = 2880`, whose 90
+/// bytes of scales end inside a word.
+#[test]
+fn a_weight_with_pitched_scale_rows_answers_as_a_dense_one_does() {
+    let products = [
+        (PackedFormat::Nvfp4, 640, 64),
+        (PackedFormat::Nvfp4, 640, 44),
+        (PackedFormat::Nvfp4RowFactored, 640, 64),
+        (PackedFormat::Mxfp8, 640, 64),
+        (PackedFormat::Mxfp4, 2880, 128),
+    ]
+    .map(|(format, k, pitch_bytes)| {
+        PackedProduct::of(
+            Stored::Bf16,
+            Stored::PackedViewedTransposed {
+                format,
+                seed: 9,
+                scale_pitch_bytes: Some(pitch_bytes),
+            },
+        )
+        .m(5)
+        .n(72)
+        .k(k)
+    });
+    let plane = ByRoutine::new(Declines::AsItStates);
+    plane.check_some(plane.at(
+        PlaneShuffleMatmulRoutineSettings::packed_list(plane.hw()),
+        &products,
+    ));
+    let cube = ByRoutine::new(Declines::AsItStates);
+    cube.check(cube.at(
+        CubeShuffleMatmulRoutineSettings::packed_list(cube.hw()),
+        &products,
+    ));
+    let staged = ByRoutine::new(Declines::AsItStates);
+    staged.check(staged.at([CubeStagedMatmulRoutineSettings::PACKED], &products));
+    let hypercube = ByRoutine::new(Declines::AsItStates);
+    hypercube.check(hypercube.at(
+        [HypercubeLastArrivalMatmulRoutineSettings::DEFAULT],
+        &products,
+    ));
+}
+
+/// Block scales held as `u32` words, several rows of them, step in scales where read as fields.
+#[test]
+fn a_weight_with_block_scales_in_words_answers_as_one_in_bytes_does() {
+    let weight = PackedProduct::of(
+        Stored::Bf16,
+        Stored::PackedScalesInWords {
+            format: PackedFormat::Nvfp4,
+            seed: 9,
+        },
+    )
+    .m(5)
+    .n(72)
+    .k(640);
+    let plane = ByRoutine::new(Declines::AsItStates);
+    plane.check_some(plane.at(
+        PlaneShuffleMatmulRoutineSettings::packed_list(plane.hw()),
+        core::slice::from_ref(&weight),
+    ));
+    let cube = ByRoutine::new(Declines::AsItStates);
+    cube.check(cube.at(
+        CubeShuffleMatmulRoutineSettings::packed_list(cube.hw()),
+        &[weight],
     ));
 }
 
