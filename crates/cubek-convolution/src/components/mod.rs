@@ -1,12 +1,10 @@
 pub mod global;
 pub mod stage;
 
-mod config;
 mod error;
+mod params;
 mod problem;
-mod selection;
 
-pub use config::*;
 pub use error::*;
+pub use params::*;
 pub use problem::*;
-pub use selection::*;
