@@ -22,7 +22,6 @@ benchmarks = ["std", "dep:cubek-test-utils", "dep:half", "cubecl/test-runtime"]
 
 [dependencies]
 cubek-compose = { workspace = true }
-cubek-microkernel = { workspace = true, features = ["attention-backward"] }
 cubek-std = { workspace = true }
 
 cubecl = { workspace = true, features = ["stdlib", "tile"] }

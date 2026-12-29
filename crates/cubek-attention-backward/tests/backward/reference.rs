@@ -7,8 +7,8 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::Shape;
 use cubek_attention_backward::kernels::AttentionBackwardLaunch;
 use cubek_attention_backward::{AttentionBackwardGradients, AttentionBackwardTensors};
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
+use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     HostAttention, HostData, HostDataType, TestInput, TestOutcome, ValidationResult,
@@ -40,7 +40,7 @@ impl Case {
     /// what it hides.
     pub fn sees(&self, b: usize, h: usize, i: usize, j: usize) -> bool {
         let (queries, keys) = (self.seq_q, self.seq_kv);
-        let queries_end = match self.visibility.queries() {
+        let queries_end = match self.visibility.anchor() {
             Some(QueryPlacement::First) => queries,
             Some(QueryPlacement::Last) | None => keys,
         };
@@ -48,7 +48,7 @@ impl Case {
         if self.visibility.is_causal() {
             seen &= j + queries <= i + queries_end;
         }
-        if let Some(window) = self.visibility.window() {
+        if let Some(window) = self.visibility.window_count() {
             seen &= match self.visibility.is_causal() {
                 true => j + queries + window.get() > i + queries_end,
                 false => j + window.get() >= keys,

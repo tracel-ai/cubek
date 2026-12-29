@@ -2,7 +2,9 @@ use crate::kernels::tiled::{ConvLauncher, ConvTensors, CubeStagedConvSettings};
 use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::space::CubeOrder;
-use cubek_compose::settings::{PlaneCompositionSettings, PlaneContractSettings, ScopeSettings};
+use cubek_compose::settings::{
+    PlaneCompositionSettings, PlaneContractSettings, PlaneStageSettings, ScopeSettings,
+};
 use cubek_microkernel::matmul::cube::MatmulPlaneLayout;
 use cubek_std::Hardware;
 
@@ -56,12 +58,12 @@ impl ConvRoutineKind {
             .map(|one_cell_block| {
                 ScopeSettings::Plane(PlaneCompositionSettings {
                     planes_per_cube_count: planes.count() as u32,
-                    contract: Some(PlaneContractSettings {
+                    stage: Some(PlaneStageSettings::Contract(PlaneContractSettings {
                         one_cell_block,
                         planes,
                         blocks_per_plane_count,
                         cube_order: CubeOrder::SwizzleRow(4),
-                    }),
+                    })),
                     ..PlaneCompositionSettings::DEFAULT
                 })
             })

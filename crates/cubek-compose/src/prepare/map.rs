@@ -5,19 +5,23 @@ use core::num::NonZeroUsize;
 use cubecl::ir::{ElemType, UIntKind};
 use cubecl::quant::scheme::{BlockSize, QuantStore, ScaleDtype};
 use cubecl::tile::kind::Field;
-use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, Vectorization};
+use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder, UnitCube};
 use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Levels, Partitioning, Space};
+use cubecl::tune::Work;
 use cubek_microkernel::map::cube::{
     CubeMapMicrokernel, CubeMapMicrokernelSettings, CubeTileCastMicrokernel,
 };
 use cubek_microkernel::map::plane::{
-    PlaneMapMicrokernel, PlaneMapMicrokernelSettings, PlaneMapWorkItem,
+    PlaneCopyCastMicrokernel, PlaneCopyCastMicrokernelSettings, PlaneCopyCastOperand,
+    PlaneCopyCastWorkItem, PlaneMapMicrokernel, PlaneMapMicrokernelSettings, PlaneMapWorkItem,
 };
 use cubek_microkernel::map::unit::{
-    UnitMapMicrokernel, UnitMapMicrokernelSettings, UnitMapMode, UnitMapWorkItem,
+    UnitIndexComposeMicrokernel, UnitIndexComposeMicrokernelSettings, UnitMapMicrokernel,
+    UnitMapMicrokernelSettings, UnitMapMode, UnitMapWorkItem, UnitStridedCastMicrokernel,
+    UnitStridedCastMicrokernelSettings,
 };
 use cubek_microkernel::map::{
     MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
@@ -37,7 +41,7 @@ use cubek_std::microkernel::{CubeStaging, GlobalStream, Microkernel};
 use cubek_std::operand::{
     InlineDims, OperandBindingSpec, PrngDistribution, ProjectionKind, TensorId,
 };
-use cubek_std::routine::CubeResources;
+use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
@@ -53,8 +57,8 @@ use crate::prepare::row_store::RowStorePreparer;
 use crate::prepare::stage::PreparedStage;
 use crate::problem::{ElementaryProblem, MapOp};
 use crate::settings::{
-    CubeCompositionSettings, PlaneCompositionSettings, PlaneTileCastSettings,
-    UnitCompositionSettings,
+    CubeCompositionSettings, PlaneCompositionSettings, PlaneCopyCastSettings, PlaneStageSettings,
+    PlaneTileCastSettings, UnitCompositionSettings,
 };
 
 const DEFAULT_VALUES_PER_LANE_COUNT: usize = 128;
@@ -82,6 +86,30 @@ const TOO_MANY_INPUT_VIEWS: &str = "pointwise map exceeds CubeMapMicrokernel inp
 const TOO_MANY_STEPS: &str = "pointwise map exceeds CubeMapMicrokernel step capacity";
 const INVALID_RESTRICT: &str =
     "pointwise map restriction must index an external input role dimension omitted by the output";
+const UNSUPPORTED_INDEX_COMPOSE: &str =
+    "stage does not match a 2-D u32 MapOp::ComposePageIndex page-table composition";
+/// Decline when page-index composition has zero sequences, listed blocks, or blocks per page.
+pub const INDEX_COMPOSE_EMPTY: Decline = Decline::Unserved {
+    why: "page-index composition requires non-zero sequence, listed, and block-per-page extents",
+};
+/// Decline when page-index composition entry count or blocks-per-page exceeds `u32::MAX`.
+pub const INDEX_COMPOSE_UNCOUNTED: Decline = Decline::Unserved {
+    why: "page-index composition entries and blocks-per-page must fit in u32",
+};
+const UNSUPPORTED_STRIDED_CAST: &str =
+    "stage does not match a plain floating-point unit strided cast";
+/// Decline when a unit strided cast has zero elements.
+pub const STRIDED_CAST_EMPTY: Decline = Decline::Unserved {
+    why: "strided cast requires a non-empty element count",
+};
+/// Decline when a unit strided cast element count exceeds `u32::MAX`.
+pub const STRIDED_CAST_UNCOUNTED: Decline = Decline::Unserved {
+    why: "strided cast element count must fit in u32",
+};
+const UNSUPPORTED_PLANE_COPY_CAST: &str =
+    "stage does not match a 1- or 2-buffer rank >= 2 plain floating-point plane copy-cast";
+const HELPER_1D_DIM: Dimension = Dimension(0);
+const DEFAULT_HELPER_UNIT_COUNT: u32 = 256;
 
 /// Extracted geometry, bytecode program, element type, and row storage format of a pointwise map
 /// stage.
@@ -469,8 +497,360 @@ impl TileCastSpecs {
     }
 }
 
-/// Pure launch preparer for pointwise map, codec, tile-cast, and coordinate-seeded generator stages
-/// across unit, plane, and cube scopes.
+/// Extracted geometry of a unit-scope `MapOp::ComposePageIndex` stage composing logical block
+/// indices with per-sequence page tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitIndexComposeSpecs {
+    /// Number of sequences (`blocks.shape(0)`).
+    pub sequences_count: usize,
+    /// Number of listed blocks per sequence (`blocks.shape(1)`).
+    pub listed_count: usize,
+    /// Number of logical blocks per cache page (`MapOp::ComposePageIndex::block_size_count`).
+    pub blocks_per_page_count: usize,
+}
+
+impl UnitIndexComposeSpecs {
+    /// Structurally extracts a single-node `MapOp::ComposePageIndex` stage over `[seq, slot]`
+    /// `u32` tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if `stage` does not match a `MapOp::ComposePageIndex` stage.
+    pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
+        let extractor = StageExtractor::new(stage);
+        let node = extractor.single_node(UNSUPPORTED_INDEX_COMPOSE)?;
+        let ElementaryProblem::Map(MapOp::ComposePageIndex { block_size_count }) = node.problem
+        else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_INDEX_COMPOSE,
+            });
+        };
+        let ([blocks_id, pages_id], [out_id]) = (node.inputs.as_slice(), node.outputs.as_slice())
+        else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_INDEX_COMPOSE,
+            });
+        };
+        if stage.problem.outputs() != [*out_id] {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_INDEX_COMPOSE,
+            });
+        }
+        let blocks = extractor.extract_operand(*blocks_id, UNSUPPORTED_INDEX_COMPOSE)?;
+        let pages = extractor.extract_operand(*pages_id, UNSUPPORTED_INDEX_COMPOSE)?;
+        let out = extractor.extract_operand(*out_id, UNSUPPORTED_INDEX_COMPOSE)?;
+        let [seq_dim, slot_dim] = *out.spec.dims.as_slice() else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_INDEX_COMPOSE,
+            });
+        };
+        if blocks.spec.dims.as_slice() != [seq_dim, slot_dim]
+            || pages.spec.dims.len() != 2
+            || pages.spec.dims[0] != seq_dim
+        {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_INDEX_COMPOSE,
+            });
+        }
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        for op in [&blocks, &pages, &out] {
+            let bind = op.binding_or(UNSUPPORTED_INDEX_COMPOSE)?;
+            if bind.scheme.store != QuantStore::Native || bind.storage_elem != u32_elem {
+                return Err(Decline::Unserved {
+                    why: UNSUPPORTED_INDEX_COMPOSE,
+                });
+            }
+        }
+        let space = stage.problem.space();
+        Ok(Self {
+            sequences_count: space.extent(seq_dim),
+            listed_count: space.extent(slot_dim),
+            blocks_per_page_count: block_size_count,
+        })
+    }
+
+    /// Total composed table entries.
+    pub fn entry_count(&self) -> usize {
+        self.sequences_count.saturating_mul(self.listed_count)
+    }
+
+    /// Lists hardware-admitted unit-scope settings for page-index composition.
+    pub fn unit_settings(_hw: &Hardware) -> Vec<UnitCompositionSettings> {
+        vec![UnitCompositionSettings {
+            units_per_cube_count: DEFAULT_HELPER_UNIT_COUNT,
+            ..UnitCompositionSettings::DEFAULT
+        }]
+    }
+}
+
+/// Extracted element count and floating-point elements of a unit-scope strided `MapOp::Cast` stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitStridedCastSpecs {
+    /// Total number of elements cast.
+    pub element_count: usize,
+    /// Source floating-point element type.
+    pub src_elem: ElemType,
+    /// Destination floating-point element type.
+    pub dst_elem: ElemType,
+}
+
+impl UnitStridedCastSpecs {
+    /// Structurally extracts a single-node 1-D plain floating-point `MapOp::Cast` stage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if `stage` is not a single-node 1-D plain float `MapOp::Cast`.
+    pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
+        let extractor = StageExtractor::new(stage);
+        let node = extractor.single_node(UNSUPPORTED_STRIDED_CAST)?;
+        if node.problem != ElementaryProblem::Map(MapOp::Cast) {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_STRIDED_CAST,
+            });
+        }
+        let ([src_id], [dst_id]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_STRIDED_CAST,
+            });
+        };
+        if stage.problem.outputs() != [*dst_id] {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_STRIDED_CAST,
+            });
+        }
+        let src = extractor.extract_operand(*src_id, UNSUPPORTED_STRIDED_CAST)?;
+        let dst = extractor.extract_operand(*dst_id, UNSUPPORTED_STRIDED_CAST)?;
+        if src.spec.is_scalar
+            || dst.spec.is_scalar
+            || src.spec.dims != dst.spec.dims
+            || src.spec.dims.len() != 1
+        {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_STRIDED_CAST,
+            });
+        }
+        let src_bind = src.binding_or(UNSUPPORTED_STRIDED_CAST)?;
+        let dst_bind = dst.binding_or(UNSUPPORTED_STRIDED_CAST)?;
+        if src_bind.scheme.store != QuantStore::Native
+            || dst_bind.scheme.store != QuantStore::Native
+            || !src_bind.storage_elem.is_float()
+            || !dst_bind.storage_elem.is_float()
+        {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_STRIDED_CAST,
+            });
+        }
+        let space = stage.problem.space();
+        let element_count = space.extent(src.spec.dims[0]);
+        Ok(Self {
+            element_count,
+            src_elem: src_bind.storage_elem,
+            dst_elem: dst_bind.storage_elem,
+        })
+    }
+
+    /// Lists hardware-admitted unit-scope settings for strided cast.
+    pub fn unit_settings(_hw: &Hardware) -> Vec<UnitCompositionSettings> {
+        vec![UnitCompositionSettings {
+            units_per_cube_count: DEFAULT_HELPER_UNIT_COUNT,
+            ..UnitCompositionSettings::DEFAULT
+        }]
+    }
+}
+
+/// One `(src, dst)` plain float buffer pair inside a [`PlaneCopyCastSpecs`] stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyCastBufferPair {
+    /// Source operand id.
+    pub src_id: TensorId,
+    /// Destination operand id.
+    pub dst_id: TensorId,
+    /// Innermost column dimension of this pair.
+    pub col_dim: Dimension,
+    /// Extent along [`col_dim`](Self::col_dim).
+    pub col_extent_count: usize,
+    /// Source floating-point element type.
+    pub src_elem: ElemType,
+    /// Destination floating-point element type.
+    pub dst_elem: ElemType,
+}
+
+/// Extracted geometry of a 1- or 2-buffer rank >= 2 plain floating-point `MapOp::Cast` stage
+/// served by [`PlaneCopyCastMicrokernel`] (or by [`UnitStridedCastMicrokernel`] when single-buffer
+/// at unit scope).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaneCopyCastSpecs {
+    /// Leading outer dimensions shared by all cast buffers (omitting any unused group axis).
+    /// Arrival Usage.
+    pub outer_dims: Vec<(Dimension, usize)>,
+    /// Row dimension partitioned across planes.
+    pub row_dim: Dimension,
+    /// Number of rows along [`row_dim`](Self::row_dim).
+    pub row_count: usize,
+    /// Primary `(src0, dst0)` cast buffer pair.
+    pub primary: CopyCastBufferPair,
+    /// Optional paired `(src1, dst1)` cast buffer pair sharing `outer_dims` and `row_dim`.
+    pub paired: Option<CopyCastBufferPair>,
+}
+
+impl PlaneCopyCastSpecs {
+    /// Structurally extracts a 1- or 2-node rank >= 2 plain floating-point `MapOp::Cast` stage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if `stage` does not consist of 1 or 2 independent plain float
+    /// `MapOp::Cast` nodes over rank >= 2 tensors sharing their outer and row dimensions.
+    pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
+        let nodes = stage.problem.nodes();
+        if nodes.is_empty() || nodes.len() > 2 || stage.problem.outputs().len() != nodes.len() {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_PLANE_COPY_CAST,
+            });
+        }
+        let extractor = StageExtractor::new(stage);
+        let space = stage.problem.space();
+        let (prefix0, primary) = extract_cast_pair(&extractor, space, &nodes[0])?;
+        if !stage.problem.outputs().contains(&primary.dst_id) {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_PLANE_COPY_CAST,
+            });
+        }
+        let paired = match nodes.get(1) {
+            Some(node1) => {
+                let (prefix1, pair1) = extract_cast_pair(&extractor, space, node1)?;
+                if prefix1 != prefix0 || !stage.problem.outputs().contains(&pair1.dst_id) {
+                    return Err(Decline::Unserved {
+                        why: UNSUPPORTED_PLANE_COPY_CAST,
+                    });
+                }
+                Some(pair1)
+            }
+            None => None,
+        };
+        let row_dim = *prefix0.last().ok_or(Decline::Unserved {
+            why: UNSUPPORTED_PLANE_COPY_CAST,
+        })?;
+        let outer_dims = prefix0[..prefix0.len() - 1]
+            .iter()
+            .map(|&d| (d, space.extent(d)))
+            .collect();
+        Ok(Self {
+            outer_dims,
+            row_dim,
+            row_count: space.extent(row_dim),
+            primary,
+            paired,
+        })
+    }
+
+    /// Converts a single-buffer copy-cast stage into [`UnitStridedCastSpecs`] for unit-scope
+    /// dispatch.
+    pub fn as_unit_strided_cast(&self) -> Option<UnitStridedCastSpecs> {
+        if self.paired.is_some() {
+            return None;
+        }
+        let rows = self
+            .outer_dims
+            .iter()
+            .fold(self.row_count, |acc, &(_, ext)| acc.saturating_mul(ext));
+        Some(UnitStridedCastSpecs {
+            element_count: rows.saturating_mul(self.primary.col_extent_count),
+            src_elem: self.primary.src_elem,
+            dst_elem: self.primary.dst_elem,
+        })
+    }
+
+    /// Builds the coordinate space covering strictly the buffers being cast (omitting any unused
+    /// head-group axis).
+    pub fn work_space(&self) -> Space {
+        let mut dims = self.outer_dims.clone();
+        dims.push((self.row_dim, self.row_count));
+        dims.push((self.primary.col_dim, self.primary.col_extent_count));
+        if let Some(pair1) = self.paired
+            && pair1.col_dim != self.primary.col_dim
+        {
+            dims.push((pair1.col_dim, pair1.col_extent_count));
+        }
+        Space::new(&dims)
+    }
+
+    /// Lists hardware-admitted plane-scope settings for copy-cast stages.
+    pub fn plane_settings(hw: &Hardware) -> Vec<PlaneCompositionSettings> {
+        PlaneCopyCastMicrokernel::settings(hw)
+            .into_iter()
+            .map(|microkernel| PlaneCompositionSettings {
+                planes_per_cube_count: 1,
+                stage: Some(PlaneStageSettings::CopyCast(PlaneCopyCastSettings {
+                    microkernel,
+                })),
+                ..PlaneCompositionSettings::DEFAULT
+            })
+            .collect()
+    }
+
+    /// Total rows across all outer dimensions.
+    pub fn total_rows(&self) -> usize {
+        self.outer_dims
+            .iter()
+            .fold(self.row_count, |acc, &(_, ext)| acc.saturating_mul(ext))
+    }
+}
+
+fn extract_cast_pair<'a>(
+    extractor: &StageExtractor<'a>,
+    space: &Space,
+    node: &ProblemNode,
+) -> Result<(&'a [Dimension], CopyCastBufferPair), Decline> {
+    if node.problem != ElementaryProblem::Map(MapOp::Cast) {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_PLANE_COPY_CAST,
+        });
+    }
+    let ([src_id], [dst_id]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_PLANE_COPY_CAST,
+        });
+    };
+    let src = extractor.extract_operand(*src_id, UNSUPPORTED_PLANE_COPY_CAST)?;
+    let dst = extractor.extract_operand(*dst_id, UNSUPPORTED_PLANE_COPY_CAST)?;
+    if src.spec.is_scalar
+        || dst.spec.is_scalar
+        || src.spec.dims != dst.spec.dims
+        || src.spec.dims.len() < 2
+    {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_PLANE_COPY_CAST,
+        });
+    }
+    let src_bind = src.binding_or(UNSUPPORTED_PLANE_COPY_CAST)?;
+    let dst_bind = dst.binding_or(UNSUPPORTED_PLANE_COPY_CAST)?;
+    if src_bind.scheme.store != QuantStore::Native
+        || dst_bind.scheme.store != QuantStore::Native
+        || !src_bind.storage_elem.is_float()
+        || !dst_bind.storage_elem.is_float()
+    {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_PLANE_COPY_CAST,
+        });
+    }
+    let (col_dim, prefix) = src.spec.dims.split_last().ok_or(Decline::Unserved {
+        why: UNSUPPORTED_PLANE_COPY_CAST,
+    })?;
+    Ok((
+        prefix,
+        CopyCastBufferPair {
+            src_id: *src_id,
+            dst_id: *dst_id,
+            col_dim: *col_dim,
+            col_extent_count: space.extent(*col_dim),
+            src_elem: src_bind.storage_elem,
+            dst_elem: dst_bind.storage_elem,
+        },
+    ))
+}
+
+/// Pure launch preparer for pointwise map, codec, tile-cast, copy-cast, index-compose, strided
+/// cast, and coordinate-seeded generator stages across unit, plane, and cube scopes.
 pub struct MapPreparer;
 
 impl MapPreparer {
@@ -950,6 +1330,374 @@ impl MapPreparer {
             },
         )
     }
+
+    /// Prepares a unit-scope page-index composition `stage` on `hw` under unit `settings`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when any extent is zero, entry/block counts overflow `u32`, or the
+    /// launch grid or `contract` declines.
+    pub fn prepare_unit_index_compose(
+        hw: &Hardware,
+        stage: &StagePlan,
+        specs: &UnitIndexComposeSpecs,
+        settings: &UnitCompositionSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        let entries = specs.entry_count();
+        if entries == 0 || specs.blocks_per_page_count == 0 {
+            return Err(INDEX_COMPOSE_EMPTY);
+        }
+        if u32::try_from(entries).is_err() || u32::try_from(specs.blocks_per_page_count).is_err() {
+            return Err(INDEX_COMPOSE_UNCOUNTED);
+        }
+        let microkernel = UnitIndexComposeMicrokernel::best(
+            hw,
+            &(),
+            &UnitIndexComposeMicrokernelSettings::DEFAULT,
+        )?;
+        let (cube, resources) = capped_unit_cube(hw, settings.units_per_cube_count);
+        let levels = Levels::leaf(&[(HELPER_1D_DIM, 1)])
+            .launch_units(&[HELPER_1D_DIM], cube)
+            .build();
+        let partitioning = Partitioning::new(Space::new(&[(HELPER_1D_DIM, entries)]), levels);
+        let cubes = partitioning.cube_count_for(&hw.properties.hardware);
+        let grid = Grid::with_cube_count(
+            hw,
+            &partitioning,
+            CubeResources {
+                shared_memory: resources
+                    .shared_memory
+                    .saturating_add(contract.map_or(0, |c| c.extra_shared_memory_bytes)),
+                ..resources
+            },
+            cubes,
+        )?;
+        let compiled = partitioning.clone().all_dynamic();
+        let meta = StageBlueprintMeta {
+            compiled_partitioning: Some(compiled),
+            ..StageBlueprintMeta::default()
+        };
+        StageExtractor::new(stage).finalize_prepared_grid(
+            hw,
+            contract,
+            include_estimate,
+            grid,
+            StageLaunch {
+                scope: Scope::Unit,
+                partitioning,
+                resources,
+                lane_count: 1,
+                output_element_count: entries,
+                out_elem_size_bytes: size_of::<u32>(),
+                supports_sink: false,
+                workspace_layout: None,
+            },
+            &[HELPER_1D_DIM],
+            MicrokernelNode::Map(MapMicrokernel::UnitIndexCompose(microkernel)),
+            meta,
+            |grid, estimate| {
+                microkernel.estimate(&(), &(), grid.planes(), estimate);
+                estimate.demand = Some(Work {
+                    bytes: 3 * entries * size_of::<u32>(),
+                    compute_ops: 4 * entries,
+                });
+            },
+        )
+    }
+
+    /// Prepares a unit-scope strided floating-point cast `stage` on `hw` under unit `settings`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when the element count is zero or overflows `u32`, or the launch grid
+    /// or `contract` declines.
+    pub fn prepare_unit_strided_cast(
+        hw: &Hardware,
+        stage: &StagePlan,
+        specs: &UnitStridedCastSpecs,
+        settings: &UnitCompositionSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        if specs.element_count == 0 {
+            return Err(STRIDED_CAST_EMPTY);
+        }
+        if u32::try_from(specs.element_count).is_err() {
+            return Err(STRIDED_CAST_UNCOUNTED);
+        }
+        let microkernel = UnitStridedCastMicrokernel::best(
+            hw,
+            &(),
+            &UnitStridedCastMicrokernelSettings::DEFAULT,
+        )?;
+        let (cube, resources) = capped_unit_cube(hw, settings.units_per_cube_count);
+        let levels = Levels::leaf(&[(HELPER_1D_DIM, 1)])
+            .launch_units(&[HELPER_1D_DIM], cube)
+            .build();
+        let partitioning =
+            Partitioning::new(Space::new(&[(HELPER_1D_DIM, specs.element_count)]), levels);
+        let cubes = partitioning.cube_count_for(&hw.properties.hardware);
+        let grid = Grid::with_cube_count(
+            hw,
+            &partitioning,
+            CubeResources {
+                shared_memory: resources
+                    .shared_memory
+                    .saturating_add(contract.map_or(0, |c| c.extra_shared_memory_bytes)),
+                ..resources
+            },
+            cubes,
+        )?;
+        let compiled = partitioning.clone().all_dynamic();
+        let meta = StageBlueprintMeta {
+            compiled_partitioning: Some(compiled),
+            ..StageBlueprintMeta::default()
+        };
+        StageExtractor::new(stage).finalize_prepared_grid(
+            hw,
+            contract,
+            include_estimate,
+            grid,
+            StageLaunch {
+                scope: Scope::Unit,
+                partitioning,
+                resources,
+                lane_count: 1,
+                output_element_count: specs.element_count,
+                out_elem_size_bytes: specs.dst_elem.size().max(1),
+                supports_sink: false,
+                workspace_layout: None,
+            },
+            &[HELPER_1D_DIM],
+            MicrokernelNode::Map(MapMicrokernel::UnitStridedCast(microkernel)),
+            meta,
+            |grid, estimate| {
+                microkernel.estimate(&(), &(), grid.planes(), estimate);
+                estimate.demand = Some(Work {
+                    bytes: specs.element_count * (specs.src_elem.size() + specs.dst_elem.size()),
+                    compute_ops: specs.element_count,
+                });
+            },
+        )
+    }
+
+    /// Prepares a plane-scope 1- or 2-buffer copy-cast `stage` on `hw` under plane `settings`.
+    ///
+    /// Partitioning omits any unused head-group axis so every launched plane copies active rows
+    /// with zero idle planes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when any column extent is zero or the launch grid or `contract`
+    /// declines.
+    pub fn prepare_plane_copy_cast(
+        hw: &Hardware,
+        stage: &StagePlan,
+        specs: &PlaneCopyCastSpecs,
+        settings: &PlaneCompositionSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        if specs.total_rows() == 0 {
+            return Err(cubek_microkernel::map::plane::COPY_CAST_NO_EXTENT);
+        }
+        let col1 = specs.paired.and_then(|pair1| {
+            if pair1.col_dim == specs.primary.col_dim {
+                None
+            } else {
+                Some((pair1.col_dim, pair1.col_extent_count))
+            }
+        });
+        let item = PlaneCopyCastWorkItem {
+            row_dim: specs.row_dim,
+            col0_dim: specs.primary.col_dim,
+            col0_extent_count: specs.primary.col_extent_count,
+            col1,
+        };
+        let mk_settings = settings
+            .copy_cast()
+            .map_or(PlaneCopyCastMicrokernelSettings::DEFAULT, |s| s.microkernel);
+        let microkernel = PlaneCopyCastMicrokernel::best(hw, &item, &mk_settings)?;
+        let mut launch_dims = Vec::with_capacity(1 + specs.outer_dims.len());
+        launch_dims.push(specs.row_dim);
+        for &(dim, _) in specs.outer_dims.iter().rev() {
+            launch_dims.push(dim);
+        }
+        let planes_per_cube = (settings.planes_per_cube_count as usize).max(1);
+        let partitioning = Partitioning::new(
+            specs.work_space(),
+            microkernel
+                .tiling(&item)
+                .launch_planes(
+                    &launch_dims,
+                    PlaneOrder::new(&[(specs.row_dim, planes_per_cube)], CubeOrder::RowMajor),
+                )
+                .build(),
+        );
+        let extractor = StageExtractor::new(stage);
+        let mut vectorization = Vectorization::new();
+        microkernel.vectorize(&(), &mut vectorization);
+        extractor.apply_optional_binding_alignment(
+            &mut vectorization,
+            PlaneCopyCastOperand::Src0,
+            specs.primary.src_id,
+            specs.primary.src_elem.size(),
+        );
+        extractor.apply_optional_binding_alignment(
+            &mut vectorization,
+            PlaneCopyCastOperand::Dst0,
+            specs.primary.dst_id,
+            specs.primary.dst_elem.size(),
+        );
+        if partitioning.overhangs(specs.primary.col_dim) {
+            for op in [PlaneCopyCastOperand::Src0, PlaneCopyCastOperand::Dst0] {
+                vectorization.require(VectorRequirement::masked(
+                    op,
+                    partitioning.space(),
+                    specs.primary.col_dim,
+                ));
+            }
+        }
+        if let Some(pair1) = specs.paired {
+            extractor.apply_optional_binding_alignment(
+                &mut vectorization,
+                PlaneCopyCastOperand::Src1,
+                pair1.src_id,
+                pair1.src_elem.size(),
+            );
+            extractor.apply_optional_binding_alignment(
+                &mut vectorization,
+                PlaneCopyCastOperand::Dst1,
+                pair1.dst_id,
+                pair1.dst_elem.size(),
+            );
+            if partitioning.overhangs(pair1.col_dim) {
+                for op in [PlaneCopyCastOperand::Src1, PlaneCopyCastOperand::Dst1] {
+                    vectorization.require(VectorRequirement::masked(
+                        op,
+                        partitioning.space(),
+                        pair1.col_dim,
+                    ));
+                }
+            }
+        }
+        let ceiling0 = |op: PlaneCopyCastOperand| match op {
+            PlaneCopyCastOperand::Src0 => hw.vector_ceiling(specs.primary.src_elem),
+            PlaneCopyCastOperand::Dst0 => hw.vector_ceiling(specs.primary.dst_elem),
+            _ => 1,
+        };
+        let w0 = vectorization.width(PlaneCopyCastOperand::Src0, ceiling0);
+        let w1 = match specs.paired {
+            Some(pair1) => {
+                let ceiling1 = |op: PlaneCopyCastOperand| match op {
+                    PlaneCopyCastOperand::Src1 => hw.vector_ceiling(pair1.src_elem),
+                    PlaneCopyCastOperand::Dst1 => hw.vector_ceiling(pair1.dst_elem),
+                    _ => 1,
+                };
+                vectorization.width(PlaneCopyCastOperand::Src1, ceiling1)
+            }
+            None => 0,
+        };
+        let limits = &hw.properties.hardware;
+        let plane_width = hw
+            .dispatch_plane_size()
+            .min(limits.max_units_per_cube)
+            .min(limits.max_cube_dim.0)
+            .max(1);
+        let resources = CubeResources {
+            plane_width,
+            shared_memory: 0,
+        };
+        let grid = StageExtractor::grid_for_contract(hw, &partitioning, resources, contract)?;
+        let total_rows = specs.total_rows();
+        let out_elems0 = total_rows.saturating_mul(specs.primary.col_extent_count);
+        let out_elems1 = specs
+            .paired
+            .map_or(0, |p| total_rows.saturating_mul(p.col_extent_count));
+        let cube_rows = partitioning
+            .box_of(ComputeScope::Plane)
+            .extent(specs.row_dim)
+            .saturating_mul(planes_per_cube) as u64;
+        let dynamic_dims: Vec<Dimension> = stage
+            .problem
+            .dynamic_dims()
+            .iter()
+            .copied()
+            .filter(|&d| partitioning.space().contains(d))
+            .collect();
+        let meta = StageBlueprintMeta {
+            operand_widths: Some([w0, w1, w0]),
+            ..StageBlueprintMeta::default()
+        };
+        extractor.finalize_prepared_grid(
+            hw,
+            contract,
+            include_estimate,
+            grid,
+            StageLaunch {
+                scope: Scope::Plane,
+                partitioning,
+                resources,
+                lane_count: w0,
+                output_element_count: out_elems0.saturating_add(out_elems1),
+                out_elem_size_bytes: specs.primary.dst_elem.size().max(1),
+                supports_sink: true,
+                workspace_layout: None,
+            },
+            &dynamic_dims,
+            MicrokernelNode::Map(MapMicrokernel::PlaneCopyCast(microkernel)),
+            meta,
+            |grid, estimate| {
+                microkernel.estimate(&item, &(), grid.planes(), estimate);
+                let mut total_bytes =
+                    out_elems0 * (specs.primary.src_elem.size() + specs.primary.dst_elem.size());
+                let mut reads = vec![GlobalStream::new(
+                    cube_rows
+                        * specs.primary.col_extent_count as u64
+                        * specs.primary.src_elem.size() as u64,
+                    specs.primary.col_extent_count * specs.primary.src_elem.size(),
+                )];
+                let mut writes = vec![GlobalStream::new(
+                    cube_rows
+                        * specs.primary.col_extent_count as u64
+                        * specs.primary.dst_elem.size() as u64,
+                    specs.primary.col_extent_count * specs.primary.dst_elem.size(),
+                )];
+                let mut cube_ops = cube_rows * specs.primary.col_extent_count as u64;
+                if let Some(pair1) = specs.paired {
+                    total_bytes += out_elems1 * (pair1.src_elem.size() + pair1.dst_elem.size());
+                    reads.push(GlobalStream::new(
+                        cube_rows * pair1.col_extent_count as u64 * pair1.src_elem.size() as u64,
+                        pair1.col_extent_count * pair1.src_elem.size(),
+                    ));
+                    writes.push(GlobalStream::new(
+                        cube_rows * pair1.col_extent_count as u64 * pair1.dst_elem.size() as u64,
+                        pair1.col_extent_count * pair1.dst_elem.size(),
+                    ));
+                    cube_ops += cube_rows * pair1.col_extent_count as u64;
+                }
+                estimate.demand = Some(Work {
+                    bytes: total_bytes,
+                    compute_ops: out_elems0.saturating_add(out_elems1),
+                });
+                estimate.staging = Some(CubeStaging {
+                    operations: cube_ops as f64,
+                    reads,
+                    writes,
+                    stages: 1,
+                    slot_count: 1,
+                    drain_atomics: 0,
+                    pipelining: Pipelining::SINGLE,
+                    engine: CopyEngine::Units,
+                    fill: MoveFill::AsStored,
+                    shared_reads: 0,
+                    shared_writes: 0,
+                });
+            },
+        )
+    }
 }
 
 /// Extracted geometry and bindings for a plane-scope packed block-scaled tile-cast (`MapOp::Cast`)
@@ -1108,6 +1856,30 @@ impl PlaneTileCastSpecs {
             epilogue: None,
         })
     }
+}
+
+fn capped_unit_cube(hw: &Hardware, target_units: u32) -> (UnitCube, CubeResources) {
+    let limits = &hw.properties.hardware;
+    let plane_width = hw
+        .dispatch_plane_size()
+        .min(limits.max_units_per_cube)
+        .min(limits.max_cube_dim.0)
+        .max(1);
+    let max_planes = (limits.max_units_per_cube / plane_width)
+        .min(limits.max_cube_dim.1)
+        .max(1) as usize;
+    let cube = UnitCube {
+        plane_unit_count: plane_width as usize,
+        plane_count: (target_units as usize)
+            .max(1)
+            .div_ceil(plane_width as usize)
+            .min(max_planes),
+    };
+    let resources = CubeResources {
+        plane_width,
+        shared_memory: 0,
+    };
+    (cube, resources)
 }
 
 fn unit_1d_partitioning(
@@ -1865,5 +2637,172 @@ mod tests {
                 Err(Decline::Unserved { .. })
             ));
         }
+    }
+
+    #[test]
+    fn unit_index_compose_and_strided_cast_prepare_on_featureless_hardware() {
+        use crate::routines::UnitRoutine;
+        use crate::settings::UnitCompositionSettings;
+        use cubecl::ir::UIntKind;
+        use cubecl::tile::Dimension;
+
+        let u32_elem = ElemType::UInt(UIntKind::U32);
+        let featureless = devices::lacking_every_feature(devices::m2_pro());
+        let cpu_12 = devices::cpu_12();
+
+        const SEQ: Dimension = Dimension(0);
+        const SLOT: Dimension = Dimension(1);
+        const PAGE: Dimension = Dimension(2);
+        let mut pc = ProblemComposition::new(Space::new(&[(SEQ, 3), (SLOT, 5), (PAGE, 2)]));
+        let blocks = pc.input(&[SEQ, SLOT]);
+        let pages = pc.input(&[SEQ, PAGE]);
+        let out = pc.map_into(
+            MapOp::ComposePageIndex {
+                block_size_count: 4,
+            },
+            &[blocks, pages],
+            &[SEQ, SLOT],
+        );
+        pc.output(out);
+        let stage = ExecutionPlan::plan(
+            &featureless,
+            pc,
+            &[
+                OperandBindingSpec::plain(blocks, u32_elem),
+                OperandBindingSpec::plain(pages, u32_elem),
+                OperandBindingSpec::plain(out, u32_elem),
+            ],
+        )
+        .expect("index compose compiles")
+        .stages()[0]
+            .clone();
+        let prepared = UnitRoutine::prepare(
+            &cpu_12,
+            &stage,
+            &UnitCompositionSettings {
+                units_per_cube_count: 256,
+                ..UnitCompositionSettings::DEFAULT
+            },
+            None,
+            true,
+        )
+        .expect("index compose prepares on small cube CPU");
+        assert_eq!(prepared.grid.launch.cube_dim.num_elems(), 12);
+        assert!(matches!(
+            prepared.blueprint.node_at(0),
+            Some(MicrokernelNode::Map(MapMicrokernel::UnitIndexCompose(_)))
+        ));
+
+        const ELEM: Dimension = Dimension(0);
+        let mut cast_pc = ProblemComposition::new(Space::new(&[(ELEM, 105)]));
+        let src = cast_pc.input(&[ELEM]);
+        let dst = cast_pc.map(MapOp::Cast, &[src]);
+        cast_pc.output(dst);
+        let cast_stage = ExecutionPlan::plan(
+            &featureless,
+            cast_pc,
+            &[
+                OperandBindingSpec::plain(src, F32),
+                OperandBindingSpec::plain(dst, F16),
+            ],
+        )
+        .expect("strided cast compiles")
+        .stages()[0]
+            .clone();
+        let cast_prepared = UnitRoutine::prepare(
+            &featureless,
+            &cast_stage,
+            &UnitCompositionSettings::DEFAULT,
+            None,
+            true,
+        )
+        .expect("strided cast prepares on featureless device");
+        assert!(matches!(
+            cast_prepared.blueprint.node_at(0),
+            Some(MicrokernelNode::Map(MapMicrokernel::UnitStridedCast(_)))
+        ));
+    }
+
+    #[test]
+    fn plane_copy_cast_single_and_paired_omit_unused_group_dimension() {
+        use crate::routines::PlaneRoutine;
+        use crate::settings::PlaneCompositionSettings;
+        use cubek_microkernel::dual_contract::{B, D, DV, G, KV, Q, S};
+
+        let h100 = devices::h100();
+
+        // 1-buffer cast: [B, KV, G, Q, D]
+        let mut single_pc =
+            ProblemComposition::new(Space::new(&[(B, 2), (KV, 4), (G, 2), (Q, 64), (D, 64)]));
+        let s_in = single_pc.input(&[B, KV, G, Q, D]);
+        let s_out = single_pc.map(MapOp::Cast, &[s_in]);
+        single_pc.output(s_out);
+        let single_stage = ExecutionPlan::plan(
+            &h100,
+            single_pc,
+            &[
+                OperandBindingSpec::plain(s_in, F32),
+                OperandBindingSpec::plain(s_out, F16),
+            ],
+        )
+        .expect("1-buffer cast compiles")
+        .stages()[0]
+            .clone();
+        let single_prep = PlaneRoutine::prepare(
+            &h100,
+            &single_stage,
+            &PlaneCompositionSettings::DEFAULT,
+            None,
+            true,
+        )
+        .expect("1-buffer PlaneCopyCast prepares");
+        assert!(matches!(
+            single_prep.blueprint.node_at(0),
+            Some(MicrokernelNode::Map(MapMicrokernel::PlaneCopyCast(_)))
+        ));
+
+        // 2-buffer cast with an unused G dimension in the problem space: partitioning must omit G!
+        let mut paired_pc = ProblemComposition::new(Space::new(&[
+            (B, 2),
+            (KV, 4),
+            (G, 8),
+            (S, 64),
+            (D, 64),
+            (DV, 128),
+        ]));
+        let k_in = paired_pc.input(&[B, KV, S, D]);
+        let v_in = paired_pc.input(&[B, KV, S, DV]);
+        let k_out = paired_pc.map(MapOp::Cast, &[k_in]);
+        let v_out = paired_pc.map(MapOp::Cast, &[v_in]);
+        paired_pc.output(k_out).output(v_out);
+        let paired_stage = ExecutionPlan::plan(
+            &h100,
+            paired_pc,
+            &[
+                OperandBindingSpec::plain(k_in, F32),
+                OperandBindingSpec::plain(v_in, F32),
+                OperandBindingSpec::plain(k_out, F16),
+                OperandBindingSpec::plain(v_out, F16),
+            ],
+        )
+        .expect("2-buffer cast compiles")
+        .stages()[0]
+            .clone();
+        let paired_prep = PlaneRoutine::prepare(
+            &h100,
+            &paired_stage,
+            &PlaneCompositionSettings::DEFAULT,
+            None,
+            true,
+        )
+        .expect("2-buffer PlaneCopyCast prepares");
+        assert!(
+            !paired_prep.concrete_space.contains(G),
+            "PlaneCopyCast partitioning must omit unused head-group axis G so zero idle planes run"
+        );
+        assert!(matches!(
+            paired_prep.blueprint.node_at(0),
+            Some(MicrokernelNode::Map(MapMicrokernel::PlaneCopyCast(_)))
+        ));
     }
 }

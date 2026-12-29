@@ -101,6 +101,7 @@ impl MatmulSettingLauncher {
                     aux_out1: None,
                     slots: Some(merge.slots.arg()),
                     arrivals: Some(arrivals),
+                    raw_outputs: None,
                 },
                 None,
             );
@@ -202,7 +203,10 @@ impl MatmulSettingLauncher {
     pub fn sink_contract_for_settings(settings: MatmulRoutineSettings) -> SinkContract {
         let requires_whole_planes = !matches!(
             settings,
-            MatmulRoutineSettings::UnitRegisters(_) | MatmulRoutineSettings::UnitWholeK(_)
+            MatmulRoutineSettings::UnitRegisters(_)
+                | MatmulRoutineSettings::UnitWholeK(_)
+                | MatmulRoutineSettings::CubeStagedRegisters(_)
+                | MatmulRoutineSettings::CubeStagedInteger(_)
         );
         SinkContract {
             requires_uniform_control_flow: true,

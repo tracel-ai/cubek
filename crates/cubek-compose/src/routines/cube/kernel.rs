@@ -8,7 +8,10 @@ use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::fft::cube::CubeFftMicrokernel;
 use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeTileCastMicrokernel};
 use cubek_microkernel::map::procedural::separable_weights;
-use cubek_microkernel::matmul::cube::{CubeShuffleMatmulResolved, CubeStagedMatmulResolved};
+use cubek_microkernel::matmul::cube::{
+    CubeShuffleMatmulResolved, CubeStagedIntegerMatmulResolved, CubeStagedMatmulResolved,
+    CubeStagedRegistersMatmulResolved,
+};
 use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue, MatmulOperands, MatmulRead};
 use cubek_microkernel::radix_top_k::cube::CubeRadixTopKMicrokernel;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
@@ -28,13 +31,13 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode,
-    CubeStagedContractNode, CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel,
-    MicrokernelNode, ReduceMicrokernel,
+    ContractMicrokernel, CubeRegionContractKind, CubeRegionContractNode, CubeStagedContractNode,
+    CubeWindowContractNode, DomainTransformMicrokernel, MapMicrokernel, MicrokernelNode,
+    ReduceMicrokernel,
 };
-use crate::routines::attention::{elem_of, run_cube_shuffle_attention, run_cube_staged_attention};
-use crate::routines::attention_backward::run_cube_attention_backward;
 use crate::routines::cube::region_destination::RegionMapServedDestination;
+use crate::routines::dual_contract::{elem_type_of, execute_cube_dual_contract};
+use crate::routines::dual_contract_grad::execute_cube_dual_grad;
 use crate::routines::reduce_input::serve_reduce_input;
 
 /// Runs a cube-scope [`CompositionBlueprint`] over `operands`, delivering its output through
@@ -97,6 +100,24 @@ pub fn cube_composition_kernel<
                     blueprint.storage().clone(),
                 );
             }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeStagedRegisters(walk)) => {
+                run_cube_staged_registers::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    walk,
+                    blueprint.storage().clone(),
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeStagedInteger(walk)) => {
+                run_cube_staged_integer::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &partitioning,
+                    walk,
+                    blueprint.storage().clone(),
+                );
+            }
             MicrokernelNode::Contract(ContractMicrokernel::CubeStagedEpilogue(node)) => {
                 run_cube_staged_epilogue::<EA, E, O::Served<E>>(
                     operands,
@@ -132,6 +153,26 @@ pub fn cube_composition_kernel<
             }
             MicrokernelNode::Contract(ContractMicrokernel::CubeWindow(node)) => {
                 run_cube_window_contract::<O::Served<E>>(operands, &served, &partitioning, *node);
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeDual(node)) => {
+                execute_cube_dual_contract::<EA, EL, ER, E, VO, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    *node,
+                    blueprint.storage().clone(),
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::CubeDualGrad(node)) => {
+                execute_cube_dual_grad::<EA, EL, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    raw_outputs,
+                    &partitioning,
+                    *node,
+                );
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, store }) => {
                 let stage = comptime!(
@@ -220,81 +261,11 @@ pub fn cube_composition_kernel<
                     *microkernel,
                 );
             }
-            MicrokernelNode::Attention(attention) => {
-                run_cube_attention::<EA, EL, ER, E, VO, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    &partitioning,
-                    *attention,
-                    blueprint.storage().clone(),
-                );
-            }
-            MicrokernelNode::AttentionBackward(node) => {
-                run_cube_attention_backward::<EA, EL, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    raw_outputs,
-                    &partitioning,
-                    *node,
-                );
-            }
             _ => {}
         }
     }
 
     served.finish();
-}
-
-#[cube]
-fn run_cube_attention<
-    EA: Numeric,
-    EL: Numeric,
-    ER: Numeric,
-    E: Numeric,
-    VO: Size,
-    D: ServedDestination,
->(
-    operands: &KernelOperands,
-    served: &D,
-    aux0: &ComptimeOption<Tile>,
-    partitioning: &Partitioning,
-    #[comptime] attention: AttentionMicrokernel,
-    #[comptime] storage: StageStorage,
-) {
-    match attention {
-        AttentionMicrokernel::CubeStaged {
-            microkernel,
-            visibility,
-            compact,
-        } => run_cube_staged_attention::<EA, ER, D>(
-            operands,
-            served,
-            aux0,
-            partitioning,
-            microkernel,
-            visibility,
-            compact,
-            storage,
-        ),
-        AttentionMicrokernel::CubeShuffle {
-            microkernel,
-            value_dim_count,
-            visibility,
-            compact,
-        } => run_cube_shuffle_attention::<EA, EL, ER, E, VO, D>(
-            operands,
-            served,
-            aux0,
-            partitioning,
-            microkernel,
-            value_dim_count,
-            visibility,
-            compact,
-        ),
-        _ => {}
-    }
 }
 
 #[cube]
@@ -322,6 +293,54 @@ fn run_cube_staged<EA: Numeric, D: ServedDestination>(
 }
 
 #[cube]
+fn run_cube_staged_registers<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] walk: CubeStagedRegistersMatmulResolved,
+    #[comptime] storage: StageStorage,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+
+    for cube in partitioning {
+        let b_cube = b.at(&cube);
+        walk.runtime().matmul::<EA, D>(
+            cube.walk_within(&b_cube),
+            &a.at(&cube),
+            &b_cube,
+            served,
+            &cube,
+            storage.clone(),
+        );
+    }
+}
+
+#[cube]
+fn run_cube_staged_integer<EA: Numeric, D: ServedDestination>(
+    operands: &KernelOperands,
+    served: &D,
+    partitioning: &Partitioning,
+    #[comptime] walk: CubeStagedIntegerMatmulResolved,
+    #[comptime] storage: StageStorage,
+) {
+    let a = operands.input0_tile(partitioning);
+    let b = operands.input1_tile(partitioning);
+
+    for cube in partitioning {
+        let b_cube = b.at(&cube);
+        walk.runtime().matmul::<EA, D>(
+            cube.walk_within(&b_cube),
+            &a.at(&cube),
+            &b_cube,
+            served,
+            &cube,
+            storage.clone(),
+        );
+    }
+}
+
+#[cube]
 fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
@@ -329,7 +348,7 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
     #[comptime] node: CubeStagedContractNode,
     #[comptime] storage: StageStorage,
 ) {
-    let define!(EO) = elem_of::<E>();
+    let define!(EO) = elem_type_of::<E>();
     let input = operands.input0_tile(partitioning);
     let rhs = operands.input1_tile(partitioning);
     let out = served.tile();

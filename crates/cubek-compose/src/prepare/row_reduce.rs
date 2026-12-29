@@ -4,9 +4,12 @@
 use core::num::NonZeroUsize;
 
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{Decline, Vectorization};
+use cubecl::quant::scheme::QuantStore;
+use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement, Vectorization};
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
+use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Level, Levels, Monoid, Partitioning, Space};
+use cubecl::tune::Work;
 use cubek_microkernel::map::{
     MAX_MAP_INPUT_COUNT, MAX_MAP_STEP_COUNT, MapInputView, MapOperand, MapProgram, MapStep,
     MapStepOp,
@@ -14,6 +17,9 @@ use cubek_microkernel::map::{
 use cubek_microkernel::row_reduce::cube::{
     CubeGroupsRowReduceMicrokernel, CubeGroupsRowReduceMicrokernelSettings,
     CubeRowReduceMicrokernel, CubeRowReduceMicrokernelSettings,
+};
+use cubek_microkernel::row_reduce::plane::dot::{
+    PlaneRowDotMicrokernel, PlaneRowDotMicrokernelSettings, RowDotOperand, RowDotWorkItem,
 };
 use cubek_microkernel::row_reduce::plane::{
     PlaneRowReduceMicrokernel, PlaneRowReduceMicrokernelSettings,
@@ -31,11 +37,14 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use crate::planning::{MicrokernelNode, ProblemNode, ReduceMicrokernel, StagePlan};
-use crate::prepare::extract::{StageExtractor, StageLaunch};
+use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
 use crate::prepare::row_store::RowStorePreparer;
 use crate::prepare::stage::PreparedStage;
 use crate::problem::{ElementaryProblem, MapOp};
-use crate::settings::{CubeCompositionSettings, CubeRowReduceMode, PlaneCompositionSettings};
+use crate::settings::{
+    CubeCompositionSettings, CubeRowReduceMode, PlaneCompositionSettings, PlaneStageSettings,
+    RowDotSettings,
+};
 
 const UNSUPPORTED_ROW_REDUCE: &str =
     "stage does not match a fused float Map* -> Reduce(Monoid) -> Map* row reduction";
@@ -49,6 +58,9 @@ const TOO_MANY_STEPS: &str = "row-reduce stage exceeds MapProgram step capacity"
 /// Decline reason when a plane-scope row reduction is asked to write through an encoded store.
 pub const ENCODED_STORE_NEEDS_CUBE: &str =
     "plane row reduction requires a plain output store; encoded stores require cube scope";
+const UNSUPPORTED_ROW_DOT: &str =
+    "stage does not match a float Map(Mul) -> Reduce(Sum) trailing-dimension row dot product";
+const EMPTY_ROW_DOT_ROWS: &str = "row dot product requires non-zero row extents";
 
 const PROLOGUE_INPUT_COUNT: usize = 1;
 const SCALAR_POST_INPUT_COUNT: usize = 3;
@@ -216,10 +228,323 @@ impl RowReduceSpecs {
     }
 }
 
+/// Extracted geometry and bindings of a standalone `Map(Mul) -> Reduce(Sum)` trailing-dimension
+/// row dot-product stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowDotSpecs {
+    /// Leading batch/head dimensions preserved intact in the output.
+    /// Arrival Usage.
+    pub outer_dims: Vec<(Dimension, usize)>,
+    /// Row dimension partitioned across units within each plane.
+    pub row_dim: Dimension,
+    /// Number of rows along [`row_dim`](Self::row_dim).
+    pub row_count: usize,
+    /// Innermost trailing dimension contracted by each row's dot product.
+    pub reduce_dim: Dimension,
+    /// Number of elements along [`reduce_dim`](Self::reduce_dim).
+    pub reduce_count: usize,
+    /// Primary input operand id.
+    pub lhs_id: TensorId,
+    /// Secondary input operand id.
+    pub rhs_id: TensorId,
+    /// Reduced output operand id.
+    pub out_id: TensorId,
+    /// Shared floating-point storage element of both inputs.
+    pub in_elem: ElemType,
+    /// Floating-point storage element of the reduced output.
+    pub out_elem: ElemType,
+}
+
+impl RowDotSpecs {
+    /// Structurally extracts a standalone 2-node `Map(Mul) -> Reduce(Sum)` stage dropping the
+    /// trailing dimension of two equal-shape plain floating-point tensors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] if `stage` does not match this 2-node row-dot topology.
+    pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
+        let nodes = stage.problem.nodes();
+        let [mul_node, reduce_node] = nodes else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_DOT,
+            });
+        };
+        if mul_node.problem != ElementaryProblem::Map(MapOp::Mul) {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_DOT,
+            });
+        }
+        let ElementaryProblem::Reduce {
+            algebra: Algebra::Monoid(Monoid::Sum),
+            dims,
+            runtime_k_input: None,
+        } = &reduce_node.problem
+        else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_DOT,
+            });
+        };
+        let ([reduce_dim], [prod_id], [out_id]) = (
+            dims.as_slice(),
+            reduce_node.inputs.as_slice(),
+            reduce_node.outputs.as_slice(),
+        ) else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_DOT,
+            });
+        };
+        let ([lhs_id, rhs_id], [mul_out]) =
+            (mul_node.inputs.as_slice(), mul_node.outputs.as_slice())
+        else {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_DOT,
+            });
+        };
+        if mul_out != prod_id || stage.problem.outputs() != [*out_id] {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_DOT,
+            });
+        }
+        let extractor = StageExtractor::new(stage);
+        let lhs = extractor.extract_operand(*lhs_id, UNSUPPORTED_ROW_DOT)?;
+        let rhs = extractor.extract_operand(*rhs_id, UNSUPPORTED_ROW_DOT)?;
+        let out = extractor.extract_operand(*out_id, UNSUPPORTED_ROW_DOT)?;
+        if lhs.spec.is_scalar
+            || rhs.spec.is_scalar
+            || out.spec.is_scalar
+            || lhs.spec.dims != rhs.spec.dims
+            || lhs.spec.dims.len() < 2
+            || lhs.spec.dims.last() != Some(reduce_dim)
+            || out.spec.dims.as_slice() != &lhs.spec.dims[..lhs.spec.dims.len() - 1]
+        {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_DOT,
+            });
+        }
+        let lhs_bind = lhs.binding_or(UNSUPPORTED_ROW_DOT)?;
+        let rhs_bind = rhs.binding_or(UNSUPPORTED_ROW_DOT)?;
+        let out_bind = out.binding_or(UNSUPPORTED_ROW_DOT)?;
+        if lhs_bind.scheme.store != QuantStore::Native
+            || rhs_bind.scheme.store != QuantStore::Native
+            || out_bind.scheme.store != QuantStore::Native
+            || !lhs_bind.storage_elem.is_float()
+            || rhs_bind.storage_elem != lhs_bind.storage_elem
+            || !out_bind.storage_elem.is_float()
+        {
+            return Err(Decline::Unserved {
+                why: UNSUPPORTED_ROW_DOT,
+            });
+        }
+        let space = stage.problem.space();
+        let row_dim = *out.spec.dims.last().ok_or(Decline::Unserved {
+            why: UNSUPPORTED_ROW_DOT,
+        })?;
+        let outer_dims = out.spec.dims[..out.spec.dims.len() - 1]
+            .iter()
+            .map(|&d| (d, space.extent(d)))
+            .collect();
+        Ok(Self {
+            outer_dims,
+            row_dim,
+            row_count: space.extent(row_dim),
+            reduce_dim: *reduce_dim,
+            reduce_count: space.extent(*reduce_dim),
+            lhs_id: *lhs_id,
+            rhs_id: *rhs_id,
+            out_id: *out_id,
+            in_elem: lhs_bind.storage_elem,
+            out_elem: out_bind.storage_elem,
+        })
+    }
+
+    /// Lists hardware-admitted plane-scope settings for this row dot-product stage.
+    pub fn plane_settings(hw: &Hardware) -> Vec<PlaneCompositionSettings> {
+        if hw.plane_dim().is_err() {
+            return Vec::new();
+        }
+        PlaneRowDotMicrokernel::settings(hw)
+            .into_iter()
+            .map(|microkernel| PlaneCompositionSettings {
+                planes_per_cube_count: 1,
+                stage: Some(PlaneStageSettings::RowDot(RowDotSettings { microkernel })),
+                ..PlaneCompositionSettings::DEFAULT
+            })
+            .collect()
+    }
+
+    /// Builds the coordinate space covering only the row-dot stage's operands.
+    pub fn work_space(&self) -> Space {
+        let mut dims = self.outer_dims.clone();
+        dims.push((self.row_dim, self.row_count));
+        dims.push((self.reduce_dim, self.reduce_count));
+        Space::new(&dims)
+    }
+
+    /// Total number of output rows across all outer dimensions.
+    pub fn total_rows(&self) -> usize {
+        self.outer_dims
+            .iter()
+            .fold(self.row_count, |acc, &(_, ext)| acc.saturating_mul(ext))
+    }
+}
+
 /// Pure launch preparer for plane, cube, and cube-groups fused row-reduction stages.
 pub struct RowReducePreparer;
 
 impl RowReducePreparer {
+    /// Prepares a plane-scope unit-per-row dot-product `stage` on `hw`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline`] when `hw` lacks a committed plane width, `reduce_count == 0`, or the
+    /// launch grid or `contract` cannot fit.
+    pub fn prepare_plane_row_dot(
+        hw: &Hardware,
+        stage: &StagePlan,
+        specs: &RowDotSpecs,
+        settings: &PlaneCompositionSettings,
+        contract: Option<&SinkContract>,
+        include_estimate: bool,
+    ) -> Result<PreparedStage, Decline> {
+        if specs.total_rows() == 0 {
+            return Err(Decline::Unserved {
+                why: EMPTY_ROW_DOT_ROWS,
+            });
+        }
+        let item = RowDotWorkItem {
+            row_dim: specs.row_dim,
+            reduce_dim: specs.reduce_dim,
+            unit_dim: None,
+            reduce_extent_count: specs.reduce_count,
+        };
+        let mk_settings = settings
+            .row_dot()
+            .map_or(PlaneRowDotMicrokernelSettings::DEFAULT, |s| s.microkernel);
+        let microkernel = PlaneRowDotMicrokernel::best(hw, &item, &mk_settings)?;
+        let plane_width = hw.plane_dim()?;
+        let mut launch_dims = Vec::with_capacity(1 + specs.outer_dims.len());
+        launch_dims.push(specs.row_dim);
+        for &(dim, _) in specs.outer_dims.iter().rev() {
+            launch_dims.push(dim);
+        }
+        let planes_per_cube = (settings.planes_per_cube_count as usize).max(1);
+        let partitioning = Partitioning::new(
+            specs.work_space(),
+            microkernel
+                .tiling(&item)
+                .launch_planes(
+                    &launch_dims,
+                    PlaneOrder::new(&[(specs.row_dim, planes_per_cube)], CubeOrder::RowMajor),
+                )
+                .build(),
+        );
+        let extractor = StageExtractor::new(stage);
+        let mut vectorization = Vectorization::new();
+        microkernel.vectorize(&(), &mut vectorization);
+        extractor.apply_optional_binding_alignment(
+            &mut vectorization,
+            RowDotOperand::Lhs,
+            specs.lhs_id,
+            specs.in_elem.size(),
+        );
+        extractor.apply_optional_binding_alignment(
+            &mut vectorization,
+            RowDotOperand::Rhs,
+            specs.rhs_id,
+            specs.in_elem.size(),
+        );
+        extractor.apply_optional_binding_alignment(
+            &mut vectorization,
+            RowDotOperand::Out,
+            specs.out_id,
+            specs.out_elem.size(),
+        );
+        if partitioning.overhangs(specs.reduce_dim) {
+            for op in [RowDotOperand::Lhs, RowDotOperand::Rhs] {
+                vectorization.require(VectorRequirement::masked(
+                    op,
+                    partitioning.space(),
+                    specs.reduce_dim,
+                ));
+            }
+        }
+        let in_ceiling = hw.vector_ceiling(specs.in_elem);
+        let lhs_w = vectorization.width(RowDotOperand::Lhs, |_| in_ceiling);
+        let rhs_w = vectorization.width(RowDotOperand::Rhs, |_| in_ceiling);
+        let out_w = vectorization.width(RowDotOperand::Out, |_| hw.vector_ceiling(specs.out_elem));
+
+        let resources = CubeResources {
+            plane_width,
+            shared_memory: 0,
+        };
+        let grid = StageExtractor::grid_for_contract(hw, &partitioning, resources, contract)?;
+        let total_rows = specs.total_rows();
+        let cube_rows = partitioning
+            .box_of(ComputeScope::Plane)
+            .extent(specs.row_dim)
+            .saturating_mul(planes_per_cube) as u64;
+        let reduce_count = specs.reduce_count as u64;
+        let in_size = specs.in_elem.size() as u64;
+        let out_size = specs.out_elem.size() as u64;
+        let dynamic_dims: Vec<Dimension> = stage
+            .problem
+            .dynamic_dims()
+            .iter()
+            .copied()
+            .filter(|&d| partitioning.space().contains(d))
+            .collect();
+        let meta = StageBlueprintMeta {
+            operand_widths: Some([lhs_w, rhs_w, out_w]),
+            ..StageBlueprintMeta::default()
+        };
+        extractor.finalize_prepared_grid(
+            hw,
+            contract,
+            include_estimate,
+            grid,
+            StageLaunch {
+                scope: Scope::Plane,
+                partitioning,
+                resources,
+                lane_count: out_w,
+                output_element_count: total_rows,
+                out_elem_size_bytes: specs.out_elem.size().max(1),
+                supports_sink: true,
+                workspace_layout: None,
+            },
+            &dynamic_dims,
+            MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRowDot(microkernel)),
+            meta,
+            |grid, estimate| {
+                microkernel.estimate(&item, &(), grid.planes(), estimate);
+                let total_in_bytes = total_rows * specs.reduce_count * specs.in_elem.size();
+                let total_out_bytes = total_rows * specs.out_elem.size();
+                estimate.demand = Some(Work {
+                    compute_ops: 2 * total_rows * specs.reduce_count,
+                    bytes: 2 * total_in_bytes + total_out_bytes,
+                });
+                let read_stream = GlobalStream::new(
+                    cube_rows * reduce_count * in_size,
+                    (reduce_count * in_size) as usize,
+                );
+                let write_stream =
+                    GlobalStream::new(cube_rows * out_size, (cube_rows * out_size) as usize);
+                estimate.staging = Some(CubeStaging {
+                    operations: (2 * cube_rows * reduce_count) as f64,
+                    reads: vec![read_stream, read_stream],
+                    writes: vec![write_stream],
+                    stages: 1,
+                    slot_count: 1,
+                    drain_atomics: 0,
+                    pipelining: Pipelining::SINGLE,
+                    engine: CopyEngine::Units,
+                    fill: MoveFill::AsStored,
+                    shared_reads: 0,
+                    shared_writes: 0,
+                });
+            },
+        )
+    }
     /// Prepares a plane-scope fused row-reduction `stage` on `hw`.
     ///
     /// # Errors
@@ -1213,5 +1538,52 @@ mod tests {
         let zero_err =
             super::RowReduceSpecs::extract(&zero_stage).expect_err("zero reduced dim declines");
         assert!(!zero_err.is_broken());
+    }
+
+    #[test]
+    fn row_dot_reduce_classifies_and_prepares_on_plane() {
+        use cubek_microkernel::dual_contract::{B, DV, G, KV, Q};
+
+        let h100 = devices::h100();
+        let mut pc =
+            ProblemComposition::new(Space::new(&[(B, 2), (KV, 4), (G, 2), (Q, 64), (DV, 128)]));
+        let lhs = pc.input(&[B, KV, G, Q, DV]);
+        let rhs = pc.input(&[B, KV, G, Q, DV]);
+        let prod = pc.map(MapOp::Mul, &[lhs, rhs]);
+        let out = pc.reduce(prod, Monoid::Sum, &[DV]);
+        pc.output(out);
+        let bindings = [
+            OperandBindingSpec::plain(lhs, F16),
+            OperandBindingSpec::plain(rhs, F16),
+            OperandBindingSpec::plain(out, F32),
+        ];
+        let plan = ExecutionPlan::plan(&h100, pc, &bindings).expect("row dot compiles");
+        assert_eq!(plan.stages().len(), 1);
+        let stage = &plan.stages()[0];
+
+        let prepared =
+            PlaneRoutine::prepare(&h100, stage, &PlaneCompositionSettings::DEFAULT, None, true)
+                .expect("PlaneRowDot prepares on h100");
+        assert!(matches!(
+            prepared.blueprint.node_at(0),
+            Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRowDot(_)))
+        ));
+        assert!(
+            prepared
+                .estimate
+                .as_ref()
+                .is_some_and(|e| e.staging.is_some())
+        );
+
+        let no_sub = devices::wgpu_no_subgroups();
+        let err = PlaneRoutine::prepare(
+            &no_sub,
+            stage,
+            &PlaneCompositionSettings::DEFAULT,
+            None,
+            false,
+        )
+        .expect_err("PlaneRowDot declines without committed plane width");
+        assert!(!err.is_broken());
     }
 }

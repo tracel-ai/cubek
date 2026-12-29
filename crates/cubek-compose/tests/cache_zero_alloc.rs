@@ -14,23 +14,37 @@ use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Dimension, Monoid, Semiring};
 use cubek_compose::problem::{DomainTransformKind, MapOp};
 use cubek_compose::settings::{
-    CubeCompositionSettings, CubeFillEngineKind, CubeTiledContractSettings, CubeTiledStoreKind,
-    CubeTopKMethod, HypercubeCompositionSettings, HypercubeReduceMode,
-    HypercubeTiledContractSettings, PlaneCompositionSettings, PlaneShuffleContractSettings,
+    CubeCompositionSettings, CubeDualContractGradSettings, CubeDualContractSettings,
+    CubeFillEngineKind, CubeTiledContractSettings, CubeTiledStoreKind, CubeTopKMethod,
+    DualContractRowOrder, HypercubeCompositionSettings, HypercubeDualContractGradSettings,
+    HypercubeDualContractSettings, HypercubeReduceMode, HypercubeTiledContractSettings,
+    PlaneCompositionSettings, PlaneShuffleContractSettings, PlaneStageSettings,
     PlaneTileCastSettings, ScopeSettings, UnitCompositionSettings,
 };
 use cubek_compose::{
     Composable, CompositionRecorder, MATMUL_WORKSPACE_REQUIRED, MATMUL_WORKSPACE_TOO_SMALL,
     PreparedLaunch, WorkspaceBudget, WorkspacePolicy,
 };
+use cubek_microkernel::dual_contract::cube::{
+    CubeStagedDualContractMicrokernelSettings, CubeUnstagedDualContractMicrokernelSettings,
+};
+use cubek_microkernel::dual_contract::hypercube::{
+    HypercubeStagedDualContractMicrokernelSettings,
+    HypercubeUnstagedDualContractMicrokernelSettings,
+};
+use cubek_microkernel::dual_contract_grad::col_grad::cube::CubeColGradMicrokernelSettings;
+use cubek_microkernel::dual_contract_grad::col_grad::hypercube::HypercubeColGradMicrokernel;
+use cubek_microkernel::dual_contract_grad::row_grad::cube::CubeRowGradMicrokernelSettings;
 use cubek_microkernel::matmul::cube::CubeStagedMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettings;
 use cubek_microkernel::matmul::plane::PlaneShuffleMatmulMicrokernelSettings;
 use cubek_std::algebra::Algebra;
+use cubek_std::band::{BandAnchor, BandVisibility};
 use cubek_std::devices;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::tile_order::{self, TileOrder, TileWords};
 use cubek_std::matmul_dimensions::{K, M, N, S};
+use cubek_std::microkernel::Microkernel;
 use cubek_std::operand::{
     FftLayout, FftStageKind, OperandBindingSpec, PrngDistribution, ResampleAxis, ResampleMode,
     ResampleRational, StoredTileSpec, WindowDirection,
@@ -839,11 +853,13 @@ fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
 
     let packed_matmul = PackedTiledMatmulFixture::new(4, 128, 256);
     let plane_shuffle_settings = ScopeSettings::Plane(PlaneCompositionSettings {
-        shuffle_contract: Some(PlaneShuffleContractSettings {
-            microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(1, None),
-            plane_count: NonZeroUsize::new(4).unwrap(),
-            planes_per_worker_count: None,
-        }),
+        stage: Some(PlaneStageSettings::ShuffleContract(
+            PlaneShuffleContractSettings {
+                microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(1, None),
+                plane_count: NonZeroUsize::new(4).unwrap(),
+                planes_per_worker_count: None,
+            },
+        )),
         ..PlaneCompositionSettings::DEFAULT
     });
     let packed_warm =
@@ -860,10 +876,10 @@ fn cache_hits_allocate_zero_heap_memory_across_all_four_op_families() {
 
     let plane_cast = PlaneTileCastCacheFixture::new(256, 128);
     let plane_cast_settings = ScopeSettings::Plane(PlaneCompositionSettings {
-        tile_cast: Some(PlaneTileCastSettings {
+        stage: Some(PlaneStageSettings::TileCast(PlaneTileCastSettings {
             microkernel: PlaneShuffleMatmulMicrokernelSettings::stepping(1, None),
             plane_count: NonZeroUsize::new(4).unwrap(),
-        }),
+        })),
         ..PlaneCompositionSettings::DEFAULT
     });
     let cast_warm = PreparedLaunch::prepare_composable(&hw, &plane_cast, &plane_cast_settings)
@@ -1246,5 +1262,291 @@ impl Composable for RegionContractCacheFixture {
                 recorder.bind_plain(amax, F32);
             }
         }
+    }
+}
+
+struct DualContractCacheFixture {
+    seq_q: usize,
+    seq_kv: usize,
+    visibility: BandVisibility,
+}
+
+impl Composable for DualContractCacheFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        use cubek_microkernel::dual_contract::{B, D, DV, G, KV, Q, S as STEP};
+        recorder.dims(&[
+            (B, 2),
+            (KV, 4),
+            (G, 2),
+            (Q, self.seq_q),
+            (STEP, self.seq_kv),
+            (D, 64),
+            (DV, 64),
+        ]);
+        let q = recorder.input(&[B, KV, G, Q, D]);
+        let k = recorder.input(&[B, KV, STEP, D]);
+        let v = recorder.input(&[B, KV, STEP, DV]);
+        let scale = recorder.scalar();
+        let raw = recorder.contract(q, k, Semiring::SumProd, &[D]);
+        let scaled = recorder.map(MapOp::Mul, &[raw, scale]);
+        let masked = recorder.map(
+            MapOp::BandMask {
+                visibility: self.visibility,
+                has_external_mask: false,
+                has_lengths: true,
+            },
+            &[scaled],
+        );
+        let probs = recorder.reduce_into(
+            masked,
+            Algebra::OnlineSoftmax,
+            &[STEP],
+            &[B, KV, G, Q, STEP],
+            None,
+        );
+        let out = recorder.contract(probs, v, Semiring::SumProd, &[STEP]);
+        recorder.output(out);
+        recorder.bind(OperandBindingSpec::plain(q, F16).with_inner_dim(D));
+        recorder.bind(OperandBindingSpec::plain(k, F16).with_inner_dim(D));
+        recorder.bind(OperandBindingSpec::plain(v, F16).with_inner_dim(DV));
+        recorder.bind(OperandBindingSpec::plain(out, F16).with_inner_dim(DV));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GradCacheRole {
+    Row,
+    Col,
+    Joint,
+}
+
+struct DualContractGradCacheFixture {
+    role: GradCacheRole,
+}
+
+impl Composable for DualContractGradCacheFixture {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        use cubek_microkernel::dual_contract::{B, D, DV, G, KV, Q, S as STEP};
+        recorder.dims(&[
+            (B, 2),
+            (KV, 4),
+            (G, 2),
+            (Q, 64),
+            (STEP, 64),
+            (D, 64),
+            (DV, 64),
+        ]);
+        let q = recorder.input(&[B, KV, G, Q, D]);
+        let k = recorder.input(&[B, KV, STEP, D]);
+        let v = recorder.input(&[B, KV, STEP, DV]);
+        let d_o = recorder.input(&[B, KV, G, Q, DV]);
+        let lse = recorder.input(&[B, KV, G, Q]);
+        let scale = recorder.scalar();
+        let raw = recorder.contract(q, k, Semiring::SumProd, &[D]);
+        let scaled = recorder.map(MapOp::Mul, &[raw, scale]);
+        let shifted = recorder.map(MapOp::Sub, &[scaled, lse]);
+        let p = recorder.map(MapOp::Exp2, &[shifted]);
+        let d_p = recorder.contract(d_o, v, Semiring::SumProd, &[DV]);
+        recorder.bind(OperandBindingSpec::plain(q, F16).with_inner_dim(D));
+        recorder.bind(OperandBindingSpec::plain(k, F16).with_inner_dim(D));
+        recorder.bind(OperandBindingSpec::plain(v, F16).with_inner_dim(DV));
+        recorder.bind(OperandBindingSpec::plain(d_o, F16).with_inner_dim(DV));
+        recorder.bind_plain(lse, F32);
+
+        let delta = match self.role {
+            GradCacheRole::Row => {
+                let o = recorder.input(&[B, KV, G, Q, DV]);
+                recorder.bind(OperandBindingSpec::plain(o, F16).with_inner_dim(DV));
+                let prod = recorder.map(MapOp::Mul, &[o, d_o]);
+                recorder.reduce(prod, Monoid::Sum, &[DV])
+            }
+            GradCacheRole::Col | GradCacheRole::Joint => {
+                let d = recorder.input(&[B, KV, G, Q]);
+                recorder.bind_plain(d, F32);
+                d
+            }
+        };
+        let centered = recorder.map(MapOp::Sub, &[d_p, delta]);
+        let d_s_raw = recorder.map(MapOp::Mul, &[p, centered]);
+        let d_s = recorder.map(MapOp::Mul, &[d_s_raw, scale]);
+        match self.role {
+            GradCacheRole::Row => {
+                let d_q = recorder.contract(d_s, k, Semiring::SumProd, &[STEP]);
+                recorder.output(d_q);
+                recorder.bind(OperandBindingSpec::plain(d_q, F16).with_inner_dim(D));
+            }
+            GradCacheRole::Col => {
+                let d_k = recorder.contract(d_s, q, Semiring::SumProd, &[G, Q]);
+                let d_v = recorder.contract(p, d_o, Semiring::SumProd, &[G, Q]);
+                recorder.output(d_k).output(d_v);
+                recorder.bind(OperandBindingSpec::plain(d_k, F16).with_inner_dim(D));
+                recorder.bind(OperandBindingSpec::plain(d_v, F16).with_inner_dim(DV));
+            }
+            GradCacheRole::Joint => {
+                let d_k = recorder.contract(d_s, q, Semiring::SumProd, &[G, Q]);
+                let d_v = recorder.contract(p, d_o, Semiring::SumProd, &[G, Q]);
+                let d_q = recorder.contract(d_s, k, Semiring::SumProd, &[STEP]);
+                recorder.output(d_k).output(d_v).output(d_q);
+                recorder.bind(OperandBindingSpec::plain(d_k, F16).with_inner_dim(D));
+                recorder.bind(OperandBindingSpec::plain(d_v, F16).with_inner_dim(DV));
+                recorder.bind(OperandBindingSpec::plain(d_q, F16).with_inner_dim(D));
+            }
+        }
+    }
+}
+
+#[test]
+fn cache_hits_allocate_zero_heap_memory_for_dual_contract_and_dual_contract_grad() {
+    let hw = devices::h100();
+
+    let fwd = DualContractCacheFixture {
+        seq_q: 64,
+        seq_kv: 128,
+        visibility: BandVisibility::Causal {
+            anchor: BandAnchor::Last,
+        },
+    };
+    for (label, settings, ws) in [
+        (
+            "dual_contract_unit",
+            ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
+            WorkspacePolicy::Absent,
+        ),
+        (
+            "dual_contract_cube_staged",
+            ScopeSettings::Cube(CubeCompositionSettings {
+                dual_contract: Some(CubeDualContractSettings::Staged {
+                    microkernel: CubeStagedDualContractMicrokernelSettings::DEFAULT,
+                    row_order: DualContractRowOrder::LastFirst,
+                }),
+                ..CubeCompositionSettings::DEFAULT
+            }),
+            WorkspacePolicy::Absent,
+        ),
+        (
+            "dual_contract_cube_unstaged",
+            ScopeSettings::Cube(CubeCompositionSettings {
+                dual_contract: Some(CubeDualContractSettings::Unstaged {
+                    microkernel: CubeUnstagedDualContractMicrokernelSettings::DEFAULT,
+                    row_order: DualContractRowOrder::InOrder,
+                }),
+                ..CubeCompositionSettings::DEFAULT
+            }),
+            WorkspacePolicy::Absent,
+        ),
+    ] {
+        let warm = PreparedLaunch::prepare_composable_with_workspace(&hw, &fwd, &settings, ws)
+            .unwrap_or_else(|e| panic!("{label} warms: {e:?}"));
+        let (hit, allocs) = count_allocations(|| {
+            PreparedLaunch::prepare_composable_with_workspace(&hw, &fwd, &settings, ws)
+        });
+        assert_eq!(allocs, 0, "{label} cache hit must perform 0 heap allocs");
+        assert!(warm.ptr_eq(&hit.expect("hits")));
+    }
+
+    let fwd_decode = DualContractCacheFixture {
+        seq_q: 1,
+        seq_kv: 2048,
+        visibility: BandVisibility::All,
+    };
+    for (label, settings) in [
+        (
+            "dual_contract_hc_last_arrival_staged",
+            ScopeSettings::Hypercube(HypercubeCompositionSettings {
+                dual_contract: Some(HypercubeDualContractSettings::LastArrivalStaged {
+                    microkernel: HypercubeStagedDualContractMicrokernelSettings::DEFAULT,
+                    cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
+                }),
+                ..HypercubeCompositionSettings::DEFAULT
+            }),
+        ),
+        (
+            "dual_contract_hc_last_arrival_unstaged",
+            ScopeSettings::Hypercube(HypercubeCompositionSettings {
+                dual_contract: Some(HypercubeDualContractSettings::LastArrivalUnstaged {
+                    microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
+                    cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
+                }),
+                ..HypercubeCompositionSettings::DEFAULT
+            }),
+        ),
+    ] {
+        let warm = PreparedLaunch::prepare_composable_with_workspace(
+            &hw,
+            &fwd_decode,
+            &settings,
+            WorkspacePolicy::Unbounded,
+        )
+        .unwrap_or_else(|e| panic!("{label} warms: {e:?}"));
+        let (hit, allocs) = count_allocations(|| {
+            PreparedLaunch::prepare_composable_with_workspace(
+                &hw,
+                &fwd_decode,
+                &settings,
+                WorkspacePolicy::Unbounded,
+            )
+        });
+        assert_eq!(allocs, 0, "{label} cache hit must perform 0 heap allocs");
+        assert!(warm.ptr_eq(&hit.expect("hits")));
+    }
+
+    let row_grad = DualContractGradCacheFixture {
+        role: GradCacheRole::Row,
+    };
+    let col_grad = DualContractGradCacheFixture {
+        role: GradCacheRole::Col,
+    };
+    let joint_grad = DualContractGradCacheFixture {
+        role: GradCacheRole::Joint,
+    };
+    for (label, fixture, settings) in [
+        (
+            "dual_grad_cube_row",
+            &row_grad,
+            ScopeSettings::Cube(CubeCompositionSettings {
+                dual_contract_grad: Some(CubeDualContractGradSettings::Row {
+                    microkernel: CubeRowGradMicrokernelSettings::DEFAULT,
+                    pipelining: Pipelining::SINGLE,
+                }),
+                ..CubeCompositionSettings::DEFAULT
+            }),
+        ),
+        (
+            "dual_grad_cube_col",
+            &col_grad,
+            ScopeSettings::Cube(CubeCompositionSettings {
+                dual_contract_grad: Some(CubeDualContractGradSettings::Col {
+                    microkernel: CubeColGradMicrokernelSettings::DEFAULT,
+                    pipelining: Pipelining::SINGLE,
+                    heads_apart: true,
+                }),
+                ..CubeCompositionSettings::DEFAULT
+            }),
+        ),
+        (
+            "dual_grad_hc_joint",
+            &joint_grad,
+            HypercubeColGradMicrokernel::settings(&hw)
+                .into_iter()
+                .map(|microkernel| {
+                    ScopeSettings::Hypercube(HypercubeCompositionSettings {
+                        dual_contract_grad: Some(HypercubeDualContractGradSettings {
+                            microkernel,
+                            pipelining: Pipelining::SINGLE,
+                            heads_apart: true,
+                        }),
+                        ..HypercubeCompositionSettings::DEFAULT
+                    })
+                })
+                .find(|s| PreparedLaunch::prepare_composable(&hw, &joint_grad, s).is_ok())
+                .expect("at least one listed hypercube JointGrad setting prepares on h100"),
+        ),
+    ] {
+        let warm = PreparedLaunch::prepare_composable(&hw, fixture, &settings)
+            .unwrap_or_else(|e| panic!("{label} warms: {e:?}"));
+        let (hit, allocs) =
+            count_allocations(|| PreparedLaunch::prepare_composable(&hw, fixture, &settings));
+        assert_eq!(allocs, 0, "{label} cache hit must perform 0 heap allocs");
+        assert!(warm.ptr_eq(&hit.expect("hits")));
     }
 }

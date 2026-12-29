@@ -1,45 +1,29 @@
-//! How a launch binds the tensors of an attention ([`AttentionBinder`]), and carves its views
-//! out of the workspace ([`AttentionWorkspaceView`](crate::kernels::AttentionWorkspaceView)).
+//! How a launch binds the tensors of an attention ([`AttentionBinder`]) and carves its views
+//! out of the caller's workspace.
 
 use super::{AdmittedQueries, AttentionTensors};
+use crate::kernels::setting_launcher::AttentionSettingLauncher;
 use crate::kernels::{
-    AttentionBinding, AttentionBlueprint, AttentionCache, AttentionCacheBinding, AttentionRace,
-    AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspace, AttentionWorkspaceBytes,
-    CacheScales, OperandBinding, PreparedQueryRead, QueryLayout, ScoreTablesLaunch,
-    UnitConvertQueryAttentionBlueprint, UnitConvertQueryAttentionProblem,
-    UnitConvertQueryAttentionRoutine,
+    AttentionBinding, AttentionCache, AttentionCacheBinding, AttentionQueryCastProblem,
+    AttentionRace, AttentionRoutineProblem, AttentionSlotsShape, AttentionWorkspace,
+    AttentionWorkspaceBytes, CacheScales, QueryLayout,
 };
 use cubecl::ir::{ElemType, UIntKind};
-use cubecl::prelude::{BufferArg, TensorArg, TensorBinding};
+use cubecl::prelude::{TensorArg, TensorBinding};
 use cubecl::server::Handle;
 use cubecl::tile::launch::{Bound, Decline};
 use cubecl::tile::layout::PhysicalAxisMap;
-use cubecl::tile::{
-    Dimension, Indexing, Launcher, Projection, TileSpec, TileTensorLaunch,
-    launch::Grid as LaunchGrid,
-};
+use cubecl::tile::{Dimension, Indexing, Projection, TileSpec, TileTensorLaunch};
 use cubecl::zspace::striding::row_major_contiguous_strides;
 use cubecl::zspace::{Shape, Tiling};
-use cubek_microkernel::attention::{
-    AttentionMicrokernel, AttentionOperand, B, CacheLines, D, DV, G, KV, Q, S,
-};
-use cubek_std::routine::Grid;
+use cubek_compose::settings::{B, CacheLines, D, DV, DualContractOperand, G, KV, Q, S};
+use cubek_compose::{DualContractBindMeta, DualContractOperandBinding, PreparedLaunch};
 use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 use cubek_std::tensor::PlainTensor;
 
 /// What a launch carving its views out of the workspace rests on: its preparation read the
 /// workspace's capacity off the same tensors.
 const ATTENTION_WORKSPACE_FITS: &str = "the workspace holds the bytes its capacity stated";
-
-/// The views of the workspace one launch reads and writes, carved by [`AttentionBinder`].
-#[derive(Clone, Debug)]
-pub struct AttentionWorkspaceArgs<K> {
-    /// What the launch keeps there: nothing (`()`), its partials ([`AttentionPartialSlots`]), or
-    /// its partials and counters ([`AttentionArrivingSlots`]).
-    pub kept: K,
-    /// The query as the launch reads it.
-    pub query: AttentionQueryArg,
-}
 
 /// The query a launch reads: where it lies, or converted into the workspace.
 #[derive(Clone, Debug)]
@@ -68,25 +52,6 @@ impl AttentionPartialSlots {
     }
 }
 
-/// The partials of the cubes sharing a box, and the `u32` counters they count themselves in at.
-#[derive(Clone, Debug)]
-pub struct AttentionArrivingSlots {
-    pub partials: AttentionPartialSlots,
-    /// The counters, `[boxes]`, zeroed when a launch starts and left at zero.
-    pub arrivals: PlainTensor,
-}
-
-impl AttentionArrivingSlots {
-    /// The counters, as a kernel's launch argument.
-    pub fn to_arrivals_arg(&self) -> BufferArg {
-        self.arrivals
-            .binding()
-            .clone()
-            .into_tensor_arg()
-            .into_buffer_arg()
-    }
-}
-
 /// The plain tensors a merge written by hand reads and writes: the output, `[b, kv, g, q, dv]` at
 /// its own strides, each query's logsumexp, `[b, kv, g, q]` at its own, where the attention writes
 /// it, and the slots' outputs, maxes and sums.
@@ -111,6 +76,11 @@ impl<'a> AttentionBinder<'a> {
     /// The tensors it binds.
     pub fn tensors(&self) -> &'a AttentionTensors {
         self.tensors
+    }
+
+    /// The admitted query tensor view.
+    pub fn query(&self) -> &'a PlainTensor {
+        &self.tensors.query
     }
 
     /// Carves the partial-attention slots of `shape` out of the attached workspace holding at
@@ -148,6 +118,23 @@ impl<'a> AttentionBinder<'a> {
         ))
     }
 
+    /// Carves the workspace view holding the query converted for `problem`.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::Broken`] where the workspace does not hold `problem`'s converted query bytes.
+    pub fn carve_converted_query(
+        &self,
+        problem: &AttentionQueryCastProblem,
+    ) -> Result<PlainTensor, Decline> {
+        let workspace = self.workspace_holding(problem.workspace_bytes())?;
+        Ok(AttentionSettingLauncher::converted_view(
+            &workspace.query,
+            &self.tensors.query,
+            problem,
+        ))
+    }
+
     /// The output, the logsumexp and `slots` bound as plain tensors: what a merge that writes the
     /// output by hand addresses.
     pub fn merge_args(&self, slots: &AttentionPartialSlots) -> AttentionMergeArgs {
@@ -162,46 +149,58 @@ impl<'a> AttentionBinder<'a> {
         }
     }
 
-    /// The operands bound as `blueprint` states them, on `grid`: under its partitioning, at its
-    /// widths, the keys in the order its microkernel reads them, and the query, the keys and the
-    /// values read at the element its microkernel serves them in
-    /// ([`AttentionMicrokernel::served`]), each side of a float cache under its per-tensor scale
-    /// ([`CacheScales`]). A packed cache binds no tile: its kernel decodes it as it reads it.
-    ///
-    /// The query is read as `query` says: where it lies, or converted into the workspace. The
-    /// scale each dot product takes before the softmax is read off the keys' head dim, not the
-    /// query's, which the QJL fix-up widens.
+    /// Binds every operand of this attention for a prepared `cubek-compose` [`PreparedLaunch`]
+    /// using its settled [`DualContractBindMeta`].
     ///
     /// # Assumptions
     ///
-    /// `blueprint` and `grid` were prepared for [`problem`](AttentionTensors::problem).
+    /// `prepared` and `meta` were prepared for [`problem`](AttentionTensors::problem).
     ///
     /// # Errors
     ///
-    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
-    pub fn bind<M: AttentionMicrokernel, SM>(
+    /// [`Decline::Broken`] where the tile engine refuses what preparation settled.
+    pub fn bind_prepared(
         &self,
-        blueprint: &AttentionBlueprint<M, SM>,
-        grid: &Grid,
+        prepared: &PreparedLaunch,
+        meta: &DualContractBindMeta,
         query: &AttentionQueryArg,
     ) -> Result<AttentionBinding, Decline> {
-        let partitioning = &blueprint.partitioning;
-        let launcher = Launcher::new(
-            &self.tensors.client,
-            partitioning.kernel().clone(),
-            partitioning.as_tile().space(),
-            LaunchGrid::Stated {
-                cube_count: grid.launch.cube_count.clone(),
-                cube_dim: grid.launch.cube_dim,
-            },
-        )
-        .or_broken(ADMITTED_PLAN_RUNS)?;
-        let widths = blueprint.widths;
-        let problem = &self.tensors.problem;
-        problem
-            .admit_word_bindings(blueprint)
+        let launcher = prepared
+            .launcher(&self.tensors.client)
             .or_broken(ADMITTED_PLAN_RUNS)?;
-        let read = blueprint.microkernel.served(&problem.work_item()).elements;
+        self.bind_with_launcher(launcher, meta, query)
+    }
+
+    /// Binds every operand of `prepared` using a caller-supplied `grid` (used by IR-expansion
+    /// tests that prepare against a synthetic target device while building tensor handles on the
+    /// test client).
+    #[cfg(test)]
+    pub fn bind_for_grid(
+        &self,
+        prepared: &PreparedLaunch,
+        grid: &cubek_std::routine::Grid,
+        meta: &DualContractBindMeta,
+        query: &AttentionQueryArg,
+    ) -> Result<AttentionBinding, Decline> {
+        let launcher = grid
+            .launcher(&self.tensors.client, || {
+                (
+                    prepared.blueprint().partitioning().clone(),
+                    prepared.concrete_space().clone(),
+                )
+            })
+            .or_broken(ADMITTED_PLAN_RUNS)?;
+        self.bind_with_launcher(launcher, meta, query)
+    }
+
+    fn bind_with_launcher(
+        &self,
+        launcher: cubecl::tile::Launcher,
+        meta: &DualContractBindMeta,
+        query: &AttentionQueryArg,
+    ) -> Result<AttentionBinding, Decline> {
+        let widths = meta.widths;
+        let problem = &self.tensors.problem;
         let arg = |tensor: &PlainTensor,
                    dimensions: &'static [Dimension],
                    width: usize,
@@ -211,33 +210,20 @@ impl<'a> AttentionBinder<'a> {
                 .dimensions(dimensions)
                 .vectorize(width)
         };
-        // Read at another element than the float it is stored in, a side of the cache is bound as
-        // its u32 words, which its stage decodes at the read element as it fills: the cache is
-        // read once a launch, where it lies. A decoding fill passes the words through the units'
-        // registers, so such an operand moves into its stage per unit, whatever the microkernel
-        // plans for the others; the stages meet on a barrier where two operands' moves differ.
-        // The query is bound so only where each of its values is a word of its own. A query of
-        // narrower values is a few megabytes against a cache of gigabytes: it is converted ahead
-        // into the workspace ([`PreparedQueryRead`]) and moves into its stage as the microkernel
-        // plans.
-        // Decoded by its stage instead, Devstral Small 2's 128k prompt over an `e4m3` cache took
-        // 24.1 s to its first token on an RTX PRO 6000, against 22.1 s converted ahead, under the
-        // same tuned routine.
         let read_operand = |tensor: &PlainTensor,
                             dimensions: &'static [Dimension],
                             width: usize,
-                            operand: AttentionOperand| {
-            match OperandBinding::of(operand, problem.elements.get(operand), read.get(operand)) {
-                OperandBinding::PackedWords(kind) => {
+                            operand: DualContractOperand| {
+            match meta.bindings.get(operand) {
+                DualContractOperandBinding::PackedWords(kind) => {
                     arg(tensor, dimensions, width, ElemType::UInt(UIntKind::U32)).packed(kind)
                 }
-                OperandBinding::Plain(elem) | OperandBinding::ConvertedQuery(elem) => {
+                DualContractOperandBinding::Plain(elem)
+                | DualContractOperandBinding::ConvertedLhs(elem) => {
                     arg(tensor, dimensions, width, elem)
                 }
             }
         };
-        // Where the queries lie end to end, the query and the output each read the run of their
-        // sequence: its entry of the cumulative counts, keyed by the batch, places it along `Q`.
         let runs = |bound: TileTensorLaunch| match &self.tensors.queries {
             AdmittedQueries::EndToEnd { ends, .. } => bound
                 .indexed(
@@ -252,11 +238,10 @@ impl<'a> AttentionBinder<'a> {
                 .or_broken(ADMITTED_PLAN_RUNS),
             AdmittedQueries::Dense => Ok(bound),
         };
-        // A side of a float cache bound under the launcher as its microkernel plans its moves.
         let read_side = |tensor: &PlainTensor,
                          dimensions: &'static [Dimension],
                          width: usize,
-                         operand: AttentionOperand|
+                         operand: DualContractOperand|
          -> Result<TileTensorLaunch, Decline> {
             Ok(read_operand(tensor, dimensions, width, operand)
                 .build()
@@ -266,24 +251,33 @@ impl<'a> AttentionBinder<'a> {
         let cache = match &self.tensors.kv.cache {
             AttentionCache::Float {
                 key, value, scales, ..
-            } => self.bind_float_cache(key, value, scales, blueprint, &read_side)?,
+            } => self.bind_float_cache(key, value, scales, meta, &read_side)?,
             AttentionCache::Packed(cache) => {
                 AttentionCacheBinding::Packed(cache.bind(&launcher, &self.tensors.kv)?)
             }
         };
-        let out = runs(
-            arg(
-                &self.tensors.out_view,
-                &[B, KV, G, Q, DV],
-                widths.out,
-                problem.elements.out,
-            )
-            .build()
-            .or_broken(ADMITTED_PLAN_RUNS)?
-            .arg(),
-        )?;
-        // A value a query, written by whoever holds its row, in the run of its sequence as the
-        // output is.
+        let out = arg(
+            &self.tensors.out_view,
+            &[B, KV, G, Q, DV],
+            widths.out,
+            problem.elements.out,
+        )
+        .build()
+        .or_broken(ADMITTED_PLAN_RUNS)?;
+        let out = match &self.tensors.queries {
+            AdmittedQueries::EndToEnd { ends, .. } => out
+                .indexed(
+                    TileTensorLaunch::new(
+                        ends.binding().clone().into_tensor_arg(),
+                        AttentionTensors::COUNTER,
+                        1,
+                        TileSpec::direct(&[B]),
+                    ),
+                    Indexing::Run(Q),
+                )
+                .or_broken(ADMITTED_PLAN_RUNS)?,
+            AdmittedQueries::Dense => out,
+        };
         let logsumexp = self
             .tensors
             .logsumexp
@@ -297,7 +291,6 @@ impl<'a> AttentionBinder<'a> {
                 )
             })
             .transpose()?;
-        // A table read a cell a score, over the scores' dimensions, in its own element.
         let score_table = |table: &Option<PlainTensor>| {
             table
                 .as_ref()
@@ -309,13 +302,8 @@ impl<'a> AttentionBinder<'a> {
                 })
                 .transpose()
         };
-        let tables = ScoreTablesLaunch::new(
-            // A cell a read: a mask broadcast over a dim lies there at stride zero.
-            score_table(&self.tensors.mask)?.into(),
-            // Read at the key's distance along `S`: one past the table's extent reads zero.
-            score_table(&self.tensors.distance_bias)?.into(),
-        );
-        // The query last: one read at another element was converted into the workspace.
+        let mask = score_table(&self.tensors.mask)?.into();
+        let distance_bias = score_table(&self.tensors.distance_bias)?.into();
         let query = match query {
             AttentionQueryArg::AsStored => &self.tensors.query,
             AttentionQueryArg::Converted(converted) => converted,
@@ -324,8 +312,8 @@ impl<'a> AttentionBinder<'a> {
             read_operand(
                 query,
                 &[B, KV, G, Q, D],
-                widths.query,
-                AttentionOperand::Query,
+                widths.lhs,
+                DualContractOperand::Lhs,
             )
             .build()
             .or_broken(ADMITTED_PLAN_RUNS)?
@@ -337,7 +325,8 @@ impl<'a> AttentionBinder<'a> {
             cache,
             out,
             logsumexp,
-            tables,
+            mask,
+            distance_bias,
             lengths: self.tensors.lengths.binding().clone().into_tensor_arg(),
             query_ends: match &self.tensors.queries {
                 AdmittedQueries::EndToEnd { ends, .. } => {
@@ -353,60 +342,9 @@ impl<'a> AttentionBinder<'a> {
                 .value_for_head_dim(self.tensors.kv.key_dim()),
         })
     }
-
-    /// The query as a launch reading it as `query` says reads it, where it lies or its view in
-    /// the workspace, and the conversion into that view, to run once every launch is bound: it
-    /// runs nothing where the query is read as stored.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where the workspace does not hold the converted query: its preparation
-    /// read the capacity off these tensors.
-    pub fn query_arg<'q>(
-        &'q self,
-        query: &'q PreparedQueryRead,
-    ) -> Result<(AttentionQueryArg, impl FnOnce() + 'q), Decline> {
-        let converted = match query {
-            PreparedQueryRead::AsStored => None,
-            PreparedQueryRead::Converted(conversion) => Some(self.converted_query(conversion)?),
-        };
-        let arg = match &converted {
-            None => AttentionQueryArg::AsStored,
-            Some((view, _)) => AttentionQueryArg::Converted(view.clone()),
-        };
-        let convert = move || {
-            if let Some((_, convert)) = converted {
-                convert();
-            }
-        };
-        Ok((arg, convert))
-    }
 }
 
 impl AttentionBinder<'_> {
-    /// The query's view in the workspace `conversion` converts it into, and the conversion's
-    /// launch into it, to run once every launch is bound.
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where the workspace does not hold the converted query, or the device
-    /// refuses the conversion's grid.
-    fn converted_query(
-        &self,
-        (conversion, launch): &(
-            UnitConvertQueryAttentionProblem,
-            (UnitConvertQueryAttentionBlueprint, Grid),
-        ),
-    ) -> Result<(PlainTensor, impl FnOnce() + '_), Decline> {
-        let workspace = self.workspace_holding(conversion.workspace_bytes())?;
-        let (client, query) = (&self.tensors.client, &self.tensors.query);
-        let view =
-            UnitConvertQueryAttentionRoutine::converted_view(&workspace.query, query, conversion);
-        let convert =
-            UnitConvertQueryAttentionRoutine::bind(client, conversion, launch, query, &view)?;
-        Ok((view, convert))
-    }
-
     /// The attached workspace, where it holds `required`.
     ///
     /// # Errors
@@ -455,31 +393,24 @@ impl AttentionBinder<'_> {
         }
     }
 
-    /// The float `key` and `value` bound as `blueprint` states them, each side read by `read_side`
-    /// over the dimensions its buffer steps, or with its keys innermost where its microkernel reads
-    /// it so, under its per-tensor scale where it has one, and through the page table where the
-    /// cache lies in pages ([`KvSource::to_page_table`](crate::kernels::KvSource::to_page_table)).
-    ///
-    /// # Errors
-    ///
-    /// [`Decline::Broken`] where the tile engine refuses what the routine prepared.
-    fn bind_float_cache<M: AttentionMicrokernel, SM>(
+    /// Binds float `key` and `value` according to `meta`'s cache order, widths, per-tensor
+    /// scales, and optional page table.
+    fn bind_float_cache(
         &self,
         key: &PlainTensor,
         value: &PlainTensor,
         scales: &CacheScales,
-        blueprint: &AttentionBlueprint<M, SM>,
+        meta: &DualContractBindMeta,
         read_side: &impl Fn(
             &PlainTensor,
             &'static [Dimension],
             usize,
-            AttentionOperand,
+            DualContractOperand,
         ) -> Result<TileTensorLaunch, Decline>,
     ) -> Result<AttentionCacheBinding, Decline> {
         // A side's scale is one value over the whole side, read at no coordinate: bound over the
         // side's head dim alone, which no page moves, it broadcasts to every value. The keys' is
-        // the softmax's to apply; the values' is applied where the microkernel's sum and its
-        // decode split it.
+        // the softmax's to apply; the values' is applied to the microkernel's sum.
         let per_tensor = |scale: &PlainTensor, head: Dimension| {
             TileTensorLaunch::new(
                 scale.binding().clone().into_tensor_arg(),
@@ -488,23 +419,19 @@ impl AttentionBinder<'_> {
                 TileSpec::new(Projection::new(&[head], &[PhysicalAxisMap::broadcast()])),
             )
         };
-        let order = blueprint.microkernel.cache_order();
-        // Single-query decode scans each KV cache entry once per query group, so evict-first
-        // streaming loads avoid polluting L2 with KV pages while keeping queries, page tables,
-        // and partial slots hot. Multi-query prefill reuses KV tiles across query tiles in L2.
+        let order = meta.cache_order;
         let streaming_cache =
             AttentionRace::from_problem(&self.tensors.problem) == AttentionRace::OneQuery;
-        // The side's scale is stated before its table, so the table places the values under it.
         let bind = |tensor: &PlainTensor,
                     stored: &'static [Dimension],
                     along_keys: &'static [Dimension],
                     width: usize,
-                    operand: AttentionOperand,
+                    operand: DualContractOperand,
                     scale: Option<&PlainTensor>,
                     head: Dimension| {
             let arg = match operand.lines(order) {
                 CacheLines::AsStored => read_side(tensor, stored, width, operand)?,
-                CacheLines::AlongKeys => {
+                CacheLines::AlongSteps => {
                     read_side(&tensor.transposed(), along_keys, width, operand)?
                 }
             };
@@ -520,13 +447,13 @@ impl AttentionBinder<'_> {
             };
             Ok::<_, Decline>(arg.with_streaming(streaming_cache))
         };
-        let widths = &blueprint.widths;
+        let widths = &meta.widths;
         let key = bind(
             key,
             &[B, KV, S, D],
             &[B, KV, D, S],
-            widths.key,
-            AttentionOperand::Key,
+            widths.rhs0,
+            DualContractOperand::Rhs0,
             scales.key.as_ref(),
             D,
         )?;
@@ -534,8 +461,8 @@ impl AttentionBinder<'_> {
             value,
             &[B, KV, S, DV],
             &[B, KV, DV, S],
-            widths.value,
-            AttentionOperand::Value,
+            widths.rhs1,
+            DualContractOperand::Rhs1,
             scales.value.as_ref(),
             DV,
         )?;

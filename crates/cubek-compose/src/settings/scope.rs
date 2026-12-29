@@ -7,6 +7,10 @@ use super::{
 
 /// Settings selecting one of the four composition execution scopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "ScopeSettings is Copy for zero-allocation cache lookups and is passed by reference"
+)]
 pub enum ScopeSettings {
     /// Unit-scope settings.
     Unit(UnitCompositionSettings),

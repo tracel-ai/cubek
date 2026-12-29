@@ -7,7 +7,9 @@ use cubecl::tile::{Dimension, Partitioning, Semiring, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::fft::unit::UnitFftMicrokernel;
 use cubek_microkernel::map::QuantCodecKind;
-use cubek_microkernel::map::unit::{UnitMapMicrokernel, UnitMapMode};
+use cubek_microkernel::map::unit::{
+    UnitIndexComposeMicrokernel, UnitMapMicrokernel, UnitMapMode, UnitStridedCastMicrokernel,
+};
 use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubek_microkernel::reduce::unit::UnitDirectReduceMicrokernel;
 use cubek_microkernel::reduce::{
@@ -22,14 +24,15 @@ use crate::launch::boxed_tile::BoxedTileTensor;
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{
-    AttentionMicrokernel, ContractMicrokernel, DomainTransformMicrokernel, MapMicrokernel,
-    MicrokernelNode, ReduceMicrokernel,
+    ContractMicrokernel, DomainTransformMicrokernel, MapMicrokernel, MicrokernelNode,
+    ReduceMicrokernel,
 };
-use crate::routines::attention::{
-    run_unit_attention, run_unit_block_pages, run_unit_convert_query,
-};
-use crate::routines::attention_backward::run_unit_attention_backward;
+use crate::routines::dual_contract::{elem_type_of, execute_unit_dual_contract};
+use crate::routines::dual_contract_grad::execute_unit_dual_grad;
 use crate::routines::reduce_input::serve_reduce_input;
+
+/// Sole 1-D work dimension for flat unit-scope helper kernels (`strided_cast`, `index_compose`).
+const HELPER_1D_DIM: Dimension = Dimension(0);
 
 /// Runs a unit-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -94,6 +97,24 @@ pub fn unit_composition_kernel<
             MicrokernelNode::Contract(ContractMicrokernel::UnitWholeK(microkernel)) => {
                 run_unit_whole_k::<EA, O::Served<E>>(operands, &served, &partitioning, microkernel);
             }
+            MicrokernelNode::Contract(ContractMicrokernel::UnitDual(node)) => {
+                execute_unit_dual_contract::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    *node,
+                );
+            }
+            MicrokernelNode::Contract(ContractMicrokernel::UnitDualGrad(node)) => {
+                execute_unit_dual_grad::<EA, O::Served<E>>(
+                    operands,
+                    &served,
+                    &aux0,
+                    &partitioning,
+                    *node,
+                );
+            }
             MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(microkernel)) => {
                 run_unit_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
                     operands,
@@ -123,6 +144,12 @@ pub fn unit_composition_kernel<
                     items_per_unit,
                 );
             }
+            MicrokernelNode::Map(MapMicrokernel::UnitStridedCast(_)) => {
+                run_unit_strided_cast::<EL, E>(operands, raw_outputs, &partitioning);
+            }
+            MicrokernelNode::Map(MapMicrokernel::UnitIndexCompose(_)) => {
+                run_unit_index_compose(operands, raw_outputs, &partitioning);
+            }
             MicrokernelNode::DomainTransform(domain) =>
             {
                 #[allow(clippy::single_match)]
@@ -144,37 +171,6 @@ pub fn unit_composition_kernel<
                     }
                     DomainTransformMicrokernel::CubeFft(_) => {}
                 }
-            }
-            MicrokernelNode::Attention(attention) => match *attention {
-                AttentionMicrokernel::Unit {
-                    microkernel,
-                    visibility,
-                } => {
-                    run_unit_attention::<EA, O::Served<E>>(
-                        operands,
-                        &served,
-                        &aux0,
-                        &partitioning,
-                        microkernel,
-                        visibility,
-                    );
-                }
-                AttentionMicrokernel::UnitBlockPages => {
-                    run_unit_block_pages(operands, raw_outputs, &partitioning);
-                }
-                AttentionMicrokernel::UnitConvertQuery => {
-                    run_unit_convert_query::<EL, E>(operands, raw_outputs, &partitioning);
-                }
-                _ => {}
-            },
-            MicrokernelNode::AttentionBackward(node) => {
-                run_unit_attention_backward::<EA, O::Served<E>>(
-                    operands,
-                    &served,
-                    &aux0,
-                    &partitioning,
-                    *node,
-                );
             }
             _ => {}
         }
@@ -603,6 +599,149 @@ fn run_unit_dequantize(
                 );
         }
         QuantStore::PackedNative(_) => {}
+    }
+}
+
+#[cube]
+fn run_unit_strided_cast<ES: Numeric, ED: Numeric>(
+    operands: &KernelOperands,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+    partitioning: &Partitioning,
+) {
+    let define!(Src) = elem_type_of::<ES>();
+    let define!(Dst) = elem_type_of::<ED>();
+    let src = operands.raw_input0().as_tensor::<Src>();
+    let mut dst = raw_outputs
+        .as_mut()
+        .unwrap()
+        .raw0
+        .as_mut()
+        .unwrap()
+        .as_owned::<Dst>();
+    let elements = operands.u32_scalar(0usize) as usize;
+    run_unit_strided_cast_loop::<Src, Dst>(src, &mut dst, elements, partitioning);
+}
+
+#[cube]
+fn run_unit_strided_cast_loop<Src: Float, Dst: Float>(
+    src: &Tensor<Src>,
+    dst: &mut Tensor<Dst>,
+    elements: usize,
+    partitioning: &Partitioning,
+) {
+    for unit in partitioning {
+        let element = unit.origin(HELPER_1D_DIM);
+        if element < elements {
+            UnitStridedCastMicrokernel::strided_cast::<Src, Dst>(src, dst, element);
+        }
+    }
+}
+
+#[cube]
+fn run_unit_index_compose(
+    operands: &KernelOperands,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+    partitioning: &Partitioning,
+) {
+    let blocks = operands.raw_input0().as_tensor::<u32>();
+    let pages = operands.raw_input1().as_tensor::<u32>();
+    let mut out = raw_outputs
+        .as_mut()
+        .unwrap()
+        .raw0
+        .as_mut()
+        .unwrap()
+        .as_owned::<u32>();
+    let listed = operands.u32_scalar(0usize);
+    let page_blocks = operands.u32_scalar(2usize);
+    let last_page = operands.u32_scalar(3usize);
+
+    if operands.has_divmod0() {
+        run_unit_index_compose_fast(
+            blocks,
+            pages,
+            &mut out,
+            listed,
+            operands.divmod0(),
+            page_blocks,
+            last_page,
+            partitioning,
+        );
+    } else {
+        run_unit_index_compose_plain(
+            blocks,
+            pages,
+            &mut out,
+            listed,
+            operands.u32_scalar(1usize),
+            page_blocks,
+            last_page,
+            partitioning,
+        );
+    }
+}
+
+#[cube]
+fn run_unit_index_compose_fast(
+    blocks: &Tensor<u32>,
+    pages: &Tensor<u32>,
+    out: &mut Tensor<u32>,
+    listed: u32,
+    blocks_per_page: cubecl::std::FastDivmod<u32>,
+    page_blocks: u32,
+    last_page: u32,
+    partitioning: &Partitioning,
+) {
+    let total = out.len();
+    for unit in partitioning {
+        let entry = unit.origin(HELPER_1D_DIM);
+        if entry < total {
+            let entry_u32 = entry as u32;
+            let sequence = (entry_u32 / listed) as usize;
+            let slot = (entry_u32 % listed) as usize;
+            UnitIndexComposeMicrokernel::index_compose(
+                blocks,
+                pages,
+                out,
+                sequence,
+                slot,
+                blocks_per_page,
+                page_blocks,
+                last_page,
+            );
+        }
+    }
+}
+
+#[cube]
+fn run_unit_index_compose_plain(
+    blocks: &Tensor<u32>,
+    pages: &Tensor<u32>,
+    out: &mut Tensor<u32>,
+    listed: u32,
+    blocks_per_page: u32,
+    page_blocks: u32,
+    last_page: u32,
+    partitioning: &Partitioning,
+) {
+    let total = out.len();
+    for unit in partitioning {
+        let entry = unit.origin(HELPER_1D_DIM);
+        if entry < total {
+            let entry_u32 = entry as u32;
+            let sequence = (entry_u32 / listed) as usize;
+            let slot = (entry_u32 % listed) as usize;
+            UnitIndexComposeMicrokernel::index_compose_plain(
+                blocks,
+                pages,
+                out,
+                sequence,
+                slot,
+                blocks_per_page,
+                page_blocks,
+                last_page,
+            );
+        }
     }
 }
 

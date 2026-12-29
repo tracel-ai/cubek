@@ -38,6 +38,7 @@ use super::epilogue::RegionEpilogueExtractor;
 use super::specs::{PACKED_WORD, TiledContractProblem, TiledContractSpecs};
 use super::tiled_partitioning::TiledPartitioning;
 use super::tiled_view::TiledView;
+use crate::launch::bind_meta::StageBindMeta;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, CubeRegionContractKind, StagePlan};
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
@@ -501,15 +502,25 @@ impl CubeStagedContractPreparer {
         orders: MatmulOperands<BindingOrder>,
         vectorization: &mut Vectorization<MatmulOperand>,
     ) {
+        for operand in MatmulOperand::ALL {
+            Self::require_read(problem, operand, orders, vectorization);
+        }
+    }
+
+    /// Registers the requirements of [`require_reads`](Self::require_reads) for `operand` alone.
+    pub fn require_read(
+        problem: &TiledContractProblem,
+        operand: MatmulOperand,
+        orders: MatmulOperands<BindingOrder>,
+        vectorization: &mut Vectorization<MatmulOperand>,
+    ) {
+        Self::require_alignment(problem, operand, orders.get(operand), vectorization);
         let indexed = problem
             .index
             .map(|idx| idx.indexed_dimensions(problem.dimensions().m));
-        for operand in MatmulOperand::ALL {
-            Self::require_alignment(problem, operand, orders.get(operand), vectorization);
-            let innermost = MatmulDimensions::MNK.of(orders.innermost(operand));
-            if indexed.is_some_and(|dims| dims.get(operand) == Some(innermost)) {
-                vectorization.require(VectorRequirement::Elementwise { operand });
-            }
+        let innermost = MatmulDimensions::MNK.of(orders.innermost(operand));
+        if indexed.is_some_and(|dims| dims.get(operand) == Some(innermost)) {
+            vectorization.require(VectorRequirement::Elementwise { operand });
         }
     }
 }
@@ -679,7 +690,7 @@ impl CubeStagedContractPreparer {
             uses_tma_store: is_tma_store,
             supports_region_handoff: is_region,
             compiled_partitioning: Some(compiled),
-            contract_meta: Some(contract_meta),
+            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
         };
         StageExtractor::new(stage).finalize_prepared_grid(
             hw,

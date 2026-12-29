@@ -8,6 +8,7 @@ use cubek_microkernel::matmul::hypercube::HypercubeStagedMatmulMicrokernelSettin
 use cubek_std::algebra::{NanOrder, TopKOrder};
 
 use super::CubeTopKMethod;
+use super::dual_contract::{HypercubeDualContractGradSettings, HypercubeDualContractSettings};
 
 /// Hypercube-scope reduction merge variant selected by [`HypercubeCompositionSettings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -46,7 +47,8 @@ pub enum HypercubeTiledContractSettings {
 pub struct HypercubeCompositionSettings {
     /// Number of compute planes spawned per cooperating cube.
     pub planes_per_cube_count: u32,
-    /// Number of vector lines each unit reads per split part along the reduced dimension.
+    /// The most vector lines each unit reads per split part along the reduced dimension: fewer
+    /// where the whole row takes fewer.
     pub unit_line_count: usize,
     /// Merge variant used when preparing a hypercube-scope reduction stage.
     pub reduce_mode: HypercubeReduceMode,
@@ -58,6 +60,10 @@ pub struct HypercubeCompositionSettings {
     pub top_k_nan_order: NanOrder,
     /// Contraction layout settings for hypercube-scope tiled contractions, when applicable.
     pub contract: Option<HypercubeTiledContractSettings>,
+    /// Dual-contraction knobs for hypercube-scope forward dual contractions, when applicable.
+    pub dual_contract: Option<HypercubeDualContractSettings>,
+    /// Dual-contraction-gradient knobs for hypercube-scope joint adjoint walks, when applicable.
+    pub dual_contract_grad: Option<HypercubeDualContractGradSettings>,
 }
 
 impl HypercubeCompositionSettings {
@@ -71,6 +77,8 @@ impl HypercubeCompositionSettings {
         top_k_order: TopKOrder::Score,
         top_k_nan_order: NanOrder::Highest,
         contract: None,
+        dual_contract: None,
+        dual_contract_grad: None,
     };
 }
 

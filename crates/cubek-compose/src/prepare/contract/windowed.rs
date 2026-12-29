@@ -47,6 +47,7 @@ use crate::prepare::stage::PreparedStage;
 use crate::problem::{ElementaryProblem, MapOp};
 use crate::settings::{
     CubeCompositionSettings, CubeContractSettings, PlaneCompositionSettings, PlaneContractSettings,
+    PlaneStageSettings,
 };
 
 const UNSUPPORTED_CONTRACT: &str =
@@ -106,8 +107,11 @@ pub struct ContractSpecs {
     pub inner_lhs: Dimension,
     /// Innermost contiguous physical dimension of `rhs`.
     pub inner_rhs: Dimension,
-    /// Innermost contiguous physical dimension of `out`, or `None` when strided/gapped.
-    pub inner_out: Option<Dimension>,
+    /// Dimension the lines of `out` run along, contiguous as far as `out`'s alignment says.
+    pub inner_out: Dimension,
+    /// Whether the layout of `out` may let an instruction store a whole tile into it. It never does
+    /// where the binding names no inner dimension: the lines may then be unevenly spaced.
+    pub out_stores_whole_tiles: bool,
     /// Buffer element alignments for `[lhs, rhs, out]`.
     pub alignments: MatmulOperands<ElemAlignment>,
     /// Buffer view byte offsets for `[lhs, rhs, out]`.
@@ -232,7 +236,8 @@ impl ContractSpecs {
 
         let inner_lhs = inner_dim_or_last(lhs_binding.inner_dim, &lhs_dims)?;
         let inner_rhs = inner_dim_or_last(rhs_binding.inner_dim, &rhs_dims)?;
-        let inner_out = out_binding.inner_dim;
+        let inner_out = inner_dim_or_last(out_binding.inner_dim, &out_op.spec.dims)?;
+        let out_stores_whole_tiles = out_binding.inner_dim.is_some();
 
         let elements = MatmulOperands {
             lhs: lhs_binding.storage_elem,
@@ -276,6 +281,7 @@ impl ContractSpecs {
             inner_lhs,
             inner_rhs,
             inner_out,
+            out_stores_whole_tiles,
             alignments,
             start_bytes,
             rounded_tf32,
@@ -292,7 +298,9 @@ impl ContractSpecs {
             .into_iter()
             .map(|one_cell_block| PlaneCompositionSettings {
                 planes_per_cube_count: planes.count() as u32,
-                contract: Some(default_plane_contract_settings(hw, one_cell_block)),
+                stage: Some(PlaneStageSettings::Contract(
+                    default_plane_contract_settings(hw, one_cell_block),
+                )),
                 ..PlaneCompositionSettings::DEFAULT
             })
             .collect()
@@ -315,14 +323,17 @@ impl ContractSpecs {
 
 impl ContractSpecs {
     fn layouts(&self) -> MatmulOperands<MatmulLayout> {
-        let layout_of = |dim: Option<Dimension>, operand: MatmulOperand| {
-            let along = dim.and_then(|d| self.dimensions.dim(d));
+        let layout_of = |operand: MatmulOperand| {
+            let along = self.dimensions.dim(self.inner_of(operand));
             MatmulLayout::along(along.map(|d| MatmulDimensions::MNK.of(d)), operand)
         };
         MatmulOperands {
-            lhs: layout_of(Some(self.inner_lhs), MatmulOperand::Lhs),
-            rhs: layout_of(Some(self.inner_rhs), MatmulOperand::Rhs),
-            out: layout_of(self.inner_out, MatmulOperand::Out),
+            lhs: layout_of(MatmulOperand::Lhs),
+            rhs: layout_of(MatmulOperand::Rhs),
+            out: match self.out_stores_whole_tiles {
+                true => layout_of(MatmulOperand::Out),
+                false => MatmulLayout::Strided,
+            },
         }
     }
 
@@ -355,10 +366,10 @@ impl ContractSpecs {
         }
     }
 
-    fn inner_of(&self, operand: MatmulOperand) -> Option<Dimension> {
+    fn inner_of(&self, operand: MatmulOperand) -> Dimension {
         match operand {
-            MatmulOperand::Lhs => Some(self.inner_lhs),
-            MatmulOperand::Rhs => Some(self.inner_rhs),
+            MatmulOperand::Lhs => self.inner_lhs,
+            MatmulOperand::Rhs => self.inner_rhs,
             MatmulOperand::Out => self.inner_out,
         }
     }
@@ -472,7 +483,7 @@ impl ContractPreparer {
         require_fill_runs(&runs, &mut vectorization);
         let out_layout = match !specs.is_phased
             && specs.epilogue == ContractEpilogue::None
-            && specs.inner_out == Some(specs.dimensions.n)
+            && specs.inner_out == specs.dimensions.n
         {
             true => MatrixLayout::RowMajor,
             false => MatrixLayout::Undefined,
@@ -569,7 +580,7 @@ impl ContractPreparer {
             });
         }
         let plane_settings = settings
-            .contract
+            .contract()
             .unwrap_or_else(|| default_plane_contract_settings(hw, false));
         let space = stage.problem.space();
         let item = specs.work_item();
@@ -630,16 +641,15 @@ impl ContractPreparer {
             .iter()
             .map(|&d| space.extent(d))
             .product();
-        let along_dim =
-            |dimension: Option<Dimension>| match dimension.and_then(|d| specs.dimensions.dim(d)) {
-                Some(MatmulDim::K) => b_depth,
-                Some(MatmulDim::M) => b_rows,
-                Some(MatmulDim::N) => b_cols,
-                None => 1,
-            };
+        let along_dim = |dimension: Dimension| match specs.dimensions.dim(dimension) {
+            Some(MatmulDim::K) => b_depth,
+            Some(MatmulDim::M) => b_rows,
+            Some(MatmulDim::N) => b_cols,
+            None => 1,
+        };
         let runs = MatmulOperands {
-            lhs: along_dim(Some(specs.inner_lhs)),
-            rhs: along_dim(Some(specs.inner_rhs)),
+            lhs: along_dim(specs.inner_lhs),
+            rhs: along_dim(specs.inner_rhs),
             out: along_dim(specs.inner_out),
         };
 
@@ -984,10 +994,7 @@ impl<'a> ContractTiles<'a> {
         let [(_, row_cells), (_, column_cells), (_, depth_cells)] = plane.instruction().shape();
         let instruction = (row_cells, column_cells, depth_cells);
         let step = ContractStep::new(space, specs, depth_cells);
-        let run = |operand| match specs
-            .inner_of(operand)
-            .and_then(|d| specs.dimensions.dim(d))
-        {
+        let run = |operand| match specs.dimensions.dim(specs.inner_of(operand)) {
             Some(MatmulDim::M) => row_cells,
             Some(MatmulDim::N) => column_cells,
             Some(MatmulDim::K) => step.cells(),
@@ -1113,11 +1120,7 @@ impl<'a> ContractTiles<'a> {
     }
 
     fn runs(&self, block: &ContractBlock) -> MatmulOperands<usize> {
-        let out = match self
-            .specs
-            .inner_out
-            .and_then(|d| self.specs.dimensions.dim(d))
-        {
+        let out = match self.specs.dimensions.dim(self.specs.inner_out) {
             Some(MatmulDim::M) => block.rows,
             Some(MatmulDim::N) => block.columns,
             Some(MatmulDim::K) | None => 1,
@@ -1224,10 +1227,9 @@ fn settle_widths(
                 specs.elements.get(operand).size(),
             ),
         });
-        if let Some(innermost) = specs.inner_of(operand)
-            && partitioning.overhangs(innermost)
-        {
-            let masked = match (operand, specs.underflows) {
+        let innermost = specs.inner_of(operand);
+        if partitioning.overhangs(innermost) {
+            vectorization.require(match (operand, specs.underflows) {
                 (MatmulOperand::Lhs, true) => VectorRequirement::Masked {
                     operand,
                     extent: MaskedExtent::Unknown,
@@ -1235,8 +1237,7 @@ fn settle_widths(
                 (MatmulOperand::Lhs, false) | (MatmulOperand::Rhs | MatmulOperand::Out, _) => {
                     VectorRequirement::masked(operand, space, innermost)
                 }
-            };
-            vectorization.require(masked);
+            });
         }
     }
     let width =
@@ -1403,10 +1404,9 @@ fn plane_window_vectorization(
     let mut vectorization = Vectorization::new();
     require_fill_runs(runs, &mut vectorization);
     let dimensions = specs.dimensions;
-    let runs_along = |dimension: Option<Dimension>| dimension.and_then(|d| dimensions.dim(d));
-    let lhs_dim = runs_along(Some(specs.inner_lhs));
-    let rhs_dim = runs_along(Some(specs.inner_rhs));
-    let out_dim = runs_along(specs.inner_out);
+    let lhs_dim = dimensions.dim(specs.inner_lhs);
+    let rhs_dim = dimensions.dim(specs.inner_rhs);
+    let out_dim = dimensions.dim(specs.inner_out);
     let out_beside_rhs =
         !specs.is_phased && rhs_dim == Some(MatmulDim::N) && out_dim == Some(MatmulDim::N);
     let requirements = [

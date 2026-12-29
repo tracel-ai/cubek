@@ -4,12 +4,13 @@
 use crate::kernels::tensor::{PlainTensor, StoredTensor, StoredTiles};
 use crate::kernels::{
     CubeShuffleMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
-    CubeStagedMatmulRoutineSettings, CubeStagedTmaStoredMatmulRoutineSettings,
-    HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
-    LoadingSchedule, MATMUL_STORAGE_TILE_OVERHANGS, MatmulDequantizeBinding,
-    MatmulDequantizeProblem, MatmulDequantizer, MatmulPrepared, MatmulRoutineProblem,
-    MatmulRoutineSettings, MatmulTensors, MatmulWorkspaceCapacity,
-    PlaneDequantizeMatmulRoutineSettings, PlaneShuffleMatmulRoutineSettings,
+    CubeStagedMatmulRoutineSettings, CubeStagedRegistersMatmulRoutineSettings,
+    CubeStagedTmaStoredMatmulRoutineSettings, HypercubeLastArrivalMatmulRoutineSettings,
+    HypercubeShuffleLastArrivalMatmulRoutineSettings, LoadingSchedule,
+    MATMUL_STORAGE_TILE_OVERHANGS, MatmulDequantizeBinding, MatmulDequantizeProblem,
+    MatmulDequantizer, MatmulPrepared, MatmulRoutineProblem, MatmulRoutineSettings, MatmulTensors,
+    MatmulWorkspaceCapacity, PlaneDequantizeMatmulRoutineSettings,
+    PlaneShuffleMatmulRoutineSettings,
 };
 use crate::tiled::storage::{StoredValues, stored_tile, tile_order_on};
 use cubecl::features::MmaConfig;
@@ -427,6 +428,11 @@ fn every_prepared_tiled_plan_binds_without_storage_tile_error() {
                             )
                             .chain(
                                 CubeStagedTmaStoredMatmulRoutineSettings::block_scaled_list(hw)
+                                    .into_iter()
+                                    .map(MatmulRoutineSettings::from),
+                            )
+                            .chain(
+                                CubeStagedRegistersMatmulRoutineSettings::list(hw)
                                     .into_iter()
                                     .map(MatmulRoutineSettings::from),
                             )

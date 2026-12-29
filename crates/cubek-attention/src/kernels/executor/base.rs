@@ -1,25 +1,18 @@
 //! What runs an attention under a strategy, and prepares, estimates and launches its candidates
 //! ([`AttentionExecutor`]).
 
+use crate::kernels::schedule_mapper::AttentionScheduleMapper;
+use crate::kernels::setting_launcher::AttentionSettingLauncher;
 use crate::kernels::{
-    AttentionBinder, AttentionBlueprint, AttentionCacheLayout, AttentionCandidate,
-    AttentionEstimate, AttentionKernel, AttentionKey, AttentionLaunchPreparer, AttentionPrepared,
-    AttentionPreparedBlueprint, AttentionRace, AttentionRoutine, AttentionRoutineProblem,
-    AttentionRoutineSettings, AttentionTensors, AttentionWorkspaceArgs, AttentionWorkspaceBytes,
-    AttentionWorkspaceView, CubeShuffleAttentionRoutine, CubeStagedAttentionRoutine,
-    HypercubeFragmentPartialAttentionRoutine, HypercubeLastArrivalFragmentAttentionRoutine,
-    HypercubeLastArrivalShuffleAttentionRoutine, HypercubeShufflePartialAttentionRoutine,
-    HypercubeStreamFragmentAttentionRoutine, OperandBinding, PartialAttentionRoutine,
-    PlaneSplitKeysMergeAttentionRoutine, PreparedQueryRead, PreparedSplitKeys,
-    UnitAttentionRoutine, UnitConvertQueryAttentionProblem, UnitConvertQueryAttentionRoutine,
+    AttentionCacheLayout, AttentionCandidate, AttentionEstimate, AttentionKernel, AttentionKey,
+    AttentionPrepared, AttentionRace, AttentionRoutineProblem, AttentionRoutineSettings,
+    AttentionTensors, AttentionWorkspaceBytes,
 };
 use crate::strategy::AttentionStrategy;
 use core::fmt::{Display, Formatter};
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::attention::{AttentionMicrokernel, AttentionOperand};
 use cubek_std::Hardware;
-use cubek_std::microkernel::KernelEstimate;
-use cubek_std::routine::{EstimatedProblem, Grid, ROUTINE_LISTS_NO_SETTING, Routine, first_served};
+use cubek_std::routine::{ROUTINE_LISTS_NO_SETTING, first_served};
 
 /// A strategy naming a kernel that reads no packed cache, over a packed cache.
 pub const PACKED_PIN_UNREAD: Decline = Decline::Unserved {
@@ -167,36 +160,7 @@ impl AttentionExecutor {
 
     /// The settings `kernel` lists on `hw`, its lead first.
     pub fn settings(hw: &Hardware, kernel: AttentionKernel) -> Vec<AttentionRoutineSettings> {
-        match kernel {
-            AttentionKernel::Unit => Self::listed::<UnitAttentionRoutine>(hw, Into::into),
-            AttentionKernel::CubeStaged => {
-                Self::listed::<CubeStagedAttentionRoutine>(hw, Into::into)
-            }
-            AttentionKernel::CubeShuffle => {
-                Self::listed::<CubeShuffleAttentionRoutine>(hw, Into::into)
-            }
-            AttentionKernel::HypercubeLastArrivalShuffle => {
-                Self::listed::<HypercubeLastArrivalShuffleAttentionRoutine>(
-                    hw,
-                    AttentionRoutineSettings::HypercubeLastArrivalShuffle,
-                )
-            }
-            AttentionKernel::HypercubeShufflePartial => {
-                Self::listed::<HypercubeShufflePartialAttentionRoutine>(
-                    hw,
-                    AttentionRoutineSettings::HypercubeShufflePartial,
-                )
-            }
-            AttentionKernel::HypercubeFragmentPartial => {
-                Self::listed::<HypercubeFragmentPartialAttentionRoutine>(hw, Into::into)
-            }
-            AttentionKernel::HypercubeLastArrivalFragment => {
-                Self::listed::<HypercubeLastArrivalFragmentAttentionRoutine>(hw, Into::into)
-            }
-            AttentionKernel::HypercubeStreamFragment => {
-                Self::listed::<HypercubeStreamFragmentAttentionRoutine>(hw, Into::into)
-            }
-        }
+        AttentionScheduleMapper::map_kernel_settings(hw, kernel)
     }
 
     /// The launches `settings` prepare for `problem` on `hw`: the kernel, the merge after a
@@ -211,72 +175,7 @@ impl AttentionExecutor {
         settings: &AttentionRoutineSettings,
         problem: &AttentionRoutineProblem,
     ) -> Result<AttentionPrepared, Decline> {
-        match settings {
-            AttentionRoutineSettings::Unit(settings) => {
-                Self::prepare_one::<UnitAttentionRoutine, _, _>(
-                    hw,
-                    problem,
-                    settings,
-                    AttentionPreparedBlueprint::Unit,
-                )
-            }
-            AttentionRoutineSettings::CubeStaged(settings) => {
-                Self::prepare_one::<CubeStagedAttentionRoutine, _, _>(
-                    hw,
-                    problem,
-                    settings,
-                    AttentionPreparedBlueprint::CubeStaged,
-                )
-            }
-            AttentionRoutineSettings::CubeShuffle(settings) => {
-                Self::prepare_one::<CubeShuffleAttentionRoutine, _, _>(
-                    hw,
-                    problem,
-                    settings,
-                    AttentionPreparedBlueprint::CubeShuffle,
-                )
-            }
-            AttentionRoutineSettings::HypercubeLastArrivalShuffle(settings) => {
-                Self::prepare_one::<HypercubeLastArrivalShuffleAttentionRoutine, _, _>(
-                    hw,
-                    problem,
-                    settings,
-                    AttentionPreparedBlueprint::HypercubeLastArrivalShuffle,
-                )
-            }
-            AttentionRoutineSettings::HypercubeShufflePartial(settings) => {
-                Self::prepare_split::<HypercubeShufflePartialAttentionRoutine, _, _>(
-                    hw,
-                    problem,
-                    settings,
-                    AttentionPreparedBlueprint::HypercubeShufflePartial,
-                )
-            }
-            AttentionRoutineSettings::HypercubeFragmentPartial(settings) => {
-                Self::prepare_split::<HypercubeFragmentPartialAttentionRoutine, _, _>(
-                    hw,
-                    problem,
-                    settings,
-                    AttentionPreparedBlueprint::HypercubeFragmentPartial,
-                )
-            }
-            AttentionRoutineSettings::HypercubeLastArrivalFragment(settings) => {
-                Self::prepare_one::<HypercubeLastArrivalFragmentAttentionRoutine, _, _>(
-                    hw,
-                    problem,
-                    settings,
-                    AttentionPreparedBlueprint::HypercubeLastArrivalFragment,
-                )
-            }
-            AttentionRoutineSettings::HypercubeStreamFragment(settings) => {
-                Self::prepare_one::<HypercubeStreamFragmentAttentionRoutine, _, _>(
-                    hw,
-                    problem,
-                    settings,
-                    AttentionPreparedBlueprint::HypercubeStreamFragment,
-                )
-            }
-        }
+        AttentionSettingLauncher::prepare(hw, problem, *settings)
     }
 
     /// The launches `kernel` prepares for `problem` on `hw` at the first setting it lists that
@@ -299,8 +198,8 @@ impl AttentionExecutor {
         )
     }
 
-    /// The launches `settings` prepare for the problem `key` describes, paired with that problem,
-    /// each problem prepared once by `preparer`: `None` where they do not serve it.
+    /// The launches `settings` prepare for the problem `key` describes, paired with that problem:
+    /// `None` where they do not serve it.
     ///
     /// # Errors
     ///
@@ -308,10 +207,38 @@ impl AttentionExecutor {
     pub fn prepare_keyed(
         hw: &Hardware,
         settings: &AttentionRoutineSettings,
-        preparer: &AttentionLaunchPreparer,
         key: &AttentionKey,
     ) -> Result<Option<(AttentionRoutineProblem, AttentionPrepared)>, Decline> {
-        Self::keyed(hw, settings, preparer, key)
+        let Ok(problem) = AttentionRoutineProblem::try_from(key) else {
+            return Ok(None);
+        };
+        let prepared = Self::served(AttentionSettingLauncher::prepare(hw, &problem, *settings))?;
+        Ok(prepared.map(|prepared| (problem, prepared)))
+    }
+
+    /// What the launches `settings` prepare for `key` are estimated to cost: `None` where they do
+    /// not serve it.
+    ///
+    /// # Errors
+    ///
+    /// The [`Decline::Broken`] of a preparation.
+    pub fn estimate_keyed(
+        hw: &Hardware,
+        settings: &AttentionRoutineSettings,
+        key: &AttentionKey,
+    ) -> Result<Option<AttentionEstimate>, Decline> {
+        let Ok(problem) = AttentionRoutineProblem::try_from(key) else {
+            return Ok(None);
+        };
+        let Some(prepared) = Self::served(AttentionSettingLauncher::prepare_estimated(
+            hw, &problem, *settings,
+        ))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(AttentionSettingLauncher::estimate(
+            &prepared, &problem,
+        )))
     }
 
     /// The workspace the launches `settings` prepare for `tensors` keep, prepared as on a
@@ -323,11 +250,13 @@ impl AttentionExecutor {
     pub fn candidate_workspace_bytes(
         hw: &Hardware,
         settings: &AttentionRoutineSettings,
-        preparer: &AttentionLaunchPreparer,
         tensors: &AttentionTensors,
     ) -> Result<Option<AttentionWorkspaceBytes>, Decline> {
-        let prepared =
-            Self::served(preparer.prepare(hw, settings, &tensors.problem().unbounded()))?;
+        let prepared = Self::served(AttentionSettingLauncher::prepare(
+            hw,
+            &tensors.problem().unbounded(),
+            *settings,
+        ))?;
         Ok(prepared.map(|prepared| prepared.workspace_bytes()))
     }
 
@@ -339,115 +268,10 @@ impl AttentionExecutor {
     pub fn launch_candidate(
         hw: &Hardware,
         settings: &AttentionRoutineSettings,
-        preparer: &AttentionLaunchPreparer,
         tensors: &AttentionTensors,
     ) -> Result<(), Decline> {
-        preparer
-            .prepare(hw, settings, tensors.problem())
+        AttentionSettingLauncher::prepare(hw, tensors.problem(), *settings)
             .and_then(|prepared| prepared.launch(tensors))
-    }
-
-    /// The launches `prepared` holds on `tensors`: the query converted where it says, then the
-    /// kernel, and the merge after a partial one, every one bound before the first runs.
-    ///
-    /// # Errors
-    ///
-    /// The [`Decline::Broken`] of a binding, which runs nothing.
-    pub fn launch(prepared: &AttentionPrepared, tensors: &AttentionTensors) -> Result<(), Decline> {
-        let binder = AttentionBinder::new(tensors);
-        let query = prepared.query();
-        match prepared.blueprint() {
-            AttentionPreparedBlueprint::Unit(launch) => {
-                Self::launch_one::<UnitAttentionRoutine, _, _>(&binder, query, launch)
-            }
-            AttentionPreparedBlueprint::CubeStaged(launch) => {
-                Self::launch_one::<CubeStagedAttentionRoutine, _, _>(&binder, query, launch)
-            }
-            AttentionPreparedBlueprint::CubeShuffle(launch) => {
-                Self::launch_one::<CubeShuffleAttentionRoutine, _, _>(&binder, query, launch)
-            }
-            AttentionPreparedBlueprint::HypercubeLastArrivalShuffle(launch) => {
-                Self::launch_one::<HypercubeLastArrivalShuffleAttentionRoutine, _, _>(
-                    &binder, query, launch,
-                )
-            }
-            AttentionPreparedBlueprint::HypercubeShufflePartial(split) => {
-                Self::launch_split::<HypercubeShufflePartialAttentionRoutine, _, _>(
-                    &binder, query, split,
-                )
-            }
-            AttentionPreparedBlueprint::HypercubeFragmentPartial(split) => {
-                Self::launch_split::<HypercubeFragmentPartialAttentionRoutine, _, _>(
-                    &binder, query, split,
-                )
-            }
-            AttentionPreparedBlueprint::HypercubeLastArrivalFragment(launch) => {
-                Self::launch_one::<HypercubeLastArrivalFragmentAttentionRoutine, _, _>(
-                    &binder, query, launch,
-                )
-            }
-            AttentionPreparedBlueprint::HypercubeStreamFragment(launch) => {
-                Self::launch_one::<HypercubeStreamFragmentAttentionRoutine, _, _>(
-                    &binder, query, launch,
-                )
-            }
-        }
-    }
-
-    /// What the launches `prepared` holds for `problem` are estimated to cost.
-    pub fn estimated(
-        problem: &AttentionRoutineProblem,
-        prepared: &AttentionPrepared,
-    ) -> AttentionEstimate {
-        let query = prepared.query().estimate();
-        match prepared.blueprint() {
-            AttentionPreparedBlueprint::Unit(launch) => {
-                Self::estimate_one::<UnitAttentionRoutine>(problem, query, launch)
-            }
-            AttentionPreparedBlueprint::CubeStaged(launch) => {
-                Self::estimate_one::<CubeStagedAttentionRoutine>(problem, query, launch)
-            }
-            AttentionPreparedBlueprint::CubeShuffle(launch) => {
-                Self::estimate_one::<CubeShuffleAttentionRoutine>(problem, query, launch)
-            }
-            AttentionPreparedBlueprint::HypercubeLastArrivalShuffle(launch) => {
-                Self::estimate_one::<HypercubeLastArrivalShuffleAttentionRoutine>(
-                    problem, query, launch,
-                )
-            }
-            AttentionPreparedBlueprint::HypercubeShufflePartial(split) => {
-                Self::estimate_split::<HypercubeShufflePartialAttentionRoutine, _, _>(
-                    problem, query, split,
-                )
-            }
-            AttentionPreparedBlueprint::HypercubeFragmentPartial(split) => {
-                Self::estimate_split::<HypercubeFragmentPartialAttentionRoutine, _, _>(
-                    problem, query, split,
-                )
-            }
-            AttentionPreparedBlueprint::HypercubeLastArrivalFragment(launch) => {
-                Self::estimate_one::<HypercubeLastArrivalFragmentAttentionRoutine>(
-                    problem, query, launch,
-                )
-            }
-            AttentionPreparedBlueprint::HypercubeStreamFragment(launch) => {
-                Self::estimate_one::<HypercubeStreamFragmentAttentionRoutine>(
-                    problem, query, launch,
-                )
-            }
-        }
-    }
-
-    /// The estimate of routine `R`'s `launch` for `problem`: the grid's, then the routine's own
-    /// parts, its demand the problem's.
-    pub fn launch_estimate<R: Routine>(
-        problem: &R::Problem,
-        (blueprint, grid): &(R::Blueprint, Grid),
-    ) -> KernelEstimate {
-        let mut estimate = KernelEstimate::from(grid);
-        R::estimate(problem, blueprint, grid, &mut estimate);
-        estimate.demand = Some(problem.demand());
-        estimate
     }
 }
 
@@ -486,257 +310,6 @@ impl AttentionExecutor {
             Err(_) => Ok(None),
         }
     }
-
-    /// The problem `key` describes and the launches `settings` prepare for it, each problem
-    /// prepared once by `preparer`: `None` where the key describes no problem or the launches do
-    /// not serve it.
-    ///
-    /// # Errors
-    ///
-    /// The [`Decline::Broken`] of a preparation.
-    fn keyed(
-        hw: &Hardware,
-        settings: &AttentionRoutineSettings,
-        preparer: &AttentionLaunchPreparer,
-        key: &AttentionKey,
-    ) -> Result<Option<(AttentionRoutineProblem, AttentionPrepared)>, Decline> {
-        let Ok(problem) = AttentionRoutineProblem::try_from(key) else {
-            return Ok(None);
-        };
-        let prepared = Self::served(preparer.prepare(hw, settings, &problem))?;
-        Ok(prepared.map(|prepared| (problem, prepared)))
-    }
-
-    /// The settings routine `R` lists on `hw`, each as `into` names it.
-    fn listed<R: Routine>(
-        hw: &Hardware,
-        into: impl Fn(R::Settings) -> AttentionRoutineSettings,
-    ) -> Vec<AttentionRoutineSettings> {
-        R::settings(hw).into_iter().map(into).collect()
-    }
-
-    /// How a launch of `blueprint` for `problem` on `hw` reads its query: where it lies where its
-    /// microkernel serves it at its stored element or it is bound as `f32` words, decoded as read;
-    /// converted ahead otherwise.
-    ///
-    /// # Errors
-    ///
-    /// What the conversion routine declines.
-    fn query_read<M: AttentionMicrokernel, SM>(
-        hw: &Hardware,
-        problem: &AttentionRoutineProblem,
-        blueprint: &AttentionBlueprint<M, SM>,
-    ) -> Result<PreparedQueryRead, Decline> {
-        let served = blueprint.microkernel.served(&problem.work_item());
-        let (stored, served) = (
-            problem.elements.query,
-            served.elements.get(AttentionOperand::Query),
-        );
-        match OperandBinding::of(AttentionOperand::Query, stored, served) {
-            OperandBinding::ConvertedQuery(target) => Self::converted(
-                hw,
-                UnitConvertQueryAttentionProblem::for_query(problem, target),
-            ),
-            OperandBinding::Plain(_) | OperandBinding::PackedWords(_) => {
-                Ok(PreparedQueryRead::AsStored)
-            }
-        }
-    }
-
-    /// The query read converted ahead, as the conversion routine prepares `conversion` on `hw`.
-    ///
-    /// # Errors
-    ///
-    /// What the conversion routine declines.
-    fn converted(
-        hw: &Hardware,
-        conversion: UnitConvertQueryAttentionProblem,
-    ) -> Result<PreparedQueryRead, Decline> {
-        let launch = UnitConvertQueryAttentionRoutine::prepare_first_served(hw, &conversion)?;
-        // Held whatever workspace it was checked against: two reads compare as launches.
-        let conversion = UnitConvertQueryAttentionProblem {
-            workspace: None,
-            ..conversion
-        };
-        Ok(PreparedQueryRead::Converted(Box::new((conversion, launch))))
-    }
-
-    /// How a launch of routine `R`'s `blueprint` for `problem` on `hw` reads its query, and the
-    /// bytes it keeps in the workspace: the routine and the conversion declined their own shares.
-    ///
-    /// # Errors
-    ///
-    /// What the conversion routine declines.
-    fn kept<R, M, SM>(
-        hw: &Hardware,
-        problem: &AttentionRoutineProblem,
-        blueprint: &AttentionBlueprint<M, SM>,
-    ) -> Result<(PreparedQueryRead, AttentionWorkspaceBytes), Decline>
-    where
-        R: AttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
-    {
-        let query = Self::query_read(hw, problem, blueprint)?;
-        let required = AttentionWorkspaceBytes {
-            query_bytes: query.workspace_bytes().query_bytes,
-            ..R::Kept::bytes(problem, R::kept_shape(problem, blueprint))
-        };
-        Ok((query, required))
-    }
-
-    /// Routine `R`'s one launch for `problem` at `settings`, held as `held` says.
-    fn prepare_one<R, M, SM>(
-        hw: &Hardware,
-        problem: &AttentionRoutineProblem,
-        settings: &R::Settings,
-        held: impl FnOnce(Box<(AttentionBlueprint<M, SM>, Grid)>) -> AttentionPreparedBlueprint,
-    ) -> Result<AttentionPrepared, Decline>
-    where
-        R: AttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
-    {
-        let launch = R::prepare(hw, problem, settings)?;
-        let (query, required) = Self::kept::<R, M, SM>(hw, problem, &launch.0)?;
-        Ok(AttentionPrepared::new(
-            query,
-            required,
-            held(Box::new(launch)),
-        ))
-    }
-
-    /// Partial routine `R`'s launch for `problem` at `settings`, then the merge of its partials,
-    /// held as `held` says.
-    fn prepare_split<R, M, SM>(
-        hw: &Hardware,
-        problem: &AttentionRoutineProblem,
-        settings: &R::Settings,
-        held: impl FnOnce(
-            Box<PreparedSplitKeys<AttentionBlueprint<M, SM>>>,
-        ) -> AttentionPreparedBlueprint,
-    ) -> Result<AttentionPrepared, Decline>
-    where
-        R: PartialAttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
-    {
-        let partial = R::prepare(hw, problem, settings)?;
-        let merge_problem = R::merge_problem(problem, &partial.0);
-        let merge = PlaneSplitKeysMergeAttentionRoutine::prepare_first_served(hw, &merge_problem)?;
-        let (query, required) = Self::kept::<R, M, SM>(hw, problem, &partial.0)?;
-        let split = PreparedSplitKeys {
-            partial,
-            merge: (merge_problem, merge),
-        };
-        Ok(AttentionPrepared::new(
-            query,
-            required,
-            held(Box::new(split)),
-        ))
-    }
-
-    /// Routine `R`'s launch of `launch` over the tensors `binder` binds, reading the query as
-    /// `query` says: bound, then the query converted where `query` asks, then run.
-    fn launch_one<R, M, SM>(
-        binder: &AttentionBinder,
-        query: &PreparedQueryRead,
-        launch: &(AttentionBlueprint<M, SM>, Grid),
-    ) -> Result<(), Decline>
-    where
-        R: AttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
-        AttentionBlueprint<M, SM>: Clone,
-    {
-        let (blueprint, grid) = launch.clone();
-        let kept = R::Kept::carve(
-            binder,
-            R::kept_shape(binder.tensors().problem(), &blueprint),
-        )?;
-        let (converted, convert) = binder.query_arg(query)?;
-        let attention = R::bind(
-            binder,
-            AttentionWorkspaceArgs {
-                kept,
-                query: converted,
-            },
-            blueprint,
-            grid,
-        )?;
-        convert();
-        attention();
-        Ok(())
-    }
-
-    /// Partial routine `R`'s launch over the tensors `binder` binds, then the merge of its
-    /// partials, reading the query as `query` says: both bound, then the query converted where
-    /// `query` asks, then both run.
-    fn launch_split<R, M, SM>(
-        binder: &AttentionBinder,
-        query: &PreparedQueryRead,
-        split: &PreparedSplitKeys<AttentionBlueprint<M, SM>>,
-    ) -> Result<(), Decline>
-    where
-        R: PartialAttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
-        AttentionBlueprint<M, SM>: Clone,
-    {
-        let (blueprint, grid) = split.partial.clone();
-        let problem = binder.tensors().problem();
-        let slots = R::Kept::carve(binder, R::kept_shape(problem, &blueprint))?;
-        let (merge_problem, merge) = &split.merge;
-        let merge = PlaneSplitKeysMergeAttentionRoutine::bind(
-            binder,
-            &slots,
-            merge_problem,
-            merge.clone(),
-        )?;
-        let (converted, convert) = binder.query_arg(query)?;
-        let partial = R::bind(
-            binder,
-            AttentionWorkspaceArgs {
-                kept: slots,
-                query: converted,
-            },
-            blueprint,
-            grid,
-        )?;
-        convert();
-        partial();
-        merge();
-        Ok(())
-    }
-
-    /// The estimate of routine `R`'s one launch for `problem`, after `query`, the conversion's.
-    fn estimate_one<R: Routine<Problem = AttentionRoutineProblem>>(
-        problem: &AttentionRoutineProblem,
-        query: Option<KernelEstimate>,
-        launch: &(R::Blueprint, Grid),
-    ) -> AttentionEstimate {
-        AttentionEstimate {
-            query,
-            attention: Self::launch_estimate::<R>(problem, launch),
-            merge: None,
-        }
-    }
-
-    /// The estimate of partial routine `R`'s launch for `problem` after `query`, the conversion's,
-    /// and the merge's after it.
-    fn estimate_split<R, M, SM>(
-        problem: &AttentionRoutineProblem,
-        query: Option<KernelEstimate>,
-        split: &PreparedSplitKeys<AttentionBlueprint<M, SM>>,
-    ) -> AttentionEstimate
-    where
-        R: PartialAttentionRoutine<M, SM>,
-        M: AttentionMicrokernel,
-    {
-        let (merge_problem, merge) = &split.merge;
-        AttentionEstimate {
-            query,
-            attention: Self::launch_estimate::<R>(problem, &split.partial),
-            merge: Some(
-                Self::launch_estimate::<PlaneSplitKeysMergeAttentionRoutine>(merge_problem, merge),
-            ),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -752,6 +325,7 @@ mod tests {
         KeyFixup, KvBitWidths, PackedLayout, UnitAttentionRoutineSettings,
     };
     use cubecl::ir::{ElemType, FloatKind};
+    use cubek_compose::PreparedLaunch;
     use cubek_std::devices;
 
     const RACES: [AttentionRace; 2] = [AttentionRace::OneQuery, AttentionRace::ManyQueries];
@@ -779,7 +353,7 @@ mod tests {
         HypercubeShuffleAttentionRoutineSettings::DEFAULT,
     );
 
-    /// Over a float cache, the heuristic of either race ends on the unit routine.
+    /// Over a float cache, the heuristic of either race ends on the unit schedule.
     #[test]
     fn every_float_heuristic_chain_ends_on_the_unit_routine() {
         for race in RACES {
@@ -876,7 +450,7 @@ mod tests {
         );
     }
 
-    /// The unit routine, pinned, keeps nothing in the workspace.
+    /// The unit schedule, pinned, keeps nothing in the workspace.
     #[test]
     fn a_pinned_unit_routine_keeps_nothing() {
         let hw = offering(devices::h100(), 16);
@@ -900,7 +474,7 @@ mod tests {
         assert_eq!((bytes.arrivals_bytes, bytes.query_bytes), (0, 0));
     }
 
-    /// The stream routine, pinned, keeps the counters its last arrivals count in.
+    /// The stream schedule, pinned, keeps the counters its last arrivals count in.
     #[test]
     fn a_pinned_stream_routine_keeps_counters() {
         let hw = offering(devices::h100(), 16);
@@ -980,39 +554,28 @@ mod tests {
             unmet,
         ] {
             for problem in problems.iter().map(AttentionRoutineProblem::unbounded) {
-                for settings in
-                    AttentionExecutor::settings(&hw, AttentionKernel::HypercubeShufflePartial)
-                {
-                    let AttentionRoutineSettings::HypercubeShufflePartial(partial) = settings
-                    else {
-                        panic!("the shuffle partial lists its own settings");
-                    };
-                    let alone =
-                        HypercubeShufflePartialAttentionRoutine::prepare(&hw, &problem, &partial);
-                    let split = AttentionExecutor::prepare(&hw, &settings, &problem);
-                    assert_eq!(
-                        alone.is_ok(),
-                        split.is_ok(),
-                        "{settings}: {:?}",
-                        split.err()
-                    );
-                }
-                for settings in
-                    AttentionExecutor::settings(&hw, AttentionKernel::HypercubeFragmentPartial)
-                {
-                    let AttentionRoutineSettings::HypercubeFragmentPartial(partial) = settings
-                    else {
-                        panic!("the fragment partial lists its own settings");
-                    };
-                    let alone =
-                        HypercubeFragmentPartialAttentionRoutine::prepare(&hw, &problem, &partial);
-                    let split = AttentionExecutor::prepare(&hw, &settings, &problem);
-                    assert_eq!(
-                        alone.is_ok(),
-                        split.is_ok(),
-                        "{settings}: {:?}",
-                        split.err()
-                    );
+                for kernel in [
+                    AttentionKernel::HypercubeShufflePartial,
+                    AttentionKernel::HypercubeFragmentPartial,
+                ] {
+                    for settings in AttentionExecutor::settings(&hw, kernel) {
+                        let scope_settings = AttentionScheduleMapper::map_settings(settings);
+                        let workspace =
+                            AttentionScheduleMapper::map_workspace_policy(problem.workspace);
+                        let alone = PreparedLaunch::prepare_composable_with_workspace(
+                            &hw,
+                            &problem,
+                            &scope_settings,
+                            workspace,
+                        );
+                        let split = AttentionExecutor::prepare(&hw, &settings, &problem);
+                        assert_eq!(
+                            alone.is_ok(),
+                            split.is_ok(),
+                            "{settings}: {:?}",
+                            split.err()
+                        );
+                    }
                 }
             }
         }
@@ -1077,7 +640,7 @@ mod tests {
         assert_eq!(declined.err(), Some(ATTENTION_WORKSPACE_ABSENT));
     }
 
-    /// Every kernel, pinned, declines a problem of no sequence as unsupported, the stream routine,
+    /// Every kernel, pinned, declines a problem of no sequence as unsupported, the stream schedule,
     /// whose grid is the device's and not the problem's, among them.
     #[test]
     fn every_kernel_declines_an_empty_problem() {
