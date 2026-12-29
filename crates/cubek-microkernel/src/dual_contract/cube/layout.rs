@@ -1,3 +1,4 @@
+use crate::dual_contract::plane::ScoreHolder;
 use crate::dual_contract::{DV, DualContractWorkItem, G, Q, S};
 use core::num::NonZeroUsize;
 use cubecl::tile::Dimension;
@@ -103,6 +104,19 @@ impl CubePlaneLayout {
         Self {
             heads: self.heads.min(group),
             ..self
+        }
+    }
+
+    /// Whether this plane layout can run planes holding their scores in `holder`: fragment-score
+    /// planes compose splitting along keys, values, and row groups freely; windowed-score planes
+    /// hold all values in one plane and require one row group when splitting keys.
+    pub(crate) fn admits_score_holder(&self, holder: ScoreHolder) -> bool {
+        match holder {
+            ScoreHolder::Fragments => true,
+            ScoreHolder::Window => {
+                self.planes_along_values == 1
+                    && (self.planes_along_keys == 1 || self.row_groups() == 1)
+            }
         }
     }
 }
