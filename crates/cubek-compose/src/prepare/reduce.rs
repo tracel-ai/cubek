@@ -6,7 +6,7 @@ use cubecl::ir::{ElemType, FloatKind, IntKind, Type, UIntKind, features::AtomicU
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::{CubeOrder, PlaneOrder, UnitCube};
-use cubecl::tile::{Dimension, Level, Levels, Monoid, Partitioning, Space};
+use cubecl::tile::{Dimension, Monoid, Partitioning, Space};
 use cubek_microkernel::arrival::HypercubeArrivalGate;
 use cubek_microkernel::reduce::cube::{
     CubeStagedReduceMicrokernel, CubeStagedReduceMicrokernelSettings,
@@ -38,7 +38,7 @@ use crate::prepare::extract::{StageExtractor, StageLaunch};
 use crate::prepare::row_store::RowStorePreparer;
 use crate::prepare::stage::PreparedStage;
 use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
-use crate::problem::{ElementaryProblem, MapOp};
+use crate::problem::MapOp;
 use crate::settings::{
     CubeCompositionSettings, HypercubeCompositionSettings, HypercubeReduceMode,
     PlaneCompositionSettings, UnitCompositionSettings,
@@ -115,9 +115,10 @@ impl ReduceSpecs {
             operation: self.operation,
             input: self.input_elem,
             accumulator: self.accum_elem,
-            lines_along: match self.reduced_is_innermost {
-                true => REDUCED,
-                false => BATCH,
+            lines_along: if self.reduced_is_innermost {
+                REDUCED
+            } else {
+                BATCH
             },
             writes: self.writes,
         }
@@ -170,31 +171,30 @@ impl ReduceSpecs {
     /// Returns whether `stage` is a standalone reduction node or a fused `Reduce(Monoid::Sum)` +
     /// mean division pair.
     pub fn is_standalone(stage: &StagePlan) -> bool {
-        let is_single = matches!(
-            stage.problem.nodes(),
-            [node] if matches!(node.problem, ElementaryProblem::Reduce { .. })
-        );
-        is_single || match_mean_nodes(stage).is_some()
+        stage
+            .problem
+            .sole_node()
+            .is_some_and(|node| node.problem.as_reduce().is_some())
+            || match_mean_nodes(stage).is_some()
     }
 
     /// Returns whether `stage` is a standalone single-output [`MapOp::Zero`] fill node.
     pub fn is_zero(stage: &StagePlan) -> bool {
-        matches!(
-            stage.problem.nodes(),
-            [node]
-                if node.problem == ElementaryProblem::Map(MapOp::Zero)
-                    && node.inputs.is_empty()
-                    && node.outputs.len() == 1
-        )
+        stage.problem.sole_node().is_some_and(|node| {
+            node.problem.as_map() == Some(MapOp::Zero)
+                && node.inputs.is_empty()
+                && node.sole_output().is_some()
+        })
     }
 }
 
 impl ReduceSpecs {
     /// Returns the number of batch rows covered by one owner box at `lane_count`.
     fn box_rows(&self, lane_count: usize) -> usize {
-        match self.reduced_is_innermost {
-            true => 1,
-            false => lane_count,
+        if self.reduced_is_innermost {
+            1
+        } else {
+            lane_count
         }
     }
 
@@ -202,9 +202,10 @@ impl ReduceSpecs {
     /// `lane_count` values a line: each walks as many lines as any other, whether the row or the
     /// rows end before it.
     fn walked_value_count(&self, units: usize, boxes: usize, lane_count: usize) -> usize {
-        let row_lanes = match self.reduced_is_innermost {
-            true => lane_count,
-            false => 1,
+        let row_lanes = if self.reduced_is_innermost {
+            lane_count
+        } else {
+            1
         };
         let box_units = (units / boxes.max(1)).max(1);
         let lines = self.reduced_count.div_ceil(box_units * row_lanes);
@@ -246,38 +247,21 @@ struct PlaneRun {
 }
 
 fn match_mean_nodes(stage: &StagePlan) -> Option<(Dimension, [TensorId; 3])> {
-    let [reduce, div] = stage.problem.nodes() else {
+    let [reduce_node, div_node] = stage.problem.nodes() else {
         return None;
     };
-    let ElementaryProblem::Reduce {
-        algebra: Algebra::Monoid(Monoid::Sum),
-        dims,
-        runtime_k_input: None,
-    } = &reduce.problem
+    let reduce = reduce_node.problem.as_reduce()?;
+    let (Algebra::Monoid(Monoid::Sum), None, [reduce_dim]) =
+        (reduce.algebra, reduce.runtime_k_input, reduce.dims)
     else {
         return None;
     };
-    let [reduce_dim] = dims.as_slice() else {
-        return None;
-    };
-    let ([input_id], [mid_id], [out_id]) = (
-        reduce.inputs.as_slice(),
-        reduce.outputs.as_slice(),
-        div.outputs.as_slice(),
-    ) else {
-        return None;
-    };
-    if stage.problem.outputs() != [*out_id] {
-        return None;
-    }
-    match (&div.problem, div.inputs.as_slice()) {
-        (ElementaryProblem::Map(MapOp::DivExtent { dim }), [lhs])
-            if dim == reduce_dim && lhs == mid_id =>
-        {
-            Some((*reduce_dim, [*input_id, *mid_id, *out_id]))
-        }
-        _ => None,
-    }
+    let (input_id, mid_id) = reduce_node.unary_io()?;
+    let (lhs_id, out_id) = div_node.unary_io()?;
+    let is_matching_div = lhs_id == mid_id
+        && stage.problem.has_only_output(out_id)
+        && div_node.problem.as_map() == Some(MapOp::DivExtent { dim: *reduce_dim });
+    is_matching_div.then_some((*reduce_dim, [input_id, mid_id, out_id]))
 }
 
 fn extract_mean(
@@ -319,26 +303,15 @@ fn extract_single_reduce(
     extractor: StageExtractor<'_>,
     node: &ProblemNode,
 ) -> Result<ReduceSpecs, Decline> {
-    let ElementaryProblem::Reduce {
-        algebra,
-        dims,
-        runtime_k_input,
-    } = &node.problem
-    else {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_REDUCE,
-        });
-    };
-    let [reduce_dim] = *dims.as_slice() else {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_REDUCE,
-        });
-    };
-    let Some(&input_id) = node.inputs.first() else {
-        return Err(Decline::Unserved {
-            why: UNSUPPORTED_REDUCE,
-        });
-    };
+    let reduce = node.problem.as_reduce().ok_or(Decline::Unserved {
+        why: UNSUPPORTED_REDUCE,
+    })?;
+    let [reduce_dim] = <[Dimension; 1]>::try_from(reduce.dims).map_err(|_| Decline::Unserved {
+        why: UNSUPPORTED_REDUCE,
+    })?;
+    let &input_id = node.inputs.first().ok_or(Decline::Unserved {
+        why: UNSUPPORTED_REDUCE,
+    })?;
     if stage.problem.outputs() != node.outputs.as_slice() {
         return Err(Decline::Unserved {
             why: UNSUPPORTED_REDUCE,
@@ -346,16 +319,8 @@ fn extract_single_reduce(
     }
     let input_op = extractor.extract_operand(input_id, UNSUPPORTED_REDUCE)?;
     let input_binding = input_op.binding_or(UNSUPPORTED_REDUCE)?;
-    validate_runtime_k(extractor, *runtime_k_input)?;
-    let (out_id, maybe_idx_id) = match *node.outputs.as_slice() {
-        [out_id] => (out_id, None),
-        [val_id, idx_id] => (val_id, Some(idx_id)),
-        _ => {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_REDUCE,
-            });
-        }
-    };
+    validate_runtime_k(extractor, reduce.runtime_k_input)?;
+    let (out_id, maybe_idx_id) = split_reduce_outputs(&node.outputs)?;
     let out_op = extractor.extract_operand(out_id, UNSUPPORTED_REDUCE)?;
     let out_binding = out_op.binding_or(UNSUPPORTED_REDUCE)?;
     let (indices, idx_tiled) = match maybe_idx_id {
@@ -369,7 +334,7 @@ fn extract_single_reduce(
         });
     }
     let (operation, writes) = map_algebra(
-        *algebra,
+        reduce.algebra,
         indices.is_some(),
         space,
         &input_op.spec.dims,
@@ -393,6 +358,16 @@ fn extract_single_reduce(
         out_binding.storage_elem,
         input_binding.is_tiled || out_binding.is_tiled || idx_tiled,
     )
+}
+
+fn split_reduce_outputs(outputs: &[TensorId]) -> Result<(TensorId, Option<TensorId>), Decline> {
+    match *outputs {
+        [out_id] => Ok((out_id, None)),
+        [val_id, idx_id] => Ok((val_id, Some(idx_id))),
+        _ => Err(Decline::Unserved {
+            why: UNSUPPORTED_REDUCE,
+        }),
+    }
 }
 
 fn extract_index_output(
@@ -455,15 +430,12 @@ fn validate_runtime_k(
         return Ok(());
     };
     let k_op = extractor.extract_operand(k_id, UNSUPPORTED_REDUCE)?;
-    let k_binding = k_op.binding_or(INVALID_RUNTIME_K)?;
-    let elem = k_binding.storage_elem;
-    let is_int = !(elem.is_float() || elem.is_bool() || elem.is_complex());
-    if !k_op.spec.is_scalar || !is_int {
-        return Err(Decline::Unserved {
-            why: INVALID_RUNTIME_K,
-        });
-    }
+    k_op.require_scalar_int(INVALID_RUNTIME_K)?;
     Ok(())
+}
+
+fn extent_or_one(space: &Space, present: bool, dim: Dimension) -> usize {
+    if present { space.extent(dim) } else { 1 }
 }
 
 fn count_rows(space: &Space, input_dims: &[Dimension], reduce_dim: Dimension) -> usize {
@@ -499,9 +471,12 @@ impl ReducePreparer {
         let lane_count =
             resolve_lane_count(hw, &specs, stage, &microkernel, [None, None], [None, None])?;
         let (plane_width, unit_cube) = clamped_unit_cube(hw, settings.units_per_cube_count);
-        let levels = Levels::leaf(&specs.owner_box(lane_count))
-            .launch_units(&[BATCH], unit_cube)
-            .build();
+        let partitioning = StageExtractor::unit_partitioning(
+            specs.space(),
+            &specs.owner_box(lane_count),
+            &[BATCH],
+            unit_cube,
+        );
         let box_rows = specs.box_rows(lane_count);
         finalize_reduce_stage(
             hw,
@@ -510,7 +485,7 @@ impl ReducePreparer {
             include_estimate,
             StageLaunch {
                 scope: Scope::Unit,
-                partitioning: Partitioning::new(specs.space(), levels),
+                partitioning,
                 resources: CubeResources {
                     plane_width,
                     shared_memory: 0,
@@ -551,23 +526,19 @@ impl ReducePreparer {
     ) -> Result<PreparedStage, Decline> {
         let extractor = StageExtractor::new(stage);
         let node = extractor.single_node(UNSUPPORTED_ZERO)?;
-        if node.problem != ElementaryProblem::Map(MapOp::Zero) || !node.inputs.is_empty() {
-            return Err(Decline::Unserved {
+        let out_id = node
+            .sole_output()
+            .filter(|_| node.inputs.is_empty() && node.problem.as_map() == Some(MapOp::Zero))
+            .ok_or(Decline::Unserved {
                 why: UNSUPPORTED_ZERO,
-            });
-        }
-        let [out_id] = *node.outputs.as_slice() else {
+            })?;
+        let out_op = extractor.extract_operand(out_id, UNSUPPORTED_ZERO)?;
+        let out_dims = out_op.spec.dims.as_slice();
+        let Some(&last_dim) = out_dims.last() else {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_ZERO,
             });
         };
-        let out_op = extractor.extract_operand(out_id, UNSUPPORTED_ZERO)?;
-        let out = out_op.spec;
-        if out.dims.is_empty() {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_ZERO,
-            });
-        }
         let out_binding = out_op.binding_or(UNSUPPORTED_ZERO)?;
         if out_binding.is_tiled {
             return Err(Decline::Unserved {
@@ -578,20 +549,11 @@ impl ReducePreparer {
         check_numeric_usage(hw, out_elem, TypeUsage::Buffer, NO_BUFFER_USAGE)?;
 
         let space = stage.problem.space();
-        let written_per_row_count = match out.dims.contains(&SLOTS) {
-            true => space.extent(SLOTS),
-            false => 1,
-        };
-        let reduced_count = match space.contains(REDUCED) {
-            true => space.extent(REDUCED),
-            false => 1,
-        };
-        let row_count = count_rows(space, &out.dims, SLOTS);
-        let batch_is_innermost = out.dims.last().is_some_and(|&d| d != SLOTS);
-        let line_extent = match batch_is_innermost {
-            true => out.dims.last().map_or(1, |&d| space.extent(d)),
-            false => 1,
-        };
+        let written_per_row_count = extent_or_one(space, out_dims.contains(&SLOTS), SLOTS);
+        let reduced_count = extent_or_one(space, space.contains(REDUCED), REDUCED);
+        let row_count = count_rows(space, out_dims, SLOTS);
+        let batch_is_innermost = last_dim != SLOTS;
+        let line_extent = extent_or_one(space, batch_is_innermost, last_dim);
 
         let microkernel =
             UnitDirectZeroMicrokernel::best(hw, &(), &UnitDirectZeroMicrokernelSettings)?;
@@ -609,19 +571,19 @@ impl ReducePreparer {
         });
         let ceiling = hw.vector_ceiling(out_elem);
         let lane_count = vectorization.width(ZeroOperand::Out, |_| ceiling).max(1);
-        let box_rows = match batch_is_innermost {
-            true => lane_count,
-            false => 1,
-        };
+        let box_rows = if batch_is_innermost { lane_count } else { 1 };
         let (plane_width, unit_cube) = clamped_unit_cube(hw, settings.units_per_cube_count);
-        let levels = Levels::leaf(&[(BATCH, box_rows), (SLOTS, written_per_row_count)])
-            .launch_units(&[BATCH], unit_cube)
-            .build();
         let work_space = Space::new(&[
             (BATCH, row_count),
             (REDUCED, reduced_count),
             (SLOTS, written_per_row_count),
         ]);
+        let partitioning = StageExtractor::unit_partitioning(
+            work_space,
+            &[(BATCH, box_rows), (SLOTS, written_per_row_count)],
+            &[BATCH],
+            unit_cube,
+        );
         let out_size = out_elem.size();
         finalize_reduce_stage(
             hw,
@@ -630,7 +592,7 @@ impl ReducePreparer {
             include_estimate,
             StageLaunch {
                 scope: Scope::Unit,
-                partitioning: Partitioning::new(work_space, levels),
+                partitioning,
                 resources: CubeResources {
                     plane_width,
                     shared_memory: 0,
@@ -848,6 +810,48 @@ impl ReducePreparer {
             ),
         }
     }
+
+    /// Validates that `elem` is a numeric element (not bool or complex) supporting `usage` on `hw`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `non_numeric_why` or `usage_why` when declined.
+    pub(crate) fn check_numeric_usage(
+        hw: &Hardware,
+        elem: ElemType,
+        usage: TypeUsage,
+        non_numeric_why: &'static str,
+        usage_why: &'static str,
+    ) -> Result<(), Decline> {
+        if elem.is_bool() || elem.is_complex() {
+            return Err(Decline::Unserved {
+                why: non_numeric_why,
+            });
+        }
+        if !hw.properties.features.type_usage(elem).contains(usage) {
+            return Err(Decline::Unserved { why: usage_why });
+        }
+        Ok(())
+    }
+
+    /// Validates `workspace` against `layout`, returning `absent_why` or `short_why` on decline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] when `workspace` is absent or too small for `layout`.
+    pub(crate) fn check_workspace_policy(
+        workspace: WorkspacePolicy,
+        layout: &WorkspaceLayout,
+        absent_why: &'static str,
+        short_why: &'static str,
+    ) -> Result<(), Decline> {
+        match workspace {
+            WorkspacePolicy::Absent => Err(Decline::Unserved { why: absent_why }),
+            WorkspacePolicy::Unbounded => Ok(()),
+            WorkspacePolicy::Bounded(budget) if budget.holds(layout) => Ok(()),
+            WorkspacePolicy::Bounded(_) => Err(Decline::Unserved { why: short_why }),
+        }
+    }
 }
 
 fn plan_admission(hw: &Hardware, specs: &ReduceSpecs) -> Result<(), Decline> {
@@ -874,15 +878,7 @@ fn check_numeric_usage(
     usage: TypeUsage,
     why: &'static str,
 ) -> Result<(), Decline> {
-    if elem.is_bool() || elem.is_complex() {
-        return Err(Decline::Unserved {
-            why: NON_NUMERIC_OPERAND,
-        });
-    }
-    if !hw.properties.features.type_usage(elem).contains(usage) {
-        return Err(Decline::Unserved { why });
-    }
-    Ok(())
+    ReducePreparer::check_numeric_usage(hw, elem, usage, NON_NUMERIC_OPERAND, why)
 }
 
 fn check_indices(hw: &Hardware, specs: &ReduceSpecs) -> Result<(), Decline> {
@@ -971,32 +967,38 @@ fn clamped_unit_cube(hw: &Hardware, target_units: u32) -> (u32, UnitCube) {
     )
 }
 
-/// The values of a row one cube reduces, and the levels that split a row into such parts: each of
-/// the cube's units walks `unit_lines` lines, or the fewer the row leaves it.
-///
-/// The fewer is a power of two, so that short rows of every length share a few kernels.
-fn hypercube_split_levels(
+/// The values of a row one cube reduces: each of the cube's units walks `unit_lines` lines, or
+/// the fewer the row leaves it (rounded up to a power of two so short rows share compiled kernels).
+fn hypercube_split_part(
     specs: &ReduceSpecs,
-    box_rows: usize,
     row_lanes: usize,
     part_units: usize,
     unit_lines: usize,
-) -> (usize, Vec<Level>) {
+) -> usize {
     let line_of_units = part_units.saturating_mul(row_lanes).max(1);
     let row_lines = specs.reduced_count.div_ceil(line_of_units);
     let walked_lines = row_lines
         .clamp(1, unit_lines)
         .next_power_of_two()
         .min(unit_lines);
-    let part = line_of_units.saturating_mul(walked_lines);
-    let levels = Levels::leaf(&[
-        (BATCH, box_rows),
-        (REDUCED, part),
-        (SLOTS, specs.written_per_row_count),
-    ])
-    .cubes(&[REDUCED, BATCH])
-    .build();
-    (part, levels)
+    line_of_units.saturating_mul(walked_lines)
+}
+
+fn hypercube_split_partitioning(
+    space: Space,
+    box_rows: usize,
+    part: usize,
+    written_per_row_count: usize,
+) -> Partitioning {
+    StageExtractor::cube_partitioning(
+        space,
+        &[
+            (BATCH, box_rows),
+            (REDUCED, part),
+            (SLOTS, written_per_row_count),
+        ],
+        &[REDUCED, BATCH],
+    )
 }
 
 fn finalize_reduce_stage(
@@ -1049,22 +1051,6 @@ fn workspace_start_alignments(
     ]
 }
 
-fn check_workspace_policy(
-    workspace: WorkspacePolicy,
-    layout: &WorkspaceLayout,
-) -> Result<(), Decline> {
-    match workspace {
-        WorkspacePolicy::Absent => Err(Decline::Unserved {
-            why: WRITES_NO_PARTIALS,
-        }),
-        WorkspacePolicy::Unbounded => Ok(()),
-        WorkspacePolicy::Bounded(budget) if budget.holds(layout) => Ok(()),
-        WorkspacePolicy::Bounded(_) => Err(Decline::Unserved {
-            why: PARTIALS_TOO_SHORT,
-        }),
-    }
-}
-
 #[allow(clippy::too_many_arguments, reason = "internal preparation helper")]
 fn prepare_hypercube_last_arrival_reduce(
     hw: &Hardware,
@@ -1112,7 +1098,7 @@ fn prepare_hypercube_last_arrival_reduce(
     let part_units = microkernel.part().units();
     let box_rows = specs.box_rows(lane_count);
     let row_lanes = item.row_lanes_at_lane_count(lane_count).max(1);
-    let (part, levels) = hypercube_split_levels(specs, box_rows, row_lanes, part_units, unit_lines);
+    let part = hypercube_split_part(specs, row_lanes, part_units, unit_lines);
     let part_count = specs.reduced_count.div_ceil(part).max(1);
     let partial_count = part_count
         .saturating_mul(specs.written_per_row_count)
@@ -1123,12 +1109,11 @@ fn prepare_hypercube_last_arrival_reduce(
         (SLOTS, specs.written_per_row_count),
         (PARTIALS, partial_count),
     ]);
+    let partitioning =
+        hypercube_split_partitioning(space, box_rows, part, specs.written_per_row_count);
     let row_boxes = specs.row_count.div_ceil(box_rows);
     let value_count = specs.row_count.saturating_mul(partial_count);
-    let index_count = match carries_indices {
-        true => value_count,
-        false => 0,
-    };
+    let index_count = if carries_indices { value_count } else { 0 };
     let layout = WorkspaceLayout {
         value_count,
         index_count,
@@ -1145,7 +1130,7 @@ fn prepare_hypercube_last_arrival_reduce(
         include_estimate,
         StageLaunch {
             scope: Scope::Hypercube,
-            partitioning: Partitioning::new(space, levels),
+            partitioning,
             resources: CubeResources {
                 plane_width: part_units as u32,
                 shared_memory,
@@ -1171,7 +1156,12 @@ fn prepare_hypercube_last_arrival_reduce(
             ));
         },
     )?;
-    check_workspace_policy(workspace, &layout)?;
+    ReducePreparer::check_workspace_policy(
+        workspace,
+        &layout,
+        WRITES_NO_PARTIALS,
+        PARTIALS_TOO_SHORT,
+    )?;
     Ok(prepared)
 }
 
@@ -1201,7 +1191,9 @@ fn prepare_hypercube_atomic_reduce(
     let part_units = microkernel.part().units();
     let box_rows = specs.box_rows(lane_count);
     let row_lanes = item.row_lanes_at_lane_count(lane_count).max(1);
-    let (part, levels) = hypercube_split_levels(specs, box_rows, row_lanes, part_units, unit_lines);
+    let part = hypercube_split_part(specs, row_lanes, part_units, unit_lines);
+    let partitioning =
+        hypercube_split_partitioning(specs.space(), box_rows, part, specs.written_per_row_count);
     let shared_memory = microkernel
         .part()
         .shared_memory_bytes_at_lane_count(lane_count);
@@ -1212,7 +1204,7 @@ fn prepare_hypercube_atomic_reduce(
         include_estimate,
         StageLaunch {
             scope: Scope::Hypercube,
-            partitioning: Partitioning::new(specs.space(), levels),
+            partitioning,
             resources: CubeResources {
                 plane_width: part_units as u32,
                 shared_memory,

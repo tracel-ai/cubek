@@ -2,16 +2,15 @@
 //! for standalone `Reduce(OnlineSoftmax)` partial-state merge stages.
 
 use cubecl::ir::ElemType;
-use cubecl::tile::launch::{CopyEngine, Decline, MoveFill};
+use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::stage::Pipelining;
 use cubecl::tile::{Levels, Partitioning, Space};
 use cubecl::tune::Work;
 use cubek_microkernel::dual_contract::{B, G, KV, Q};
 use cubek_microkernel::online_softmax_merge::plane::PlaneOnlineSoftmaxMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
-use cubek_std::microkernel::{ArithmeticInstruction, CubeStaging, GlobalStream, UnitWork};
+use cubek_std::microkernel::{ArithmeticInstruction, GlobalStream, KernelEstimate, UnitWork};
 use cubek_std::routine::CubeResources;
 use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
@@ -20,8 +19,8 @@ use crate::launch::bind_meta::{OnlineSoftmaxMergeBindMeta, StageBindMeta};
 use crate::planning::{MicrokernelNode, ReduceMicrokernel, StagePlan};
 use crate::prepare::dual_contract::DUAL_CONTRACT_EXTENT_EMPTY;
 use crate::prepare::extract::{StageBlueprintMeta, StageExtractor, StageLaunch};
+use crate::prepare::row_store::RowStorePreparer;
 use crate::prepare::stage::PreparedStage;
-use crate::problem::ElementaryProblem;
 use crate::settings::{OnlineSoftmaxMergeSettings, PlaneCompositionSettings, PlaneStageSettings};
 
 const DEFAULT_SLOT_WIDTH_SCALARS: usize = 4;
@@ -68,16 +67,14 @@ impl OnlineSoftmaxMergeSpecs {
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
         let node = extractor.single_node(UNSUPPORTED_ONLINE_SOFTMAX_MERGE)?;
-        let ElementaryProblem::Reduce {
-            algebra: Algebra::OnlineSoftmax,
-            dims,
-            runtime_k_input: None,
-        } = &node.problem
-        else {
-            return Err(UNSUPPORTED_ONLINE_SOFTMAX_MERGE_DECLINE);
-        };
-        let ([split_dim], [in_id], [out_id, ..]) = (
-            dims.as_slice(),
+        let reduce = node
+            .problem
+            .as_reduce()
+            .ok_or(UNSUPPORTED_ONLINE_SOFTMAX_MERGE_DECLINE)?;
+        let (Algebra::OnlineSoftmax, None, [split_dim], [in_id], [out_id, ..]) = (
+            reduce.algebra,
+            reduce.runtime_k_input,
+            reduce.dims,
             node.inputs.as_slice(),
             node.outputs.as_slice(),
         ) else {
@@ -244,41 +241,41 @@ impl OnlineSoftmaxMergePreparer {
                 ..StageBlueprintMeta::default()
             },
             |_grid, estimate| {
-                let splits = specs_copy.split_count as u64;
-                let value = specs_copy.value_dim_count as u64;
-                let read_bytes = splits * (value + 2) * specs_copy.sum_elem.size() as u64;
-                let write_bytes = value * specs_copy.out_elem.size() as u64;
-                let unit_count = merge.units().max(1) as u64;
-                estimate.staging = Some(CubeStaging {
-                    shared_reads: 0,
-                    shared_writes: 0,
-                    operations: (splits * (2 * value + 4)) as f64,
-                    reads: vec![GlobalStream::new(
-                        read_bytes,
-                        (value * specs_copy.sum_elem.size() as u64) as usize,
-                    )],
-                    writes: vec![GlobalStream::new(write_bytes, write_bytes as usize)],
-                    stages: splits.max(1),
-                    slot_count: 1,
-                    pipelining: Pipelining::SINGLE,
-                    engine: CopyEngine::Units,
-                    fill: MoveFill::AsStored,
-                    drain_atomics: 0,
-                });
-                estimate.work = Some(UnitWork {
-                    instruction: ArithmeticInstruction::Vector,
-                    registers: ((value / unit_count) * 2 + 8) as u32,
-                });
-                let rows = specs_copy.row_total_count();
-                let one_bytes = (read_bytes + write_bytes) as usize;
-                let one_ops = (splits * (2 * value + 4)) as usize;
-                estimate.demand = Some(Work {
-                    bytes: one_bytes.saturating_mul(rows),
-                    compute_ops: one_ops.saturating_mul(rows),
-                });
+                populate_merge_estimate(&specs_copy, merge.units(), estimate);
             },
         )
     }
+}
+
+fn populate_merge_estimate(
+    specs: &OnlineSoftmaxMergeSpecs,
+    merge_units: usize,
+    estimate: &mut KernelEstimate,
+) {
+    let splits = specs.split_count as u64;
+    let value = specs.value_dim_count as u64;
+    let read_bytes = splits * (value + 2) * specs.sum_elem.size() as u64;
+    let write_bytes = value * specs.out_elem.size() as u64;
+    let ops = splits * (2 * value + 4);
+    let mut staging = RowStorePreparer::cube_staging_plain(
+        ops as f64,
+        vec![GlobalStream::new(
+            read_bytes,
+            (value * specs.sum_elem.size() as u64) as usize,
+        )],
+        vec![GlobalStream::new(write_bytes, write_bytes as usize)],
+    );
+    staging.stages = splits.max(1);
+    estimate.staging = Some(staging);
+    estimate.work = Some(UnitWork {
+        instruction: ArithmeticInstruction::Vector,
+        registers: ((value / merge_units.max(1) as u64) * 2 + 8) as u32,
+    });
+    let rows = specs.row_total_count();
+    estimate.demand = Some(Work {
+        bytes: ((read_bytes + write_bytes) as usize).saturating_mul(rows),
+        compute_ops: (ops as usize).saturating_mul(rows),
+    });
 }
 
 fn widest_power_of_two(ceiling: usize, admits: impl Fn(usize) -> bool) -> usize {

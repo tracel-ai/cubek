@@ -12,7 +12,7 @@ use cubek_microkernel::window_reduce::{
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
 use cubek_std::microkernel::Microkernel;
-use cubek_std::operand::{ProjectionKind, TensorId, WindowDirection};
+use cubek_std::operand::{TensorId, WindowDirection};
 use cubek_std::routine::CubeResources;
 use cubek_std::scope::Scope;
 use cubek_std::selector::divisor_at_most;
@@ -21,7 +21,6 @@ use cubek_std::sink::SinkContract;
 use crate::planning::{MicrokernelNode, ReduceMicrokernel, StagePlan};
 use crate::prepare::extract::{StageExtractor, StageLaunch};
 use crate::prepare::stage::PreparedStage;
-use crate::problem::ElementaryProblem;
 use crate::settings::CubeCompositionSettings;
 
 const DEFAULT_PLANE_COUNTS: [u32; 3] = [4, 8, 16];
@@ -69,74 +68,52 @@ impl WindowReduceSpecs {
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let extractor = StageExtractor::new(stage);
         let node = extractor.single_node(UNSUPPORTED_WINDOW_REDUCE)?;
-        let ElementaryProblem::Reduce {
-            algebra: Algebra::Monoid(monoid),
-            dims,
-            runtime_k_input: None,
-        } = &node.problem
+        let reduce = node.problem.as_reduce().ok_or(Decline::Unserved {
+            why: UNSUPPORTED_WINDOW_REDUCE,
+        })?;
+        let (Algebra::Monoid(monoid), None, [tap_h, tap_w]) =
+            (reduce.algebra, reduce.runtime_k_input, reduce.dims)
         else {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_WINDOW_REDUCE,
             });
         };
-        let ([tap_h, tap_w], [input_id], [out_id]) = (
-            dims.as_slice(),
-            node.inputs.as_slice(),
-            node.outputs.as_slice(),
-        ) else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_WINDOW_REDUCE,
-            });
-        };
-        let input_op = extractor.extract_operand(*input_id, UNSUPPORTED_WINDOW_REDUCE)?;
-        let output_op = extractor.extract_operand(*out_id, UNSUPPORTED_WINDOW_REDUCE)?;
-        let input = input_op.spec;
-        let output = output_op.spec;
+        let (input_id, out_id) = node.unary_io().ok_or(Decline::Unserved {
+            why: UNSUPPORTED_WINDOW_REDUCE,
+        })?;
+        let input_op = extractor.extract_operand(input_id, UNSUPPORTED_WINDOW_REDUCE)?;
+        let output_op = extractor.extract_operand(out_id, UNSUPPORTED_WINDOW_REDUCE)?;
         let input_binding = input_op.binding_or(UNSUPPORTED_WINDOW_REDUCE)?;
-        let output_binding = output_op.binding_or(UNSUPPORTED_WINDOW_REDUCE)?;
-        let ProjectionKind::Windowed {
-            stride_counts,
-            dilation_counts,
-            padding_counts,
-            direction,
-            is_phased,
-        } = &input.projection
-        else {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_WINDOW_REDUCE,
-            });
-        };
-        let valid_window = stride_counts.len() == WINDOW_AXIS_COUNT
-            && dilation_counts.len() == WINDOW_AXIS_COUNT
-            && padding_counts.len() == WINDOW_AXIS_COUNT
-            && *direction == WindowDirection::Forward
-            && !*is_phased;
-        if !valid_window || input_binding.storage_elem != output_binding.storage_elem {
+        let window = input_op.windowed_projection(UNSUPPORTED_WINDOW_REDUCE)?;
+        let valid_window = window.stride_counts.len() == WINDOW_AXIS_COUNT
+            && window.dilation_counts.len() == WINDOW_AXIS_COUNT
+            && window.padding_counts.len() == WINDOW_AXIS_COUNT
+            && window.direction == WindowDirection::Forward
+            && !window.is_phased;
+        if !valid_window {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_WINDOW_REDUCE,
             });
         }
-        let ([batch, output_h, output_w, channel], in_dims) =
-            (output.dims.as_slice(), input.dims.as_slice())
-        else {
+        output_op.elem_matching(input_binding.storage_elem, UNSUPPORTED_WINDOW_REDUCE)?;
+        let [batch, output_h, output_w, channel] = *output_op.spec.dims.as_slice() else {
             return Err(Decline::Unserved {
                 why: UNSUPPORTED_WINDOW_REDUCE,
             });
         };
-        if in_dims != [*batch, *output_h, *output_w, *tap_h, *tap_w, *channel] {
-            return Err(Decline::Unserved {
-                why: UNSUPPORTED_WINDOW_REDUCE,
-            });
-        }
+        input_op.require_dims(
+            &[batch, output_h, output_w, *tap_h, *tap_w, channel],
+            UNSUPPORTED_WINDOW_REDUCE,
+        )?;
         Ok(Self {
-            monoid: *monoid,
-            batch: *batch,
-            output_h: *output_h,
-            output_w: *output_w,
-            channel: *channel,
+            monoid,
+            batch,
+            output_h,
+            output_w,
+            channel,
             element: input_binding.storage_elem,
-            input_id: *input_id,
-            out_id: *out_id,
+            input_id,
+            out_id,
         })
     }
 

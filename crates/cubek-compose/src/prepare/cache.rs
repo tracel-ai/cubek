@@ -188,6 +188,11 @@ impl StageCacheResolver {
     }
 }
 
+#[inline(always)]
+const fn digest_index(digest: u128, shift: u32, mask: usize) -> usize {
+    ((digest >> shift) as usize) & mask
+}
+
 #[cold]
 #[inline(never)]
 fn resolve_l1_miss<P: Composable + ?Sized>(
@@ -195,8 +200,8 @@ fn resolve_l1_miss<P: Composable + ?Sized>(
     key: &CacheLookupKey<'_>,
     problem: &P,
 ) -> Result<PreparedLaunch, Decline> {
-    let shard_index = ((key.digest >> 6) as usize) & (L2_SHARDS - 1);
-    let bucket_index = ((key.digest >> 10) as usize) & (L2_BUCKETS_PER_SHARD - 1);
+    let shard_index = digest_index(key.digest, 6, L2_SHARDS - 1);
+    let bucket_index = digest_index(key.digest, 10, L2_BUCKETS_PER_SHARD - 1);
     if let Ok(guard) = L2[shard_index].read()
         && let Some(entry) = guard[bucket_index].lookup(key)
     {
@@ -255,10 +260,22 @@ fn finish_cache_digest(
         ScopeSettings::Hypercube(h) => hash_hypercube_settings(hasher, h),
     }
     hash_workspace(hasher, workspace);
-    if let Some(contract) = contract {
-        hasher.hash_value(contract);
-    }
+    hash_opt(hasher, contract);
     hasher.finish_u128()
+}
+
+#[inline(always)]
+fn hash_opt<T: core::hash::Hash>(hasher: &mut DigestHasher, value: Option<&T>) {
+    if let Some(value) = value {
+        hasher.hash_value(value);
+    }
+}
+
+#[inline(always)]
+fn hash_opt_u64(hasher: &mut DigestHasher, value: Option<u64>) {
+    if let Some(value) = value {
+        hasher.hash_u64(value);
+    }
 }
 
 #[inline(always)]
@@ -274,18 +291,10 @@ fn hash_unit_settings(hasher: &mut DigestHasher, u: &UnitCompositionSettings) {
             | (has_dual_grad << 9)
             | (u64::from(u.units_per_cube_count) << 16),
     );
-    if let Some(draws) = u.draws_per_unit_count {
-        hasher.hash_u64(draws.get() as u64);
-    }
-    if let Some(contract) = &u.contract {
-        hasher.hash_value(contract);
-    }
-    if let Some(dual_contract) = &u.dual_contract {
-        hasher.hash_value(dual_contract);
-    }
-    if let Some(dual_grad) = &u.dual_contract_grad {
-        hasher.hash_value(dual_grad);
-    }
+    hash_opt_u64(hasher, u.draws_per_unit_count.map(|n| n.get() as u64));
+    hash_opt(hasher, u.contract.as_ref());
+    hash_opt(hasher, u.dual_contract.as_ref());
+    hash_opt(hasher, u.dual_contract_grad.as_ref());
 }
 
 #[inline(always)]
@@ -295,12 +304,8 @@ fn hash_plane_settings(hasher: &mut DigestHasher, p: &PlaneCompositionSettings) 
     hasher.hash_u64(
         2 | (form_code << 4) | (has_stage << 8) | (u64::from(p.planes_per_cube_count) << 16),
     );
-    if let Some(steps) = p.steps_per_plane_count {
-        hasher.hash_u64(steps.get() as u64);
-    }
-    if let Some(stage) = &p.stage {
-        hasher.hash_value(stage);
-    }
+    hash_opt_u64(hasher, p.steps_per_plane_count.map(|n| n.get() as u64));
+    hash_opt(hasher, p.stage.as_ref());
 }
 
 #[inline(always)]
@@ -316,15 +321,9 @@ fn hash_hypercube_settings(hasher: &mut DigestHasher, h: &HypercubeCompositionSe
             | (u64::from(h.planes_per_cube_count) << 16),
     );
     hasher.hash_u64(h.unit_line_count as u64);
-    if let Some(contract) = &h.contract {
-        hasher.hash_value(contract);
-    }
-    if let Some(dual_contract) = &h.dual_contract {
-        hasher.hash_value(dual_contract);
-    }
-    if let Some(dual_grad) = &h.dual_contract_grad {
-        hasher.hash_value(dual_grad);
-    }
+    hash_opt(hasher, h.contract.as_ref());
+    hash_opt(hasher, h.dual_contract.as_ref());
+    hash_opt(hasher, h.dual_contract_grad.as_ref());
 }
 
 #[inline(always)]
@@ -355,21 +354,11 @@ fn hash_cube_settings(hasher: &mut DigestHasher, c: &CubeCompositionSettings) {
     if (lo | hi) != 0 {
         hash_pair(hasher, lo, hi);
     }
-    if let Some(channel_block) = c.channel_block_count {
-        hasher.hash_u64(channel_block as u64);
-    }
-    if let Some(contract) = &c.contract {
-        hasher.hash_value(contract);
-    }
-    if let Some(tiled_contract) = &c.tiled_contract {
-        hasher.hash_value(tiled_contract);
-    }
-    if let Some(dual_contract) = &c.dual_contract {
-        hasher.hash_value(dual_contract);
-    }
-    if let Some(dual_grad) = &c.dual_contract_grad {
-        hasher.hash_value(dual_grad);
-    }
+    hash_opt_u64(hasher, c.channel_block_count.map(|n| n as u64));
+    hash_opt(hasher, c.contract.as_ref());
+    hash_opt(hasher, c.tiled_contract.as_ref());
+    hash_opt(hasher, c.dual_contract.as_ref());
+    hash_opt(hasher, c.dual_contract_grad.as_ref());
 }
 
 #[inline(always)]

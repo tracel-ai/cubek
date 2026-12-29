@@ -79,84 +79,90 @@ impl StageKind {
     fn classify(stage: &StagePlan) -> Self {
         let problem = &stage.problem;
         if problem.has_contraction() {
-            if problem.has_dual_contraction() {
-                return match DualContractSpecs::extract(stage) {
-                    Ok(specs) => Self::DualContraction(Box::new(specs)),
-                    Err(_) => Self::Unsupported,
-                };
-            }
-            if problem.has_dual_contraction_grad() {
-                return match DualContractGradSpecs::extract(stage) {
-                    Ok(specs) => Self::DualContractionGrad(Box::new(specs)),
-                    Err(_) => Self::Unsupported,
-                };
-            }
-            if let Ok(specs) = ContractSpecs::extract(stage) {
-                return Self::Contract(specs);
-            }
-            return match TiledContractSpecs::extract(stage) {
-                Ok(specs) => Self::TiledContract(Box::new(specs)),
-                Err(_) => Self::Unsupported,
-            };
+            return Self::classify_contraction(stage);
         }
         if problem.has_domain_transform() {
-            return match DomainTransformSpecs::extract(stage) {
-                Ok(specs) => Self::DomainTransform(specs),
-                Err(_) => Self::Unsupported,
-            };
+            return DomainTransformSpecs::extract(stage)
+                .map_or(Self::Unsupported, Self::DomainTransform);
         }
         if problem.has_selection() {
             return Self::Selection;
         }
         if problem.has_reduction() {
-            if problem.has_online_softmax() {
-                return match OnlineSoftmaxMergeSpecs::extract(stage) {
-                    Ok(specs) => Self::OnlineSoftmaxMerge(specs),
-                    Err(_) => Self::Unsupported,
-                };
-            }
-            if let Ok(specs) = WindowReduceSpecs::extract(stage) {
-                return Self::WindowReduce(specs);
-            }
-            if let Ok(specs) = ResampledReduceSpecs::extract(stage) {
-                return Self::ResampledReduce(specs);
-            }
-            if let Ok(specs) = RowDotSpecs::extract(stage) {
-                return Self::RowDotReduce(specs);
-            }
-            return match ReduceSpecs::is_standalone(stage) {
-                true => Self::Reduce,
-                false => Self::RowReduce,
-            };
+            return Self::classify_reduction(stage);
         }
         if problem.is_pointwise() {
-            if ReduceSpecs::is_zero(stage) {
-                return Self::ZeroFill;
-            }
-            if let Ok(specs) = GenerateSpecs::extract(stage) {
-                return Self::Generate(specs);
-            }
-            if let Ok(specs) = UnitCodecSpecs::extract(stage) {
-                return Self::UnitCodec(specs);
-            }
-            if let Ok(specs) = UnitIndexComposeSpecs::extract(stage) {
-                return Self::UnitIndexCompose(specs);
-            }
-            if let Ok(specs) = TileCastSpecs::extract(stage) {
-                return Self::TileCast(specs);
-            }
-            if let Ok(specs) = PlaneTileCastSpecs::extract(stage) {
-                return Self::PlaneTileCast(specs);
-            }
-            if let Ok(specs) = UnitStridedCastSpecs::extract(stage) {
-                return Self::UnitStridedCast(specs);
-            }
-            if let Ok(specs) = PlaneCopyCastSpecs::extract(stage) {
-                return Self::PlaneCopyCast(specs);
-            }
-            return Self::PointwiseMap;
+            return Self::classify_pointwise(stage);
         }
         Self::Unsupported
+    }
+
+    fn classify_contraction(stage: &StagePlan) -> Self {
+        if stage.problem.has_dual_contraction() {
+            return DualContractSpecs::extract(stage).map_or(Self::Unsupported, |specs| {
+                Self::DualContraction(Box::new(specs))
+            });
+        }
+        if stage.problem.has_dual_contraction_grad() {
+            return DualContractGradSpecs::extract(stage).map_or(Self::Unsupported, |specs| {
+                Self::DualContractionGrad(Box::new(specs))
+            });
+        }
+        if let Ok(specs) = ContractSpecs::extract(stage) {
+            return Self::Contract(specs);
+        }
+        TiledContractSpecs::extract(stage).map_or(Self::Unsupported, |specs| {
+            Self::TiledContract(Box::new(specs))
+        })
+    }
+
+    fn classify_reduction(stage: &StagePlan) -> Self {
+        if stage.problem.has_online_softmax() {
+            return OnlineSoftmaxMergeSpecs::extract(stage)
+                .map_or(Self::Unsupported, Self::OnlineSoftmaxMerge);
+        }
+        if let Ok(specs) = WindowReduceSpecs::extract(stage) {
+            return Self::WindowReduce(specs);
+        }
+        if let Ok(specs) = ResampledReduceSpecs::extract(stage) {
+            return Self::ResampledReduce(specs);
+        }
+        if let Ok(specs) = RowDotSpecs::extract(stage) {
+            return Self::RowDotReduce(specs);
+        }
+        if ReduceSpecs::is_standalone(stage) {
+            Self::Reduce
+        } else {
+            Self::RowReduce
+        }
+    }
+
+    fn classify_pointwise(stage: &StagePlan) -> Self {
+        if ReduceSpecs::is_zero(stage) {
+            return Self::ZeroFill;
+        }
+        if let Ok(specs) = GenerateSpecs::extract(stage) {
+            return Self::Generate(specs);
+        }
+        if let Ok(specs) = UnitCodecSpecs::extract(stage) {
+            return Self::UnitCodec(specs);
+        }
+        if let Ok(specs) = UnitIndexComposeSpecs::extract(stage) {
+            return Self::UnitIndexCompose(specs);
+        }
+        if let Ok(specs) = TileCastSpecs::extract(stage) {
+            return Self::TileCast(specs);
+        }
+        if let Ok(specs) = PlaneTileCastSpecs::extract(stage) {
+            return Self::PlaneTileCast(specs);
+        }
+        if let Ok(specs) = UnitStridedCastSpecs::extract(stage) {
+            return Self::UnitStridedCast(specs);
+        }
+        if let Ok(specs) = PlaneCopyCastSpecs::extract(stage) {
+            return Self::PlaneCopyCast(specs);
+        }
+        Self::PointwiseMap
     }
 }
 
@@ -258,12 +264,7 @@ impl StagePreparer {
                 include_estimate,
             ),
             (StageKind::Selection, ScopeSettings::Unit(unit)) => {
-                if RadixTopKSpecs::has_runtime_k(stage) {
-                    return Err(Decline::Unserved {
-                        why: REGISTER_TOP_K_UNSUPPORTED,
-                    });
-                }
-                ReducePreparer::prepare_unit(hw, stage, unit, effective_contract, include_estimate)
+                prepare_unit_selection(hw, stage, unit, effective_contract, include_estimate)
             }
             (StageKind::Reduce, ScopeSettings::Unit(unit)) => {
                 ReducePreparer::prepare_unit(hw, stage, unit, effective_contract, include_estimate)
@@ -313,21 +314,14 @@ impl StagePreparer {
                     include_estimate,
                 )
             }
-            (StageKind::PlaneCopyCast(specs), ScopeSettings::Unit(unit)) => {
-                let Some(unit_specs) = specs.as_unit_strided_cast() else {
-                    return Err(Decline::Unserved {
-                        why: UNSUPPORTED_STAGE,
-                    });
-                };
-                MapPreparer::prepare_unit_strided_cast(
-                    hw,
-                    stage,
-                    &unit_specs,
-                    unit,
-                    effective_contract,
-                    include_estimate,
-                )
-            }
+            (StageKind::PlaneCopyCast(specs), ScopeSettings::Unit(unit)) => prepare_unit_copy_cast(
+                hw,
+                stage,
+                &specs,
+                unit,
+                effective_contract,
+                include_estimate,
+            ),
             (StageKind::DomainTransform(specs), ScopeSettings::Unit(unit)) => {
                 DomainTransformPreparer::prepare_unit(
                     hw,
@@ -427,18 +421,7 @@ impl StagePreparer {
                 include_estimate,
             ),
             (StageKind::Selection, ScopeSettings::Plane(plane)) => {
-                if RadixTopKSpecs::has_runtime_k(stage) {
-                    return Err(Decline::Unserved {
-                        why: REGISTER_TOP_K_UNSUPPORTED,
-                    });
-                }
-                ReducePreparer::prepare_plane(
-                    hw,
-                    stage,
-                    plane,
-                    effective_contract,
-                    include_estimate,
-                )
+                prepare_plane_selection(hw, stage, plane, effective_contract, include_estimate)
             }
             (StageKind::Reduce, ScopeSettings::Plane(plane)) => ReducePreparer::prepare_plane(
                 hw,
@@ -492,72 +475,14 @@ impl StagePreparer {
                     tiled_contract: Some(tiled_settings),
                     ..
                 }),
-            ) => match tiled_settings {
-                CubeTiledContractSettings::Staged {
-                    microkernel,
-                    fill_engine,
-                    filling_planes_count,
-                    store,
-                    cube_order,
-                } => CubeStagedContractPreparer::prepare_staged(
-                    hw,
-                    stage,
-                    &specs,
-                    microkernel,
-                    *fill_engine,
-                    *filling_planes_count,
-                    *store,
-                    *cube_order,
-                    effective_contract,
-                    include_estimate,
-                ),
-                CubeTiledContractSettings::StagedWgmma {
-                    microkernel,
-                    cube_order,
-                } => CubeStagedContractPreparer::prepare_wgmma(
-                    hw,
-                    stage,
-                    &specs,
-                    microkernel,
-                    *cube_order,
-                    effective_contract,
-                    include_estimate,
-                ),
-                CubeTiledContractSettings::StagedRegisters { microkernel } => {
-                    CubeStagedRegistersContractPreparer::prepare(
-                        hw,
-                        stage,
-                        &specs,
-                        microkernel,
-                        effective_contract,
-                        include_estimate,
-                    )
-                }
-                CubeTiledContractSettings::StagedInteger { microkernel } => {
-                    CubeStagedIntegerContractPreparer::prepare(
-                        hw,
-                        stage,
-                        &specs,
-                        microkernel,
-                        effective_contract,
-                        include_estimate,
-                    )
-                }
-                CubeTiledContractSettings::Shuffle {
-                    microkernel,
-                    cubes_per_worker_count,
-                    store,
-                } => CubeShuffleContractPreparer::prepare(
-                    hw,
-                    stage,
-                    &specs,
-                    microkernel,
-                    *cubes_per_worker_count,
-                    *store,
-                    effective_contract,
-                    include_estimate,
-                ),
-            },
+            ) => prepare_cube_tiled_contract(
+                hw,
+                stage,
+                &specs,
+                tiled_settings,
+                effective_contract,
+                include_estimate,
+            ),
             (StageKind::WindowReduce(specs), ScopeSettings::Cube(cube)) => {
                 WindowReducePreparer::prepare_cube(
                     hw,
@@ -748,33 +673,155 @@ fn check_nonzero_workers(settings: &ScopeSettings) -> Result<(), Decline> {
     }
 }
 
+fn prepare_unit_selection(
+    hw: &Hardware,
+    stage: &StagePlan,
+    unit: &UnitCompositionSettings,
+    contract: Option<&SinkContract>,
+    include_estimate: bool,
+) -> Result<PreparedStage, Decline> {
+    if RadixTopKSpecs::has_runtime_k(stage) {
+        return Err(Decline::Unserved {
+            why: REGISTER_TOP_K_UNSUPPORTED,
+        });
+    }
+    ReducePreparer::prepare_unit(hw, stage, unit, contract, include_estimate)
+}
+
+fn prepare_unit_copy_cast(
+    hw: &Hardware,
+    stage: &StagePlan,
+    specs: &PlaneCopyCastSpecs,
+    unit: &UnitCompositionSettings,
+    contract: Option<&SinkContract>,
+    include_estimate: bool,
+) -> Result<PreparedStage, Decline> {
+    let Some(unit_specs) = specs.as_unit_strided_cast() else {
+        return Err(Decline::Unserved {
+            why: UNSUPPORTED_STAGE,
+        });
+    };
+    MapPreparer::prepare_unit_strided_cast(hw, stage, &unit_specs, unit, contract, include_estimate)
+}
+
+fn prepare_plane_selection(
+    hw: &Hardware,
+    stage: &StagePlan,
+    plane: &PlaneCompositionSettings,
+    contract: Option<&SinkContract>,
+    include_estimate: bool,
+) -> Result<PreparedStage, Decline> {
+    if RadixTopKSpecs::has_runtime_k(stage) {
+        return Err(Decline::Unserved {
+            why: REGISTER_TOP_K_UNSUPPORTED,
+        });
+    }
+    ReducePreparer::prepare_plane(hw, stage, plane, contract, include_estimate)
+}
+
+fn prepare_cube_tiled_contract(
+    hw: &Hardware,
+    stage: &StagePlan,
+    specs: &TiledContractSpecs,
+    tiled_settings: &CubeTiledContractSettings,
+    contract: Option<&SinkContract>,
+    include_estimate: bool,
+) -> Result<PreparedStage, Decline> {
+    match tiled_settings {
+        CubeTiledContractSettings::Staged {
+            microkernel,
+            fill_engine,
+            filling_planes_count,
+            store,
+            cube_order,
+        } => CubeStagedContractPreparer::prepare_staged(
+            hw,
+            stage,
+            specs,
+            microkernel,
+            *fill_engine,
+            *filling_planes_count,
+            *store,
+            *cube_order,
+            contract,
+            include_estimate,
+        ),
+        CubeTiledContractSettings::StagedWgmma {
+            microkernel,
+            cube_order,
+        } => CubeStagedContractPreparer::prepare_wgmma(
+            hw,
+            stage,
+            specs,
+            microkernel,
+            *cube_order,
+            contract,
+            include_estimate,
+        ),
+        CubeTiledContractSettings::StagedRegisters { microkernel } => {
+            CubeStagedRegistersContractPreparer::prepare(
+                hw,
+                stage,
+                specs,
+                microkernel,
+                contract,
+                include_estimate,
+            )
+        }
+        CubeTiledContractSettings::StagedInteger { microkernel } => {
+            CubeStagedIntegerContractPreparer::prepare(
+                hw,
+                stage,
+                specs,
+                microkernel,
+                contract,
+                include_estimate,
+            )
+        }
+        CubeTiledContractSettings::Shuffle {
+            microkernel,
+            cubes_per_worker_count,
+            store,
+        } => CubeShuffleContractPreparer::prepare(
+            hw,
+            stage,
+            specs,
+            microkernel,
+            *cubes_per_worker_count,
+            *store,
+            contract,
+            include_estimate,
+        ),
+    }
+}
+
 fn unit_settings_for(
     hw: &Hardware,
     stage: &StagePlan,
     kind: &StageKind,
 ) -> Vec<UnitCompositionSettings> {
-    let supported = match kind {
-        StageKind::DualContraction(_) => return DualContractPreparer::unit_settings(hw),
-        StageKind::DualContractionGrad(specs) => {
-            return DualContractGradPreparer::unit_settings(hw, specs);
-        }
-        StageKind::Generate(_) => return GenerateSpecs::unit_settings(hw),
-        StageKind::UnitIndexCompose(_) => return UnitIndexComposeSpecs::unit_settings(hw),
-        StageKind::UnitStridedCast(_) => return UnitStridedCastSpecs::unit_settings(hw),
+    match kind {
+        StageKind::DualContraction(_) => DualContractPreparer::unit_settings(hw),
+        StageKind::DualContractionGrad(specs) => DualContractGradPreparer::unit_settings(hw, specs),
+        StageKind::Generate(_) => GenerateSpecs::unit_settings(hw),
+        StageKind::UnitIndexCompose(_) => UnitIndexComposeSpecs::unit_settings(hw),
+        StageKind::UnitStridedCast(_) => UnitStridedCastSpecs::unit_settings(hw),
         StageKind::PlaneCopyCast(specs) if specs.paired.is_none() => {
-            return UnitStridedCastSpecs::unit_settings(hw);
+            UnitStridedCastSpecs::unit_settings(hw)
         }
-        StageKind::ZeroFill | StageKind::UnitCodec(_) => true,
-        StageKind::DomainTransform(specs) => specs.is_unit_stage(),
-        StageKind::Selection => {
-            !RadixTopKSpecs::has_runtime_k(stage) && ReduceSpecs::extract(stage).is_ok()
+        StageKind::ZeroFill | StageKind::UnitCodec(_) => default_unit_settings(hw),
+        StageKind::DomainTransform(specs) if specs.is_unit_stage() => default_unit_settings(hw),
+        StageKind::Selection
+            if !RadixTopKSpecs::has_runtime_k(stage) && ReduceSpecs::extract(stage).is_ok() =>
+        {
+            default_unit_settings(hw)
         }
-        StageKind::Reduce => ReduceSpecs::extract(stage).is_ok(),
-        _ => false,
-    };
-    if !supported {
-        return Vec::new();
+        StageKind::Reduce if ReduceSpecs::extract(stage).is_ok() => default_unit_settings(hw),
+        _ => Vec::new(),
     }
+}
+
+fn default_unit_settings(hw: &Hardware) -> Vec<UnitCompositionSettings> {
     let max_units = hw.properties.hardware.max_units_per_cube.max(1);
     let mut listed: Vec<UnitCompositionSettings> = DEFAULT_UNIT_COUNTS
         .into_iter()
@@ -798,30 +845,32 @@ fn plane_settings_for(
     stage: &StagePlan,
     kind: &StageKind,
 ) -> Vec<PlaneCompositionSettings> {
-    let supported = match kind {
+    match kind {
         StageKind::DualContractionGrad(specs) => {
-            return DualContractGradPreparer::plane_settings(hw, specs);
+            DualContractGradPreparer::plane_settings(hw, specs)
         }
-        StageKind::OnlineSoftmaxMerge(_) => {
-            return OnlineSoftmaxMergePreparer::plane_settings(hw);
+        StageKind::OnlineSoftmaxMerge(_) => OnlineSoftmaxMergePreparer::plane_settings(hw),
+        StageKind::RowDotReduce(_) => RowDotSpecs::plane_settings(hw),
+        StageKind::PlaneCopyCast(_) => PlaneCopyCastSpecs::plane_settings(hw),
+        StageKind::Contract(_) => ContractSpecs::plane_settings(hw),
+        StageKind::Generate(_) => GenerateSpecs::plane_settings(hw),
+        StageKind::Selection
+            if !RadixTopKSpecs::has_runtime_k(stage) && supports_plane_reduce(hw, stage) =>
+        {
+            default_plane_settings()
         }
-        StageKind::RowDotReduce(_) => return RowDotSpecs::plane_settings(hw),
-        StageKind::PlaneCopyCast(_) => return PlaneCopyCastSpecs::plane_settings(hw),
-        StageKind::Contract(_) => return ContractSpecs::plane_settings(hw),
-        StageKind::Generate(_) => return GenerateSpecs::plane_settings(hw),
-        StageKind::Selection => {
-            !RadixTopKSpecs::has_runtime_k(stage) && supports_plane_reduce(hw, stage)
+        StageKind::Reduce if supports_plane_reduce(hw, stage) => default_plane_settings(),
+        StageKind::RowReduce
+            if hw.plane_dim().is_ok()
+                && RowReduceSpecs::extract(stage).is_ok_and(|s| s.store == RowStore::Plain) =>
+        {
+            default_plane_settings()
         }
-        StageKind::Reduce => supports_plane_reduce(hw, stage),
-        StageKind::RowReduce => {
-            hw.plane_dim().is_ok()
-                && RowReduceSpecs::extract(stage).is_ok_and(|s| s.store == RowStore::Plain)
-        }
-        _ => false,
-    };
-    if !supported {
-        return Vec::new();
+        _ => Vec::new(),
     }
+}
+
+fn default_plane_settings() -> Vec<PlaneCompositionSettings> {
     DEFAULT_PLANE_COUNTS
         .into_iter()
         .map(|planes_per_cube_count| PlaneCompositionSettings {
@@ -952,43 +1001,36 @@ fn prepare_hypercube_selection(
     )
 }
 
+fn supports_register_selection(stage: &StagePlan) -> bool {
+    RadixTopKSpecs::extract(stage)
+        .is_ok_and(|specs| !specs.has_runtime_k && specs.slot_count <= MAX_REGISTER_TOP_K_COUNT)
+}
+
 fn selection_cube_settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
-    let mut listed = Vec::new();
-    let can_register = !RadixTopKSpecs::has_runtime_k(stage)
-        && RadixTopKSpecs::extract(stage)
-            .is_ok_and(|specs| specs.slot_count <= MAX_REGISTER_TOP_K_COUNT)
-        && supports_plane_reduce(hw, stage);
-    if can_register {
-        listed.extend(cube_settings_for(&DEFAULT_PLANE_COUNTS));
-    }
-    if RadixTopKPreparer::supports_cube(hw, stage) {
-        listed.push(CubeCompositionSettings {
-            top_k_method: CubeTopKMethod::Radix,
-            ..CubeCompositionSettings::DEFAULT
-        });
-    }
-    listed
+    let register = (supports_register_selection(stage) && supports_plane_reduce(hw, stage))
+        .then(|| cube_settings_for(&DEFAULT_PLANE_COUNTS))
+        .into_iter()
+        .flatten();
+    let radix = RadixTopKPreparer::supports_cube(hw, stage).then_some(CubeCompositionSettings {
+        top_k_method: CubeTopKMethod::Radix,
+        ..CubeCompositionSettings::DEFAULT
+    });
+    register.chain(radix).collect()
 }
 
 fn selection_hypercube_settings(
     hw: &Hardware,
     stage: &StagePlan,
 ) -> Vec<HypercubeCompositionSettings> {
-    let mut listed = Vec::new();
-    let can_register = !RadixTopKSpecs::has_runtime_k(stage)
-        && RadixTopKSpecs::extract(stage)
-            .is_ok_and(|specs| specs.slot_count <= MAX_REGISTER_TOP_K_COUNT)
-        && supports_hypercube_reduce_inner(hw, stage);
-    if can_register {
-        listed.push(HypercubeCompositionSettings::DEFAULT);
-    }
-    if RadixTopKPreparer::supports_hypercube(hw, stage) {
-        listed.push(HypercubeCompositionSettings {
+    let register = (supports_register_selection(stage)
+        && supports_hypercube_reduce_inner(hw, stage))
+    .then_some(HypercubeCompositionSettings::DEFAULT);
+    let radix =
+        RadixTopKPreparer::supports_hypercube(hw, stage).then_some(HypercubeCompositionSettings {
             top_k_method: CubeTopKMethod::Radix,
             ..HypercubeCompositionSettings::DEFAULT
         });
-    }
-    listed
+    register.into_iter().chain(radix).collect()
 }
 
 fn supports_plane_reduce(hw: &Hardware, stage: &StagePlan) -> bool {

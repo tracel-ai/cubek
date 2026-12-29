@@ -4,8 +4,8 @@ use cubecl::ir::ElemType;
 use cubecl::quant::scheme::QuantStore;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::space::CubeOrder;
-use cubecl::tile::{Dimension, Partitioning};
+use cubecl::tile::space::{CubeOrder, UnitCube};
+use cubecl::tile::{Dimension, Levels, Partitioning, Space};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
 use cubek_std::operand::{
@@ -115,7 +115,7 @@ impl<'a> ExtractedOperand<'a> {
     /// Returns `true` when this operand uses [`ProjectionKind::Direct`].
     #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn is_direct_projection(&self) -> bool {
-        matches!(self.spec.projection, ProjectionKind::Direct)
+        self.spec.projection == ProjectionKind::Direct
     }
 
     /// Returns a borrowed [`WindowedProjectionView`] or [`Decline::Unserved`] with `why`.
@@ -176,10 +176,9 @@ impl<'a> ExtractedOperand<'a> {
     #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn native_binding(&self, why: &'static str) -> Result<&'a OperandBindingSpec, Decline> {
         let binding = self.binding_or(why)?;
-        match binding.scheme.store == QuantStore::Native {
-            true => Ok(binding),
-            false => Err(Decline::Unserved { why }),
-        }
+        (binding.scheme.store == QuantStore::Native)
+            .then_some(binding)
+            .ok_or(Decline::Unserved { why })
     }
 
     /// Returns the floating-point storage [`ElemType`] of a native binding, or
@@ -191,10 +190,28 @@ impl<'a> ExtractedOperand<'a> {
     #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn native_float_elem(&self, why: &'static str) -> Result<ElemType, Decline> {
         let binding = self.native_binding(why)?;
-        match binding.storage_elem.is_float() {
-            true => Ok(binding.storage_elem),
-            false => Err(Decline::Unserved { why }),
-        }
+        binding
+            .storage_elem
+            .is_float()
+            .then_some(binding.storage_elem)
+            .ok_or(Decline::Unserved { why })
+    }
+
+    /// Returns the runtime binding when its storage element equals `expected`, or
+    /// [`Decline::Unserved`] with `why`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `why` when unbound or element types differ.
+    pub fn elem_matching(
+        &self,
+        expected: ElemType,
+        why: &'static str,
+    ) -> Result<&'a OperandBindingSpec, Decline> {
+        let binding = self.binding_or(why)?;
+        (binding.storage_elem == expected)
+            .then_some(binding)
+            .ok_or(Decline::Unserved { why })
     }
 
     /// Returns the native binding when its storage element equals `expected`, or
@@ -210,10 +227,9 @@ impl<'a> ExtractedOperand<'a> {
         why: &'static str,
     ) -> Result<&'a OperandBindingSpec, Decline> {
         let binding = self.native_binding(why)?;
-        match binding.storage_elem == expected {
-            true => Ok(binding),
-            false => Err(Decline::Unserved { why }),
-        }
+        (binding.storage_elem == expected)
+            .then_some(binding)
+            .ok_or(Decline::Unserved { why })
     }
 
     /// Returns the operand's dimensions when it is non-scalar, or [`Decline::Unserved`] with `why`.
@@ -223,10 +239,9 @@ impl<'a> ExtractedOperand<'a> {
     /// Returns [`Decline::Unserved`] with `why` when the operand is a scalar leaf.
     #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn non_scalar_dims(&self, why: &'static str) -> Result<&'a [Dimension], Decline> {
-        match self.spec.is_scalar {
-            false => Ok(self.spec.dims.as_slice()),
-            true => Err(Decline::Unserved { why }),
-        }
+        (!self.spec.is_scalar)
+            .then_some(self.spec.dims.as_slice())
+            .ok_or(Decline::Unserved { why })
     }
 
     /// Checks that this operand's dimensions equal `expected`, returning [`Decline::Unserved`]
@@ -236,10 +251,9 @@ impl<'a> ExtractedOperand<'a> {
     ///
     /// Returns [`Decline::Unserved`] with `why` when the dimensions differ from `expected`.
     pub fn require_dims(&self, expected: &[Dimension], why: &'static str) -> Result<(), Decline> {
-        match self.spec.dims.as_slice() == expected {
-            true => Ok(()),
-            false => Err(Decline::Unserved { why }),
-        }
+        (self.spec.dims.as_slice() == expected)
+            .then_some(())
+            .ok_or(Decline::Unserved { why })
     }
 
     /// Checks that this operand is a bound scalar integer operand and returns its storage
@@ -253,10 +267,9 @@ impl<'a> ExtractedOperand<'a> {
         let binding = self.binding_or(why)?;
         let elem = binding.storage_elem;
         let is_int = matches!(elem, ElemType::Int(_) | ElemType::UInt(_));
-        match self.spec.is_scalar && is_int {
-            true => Ok(elem),
-            false => Err(Decline::Unserved { why }),
-        }
+        (self.spec.is_scalar && is_int)
+            .then_some(elem)
+            .ok_or(Decline::Unserved { why })
     }
 }
 
@@ -361,7 +374,11 @@ impl<'a> StageExtractor<'a> {
         elem_bytes: usize,
     ) {
         if binding.alignment_bytes > 0 {
-            require_byte_alignment(vectorization, operand, binding.alignment_bytes, elem_bytes);
+            let elems = (binding.alignment_bytes as usize) / elem_bytes;
+            vectorization.require(VectorRequirement::Aligned {
+                operand,
+                alignment: ElemAlignment::dense_rows(elems.max(1)),
+            });
         }
         let start = ElemAlignment::at_start(binding.placement.start_bytes, elem_bytes);
         vectorization.require(VectorRequirement::Aligned {
@@ -397,17 +414,24 @@ impl<'a> StageExtractor<'a> {
         element: ElemType,
         line_extent: usize,
     ) -> Option<&'a OperandBindingSpec> {
-        let binding = self.binding(id);
-        match binding {
-            Some(binding) => {
-                apply_bound_line_alignment(vectorization, operand, binding, element, line_extent);
-            }
-            None => vectorization.require(VectorRequirement::Aligned {
+        if let Some(binding) = self.binding(id) {
+            Self::apply_single_binding_alignment(
+                vectorization,
                 operand,
-                alignment: ElemAlignment::dense_rows(line_extent.max(1)),
-            }),
+                binding,
+                element.size().max(1),
+            );
+            vectorization.require(VectorRequirement::Access {
+                operand,
+                elements: line_extent,
+            });
+            return Some(binding);
         }
-        binding
+        vectorization.require(VectorRequirement::Aligned {
+            operand,
+            alignment: ElemAlignment::dense_rows(line_extent.max(1)),
+        });
+        None
     }
 
     /// Adds masked vectorization requirements for every operand in `operands` along `dim` when
@@ -428,6 +452,28 @@ impl<'a> StageExtractor<'a> {
                 dim,
             ));
         }
+    }
+
+    /// Builds a leaf-to-cubes [`Partitioning`] over `space`.
+    pub fn cube_partitioning(
+        space: Space,
+        leaf: &[(Dimension, usize)],
+        cubes: &[Dimension],
+    ) -> Partitioning {
+        Partitioning::new(space, Levels::leaf(leaf).cubes(cubes).build())
+    }
+
+    /// Builds a leaf-to-units [`Partitioning`] over `space`.
+    pub fn unit_partitioning(
+        space: Space,
+        leaf: &[(Dimension, usize)],
+        dims: &[Dimension],
+        unit_cube: UnitCube,
+    ) -> Partitioning {
+        Partitioning::new(
+            space,
+            Levels::leaf(leaf).launch_units(dims, unit_cube).build(),
+        )
     }
 
     /// Returns a clone of `partitioning` with `dynamic` marked as runtime-dynamic dimensions.
@@ -602,11 +648,13 @@ impl<'a> StageExtractor<'a> {
             est
         });
         let concrete_space = launch.partitioning.space().clone();
-        let kernel_partitioning = match meta.compiled_partitioning {
-            Some(compiled) => compiled,
-            None if dynamic_dims.is_empty() => launch.partitioning,
-            None => Self::with_dynamic_dims(&launch.partitioning, dynamic_dims),
-        };
+        let kernel_partitioning = meta.compiled_partitioning.unwrap_or_else(|| {
+            if dynamic_dims.is_empty() {
+                launch.partitioning
+            } else {
+                Self::with_dynamic_dims(&launch.partitioning, dynamic_dims)
+            }
+        });
         let blueprint = CompositionBlueprint::single_with(
             launch.scope,
             kernel_partitioning,
@@ -646,38 +694,6 @@ impl<'a> StageExtractor<'a> {
             .any(|spec| spec.id == id && spec.is_scalar);
         is_boundary && !is_scalar
     }
-}
-
-fn require_byte_alignment<O: Copy + Eq>(
-    vectorization: &mut Vectorization<O>,
-    operand: O,
-    alignment_bytes: u32,
-    elem_bytes: usize,
-) {
-    let elems = (alignment_bytes as usize) / elem_bytes;
-    vectorization.require(VectorRequirement::Aligned {
-        operand,
-        alignment: ElemAlignment::dense_rows(elems.max(1)),
-    });
-}
-
-fn apply_bound_line_alignment<O: Copy + Eq>(
-    vectorization: &mut Vectorization<O>,
-    operand: O,
-    binding: &OperandBindingSpec,
-    element: ElemType,
-    line_extent: usize,
-) {
-    StageExtractor::apply_single_binding_alignment(
-        vectorization,
-        operand,
-        binding,
-        element.size().max(1),
-    );
-    vectorization.require(VectorRequirement::Access {
-        operand,
-        elements: line_extent,
-    });
 }
 
 fn validate_sink_output(
