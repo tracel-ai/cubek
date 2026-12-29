@@ -63,6 +63,7 @@ fn the_lead_reads_a_transposed_view_and_scales_of_two_elements() {
             Stored::PackedViewedTransposed {
                 format: HALF_SCALES,
                 seed: 5,
+                scale_pitch_bytes: None,
             },
         ),
         PackedProduct::of(
