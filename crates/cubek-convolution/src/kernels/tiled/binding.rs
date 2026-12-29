@@ -1,5 +1,5 @@
 use super::tensors::ConvOperands;
-use super::tensors::axes::{refuse_tiled, rewritten};
+use super::tensors::axes::Axis;
 use super::{ConvPhasing, ConvProblem, ConvTensors};
 use cubecl::ir::{ElemType, FloatKind, UIntKind};
 use cubecl::prelude::TensorBinding;
@@ -75,15 +75,20 @@ fn bounded_extents_for(prepared: &PreparedLaunch) -> Vec<u32> {
 ///
 /// # Assumptions
 ///
-/// - `operand` is not tiled, and has one axis a label, `axis` one of them.
+/// - `operand` has one axis a label, and `axis` is one of them.
+///
+/// # Errors
+///
+/// [`ConvDecline::PermutedTiled`](super::ConvDecline::PermutedTiled), where `operand` is tiled.
 fn last_axis_at(
     axis: usize,
     operand: TensorBinding,
     mut labels: Vec<Dimension>,
-) -> (TensorBinding, Vec<Dimension>) {
+) -> Result<(TensorBinding, Vec<Dimension>), Decline> {
+    Axis::refuse_tiled(&operand)?;
     labels[axis..].rotate_right(1);
-    let operand = rewritten(operand, |axes| axes[axis..].rotate_right(1));
-    (operand, labels)
+    let operand = Axis::rewrite(operand, |axes| axes[axis..].rotate_right(1));
+    Ok((operand, labels))
 }
 
 impl ConvBinding {
@@ -192,10 +197,7 @@ impl ConvBinding {
         let phased = roles.phasing != ConvPhasing::Whole;
         let (rhs_axes, out_axes) = (roles.rhs_axes(), roles.out_axes());
         let (out_buffer, out_axes) = match Self::is_transposed(prepared) {
-            true => {
-                refuse_tiled(&operands.out)?;
-                last_axis_at(out_axes.len() - 2, operands.out, out_axes)
-            }
+            true => last_axis_at(out_axes.len() - 2, operands.out, out_axes)?,
             false => (operands.out, out_axes),
         };
         let weight = launcher.arg(operands.rhs, rhs.bound());

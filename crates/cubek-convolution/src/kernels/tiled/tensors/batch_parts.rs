@@ -1,4 +1,4 @@
-use super::axes::{cut, rewritten};
+use super::axes::Axis;
 use super::{ConvOperands, ConvTensors};
 use crate::components::ConvolutionOperation;
 use crate::kernels::tiled::ConvGrouping;
@@ -114,8 +114,8 @@ fn part_count(batch: usize, wanted: usize, part_bytes: usize) -> usize {
 
 /// A `[batch, outs.., channels]` activation as `count` groups `[batch, outs.., group, channels]`.
 fn grouped_before_channels(tensor: TensorBinding, count: usize) -> TensorBinding {
-    rewritten(tensor, |axes| {
-        let [group, batch] = cut(axes[0], count);
+    Axis::rewrite(tensor, |axes| {
+        let [group, batch] = axes[0].cut(count);
         axes[0] = batch;
         axes.insert(axes.len() - 1, group);
     })
@@ -123,24 +123,30 @@ fn grouped_before_channels(tensor: TensorBinding, count: usize) -> TensorBinding
 
 /// A `[batch, outs.., channels]` activation as `count` groups `[group, batch, outs.., channels]`.
 fn grouped_first(tensor: TensorBinding, count: usize) -> TensorBinding {
-    rewritten(tensor, |axes| {
-        axes.splice(0..1, cut(axes[0], count));
+    Axis::rewrite(tensor, |axes| {
+        axes.splice(0..1, axes[0].cut(count));
     })
 }
 
 /// A `[taps.., ci, co]` view of a gradient as `[1, co, taps.., ci]`.
 fn filters_first(tensor: TensorBinding) -> TensorBinding {
-    rewritten(tensor, |axes| {
+    Axis::rewrite(tensor, |axes| {
         axes.rotate_right(1);
-        let span = axes[0].0 * axes[0].1;
-        axes.insert(0, (1, span));
+        let span = axes[0].extent * axes[0].stride;
+        axes.insert(
+            0,
+            Axis {
+                extent: 1,
+                stride: span,
+            },
+        );
     })
 }
 
 /// The `[parts, co, taps.., ci]` gradients as the `[parts, taps.., ci, co]` a grouped weight
 /// gradient writes.
 fn filters_last(tensor: TensorBinding) -> TensorBinding {
-    rewritten(tensor, |axes| axes[1..].rotate_left(1))
+    Axis::rewrite(tensor, |axes| axes[1..].rotate_left(1))
 }
 
 #[cfg(test)]

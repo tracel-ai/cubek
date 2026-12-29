@@ -6,41 +6,60 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, Strides};
 use cubek_microkernel::matmul::MatmulOperand;
 
-/// Refuses a tiled `tensor`: a rewrite of its axes by shape and strides alone reads a plain layout.
-pub fn refuse_tiled(tensor: &TensorBinding) -> Result<(), Decline> {
-    match tensor.tiling.is_tiled() {
-        true => Err(ConvDecline::PermutedTiled.into()),
-        false => Ok(()),
+/// One axis of a plain tensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Axis {
+    pub extent: usize,
+    pub stride: usize,
+}
+
+impl Axis {
+    /// `tensor` with its axes rewritten by `rewrite`.
+    ///
+    /// # Assumptions
+    ///
+    /// `tensor` is not tiled.
+    pub fn rewrite(
+        mut tensor: TensorBinding,
+        rewrite: impl FnOnce(&mut Vec<Axis>),
+    ) -> TensorBinding {
+        let mut axes: Vec<_> = (tensor.shape.iter())
+            .zip(tensor.strides.iter())
+            .map(|(&extent, &stride)| Self { extent, stride })
+            .collect();
+        rewrite(&mut axes);
+        let (shape, strides): (Vec<_>, Vec<_>) =
+            axes.iter().map(|axis| (axis.extent, axis.stride)).unzip();
+        tensor.shape = Shape::from(shape);
+        tensor.strides = Strides::new(&strides);
+        tensor
     }
-}
 
-/// `tensor` with its axes, as `(extent, stride)`, rewritten by `rewrite`.
-///
-/// # Assumptions
-///
-/// `tensor` is not tiled.
-pub fn rewritten(
-    mut tensor: TensorBinding,
-    rewrite: impl FnOnce(&mut Vec<(usize, usize)>),
-) -> TensorBinding {
-    let mut axes: Vec<_> = (tensor.shape.iter().copied())
-        .zip(tensor.strides.iter().copied())
-        .collect();
-    rewrite(&mut axes);
-    let (shape, strides): (Vec<_>, Vec<_>) = axes.into_iter().unzip();
-    tensor.shape = Shape::from(shape);
-    tensor.strides = Strides::new(&strides);
-    tensor
-}
+    /// Refuses a tiled `tensor`, whose axes shape and strides alone do not state.
+    ///
+    /// # Errors
+    ///
+    /// [`ConvDecline::PermutedTiled`], where `tensor` is tiled.
+    pub fn refuse_tiled(tensor: &TensorBinding) -> Result<(), Decline> {
+        match tensor.tiling.is_tiled() {
+            true => Err(ConvDecline::PermutedTiled.into()),
+            false => Ok(()),
+        }
+    }
 
-/// An axis, as `(extent, stride)`, cut into `count` groups: the groups' axis, then one group's.
-///
-/// # Assumptions
-///
-/// `count` divides the extent.
-pub fn cut((extent, stride): (usize, usize), count: usize) -> [(usize, usize); 2] {
-    let held = extent / count;
-    [(count, stride * held), (held, stride)]
+    /// This axis cut into `count` groups: the groups' axis, then one group's.
+    ///
+    /// # Assumptions
+    ///
+    /// `count` divides the extent.
+    pub fn cut(self, count: usize) -> [Self; 2] {
+        let extent = self.extent / count;
+        let groups = Self {
+            extent: count,
+            stride: self.stride * extent,
+        };
+        [groups, Self { extent, ..self }]
+    }
 }
 
 /// `tensor` with its channel axis cut into `[groups, channels / groups]` where `grouping` is
@@ -61,13 +80,13 @@ pub fn split_channels(
     let ConvGrouping::Grouped(groups) = grouping else {
         return Ok(tensor);
     };
-    refuse_tiled(&tensor)?;
+    Axis::refuse_tiled(&tensor)?;
     let axis = match axis {
         ChannelAxis::First => 0,
         ChannelAxis::Last => tensor.shape.len() - 1,
     };
-    Ok(rewritten(tensor, |axes| {
-        axes.splice(axis..=axis, cut(axes[axis], groups));
+    Ok(Axis::rewrite(tensor, |axes| {
+        axes.splice(axis..=axis, axes[axis].cut(groups));
     }))
 }
 
@@ -86,7 +105,7 @@ fn permute(
     if buffer_dims.iter().copied().eq(0..tensor.shape.len()) {
         return Ok(tensor);
     }
-    refuse_tiled(&tensor)?;
+    Axis::refuse_tiled(&tensor)?;
     tensor.shape = Shape::from(order.view(spatial_dims, grouping, &tensor.shape));
     tensor.strides = Strides::new(&order.view(spatial_dims, grouping, &tensor.strides));
     Ok(tensor)
