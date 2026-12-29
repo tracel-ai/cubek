@@ -15,6 +15,15 @@ const BIAS_OUTSIDE_PLANES: &str =
 const STAGE_TOO_LARGE: &str =
     "one step of the setting's stages takes more shared memory than a cube of the device holds";
 
+/// The cells of `dimension` one step of a units' block covers: `depth` along `K`, one along any
+/// other contracted dimension.
+fn step_along(specs: &ContractSpecs, dimension: Dimension, depth: usize) -> usize {
+    match dimension == specs.dimensions.k {
+        true => depth,
+        false => 1,
+    }
+}
+
 /// The steps of a units' block one stage holds along each contracted dimension.
 ///
 /// # Guarantees
@@ -23,7 +32,7 @@ const STAGE_TOO_LARGE: &str =
 ///   a run of the walk.
 struct UnitStage {
     /// Outermost first, one for each contracted dimension.
-    counts: Vec<(Dimension, usize)>,
+    pub counts: Vec<(Dimension, usize)>,
 }
 
 impl UnitStage {
@@ -36,17 +45,17 @@ impl UnitStage {
         most: usize,
         fits: impl Fn(usize) -> bool,
     ) -> Self {
-        let k = specs.dimensions.k;
         let mut held = 1;
         let mut whole = true;
         let mut counts = Vec::with_capacity(specs.contracted_dims.len());
         for &dimension in specs.contracted_dims.iter().rev() {
-            let step = if dimension == k { depth } else { 1 };
-            let total = space.extent(dimension).div_ceil(step);
+            let total = space
+                .extent(dimension)
+                .div_ceil(step_along(specs, dimension, depth));
             let count = match whole {
                 true => (1..=total.min(most / held))
                     .rev()
-                    .find(|&count| total % count == 0 && fits(held * count))
+                    .find(|&count| total.is_multiple_of(count) && fits(held * count))
                     .unwrap_or(1),
                 false => 1,
             };
@@ -93,9 +102,9 @@ impl UnitStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RowSpread {
     /// Units and planes along the rows.
-    rows: [usize; 2],
+    pub rows: [usize; 2],
     /// Units and planes along the dimension before the rows.
-    across: [usize; 2],
+    pub across: [usize; 2],
 }
 
 impl RowSpread {
@@ -212,10 +221,10 @@ impl<'a> CubeUnitsPreparer<'a> {
             (dimensions.m, settings.block.rows.get()),
             (dimensions.n, settings.block.columns.get()),
         ];
-        leaf.extend(specs.contracted_dims.iter().map(|&dimension| {
-            let step = if dimension == dimensions.k { depth } else { 1 };
-            (dimension, step)
-        }));
+        leaf.extend(
+            (specs.contracted_dims.iter())
+                .map(|&dimension| (dimension, step_along(specs, dimension, depth))),
+        );
         let stage_bytes = |steps: usize| {
             let block = block_of(steps);
             MatmulStage::new(
@@ -252,60 +261,20 @@ impl<'a> CubeUnitsPreparer<'a> {
         );
         let block = block_of(held.steps());
         let is_transposed = specs.inner_lhs == dimensions.m;
-        // Lines across the contraction lie a step at a time, as global memory holds them: units
-        // filling the stage in turn then read runs of it.
-        let edge = |dimension| match is_transposed && specs.contracted_dims.contains(&dimension) {
-            true => 1,
-            false if dimension == dimensions.m => settings.block.rows.get() * spread.row_count(),
-            false if Some(dimension) == specs.across => spread.across_count(),
-            false => held.edge(dimension, &leaf, &block, dimensions),
-        };
-        let storage = StageStorage::Tiled {
-            block: space
-                .dimensions()
-                .map(|dimension| (dimension, edge(dimension)))
-                .collect(),
-            chunks: RowChunks::InOrder,
-            order: StageOrder::AsSource,
-        };
+        let storage = self.storage(space, &leaf, &held, &block, &spread, is_transposed);
+        let partitioning = Partitioning::new(space.clone(), self.levels(&leaf, &held, &spread));
 
-        let has_position_rows = specs.is_flattened && specs.dynamic_dims.contains(&dimensions.m);
-        let mut grid = match has_position_rows {
-            true => vec![dimensions.m, dimensions.n],
-            false => vec![dimensions.n, dimensions.m],
-        };
-        grid.extend(specs.across);
-        let laid = |level: usize, columns: usize| {
-            specs
-                .across
-                .filter(|_| spread.across_count() > 1)
-                .map(|across| (across, spread.across[level]))
-                .into_iter()
-                .chain([(dimensions.m, spread.rows[level]), (dimensions.n, columns)])
-                .collect::<Vec<_>>()
-        };
-        let levels = Levels::leaf(&leaf)
-            .walk(&held.counts)
-            .units(&laid(0, units.along_n.get()))
-            .planes(&laid(1, planes.along_n.get()))
-            .walk_every(&specs.contracted_dims)
-            .cubes(&grid)
-            .batches(&specs.outer)
-            .build();
-        let partitioning = Partitioning::new(space.clone(), levels);
-
+        let microkernel =
+            CubeUnitsMatmulMicrokernel::new(unit, (!is_transposed).then_some(dimensions.m));
         let widths = settle_widths(
             hw,
             specs,
             &partitioning,
-            units_vectorization(specs, &unit, is_transposed),
+            units_vectorization(specs, &microkernel, is_transposed),
         );
         let node = MicrokernelNode::Contract(ContractMicrokernel::CubeUnits(Box::new(
             CubeUnitsContractNode {
-                microkernel: CubeUnitsMatmulMicrokernel::new(
-                    unit,
-                    (!is_transposed).then_some(dimensions.m),
-                ),
+                microkernel,
                 is_transposed,
                 epilogue: specs.epilogue,
                 bias_dims: specs.bias_dims.clone(),
@@ -380,20 +349,86 @@ impl CubeUnitsPreparer<'_> {
         }
         Ok(units as u32)
     }
+
+    /// How a stage lays the `block` a cube holds of both operands. Lines across the contraction lie
+    /// a step at a time, as global memory holds them: units filling the stage in turn then read
+    /// runs of it.
+    fn storage(
+        &self,
+        space: &Space,
+        leaf: &[(Dimension, usize)],
+        held: &UnitStage,
+        block: &ContractBlock,
+        spread: &RowSpread,
+        is_transposed: bool,
+    ) -> StageStorage {
+        let Self {
+            specs, settings, ..
+        } = *self;
+        let dimensions = specs.dimensions;
+        let edge = |dimension| match is_transposed && specs.contracted_dims.contains(&dimension) {
+            true => 1,
+            false if dimension == dimensions.m => settings.block.rows.get() * spread.row_count(),
+            false if Some(dimension) == specs.across => spread.across_count(),
+            false => held.edge(dimension, leaf, block, dimensions),
+        };
+        StageStorage::Tiled {
+            block: space
+                .dimensions()
+                .map(|dimension| (dimension, edge(dimension)))
+                .collect(),
+            chunks: RowChunks::InOrder,
+            order: StageOrder::AsSource,
+        }
+    }
+
+    /// The levels from a unit's step of `leaf` up to the batches, a stage of `held` steps walked
+    /// by units and planes laid as `spread`.
+    fn levels(
+        &self,
+        leaf: &[(Dimension, usize)],
+        held: &UnitStage,
+        spread: &RowSpread,
+    ) -> Vec<Level> {
+        let Self {
+            specs, settings, ..
+        } = *self;
+        let dimensions = specs.dimensions;
+        let has_position_rows = specs.is_flattened && specs.dynamic_dims.contains(&dimensions.m);
+        let mut grid = match has_position_rows {
+            true => vec![dimensions.m, dimensions.n],
+            false => vec![dimensions.n, dimensions.m],
+        };
+        grid.extend(specs.across);
+        let laid = |level: usize, columns: usize| {
+            specs
+                .across
+                .filter(|_| spread.across_count() > 1)
+                .map(|across| (across, spread.across[level]))
+                .into_iter()
+                .chain([(dimensions.m, spread.rows[level]), (dimensions.n, columns)])
+                .collect::<Vec<_>>()
+        };
+        Levels::leaf(leaf)
+            .walk(&held.counts)
+            .units(&laid(0, settings.units.along_n.get()))
+            .planes(&laid(1, settings.planes.along_n.get()))
+            .walk_every(&specs.contracted_dims)
+            .cubes(&grid)
+            .batches(&specs.outer)
+            .build()
+    }
 }
 
-/// The lines `unit` reads and writes, whole ones only along the dimension its registers step the
-/// operand through.
+/// The lines `microkernel` reads and writes, whole ones only along the dimension its registers step
+/// the operand through.
 fn units_vectorization(
     specs: &ContractSpecs,
-    unit: &UnitRegistersMatmulMicrokernel,
+    microkernel: &CubeUnitsMatmulMicrokernel,
     is_transposed: bool,
 ) -> Vectorization<MatmulOperand> {
     let mut vectorization = Vectorization::new();
-    match is_transposed {
-        true => require_transposed_lines(unit, &mut vectorization),
-        false => unit.vectorize(&(), &mut vectorization),
-    }
+    microkernel.vectorize(is_transposed, &mut vectorization);
     let out_lines = match is_transposed {
         true => specs.dimensions.m,
         false => specs.dimensions.n,
@@ -404,31 +439,6 @@ fn units_vectorization(
         });
     }
     vectorization
-}
-
-/// What `unit` asks of the operands of a product it multiplies transposed: the lhs lined with the
-/// output along the rows, and the rhs in lines of the block's columns, each value of one a column.
-fn require_transposed_lines(
-    unit: &UnitRegistersMatmulMicrokernel,
-    vectorization: &mut Vectorization<MatmulOperand>,
-) {
-    let requirements = [
-        VectorRequirement::Access {
-            operand: MatmulOperand::Out,
-            elements: unit.block().rows.get(),
-        },
-        VectorRequirement::Together {
-            operand: MatmulOperand::Lhs,
-            with: MatmulOperand::Out,
-        },
-        VectorRequirement::Access {
-            operand: MatmulOperand::Rhs,
-            elements: unit.block().columns.get(),
-        },
-    ];
-    for requirement in requirements {
-        vectorization.require(requirement);
-    }
 }
 
 #[cfg(test)]

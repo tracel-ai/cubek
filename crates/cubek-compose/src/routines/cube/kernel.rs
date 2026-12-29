@@ -361,17 +361,12 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
     let input = operands.input0_tile(partitioning);
     let rhs = operands.input1_tile(partitioning);
     let out = served.tile();
-    let bias: ComptimeOption<Tile> = match node.epilogue {
-        ContractEpilogue::BiasAdd { dim } => {
-            let epilogue = comptime!(BiasEpilogue::new(dim));
-            ComptimeOption::new_Some(epilogue.runtime().bias_tile::<EO>(
-                operands.input2_tensor(),
-                partitioning,
-                node.bias_dims.clone(),
-            ))
-        }
-        ContractEpilogue::None => ComptimeOption::new_None(),
-    };
+    let bias = bias_of::<EO>(
+        operands,
+        partitioning,
+        node.epilogue,
+        node.bias_dims.clone(),
+    );
 
     for cube in partitioning {
         node.walk.runtime().matmul::<EA, D>(
@@ -382,16 +377,7 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
             &cube,
             storage.clone(),
         );
-        #[comptime]
-        match node.epilogue {
-            ContractEpilogue::BiasAdd { dim } => {
-                let epilogue = comptime!(BiasEpilogue::new(dim));
-                epilogue
-                    .runtime()
-                    .apply_cube_bias::<EO>(&bias, &out, &cube, node.walk.drain());
-            }
-            ContractEpilogue::None => {}
-        }
+        add_bias::<EO>(&bias, &out, &cube, node.epilogue, node.walk.drain());
     }
 }
 

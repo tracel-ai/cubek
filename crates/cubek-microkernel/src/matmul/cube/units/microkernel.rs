@@ -5,6 +5,10 @@ use cubecl::tile::{Dimension, Region, Semiring, SoftwareMatmul, StageStorage, St
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_std::UNIT_REGISTERS;
 
+/// The most partials a unit keeps, half its registers and one more: past that too few are left to
+/// read its operands in.
+const MAX_PARTIAL_COUNT: usize = UNIT_REGISTERS as usize / 2 + 1;
+
 /// One cube's box of the output, `c = a · b` over `run`, its run of the contraction: the cube
 /// stages both operands in shared memory a step of `run` at a time, and every unit contracts its
 /// own block out of each stage in its registers.
@@ -52,7 +56,7 @@ pub fn cube_units_microkernel<EA: Numeric, D: ServedDestination>(
 fn software_matmul(block: &UnitRegistersMatmulMicrokernel) -> SoftwareMatmul {
     let held = block.block();
     let partials = held.rows.get() * held.columns.get() * held.depth.get();
-    match partials <= UNIT_REGISTERS as usize / 2 + 1 {
+    match partials <= MAX_PARTIAL_COUNT {
         true => block.drained_software_matmul(),
         false => block.software_matmul(),
     }

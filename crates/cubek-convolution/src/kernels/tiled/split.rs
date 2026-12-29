@@ -5,9 +5,6 @@ use core::num::NonZeroUsize;
 use cubecl::tile::launch::Decline;
 use cubek_std::Hardware;
 
-/// Parts a weight gradient is cut into at most.
-const MAX_PART_COUNT: NonZeroUsize = NonZeroUsize::new(64).unwrap();
-
 /// Output positions a part holds at least in the listed splits, measured on NVIDIA and AMD cards.
 const LISTED_PART_POSITION_COUNT: NonZeroUsize = NonZeroUsize::new(512).unwrap();
 
@@ -59,9 +56,9 @@ impl SplitWeightGrad {
     ///
     /// Why the routine or the sum declines the convolution on `hw`.
     pub fn launch_on(&self, hw: &Hardware, tensors: ConvTensors) -> Result<(), Decline> {
-        match BatchParts::of(&tensors, self.part_position_count, MAX_PART_COUNT) {
+        match BatchParts::of(&tensors, self.part_position_count) {
             Some(parts) => {
-                (self.routine.launch_on(hw, parts.tensors.clone())).and_then(|()| parts.sum())
+                (self.routine.launch_on(hw, parts.tensors().clone())).and_then(|()| parts.sum())
             }
             None => self.routine.launch_on(hw, tensors),
         }

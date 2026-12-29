@@ -7,11 +7,40 @@ use cubecl::zspace::{Shape, Strides};
 use cubek_microkernel::matmul::MatmulOperand;
 
 /// Refuses a tiled `tensor`: a rewrite of its axes by shape and strides alone reads a plain layout.
-fn refuse_tiled(tensor: &TensorBinding) -> Result<(), Decline> {
+pub fn refuse_tiled(tensor: &TensorBinding) -> Result<(), Decline> {
     match tensor.tiling.is_tiled() {
         true => Err(ConvDecline::PermutedTiled.into()),
         false => Ok(()),
     }
+}
+
+/// `tensor` with its axes, as `(extent, stride)`, rewritten by `rewrite`.
+///
+/// # Assumptions
+///
+/// `tensor` is not tiled.
+pub fn rewritten(
+    mut tensor: TensorBinding,
+    rewrite: impl FnOnce(&mut Vec<(usize, usize)>),
+) -> TensorBinding {
+    let mut axes: Vec<_> = (tensor.shape.iter().copied())
+        .zip(tensor.strides.iter().copied())
+        .collect();
+    rewrite(&mut axes);
+    let (shape, strides): (Vec<_>, Vec<_>) = axes.into_iter().unzip();
+    tensor.shape = Shape::from(shape);
+    tensor.strides = Strides::new(&strides);
+    tensor
+}
+
+/// An axis, as `(extent, stride)`, cut into `count` groups: the groups' axis, then one group's.
+///
+/// # Assumptions
+///
+/// `count` divides the extent.
+pub fn cut((extent, stride): (usize, usize), count: usize) -> [(usize, usize); 2] {
+    let held = extent / count;
+    [(count, stride * held), (held, stride)]
 }
 
 /// `tensor` with its channel axis cut into `[groups, channels / groups]` where `grouping` is
@@ -26,7 +55,7 @@ fn refuse_tiled(tensor: &TensorBinding) -> Result<(), Decline> {
 /// [`ConvDecline::PermutedTiled`], where `grouping` is grouped and `tensor` is tiled.
 pub fn split_channels(
     axis: ChannelAxis,
-    mut tensor: TensorBinding,
+    tensor: TensorBinding,
     grouping: ConvGrouping,
 ) -> Result<TensorBinding, Decline> {
     let ConvGrouping::Grouped(groups) = grouping else {
@@ -37,14 +66,9 @@ pub fn split_channels(
         ChannelAxis::First => 0,
         ChannelAxis::Last => tensor.shape.len() - 1,
     };
-    let (extent, stride) = (tensor.shape[axis], tensor.strides[axis]);
-    let per_group = extent / groups;
-    let (mut shape, mut strides) = (tensor.shape.to_vec(), tensor.strides.to_vec());
-    shape.splice(axis..=axis, [groups, per_group]);
-    strides.splice(axis..=axis, [stride * per_group, stride]);
-    tensor.shape = Shape::from(shape);
-    tensor.strides = Strides::new(&strides);
-    Ok(tensor)
+    Ok(rewritten(tensor, |axes| {
+        axes.splice(axis..=axis, cut(axes[axis], groups));
+    }))
 }
 
 /// `tensor` with its dims listed in the order of `order`.

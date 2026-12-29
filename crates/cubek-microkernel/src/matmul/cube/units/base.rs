@@ -1,12 +1,18 @@
 use super::microkernel::cube_units_microkernel;
+use crate::matmul::MatmulOperand;
 use crate::matmul::unit::UnitRegistersMatmulMicrokernel;
-use cubecl::tile::launch::ServedDestination;
+use cubecl::tile::launch::{ServedDestination, VectorRequirement, Vectorization};
 use cubecl::tile::{Dimension, Region, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
+use cubek_std::microkernel::Microkernel;
 
 /// A cube contracting its box of the output out of stages of both operands, each unit its own
 /// block in its registers. It asks no matrix instruction of the hardware, and reads each value of
 /// global memory once a cube where units reading for themselves read it once a block.
+///
+/// It walks any contracted dimensions, as a convolution's taps, over float inputs read as stored.
+/// For a matrix product along `K` alone, or packed inputs, use
+/// [`CubeStagedRegistersMatmulMicrokernel`](crate::matmul::cube::CubeStagedRegistersMatmulMicrokernel).
 #[derive(CubeType, IntoRuntime, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CubeUnitsMatmulMicrokernel {
     /// The block each unit holds.
@@ -25,9 +31,30 @@ impl CubeUnitsMatmulMicrokernel {
         Self { block, staggered }
     }
 
-    /// The block each unit holds.
-    pub const fn block(&self) -> &UnitRegistersMatmulMicrokernel {
-        &self.block
+    /// What the units ask of the lines of a product they compute, or of the one they compute
+    /// transposed: the lhs then lined with the output along the rows, and the rhs in lines of the
+    /// block's columns, each value of one a column.
+    pub fn vectorize(&self, is_transposed: bool, vectorization: &mut Vectorization<MatmulOperand>) {
+        if !is_transposed {
+            return self.block.vectorize(&(), vectorization);
+        }
+        let requirements = [
+            VectorRequirement::Access {
+                operand: MatmulOperand::Out,
+                elements: self.block.block().rows.get(),
+            },
+            VectorRequirement::Together {
+                operand: MatmulOperand::Lhs,
+                with: MatmulOperand::Out,
+            },
+            VectorRequirement::Access {
+                operand: MatmulOperand::Rhs,
+                elements: self.block.block().columns.get(),
+            },
+        ];
+        for requirement in requirements {
+            vectorization.require(requirement);
+        }
     }
 }
 
