@@ -16,7 +16,7 @@ pub fn strategies() -> Vec<CatalogEntry<SwigluStrategy>> {
         ),
         CatalogEntry::new(
             "cube_staged_gated",
-            "CubeStagedGatedProductRoutine (lead)",
+            "GatedCandidate (staged lead)",
             SwigluStrategy::CubeStagedGated,
         ),
     ]

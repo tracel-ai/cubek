@@ -7,17 +7,23 @@ use crate::definition::{ConvCost, ConvCostDim};
 use crate::launch::{SpatialExtent, SpatialWindow, TapCount};
 use cubecl::ir::ElemType;
 use cubecl::prelude::TensorBinding;
+#[cfg(test)]
+use cubecl::tile::Space;
 use cubecl::tile::kind::Boundary;
 use cubecl::tile::layout::{ElemAlignment, PhysicalAxisMap};
-use cubecl::tile::{Dimension, Projection, Space};
+use cubecl::tile::{Dimension, Projection, Semiring};
 use cubecl::tune::Work;
+use cubek_compose::problem::MapOp;
+use cubek_compose::{Composable, CompositionRecorder};
 use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
 use cubek_matmul::kernels::MatmulReading;
 use cubek_microkernel::matmul::{
     MatmulDestination, MatmulLayout, MatmulOperand, MatmulOperands, MatmulRows, MatmulWorkItem,
 };
 use cubek_std::microkernel::OperandSource;
+use cubek_std::operand::{OperandBindingSpec, WindowDirection};
 use cubek_std::routine::EstimatedProblem;
+use cubek_std::tensor::Placement;
 use serde::{Deserialize, Serialize};
 
 pub const B: Dimension = Dimension(0);
@@ -403,6 +409,7 @@ impl ConvProblem {
     }
 
     /// The dimensions of the contraction, in the order the operation lists them.
+    #[cfg(test)]
     pub fn space(&self) -> Space {
         let dimensions: Vec<_> = (self.roles().space.into_iter())
             .map(|dimension| (dimension, self.extent(dimension)))
@@ -471,20 +478,6 @@ impl ConvProblem {
             .in_order()
             .into_iter()
             .any(|dimension| self.extent(dimension) == 0)
-    }
-
-    /// The elements a kernel of this problem defines: the sum, the input and the output.
-    pub fn kernel_elements(&self) -> [ElemType; 3] {
-        [self.sum, self.elements.lhs, self.elements.out]
-    }
-
-    /// Whether a position can read before the input's start.
-    pub fn underflows(&self) -> bool {
-        self.roles().gather == ConvGather::Gradient
-            || self
-                .spatial
-                .iter()
-                .any(|spatial_dim| spatial_dim.window.padding_start > 0)
     }
 
     /// The input as the tiled contraction reads it, over [`ConvRoles::lhs`]: a channels last buffer,
@@ -699,6 +692,403 @@ impl EstimatedProblem for ConvProblem {
             },
         }
         .work()
+    }
+}
+
+const MAX_STACK_SPATIAL: usize = 4;
+const MAX_STACK_DIMS: usize = 16;
+
+struct StackDims {
+    buf: [Dimension; MAX_STACK_DIMS],
+    len: usize,
+}
+
+impl StackDims {
+    const fn new() -> Self {
+        Self {
+            buf: [B; MAX_STACK_DIMS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, dim: Dimension) {
+        self.buf[self.len] = dim;
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[Dimension] {
+        &self.buf[..self.len]
+    }
+}
+
+impl ConvProblem {
+    /// Describes this convolution problem into `recorder` without heap allocations for up to 4
+    /// spatial dimensions, optionally requesting explicit stage-read conversion to `forced_read`
+    /// on both inputs.
+    pub(crate) fn describe_with_input_read(
+        &self,
+        recorder: &mut CompositionRecorder,
+        forced_read: Option<ElemType>,
+    ) {
+        if self.flatten == ConvFlatten::Flattened && !self.flattenable() {
+            recorder.decline(ConvDecline::Unflattenable.into());
+            return;
+        }
+        let grouping = self.grouping();
+        if grouping.is_depthwise() && self.bias == ConvBias::PerChannel {
+            recorder.decline(ConvDecline::Depthwise.into());
+            return;
+        }
+        if self.spatial.is_empty() {
+            recorder.decline(ConvDecline::NoSpatialDim.into());
+            return;
+        }
+        if self.spatial.len() > ConvDimension::MAX_SPATIAL_DIM_COUNT {
+            recorder.decline(ConvDecline::TooManySpatialDims.into());
+            return;
+        }
+        if self.operation == ConvolutionOperation::ForwardTransposed {
+            recorder.decline(ConvDecline::Transposed.into());
+            return;
+        }
+        if grouping.is_depthwise() && self.operation != ConvolutionOperation::Forward {
+            recorder.decline(ConvDecline::Depthwise.into());
+            return;
+        }
+
+        let spatial_len = self.spatial.len();
+        let is_phased = self.operation == ConvolutionOperation::BackwardData
+            && self.spatial.iter().any(|dim| dim.window.stride > 1);
+        let is_flattened = self.flatten == ConvFlatten::Flattened;
+        let is_depthwise = grouping.is_depthwise();
+        let has_group = matches!(grouping, ConvGrouping::Grouped(_));
+        let direction = match self.operation {
+            ConvolutionOperation::BackwardData => WindowDirection::Gradient,
+            _ => WindowDirection::Forward,
+        };
+
+        let extent_of = |dim: Dimension| -> usize {
+            match ConvDimension::from_dimension(dim) {
+                ConvDimension::Batch => self.batch_count,
+                ConvDimension::ChannelsOut => self.out_channel_count,
+                ConvDimension::ChannelsIn => self.in_channel_count,
+                ConvDimension::Groups => self.group_count,
+                ConvDimension::Positions => {
+                    self.batch_count * self.spatial.iter().map(|s| s.out_cells).product::<usize>()
+                }
+                ConvDimension::Out(s) if is_phased && self.spatial[s].window.stride > 1 => {
+                    self.spatial[s].phased_out()
+                }
+                ConvDimension::Out(s) => self.spatial[s].out_cells,
+                ConvDimension::Tap(s) if is_phased && self.spatial[s].window.stride > 1 => {
+                    self.spatial[s].phased_taps()
+                }
+                ConvDimension::Tap(s) => self.spatial[s].tap_count,
+                ConvDimension::Phase(s) => self.spatial[s].window.stride,
+            }
+        };
+
+        let out_steps_in_rows = self.out_steps_in_rows_fast(is_phased, is_flattened);
+
+        if spatial_len <= MAX_STACK_SPATIAL {
+            let mut strides = [0usize; MAX_STACK_SPATIAL];
+            let mut dilations = [0usize; MAX_STACK_SPATIAL];
+            let mut paddings = [0usize; MAX_STACK_SPATIAL];
+            for (i, s) in self.spatial.iter().enumerate() {
+                strides[i] = s.window.stride;
+                dilations[i] = s.window.dilation;
+                paddings[i] = s.window.padding_start;
+            }
+            let mut free = StackDims::new();
+            let mut contracted = StackDims::new();
+            let mut space = StackDims::new();
+            let mut lhs = StackDims::new();
+            let mut rhs = StackDims::new();
+            let (inner_lhs, inner_rhs, inner_out_base, out_is_row);
+
+            let push_positions = |dst: &mut StackDims| {
+                if is_flattened {
+                    dst.push(P);
+                } else {
+                    dst.push(B);
+                    for &dim in OUT.iter().take(spatial_len) {
+                        dst.push(dim);
+                    }
+                }
+            };
+            let push_taps = |dst: &mut StackDims| {
+                for &dim in TAP.iter().take(spatial_len) {
+                    dst.push(dim);
+                }
+            };
+            let push_phases = |dst: &mut StackDims| {
+                if is_phased {
+                    for (s, dim) in self.spatial.iter().enumerate() {
+                        if dim.window.stride > 1 {
+                            dst.push(PHASE[s]);
+                        }
+                    }
+                }
+            };
+
+            match self.operation {
+                ConvolutionOperation::Forward if is_depthwise => {
+                    push_positions(&mut free);
+                    free.push(G);
+                    push_taps(&mut contracted);
+                    for &d in free.as_slice() {
+                        space.push(d);
+                    }
+                    for &d in contracted.as_slice() {
+                        space.push(d);
+                    }
+                    push_positions(&mut lhs);
+                    push_taps(&mut lhs);
+                    lhs.push(G);
+                    push_taps(&mut rhs);
+                    rhs.push(G);
+                    (inner_lhs, inner_rhs, inner_out_base, out_is_row) = (G, G, G, true);
+                }
+                ConvolutionOperation::Forward => {
+                    if has_group {
+                        free.push(G);
+                        lhs.push(G);
+                        rhs.push(G);
+                    }
+                    push_positions(&mut free);
+                    free.push(CO);
+                    push_taps(&mut contracted);
+                    contracted.push(CI);
+                    for &d in free.as_slice() {
+                        space.push(d);
+                    }
+                    for &d in contracted.as_slice() {
+                        space.push(d);
+                    }
+                    push_positions(&mut lhs);
+                    push_taps(&mut lhs);
+                    lhs.push(CI);
+                    rhs.push(CO);
+                    push_taps(&mut rhs);
+                    rhs.push(CI);
+                    (inner_lhs, inner_rhs, inner_out_base, out_is_row) = (CI, CI, CO, true);
+                }
+                ConvolutionOperation::BackwardWeight => {
+                    if has_group {
+                        free.push(G);
+                        lhs.push(G);
+                        rhs.push(G);
+                    }
+                    push_taps(&mut free);
+                    free.push(CI);
+                    free.push(CO);
+                    push_positions(&mut contracted);
+                    for &d in contracted.as_slice() {
+                        space.push(d);
+                    }
+                    for &d in free.as_slice() {
+                        space.push(d);
+                    }
+                    push_taps(&mut lhs);
+                    push_positions(&mut lhs);
+                    lhs.push(CI);
+                    push_positions(&mut rhs);
+                    rhs.push(CO);
+                    (inner_lhs, inner_rhs, inner_out_base, out_is_row) = (CI, CO, CI, false);
+                }
+                ConvolutionOperation::BackwardData | ConvolutionOperation::ForwardTransposed => {
+                    if has_group {
+                        free.push(G);
+                        lhs.push(G);
+                        rhs.push(G);
+                    }
+                    push_phases(&mut free);
+                    push_positions(&mut free);
+                    free.push(CI);
+                    push_taps(&mut contracted);
+                    contracted.push(CO);
+                    for &d in free.as_slice() {
+                        space.push(d);
+                    }
+                    for &d in contracted.as_slice() {
+                        space.push(d);
+                    }
+                    push_positions(&mut lhs);
+                    push_taps(&mut lhs);
+                    lhs.push(CO);
+                    push_phases(&mut rhs);
+                    push_taps(&mut rhs);
+                    rhs.push(CO);
+                    rhs.push(CI);
+                    (inner_lhs, inner_rhs, inner_out_base, out_is_row) = (CO, CI, CI, true);
+                }
+            }
+
+            for &d in space.as_slice() {
+                recorder.dim(d, extent_of(d));
+            }
+            let lhs_id = recorder.input(lhs.as_slice());
+            recorder.set_windowed_projection_with(
+                lhs_id,
+                &strides[..spatial_len],
+                &dilations[..spatial_len],
+                &paddings[..spatial_len],
+                direction,
+                is_phased,
+            );
+            let rhs_id = recorder.input(rhs.as_slice());
+            let prod = recorder.contract(lhs_id, rhs_id, Semiring::SumProd, contracted.as_slice());
+            let out_id = match self.bias {
+                ConvBias::Absent => prod,
+                ConvBias::PerChannel => {
+                    let mut bias_dims = StackDims::new();
+                    if has_group {
+                        bias_dims.push(G);
+                    }
+                    bias_dims.push(CO);
+                    let bias_id = recorder.input(bias_dims.as_slice());
+                    recorder.bind_plain(bias_id, self.elements.out);
+                    recorder.map(MapOp::Add, &[prod, bias_id])
+                }
+            };
+            recorder.output(out_id);
+            if self.operation != ConvolutionOperation::BackwardWeight {
+                let dyn_dim = if is_flattened { P } else { B };
+                recorder.dynamic(&[dyn_dim]);
+            }
+            let inner_out = match out_is_row && !out_steps_in_rows {
+                true => None,
+                false => Some(inner_out_base),
+            };
+            self.bind_operands(
+                recorder,
+                lhs_id,
+                rhs_id,
+                out_id,
+                inner_lhs,
+                inner_rhs,
+                inner_out,
+                forced_read,
+            );
+            return;
+        }
+
+        // General N-D fallback for > 4 spatial dimensions.
+        let roles = self.roles();
+        for &d in &roles.space {
+            recorder.dim(d, extent_of(d));
+        }
+        let strides: Vec<usize> = self.spatial.iter().map(|s| s.window.stride).collect();
+        let dilations: Vec<usize> = self.spatial.iter().map(|s| s.window.dilation).collect();
+        let paddings: Vec<usize> = self
+            .spatial
+            .iter()
+            .map(|s| s.window.padding_start)
+            .collect();
+        let lhs_id = recorder.input(&roles.lhs);
+        recorder.set_windowed_projection_with(
+            lhs_id, &strides, &dilations, &paddings, direction, is_phased,
+        );
+        let rhs_id = recorder.input(&roles.rhs);
+        let contracted: Vec<Dimension> = roles.contracted.in_order().collect();
+        let prod = recorder.contract(lhs_id, rhs_id, Semiring::SumProd, &contracted);
+        let out_id = match self.bias {
+            ConvBias::Absent => prod,
+            ConvBias::PerChannel => {
+                let bias_dims = roles.bias_dimensions();
+                let bias_id = recorder.input(&bias_dims);
+                recorder.bind_plain(bias_id, self.elements.out);
+                recorder.map(MapOp::Add, &[prod, bias_id])
+            }
+        };
+        recorder.output(out_id);
+        if let Some(dyn_dim) = roles.dynamic() {
+            recorder.dynamic(&[dyn_dim]);
+        }
+        let inner_out = match self.layouts().out {
+            MatmulLayout::Strided => None,
+            _ => Some(roles.inner.out),
+        };
+        self.bind_operands(
+            recorder,
+            lhs_id,
+            rhs_id,
+            out_id,
+            roles.inner.lhs,
+            roles.inner.rhs,
+            inner_out,
+            forced_read,
+        );
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "records lhs, rhs, and out physical binding specs into the composition recorder"
+    )]
+    fn bind_operands(
+        &self,
+        recorder: &mut CompositionRecorder,
+        lhs_id: cubek_std::operand::TensorId,
+        rhs_id: cubek_std::operand::TensorId,
+        out_id: cubek_std::operand::TensorId,
+        inner_lhs: Dimension,
+        inner_rhs: Dimension,
+        inner_out: Option<Dimension>,
+        forced_read: Option<ElemType>,
+    ) {
+        let rounded_tf32 = self.reading == MatmulReading::RoundedTf32;
+        let mut lhs_binding = OperandBindingSpec::plain(lhs_id, self.elements.lhs)
+            .with_placement(Placement {
+                elem_alignment: self.alignments.lhs,
+                start_bytes: self.start_bytes.lhs,
+            })
+            .with_inner_dim(inner_lhs)
+            .with_rounded_tf32(rounded_tf32);
+        let mut rhs_binding = OperandBindingSpec::plain(rhs_id, self.elements.rhs)
+            .with_placement(Placement {
+                elem_alignment: self.alignments.rhs,
+                start_bytes: self.start_bytes.rhs,
+            })
+            .with_inner_dim(inner_rhs)
+            .with_rounded_tf32(rounded_tf32);
+        if let Some(elem) = forced_read {
+            lhs_binding = lhs_binding.with_accumulator_elem(elem);
+            rhs_binding = rhs_binding.with_accumulator_elem(elem);
+        }
+        let mut out_binding = OperandBindingSpec::plain(out_id, self.elements.out)
+            .with_placement(Placement {
+                elem_alignment: self.alignments.out,
+                start_bytes: self.start_bytes.out,
+            })
+            .with_accumulator_elem(self.sum);
+        if let Some(dim) = inner_out {
+            out_binding = out_binding.with_inner_dim(dim);
+        }
+        recorder.bind(lhs_binding);
+        recorder.bind(rhs_binding);
+        recorder.bind(out_binding);
+    }
+
+    fn out_steps_in_rows_fast(&self, is_phased: bool, is_flattened: bool) -> bool {
+        if is_phased {
+            return false;
+        }
+        let Some(strides) = &self.out_strides else {
+            return true;
+        };
+        if strides.last() != Some(&1) {
+            return false;
+        }
+        if !is_flattened {
+            return true;
+        }
+        self.out_steps_in_rows()
+    }
+}
+
+impl Composable for ConvProblem {
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        self.describe_with_input_read(recorder, None);
     }
 }
 

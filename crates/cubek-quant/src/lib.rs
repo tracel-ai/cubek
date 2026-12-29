@@ -12,6 +12,12 @@ pub mod dequantize;
 pub mod dequantize_tiled;
 
 #[cfg(feature = "kernels")]
+mod launcher;
+
+#[cfg(feature = "kernels")]
+pub mod problem;
+
+#[cfg(feature = "kernels")]
 pub mod quantize;
 
 #[cfg(feature = "kernels")]
@@ -64,13 +70,14 @@ pub(crate) mod utils {
     use cubecl::ir::{ElemType, UIntKind};
 
     pub(crate) fn check_block_size_compat(scheme: &QuantScheme, div: usize) {
-        // Validate block size compatibility
-        if let BlockExtent::Values(block_size) = crate::scale::inner_level(scheme).size.extents[0] {
-            let block_size = block_size.get() as usize;
-            assert!(
-                block_size.is_multiple_of(div),
-                "Block size must be divisible by {div}, got block_size={block_size}"
-            );
+        for level in scheme.levels() {
+            if let BlockExtent::Values(block_size) = level.size.extents[0] {
+                let block_size = block_size.get() as usize;
+                assert!(
+                    block_size.is_multiple_of(div),
+                    "Block size must be divisible by {div}, got block_size={block_size}"
+                );
+            }
         }
     }
 

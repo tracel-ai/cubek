@@ -1,7 +1,7 @@
 //! Non-TMA tile binding for [`StoredTensor`]: packed words, block scales, outer scales, and
 //! contraction-constant scales.
 
-use super::super::PlainTensor;
+use super::super::{PlainTensor, PlainTensorMatmulExt};
 use super::base::{
     PackedStack, StoredRead, StoredTensor, WORD, block_scale_tensor, block_scales_meta, packed_ref,
 };
@@ -23,6 +23,13 @@ use cubek_std::routine::{ADMITTED_PLAN_RUNS, Breakable};
 /// What should hold of a matrix bound with its block scales as words.
 const SCALE_WORDS_OF_WHOLE_ROWS: &str =
     "block scales bound as words lie in rows, and no window of rows reads them";
+
+/// What should hold of a matrix bound in runs of `K`.
+const RUNS_OF_WHOLE_ROWS: &str =
+    "a matrix bound in runs of K lies in rows along K, and no window of rows reads it";
+
+/// What should hold of a matrix bound as the words its codes lie in.
+const WORDS_IN_ROWS_ALONG_K: &str = "a matrix bound in whole words lies in rows along K";
 
 /// What should hold of a block-scale row pitch bound as whole `u32` words.
 const SCALE_WORDS_PITCH_ALIGNED: &str =
@@ -63,13 +70,12 @@ pub fn bind(
         .axis(view::dim(tensor, lined))
         .build();
     let across = view::other_dimension(tensor, K);
+    let tile_order = operand.tile_order();
     let by_role = across == N
         && launcher.space().contains(S)
-        && operand
-            .tile_order()
-            .is_some_and(|order| order.roles() == ColumnRoles::Pairs);
+        && tile_order.is_some_and(|order| order.roles() == ColumnRoles::Pairs);
     if by_role
-        && (!operand.tile_order().is_some_and(TileOrder::scales_in_tiles)
+        && (!tile_order.is_some_and(TileOrder::scales_in_tiles)
             || scales == BlockScales::Words
             || matches!(
                 tensor.outer_spread(),
@@ -78,19 +84,21 @@ pub fn bind(
     {
         return Breakable::broken(PAIRED_ROLES_REQUIRES_TILED_SCALES);
     }
-    let values_dimensions = match (by_role, operand.tile_order()) {
-        (true, Some(order)) => order.values_dimensions(across),
-        _ => tile_order::values_dimensions(across).to_vec(),
+    let (values_dimensions, scales_dimensions) = match tile_order.filter(|_| by_role) {
+        Some(order) => (
+            order.values_dimensions(across),
+            order.scales_dimensions(across),
+        ),
+        None => (
+            tile_order::values_dimensions(across).to_vec(),
+            tile_order::scales_dimensions(across).to_vec(),
+        ),
     };
     let values_bound: Vec<Dimension> =
         view::stacked_dimensions(tensor, &values_dimensions).collect();
-    let scales_dimensions = match (by_role, operand.tile_order()) {
-        (true, Some(order)) => order.scales_dimensions(across),
-        _ => tile_order::scales_dimensions(across).to_vec(),
-    };
     let scales_bound: Vec<Dimension> =
         view::stacked_dimensions(tensor, &scales_dimensions).collect();
-    let (words_dimensions, words): (Vec<Dimension>, _) = match operand.tile_order() {
+    let (words_dimensions, words): (Vec<Dimension>, _) = match tile_order {
         None => (
             [rows_along, lined]
                 .into_iter()
@@ -121,7 +129,7 @@ pub fn bind(
         .expect("a block-scaled matrix groups one of its dimensions");
     let (blocks_dimension, inside) = blocked(tiled_along);
     let blocks = tensor.matrix_extent(tiled_along) / launcher.space().extent(inside);
-    let scale_rows = match operand.tile_order() {
+    let scale_rows = match tile_order {
         None => view::rows_dim(tensor, rows_along),
         Some(_) => PhysicalAxisMap::of(blocked(rows_along).1),
     };
@@ -164,8 +172,7 @@ pub fn bind(
             })
         }
         BlockScales::Words
-            if packed.window.is_some()
-                || operand.tile_order().is_some_and(TileOrder::scales_in_tiles) =>
+            if packed.window.is_some() || tile_order.is_some_and(TileOrder::scales_in_tiles) =>
         {
             Breakable::broken(SCALE_WORDS_OF_WHOLE_ROWS)
         }
@@ -183,6 +190,133 @@ pub fn bind(
         }),
     }
     .or_broken(ADMITTED_PLAN_RUNS)
+}
+
+/// Binds a [`StoredTensor`] packed along `K` with the dimension across it innermost, each line a
+/// run of `width` values of `K` and each block scale read alone.
+///
+/// # Assumptions
+///
+/// - `tensor` lies in rows along `K`, whole, and `width` divides its scale block along `K`.
+///
+/// # Errors
+///
+/// [`Decline::Broken`] where the first does not hold, or where the tile engine refuses what the
+/// routine prepared.
+pub fn bind_along_k(
+    tensor: &StoredTensor,
+    launcher: &Launcher,
+    operand: Operand,
+    width: usize,
+    outer: OuterScale,
+) -> Result<TileTensorLaunch, Decline> {
+    let packed = packed_ref(tensor);
+    let across = view::other_dimension(tensor, K);
+    if packed.lined != K || packed.window.is_some() || operand.tile_order().is_some() {
+        return Breakable::broken(RUNS_OF_WHOLE_ROWS);
+    }
+    let (rows, k) = (view::stored_rows(tensor), tensor.matrix_extent(K));
+    let [(blocks_dimension, block_count), (inside, _)] = operand.dimensions(K, k);
+    let row = blocked(across).1;
+    let blocks = (block_count > 1).then_some(blocks_dimension);
+    let dimensions: Vec<Dimension> = blocks.into_iter().chain([inside, row]).collect();
+    let bound: Vec<Dimension> = view::stacked_dimensions(tensor, &dimensions).collect();
+    let values = packed
+        .words
+        .rows_unpacked(rows, k, packed.scheme.num_quants());
+    let runs =
+        PlainTensor::new(view::per_slab(tensor, values), WORD).across_runs(block_count, width);
+    let words = launcher
+        .arg(runs.binding().clone(), WORD)
+        .dimensions(&bound)
+        .packed(packed.scheme.value)
+        .vectorize(width)
+        .build()
+        .or_broken(ADMITTED_PLAN_RUNS)?
+        .arg();
+    let block_scales = scales_alone(
+        tensor,
+        launcher,
+        (rows, block_count),
+        view::rows_dim(tensor, across),
+        blocks_dimension,
+        &[],
+        false,
+    )
+    .build()
+    .or_broken(ADMITTED_PLAN_RUNS)?
+    .arg();
+    let outer_scales = outer_scales(tensor, launcher, &dimensions, K)?;
+    Ok(under_scales(words, block_scales, outer_scales, outer))
+}
+
+/// Binds a [`StoredTensor`] packed along `K` as the words its codes lie in, each line `width` of
+/// them and each block scale read alone.
+///
+/// # Assumptions
+///
+/// - `tensor` lies in rows along `K`, and `width` divides the words one scale covers.
+/// - `launcher`'s space and `operand` count `K` in words.
+///
+/// # Errors
+///
+/// [`Decline::Broken`] where `tensor` lies otherwise, or where the tile engine refuses what the
+/// routine prepared.
+pub fn bind_whole_words(
+    tensor: &StoredTensor,
+    launcher: &Launcher,
+    operand: Operand,
+    width: usize,
+    outer: OuterScale,
+) -> Result<TileTensorLaunch, Decline> {
+    let packed = packed_ref(tensor);
+    let across = view::other_dimension(tensor, K);
+    if packed.lined != K || packed.tiles.is_some() {
+        return Breakable::broken(WORDS_IN_ROWS_ALONG_K);
+    }
+    let rows = view::stored_rows(tensor);
+    let word_count = tensor.matrix_extent(K) / packed.scheme.num_quants();
+    let [(blocks_dimension, block_count), (inside, block_word_count)] =
+        operand.dimensions(K, word_count);
+    let words = packed.words.rows(rows, word_count);
+    let words = TensorBinding {
+        shape: [rows, block_count, block_word_count].into(),
+        strides: [words.strides[0], block_word_count, 1].into(),
+        ..words
+    };
+    let axes = view::stack_dim(tensor)
+        .axis(view::rows_dim(tensor, across))
+        .axis(PhysicalAxisMap::of(blocks_dimension))
+        .axis(PhysicalAxisMap::of(inside))
+        .build();
+    let words = launcher
+        .arg(view::per_slab(tensor, words), WORD)
+        .gathered(axes)
+        .words(packed.scheme.value)
+        .vectorize(width)
+        .build()
+        .or_broken(ADMITTED_PLAN_RUNS)?
+        .arg();
+    let block_scales = scales_alone(
+        tensor,
+        launcher,
+        (rows, block_count),
+        view::rows_dim(tensor, across),
+        blocks_dimension,
+        &[],
+        false,
+    )
+    .build()
+    .or_broken(ADMITTED_PLAN_RUNS)?
+    .arg();
+    let dimensions = [blocked(across).1, blocks_dimension, inside];
+    let outer_scales = outer_scales(tensor, launcher, &dimensions, K)?;
+    Ok(under_scales(
+        shifted(tensor, words),
+        shifted(tensor, block_scales),
+        outer_scales,
+        outer,
+    ))
 }
 
 fn bind_tiled_words<'l>(
@@ -616,13 +750,12 @@ mod tests {
     fn bind_by_role_rejects_untiled_scales_and_binds_tiled_scales() {
         use super::super::base::StoredTiles;
         use crate::kernels::{
-            CubeStagedRegionMatmulRoutine, CubeStagedRegionProblem, MatmulRegionOutput,
-            MatmulRegionSpec, MatmulTensors,
+            CubeStagedRegionMatmulRoutineSettings, MatmulRegion, MatmulRegionOutput,
+            MatmulRegionSpec, MatmulRegionStrategy, MatmulTensors,
         };
         use cubecl::ir::FloatKind;
         use cubek_std::devices;
         use cubek_std::layout::tile_order::TileWords;
-        use cubek_std::routine::Routine;
 
         let client = client();
         let mut hw = devices::rdna4();
@@ -659,25 +792,22 @@ mod tests {
         let tensors: MatmulTensors<MatmulRegionOutput> =
             MatmulTensors::for_region(&client, lhs, tiled_rhs.clone(), ColumnRoles::Pairs, half)
                 .expect("valid paired region tensors");
-        let problem = CubeStagedRegionProblem {
-            product: tensors.problem(),
-            spec: MatmulRegionSpec::default(),
-        };
-        let (blueprint, _) = CubeStagedRegionMatmulRoutine::prepare_first_served(&hw, &problem)
+        let problem = tensors.problem();
+        let prepared = CubeStagedRegionMatmulRoutineSettings::all_list(&hw)
+            .into_iter()
+            .find_map(|s| {
+                MatmulRegion::new(MatmulRegionStrategy::Specific(s))
+                    .prepare(&hw, &problem, MatmulRegionSpec::default())
+                    .ok()
+            })
             .expect("RDNA4 prepares paired region");
-        let blocks = crate::kernels::dense::MatmulView::new(
-            &problem.product,
-            cubek_microkernel::matmul::MatmulRowsKind::Tiled,
-        )
-        .expect("paired region problem holds tiled rows")
-        .blocks()
-        .expect("packed region puts the product in a block-split space");
+        let launch = prepared.prepared_launch();
+        let rhs_width = launch.operand_widths().expect("operand widths settled")[1];
+        let compiled = launch.blueprint().partitioning().clone();
         let launcher = Launcher::new(
             &client,
-            blueprint
-                .partitioning
-                .kernel_compiling(&blocks.scaled_dimensions()),
-            blueprint.partitioning.as_tile().space(),
+            compiled,
+            launch.concrete_space(),
             cubecl::tile::launch::Grid::Stated {
                 cube_count: cubecl::prelude::CubeCount::Static(1, 1, 1),
                 cube_dim: cubecl::prelude::CubeDim::new_1d(1),
@@ -691,7 +821,7 @@ mod tests {
                 &tiled_rhs,
                 &launcher,
                 tiled_operand,
-                blueprint.widths.rhs,
+                rhs_width,
                 BlockScales::Fields,
                 OuterScale::Factored,
             )
@@ -709,7 +839,7 @@ mod tests {
             &tiled_rhs,
             &launcher,
             untiled_operand,
-            blueprint.widths.rhs,
+            rhs_width,
             BlockScales::Fields,
             OuterScale::Factored,
         )

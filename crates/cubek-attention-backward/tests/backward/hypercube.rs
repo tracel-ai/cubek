@@ -4,9 +4,9 @@
 use super::reference::{Case, Reference};
 use cubecl::prelude::*;
 use cubek_attention_backward::kernels::{AttentionBackwardLaunch, HypercubeAttentionBackward};
-use cubek_microkernel::attention::plane::ScoreHolder;
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
+use cubek_compose::settings::ScoreHolder;
 use cubek_std::Hardware;
+use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 
 /// Two heads of their own key heads, more keys than queries, and no cube's box that divides the
 /// queries or the keys evenly: every walk's last step, and a cube's last plane, is cut short.
@@ -18,7 +18,7 @@ const CASE: Case = Case {
     seq_kv: 21,
     head_dim: 16,
     val_dim: 8,
-    visibility: AttentionVisibility::Attended,
+    visibility: AttentionVisibility::All,
     hidden: None,
 };
 
@@ -59,7 +59,7 @@ fn the_hypercube_strategy_masks_causally() {
         Case {
             seq_q: 21,
             visibility: AttentionVisibility::Causal {
-                queries: QueryPlacement::Last,
+                anchor: QueryPlacement::Last,
             },
             ..CASE
         },
@@ -159,7 +159,7 @@ fn every_held_hypercube_setting_masks_causally_over_several_stages_in_f16() {
         seq_kv: 150,
         val_dim: 16,
         visibility: AttentionVisibility::Causal {
-            queries: QueryPlacement::Last,
+            anchor: QueryPlacement::Last,
         },
         ..CASE
     };
@@ -192,7 +192,7 @@ fn every_held_hypercube_setting_splits_a_wide_head_in_f16() {
         head_dim: 128,
         val_dim: 128,
         visibility: AttentionVisibility::Causal {
-            queries: QueryPlacement::Last,
+            anchor: QueryPlacement::Last,
         },
         ..CASE
     };

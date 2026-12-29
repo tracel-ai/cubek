@@ -2,7 +2,7 @@ use crate::base::random;
 use crate::kernels::RandomStrategy;
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::random::{Normal, NormalArgsLaunch};
+use cubek_std::operand::PrngDistribution;
 
 /// `out` filled with values of mean `mean` and standard deviation `std`, drawn off `seed`.
 ///
@@ -14,7 +14,7 @@ use cubek_microkernel::random::{Normal, NormalArgsLaunch};
 /// # Errors
 ///
 /// Why no random kernel runs on this device, and [`Decline::Broken`] where a kernel's binding
-/// finds false what its routine prepared.
+/// finds false what preparation admitted.
 pub fn random_normal(
     client: &Client,
     mean: f32,
@@ -43,6 +43,13 @@ pub(crate) fn random_normal_with_strategy(
     strategy: RandomStrategy,
     seed: u64,
 ) -> Result<(), Decline> {
-    let args = NormalArgsLaunch::new(mean, std);
-    random::<Normal>(client, args, out, dtype, strategy, seed)
+    random(
+        client,
+        PrngDistribution::Normal,
+        [mean, std],
+        out,
+        dtype,
+        strategy,
+        seed,
+    )
 }

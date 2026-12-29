@@ -1,39 +1,45 @@
-//! Problem types that lower into a [`ProblemComposition`] and physical [`OperandBindingSpec`]s
-//! ([`Composable`]).
+//! Problem types that describe themselves into a [`CompositionRecorder`] ([`Composable`]).
 
 use cubecl::tile::launch::Decline;
 use cubek_std::operand::OperandBindingSpec;
 
-use super::ProblemComposition;
+use super::{CompositionRecorder, ProblemComposition};
 
-/// Capability of a domain problem to express itself as a mechanism-free [`ProblemComposition`] and
-/// matching physical [`OperandBindingSpec`]s.
+/// Property of a domain problem that expresses its mechanism-free math DAG and paired physical
+/// [`OperandBindingSpec`]s through a single [`CompositionRecorder`] pass.
 ///
 /// # Assumptions
 ///
-/// - The receiver describes a well-formed domain problem whose dimensions and operand descriptors
-///   are mutually consistent.
+/// - The receiver describes a well-formed domain problem whose dimensions, nodes, and operand
+///   bindings are mutually consistent.
 ///
 /// # Guarantees
 ///
-/// - [`to_composition`](Self::to_composition) is deterministic and pure, yielding identical graphs
-///   for identical receivers.
-/// - When given a `composition` produced by [`to_composition`](Self::to_composition) for the same
-///   receiver, [`to_bindings`](Self::to_bindings) binds only operands present in `composition` and
-///   never panics.
+/// - [`describe`](Self::describe) is deterministic, pure, and heap-allocation-free when given an
+///   encoding recorder.
+/// - [`to_composition`](Self::to_composition) and [`to_bindings`](Self::to_bindings) derive from
+///   the exact same [`describe`](Self::describe) call so cached keys and materialized graphs never
+///   diverge.
 pub trait Composable {
-    /// Builds the mechanism-free graph representing this problem.
-    fn to_composition(&self) -> ProblemComposition;
+    /// Records the problem's coordinate space, DAG nodes, external outputs, dynamic dimensions,
+    /// and physical operand bindings into `recorder`.
+    fn describe(&self, recorder: &mut CompositionRecorder);
 
-    /// Derives the physical operand bindings matching the boundary operands of `composition`.
+    /// Materializes the mechanism-free [`ProblemComposition`] described by this problem.
+    fn to_composition(&self) -> ProblemComposition {
+        let mut recorder = CompositionRecorder::new_materializer();
+        self.describe(&mut recorder);
+        recorder.into_composition()
+    }
+
+    /// Materializes the physical [`OperandBindingSpec`]s described by this problem.
     ///
     /// # Errors
     ///
-    /// Returns [`Decline::Broken`] when `composition` does not have the input or output arity
-    /// produced by [`to_composition`](Self::to_composition), or [`Decline::Unserved`] when an
-    /// operand cannot be bound for planning.
-    fn to_bindings(
-        &self,
-        composition: &ProblemComposition,
-    ) -> Result<Vec<OperandBindingSpec>, Decline>;
+    /// Returns any [`Decline`] recorded during [`describe`](Self::describe).
+    fn to_bindings(&self) -> Result<Vec<OperandBindingSpec>, Decline> {
+        let mut recorder = CompositionRecorder::new_materializer();
+        self.describe(&mut recorder);
+        recorder.into_materialized().map(|(_, bindings)| bindings)
+    }
 }

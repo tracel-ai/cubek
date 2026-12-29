@@ -14,7 +14,7 @@ use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::{self as cubecl, AutotuneKey};
-use cubek_microkernel::attention::AttentionOperands;
+use cubek_compose::settings::DualContractOperands;
 use serde::{Deserialize, Serialize};
 
 /// The elements an [`AttentionKey`]'s operands are read in: the query's, which the output is
@@ -129,9 +129,9 @@ impl AttentionKey {
         let elements = &problem.elements;
         Self::new(
             AttentionKeyElements {
-                query: elements.query,
-                key: elements.key,
-                value: elements.value,
+                query: elements.lhs,
+                key: elements.rhs0,
+                value: elements.rhs1,
             },
             heads,
             problem.kv_head_count,
@@ -200,23 +200,23 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
             head_dim_count: key.head_dim_count,
             value_dim_count: key.value_dim_count,
             visibility,
-            elements: AttentionOperands {
-                query: elements.query,
-                key: elements.key,
-                value: elements.value,
+            elements: DualContractOperands {
+                lhs: elements.query,
+                rhs0: elements.key,
+                rhs1: elements.value,
                 out: elements.query,
             },
-            elem_alignments: AttentionOperands {
-                query: rows(key.head_dim_count),
-                key: rows(key.head_dim_count),
-                value: rows(key.value_dim_count),
+            elem_alignments: DualContractOperands {
+                lhs: rows(key.head_dim_count),
+                rhs0: rows(key.head_dim_count),
+                rhs1: rows(key.value_dim_count),
                 out: rows(key.value_dim_count),
             },
             // A key describes operands a launch views whole.
-            start_bytes: AttentionOperands {
-                query: 0,
-                key: 0,
-                value: 0,
+            start_bytes: DualContractOperands {
+                lhs: 0,
+                rhs0: 0,
+                rhs1: 0,
                 out: 0,
             },
             cache: match key.page_size {
@@ -347,8 +347,8 @@ mod tests {
         for queries in [1, 512] {
             let keyed = [(F16, F16), (e4m3, F16), (e4m3, e4m3)].map(|(key, value)| {
                 let mut problem = problem(queries, 4096, None);
-                problem.elements.key = key;
-                problem.elements.value = value;
+                problem.elements.rhs0 = key;
+                problem.elements.rhs1 = value;
                 AttentionKey::at_depth(&problem, scoring(queries), false, 1024)
             });
             for (index, key) in keyed.iter().enumerate() {

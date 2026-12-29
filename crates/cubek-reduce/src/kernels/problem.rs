@@ -1,18 +1,34 @@
 //! The mathematical and layout description of a reduction problem.
 
-use crate::kernels::ReduceKey;
+use crate::kernels::{ReduceKey, UNBOUND_LINES_NARROWER};
 use cubecl::ir::{ElemType, FloatKind, IntKind, UIntKind};
 use cubecl::prelude::TensorBinding;
 use cubecl::tile::kind::Boundary;
-use cubecl::tile::launch::BoundaryPolicy;
+use cubecl::tile::launch::{BoundaryPolicy, Decline};
 use cubecl::tile::layout::{ElemAlignment, VectorTile};
-use cubecl::tile::{Dimension, Geometry, Partitioning, Space};
+use cubecl::tile::{Dimension, Geometry, Monoid, Space};
 use cubecl::tune::Work;
+use cubek_compose::problem::MapOp;
+use cubek_compose::{
+    Composable, CompositionRecorder, ReduceMicrokernel, WorkspaceBudget, WorkspacePolicy,
+};
 use cubek_microkernel::reduce::{
     BATCH, REDUCED, ReduceOperation, ReduceWorkItem, ReduceWrites, SLOTS,
 };
+use cubek_std::algebra::Algebra;
+use cubek_std::operand::{OperandBindingSpec, TensorId};
 use cubek_std::routine::EstimatedProblem;
+use cubek_std::tensor::Placement;
 use cubek_std::tune_key::LineAlignment;
+
+/// Extra batch dimension used when describing a multi-axis across-the-axis reduction so the
+/// innermost contiguous batch extent stays explicit for line vectorization.
+const OUTER_BATCH: Dimension = Dimension(4);
+
+/// Why a problem writing indices beside an operation that keeps none declines.
+const INDICES_UNKEPT: Decline = Decline::Unserved {
+    why: "the operation keeps no indices to write beside its values",
+};
 
 /// The elements of a reduction: what the input is stored in, what it accumulates in, and what the
 /// output is written in (an index's, where it writes indices).
@@ -45,19 +61,21 @@ impl ReduceElements {
         input: ElemType,
         out: Option<ElemType>,
     ) -> Self {
-        let out = match operation {
+        let (accumulator, out) = match operation {
+            ReduceOperation::Sum | ReduceOperation::Prod | ReduceOperation::Mean => {
+                (widened(input), input)
+            }
             ReduceOperation::ArgMax
             | ReduceOperation::ArgMin
             | ReduceOperation::ArgTopK { .. }
             | ReduceOperation::Any
-            | ReduceOperation::All => {
-                out.expect("ArgMax, ArgMin, ArgTopK, Any and All write an element the caller names")
-            }
-            _ => input,
-        };
-        let accumulator = match operation {
-            ReduceOperation::Sum | ReduceOperation::Prod | ReduceOperation::Mean => widened(input),
-            _ => input,
+            | ReduceOperation::All => (
+                input,
+                out.expect(
+                    "ArgMax, ArgMin, ArgTopK, Any and All write an element the caller names",
+                ),
+            ),
+            _ => (input, input),
         };
         Self {
             input,
@@ -273,7 +291,7 @@ impl ReduceRoutineProblem {
         let inner = (0..shape.len())
             .rev()
             .find(|&d| d == axis || shape[d] > 1)
-            .expect("the reduced axis is one of the input's");
+            .unwrap_or(axis);
         let written_whole = inner == axis || steps_one(out, inner);
         let contiguous = (steps_one(input, inner) && written_whole).then_some(inner);
         Self {
@@ -518,16 +536,59 @@ impl ReduceRoutineProblem {
         Self::from(&ReduceKey::from(self))
     }
 
-    /// The elements a kernel compiles for: the input's, the accumulator's, the output's, and the
-    /// indices', the output's where no launch of this problem writes them.
-    pub fn compiled_elements(&self) -> [ElemType; 4] {
+    /// The elements a compose kernel compiles for (`[accumulator, input, index, out]`), using
+    /// `out` as the index element when no separate index buffer is written.
+    pub fn compiled_compose_elements(&self) -> [ElemType; 4] {
         let ReduceElements {
             input,
             accumulator,
             out,
         } = self.elements;
         let index = self.indices.map_or(out, |indices| indices.element);
-        [input, accumulator, out, index]
+        [accumulator, input, index, out]
+    }
+
+    /// Maps this problem's caller-supplied scratch capacity into a [`WorkspacePolicy`] for
+    /// `cubek-compose` launch preparation.
+    pub fn workspace_policy(&self) -> WorkspacePolicy {
+        match self.workspace_capacity {
+            None => WorkspacePolicy::Absent,
+            Some(cap) if cap == ReduceWorkspaceCapacity::UNBOUNDED => WorkspacePolicy::Unbounded,
+            Some(cap) => WorkspacePolicy::Bounded(WorkspaceBudget {
+                value_count: cap.value_count,
+                index_count: cap.index_count,
+                arrival_count: cap.arrival_count,
+                partials_start_bytes: cap.partials_start_bytes,
+                partial_indices_start_bytes: cap.partial_indices_start_bytes,
+                arrivals_start_bytes: cap.arrivals_start_bytes,
+            }),
+        }
+    }
+
+    /// Largest `reduced_extent()` admitted for this problem's operation and elements, or `None`
+    /// when unbounded on `usize`.
+    pub fn max_admitted_row_value_count(&self) -> Option<usize> {
+        let index_elem = ReduceMicrokernel::index_output_element(
+            self.operation.writes(),
+            self.elements.out,
+            self.indices.map(|indices| indices.element),
+        );
+        let indexed_bound = self.operation.carrier().carries_indices().then(|| {
+            index_elem
+                .and_then(ReduceMicrokernel::integer_max_value)
+                .map_or(u32::MAX as u128, |max| {
+                    (u32::MAX as u128).min(max.saturating_add(1))
+                })
+        });
+        let count_bound = (self.operation.divides_by_count()
+            && self.elements.accumulator.size() >= size_of::<f32>())
+        .then(|| ReduceMicrokernel::integer_max_value(self.elements.accumulator))
+        .flatten();
+        [indexed_bound, count_bound]
+            .into_iter()
+            .flatten()
+            .min()
+            .and_then(|limit| usize::try_from(limit).ok())
     }
 
     /// A dense row-major input of `shape` reduced along `axis` by `operation` in `elements`, its
@@ -563,22 +624,6 @@ impl ReduceRoutineProblem {
             ..stated
         }
     }
-
-    /// `partitioning` as a kernel compiles it: every dimension except `SLOTS` left dynamic at
-    /// launch time, so one compiled kernel serves every shape of a rank, layout, elements and
-    /// vector width. An owner's window is one row high, which its flat view reads with no division
-    /// by the runtime length.
-    pub fn kernel(&self, partitioning: &Partitioning) -> Partitioning {
-        let space = partitioning.space();
-        let dynamic: Vec<Dimension> = space
-            .dimensions()
-            .filter(|dimension| *dimension != SLOTS)
-            .collect();
-        Partitioning::new(
-            space.clone().with_dynamic(&dynamic),
-            partitioning.levels().to_vec(),
-        )
-    }
 }
 
 impl ReduceRoutineProblem {
@@ -603,18 +648,13 @@ impl ReduceRoutineProblem {
                 false => BATCH,
             };
             let axis = (shape[d], strides[d]);
-            let merged = match (labelled.last(), dimension) {
-                (Some(&(BATCH, outer)), BATCH) => merged_rows(outer, axis),
-                _ => None,
-            };
-            match merged {
-                Some(merged) => {
-                    labelled
-                        .last_mut()
-                        .expect("a merged axis has an outer one")
-                        .1 = merged
-                }
-                None => labelled.push((dimension, axis)),
+            if dimension == BATCH
+                && let Some((BATCH, outer)) = labelled.last_mut()
+                && let Some(merged) = merged_rows(*outer, axis)
+            {
+                *outer = merged;
+            } else {
+                labelled.push((dimension, axis));
             }
         }
         if !labelled.iter().any(|&(dimension, _)| dimension == BATCH) {
@@ -637,6 +677,227 @@ fn merged_rows(
     (inner_extent, inner_stride): (usize, usize),
 ) -> Option<(usize, usize)> {
     (stride == inner_extent * inner_stride).then_some((extent * inner_extent, inner_stride))
+}
+
+impl Composable for ReduceRoutineProblem {
+    #[inline]
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        if self.contiguous.is_none()
+            && self.input_layout.elem_alignment.is_stored_piece()
+            && self.input_layout.elem_alignment != ElemAlignment::stored_piece(1)
+        {
+            recorder.decline(UNBOUND_LINES_NARROWER);
+            return;
+        }
+        let has_slots = matches!(
+            self.operation,
+            ReduceOperation::TopK { .. } | ReduceOperation::ArgTopK { .. }
+        );
+        let (in_dims, out_dims, dynamic) = describe_space(self, recorder, has_slots);
+        let input = recorder.input(in_dims);
+
+        if self.operation == ReduceOperation::Mean && self.indices.is_some() {
+            recorder.decline(INDICES_UNKEPT);
+            return;
+        }
+        let (out_id, idx_id) = record_reduce_outputs(
+            recorder,
+            input,
+            self.operation,
+            self.indices.is_some(),
+            has_slots,
+            out_dims,
+        );
+
+        recorder.dynamic(dynamic);
+
+        let input_layout = match self.contiguous.is_some() {
+            true => self.input_layout,
+            false => ReduceOperandLayout {
+                elem_alignment: ElemAlignment::dense_rows(1),
+                ..self.input_layout
+            },
+        };
+        recorder.bind(binding_spec(input, self.elements.input, input_layout));
+        recorder.bind(
+            binding_spec(out_id, self.elements.out, self.out_layout)
+                .with_accumulator_elem(self.elements.accumulator),
+        );
+        if let (Some(idx_id), Some(indices)) = (idx_id, self.indices) {
+            recorder.bind(binding_spec(idx_id, indices.element, indices.layout));
+        }
+    }
+}
+
+/// Composable zero-fill problem matching a [`ReduceRoutineProblem`]'s output shape and layout,
+/// used to zero outputs before launching an atomic hypercube reduction.
+pub struct ReduceZeroProblem<'a>(pub &'a ReduceRoutineProblem);
+
+impl Composable for ReduceZeroProblem<'_> {
+    #[inline]
+    fn describe(&self, recorder: &mut CompositionRecorder) {
+        let problem = self.0;
+        let (_, out_dims, dynamic) = describe_space(problem, recorder, true);
+        let out = recorder.map_into(MapOp::Zero, &[], out_dims);
+        recorder.output(out).dynamic(dynamic);
+        recorder.bind(binding_spec(out, problem.elements.out, problem.out_layout));
+    }
+}
+
+#[inline]
+fn record_reduce_outputs(
+    recorder: &mut CompositionRecorder,
+    input: TensorId,
+    operation: ReduceOperation,
+    has_indices: bool,
+    has_slots: bool,
+    out_dims: &[Dimension],
+) -> (TensorId, Option<TensorId>) {
+    if operation == ReduceOperation::Mean {
+        let sum = recorder.reduce(input, Monoid::Sum, &[REDUCED]);
+        let mean = recorder.map(MapOp::DivExtent { dim: REDUCED }, &[sum]);
+        recorder.output(mean);
+        return (mean, None);
+    }
+    if has_indices {
+        let (vals, idxs) = recorder.reduce_indexed(
+            input,
+            operation_algebra(operation),
+            &[REDUCED],
+            out_dims,
+            None,
+        );
+        recorder.output(vals).output(idxs);
+        return (vals, Some(idxs));
+    }
+    let out = match has_slots {
+        true => recorder.reduce_into(
+            input,
+            operation_algebra(operation),
+            &[REDUCED],
+            out_dims,
+            None,
+        ),
+        false => recorder.reduce(input, operation_algebra(operation), &[REDUCED]),
+    };
+    recorder.output(out);
+    (out, None)
+}
+
+#[inline]
+fn describe_space(
+    problem: &ReduceRoutineProblem,
+    recorder: &mut CompositionRecorder,
+    with_slots: bool,
+) -> (
+    &'static [Dimension],
+    &'static [Dimension],
+    &'static [Dimension],
+) {
+    let row_count = problem.row_count();
+    let reduced_count = problem.reduced_extent();
+    let written = problem.operation.written_per_row();
+    let across_inner = problem.contiguous.filter(|&c| c != problem.axis).map(|c| {
+        let inner = problem.shape[c];
+        (row_count / inner.max(1), inner)
+    });
+    match (across_inner, with_slots) {
+        (Some((1, inner)), false) => record_space_dims(
+            recorder,
+            &[(REDUCED, reduced_count), (BATCH, inner)],
+            (&[REDUCED, BATCH], &[BATCH], &[BATCH, REDUCED]),
+        ),
+        (Some((1, inner)), true) => record_space_dims(
+            recorder,
+            &[(REDUCED, reduced_count), (BATCH, inner), (SLOTS, written)],
+            (&[REDUCED, BATCH], &[SLOTS, BATCH], &[BATCH, REDUCED]),
+        ),
+        (Some((outer, inner)), false) => record_space_dims(
+            recorder,
+            &[
+                (OUTER_BATCH, outer),
+                (REDUCED, reduced_count),
+                (BATCH, inner),
+            ],
+            (
+                &[OUTER_BATCH, REDUCED, BATCH],
+                &[OUTER_BATCH, BATCH],
+                &[OUTER_BATCH, BATCH, REDUCED],
+            ),
+        ),
+        (Some((outer, inner)), true) => record_space_dims(
+            recorder,
+            &[
+                (OUTER_BATCH, outer),
+                (REDUCED, reduced_count),
+                (BATCH, inner),
+                (SLOTS, written),
+            ],
+            (
+                &[OUTER_BATCH, REDUCED, BATCH],
+                &[OUTER_BATCH, SLOTS, BATCH],
+                &[OUTER_BATCH, BATCH, REDUCED],
+            ),
+        ),
+        (None, false) => record_space_dims(
+            recorder,
+            &[(BATCH, row_count), (REDUCED, reduced_count)],
+            (&[BATCH, REDUCED], &[BATCH], &[BATCH, REDUCED]),
+        ),
+        (None, true) => record_space_dims(
+            recorder,
+            &[
+                (BATCH, row_count),
+                (REDUCED, reduced_count),
+                (SLOTS, written),
+            ],
+            (&[BATCH, REDUCED], &[BATCH, SLOTS], &[BATCH, REDUCED]),
+        ),
+    }
+}
+
+#[inline(always)]
+fn record_space_dims(
+    recorder: &mut CompositionRecorder,
+    dims: &[(Dimension, usize)],
+    layouts: (
+        &'static [Dimension],
+        &'static [Dimension],
+        &'static [Dimension],
+    ),
+) -> (
+    &'static [Dimension],
+    &'static [Dimension],
+    &'static [Dimension],
+) {
+    recorder.dims(dims);
+    layouts
+}
+
+#[inline]
+fn binding_spec(id: TensorId, elem: ElemType, layout: ReduceOperandLayout) -> OperandBindingSpec {
+    OperandBindingSpec::plain(id, elem)
+        .with_placement(Placement {
+            elem_alignment: layout.elem_alignment,
+            start_bytes: layout.start_bytes,
+        })
+        .with_tiled(layout.is_tiled)
+}
+
+fn operation_algebra(operation: ReduceOperation) -> Algebra {
+    match operation {
+        ReduceOperation::Sum | ReduceOperation::Mean => Algebra::Monoid(Monoid::Sum),
+        ReduceOperation::Prod => Algebra::Monoid(Monoid::Prod),
+        ReduceOperation::Max => Algebra::Monoid(Monoid::Max),
+        ReduceOperation::Min => Algebra::Monoid(Monoid::Min),
+        ReduceOperation::MaxAbs => Algebra::MaxAbs,
+        ReduceOperation::Any => Algebra::Or,
+        ReduceOperation::All => Algebra::And,
+        ReduceOperation::ArgMax => Algebra::ArgMax,
+        ReduceOperation::ArgMin => Algebra::ArgMin,
+        ReduceOperation::TopK { .. } => Algebra::TopK,
+        ReduceOperation::ArgTopK { .. } => Algebra::ArgTopK,
+    }
 }
 
 impl EstimatedProblem for ReduceRoutineProblem {

@@ -18,8 +18,8 @@ use cubek_attention::{
     AttentionRoutineSettings, AttentionScoring, AttentionStrategy, AttentionTensors,
     AttentionWorkspace, CacheScales, KvSource, ScoreScale,
 };
-use cubek_microkernel::attention::{AttentionVisibility, QueryPlacement};
 use cubek_std::Hardware;
+use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 use cubek_std::tensor::PlainTensor;
 use cubek_test_utils::{
     Distribution, HostAttention, HostData, HostDataType, HostDataVec, HostQueries,
@@ -113,7 +113,7 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
     head_dim: 32,
     val_dim: 32,
     visibility: AttentionVisibility::Causal {
-        queries: QueryPlacement::Last,
+        anchor: QueryPlacement::Last,
     },
     hidden: None,
     query: FloatKind::F16,
@@ -176,7 +176,7 @@ pub const VERIFY_HEAD_DIM_256_FP8: AttentionCase = AttentionCase {
 /// A decode step at a model's head dim: one position of the wide prompt's heads.
 pub(crate) const DECODE_WIDE: AttentionCase = AttentionCase {
     seq_q: 1,
-    visibility: AttentionVisibility::Attended,
+    visibility: AttentionVisibility::All,
     ..PROMPT_WIDE
 };
 
@@ -232,6 +232,17 @@ pub(crate) const fn per_tensor_caches(case: AttentionCase) -> [AttentionCase; 2]
 
 /// The wide prompt over a cache quantized per tensor.
 pub(crate) const PROMPTS_WIDE_PER_TENSOR: [AttentionCase; 2] = per_tensor_caches(PROMPT_WIDE);
+
+/// The wide prompt over `e4m3` keys beside `f16` values, each side quantized per tensor, the
+/// values under a scale large enough that rounding them to the keys' element would miss the host.
+pub(crate) const PROMPT_WIDE_FP8_KEYS_PER_TENSOR: AttentionCase = AttentionCase {
+    keys: FloatKind::E4M3,
+    scales: Some(KvScales {
+        value: 10.0,
+        ..PER_TENSOR
+    }),
+    ..PROMPT_WIDE
+};
 
 /// The wide decode step over a cache quantized per tensor.
 pub(crate) const DECODES_WIDE_PER_TENSOR: [AttentionCase; 2] = per_tensor_caches(DECODE_WIDE);
@@ -330,15 +341,15 @@ pub(crate) const PROMPTS_HEAD_DIM_256_PAGED: [AttentionCase; 2] = paged_caches(P
 /// A single position of the same heads, which a routine walks the group of as its queries.
 pub(crate) const DECODE: AttentionCase = AttentionCase {
     seq_q: 1,
-    visibility: AttentionVisibility::Attended,
+    visibility: AttentionVisibility::All,
     ..PROMPT
 };
 
 /// A single position seeing only the last five of its keys: most of the boxes a routine splits the
 /// keys into see none of them, and merge nothing.
 pub(crate) const DECODE_WINDOWED: AttentionCase = AttentionCase {
-    visibility: AttentionVisibility::Recent {
-        window: match NonZeroUsize::new(5) {
+    visibility: AttentionVisibility::Trailing {
+        window_count: match NonZeroUsize::new(5) {
             Some(window) => window,
             None => unreachable!(),
         },
@@ -350,8 +361,8 @@ pub(crate) const DECODE_WINDOWED: AttentionCase = AttentionCase {
 /// steps and boundary steps on both ends.
 pub(crate) const DECODE_WINDOWED_LONG: AttentionCase = AttentionCase {
     seq_kv: 517,
-    visibility: AttentionVisibility::Recent {
-        window: match NonZeroUsize::new(137) {
+    visibility: AttentionVisibility::Trailing {
+        window_count: match NonZeroUsize::new(137) {
             Some(window) => window,
             None => unreachable!(),
         },
@@ -370,8 +381,8 @@ pub(crate) const DECODE_WINDOWED_LONG_PAGED: AttentionCase = AttentionCase {
 /// sitting at a non-zero cube turn that remaps to slot `0`.
 pub(crate) const DECODE_WINDOWED_TINY_LONG: AttentionCase = AttentionCase {
     seq_kv: 517,
-    visibility: AttentionVisibility::Recent {
-        window: match NonZeroUsize::new(5) {
+    visibility: AttentionVisibility::Trailing {
+        window_count: match NonZeroUsize::new(5) {
             Some(window) => window,
             None => unreachable!(),
         },
@@ -383,12 +394,12 @@ pub(crate) const DECODE_WINDOWED_TINY_LONG: AttentionCase = AttentionCase {
 /// with leading masked, interior unmasked, and trailing masked steps.
 pub(crate) const PROMPT_WINDOWED_LONG: AttentionCase = AttentionCase {
     seq_kv: 517,
-    visibility: AttentionVisibility::Windowed {
-        window: match NonZeroUsize::new(137) {
+    visibility: AttentionVisibility::Window {
+        window_count: match NonZeroUsize::new(137) {
             Some(window) => window,
             None => unreachable!(),
         },
-        queries: QueryPlacement::Last,
+        anchor: QueryPlacement::Last,
     },
     ..PROMPT_WIDE
 };
@@ -403,12 +414,12 @@ pub(crate) const PROMPT_WINDOWED_LONG_PAGED: AttentionCase = AttentionCase {
 /// past key 0 while early boxes start at 0.
 pub(crate) const PROMPT_WINDOWED_FIRST_LONG: AttentionCase = AttentionCase {
     seq_kv: 517,
-    visibility: AttentionVisibility::Windowed {
-        window: match NonZeroUsize::new(29) {
+    visibility: AttentionVisibility::Window {
+        window_count: match NonZeroUsize::new(29) {
             Some(window) => window,
             None => unreachable!(),
         },
-        queries: QueryPlacement::First,
+        anchor: QueryPlacement::First,
     },
     ..PROMPT_WIDE
 };
@@ -416,7 +427,7 @@ pub(crate) const PROMPT_WINDOWED_FIRST_LONG: AttentionCase = AttentionCase {
 /// The prompt with its queries placed first among the keys: query `i` sees the keys up to `i`.
 pub(crate) const PROMPT_PLACED_FIRST: AttentionCase = AttentionCase {
     visibility: AttentionVisibility::Causal {
-        queries: QueryPlacement::First,
+        anchor: QueryPlacement::First,
     },
     ..PROMPT
 };
@@ -463,12 +474,12 @@ const PROMPT_LENGTHS_DISTANCE: AttentionCase = AttentionCase {
 /// The prompt seeing the six keys up to each query, under a distance bias of four of them: the
 /// window and the table end at different keys.
 const PROMPT_WINDOWED_DISTANCE: AttentionCase = AttentionCase {
-    visibility: AttentionVisibility::Windowed {
-        window: match NonZeroUsize::new(6) {
+    visibility: AttentionVisibility::Window {
+        window_count: match NonZeroUsize::new(6) {
             Some(window) => window,
             None => unreachable!(),
         },
-        queries: QueryPlacement::Last,
+        anchor: QueryPlacement::Last,
     },
     distance_bias: Some(DistanceTable {
         extent: 4,
@@ -648,7 +659,7 @@ impl AttentionCase {
 
     /// Sequence `b`'s queries among the keys it attends.
     fn queries(&self, b: usize) -> HostQueries {
-        let placement = match self.visibility.queries() {
+        let placement = match self.visibility.anchor() {
             Some(QueryPlacement::First) => HostQueryPlacement::First,
             Some(QueryPlacement::Last) => HostQueryPlacement::Last,
             None => HostQueryPlacement::Unplaced,
@@ -681,7 +692,7 @@ impl AttentionCase {
         if self.visibility.is_causal() {
             seen &= j + queries <= i + queries_end;
         }
-        if let Some(window) = self.visibility.window() {
+        if let Some(window) = self.visibility.window_count() {
             seen &= match self.visibility.is_causal() {
                 true => j + queries + window.get() > i + queries_end,
                 false => j + window.get() >= keys,
@@ -1165,7 +1176,7 @@ impl ScopeChecker for Forward {
 /// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
 #[test]
 fn no_case_repeats_a_row_of_its_inputs() {
-    let every_case: [(&str, &[AttentionCase]); 37] = [
+    let every_case: [(&str, &[AttentionCase]); 38] = [
         ("PROMPT", &[PROMPT]),
         ("PROMPT_WIDE", &[PROMPT_WIDE]),
         ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
@@ -1176,6 +1187,10 @@ fn no_case_repeats_a_row_of_its_inputs() {
         ("PROMPT_SUNK_FP8", &[PROMPT_SUNK_FP8]),
         ("DECODES_WIDE_FP8", &DECODES_WIDE_FP8),
         ("PROMPTS_WIDE_PER_TENSOR", &PROMPTS_WIDE_PER_TENSOR),
+        (
+            "PROMPT_WIDE_FP8_KEYS_PER_TENSOR",
+            &[PROMPT_WIDE_FP8_KEYS_PER_TENSOR],
+        ),
         ("DECODES_WIDE_PER_TENSOR", &DECODES_WIDE_PER_TENSOR),
         ("PROMPTS_WIDE_PAGED", &PROMPTS_WIDE_PAGED),
         ("PROMPTS_WIDE_PAGED_FP8", &PROMPTS_WIDE_PAGED_FP8),

@@ -14,7 +14,7 @@ use crate::{
     KvBitWidths, PackedAttentionCache, PackedAttentionOperand, QjlFixup, ScoreScale,
 };
 
-use super::{AttentionCacheKind, AttentionSpec};
+use super::{AttentionSpec, DualContractCacheKind};
 
 const PACKED4_BITS: u32 = 4;
 const PACKED4_PER_WORD: usize = 32 / PACKED4_BITS as usize;
@@ -25,7 +25,7 @@ const PAGE_SIZE: usize = 16;
 /// # Assumptions
 ///
 /// `spec.batch`, `spec.heads`, `spec.kv_heads`, `spec.seq_q`, `spec.seq_kv`, and `spec.head_dim`
-/// are positive. For [`AttentionCacheKind::Packed4Bit`], `spec.head_dim` is divisible by 8.
+/// are positive. For [`DualContractCacheKind::Packed4Bit`], `spec.head_dim` is divisible by 8.
 ///
 /// # Panics
 ///
@@ -35,7 +35,7 @@ pub fn bench(
     spec: &AttentionSpec,
     num_samples: usize,
 ) -> Result<RunSamples, String> {
-    if matches!(spec.cache, AttentionCacheKind::Packed4Bit { .. })
+    if matches!(spec.cache, DualContractCacheKind::Packed4Bit { .. })
         && (spec.head_dim == 0 || !spec.head_dim.is_multiple_of(PACKED4_PER_WORD))
     {
         return Err(format!(
@@ -229,18 +229,20 @@ impl Benchmark for AttentionBench {
         ));
 
         let tensors = match s.cache {
-            AttentionCacheKind::Dense => self.prepare_dense(query, lengths, scoring, out, elem)?,
-            AttentionCacheKind::Fp8E4m3 => self.prepare_dense(
+            DualContractCacheKind::Dense => {
+                self.prepare_dense(query, lengths, scoring, out, elem)?
+            }
+            DualContractCacheKind::Fp8E4m3 => self.prepare_dense(
                 query,
                 lengths,
                 scoring,
                 out,
                 ElemType::Float(FloatKind::E4M3),
             )?,
-            AttentionCacheKind::Paged16 => {
+            DualContractCacheKind::Paged16 => {
                 self.prepare_paged(query, lengths, scoring, out, elem)?
             }
-            AttentionCacheKind::Packed4Bit { qjl } => {
+            DualContractCacheKind::Packed4Bit { qjl } => {
                 self.prepare_packed(query, lengths, scoring, out, qjl)?
             }
         };

@@ -2,7 +2,7 @@ use crate::base::random;
 use crate::kernels::RandomStrategy;
 use cubecl::prelude::*;
 use cubecl::tile::launch::Decline;
-use cubek_microkernel::random::{Uniform, UniformArgsLaunch};
+use cubek_std::operand::PrngDistribution;
 
 /// `out` filled with values spread evenly over `[lower_bound, upper_bound)`, drawn off `seed`.
 ///
@@ -48,8 +48,15 @@ pub(crate) fn random_uniform_with_strategy(
     strategy: RandomStrategy,
     seed: u64,
 ) -> Result<(), Decline> {
-    let args = UniformArgsLaunch::new(lower_bound, upper_bound);
-    random::<Uniform>(client, args, out, dtype, strategy, seed)
+    random(
+        client,
+        PrngDistribution::Uniform,
+        [lower_bound, upper_bound],
+        out,
+        dtype,
+        strategy,
+        seed,
+    )
 }
 
 #[cfg(test)]
@@ -58,8 +65,8 @@ mod tests {
     use cubecl::ir::FloatKind;
     use cubecl::std::tensor::TensorHandle;
 
-    /// A uniform draw into `bool` or a float of eight bits or fewer declines in the routine's
-    /// `prepare`, naming the element.
+    /// A uniform draw into `bool` or a float of eight bits or fewer declines in preparation,
+    /// naming the element.
     #[test]
     fn a_uniform_draw_declines_bool_and_every_float_of_eight_bits_or_fewer() {
         let client = cubecl::test_device().client();
@@ -83,7 +90,7 @@ mod tests {
         }
     }
 
-    /// An empty output takes no draw, whatever its element: it returns before any routine.
+    /// An empty output takes no draw, whatever its element: it returns before any launch.
     #[test]
     fn an_empty_output_takes_no_draw_even_in_an_element_it_declines() {
         let client = cubecl::test_device().client();

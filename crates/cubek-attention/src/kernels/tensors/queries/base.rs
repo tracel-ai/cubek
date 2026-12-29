@@ -1,13 +1,12 @@
 //! The queries of an attention, and where each sequence's sit among its keys.
 
 use cubecl::tile::launch::Decline;
+use cubek_compose::DUAL_CONTRACT_PACKED_QUERIES_UNREAD;
 use cubek_std::tensor::PlainTensor;
 
-/// What an attention routine declines where the sequences' queries lie end to end: one that merges
-/// its split keys outside the tiles that place each sequence's run.
-pub const PACKED_QUERIES_UNREAD: Decline = Decline::Unserved {
-    why: "this attention routine reads queries as [b, h, q, d], every sequence the same q",
-};
+/// What an attention schedule declines where the sequences' queries lie end to end: one that
+/// merges its split keys outside the tiles that place each sequence's run.
+pub const PACKED_QUERIES_UNREAD: Decline = DUAL_CONTRACT_PACKED_QUERIES_UNREAD;
 
 /// The queries of an attention's sequences, and each sequence's attended length `lengths`, `u32`
 /// `[b]` on the device, or `[1]` for every sequence: sequence `b` attends its first `lengths[b]`

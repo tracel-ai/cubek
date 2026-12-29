@@ -240,7 +240,7 @@ impl AttentionTensors {
     ///
     /// Where the keys carry a QJL fix-up, the query is followed along its head dim by its
     /// projection, `d` twice the cache's head dim: the keys' lines run as far, their second half
-    /// the fix-up ([`PackedStepReads`](cubek_microkernel::attention::plane::PackedStepReads)).
+    /// the fix-up (packed codebook step reader).
     ///
     /// # Assumptions
     ///

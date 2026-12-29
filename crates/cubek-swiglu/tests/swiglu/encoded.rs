@@ -10,7 +10,7 @@ use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
 use cubek_std::Hardware;
 use cubek_std::layout::tile_order::nvfp4_row_scheme;
 use cubek_std::matmul_dimensions::{K, M};
-use cubek_swiglu::kernels::{CubeSwigluRoutine, SwigluRoutineCandidate};
+use cubek_swiglu::kernels::SwigluCandidate;
 use cubek_test_utils::{
     HostData, HostDataType, HostDataVec, Nvfp4Out, ScopeChecker, TestInput, Written,
 };
@@ -42,7 +42,7 @@ fn cases() -> [FusedRows; 2] {
 #[test]
 fn cube_routine_encodes_under_the_written_tensor_scale() {
     let hw = Hardware::from_client(&cubecl::test_device().client());
-    let cases: Vec<_> = SwigluRoutineCandidate::list(CubeSwigluRoutine, &hw)
+    let cases: Vec<_> = SwigluCandidate::list(&hw)
         .into_iter()
         .flat_map(|candidate| {
             cases().map(move |rows| EncodedCase {
@@ -57,7 +57,7 @@ fn cube_routine_encodes_under_the_written_tensor_scale() {
 /// The cube routine at one of its settings, encoding one case.
 #[derive(Clone)]
 struct EncodedCase {
-    candidate: SwigluRoutineCandidate<CubeSwigluRoutine>,
+    candidate: SwigluCandidate,
     rows: FusedRows,
 }
 

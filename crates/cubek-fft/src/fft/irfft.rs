@@ -1,19 +1,11 @@
-//! Inverse real-valued FFT with an intra-cube-parallel radix-2 kernel.
+//! Inverse real-valued FFT with an intra-cube-parallel radix-2 decomposition.
 
 use cubecl::prelude::*;
-use cubecl::std::tensor::{
-    AsView as _, AsViewExpand, AsViewMut as _, AsViewMutExpand, TensorHandle,
-};
+use cubecl::std::tensor::TensorHandle;
+use cubek_std::operand::{FftLayout, FftStageKind};
 
-use crate::{
-    fft::{
-        FftMode,
-        fft_parallel::{bit_reverse, fft_butterfly_parallel},
-        limits::{max_shared_fft_n, max_units_per_cube},
-        rfft_large::irfft_large_launch,
-    },
-    layout::BatchSignalLayout,
-};
+use crate::fft::{limits::max_shared_fft_n, rfft_large::irfft_large_launch};
+use crate::problem::{CubeFftLaunchArgs, FftProblem};
 
 /// Inverse Real-valued Fast Fourier Transform.
 pub fn irfft(
@@ -52,7 +44,8 @@ pub fn irfft(
     signal
 }
 
-/// Launches the IRFFT kernel.
+/// Launches the IRFFT transform.
+#[allow(clippy::result_large_err)]
 pub fn irfft_launch(
     client: &Client,
     spectrum_re: TensorBinding,
@@ -73,7 +66,8 @@ pub fn irfft_launch(
     )
 }
 
-/// Launches the IRFFT kernel while treating bins at `spec_bins..n_freq` as zero.
+/// Launches the IRFFT transform while treating bins at `spec_bins..n_freq` as zero.
+#[allow(clippy::result_large_err)]
 pub fn irfft_launch_padded(
     client: &Client,
     spectrum_re: TensorBinding,
@@ -127,88 +121,23 @@ pub fn irfft_launch_padded(
         );
     }
 
-    let log2_n = n_fft.trailing_zeros() as usize;
-    let threads_per_cube = (n_fft / 2).clamp(1, max_units_per_cube(client));
-
-    let cube_dim = CubeDim::new_1d(threads_per_cube as u32);
-    let cube_count = cubecl::calculate_cube_count_elemwise(client, count, CubeDim::new_single());
-
-    irfft_kernel::launch(
-        client,
-        cube_count,
-        cube_dim,
-        spectrum_re.into_tensor_arg(),
-        spectrum_im.into_tensor_arg(),
-        signal.into_tensor_arg(),
-        count as u32,
-        spec_bins as u32,
-        n_fft,
-        log2_n,
-        threads_per_cube,
-        dim,
-        dtype,
-    );
-    Ok(())
-}
-
-#[cube(launch)]
-fn irfft_kernel<F: Float>(
-    spectrum_re: &Tensor<F>,
-    spectrum_im: &Tensor<F>,
-    signal: &mut Tensor<F>,
-    num_windows: u32,
-    spec_bins: u32,
-    #[comptime] n_fft: usize,
-    #[comptime] log2_n: usize,
-    #[comptime] threads_per_cube: usize,
-    #[comptime] dim: usize,
-    #[define(F)] _dtype: ElemType,
-) {
-    let window_index = CUBE_POS;
-    if (window_index as u32) >= num_windows {
-        terminate!();
+    CubeFftLaunchArgs {
+        problem: FftProblem {
+            inverse: true,
+            real: true,
+            stage: FftStageKind::Direct,
+            layout: FftLayout::Planar,
+            dim,
+            work_count: count,
+            fft_len_count: n_fft,
+            element: dtype,
+        },
+        in0: Some(spectrum_re),
+        in1: Some(spectrum_im),
+        out0: signal,
+        out1: None,
+        runtime_param: spec_bins as u32,
+        scale: 1.0 / n_fft as f32,
     }
-
-    let spectrum_re_view = spectrum_re.view(BatchSignalLayout::new(spectrum_re, window_index, dim));
-    let spectrum_im_view = spectrum_im.view(BatchSignalLayout::new(spectrum_im, window_index, dim));
-    let mut signal_view = signal.view_mut(BatchSignalLayout::new(&*signal, window_index, dim));
-
-    let mut shared_re = Shared::new_slice(n_fft);
-    let mut shared_im = Shared::new_slice(n_fft);
-
-    let n_freq = n_fft / 2 + 1;
-
-    let mut k = UNIT_POS as usize;
-    while k < n_fft {
-        let dst = bit_reverse(k, log2_n);
-        let src_bin = select(k < n_freq, k, n_fft - k);
-        let active = src_bin < spec_bins as usize;
-        let src_bin = select(active, src_bin, 0);
-        let im_sign = select(k < n_freq, F::new(1.0), F::new(-1.0));
-        shared_re[dst] = select(active, spectrum_re_view.read_checked(src_bin), F::new(0.0));
-        shared_im[dst] = select(
-            active,
-            spectrum_im_view.read_checked(src_bin) * im_sign,
-            F::new(0.0),
-        );
-        k += threads_per_cube;
-    }
-    sync_cube();
-
-    fft_butterfly_parallel::<F>(
-        &mut shared_re,
-        &mut shared_im,
-        n_fft,
-        log2_n,
-        threads_per_cube,
-        FftMode::Inverse,
-    );
-
-    let scale = F::new(1.0) / F::cast_from(n_fft);
-    let mut i = UNIT_POS as usize;
-    while i < n_fft {
-        signal_view.write_checked(i, shared_re[i] * scale);
-        i += threads_per_cube;
-    }
-    sync_cube();
+    .launch(client)
 }

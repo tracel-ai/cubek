@@ -1,7 +1,10 @@
-//! Launch-boundary operands, validation helpers, kernels, and prepared facades.
+//! Launch-boundary operands, destinations, validation helpers, and prepared facades.
 
+pub mod atomic_destination;
+pub mod bind_meta;
 pub mod boxed_tile;
-pub mod kernels;
+pub mod contract_meta;
+pub mod extra_operands;
 pub mod operands;
 pub mod prepared;
 pub mod prepared_sink;
@@ -12,20 +15,21 @@ pub mod sink_launcher;
 pub mod sink_validator;
 pub mod void_destination;
 
-pub use boxed_tile::BoxedTileTensor;
-pub use kernels::cube::cube_composition_kernel;
-pub use kernels::hypercube::hypercube_composition_kernel;
-pub use kernels::packed_route::PackedTileRoute;
-pub use kernels::plane::plane_composition_kernel;
-pub use kernels::unit::unit_composition_kernel;
-pub use operands::{
-    ExtraOperands, ExtraOperandsInnerCompilationArg, ExtraOperandsInnerLaunch, KernelOperands,
-    KernelOperandsLaunch, PartitioningArg,
+pub use atomic_destination::AtomicDestination;
+pub use bind_meta::{
+    DualContractBindMeta, DualContractGradBindMeta, DualContractOperandBinding,
+    OnlineSoftmaxMergeBindMeta, StageBindMeta,
 };
-pub use prepared::{LaunchOperands, PreparedLaunch};
+pub use boxed_tile::BoxedTileTensor;
+pub use contract_meta::ContractBindMeta;
+pub use extra_operands::{
+    ExtraOperands, ExtraOperandsInnerCompilationArg, ExtraOperandsInnerLaunch,
+};
+pub use operands::{KernelOperands, KernelOperandsLaunch, PartitioningArg};
+pub use prepared::{HypercubeMergeArgs, LaunchOperands, PreparedLaunch};
 pub use prepared_sink::PreparedSink;
 pub use raw_outputs::{RawOutputs, RawOutputsInnerCompilationArg, RawOutputsLaunch};
 pub use raw_tensor::{RawTensor, RawTensorLaunch};
-pub use sink_binding::{HypercubeExchange, SinkBinding};
+pub use sink_binding::{HypercubeExchange, SinkBinding, SinkOperands};
 pub use sink_validator::SinkValidationInput;
 pub use void_destination::VoidDestination;

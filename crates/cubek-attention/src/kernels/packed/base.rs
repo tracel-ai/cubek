@@ -7,7 +7,7 @@ use cubecl::tile::kind::Field;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::{Dimension, Indexing, Launcher, TileSpec, TileTensorLaunch};
 use cubecl::zspace::metadata::Metadata;
-use cubek_microkernel::attention::{B, D, DV, KV, S};
+use cubek_compose::settings::{B, D, DV, KV, S};
 use cubek_std::routine::Breakable;
 use cubek_std::tensor::PlainTensor;
 

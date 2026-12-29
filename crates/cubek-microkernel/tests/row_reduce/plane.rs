@@ -1,0 +1,37 @@
+//! Component tests for [`PlaneRowReduceMicrokernel`].
+
+use crate::launch::row_reduce::RowReduceSettings;
+use crate::launch::{Lines, RowBatch};
+use crate::row_reduce::{F32, RowReduceCase, RowReduceChecker, RowReduceProgramKind};
+use cubek_microkernel::row_reduce::plane::{
+    PlaneRowReduceMicrokernel, PlaneRowReduceMicrokernelSettings,
+};
+use cubek_std::Hardware;
+use cubek_std::microkernel::Microkernel;
+use cubek_test_utils::ScopeChecker;
+
+#[test]
+fn a_plane_row_reduces_every_row_like_the_host() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let settings = PlaneRowReduceMicrokernel::settings(&hw)
+        .into_iter()
+        .map(RowReduceSettings::Plane);
+    RowReduceChecker { hw }.check(RowReduceCase::every_shape(settings));
+}
+
+#[test]
+fn a_plane_row_reduces_a_long_row_a_value_a_line() {
+    let hw = Hardware::from_client(&cubecl::test_device().client());
+    let case = RowReduceCase {
+        kind: RowReduceProgramKind::RmsNorm,
+        element: F32,
+        batch: RowBatch {
+            rows: 1,
+            dim: 262_144,
+        },
+        settings: RowReduceSettings::Plane(PlaneRowReduceMicrokernelSettings),
+        planned: Lines::One,
+        bound: Lines::One,
+    };
+    RowReduceChecker { hw }.check([case]);
+}

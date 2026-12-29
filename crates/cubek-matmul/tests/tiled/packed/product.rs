@@ -13,19 +13,18 @@ use cubecl::tile::launch::Decline;
 use cubecl::zspace::Shape;
 use cubek_matmul::Matmul;
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
-use cubek_matmul::kernels::{MatmulRoutine, MatmulTensors};
+use cubek_matmul::kernels::{MatmulPrepared, MatmulRoutineSettings, MatmulTensors};
 use cubek_matmul::tiled::storage::{StoredValues, stored_tile, tile_words};
-use cubek_microkernel::matmul::cube::MatmulCubeWrite;
-use cubek_microkernel::matmul::{MatmulMicrokernel, MatmulOperand, MatmulRowsKind};
+use cubek_microkernel::matmul::{MatmulOperand, MatmulRowsKind};
 use cubek_std::Hardware;
 use cubek_std::layout::{ColumnRoles, tile_order};
-use cubek_std::matmul_dimensions::{K, N};
+use cubek_std::matmul_dimensions::{K, M, N};
 use cubek_test_utils::{HostData, HostDataVec, HostMatmul};
 use half::{bf16, f16};
 
 use crate::tiled::packed::fp8::{Fp8Layout, Fp8Rows};
 use crate::tiled::packed::{HostSlabs, PackedFormat, PackedSlabs, PackedSlabsSpec};
-use crate::tiled::{RoutineProduct, upload, used_workspace};
+use crate::tiled::{RoutineProduct, upload, used_workspace, uses_workspace};
 
 /// Loose enough for a `bf16` output.
 const BF16_TOLERANCE: f32 = 1e-2;
@@ -43,6 +42,9 @@ pub(crate) enum Stored {
     /// framework hands a tied embedding to the vocabulary head: its words run along the view's
     /// first dimension.
     PackedViewedTransposed { format: PackedFormat, seed: usize },
+    /// A rhs `[k, n]` packed along `n` in `format`, each row's words and blocks running over its
+    /// columns.
+    PackedAlongN { format: PackedFormat, seed: usize },
     /// An lhs of `e4m3` values under one scale a row ([`Fp8Rows`]), laid as `layout` says.
     Fp8Rows { layout: Fp8Layout },
     /// A rhs `[k, n]` packed along `k` in `format`, laid in the tile order the device's writer
@@ -92,6 +94,7 @@ enum HostOperand {
         k_stride: usize,
     },
     Packed(HostSlabs),
+    PackedAlongN(HostSlabs),
 }
 
 impl HostOperand {
@@ -103,6 +106,7 @@ impl HostOperand {
                 k_stride,
             } => values[row * row_stride + k * k_stride],
             HostOperand::Packed(slabs) => slabs.cell(0, k, row),
+            HostOperand::PackedAlongN(slabs) => slabs.cell(0, row, k),
         }
     }
 }
@@ -201,6 +205,18 @@ impl PackedProduct {
         }
     }
 
+    /// The rows of a rhs packed along `n`: `k` of them, as the rows of an lhs `n` deep.
+    fn spec_along_n(&self, format: PackedFormat, seed: usize) -> PackedSlabsSpec {
+        PackedSlabsSpec {
+            format,
+            operand: MatmulOperand::Lhs,
+            slabs: 1,
+            rows: self.k,
+            k: self.n,
+            seed,
+        }
+    }
+
     /// The operand `operand`, stored as `stored`: `[m, k]` for the lhs, `[k, n]` for the rhs.
     fn stored(&self, client: &Client, operand: MatmulOperand, stored: Stored) -> StoredTensor {
         let dims = match operand {
@@ -220,6 +236,12 @@ impl PackedProduct {
             Stored::PackedViewedTransposed { format, seed } => {
                 let matrix = PackedSlabs::new(client, self.spec(operand, format, seed)).matrix();
                 Self::viewed_transposed(client, matrix, self.k)
+            }
+            Stored::PackedAlongN { format, seed } => {
+                PackedSlabs::new(client, self.spec_along_n(format, seed))
+                    .matrix()
+                    .renamed(K, N)
+                    .renamed(M, K)
             }
             Stored::Fp8Rows { layout } => Fp8Rows::of(dims).stored(client, layout),
             Stored::PackedInTiles {
@@ -310,6 +332,9 @@ impl PackedProduct {
                 | Stored::PackedInExplicitTiles { format, seed, .. },
                 _,
             ) => HostOperand::Packed(self.spec(operand, format, seed).dequantized()),
+            (Stored::PackedAlongN { format, seed }, _) => {
+                HostOperand::PackedAlongN(self.spec_along_n(format, seed).dequantized())
+            }
         }
     }
 
@@ -331,31 +356,25 @@ impl PackedProduct {
 }
 
 impl RoutineProduct for PackedProduct {
-    fn launch<R, M, SM>(
+    fn launch(
         &self,
-        routine: &R,
         hw: &Hardware,
         client: &Client,
-        settings: &R::Settings,
-    ) -> Result<TensorHandle, Decline>
-    where
-        R: MatmulRoutine<M, SM>,
-        M: MatmulMicrokernel,
-    {
+        settings: MatmulRoutineSettings,
+    ) -> Result<TensorHandle, Decline> {
         let out_elem = match self.lhs {
             Stored::F16 => f16::elem_type_native(),
             _ => bf16::elem_type_native(),
         };
         let (out, bound) = Self::poisoned(client, Shape::from(vec![self.m, self.n]), out_elem);
-        let _ = routine;
         let tensors = MatmulTensors::writing_into(
             client,
             self.stored(client, MatmulOperand::Lhs, self.lhs),
             self.stored(client, MatmulOperand::Rhs, self.rhs),
             bound,
-            R::ROWS_KIND,
+            settings.rows_kind(),
         )?;
-        let tensors = if R::WRITE == MatmulCubeWrite::LastArrival {
+        let tensors = if uses_workspace(settings) {
             match Matmul::workspace_bytes_for_problem(hw, &tensors.problem()) {
                 Some(bytes) => tensors.with_workspace(used_workspace(client, bytes)),
                 None => tensors,
@@ -363,8 +382,8 @@ impl RoutineProduct for PackedProduct {
         } else {
             tensors
         };
-        let (blueprint, grid) = R::prepare(hw, &tensors.problem(), settings)?;
-        R::dispatch_into_buffer(&tensors, blueprint, grid)?;
+        let prepared = MatmulPrepared::prepare(hw, &tensors.problem(), settings)?;
+        prepared.launch(&tensors)?;
         Ok(out)
     }
 
