@@ -128,10 +128,14 @@ impl ElementaryProblem {
 
     /// Returns `true` when this problem is a non-selection reduction.
     pub(crate) const fn is_non_selection_reduce(&self) -> bool {
-        matches!(
-            self,
-            Self::Reduce { algebra, .. } if !matches!(algebra, Algebra::TopK | Algebra::ArgTopK)
-        )
+        match self {
+            Self::Reduce {
+                algebra: Algebra::TopK | Algebra::ArgTopK,
+                ..
+            } => false,
+            Self::Reduce { .. } => true,
+            _ => false,
+        }
     }
 
     /// Returns the auxiliary tensor identifier referenced by this problem (runtime `k` for a
@@ -143,9 +147,7 @@ impl ElementaryProblem {
                 runtime_k_input, ..
             } => runtime_k_input,
             Self::Scatter { index_input, .. } => Some(index_input),
-            Self::Map(_) | Self::Contract { .. } | Self::Scan { .. } | Self::DomainTransform(_) => {
-                None
-            }
+            _ => None,
         }
     }
 
@@ -153,17 +155,15 @@ impl ElementaryProblem {
     #[allow(dead_code, reason = "shared crate-internal helper")]
     pub(crate) fn referenced_dims(&self) -> &[Dimension] {
         match self {
-            Self::Map(MapOp::DivExtent { dim } | MapOp::Restrict { dim, .. }) => {
+            Self::Map(MapOp::DivExtent { dim } | MapOp::Restrict { dim, .. })
+            | Self::Scan { dim, .. }
+            | Self::DomainTransform(DomainTransformKind::Fft { dim, .. }) => {
                 core::slice::from_ref(dim)
             }
-            Self::Map(_) => &[],
             Self::Reduce { dims, .. }
             | Self::Contract { dims, .. }
             | Self::Scatter { dims, .. } => dims.as_slice(),
-            Self::Scan { dim, .. } => core::slice::from_ref(dim),
-            Self::DomainTransform(DomainTransformKind::Fft { dim, .. }) => {
-                core::slice::from_ref(dim)
-            }
+            Self::Map(_) => &[],
         }
     }
 
@@ -173,6 +173,31 @@ impl ElementaryProblem {
         match *self {
             Self::Map(op) => op.band_visibility(),
             _ => None,
+        }
+    }
+
+    /// Returns this problem with any auxiliary tensor identifier transformed by `map`.
+    pub(crate) fn map_auxiliary_tensor(self, map: impl FnOnce(TensorId) -> TensorId) -> Self {
+        match self {
+            Self::Reduce {
+                algebra,
+                dims,
+                runtime_k_input,
+            } => Self::Reduce {
+                algebra,
+                dims,
+                runtime_k_input: runtime_k_input.map(map),
+            },
+            Self::Scatter {
+                algebra,
+                index_input,
+                dims,
+            } => Self::Scatter {
+                algebra,
+                index_input: map(index_input),
+                dims,
+            },
+            other => other,
         }
     }
 }
@@ -316,5 +341,28 @@ mod tests {
         assert_eq!(domain.as_domain_transform(), Some(fft));
         assert_eq!(domain.auxiliary_tensor(), None);
         assert_eq!(domain.referenced_dims(), &[D1]);
+
+        let mapped_id = TensorId::new(19);
+        assert_eq!(
+            topk_reduce
+                .clone()
+                .map_auxiliary_tensor(|_| mapped_id)
+                .auxiliary_tensor(),
+            Some(mapped_id)
+        );
+        assert_eq!(
+            scatter
+                .clone()
+                .map_auxiliary_tensor(|_| mapped_id)
+                .auxiliary_tensor(),
+            Some(mapped_id)
+        );
+        assert_eq!(
+            plain_map
+                .clone()
+                .map_auxiliary_tensor(|_| mapped_id)
+                .auxiliary_tensor(),
+            None
+        );
     }
 }

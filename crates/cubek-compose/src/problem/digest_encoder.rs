@@ -2,19 +2,15 @@
 //! [`Composable::describe`](super::Composable::describe).
 
 use cubecl::ir::{ComplexKind, ElemType, FloatKind, IntKind, UIntKind};
-use cubecl::quant::scheme::{
-    BlockExtent, BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype,
-};
+use cubecl::quant::scheme::{QuantStore, QuantValue};
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::{Dimension, Monoid, Semiring};
 use cubek_std::algebra::Algebra;
-use cubek_std::band::{BandAnchor, BandVisibility};
 use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::OuterScaleSpread;
 use cubek_std::operand::{
-    NearestResampleMode, OperandBindingSpec, ProjectionKind, ResampleAxis, ResampleMode, TensorId,
-    WindowDirection,
+    OperandBindingSpec, ProjectionKind, ResampleAxis, ResampleMode, TensorId, WindowDirection,
 };
 use cubek_std::tensor::Placement;
 
@@ -46,7 +42,6 @@ const TAG_DOMAIN_TRANSFORM: u64 = 22;
 const TAG_DOMAIN_TRANSFORM_PAIR: u64 = 23;
 const TAG_PROJ_RUN_DELIMITED: u64 = 24;
 
-const MAP_OP_QUANTIZE_TO: u64 = 14;
 const NO_START_OFFSET: u64 = 0;
 const UNIT_ELEMENT_BYTES: usize = 1;
 
@@ -156,15 +151,7 @@ impl DigestEncoder {
                 // the host stage cache distinguishes different total run counts while sharing one
                 // compiled blueprint across dynamic extents.
                 total_extent_count,
-            } => {
-                self.push_tag_id_pair_word(
-                    TAG_PROJ_RUN_DELIMITED,
-                    id,
-                    *ends_input,
-                    u64::from(run_dim.0),
-                );
-                self.push_word(total_extent_count.map_or(0u64, |count| (count as u64) + 1));
-            }
+            } => self.push_run_delimited_projection(id, *ends_input, *run_dim, *total_extent_count),
             ProjectionKind::Paged {
                 page_table_input,
                 page_size_count,
@@ -205,10 +192,7 @@ impl DigestEncoder {
         direction: WindowDirection,
         is_phased: bool,
     ) {
-        let dir_bit = match direction {
-            WindowDirection::Forward => 0u64,
-            WindowDirection::Gradient => 1u64,
-        };
+        let dir_bit = u64::from(direction == WindowDirection::Gradient);
         let flags = dir_bit | (u64::from(is_phased) << 1);
         self.push_word(
             pack_tag_u16_u16(
@@ -236,11 +220,8 @@ impl DigestEncoder {
         mode: ResampleMode,
         axes: &[ResampleAxis],
     ) {
-        let mode_code = encode_resample_mode(mode);
-        self.push_word(
-            pack_tag_u16_u16(TAG_PROJ_RESAMPLED, id.index() as u16, axes.len() as u16)
-                | (mode_code << 40),
-        );
+        self.push_tag_id_len(TAG_PROJ_RESAMPLED, id, axes.len());
+        self.hasher.hash_value(&mode);
         for axis in axes {
             self.push_word(axis.rational.scale as u64);
             self.push_word(axis.rational.offset as u64);
@@ -255,19 +236,12 @@ impl DigestEncoder {
         if let Some(code) = compact_map_op(op)
             && inputs.len() <= 2
         {
-            let in0 = inputs.first().map_or(0u64, |id| id.index() as u64);
-            let in1 = inputs.get(1).map_or(0u64, |id| id.index() as u64);
-            self.push_word(
-                TAG_MAP_COMPACT
-                    | (code << 8)
-                    | ((inputs.len() as u64) << 16)
-                    | (in0 << 24)
-                    | (in1 << 40),
-            );
+            self.push_word(pack_compact_map(code, inputs));
             return self.alloc_id();
         }
         self.push_word(pack_tag_u16(TAG_MAP, inputs.len() as u16));
-        self.push_map_tail(op, inputs);
+        self.hasher.hash_value(&op);
+        self.push_packed_u16(inputs, tensor_word);
         self.alloc_id()
     }
 
@@ -280,9 +254,7 @@ impl DigestEncoder {
         inputs: &[TensorId],
         out_dims: &[Dimension],
     ) -> TensorId {
-        self.push_tag_pair(TAG_MAP_INTO, inputs.len() as u16, out_dims.len() as u16);
-        self.push_map_tail(op, inputs);
-        self.push_packed_u16(out_dims, |dim| u64::from(dim.0));
+        self.push_io_op(TAG_MAP_INTO, &op, inputs, out_dims);
         self.alloc_id()
     }
 
@@ -296,10 +268,11 @@ impl DigestEncoder {
     ) -> TensorId {
         let header = pack_tag_u16_u16(TAG_REDUCE, input.index() as u16, dims.len() as u16)
             | (encode_algebra(algebra) << 40);
-        match *dims {
-            [single] => self.push_word(header | (u64::from(single.0) << 48)),
-            _ => self.push_header_and_dims(header, dims),
+        if let [single] = *dims {
+            self.push_word(header | (u64::from(single.0) << 48));
+            return self.alloc_id();
         }
+        self.push_header_and_dims(header, dims);
         self.alloc_id()
     }
 
@@ -365,7 +338,7 @@ impl DigestEncoder {
         inputs: &[TensorId],
         out_dims: &[Dimension],
     ) -> TensorId {
-        self.push_domain_transform(TAG_DOMAIN_TRANSFORM, kind, inputs, out_dims);
+        self.push_io_op(TAG_DOMAIN_TRANSFORM, &kind, inputs, out_dims);
         self.alloc_id()
     }
 
@@ -377,7 +350,7 @@ impl DigestEncoder {
         inputs: &[TensorId],
         out_dims: &[Dimension],
     ) -> (TensorId, TensorId) {
-        self.push_domain_transform(TAG_DOMAIN_TRANSFORM_PAIR, kind, inputs, out_dims);
+        self.push_io_op(TAG_DOMAIN_TRANSFORM_PAIR, &kind, inputs, out_dims);
         (self.alloc_id(), self.alloc_id())
     }
 
@@ -429,9 +402,7 @@ impl DigestEncoder {
     /// Records an early decline raised while describing the problem.
     #[inline(always)]
     pub fn record_decline(&mut self, decline: Decline) {
-        if self.early_decline.is_none() {
-            self.early_decline = Some(decline);
-        }
+        self.early_decline.get_or_insert(decline);
     }
 }
 
@@ -458,6 +429,11 @@ impl DigestEncoder {
     }
 
     #[inline(always)]
+    fn push_tag_id_len(&mut self, tag: u64, id: TensorId, len: usize) {
+        self.push_tag_pair(tag, id.index() as u16, len as u16);
+    }
+
+    #[inline(always)]
     fn push_tag_id_pair(&mut self, tag: u64, a: TensorId, b: TensorId) {
         self.push_tag_pair(tag, a.index() as u16, b.index() as u16);
     }
@@ -468,10 +444,22 @@ impl DigestEncoder {
         self.push_word(word);
     }
 
+    #[inline]
+    fn push_run_delimited_projection(
+        &mut self,
+        id: TensorId,
+        ends_input: TensorId,
+        run_dim: Dimension,
+        total_extent_count: Option<usize>,
+    ) {
+        self.push_tag_id_pair_word(TAG_PROJ_RUN_DELIMITED, id, ends_input, u64::from(run_dim.0));
+        self.push_word(total_extent_count.map_or(0u64, |count| (count as u64) + 1));
+    }
+
     #[inline(always)]
     fn push_header_and_dims(&mut self, header: u64, dims: &[Dimension]) {
         self.push_word(header);
-        self.push_packed_u16(dims, |dim| u64::from(dim.0));
+        self.push_packed_u16(dims, dim_word);
     }
 
     #[inline(always)]
@@ -481,69 +469,17 @@ impl DigestEncoder {
     }
 
     #[inline(always)]
-    fn push_domain_transform(
+    fn push_io_op<T: core::hash::Hash>(
         &mut self,
         tag: u64,
-        kind: DomainTransformKind,
+        op: &T,
         inputs: &[TensorId],
         out_dims: &[Dimension],
     ) {
         self.push_tag_pair(tag, inputs.len() as u16, out_dims.len() as u16);
-        match kind {
-            DomainTransformKind::Fft {
-                inverse,
-                real,
-                stage,
-                layout,
-                dim,
-            } => {
-                let word = 1u64
-                    | (u64::from(inverse) << 8)
-                    | (u64::from(real) << 9)
-                    | ((stage as u64) << 16)
-                    | ((layout as u64) << 24)
-                    | (u64::from(dim.0) << 32);
-                self.push_word(word);
-            }
-        }
-        self.push_packed_u16(inputs, |id| id.index() as u64);
-        self.push_packed_u16(out_dims, |dim| u64::from(dim.0));
-    }
-
-    #[inline(always)]
-    fn push_map_tail(&mut self, op: MapOp, inputs: &[TensorId]) {
-        match op {
-            MapOp::QuantizeTo { target_scheme } => self.push_quantize_op(&target_scheme),
-            other => self.push_non_quant_map_op(other),
-        }
-        self.push_packed_u16(inputs, |id| id.index() as u64);
-    }
-
-    #[inline]
-    fn push_quantize_op(&mut self, scheme: &QuantScheme) {
-        self.push_word(MAP_OP_QUANTIZE_TO);
-        self.push_scheme(scheme);
-    }
-
-    #[inline(always)]
-    fn push_non_quant_map_op(&mut self, op: MapOp) {
-        let (code, extra0, extra1) = encode_non_quant_map_op(op);
-        self.push_word(code | (extra0 << 8));
-        if let Some(word) = extra1 {
-            self.push_word(word);
-        }
-    }
-
-    #[inline]
-    fn push_scheme(&mut self, scheme: &QuantScheme) {
-        let value = encode_quant_value(scheme.value);
-        let (store_tag, store_dim) = encode_quant_store(scheme.store);
-        let level_count = scheme.levels().count() as u64;
-        self.push_word(value | (store_tag << 8) | (level_count << 16));
-        self.push_word(store_dim);
-        for level in scheme.levels() {
-            self.push_word(encode_block_scale(level));
-        }
+        self.hasher.hash_value(op);
+        self.push_packed_u16(inputs, tensor_word);
+        self.push_packed_u16(out_dims, dim_word);
     }
 
     #[inline(always)]
@@ -556,14 +492,14 @@ impl DigestEncoder {
         out_dims: &[Dimension],
         runtime_k: Option<TensorId>,
     ) {
-        self.push_tag_pair(tag, input.index() as u16, dims.len() as u16);
+        self.push_tag_id_len(tag, input, dims.len());
         self.push_word(
             encode_algebra(algebra)
                 | ((out_dims.len() as u64) << 16)
                 | (encode_opt_tensor(runtime_k) << 32),
         );
-        self.push_packed_u16(dims, |dim| u64::from(dim.0));
-        self.push_packed_u16(out_dims, |dim| u64::from(dim.0));
+        self.push_packed_u16(dims, dim_word);
+        self.push_packed_u16(out_dims, dim_word);
     }
 
     #[inline(always)]
@@ -584,82 +520,90 @@ impl DigestEncoder {
 
     #[inline]
     fn push_full_binding(&mut self, binding: &OperandBindingSpec, elem_code: u64) {
-        let acc_code = binding
-            .accumulator_elem
-            .map_or(0u64, |elem| encode_elem_and_native_qv(elem).0 + 1);
-        let spread_code = binding.outer_scale_spread as u64;
-        let inner_dim_code = binding.inner_dim.map_or(0u64, |d| u64::from(d.0) + 1);
         self.push_tag_pair(
             TAG_BINDING_FULL,
             binding.id.index() as u16,
             elem_code as u16,
         );
-        self.push_word(
-            u64::from(binding.alignment_bytes)
-                | (acc_code << 32)
-                | (spread_code << 48)
-                | (u64::from(binding.is_tiled) << 56)
-                | (u64::from(binding.rounded_tf32) << 57)
-                | (u64::from(binding.tile_order.is_some()) << 58)
-                | (u64::from(binding.codebook.is_some()) << 59)
-                | (u64::from(binding.buffer_alignment.is_some()) << 60)
-                | (u64::from(binding.stored_tile.is_some()) << 61),
-        );
+        self.push_word(pack_full_binding_flags(binding));
+        let inner_dim_code = binding.inner_dim.map_or(0u64, |d| u64::from(d.0) + 1);
         self.push_word(inner_dim_code | ((binding.static_dims.len() as u64) << 16));
-        if !binding.static_dims.is_empty() {
-            self.push_packed_u16(binding.static_dims.as_slice(), |dim| u64::from(dim.0));
-        }
-        self.push_scheme(&binding.scheme);
+        self.push_packed_u16(binding.static_dims.as_slice(), dim_word);
+        self.hasher.hash_value(&binding.scheme);
         self.hasher.hash_value(&binding.placement.elem_alignment);
         self.push_word(binding.placement.start_bytes);
-        if let Some(tile_order) = binding.tile_order {
-            self.hasher.hash_value(&tile_order);
-        }
-        if let Some(codebook) = binding.codebook {
-            self.hasher.hash_value(&codebook);
-        }
-        if let Some(buffer_alignment) = binding.buffer_alignment {
-            self.hasher.hash_value(&buffer_alignment);
-        }
-        if let Some(stored_tile) = binding.stored_tile {
-            self.push_word(
-                u64::from(stored_tile.tile_row_count)
-                    | (u64::from(stored_tile.tile_col_count) << 32),
-            );
-        }
+        self.hasher.hash_value(&binding.tile_order);
+        self.hasher.hash_value(&binding.codebook);
+        self.hasher.hash_value(&binding.buffer_alignment);
+        self.hasher.hash_value(&binding.stored_tile);
     }
 
     #[inline(always)]
     fn push_dims(&mut self, tag: u64, dims: &[Dimension]) {
         let header = pack_tag_u16(tag, dims.len() as u16);
-        match *dims {
-            [] => self.push_word(header),
-            [d0] => self.push_word(header | (u64::from(d0.0) << 24)),
-            [d0, d1] => self.push_word(header | (u64::from(d0.0) << 24) | (u64::from(d1.0) << 36)),
-            [d0, d1, d2] => self.push_word(
-                header
-                    | (u64::from(d0.0) << 24)
-                    | (u64::from(d1.0) << 36)
-                    | (u64::from(d2.0) << 48),
-            ),
-            _ => self.push_header_and_dims(header, dims),
+        if dims.len() <= 3 {
+            self.push_word(pack_inline_dims(header, dims));
+            return;
         }
+        self.push_header_and_dims(header, dims);
     }
 
     #[inline(always)]
     fn push_packed_u16<T: Copy>(&mut self, items: &[T], to_u64: impl Fn(T) -> u64) {
         let (chunks, rem) = items.as_chunks::<4>();
-        for chunk in chunks {
-            let word = to_u64(chunk[0])
-                | (to_u64(chunk[1]) << 16)
-                | (to_u64(chunk[2]) << 32)
-                | (to_u64(chunk[3]) << 48);
-            self.push_word(word);
+        for &chunk in chunks {
+            self.push_word(pack_u16_quad(chunk, &to_u64));
         }
-        if !rem.is_empty() {
-            self.push_word(pack_u16_tail(rem, to_u64));
+        if rem.is_empty() {
+            return;
         }
+        self.push_word(pack_u16_tail(rem, to_u64));
     }
+}
+
+#[inline(always)]
+fn dim_word(dim: Dimension) -> u64 {
+    u64::from(dim.0)
+}
+
+#[inline(always)]
+fn tensor_word(id: TensorId) -> u64 {
+    id.index() as u64
+}
+
+#[inline(always)]
+fn pack_inline_dims(header: u64, dims: &[Dimension]) -> u64 {
+    dims.iter().enumerate().fold(header, |word, (idx, &dim)| {
+        word | (u64::from(dim.0) << (24 + idx * 12))
+    })
+}
+
+#[inline(always)]
+fn pack_compact_map(code: u64, inputs: &[TensorId]) -> u64 {
+    let in0 = inputs.first().map_or(0u64, |&id| tensor_word(id));
+    let in1 = inputs.get(1).map_or(0u64, |&id| tensor_word(id));
+    TAG_MAP_COMPACT | (code << 8) | ((inputs.len() as u64) << 16) | (in0 << 24) | (in1 << 40)
+}
+
+#[inline(always)]
+fn pack_full_binding_flags(binding: &OperandBindingSpec) -> u64 {
+    let acc_code = binding
+        .accumulator_elem
+        .map_or(0u64, |elem| encode_elem_and_native_qv(elem).0 + 1);
+    let spread_code = binding.outer_scale_spread as u64;
+    u64::from(binding.alignment_bytes)
+        | (acc_code << 32)
+        | (spread_code << 48)
+        | (u64::from(binding.is_tiled) << 56)
+        | (u64::from(binding.rounded_tf32) << 57)
+}
+
+#[inline(always)]
+fn pack_u16_quad<T: Copy>(chunk: [T; 4], to_u64: &impl Fn(T) -> u64) -> u64 {
+    to_u64(chunk[0])
+        | (to_u64(chunk[1]) << 16)
+        | (to_u64(chunk[2]) << 32)
+        | (to_u64(chunk[3]) << 48)
 }
 
 #[inline(always)]
@@ -681,20 +625,9 @@ fn is_plain_native_binding(binding: &OperandBindingSpec) -> bool {
         && binding.inner_dim.is_none()
         && !binding.rounded_tf32
         && binding.static_dims.is_empty()
-        && matches!(binding.outer_scale_spread, OuterScaleSpread::Absent)
+        && binding.outer_scale_spread == OuterScaleSpread::Absent
         && binding.scheme.store == QuantStore::Native
         && binding.scheme.levels().next().is_none()
-}
-
-#[inline(always)]
-const fn encode_resample_mode(mode: ResampleMode) -> u64 {
-    match mode {
-        ResampleMode::Nearest(NearestResampleMode::Exact) => 1,
-        ResampleMode::Nearest(NearestResampleMode::Floor) => 2,
-        ResampleMode::Bilinear => 3,
-        ResampleMode::Bicubic => 4,
-        ResampleMode::Lanczos3 => 5,
-    }
 }
 
 #[inline(always)]
@@ -713,53 +646,6 @@ const fn compact_map_op(op: MapOp) -> Option<u64> {
         MapOp::Zero => Some(18),
         MapOp::RoundScaleUp => Some(19),
         _ => None,
-    }
-}
-
-#[inline(always)]
-fn encode_non_quant_map_op(op: MapOp) -> (u64, u64, Option<u64>) {
-    if let Some(code) = compact_map_op(op) {
-        return (code, 0, None);
-    }
-    match op {
-        MapOp::Restrict { dim, index } => (9, u64::from(dim.0), Some(index as u64)),
-        MapOp::DivExtent { dim } => (10, u64::from(dim.0), None),
-        MapOp::BandMask {
-            visibility,
-            has_external_mask,
-            has_lengths,
-        } => {
-            let (vis_tag, window_word) = encode_band_visibility(visibility);
-            let flags =
-                vis_tag | (u64::from(has_external_mask) << 4) | (u64::from(has_lengths) << 5);
-            (13, flags, window_word)
-        }
-        MapOp::ComposePageIndex { block_size_count } => (21, 0, Some(block_size_count as u64)),
-        MapOp::QuantizeTo { .. } => (MAP_OP_QUANTIZE_TO, 0, None),
-        MapOp::Generate(dist) => (20, dist as u64, None),
-        _ => (0, 0, None),
-    }
-}
-
-#[inline(always)]
-const fn encode_band_visibility(visibility: BandVisibility) -> (u64, Option<u64>) {
-    match visibility {
-        BandVisibility::All => (0, None),
-        BandVisibility::Causal {
-            anchor: BandAnchor::First,
-        } => (1, None),
-        BandVisibility::Causal {
-            anchor: BandAnchor::Last,
-        } => (2, None),
-        BandVisibility::Window {
-            window_count,
-            anchor: BandAnchor::First,
-        } => (3, Some(window_count.get() as u64)),
-        BandVisibility::Window {
-            window_count,
-            anchor: BandAnchor::Last,
-        } => (4, Some(window_count.get() as u64)),
-        BandVisibility::Trailing { window_count } => (5, Some(window_count.get() as u64)),
     }
 }
 
@@ -847,42 +733,6 @@ const fn encode_quant_value(value: QuantValue) -> u64 {
         QuantValue::Index4 => 14,
         QuantValue::Index2 => 15,
     }
-}
-
-#[inline(always)]
-const fn encode_quant_store(store: QuantStore) -> (u64, u64) {
-    match store {
-        QuantStore::Native => (0, 0),
-        QuantStore::PackedU32(dim) => (1, dim as u64),
-        QuantStore::PackedNative(dim) => (2, dim as u64),
-    }
-}
-
-#[inline(always)]
-const fn encode_block_extent(extent: BlockExtent) -> u64 {
-    match extent {
-        BlockExtent::WholeAxis => 0,
-        BlockExtent::Values(v) => v.get() as u64,
-    }
-}
-
-#[inline(always)]
-const fn encode_block_scale(level: BlockScale) -> u64 {
-    let dtype = match level.dtype {
-        ScaleDtype::F32 => 1u64,
-        ScaleDtype::F16 => 2,
-        ScaleDtype::BF16 => 3,
-        ScaleDtype::UE4M3 => 4,
-        ScaleDtype::UE8M0 => 5,
-    };
-    let exts = level.size.extents;
-    dtype
-        | (encode_block_extent(exts[0]) << 8)
-        | (encode_block_extent(exts[1]) << 16)
-        | (encode_block_extent(exts[2]) << 24)
-        | (encode_block_extent(exts[3]) << 32)
-        | (encode_block_extent(exts[4]) << 40)
-        | (encode_block_extent(level.size.rest) << 48)
 }
 
 #[cfg(test)]

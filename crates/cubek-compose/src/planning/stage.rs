@@ -61,12 +61,12 @@ impl StageProblem {
 
     /// Returns `true` when the stage contains a top-`k` selection reduction.
     pub fn has_selection(&self) -> bool {
-        any_node(&self.nodes, is_selection)
+        any_node(&self.nodes, ElementaryProblem::is_selection)
     }
 
     /// Returns `true` when the stage contains a non-selection reduction node.
     pub fn has_reduction(&self) -> bool {
-        any_node(&self.nodes, is_reduction)
+        any_node(&self.nodes, ElementaryProblem::is_non_selection_reduce)
     }
 
     /// Returns `true` when the stage contains at least one contraction node.
@@ -162,20 +162,16 @@ fn any_node(nodes: &[ProblemNode], predicate: fn(&ElementaryProblem) -> bool) ->
     nodes.iter().any(|node| predicate(&node.problem))
 }
 
+fn count_nodes(nodes: &[ProblemNode], predicate: fn(&ElementaryProblem) -> bool) -> usize {
+    nodes.iter().filter(|node| predicate(&node.problem)).count()
+}
+
 fn is_quantize(problem: &ElementaryProblem) -> bool {
     problem.as_map().and_then(MapOp::quantize_target).is_some()
 }
 
 fn all_pointwise(nodes: &[ProblemNode]) -> bool {
     !nodes.is_empty() && nodes.iter().all(|node| node.problem.as_map().is_some())
-}
-
-fn is_selection(problem: &ElementaryProblem) -> bool {
-    problem.is_selection()
-}
-
-fn is_reduction(problem: &ElementaryProblem) -> bool {
-    problem.is_non_selection_reduce()
 }
 
 fn is_contraction(problem: &ElementaryProblem) -> bool {
@@ -186,6 +182,10 @@ fn is_domain_transform(problem: &ElementaryProblem) -> bool {
     problem.as_domain_transform().is_some()
 }
 
+fn is_exp2(problem: &ElementaryProblem) -> bool {
+    problem.as_map() == Some(MapOp::Exp2)
+}
+
 fn is_online_softmax(problem: &ElementaryProblem) -> bool {
     problem
         .as_reduce()
@@ -193,35 +193,14 @@ fn is_online_softmax(problem: &ElementaryProblem) -> bool {
 }
 
 fn nodes_have_dual_contraction(nodes: &[ProblemNode]) -> bool {
-    let mut contractions = 0usize;
-    let mut has_bridge = false;
-    for node in nodes {
-        if node.problem.as_contract().is_some() {
-            contractions += 1;
-        }
-        if node.problem.is_streaming_bridge() {
-            has_bridge = true;
-        }
-    }
-    contractions == 2 && has_bridge
+    count_nodes(nodes, is_contraction) == 2
+        && any_node(nodes, ElementaryProblem::is_streaming_bridge)
 }
 
 fn nodes_have_dual_contraction_grad(nodes: &[ProblemNode]) -> bool {
-    let mut contractions = 0usize;
-    let mut has_exp2 = false;
-    let mut has_bridge = false;
-    for node in nodes {
-        if node.problem.as_contract().is_some() {
-            contractions += 1;
-        }
-        if node.problem.as_map() == Some(MapOp::Exp2) {
-            has_exp2 = true;
-        }
-        if node.problem.is_streaming_bridge() {
-            has_bridge = true;
-        }
-    }
-    contractions >= 3 && has_exp2 && !has_bridge
+    count_nodes(nodes, is_contraction) >= 3
+        && any_node(nodes, is_exp2)
+        && !any_node(nodes, ElementaryProblem::is_streaming_bridge)
 }
 
 #[cfg(test)]
