@@ -239,7 +239,7 @@ impl Matmul {
     }
 
     /// The reading of two low-level bindings: the caller's, or for the heuristic of two plain
-    /// inputs what the process's [`MatmulConfig`] allows.
+    /// inputs, neither stored in tiles, what the process's [`MatmulConfig`] allows.
     fn bindings_reading(&self, lhs: &InputBinding, rhs: &InputBinding) -> MatmulReading {
         if let Some(reading) = self.reading {
             return reading;
@@ -247,9 +247,9 @@ impl Matmul {
         let elements = match (&self.strategy, lhs, rhs) {
             (
                 MatmulStrategy::Heuristic,
-                InputBinding::Normal(_, lhs),
-                InputBinding::Normal(_, rhs),
-            ) => [*lhs, *rhs],
+                InputBinding::Normal(lhs_data, lhs),
+                InputBinding::Normal(rhs_data, rhs),
+            ) if !lhs_data.tiling.is_tiled() && !rhs_data.tiling.is_tiled() => [*lhs, *rhs],
             _ => return MatmulReading::AsStored,
         };
         let inputs = elements.map(|element| (OperandKind::Float, element));
