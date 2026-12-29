@@ -7,7 +7,8 @@ use core::num::NonZeroUsize;
 
 use cubecl::tile::space::CubeOrder;
 use cubek_microkernel::matmul::cube::{
-    CubeShuffleMatmulMicrokernelSettings, CubeStagedMatmulMicrokernelSettings,
+    CubeShuffleMatmulMicrokernelSettings, CubeStagedIntegerMatmulMicrokernelSettings,
+    CubeStagedMatmulMicrokernelSettings, CubeStagedRegistersMatmulMicrokernelSettings,
 };
 use cubek_std::algebra::{NanOrder, TopKOrder};
 
@@ -90,7 +91,8 @@ pub struct CubeContractSettings {
     pub flatten_spatial: bool,
 }
 
-/// Tunable knobs for a cube-scope tiled contraction launch (staged, WGMMA, or shuffle).
+/// Tunable knobs for a cube-scope tiled contraction launch (staged, WGMMA, staged for registers,
+/// or shuffle).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CubeTiledContractSettings {
     /// Cube-scope staged contraction with configurable copy engine, filler planes, store mode,
@@ -114,6 +116,18 @@ pub enum CubeTiledContractSettings {
         microkernel: CubeStagedMatmulMicrokernelSettings,
         /// Order in which cubes traverse output boxes.
         cube_order: CubeOrder,
+    },
+    /// Cube-scope staged contraction whose units contract in their registers, for devices without
+    /// a matrix instruction.
+    StagedRegisters {
+        /// Underlying microkernel knobs.
+        microkernel: CubeStagedRegistersMatmulMicrokernelSettings,
+    },
+    /// Cube-scope staged contraction of two inputs in 8-bit integers by packed dot products, for
+    /// devices without a matrix instruction.
+    StagedInteger {
+        /// Underlying microkernel knobs.
+        microkernel: CubeStagedIntegerMatmulMicrokernelSettings,
     },
     /// Cube-scope shuffle contraction splitting `K` across a cube's planes.
     Shuffle {

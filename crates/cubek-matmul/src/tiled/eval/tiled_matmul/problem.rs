@@ -11,6 +11,7 @@ pub enum TiledMatmulFormat {
     Mxfp4Both,
     Mxfp8WeightOnly,
     Mxfp8Both,
+    Q8Both,
     C32,
 }
 
@@ -25,6 +26,7 @@ impl TiledMatmulFormat {
             Self::Mxfp4Both => "mxfp4_w4a4",
             Self::Mxfp8WeightOnly => "mxfp8_w8a16",
             Self::Mxfp8Both => "mxfp8_w8a8",
+            Self::Q8Both => "q8_w8a8",
             Self::C32 => "c32",
         }
     }
@@ -56,6 +58,7 @@ const FORMATS: &[TiledMatmulFormat] = &[
     TiledMatmulFormat::Mxfp4Both,
     TiledMatmulFormat::Mxfp8WeightOnly,
     TiledMatmulFormat::Mxfp8Both,
+    TiledMatmulFormat::Q8Both,
     TiledMatmulFormat::C32,
 ];
 

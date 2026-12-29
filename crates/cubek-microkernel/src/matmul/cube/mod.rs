@@ -1,6 +1,8 @@
 mod base;
 mod shuffle;
 mod staged;
+mod staged_integer;
+mod staged_registers;
 
 pub use base::MatmulCubeSpace;
 pub use shuffle::{
@@ -13,4 +15,12 @@ pub use staged::{
     CubeStagedMatmulResolution, CubeStagedMatmulResolved, CubeStagedNeighbours, CubeStagedStore,
     CubeStagedTmaDecline, CubeStagedTmaStoreDecline, CubeStagedWindowPlacement, MatmulCubeWrite,
     MatmulPlaneLayout,
+};
+pub use staged_integer::{
+    CubeStagedIntegerMatmulMicrokernel, CubeStagedIntegerMatmulMicrokernelSettings,
+    CubeStagedIntegerMatmulResolution, CubeStagedIntegerMatmulResolved,
+};
+pub use staged_registers::{
+    CubeStagedRegistersMatmulMicrokernel, CubeStagedRegistersMatmulMicrokernelSettings,
+    CubeStagedRegistersMatmulResolution, CubeStagedRegistersMatmulResolved, MatmulUnitLayout,
 };

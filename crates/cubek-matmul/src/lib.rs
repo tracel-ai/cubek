@@ -71,7 +71,8 @@ pub use kernels::tensor::{
 pub use kernels::{
     CandidateGroup, CubeBlock, CubeShuffleMatmulRoutineSettings,
     CubeShuffleRegionMatmulRoutineSettings, CubeStagedFillerMatmulRoutineSettings,
-    CubeStagedMatmulRoutineSettings, CubeStagedRegionMatmulRoutineSettings,
+    CubeStagedIntegerMatmulRoutineSettings, CubeStagedMatmulRoutineSettings,
+    CubeStagedRegionMatmulRoutineSettings, CubeStagedRegistersMatmulRoutineSettings,
     CubeStagedTmaStoredMatmulRoutineSettings, CubeStagedWgmmaMatmulRoutineSettings, GridCoverage,
     HypercubeLastArrivalMatmulRoutineSettings, HypercubeShuffleLastArrivalMatmulRoutineSettings,
     MatmulBatching, MatmulCandidate, MatmulDequantizeProblem, MatmulDequantizer, MatmulIndexKey,
