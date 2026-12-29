@@ -140,7 +140,6 @@ impl ElementaryProblem {
 
     /// Returns the auxiliary tensor identifier referenced by this problem (runtime `k` for a
     /// reduction or `index_input` for a scatter), if any.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub(crate) const fn auxiliary_tensor(&self) -> Option<TensorId> {
         match *self {
             Self::Reduce {
@@ -152,7 +151,6 @@ impl ElementaryProblem {
     }
 
     /// Returns the slice of coordinate dimensions explicitly referenced by this problem.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub(crate) fn referenced_dims(&self) -> &[Dimension] {
         match self {
             Self::Map(MapOp::DivExtent { dim } | MapOp::Restrict { dim, .. })
@@ -168,7 +166,6 @@ impl ElementaryProblem {
     }
 
     /// Returns the [`BandVisibility`] carried by a [`MapOp::BandMask`] problem, if any.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub(crate) const fn band_visibility(&self) -> Option<BandVisibility> {
         match *self {
             Self::Map(op) => op.band_visibility(),

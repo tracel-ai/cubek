@@ -1363,19 +1363,13 @@ impl MapPreparer {
             .copy_cast()
             .map_or(PlaneCopyCastMicrokernelSettings::DEFAULT, |s| s.microkernel);
         let microkernel = PlaneCopyCastMicrokernel::best(hw, &item, &mk_settings)?;
-        let launch_dims: Vec<Dimension> = core::iter::once(specs.row_dim)
-            .chain(specs.outer_dims.iter().rev().map(|&(dim, _)| dim))
-            .collect();
         let planes_per_cube = (settings.planes_per_cube_count as usize).max(1);
-        let partitioning = Partitioning::new(
+        let partitioning = StageExtractor::row_plane_partitioning(
             specs.work_space(),
-            microkernel
-                .tiling(&item)
-                .launch_planes(
-                    &launch_dims,
-                    PlaneOrder::new(&[(specs.row_dim, planes_per_cube)], CubeOrder::RowMajor),
-                )
-                .build(),
+            microkernel.tiling(&item),
+            specs.row_dim,
+            &specs.outer_dims,
+            planes_per_cube,
         );
         let extractor = StageExtractor::new(stage);
         let (w0, w1) = settle_copy_cast_widths(hw, &extractor, specs, &microkernel, &partitioning);

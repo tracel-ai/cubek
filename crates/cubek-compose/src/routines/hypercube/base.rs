@@ -4,32 +4,34 @@ use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::{BufferArg, ComptimeOptionArgs, LaunchArg};
 use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Decline, DestinationLaunch, TileOperand};
+#[cfg(test)]
+use cubecl::tile::launch::Decline;
+use cubecl::tile::launch::{DestinationLaunch, TileOperand};
+#[cfg(test)]
 use cubek_std::Hardware;
 use cubek_std::routine::Grid;
+#[cfg(test)]
 use cubek_std::sink::SinkContract;
 
 use super::kernel::hypercube_composition_kernel;
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
+#[cfg(test)]
 use crate::planning::StagePlan;
+#[cfg(test)]
 use crate::prepare::workspace::WorkspacePolicy;
+#[cfg(test)]
 use crate::prepare::{PreparedStage, StagePreparer};
+#[cfg(test)]
 use crate::settings::{HypercubeCompositionSettings, ScopeSettings};
 
-/// Canonical hypercube-scope routine: enumerates settings, prepares, and launches hypercube-scope
-/// stages through [`hypercube_composition_kernel`].
+/// Canonical hypercube-scope routine: prepares and launches hypercube-scope stages through
+/// [`hypercube_composition_kernel`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HypercubeRoutine;
 
 impl HypercubeRoutine {
-    /// Lists hardware-admitted hypercube-scope settings for `stage`.
-    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
-    pub fn settings(hw: &Hardware, stage: &StagePlan) -> Vec<HypercubeCompositionSettings> {
-        StagePreparer::new().hypercube_settings(hw, stage)
-    }
-
     /// Purely prepares a hypercube-scope `stage` on `hw` under `settings` and `workspace`.
     ///
     /// # Errors
@@ -38,7 +40,7 @@ impl HypercubeRoutine {
     /// reduction, split contraction, forward dual contraction, or joint adjoint dual contraction),
     /// when `hw` lacks cube-meeting or required atomic support, when `workspace` cannot hold the
     /// split partials, or when `contract` is violated.
-    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
+    #[cfg(test)]
     pub fn prepare(
         hw: &Hardware,
         stage: &StagePlan,
@@ -61,8 +63,8 @@ impl HypercubeRoutine {
     ///
     /// # Safety
     ///
-    /// - `grid` and `blueprint` were produced by [`HypercubeRoutine::prepare`] on `client`'s
-    ///   hardware.
+    /// - `grid` and `blueprint` were produced by [`StagePreparer::prepare`](crate::prepare::StagePreparer::prepare)
+    ///   on `client`'s hardware.
     /// - Every operand in `operands`, `unbound_in`, `out`, `aux_out0`, `aux_out1`, `slots`, and
     ///   zeroed `arrivals` was bound through the launcher matching `partitioning`, `blueprint`,
     ///   and `output_width_count`, with `out` non-aliasing any input or scratch buffer.

@@ -75,22 +75,11 @@ pub enum MapOp {
 
 impl MapOp {
     /// Returns `true` when this map performs only an identity pass-through or element-type cast.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub(crate) const fn is_noop(self) -> bool {
         matches!(self, Self::Identity | Self::Cast)
     }
 
-    /// Returns the coordinate dimension explicitly referenced by this map, if any.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
-    pub(crate) const fn referenced_dim(self) -> Option<Dimension> {
-        match self {
-            Self::DivExtent { dim } | Self::Restrict { dim, .. } => Some(dim),
-            _ => None,
-        }
-    }
-
     /// Returns the [`BandVisibility`] carried by [`MapOp::BandMask`], or `None` for other maps.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub(crate) const fn band_visibility(self) -> Option<BandVisibility> {
         match self {
             Self::BandMask { visibility, .. } => Some(visibility),
@@ -111,14 +100,12 @@ impl MapOp {
 #[cfg(test)]
 mod tests {
     use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
-    use cubecl::tile::Dimension;
     use cubek_std::band::{BandAnchor, BandVisibility};
 
     use super::MapOp;
 
     #[test]
     fn map_op_queries_match_expected_variants() {
-        const D: Dimension = Dimension(2);
         let scheme = QuantScheme::new(QuantValue::Q8S, QuantStore::Native);
         let visibility = BandVisibility::Causal {
             anchor: BandAnchor::Last,
@@ -128,13 +115,6 @@ mod tests {
         assert!(MapOp::Cast.is_noop());
         assert!(!MapOp::Add.is_noop());
         assert!(!MapOp::Silu.is_noop());
-
-        assert_eq!(MapOp::DivExtent { dim: D }.referenced_dim(), Some(D));
-        assert_eq!(
-            MapOp::Restrict { dim: D, index: 1 }.referenced_dim(),
-            Some(D)
-        );
-        assert_eq!(MapOp::Mul.referenced_dim(), None);
 
         let band = MapOp::BandMask {
             visibility,

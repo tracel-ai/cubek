@@ -824,9 +824,7 @@ fn col_cubes(tiling: Levels, group: usize, heads_apart: bool) -> Result<Levels, 
 
 fn unit_cube(hw: &Hardware, planes: NonZeroUsize) -> (UnitCube, CubeResources) {
     let plane_count = planes.get();
-    let plane_width = (hw.properties.hardware.max_units_per_cube / plane_count as u32)
-        .min(hw.dispatch_plane_size())
-        .max(1);
+    let plane_width = StageExtractor::clamped_plane_width(hw, plane_count);
     (
         UnitCube {
             plane_unit_count: plane_width as usize,

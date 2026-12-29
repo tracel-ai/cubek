@@ -4,18 +4,26 @@ use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::{ComptimeOptionArgs, LaunchArg};
 use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Decline, DestinationLaunch, TileOperand};
+#[cfg(test)]
+use cubecl::tile::launch::Decline;
+use cubecl::tile::launch::{DestinationLaunch, TileOperand};
+#[cfg(test)]
 use cubek_std::Hardware;
 use cubek_std::routine::Grid;
+#[cfg(test)]
 use cubek_std::sink::SinkContract;
 
 use super::kernel::cube_composition_kernel;
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
+#[cfg(test)]
 use crate::planning::StagePlan;
+#[cfg(test)]
 use crate::prepare::workspace::WorkspacePolicy;
+#[cfg(test)]
 use crate::prepare::{PreparedStage, StagePreparer};
+#[cfg(test)]
 use crate::settings::{CubeCompositionSettings, ScopeSettings};
 
 /// Canonical cube-scope routine: enumerates settings, prepares, and launches cube-scope stages
@@ -25,7 +33,7 @@ pub struct CubeRoutine;
 
 impl CubeRoutine {
     /// Lists hardware-admitted cube-scope settings for `stage`.
-    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
+    #[cfg(test)]
     pub fn settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
         StagePreparer::new().cube_settings(hw, stage)
     }
@@ -36,7 +44,7 @@ impl CubeRoutine {
     ///
     /// Returns [`Decline::Unserved`] when `settings.planes_per_cube_count` is zero, when `stage`
     /// is unsupported, when `hw` declines the microkernel or grid, or when `contract` is violated.
-    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
+    #[cfg(test)]
     pub fn prepare(
         hw: &Hardware,
         stage: &StagePlan,
@@ -58,7 +66,8 @@ impl CubeRoutine {
     ///
     /// # Safety
     ///
-    /// - `grid` and `blueprint` were produced by [`CubeRoutine::prepare`] on `client`'s hardware.
+    /// - `grid` and `blueprint` were produced by [`StagePreparer::prepare`](crate::prepare::StagePreparer::prepare)
+    ///   on `client`'s hardware.
     /// - Every operand in `operands`, `unbound_in`, `out`, and `aux_out` was bound through the
     ///   launcher matching `partitioning`, `blueprint`, and `output_width_count`, with `out`
     ///   non-aliasing any input buffer.

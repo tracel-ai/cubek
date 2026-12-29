@@ -623,13 +623,13 @@ impl StagePreparer {
     }
 
     /// Lists hardware-admitted unit-scope settings for `stage`.
-    #[allow(dead_code, reason = "per-scope settings facade")]
+    #[cfg(test)]
     pub fn unit_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<UnitCompositionSettings> {
         unit_settings_for(hw, stage, &StageKind::classify(stage))
     }
 
     /// Lists hardware-admitted plane-scope settings for `stage`.
-    #[allow(dead_code, reason = "per-scope settings facade")]
+    #[cfg(test)]
     pub fn plane_settings(
         &self,
         hw: &Hardware,
@@ -639,13 +639,13 @@ impl StagePreparer {
     }
 
     /// Lists hardware-admitted cube-scope settings for `stage`.
-    #[allow(dead_code, reason = "per-scope settings facade")]
+    #[cfg(test)]
     pub fn cube_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
         cube_settings_for_kind(hw, stage, &StageKind::classify(stage))
     }
 
     /// Lists hardware-admitted hypercube-scope settings for `stage`.
-    #[allow(dead_code, reason = "per-scope settings facade")]
+    #[cfg(test)]
     pub fn hypercube_settings(
         &self,
         hw: &Hardware,

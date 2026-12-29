@@ -88,13 +88,6 @@ impl UnitContractPreparer {
         }
     }
 
-    /// Clamps `hw.dispatch_plane_size()` so `planes` planes fit within `max_units_per_cube`.
-    pub fn plane_width_for(hw: &Hardware, planes: usize) -> u32 {
-        (hw.properties.hardware.max_units_per_cube / planes as u32)
-            .min(hw.dispatch_plane_size())
-            .max(1)
-    }
-
     /// Shrinks `setting` to a divisor of `n / columns` when running single-lane planes over an
     /// exact column multiple.
     pub fn fitted_blocks_per_plane(
@@ -142,7 +135,7 @@ impl UnitContractPreparer {
             depth: nonzero_or_min(region.along(K)),
         };
         let microkernel = UnitRegistersMatmulMicrokernel::best(hw, &item, &counted)?;
-        let plane_width = Self::plane_width_for(hw, planes.count());
+        let plane_width = StageExtractor::clamped_plane_width(hw, planes.count());
         let blocks_per_plane = Self::fitted_blocks_per_plane(
             counted.columns.get(),
             blocks_per_plane_count.get(),
@@ -201,7 +194,7 @@ impl UnitContractPreparer {
         );
         let microkernel = UnitRegistersMatmulMicrokernel::best(hw, &item, &mk_settings)?;
         let planes = plane_count.get();
-        let plane_width = Self::plane_width_for(hw, planes);
+        let plane_width = StageExtractor::clamped_plane_width(hw, planes);
         let partitioning = view.plane_partitioning(
             microkernel
                 .statement()

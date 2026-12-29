@@ -559,16 +559,13 @@ impl ReducePreparer {
             UnitDirectZeroMicrokernel::best(hw, &(), &UnitDirectZeroMicrokernelSettings)?;
         let mut vectorization = Vectorization::new();
         microkernel.vectorize(&(), &mut vectorization);
-        StageExtractor::apply_single_binding_alignment(
+        extractor.apply_line_binding_alignment(
             &mut vectorization,
             ZeroOperand::Out,
-            out_binding,
-            out_elem.size().max(1),
+            out_id,
+            out_elem,
+            line_extent,
         );
-        vectorization.require(VectorRequirement::Access {
-            operand: ZeroOperand::Out,
-            elements: line_extent,
-        });
         let ceiling = hw.vector_ceiling(out_elem);
         let lane_count = vectorization.width(ZeroOperand::Out, |_| ceiling).max(1);
         let box_rows = if batch_is_innermost { lane_count } else { 1 };
@@ -1069,16 +1066,12 @@ fn prepare_hypercube_last_arrival_reduce(
             why: ROW_PAST_32_BITS,
         });
     }
-    let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
-    if !hw
-        .properties
-        .atomic_type_usage(u32_atomic)
-        .is_superset(AtomicUsage::Add | AtomicUsage::LoadStore)
-    {
-        return Err(Decline::Unserved {
+    StageExtractor::require_u32_atomic_counter(
+        hw,
+        Decline::Unserved {
             why: NO_U32_ATOMIC_COUNTER,
-        });
-    }
+        },
+    )?;
     HypercubeArrivalGate::runs_on(hw)?;
     let microkernel = HypercubeLastArrivalReduceMicrokernel::best(hw, item, mk_settings)?;
     let carries_indices = specs.carries_indices();

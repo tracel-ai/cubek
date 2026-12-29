@@ -55,7 +55,6 @@ pub struct ProblemNode {
 
 impl ProblemNode {
     /// Returns this node's single output identifier when it produces exactly one output.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn sole_output(&self) -> Option<TensorId> {
         match self.outputs.as_slice() {
             [output] => Some(*output),
@@ -64,7 +63,6 @@ impl ProblemNode {
     }
 
     /// Returns `(input, output)` when this node reads one input and produces one output.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn unary_io(&self) -> Option<(TensorId, TensorId)> {
         match (self.inputs.as_slice(), self.outputs.as_slice()) {
             ([input], [output]) => Some((*input, *output)),
@@ -73,7 +71,6 @@ impl ProblemNode {
     }
 
     /// Returns `(lhs, rhs, output)` when this node reads two inputs and produces one output.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn binary_io(&self) -> Option<(TensorId, TensorId, TensorId)> {
         match (self.inputs.as_slice(), self.outputs.as_slice()) {
             ([lhs, rhs], [output]) => Some((*lhs, *rhs, *output)),

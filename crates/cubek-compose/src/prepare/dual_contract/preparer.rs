@@ -181,9 +181,7 @@ impl DualContractPreparer {
         let item = specs.work_item();
         let microkernel = UnitDualContractMicrokernel::best(hw, &item, &mk_settings)?;
         let planes = plane_count.get();
-        let plane_width = (hw.properties.hardware.max_units_per_cube / planes as u32)
-            .min(hw.dispatch_plane_size())
-            .max(1);
+        let plane_width = StageExtractor::clamped_plane_width(hw, planes);
         let partitioning = DualContractPartitioning::over_units(
             specs.space(),
             microkernel.tiling(),

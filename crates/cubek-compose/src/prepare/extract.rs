@@ -1,10 +1,11 @@
 //! Shared stage-operand extraction, dynamic-dimension tagging, alignment, and launch finalization.
 
-use cubecl::ir::ElemType;
+use cubecl::features::AtomicUsage;
+use cubecl::ir::{ElemType, Type, UIntKind};
 use cubecl::quant::scheme::QuantStore;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::tile::space::{CubeOrder, UnitCube};
+use cubecl::tile::space::{CubeOrder, PlaneOrder, UnitCube};
 use cubecl::tile::{Dimension, Levels, Partitioning, Space};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
@@ -83,7 +84,6 @@ pub struct StageLaunch {
 
 /// Borrowed view of a [`ProjectionKind::Windowed`] operand projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "shared crate-internal helper")]
 pub struct WindowedProjectionView<'a> {
     /// Stride along each windowed axis, in elements.
     pub stride_counts: &'a [usize],
@@ -113,7 +113,6 @@ impl<'a> ExtractedOperand<'a> {
     }
 
     /// Returns `true` when this operand uses [`ProjectionKind::Direct`].
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn is_direct_projection(&self) -> bool {
         self.spec.projection == ProjectionKind::Direct
     }
@@ -123,7 +122,6 @@ impl<'a> ExtractedOperand<'a> {
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] with `why` when the operand projection is not windowed.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn windowed_projection(
         &self,
         why: &'static str,
@@ -148,7 +146,6 @@ impl<'a> ExtractedOperand<'a> {
 
     /// Returns `(run_dim, total_extent_count)` when this operand uses
     /// [`ProjectionKind::RunDelimited`].
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn run_delimited(&self) -> Option<(Dimension, Option<usize>)> {
         match self.spec.projection {
             ProjectionKind::RunDelimited {
@@ -161,7 +158,6 @@ impl<'a> ExtractedOperand<'a> {
     }
 
     /// Returns `true` when this operand has a binding stored under [`QuantStore::Native`].
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn is_native_store(&self) -> bool {
         self.binding
             .is_some_and(|binding| binding.scheme.store == QuantStore::Native)
@@ -173,7 +169,6 @@ impl<'a> ExtractedOperand<'a> {
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] with `why` when unbound or stored non-natively.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn native_binding(&self, why: &'static str) -> Result<&'a OperandBindingSpec, Decline> {
         let binding = self.binding_or(why)?;
         (binding.scheme.store == QuantStore::Native)
@@ -187,7 +182,6 @@ impl<'a> ExtractedOperand<'a> {
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] with `why` when unbound, non-native, or non-floating-point.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn native_float_elem(&self, why: &'static str) -> Result<ElemType, Decline> {
         let binding = self.native_binding(why)?;
         binding
@@ -220,16 +214,13 @@ impl<'a> ExtractedOperand<'a> {
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] with `why` when unbound, non-native, or element types differ.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn native_elem_matching(
         &self,
         expected: ElemType,
         why: &'static str,
     ) -> Result<&'a OperandBindingSpec, Decline> {
-        let binding = self.native_binding(why)?;
-        (binding.storage_elem == expected)
-            .then_some(binding)
-            .ok_or(Decline::Unserved { why })
+        self.native_binding(why)?;
+        self.elem_matching(expected, why)
     }
 
     /// Returns the operand's dimensions when it is non-scalar, or [`Decline::Unserved`] with `why`.
@@ -237,7 +228,6 @@ impl<'a> ExtractedOperand<'a> {
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] with `why` when the operand is a scalar leaf.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn non_scalar_dims(&self, why: &'static str) -> Result<&'a [Dimension], Decline> {
         (!self.spec.is_scalar)
             .then_some(self.spec.dims.as_slice())
@@ -262,7 +252,6 @@ impl<'a> ExtractedOperand<'a> {
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] with `why` when unbound, non-scalar, or non-integer.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub fn require_scalar_int(&self, why: &'static str) -> Result<ElemType, Decline> {
         let binding = self.binding_or(why)?;
         let elem = binding.storage_elem;
@@ -476,6 +465,54 @@ impl<'a> StageExtractor<'a> {
         )
     }
 
+    /// Builds a row-major plane [`Partitioning`] launching along `row_dim` and reversed
+    /// `outer_dims` with `planes_per_cube.max(1)` planes along `row_dim`.
+    pub fn row_plane_partitioning(
+        space: Space,
+        tiling: Levels,
+        row_dim: Dimension,
+        outer_dims: &[(Dimension, usize)],
+        planes_per_cube: usize,
+    ) -> Partitioning {
+        let launch_dims: Vec<Dimension> = core::iter::once(row_dim)
+            .chain(outer_dims.iter().rev().map(|&(dim, _)| dim))
+            .collect();
+        Partitioning::new(
+            space,
+            tiling
+                .launch_planes(
+                    &launch_dims,
+                    PlaneOrder::new(&[(row_dim, planes_per_cube.max(1))], CubeOrder::RowMajor),
+                )
+                .build(),
+        )
+    }
+
+    /// Clamps `hw.dispatch_plane_size()` so `plane_count` planes fit within `max_units_per_cube`.
+    pub fn clamped_plane_width(hw: &Hardware, plane_count: usize) -> u32 {
+        (hw.properties.hardware.max_units_per_cube / plane_count as u32)
+            .min(hw.dispatch_plane_size())
+            .max(1)
+    }
+
+    /// Verifies that `hw` supports both atomic add and load/store on `u32`, returning `decline`
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns `decline` when `u32` atomics lack `Add | LoadStore`.
+    pub fn require_u32_atomic_counter(hw: &Hardware, decline: Decline) -> Result<(), Decline> {
+        let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
+        if !hw
+            .properties
+            .atomic_type_usage(u32_atomic)
+            .is_superset(AtomicUsage::Add | AtomicUsage::LoadStore)
+        {
+            return Err(decline);
+        }
+        Ok(())
+    }
+
     /// Returns a clone of `partitioning` with `dynamic` marked as runtime-dynamic dimensions.
     pub fn with_dynamic_dims(partitioning: &Partitioning, dynamic: &[Dimension]) -> Partitioning {
         Partitioning::new(
@@ -536,49 +573,6 @@ impl<'a> StageExtractor<'a> {
             dynamic_dims,
             node,
             StageBlueprintMeta::default(),
-            estimate_fn,
-        )
-    }
-
-    /// As [`finalize_stage`](Self::finalize_stage), with explicit stage storage, tile-slot count,
-    /// multi-operand vector widths, and forced output-masking flag.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Decline::Unserved`] when `Grid::new` or `contract` validation declines on `hw`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "shared stage finalizer unifying grid, sink validation, estimate, and contraction blueprint metadata"
-    )]
-    pub fn finalize_stage_with(
-        &self,
-        hw: &Hardware,
-        contract: Option<&SinkContract>,
-        include_estimate: bool,
-        launch: StageLaunch,
-        dynamic_dims: &[Dimension],
-        node: MicrokernelNode,
-        storage: cubecl::tile::StageStorage,
-        tile_slot_count: u16,
-        operand_widths: Option<[usize; 3]>,
-        masks_out: bool,
-        estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
-    ) -> Result<PreparedStage, Decline> {
-        let meta = StageBlueprintMeta {
-            storage,
-            tile_slot_count,
-            operand_widths,
-            masks_out,
-            ..StageBlueprintMeta::default()
-        };
-        self.finalize_stage_meta(
-            hw,
-            contract,
-            include_estimate,
-            launch,
-            dynamic_dims,
-            node,
-            meta,
             estimate_fn,
         )
     }
@@ -920,5 +914,18 @@ mod tests {
         StageExtractor::apply_overhang_masks(&mut overhang_vec, &overhang, D0, &[0u8, 1u8]);
         assert_eq!(overhang_vec.width(0u8, |_| 4), 1);
         assert_eq!(overhang_vec.width(1u8, |_| 4), 1);
+    }
+
+    #[test]
+    fn require_u32_atomic_counter_accepts_and_declines_by_hardware_usage() {
+        let h100 = cubek_std::devices::h100();
+        let decline = Decline::Unserved { why: WHY };
+        assert!(StageExtractor::require_u32_atomic_counter(&h100, decline.clone()).is_ok());
+
+        let no_atomics = cubek_std::devices::lacking_every_feature(h100);
+        assert_eq!(
+            StageExtractor::require_u32_atomic_counter(&no_atomics, decline.clone()),
+            Err(decline)
+        );
     }
 }

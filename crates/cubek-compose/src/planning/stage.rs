@@ -143,7 +143,6 @@ impl StageProblem {
     }
 
     /// Returns the sole stage output identifier when this stage produces exactly one output.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub(crate) fn sole_output(&self) -> Option<TensorId> {
         match self.outputs.as_slice() {
             [output] => Some(*output),
@@ -152,7 +151,6 @@ impl StageProblem {
     }
 
     /// Returns `true` when `id` is this stage's only external output.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub(crate) fn has_only_output(&self, id: TensorId) -> bool {
         self.sole_output() == Some(id)
     }

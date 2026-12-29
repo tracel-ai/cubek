@@ -526,7 +526,7 @@ impl ContractPreparer {
         };
         let microkernel = UnitRegistersMatmulMicrokernel::best(hw, &item, &mk_settings)?;
         let planes = plane_settings.planes;
-        let plane_width = UnitContractPreparer::plane_width_for(hw, planes.count());
+        let plane_width = StageExtractor::clamped_plane_width(hw, planes.count());
         let blocks = UnitContractPreparer::fitted_blocks_per_plane(
             mk_settings.columns.get(),
             plane_settings.blocks_per_plane_count.get(),

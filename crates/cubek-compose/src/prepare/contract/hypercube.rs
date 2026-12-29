@@ -3,8 +3,6 @@
 
 use core::num::NonZeroUsize;
 
-use cubecl::features::AtomicUsage;
-use cubecl::ir::{ElemType, Type, UIntKind};
 use cubecl::tile::launch::{CopyEngine, Decline, MoveFill, VectorRequirement};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::stage::Pipelining;
@@ -466,15 +464,7 @@ fn check_nonzero_extents(problem: &TiledContractProblem) -> Result<(), Decline> 
 }
 
 fn check_u32_atomics(hw: &Hardware) -> Result<(), Decline> {
-    let u32_atomic = Type::atomic(ElemType::UInt(UIntKind::U32));
-    if !hw
-        .properties
-        .atomic_type_usage(u32_atomic)
-        .is_superset(AtomicUsage::Add | AtomicUsage::LoadStore)
-    {
-        return Err(MATMUL_ATOMIC_U32_UNSUPPORTED);
-    }
-    Ok(())
+    StageExtractor::require_u32_atomic_counter(hw, MATMUL_ATOMIC_U32_UNSUPPORTED)
 }
 
 fn hypercube_cubes(hw: &Hardware, cubes_per_worker: NonZeroUsize) -> Result<NonZeroUsize, Decline> {
