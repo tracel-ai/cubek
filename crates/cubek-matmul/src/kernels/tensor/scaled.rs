@@ -14,7 +14,8 @@ use cubek_std::matmul_dimensions::K;
 /// layout it does not read as scaled 8-bit floats.
 pub const SCALES_WITHIN_CONTRACTION: Decline = Decline::Unserved {
     why: "a matrix under scales alone is 8-bit floats a byte each, under one level of scales, \
-          each over the whole contraction and over one position or all of the other dimension",
+          each over the whole contraction and over one position or all of the other dimension, \
+          a constant step apart",
 };
 
 /// Whether `scheme` stores a matrix over `dimensions` as 8-bit floats under one level of scales
