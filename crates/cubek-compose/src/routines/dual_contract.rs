@@ -1,7 +1,6 @@
 //! Shared `#[cube]` execution helpers for forward streaming dual contractions (unit, cube,
 //! hypercube) and plane-scope online-softmax partial-state merges.
 
-use cubecl::frontend::OwnedTensor;
 use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
 use cubecl::tile::{Partitioning, Region, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -16,10 +15,12 @@ use cubek_microkernel::dual_contract::{B, DV, G, InterleavedStepTurn, KV, Q, S, 
 use cubek_microkernel::online_softmax_merge::SplitStateBox;
 use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
 use cubek_microkernel::online_softmax_merge::plane::PlaneOnlineSoftmaxMergeMicrokernel;
+use cubek_microkernel::row_reduce::window_optional;
 use cubek_std::band::BandVisibility;
 
 use crate::launch::operands::KernelOperands;
 use crate::launch::raw_outputs::RawOutputs;
+use crate::launch::raw_owned;
 use crate::launch::raw_tensor::RawTensor;
 use crate::planning::{
     CubeDualContractKind, CubeDualContractNode, HypercubeDualContractKind,
@@ -36,11 +37,6 @@ use crate::routines::packed_route::PackedTileRoute;
 )]
 pub fn elem_type_of<E: Numeric>() -> comptime_type!(ElemType) {
     intrinsic!(|scope| E::elem_type(scope))
-}
-
-#[cube]
-fn raw_owned<C: CubePrimitive>(slot: &mut ComptimeOption<RawTensor>) -> OwnedTensor<C> {
-    slot.as_mut().unwrap().as_owned::<C>()
 }
 
 #[cube]
@@ -95,7 +91,8 @@ fn execute_unit_dual_typed<Sum: Float, D: ServedDestination>(
     let out = served.tile();
     let rows = operands.u32_scalar(0usize);
     let steps_total = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar();
+    let scale = Sum::cast_from(operands.f32_scalar());
+    let (seq_q, seq_kv) = comptime!((node.microkernel.seq_q(), node.microkernel.seq_kv()));
 
     for unit in partitioning {
         let visible = visible_steps_from_operands(
@@ -108,21 +105,23 @@ fn execute_unit_dual_typed<Sum: Float, D: ServedDestination>(
             node.visibility,
             false,
         );
-        let k = rhs0.within(S, 0, visible.attended() as usize);
-        let v = rhs1.within(S, 0, visible.attended() as usize);
+        let attended = visible.attended() as usize;
+        let k = rhs0.within(S, 0, attended);
+        let v = rhs1.within(S, 0, attended);
         let bias = visible.bias::<Sum>(partitioning);
-        let steps = visible.key_steps(&unit, node.microkernel.seq_q(), node.microkernel.seq_kv());
+        let steps = visible.key_steps(&unit, seq_q, seq_kv);
+        let lse_unit = window_optional(lse, &unit);
 
         node.microkernel.runtime().dual_contract::<Sum>(
             &unit,
             &out.at(&unit),
-            &lse.clone().map(|tile| tile.at(&unit)),
+            &lse_unit,
             &lhs.at(&unit),
             &k.at(&unit),
             &v.at(&unit),
             &bias.at(&unit),
             steps,
-            Sum::cast_from(scale),
+            scale,
         );
     }
 }
@@ -137,11 +136,11 @@ pub fn execute_plane_online_softmax_merge<EA: Numeric, E: Numeric, N: Size>(
     let define!(Sum) = elem_type_of::<EA>();
     let define!(Out) = elem_type_of::<E>();
     let raw = raw_outputs.as_mut().unwrap();
-    let size!(NO) = raw.raw3.as_ref().unwrap().vector_size();
-    let mut slot_out = raw_owned::<Vector<Sum, N>>(&mut raw.raw0);
-    let mut slot_max = raw_owned::<Sum>(&mut raw.raw1);
-    let mut slot_sum = raw_owned::<Sum>(&mut raw.raw2);
-    let mut out = raw_owned::<Vector<Out, NO>>(&mut raw.raw3);
+    let size!(NO) = raw.raw3_ref().vector_size();
+    let mut slot_out = raw.raw0_owned::<Vector<Sum, N>>();
+    let mut slot_max = raw.raw1_owned::<Sum>();
+    let mut slot_sum = raw.raw2_owned::<Sum>();
+    let mut out = raw.raw3_owned::<Vector<Out, NO>>();
     execute_plane_merge_typed::<Sum, Out, N, NO>(
         &mut out,
         &mut raw.raw4,
@@ -172,26 +171,28 @@ fn execute_plane_merge_typed<Sum: Float, Out: Float, N: Size, NO: Size>(
         cube.origin(Q),
         merge.queries(),
     );
+    let splits = merge.splits();
+    let runtime = merge.runtime();
     if comptime!(raw_lse.is_some()) {
         let mut lse = raw_owned::<Sum>(raw_lse);
-        merge.runtime().merge::<Sum, Out, N, NO>(
+        runtime.merge::<Sum, Out, N, NO>(
             slot_out,
             slot_max,
             slot_sum,
             out,
             ComptimeOption::new_Some(&mut lse),
             &slot_box,
-            merge.splits(),
+            splits,
         );
     } else {
-        merge.runtime().merge::<Sum, Out, N, NO>(
+        runtime.merge::<Sum, Out, N, NO>(
             slot_out,
             slot_max,
             slot_sum,
             out,
             ComptimeOption::new_None(),
             &slot_box,
-            merge.splits(),
+            splits,
         );
     }
 }
@@ -434,6 +435,11 @@ fn execute_cube_staged_one<Sum: Float, Prob: Float>(
 }
 
 #[cube]
+fn box_in_bounds(cube: &Region, visible: &VisibleSteps) -> bool {
+    u32::cast_from(cube.origin(Q)) < visible.seq_q()
+}
+
+#[cube]
 fn execute_cube_staged_checked<Sum: Float, Prob: Float>(
     cube: &Region,
     partitioning: &Partitioning,
@@ -447,7 +453,7 @@ fn execute_cube_staged_checked<Sum: Float, Prob: Float>(
     #[comptime] microkernel: CubeStagedDualContractMicrokernel,
     #[comptime] storage: StageStorage,
 ) {
-    if u32::cast_from(cube.origin(Q)) < visible.seq_q() {
+    if box_in_bounds(cube, visible) {
         execute_cube_staged_active::<Sum, Prob>(
             cube,
             partitioning,
@@ -478,25 +484,24 @@ fn execute_cube_staged_active<Sum: Float, Prob: Float>(
     #[comptime] microkernel: CubeStagedDualContractMicrokernel,
     #[comptime] storage: StageStorage,
 ) {
-    let k = rhs0.within(S, 0, visible.attended() as usize);
-    let v = rhs1.within(S, 0, visible.attended() as usize);
-    let bias = visible.step_bias::<Sum>(
-        partitioning,
-        cube,
-        microkernel.seq_q(),
-        microkernel.seq_kv(),
-    );
-    let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.seq_kv());
+    let attended = visible.attended() as usize;
+    let k = rhs0.within(S, 0, attended);
+    let v = rhs1.within(S, 0, attended);
+    let (seq_q, seq_kv) = comptime!((microkernel.seq_q(), microkernel.seq_kv()));
+    let bias = visible.step_bias::<Sum>(partitioning, cube, seq_q, seq_kv);
+    let steps = visible.key_steps(cube, seq_q, seq_kv);
+    let lse_cube = window_optional(lse, cube);
+    let scale = Sum::cast_from(scale);
     microkernel.runtime().dual_contract::<Sum, Prob>(
         cube,
         &out.at(cube),
-        &lse.clone().map(|tile| tile.at(cube)),
+        &lse_cube,
         &lhs.at(cube),
         &k.at(cube),
         &v.at(cube),
         &bias.at(cube),
         steps,
-        Sum::cast_from(scale),
+        scale,
         storage,
     );
 }
@@ -714,7 +719,7 @@ fn execute_cube_unstaged_checked<
     scale: f32,
     #[comptime] microkernel: CubeUnstagedDualContractMicrokernel,
 ) {
-    if u32::cast_from(cube.origin(Q)) < visible.seq_q() {
+    if box_in_bounds(cube, visible) {
         execute_cube_unstaged_active::<Sum, Eq, Ek, Ev, Eo, N>(
             cube,
             partitioning,
@@ -743,20 +748,23 @@ fn execute_cube_unstaged_active<Sum: Float, Eq: Float, Ek: Float, Ev: Float, Eo:
     scale: f32,
     #[comptime] microkernel: CubeUnstagedDualContractMicrokernel,
 ) {
-    let steps = visible.key_steps(cube, microkernel.seq_q(), microkernel.region_keys());
+    let (seq_q, region_keys) = comptime!((microkernel.seq_q(), microkernel.region_keys()));
+    let steps = visible.key_steps(cube, seq_q, region_keys);
     let value_dim = comptime!(partitioning.space().extent(DV));
+    let lse_cube = window_optional(lse, cube);
+    let scale = Sum::cast_from(scale);
     microkernel
         .runtime()
         .dual_contract::<Sum, Eq, Eo, N, TileStepReader<Ek>, TileStepReader<Ev>>(
             cube,
             &out.at(cube),
-            &lse.clone().map(|tile| tile.at(cube)),
+            &lse_cube,
             &lhs.at(cube),
             k,
             v,
             visible,
             steps,
-            Sum::cast_from(scale),
+            scale,
             value_dim,
         );
 }
@@ -891,10 +899,10 @@ fn execute_hypercube_last_arrival_unstaged<
     let define!(Sum) = elem_type_of::<EA>();
     let define!(Eq) = elem_type_of::<EL>();
     let define!(Eo) = elem_type_of::<E>();
-    let mut slot_out = raw_owned::<Vector<Sum, N>>(&mut raw.raw0);
-    let mut slot_max = raw_owned::<Sum>(&mut raw.raw1);
-    let mut slot_sum = raw_owned::<Sum>(&mut raw.raw2);
-    let mut out = raw_owned::<Vector<Eo, Const<1>>>(&mut raw.raw3);
+    let mut slot_out = raw.raw0_owned::<Vector<Sum, N>>();
+    let mut slot_max = raw.raw1_owned::<Sum>();
+    let mut slot_sum = raw.raw2_owned::<Sum>();
+    let mut out = raw.raw3_owned::<Vector<Eo, Const<1>>>();
 
     if packed {
         let key = PackedCodebookStepReader::new(
@@ -1058,6 +1066,7 @@ fn execute_hypercube_last_arrival_active<
     #[comptime] merge: HypercubeOnlineSoftmaxMergeMicrokernel,
     #[comptime] packed_rows: bool,
 ) {
+    let (splits, val_dim) = comptime!((merge.plane().splits(), merge.plane().val_dim()));
     let slot_box = microkernel
         .runtime()
         .dual_contract_partial::<Sum, Eq, N, K, V>(
@@ -1071,13 +1080,14 @@ fn execute_hypercube_last_arrival_active<
             slot_out,
             slot_max,
             slot_sum,
-            merge.plane().splits(),
-            merge.plane().val_dim(),
+            splits,
+            val_dim,
         );
     let slot_box = output_slot_box(slot_box, visible, packed_rows);
+    let runtime = merge.runtime();
     if comptime!(raw_lse.is_some()) {
         let mut lse = raw_owned::<Sum>(raw_lse);
-        merge.runtime().merge::<Sum, Eo, N, Const<1>>(
+        runtime.merge::<Sum, Eo, N, Const<1>>(
             &slot_box,
             slot_out,
             slot_max,
@@ -1088,7 +1098,7 @@ fn execute_hypercube_last_arrival_active<
             turn.active_cube_count,
         );
     } else {
-        merge.runtime().merge::<Sum, Eo, N, Const<1>>(
+        runtime.merge::<Sum, Eo, N, Const<1>>(
             &slot_box,
             slot_out,
             slot_max,
@@ -1150,9 +1160,9 @@ fn execute_hypercube_partial_unstaged<EA: Numeric, EL: Numeric, ER: Numeric, N: 
 ) {
     let define!(Sum) = elem_type_of::<EA>();
     let define!(Eq) = elem_type_of::<EL>();
-    let mut slot_out = raw_owned::<Vector<Sum, N>>(&mut raw.raw0);
-    let mut slot_max = raw_owned::<Sum>(&mut raw.raw1);
-    let mut slot_sum = raw_owned::<Sum>(&mut raw.raw2);
+    let mut slot_out = raw.raw0_owned::<Vector<Sum, N>>();
+    let mut slot_max = raw.raw1_owned::<Sum>();
+    let mut slot_sum = raw.raw2_owned::<Sum>();
 
     if packed {
         let key = PackedCodebookStepReader::new(
@@ -1282,10 +1292,10 @@ fn execute_hypercube_staged<EA: Numeric, ER: Numeric, E: Numeric, D: ServedDesti
     let define!(Sum) = elem_type_of::<EA>();
     let define!(Prob) = elem_type_of::<ER>();
     let define!(Out) = elem_type_of::<E>();
-    let size!(N) = raw.raw0.as_ref().unwrap().vector_size();
-    let mut slot_out = raw_owned::<Vector<Sum, N>>(&mut raw.raw0);
-    let mut slot_max = raw_owned::<Sum>(&mut raw.raw1);
-    let mut slot_sum = raw_owned::<Sum>(&mut raw.raw2);
+    let size!(N) = raw.raw0_ref().vector_size();
+    let mut slot_out = raw.raw0_owned::<Vector<Sum, N>>();
+    let mut slot_max = raw.raw1_owned::<Sum>();
+    let mut slot_sum = raw.raw2_owned::<Sum>();
     if stream {
         execute_hypercube_stream_staged_typed::<Sum, Prob, Out, N, D>(
             operands,
@@ -1474,50 +1484,46 @@ fn execute_hypercube_split_staged_active<
     #[comptime] cubes: usize,
     #[comptime] storage: StageStorage,
 ) {
+    let attended = visible.attended() as usize;
     let lhs = operands.input0_tile(partitioning);
-    let rhs0 = operands
-        .input1_tile(partitioning)
-        .within(S, 0, visible.attended() as usize);
-    let rhs1 = operands
-        .input2_tile(partitioning)
-        .within(S, 0, visible.attended() as usize);
+    let rhs0 = operands.input1_tile(partitioning).within(S, 0, attended);
+    let rhs1 = operands.input2_tile(partitioning).within(S, 0, attended);
     let out = served.tile();
-    let bias = visible.step_bias::<Sum>(
-        partitioning,
-        first_step,
-        microkernel.cube().seq_q(),
-        microkernel.cube().seq_kv(),
-    );
+    let (seq_q, seq_kv) = comptime!((microkernel.cube().seq_q(), microkernel.cube().seq_kv()));
+    let bias = visible.step_bias::<Sum>(partitioning, first_step, seq_q, seq_kv);
+    let out_step = out.at(first_step);
+    let lhs_step = lhs.at(first_step);
+    let scale = Sum::cast_from(scale);
+    let runtime = microkernel.runtime();
     if comptime!(arrivals.is_some()) {
-        microkernel
-            .runtime()
-            .dual_contract_last_arrival::<Sum, Prob, Out, N>(
-                partitioning,
-                &out.at(first_step),
-                &lse.clone().map(|tile| tile.at(first_step)),
-                &lhs.at(first_step),
-                &rhs0,
-                &rhs1,
-                &bias,
-                turn,
-                Sum::cast_from(scale),
-                slot_out,
-                slot_max,
-                slot_sum,
-                arrivals.unwrap(),
-                cubes,
-                storage,
-            );
-    } else {
-        let _ = microkernel.runtime().dual_contract_partial::<Sum, Prob, N>(
+        let lse_step = window_optional(lse, first_step);
+        runtime.dual_contract_last_arrival::<Sum, Prob, Out, N>(
             partitioning,
-            &out.at(first_step),
-            &lhs.at(first_step),
+            &out_step,
+            &lse_step,
+            &lhs_step,
             &rhs0,
             &rhs1,
             &bias,
             turn,
-            Sum::cast_from(scale),
+            scale,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals.unwrap(),
+            cubes,
+            storage,
+        );
+    } else {
+        let _ = runtime.dual_contract_partial::<Sum, Prob, N>(
+            partitioning,
+            &out_step,
+            &lhs_step,
+            &rhs0,
+            &rhs1,
+            &bias,
+            turn,
+            scale,
             slot_out,
             slot_max,
             slot_sum,
@@ -1557,19 +1563,12 @@ fn execute_hypercube_stream_staged_typed<
     let len = operands.raw_input0().as_tensor::<u32>();
     let rows = operands.u32_scalar(0usize);
     let steps_total = operands.u32_scalar(1usize);
-    let scale = operands.f32_scalar();
-    let steps_per_block = microkernel.cube().seq_kv();
+    let scale = Sum::cast_from(operands.f32_scalar());
+    let (seq_q, steps_per_block) =
+        comptime!((microkernel.cube().seq_q(), microkernel.cube().seq_kv()));
+    let runtime = microkernel.runtime();
 
-    let mut longest = 1usize;
-    for b in 0..len.shape(0) {
-        let attended = VisibleSteps::attended_length(len, b, steps_total) as usize;
-        longest = longest.max(VisibleSteps::max_key_steps(
-            attended,
-            microkernel.cube().seq_q(),
-            steps_per_block,
-            visibility,
-        ));
-    }
+    let longest = max_stream_key_steps(len, steps_total, seq_q, steps_per_block, visibility);
 
     let portion = partitioning.walk().portion_of(longest);
     for i in 0..portion.touched() {
@@ -1587,39 +1586,55 @@ fn execute_hypercube_stream_staged_typed<
             visibility,
             false,
         );
-        let k = rhs0.within(S, 0, visible.attended() as usize);
-        let v = rhs1.within(S, 0, visible.attended() as usize);
-        let bias = visible.step_bias::<Sum>(
-            partitioning,
-            &cube,
-            microkernel.cube().seq_q(),
-            steps_per_block,
-        );
+        let attended = visible.attended() as usize;
+        let k = rhs0.within(S, 0, attended);
+        let v = rhs1.within(S, 0, attended);
+        let bias = visible.step_bias::<Sum>(partitioning, &cube, seq_q, steps_per_block);
         let taken = visible
-            .key_steps(&cube, microkernel.cube().seq_q(), steps_per_block)
+            .key_steps(&cube, seq_q, steps_per_block)
             .slice(from, steps);
+        let lse_cube = window_optional(lse, &cube);
 
-        microkernel
-            .runtime()
-            .dual_contract_shared::<Sum, Prob, Out, N>(
-                &cube,
-                taken,
-                &out.at(&cube),
-                &lse.clone().map(|tile| tile.at(&cube)),
-                &lhs.at(&cube),
-                &k.at(&cube),
-                &v.at(&cube),
-                &bias.at(&cube),
-                Sum::cast_from(scale),
-                slot_out,
-                slot_max,
-                slot_sum,
-                arrivals,
-                portion.nth_index(i),
-                portion.run() - first,
-                holders,
-                splits,
-                storage.clone(),
-            );
+        runtime.dual_contract_shared::<Sum, Prob, Out, N>(
+            &cube,
+            taken,
+            &out.at(&cube),
+            &lse_cube,
+            &lhs.at(&cube),
+            &k.at(&cube),
+            &v.at(&cube),
+            &bias.at(&cube),
+            scale,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
+            portion.nth_index(i),
+            portion.run() - first,
+            holders,
+            splits,
+            storage.clone(),
+        );
     }
+}
+
+#[cube]
+fn max_stream_key_steps(
+    len: &Tensor<u32>,
+    steps_total: u32,
+    #[comptime] seq_q: usize,
+    #[comptime] steps_per_block: usize,
+    #[comptime] visibility: BandVisibility,
+) -> usize {
+    let mut longest = 1usize;
+    for b in 0..len.shape(0) {
+        let attended = VisibleSteps::attended_length(len, b, steps_total) as usize;
+        longest = longest.max(VisibleSteps::max_key_steps(
+            attended,
+            seq_q,
+            steps_per_block,
+            visibility,
+        ));
+    }
+    longest
 }

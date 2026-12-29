@@ -47,7 +47,6 @@ impl RawOutputs {
     /// # Assumptions
     ///
     /// - `raw0` is present at launch time.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub(crate) fn raw0_ref(&self) -> &RawTensor {
         self.raw0.as_ref().unwrap()
     }
@@ -57,9 +56,53 @@ impl RawOutputs {
     /// # Assumptions
     ///
     /// - `raw1` is present at launch time.
-    #[allow(dead_code, reason = "shared crate-internal helper")]
     pub(crate) fn raw1_ref(&self) -> &RawTensor {
         self.raw1.as_ref().unwrap()
+    }
+
+    /// Borrows writable raw tensor slot 3.
+    ///
+    /// # Assumptions
+    ///
+    /// - `raw3` is present at launch time.
+    pub(crate) fn raw3_ref(&self) -> &RawTensor {
+        self.raw3.as_ref().unwrap()
+    }
+
+    /// Reinterprets writable raw tensor slot 0 as an [`OwnedTensor`] of `C`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `raw0` is present and matches `C`.
+    pub(crate) fn raw0_owned<C: CubePrimitive>(&mut self) -> OwnedTensor<C> {
+        raw_owned::<C>(&mut self.raw0)
+    }
+
+    /// Reinterprets writable raw tensor slot 1 as an [`OwnedTensor`] of `C`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `raw1` is present and matches `C`.
+    pub(crate) fn raw1_owned<C: CubePrimitive>(&mut self) -> OwnedTensor<C> {
+        raw_owned::<C>(&mut self.raw1)
+    }
+
+    /// Reinterprets writable raw tensor slot 2 as an [`OwnedTensor`] of `C`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `raw2` is present and matches `C`.
+    pub(crate) fn raw2_owned<C: CubePrimitive>(&mut self) -> OwnedTensor<C> {
+        raw_owned::<C>(&mut self.raw2)
+    }
+
+    /// Reinterprets writable raw tensor slot 3 as an [`OwnedTensor`] of `C`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `raw3` is present and matches `C`.
+    pub(crate) fn raw3_owned<C: CubePrimitive>(&mut self) -> OwnedTensor<C> {
+        raw_owned::<C>(&mut self.raw3)
     }
 }
 
@@ -69,7 +112,6 @@ impl RawOutputs {
 ///
 /// - `slot` is `Some` and its registered element type and vector width match `C`.
 #[cube]
-#[allow(dead_code, reason = "shared crate-internal helper")]
 pub fn raw_owned<C: CubePrimitive>(slot: &mut ComptimeOption<RawTensor>) -> OwnedTensor<C> {
     slot.as_mut().unwrap().as_owned::<C>()
 }
@@ -80,17 +122,10 @@ pub fn raw_owned<C: CubePrimitive>(slot: &mut ComptimeOption<RawTensor>) -> Owne
 ///
 /// - `raw_outputs` and its `raw0` slot are `Some` and match `C`.
 #[cube]
-#[allow(dead_code, reason = "shared crate-internal helper")]
 pub fn raw0_owned<C: CubePrimitive>(
     raw_outputs: &mut ComptimeOption<RawOutputs>,
 ) -> OwnedTensor<C> {
-    raw_outputs
-        .as_mut()
-        .unwrap()
-        .raw0
-        .as_mut()
-        .unwrap()
-        .as_owned::<C>()
+    raw_outputs.as_mut().unwrap().raw0_owned::<C>()
 }
 
 #[allow(
@@ -242,45 +277,31 @@ impl RawOutputsLaunch {
 
     /// Returns the widest [`AddressType`] required by any writable raw tensor in this bundle.
     pub fn required_address_type(&self) -> AddressType {
-        [
+        RawTensorLaunch::max_address_type(&[
             &self.inner.raw0,
             &self.inner.raw1,
             &self.inner.raw2,
             &self.inner.raw3,
             &self.inner.raw4,
-        ]
-        .into_iter()
-        .fold(AddressType::U32, |acc, slot| match slot {
-            ComptimeOptionArgs::Some(raw) => acc.max(raw.required_address_type()),
-            ComptimeOptionArgs::None => acc,
-        })
+        ])
     }
 }
 
 impl RawOutputsLaunch {
-    pub(crate) fn has_raw0(&self) -> bool {
-        matches!(self.inner.raw0, ComptimeOptionArgs::Some(_))
+    pub(crate) fn has_raw_slots(&self, needs_raw3: bool) -> bool {
+        has_arg(&self.inner.raw0)
+            && has_arg(&self.inner.raw1)
+            && has_arg(&self.inner.raw2)
+            && (!needs_raw3 || has_arg(&self.inner.raw3))
     }
 
-    pub(crate) fn has_raw1(&self) -> bool {
-        matches!(self.inner.raw1, ComptimeOptionArgs::Some(_))
+    pub(crate) fn has_atomics(&self, needs_second: bool) -> bool {
+        has_arg(&self.inner.atomic0) && (!needs_second || has_arg(&self.inner.atomic1))
     }
+}
 
-    pub(crate) fn has_raw2(&self) -> bool {
-        matches!(self.inner.raw2, ComptimeOptionArgs::Some(_))
-    }
-
-    pub(crate) fn has_raw3(&self) -> bool {
-        matches!(self.inner.raw3, ComptimeOptionArgs::Some(_))
-    }
-
-    pub(crate) fn has_atomic0(&self) -> bool {
-        matches!(self.inner.atomic0, ComptimeOptionArgs::Some(_))
-    }
-
-    pub(crate) fn has_atomic1(&self) -> bool {
-        matches!(self.inner.atomic1, ComptimeOptionArgs::Some(_))
-    }
+fn has_arg<C: LaunchArg>(arg: &ComptimeOptionArgs<C>) -> bool {
+    crate::launch::operands::KernelOperandsLaunch::option_ref(arg).is_some()
 }
 
 /// Compile-time specialization key for [`RawOutputs`].

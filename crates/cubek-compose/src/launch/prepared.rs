@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cubecl::client::Client;
 use cubecl::ir::{AddressType, ElemType};
-use cubecl::prelude::{BufferArg, ComptimeOptionArgs, LaunchArg};
+use cubecl::prelude::{BufferArg, LaunchArg};
 use cubecl::tile::launch::{Decline, DestinationLaunch, StoredTileOperand, TileOperand};
 use cubecl::tile::{Launcher, Space, TileTensorLaunch};
 use cubek_std::Hardware;
@@ -560,9 +560,10 @@ fn execute_hypercube_inner<O: DestinationLaunch, I: TileOperand>(
     merge: HypercubeMergeArgs,
     workspace: Option<&PlainTensor>,
 ) -> Result<(), Decline> {
-    let required_plain_bytes = match merge.slots.is_some() || merge.raw_outputs.is_some() {
-        true => 0,
-        false => inner.workspace_bytes,
+    let required_plain_bytes = if merge.slots.is_some() || merge.raw_outputs.is_some() {
+        0
+    } else {
+        inner.workspace_bytes
     };
     check_execute_preconditions(
         required_plain_bytes,
@@ -600,108 +601,95 @@ fn execute_hypercube_inner<O: DestinationLaunch, I: TileOperand>(
     Ok(())
 }
 
+fn require(ok: bool, condition: &'static str) -> Result<(), Decline> {
+    if !ok {
+        return Err(Decline::Broken {
+            condition,
+            cause: None,
+        });
+    }
+    Ok(())
+}
+
 fn check_hypercube_preconditions(
     inner: &PreparedStage,
     output_width_count: usize,
     operands: &KernelOperandsLaunch,
     merge: &HypercubeMergeArgs,
 ) -> Result<(), Decline> {
-    if inner.blueprint.scope() != Scope::Hypercube {
-        return Err(Decline::Broken {
-            condition: UNSUPPORTED_EXECUTE_SCOPE,
-            cause: None,
-        });
-    }
-    if output_width_count != inner.output_shape.width_count {
-        return Err(Decline::Broken {
-            condition: OUTPUT_WIDTH_MISMATCH,
-            cause: None,
-        });
-    }
-    if let Some(crate::planning::MicrokernelNode::Contract(
-        crate::planning::ContractMicrokernel::HypercubeDual(node),
-    )) = inner.blueprint.node_at(0)
-    {
-        let needs_raw3 = matches!(
-            node.kind,
-            crate::planning::HypercubeDualContractKind::LastArrivalUnstaged { .. }
-        );
-        let raw_ok = merge.raw_outputs.as_ref().is_some_and(|raw| {
-            raw.has_raw0() && raw.has_raw1() && raw.has_raw2() && (!needs_raw3 || raw.has_raw3())
-        });
-        if !raw_ok {
-            return Err(Decline::Broken {
-                condition: HYPERCUBE_MISSING_RAW_OUTPUTS,
-                cause: None,
-            });
+    use crate::planning::{ContractMicrokernel, HypercubeDualContractKind, MicrokernelNode};
+
+    require(
+        inner.blueprint.scope() == Scope::Hypercube,
+        UNSUPPORTED_EXECUTE_SCOPE,
+    )?;
+    require(
+        output_width_count == inner.output_shape.width_count,
+        OUTPUT_WIDTH_MISMATCH,
+    )?;
+    match inner.blueprint.node_at(0) {
+        Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeDual(node))) => {
+            let needs_raw3 = matches!(
+                node.kind,
+                HypercubeDualContractKind::LastArrivalUnstaged { .. }
+            );
+            let raw_ok = merge
+                .raw_outputs
+                .as_ref()
+                .is_some_and(|raw| raw.has_raw_slots(needs_raw3));
+            require(raw_ok, HYPERCUBE_MISSING_RAW_OUTPUTS)?;
+            require(
+                !node.needs_arrivals() || merge.arrivals.is_some(),
+                HYPERCUBE_MISSING_ARRIVALS,
+            )
         }
-        if node.needs_arrivals() && merge.arrivals.is_none() {
-            return Err(Decline::Broken {
-                condition: HYPERCUBE_MISSING_ARRIVALS,
-                cause: None,
-            });
+        Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeDualGrad(node))) => {
+            let raw_ok = merge
+                .raw_outputs
+                .as_ref()
+                .is_some_and(|raw| raw.has_atomics(node.atomic_kv));
+            require(raw_ok, HYPERCUBE_MISSING_RAW_OUTPUTS)?;
+            require(
+                node.atomic_kv || merge.aux_out0.is_some(),
+                MISSING_AUX_OUTPUT,
+            )
         }
-        return Ok(());
+        node => check_hypercube_workspace_preconditions(inner, node, operands, merge),
     }
-    if let Some(crate::planning::MicrokernelNode::Contract(
-        crate::planning::ContractMicrokernel::HypercubeDualGrad(node),
-    )) = inner.blueprint.node_at(0)
-    {
-        let raw_ok = merge
-            .raw_outputs
-            .as_ref()
-            .is_some_and(|raw| raw.has_atomic0() && (!node.atomic_kv || raw.has_atomic1()));
-        if !raw_ok {
-            return Err(Decline::Broken {
-                condition: HYPERCUBE_MISSING_RAW_OUTPUTS,
-                cause: None,
-            });
-        }
-        if !node.atomic_kv && merge.aux_out0.is_none() {
-            return Err(Decline::Broken {
-                condition: MISSING_AUX_OUTPUT,
-                cause: None,
-            });
-        }
-        return Ok(());
-    }
+}
+
+fn check_hypercube_workspace_preconditions(
+    inner: &PreparedStage,
+    node: Option<&crate::planning::MicrokernelNode>,
+    operands: &KernelOperandsLaunch,
+    merge: &HypercubeMergeArgs,
+) -> Result<(), Decline> {
+    use crate::planning::{MicrokernelNode, ReduceMicrokernel};
+
     let Some(layout) = inner.workspace_layout else {
         return Ok(());
     };
-    if merge.slots.is_none() || merge.arrivals.is_none() {
-        return Err(Decline::Broken {
-            condition: HYPERCUBE_NEEDS_MERGE_ARGS,
-            cause: None,
-        });
-    }
-    if layout.index_count > 0 && merge.aux_out1.is_none() {
-        return Err(Decline::Broken {
-            condition: HYPERCUBE_MISSING_PARTIAL_INDICES,
-            cause: None,
-        });
-    }
-    let is_contract = matches!(
-        inner.blueprint.node_at(0),
-        Some(crate::planning::MicrokernelNode::Contract(_))
-    );
-    if is_contract {
+    require(
+        merge.slots.is_some() && merge.arrivals.is_some(),
+        HYPERCUBE_NEEDS_MERGE_ARGS,
+    )?;
+    require(
+        layout.index_count == 0 || merge.aux_out1.is_some(),
+        HYPERCUBE_MISSING_PARTIAL_INDICES,
+    )?;
+    if matches!(node, Some(MicrokernelNode::Contract(_))) {
         return Ok(());
     }
-    let is_radix_top_k = matches!(
-        inner.blueprint.node_at(0),
-        Some(crate::planning::MicrokernelNode::Reduce(
-            crate::planning::ReduceMicrokernel::HypercubeRadixTopK(_)
+    let needs_second = !matches!(
+        node,
+        Some(MicrokernelNode::Reduce(
+            ReduceMicrokernel::HypercubeRadixTopK(_)
         ))
     );
-    if matches!(operands.u32_scalar0, ComptimeOptionArgs::None)
-        || (!is_radix_top_k && matches!(operands.u32_scalar1, ComptimeOptionArgs::None))
-    {
-        return Err(Decline::Broken {
-            condition: HYPERCUBE_MISSING_SPLIT_SCALARS,
-            cause: None,
-        });
-    }
-    Ok(())
+    require(
+        operands.has_split_scalars(needs_second),
+        HYPERCUBE_MISSING_SPLIT_SCALARS,
+    )
 }
 
 fn check_execute_preconditions(
@@ -711,25 +699,9 @@ fn check_execute_preconditions(
     nodes_empty: bool,
 ) -> Result<(), Decline> {
     let provided_bytes = workspace.map_or(0, PlainTensor::bytes);
-    if provided_bytes < required_bytes {
-        return Err(Decline::Broken {
-            condition: WORKSPACE_TOO_SMALL,
-            cause: None,
-        });
-    }
-    if output_width_count == 0 {
-        return Err(Decline::Broken {
-            condition: ZERO_OUTPUT_WIDTH,
-            cause: None,
-        });
-    }
-    if nodes_empty {
-        return Err(Decline::Broken {
-            condition: EMPTY_COMPOSITION,
-            cause: None,
-        });
-    }
-    Ok(())
+    require(provided_bytes >= required_bytes, WORKSPACE_TOO_SMALL)?;
+    require(output_width_count > 0, ZERO_OUTPUT_WIDTH)?;
+    require(!nodes_empty, EMPTY_COMPOSITION)
 }
 
 fn check_raw_node_preconditions(
@@ -737,54 +709,31 @@ fn check_raw_node_preconditions(
     has_aux_out: bool,
     raw_outputs: Option<&RawOutputsLaunch>,
 ) -> Result<(), Decline> {
+    use crate::planning::{
+        ContractMicrokernel, CubeDualContractGradKind, MicrokernelNode, ReduceMicrokernel,
+    };
+
     match inner.blueprint.node_at(0) {
-        Some(crate::planning::MicrokernelNode::Reduce(
-            crate::planning::ReduceMicrokernel::PlaneOnlineSoftmaxMerge(_),
-        )) => {
-            let ok = raw_outputs.is_some_and(|raw| {
-                raw.has_raw0() && raw.has_raw1() && raw.has_raw2() && raw.has_raw3()
-            });
-            match ok {
-                true => Ok(()),
-                false => Err(Decline::Broken {
-                    condition: MISSING_RAW_OUTPUT_SLOTS,
-                    cause: None,
-                }),
-            }
-        }
-        Some(crate::planning::MicrokernelNode::Contract(
-            crate::planning::ContractMicrokernel::CubeDualGrad(node),
-        )) => match node.kind {
-            crate::planning::CubeDualContractGradKind::ColGrad {
+        Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneOnlineSoftmaxMerge(_))) => require(
+            raw_outputs.is_some_and(|raw| raw.has_raw_slots(true)),
+            MISSING_RAW_OUTPUT_SLOTS,
+        ),
+        Some(MicrokernelNode::Contract(ContractMicrokernel::CubeDualGrad(node))) => match node.kind
+        {
+            CubeDualContractGradKind::ColGrad {
                 atomic_sum: true, ..
-            } => match raw_outputs.is_some_and(RawOutputsLaunch::has_atomic0) {
-                true => Ok(()),
-                false => Err(Decline::Broken {
-                    condition: MISSING_RAW_OUTPUT_SLOTS,
-                    cause: None,
-                }),
-            },
-            crate::planning::CubeDualContractGradKind::RowGrad(_)
-            | crate::planning::CubeDualContractGradKind::ColGrad {
+            } => require(
+                raw_outputs.is_some_and(|raw| raw.has_atomics(false)),
+                MISSING_RAW_OUTPUT_SLOTS,
+            ),
+            CubeDualContractGradKind::RowGrad(_)
+            | CubeDualContractGradKind::ColGrad {
                 atomic_sum: false, ..
-            } => match has_aux_out {
-                true => Ok(()),
-                false => Err(Decline::Broken {
-                    condition: MISSING_AUX_OUTPUT,
-                    cause: None,
-                }),
-            },
+            } => require(has_aux_out, MISSING_AUX_OUTPUT),
         },
-        Some(crate::planning::MicrokernelNode::Contract(
-            crate::planning::ContractMicrokernel::UnitDualGrad(_)
-            | crate::planning::ContractMicrokernel::PlaneDualGrad(_),
-        )) => match has_aux_out {
-            true => Ok(()),
-            false => Err(Decline::Broken {
-                condition: MISSING_AUX_OUTPUT,
-                cause: None,
-            }),
-        },
+        Some(MicrokernelNode::Contract(
+            ContractMicrokernel::UnitDualGrad(_) | ContractMicrokernel::PlaneDualGrad(_),
+        )) => require(has_aux_out, MISSING_AUX_OUTPUT),
         _ => Ok(()),
     }
 }

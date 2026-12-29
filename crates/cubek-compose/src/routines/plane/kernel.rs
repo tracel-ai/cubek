@@ -26,7 +26,7 @@ use crate::planning::{
 };
 use crate::routines::dual_contract::{elem_type_of, execute_plane_online_softmax_merge};
 use crate::routines::dual_contract_grad::execute_plane_dual_grad;
-use crate::routines::reduce_input::serve_reduce_input;
+use crate::routines::reduce_input::{serve_bias_tile, serve_reduce_input};
 
 /// Runs a plane-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -249,7 +249,9 @@ fn run_plane_shuffle<EA: Numeric, D: ServedDestination>(
     let c = served.tile();
 
     for plane in partitioning {
-        let (c, a, b) = (c.at(&plane), a.at(&plane), b.at(&plane));
+        let c = c.at(&plane);
+        let a = a.at(&plane);
+        let b = b.at(&plane);
         let (a, a_scale) = a.factor();
         let (b, b_scale) = b.factor();
         let mut sum =
@@ -299,17 +301,7 @@ fn run_plane_window_contract<E: Numeric, D: ServedDestination>(
     let input = operands.input0_tile(partitioning);
     let rhs = operands.input1_tile(partitioning);
     let out = served.tile();
-    let bias: ComptimeOption<Tile> = match node.epilogue {
-        ContractEpilogue::BiasAdd { dim } => {
-            let epilogue = comptime!(BiasEpilogue::new(dim));
-            ComptimeOption::new_Some(epilogue.runtime().bias_tile::<EO>(
-                operands.input2_tensor(),
-                partitioning,
-                node.bias_dims.clone(),
-            ))
-        }
-        ContractEpilogue::None => ComptimeOption::new_None(),
-    };
+    let bias = serve_bias_tile::<EO>(operands, partitioning, node.epilogue, node.bias_dims);
 
     for plane in partitioning {
         let inside = plane_in_bounds(operands, &plane, node.bounded_dims.clone());
@@ -318,16 +310,27 @@ fn run_plane_window_contract<E: Numeric, D: ServedDestination>(
                 .runtime()
                 .matmul(&plane, &input, &rhs, &out);
         }
-        #[comptime]
-        match node.epilogue {
-            ContractEpilogue::BiasAdd { dim } => {
-                let epilogue = comptime!(BiasEpilogue::new(dim));
-                epilogue
-                    .runtime()
-                    .apply_plane_bias_in_registers::<EO>(&bias, &out, &plane, inside);
-            }
-            ContractEpilogue::None => {}
+        apply_plane_epilogue::<EO>(&bias, &out, &plane, inside, node.epilogue);
+    }
+}
+
+#[cube]
+fn apply_plane_epilogue<EO: Float>(
+    bias: &ComptimeOption<Tile>,
+    out: &Tile,
+    plane: &Region,
+    inside: bool,
+    #[comptime] epilogue: ContractEpilogue,
+) {
+    #[comptime]
+    match epilogue {
+        ContractEpilogue::BiasAdd { dim } => {
+            let epilogue = comptime!(BiasEpilogue::new(dim));
+            epilogue
+                .runtime()
+                .apply_plane_bias_in_registers::<EO>(bias, out, plane, inside);
         }
+        ContractEpilogue::None => {}
     }
 }
 

@@ -69,18 +69,7 @@ impl SinkLauncher {
     /// [`Decline::Broken`] when `binding.scope` is unsupported or omits required hypercube
     /// exchange buffers.
     pub fn try_new(hw: &Hardware, binding: SinkBinding) -> Result<Self, Decline> {
-        let target = match binding.scope {
-            Scope::Unit => SinkTarget::Unit,
-            Scope::Plane => SinkTarget::Plane,
-            Scope::Cube | Scope::PlaneGroup(_) => SinkTarget::Cube,
-            Scope::Hypercube => validate_hypercube_exchange(hw, binding.hypercube)?,
-            Scope::UnitGroup(_) | Scope::CubeGroup(_) => {
-                return Err(Decline::Broken {
-                    condition: UNSUPPORTED_SINK_SCOPE,
-                    cause: None,
-                });
-            }
-        };
+        let target = resolve_sink_target(hw, binding.scope, binding.hypercube)?;
         let input = SinkValidationInput {
             contract: binding.contract,
             output_shape: binding.output_shape.clone(),
@@ -270,6 +259,23 @@ impl SinkLauncher {
             }
         }
         Ok(())
+    }
+}
+
+fn resolve_sink_target(
+    hw: &Hardware,
+    scope: Scope,
+    exchange: Option<HypercubeExchange>,
+) -> Result<SinkTarget, Decline> {
+    match scope {
+        Scope::Unit => Ok(SinkTarget::Unit),
+        Scope::Plane => Ok(SinkTarget::Plane),
+        Scope::Cube | Scope::PlaneGroup(_) => Ok(SinkTarget::Cube),
+        Scope::Hypercube => validate_hypercube_exchange(hw, exchange),
+        Scope::UnitGroup(_) | Scope::CubeGroup(_) => Err(Decline::Broken {
+            condition: UNSUPPORTED_SINK_SCOPE,
+            cause: None,
+        }),
     }
 }
 

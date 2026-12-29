@@ -392,10 +392,22 @@ impl KernelOperandsLaunch {
 
     /// Returns the widest [`AddressType`] required by any raw input tensor in this bundle.
     pub fn required_address_type(&self) -> AddressType {
-        match &self.extra {
-            ComptimeOptionArgs::Some(extra) => extra.required_address_type(),
-            ComptimeOptionArgs::None => AddressType::U32,
+        Self::option_ref(&self.extra)
+            .map_or(AddressType::U32, |extra| extra.required_address_type())
+    }
+}
+
+impl KernelOperandsLaunch {
+    pub(crate) fn option_ref<C: LaunchArg>(arg: &ComptimeOptionArgs<C>) -> Option<&C::RuntimeArg> {
+        match arg {
+            ComptimeOptionArgs::Some(value) => Some(value),
+            ComptimeOptionArgs::None => None,
         }
+    }
+
+    pub(crate) fn has_split_scalars(&self, needs_second: bool) -> bool {
+        Self::option_ref(&self.u32_scalar0).is_some()
+            && (!needs_second || Self::option_ref(&self.u32_scalar1).is_some())
     }
 }
 
@@ -434,7 +446,7 @@ impl KernelOperands {
     ///
     /// - `in0` is `ComptimeOption::Some` for this launch.
     pub fn input0_tile(&self, partitioning: &Partitioning) -> Tile {
-        self.in0.as_ref().unwrap().tile(partitioning)
+        unwrap_tile(&self.in0, partitioning)
     }
 
     /// Serves `in1` as a [`Tile`] under `partitioning`.
@@ -443,17 +455,17 @@ impl KernelOperands {
     ///
     /// - `in1` is `ComptimeOption::Some` for this launch.
     pub fn input1_tile(&self, partitioning: &Partitioning) -> Tile {
-        self.in1.as_ref().unwrap().tile(partitioning)
+        unwrap_tile(&self.in1, partitioning)
     }
 
     /// Serves `in0` as an optional [`Tile`] under `partitioning`.
     pub fn optional_input0_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
-        self.in0.as_ref().map(|tensor| tensor.tile(partitioning))
+        map_tile(&self.in0, partitioning)
     }
 
     /// Serves `in1` as an optional [`Tile`] under `partitioning`.
     pub fn optional_input1_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
-        self.in1.as_ref().map(|tensor| tensor.tile(partitioning))
+        map_tile(&self.in1, partitioning)
     }
 
     /// Returns the compile-time [`ElemType`] of `extra.in2`.
@@ -462,7 +474,7 @@ impl KernelOperands {
     ///
     /// - `extra` and `extra.in2` are `ComptimeOption::Some` for this launch.
     pub fn input2_element(&self) -> comptime_type!(ElemType) {
-        self.extra.as_ref().unwrap().in2.as_ref().unwrap().element()
+        self.input2_tensor().element()
     }
 
     /// Borrows `extra.in2` directly as a [`TileTensor`] (for procedural epilogue builders).
@@ -471,7 +483,7 @@ impl KernelOperands {
     ///
     /// - `extra` and `extra.in2` are `ComptimeOption::Some` for this launch.
     pub fn input2_tensor(&self) -> &TileTensor<'static> {
-        self.extra.as_ref().unwrap().in2.as_ref().unwrap()
+        self.extra_ref().in2.as_ref().unwrap()
     }
 
     /// Serves `extra.in2` as a [`Tile`] under `partitioning`.
@@ -480,13 +492,7 @@ impl KernelOperands {
     ///
     /// - `extra` and `extra.in2` are `ComptimeOption::Some` for this launch.
     pub fn input2_tile(&self, partitioning: &Partitioning) -> Tile {
-        self.extra
-            .as_ref()
-            .unwrap()
-            .in2
-            .as_ref()
-            .unwrap()
-            .tile(partitioning)
+        unwrap_tile(&self.extra_ref().in2, partitioning)
     }
 
     /// Serves `extra.in3` as a [`Tile`] under `partitioning`.
@@ -495,13 +501,7 @@ impl KernelOperands {
     ///
     /// - `extra` and `extra.in3` are `ComptimeOption::Some` for this launch.
     pub fn input3_tile(&self, partitioning: &Partitioning) -> Tile {
-        self.extra
-            .as_ref()
-            .unwrap()
-            .in3
-            .as_ref()
-            .unwrap()
-            .tile(partitioning)
+        unwrap_tile(&self.extra_ref().in3, partitioning)
     }
 
     /// Serves `extra.in4` as a [`Tile`] under `partitioning`.
@@ -510,13 +510,7 @@ impl KernelOperands {
     ///
     /// - `extra` and `extra.in4` are `ComptimeOption::Some` for this launch.
     pub fn input4_tile(&self, partitioning: &Partitioning) -> Tile {
-        self.extra
-            .as_ref()
-            .unwrap()
-            .in4
-            .as_ref()
-            .unwrap()
-            .tile(partitioning)
+        unwrap_tile(&self.extra_ref().in4, partitioning)
     }
 
     /// Serves `extra.in5` as a [`Tile`] under `partitioning`.
@@ -525,57 +519,27 @@ impl KernelOperands {
     ///
     /// - `extra` and `extra.in5` are `ComptimeOption::Some` for this launch.
     pub fn input5_tile(&self, partitioning: &Partitioning) -> Tile {
-        self.extra
-            .as_ref()
-            .unwrap()
-            .in5
-            .as_ref()
-            .unwrap()
-            .tile(partitioning)
+        unwrap_tile(&self.extra_ref().in5, partitioning)
     }
 
     /// Serves `extra.in2` as an optional [`Tile`] under `partitioning`.
     pub fn optional_input2_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
-        #[comptime]
-        match &self.extra {
-            ComptimeOption::Some(extra) => {
-                extra.in2.as_ref().map(|tensor| tensor.tile(partitioning))
-            }
-            ComptimeOption::None => ComptimeOption::new_None(),
-        }
+        self.optional_extra_tile(partitioning, 2usize)
     }
 
     /// Serves `extra.in3` as an optional [`Tile`] under `partitioning`.
     pub fn optional_input3_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
-        #[comptime]
-        match &self.extra {
-            ComptimeOption::Some(extra) => {
-                extra.in3.as_ref().map(|tensor| tensor.tile(partitioning))
-            }
-            ComptimeOption::None => ComptimeOption::new_None(),
-        }
+        self.optional_extra_tile(partitioning, 3usize)
     }
 
     /// Serves `extra.in4` as an optional [`Tile`] under `partitioning`.
     pub fn optional_input4_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
-        #[comptime]
-        match &self.extra {
-            ComptimeOption::Some(extra) => {
-                extra.in4.as_ref().map(|tensor| tensor.tile(partitioning))
-            }
-            ComptimeOption::None => ComptimeOption::new_None(),
-        }
+        self.optional_extra_tile(partitioning, 4usize)
     }
 
     /// Serves `extra.in5` as an optional [`Tile`] under `partitioning`.
     pub fn optional_input5_tile(&self, partitioning: &Partitioning) -> ComptimeOption<Tile> {
-        #[comptime]
-        match &self.extra {
-            ComptimeOption::Some(extra) => {
-                extra.in5.as_ref().map(|tensor| tensor.tile(partitioning))
-            }
-            ComptimeOption::None => ComptimeOption::new_None(),
-        }
+        self.optional_extra_tile(partitioning, 5usize)
     }
 
     /// Borrows the read-only raw tensor in slot 0.
@@ -584,7 +548,7 @@ impl KernelOperands {
     ///
     /// - `extra` and `extra.raw_in0` are `ComptimeOption::Some` for this launch.
     pub fn raw_input0(&self) -> &RawTensor {
-        self.extra.as_ref().unwrap().raw_in0.as_ref().unwrap()
+        unwrap_raw(&self.extra_ref().raw_in0)
     }
 
     /// Borrows the read-only raw tensor in slot 1.
@@ -593,7 +557,7 @@ impl KernelOperands {
     ///
     /// - `extra` and `extra.raw_in1` are `ComptimeOption::Some` for this launch.
     pub fn raw_input1(&self) -> &RawTensor {
-        self.extra.as_ref().unwrap().raw_in1.as_ref().unwrap()
+        unwrap_raw(&self.extra_ref().raw_in1)
     }
 
     /// Borrows the read-only raw tensor in slot 2.
@@ -602,7 +566,7 @@ impl KernelOperands {
     ///
     /// - `extra` and `extra.raw_in2` are `ComptimeOption::Some` for this launch.
     pub fn raw_input2(&self) -> &RawTensor {
-        self.extra.as_ref().unwrap().raw_in2.as_ref().unwrap()
+        unwrap_raw(&self.extra_ref().raw_in2)
     }
 
     /// Borrows the calibration [`BoundScalar`] driving fused NVFP4 per-tensor scaling.
@@ -611,7 +575,7 @@ impl KernelOperands {
     ///
     /// - `extra` and `extra.bound` are `ComptimeOption::Some` for this launch.
     pub fn nvfp4_bound(&self) -> &BoundScalar {
-        self.extra.as_ref().unwrap().bound.as_ref().unwrap()
+        self.extra_ref().bound.as_ref().unwrap()
     }
 
     /// Returns whether the precomputed fast division/modulo slot `divmod0` is present at compile
@@ -621,7 +585,7 @@ impl KernelOperands {
     ///
     /// - `extra` is `ComptimeOption::Some` for this launch.
     pub fn has_divmod0(&self) -> comptime_type!(bool) {
-        self.extra.as_ref().unwrap().divmod0.is_some()
+        self.extra_ref().divmod0.is_some()
     }
 
     /// Reads the precomputed [`FastDivmod<u32>`] in slot 0.
@@ -630,7 +594,7 @@ impl KernelOperands {
     ///
     /// - `extra` and `extra.divmod0` are `ComptimeOption::Some` for this launch.
     pub fn divmod0(&self) -> FastDivmod<u32> {
-        self.extra.as_ref().unwrap().divmod0.unwrap()
+        self.extra_ref().divmod0.unwrap()
     }
 
     /// Returns whether read-only raw tensor slot 1 is present at compile time.
@@ -639,7 +603,7 @@ impl KernelOperands {
     ///
     /// - `extra` is `ComptimeOption::Some` for this launch.
     pub fn has_raw_input1(&self) -> comptime_type!(bool) {
-        self.extra.as_ref().unwrap().raw_in1.is_some()
+        self.extra_ref().raw_in1.is_some()
     }
 
     /// Borrows the optional read-only raw tensor in slot 1 as a `Tensor<u32>`.
@@ -648,9 +612,7 @@ impl KernelOperands {
     ///
     /// - `extra` is `ComptimeOption::Some` and, when present, `extra.raw_in1` holds `u32` elements.
     pub fn optional_raw_input1_u32(&self) -> ComptimeOption<&Tensor<u32>> {
-        self.extra
-            .as_ref()
-            .unwrap()
+        self.extra_ref()
             .raw_in1
             .as_ref()
             .map(|raw| raw.as_tensor::<u32>())
@@ -681,7 +643,7 @@ impl KernelOperands {
         if comptime!(index == 0 && self.f32_scalar.is_some()) {
             self.f32_scalar.unwrap()
         } else {
-            *self.extra.as_ref().unwrap().f32_scalars.index(index)
+            *self.extra_ref().f32_scalars.index(index)
         }
     }
 
@@ -723,12 +685,86 @@ impl KernelOperands {
     pub fn u32_scalar(&self, #[comptime] index: usize) -> u32 {
         if comptime!(index == 0 && self.u32_scalar0.is_some()) {
             self.u32_scalar0.unwrap()
-        } else if comptime!(index == 1 && self.u32_scalar1.is_some()) {
-            self.u32_scalar1.unwrap()
         } else {
-            *self.extra.as_ref().unwrap().u32_scalars.index(index)
+            self.u32_scalar_tail(index)
         }
     }
+}
+
+#[cube]
+impl KernelOperands {
+    pub(crate) fn optional_raw_tensor<C: CubePrimitive>(
+        &self,
+        #[comptime] slot: usize,
+        #[comptime] present: bool,
+    ) -> ComptimeOption<&Tensor<C>> {
+        if present {
+            let raw = match slot {
+                0usize => self.raw_input0(),
+                1usize => self.raw_input1(),
+                _ => self.raw_input2(),
+            };
+            ComptimeOption::new_Some(raw.as_tensor::<C>())
+        } else {
+            ComptimeOption::new_None()
+        }
+    }
+
+    fn extra_ref(&self) -> &ExtraOperands {
+        self.extra.as_ref().unwrap()
+    }
+
+    fn optional_extra_tile(
+        &self,
+        partitioning: &Partitioning,
+        #[comptime] slot: usize,
+    ) -> ComptimeOption<Tile> {
+        #[comptime]
+        match &self.extra {
+            ComptimeOption::Some(extra) => map_extra_tile(extra, partitioning, slot),
+            ComptimeOption::None => ComptimeOption::new_None(),
+        }
+    }
+
+    fn u32_scalar_tail(&self, #[comptime] index: usize) -> u32 {
+        if comptime!(index == 1 && self.u32_scalar1.is_some()) {
+            self.u32_scalar1.unwrap()
+        } else {
+            *self.extra_ref().u32_scalars.index(index)
+        }
+    }
+}
+
+#[cube]
+fn unwrap_tile(slot: &ComptimeOption<TileTensor<'static>>, partitioning: &Partitioning) -> Tile {
+    slot.as_ref().unwrap().tile(partitioning)
+}
+
+#[cube]
+fn map_tile(
+    slot: &ComptimeOption<TileTensor<'static>>,
+    partitioning: &Partitioning,
+) -> ComptimeOption<Tile> {
+    slot.as_ref().map(|tensor| tensor.tile(partitioning))
+}
+
+#[cube]
+fn map_extra_tile(
+    extra: &ExtraOperands,
+    partitioning: &Partitioning,
+    #[comptime] slot: usize,
+) -> ComptimeOption<Tile> {
+    match slot {
+        2usize => map_tile(&extra.in2, partitioning),
+        3usize => map_tile(&extra.in3, partitioning),
+        4usize => map_tile(&extra.in4, partitioning),
+        _ => map_tile(&extra.in5, partitioning),
+    }
+}
+
+#[cube]
+fn unwrap_raw(slot: &ComptimeOption<RawTensor>) -> &RawTensor {
+    slot.as_ref().unwrap()
 }
 
 #[cfg(test)]
