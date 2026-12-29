@@ -860,12 +860,12 @@ mod split_weight_grad {
         conv_3d_asymmetric: conv32(4, (16, 12), [7, 9, 7], [3, 3, 3], ASYMMETRIC_3D);
     }
 
-    /// Half precision inputs, whose parts are summed in `f32`, over boxes the gradient does not
-    /// fill and enough positions to be cut.
+    /// Half precision inputs, whose parts are summed in `f32`, of enough positions to be cut and
+    /// of channels that fill the widest lines.
     #[test]
     fn every_listed_split_matches_in_half_precision() {
         let client = client();
-        let conv = conv(8, (20, 24), [16, 18], [3, 3], SAME);
+        let conv = conv(8, (64, 32), [16, 18], [3, 3], SAME).values(Values::SixtyFourths);
         let mut served = 0;
         for split in SplitWeightGrad::list(&Hardware::from_client(&client)) {
             let strategy = ByStrategy(Strategy::SplitTile(split));

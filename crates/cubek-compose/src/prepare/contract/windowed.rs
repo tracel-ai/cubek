@@ -1250,8 +1250,11 @@ fn settle_widths(
             });
         }
     }
-    let width =
-        |operand| vectorization.width(operand, |_| hw.vector_ceiling(specs.elements.get(operand)));
+    let width = |operand| {
+        vectorization.width(operand, |lined| {
+            hw.vector_ceiling(specs.elements.get(lined))
+        })
+    };
     MatmulOperands {
         lhs: width(MatmulOperand::Lhs),
         rhs: width(MatmulOperand::Rhs),
