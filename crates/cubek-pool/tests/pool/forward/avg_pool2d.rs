@@ -1,8 +1,12 @@
 use super::make_problem;
 use crate::pool::{PoolForward, Pooled, Seeded};
-use cubecl::zspace::Shape;
-use cubek_pool::{definition::AvgPoolOptions, eval::cpu_reference::geometry::PoolGeometry};
-use cubek_test_utils::ScopeChecker;
+use crate::pool::{build_output_tensor, output_host_f32};
+use cubecl::{
+    ir::{ElemType, FloatKind},
+    zspace::Shape,
+};
+use cubek_pool::{definition::AvgPoolOptions, eval::cpu_reference::geometry::PoolGeometry, pool2d};
+use cubek_test_utils::{ScopeChecker, TestInput};
 
 const AVG_POOL2D_TOLERANCE: f32 = 1e-5;
 
@@ -125,6 +129,37 @@ fn test_avg_pool2d_large_kernel() {
         },
         tolerance: AVG_POOL2D_TOLERANCE,
     }]);
+}
+
+#[test]
+fn test_avg_pool2d_narrow_float_accumulation() {
+    let client = cubecl::test_device().client();
+    for (kind, size, value) in [
+        (FloatKind::F16, 2, 20_000.0),
+        (FloatKind::F16, 64, 1.0),
+        (FloatKind::BF16, 32, 1.0),
+    ] {
+        let dtype = ElemType::Float(kind);
+        if !client.properties().supports_type(dtype) {
+            continue;
+        }
+        let input = TestInput::builder(client.clone(), [1, size, size, 1])
+            .dtype(dtype)
+            .custom(vec![value; size * size])
+            .generate_without_host_data();
+        let output = build_output_tensor(&client, vec![1, 1, 1, 1], dtype);
+        pool2d(
+            &client,
+            input.binding(),
+            output.clone().binding(),
+            AvgPoolOptions::new([size; 2], [1; 2], [0; 2], false, false).into(),
+            dtype,
+        )
+        .expect("narrow-float average pool 2d should launch");
+
+        let actual = output_host_f32(&client, output).get_f32(&[0, 0, 0, 0]);
+        assert_eq!(actual, value, "{kind:?}, kernel={size}");
+    }
 }
 
 #[test]
