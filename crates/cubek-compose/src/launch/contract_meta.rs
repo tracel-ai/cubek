@@ -3,7 +3,9 @@
 use cubecl::ir::ElemType;
 use cubecl::tile::Dimension;
 use cubecl::tile::launch::CopyEngine;
-use cubek_microkernel::matmul::{MatmulBlocks, MatmulOperands, MatmulRowsKind, MatmulStage};
+use cubek_microkernel::matmul::{
+    MatmulBlocks, MatmulLines, MatmulOperands, MatmulRowsKind, MatmulStage,
+};
 use cubek_std::layout::stored::{BlockScales, OuterScale};
 use cubek_std::layout::{BindingOrder, ColumnRoles};
 
@@ -17,6 +19,8 @@ pub struct ContractBindMeta {
     pub fill_engine: CopyEngine,
     /// Operand binding orders settled by the selected microkernel.
     pub orders: MatmulOperands<BindingOrder>,
+    /// What one line of each operand's binding holds, as the selected microkernel reads it.
+    pub lines: MatmulOperands<MatmulLines>,
     /// Per-operand block-scale binding mode settled for non-TMA launches.
     pub block_scales: MatmulOperands<BlockScales>,
     /// Microkernel-preferred block-scale binding mode passed to TMA packed descriptors.

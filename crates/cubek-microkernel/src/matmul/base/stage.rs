@@ -191,6 +191,17 @@ impl MatmulStage {
             .product()
     }
 
+    /// Blocks of `operand` the stage holds: its extent along the blocks a split cuts each dimension
+    /// of `operand` into. A box over several blocks of `N` holds the lhs once, where
+    /// [`blocks`](Self::blocks) counts what every operand is held in.
+    pub fn blocks_of(&self, operand: MatmulOperand) -> usize {
+        (operand.dims().into_iter())
+            .map(|dim| blocked(MatmulDimensions::MNK.of(dim)).0)
+            .filter(|&blocks| self.space.contains(blocks))
+            .map(|blocks| self.space.extent(blocks))
+            .product()
+    }
+
     /// The roles of a weight whose columns hold several matrices that the stage holds of
     /// `operand`: its extent along [`S`] where `operand` has columns, the rhs's and the output's,
     /// and one where it has none or the stage holds no roles.
