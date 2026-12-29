@@ -65,6 +65,11 @@ pub(crate) struct AttentionCase {
     /// The keys each sequence attends, fewer than `seq_kv` where the cache is longer than its
     /// sequences. `None` where every sequence attends all `seq_kv`.
     pub lengths: Option<&'static [usize]>,
+    /// The keys past its own position query `i` of sequence `b` also sees, `lookahead([b, i])`,
+    /// where the case has a lookahead.
+    pub lookahead: Option<fn([usize; 2]) -> usize>,
+    /// Whether every sequence's queries lie end to end.
+    pub end_to_end: bool,
 }
 
 /// A distance bias's table: query `i` of head `h` in sequence `b` adds `cell([b, h, i, d])` to its
@@ -124,6 +129,8 @@ pub(crate) const PROMPT: AttentionCase = AttentionCase {
     sink_exponent: None,
     distance_bias: None,
     lengths: None,
+    lookahead: None,
+    end_to_end: false,
 };
 
 /// A causal prompt chunk at a head dim of 128, the one a model's prefill runs: four query heads to
@@ -620,6 +627,65 @@ pub(crate) const VERIFY_DISTANCE: AttentionCase = AttentionCase {
     ..PROMPT_WIDE
 };
 
+/// Three sequences of unequal length under a window, the queries first among the keys: the first
+/// query of a box looks farther than every other.
+const LOOKAHEAD_FIRST_ROW: AttentionCase = AttentionCase {
+    batch: 3,
+    seq_kv: 137,
+    visibility: AttentionVisibility::Window {
+        window_count: match NonZeroUsize::new(29) {
+            Some(window) => window,
+            None => unreachable!(),
+        },
+        anchor: QueryPlacement::First,
+    },
+    lengths: Some(&[137, 90, 61]),
+    lookahead: Some(AttentionCase::widest_first),
+    ..PROMPT
+};
+
+/// Lookaheads at the edges of a box: on its first query, on the last query, which the padded rows
+/// past it read, and over a cache the queries are the last positions of.
+pub(crate) const LOOKAHEADS: [AttentionCase; 3] = [
+    LOOKAHEAD_FIRST_ROW,
+    AttentionCase {
+        lookahead: Some(AttentionCase::widest_last),
+        ..LOOKAHEAD_FIRST_ROW
+    },
+    AttentionCase {
+        visibility: AttentionVisibility::Window {
+            window_count: match NonZeroUsize::new(29) {
+                Some(window) => window,
+                None => unreachable!(),
+            },
+            anchor: QueryPlacement::Last,
+        },
+        lookahead: Some(AttentionCase::widest_first),
+        ..LOOKAHEAD_FIRST_ROW
+    },
+];
+
+/// A first query looking hundreds of keys past a narrow window.
+pub(crate) const LOOKAHEAD_PAST_THE_WINDOW: AttentionCase = AttentionCase {
+    seq_kv: 1031,
+    visibility: AttentionVisibility::Window {
+        window_count: match NonZeroUsize::new(9) {
+            Some(window) => window,
+            None => unreachable!(),
+        },
+        anchor: QueryPlacement::First,
+    },
+    lengths: Some(&[1031, 700, 300]),
+    lookahead: Some(AttentionCase::far_first),
+    ..LOOKAHEAD_FIRST_ROW
+};
+
+/// The prompt under a lookahead no query looks past itself with.
+pub(crate) const PROMPT_LOOKING_NOWHERE: AttentionCase = AttentionCase {
+    lookahead: Some(AttentionCase::nowhere),
+    ..PROMPT
+};
+
 /// Every prompt case a routine of many positions is checked on.
 pub(crate) const PROMPTS: [AttentionCase; 4] = [
     PROMPT,
@@ -650,6 +716,32 @@ impl AttentionCase {
     /// A mask hiding every key from query 0 of head 1.
     fn blind_row([_batch, head, query, _key]: [usize; 4]) -> bool {
         head == 1 && query == 0
+    }
+
+    fn widest_first([batch, query]: [usize; 2]) -> usize {
+        match query {
+            0 => 60 + batch,
+            8 => 40,
+            _ => query % 3,
+        }
+    }
+
+    fn widest_last([batch, query]: [usize; 2]) -> usize {
+        match query {
+            12 => 50 + batch,
+            _ => query % 3,
+        }
+    }
+
+    fn far_first([_batch, query]: [usize; 2]) -> usize {
+        match query {
+            0 => 900,
+            _ => 0,
+        }
+    }
+
+    fn nowhere(_: [usize; 2]) -> usize {
+        0
     }
 
     /// The keys sequence `b` attends.
@@ -690,7 +782,8 @@ impl AttentionCase {
         let queries_end = self.queries(b).end_position();
         let mut seen = j < keys;
         if self.visibility.is_causal() {
-            seen &= j + queries <= i + queries_end;
+            seen &=
+                j + queries <= i + queries_end + self.lookahead.map_or(0, |count| count([b, i]));
         }
         if let Some(window) = self.visibility.window_count() {
             seen &= match self.visibility.is_causal() {
@@ -813,8 +906,9 @@ impl AttentionCase {
         cells
     }
 
-    /// The output `[b, q, h, dv]` and the logsumexp `[b, h, q]` on the host, in `f64`, from the
-    /// inputs as the device holds them, the keys and values times their side's scale. A query
+    /// The output `[b, q, h, dv]` and the logsumexp `[b, h, q]`, `[Σ q_b, h, dv]` and
+    /// `[Σ q_b, h]` for queries end to end, on the host, in `f64`, from the inputs as the device
+    /// holds them, the keys and values times their side's scale. A query
     /// that sees no key writes zeros.
     fn reference(&self) -> [HostData; 2] {
         let Self {
@@ -859,7 +953,11 @@ impl AttentionCase {
                         val_dim,
                     );
                     // A query that sees no key holds the minimum value, as the routines write it.
-                    logsumexp[(b * heads + h) * seq_q + i] = match seen.is_empty() {
+                    let at = match self.end_to_end {
+                        true => (b * seq_q + i) * heads + h,
+                        false => (b * heads + h) * seq_q + i,
+                    };
+                    logsumexp[at] = match seen.is_empty() {
                         true => f32::MIN,
                         false => attended.logsumexp as f32,
                     };
@@ -870,9 +968,19 @@ impl AttentionCase {
                 }
             }
         }
+        let (out_shape, logsumexp_shape) = match self.end_to_end {
+            true => (
+                shape![batch * seq_q, heads, val_dim],
+                shape![batch * seq_q, heads],
+            ),
+            false => (
+                shape![batch, seq_q, heads, val_dim],
+                shape![batch, heads, seq_q],
+            ),
+        };
         [
-            HostData::row_major(HostDataVec::F32(out), shape![batch, seq_q, heads, val_dim]),
-            HostData::row_major(HostDataVec::F32(logsumexp), shape![batch, heads, seq_q]),
+            HostData::row_major(HostDataVec::F32(out), out_shape),
+            HostData::row_major(HostDataVec::F32(logsumexp), logsumexp_shape),
         ]
     }
 
@@ -891,7 +999,14 @@ impl AttentionCase {
             )
         };
         let [(q, q_shape), (k, k_shape), (v, v_shape)] = self.inputs();
-        let query = upload(q, Shape::new(q_shape), query);
+        let query = match self.end_to_end {
+            true => upload(
+                self.laid_end_to_end(&q),
+                shape![self.batch * self.seq_q, self.heads, self.head_dim],
+                query,
+            ),
+            false => upload(q, Shape::new(q_shape), query),
+        };
         let side = |values: Vec<f32>, shape: [usize; 4], element| {
             let (values, shape) = match self.page_size {
                 Some(page_size) => self.pooled(&values, shape, page_size),
@@ -938,21 +1053,40 @@ impl AttentionCase {
             }
             None => source,
         };
-        let (out_handle, out) = laid_out(
-            client,
-            [self.batch, self.seq_q, self.heads, self.val_dim],
-            [0, 2, 1, 3],
-            ElemType::Float(self.query),
-        );
-        let (logsumexp_handle, logsumexp) = laid_out(
-            client,
-            [self.batch, self.heads, self.seq_q],
-            [0, 2, 1],
-            f32::elem_type_native(),
-        );
+        let element = ElemType::Float(self.query);
+        let sum = f32::elem_type_native();
+        let rows = self.batch * self.seq_q;
+        let ((out_handle, out), (logsumexp_handle, logsumexp)) = match self.end_to_end {
+            true => (
+                laid_out(client, [rows, self.heads, self.val_dim], [0, 1, 2], element),
+                laid_out(client, [rows, self.heads], [0, 1], sum),
+            ),
+            false => (
+                laid_out(
+                    client,
+                    [self.batch, self.seq_q, self.heads, self.val_dim],
+                    [0, 2, 1, 3],
+                    element,
+                ),
+                laid_out(client, [self.batch, self.heads, self.seq_q], [0, 2, 1], sum),
+            ),
+        };
+        let queries = match self.end_to_end {
+            true => AttentionQueries::Packed {
+                query,
+                ends: upload(
+                    (1..=self.batch).map(|b| (b * self.seq_q) as f32).collect(),
+                    shape![self.batch],
+                    u32::elem_type_native(),
+                ),
+                longest: self.seq_q,
+                lengths,
+            },
+            false => AttentionQueries::Dense { query, lengths },
+        };
         let tensors = AttentionTensors::attention(
             client,
-            AttentionQueries::Dense { query, lengths },
+            queries,
             source,
             AttentionScoring {
                 visibility: self.visibility,
@@ -997,7 +1131,34 @@ impl AttentionCase {
                 .expect("the table is a row of distances a query"),
             None => tensors,
         };
+        let Some(count) = self.lookahead else {
+            return (tensors, out_handle, logsumexp_handle);
+        };
+        let counts = (0..self.batch)
+            .flat_map(|b| (0..self.seq_q).map(move |i| count([b, i]) as f32))
+            .collect();
+        let shape = match self.end_to_end {
+            true => shape![self.batch * self.seq_q],
+            false => shape![self.batch, self.seq_q],
+        };
+        let tensors = tensors
+            .with_lookahead(upload(counts, shape, u32::elem_type_native()))
+            .expect("the lookahead is a count a query");
         (tensors, out_handle, logsumexp_handle)
+    }
+
+    /// The query `[b, h, q, d]` as `[Σ q_b, h, d]`.
+    fn laid_end_to_end(&self, query: &[f32]) -> Vec<f32> {
+        let mut rows = Vec::with_capacity(query.len());
+        for b in 0..self.batch {
+            for i in 0..self.seq_q {
+                for h in 0..self.heads {
+                    let at = ((b * self.heads + h) * self.seq_q + i) * self.head_dim;
+                    rows.extend_from_slice(&query[at..at + self.head_dim]);
+                }
+            }
+        }
+        rows
     }
 }
 
@@ -1176,7 +1337,7 @@ impl ScopeChecker for Forward {
 /// position: pages, heads and batches differ too, so a routine that reads the wrong one fails.
 #[test]
 fn no_case_repeats_a_row_of_its_inputs() {
-    let every_case: [(&str, &[AttentionCase]); 38] = [
+    let every_case: [(&str, &[AttentionCase]); 40] = [
         ("PROMPT", &[PROMPT]),
         ("PROMPT_WIDE", &[PROMPT_WIDE]),
         ("PROMPT_HEAD_DIM_256", &[PROMPT_HEAD_DIM_256]),
@@ -1224,6 +1385,8 @@ fn no_case_repeats_a_row_of_its_inputs() {
             &DECODES_WINDOWED_LONG_DISTANCE,
         ),
         ("VERIFY_DISTANCE", &[VERIFY_DISTANCE]),
+        ("LOOKAHEADS", &LOOKAHEADS),
+        ("LOOKAHEAD_PAST_THE_WINDOW", &[LOOKAHEAD_PAST_THE_WINDOW]),
     ];
     for (name, cases) in every_case {
         for (index, case) in cases.iter().enumerate() {

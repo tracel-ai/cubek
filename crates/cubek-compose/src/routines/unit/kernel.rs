@@ -48,7 +48,7 @@ const HELPER_1D_DIM: Dimension = Dimension(0);
 ///   `partitioning`; overhanging coordinates are masked by its launcher spec.
 /// - `operands.f32_scalar`, `operands.u32_scalar0`, `operands.u32_scalar1`, `operands.extra`:
 ///   optional runtime scalar leaves and boxed extended operand bundle (`in2..in5`,
-///   `raw_in0..raw_in1`, `u32_scalars`).
+///   `raw_in0..raw_in2`, `u32_scalars`).
 /// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, with overhanging writes masked by its spec.

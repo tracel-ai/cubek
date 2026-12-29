@@ -14,12 +14,12 @@ use cubek_std::microkernel::StageLayout;
 use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
-    AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward, PROMPT,
-    PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512, PROMPT_MASKED, PROMPT_PAGED_F32, PROMPT_SUNK_FP8,
-    PROMPT_WIDE, PROMPT_WIDE_FP8_KEYS_PER_TENSOR, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG,
-    PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE, PROMPTS_HEAD_DIM_256_PAGED,
-    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PAGED_FP8,
-    PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
+    AttentionCase, DECODE_WINDOWED_LONG, DECODES_WINDOWED_LONG_DISTANCE, Forward, LOOKAHEADS,
+    PROMPT, PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512, PROMPT_MASKED, PROMPT_PAGED_F32,
+    PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WIDE_FP8_KEYS_PER_TENSOR, PROMPT_WINDOWED_FIRST_LONG,
+    PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE,
+    PROMPTS_HEAD_DIM_256_PAGED, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE,
+    PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
 
@@ -345,4 +345,22 @@ fn the_cube_staged_routine_splits_value_dim_across_planes() {
         },
     );
     forward.check(forward.at(settings, &[PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512]));
+}
+
+/// The routine's lead under a lookahead, at the edges of its boxes.
+#[test]
+fn the_cube_staged_routine_sees_its_lookahead() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    forward.check(forward.at_its_lead(&LOOKAHEADS));
+}
+
+/// The same lookaheads, a row a query end to end.
+#[test]
+fn the_cube_staged_routine_sees_its_lookahead_over_queries_end_to_end() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    let end_to_end = LOOKAHEADS.map(|case| AttentionCase {
+        end_to_end: true,
+        ..case
+    });
+    forward.check(forward.at_its_lead(&end_to_end));
 }

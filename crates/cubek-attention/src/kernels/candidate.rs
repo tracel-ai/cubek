@@ -127,6 +127,7 @@ mod tests {
             anchor: QueryPlacement::Last,
         };
         let biased = false;
+        let lookahead = false;
         AttentionKey::new(
             AttentionKeyElements::one(F16),
             heads,
@@ -145,6 +146,7 @@ mod tests {
                 dimension: QueryDimension::new(seq, visibility),
             },
             true,
+            lookahead,
         )
     }
 

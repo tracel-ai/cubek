@@ -104,6 +104,25 @@ pub const ATTENTION_DISTANCE_BIAS_QUERIES_UNPLACED: Decline = Decline::Unserved 
           visibility to place them",
 };
 
+/// What an attention declines of a lookahead that is no `u32` `[b, q]`, one row for every sequence
+/// among them, or `[Σ q_b]` for queries that lie end to end.
+pub const ATTENTION_LOOKAHEAD_UNREAD: Decline = Decline::Unserved {
+    why: "a lookahead is u32, [b, q] or [1, q], or [Σ q_b] for queries end to end",
+};
+
+/// What an attention declines of a lookahead over several query positions, or over queries lying
+/// end to end, that no causal visibility places among the keys.
+pub const ATTENTION_LOOKAHEAD_UNPLACED: Decline = Decline::Unserved {
+    why: "a lookahead over several query positions, or queries end to end, needs a causal \
+          visibility to place them",
+};
+
+/// What an attention declines of a lookahead over keys read through an index list: a listed key's
+/// position is its slot in the list, not the cache's.
+pub const ATTENTION_LOOKAHEAD_OVER_LISTED_KEYS: Decline = Decline::Unserved {
+    why: "keys read through an index list have no position a lookahead is counted from",
+};
+
 /// What an attention declines of a logsumexp: one over a packed cache, or another than `[b, h, q]`
 /// (`[Σ q_b, h]` for queries end to end) in the sum's element.
 pub const ATTENTION_LOGSUMEXP_UNWRITTEN: Decline = Decline::Unserved {
@@ -203,6 +222,10 @@ pub struct AttentionTensors {
     /// over the caller's buffer as the query is
     /// ([`with_distance_bias`](Self::with_distance_bias)).
     distance_bias: Option<PlainTensor>,
+    /// How far past its position each query sees, `[b or 1, q]`, or `[1, Σ q_b]` for queries end
+    /// to end ([`with_lookahead`](Self::with_lookahead)); `None` where no query sees past itself
+    /// or the visibility already admits every attended key.
+    lookahead: Option<PlainTensor>,
     /// The caller's scratch memory ([`with_workspace`](Self::with_workspace)).
     workspace: Option<AttentionWorkspace>,
     /// The problem the tensors state, read off them at admission.
@@ -223,6 +246,7 @@ impl core::fmt::Debug for AttentionTensors {
             .field("logsumexp", &self.logsumexp)
             .field("mask", &self.mask)
             .field("distance_bias", &self.distance_bias)
+            .field("lookahead", &self.lookahead)
             .field("workspace", &self.workspace)
             .field("problem", &self.problem)
             .finish()
@@ -386,7 +410,7 @@ impl AttentionTensors {
     /// # Guarantees
     ///
     /// Replaces only the page table, leaving the problem, cache pools, scales, lengths, output,
-    /// workspace, and any attached mask, distance bias, or logsumexp unchanged.
+    /// workspace, and any attached mask, distance bias, lookahead, or logsumexp unchanged.
     ///
     /// # Errors
     ///
@@ -411,7 +435,8 @@ impl AttentionTensors {
     /// # Guarantees
     ///
     /// Replaces only the cumulative query ends, leaving the problem, cache pools, scales, pages,
-    /// lengths, output, workspace, and any attached mask, distance bias, or logsumexp unchanged.
+    /// lengths, output, workspace, and any attached mask, distance bias, lookahead, or logsumexp
+    /// unchanged.
     ///
     /// # Errors
     ///
@@ -504,6 +529,35 @@ impl AttentionTensors {
         Ok(self)
     }
 
+    /// The same attention, each query also seeing as many of the attended keys past its own
+    /// position as `counts` says: `u32`, `[b, q]` or `[1, q]` for one row every sequence reads, or
+    /// `[Σ q_b]` where the queries lie end to end.
+    ///
+    /// # Assumptions
+    ///
+    /// - `counts` lies on [`client`](Self::client).
+    /// - Every backward pass reads the logsumexp of an attention given no lookahead: it recomputes
+    ///   the probabilities without one.
+    ///
+    /// # Guarantees
+    ///
+    /// - Query `q` sees the keys its visibility admits and the next `counts[b, q]` of the attended
+    ///   keys: a lookahead only widens, none reaches past the attended length, and a window still
+    ///   opens at the query's own position.
+    /// - The logsumexp ([`with_logsumexp`](Self::with_logsumexp)) covers those keys.
+    /// - A single query placed last sees every attended key already, and is not given the counts.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_LOOKAHEAD_OVER_LISTED_KEYS`] over keys read through an index list;
+    /// [`ATTENTION_LOOKAHEAD_UNREAD`] for counts of another element or shape; and
+    /// [`ATTENTION_LOOKAHEAD_UNPLACED`] over several query positions, or queries end to end, under
+    /// a visibility that is not causal.
+    pub fn with_lookahead(mut self, counts: PlainTensor) -> Result<Self, Decline> {
+        self.lookahead = AttentionAdmitter::admit_lookahead(&self, counts)?;
+        Ok(self)
+    }
+
     /// The same attention, writing beside its output each query's logsumexp of its scaled scores
     /// into `logsumexp`, `[b, h, q]` (`[Σ q_b, h]` where the queries lie end to end) at any
     /// strides in the sum's element: what a backward pass reads its probabilities back from. A
@@ -588,6 +642,7 @@ impl AttentionTensors {
         self.float_cache()?;
         Ok(AttentionKey {
             biased: self.distance_bias.is_some(),
+            lookahead: self.lookahead.is_some(),
             ..AttentionKey::at_depth(
                 &self.problem,
                 self.scoring,

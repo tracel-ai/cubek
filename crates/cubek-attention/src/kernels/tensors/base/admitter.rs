@@ -1,7 +1,8 @@
 //! How the operands of an attention are admitted into its tensors ([`AttentionAdmitter`]).
 
 use super::{
-    ATTENTION_CACHE_UNPAGED, ATTENTION_PAGES_OVER_LISTED_KEYS, ATTENTION_PAGES_UNREAD,
+    ATTENTION_CACHE_UNPAGED, ATTENTION_LOOKAHEAD_OVER_LISTED_KEYS, ATTENTION_LOOKAHEAD_UNPLACED,
+    ATTENTION_LOOKAHEAD_UNREAD, ATTENTION_PAGES_OVER_LISTED_KEYS, ATTENTION_PAGES_UNREAD,
     AdmittedKeys, AdmittedQueries, AttentionTensors,
 };
 use crate::kernels::setting_launcher::AttentionSettingLauncher;
@@ -91,6 +92,47 @@ impl AttentionAdmitter {
         let kv = BlockPageReader::new(&self.client).read(kv, scoring.visibility)?;
         let query = (query, distinct_query_count);
         Ok(self.assemble(query, group, (kv, keys), lengths, scoring, admitted, out))
+    }
+
+    /// The lookahead `counts` as a launch of `tensors` reads them, `[b or 1, q]`, or `[1, Σ q_b]`
+    /// for queries end to end; `None` for a single position of a group of heads, which sees every
+    /// attended key.
+    ///
+    /// # Errors
+    ///
+    /// [`ATTENTION_LOOKAHEAD_OVER_LISTED_KEYS`], [`ATTENTION_LOOKAHEAD_UNREAD`] and
+    /// [`ATTENTION_LOOKAHEAD_UNPLACED`].
+    pub fn admit_lookahead(
+        tensors: &AttentionTensors,
+        counts: PlainTensor,
+    ) -> Result<Option<PlainTensor>, Decline> {
+        if let AdmittedKeys::Listed = tensors.keys {
+            return Err(ATTENTION_LOOKAHEAD_OVER_LISTED_KEYS);
+        }
+        if counts.elem() != AttentionTensors::COUNTER {
+            return Err(ATTENTION_LOOKAHEAD_UNREAD);
+        }
+        let (batch, _, queries) = tensors.problem.caller_dims();
+        let shape = counts.shape();
+        let counts = match (&tensors.queries, shape.as_slice()) {
+            (AdmittedQueries::Dense, &[rows, columns])
+                if (rows == batch || rows == 1) && columns == queries =>
+            {
+                counts
+            }
+            (AdmittedQueries::EndToEnd { .. }, &[total]) if total == tensors.query_rows()[0] => {
+                in_one_row(counts)
+            }
+            _ => return Err(ATTENTION_LOOKAHEAD_UNREAD),
+        };
+        let dimension = tensors.problem.queries.dimension();
+        if dimension == QueryDimension::GroupHeads {
+            return Ok(None);
+        }
+        if !tensors.scoring.visibility.is_causal() {
+            return Err(ATTENTION_LOOKAHEAD_UNPLACED);
+        }
+        Ok(Some(counts))
     }
 
     /// Validates a replacement page table `pages` for an admitted attention with `keys` and
@@ -349,6 +391,7 @@ impl AttentionAdmitter {
             logsumexp: None,
             mask: None,
             distance_bias: None,
+            lookahead: None,
             workspace: None,
             problem,
         }
@@ -486,4 +529,10 @@ impl AttentionAdmitter {
         }
         Ok(())
     }
+}
+
+/// The `[total]` counts as one row of `total` columns.
+fn in_one_row(counts: PlainTensor) -> PlainTensor {
+    let (total, stride) = (counts.shape()[0], counts.binding().strides[0]);
+    counts.viewed(Metadata::new([1, total], [0, stride]))
 }

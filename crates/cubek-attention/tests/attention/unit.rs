@@ -5,8 +5,8 @@ use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
     AttentionCase, DECODE, DECODE_WINDOWED, DECODES, DECODES_DISTANCE,
-    DECODES_WINDOWED_LONG_DISTANCE, Forward, PER_TENSOR, PROMPT, PROMPTS, PROMPTS_DISTANCE,
-    PROMPTS_WINDOWED_LONG_DISTANCE,
+    DECODES_WINDOWED_LONG_DISTANCE, Forward, LOOKAHEADS, PER_TENSOR, PROMPT,
+    PROMPT_LOOKING_NOWHERE, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 use core::num::NonZeroUsize;
 use cubek_std::band::{BandAnchor as QueryPlacement, BandVisibility as AttentionVisibility};
@@ -63,4 +63,17 @@ fn the_unit_routine_matches_sliding_windows() {
         ..windowed_last
     };
     forward.check(forward.at_its_lead(&[DECODE_WINDOWED, windowed_last, windowed_first]));
+}
+
+/// The routine's lead under a lookahead, at the edges of its boxes.
+#[test]
+fn the_unit_routine_sees_its_lookahead() {
+    let forward = Forward::new(AttentionKernel::Unit);
+    forward.check(forward.at_its_lead(&LOOKAHEADS));
+}
+
+#[test]
+fn a_lookahead_of_zeros_is_plain_causal() {
+    let forward = Forward::new(AttentionKernel::Unit);
+    forward.check(forward.at_its_lead(&[PROMPT_LOOKING_NOWHERE]));
 }

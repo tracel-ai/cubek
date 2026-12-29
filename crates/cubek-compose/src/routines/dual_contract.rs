@@ -60,10 +60,12 @@ fn visible_steps_from_operands(
     } else {
         ComptimeOption::new_None()
     };
+    let lookahead = operands.optional_raw_input2_u32();
     VisibleSteps::new(
         len, &run_ends, owner, row_count, step_count, mask, visibility,
     )
     .with_distance_bias(step_bias)
+    .with_lookahead(&lookahead)
 }
 
 /// Runs a unit-scope [`UnitDualContractNode`].
@@ -1560,6 +1562,13 @@ fn execute_hypercube_stream_staged_typed<
     let scale = operands.f32_scalar();
     let steps_per_block = microkernel.cube().seq_kv();
 
+    // A lookahead widens a box past what its window spans.
+    let has_lookahead = operands.has_raw_input2();
+    let walked = comptime!(if has_lookahead {
+        BandVisibility::All
+    } else {
+        visibility
+    });
     let mut longest = 1usize;
     for b in 0..len.shape(0) {
         let attended = VisibleSteps::attended_length(len, b, steps_total) as usize;
@@ -1567,7 +1576,7 @@ fn execute_hypercube_stream_staged_typed<
             attended,
             microkernel.cube().seq_q(),
             steps_per_block,
-            visibility,
+            walked,
         ));
     }
 

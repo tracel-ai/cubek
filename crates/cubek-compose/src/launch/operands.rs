@@ -1,5 +1,6 @@
 //! Fixed-slot runtime operand bundle ([`KernelOperands`]) for composition kernels.
 
+use cubecl::frontend::OwnedTensor;
 use cubecl::prelude::*;
 use cubecl::std::FastDivmod;
 use cubecl::tile::{Partitioning, Tile, TileTensor, TileTensorLaunch};
@@ -16,7 +17,7 @@ pub type PartitioningArg = <Partitioning as LaunchArg>::RuntimeArg;
 ///
 /// Holds up to two inline [`TileTensor`] inputs, one optional runtime `f32` scalar leaf, two
 /// optional inline runtime `u32` scalar leaves, and an optional heap-boxed [`ExtraOperands`]
-/// extension (`in2..in5`, `raw_in0..raw_in1`, `u32_scalars`); absent slots compile away via
+/// extension (`in2..in5`, `raw_in0..raw_in2`, `u32_scalars`); absent slots compile away via
 /// [`ComptimeOption`] with zero heap allocation on single- and dual-input launches.
 #[derive(CubeType, CubeLaunch)]
 #[allow(
@@ -34,7 +35,7 @@ pub struct KernelOperands {
     pub u32_scalar0: ComptimeOption<u32>,
     /// Optional inline runtime `u32` scalar leaf 1 (such as partial value count).
     pub u32_scalar1: ComptimeOption<u32>,
-    /// Optional extended operand bundle (`in2..in5`, `raw_in0..raw_in1`, `u32_scalars`), boxed to
+    /// Optional extended operand bundle (`in2..in5`, `raw_in0..raw_in2`, `u32_scalars`), boxed to
     /// a single pointer when absent.
     pub extra: ComptimeOption<ExtraOperands>,
 }
@@ -354,7 +355,7 @@ impl KernelOperandsLaunch {
     /// Builds launch operands for forward dual-contraction kernels.
     #[allow(
         clippy::too_many_arguments,
-        reason = "packs lhs/rhs0/rhs1, optional residual fixup, mask, step bias, lengths, run ends, and scalars"
+        reason = "packs lhs/rhs0/rhs1, optional residual fixup, mask, step bias, lengths, run ends, lookahead, and scalars"
     )]
     pub fn dual_contract(
         lhs: TileTensorLaunch,
@@ -365,6 +366,7 @@ impl KernelOperandsLaunch {
         step_bias: ComptimeOptionArgs<TileTensor<'static>>,
         lengths: RawTensorLaunch,
         run_ends: Option<RawTensorLaunch>,
+        lookahead: Option<RawTensorLaunch>,
         u32_values: &[u32],
         scale: f32,
     ) -> Self {
@@ -381,7 +383,7 @@ impl KernelOperandsLaunch {
                 in5: step_bias,
                 raw_in0: ComptimeOptionArgs::Some(lengths),
                 raw_in1: ComptimeOptionArgs::from(run_ends),
-                raw_in2: ComptimeOptionArgs::None,
+                raw_in2: ComptimeOptionArgs::from(lookahead),
                 bound: ComptimeOptionArgs::None,
                 divmod0: ComptimeOptionArgs::None,
                 u32_scalars: sequence_arg(u32_values),
@@ -654,6 +656,29 @@ impl KernelOperands {
             .raw_in1
             .as_ref()
             .map(|raw| raw.as_tensor::<u32>())
+    }
+
+    /// Returns whether read-only raw tensor slot 2 is present at compile time.
+    ///
+    /// # Assumptions
+    ///
+    /// - `extra` is `ComptimeOption::Some` for this launch.
+    pub fn has_raw_input2(&self) -> comptime_type!(bool) {
+        self.extra.as_ref().unwrap().raw_in2.is_some()
+    }
+
+    /// The optional read-only raw tensor in slot 2 as an owned `u32` tensor.
+    ///
+    /// # Assumptions
+    ///
+    /// - `extra` is `ComptimeOption::Some` and, when present, `extra.raw_in2` holds `u32` elements.
+    pub fn optional_raw_input2_u32(&self) -> ComptimeOption<OwnedTensor<u32>> {
+        self.extra
+            .as_ref()
+            .unwrap()
+            .raw_in2
+            .as_ref()
+            .map(|raw| raw.as_owned_read::<u32>())
     }
 
     /// Reads the runtime `f32` scalar leaf.

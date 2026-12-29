@@ -58,7 +58,8 @@ impl AttentionKeyElements {
 /// # Guarantees
 ///
 /// A key built by [`at_depth`](Self::at_depth) from the problem a key states, at the key's own
-/// scoring, mask and keys, is that key, but for [`biased`](Self::biased), which it leaves unset.
+/// scoring, mask and keys, is that key, but for [`biased`](Self::biased) and
+/// [`lookahead`](Self::lookahead), which it leaves unset.
 #[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
 pub struct AttentionKey {
     /// The element each operand is read in: a cache's keys and values may each be stored in
@@ -102,6 +103,10 @@ pub struct AttentionKey {
     /// Whether the caller attaches a workspace: the routines keeping partials, counters or a
     /// converted query there decline a launch without one.
     pub has_workspace: bool,
+    /// Whether queries see past their own positions: it changes which steps go unchecked and what
+    /// a stream walks. Left out of the encoding when unset, so a key without it keeps its bytes.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub lookahead: bool,
 }
 
 impl AttentionKey {
@@ -127,6 +132,7 @@ impl AttentionKey {
             AttentionCacheLayout::Sequences | AttentionCacheLayout::Packed(_) => None,
         };
         let elements = &problem.elements;
+        let lookahead = false;
         Self::new(
             AttentionKeyElements {
                 query: elements.lhs,
@@ -147,6 +153,7 @@ impl AttentionKey {
             false,
             query_layout,
             problem.workspace.is_some(),
+            lookahead,
         )
     }
 
@@ -413,6 +420,19 @@ mod tests {
                 Some(ATTENTION_GROUP_UNEVEN)
             );
         }
+    }
+
+    /// A stored key is looked up by its bytes.
+    #[test]
+    fn a_key_without_a_lookahead_encodes_without_the_field() {
+        let key = AttentionKey::at_depth(&problem(8, 64, None), scoring(8), false, 64);
+        let mut bytes = Vec::new();
+
+        ciborium::ser::into_writer(&key, &mut bytes).expect("a key serializes");
+
+        assert!(!bytes.windows(9).any(|window| window == b"lookahead"));
+        let read: AttentionKey = ciborium::de::from_reader(bytes.as_slice()).expect("reads back");
+        assert_eq!(read, key);
     }
 
     /// **Both contractions, and nothing between them.** A roofline that counted one would be

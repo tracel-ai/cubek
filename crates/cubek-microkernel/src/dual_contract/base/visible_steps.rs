@@ -1,6 +1,8 @@
 use super::distance_bias::DistanceBias;
+use super::query_lookahead::QueryLookahead;
 use crate::dual_contract::{B, G, Q, S};
 use core::num::NonZeroUsize;
+use cubecl::frontend::OwnedTensor;
 use cubecl::tile::procedural::{
     MemoryValues, Procedural, Reads, Recipe, RecipeCoords, RecipeExpand,
 };
@@ -237,7 +239,8 @@ impl StepSplit {
 /// under [`Windowed`](BandVisibility::Window) none `window` or more before it either, where
 /// `s + queries + window > q + queries_end`; under [`Recent`](BandVisibility::Trailing) the last
 /// `window` of them, where `s + window ≥ attended`; and, where there is a mask, none whose cell is
-/// not zero.
+/// not zero. Under a [lookahead](VisibleSteps::with_lookahead) a query sees that many keys past
+/// its own position besides.
 ///
 /// A distance is counted back from the query's position: `q + queries_end − queries` under a causal
 /// visibility, the last attended key's under any other.
@@ -256,6 +259,7 @@ pub struct VisibleSteps {
     /// Where the sequence's queries start among those lying end to end, zero otherwise.
     first_query: u32,
     distance_bias: ComptimeOption<DistanceBias>,
+    lookahead: ComptimeOption<QueryLookahead>,
     #[cube(comptime)]
     visibility: BandVisibility,
 }
@@ -334,6 +338,7 @@ impl VisibleSteps {
             owner: ComptimeOption::new_Some(owner.clone()),
             first_query,
             distance_bias: ComptimeOption::new_None(),
+            lookahead: ComptimeOption::new_None(),
             visibility,
         }
     }
@@ -373,6 +378,47 @@ impl VisibleSteps {
             owner: self.owner.clone(),
             first_query: self.first_query,
             distance_bias,
+            lookahead: self.lookahead.clone(),
+            visibility: comptime!(self.visibility),
+        }
+    }
+
+    /// The same queries, each also seeing as many keys past its own position as its entry of
+    /// `counts` says, where there are counts: `[b, q]`, or `[1, Σ q_b]` for queries lying end to
+    /// end. A count only widens, the window still opening at the query's position.
+    ///
+    /// # Assumptions
+    ///
+    /// - `self` comes from [`new`](VisibleSteps::new), under a causal visibility.
+    /// - `counts` holds `u32` and at least one entry.
+    ///
+    /// # Panics
+    ///
+    /// Panics at expansion time for counts over keys stated by
+    /// [`of_keys`](VisibleSteps::of_keys).
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "the cube macro expands no dereference of a comptime option, only its clone"
+    )]
+    pub fn with_lookahead(&self, counts: &ComptimeOption<OwnedTensor<u32>>) -> VisibleSteps {
+        let lookahead = counts.clone().map(|counts| {
+            let owner = self.owner.clone().unwrap();
+            QueryLookahead {
+                counts,
+                sequence: owner.origin(B),
+                first_query: self.first_query,
+            }
+        });
+
+        VisibleSteps {
+            attended: self.attended,
+            seq_q: self.seq_q,
+            queries_end: self.queries_end,
+            mask: self.mask.clone(),
+            owner: self.owner.clone(),
+            first_query: self.first_query,
+            distance_bias: self.distance_bias.clone(),
+            lookahead,
             visibility: comptime!(self.visibility),
         }
     }
@@ -413,6 +459,7 @@ impl VisibleSteps {
             owner: ComptimeOption::new_None(),
             first_query: 0u32,
             distance_bias: ComptimeOption::new_None(),
+            lookahead: ComptimeOption::new_None(),
             visibility,
         }
     }
@@ -485,6 +532,7 @@ impl VisibleSteps {
             self.seq_q as usize,
             self.queries_end as usize,
             region.origin(Q),
+            &self.lookahead,
             region_query_count,
             self.visibility,
         )
@@ -517,6 +565,7 @@ impl VisibleSteps {
             self.seq_q as usize,
             self.queries_end as usize,
             region.origin(Q),
+            &self.lookahead,
             region_query_count,
             self.visibility,
             comptime!(self.mask.is_some()),
@@ -704,7 +753,7 @@ impl VisibleSteps {
     /// # Assumptions
     ///
     /// Under a causal visibility, `key + self.seq_q <= u32::MAX` and
-    /// `query + self.queries_end <= u32::MAX`. When `self.mask` is `Some`, `(head, query, key)`
+    /// `query + self.queries_end + self.attended <= u32::MAX`. When `self.mask` is `Some`, `(head, query, key)`
     /// lies in bounds of the mask's `[G, Q, S]` coordinates.
     ///
     /// # Guarantees
@@ -791,16 +840,22 @@ impl VisibleSteps {
     }
 
     /// Whether query `query` sees key `key` by their positions: under a causal visibility none
-    /// past its own, and under a window none outside it.
+    /// past its own and its lookahead, and under a window none before it.
     ///
     /// Assumes under a causal visibility that `key + self.seq_q <= u32::MAX` and
-    /// `query + self.queries_end <= u32::MAX`.
+    /// `query + self.queries_end + self.attended <= u32::MAX`.
     fn placed_sees(&self, query: u32, key: u32) -> bool {
         if comptime!(self.visibility.is_causal()) {
-            self.within_window(query, key) && key + self.seq_q <= query + self.queries_end
+            self.within_window(query, key) && key + self.seq_q <= self.causal_reach(query)
         } else {
             self.within_window(query, key)
         }
+    }
+
+    /// The position sum query `query` sees keys up to under a causal visibility.
+    fn causal_reach(&self, query: u32) -> u32 {
+        let reach = query + self.queries_end;
+        looked_ahead(&self.lookahead, reach, query, self.attended)
     }
 
     /// Whether key `key` lies in query `query`'s window, where the visibility has one: under a
@@ -858,6 +913,7 @@ impl VisibleSteps {
                 owner: self.owner.clone(),
                 first_query: self.first_query,
                 distance_bias: self.distance_bias.clone(),
+                lookahead: self.lookahead.clone(),
                 visibility: comptime!(self.visibility),
             },
         )
@@ -1062,6 +1118,42 @@ fn past_u32(value: u32, start: u32) -> u32 {
     value.max(start) - start
 }
 
+/// `reach`, extended by query `query`'s lookahead where there is one.
+#[cube]
+fn looked_ahead(
+    lookahead: &ComptimeOption<QueryLookahead>,
+    reach: u32,
+    query: u32,
+    attended: u32,
+) -> u32 {
+    #[comptime]
+    match lookahead {
+        ComptimeOption::Some(lookahead) => reach + lookahead.at(query, attended),
+        ComptimeOption::None => reach,
+    }
+}
+
+/// `reach`, or under a lookahead the widest reach of the box's queries, the narrowest with
+/// `intersect`.
+#[cube]
+fn box_end_reach(
+    lookahead: &ComptimeOption<QueryLookahead>,
+    reach: usize,
+    q_origin: usize,
+    query_count: usize,
+    queries_end: usize,
+    attended: usize,
+    #[comptime] intersect: bool,
+) -> usize {
+    #[comptime]
+    match lookahead {
+        ComptimeOption::Some(lookahead) => {
+            lookahead.box_reach(q_origin, query_count, queries_end, attended, intersect)
+        }
+        ComptimeOption::None => reach,
+    }
+}
+
 /// Upper key limit (exclusive) visible to a query with reach `reach`.
 #[cube]
 fn seen_below_limit(
@@ -1098,11 +1190,16 @@ fn window_start_limit(
 /// Assumes `region_query_count > 0` and
 /// `q_origin + region_query_count + queries_end <= usize::MAX`.
 #[cube]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a box of queries is described by scalars"
+)]
 fn query_box_key_span(
     attended: usize,
     seq_q: usize,
     queries_end: usize,
     q_origin: usize,
+    lookahead: &ComptimeOption<QueryLookahead>,
     #[comptime] region_query_count: usize,
     #[comptime] visibility: BandVisibility,
     #[comptime] intersect: bool,
@@ -1119,6 +1216,15 @@ fn query_box_key_span(
         (first_reach, last_reach)
     };
     let span_start = window_start_limit(attended, seq_q, start_reach, visibility);
+    let end_reach = box_end_reach(
+        lookahead,
+        end_reach,
+        q_origin,
+        in_bounds,
+        queries_end,
+        attended,
+        intersect,
+    );
     let span_end = select(
         in_bounds > 0,
         seen_below_limit(attended, seq_q, end_reach, visibility),
@@ -1132,11 +1238,16 @@ fn query_box_key_span(
 /// Assumes `region_query_count > 0` and
 /// `q_origin + region_query_count + queries_end <= usize::MAX`.
 #[cube]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a box of queries is described by scalars"
+)]
 fn visible_key_span(
     attended: usize,
     seq_q: usize,
     queries_end: usize,
     q_origin: usize,
+    lookahead: &ComptimeOption<QueryLookahead>,
     #[comptime] region_query_count: usize,
     #[comptime] visibility: BandVisibility,
 ) -> StepSpan {
@@ -1145,6 +1256,7 @@ fn visible_key_span(
         seq_q,
         queries_end,
         q_origin,
+        lookahead,
         region_query_count,
         visibility,
         false,
@@ -1157,11 +1269,16 @@ fn visible_key_span(
 /// Assumes `region_query_count > 0` and
 /// `q_origin + region_query_count + queries_end <= usize::MAX`.
 #[cube]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a box of queries is described by scalars"
+)]
 fn seen_by_all_key_span(
     attended: usize,
     seq_q: usize,
     queries_end: usize,
     q_origin: usize,
+    lookahead: &ComptimeOption<QueryLookahead>,
     #[comptime] region_query_count: usize,
     #[comptime] visibility: BandVisibility,
     #[comptime] has_mask: bool,
@@ -1174,6 +1291,7 @@ fn seen_by_all_key_span(
             seq_q,
             queries_end,
             q_origin,
+            lookahead,
             region_query_count,
             visibility,
             true,
@@ -1511,11 +1629,13 @@ mod tests {
         #[comptime] region_q: usize,
         #[comptime] visibility: BandVisibility,
     ) -> (u32, u32) {
+        let lookahead = ComptimeOption::new_None();
         let span = visible_key_span(
             attended as usize,
             seq_q as usize,
             queries_end as usize,
             q_origin as usize,
+            &lookahead,
             region_q,
             visibility,
         );
@@ -1532,11 +1652,13 @@ mod tests {
         #[comptime] visibility: BandVisibility,
         #[comptime] has_mask: bool,
     ) -> (u32, u32) {
+        let lookahead = ComptimeOption::new_None();
         let span = seen_by_all_key_span(
             attended as usize,
             seq_q as usize,
             queries_end as usize,
             q_origin as usize,
+            &lookahead,
             region_q,
             visibility,
             has_mask,
@@ -2386,5 +2508,140 @@ mod tests {
             harness_step_split_masked_count::harness::<TestRuntime>(2, 5, 3),
             5
         );
+    }
+
+    /// One sequence's eight queries, the last of `attended` keys, under `counts`: the union and
+    /// the intersection of the keys the box of the first four sees, then whether query `query`
+    /// sees key `key`.
+    #[cube(launch)]
+    fn lookahead_kernel(
+        counts: OwnedTensor<u32>,
+        out: &mut Tensor<u32>,
+        attended: u32,
+        query: u32,
+        key: u32,
+        #[comptime] visibility: BandVisibility,
+    ) {
+        let visible = VisibleSteps {
+            attended,
+            seq_q: 8u32,
+            queries_end: attended,
+            mask: ComptimeOption::new_None(),
+            owner: ComptimeOption::new_None(),
+            first_query: 0u32,
+            distance_bias: ComptimeOption::new_None(),
+            lookahead: ComptimeOption::new_Some(QueryLookahead {
+                counts,
+                sequence: 0usize.runtime(),
+                first_query: 0u32,
+            }),
+            visibility,
+        };
+        let union = visible_key_span(
+            attended as usize,
+            8usize.runtime(),
+            attended as usize,
+            0usize.runtime(),
+            &visible.lookahead,
+            4usize,
+            visibility,
+        );
+        let common = seen_by_all_key_span(
+            attended as usize,
+            8usize.runtime(),
+            attended as usize,
+            0usize.runtime(),
+            &visible.lookahead,
+            4usize,
+            visibility,
+            comptime!(visible.mask.is_some()),
+        );
+        out[0] = union.start as u32;
+        out[1] = union.end as u32;
+        out[2] = common.start as u32;
+        out[3] = common.end as u32;
+        out[4] = u32::cast_from(visible.sees(0u32, query, key));
+    }
+
+    /// [`lookahead_kernel`] over 100 keys, the eight queries at positions 92 to 99.
+    fn run_lookahead(
+        counts: [u32; 8],
+        query: u32,
+        key: u32,
+        visibility: BandVisibility,
+    ) -> Vec<u32> {
+        let client = cubecl::test_device().client();
+        let counts_buffer = client.create_from_slice(u32::as_bytes(&counts));
+        let out = client.create_from_slice(u32::as_bytes(&[0; 5]));
+        // SAFETY: each buffer holds the elements its shape states.
+        let (counts_arg, out_arg) = unsafe {
+            (
+                TensorArg::from_raw_parts(counts_buffer, [8, 1].into(), [1, 8].into()),
+                TensorArg::from_raw_parts(out.clone(), [1].into(), [5].into()),
+            )
+        };
+        lookahead_kernel::launch(
+            &client,
+            CubeCount::new_single(),
+            CubeDim::new_single(),
+            counts_arg,
+            out_arg,
+            100,
+            query,
+            key,
+            visibility,
+        );
+        u32::from_bytes(&client.read_one(out).expect("read back")).to_vec()
+    }
+
+    const CAUSAL_LAST: BandVisibility = BandVisibility::Causal {
+        anchor: BandAnchor::Last,
+    };
+
+    #[test]
+    fn a_lookahead_of_a_box_s_first_query_widens_its_union() {
+        let out = run_lookahead([6, 0, 0, 0, 0, 0, 0, 0], 0, 0, CAUSAL_LAST);
+
+        assert_eq!(&out[..2], &[0, 99]);
+    }
+
+    #[test]
+    fn a_box_sees_in_common_what_its_narrowest_query_sees() {
+        let out = run_lookahead([6, 0, 0, 0, 0, 0, 0, 0], 0, 0, CAUSAL_LAST);
+
+        assert_eq!(&out[2..4], &[0, 94]);
+    }
+
+    #[test]
+    fn a_lookahead_past_the_attended_keys_stops_at_them() {
+        let out = run_lookahead([1000; 8], 0, 0, CAUSAL_LAST);
+
+        assert_eq!(&out[..4], &[0, 100, 0, 100]);
+    }
+
+    #[test]
+    fn a_query_sees_the_last_key_of_its_lookahead() {
+        let out = run_lookahead([6, 0, 0, 0, 0, 0, 0, 0], 0, 98, CAUSAL_LAST);
+
+        assert_eq!(out[4], 1);
+    }
+
+    #[test]
+    fn a_query_sees_no_key_past_its_lookahead() {
+        let out = run_lookahead([6, 0, 0, 0, 0, 0, 0, 0], 0, 99, CAUSAL_LAST);
+
+        assert_eq!(out[4], 0);
+    }
+
+    #[test]
+    fn a_lookahead_leaves_the_window_opening_at_its_query() {
+        let windowed = BandVisibility::Window {
+            window_count: NonZeroUsize::new(5).unwrap(),
+            anchor: BandAnchor::Last,
+        };
+
+        let out = run_lookahead([6, 0, 0, 0, 0, 0, 0, 0], 0, 87, windowed);
+
+        assert_eq!(out[4], 0);
     }
 }
