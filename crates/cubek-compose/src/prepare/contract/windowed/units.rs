@@ -10,6 +10,8 @@ use cubek_microkernel::matmul::MatmulMicrokernel;
 use cubek_microkernel::matmul::cube::CubeUnitsMatmulMicrokernel;
 
 const CUBE_TOO_LARGE: &str = "the setting's planes hold more units than a cube of the device";
+const BIAS_OUTSIDE_PLANES: &str =
+    "a bias is added a plane at a time, and the device's planes are not as wide as the setting's";
 const STAGE_TOO_LARGE: &str =
     "one step of the setting's stages takes more shared memory than a cube of the device holds";
 
@@ -357,7 +359,7 @@ impl<'a> CubeUnitsPreparer<'a> {
 
 impl CubeUnitsPreparer<'_> {
     /// The width of the planes a launch at the settings lays its cubes in, whatever width the
-    /// device runs: no unit asks anything of another but through shared memory.
+    /// device runs: no unit asks anything of another but through shared memory, a bias aside.
     fn admitted_plane_width(&self) -> Result<u32, Decline> {
         let Self {
             hw,
@@ -371,6 +373,10 @@ impl CubeUnitsPreparer<'_> {
         let units = settings.units.count();
         if units * settings.planes.count() > hw.properties.hardware.max_units_per_cube as usize {
             return declined(CUBE_TOO_LARGE);
+        }
+        let has_bias = specs.epilogue != ContractEpilogue::None;
+        if has_bias && hw.plane_size() != Ok(units as u32) {
+            return declined(BIAS_OUTSIDE_PLANES);
         }
         Ok(units as u32)
     }

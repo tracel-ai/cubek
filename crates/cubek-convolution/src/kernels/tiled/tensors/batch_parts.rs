@@ -35,11 +35,12 @@ pub struct BatchParts {
 
 impl BatchParts {
     /// The parts of `tensors` with `rows` output positions each, or more: as many as the batch
-    /// divides into, up to `most`. `None` where that is a single one, or where the tensors are no
-    /// weight gradient of one group.
+    /// divides into, up to `most`. `None` where that is a single one, where the parts would be summed in less
+    /// precision than the gradient holds, or where the tensors are no weight gradient of one group.
     pub fn of(tensors: &ConvTensors, rows: NonZeroUsize, most: NonZeroUsize) -> Option<Self> {
         let operands = tensors.operands();
         if tensors.operation() != (ConvolutionOperation::BackwardWeight, ConvGrouping::Whole)
+            || tensors.output_element().size() > PARTIAL.size()
             || operands.input.tiling.is_tiled()
             || operands.rhs.tiling.is_tiled()
         {

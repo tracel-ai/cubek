@@ -122,7 +122,7 @@ mod tests {
     use crate::components::ConvolutionOperation;
     use crate::eval::benchmarks::{Conv2dElement, Conv2dProblem};
     use crate::kernels::tiled::routines::test_support::{cpu, dense};
-    use crate::kernels::tiled::{ConvLauncher, ConvProblem};
+    use crate::kernels::tiled::{ConvBias, ConvLauncher, ConvProblem};
     use cubek_compose::{ContractMicrokernel, MicrokernelNode, PreparedLaunch};
     use cubek_std::devices;
 
@@ -166,6 +166,21 @@ mod tests {
             assert_eq!(settings.units.count(), UNCOMMITTED_PLANE_UNIT_COUNT);
             assert!(settings.units.count() * settings.planes.count() <= 256);
         }
+    }
+
+    /// The bias is added by the device's planes, whatever planes the cube is laid in.
+    #[test]
+    fn a_bias_is_declined_where_the_device_commits_to_no_plane_width() {
+        let hw = devices::wgpu_no_subgroups();
+        let plain = on(ConvolutionOperation::Forward);
+        let biased = ConvProblem {
+            bias: ConvBias::PerChannel,
+            ..plain.clone()
+        };
+        assert!(ConvLauncher::prepare_first_cube_units(&hw, &plain).is_ok());
+        assert!(ConvLauncher::prepare_first_cube_units(&hw, &biased).is_err());
+        let committed = devices::bare_h100();
+        assert!(ConvLauncher::prepare_first_cube_units(&committed, &biased).is_ok());
     }
 
     #[test]
