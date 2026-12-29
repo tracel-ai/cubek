@@ -1,4 +1,5 @@
-//! Pure launch preparation output ([`PreparedStage`]) and unified stage classification/dispatch.
+//! Pure launch preparation output ([`PreparedStage`]) and unified stage preparation
+//! ([`StagePreparer`]).
 
 use cubecl::ir::{Type, features::AtomicUsage};
 use cubecl::tile::Space;
@@ -34,7 +35,6 @@ use crate::prepare::resampled::{ResampledReducePreparer, ResampledReduceSpecs};
 use crate::prepare::row_reduce::{RowDotSpecs, RowReducePreparer, RowReduceSpecs};
 use crate::prepare::window_reduce::{WindowReducePreparer, WindowReduceSpecs};
 use crate::prepare::workspace::{WorkspaceLayout, WorkspacePolicy};
-use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
 use crate::settings::{
     CubeCompositionSettings, CubeTiledContractSettings, CubeTopKMethod,
     HypercubeCompositionSettings, PlaneCompositionSettings, PlaneStageSettings, ScopeSettings,
@@ -193,71 +193,34 @@ pub struct PreparedStage {
     pub estimate: Option<KernelEstimate>,
 }
 
-impl PreparedStage {
-    /// Purely prepares `stage` on `hw` under `settings`, `workspace`, and optional `contract`,
-    /// routing through the owning canonical scope routine.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Decline`] when `stage` is unsupported for `settings`, `hw` declines the
-    /// microkernel or grid, `workspace` is insufficient, or `contract` is violated.
-    pub fn prepare(
-        hw: &Hardware,
-        stage: &StagePlan,
-        settings: &ScopeSettings,
-        workspace: WorkspacePolicy,
-        contract: Option<&SinkContract>,
-        include_estimate: bool,
-    ) -> Result<Self, Decline> {
-        match settings {
-            ScopeSettings::Unit(unit) => {
-                UnitRoutine::prepare(hw, stage, unit, contract, include_estimate)
-            }
-            ScopeSettings::Plane(plane) => {
-                PlaneRoutine::prepare(hw, stage, plane, contract, include_estimate)
-            }
-            ScopeSettings::Cube(cube) => {
-                CubeRoutine::prepare(hw, stage, cube, contract, include_estimate)
-            }
-            ScopeSettings::Hypercube(hc) => {
-                HypercubeRoutine::prepare(hw, stage, hc, workspace, contract, include_estimate)
-            }
-        }
+/// Classifies [`StagePlan`]s, enumerates hardware-admitted scope settings, and dispatches pure
+/// stage preparation to the owning preparer.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StagePreparer;
+
+impl StagePreparer {
+    /// Creates a stage preparer.
+    pub const fn new() -> Self {
+        Self
     }
 
-    /// Prepares `stage` on `hw` by classifying its graph and dispatching directly to the
-    /// scope-specific preparer for `settings`.
+    /// Purely prepares `stage` on `hw` under `settings`, `workspace`, and optional `contract`.
     ///
     /// # Errors
     ///
     /// Returns [`Decline`] when `settings` are degenerate, `stage` is unsupported for `settings`,
     /// `hw` declines the microkernel or grid, `workspace` is insufficient, or `contract` is
     /// violated.
-    pub fn prepare_classified(
+    pub fn prepare(
+        &self,
         hw: &Hardware,
         stage: &StagePlan,
         settings: &ScopeSettings,
         workspace: WorkspacePolicy,
         contract: Option<&SinkContract>,
         include_estimate: bool,
-    ) -> Result<Self, Decline> {
-        match settings {
-            ScopeSettings::Unit(unit) if unit.units_per_cube_count == 0 => {
-                return Err(Decline::Unserved { why: ZERO_UNITS });
-            }
-            ScopeSettings::Plane(plane) if plane.planes_per_cube_count == 0 => {
-                return Err(Decline::Unserved { why: ZERO_PLANES });
-            }
-            ScopeSettings::Cube(cube) if cube.planes_per_cube_count == 0 => {
-                return Err(Decline::Unserved {
-                    why: ZERO_CUBE_PLANES,
-                });
-            }
-            ScopeSettings::Hypercube(hc) if hc.planes_per_cube_count == 0 => {
-                return Err(Decline::Unserved { why: ZERO_PLANES });
-            }
-            _ => {}
-        }
+    ) -> Result<PreparedStage, Decline> {
+        check_nonzero_workers(settings)?;
         let effective_contract = contract.or(stage.sink_contract.as_ref());
         match (StageKind::classify(stage), settings) {
             (StageKind::DualContraction(specs), ScopeSettings::Unit(unit)) => {
@@ -709,131 +672,213 @@ impl PreparedStage {
         }
     }
 
-    /// Lists hardware-admitted unit-scope settings for `stage`.
-    pub fn unit_settings(hw: &Hardware, stage: &StagePlan) -> Vec<UnitCompositionSettings> {
-        let supported = match StageKind::classify(stage) {
-            StageKind::DualContraction(_) => return DualContractPreparer::unit_settings(hw),
-            StageKind::DualContractionGrad(specs) => {
-                return DualContractGradPreparer::unit_settings(hw, &specs);
-            }
-            StageKind::Generate(_) => return GenerateSpecs::unit_settings(hw),
-            StageKind::UnitIndexCompose(_) => return UnitIndexComposeSpecs::unit_settings(hw),
-            StageKind::UnitStridedCast(_) => return UnitStridedCastSpecs::unit_settings(hw),
-            StageKind::PlaneCopyCast(specs) if specs.paired.is_none() => {
-                return UnitStridedCastSpecs::unit_settings(hw);
-            }
-            StageKind::ZeroFill | StageKind::UnitCodec(_) => true,
-            StageKind::DomainTransform(specs) => specs.is_unit_stage(),
-            StageKind::Selection => {
-                !RadixTopKSpecs::has_runtime_k(stage) && ReduceSpecs::extract(stage).is_ok()
-            }
-            StageKind::Reduce => ReduceSpecs::extract(stage).is_ok(),
-            _ => false,
-        };
-        if !supported {
-            return Vec::new();
-        }
-        let max_units = hw.properties.hardware.max_units_per_cube.max(1);
-        let mut listed: Vec<UnitCompositionSettings> = DEFAULT_UNIT_COUNTS
+    /// Classifies `stage` once and lists all hardware-admitted settings across unit, plane, cube,
+    /// and hypercube scopes.
+    pub fn all_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<ScopeSettings> {
+        let kind = StageKind::classify(stage);
+        unit_settings_for(hw, stage, &kind)
             .into_iter()
-            .filter(|&count| count <= max_units)
-            .map(|units_per_cube_count| UnitCompositionSettings {
-                units_per_cube_count,
-                ..UnitCompositionSettings::DEFAULT
-            })
-            .collect();
-        if listed.is_empty() {
-            listed.push(UnitCompositionSettings {
-                units_per_cube_count: max_units,
-                ..UnitCompositionSettings::DEFAULT
-            });
-        }
-        listed
-    }
-
-    /// Lists hardware-admitted plane-scope settings for `stage`.
-    pub fn plane_settings(hw: &Hardware, stage: &StagePlan) -> Vec<PlaneCompositionSettings> {
-        let supported = match StageKind::classify(stage) {
-            StageKind::DualContractionGrad(specs) => {
-                return DualContractGradPreparer::plane_settings(hw, &specs);
-            }
-            StageKind::OnlineSoftmaxMerge(_) => {
-                return OnlineSoftmaxMergePreparer::plane_settings(hw);
-            }
-            StageKind::RowDotReduce(_) => return RowDotSpecs::plane_settings(hw),
-            StageKind::PlaneCopyCast(_) => return PlaneCopyCastSpecs::plane_settings(hw),
-            StageKind::Contract(_) => return ContractSpecs::plane_settings(hw),
-            StageKind::Generate(_) => return GenerateSpecs::plane_settings(hw),
-            StageKind::Selection => {
-                !RadixTopKSpecs::has_runtime_k(stage) && supports_plane_reduce(hw, stage)
-            }
-            StageKind::Reduce => supports_plane_reduce(hw, stage),
-            StageKind::RowReduce => {
-                hw.plane_dim().is_ok()
-                    && RowReduceSpecs::extract(stage).is_ok_and(|s| s.store == RowStore::Plain)
-            }
-            _ => false,
-        };
-        if !supported {
-            return Vec::new();
-        }
-        DEFAULT_PLANE_COUNTS
-            .into_iter()
-            .map(|planes_per_cube_count| PlaneCompositionSettings {
-                planes_per_cube_count,
-                ..PlaneCompositionSettings::DEFAULT
-            })
+            .map(ScopeSettings::Unit)
+            .chain(
+                plane_settings_for(hw, stage, &kind)
+                    .into_iter()
+                    .map(ScopeSettings::Plane),
+            )
+            .chain(
+                cube_settings_for_kind(hw, stage, &kind)
+                    .into_iter()
+                    .map(ScopeSettings::Cube),
+            )
+            .chain(
+                hypercube_settings_for(hw, stage, &kind)
+                    .into_iter()
+                    .map(ScopeSettings::Hypercube),
+            )
             .collect()
     }
 
+    /// Lists hardware-admitted unit-scope settings for `stage`.
+    #[allow(dead_code, reason = "per-scope settings facade")]
+    pub fn unit_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<UnitCompositionSettings> {
+        unit_settings_for(hw, stage, &StageKind::classify(stage))
+    }
+
+    /// Lists hardware-admitted plane-scope settings for `stage`.
+    #[allow(dead_code, reason = "per-scope settings facade")]
+    pub fn plane_settings(
+        &self,
+        hw: &Hardware,
+        stage: &StagePlan,
+    ) -> Vec<PlaneCompositionSettings> {
+        plane_settings_for(hw, stage, &StageKind::classify(stage))
+    }
+
     /// Lists hardware-admitted cube-scope settings for `stage`.
-    pub fn cube_settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
-        match StageKind::classify(stage) {
-            StageKind::DualContraction(_) => DualContractPreparer::cube_settings(hw),
-            StageKind::DualContractionGrad(specs) => {
-                DualContractGradPreparer::cube_settings(hw, &specs)
-            }
-            StageKind::Contract(_) => ContractSpecs::cube_settings(hw),
-            StageKind::WindowReduce(_) => WindowReduceSpecs::default_settings(),
-            StageKind::ResampledReduce(_) => ResampledReduceSpecs::default_settings(),
-            StageKind::Selection => selection_cube_settings(hw, stage),
-            StageKind::Reduce if supports_plane_reduce(hw, stage) => {
-                cube_settings_for(&DEFAULT_PLANE_COUNTS)
-            }
-            StageKind::RowReduce if RowReduceSpecs::extract(stage).is_ok() => {
-                cube_settings_for(&DEFAULT_PLANE_COUNTS)
-            }
-            StageKind::TileCast(specs)
-                if specs.per_word_count <= hw.properties.hardware.max_vector_size =>
-            {
-                vec![CubeCompositionSettings::DEFAULT]
-            }
-            StageKind::PointwiseMap | StageKind::ZeroFill if MapSpecs::extract(stage).is_ok() => {
-                cube_settings_for(&[1, 4])
-            }
-            StageKind::DomainTransform(specs) if specs.is_cube_stage() => {
-                vec![CubeCompositionSettings::DEFAULT]
-            }
-            _ => Vec::new(),
-        }
+    #[allow(dead_code, reason = "per-scope settings facade")]
+    pub fn cube_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
+        cube_settings_for_kind(hw, stage, &StageKind::classify(stage))
     }
 
     /// Lists hardware-admitted hypercube-scope settings for `stage`.
+    #[allow(dead_code, reason = "per-scope settings facade")]
     pub fn hypercube_settings(
+        &self,
         hw: &Hardware,
         stage: &StagePlan,
     ) -> Vec<HypercubeCompositionSettings> {
-        match StageKind::classify(stage) {
-            StageKind::DualContraction(_) => DualContractPreparer::hypercube_settings(hw),
-            StageKind::DualContractionGrad(specs) => {
-                DualContractGradPreparer::hypercube_settings(hw, &specs)
-            }
-            StageKind::Selection => selection_hypercube_settings(hw, stage),
-            StageKind::Reduce if supports_hypercube_reduce(hw, stage) => {
-                vec![HypercubeCompositionSettings::DEFAULT]
-            }
-            _ => Vec::new(),
+        hypercube_settings_for(hw, stage, &StageKind::classify(stage))
+    }
+}
+
+fn check_nonzero_workers(settings: &ScopeSettings) -> Result<(), Decline> {
+    match settings {
+        ScopeSettings::Unit(unit) if unit.units_per_cube_count == 0 => {
+            Err(Decline::Unserved { why: ZERO_UNITS })
         }
+        ScopeSettings::Plane(plane) if plane.planes_per_cube_count == 0 => {
+            Err(Decline::Unserved { why: ZERO_PLANES })
+        }
+        ScopeSettings::Cube(cube) if cube.planes_per_cube_count == 0 => Err(Decline::Unserved {
+            why: ZERO_CUBE_PLANES,
+        }),
+        ScopeSettings::Hypercube(hc) if hc.planes_per_cube_count == 0 => {
+            Err(Decline::Unserved { why: ZERO_PLANES })
+        }
+        _ => Ok(()),
+    }
+}
+
+fn unit_settings_for(
+    hw: &Hardware,
+    stage: &StagePlan,
+    kind: &StageKind,
+) -> Vec<UnitCompositionSettings> {
+    let supported = match kind {
+        StageKind::DualContraction(_) => return DualContractPreparer::unit_settings(hw),
+        StageKind::DualContractionGrad(specs) => {
+            return DualContractGradPreparer::unit_settings(hw, specs);
+        }
+        StageKind::Generate(_) => return GenerateSpecs::unit_settings(hw),
+        StageKind::UnitIndexCompose(_) => return UnitIndexComposeSpecs::unit_settings(hw),
+        StageKind::UnitStridedCast(_) => return UnitStridedCastSpecs::unit_settings(hw),
+        StageKind::PlaneCopyCast(specs) if specs.paired.is_none() => {
+            return UnitStridedCastSpecs::unit_settings(hw);
+        }
+        StageKind::ZeroFill | StageKind::UnitCodec(_) => true,
+        StageKind::DomainTransform(specs) => specs.is_unit_stage(),
+        StageKind::Selection => {
+            !RadixTopKSpecs::has_runtime_k(stage) && ReduceSpecs::extract(stage).is_ok()
+        }
+        StageKind::Reduce => ReduceSpecs::extract(stage).is_ok(),
+        _ => false,
+    };
+    if !supported {
+        return Vec::new();
+    }
+    let max_units = hw.properties.hardware.max_units_per_cube.max(1);
+    let mut listed: Vec<UnitCompositionSettings> = DEFAULT_UNIT_COUNTS
+        .into_iter()
+        .filter(|&count| count <= max_units)
+        .map(|units_per_cube_count| UnitCompositionSettings {
+            units_per_cube_count,
+            ..UnitCompositionSettings::DEFAULT
+        })
+        .collect();
+    if listed.is_empty() {
+        listed.push(UnitCompositionSettings {
+            units_per_cube_count: max_units,
+            ..UnitCompositionSettings::DEFAULT
+        });
+    }
+    listed
+}
+
+fn plane_settings_for(
+    hw: &Hardware,
+    stage: &StagePlan,
+    kind: &StageKind,
+) -> Vec<PlaneCompositionSettings> {
+    let supported = match kind {
+        StageKind::DualContractionGrad(specs) => {
+            return DualContractGradPreparer::plane_settings(hw, specs);
+        }
+        StageKind::OnlineSoftmaxMerge(_) => {
+            return OnlineSoftmaxMergePreparer::plane_settings(hw);
+        }
+        StageKind::RowDotReduce(_) => return RowDotSpecs::plane_settings(hw),
+        StageKind::PlaneCopyCast(_) => return PlaneCopyCastSpecs::plane_settings(hw),
+        StageKind::Contract(_) => return ContractSpecs::plane_settings(hw),
+        StageKind::Generate(_) => return GenerateSpecs::plane_settings(hw),
+        StageKind::Selection => {
+            !RadixTopKSpecs::has_runtime_k(stage) && supports_plane_reduce(hw, stage)
+        }
+        StageKind::Reduce => supports_plane_reduce(hw, stage),
+        StageKind::RowReduce => {
+            hw.plane_dim().is_ok()
+                && RowReduceSpecs::extract(stage).is_ok_and(|s| s.store == RowStore::Plain)
+        }
+        _ => false,
+    };
+    if !supported {
+        return Vec::new();
+    }
+    DEFAULT_PLANE_COUNTS
+        .into_iter()
+        .map(|planes_per_cube_count| PlaneCompositionSettings {
+            planes_per_cube_count,
+            ..PlaneCompositionSettings::DEFAULT
+        })
+        .collect()
+}
+
+fn cube_settings_for_kind(
+    hw: &Hardware,
+    stage: &StagePlan,
+    kind: &StageKind,
+) -> Vec<CubeCompositionSettings> {
+    match kind {
+        StageKind::DualContraction(_) => DualContractPreparer::cube_settings(hw),
+        StageKind::DualContractionGrad(specs) => DualContractGradPreparer::cube_settings(hw, specs),
+        StageKind::Contract(_) => ContractSpecs::cube_settings(hw),
+        StageKind::WindowReduce(_) => WindowReduceSpecs::default_settings(),
+        StageKind::ResampledReduce(_) => ResampledReduceSpecs::default_settings(),
+        StageKind::Selection => selection_cube_settings(hw, stage),
+        StageKind::Reduce if supports_plane_reduce(hw, stage) => {
+            cube_settings_for(&DEFAULT_PLANE_COUNTS)
+        }
+        StageKind::RowReduce if RowReduceSpecs::extract(stage).is_ok() => {
+            cube_settings_for(&DEFAULT_PLANE_COUNTS)
+        }
+        StageKind::TileCast(specs)
+            if specs.per_word_count <= hw.properties.hardware.max_vector_size =>
+        {
+            vec![CubeCompositionSettings::DEFAULT]
+        }
+        StageKind::PointwiseMap | StageKind::ZeroFill if MapSpecs::extract(stage).is_ok() => {
+            cube_settings_for(&[1, 4])
+        }
+        StageKind::DomainTransform(specs) if specs.is_cube_stage() => {
+            vec![CubeCompositionSettings::DEFAULT]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn hypercube_settings_for(
+    hw: &Hardware,
+    stage: &StagePlan,
+    kind: &StageKind,
+) -> Vec<HypercubeCompositionSettings> {
+    match kind {
+        StageKind::DualContraction(_) => DualContractPreparer::hypercube_settings(hw),
+        StageKind::DualContractionGrad(specs) => {
+            DualContractGradPreparer::hypercube_settings(hw, specs)
+        }
+        StageKind::Selection => selection_hypercube_settings(hw, stage),
+        StageKind::Reduce if supports_hypercube_reduce_inner(hw, stage) => {
+            vec![HypercubeCompositionSettings::DEFAULT]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -950,11 +995,6 @@ fn supports_plane_reduce(hw: &Hardware, stage: &StagePlan) -> bool {
     hw.plane_size().is_ok() && ReduceSpecs::extract(stage).is_ok()
 }
 
-fn supports_hypercube_reduce(hw: &Hardware, stage: &StagePlan) -> bool {
-    matches!(StageKind::classify(stage), StageKind::Reduce)
-        && supports_hypercube_reduce_inner(hw, stage)
-}
-
 fn supports_hypercube_reduce_inner(hw: &Hardware, stage: &StagePlan) -> bool {
     if hw.plane_size().is_err() {
         return false;
@@ -988,11 +1028,15 @@ mod tests {
     use cubek_std::devices;
     use cubek_std::operand::OperandBindingSpec;
 
+    use super::{StagePreparer, ZERO_CUBE_PLANES, ZERO_PLANES, ZERO_UNITS};
     use crate::launch::prepared::PreparedLaunch;
     use crate::plan::ExecutionPlan;
+    use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{Composable, CompositionRecorder, MapOp, ProblemComposition};
-    use crate::routines::HypercubeRoutine;
-    use crate::settings::{CubeCompositionSettings, ScopeSettings, UnitCompositionSettings};
+    use crate::settings::{
+        CubeCompositionSettings, HypercubeCompositionSettings, PlaneCompositionSettings,
+        ScopeSettings, UnitCompositionSettings,
+    };
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -1595,6 +1639,104 @@ mod tests {
         .stages()[0]
             .clone();
 
-        assert!(!HypercubeRoutine::settings(&hw, &stage).is_empty());
+        assert!(
+            !StagePreparer::new()
+                .hypercube_settings(&hw, &stage)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn stage_preparer_all_settings_matches_scope_union_and_declines_zero_workers() {
+        use cubecl::tile::launch::Decline;
+
+        const R: Dimension = Dimension(0);
+        const K: Dimension = Dimension(1);
+        let hw = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[(R, 4), (K, 1024)]));
+        let x = pc.input(&[R, K]);
+        let out = pc.reduce(x, Monoid::Sum, &[K]);
+        pc.output(out).dynamic(&[R, K]);
+        let stage = ExecutionPlan::plan(
+            &hw,
+            pc,
+            &[
+                OperandBindingSpec::plain(x, F32),
+                OperandBindingSpec::plain(out, F32),
+            ],
+        )
+        .expect("sum plans")
+        .stages()[0]
+            .clone();
+
+        let preparer = StagePreparer::new();
+        let expected: Vec<ScopeSettings> = preparer
+            .unit_settings(&hw, &stage)
+            .into_iter()
+            .map(ScopeSettings::Unit)
+            .chain(
+                preparer
+                    .plane_settings(&hw, &stage)
+                    .into_iter()
+                    .map(ScopeSettings::Plane),
+            )
+            .chain(
+                preparer
+                    .cube_settings(&hw, &stage)
+                    .into_iter()
+                    .map(ScopeSettings::Cube),
+            )
+            .chain(
+                preparer
+                    .hypercube_settings(&hw, &stage)
+                    .into_iter()
+                    .map(ScopeSettings::Hypercube),
+            )
+            .collect();
+        assert_eq!(preparer.all_settings(&hw, &stage), expected);
+
+        let zero_cases = [
+            (
+                ScopeSettings::Unit(UnitCompositionSettings {
+                    units_per_cube_count: 0,
+                    ..UnitCompositionSettings::DEFAULT
+                }),
+                ZERO_UNITS,
+            ),
+            (
+                ScopeSettings::Plane(PlaneCompositionSettings {
+                    planes_per_cube_count: 0,
+                    ..PlaneCompositionSettings::DEFAULT
+                }),
+                ZERO_PLANES,
+            ),
+            (
+                ScopeSettings::Cube(CubeCompositionSettings {
+                    planes_per_cube_count: 0,
+                    ..CubeCompositionSettings::DEFAULT
+                }),
+                ZERO_CUBE_PLANES,
+            ),
+            (
+                ScopeSettings::Hypercube(HypercubeCompositionSettings {
+                    planes_per_cube_count: 0,
+                    ..HypercubeCompositionSettings::DEFAULT
+                }),
+                ZERO_PLANES,
+            ),
+        ];
+        for (settings, expected_why) in zero_cases {
+            let err = preparer
+                .prepare(
+                    &hw,
+                    &stage,
+                    &settings,
+                    WorkspacePolicy::Unbounded,
+                    None,
+                    false,
+                )
+                .expect_err("zero-worker settings must decline");
+            assert!(matches!(err, Decline::Unserved { why } if why == expected_why));
+        }
     }
 }

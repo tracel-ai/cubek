@@ -96,23 +96,6 @@ impl HypercubeMergeArgs {
     }
 }
 
-#[derive(Debug)]
-struct PreparedLaunchInner {
-    blueprint: CompositionBlueprint,
-    concrete_space: Space,
-    grid: Grid,
-    output_shape: SinkOutputShape,
-    operand_widths: Option<[usize; 3]>,
-    masks_out: bool,
-    uses_tma_store: bool,
-    supports_sink: bool,
-    supports_region_handoff: bool,
-    bind_meta: Option<Box<StageBindMeta>>,
-    workspace_bytes: usize,
-    workspace_layout: Option<WorkspaceLayout>,
-    estimate: Option<KernelEstimate>,
-}
-
 /// Shared, validated, client-independent composition launch ready to execute on a matching device.
 ///
 /// Cloning a [`PreparedLaunch`] bumps an internal [`Arc`] reference count with zero allocation and
@@ -133,7 +116,7 @@ struct PreparedLaunchInner {
 ///   `slots` or `arrivals`.
 #[derive(Debug, Clone)]
 pub struct PreparedLaunch {
-    inner: Arc<PreparedLaunchInner>,
+    inner: Arc<PreparedStage>,
 }
 
 impl PreparedLaunch {
@@ -467,21 +450,7 @@ impl PreparedLaunch {
     /// Wraps a purely prepared [`PreparedStage`] in a shared [`PreparedLaunch`] handle.
     pub(crate) fn from_stage(stage: PreparedStage) -> Self {
         Self {
-            inner: Arc::new(PreparedLaunchInner {
-                blueprint: stage.blueprint,
-                concrete_space: stage.concrete_space,
-                grid: stage.grid,
-                output_shape: stage.output_shape,
-                operand_widths: stage.operand_widths,
-                masks_out: stage.masks_out,
-                uses_tma_store: stage.uses_tma_store,
-                supports_sink: stage.supports_sink,
-                supports_region_handoff: stage.supports_region_handoff,
-                bind_meta: stage.bind_meta,
-                workspace_bytes: stage.workspace_bytes,
-                workspace_layout: stage.workspace_layout,
-                estimate: stage.estimate,
-            }),
+            inner: Arc::new(stage),
         }
     }
 }
@@ -526,7 +495,7 @@ fn probe_cube_staged_registers_inner<P: Composable + ?Sized>(
     reason = "delegated raw execution precondition check and dispatch"
 )]
 fn execute_raw_inner<O: DestinationLaunch, I: TileOperand>(
-    inner: &PreparedLaunchInner,
+    inner: &PreparedStage,
     client: &Client,
     operands: LaunchOperands,
     unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
@@ -583,7 +552,7 @@ fn execute_raw_inner<O: DestinationLaunch, I: TileOperand>(
     reason = "delegated hypercube precondition check and dispatch"
 )]
 fn execute_hypercube_inner<O: DestinationLaunch, I: TileOperand>(
-    inner: &PreparedLaunchInner,
+    inner: &PreparedStage,
     client: &Client,
     operands: LaunchOperands,
     unbound_in: Option<<I::Arg as LaunchArg>::RuntimeArg>,
@@ -632,7 +601,7 @@ fn execute_hypercube_inner<O: DestinationLaunch, I: TileOperand>(
 }
 
 fn check_hypercube_preconditions(
-    inner: &PreparedLaunchInner,
+    inner: &PreparedStage,
     output_width_count: usize,
     operands: &KernelOperandsLaunch,
     merge: &HypercubeMergeArgs,
@@ -764,7 +733,7 @@ fn check_execute_preconditions(
 }
 
 fn check_raw_node_preconditions(
-    inner: &PreparedLaunchInner,
+    inner: &PreparedStage,
     has_aux_out: bool,
     raw_outputs: Option<&RawOutputsLaunch>,
 ) -> Result<(), Decline> {
@@ -843,7 +812,7 @@ mod tests {
     use crate::launch::raw_outputs::RawOutputsLaunch;
     use crate::launch::raw_tensor::RawTensorLaunch;
     use crate::plan::ExecutionPlan;
-    use crate::prepare::stage::PreparedStage;
+    use crate::prepare::stage::StagePreparer;
     use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
     use crate::settings::{
@@ -912,15 +881,16 @@ mod tests {
             ..HypercubeCompositionSettings::DEFAULT
         });
         let partial_launch = PreparedLaunch::from_stage(
-            PreparedStage::prepare(
-                &h100,
-                &stage,
-                &partial_settings,
-                WorkspacePolicy::Unbounded,
-                None,
-                false,
-            )
-            .expect("partial launch prepares"),
+            StagePreparer::new()
+                .prepare(
+                    &h100,
+                    &stage,
+                    &partial_settings,
+                    WorkspacePolicy::Unbounded,
+                    None,
+                    false,
+                )
+                .expect("partial launch prepares"),
         );
 
         let la_settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
@@ -931,15 +901,16 @@ mod tests {
             ..HypercubeCompositionSettings::DEFAULT
         });
         let la_launch = PreparedLaunch::from_stage(
-            PreparedStage::prepare(
-                &h100,
-                &stage,
-                &la_settings,
-                WorkspacePolicy::Unbounded,
-                None,
-                false,
-            )
-            .expect("last-arrival launch prepares"),
+            StagePreparer::new()
+                .prepare(
+                    &h100,
+                    &stage,
+                    &la_settings,
+                    WorkspacePolicy::Unbounded,
+                    None,
+                    false,
+                )
+                .expect("last-arrival launch prepares"),
         );
 
         let empty_ops = KernelOperandsLaunch::empty();
@@ -1115,15 +1086,16 @@ mod tests {
         .stages()[0]
             .clone();
         let merge_launch = PreparedLaunch::from_stage(
-            PreparedStage::prepare(
-                &h100,
-                &merge_stage,
-                &ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
-                WorkspacePolicy::Absent,
-                None,
-                false,
-            )
-            .expect("merge prepares"),
+            StagePreparer::new()
+                .prepare(
+                    &h100,
+                    &merge_stage,
+                    &ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
+                    WorkspacePolicy::Absent,
+                    None,
+                    false,
+                )
+                .expect("merge prepares"),
         );
         let missing_raw3 =
             RawOutputsLaunch::partial_slots(dummy_raw(), dummy_raw(), dummy_raw(), None, None);
@@ -1196,22 +1168,23 @@ mod tests {
 
         let col_stage = build_grad_stage(false);
         let cube_direct = PreparedLaunch::from_stage(
-            PreparedStage::prepare(
-                &h100,
-                &col_stage,
-                &ScopeSettings::Cube(CubeCompositionSettings {
-                    dual_contract_grad: Some(CubeDualContractGradSettings::Col {
-                        microkernel: CubeColGradMicrokernelSettings::DEFAULT,
-                        pipelining: Pipelining::SINGLE,
-                        heads_apart: false,
+            StagePreparer::new()
+                .prepare(
+                    &h100,
+                    &col_stage,
+                    &ScopeSettings::Cube(CubeCompositionSettings {
+                        dual_contract_grad: Some(CubeDualContractGradSettings::Col {
+                            microkernel: CubeColGradMicrokernelSettings::DEFAULT,
+                            pipelining: Pipelining::SINGLE,
+                            heads_apart: false,
+                        }),
+                        ..CubeCompositionSettings::DEFAULT
                     }),
-                    ..CubeCompositionSettings::DEFAULT
-                }),
-                WorkspacePolicy::Absent,
-                None,
-                false,
-            )
-            .expect("cube direct col grad prepares"),
+                    WorkspacePolicy::Absent,
+                    None,
+                    false,
+                )
+                .expect("cube direct col grad prepares"),
         );
         assert!(matches!(
             check_raw_node_preconditions(&cube_direct.inner, false, None),
@@ -1223,22 +1196,23 @@ mod tests {
         assert!(check_raw_node_preconditions(&cube_direct.inner, true, None).is_ok());
 
         let cube_atomic = PreparedLaunch::from_stage(
-            PreparedStage::prepare(
-                &h100,
-                &col_stage,
-                &ScopeSettings::Cube(CubeCompositionSettings {
-                    dual_contract_grad: Some(CubeDualContractGradSettings::Col {
-                        microkernel: CubeColGradMicrokernelSettings::DEFAULT,
-                        pipelining: Pipelining::SINGLE,
-                        heads_apart: true,
+            StagePreparer::new()
+                .prepare(
+                    &h100,
+                    &col_stage,
+                    &ScopeSettings::Cube(CubeCompositionSettings {
+                        dual_contract_grad: Some(CubeDualContractGradSettings::Col {
+                            microkernel: CubeColGradMicrokernelSettings::DEFAULT,
+                            pipelining: Pipelining::SINGLE,
+                            heads_apart: true,
+                        }),
+                        ..CubeCompositionSettings::DEFAULT
                     }),
-                    ..CubeCompositionSettings::DEFAULT
-                }),
-                WorkspacePolicy::Absent,
-                None,
-                false,
-            )
-            .expect("cube atomic col grad prepares"),
+                    WorkspacePolicy::Absent,
+                    None,
+                    false,
+                )
+                .expect("cube atomic col grad prepares"),
         );
         assert!(matches!(
             check_raw_node_preconditions(
@@ -1258,22 +1232,23 @@ mod tests {
             HypercubeDualContractGradSettings::listed_microkernels(&h100)
                 .into_iter()
                 .find_map(|microkernel| {
-                    PreparedStage::prepare(
-                        &h100,
-                        &joint_stage,
-                        &ScopeSettings::Hypercube(HypercubeCompositionSettings {
-                            dual_contract_grad: Some(HypercubeDualContractGradSettings {
-                                microkernel,
-                                pipelining: Pipelining::SINGLE,
-                                heads_apart: true,
+                    StagePreparer::new()
+                        .prepare(
+                            &h100,
+                            &joint_stage,
+                            &ScopeSettings::Hypercube(HypercubeCompositionSettings {
+                                dual_contract_grad: Some(HypercubeDualContractGradSettings {
+                                    microkernel,
+                                    pipelining: Pipelining::SINGLE,
+                                    heads_apart: true,
+                                }),
+                                ..HypercubeCompositionSettings::DEFAULT
                             }),
-                            ..HypercubeCompositionSettings::DEFAULT
-                        }),
-                        WorkspacePolicy::Absent,
-                        None,
-                        false,
-                    )
-                    .ok()
+                            WorkspacePolicy::Absent,
+                            None,
+                            false,
+                        )
+                        .ok()
                 })
                 .expect("at least one listed hypercube joint grad setting prepares"),
         );

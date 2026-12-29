@@ -14,7 +14,7 @@ use cubek_std::sink::SinkContract;
 use crate::digest::DigestHasher;
 use crate::launch::prepared::PreparedLaunch;
 use crate::plan::ExecutionPlan;
-use crate::prepare::stage::PreparedStage;
+use crate::prepare::stage::StagePreparer;
 use crate::prepare::workspace::WorkspacePolicy;
 use crate::problem::{Composable, CompositionRecorder};
 use crate::settings::{
@@ -411,7 +411,7 @@ fn prepare_uncached<P: Composable + ?Sized>(
         });
     };
     let prepared =
-        PreparedStage::prepare(hw, stage, settings, workspace, contract, include_estimate)?;
+        StagePreparer::new().prepare(hw, stage, settings, workspace, contract, include_estimate)?;
     Ok(PreparedLaunch::from_stage(prepared))
 }
 

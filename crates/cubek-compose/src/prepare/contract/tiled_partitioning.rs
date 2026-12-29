@@ -2,7 +2,7 @@
 //! dimensions, rows kind, grouped-rows metadata, and storage-tile overhang validation.
 
 use cubecl::CubeCount;
-use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
 use cubecl::tile::{Dimension, Level, Levels, Partitioning, Space};
 use cubecl::zspace::metadata::Metadata;
@@ -14,6 +14,8 @@ use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::BlockScales;
 use cubek_std::layout::tile_order::{self, TileOrder};
 use cubek_std::matmul_dimensions::{K, KB, KI, M, MB, MI, N, NB, NI, S, blocked};
+
+use crate::prepare::extract::StageExtractor;
 
 use super::specs::{
     MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED, MATMUL_PACKED_WALK_PAST_K,
@@ -207,9 +209,12 @@ impl TiledPartitioning {
         operand: MatmulOperand,
         dimension: Dimension,
     ) {
-        if self.overhangs(dimension) {
-            vectorization.require(VectorRequirement::masked(operand, self.space(), dimension));
-        }
+        StageExtractor::apply_overhang_masks(
+            vectorization,
+            &self.partitioning,
+            dimension,
+            &[operand],
+        );
     }
 
     /// Checks that a block-split walk does not overhang `KB` or `KI`.
@@ -331,6 +336,29 @@ impl TiledPartitioning {
             }
         }
         Ok(())
+    }
+
+    /// Checks storage tiles with field-level block scales on both inputs, delegating to
+    /// [`check_storage_tiles`](Self::check_storage_tiles).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MATMUL_STORAGE_TILE_OVERHANGS`] when a bind-time storage-tile overhang would fire.
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub fn check_field_storage_tiles(
+        &self,
+        problem: &TiledContractProblem,
+        blocks: Option<&MatmulBlocks>,
+        widths: MatmulOperands<usize>,
+        cube_count: &CubeCount,
+    ) -> Result<(), Decline> {
+        self.check_storage_tiles(
+            problem,
+            blocks,
+            widths,
+            MatmulOperands::all(BlockScales::Fields),
+            cube_count,
+        )
     }
 }
 

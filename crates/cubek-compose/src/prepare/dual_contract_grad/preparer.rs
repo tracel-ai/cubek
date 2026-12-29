@@ -945,7 +945,7 @@ mod tests {
     };
     use crate::prepare::dual_contract_grad::specs::DualContractGradRole;
     use crate::prepare::dual_contract_grad::{DualContractGradPreparer, DualContractGradSpecs};
-    use crate::prepare::stage::PreparedStage;
+    use crate::prepare::stage::StagePreparer;
     use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
     use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
@@ -1218,15 +1218,16 @@ mod tests {
                 }
 
                 let prepared = PreparedLaunch::from_stage(
-                    PreparedStage::prepare(
-                        &hw,
-                        &stage,
-                        &ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
-                        WorkspacePolicy::Absent,
-                        None,
-                        false,
-                    )
-                    .expect("PreparedLaunch unit dual grad"),
+                    StagePreparer::new()
+                        .prepare(
+                            &hw,
+                            &stage,
+                            &ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
+                            WorkspacePolicy::Absent,
+                            None,
+                            false,
+                        )
+                        .expect("PreparedLaunch unit dual grad"),
                 );
                 assert!(prepared.dual_contract_grad_meta().is_some());
             }

@@ -14,8 +14,8 @@ use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::planning::StagePlan;
-use crate::prepare::PreparedStage;
 use crate::prepare::workspace::WorkspacePolicy;
+use crate::prepare::{PreparedStage, StagePreparer};
 use crate::settings::{ScopeSettings, UnitCompositionSettings};
 
 /// Canonical unit-scope routine: enumerates settings, prepares, and launches unit-scope stages
@@ -27,8 +27,9 @@ pub struct UnitRoutine;
 
 impl UnitRoutine {
     /// Lists hardware-admitted unit-scope settings for `stage`.
+    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
     pub fn settings(hw: &Hardware, stage: &StagePlan) -> Vec<UnitCompositionSettings> {
-        PreparedStage::unit_settings(hw, stage)
+        StagePreparer::new().unit_settings(hw, stage)
     }
 
     /// Purely prepares a unit-scope `stage` on `hw` under `settings`.
@@ -37,6 +38,7 @@ impl UnitRoutine {
     ///
     /// Returns [`Decline::Unserved`] when `stage` is not a supported unit reduction or zero-fill
     /// stage, when `hw` declines the microkernel or grid, or when `contract` is violated.
+    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
     pub fn prepare(
         hw: &Hardware,
         stage: &StagePlan,
@@ -44,7 +46,7 @@ impl UnitRoutine {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        PreparedStage::prepare_classified(
+        StagePreparer::new().prepare(
             hw,
             stage,
             &ScopeSettings::Unit(*settings),

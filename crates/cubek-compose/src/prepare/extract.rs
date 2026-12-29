@@ -1,13 +1,16 @@
 //! Shared stage-operand extraction, dynamic-dimension tagging, alignment, and launch finalization.
 
 use cubecl::ir::ElemType;
+use cubecl::quant::scheme::QuantStore;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::CubeOrder;
 use cubecl::tile::{Dimension, Partitioning};
 use cubek_std::Hardware;
 use cubek_std::microkernel::KernelEstimate;
-use cubek_std::operand::{OperandBindingSpec, OperandSpec, TensorId};
+use cubek_std::operand::{
+    OperandBindingSpec, OperandSpec, ProjectionKind, TensorId, WindowDirection,
+};
 use cubek_std::routine::{CubeResources, Grid};
 use cubek_std::scope::Scope;
 use cubek_std::sink::{SinkContract, SinkError, SinkOutputShape};
@@ -78,6 +81,22 @@ pub struct StageLaunch {
     pub workspace_layout: Option<WorkspaceLayout>,
 }
 
+/// Borrowed view of a [`ProjectionKind::Windowed`] operand projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "shared crate-internal helper")]
+pub struct WindowedProjectionView<'a> {
+    /// Stride along each windowed axis, in elements.
+    pub stride_counts: &'a [usize],
+    /// Dilation along each windowed axis, in elements.
+    pub dilation_counts: &'a [usize],
+    /// Padding along each windowed axis, in elements.
+    pub padding_counts: &'a [usize],
+    /// Traversal direction of the sliding window.
+    pub direction: WindowDirection,
+    /// Whether stride phases are split into disjoint phase groups.
+    pub is_phased: bool,
+}
+
 /// Operand specification and optional runtime binding extracted for one tensor id.
 #[derive(Clone, Copy)]
 pub struct ExtractedOperand<'a> {
@@ -91,6 +110,153 @@ impl<'a> ExtractedOperand<'a> {
     /// Returns the runtime binding specification or [`Decline::Unserved`] with `why`.
     pub fn binding_or(&self, why: &'static str) -> Result<&'a OperandBindingSpec, Decline> {
         self.binding.ok_or(Decline::Unserved { why })
+    }
+
+    /// Returns `true` when this operand uses [`ProjectionKind::Direct`].
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub fn is_direct_projection(&self) -> bool {
+        matches!(self.spec.projection, ProjectionKind::Direct)
+    }
+
+    /// Returns a borrowed [`WindowedProjectionView`] or [`Decline::Unserved`] with `why`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `why` when the operand projection is not windowed.
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub fn windowed_projection(
+        &self,
+        why: &'static str,
+    ) -> Result<WindowedProjectionView<'a>, Decline> {
+        match &self.spec.projection {
+            ProjectionKind::Windowed {
+                stride_counts,
+                dilation_counts,
+                padding_counts,
+                direction,
+                is_phased,
+            } => Ok(WindowedProjectionView {
+                stride_counts: stride_counts.as_slice(),
+                dilation_counts: dilation_counts.as_slice(),
+                padding_counts: padding_counts.as_slice(),
+                direction: *direction,
+                is_phased: *is_phased,
+            }),
+            _ => Err(Decline::Unserved { why }),
+        }
+    }
+
+    /// Returns `(run_dim, total_extent_count)` when this operand uses
+    /// [`ProjectionKind::RunDelimited`].
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub fn run_delimited(&self) -> Option<(Dimension, Option<usize>)> {
+        match self.spec.projection {
+            ProjectionKind::RunDelimited {
+                run_dim,
+                total_extent_count,
+                ..
+            } => Some((run_dim, total_extent_count)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this operand has a binding stored under [`QuantStore::Native`].
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub fn is_native_store(&self) -> bool {
+        self.binding
+            .is_some_and(|binding| binding.scheme.store == QuantStore::Native)
+    }
+
+    /// Returns the runtime binding when stored under [`QuantStore::Native`], or
+    /// [`Decline::Unserved`] with `why`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `why` when unbound or stored non-natively.
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub fn native_binding(&self, why: &'static str) -> Result<&'a OperandBindingSpec, Decline> {
+        let binding = self.binding_or(why)?;
+        match binding.scheme.store == QuantStore::Native {
+            true => Ok(binding),
+            false => Err(Decline::Unserved { why }),
+        }
+    }
+
+    /// Returns the floating-point storage [`ElemType`] of a native binding, or
+    /// [`Decline::Unserved`] with `why`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `why` when unbound, non-native, or non-floating-point.
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub fn native_float_elem(&self, why: &'static str) -> Result<ElemType, Decline> {
+        let binding = self.native_binding(why)?;
+        match binding.storage_elem.is_float() {
+            true => Ok(binding.storage_elem),
+            false => Err(Decline::Unserved { why }),
+        }
+    }
+
+    /// Returns the native binding when its storage element equals `expected`, or
+    /// [`Decline::Unserved`] with `why`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `why` when unbound, non-native, or element types differ.
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub fn native_elem_matching(
+        &self,
+        expected: ElemType,
+        why: &'static str,
+    ) -> Result<&'a OperandBindingSpec, Decline> {
+        let binding = self.native_binding(why)?;
+        match binding.storage_elem == expected {
+            true => Ok(binding),
+            false => Err(Decline::Unserved { why }),
+        }
+    }
+
+    /// Returns the operand's dimensions when it is non-scalar, or [`Decline::Unserved`] with `why`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `why` when the operand is a scalar leaf.
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub fn non_scalar_dims(&self, why: &'static str) -> Result<&'a [Dimension], Decline> {
+        match self.spec.is_scalar {
+            false => Ok(self.spec.dims.as_slice()),
+            true => Err(Decline::Unserved { why }),
+        }
+    }
+
+    /// Checks that this operand's dimensions equal `expected`, returning [`Decline::Unserved`]
+    /// with `why` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `why` when the dimensions differ from `expected`.
+    pub fn require_dims(&self, expected: &[Dimension], why: &'static str) -> Result<(), Decline> {
+        match self.spec.dims.as_slice() == expected {
+            true => Ok(()),
+            false => Err(Decline::Unserved { why }),
+        }
+    }
+
+    /// Checks that this operand is a bound scalar integer operand and returns its storage
+    /// [`ElemType`], or [`Decline::Unserved`] with `why`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] with `why` when unbound, non-scalar, or non-integer.
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub fn require_scalar_int(&self, why: &'static str) -> Result<ElemType, Decline> {
+        let binding = self.binding_or(why)?;
+        let elem = binding.storage_elem;
+        let is_int = matches!(elem, ElemType::Int(_) | ElemType::UInt(_));
+        match self.spec.is_scalar && is_int {
+            true => Ok(elem),
+            false => Err(Decline::Unserved { why }),
+        }
     }
 }
 
@@ -109,10 +275,10 @@ impl<'a> StageExtractor<'a> {
 
     /// Returns the sole node of `stage`, or [`Decline::Unserved`] with `why`.
     pub fn single_node(&self, why: &'static str) -> Result<&'a ProblemNode, Decline> {
-        match self.stage.problem.nodes() {
-            [node] => Ok(node),
-            _ => Err(Decline::Unserved { why }),
-        }
+        self.stage
+            .problem
+            .sole_node()
+            .ok_or(Decline::Unserved { why })
     }
 
     /// Extracts operand metadata and optional runtime binding for `id`, returning
@@ -148,10 +314,8 @@ impl<'a> StageExtractor<'a> {
         why: &'static str,
     ) -> Result<&'a OperandSpec, Decline> {
         let extracted = self.extract_operand(id, why)?;
-        match extracted.spec.dims.as_slice() == expected {
-            true => Ok(extracted.spec),
-            false => Err(Decline::Unserved { why }),
-        }
+        extracted.require_dims(expected, why)?;
+        Ok(extracted.spec)
     }
 
     /// Finds the optional runtime binding specification for `id`.
@@ -244,6 +408,26 @@ impl<'a> StageExtractor<'a> {
             }),
         }
         binding
+    }
+
+    /// Adds masked vectorization requirements for every operand in `operands` along `dim` when
+    /// `partitioning` overhangs `dim`.
+    pub fn apply_overhang_masks<O: Copy + Eq>(
+        vectorization: &mut Vectorization<O>,
+        partitioning: &Partitioning,
+        dim: Dimension,
+        operands: &[O],
+    ) {
+        if !partitioning.overhangs(dim) {
+            return;
+        }
+        for &operand in operands {
+            vectorization.require(VectorRequirement::masked(
+                operand,
+                partitioning.space(),
+                dim,
+            ));
+        }
     }
 
     /// Returns a clone of `partitioning` with `dynamic` marked as runtime-dynamic dimensions.
@@ -531,18 +715,40 @@ fn validate_sink_output(
 
 #[cfg(test)]
 mod tests {
-    use super::StageExtractor;
-    use cubecl::ir::{ElemType, FloatKind};
-    use cubecl::tile::launch::Vectorization;
+    use super::{ExtractedOperand, StageExtractor, WindowedProjectionView};
+    use cubecl::ir::{ElemType, FloatKind, IntKind, UIntKind};
+    use cubecl::quant::scheme::{QuantScheme, QuantStore, QuantValue};
+    use cubecl::tile::launch::{Decline, Vectorization};
     use cubecl::tile::layout::ElemAlignment;
-    use cubek_std::operand::{OperandBindingSpec, TensorId};
+    use cubecl::tile::{Dimension, Levels, Partitioning, Space};
+    use cubek_std::layout::ColumnRoles;
+    use cubek_std::operand::{
+        OperandBindingSpec, OperandSpec, ProjectionKind, TensorId, WindowDirection,
+    };
     use cubek_std::tensor::Placement;
+
+    const WHY: &str = "precondition failed";
+    const F32: ElemType = ElemType::Float(FloatKind::F32);
+    const F16: ElemType = ElemType::Float(FloatKind::F16);
+    const I32: ElemType = ElemType::Int(IntKind::I32);
+    const U32: ElemType = ElemType::UInt(UIntKind::U32);
+    const D0: Dimension = Dimension(0);
+    const D1: Dimension = Dimension(1);
+
+    fn spec(dims: &[Dimension], projection: ProjectionKind, is_scalar: bool) -> OperandSpec {
+        OperandSpec {
+            id: TensorId::new(0),
+            dims: dims.to_vec(),
+            projection,
+            roles: ColumnRoles::Single,
+            is_scalar,
+        }
+    }
 
     #[test]
     fn alignment_bytes_still_applies_placement_start_offset() {
-        let f32_elem = ElemType::Float(FloatKind::F32);
         let mut binding =
-            OperandBindingSpec::plain(TensorId::new(0), f32_elem).with_placement(Placement {
+            OperandBindingSpec::plain(TensorId::new(0), F32).with_placement(Placement {
                 elem_alignment: ElemAlignment::dense_rows(16),
                 start_bytes: 4,
             });
@@ -553,8 +759,150 @@ mod tests {
             &mut vectorization,
             0u8,
             &binding,
-            f32_elem.size(),
+            F32.size(),
         );
         assert_eq!(vectorization.width(0u8, |_| 4), 1);
+    }
+
+    #[test]
+    fn extracted_operand_queries_enforce_preconditions() {
+        let direct_spec = spec(&[D0, D1], ProjectionKind::Direct, false);
+        let windowed_spec = spec(
+            &[D0, D1],
+            ProjectionKind::Windowed {
+                stride_counts: vec![2],
+                dilation_counts: vec![1],
+                padding_counts: vec![0],
+                direction: WindowDirection::Gradient,
+                is_phased: true,
+            },
+            false,
+        );
+        let run_spec = spec(
+            &[D0],
+            ProjectionKind::RunDelimited {
+                ends_input: TensorId::new(1),
+                run_dim: D0,
+                total_extent_count: Some(64),
+            },
+            false,
+        );
+        let scalar_spec = spec(&[], ProjectionKind::Direct, true);
+
+        let f32_bind = OperandBindingSpec::plain(TensorId::new(0), F32);
+        let i32_bind = OperandBindingSpec::plain(TensorId::new(0), I32);
+        let u32_bind = OperandBindingSpec::plain(TensorId::new(0), U32);
+        let packed_bind = OperandBindingSpec::stored(
+            TensorId::new(0),
+            U32,
+            QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0)),
+        );
+
+        let direct = ExtractedOperand {
+            spec: &direct_spec,
+            binding: Some(&f32_bind),
+        };
+        assert!(direct.is_direct_projection());
+        assert_eq!(direct.run_delimited(), None);
+        assert!(matches!(
+            direct.windowed_projection(WHY),
+            Err(Decline::Unserved { why: WHY })
+        ));
+        assert!(direct.is_native_store());
+        assert_eq!(direct.native_binding(WHY), Ok(&f32_bind));
+        assert_eq!(direct.native_float_elem(WHY), Ok(F32));
+        assert_eq!(direct.native_elem_matching(F32, WHY), Ok(&f32_bind));
+        assert!(matches!(
+            direct.native_elem_matching(F16, WHY),
+            Err(Decline::Unserved { why: WHY })
+        ));
+        assert_eq!(direct.non_scalar_dims(WHY), Ok(&[D0, D1][..]));
+        assert_eq!(direct.require_dims(&[D0, D1], WHY), Ok(()));
+        assert!(matches!(
+            direct.require_dims(&[D0], WHY),
+            Err(Decline::Unserved { why: WHY })
+        ));
+        assert!(matches!(
+            direct.require_scalar_int(WHY),
+            Err(Decline::Unserved { why: WHY })
+        ));
+
+        let windowed = ExtractedOperand {
+            spec: &windowed_spec,
+            binding: None,
+        };
+        assert!(!windowed.is_direct_projection());
+        assert!(!windowed.is_native_store());
+        assert_eq!(
+            windowed.windowed_projection(WHY),
+            Ok(WindowedProjectionView {
+                stride_counts: &[2],
+                dilation_counts: &[1],
+                padding_counts: &[0],
+                direction: WindowDirection::Gradient,
+                is_phased: true,
+            })
+        );
+        assert!(matches!(
+            windowed.native_binding(WHY),
+            Err(Decline::Unserved { why: WHY })
+        ));
+
+        let run = ExtractedOperand {
+            spec: &run_spec,
+            binding: Some(&packed_bind),
+        };
+        assert_eq!(run.run_delimited(), Some((D0, Some(64))));
+        assert!(!run.is_native_store());
+        assert!(matches!(
+            run.native_binding(WHY),
+            Err(Decline::Unserved { why: WHY })
+        ));
+
+        let scalar_i32 = ExtractedOperand {
+            spec: &scalar_spec,
+            binding: Some(&i32_bind),
+        };
+        assert_eq!(scalar_i32.require_scalar_int(WHY), Ok(I32));
+        assert!(matches!(
+            scalar_i32.non_scalar_dims(WHY),
+            Err(Decline::Unserved { why: WHY })
+        ));
+        assert!(matches!(
+            scalar_i32.native_float_elem(WHY),
+            Err(Decline::Unserved { why: WHY })
+        ));
+
+        let scalar_u32 = ExtractedOperand {
+            spec: &scalar_spec,
+            binding: Some(&u32_bind),
+        };
+        assert_eq!(scalar_u32.require_scalar_int(WHY), Ok(U32));
+
+        let scalar_f32 = ExtractedOperand {
+            spec: &scalar_spec,
+            binding: Some(&f32_bind),
+        };
+        assert!(matches!(
+            scalar_f32.require_scalar_int(WHY),
+            Err(Decline::Unserved { why: WHY })
+        ));
+    }
+
+    #[test]
+    fn apply_overhang_masks_constrains_width_only_when_overhanging() {
+        let levels = Levels::leaf(&[(D0, 4)]).cubes(&[D0]).build();
+        let exact = Partitioning::new(Space::new(&[(D0, 16)]), levels.clone());
+        let overhang = Partitioning::new(Space::new(&[(D0, 13)]), levels);
+
+        let mut exact_vec = Vectorization::new();
+        StageExtractor::apply_overhang_masks(&mut exact_vec, &exact, D0, &[0u8, 1u8]);
+        assert_eq!(exact_vec.width(0u8, |_| 4), 4);
+        assert_eq!(exact_vec.width(1u8, |_| 4), 4);
+
+        let mut overhang_vec = Vectorization::new();
+        StageExtractor::apply_overhang_masks(&mut overhang_vec, &overhang, D0, &[0u8, 1u8]);
+        assert_eq!(overhang_vec.width(0u8, |_| 4), 1);
+        assert_eq!(overhang_vec.width(1u8, |_| 4), 1);
     }
 }

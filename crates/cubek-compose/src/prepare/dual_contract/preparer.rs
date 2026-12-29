@@ -1227,7 +1227,7 @@ mod tests {
     };
     use crate::prepare::dual_contract::specs::{DualContractCacheLayout, DualContractQueryLayout};
     use crate::prepare::dual_contract::{DUAL_CONTRACT_WORKSPACE_ABSENT, DualContractSpecs};
-    use crate::prepare::stage::PreparedStage;
+    use crate::prepare::stage::StagePreparer;
     use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
     use crate::routines::{CubeRoutine, HypercubeRoutine, UnitRoutine};
@@ -1684,15 +1684,16 @@ mod tests {
 
             // PreparedLaunch exposes dual_contract_meta cleanly.
             let prepared = PreparedLaunch::from_stage(
-                PreparedStage::prepare(
-                    &hw,
-                    &stage,
-                    &ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
-                    WorkspacePolicy::Absent,
-                    None,
-                    false,
-                )
-                .expect("PreparedLaunch unit dual contract"),
+                StagePreparer::new()
+                    .prepare(
+                        &hw,
+                        &stage,
+                        &ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
+                        WorkspacePolicy::Absent,
+                        None,
+                        false,
+                    )
+                    .expect("PreparedLaunch unit dual contract"),
             );
             assert!(prepared.dual_contract_meta().is_some());
         }

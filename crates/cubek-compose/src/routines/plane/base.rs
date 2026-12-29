@@ -14,8 +14,8 @@ use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::planning::StagePlan;
-use crate::prepare::PreparedStage;
 use crate::prepare::workspace::WorkspacePolicy;
+use crate::prepare::{PreparedStage, StagePreparer};
 use crate::settings::{PlaneCompositionSettings, ScopeSettings};
 
 /// Canonical plane-scope routine: enumerates settings, prepares, and launches plane-scope stages
@@ -25,8 +25,9 @@ pub struct PlaneRoutine;
 
 impl PlaneRoutine {
     /// Lists hardware-admitted plane-scope settings for `stage`.
+    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
     pub fn settings(hw: &Hardware, stage: &StagePlan) -> Vec<PlaneCompositionSettings> {
-        PreparedStage::plane_settings(hw, stage)
+        StagePreparer::new().plane_settings(hw, stage)
     }
 
     /// Purely prepares a plane-scope `stage` on `hw` under `settings`.
@@ -36,6 +37,7 @@ impl PlaneRoutine {
     /// Returns [`Decline::Unserved`] when `stage` is not a supported plane reduction or
     /// plain-store row reduction, when `hw` lacks committed plane width, or when `contract` is
     /// violated.
+    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
     pub fn prepare(
         hw: &Hardware,
         stage: &StagePlan,
@@ -43,7 +45,7 @@ impl PlaneRoutine {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        PreparedStage::prepare_classified(
+        StagePreparer::new().prepare(
             hw,
             stage,
             &ScopeSettings::Plane(*settings),

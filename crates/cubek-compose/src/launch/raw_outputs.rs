@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
+use cubecl::frontend::OwnedTensor;
 use cubecl::tile::launch::{Output, OutputArgs};
-use cubecl::{self as cubecl, CubeType, prelude::*};
+use cubecl::{self as cubecl, CubeType, cube, prelude::*};
 
 use crate::launch::raw_tensor::{RawTensor, RawTensorLaunch};
 
@@ -37,6 +38,59 @@ pub struct RawOutputs {
     pub buf_u32_1: ComptimeOption<Box<[u32]>>,
     /// Writable flat `f32` buffer (for example, NVFP4 per-tensor global scale).
     pub buf_f32_0: ComptimeOption<Box<[f32]>>,
+}
+
+#[cube]
+impl RawOutputs {
+    /// Borrows writable raw tensor slot 0.
+    ///
+    /// # Assumptions
+    ///
+    /// - `raw0` is present at launch time.
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub(crate) fn raw0_ref(&self) -> &RawTensor {
+        self.raw0.as_ref().unwrap()
+    }
+
+    /// Borrows writable raw tensor slot 1.
+    ///
+    /// # Assumptions
+    ///
+    /// - `raw1` is present at launch time.
+    #[allow(dead_code, reason = "shared crate-internal helper")]
+    pub(crate) fn raw1_ref(&self) -> &RawTensor {
+        self.raw1.as_ref().unwrap()
+    }
+}
+
+/// Reinterprets a present optional writable [`RawTensor`] slot as an [`OwnedTensor`] of `C`.
+///
+/// # Assumptions
+///
+/// - `slot` is `Some` and its registered element type and vector width match `C`.
+#[cube]
+#[allow(dead_code, reason = "shared crate-internal helper")]
+pub fn raw_owned<C: CubePrimitive>(slot: &mut ComptimeOption<RawTensor>) -> OwnedTensor<C> {
+    slot.as_mut().unwrap().as_owned::<C>()
+}
+
+/// Reinterprets `raw_outputs.raw0` as an [`OwnedTensor`] of `C`.
+///
+/// # Assumptions
+///
+/// - `raw_outputs` and its `raw0` slot are `Some` and match `C`.
+#[cube]
+#[allow(dead_code, reason = "shared crate-internal helper")]
+pub fn raw0_owned<C: CubePrimitive>(
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+) -> OwnedTensor<C> {
+    raw_outputs
+        .as_mut()
+        .unwrap()
+        .raw0
+        .as_mut()
+        .unwrap()
+        .as_owned::<C>()
 }
 
 #[allow(

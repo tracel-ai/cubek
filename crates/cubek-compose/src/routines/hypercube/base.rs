@@ -14,8 +14,8 @@ use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::planning::StagePlan;
-use crate::prepare::PreparedStage;
 use crate::prepare::workspace::WorkspacePolicy;
+use crate::prepare::{PreparedStage, StagePreparer};
 use crate::settings::{HypercubeCompositionSettings, ScopeSettings};
 
 /// Canonical hypercube-scope routine: enumerates settings, prepares, and launches hypercube-scope
@@ -25,8 +25,9 @@ pub struct HypercubeRoutine;
 
 impl HypercubeRoutine {
     /// Lists hardware-admitted hypercube-scope settings for `stage`.
+    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
     pub fn settings(hw: &Hardware, stage: &StagePlan) -> Vec<HypercubeCompositionSettings> {
-        PreparedStage::hypercube_settings(hw, stage)
+        StagePreparer::new().hypercube_settings(hw, stage)
     }
 
     /// Purely prepares a hypercube-scope `stage` on `hw` under `settings` and `workspace`.
@@ -37,6 +38,7 @@ impl HypercubeRoutine {
     /// reduction, split contraction, forward dual contraction, or joint adjoint dual contraction),
     /// when `hw` lacks cube-meeting or required atomic support, when `workspace` cannot hold the
     /// split partials, or when `contract` is violated.
+    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
     pub fn prepare(
         hw: &Hardware,
         stage: &StagePlan,
@@ -45,7 +47,7 @@ impl HypercubeRoutine {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        PreparedStage::prepare_classified(
+        StagePreparer::new().prepare(
             hw,
             stage,
             &ScopeSettings::Hypercube(*settings),

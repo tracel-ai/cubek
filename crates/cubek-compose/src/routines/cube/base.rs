@@ -14,8 +14,8 @@ use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
 use crate::planning::StagePlan;
-use crate::prepare::PreparedStage;
 use crate::prepare::workspace::WorkspacePolicy;
+use crate::prepare::{PreparedStage, StagePreparer};
 use crate::settings::{CubeCompositionSettings, ScopeSettings};
 
 /// Canonical cube-scope routine: enumerates settings, prepares, and launches cube-scope stages
@@ -25,8 +25,9 @@ pub struct CubeRoutine;
 
 impl CubeRoutine {
     /// Lists hardware-admitted cube-scope settings for `stage`.
+    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
     pub fn settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
-        PreparedStage::cube_settings(hw, stage)
+        StagePreparer::new().cube_settings(hw, stage)
     }
 
     /// Purely prepares a cube-scope `stage` on `hw` under `settings`.
@@ -35,6 +36,7 @@ impl CubeRoutine {
     ///
     /// Returns [`Decline::Unserved`] when `settings.planes_per_cube_count` is zero, when `stage`
     /// is unsupported, when `hw` declines the microkernel or grid, or when `contract` is violated.
+    #[allow(dead_code, reason = "scope routine facade delegating to StagePreparer")]
     pub fn prepare(
         hw: &Hardware,
         stage: &StagePlan,
@@ -42,7 +44,7 @@ impl CubeRoutine {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        PreparedStage::prepare_classified(
+        StagePreparer::new().prepare(
             hw,
             stage,
             &ScopeSettings::Cube(*settings),
