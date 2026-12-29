@@ -346,3 +346,62 @@ fn the_cube_staged_routine_splits_value_dim_across_planes() {
     );
     forward.check(forward.at(settings, &[PROMPT_HEAD_DIM_256, PROMPT_HEAD_DIM_512]));
 }
+
+/// Fragment-score planes splitting keys (`planes_along_keys ∈ {2, 4}`) and values
+/// (`planes_along_values ∈ {1, 2}`), including multi-row-group (`heads = 2`) boxes and short
+/// causal/decode key runs where trailing `S`-planes are all-masked, match the host on both `out`
+/// and `logsumexp`. Includes single-stage settings and an `e4m3` KV decode case so 64 KiB
+/// shared-memory devices also execute every split-K/split-V/multi-group path.
+#[test]
+fn fragment_planes_splitting_keys_and_values_match_the_host() {
+    let forward = Forward::new(AttentionKernel::CubeStaged);
+    let lead = CubeStagedAttentionRoutineSettings::DEFAULT;
+    let settings = [
+        (1, 2, 1, 2, Pipelining::SINGLE),
+        (1, 2, 2, 2, Pipelining::SINGLE),
+        (1, 4, 2, 1, Pipelining::SINGLE),
+        (2, 2, 2, 2, Pipelining::SINGLE),
+        (1, 2, 1, 2, Pipelining::DOUBLE),
+        (1, 2, 2, 4, Pipelining::DOUBLE),
+        (1, 4, 2, 4, Pipelining::DOUBLE),
+        (2, 2, 2, 4, Pipelining::DOUBLE),
+    ]
+    .map(
+        |(heads, pk, pv, seq_kv, pipelining)| CubeStagedAttentionRoutineSettings {
+            microkernel: CubeStagedDualContractMicrokernelSettings {
+                plane: PlaneFragmentDualContractMicrokernelSettings::fragments(1, seq_kv)
+                    .querying(LhsHolder::Registers)
+                    .along(CacheLines::AsStored),
+                heads: NonZeroUsize::new(heads).unwrap(),
+                planes_along_queries: NonZeroUsize::MIN,
+                planes_along_keys: NonZeroUsize::new(pk).unwrap(),
+                planes_along_values: NonZeroUsize::new(pv).unwrap(),
+                pipelining,
+                layout: StageLayout::SwizzledBlocks,
+            },
+            ..lead
+        },
+    );
+    let causal_short = AttentionCase {
+        seq_q: 19,
+        seq_kv: 19,
+        ..PROMPT_WIDE
+    };
+    let decode_short = AttentionCase {
+        seq_q: 1,
+        seq_kv: 13,
+        visibility: AttentionVisibility::All,
+        ..PROMPT_WIDE
+    };
+    let [_, _, prompt_fp8] = PROMPTS_WIDE_FP8;
+    let decode_fp8 = AttentionCase {
+        seq_q: 1,
+        seq_kv: 13,
+        visibility: AttentionVisibility::All,
+        ..prompt_fp8
+    };
+    forward.check(forward.at(
+        settings,
+        &[PROMPT_WIDE, causal_short, decode_short, decode_fp8],
+    ));
+}

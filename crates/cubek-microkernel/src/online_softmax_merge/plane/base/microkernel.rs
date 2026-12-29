@@ -1,5 +1,5 @@
 use super::PlaneOnlineSoftmaxMergeMicrokernel;
-use crate::online_softmax_merge::SplitStateBox;
+use crate::online_softmax_merge::{SplitStateBox, merged_logsumexp};
 use cubecl::tile::space::UnitShare;
 use cubecl::tile::{Monoid, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
@@ -433,25 +433,22 @@ pub fn plane_merge_slot_slice_rows_microkernel<EA: Float, E: Float, N: Size>(
     write_logsumexp: bool,
     #[comptime] slots: PlaneOnlineSoftmaxMergeMicrokernel,
 ) {
-    let queries = slots.queries;
-    #[unroll]
-    for r in 0..queries {
-        if r < rows {
-            merge_slot_row::<EA, E, N>(
-                slot_out,
-                slot_max,
-                slot_sum,
-                out,
-                logsumexp,
-                first_row,
-                r,
-                holders,
-                dv_origin,
-                total_val_dim,
-                write_logsumexp,
-                slots,
-            );
-        }
+    let limit = rows.min(slots.queries);
+    for r in 0..limit {
+        merge_slot_row::<EA, E, N>(
+            slot_out,
+            slot_max,
+            slot_sum,
+            out,
+            logsumexp,
+            first_row,
+            r,
+            holders,
+            dv_origin,
+            total_val_dim,
+            write_logsumexp,
+            slots,
+        );
     }
 }
 
@@ -833,11 +830,7 @@ impl<EA: Float, N: Size> MergedSlotRow<EA, N> {
 
     /// The row's logsumexp, `max + ln(sum)`: the minimum value where no slot saw a key.
     fn logsumexp(&self) -> EA {
-        select(
-            self.sum > EA::from_int(0),
-            self.max + self.sum.ln(),
-            EA::min_value(),
-        )
+        merged_logsumexp::<EA>(self.max, self.sum)
     }
 
     /// The unit's lines divided by the row's sum: the row's output, zero where no slot saw a key.
