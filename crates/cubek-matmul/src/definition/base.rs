@@ -1,28 +1,12 @@
 use std::cmp::max;
 
-use crate::definition::{MatmulGlobalElems, MatmulSetupError};
+use crate::definition::MatmulGlobalElems;
 use cubecl::{
     prelude::*,
     quant::scheme::QuantScheme,
     zspace::{Shape, Strides},
 };
-use cubek_std::{MatmulProblemSize, MatrixLayout, StageIdent, config::MatmulConfig};
-use serde::{Deserialize, Serialize};
-
-/// Whether the launch feeds an accumulator operand alongside lhs and rhs.
-///
-/// A present accumulator is read into the registers before the k-loop, through
-/// a stage of its own that the cube allocates on top of the operand and output
-/// stages. Nothing else in the problem says it is there, so a blueprint chosen
-/// without this lands on a launch that requests more shared memory than the
-/// blueprint was checked against.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AccumulatorOperand {
-    /// The launch reads no accumulator: `out = lhs @ rhs`.
-    Absent,
-    /// The launch reads an accumulator: `out = lhs @ rhs + acc`.
-    Present,
-}
+use cubek_std::MatrixLayout;
 
 #[derive(Clone, Debug)]
 /// Description of a matmul problem to solve, regardless of actual data
@@ -69,18 +53,8 @@ pub struct MatmulProblem {
 
     pub global_dtypes: MatmulGlobalElems,
 
-    /// Whether automatic F32-to-TF32 conversion is allowed for this operation.
-    /// Constructors use the process's matmul defaults unless an explicit
-    /// configuration is supplied to [`Self::from_parameters_with_config`].
-    pub allow_tf32: bool,
-
     /// Address type, defined by the max of each handle's `required_address_type`
     pub address_type: AddressType,
-
-    /// Whether the launch reads an accumulator operand. All constructors leave
-    /// it [`Absent`](AccumulatorOperand::Absent); a caller that passes one says
-    /// so, so the shared-memory budget charges its stage.
-    pub accumulator: AccumulatorOperand,
 }
 
 impl MatmulProblem {
@@ -104,58 +78,6 @@ impl MatmulProblem {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn from_shapes_and_strides(
-        lhs_shape: Shape,
-        rhs_shape: Shape,
-        out_shape: Shape,
-        lhs_strides: Strides,
-        rhs_strides: Strides,
-        out_strides: Strides,
-        global_dtypes: MatmulGlobalElems,
-        address_type: AddressType,
-        lhs_scheme: Option<&QuantScheme>,
-        rhs_scheme: Option<&QuantScheme>,
-    ) -> Result<Self, MatmulSetupError> {
-        let lhs_layout =
-            MatrixLayout::from_shape_and_strides(&lhs_shape, &lhs_strides, lhs_scheme)?;
-        let rhs_layout =
-            MatrixLayout::from_shape_and_strides(&rhs_shape, &rhs_strides, rhs_scheme)?;
-        let out_layout = MatrixLayout::from_shape_and_strides(&out_shape, &out_strides, None)?;
-
-        Ok(Self {
-            // Each extent read off the rank of the shape it belongs to, which
-            // is what the batch lines below already do. Taking one rank from
-            // the *output* and indexing the operands with it is the same
-            // number only while every rank agrees, and out of bounds when they
-            // do not: a folded projection contracts a rank-2 `[rows, k]` and
-            // reshapes the product to `[batch, seq, n]`, so `lhs_shape[2]` of a
-            // length-2 shape is the panic rather than the wrong answer.
-            m: lhs_shape[lhs_shape.len() - 2],
-            n: rhs_shape[rhs_shape.len() - 1],
-            k: lhs_shape[lhs_shape.len() - 1],
-            lhs_batches: lhs_shape[..lhs_shape.len() - 2].into(),
-            rhs_batches: rhs_shape[..rhs_shape.len() - 2].into(),
-            out_batches: out_shape[..out_shape.len() - 2].into(),
-            lhs_shape,
-            rhs_shape,
-            out_shape,
-            lhs_strides,
-            rhs_strides,
-            out_strides,
-            lhs_layout,
-            rhs_layout,
-            out_layout,
-            lhs_scheme: lhs_scheme.copied(),
-            rhs_scheme: rhs_scheme.copied(),
-            global_dtypes,
-            allow_tf32: MatmulConfig::get().allow_tf32,
-            address_type,
-            accumulator: AccumulatorOperand::Absent,
-        })
-    }
-
-    /// Constructs a problem using the process's matmul configuration.
-    #[allow(clippy::too_many_arguments)]
     pub fn from_parameters(
         m: usize,
         n: usize,
@@ -169,44 +91,6 @@ impl MatmulProblem {
         rhs_scheme: Option<&QuantScheme>,
         global_dtypes: MatmulGlobalElems,
         address_type: AddressType,
-    ) -> Self {
-        Self::from_parameters_with_config(
-            m,
-            n,
-            k,
-            lhs_batches,
-            rhs_batches,
-            lhs_layout,
-            rhs_layout,
-            out_layout,
-            lhs_scheme,
-            rhs_scheme,
-            global_dtypes,
-            address_type,
-            *MatmulConfig::get(),
-        )
-    }
-
-    /// Constructs a problem with explicit configuration without reading or
-    /// initializing the process's matmul configuration.
-    ///
-    /// Operations that reuse matmul routines, such as convolution, can supply
-    /// their own precision permission independently of the matmul defaults.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_parameters_with_config(
-        m: usize,
-        n: usize,
-        k: usize,
-        lhs_batches: Shape,
-        rhs_batches: Shape,
-        lhs_layout: MatrixLayout,
-        rhs_layout: MatrixLayout,
-        out_layout: MatrixLayout,
-        lhs_scheme: Option<&QuantScheme>,
-        rhs_scheme: Option<&QuantScheme>,
-        global_dtypes: MatmulGlobalElems,
-        address_type: AddressType,
-        config: MatmulConfig,
     ) -> Self {
         let out_batches =
             Self::broadcast_batches(&lhs_batches, &rhs_batches).expect("Batches should match");
@@ -238,132 +122,7 @@ impl MatmulProblem {
             lhs_scheme: lhs_scheme.copied(),
             rhs_scheme: rhs_scheme.copied(),
             global_dtypes,
-            allow_tf32: config.allow_tf32,
             address_type,
-            accumulator: AccumulatorOperand::Absent,
-        }
-    }
-
-    /// Returns the total number of batches of the output
-    pub fn num_batches(&self) -> usize {
-        self.out_batches.iter().product()
-    }
-}
-
-#[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
-/// Interpretation of matrix multiplication based on input shapes.
-pub enum MatmulKind {
-    /// (M, K) @ (K, N) → (M, N), with M, K, N > 1
-    General,
-
-    /// (M, K) @ (K, 1) → (M, 1)
-    MatVec,
-
-    /// (1, K) @ (K, N) → (1, N)
-    VecMat,
-
-    /// (1, 1) @ (1, N) → (1, N)
-    ScalarVec,
-
-    /// (M, 1) @ (1, 1) → (M, 1)
-    VecScalar,
-
-    /// (1, K) @ (K, 1) → (1, 1)
-    InnerProduct,
-
-    /// (M, 1) @ (1, N) → (M, N)
-    OuterProduct,
-
-    /// (1, 1) @ (1, 1) → (1, 1)
-    ScalarProduct,
-}
-
-impl From<MatmulProblemSize> for MatmulKind {
-    fn from(matmul_size: MatmulProblemSize) -> Self {
-        enum DimKind {
-            Scalar,
-            Vector,
-        }
-
-        impl From<u32> for DimKind {
-            fn from(x: u32) -> Self {
-                match x {
-                    1 => DimKind::Scalar,
-                    _ => DimKind::Vector,
-                }
-            }
-        }
-
-        use DimKind::*;
-        match (
-            matmul_size.m().into(),
-            matmul_size.n().into(),
-            matmul_size.k().into(),
-        ) {
-            (Scalar, Scalar, Scalar) => MatmulKind::ScalarProduct,
-            (Scalar, Scalar, Vector) => MatmulKind::InnerProduct,
-            (Scalar, Vector, Scalar) => MatmulKind::ScalarVec,
-            (Scalar, Vector, Vector) => MatmulKind::VecMat,
-            (Vector, Scalar, Scalar) => MatmulKind::VecScalar,
-            (Vector, Scalar, Vector) => MatmulKind::MatVec,
-            (Vector, Vector, Scalar) => MatmulKind::OuterProduct,
-            (Vector, Vector, Vector) => MatmulKind::General,
-        }
-    }
-}
-
-impl From<MatmulProblem> for MatmulProblemSize {
-    fn from(problem: MatmulProblem) -> Self {
-        MatmulProblemSize::new(problem.m as u32, problem.n as u32, problem.k as u32)
-    }
-}
-
-impl From<MatmulProblem> for MatmulKind {
-    fn from(problem: MatmulProblem) -> Self {
-        MatmulProblemSize::new(problem.m as u32, problem.n as u32, problem.k as u32).into()
-    }
-}
-
-impl From<&MatmulProblem> for MatmulKind {
-    fn from(problem: &MatmulProblem) -> Self {
-        MatmulProblemSize::new(problem.m as u32, problem.n as u32, problem.k as u32).into()
-    }
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-/// Identifier for all three tensors in a matmul
-///
-/// Useful to specialize some functions depending on the tensor
-pub enum MatmulIdent {
-    Lhs,
-    Rhs,
-    Out,
-}
-
-impl MatmulIdent {
-    /// Equivalent to into, but type inference works better within Cube functions
-    pub fn into_stage(self) -> StageIdent {
-        self.into()
-    }
-}
-
-impl From<MatmulIdent> for StageIdent {
-    fn from(matmul_ident: MatmulIdent) -> Self {
-        match matmul_ident {
-            MatmulIdent::Lhs => StageIdent::Lhs,
-            MatmulIdent::Rhs => StageIdent::Rhs,
-            MatmulIdent::Out => StageIdent::Acc,
-        }
-    }
-}
-
-impl From<StageIdent> for MatmulIdent {
-    fn from(matmul_ident: StageIdent) -> Self {
-        match matmul_ident {
-            StageIdent::Lhs => MatmulIdent::Lhs,
-            StageIdent::Rhs => MatmulIdent::Rhs,
-            StageIdent::Acc => MatmulIdent::Out,
-            StageIdent::Out => MatmulIdent::Out,
         }
     }
 }

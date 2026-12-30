@@ -1,5 +1,4 @@
-//! `Strategy::Heuristic`, the root's own dispatch, whichever architecture is compiled behind it: it
-//! serves every product, so it may decline none.
+//! `Strategy::Heuristic`, the root's own dispatch: it serves every product, so it may decline none.
 
 use cubecl::features::TypeUsage;
 use cubecl::prelude::*;
@@ -7,12 +6,18 @@ use cubecl::zspace::shape;
 use cubek_matmul::strategy::Strategy;
 use cubek_test_utils::{ScopeChecker, TestOutcome, ValidationResult};
 
-use crate::matmul::{Broadcast, ByStrategy, Declines, F16, F32, F64, Product};
+use crate::matmul::{Broadcast, ByStrategy, Declines, F16, F32, F64, I32, Product};
 
 #[test]
 fn auto_matches_the_host_on_a_small_product() {
     let auto = ByStrategy::new(Strategy::Heuristic, Declines::Never);
     auto.check([Product::of(F16).m(16).n(16).k(16)]);
+}
+
+#[test]
+fn auto_matches_the_host_on_integers() {
+    let auto = ByStrategy::new(Strategy::Heuristic, Declines::Never);
+    auto.check([Product::of(I32).m(16).n(16).k(16)]);
 }
 
 /// Square products in both elements, and a single row and a single column, as a decode step's
@@ -72,9 +77,8 @@ fn auto_reads_through_a_stride_of_zero() {
 }
 
 /// A weight stored in tiles is a fact of the data: `Auto` sends it to the tiled cmma routine, which
-/// stages to its tiles, whichever architecture it would have picked for the shape. Skipped where
+/// stages to its tiles, whatever it would have picked for the shape. Skipped where
 /// the device has no matrix instruction for that routine to run.
-#[cfg(feature = "tiled")]
 #[test]
 fn auto_sends_a_weight_stored_in_tiles_to_the_tiled_cmma() {
     use crate::matmul::RhsTiles;

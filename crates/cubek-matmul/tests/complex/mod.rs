@@ -442,14 +442,7 @@ fn c32_matmul_rejects_mismatched_shapes_and_storage() {
 }
 
 fn complex_strategy() -> Strategy {
-    #[cfg(feature = "multi-level")]
-    {
-        Strategy::MultiLevel(cubek_matmul::multi_level::Strategy::Naive)
-    }
-    #[cfg(not(feature = "multi-level"))]
-    {
-        Strategy::Specific(cubek_matmul::MatmulKernel::UnitRegisters)
-    }
+    Strategy::Specific(cubek_matmul::MatmulKernel::UnitRegisters)
 }
 
 fn tensor(

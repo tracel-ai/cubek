@@ -2,12 +2,11 @@ use cubek_test_utils::CatalogEntry;
 
 use super::settings;
 use crate::{
-    Strategy, UnitStrategy, UnitTiling,
+    Strategy,
     kernels::tiled::{ConvRoutineKind, CubeStagedConvSettings, SplitWeightGrad},
 };
 
 const PLANE_WINDOW_LABEL: &str = "Plane window, at the device's settings";
-const UNIT_BALANCED_LABEL: &str = "Unit / balanced tiling";
 const CUBE_UNITS_LABEL: &str = "Cube units / first listed setting that serves";
 const SPLIT_LABEL: &str = "Weight gradient split along its batch, on cube units";
 const FIRST_SERVED_LABEL: &str = "Cube staged / first listed setting that serves";
@@ -62,20 +61,12 @@ fn split_on_cube_units() -> CatalogEntry<Strategy> {
     CatalogEntry::new(strategy.to_string(), SPLIT_LABEL, strategy)
 }
 
-/// The register-tiled `f32` convolution at its balanced tiling, which a device with no matrix
-/// instruction runs.
-fn unit_balanced() -> CatalogEntry<Strategy> {
-    let strategy = Strategy::Unit(UnitStrategy::Fixed(UnitTiling::BALANCED));
-    CatalogEntry::new(strategy.to_string(), UNIT_BALANCED_LABEL, strategy)
-}
-
 pub fn strategies() -> Vec<CatalogEntry<Strategy>> {
     let mut strategies = vec![
         cube_staged(None),
         cube_units(),
         split_on_cube_units(),
         plane_window(),
-        unit_balanced(),
     ];
     strategies.extend(
         PINNED

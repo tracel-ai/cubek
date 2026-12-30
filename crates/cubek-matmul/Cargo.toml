@@ -14,33 +14,29 @@ version.workspace = true
 workspace = true
 
 [features]
-default = ["std", "tiled", "multi-level", "cubecl/default"]
-std = ["cubecl/std", "cubek-std/std", "cubek-compose?/std"]
+default = ["std", "cubecl/default"]
+std = ["cubecl/std", "cubek-std/std", "cubek-compose/std"]
 
-# The two kernel architectures. At least one is required; both are on by default.
-tiled = ["cubecl/tile", "dep:cubek-microkernel", "dep:cubek-compose"]
-multi-level = []
+# Turns nothing on: the kernels are always built. Kept for the callers that name it.
+tiled = []
 
 heavy = []
 extended = ["heavy"]
 full = ["extended", "benchmarks"]
 
 cpu-reference = ["dep:cubek-test-utils", "cubek-std/testing"]
-# Enables `pub mod benchmarks` — catalogues for the gemm, gemv, and
-# quantized_matmul subcategories. Off by default; the top-level `benchmarks`
+# Enables `pub mod benchmarks`: the catalogues of its benchmarks. Off by default; the top-level `benchmarks`
 # crate turns it on.
-benchmarks = ["cpu-reference", "dep:cubek-quant", "cubecl/test-runtime"]
+benchmarks = ["cpu-reference", "cubecl/test-runtime"]
 
 [dependencies]
-cubek-compose = { workspace = true, optional = true }
-cubek-microkernel = { workspace = true, optional = true, features = ["matmul", "row-store"] }
-cubek-quant = { workspace = true, optional = true, features = ["kernels"] }
+cubek-compose = { workspace = true }
+cubek-microkernel = { workspace = true, features = ["matmul", "row-store"] }
 cubecl-environment = { workspace = true }
 cubek-std = { workspace = true }
 cubek-test-utils = { workspace = true, optional = true }
 
-cubecl = { workspace = true, features = ["stdlib"] }
-cubecl-common = { workspace = true }
+cubecl = { workspace = true, features = ["stdlib", "tile"] }
 
 half = { workspace = true, features = ["bytemuck"] }
 serde = { workspace = true }
@@ -48,6 +44,7 @@ serde = { workspace = true }
 [dev-dependencies]
 cubek-std = { workspace = true, features = ["devices"] }
 bytemuck = { workspace = true }
+cubecl-common = { workspace = true }
 cubek-microkernel = { workspace = true, features = ["testing"] }
 cubek-test-utils = { workspace = true }
 num-complex = { workspace = true }
@@ -58,4 +55,4 @@ cubecl-ir = { workspace = true, features = ["amd"] }
 
 [[example]]
 name = "nvfp4_gemv"
-required-features = ["std", "tiled"]
+required-features = ["std"]

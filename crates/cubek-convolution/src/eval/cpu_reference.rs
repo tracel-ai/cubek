@@ -5,22 +5,21 @@
 
 use cubecl::{
     client::Client,
-    ir::AddressType,
     std::tensor::TensorHandle,
-    zspace::{Shape, Strides, shape},
+    zspace::{Shape, shape},
 };
-use cubek_matmul::definition::{MatmulElems, MatmulGlobalElems};
-use cubek_std::{InputBinding, MatrixLayout};
+use cubek_matmul::definition::MatmulElems;
+use cubek_std::InputBinding;
 use cubek_test_utils::{
     ExecutionOutcome, HostData, HostDataType, HostDataVec, KernelResultError, Progress,
-    StridedLayout, TestInput, ValidationResult, assert_equals_approx,
+    StridedLayout, TestInput,
 };
 
 use crate::kernels::tiled::ConvBias;
 use crate::{
     ConvolutionArgs, ConvolutionInputs, SpatialExtent, SpatialPosition, SpatialWindow, Strategy,
     TapCount, TapIndex,
-    components::{ConvSetupError, ConvolutionOperation, ConvolutionProblem, Dimensionality},
+    components::{ConvSetupError, ConvolutionOperation},
     launch_ref,
 };
 
@@ -112,7 +111,7 @@ pub fn cpu_reference_result(
     let in_extent = [spec.in_h, spec.in_w];
     use ConvolutionOperation as Operation;
     let values = match operation {
-        Operation::Forward => return Ok(forward_reference(&spec, &dtypes, &inputs, progress)),
+        Operation::Forward => return Ok(forward_reference(&spec, &inputs, progress)),
         Operation::BackwardWeight => naive_weight_grad(lhs_host, rhs_host, spec.kernel_size, args),
         Operation::BackwardData => naive_data_grad(lhs_host, rhs_host, in_extent, args),
         Operation::ForwardTransposed => return Err(HOST_HAS_NO_TRANSPOSED.to_string()),
@@ -124,12 +123,6 @@ pub fn cpu_reference_result(
         shape,
         strides,
     })
-}
-
-/// Number of output writes [`conv_cpu_reference`] will produce for `problem`.
-/// Matches the value the function sets on its [`Progress`] handle.
-pub fn conv_cpu_reference_total(problem: &ConvolutionProblem) -> u64 {
-    (problem.batches * problem.out_shape[0] * problem.out_shape[1] * problem.n) as u64
 }
 
 /// All the parameters needed to specify a 2D convolution problem,
@@ -270,109 +263,11 @@ fn seed_inputs(
 
 fn forward_reference(
     spec: &ConvSpec,
-    dtypes: &MatmulElems,
     inputs: &SeededInputs,
     progress: Option<&Progress>,
 ) -> HostData {
-    let problem = build_problem(spec, dtypes, inputs);
     let bias = inputs.bias.as_ref().map(|(_, host)| host);
-    ConvGeometry::from(&problem).cpu_reference(&inputs.lhs_data, &inputs.rhs_data, bias, progress)
-}
-
-fn build_problem(
-    spec: &ConvSpec,
-    dtypes: &MatmulElems,
-    inputs: &SeededInputs,
-) -> ConvolutionProblem {
-    let kernel_size_u32: Vec<u32> = spec.kernel_size.iter().map(|&v| v as u32).collect();
-    let stride_u32: Vec<u32> = spec.args.stride.iter().map(|&v| v as u32).collect();
-    let padding_i32: Vec<i32> = spec.args.padding.iter().map(|&v| v as i32).collect();
-    let dilation_u32: Vec<u32> = spec.args.dilation.iter().map(|&v| v as u32).collect();
-
-    let m = spec.batches * spec.out_h() * spec.out_w();
-    let k = spec.kernel_size[0] * spec.kernel_size[1] * spec.channels;
-    let n = spec.out_channels;
-
-    let lhs_layout = MatrixLayout::RowMajor;
-    let rhs_layout = MatrixLayout::RowMajor;
-
-    let lhs_strides = inputs.lhs.strides().clone();
-    let rhs_strides = inputs.rhs.strides().clone();
-    let _: &Strides = &lhs_strides;
-
-    ConvolutionProblem {
-        m,
-        n,
-        k,
-        lhs_strides,
-        rhs_strides,
-        lhs_layout,
-        rhs_layout,
-        kernel_size: kernel_size_u32,
-        stride: stride_u32,
-        padding: padding_i32,
-        dilation: dilation_u32,
-        batches: spec.batches,
-        in_shape: shape![spec.in_h, spec.in_w],
-        channels: spec.channels,
-        out_channels: spec.out_channels,
-        padded_channels: spec.channels,
-        out_shape: shape![spec.out_h(), spec.out_w()],
-        dimensionality: Dimensionality::Dim2,
-        operation: ConvolutionOperation::Forward,
-        global_dtypes: MatmulGlobalElems {
-            lhs: dtypes.lhs_global,
-            rhs: dtypes.rhs_global,
-            out: dtypes.acc_global,
-        },
-        address_type: AddressType::U32,
-    }
-}
-
-/// Mirror of [`assert_equals_approx`] specialized to convolution; same epsilon
-/// rules as the existing test helper.
-pub fn assert_result(
-    lhs: &HostData,
-    rhs: &HostData,
-    problem: &ConvolutionProblem,
-    client: &Client,
-    out: TensorHandle,
-    dtypes: MatmulElems,
-) -> ValidationResult {
-    let epsilon = conv_epsilon(&dtypes, 500.);
-    let expected = conv_cpu_reference(lhs, rhs, problem, None);
-    let actual = HostData::from_tensor_handle(client, out, HostDataType::F32);
-
-    assert_equals_approx(&actual, &expected, epsilon)
-}
-
-fn conv_epsilon(elems: &MatmulElems, safety_factor: f32) -> f32 {
-    let total_eps = elems
-        .lhs_global
-        .epsilon()
-        .max(elems.rhs_global.epsilon())
-        .max(elems.acc_global.epsilon())
-        .max(elems.lhs_stage.epsilon())
-        .max(elems.rhs_stage.epsilon())
-        .max(elems.acc_stage.epsilon())
-        .max(elems.lhs_register.epsilon())
-        .max(elems.rhs_register.epsilon())
-        .max(elems.acc_register.epsilon());
-
-    total_eps as f32 * safety_factor
-}
-
-/// Naive CPU convolution: very slow on large payloads, only for testing.
-///
-/// All math is done in f32 against the host tensors carried in `HostData`.
-pub fn conv_cpu_reference(
-    lhs: &HostData,
-    rhs: &HostData,
-    problem: &ConvolutionProblem,
-    progress: Option<&Progress>,
-) -> HostData {
-    let bias = None;
-    ConvGeometry::from(problem).cpu_reference(lhs, rhs, bias, progress)
+    ConvGeometry::from(spec).cpu_reference(&inputs.lhs_data, &inputs.rhs_data, bias, progress)
 }
 
 /// The spatial geometry of a 2D convolution, all but the input size, which the input carries.
@@ -463,18 +358,6 @@ impl ConvGeometry {
             data: HostDataVec::F32(out),
             shape: out_shape,
             strides,
-        }
-    }
-}
-
-impl From<&ConvolutionProblem> for ConvGeometry {
-    fn from(problem: &ConvolutionProblem) -> Self {
-        Self {
-            out: [problem.out_shape[0], problem.out_shape[1]],
-            kernel: [0, 1].map(|axis| problem.kernel_size[axis] as usize),
-            stride: [0, 1].map(|axis| problem.stride[axis] as usize),
-            padding: [problem.padding[0], problem.padding[1]],
-            dilation: [0, 1].map(|axis| problem.dilation[axis] as usize),
         }
     }
 }

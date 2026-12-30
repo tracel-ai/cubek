@@ -29,17 +29,15 @@ benchmarks = ["cpu-reference", "cubecl/test-runtime"]
 
 [dependencies]
 cubek-compose = { workspace = true }
-cubek-matmul = { workspace = true, features = ["multi-level", "tiled"] }
+cubek-matmul = { workspace = true }
 cubek-microkernel = { workspace = true, features = ["std", "matmul"] }
 cubek-reduce = { workspace = true }
 cubek-std = { workspace = true }
 cubek-test-utils = { workspace = true, optional = true }
 
 cubecl = { workspace = true, features = ["tile"] }
-cubecl-common = { workspace = true }
 
 bytemuck = { workspace = true }
-cubecl-ir = { workspace = true }
 half = { workspace = true, features = ["bytemuck"] }
 serde = { workspace = true }
 

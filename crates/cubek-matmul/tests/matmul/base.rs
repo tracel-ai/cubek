@@ -47,7 +47,6 @@ pub(crate) enum Broadcast {
 
 /// The size of the tiles the rhs is stored in, a tile `n` columns by `k` rows, laid along `n`
 /// first: a weight a checkpoint stored for the matrix instruction that reads it.
-#[cfg(feature = "tiled")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RhsTiles {
     pub n: usize,
@@ -57,7 +56,6 @@ pub(crate) struct RhsTiles {
     pub in_reads: bool,
 }
 
-#[cfg(feature = "tiled")]
 impl RhsTiles {
     /// `rhs`, `[k, n]` of `element`, copied into these tiles.
     fn store(self, client: &Client, rhs: TensorHandle, element: ElemType) -> TensorHandle {
@@ -97,7 +95,6 @@ pub(crate) struct Product {
     elems: MatmulGlobalElems,
     broadcast: Option<Broadcast>,
     values: Values,
-    #[cfg(feature = "tiled")]
     rhs_tiles: Option<RhsTiles>,
 }
 
@@ -122,7 +119,6 @@ impl Product {
             elems: MatmulElems::from_single_dtype(element).as_global_elems(),
             broadcast: None,
             values: Values::Seeded,
-            #[cfg(feature = "tiled")]
             rhs_tiles: None,
         }
     }
@@ -171,7 +167,6 @@ impl Product {
     }
 
     /// The same product, its output laid along `m`, as a caller that reads its transpose hands it.
-    #[cfg(feature = "tiled")]
     pub(crate) fn out_along_m(self) -> Self {
         Self {
             out_layout: StridedLayout::ColMajor,
@@ -205,7 +200,6 @@ impl Product {
     }
 
     /// The same product, its rhs stored in `tiles`.
-    #[cfg(feature = "tiled")]
     pub(crate) fn rhs_in(self, tiles: RhsTiles) -> Self {
         Self {
             rhs_tiles: Some(tiles),
@@ -218,7 +212,7 @@ impl Product {
         self.elems.lhs
     }
 
-    /// The problem as the multi-level routines state it.
+    /// The problem as low-level bindings state it.
     pub(crate) fn problem(&self) -> MatmulProblem {
         let Extents { m, n, k } = self.extents;
         let mut problem = MatmulProblem::from_parameters(
@@ -311,7 +305,6 @@ impl Product {
     pub(crate) fn tensors(&self, client: &Client) -> (TensorHandle, TensorHandle, TensorHandle) {
         let (lhs, _) = self.operand(client, Side::Lhs);
         let (rhs, _) = self.operand(client, Side::Rhs);
-        #[cfg(feature = "tiled")]
         let rhs = match self.rhs_tiles {
             Some(tiles) => tiles.store(client, rhs, self.elems.rhs),
             None => rhs,
@@ -391,7 +384,6 @@ impl Debug for Product {
         if self.values == Values::Eighths {
             write!(f, ", in eighths")?;
         }
-        #[cfg(feature = "tiled")]
         if let Some(tiles) = self.rhs_tiles {
             write!(f, ", rhs in {tiles:?}")?;
         }
@@ -411,7 +403,6 @@ pub(crate) enum Declines {
 
 /// Records a skip and returns `true` where the test device offers no matrix instruction, as the
 /// CPU runtime: a routine whose planes hold fragments runs nowhere else.
-#[cfg(feature = "tiled")]
 #[track_caller]
 pub(crate) fn skip_unless_matrix_instruction() -> bool {
     use cubek_test_utils::{TestOutcome, ValidationResult};
@@ -461,7 +452,6 @@ impl ScopeChecker for ByStrategy {
         match (launched, self.declines) {
             (Ok(()), _) => Ok(Product::written(out)),
             // A launch that broke what its routine prepared fails the test, whatever it declines.
-            #[cfg(feature = "tiled")]
             (Err(cubek_matmul::definition::MatmulSetupError::Broken(broken)), _) => Err(broken),
             (Err(_), Declines::AsItStates) => Err(Decline::Unserved {
                 why: "the strategy serves no such product on this device",

@@ -6,9 +6,7 @@ mod bench_catalog;
 mod depthwise;
 mod direct;
 mod im2col;
-mod split;
 mod tile;
-mod unit;
 mod window_ends;
 
 pub(crate) use base::*;

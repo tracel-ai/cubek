@@ -1,19 +1,14 @@
 //! Unified matmul strategy ([`MatmulStrategy`]) and kernel selector ([`MatmulKernel`]).
 
 use core::fmt::{Display, Formatter};
-#[cfg(feature = "tiled")]
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "tiled")]
 use crate::kernels::MatmulRoutineSettings;
-#[cfg(feature = "multi-level")]
-use crate::multi_level;
 
 /// Compatibility alias for [`MatmulStrategy`].
 pub type Strategy = MatmulStrategy;
 
 /// Specific tiled kernel family that can be pinned via [`MatmulStrategy::Specific`].
-#[cfg(feature = "tiled")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MatmulKernel {
     /// Unit-level register-blocked matmul (floor routine serving any float shape on any device).
@@ -49,7 +44,6 @@ pub enum MatmulKernel {
     BlockScaledTensorCores,
 }
 
-#[cfg(feature = "tiled")]
 impl Display for MatmulKernel {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -77,34 +71,20 @@ pub enum MatmulStrategy {
     #[default]
     Heuristic,
     /// Pin a specific tiled kernel family (first serving configuration).
-    #[cfg(feature = "tiled")]
     Specific(MatmulKernel),
     /// Run a specific tiled routine configuration (e.g., an autotune winner).
-    #[cfg(feature = "tiled")]
     Configured(MatmulRoutineSettings),
-    /// Run a multi-level (batch/global/stage/tile) matmul strategy.
-    #[cfg(feature = "multi-level")]
-    MultiLevel(multi_level::Strategy),
 }
 
-#[cfg(feature = "tiled")]
 impl From<MatmulKernel> for MatmulStrategy {
     fn from(kernel: MatmulKernel) -> Self {
         Self::Specific(kernel)
     }
 }
 
-#[cfg(feature = "tiled")]
 impl From<MatmulRoutineSettings> for MatmulStrategy {
     fn from(settings: MatmulRoutineSettings) -> Self {
         Self::Configured(settings)
-    }
-}
-
-#[cfg(feature = "multi-level")]
-impl From<multi_level::Strategy> for MatmulStrategy {
-    fn from(strategy: multi_level::Strategy) -> Self {
-        Self::MultiLevel(strategy)
     }
 }
 
@@ -112,12 +92,8 @@ impl Display for MatmulStrategy {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Heuristic => f.write_str("matmul_heuristic"),
-            #[cfg(feature = "tiled")]
             Self::Specific(kernel) => write!(f, "matmul_{kernel}"),
-            #[cfg(feature = "tiled")]
             Self::Configured(settings) => Display::fmt(settings, f),
-            #[cfg(feature = "multi-level")]
-            Self::MultiLevel(strategy) => Display::fmt(strategy, f),
         }
     }
 }

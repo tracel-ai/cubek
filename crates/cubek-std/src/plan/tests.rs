@@ -16,7 +16,7 @@ fn a_list_runs_the_first_plan_that_serves_and_nothing_after() {
     assert_eq!(after.launches(), 0);
 }
 
-/// A plan that can tell only by launching, as the multi-level selection does, still hands the list
+/// A plan that can tell only by launching still hands the list
 /// on to the next plan when it declines: a decline is an answer, whenever it comes.
 #[test]
 fn a_decline_at_launch_hands_the_list_on() {
