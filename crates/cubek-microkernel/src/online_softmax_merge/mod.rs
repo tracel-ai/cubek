@@ -7,3 +7,4 @@ pub mod hypercube;
 pub mod plane;
 
 pub use base::SplitStateBox;
+pub(crate) use base::merged_logsumexp;

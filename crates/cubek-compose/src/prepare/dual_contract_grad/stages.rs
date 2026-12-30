@@ -37,7 +37,7 @@ impl WalkStages {
         hw: &Hardware,
         partitioning: &Partitioning,
         contract: Option<&SinkContract>,
-    ) -> Result<(Grid, CubeResources, Pipelining), Decline> {
+    ) -> Result<(Grid, CubeResources), Decline> {
         let plane_width = hw.plane_dim()?;
         let stage = self.stage.clone().map(|operand| operand.moved_on(hw));
         let room = RingRoom {
@@ -54,6 +54,6 @@ impl WalkStages {
                 * (ring.bytes() + self.window_bytes + ring.body_count() * self.body_bytes),
         };
         let grid = StageExtractor::grid_for_contract(hw, partitioning, resources, contract)?;
-        Ok((grid, resources, self.pipelining))
+        Ok((grid, resources))
     }
 }

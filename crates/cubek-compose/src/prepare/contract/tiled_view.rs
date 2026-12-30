@@ -4,8 +4,8 @@ use cubecl::tile::launch::Decline;
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
 use cubecl::tile::{Dimension, Levels, Partitioning, Space};
 use cubek_microkernel::matmul::{
-    MatmulBlocks, MatmulDestination, MatmulLayout, MatmulOperands, MatmulReading, MatmulRows,
-    MatmulRowsKind, MatmulWorkItem,
+    MatmulBlocks, MatmulDestination, MatmulOperands, MatmulReading, MatmulRows, MatmulRowsKind,
+    MatmulWorkItem,
 };
 use cubek_std::Hardware;
 use cubek_std::layout::stored::Operand;
@@ -13,9 +13,8 @@ use cubek_std::matmul_dimensions::{K, M, N, S};
 use cubek_std::microkernel::OperandSource;
 
 use super::specs::{
-    MATMUL_GROUPED_ROWS_BUFFER_ONLY, MATMUL_PACKED_BLOCKS_DISAGREE,
-    MATMUL_WHOLE_ROWS_BATCHES_UNMERGED, MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED,
-    MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH, TiledContractProblem, TiledIndex,
+    MATMUL_GROUPED_ROWS_BUFFER_ONLY, MATMUL_PACKED_BLOCKS_DISAGREE, TiledContractProblem,
+    TiledIndex,
 };
 use super::tiled_partitioning::TiledPartitioning;
 
@@ -56,17 +55,7 @@ impl<'a> TiledView<'a> {
             return Err(MATMUL_GROUPED_ROWS_BUFFER_ONLY);
         }
         if rows_kind == MatmulRowsKind::Whole {
-            if problem.layouts.rhs == MatmulLayout::Strided {
-                return Err(MATMUL_WHOLE_ROWS_RHS_LAYOUT_UNSUPPORTED);
-            }
-            if problem.batches_held.rhs > 1 {
-                return Err(MATMUL_WHOLE_ROWS_WEIGHT_PER_BATCH);
-            }
-            let batches: usize = problem.batches.iter().map(|&(_, ext)| ext).product();
-            let merges = problem.batches_held.lhs == batches && problem.batches_held.out == batches;
-            if problem.index.is_none() && !merges {
-                return Err(MATMUL_WHOLE_ROWS_BATCHES_UNMERGED);
-            }
+            problem.check_whole_rows()?;
         }
         Ok(Self { problem, rows_kind })
     }
@@ -89,10 +78,10 @@ impl<'a> TiledView<'a> {
     /// Builds the [`MatmulWorkItem`] handed to matmul microkernels.
     pub fn work_item(&self) -> MatmulWorkItem {
         let (_, work_item_rows) = self.read_rows();
-        let reading = match self.problem.index.is_some() {
-            true => MatmulReading::AsStored,
-            false => self.problem.reading,
-        };
+        let reading = self
+            .problem
+            .index
+            .map_or(self.problem.reading, |_| MatmulReading::AsStored);
         MatmulWorkItem {
             reading,
             elements: self.problem.elements,
@@ -152,6 +141,23 @@ impl<'a> TiledView<'a> {
             .into_iter()
             .map(|(dim, _)| dim)
             .collect()
+    }
+
+    /// Checks that this view distributes no batch dimensions across cubes or planes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `decline` when at least one batch dimension is distributed.
+    pub fn check_unbatched(&self, decline: Decline) -> Result<(), Decline> {
+        let batched = match (self.rows_kind, self.problem.index) {
+            (_, Some(_)) => !self.problem.batches.is_empty(),
+            (MatmulRowsKind::Whole, None) => false,
+            (MatmulRowsKind::Tiled, None) => self.problem.batches.iter().any(|&(_, ext)| ext > 1),
+        };
+        if batched {
+            return Err(decline);
+        }
+        Ok(())
     }
 
     /// Partitions the view with `inside` a cube's box, cubes cutting `dimensions` in `order`.
@@ -284,21 +290,16 @@ impl<'a> TiledView<'a> {
     }
 
     fn with_grouped_rows(&self, partitioning: TiledPartitioning) -> TiledPartitioning {
-        match self.problem.grouped_rows() {
-            Some(rows) => partitioning.with_grouped_rows(rows),
-            None => partitioning,
+        if let Some(rows) = self.problem.grouped_rows() {
+            return partitioning.with_grouped_rows(rows);
         }
+        partitioning
     }
 
     fn one_slab(&self, tile: Space) -> Space {
-        match self.problem.index.and_then(TiledIndex::dimension) {
-            Some((stacked, _)) => Space::new(
-                &tile
-                    .extents()
-                    .map(|(dim, ext)| (dim, if dim == stacked { 1 } else { ext }))
-                    .collect::<Vec<_>>(),
-            ),
-            None => tile,
+        if let Some((stacked, _)) = self.problem.index.and_then(TiledIndex::dimension) {
+            return TiledPartitioning::replace_extent(&tile, stacked, 1);
         }
+        tile
     }
 }

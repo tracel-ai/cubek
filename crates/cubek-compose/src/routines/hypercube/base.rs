@@ -4,63 +4,27 @@ use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::{BufferArg, ComptimeOptionArgs, LaunchArg};
 use cubecl::tile::TileTensorLaunch;
-use cubecl::tile::launch::{Decline, DestinationLaunch, TileOperand};
-use cubek_std::Hardware;
+use cubecl::tile::launch::{DestinationLaunch, TileOperand};
 use cubek_std::routine::Grid;
-use cubek_std::sink::SinkContract;
 
 use super::kernel::hypercube_composition_kernel;
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
-use crate::planning::StagePlan;
-use crate::prepare::PreparedStage;
-use crate::prepare::workspace::WorkspacePolicy;
-use crate::settings::{HypercubeCompositionSettings, ScopeSettings};
 
-/// Canonical hypercube-scope routine: enumerates settings, prepares, and launches hypercube-scope
-/// stages through [`hypercube_composition_kernel`].
+/// Canonical hypercube-scope routine: launches hypercube-scope stages prepared by
+/// [`StagePreparer::prepare`](crate::prepare::StagePreparer::prepare) through
+/// [`hypercube_composition_kernel`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HypercubeRoutine;
 
 impl HypercubeRoutine {
-    /// Lists hardware-admitted hypercube-scope settings for `stage`.
-    pub fn settings(hw: &Hardware, stage: &StagePlan) -> Vec<HypercubeCompositionSettings> {
-        PreparedStage::hypercube_settings(hw, stage)
-    }
-
-    /// Purely prepares a hypercube-scope `stage` on `hw` under `settings` and `workspace`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Decline::Unserved`] when `stage` is not a supported hypercube stage (split
-    /// reduction, split contraction, forward dual contraction, or joint adjoint dual contraction),
-    /// when `hw` lacks cube-meeting or required atomic support, when `workspace` cannot hold the
-    /// split partials, or when `contract` is violated.
-    pub fn prepare(
-        hw: &Hardware,
-        stage: &StagePlan,
-        settings: &HypercubeCompositionSettings,
-        workspace: WorkspacePolicy,
-        contract: Option<&SinkContract>,
-        include_estimate: bool,
-    ) -> Result<PreparedStage, Decline> {
-        PreparedStage::prepare_classified(
-            hw,
-            stage,
-            &ScopeSettings::Hypercube(*settings),
-            workspace,
-            contract,
-            include_estimate,
-        )
-    }
-
     /// Dispatches a validated hypercube-scope composition launch onto `client`.
     ///
     /// # Safety
     ///
-    /// - `grid` and `blueprint` were produced by [`HypercubeRoutine::prepare`] on `client`'s
-    ///   hardware.
+    /// - `grid` and `blueprint` were produced by [`StagePreparer::prepare`](crate::prepare::StagePreparer::prepare)
+    ///   on `client`'s hardware.
     /// - Every operand in `operands`, `unbound_in`, `out`, `aux_out0`, `aux_out1`, `slots`, and
     ///   zeroed `arrivals` was bound through the launcher matching `partitioning`, `blueprint`,
     ///   and `output_width_count`, with `out` non-aliasing any input or scratch buffer.
@@ -112,11 +76,11 @@ impl HypercubeRoutine {
 
 #[cfg(test)]
 mod tests {
-    use super::HypercubeRoutine;
     use crate::plan::ExecutionPlan;
+    use crate::prepare::StagePreparer;
     use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::ProblemComposition;
-    use crate::settings::{HypercubeCompositionSettings, HypercubeReduceMode};
+    use crate::settings::{HypercubeCompositionSettings, HypercubeReduceMode, ScopeSettings};
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Dimension, Monoid, Space};
     use cubek_std::devices;
@@ -147,19 +111,20 @@ mod tests {
             HypercubeReduceMode::LastArrival,
             HypercubeReduceMode::Atomic,
         ] {
-            let settings = HypercubeCompositionSettings {
+            let settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
                 reduce_mode: mode,
                 ..HypercubeCompositionSettings::DEFAULT
-            };
-            let err = HypercubeRoutine::prepare(
-                &hw,
-                &stage,
-                &settings,
-                WorkspacePolicy::Unbounded,
-                None,
-                false,
-            )
-            .expect_err("hypercube routine declines without device features");
+            });
+            let err = StagePreparer::new()
+                .prepare(
+                    &hw,
+                    &stage,
+                    &settings,
+                    WorkspacePolicy::Unbounded,
+                    None,
+                    false,
+                )
+                .expect_err("hypercube routine declines without device features");
             assert!(!err.is_broken());
         }
     }

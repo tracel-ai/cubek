@@ -20,7 +20,7 @@ use crate::launch::raw_outputs::RawOutputs;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, ReduceMicrokernel};
 use crate::routines::dual_contract::execute_hypercube_dual_contract;
 use crate::routines::dual_contract_grad::execute_hypercube_dual_grad;
-use crate::routines::reduce_input::{serve_reduce_input, split_place};
+use crate::routines::reduce_input::{resolve_top_k, serve_reduce_input, split_place};
 
 /// Runs a hypercube-scope [`CompositionBlueprint`] over `operands`, coordinating split reduction
 /// partials through optional `slots` and `arrivals` and delivering each completed output tile
@@ -38,7 +38,7 @@ use crate::routines::reduce_input::{serve_reduce_input, split_place};
 ///   through `partitioning`.
 /// - `operands.f32_scalar`, `operands.u32_scalar0`, `operands.u32_scalar1`, `operands.extra`:
 ///   optional runtime scalar leaves and boxed extended operand bundle (`in2..in5`,
-///   `raw_in0..raw_in1`, `u32_scalars`).
+///   `raw_in0..raw_in2`, `bound`, `divmod0`, `u32_scalars`, `f32_scalars`).
 /// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` served at vector width `VO`; must not alias any input
 ///   operand, `slots`, or `arrivals`.
@@ -82,6 +82,7 @@ pub fn hypercube_composition_kernel<
     let aux0: ComptimeOption<Tile> = aux_out0.map(|tensor| tensor.tile_mut(&partitioning));
     let aux1: ComptimeOption<Tile> = aux_out1.map(|tensor| tensor.tile_mut(&partitioning));
     let node_count = blueprint.step_count();
+    let storage = comptime!(blueprint.storage().clone());
 
     #[unroll]
     for node_index in 0..node_count {
@@ -95,7 +96,7 @@ pub fn hypercube_composition_kernel<
                     arrivals,
                     &partitioning,
                     *node,
-                    blueprint.storage().clone(),
+                    storage.clone(),
                 );
             }
             MicrokernelNode::Contract(ContractMicrokernel::HypercubeDualGrad(node)) => {
@@ -115,7 +116,7 @@ pub fn hypercube_composition_kernel<
                 arrivals,
                 &partitioning,
                 contract,
-                blueprint.storage().clone(),
+                storage.clone(),
             ),
             MicrokernelNode::Reduce(ReduceMicrokernel::HypercubeLastArrival(microkernel)) => {
                 run_hypercube_last_arrival_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
@@ -207,6 +208,15 @@ fn run_hypercube_contract<EA: Numeric, VO: Size, D: ServedDestination>(
 }
 
 #[cube]
+fn unwrap_tile_mut(
+    slot: &mut ComptimeOption<TileTensor<'static>>,
+    partitioning: &Partitioning,
+) -> Tile {
+    let tensor = slot.as_mut().unwrap();
+    tensor.tile_mut(partitioning)
+}
+
+#[cube]
 fn run_hypercube_last_arrival_reduce<
     In: Numeric,
     Acc: Numeric,
@@ -231,7 +241,7 @@ fn run_hypercube_last_arrival_reduce<
     let carrier = item.operation.carrier();
     let x = serve_reduce_input::<In, I>(operands, unbound_in, partitioning);
     let o = served.tile();
-    let p = partials.as_mut().unwrap().tile_mut(partitioning);
+    let p = unwrap_tile_mut(partials, partitioning);
     let arrival_slice = arrivals.unwrap();
     let part_count = operands.u32_scalar0();
     let value_count = operands.u32_scalar1();
@@ -366,7 +376,7 @@ fn run_hypercube_radix_top_k<
 ) {
     let x = serve_reduce_input::<In, I>(operands, unbound_in, partitioning);
     let o = served.tile();
-    let p = partials.as_mut().unwrap().tile_mut(partitioning);
+    let p = unwrap_tile_mut(partials, partitioning);
     let pi = partial_indices.as_ref().unwrap();
     let arrival_slice = arrivals.unwrap();
     let part_count = operands.u32_scalar0() as usize;
@@ -374,11 +384,7 @@ fn run_hypercube_radix_top_k<
 
     for cube in partitioning {
         let mut o_cube = o.at(&cube);
-        let k = if comptime!(runtime_k.is_some()) {
-            runtime_k.unwrap()
-        } else {
-            o_cube.flat::<Out, Const<1>>().shape() as u32
-        };
+        let k = resolve_top_k::<Out>(&o_cube, runtime_k);
         microkernel.runtime().top_k::<In, Out, Idx>(
             &x.at(&cube),
             &mut o_cube,

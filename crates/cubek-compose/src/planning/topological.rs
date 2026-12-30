@@ -52,17 +52,15 @@ impl TopologicalOrderer {
             return nodes;
         }
         if len <= INLINE_NODE_LIMIT {
-            return match order_inline(&nodes, producers) {
-                Some(order) => {
-                    apply_if_changed(nodes, order[..len].iter().copied().map(usize::from))
-                }
-                None => nodes,
+            let Some(order) = order_inline(&nodes, producers) else {
+                return nodes;
             };
+            return apply_if_changed(nodes, order[..len].iter().copied().map(usize::from));
         }
-        match order_heap(&nodes, producers) {
-            Some(order) => apply_if_changed(nodes, order.into_iter()),
-            None => nodes,
-        }
+        let Some(order) = order_heap(&nodes, producers) else {
+            return nodes;
+        };
+        apply_if_changed(nodes, order.into_iter())
     }
 }
 
@@ -74,18 +72,63 @@ fn find_node_pos(nodes: &[ProblemNode], id: NodeId) -> Option<usize> {
     nodes.iter().position(|node| node.id == id)
 }
 
+fn node_inputs_precede(
+    nodes: &[ProblemNode],
+    pos: usize,
+    node: &ProblemNode,
+    producers: &IdMap<NodeId>,
+) -> bool {
+    node.inputs.iter().all(|input| {
+        producers
+            .get(input.index())
+            .is_none_or(|&prod| find_node_pos(nodes, prod).is_some_and(|p| p < pos))
+    })
+}
+
 fn is_forward_ordered(nodes: &[ProblemNode], producers: &IdMap<NodeId>) -> bool {
-    for (pos, node) in nodes.iter().enumerate() {
-        for &input in &node.inputs {
-            let Some(&producer) = producers.get(input.index()) else {
-                continue;
-            };
-            if !find_node_pos(nodes, producer).is_some_and(|p| p < pos) {
-                return false;
-            }
-        }
+    nodes
+        .iter()
+        .enumerate()
+        .all(|(pos, node)| node_inputs_precede(nodes, pos, node, producers))
+}
+
+fn add_inline_edges(
+    nodes: &[ProblemNode],
+    pos: usize,
+    node: &ProblemNode,
+    producers: &IdMap<NodeId>,
+    indegree: &mut [u32; INLINE_NODE_LIMIT],
+    dependents: &mut [u32; INLINE_NODE_LIMIT],
+) -> Option<()> {
+    let bit = 1u32 << pos;
+    for &input in &node.inputs {
+        let Some(&producer) = producers.get(input.index()) else {
+            continue;
+        };
+        let prod_pos = find_node_pos(nodes, producer)?;
+        let is_new = dependents[prod_pos] & bit == 0;
+        dependents[prod_pos] |= bit;
+        indegree[pos] += u32::from(is_new);
     }
-    true
+    Some(())
+}
+
+fn release_inline_dependents(
+    mut mask: u32,
+    indegree: &mut [u32; INLINE_NODE_LIMIT],
+    queue: &mut [u8; INLINE_NODE_LIMIT],
+    tail: &mut usize,
+) {
+    while mask != 0 {
+        let child = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        indegree[child] -= 1;
+        if indegree[child] != 0 {
+            continue;
+        }
+        queue[*tail] = child as u8;
+        *tail += 1;
+    }
 }
 
 fn order_inline(
@@ -96,42 +139,57 @@ fn order_inline(
     let mut indegree = [0u32; INLINE_NODE_LIMIT];
     let mut dependents = [0u32; INLINE_NODE_LIMIT];
     for (pos, node) in nodes.iter().enumerate() {
-        let bit = 1u32 << pos;
-        for &input in &node.inputs {
-            let Some(&producer) = producers.get(input.index()) else {
-                continue;
-            };
-            let prod_pos = find_node_pos(nodes, producer)?;
-            if dependents[prod_pos] & bit == 0 {
-                dependents[prod_pos] |= bit;
-                indegree[pos] += 1;
-            }
-        }
+        add_inline_edges(nodes, pos, node, producers, &mut indegree, &mut dependents)?;
     }
     let mut queue = [0u8; INLINE_NODE_LIMIT];
     let mut tail = 0usize;
     for (pos, &deg) in indegree.iter().enumerate().take(len) {
-        if deg == 0 {
-            queue[tail] = pos as u8;
-            tail += 1;
+        if deg != 0 {
+            continue;
         }
+        queue[tail] = pos as u8;
+        tail += 1;
     }
     let mut head = 0usize;
     while head < tail {
         let current = usize::from(queue[head]);
         head += 1;
-        let mut mask = dependents[current];
-        while mask != 0 {
-            let child = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            indegree[child] -= 1;
-            if indegree[child] == 0 {
-                queue[tail] = child as u8;
-                tail += 1;
-            }
-        }
+        release_inline_dependents(dependents[current], &mut indegree, &mut queue, &mut tail);
     }
     (tail == len).then_some(queue)
+}
+
+fn add_heap_edges(
+    pos: usize,
+    node: &ProblemNode,
+    producers: &IdMap<NodeId>,
+    positions: &IdMap<usize>,
+    indegree: &mut [usize],
+    dependents: &mut [Vec<usize>],
+) -> Option<()> {
+    let mut seen = IdSet::new();
+    for &input in &node.inputs {
+        let Some(&producer) = producers.get(input.index()) else {
+            continue;
+        };
+        let prod_pos = *positions.get(producer.index())?;
+        if !seen.insert(prod_pos) {
+            continue;
+        }
+        indegree[pos] += 1;
+        dependents[prod_pos].push(pos);
+    }
+    Some(())
+}
+
+fn release_heap_dependents(children: &[usize], indegree: &mut [usize], ordered: &mut Vec<usize>) {
+    for &child in children {
+        indegree[child] -= 1;
+        if indegree[child] != 0 {
+            continue;
+        }
+        ordered.push(child);
+    }
 }
 
 fn order_heap(nodes: &[ProblemNode], producers: &IdMap<NodeId>) -> Option<Vec<usize>> {
@@ -143,34 +201,25 @@ fn order_heap(nodes: &[ProblemNode], producers: &IdMap<NodeId>) -> Option<Vec<us
     let mut indegree = vec![0usize; len];
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); len];
     for (pos, node) in nodes.iter().enumerate() {
-        let mut seen = IdSet::new();
-        for &input in &node.inputs {
-            let Some(&producer) = producers.get(input.index()) else {
-                continue;
-            };
-            let prod_pos = *positions.get(producer.index())?;
-            if seen.insert(prod_pos) {
-                indegree[pos] += 1;
-                dependents[prod_pos].push(pos);
-            }
-        }
+        add_heap_edges(
+            pos,
+            node,
+            producers,
+            &positions,
+            &mut indegree,
+            &mut dependents,
+        )?;
     }
-    let mut ordered: Vec<usize> = Vec::with_capacity(len);
-    for (pos, &deg) in indegree.iter().enumerate() {
-        if deg == 0 {
-            ordered.push(pos);
-        }
-    }
+    let mut ordered: Vec<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, &deg)| (deg == 0).then_some(pos))
+        .collect();
     let mut head = 0usize;
     while head < ordered.len() {
         let current = ordered[head];
         head += 1;
-        for &child in &dependents[current] {
-            indegree[child] -= 1;
-            if indegree[child] == 0 {
-                ordered.push(child);
-            }
-        }
+        release_heap_dependents(&dependents[current], &mut indegree, &mut ordered);
     }
     (ordered.len() == len).then_some(ordered)
 }

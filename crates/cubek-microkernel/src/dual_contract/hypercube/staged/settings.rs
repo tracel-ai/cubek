@@ -36,8 +36,9 @@ impl HypercubeStagedDualContractMicrokernelSettings {
         },
     };
 
-    /// The hypercube's settings worth trying on `hw`, this lead first. Only the stage layouts and
-    /// query holders its cubes' planes run as named (`laid_as_named`, `held_as_named`).
+    /// The hypercube's settings worth trying on `hw`, this lead first. Only the stage layouts,
+    /// query holders, and value-dim splits its cubes' planes run as named (`laid_as_named`,
+    /// `held_as_named`, `splits_values_as_named`).
     ///
     /// # Assumptions
     ///
@@ -45,18 +46,23 @@ impl HypercubeStagedDualContractMicrokernelSettings {
     ///
     /// # Guarantees
     ///
-    /// - Every returned setting appears at most once and satisfies `laid_as_named` and
-    ///   `held_as_named` on `hw`.
+    /// - Every returned setting appears at most once and satisfies `laid_as_named`,
+    ///   `held_as_named`, and `splits_values_as_named` on `hw`.
     pub fn listed(self, hw: &Hardware) -> Vec<Self> {
         Self::fragments_listed(self)
             .into_iter()
-            .filter(|settings| settings.cube.laid_as_named(hw) && settings.cube.held_as_named(hw))
+            .filter(|settings| {
+                settings.cube.laid_as_named(hw)
+                    && settings.cube.held_as_named(hw)
+                    && settings.cube.splits_values_as_named(hw)
+            })
             .collect()
     }
 
     /// Decode-targeted settings for last-arrival fragment attention on `hw`, `self` first: the
     /// lead, then swizzled `(1, 8)` and compact `(1, 4)` register-held-query boxes across one,
-    /// four, and eight heads and `planes_along_values ∈ {1, 2, 4}` (single- and double-buffered).
+    /// four, and eight heads and `planes_along_values ∈ {1, 2, 4}` (single-, double-, and
+    /// triple-buffered).
     ///
     /// # Assumptions
     ///
@@ -64,20 +70,24 @@ impl HypercubeStagedDualContractMicrokernelSettings {
     ///
     /// # Guarantees
     ///
-    /// - Every returned setting appears at most once and satisfies `laid_as_named` and
-    ///   `held_as_named` on `hw`.
+    /// - Every returned setting appears at most once and satisfies `laid_as_named`,
+    ///   `held_as_named`, and `splits_values_as_named` on `hw`.
     pub fn last_arrival_listed(self, hw: &Hardware) -> Vec<Self> {
         Self::decode_listed(self)
             .into_iter()
-            .filter(|settings| settings.cube.laid_as_named(hw) && settings.cube.held_as_named(hw))
+            .filter(|settings| {
+                settings.cube.laid_as_named(hw)
+                    && settings.cube.held_as_named(hw)
+                    && settings.cube.splits_values_as_named(hw)
+            })
             .collect()
     }
 }
 
 impl HypercubeStagedDualContractMicrokernelSettings {
-    /// Decode-targeted settings for last-arrival fragment attention: `lead`, then single- and
-    /// double-buffered swizzled `(1, 8)` and compact `(1, 4)` register-held-query boxes over one,
-    /// four, and eight heads.
+    /// Decode-targeted settings for last-arrival fragment attention: `lead`, then single-,
+    /// double-, and triple-buffered swizzled `(1, 8)` and compact `(1, 4)` register-held-query
+    /// boxes over one, four, and eight heads.
     fn decode_listed(lead: Self) -> Vec<Self> {
         let count = |count: usize| NonZeroUsize::new(count).unwrap();
         let cube = CubeStagedDualContractMicrokernelSettings::DEFAULT;
@@ -86,8 +96,10 @@ impl HypercubeStagedDualContractMicrokernelSettings {
             (8, 1, 1, Pipelining::DOUBLE),
             (8, 1, 2, Pipelining::SINGLE),
             (8, 1, 2, Pipelining::DOUBLE),
+            (8, 1, 2, Pipelining::TRIPLE),
             (8, 1, 4, Pipelining::SINGLE),
             (8, 1, 4, Pipelining::DOUBLE),
+            (8, 1, 4, Pipelining::TRIPLE),
             (8, 4, 1, Pipelining::SINGLE),
             (8, 4, 1, Pipelining::DOUBLE),
             (8, 4, 2, Pipelining::SINGLE),
@@ -100,8 +112,10 @@ impl HypercubeStagedDualContractMicrokernelSettings {
             (4, 8, 1, Pipelining::DOUBLE),
             (4, 1, 1, Pipelining::DOUBLE),
             (4, 1, 2, Pipelining::DOUBLE),
+            (4, 1, 2, Pipelining::TRIPLE),
             (4, 1, 4, Pipelining::SINGLE),
             (4, 1, 4, Pipelining::DOUBLE),
+            (4, 1, 4, Pipelining::TRIPLE),
         ]
         .map(|(seq_kv, heads, planes_along_values, pipelining)| Self {
             cube: CubeStagedDualContractMicrokernelSettings {
@@ -509,15 +523,15 @@ mod tests {
         );
     }
 
-    /// On manual-MMA hardware, `last_arrival_listed` lists the lead followed by all ten `(1, 8)`
-    /// and ten `(1, 4)` register-held-query swizzled settings without duplicates, and deduplicates
-    /// when `lead` matches one of those entries.
+    /// On manual-MMA hardware, `last_arrival_listed` lists the lead followed by all twelve `(1, 8)`
+    /// and twelve `(1, 4)` register-held-query swizzled settings without duplicates, and
+    /// deduplicates when `lead` matches one of those entries.
     #[test]
     fn last_arrival_listed_includes_one_by_eight_and_one_by_four_decode_settings_on_manual_mma() {
         let hw = manual_mma_hardware();
         let listed =
             HypercubeStagedDualContractMicrokernelSettings::DEFAULT.last_arrival_listed(&hw);
-        assert_eq!(listed.len(), 21);
+        assert_eq!(listed.len(), 25);
         assert_eq!(
             listed[0],
             HypercubeStagedDualContractMicrokernelSettings::DEFAULT
@@ -547,8 +561,10 @@ mod tests {
                 (8, 1, 1, Pipelining::DOUBLE),
                 (8, 1, 2, Pipelining::SINGLE),
                 (8, 1, 2, Pipelining::DOUBLE),
+                (8, 1, 2, Pipelining::TRIPLE),
                 (8, 1, 4, Pipelining::SINGLE),
                 (8, 1, 4, Pipelining::DOUBLE),
+                (8, 1, 4, Pipelining::TRIPLE),
                 (8, 4, 1, Pipelining::SINGLE),
                 (8, 4, 1, Pipelining::DOUBLE),
                 (8, 4, 2, Pipelining::SINGLE),
@@ -561,14 +577,16 @@ mod tests {
                 (4, 8, 1, Pipelining::DOUBLE),
                 (4, 1, 1, Pipelining::DOUBLE),
                 (4, 1, 2, Pipelining::DOUBLE),
+                (4, 1, 2, Pipelining::TRIPLE),
                 (4, 1, 4, Pipelining::SINGLE),
                 (4, 1, 4, Pipelining::DOUBLE),
+                (4, 1, 4, Pipelining::TRIPLE),
             ]
         );
 
-        let deduped = listed[11].last_arrival_listed(&hw);
-        assert_eq!(deduped.len(), 20);
-        assert_eq!(deduped[0], listed[11]);
+        let deduped = listed[13].last_arrival_listed(&hw);
+        assert_eq!(deduped.len(), 24);
+        assert_eq!(deduped[0], listed[13]);
     }
 
     /// On CMMA-only hardware, `last_arrival_listed` filters out swizzled register-held-query

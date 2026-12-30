@@ -9,7 +9,7 @@ use cubecl::tile::{TileTensor, TileTensorLaunch};
 use cubecl::{self as cubecl, CubeType};
 use cubek_microkernel::row_store::BoundScalar;
 
-use crate::launch::raw_tensor::RawTensor;
+use crate::launch::raw_tensor::{RawTensor, RawTensorLaunch};
 
 /// Launch-time payload for [`ExtraOperands`] (inputs 2..5, read-only raw tensors, optional NVFP4
 /// calibration bound, and runtime `u32` and `f32` scalars).
@@ -67,12 +67,7 @@ impl ExtraOperandsInnerLaunch {
 
     /// Returns the widest [`AddressType`] required by any raw tensor carried in this bundle.
     pub fn required_address_type(&self) -> AddressType {
-        [&self.raw_in0, &self.raw_in1, &self.raw_in2]
-            .into_iter()
-            .fold(AddressType::U32, |acc, slot| match slot {
-                ComptimeOptionArgs::Some(raw) => acc.max(raw.required_address_type()),
-                ComptimeOptionArgs::None => acc,
-            })
+        RawTensorLaunch::max_address_type(&[&self.raw_in0, &self.raw_in1, &self.raw_in2])
     }
 }
 

@@ -12,9 +12,8 @@ use crate::launch::prepared::PreparedLaunch;
 use crate::launch::prepared_sink::PreparedSink;
 use crate::launch::sink_binding::SinkBinding;
 use crate::planning::StagePlan;
-use crate::prepare::PreparedStage;
 use crate::prepare::workspace::WorkspacePolicy;
-use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
+use crate::prepare::{PreparedStage, StagePreparer};
 use crate::select::CostModelCoefficients;
 use crate::select::predictor::TimePredictor;
 use crate::settings::ScopeSettings;
@@ -76,8 +75,14 @@ impl Candidate {
         stage: &StagePlan,
         settings: &ScopeSettings,
     ) -> Result<PreparedLaunch, Decline> {
-        let prepared =
-            PreparedStage::prepare(hw, stage, settings, WorkspacePolicy::Unbounded, None, false)?;
+        let prepared = StagePreparer::new().prepare(
+            hw,
+            stage,
+            settings,
+            WorkspacePolicy::Unbounded,
+            None,
+            false,
+        )?;
         Ok(PreparedLaunch::from_stage(prepared))
     }
 
@@ -88,7 +93,8 @@ impl Candidate {
         stage: &StagePlan,
         settings: &ScopeSettings,
     ) -> Option<KernelEstimate> {
-        PreparedStage::prepare(hw, stage, settings, WorkspacePolicy::Unbounded, None, true)
+        StagePreparer::new()
+            .prepare(hw, stage, settings, WorkspacePolicy::Unbounded, None, true)
             .ok()?
             .estimate
     }
@@ -105,7 +111,7 @@ impl Candidate {
         contract: SinkContract,
         binding: SinkBinding,
     ) -> Result<PreparedSink, Decline> {
-        PreparedStage::prepare(
+        StagePreparer::new().prepare(
             &self.hw,
             stage,
             &self.settings,
@@ -135,7 +141,7 @@ impl Candidate {
     fn prepared_stage(&self, stage: &StagePlan) -> Result<PreparedStage, Decline> {
         self.cached
             .get_or_init(|| {
-                PreparedStage::prepare(
+                StagePreparer::new().prepare(
                     &self.hw,
                     stage,
                     &self.settings,
@@ -154,25 +160,9 @@ fn list_candidates(
     coefficients: CostModelCoefficients,
 ) -> Vec<Candidate> {
     let shared_hw = Arc::new(hw.clone());
-    let all_settings = UnitRoutine::settings(hw, stage)
+    let mut entries: Vec<(Option<f64>, Candidate)> = StagePreparer::new()
+        .all_settings(hw, stage)
         .into_iter()
-        .map(ScopeSettings::Unit)
-        .chain(
-            PlaneRoutine::settings(hw, stage)
-                .into_iter()
-                .map(ScopeSettings::Plane),
-        )
-        .chain(
-            CubeRoutine::settings(hw, stage)
-                .into_iter()
-                .map(ScopeSettings::Cube),
-        )
-        .chain(
-            HypercubeRoutine::settings(hw, stage)
-                .into_iter()
-                .map(ScopeSettings::Hypercube),
-        );
-    let mut entries: Vec<(Option<f64>, Candidate)> = all_settings
         .map(|settings| {
             let candidate = Candidate {
                 hw: Arc::clone(&shared_hw),

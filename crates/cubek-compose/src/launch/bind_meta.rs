@@ -169,10 +169,11 @@ mod tests {
 
     use crate::launch::prepared::PreparedLaunch;
     use crate::plan::ExecutionPlan;
+    use crate::prepare::StagePreparer;
+    use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
-    use crate::routines::CubeRoutine;
     use crate::settings::{
-        CubeCompositionSettings, CubeDualContractSettings, DualContractRowOrder,
+        CubeCompositionSettings, CubeDualContractSettings, DualContractRowOrder, ScopeSettings,
     };
 
     /// `DualContractOperandBinding::of` separates direct bindings, `u32` word-packed cache sides
@@ -303,7 +304,15 @@ mod tests {
             }),
             ..CubeCompositionSettings::DEFAULT
         };
-        let prepared = CubeRoutine::prepare(&hw, &stage, &settings, None, false)
+        let prepared = StagePreparer::new()
+            .prepare(
+                &hw,
+                &stage,
+                &ScopeSettings::Cube(settings),
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
             .expect("f32 cmma should serve an f16 query converted to f32");
         let launch = PreparedLaunch::from_stage(prepared);
         let meta = launch.dual_contract_meta().expect("dual contract meta");

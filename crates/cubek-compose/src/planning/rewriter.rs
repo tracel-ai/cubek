@@ -1,16 +1,16 @@
 //! Problem-rewrite pass ([`CompositionRewriter`]) simplifying a validated [`ProblemComposition`]
 //! into an equivalent, cheaper composition before fusion.
 
-use cubecl::tile::{Dimension, Space};
+use cubecl::tile::{Dimension, Monoid, Space};
+use cubek_std::algebra::Algebra;
 use cubek_std::layout::ColumnRoles;
 use cubek_std::operand::{OperandBindingSpec, OperandSpec, ProjectionKind, TensorId};
 
-use super::fuser::CompositionFuser;
 use super::id_map::IdMap;
 use super::id_set::IdSet;
 use super::{ProblemCompositionParts, ProblemNode};
 
-use crate::problem::{DomainTransformKind, ElementaryProblem, MapOp, ProblemComposition};
+use crate::problem::{MapOp, ProblemComposition};
 
 /// Rewrites a [`ProblemComposition`] by eliminating intermediate no-op casts/identities and
 /// folding eligible adjacent static batch dimensions.
@@ -34,11 +34,8 @@ impl CompositionRewriter {
     }
 }
 
-fn is_noop_map(problem: &ElementaryProblem) -> bool {
-    matches!(
-        problem,
-        ElementaryProblem::Map(MapOp::Cast | MapOp::Identity)
-    )
+fn extend_dims(set: &mut IdSet, dims: &[Dimension]) {
+    set.extend(dims.iter().map(|dim| usize::from(dim.0)));
 }
 
 fn drop_noop_intermediates(
@@ -48,7 +45,7 @@ fn drop_noop_intermediates(
     if !composition
         .nodes
         .iter()
-        .any(|node| is_noop_map(&node.problem))
+        .any(|node| node.problem.as_map().is_some_and(MapOp::is_noop))
     {
         return composition;
     }
@@ -56,8 +53,10 @@ fn drop_noop_intermediates(
     let mut replacements: IdMap<TensorId> = IdMap::new();
     let mut kept_nodes = Vec::with_capacity(composition.nodes.len());
     for node in composition.nodes {
-        if is_droppable_noop(&node, &composition.operands, bindings, &external_outputs) {
-            replacements.insert(node.outputs[0].index(), node.inputs[0]);
+        if let Some((input_id, output_id)) =
+            droppable_noop_io(&node, &composition.operands, bindings, &external_outputs)
+        {
+            replacements.insert(output_id.index(), input_id);
             continue;
         }
         kept_nodes.push(node);
@@ -89,43 +88,43 @@ fn find_binding(bindings: &[OperandBindingSpec], id: TensorId) -> Option<&Operan
     bindings.iter().find(|binding| binding.id == id)
 }
 
-fn is_droppable_noop(
-    node: &ProblemNode,
-    operands: &[OperandSpec],
+fn has_compatible_noop_format(
+    op: MapOp,
     bindings: &[OperandBindingSpec],
-    external_outputs: &IdSet,
+    input_id: TensorId,
+    output_id: TensorId,
 ) -> bool {
-    if !is_noop_map(&node.problem) {
-        return false;
-    }
-    if node.inputs.len() != 1 || node.outputs.len() != 1 {
-        return false;
-    }
-    let output_id = node.outputs[0];
-    if external_outputs.contains(output_id.index()) {
-        return false;
-    }
-    let (Some(input), Some(output)) = (
-        find_operand(operands, node.inputs[0]),
-        find_operand(operands, output_id),
-    ) else {
-        return false;
-    };
-    let same_format = match (
-        find_binding(bindings, node.inputs[0]),
+    match (
+        find_binding(bindings, input_id),
         find_binding(bindings, output_id),
     ) {
         (Some(in_binding), Some(out_binding)) => {
             in_binding.storage_elem == out_binding.storage_elem
                 && in_binding.scheme == out_binding.scheme
         }
-        _ => matches!(node.problem, ElementaryProblem::Map(MapOp::Identity)),
-    };
-    same_format
-        && input.dims == output.dims
+        _ => op == MapOp::Identity,
+    }
+}
+
+fn droppable_noop_io(
+    node: &ProblemNode,
+    operands: &[OperandSpec],
+    bindings: &[OperandBindingSpec],
+    external_outputs: &IdSet,
+) -> Option<(TensorId, TensorId)> {
+    let op = node.problem.as_map().filter(|op| op.is_noop())?;
+    let (input_id, output_id) = node.unary_io()?;
+    if external_outputs.contains(output_id.index()) {
+        return None;
+    }
+    let input = find_operand(operands, input_id)?;
+    let output = find_operand(operands, output_id)?;
+    let same_layout = input.dims == output.dims
         && input.projection == ProjectionKind::Direct
         && output.projection == ProjectionKind::Direct
-        && input.is_scalar == output.is_scalar
+        && input.is_scalar == output.is_scalar;
+    (same_layout && has_compatible_noop_format(op, bindings, input_id, output_id))
+        .then_some((input_id, output_id))
 }
 
 fn resolve_tensor(mut id: TensorId, replacements: &IdMap<TensorId>) -> TensorId {
@@ -145,35 +144,10 @@ fn apply_replacements(mut node: ProblemNode, replacements: &IdMap<TensorId>) -> 
     for input in &mut node.inputs {
         *input = resolve_tensor(*input, replacements);
     }
-    node.problem = rewrite_problem_aux_tensors(node.problem, replacements);
+    node.problem = node
+        .problem
+        .map_auxiliary_tensor(|id| resolve_tensor(id, replacements));
     node
-}
-
-fn rewrite_problem_aux_tensors(
-    problem: ElementaryProblem,
-    replacements: &IdMap<TensorId>,
-) -> ElementaryProblem {
-    match problem {
-        ElementaryProblem::Reduce {
-            algebra,
-            dims,
-            runtime_k_input,
-        } => ElementaryProblem::Reduce {
-            algebra,
-            dims,
-            runtime_k_input: runtime_k_input.map(|id| resolve_tensor(id, replacements)),
-        },
-        ElementaryProblem::Scatter {
-            algebra,
-            index_input,
-            dims,
-        } => ElementaryProblem::Scatter {
-            algebra,
-            index_input: resolve_tensor(index_input, replacements),
-            dims,
-        },
-        other => other,
-    }
 }
 
 fn prune_unused_operands(mut composition: ProblemCompositionParts) -> ProblemCompositionParts {
@@ -184,15 +158,20 @@ fn prune_unused_operands(mut composition: ProblemCompositionParts) -> ProblemCom
         .map(TensorId::index)
         .collect();
     for node in &composition.nodes {
-        used.extend(node.inputs.iter().map(TensorId::index));
-        used.extend(node.outputs.iter().map(TensorId::index));
-        if let Some(aux) = CompositionFuser::problem_auxiliary_id(&node.problem) {
-            used.insert(aux.index());
-        }
+        used.extend(
+            node.inputs
+                .iter()
+                .chain(&node.outputs)
+                .copied()
+                .chain(node.problem.auxiliary_tensor())
+                .map(|id| id.index()),
+        );
     }
     for operand in &composition.operands {
-        if used.contains(operand.id.index())
-            && let Some(aux) = operand.projection.auxiliary_tensor()
+        if let Some(aux) = operand
+            .projection
+            .auxiliary_tensor()
+            .filter(|_| used.contains(operand.id.index()))
         {
             used.insert(aux.index());
         }
@@ -223,16 +202,14 @@ fn fold_adjacent_batch_dims(
     if !has_foldable_pair(&composition, &protected) {
         return composition;
     }
-    let mut dims: Vec<(Dimension, usize, bool)> = read_space_dims(&composition.space);
+    let mut dims = read_space_dims(&composition.space);
     let mut index = 0usize;
     while index + 1 < dims.len() {
         let (outer, outer_extent, outer_dyn) = dims[index];
         let (inner, inner_extent, inner_dyn) = dims[index + 1];
         if outer_dyn
             || inner_dyn
-            || protected.contains(usize::from(outer.0))
-            || protected.contains(usize::from(inner.0))
-            || !can_fold_pair(outer, inner, &composition.operands)
+            || !is_foldable_pair(outer, inner, &protected, &composition.operands)
         {
             index += 1;
             continue;
@@ -245,15 +222,24 @@ fn fold_adjacent_batch_dims(
     composition
 }
 
+fn is_foldable_pair(
+    outer: Dimension,
+    inner: Dimension,
+    protected: &IdSet,
+    operands: &[OperandSpec],
+) -> bool {
+    !protected.contains(usize::from(outer.0))
+        && !protected.contains(usize::from(inner.0))
+        && can_fold_pair(outer, inner, operands)
+}
+
 fn has_foldable_pair(composition: &ProblemCompositionParts, protected: &IdSet) -> bool {
     (0..composition.space.rank().saturating_sub(1)).any(|index| {
         let outer = composition.space.dimension_at(index);
         let inner = composition.space.dimension_at(index + 1);
         !composition.space.is_dynamic(outer)
             && !composition.space.is_dynamic(inner)
-            && !protected.contains(usize::from(outer.0))
-            && !protected.contains(usize::from(inner.0))
-            && can_fold_pair(outer, inner, &composition.operands)
+            && is_foldable_pair(outer, inner, protected, &composition.operands)
     })
 }
 
@@ -262,10 +248,7 @@ fn read_space_dims(space: &Space) -> Vec<(Dimension, usize, bool)> {
         .dimensions()
         .map(|dim| {
             let dynamic = space.is_dynamic(dim);
-            let extent = match dynamic {
-                true => 1,
-                false => space.extent(dim),
-            };
+            let extent = if dynamic { 1 } else { space.extent(dim) };
             (dim, extent, dynamic)
         })
         .collect()
@@ -285,96 +268,76 @@ fn collect_protected_dims(
     composition: &ProblemCompositionParts,
     bindings: &[OperandBindingSpec],
 ) -> IdSet {
-    let mut protected: IdSet = composition
-        .dynamic_dims
-        .iter()
-        .map(|dim| usize::from(dim.0))
-        .collect();
+    let mut protected = IdSet::new();
+    extend_dims(&mut protected, &composition.dynamic_dims);
     let mul_outputs: IdSet = composition
         .nodes
         .iter()
-        .filter(|node| node.problem == ElementaryProblem::Map(MapOp::Mul))
+        .filter(|node| node.problem.as_map().is_some_and(|op| op == MapOp::Mul))
         .flat_map(|node| node.outputs.iter().map(TensorId::index))
         .collect();
     for node in &composition.nodes {
-        collect_node_special_dims(
-            &node.problem,
-            &node.inputs,
-            &node.subspace_dims,
-            &mul_outputs,
-            &mut protected,
-        );
+        collect_node_special_dims(node, &mul_outputs, &mut protected);
     }
     for operand in &composition.operands {
-        let binding = find_binding(bindings, operand.id);
-        let is_quantized = binding.is_some_and(|b| b.scheme.levels().count() > 0);
-        if operand.projection != ProjectionKind::Direct
-            || operand.roles != ColumnRoles::Single
-            || is_quantized
-        {
-            protected.extend(operand.dims.iter().map(|dim| usize::from(dim.0)));
-        }
-        if let Some(aux_id) = operand.projection.auxiliary_tensor()
-            && let Some(aux) = composition.operands.iter().find(|op| op.id == aux_id)
-        {
-            protected.extend(aux.dims.iter().map(|dim| usize::from(dim.0)));
-        }
-        if let Some(binding) = binding {
-            if let Some(inner_dim) = binding.inner_dim {
-                protected.insert(usize::from(inner_dim.0));
-            }
-            protected.extend(binding.static_dims.iter().map(|dim| usize::from(dim.0)));
-        }
+        collect_operand_protected_dims(operand, &composition.operands, bindings, &mut protected);
     }
     protected
 }
 
-fn collect_node_special_dims(
-    problem: &ElementaryProblem,
-    inputs: &[TensorId],
-    subspace_dims: &[Dimension],
-    mul_outputs: &IdSet,
+fn collect_operand_protected_dims(
+    operand: &OperandSpec,
+    operands: &[OperandSpec],
+    bindings: &[OperandBindingSpec],
     protected: &mut IdSet,
 ) {
-    match problem {
-        ElementaryProblem::Map(MapOp::Restrict { dim, .. } | MapOp::DivExtent { dim }) => {
-            protected.insert(usize::from(dim.0));
-        }
-        ElementaryProblem::Map(
-            MapOp::BandMask { .. } | MapOp::ComposePageIndex { .. } | MapOp::Cast,
-        ) => {
-            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
-        }
-        ElementaryProblem::Map(_) => {}
-        ElementaryProblem::Contract { .. } => {
-            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
-        }
-        ElementaryProblem::Reduce {
-            algebra: cubek_std::algebra::Algebra::OnlineSoftmax,
-            ..
-        } => {
-            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
-        }
-        ElementaryProblem::Reduce {
-            algebra: cubek_std::algebra::Algebra::Monoid(cubecl::tile::Monoid::Sum),
-            dims,
-            ..
-        } if inputs.len() == 1
-            && mul_outputs.contains(inputs[0].index())
-            && subspace_dims.len() >= dims.len() + 2 =>
-        {
-            protected.extend(subspace_dims.iter().map(|dim| usize::from(dim.0)));
-        }
-        ElementaryProblem::Reduce { dims, .. } | ElementaryProblem::Scatter { dims, .. } => {
-            protected.extend(dims.iter().map(|dim| usize::from(dim.0)));
-        }
-        ElementaryProblem::Scan { dim, .. } => {
-            protected.insert(usize::from(dim.0));
-        }
-        ElementaryProblem::DomainTransform(DomainTransformKind::Fft { dim, .. }) => {
-            protected.insert(usize::from(dim.0));
-        }
+    let binding = find_binding(bindings, operand.id);
+    let protect_self = operand.projection != ProjectionKind::Direct
+        || operand.roles != ColumnRoles::Single
+        || binding.is_some_and(|b| b.scheme.levels().next().is_some());
+    if protect_self {
+        extend_dims(protected, &operand.dims);
     }
+    let aux_dims = operand
+        .projection
+        .auxiliary_tensor()
+        .and_then(|id| find_operand(operands, id))
+        .map_or(&[][..], |aux| aux.dims.as_slice());
+    extend_dims(protected, aux_dims);
+    let Some(binding) = binding else {
+        return;
+    };
+    extend_dims(protected, binding.inner_dim.as_slice());
+    extend_dims(protected, binding.static_dims.as_slice());
+}
+
+fn protects_whole_subspace(node: &ProblemNode, mul_outputs: &IdSet) -> bool {
+    if node.problem.as_contract().is_some() {
+        return true;
+    }
+    if let Some(op) = node.problem.as_map() {
+        return matches!(
+            op,
+            MapOp::BandMask { .. } | MapOp::ComposePageIndex { .. } | MapOp::Cast
+        );
+    }
+    let Some(reduce) = node.problem.as_reduce() else {
+        return false;
+    };
+    reduce.algebra == Algebra::OnlineSoftmax
+        || (reduce.algebra == Algebra::Monoid(Monoid::Sum)
+            && node.inputs.len() == 1
+            && mul_outputs.contains(node.inputs[0].index())
+            && node.subspace_dims.len() >= reduce.dims.len() + 2)
+}
+
+fn collect_node_special_dims(node: &ProblemNode, mul_outputs: &IdSet, protected: &mut IdSet) {
+    let dims = if protects_whole_subspace(node, mul_outputs) {
+        node.subspace_dims.as_slice()
+    } else {
+        node.problem.referenced_dims()
+    };
+    extend_dims(protected, dims);
 }
 
 fn can_fold_pair(outer: Dimension, inner: Dimension, operands: &[OperandSpec]) -> bool {
@@ -404,6 +367,7 @@ fn remove_folded_dim(inner: Dimension, operands: &mut [OperandSpec], nodes: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::problem::ElementaryProblem;
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::Monoid;
     use cubek_std::algebra::Algebra;

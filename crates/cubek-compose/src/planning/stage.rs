@@ -61,12 +61,12 @@ impl StageProblem {
 
     /// Returns `true` when the stage contains a top-`k` selection reduction.
     pub fn has_selection(&self) -> bool {
-        any_node(&self.nodes, is_selection)
+        any_node(&self.nodes, ElementaryProblem::is_selection)
     }
 
     /// Returns `true` when the stage contains a non-selection reduction node.
     pub fn has_reduction(&self) -> bool {
-        any_node(&self.nodes, is_reduction)
+        any_node(&self.nodes, ElementaryProblem::is_non_selection_reduce)
     }
 
     /// Returns `true` when the stage contains at least one contraction node.
@@ -133,87 +133,123 @@ impl StageProblem {
     pub(crate) fn nodes(&self) -> &[ProblemNode] {
         &self.nodes
     }
+
+    /// Returns the sole node of this stage when it contains exactly one node.
+    pub(crate) fn sole_node(&self) -> Option<&ProblemNode> {
+        match self.nodes.as_slice() {
+            [node] => Some(node),
+            _ => None,
+        }
+    }
+
+    /// Returns the sole stage output identifier when this stage produces exactly one output.
+    pub(crate) fn sole_output(&self) -> Option<TensorId> {
+        match self.outputs.as_slice() {
+            [output] => Some(*output),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when `id` is this stage's only external output.
+    pub(crate) fn has_only_output(&self, id: TensorId) -> bool {
+        self.sole_output() == Some(id)
+    }
 }
 
 fn any_node(nodes: &[ProblemNode], predicate: fn(&ElementaryProblem) -> bool) -> bool {
     nodes.iter().any(|node| predicate(&node.problem))
 }
 
+fn count_nodes(nodes: &[ProblemNode], predicate: fn(&ElementaryProblem) -> bool) -> usize {
+    nodes.iter().filter(|node| predicate(&node.problem)).count()
+}
+
 fn is_quantize(problem: &ElementaryProblem) -> bool {
-    matches!(problem, ElementaryProblem::Map(MapOp::QuantizeTo { .. }))
+    problem.as_map().and_then(MapOp::quantize_target).is_some()
 }
 
 fn all_pointwise(nodes: &[ProblemNode]) -> bool {
-    !nodes.is_empty()
-        && nodes
-            .iter()
-            .all(|node| matches!(node.problem, ElementaryProblem::Map(_)))
-}
-
-fn is_selection(problem: &ElementaryProblem) -> bool {
-    matches!(
-        problem,
-        ElementaryProblem::Reduce {
-            algebra: Algebra::TopK | Algebra::ArgTopK,
-            ..
-        }
-    )
-}
-
-fn is_reduction(problem: &ElementaryProblem) -> bool {
-    matches!(
-        problem,
-        ElementaryProblem::Reduce { algebra, .. }
-            if !matches!(algebra, Algebra::TopK | Algebra::ArgTopK)
-    )
+    !nodes.is_empty() && nodes.iter().all(|node| node.problem.as_map().is_some())
 }
 
 fn is_contraction(problem: &ElementaryProblem) -> bool {
-    matches!(problem, ElementaryProblem::Contract { .. })
+    problem.as_contract().is_some()
 }
 
 fn is_domain_transform(problem: &ElementaryProblem) -> bool {
-    matches!(problem, ElementaryProblem::DomainTransform(_))
+    problem.as_domain_transform().is_some()
+}
+
+fn is_exp2(problem: &ElementaryProblem) -> bool {
+    problem.as_map() == Some(MapOp::Exp2)
 }
 
 fn is_online_softmax(problem: &ElementaryProblem) -> bool {
-    matches!(
-        problem,
-        ElementaryProblem::Reduce {
-            algebra: Algebra::OnlineSoftmax,
-            ..
-        }
-    )
+    problem
+        .as_reduce()
+        .is_some_and(|reduce| reduce.algebra == Algebra::OnlineSoftmax)
 }
 
 fn nodes_have_dual_contraction(nodes: &[ProblemNode]) -> bool {
-    let mut contractions = 0usize;
-    let mut has_bridge = false;
-    for node in nodes {
-        match node.problem {
-            ElementaryProblem::Contract { .. } => contractions += 1,
-            ElementaryProblem::Reduce { algebra, .. } if algebra.is_streaming_bridge() => {
-                has_bridge = true;
-            }
-            _ => {}
-        }
-    }
-    contractions == 2 && has_bridge
+    count_nodes(nodes, is_contraction) == 2
+        && any_node(nodes, ElementaryProblem::is_streaming_bridge)
 }
 
 fn nodes_have_dual_contraction_grad(nodes: &[ProblemNode]) -> bool {
-    let mut contractions = 0usize;
-    let mut has_exp2 = false;
-    let mut has_bridge = false;
-    for node in nodes {
-        match node.problem {
-            ElementaryProblem::Contract { .. } => contractions += 1,
-            ElementaryProblem::Map(MapOp::Exp2) => has_exp2 = true,
-            ElementaryProblem::Reduce { algebra, .. } if algebra.is_streaming_bridge() => {
-                has_bridge = true;
-            }
-            _ => {}
+    count_nodes(nodes, is_contraction) >= 3
+        && any_node(nodes, is_exp2)
+        && !any_node(nodes, ElementaryProblem::is_streaming_bridge)
+}
+
+#[cfg(test)]
+mod tests {
+    use cubecl::tile::Space;
+    use cubek_std::operand::{NodeId, TensorId};
+
+    use super::StageProblem;
+    use crate::planning::ProblemNode;
+    use crate::problem::{ElementaryProblem, MapOp};
+
+    fn dummy_node(id: u16) -> ProblemNode {
+        ProblemNode {
+            id: NodeId::new(id),
+            problem: ElementaryProblem::Map(MapOp::Identity),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            subspace_dims: Vec::new(),
         }
     }
-    contractions >= 3 && has_exp2 && !has_bridge
+
+    fn stage_with(nodes: Vec<ProblemNode>, outputs: Vec<TensorId>) -> StageProblem {
+        StageProblem::new(
+            Space::new(&[]),
+            Vec::new(),
+            nodes,
+            Vec::new(),
+            outputs,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn sole_node_and_output_queries_handle_zero_one_and_two_elements() {
+        let t0 = TensorId::new(0);
+        let t1 = TensorId::new(1);
+
+        let empty = stage_with(Vec::new(), Vec::new());
+        assert_eq!(empty.sole_node(), None);
+        assert_eq!(empty.sole_output(), None);
+        assert!(!empty.has_only_output(t0));
+
+        let single = stage_with(vec![dummy_node(0)], vec![t0]);
+        assert_eq!(single.sole_node().map(|n| n.id), Some(NodeId::new(0)));
+        assert_eq!(single.sole_output(), Some(t0));
+        assert!(single.has_only_output(t0));
+        assert!(!single.has_only_output(t1));
+
+        let pair = stage_with(vec![dummy_node(0), dummy_node(1)], vec![t0, t1]);
+        assert_eq!(pair.sole_node(), None);
+        assert_eq!(pair.sole_output(), None);
+        assert!(!pair.has_only_output(t0));
+    }
 }

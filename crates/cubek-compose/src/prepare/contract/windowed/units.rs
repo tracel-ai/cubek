@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::planning::CubeUnitsContractNode;
-use crate::prepare::extract::StageBlueprintMeta;
 use crate::settings::CubeUnitsContractSettings;
 use cubecl::tile::StageOrder;
 use cubecl::tile::stage::RowChunks;
@@ -207,7 +206,7 @@ impl<'a> CubeUnitsPreparer<'a> {
         };
         // A few rows leave units idle that the output positions before them can use, where the
         // lhs alone varies along those.
-        let spread = match specs.across.filter(|_| specs.rhs_across.is_none()) {
+        let spread = match specs.across.filter(|_| specs.rhs_across().is_none()) {
             Some(_) => RowSpread::past_blocks(
                 units.along_m.get(),
                 planes.along_m.get(),
@@ -260,7 +259,7 @@ impl<'a> CubeUnitsPreparer<'a> {
             |steps| stage_bytes(steps) <= budget,
         );
         let block = block_of(held.steps());
-        let is_transposed = specs.inner_lhs == dimensions.m;
+        let is_transposed = specs.inner.lhs == dimensions.m;
         let storage = self.storage(space, &leaf, &held, &block, &spread, is_transposed);
         let partitioning = Partitioning::new(space.clone(), self.levels(&leaf, &held, &spread));
 
@@ -336,7 +335,7 @@ impl CubeUnitsPreparer<'_> {
             settings,
         } = *self;
         let declined = |why| Err(Decline::Unserved { why });
-        if specs.is_depthwise {
+        if specs.is_depthwise() {
             return declined(DEPTHWISE_UNSERVED);
         }
         let units = settings.units.count();
@@ -433,7 +432,7 @@ fn units_vectorization(
         true => specs.dimensions.m,
         false => specs.dimensions.n,
     };
-    if specs.is_phased || specs.inner_out != out_lines {
+    if !specs.is_direct_output() || specs.inner.out != out_lines {
         vectorization.require(VectorRequirement::Elementwise {
             operand: MatmulOperand::Out,
         });

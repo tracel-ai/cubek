@@ -1,11 +1,9 @@
 use cubecl::tile::launch::Decline;
-use cubecl::tile::space::CubeOrder;
 use cubek_microkernel::matmul::cube::{
     CubeStagedRegistersMatmulMicrokernel, CubeStagedRegistersMatmulMicrokernelSettings,
 };
-use cubek_microkernel::matmul::{MatmulBlocks, MatmulMicrokernel, MatmulOperands, MatmulRowsKind};
+use cubek_microkernel::matmul::{MatmulBlocks, MatmulRowsKind};
 use cubek_std::Hardware;
-use cubek_std::layout::stored::BlockScales;
 use cubek_std::microkernel::Microkernel;
 use cubek_std::routine::CubeResources;
 use cubek_std::sink::SinkContract;
@@ -13,9 +11,7 @@ use cubek_std::sink::SinkContract;
 use super::widths::LineWidthResolver;
 use crate::planning::{ContractMicrokernel, StagePlan};
 use crate::prepare::contract::placed_cube::PlacedCube;
-use crate::prepare::contract::specs::{
-    MATMUL_GROUPED_ROWS_UNREAD, TiledContractProblem, TiledContractSpecs,
-};
+use crate::prepare::contract::specs::{TiledContractProblem, TiledContractSpecs};
 use crate::prepare::contract::tiled_view::TiledView;
 use crate::prepare::extract::StageExtractor;
 use crate::prepare::stage::PreparedStage;
@@ -44,9 +40,7 @@ impl CubeStagedRegistersContractPreparer {
         let stated = specs.resolve(hw, contract)?;
         stated.check_single_role()?;
         stated.check_outer_scales()?;
-        if stated.grouped_rows().is_some() {
-            return Err(MATMUL_GROUPED_ROWS_UNREAD);
-        }
+        stated.check_ungrouped()?;
         let blocks = TiledView::new(&stated, MatmulRowsKind::Tiled)?.blocks();
         let read = stated.read_as(blocks.map(|blocks: MatmulBlocks| blocks.finest()));
         let view = TiledView::new(&read, MatmulRowsKind::Tiled)?;
@@ -77,11 +71,8 @@ fn placed(
     contract: Option<&SinkContract>,
 ) -> Result<PlacedCube<CubeStagedRegistersMatmulMicrokernel>, Decline> {
     let item = view.work_item();
-    let partitioning = view.partitioning(
-        microkernel.statement().tiling,
-        &microkernel.box_dimensions(),
-        CubeOrder::RowMajor,
-    );
+    let partitioning =
+        PlacedCube::partitioning_for(view, &microkernel, &microkernel.box_dimensions());
     let resolution = microkernel.resolve(hw, &item, &partitioning.stage());
     let resources = CubeResources {
         plane_width: microkernel.plane_width() as u32,
@@ -89,11 +80,10 @@ fn placed(
     };
     let grid = StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
     let widths = LineWidthResolver::new(read, &microkernel, &partitioning).resolve(hw)?;
-    partitioning.check_storage_tiles(
+    partitioning.check_field_storage_tiles(
         read,
         item.blocks.as_ref(),
         widths,
-        MatmulOperands::all(BlockScales::Fields),
         &grid.launch.cube_count,
     )?;
     Ok(PlacedCube {
