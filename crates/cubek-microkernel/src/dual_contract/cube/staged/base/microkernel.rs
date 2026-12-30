@@ -161,11 +161,23 @@ pub fn cube_staged_dual_contract_partial_microkernel<EA: Float, EV: Float, N: Si
     )
 }
 
-/// The body of [`CubeStagedDualContractMicrokernel::dual_contract_last_arrival`]: the cube's interleaved
-/// run walked with planes that read its stage (`staged_walk`), then its rows written directly into
-/// `out` when `turn.active_cube_count == 1`, else stored into its slot for the box's last-arriving
-/// cube to merge and reset the box's arrival counter.
 #[cube]
+fn row_run_walk(partitioning: &Partitioning, #[comptime] packed_rows: bool) -> Walk {
+    if packed_rows {
+        partitioning.walk().region(0).walk()
+    } else {
+        partitioning.walk()
+    }
+}
+
+/// The body of [`CubeStagedDualContractMicrokernel::dual_contract_last_arrival`] (dense,
+/// `packed_rows = false`) and [`CubeStagedDualContractMicrokernel::dual_contract_last_arrival_in_run`]
+/// (ragged end-to-end runs, `packed_rows = true`): the cube's interleaved run walked with planes
+/// that read its stage (`staged_walk`), then its rows written directly into `out` when
+/// `turn.active_cube_count == 1`, else stored into its slot for the box's last-arriving cube to
+/// merge (clamped to `run_queries`) and reset the box's arrival counter.
+#[cube]
+#[allow(clippy::too_many_arguments)]
 pub fn cube_staged_dual_contract_last_arrival_microkernel<
     EA: Float,
     EV: Float,
@@ -185,17 +197,19 @@ pub fn cube_staged_dual_contract_last_arrival_microkernel<
     slot_max: &mut Tensor<EA>,
     slot_sum: &mut Tensor<EA>,
     arrivals: &[Atomic<u32>],
+    run_queries: usize,
+    #[comptime] packed_rows: bool,
     #[comptime] microkernel: CubeStagedDualContractMicrokernel,
     #[comptime] splits: usize,
     #[comptime] storage: StageStorage,
 ) {
-    let run = partitioning.walk();
+    let run = row_run_walk(partitioning, packed_rows);
     let first_step = run.region(0);
     let value_dim = comptime!(out.space().extent(DV));
 
     // Every stage before the walk's last lies inside the attended keys, and fills unchecked.
     let mut planes = staged_walk::<EA, EV>(
-        || partitioning.walk().over_run(S),
+        || row_run_walk(partitioning, packed_rows).over_run(S),
         StepRun::interleaved(
             turn.walk_start,
             turn.first_global_step,
@@ -228,6 +242,7 @@ pub fn cube_staged_dual_contract_last_arrival_microkernel<
             arrivals,
             turn.cube_slot,
             turn.active_cube_count,
+            run_queries,
             microkernel,
             splits,
             value_dim,
@@ -468,8 +483,9 @@ fn store_box_rows<EA: Float, EV: Float>(
 }
 
 /// Write this active cube's partial into `cube_slot`, count arrival on its box's counter, and
-/// merge slots `0..active_cubes` into `out` and `logsumexp` when last.
+/// merge slots `0..active_cubes` into `out` and `logsumexp` (clamped to `run_queries`) when last.
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn record_last_arrival_partial<EA: Float, EV: Float, E: Float, N: Size>(
     planes: &mut PlaneFragmentDualContract<EA, EV>,
     run: &Walk,
@@ -482,6 +498,7 @@ fn record_last_arrival_partial<EA: Float, EV: Float, E: Float, N: Size>(
     arrivals: &[Atomic<u32>],
     cube_slot: usize,
     active_cubes: usize,
+    run_queries: usize,
     #[comptime] microkernel: CubeStagedDualContractMicrokernel,
     #[comptime] splits: usize,
     #[comptime] value_dim: usize,
@@ -519,6 +536,7 @@ fn record_last_arrival_partial<EA: Float, EV: Float, E: Float, N: Size>(
             arrivals,
             counter,
             active_cubes,
+            run_queries,
             microkernel,
             splits,
             value_dim,
@@ -564,6 +582,7 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float, N: Size>(
 
     // Uniform across the cube: only the box's last cube merges.
     if arrived as usize + 1 == holders {
+        let run_queries = slot_max.shape(3);
         merge_shared_holder_slots::<EA, E, N>(
             cube,
             out,
@@ -574,6 +593,7 @@ fn record_shared_holder_partial<EA: Float, EV: Float, E: Float, N: Size>(
             arrivals,
             counter,
             holders,
+            run_queries,
             microkernel,
             splits,
             value_dim,
@@ -599,10 +619,12 @@ fn count_shared_arrival(arrivals: &[Atomic<u32>], counter: usize) -> u32 {
     arrived[0]
 }
 
-/// Acquire every holder's partials, merge them into `out` and `logsumexp`, and reset the box's
-/// arrival counter. When `microkernel.layout.planes_along_values > 1`, each value plane merges its
-/// disjoint `DV` slice in parallel and only the `DV`-origin-zero plane writes `logsumexp`.
+/// Acquire every holder's partials, merge them into `out` and `logsumexp` (clamped to
+/// `run_queries`), and reset the box's arrival counter. When
+/// `microkernel.layout.planes_along_values > 1`, each value plane merges its disjoint `DV` slice in
+/// parallel and only the `DV`-origin-zero plane writes `logsumexp`.
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn merge_shared_holder_slots<EA: Float, E: Float, N: Size>(
     cube: &Region,
     out: &Tile,
@@ -613,6 +635,7 @@ fn merge_shared_holder_slots<EA: Float, E: Float, N: Size>(
     arrivals: &[Atomic<u32>],
     counter: usize,
     holders: usize,
+    run_queries: usize,
     #[comptime] microkernel: CubeStagedDualContractMicrokernel,
     #[comptime] splits: usize,
     #[comptime] value_dim: usize,
@@ -631,7 +654,8 @@ fn merge_shared_holder_slots<EA: Float, E: Float, N: Size>(
     ));
 
     for plane in cube.planes() {
-        let plane_box = plane_slot_box::<EA>(slot_max, &plane, queries);
+        let plane_box =
+            plane_slot_box::<EA>(slot_max, &plane, queries).in_output_run(0usize, run_queries);
         let (dv_origin, write_lse) =
             plane_dv_origin_and_is_first(&plane, microkernel.layout.planes_along_values);
 

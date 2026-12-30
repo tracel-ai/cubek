@@ -1344,7 +1344,8 @@ fn execute_hypercube_split_staged_typed<
 ) {
     let mask = operands.optional_input4_tile(partitioning);
     let step_bias = operands.optional_input5_tile(partitioning);
-    let run = partitioning.walk();
+    let packed_rows = operands.has_raw_input1();
+    let run = row_run_walk(partitioning, packed_rows);
     let first_step = run.region(0);
     let rows = operands.u32_scalar(0usize);
     let steps_total = operands.u32_scalar(1usize);
@@ -1357,7 +1358,7 @@ fn execute_hypercube_split_staged_typed<
         rows,
         steps_total,
         visibility,
-        false,
+        packed_rows,
     );
     let turn = visible.interleaved_key_turn(
         &first_step,
@@ -1383,6 +1384,7 @@ fn execute_hypercube_split_staged_typed<
             microkernel,
             cubes,
             storage,
+            packed_rows,
         );
     } else {
         execute_hypercube_split_staged_active::<Sum, Prob, Out, N, D>(
@@ -1401,6 +1403,7 @@ fn execute_hypercube_split_staged_typed<
             microkernel,
             cubes,
             storage,
+            packed_rows,
         );
     }
 }
@@ -1428,8 +1431,9 @@ fn execute_hypercube_split_staged_arriving<
     #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
     #[comptime] cubes: usize,
     #[comptime] storage: StageStorage,
+    #[comptime] packed_rows: bool,
 ) {
-    if turn.cube_slot < turn.active_cube_count {
+    if !cube_is_idle(first_step, visible, &turn, packed_rows) {
         execute_hypercube_split_staged_active::<Sum, Prob, Out, N, D>(
             operands,
             served,
@@ -1446,6 +1450,7 @@ fn execute_hypercube_split_staged_arriving<
             microkernel,
             cubes,
             storage,
+            packed_rows,
         );
     }
 }
@@ -1473,6 +1478,7 @@ fn execute_hypercube_split_staged_active<
     #[comptime] microkernel: HypercubeStagedDualContractMicrokernel,
     #[comptime] cubes: usize,
     #[comptime] storage: StageStorage,
+    #[comptime] packed_rows: bool,
 ) {
     let lhs = operands.input0_tile(partitioning);
     let rhs0 = operands
@@ -1481,6 +1487,12 @@ fn execute_hypercube_split_staged_active<
     let rhs1 = operands
         .input2_tile(partitioning)
         .within(S, 0, visible.attended() as usize);
+    let (rhs0, rhs1) = if comptime!(packed_rows) {
+        let outer = partitioning.walk().region(0);
+        (rhs0.at(&outer), rhs1.at(&outer))
+    } else {
+        (rhs0, rhs1)
+    };
     let out = served.tile();
     let bias = visible.step_bias::<Sum>(
         partitioning,
@@ -1489,25 +1501,48 @@ fn execute_hypercube_split_staged_active<
         microkernel.cube().seq_kv(),
     );
     if comptime!(arrivals.is_some()) {
-        microkernel
-            .runtime()
-            .dual_contract_last_arrival::<Sum, Prob, Out, N>(
-                partitioning,
-                &out.at(first_step),
-                &lse.clone().map(|tile| tile.at(first_step)),
-                &lhs.at(first_step),
-                &rhs0,
-                &rhs1,
-                &bias,
-                turn,
-                Sum::cast_from(scale),
-                slot_out,
-                slot_max,
-                slot_sum,
-                arrivals.unwrap(),
-                cubes,
-                storage,
-            );
+        if comptime!(packed_rows) {
+            microkernel
+                .runtime()
+                .dual_contract_last_arrival_in_run::<Sum, Prob, Out, N>(
+                    partitioning,
+                    &out.at(first_step),
+                    &lse.clone().map(|tile| tile.at(first_step)),
+                    &lhs.at(first_step),
+                    &rhs0,
+                    &rhs1,
+                    &bias,
+                    turn,
+                    Sum::cast_from(scale),
+                    slot_out,
+                    slot_max,
+                    slot_sum,
+                    arrivals.unwrap(),
+                    visible.seq_q() as usize,
+                    cubes,
+                    storage,
+                );
+        } else {
+            microkernel
+                .runtime()
+                .dual_contract_last_arrival::<Sum, Prob, Out, N>(
+                    partitioning,
+                    &out.at(first_step),
+                    &lse.clone().map(|tile| tile.at(first_step)),
+                    &lhs.at(first_step),
+                    &rhs0,
+                    &rhs1,
+                    &bias,
+                    turn,
+                    Sum::cast_from(scale),
+                    slot_out,
+                    slot_max,
+                    slot_sum,
+                    arrivals.unwrap(),
+                    cubes,
+                    storage,
+                );
+        }
     } else {
         let _ = microkernel.runtime().dual_contract_partial::<Sum, Prob, N>(
             partitioning,

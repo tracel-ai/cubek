@@ -353,6 +353,7 @@ impl CubeStagedDualContractMicrokernel {
         #[comptime] splits: usize,
         #[comptime] storage: StageStorage,
     ) {
+        let run_queries = slot_max.shape(3);
         microkernel::cube_staged_dual_contract_last_arrival_microkernel::<EA, EV, E, N>(
             partitioning,
             out,
@@ -367,6 +368,60 @@ impl CubeStagedDualContractMicrokernel {
             slot_max,
             slot_sum,
             arrivals,
+            run_queries,
+            false,
+            comptime!(CubeStagedDualContractMicrokernel {
+                plane: self.plane,
+                layout: self.layout,
+                pipelining: self.pipelining,
+                stage_layout: self.stage_layout,
+                ring: self.ring,
+                engine: self.engine,
+                units: self.units,
+            }),
+            splits,
+            storage,
+        )
+    }
+
+    /// [`HypercubeStagedDualContractMicrokernel::dual_contract_last_arrival_in_run`](crate::dual_contract::hypercube::HypercubeStagedDualContractMicrokernel::dual_contract_last_arrival_in_run)
+    /// on this cube, one plane along its keys.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dual_contract_last_arrival_in_run<EA: Float, EV: Float, E: Float, N: Size>(
+        &self,
+        partitioning: &Partitioning,
+        out: &Tile,
+        logsumexp: &ComptimeOption<Tile>,
+        query: &Tile,
+        key: &Tile,
+        value: &Tile,
+        bias: &StepBias,
+        turn: InterleavedStepTurn,
+        scale: EA,
+        slot_out: &mut Tensor<Vector<EA, N>>,
+        slot_max: &mut Tensor<EA>,
+        slot_sum: &mut Tensor<EA>,
+        arrivals: &[Atomic<u32>],
+        run_queries: usize,
+        #[comptime] splits: usize,
+        #[comptime] storage: StageStorage,
+    ) {
+        microkernel::cube_staged_dual_contract_last_arrival_microkernel::<EA, EV, E, N>(
+            partitioning,
+            out,
+            logsumexp,
+            query,
+            key,
+            value,
+            bias,
+            turn,
+            scale,
+            slot_out,
+            slot_max,
+            slot_sum,
+            arrivals,
+            run_queries,
+            true,
             comptime!(CubeStagedDualContractMicrokernel {
                 plane: self.plane,
                 layout: self.layout,

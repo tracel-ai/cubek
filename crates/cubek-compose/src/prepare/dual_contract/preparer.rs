@@ -697,17 +697,29 @@ fn prepare_hypercube_staged_split(
     specs.admit_extents()?;
     specs.admit_on(hw)?;
     specs.admit_float_cache()?;
-    specs.admit_dense_queries()?;
+    let ragged = specs.is_ragged_queries();
+    if ragged && !last_arrival {
+        return Err(DUAL_CONTRACT_PACKED_QUERIES_UNREAD);
+    }
     admit_split_hypercube(hw, cubes_along_steps, last_arrival)?;
     let item = specs.work_item();
     let microkernel = HypercubeStagedDualContractMicrokernel::best(hw, &item, mk_settings)?;
-    let partitioning = DualContractPartitioning::new(
-        specs.space(),
-        microkernel.cube().tiling(),
-        None,
-        cubes_along_steps,
-        DualContractRowOrder::InOrder,
-    );
+    let partitioning = match ragged {
+        true => DualContractPartitioning::split_steps_packed_rows(
+            specs.space(),
+            microkernel.cube().tiling(),
+            None,
+            cubes_along_steps,
+            DualContractRowOrder::InOrder,
+        ),
+        false => DualContractPartitioning::new(
+            specs.space(),
+            microkernel.cube().tiling(),
+            None,
+            cubes_along_steps,
+            DualContractRowOrder::InOrder,
+        ),
+    };
     let split_count = partitioning.cubes_along_steps().get();
     let (storage, resources, grid, ws_layout, meta) = settle_hypercube_staged(
         hw,
@@ -1226,7 +1238,9 @@ mod tests {
         ContractMicrokernel, HypercubeDualContractKind, MicrokernelNode, StagePlan,
     };
     use crate::prepare::dual_contract::specs::{DualContractCacheLayout, DualContractQueryLayout};
-    use crate::prepare::dual_contract::{DUAL_CONTRACT_WORKSPACE_ABSENT, DualContractSpecs};
+    use crate::prepare::dual_contract::{
+        DUAL_CONTRACT_PACKED_QUERIES_UNREAD, DUAL_CONTRACT_WORKSPACE_ABSENT, DualContractSpecs,
+    };
     use crate::prepare::stage::PreparedStage;
     use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
@@ -1584,6 +1598,106 @@ mod tests {
             la_node.kind,
             HypercubeDualContractKind::LastArrivalStaged { .. }
         ));
+    }
+
+    #[test]
+    fn last_arrival_staged_admits_run_delimited_while_partial_and_stream_decline() {
+        let hw = devices::h100();
+        let last_arrival_staged = HypercubeCompositionSettings {
+            dual_contract: Some(HypercubeDualContractSettings::LastArrivalStaged {
+                microkernel: HypercubeStagedDualContractMicrokernelSettings::DEFAULT,
+                cubes_along_steps_count: NonZeroUsize::new(4).unwrap(),
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        };
+        let partial_staged = HypercubeCompositionSettings {
+            dual_contract: Some(HypercubeDualContractSettings::PartialStaged {
+                microkernel: HypercubeStagedDualContractMicrokernelSettings::DEFAULT,
+                cubes_along_steps_count: NonZeroUsize::new(4).unwrap(),
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        };
+        let stream_staged = HypercubeCompositionSettings {
+            dual_contract: Some(HypercubeDualContractSettings::StreamStaged {
+                microkernel: HypercubeStagedDualContractMicrokernelSettings::DEFAULT,
+                cubes_per_worker_count: NonZeroUsize::new(2).unwrap(),
+            }),
+            ..HypercubeCompositionSettings::DEFAULT
+        };
+
+        for (batch, seq_q, total_q) in [(1usize, 64usize, 64usize), (3, 73, 90)] {
+            let stage = ForwardBuilder {
+                batch,
+                kv_heads: 2,
+                group: 4,
+                seq_q,
+                seq_kv: 256,
+                head_dim: 64,
+                val_dim: 64,
+                elem: F16,
+                visibility: BandVisibility::Causal {
+                    anchor: BandAnchor::Last,
+                },
+                paged_block_size: Some(64),
+                ragged_total_q: Some(Some(total_q)),
+                ..ForwardBuilder::default()
+            }
+            .build_stage(&hw);
+
+            let prepared = HypercubeRoutine::prepare(
+                &hw,
+                &stage,
+                &last_arrival_staged,
+                WorkspacePolicy::Unbounded,
+                None,
+                true,
+            )
+            .expect("last-arrival staged admits run-delimited queries");
+            let Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeDual(node))) =
+                prepared.blueprint.node_at(0)
+            else {
+                panic!("expected HypercubeDual node");
+            };
+            assert!(node.needs_arrivals());
+            assert!(matches!(
+                node.kind,
+                HypercubeDualContractKind::LastArrivalStaged { .. }
+            ));
+            // `split_steps_packed_rows` places `[Q, S]` inside an outer `[B, KV, G]` cube level.
+            let cubecl::CubeCount::Static(cx, cy, cz) = prepared.grid.launch.cube_count else {
+                panic!(
+                    "expected static cube count, got {:?}",
+                    prepared.grid.launch.cube_count
+                );
+            };
+            assert!(cx > 0 && cy > 0);
+            assert_eq!(cz as usize, batch * 2 * 4);
+
+            assert_eq!(
+                HypercubeRoutine::prepare(
+                    &hw,
+                    &stage,
+                    &partial_staged,
+                    WorkspacePolicy::Unbounded,
+                    None,
+                    false,
+                )
+                .err(),
+                Some(DUAL_CONTRACT_PACKED_QUERIES_UNREAD)
+            );
+            assert_eq!(
+                HypercubeRoutine::prepare(
+                    &hw,
+                    &stage,
+                    &stream_staged,
+                    WorkspacePolicy::Unbounded,
+                    None,
+                    false,
+                )
+                .err(),
+                Some(DUAL_CONTRACT_PACKED_QUERIES_UNREAD)
+            );
+        }
     }
 
     #[test]

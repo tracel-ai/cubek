@@ -753,6 +753,10 @@ fn launch_hypercube_main(
                 None,
                 None,
             );
+            let query_ends = optional_raw_u32(
+                kernel == AttentionKernel::HypercubeLastArrivalFragment,
+                binding.query_ends,
+            );
             let operands = KernelOperandsLaunch::dual_contract(
                 binding.query,
                 key,
@@ -761,7 +765,7 @@ fn launch_hypercube_main(
                 binding.mask,
                 binding.distance_bias,
                 RawTensorLaunch::u32(binding.lengths),
-                None,
+                query_ends,
                 &scalars,
                 binding.scale,
             );
@@ -1681,6 +1685,231 @@ mod tests {
                 "multi-sequence EndToEnd runs must decline under {s}"
             );
         }
+    }
+
+    #[test]
+    fn end_to_end_last_arrival_fragment_prepares_while_partial_and_stream_decline() {
+        use crate::kernels::{
+            AttentionCacheLayout, HypercubeFragmentPartialAttentionRoutineSettings,
+            HypercubeLastArrivalFragmentAttentionRoutineSettings,
+            HypercubeStreamFragmentAttentionRoutineSettings, PACKED_QUERIES_UNREAD, QueryLayout,
+        };
+
+        let hw = devices::h100();
+        let last_arrival = AttentionRoutineSettings::HypercubeLastArrivalFragment(
+            HypercubeLastArrivalFragmentAttentionRoutineSettings::DEFAULT,
+        );
+        let partial = AttentionRoutineSettings::HypercubeFragmentPartial(
+            HypercubeFragmentPartialAttentionRoutineSettings::DEFAULT,
+        );
+        let stream = AttentionRoutineSettings::HypercubeStreamFragment(
+            HypercubeStreamFragmentAttentionRoutineSettings::DEFAULT,
+        );
+
+        for (batch, seq_q, total_count) in [(1usize, 64usize, 64usize), (3, 73, 90)] {
+            let problem = AttentionRoutineProblem {
+                queries: QueryLayout::EndToEnd { total_count },
+                cache: AttentionCacheLayout::Pages { page_size: 64 },
+                ..AttentionRoutineProblem::dense((batch, 32, 8), (seq_q, 1024), (64, 64), F16)
+                    .unbounded()
+            };
+            assert!(
+                AttentionSettingLauncher::prepare(&hw, &problem, last_arrival).is_ok(),
+                "HypercubeLastArrivalFragment must prepare on EndToEnd (batch={batch}, seq_q={seq_q})"
+            );
+            assert_eq!(
+                AttentionSettingLauncher::prepare(&hw, &problem, partial).err(),
+                Some(PACKED_QUERIES_UNREAD),
+                "HypercubeFragmentPartial must decline EndToEnd"
+            );
+            assert_eq!(
+                AttentionSettingLauncher::prepare(&hw, &problem, stream).err(),
+                Some(PACKED_QUERIES_UNREAD),
+                "HypercubeStreamFragment must decline EndToEnd"
+            );
+        }
+    }
+
+    #[test]
+    fn end_to_end_last_arrival_fragment_expands_ir() {
+        use crate::kernels::test_support::offering_fp8;
+        use crate::kernels::{
+            AttentionCache, AttentionQueries, AttentionScoring, AttentionVisibility,
+            AttentionWorkspace, HypercubeLastArrivalFragmentAttentionRoutineSettings, KvSource,
+            QueryPlacement,
+        };
+        use cubecl::frontend::{DynamicScalar, GenericSlot};
+        use cubecl::ir::{AddressType, settings};
+        use cubecl::prelude::{
+            Atomic, ComptimeOption, ComptimeOptionArgs, ComptimeOptionExpand, Const, KernelBuilder,
+            KernelLauncher, KernelSettings, LaunchArg,
+        };
+        use cubecl::tile::Partitioning;
+        use cubecl::tile::launch::{Destination, OutputArgs};
+        use cubek_compose::{KernelOperands, RawOutputs, hypercube_composition_kernel};
+
+        let client = cubecl::test_device().client();
+        let hw = offering_fp8();
+        let zeros = |s: &[usize], elem: ElemType| {
+            let mut strides = vec![1usize; s.len()];
+            for i in (0..s.len().saturating_sub(1)).rev() {
+                strides[i] = strides[i + 1] * s[i + 1];
+            }
+            PlainTensor::zeros(&client, s, strides, elem)
+        };
+        let kv = KvSource::new(AttentionCache::Float {
+            key: zeros(&[16, 2, 64, 64], E4M3),
+            value: zeros(&[16, 2, 64, 64], E4M3),
+            scales: Default::default(),
+            blocks: None,
+        })
+        .paged(zeros(&[1, 16], U32));
+        let tensors = AttentionTensors::attention(
+            &client,
+            AttentionQueries::Packed {
+                query: zeros(&[64, 8, 64], F16),
+                ends: PlainTensor::from_u32s(&client, &[1], &[64]),
+                longest: 64,
+                lengths: PlainTensor::from_u32s(&client, &[1], &[1024]),
+            },
+            kv,
+            AttentionScoring::standard(AttentionVisibility::Causal {
+                anchor: QueryPlacement::Last,
+            }),
+            zeros(&[64, 8, 64], F16),
+        )
+        .expect("packed tensors");
+        let tensors = tensors.with_logsumexp(zeros(&[64, 8], F32)).expect("lse");
+        let setting = AttentionRoutineSettings::HypercubeLastArrivalFragment(
+            HypercubeLastArrivalFragmentAttentionRoutineSettings::DEFAULT,
+        );
+        let ws = AttentionWorkspace::allocate(
+            &client,
+            crate::kernels::AttentionWorkspaceBytes {
+                partials_bytes: 1 << 25,
+                arrivals_bytes: 1 << 14,
+                query_bytes: 0,
+            },
+        );
+        let tensors = tensors.with_workspace(ws);
+        let unbounded = tensors.problem().unbounded();
+        let prep = AttentionSettingLauncher::prepare(&hw, &unbounded, setting)
+            .expect("last-arrival fragment prepares on EndToEnd");
+        let main = prep.prepared_launch();
+        let meta = main.dual_contract_meta().unwrap();
+        let mut bind_grid = main.grid().clone();
+        bind_grid.launch.cube_dim = cubecl::CubeDim::new_1d(1);
+        bind_grid.shared_memory = 0;
+        let binder = AttentionBinder::new(&tensors);
+        let slots = carve_slots_if_needed(&binder, meta)
+            .expect("slots")
+            .expect("slots required");
+        let arrivals =
+            carve_arrivals_if_needed(&binder, tensors.problem(), meta).expect("arrivals");
+        let binding = binder
+            .bind_for_grid(main, &bind_grid, meta, &AttentionQueryArg::AsStored)
+            .expect("binds");
+        let (key_a, val_a) = binding.cache.into_tiles().expect("float cache");
+        let operands_arg = KernelOperandsLaunch::dual_contract(
+            binding.query,
+            key_a,
+            val_a,
+            None,
+            binding.mask,
+            binding.distance_bias,
+            RawTensorLaunch::u32(binding.lengths),
+            binding.query_ends.map(RawTensorLaunch::u32),
+            &[binding.query_count, tensors.problem().key_count as u32],
+            binding.scale,
+        );
+        let raw_out_arg = partial_slots_raw(
+            slots.to_args(),
+            AttentionRoutineProblem::SUM,
+            meta.slot_width_scalars,
+            None,
+            None,
+        );
+        let arrivals_arg =
+            arrivals.map(|t| t.binding().clone().into_tensor_arg().into_buffer_arg());
+        let ks = KernelSettings::new(
+            settings::Dim3::new_3d(
+                main.grid().launch.cube_dim.x,
+                main.grid().launch.cube_dim.y,
+                main.grid().launch.cube_dim.z,
+            ),
+            settings::ExecutionMode::Checked,
+            AddressType::U32,
+        );
+        let mut launcher = KernelLauncher::new(ks.clone());
+        let mut builder = KernelBuilder::new(ks);
+        builder.scope.device_properties(hw.properties.clone());
+        builder.scope.state_mut().target_properties = (*hw.target).clone();
+        let [sum, staged, prob, out_elem] = meta.kernel_elements;
+        type Es = DynamicScalar<GenericSlot<1>>;
+        type Ev = DynamicScalar<GenericSlot<2>>;
+        type Eo = DynamicScalar<GenericSlot<3>>;
+        builder.scope.register_type::<Es>(staged);
+        builder.scope.register_type::<Ev>(prob);
+        builder.scope.register_type::<Eo>(out_elem);
+
+        let operands_c = KernelOperands::register(operands_arg, &mut launcher);
+        let unbound_c = ComptimeOption::<
+            <StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+        >::register(ComptimeOptionArgs::None, &mut launcher);
+        let o_c = <Buffered as Destination>::Arg::<Eo>::register(
+            OutputArgs::Tensor(binding.out.arg()),
+            &mut launcher,
+        );
+        let aux0_c = ComptimeOption::<&mut cubek_compose::BoxedTileTensor>::register(
+            ComptimeOptionArgs::from(binding.logsumexp.map(Box::new)),
+            &mut launcher,
+        );
+        let raw_out_c = ComptimeOption::<RawOutputs>::register(
+            ComptimeOptionArgs::Some(raw_out_arg),
+            &mut launcher,
+        );
+        let arrivals_c = <ComptimeOption<&[Atomic<u32>]> as LaunchArg>::register(
+            ComptimeOptionArgs::from(arrivals_arg),
+            &mut launcher,
+        );
+        let part_c = Partitioning::register(binding.launcher.partitioning_arg(), &mut launcher);
+
+        let operands_e = KernelOperands::expand(&operands_c, &mut builder);
+        let unbound_e = ComptimeOption::<
+            <StoredTileOperand as cubecl::tile::launch::TileOperand>::Arg,
+        >::expand(&unbound_c, &mut builder);
+        let mut o_e = <Buffered as Destination>::Arg::<Eo>::expand(&o_c, &mut builder);
+        let aux0_e =
+            ComptimeOption::<&mut cubek_compose::BoxedTileTensor>::expand(&aux0_c, &mut builder);
+        let mut raw_out_e = ComptimeOption::<RawOutputs>::expand(&raw_out_c, &mut builder);
+        let mut slots_e = ComptimeOptionExpand::None;
+        let arrivals_e =
+            <ComptimeOption<&[Atomic<u32>]> as LaunchArg>::expand(&arrivals_c, &mut builder);
+        let part_e = Partitioning::expand(&part_c, &mut builder);
+
+        hypercube_composition_kernel::expand::<
+            f32,
+            Es,
+            Ev,
+            Eo,
+            Const<1>,
+            Buffered,
+            StoredTileOperand,
+        >(
+            &builder.scope,
+            1,
+            &operands_e,
+            &unbound_e,
+            &mut o_e,
+            aux0_e,
+            ComptimeOptionExpand::None,
+            &mut raw_out_e,
+            &mut slots_e,
+            arrivals_e,
+            part_e,
+            main.blueprint().clone(),
+            [sum, staged, prob, out_elem],
+        );
     }
 
     #[test]
