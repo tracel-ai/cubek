@@ -2,7 +2,7 @@
 //! dimensions, rows kind, grouped-rows metadata, and storage-tile overhang validation.
 
 use cubecl::CubeCount;
-use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
+use cubecl::tile::launch::{Decline, Vectorization};
 use cubecl::tile::space::{ComputeScope, CubeOrder, PlaneOrder};
 use cubecl::tile::{Dimension, Level, Levels, Partitioning, Space};
 use cubecl::zspace::metadata::Metadata;
@@ -14,6 +14,8 @@ use cubek_std::layout::ColumnRoles;
 use cubek_std::layout::stored::BlockScales;
 use cubek_std::layout::tile_order::{self, TileOrder};
 use cubek_std::matmul_dimensions::{K, KB, KI, M, MB, MI, N, NB, NI, S, blocked};
+
+use crate::prepare::extract::StageExtractor;
 
 use super::specs::{
     MATMUL_BOX_OTHER_THAN_ROW_GROUP, MATMUL_GROUPED_ROWS_SWIZZLED, MATMUL_PACKED_WALK_PAST_K,
@@ -207,9 +209,21 @@ impl TiledPartitioning {
         operand: MatmulOperand,
         dimension: Dimension,
     ) {
-        if self.overhangs(dimension) {
-            vectorization.require(VectorRequirement::masked(operand, self.space(), dimension));
-        }
+        StageExtractor::apply_overhang_masks(
+            vectorization,
+            &self.partitioning,
+            dimension,
+            &[operand],
+        );
+    }
+
+    /// Returns a copy of `space` with `target`'s extent replaced by `extent`.
+    pub fn replace_extent(space: &Space, target: Dimension, extent: usize) -> Space {
+        let extents: Vec<(Dimension, usize)> = space
+            .extents()
+            .map(|(dim, ext)| (dim, if dim == target { extent } else { ext }))
+            .collect();
+        Space::new(&extents)
     }
 
     /// Checks that a block-split walk does not overhang `KB` or `KI`.
@@ -218,10 +232,10 @@ impl TiledPartitioning {
     ///
     /// Returns [`MATMUL_PACKED_WALK_PAST_K`] when `has_blocks` and either `KB` or `KI` overhangs.
     pub fn check_packed_walk_k(&self, has_blocks: bool) -> Result<(), Decline> {
-        match has_blocks && (self.overhangs(KB) || self.overhangs(KI)) {
-            true => Err(MATMUL_PACKED_WALK_PAST_K),
-            false => Ok(()),
+        if has_blocks && [KB, KI].into_iter().any(|dim| self.overhangs(dim)) {
+            return Err(MATMUL_PACKED_WALK_PAST_K);
         }
+        Ok(())
     }
 
     /// Builds the compiled [`Partitioning`] for `problem` and `blocks`.
@@ -296,10 +310,10 @@ impl TiledPartitioning {
         let held = inside.clone().cubes(&[rows]).build()[0]
             .tile(rows)
             .expect("a level naming the rows tiles them");
-        match held == self.space().extent(rows) {
-            true => Ok(()),
-            false => Err(MATMUL_BOX_OTHER_THAN_ROW_GROUP),
+        if held != self.space().extent(rows) {
+            return Err(MATMUL_BOX_OTHER_THAN_ROW_GROUP);
         }
+        Ok(())
     }
 
     /// Checks that no storage-tiled packed input overhangs an addressed dimension while matching a
@@ -318,19 +332,52 @@ impl TiledPartitioning {
     ) -> Result<(), Decline> {
         let scaled = blocks.map(MatmulBlocks::scaled_dimensions);
         let scaled_dims = scaled.as_deref().unwrap_or(&[]);
-        for which in [MatmulOperand::Lhs, MatmulOperand::Rhs] {
-            if self.operand_storage_tile_overhangs(
-                problem,
-                which,
-                scaled_dims,
-                widths.get(which),
-                block_scales.get(which),
-                cube_count,
-            ) {
-                return Err(MATMUL_STORAGE_TILE_OVERHANGS);
-            }
+        let lhs_overhangs = self.operand_storage_tile_overhangs(
+            problem.inputs.lhs.packing(),
+            M,
+            false,
+            widths.lhs,
+            block_scales.lhs,
+            problem,
+            scaled_dims,
+            cube_count,
+        );
+        let rhs_overhangs = self.operand_storage_tile_overhangs(
+            problem.inputs.rhs.packing(),
+            N,
+            true,
+            widths.rhs,
+            block_scales.rhs,
+            problem,
+            scaled_dims,
+            cube_count,
+        );
+        if lhs_overhangs || rhs_overhangs {
+            return Err(MATMUL_STORAGE_TILE_OVERHANGS);
         }
         Ok(())
+    }
+
+    /// Checks storage tiles with field-level block scales on both inputs, delegating to
+    /// [`check_storage_tiles`](Self::check_storage_tiles).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MATMUL_STORAGE_TILE_OVERHANGS`] when a bind-time storage-tile overhang would fire.
+    pub fn check_field_storage_tiles(
+        &self,
+        problem: &TiledContractProblem,
+        blocks: Option<&MatmulBlocks>,
+        widths: MatmulOperands<usize>,
+        cube_count: &CubeCount,
+    ) -> Result<(), Decline> {
+        self.check_storage_tiles(
+            problem,
+            blocks,
+            widths,
+            MatmulOperands::all(BlockScales::Fields),
+            cube_count,
+        )
     }
 }
 
@@ -349,13 +396,7 @@ impl TiledPartitioning {
             MatmulRowsKind::Tiled => space.clone(),
             MatmulRowsKind::Whole => {
                 let rows = self.dimensions_kind.rows_dimension();
-                let cube_rows = self.cube.extent(rows);
-                Space::new(
-                    &space
-                        .extents()
-                        .map(|(dim, ext)| (dim, if dim == rows { cube_rows } else { ext }))
-                        .collect::<Vec<_>>(),
-                )
+                Self::replace_extent(space, rows, self.cube.extent(rows))
             }
         }
     }
@@ -364,86 +405,70 @@ impl TiledPartitioning {
         if self.overhangs(dimension) {
             return true;
         }
-        let Some(level) = self.partitioning.levels().first() else {
-            return false;
-        };
-        level.tile(dimension).is_some()
-            && plane_order_overruns(level, self.partitioning.space(), cube_count)
+        self.partitioning.levels().first().is_some_and(|level| {
+            level.tile(dimension).is_some()
+                && plane_order_overruns(level, self.partitioning.space(), cube_count)
+        })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal per-operand storage-tile overhang check"
+    )]
     fn operand_storage_tile_overhangs(
         &self,
-        problem: &TiledContractProblem,
-        which: MatmulOperand,
-        scaled_dimensions: &[Dimension],
+        packing: Option<cubek_std::layout::stored::Packing>,
+        across: Dimension,
+        is_rhs: bool,
         width: usize,
         block_scale: BlockScales,
+        problem: &TiledContractProblem,
+        scaled_dimensions: &[Dimension],
         cube_count: &CubeCount,
     ) -> bool {
-        let Some(packing) = problem.input_packing(which) else {
+        let Some(packing) = packing else {
             return false;
         };
         let Some(order) = packing.operand.tile_order() else {
             return false;
         };
         let concrete = self.partitioning.space();
-        let (across, role_rows, rows, slab_info) = match which {
-            MatmulOperand::Lhs => {
-                let lhs_rows = concrete.extent(MB) * concrete.extent(MI);
-                (M, lhs_rows, lhs_rows, None)
-            }
-            MatmulOperand::Rhs | MatmulOperand::Out => {
-                let slab_info = match (which, problem.index) {
-                    (
-                        MatmulOperand::Rhs,
-                        Some(TiledIndex::Slab {
-                            slab_dim, slabs, ..
-                        }),
-                    ) => Some((slab_dim, slabs)),
-                    _ => None,
-                };
-                (N, problem.n, problem.n * problem.roles.count(), slab_info)
-            }
+        let (role_rows, rows, slab) = match is_rhs {
+            false => lhs_storage_tile_rows(concrete),
+            true => (
+                problem.n,
+                problem.n * problem.roles.count(),
+                problem.index.and_then(TiledIndex::dimension),
+            ),
         };
-        let slab_dim = slab_info.map(|(dim, _)| dim);
-        let slabs = slab_info.map(|(_, count)| count);
         let row_hangs = self.dimension_overhangs(blocked(across).1, cube_count);
         let kb_hangs = self.dimension_overhangs(KB, cube_count);
         let ki_hangs = self.dimension_overhangs(KI, cube_count);
         let (tile_k, tile_rows) = order.tile();
+        let slabs = slab.map(|(_, count)| count);
         if (!row_hangs && !kb_hangs && !ki_hangs)
-            || problem.k == 0
-            || rows == 0
-            || slabs == Some(0)
+            || [problem.k, rows, slabs.unwrap_or(1)].contains(&0)
             || !problem.k.is_multiple_of(tile_k)
             || !role_rows.is_multiple_of(tile_rows)
         {
             return false;
         }
-        let total_rows = slabs.unwrap_or(1) * rows;
         let kernel = self.kernel_compiling(scaled_dimensions);
-        let by_role = which == MatmulOperand::Rhs
+        let total_rows = slabs.unwrap_or(1) * rows;
+        let by_role = is_rhs
             && problem.roles == ColumnRoles::Pairs
             && concrete.contains(S)
             && order.roles() == ColumnRoles::Pairs;
-        let matches_meta = |dims: &[Dimension], raw: Metadata| {
-            tiled_metadata(raw, slabs).is_some_and(|meta| {
-                level_matches_storage_tile(
-                    concrete,
-                    kernel.space(),
-                    kernel.levels(),
-                    &operand_dimensions(slab_dim, dims),
-                    &meta,
-                )
-            })
-        };
         let words_per_load = width / packing.scheme.num_quants();
         let values_dims = match by_role {
             true => order.values_dimensions(across),
             false => tile_order::values_dimensions(across).to_vec(),
         };
         if words_per_load > 0
-            && matches_meta(
+            && matches_storage_tile(
+                concrete,
+                &kernel,
+                slab,
                 &values_dims,
                 values_read_meta(
                     order,
@@ -473,8 +498,33 @@ impl TiledPartitioning {
             true => order.scales_dimensions(across),
             false => tile_order::scales_dimensions(across).to_vec(),
         };
-        matches_meta(&scales_dims, raw)
+        matches_storage_tile(concrete, &kernel, slab, &scales_dims, raw)
     }
+}
+
+fn lhs_storage_tile_rows(concrete: &Space) -> (usize, usize, Option<(Dimension, usize)>) {
+    let rows = concrete.extent(MB) * concrete.extent(MI);
+    (rows, rows, None)
+}
+
+fn matches_storage_tile(
+    concrete: &Space,
+    kernel: &Partitioning,
+    slab: Option<(Dimension, usize)>,
+    dims: &[Dimension],
+    raw: Metadata,
+) -> bool {
+    let slab_dim = slab.map(|(dim, _)| dim);
+    let slabs = slab.map(|(_, count)| count);
+    tiled_metadata(raw, slabs).is_some_and(|meta| {
+        level_matches_storage_tile(
+            concrete,
+            kernel.space(),
+            kernel.levels(),
+            &operand_dimensions(slab_dim, dims),
+            &meta,
+        )
+    })
 }
 
 fn values_read_meta(

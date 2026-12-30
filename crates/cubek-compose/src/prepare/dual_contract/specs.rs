@@ -3,24 +3,23 @@
 
 use cubecl::features::TypeUsage;
 use cubecl::ir::{ElemType, FloatKind};
-use cubecl::tile::Space;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
+use cubecl::tile::{Dimension, Space};
 use cubecl::tune::Work;
 use cubek_microkernel::dual_contract::{
-    B, D, DV, DualContractCacheKind, DualContractOperand, DualContractOperands,
-    DualContractReading, DualContractWorkItem, G, KV, PackedCodes, Q, S,
+    B, D, DV, DualContractCacheKind, DualContractOperands, DualContractReading,
+    DualContractWorkItem, G, KV, PackedCodes, Q, S,
 };
 use cubek_microkernel::online_softmax_merge::hypercube::HypercubeOnlineSoftmaxMergeMicrokernel;
 use cubek_std::Hardware;
 use cubek_std::algebra::Algebra;
 use cubek_std::band::BandVisibility;
-use cubek_std::operand::ProjectionKind;
+use cubek_std::operand::{OperandBindingSpec, ProjectionKind, TensorId};
 use cubek_std::tensor::ELEMENT_NOT_ON_DEVICE;
 
 use crate::planning::{ProblemNode, StagePlan};
-use crate::prepare::extract::StageExtractor;
-use crate::problem::{ElementaryProblem, MapOp};
+use crate::prepare::extract::{ExtractedOperand, StageExtractor};
 
 /// Decline when a dual-contraction problem has an empty batch, head, row, or feature extent.
 pub const DUAL_CONTRACT_EXTENT_EMPTY: Decline = Decline::Unserved {
@@ -104,7 +103,7 @@ pub enum DualContractCacheLayout {
     /// Paged cache pools indexed by a per-sequence page table.
     Pages {
         /// Positions per physical cache page.
-        page_size: usize,
+        page_size_count: usize,
     },
     /// Codebook-packed cache words with optional QJL residual fixup on `rhs0`.
     Packed(PackedCodes),
@@ -115,7 +114,9 @@ impl DualContractCacheLayout {
     pub const fn kind(self) -> DualContractCacheKind {
         match self {
             Self::Sequences => DualContractCacheKind::Sequences,
-            Self::Pages { page_size } => DualContractCacheKind::Pages { page_size },
+            Self::Pages { page_size_count } => DualContractCacheKind::Pages {
+                page_size: page_size_count,
+            },
             Self::Packed(codes) => DualContractCacheKind::Packed(codes),
         }
     }
@@ -152,8 +153,7 @@ pub struct DualContractSpecs {
     pub head_dim_count: usize,
     /// Second-contraction output feature dimension (`DV`).
     pub value_dim_count: usize,
-    /// Band visibility extracted from any [`MapOp::BandMask`] node (defaults to
-    /// [`BandVisibility::All`]).
+    /// Band visibility extracted from any band-mask node (defaults to [`BandVisibility::All`]).
     pub visibility: BandVisibility,
     /// Storage elements for `[lhs, rhs0, rhs1, out]`.
     pub elements: DualContractOperands<ElemType>,
@@ -183,75 +183,33 @@ impl DualContractSpecs {
     pub fn extract(stage: &StagePlan) -> Result<Self, Decline> {
         let nodes = stage.problem.nodes();
         let (score_idx, bridge_idx, value_idx) = find_dual_contract_spine(nodes)?;
-        let score = &nodes[score_idx];
-        let value = &nodes[value_idx];
-        let ([lhs_id, rhs0_id], [_, rhs1_id], [out_id]) = (
-            score.inputs.as_slice(),
-            value.inputs.as_slice(),
-            value.outputs.as_slice(),
-        ) else {
+        let (Some((lhs_id, rhs0_id, _)), Some((_, rhs1_id, out_id))) =
+            (nodes[score_idx].binary_io(), nodes[value_idx].binary_io())
+        else {
             return Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE);
         };
 
         let extractor = StageExtractor::new(stage);
-        let lhs = extractor.extract_operand(*lhs_id, UNSUPPORTED_DUAL_CONTRACT)?;
-        let rhs0 = extractor.extract_operand(*rhs0_id, UNSUPPORTED_DUAL_CONTRACT)?;
-        let rhs1 = extractor.extract_operand(*rhs1_id, UNSUPPORTED_DUAL_CONTRACT)?;
-        let out = extractor.extract_operand(*out_id, UNSUPPORTED_DUAL_CONTRACT)?;
-
-        if lhs.spec.dims.as_slice() != [B, KV, G, Q, D]
-            || rhs0.spec.dims.as_slice() != [B, KV, S, D]
-            || rhs1.spec.dims.as_slice() != [B, KV, S, DV]
-            || out.spec.dims.as_slice() != [B, KV, G, Q, DV]
-        {
-            return Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE);
-        }
-
-        let lhs_b = lhs.binding_or(UNSUPPORTED_DUAL_CONTRACT)?;
-        let rhs0_b = rhs0.binding_or(UNSUPPORTED_DUAL_CONTRACT)?;
-        let rhs1_b = rhs1.binding_or(UNSUPPORTED_DUAL_CONTRACT)?;
-        let out_b = out.binding_or(UNSUPPORTED_DUAL_CONTRACT)?;
+        let (lhs, lhs_b) = extract_bound_operand(&extractor, lhs_id, &[B, KV, G, Q, D])?;
+        let (rhs0, rhs0_b) = extract_bound_operand(&extractor, rhs0_id, &[B, KV, S, D])?;
+        let (_, rhs1_b) = extract_bound_operand(&extractor, rhs1_id, &[B, KV, S, DV])?;
+        let (_, out_b) = extract_bound_operand(&extractor, out_id, &[B, KV, G, Q, DV])?;
 
         let visibility = nodes[score_idx + 1..bridge_idx]
             .iter()
-            .find_map(|node| match node.problem {
-                ElementaryProblem::Map(MapOp::BandMask { visibility, .. }) => Some(visibility),
-                _ => None,
-            })
+            .find_map(|node| node.problem.band_visibility())
             .unwrap_or(BandVisibility::All);
-        let cache = match (rhs0_b.codebook, rhs1_b.codebook, &rhs0.spec.projection) {
-            (Some(keys), Some(values), _) => DualContractCacheLayout::Packed(PackedCodes {
-                key_bits: keys.value_bits.into(),
-                value_bits: values.value_bits.into(),
-                key_lookups: 1 + usize::from(keys.has_qjl_residual),
-            }),
-            (Some(_), None, _) | (None, Some(_), _) => {
-                return Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE);
-            }
-            (
-                None,
-                None,
-                ProjectionKind::Paged {
-                    page_size_count, ..
-                },
-            ) => DualContractCacheLayout::Pages {
-                page_size: *page_size_count as usize,
-            },
-            (None, None, _) => DualContractCacheLayout::Sequences,
+        let cache = extract_cache_layout(rhs0, rhs0_b, rhs1_b)?;
+        let queries = lhs
+            .run_delimited()
+            .map_or(DualContractQueryLayout::Dense, |(_, total_extent_count)| {
+                DualContractQueryLayout::RunDelimited { total_extent_count }
+            });
+        let reading = if lhs_b.rounded_tf32 || rhs0_b.rounded_tf32 || rhs1_b.rounded_tf32 {
+            DualContractReading::Rounded
+        } else {
+            DualContractReading::AsStored
         };
-        let queries = match lhs.spec.projection {
-            ProjectionKind::RunDelimited {
-                total_extent_count, ..
-            } => DualContractQueryLayout::RunDelimited { total_extent_count },
-            _ => DualContractQueryLayout::Dense,
-        };
-
-        let rounded = lhs_b.rounded_tf32 || rhs0_b.rounded_tf32 || rhs1_b.rounded_tf32;
-        let reading = match rounded {
-            true => DualContractReading::Rounded,
-            false => DualContractReading::AsStored,
-        };
-
         let space = stage.problem.space();
         Ok(Self {
             batch_count: space.extent(B),
@@ -286,13 +244,12 @@ impl DualContractSpecs {
         })
     }
 
-    /// Validates that all non-step extents (and total ragged row count when `RunDelimited`) are
-    /// non-zero.
+    /// Validates that non-step extents are non-zero and `hw` supports all operand storage types.
     ///
     /// # Errors
     ///
-    /// Returns [`DUAL_CONTRACT_EXTENT_EMPTY`] if any required extent is zero.
-    pub fn admit_extents(&self) -> Result<(), Decline> {
+    /// Returns [`DUAL_CONTRACT_EXTENT_EMPTY`] or [`ELEMENT_NOT_ON_DEVICE`] when checks fail.
+    pub fn admit_base(&self, hw: &Hardware) -> Result<(), Decline> {
         let total_rows = self.ragged_total_count().unwrap_or(self.query_count);
         let extents = [
             self.batch_count,
@@ -303,29 +260,34 @@ impl DualContractSpecs {
             self.head_dim_count,
             self.value_dim_count,
         ];
-        match extents.contains(&0) {
-            true => Err(DUAL_CONTRACT_EXTENT_EMPTY),
-            false => Ok(()),
+        if extents.contains(&0) {
+            return Err(DUAL_CONTRACT_EXTENT_EMPTY);
         }
-    }
-
-    /// Validates that `hw` supports arithmetic and buffer storage for `lhs` and buffer storage for
-    /// `rhs0`, `rhs1`, and `out`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ELEMENT_NOT_ON_DEVICE`] when any operand element is unsupported on `hw`.
-    pub fn admit_on(&self, hw: &Hardware) -> Result<(), Decline> {
         let usage = |element| hw.properties.features.type_usage(element);
         let computed =
             usage(self.elements.lhs).is_superset(TypeUsage::Arithmetic | TypeUsage::Buffer);
         let stored = [self.elements.rhs0, self.elements.rhs1, self.elements.out]
             .into_iter()
             .all(|side| usage(side).contains(TypeUsage::Buffer));
-        match computed && stored {
-            true => Ok(()),
-            false => Err(ELEMENT_NOT_ON_DEVICE),
+        if !(computed && stored) {
+            return Err(ELEMENT_NOT_ON_DEVICE);
         }
+        Ok(())
+    }
+
+    /// Validates base extents/elements, float cache storage, and dense left-hand rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DUAL_CONTRACT_EXTENT_EMPTY`], [`ELEMENT_NOT_ON_DEVICE`],
+    /// [`DUAL_CONTRACT_PACKED_UNREAD`], or [`DUAL_CONTRACT_PACKED_QUERIES_UNREAD`].
+    pub fn admit_float_dense(&self, hw: &Hardware) -> Result<(), Decline> {
+        self.admit_base(hw)?;
+        self.admit_float_cache()?;
+        if self.is_ragged_queries() {
+            return Err(DUAL_CONTRACT_PACKED_QUERIES_UNREAD);
+        }
+        Ok(())
     }
 
     /// Builds the [`DualContractWorkItem`] passed to forward dual-contraction microkernels.
@@ -374,28 +336,27 @@ impl DualContractSpecs {
             .batch_count
             .saturating_mul(self.kv_head_count)
             .saturating_mul(self.key_count);
-        let pairs = queries.saturating_mul(self.key_count);
-        let bytes = queries
-            .saturating_mul(self.head_dim_count)
-            .saturating_mul(self.elements.get(DualContractOperand::Lhs).size())
-            .saturating_add(
-                keys.saturating_mul(self.head_dim_count)
-                    .saturating_mul(self.elements.get(DualContractOperand::Rhs0).size()),
-            )
-            .saturating_add(
-                keys.saturating_mul(self.value_dim_count)
-                    .saturating_mul(self.elements.get(DualContractOperand::Rhs1).size()),
-            )
-            .saturating_add(
-                queries
-                    .saturating_mul(self.value_dim_count)
-                    .saturating_mul(self.elements.get(DualContractOperand::Out).size()),
-            );
+        let q_bytes = queries.saturating_mul(
+            self.head_dim_count
+                .saturating_mul(self.elements.lhs.size())
+                .saturating_add(
+                    self.value_dim_count
+                        .saturating_mul(self.elements.out.size()),
+                ),
+        );
+        let k_bytes = keys.saturating_mul(
+            self.head_dim_count
+                .saturating_mul(self.elements.rhs0.size())
+                .saturating_add(
+                    self.value_dim_count
+                        .saturating_mul(self.elements.rhs1.size()),
+                ),
+        );
         Work {
             compute_ops: 2usize
-                .saturating_mul(pairs)
+                .saturating_mul(queries.saturating_mul(self.key_count))
                 .saturating_mul(self.head_dim_count.saturating_add(self.value_dim_count)),
-            bytes,
+            bytes: q_bytes.saturating_add(k_bytes),
         }
     }
 
@@ -434,22 +395,10 @@ impl DualContractSpecs {
     ///
     /// Returns [`DUAL_CONTRACT_PACKED_UNREAD`] when the cache is codebook-packed.
     pub fn admit_float_cache(&self) -> Result<(), Decline> {
-        match self.is_packed_cache() {
-            true => Err(DUAL_CONTRACT_PACKED_UNREAD),
-            false => Ok(()),
+        if self.is_packed_cache() {
+            return Err(DUAL_CONTRACT_PACKED_UNREAD);
         }
-    }
-
-    /// Validates that left-hand rows are dense rather than ragged `RunDelimited`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DUAL_CONTRACT_PACKED_QUERIES_UNREAD`] when rows are ragged.
-    pub fn admit_dense_queries(&self) -> Result<(), Decline> {
-        match self.is_ragged_queries() {
-            true => Err(DUAL_CONTRACT_PACKED_QUERIES_UNREAD),
-            false => Ok(()),
-        }
+        Ok(())
     }
 
     /// Validates staged cube cache support, returning `true` when codebook-packed without QJL
@@ -467,46 +416,78 @@ impl DualContractSpecs {
     }
 }
 
+fn extract_bound_operand<'a>(
+    extractor: &StageExtractor<'a>,
+    id: TensorId,
+    expected_dims: &[Dimension],
+) -> Result<(ExtractedOperand<'a>, &'a OperandBindingSpec), Decline> {
+    let operand = extractor.extract_operand(id, UNSUPPORTED_DUAL_CONTRACT)?;
+    operand.require_dims(expected_dims, UNSUPPORTED_DUAL_CONTRACT)?;
+    let binding = operand.binding_or(UNSUPPORTED_DUAL_CONTRACT)?;
+    Ok((operand, binding))
+}
+
+fn extract_cache_layout(
+    rhs0: ExtractedOperand<'_>,
+    rhs0_b: &OperandBindingSpec,
+    rhs1_b: &OperandBindingSpec,
+) -> Result<DualContractCacheLayout, Decline> {
+    match (rhs0_b.codebook, rhs1_b.codebook, &rhs0.spec.projection) {
+        (Some(keys), Some(values), _) => Ok(DualContractCacheLayout::Packed(PackedCodes {
+            key_bits: keys.value_bits.into(),
+            value_bits: values.value_bits.into(),
+            key_lookups: 1 + usize::from(keys.has_qjl_residual),
+        })),
+        (Some(_), None, _) | (None, Some(_), _) => Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE),
+        (
+            None,
+            None,
+            ProjectionKind::Paged {
+                page_size_count, ..
+            },
+        ) => Ok(DualContractCacheLayout::Pages {
+            page_size_count: *page_size_count as usize,
+        }),
+        (None, None, _) => Ok(DualContractCacheLayout::Sequences),
+    }
+}
+
+type SpineState = (Option<usize>, Option<usize>, Option<usize>);
+
 fn find_dual_contract_spine(nodes: &[ProblemNode]) -> Result<(usize, usize, usize), Decline> {
-    let (score, bridge, value) = nodes.iter().enumerate().try_fold(
-        (None, None, None),
-        |(score, bridge, value), (idx, node)| match (&node.problem, score, bridge, value) {
-            (ElementaryProblem::Contract { dims, .. }, None, None, None)
-                if dims.as_slice() == [D] =>
-            {
-                Ok((Some(idx), None, None))
-            }
-            (
-                ElementaryProblem::Reduce {
-                    algebra: Algebra::OnlineSoftmax,
-                    dims,
-                    runtime_k_input: None,
-                },
-                Some(_),
-                None,
-                None,
-            ) if dims.as_slice() == [S] => Ok((score, Some(idx), None)),
-            (
-                ElementaryProblem::Reduce {
-                    algebra: Algebra::OnlineSoftmax,
-                    dims,
-                    runtime_k_input: None,
-                },
-                Some(_),
-                Some(_),
-                _,
-            ) if dims.as_slice() == [S] => Ok((score, bridge, value)),
-            (ElementaryProblem::Contract { dims, .. }, Some(_), Some(_), None)
-                if dims.as_slice() == [S] =>
-            {
-                Ok((score, bridge, Some(idx)))
-            }
-            (ElementaryProblem::Map(_), _, _, _) => Ok((score, bridge, value)),
-            _ => Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE),
-        },
-    )?;
+    let (score, bridge, value) = nodes
+        .iter()
+        .enumerate()
+        .try_fold((None, None, None), step_spine)?;
     match (score, bridge, value) {
         (Some(s), Some(b), Some(v)) => Ok((s, b, v)),
+        _ => Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE),
+    }
+}
+
+fn step_spine(
+    state: SpineState,
+    (idx, node): (usize, &ProblemNode),
+) -> Result<SpineState, Decline> {
+    let (score, bridge, value) = state;
+    match (&node.problem, score, bridge, value) {
+        (p, _, _, _) if p.as_map().is_some() => Ok(state),
+        (p, None, None, None) if p.as_contract().is_some_and(|c| c.dims == [D]) => {
+            Ok((Some(idx), None, None))
+        }
+        (p, Some(_), br, val)
+            if (br.is_some() || val.is_none())
+                && p.as_reduce().is_some_and(|r| {
+                    r.algebra == Algebra::OnlineSoftmax
+                        && r.dims == [S]
+                        && r.runtime_k_input.is_none()
+                }) =>
+        {
+            Ok((score, br.or(Some(idx)), val))
+        }
+        (p, Some(_), Some(_), None) if p.as_contract().is_some_and(|c| c.dims == [S]) => {
+            Ok((score, bridge, Some(idx)))
+        }
         _ => Err(UNSUPPORTED_DUAL_CONTRACT_DECLINE),
     }
 }

@@ -4,12 +4,12 @@
 use core::num::NonZeroUsize;
 
 use cubecl::ir::{ElemType, UIntKind};
-use cubecl::tile::StageStorage;
 use cubecl::tile::launch::{
     CopyEngine, Decline, MaskedExtent, MoveFill, VectorRequirement, Vectorization,
 };
 use cubecl::tile::layout::ElemAlignment;
 use cubecl::tile::space::UnitCube;
+use cubecl::tile::{Space, StageStorage};
 use cubek_microkernel::codebook::CodebookResidency;
 use cubek_microkernel::dual_contract::cube::{
     CubeStagedDualContractMicrokernel, CubeStagedDualContractMicrokernelSettings,
@@ -171,26 +171,18 @@ impl DualContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        let (mk_settings, plane_count) = match settings.dual_contract {
-            Some(UnitDualContractSettings {
-                microkernel,
-                plane_count,
-            }) => (microkernel, plane_count),
-            None => (
-                UnitDualContractMicrokernelSettings::DEFAULT,
-                DEFAULT_UNIT_PLANES_COUNT,
-            ),
-        };
-        specs.admit_extents()?;
-        specs.admit_on(hw)?;
-        specs.admit_float_cache()?;
-        specs.admit_dense_queries()?;
+        let UnitDualContractSettings {
+            microkernel: mk_settings,
+            plane_count,
+        } = settings.dual_contract.unwrap_or(UnitDualContractSettings {
+            microkernel: UnitDualContractMicrokernelSettings::DEFAULT,
+            plane_count: DEFAULT_UNIT_PLANES_COUNT,
+        });
+        specs.admit_float_dense(hw)?;
         let item = specs.work_item();
         let microkernel = UnitDualContractMicrokernel::best(hw, &item, &mk_settings)?;
         let planes = plane_count.get();
-        let plane_width = (hw.properties.hardware.max_units_per_cube / planes as u32)
-            .min(hw.dispatch_plane_size())
-            .max(1);
+        let plane_width = StageExtractor::clamped_plane_width(hw, planes);
         let partitioning = DualContractPartitioning::over_units(
             specs.space(),
             microkernel.tiling(),
@@ -204,7 +196,7 @@ impl DualContractPreparer {
             shared_memory: 0,
         };
         let grid =
-            StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
+            StageExtractor::grid_for_contract(hw, &partitioning.partitioning, resources, contract)?;
         let (widths, bindings, served) =
             settle_widths(hw, specs, &microkernel, &partitioning, None);
         let sum = item.sum;
@@ -223,8 +215,8 @@ impl DualContractPreparer {
                 visibility: specs.visibility,
             },
         )));
-        let cube_space = partitioning.cube_space().clone();
-        let leaf = partitioning.leaf();
+        let cube_space = partitioning.cube_space.clone();
+        let leaf = partitioning.partitioning.leaf();
         finalize_dual_contract(
             hw,
             stage,
@@ -241,29 +233,7 @@ impl DualContractPreparer {
             contract,
             include_estimate,
             |grid, estimate| {
-                let steps = cube_space.extent(S).div_ceil(leaf.extent(S)) as u64;
-                let row_readers = (cube_space.extent(Q) / leaf.extent(Q)) as u64;
-                estimate.staging = Some(
-                    DualContractStagingCount {
-                        seq_kv: leaf.extent(S),
-                        ring: DualContractStagingCount::UNPIPELINED,
-                        engine: CopyEngine::Units,
-                        fill: MoveFill::AsStored,
-                        runs: DualContractOperands {
-                            lhs: item.head_dim,
-                            rhs0: leaf.extent(S),
-                            rhs1: item.val_dim,
-                            out: item.val_dim,
-                        },
-                        readers: DualContractOperands {
-                            lhs: steps,
-                            rhs0: row_readers,
-                            rhs1: row_readers,
-                            out: 1,
-                        },
-                    }
-                    .staging(&item, &cube_space),
-                );
+                estimate.staging = Some(unit_staging_estimate(&item, &cube_space, &leaf));
                 microkernel.estimate(&item, &cube_space, grid.planes(), estimate);
             },
         )
@@ -418,6 +388,34 @@ impl DualContractPreparer {
     }
 }
 
+fn unit_staging_estimate(
+    item: &DualContractWorkItem,
+    cube_space: &Space,
+    leaf: &Space,
+) -> cubek_std::microkernel::CubeStaging {
+    let steps = cube_space.extent(S).div_ceil(leaf.extent(S)) as u64;
+    let row_readers = (cube_space.extent(Q) / leaf.extent(Q)) as u64;
+    DualContractStagingCount {
+        seq_kv: leaf.extent(S),
+        ring: DualContractStagingCount::UNPIPELINED,
+        engine: CopyEngine::Units,
+        fill: MoveFill::AsStored,
+        runs: DualContractOperands {
+            lhs: item.head_dim,
+            rhs0: leaf.extent(S),
+            rhs1: item.val_dim,
+            out: item.val_dim,
+        },
+        readers: DualContractOperands {
+            lhs: steps,
+            rhs0: row_readers,
+            rhs1: row_readers,
+            out: 1,
+        },
+    }
+    .staging(item, cube_space)
+}
+
 #[allow(clippy::too_many_arguments, reason = "internal cube-staged helper")]
 fn prepare_cube_staged(
     hw: &Hardware,
@@ -428,55 +426,33 @@ fn prepare_cube_staged(
     contract: Option<&SinkContract>,
     include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
-    specs.admit_extents()?;
-    specs.admit_on(hw)?;
+    specs.admit_base(hw)?;
     let packed_cache = specs.admit_staged_cache()?;
     let item = specs.work_item();
     let microkernel = CubeStagedDualContractMicrokernel::best(hw, &item, mk_settings)?;
     if packed_cache && microkernel.cache_order() != CacheOrder::AS_STORED {
         return Err(DUAL_CONTRACT_STAGED_PACKED_TRANSPOSED);
     }
-    let (partitioning, cube_count, compact) =
+    let (partitioning, compact_count) =
         PackedQueryGrid::from_specs(hw, specs, microkernel.seq_q(), microkernel.layout().heads)
             .into_cube_partitioning(specs, microkernel.tiling(), None, row_order);
-    let storage = microkernel.stage_storage(partitioning.stage());
-    let resources = CubeResources {
-        plane_width: hw.plane_dim()?,
-        shared_memory: microkernel.shared_memory(hw, &item, &storage),
-    };
-    let grid_resources = CubeResources {
-        shared_memory: resources
-            .shared_memory
-            .saturating_add(contract.map_or(0, |c| c.extra_shared_memory_bytes)),
-        ..resources
-    };
-    let grid = Grid::with_cube_count(hw, partitioning.as_tile(), grid_resources, cube_count)?;
-    let (widths, bindings, served) = settle_widths(hw, specs, &microkernel, &partitioning, None);
-    admit_word_bindings(widths, bindings)?;
-
+    let storage = microkernel.stage_storage(&partitioning.stage);
+    let shared_memory = microkernel.shared_memory(hw, &item, &storage);
     let [sum, _, staged, probabilities] = microkernel.served(&item).served_kernel_elements();
-    let meta = single_launch_meta(
-        widths,
-        bindings,
-        served,
-        [sum, staged, probabilities, specs.elements.out],
-        microkernel.cache_order(),
-        compact,
-        microkernel.seq_q(),
-    );
-    let cube_space = partitioning.cube_space().clone();
-    finalize_dual_contract(
+    let compact = compact_count.is_some();
+    finish_cube_launch(
         hw,
         stage,
         specs,
-        Scope::Cube,
+        &item,
+        &microkernel,
         partitioning,
-        grid,
-        resources,
-        1,
-        None,
+        compact_count,
+        shared_memory,
         storage,
-        meta,
+        [sum, staged, probabilities, specs.elements.out],
+        microkernel.seq_q(),
+        true,
         cube_dual_node(
             CubeDualContractKind::Staged(Box::new(microkernel)),
             specs.visibility,
@@ -484,7 +460,6 @@ fn prepare_cube_staged(
         ),
         contract,
         include_estimate,
-        |grid, estimate| microkernel.estimate(&item, &cube_space, grid.planes(), estimate),
     )
 }
 
@@ -498,12 +473,11 @@ fn prepare_cube_unstaged(
     contract: Option<&SinkContract>,
     include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
-    specs.admit_extents()?;
-    specs.admit_on(hw)?;
+    specs.admit_base(hw)?;
     specs.admit_float_cache()?;
     let item = specs.work_item();
     let microkernel = CubeUnstagedDualContractMicrokernel::best(hw, &item, mk_settings)?;
-    let (partitioning, cube_count, compact) =
+    let (partitioning, compact_count) =
         PackedQueryGrid::from_specs(hw, specs, microkernel.seq_q(), microkernel.layout().heads)
             .into_cube_partitioning(
                 specs,
@@ -511,29 +485,80 @@ fn prepare_cube_unstaged(
                 microkernel.page_steps(),
                 row_order,
             );
+    let shared_memory = microkernel.shared_memory(&item);
+    let [sum, eq, ek, _ev, eo] = item.operand_elements();
+    let compact = compact_count.is_some();
+    finish_cube_launch(
+        hw,
+        stage,
+        specs,
+        &item,
+        &microkernel,
+        partitioning,
+        compact_count,
+        shared_memory,
+        StageStorage::STRIDED,
+        [sum, eq, ek, eo],
+        microkernel.seq_q(),
+        false,
+        cube_dual_node(
+            CubeDualContractKind::Unstaged { microkernel },
+            specs.visibility,
+            compact,
+        ),
+        contract,
+        include_estimate,
+    )
+}
+
+#[allow(clippy::too_many_arguments, reason = "shared cube-scope finalization")]
+fn finish_cube_launch<M: DualContractMicrokernel>(
+    hw: &Hardware,
+    stage: &StagePlan,
+    specs: &DualContractSpecs,
+    item: &DualContractWorkItem,
+    microkernel: &M,
+    partitioning: DualContractPartitioning,
+    compact_count: Option<cubecl::prelude::CubeCount>,
+    shared_memory: usize,
+    storage: StageStorage,
+    kernel_elements: [ElemType; 4],
+    seq_q: usize,
+    is_staged: bool,
+    node: MicrokernelNode,
+    contract: Option<&SinkContract>,
+    include_estimate: bool,
+) -> Result<PreparedStage, Decline> {
     let resources = CubeResources {
         plane_width: hw.plane_dim()?,
-        shared_memory: microkernel.shared_memory(&item),
+        shared_memory,
     };
     let grid_resources = CubeResources {
-        shared_memory: resources
-            .shared_memory
+        shared_memory: shared_memory
             .saturating_add(contract.map_or(0, |c| c.extra_shared_memory_bytes)),
         ..resources
     };
-    let grid = Grid::with_cube_count(hw, partitioning.as_tile(), grid_resources, cube_count)?;
-    let (widths, bindings, served) = settle_widths(hw, specs, &microkernel, &partitioning, None);
-    let [sum, eq, ek, _ev, eo] = item.operand_elements();
+    let compact = compact_count.is_some();
+    let cube_count = compact_count.unwrap_or_else(|| partitioning.partitioning.cube_count());
+    let grid = Grid::with_cube_count(hw, &partitioning.partitioning, grid_resources, cube_count)?;
+    let (widths, bindings, served) = settle_widths(hw, specs, microkernel, &partitioning, None);
+    if is_staged {
+        admit_word_bindings(widths, bindings)?;
+    }
     let meta = single_launch_meta(
         widths,
         bindings,
         served,
-        [sum, eq, ek, eo],
+        kernel_elements,
         microkernel.cache_order(),
         compact,
-        microkernel.seq_q(),
+        seq_q,
     );
-    let cube_space = partitioning.cube_space().clone();
+    let lane_count = match is_staged {
+        true => 1,
+        false => widths.lhs,
+    };
+    let cube_space = partitioning.cube_space.clone();
     finalize_dual_contract(
         hw,
         stage,
@@ -542,18 +567,14 @@ fn prepare_cube_unstaged(
         partitioning,
         grid,
         resources,
-        widths.lhs,
+        lane_count,
         None,
-        StageStorage::STRIDED,
+        storage,
         meta,
-        cube_dual_node(
-            CubeDualContractKind::Unstaged { microkernel },
-            specs.visibility,
-            compact,
-        ),
+        node,
         contract,
         include_estimate,
-        |grid, estimate| microkernel.estimate(&item, &cube_space, grid.planes(), estimate),
+        |grid, estimate| microkernel.estimate(item, &cube_space, grid.planes(), estimate),
     )
 }
 
@@ -572,8 +593,7 @@ fn prepare_hypercube_unstaged(
     contract: Option<&SinkContract>,
     include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
-    specs.admit_extents()?;
-    specs.admit_on(hw)?;
+    specs.admit_base(hw)?;
     let ragged = specs.is_ragged_queries();
     if ragged && (!last_arrival || (specs.batch_count > 1 && specs.query_count > 1)) {
         return Err(DUAL_CONTRACT_PACKED_QUERIES_UNREAD);
@@ -581,22 +601,14 @@ fn prepare_hypercube_unstaged(
     admit_split_hypercube(hw, cubes_along_steps, last_arrival)?;
     let item = specs.work_item();
     let microkernel = HypercubeUnstagedDualContractMicrokernel::best(hw, &item, mk_settings)?;
-    let partitioning = match ragged {
-        true => DualContractPartitioning::split_steps_packed_rows(
-            specs.space(),
-            microkernel.cube().tiling(),
-            microkernel.cube().page_steps(),
-            cubes_along_steps,
-            DualContractRowOrder::InOrder,
-        ),
-        false => DualContractPartitioning::new(
-            specs.space(),
-            microkernel.cube().tiling(),
-            microkernel.cube().page_steps(),
-            cubes_along_steps,
-            DualContractRowOrder::InOrder,
-        ),
-    };
+    let partitioning = DualContractPartitioning::split_steps(
+        specs.space(),
+        microkernel.cube().tiling(),
+        microkernel.cube().page_steps(),
+        cubes_along_steps,
+        DualContractRowOrder::InOrder,
+        ragged,
+    );
     let own_bytes = microkernel.shared_memory(&item) + usize::from(last_arrival) * size_of::<u32>();
     let sink_bytes = contract.map_or(0, |contract| contract.extra_shared_memory_bytes);
     let room_bytes = hw
@@ -610,10 +622,11 @@ fn prepare_hypercube_unstaged(
         plane_width: hw.plane_dim()?,
         shared_memory: own_bytes + codebook_bytes.unwrap_or(0),
     };
-    let grid = StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
+    let grid =
+        StageExtractor::grid_for_contract(hw, &partitioning.partitioning, resources, contract)?;
     let (widths, bindings, served) = settle_widths(hw, specs, &microkernel, &partitioning, None);
 
-    let split_count = partitioning.cubes_along_steps().get();
+    let split_count = partitioning.cubes_along_steps_count.get();
     let box_row_count = microkernel.cube().seq_q();
     let (ws_layout, partial_starts_bytes, arrivals_bytes) = admit_hypercube_workspace(
         hw,
@@ -624,21 +637,10 @@ fn prepare_hypercube_unstaged(
         workspace,
     )?;
 
-    let kernel_elements = match specs.is_packed_cache() {
-        true => {
-            let [sum, e] = item.kernel_elements();
-            [sum, e, e, e]
-        }
-        false => {
-            let [sum, eq, ek, _ev, eo] = item.operand_elements();
-            [sum, eq, ek, eo]
-        }
-    };
-    let plane_queries = match last_arrival {
-        true => NonZeroUsize::MIN.saturating_add(box_row_count.saturating_sub(1)),
-        false => NonZeroUsize::MIN,
-    };
-    let merge = microkernel.cubes_merge(&item, partitioning.cubes_along_steps(), plane_queries);
+    let kernel_elements = unstaged_kernel_elements(&item, specs.is_packed_cache());
+    let plane_queries = NonZeroUsize::MIN
+        .saturating_add(usize::from(last_arrival) * box_row_count.saturating_sub(1));
+    let merge = microkernel.cubes_merge(&item, partitioning.cubes_along_steps_count, plane_queries);
     let kind = match last_arrival {
         true => HypercubeDualContractKind::LastArrivalUnstaged {
             microkernel,
@@ -664,7 +666,7 @@ fn prepare_hypercube_unstaged(
         partial_starts_bytes,
         arrivals_bytes,
     );
-    let cube_space = partitioning.cube_space().clone();
+    let cube_space = partitioning.cube_space.clone();
     finalize_dual_contract(
         hw,
         stage,
@@ -702,21 +704,19 @@ fn prepare_hypercube_staged_split(
     contract: Option<&SinkContract>,
     include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
-    specs.admit_extents()?;
-    specs.admit_on(hw)?;
-    specs.admit_float_cache()?;
-    specs.admit_dense_queries()?;
+    specs.admit_float_dense(hw)?;
     admit_split_hypercube(hw, cubes_along_steps, last_arrival)?;
     let item = specs.work_item();
     let microkernel = HypercubeStagedDualContractMicrokernel::best(hw, &item, mk_settings)?;
-    let partitioning = DualContractPartitioning::new(
+    let partitioning = DualContractPartitioning::split_steps(
         specs.space(),
         microkernel.cube().tiling(),
         None,
         cubes_along_steps,
         DualContractRowOrder::InOrder,
+        false,
     );
-    let split_count = partitioning.cubes_along_steps().get();
+    let split_count = partitioning.cubes_along_steps_count.get();
     let (storage, resources, grid, ws_layout, meta) = settle_hypercube_staged(
         hw,
         specs,
@@ -738,7 +738,7 @@ fn prepare_hypercube_staged_split(
             cube_count: split_count,
         },
     };
-    let cube_space = partitioning.cube_space().clone();
+    let cube_space = partitioning.cube_space.clone();
     finalize_dual_contract(
         hw,
         stage,
@@ -775,10 +775,7 @@ fn prepare_hypercube_stream_staged(
     contract: Option<&SinkContract>,
     include_estimate: bool,
 ) -> Result<PreparedStage, Decline> {
-    specs.admit_extents()?;
-    specs.admit_on(hw)?;
-    specs.admit_float_cache()?;
-    specs.admit_dense_queries()?;
+    specs.admit_float_dense(hw)?;
     HypercubeOnlineSoftmaxMergeMicrokernel::runs_on(hw)?;
     let item = specs.work_item();
     let microkernel = HypercubeStagedDualContractMicrokernel::best(hw, &item, mk_settings)?;
@@ -792,7 +789,7 @@ fn prepare_hypercube_stream_staged(
     let total_cubes = workers.saturating_mul(cubes_per_worker);
     let partitioning =
         DualContractPartitioning::shared(specs.space(), microkernel.cube().tiling(), total_cubes);
-    let split_count = partitioning.split_count();
+    let split_count = partitioning.split_count;
     let (storage, resources, grid, ws_layout, meta) = settle_hypercube_staged(
         hw,
         specs,
@@ -804,10 +801,10 @@ fn prepare_hypercube_stream_staged(
         workspace,
         contract,
     )?;
-    let cube_space = partitioning.cube_space().clone();
-    let step = partitioning.stage().extent(S);
-    let line_boxes = partitioning.line_boxes();
-    let grid_cubes = partitioning.cubes();
+    let cube_space = partitioning.cube_space.clone();
+    let step = partitioning.stage.extent(S);
+    let line_boxes = partitioning.line_box_count;
+    let grid_cubes = partitioning.cube_count;
     let key_count = specs.key_count;
     finalize_dual_contract(
         hw,
@@ -838,6 +835,15 @@ fn prepare_hypercube_stream_staged(
     )
 }
 
+fn unstaged_kernel_elements(item: &DualContractWorkItem, packed: bool) -> [ElemType; 4] {
+    let [sum, e] = item.kernel_elements();
+    let [_, eq, ek, _ev, eo] = item.operand_elements();
+    match packed {
+        true => [sum, e, e, e],
+        false => [sum, eq, ek, eo],
+    }
+}
+
 fn admit_split_hypercube(
     hw: &Hardware,
     cubes_along_steps: NonZeroUsize,
@@ -846,10 +852,10 @@ fn admit_split_hypercube(
     if cubes_along_steps.get() < 2 {
         return Err(DUAL_CONTRACT_ONE_CUBE);
     }
-    if last_arrival {
-        HypercubeOnlineSoftmaxMergeMicrokernel::runs_on(hw)?;
+    if !last_arrival {
+        return Ok(());
     }
-    Ok(())
+    HypercubeOnlineSoftmaxMergeMicrokernel::runs_on(hw)
 }
 
 #[allow(
@@ -877,13 +883,14 @@ fn settle_hypercube_staged(
     ),
     Decline,
 > {
-    let storage = microkernel.cube().stage_storage(partitioning.stage());
+    let storage = microkernel.cube().stage_storage(&partitioning.stage);
     let resources = CubeResources {
         plane_width: hw.plane_dim()?,
         shared_memory: microkernel.shared_memory(hw, item, &storage)
             + usize::from(last_arrival) * size_of::<u32>(),
     };
-    let grid = StageExtractor::grid_for_contract(hw, partitioning.as_tile(), resources, contract)?;
+    let grid =
+        StageExtractor::grid_for_contract(hw, &partitioning.partitioning, resources, contract)?;
     let slot_width_scalars = staged_slot_width(hw, specs, microkernel);
     let extra = last_arrival.then_some(VectorRequirement::Access {
         operand: DualContractOperand::Out,
@@ -940,7 +947,6 @@ fn finalize_dual_contract(
     include_estimate: bool,
     estimate_fn: impl FnOnce(&Grid, &mut KernelEstimate),
 ) -> Result<PreparedStage, Decline> {
-    let compiled = partitioning.kernel().clone();
     let demand = specs.demand();
     StageExtractor::new(stage).finalize_prepared_grid(
         hw,
@@ -949,7 +955,7 @@ fn finalize_dual_contract(
         grid,
         StageLaunch {
             scope,
-            partitioning: partitioning.as_tile().clone(),
+            partitioning: partitioning.partitioning,
             resources,
             lane_count,
             output_element_count: specs.output_element_count(),
@@ -961,7 +967,7 @@ fn finalize_dual_contract(
         node,
         StageBlueprintMeta {
             storage,
-            compiled_partitioning: Some(compiled),
+            compiled_partitioning: Some(partitioning.kernel),
             bind_meta: Some(Box::new(StageBindMeta::DualContract(Box::new(meta)))),
             ..StageBlueprintMeta::default()
         },
@@ -997,11 +1003,14 @@ fn hypercube_dual_node(
 
 fn append_last_arrival_read(
     last_arrival: bool,
-    item: &cubek_microkernel::dual_contract::DualContractWorkItem,
-    cube_space: &cubecl::tile::Space,
+    item: &DualContractWorkItem,
+    cube_space: &Space,
     estimate: &mut KernelEstimate,
 ) {
-    if last_arrival && let Some(staging) = estimate.staging.as_mut() {
+    if !last_arrival {
+        return;
+    }
+    if let Some(staging) = estimate.staging.as_mut() {
         staging.reads.push(item.partial_stream(cube_space));
     }
 }
@@ -1048,20 +1057,21 @@ fn hypercube_meta(
     arrivals_bytes: u64,
 ) -> DualContractBindMeta {
     DualContractBindMeta {
-        widths,
-        bindings,
-        served_elements,
-        kernel_elements,
-        cache_order,
-        compact_packed_queries: false,
-        box_row_count,
         split_count,
         slot_width_scalars,
         needs_second_launch_merge: !last_arrival,
         needs_arrivals: last_arrival,
         partial_starts_bytes,
         arrivals_bytes,
-        converted_lhs_elem: bindings.lhs.converted_elem(),
+        ..single_launch_meta(
+            widths,
+            bindings,
+            served_elements,
+            kernel_elements,
+            cache_order,
+            false,
+            box_row_count,
+        )
     }
 }
 
@@ -1087,40 +1097,13 @@ fn settle_widths<M: DualContractMicrokernel>(
     DualContractOperands<ElemType>,
 ) {
     let mut vectorization = Vectorization::new();
-    microkernel.vectorize(partitioning.cube_space(), &mut vectorization);
+    microkernel.vectorize(&partitioning.cube_space, &mut vectorization);
     if let Some(req) = extra {
         vectorization.require(req);
     }
     let order = microkernel.cache_order();
     for operand in DualContractOperand::ALL {
-        let alignment = match operand.lines(order) {
-            CacheLines::AlongSteps => ElemAlignment::ONE,
-            CacheLines::AsStored => specs.elem_alignments.get(operand),
-        };
-        vectorization.require(VectorRequirement::Aligned { operand, alignment });
-        vectorization.require(VectorRequirement::Aligned {
-            operand,
-            alignment: ElemAlignment::at_start(
-                specs.start_bytes.get(operand),
-                specs.elements.get(operand).size(),
-            ),
-        });
-        let innermost = operand.innermost(order);
-        let edge = match (innermost == S, partitioning.overhangs(innermost)) {
-            (true, _) => Some(VectorRequirement::Masked {
-                operand,
-                extent: MaskedExtent::Unknown,
-            }),
-            (false, true) => Some(VectorRequirement::masked(
-                operand,
-                partitioning.space(),
-                innermost,
-            )),
-            (false, false) => None,
-        };
-        if let Some(edge) = edge {
-            vectorization.require(edge);
-        }
+        require_operand_vectorization(&mut vectorization, specs, partitioning, order, operand);
     }
     let served = microkernel.served(&specs.work_item()).elements;
     let bindings = specs.elements.map(|operand, stored| {
@@ -1166,20 +1149,56 @@ fn widths_over_words<M: DualContractMicrokernel>(
     }
 }
 
+fn require_operand_vectorization(
+    vectorization: &mut Vectorization<DualContractOperand>,
+    specs: &DualContractSpecs,
+    partitioning: &DualContractPartitioning,
+    order: CacheOrder,
+    operand: DualContractOperand,
+) {
+    let alignment = match operand.lines(order) {
+        CacheLines::AlongSteps => ElemAlignment::ONE,
+        CacheLines::AsStored => specs.elem_alignments.get(operand),
+    };
+    vectorization.require(VectorRequirement::Aligned { operand, alignment });
+    vectorization.require(VectorRequirement::Aligned {
+        operand,
+        alignment: ElemAlignment::at_start(
+            specs.start_bytes.get(operand),
+            specs.elements.get(operand).size(),
+        ),
+    });
+    let innermost = operand.innermost(order);
+    if innermost == S {
+        vectorization.require(VectorRequirement::Masked {
+            operand,
+            extent: MaskedExtent::Unknown,
+        });
+    } else {
+        StageExtractor::apply_overhang_masks(
+            vectorization,
+            &partitioning.partitioning,
+            innermost,
+            &[operand],
+        );
+    }
+}
+
 fn admit_word_bindings(
     widths: DualContractOperands<usize>,
     bindings: DualContractOperands<DualContractOperandBinding>,
 ) -> Result<(), Decline> {
     let ok = DualContractOperand::ALL.into_iter().all(|operand| {
-        let kind = bindings.get(operand);
         let width = widths.get(operand);
-        kind.packed_word_element_count()
+        bindings
+            .get(operand)
+            .packed_word_element_count()
             .is_none_or(|per_word| width >= per_word && width.is_multiple_of(per_word))
     });
-    match ok {
-        true => Ok(()),
-        false => Err(DUAL_CONTRACT_WORD_ALIGNMENT_UNMET),
+    if !ok {
+        return Err(DUAL_CONTRACT_WORD_ALIGNMENT_UNMET);
     }
+    Ok(())
 }
 
 fn staged_slot_width(
@@ -1212,26 +1231,22 @@ fn admit_hypercube_workspace(
     let end = sum_off + slots;
     let starts = [0, max_off, sum_off, end];
 
-    let arrival_count = match needs_arrivals {
-        true => {
-            specs.batch_count
-                * specs.kv_head_count
-                * specs.group_count
-                * specs.query_count.div_ceil(box_row_count)
-        }
-        false => 0,
-    };
+    let arrival_count = usize::from(needs_arrivals)
+        * specs.batch_count
+        * specs.kv_head_count
+        * specs.group_count
+        * specs.query_count.div_ceil(box_row_count);
     let arrivals_bytes = (arrival_count * size_of::<u32>()) as u64;
 
     match policy {
         WorkspacePolicy::Absent => return Err(DUAL_CONTRACT_WORKSPACE_ABSENT),
-        WorkspacePolicy::Unbounded => {}
-        WorkspacePolicy::Bounded(budget) => {
-            let budget_partials_bytes = (budget.value_count as u64).saturating_mul(elem_bytes);
-            if budget_partials_bytes < end || budget.arrival_count < arrival_count {
-                return Err(DUAL_CONTRACT_WORKSPACE_SHORT);
-            }
+        WorkspacePolicy::Bounded(budget)
+            if (budget.value_count as u64).saturating_mul(elem_bytes) < end
+                || budget.arrival_count < arrival_count =>
+        {
+            return Err(DUAL_CONTRACT_WORKSPACE_SHORT);
         }
+        WorkspacePolicy::Unbounded | WorkspacePolicy::Bounded(_) => {}
     }
     let max_alloc = hw.properties.memory.max_page_size;
     if end > max_alloc || arrivals_bytes > max_alloc {
@@ -1271,18 +1286,17 @@ mod tests {
     use cubek_std::devices;
     use cubek_std::operand::{CodebookSpec, OperandBindingSpec, ProjectionKind};
 
+    use super::super::specs::{DualContractCacheLayout, DualContractQueryLayout};
     use crate::launch::bind_meta::StageBindMeta;
     use crate::launch::prepared::PreparedLaunch;
     use crate::plan::ExecutionPlan;
     use crate::planning::{
         ContractMicrokernel, HypercubeDualContractKind, MicrokernelNode, StagePlan,
     };
-    use crate::prepare::dual_contract::specs::{DualContractCacheLayout, DualContractQueryLayout};
     use crate::prepare::dual_contract::{DUAL_CONTRACT_WORKSPACE_ABSENT, DualContractSpecs};
-    use crate::prepare::stage::PreparedStage;
+    use crate::prepare::stage::{PreparedStage, StagePreparer};
     use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
-    use crate::routines::{CubeRoutine, HypercubeRoutine, UnitRoutine};
     use crate::settings::{
         CubeCompositionSettings, CubeDualContractSettings, DualContractRowOrder,
         HypercubeCompositionSettings, HypercubeDualContractSettings, ScopeSettings,
@@ -1494,7 +1508,9 @@ mod tests {
         let paged_specs = DualContractSpecs::extract(&paged).expect("extracts paged stage");
         assert_eq!(
             paged_specs.cache,
-            DualContractCacheLayout::Pages { page_size: 16 }
+            DualContractCacheLayout::Pages {
+                page_size_count: 16
+            }
         );
 
         let codebook_spec = CodebookSpec {
@@ -1539,22 +1555,23 @@ mod tests {
             ..ForwardBuilder::default()
         }
         .build_stage(hw);
-        let settings = HypercubeCompositionSettings {
+        let settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
             dual_contract: Some(HypercubeDualContractSettings::LastArrivalUnstaged {
                 microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
                 cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
             }),
             ..HypercubeCompositionSettings::DEFAULT
-        };
-        HypercubeRoutine::prepare(
-            hw,
-            &stage,
-            &settings,
-            WorkspacePolicy::Unbounded,
-            None,
-            false,
-        )
-        .expect("the shuffle reads a packed cache on this device")
+        });
+        StagePreparer::new()
+            .prepare(
+                hw,
+                &stage,
+                &settings,
+                WorkspacePolicy::Unbounded,
+                None,
+                false,
+            )
+            .expect("the shuffle reads a packed cache on this device")
     }
 
     /// A cube looks its codes up in copies of the keys', the fix-up's and the values' codebooks
@@ -1627,9 +1644,27 @@ mod tests {
             ..ForwardBuilder::default()
         }
         .build_stage(&h100);
-        let p_small = CubeRoutine::prepare(&h100, &stage_small, &settings, None, false)
+        let preparer = StagePreparer::new();
+        let scope_settings = ScopeSettings::Cube(settings);
+        let p_small = preparer
+            .prepare(
+                &h100,
+                &stage_small,
+                &scope_settings,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
             .expect("small prepares");
-        let p_large = CubeRoutine::prepare(&h100, &stage_large, &settings, None, false)
+        let p_large = preparer
+            .prepare(
+                &h100,
+                &stage_large,
+                &scope_settings,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
             .expect("large prepares");
         assert_eq!(
             p_small.blueprint, p_large.blueprint,
@@ -1655,34 +1690,37 @@ mod tests {
         }
         .build_stage(&h100);
 
-        let partial = HypercubeCompositionSettings {
+        let preparer = StagePreparer::new();
+        let partial = ScopeSettings::Hypercube(HypercubeCompositionSettings {
             dual_contract: Some(HypercubeDualContractSettings::PartialUnstaged {
                 microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
                 cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
             }),
             ..HypercubeCompositionSettings::DEFAULT
-        };
+        });
         assert_eq!(
-            HypercubeRoutine::prepare(
+            preparer
+                .prepare(
+                    &h100,
+                    &stage,
+                    &partial,
+                    WorkspacePolicy::Absent,
+                    None,
+                    false
+                )
+                .err(),
+            Some(DUAL_CONTRACT_WORKSPACE_ABSENT)
+        );
+        let prepared_partial = preparer
+            .prepare(
                 &h100,
                 &stage,
                 &partial,
-                WorkspacePolicy::Absent,
+                WorkspacePolicy::Unbounded,
                 None,
-                false
+                true,
             )
-            .err(),
-            Some(DUAL_CONTRACT_WORKSPACE_ABSENT)
-        );
-        let prepared_partial = HypercubeRoutine::prepare(
-            &h100,
-            &stage,
-            &partial,
-            WorkspacePolicy::Unbounded,
-            None,
-            true,
-        )
-        .expect("partial unstaged prepares");
+            .expect("partial unstaged prepares");
         let Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeDual(node))) =
             prepared_partial.blueprint.node_at(0)
         else {
@@ -1694,22 +1732,23 @@ mod tests {
             HypercubeDualContractKind::PartialUnstaged { .. }
         ));
 
-        let last_arrival_staged = HypercubeCompositionSettings {
+        let last_arrival_staged = ScopeSettings::Hypercube(HypercubeCompositionSettings {
             dual_contract: Some(HypercubeDualContractSettings::LastArrivalStaged {
                 microkernel: HypercubeStagedDualContractMicrokernelSettings::DEFAULT,
                 cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
             }),
             ..HypercubeCompositionSettings::DEFAULT
-        };
-        let prepared_la = HypercubeRoutine::prepare(
-            &h100,
-            &stage,
-            &last_arrival_staged,
-            WorkspacePolicy::Unbounded,
-            None,
-            true,
-        )
-        .expect("last-arrival staged prepares on h100");
+        });
+        let prepared_la = preparer
+            .prepare(
+                &h100,
+                &stage,
+                &last_arrival_staged,
+                WorkspacePolicy::Unbounded,
+                None,
+                true,
+            )
+            .expect("last-arrival staged prepares on h100");
         let Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeDual(la_node))) =
             prepared_la.blueprint.node_at(0)
         else {
@@ -1752,17 +1791,19 @@ mod tests {
             }
             .build_stage(&hw);
 
+            let preparer = StagePreparer::new();
             // Unit fallback must ALWAYS prepare on every device (even featureless CPU / WGPU).
-            let unit_res = UnitRoutine::prepare(
+            let unit_res = preparer.prepare(
                 &hw,
                 &stage,
-                &UnitCompositionSettings {
+                &ScopeSettings::Unit(UnitCompositionSettings {
                     dual_contract: Some(UnitDualContractSettings {
                         microkernel: UnitDualContractMicrokernelSettings::DEFAULT,
                         plane_count: NonZeroUsize::new(2).unwrap(),
                     }),
                     ..UnitCompositionSettings::DEFAULT
-                },
+                }),
+                WorkspacePolicy::Absent,
                 None,
                 true,
             );
@@ -1774,37 +1815,39 @@ mod tests {
 
             // Cube and hypercube settings must either succeed or decline cleanly (!is_broken()).
             let cube_settings = [
-                CubeCompositionSettings {
+                ScopeSettings::Cube(CubeCompositionSettings {
                     dual_contract: Some(CubeDualContractSettings::Staged {
                         microkernel: CubeStagedDualContractMicrokernelSettings::DEFAULT,
                         row_order: DualContractRowOrder::InOrder,
                     }),
                     ..CubeCompositionSettings::DEFAULT
-                },
-                CubeCompositionSettings {
+                }),
+                ScopeSettings::Cube(CubeCompositionSettings {
                     dual_contract: Some(CubeDualContractSettings::Unstaged {
                         microkernel: CubeUnstagedDualContractMicrokernelSettings::DEFAULT,
                         row_order: DualContractRowOrder::InOrder,
                     }),
                     ..CubeCompositionSettings::DEFAULT
-                },
+                }),
             ];
             for setting in &cube_settings {
-                if let Err(err) = CubeRoutine::prepare(&hw, &stage, setting, None, false) {
+                if let Err(err) =
+                    preparer.prepare(&hw, &stage, setting, WorkspacePolicy::Absent, None, false)
+                {
                     assert!(
                         !err.is_broken(),
                         "{name} returned Broken decline on cube dual contraction: {err:?}"
                     );
                 }
             }
-            let hc_setting = HypercubeCompositionSettings {
+            let hc_setting = ScopeSettings::Hypercube(HypercubeCompositionSettings {
                 dual_contract: Some(HypercubeDualContractSettings::LastArrivalUnstaged {
                     microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
                     cubes_along_steps_count: NonZeroUsize::new(4).unwrap(),
                 }),
                 ..HypercubeCompositionSettings::DEFAULT
-            };
-            if let Err(err) = HypercubeRoutine::prepare(
+            });
+            if let Err(err) = preparer.prepare(
                 &hw,
                 &stage,
                 &hc_setting,
@@ -1820,15 +1863,16 @@ mod tests {
 
             // PreparedLaunch exposes dual_contract_meta cleanly.
             let prepared = PreparedLaunch::from_stage(
-                PreparedStage::prepare(
-                    &hw,
-                    &stage,
-                    &ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
-                    WorkspacePolicy::Absent,
-                    None,
-                    false,
-                )
-                .expect("PreparedLaunch unit dual contract"),
+                StagePreparer::new()
+                    .prepare(
+                        &hw,
+                        &stage,
+                        &ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
+                        WorkspacePolicy::Absent,
+                        None,
+                        false,
+                    )
+                    .expect("PreparedLaunch unit dual contract"),
             );
             assert!(prepared.dual_contract_meta().is_some());
         }

@@ -1,8 +1,9 @@
 //! A cube-scope contraction placed on a device, one cube a box, ready to become a prepared stage
 //! ([`PlacedCube`]).
 
-use cubecl::tile::StageStorage;
 use cubecl::tile::launch::Decline;
+use cubecl::tile::space::CubeOrder;
+use cubecl::tile::{Dimension, StageStorage};
 use cubek_microkernel::matmul::cube::MatmulCubeSpace;
 use cubek_microkernel::matmul::{
     MatmulMicrokernel, MatmulOperands, MatmulOutputWrite, MatmulRowsKind,
@@ -17,10 +18,9 @@ use super::cube_staged::CubeStagedContractPreparer;
 use super::specs::TiledContractProblem;
 use super::tiled_partitioning::TiledPartitioning;
 use super::tiled_view::TiledView;
-use crate::launch::bind_meta::StageBindMeta;
 use crate::launch::contract_meta::ContractBindMeta;
 use crate::planning::{ContractMicrokernel, MicrokernelNode, StagePlan};
-use crate::prepare::extract::{StageBlueprintMeta, StageExtractor};
+use crate::prepare::extract::StageBlueprintMeta;
 use crate::prepare::stage::PreparedStage;
 
 /// A microkernel staging both operands for its units' registers, placed over a problem.
@@ -41,6 +41,19 @@ impl<M> PlacedCube<M>
 where
     M: MatmulMicrokernel + Microkernel<CubeSpace = MatmulCubeSpace>,
 {
+    /// Builds the row-major cube-box partitioning for `microkernel` over `view`.
+    pub fn partitioning_for(
+        view: &TiledView<'_>,
+        microkernel: &M,
+        box_dimensions: &[Dimension],
+    ) -> TiledPartitioning {
+        view.partitioning(
+            microkernel.statement().tiling,
+            box_dimensions,
+            CubeOrder::RowMajor,
+        )
+    }
+
     /// Finishes preparing this placement of `read`, `stated` as its microkernel re-read it.
     ///
     /// # Errors
@@ -68,44 +81,40 @@ where
         } = self;
         let item = TiledView::new(stated, MatmulRowsKind::Tiled)?.work_item();
         let read_blocks = TiledView::new(read, MatmulRowsKind::Tiled)?.blocks();
-        let base = read.base_bind_meta(
-            &microkernel.statement(),
-            item.kernel_elements(),
-            MatmulRowsKind::Tiled,
-            &partitioning,
-        );
-        let contract_meta = Box::new(ContractBindMeta {
+        let base = read.item_bind_meta(&microkernel, &item, MatmulRowsKind::Tiled, &partitioning);
+        let contract_meta = ContractBindMeta {
             box_k_count: base.box_k_count * k_value_count,
             ..base
-        });
+        };
+        let compiled = partitioning.compiled_for(read, read_blocks.as_ref());
         let cube_space = partitioning.cube_space();
         let meta = StageBlueprintMeta {
             storage,
             tile_slot_count: stage_count as u16,
-            operand_widths: Some([widths.lhs, widths.rhs, widths.out]),
             masks_out: microkernel.output_write(read.layouts.out) == MatmulOutputWrite::Masked,
-            compiled_partitioning: Some(partitioning.compiled_for(read, read_blocks.as_ref())),
-            bind_meta: Some(Box::new(StageBindMeta::Contract(contract_meta))),
             ..StageBlueprintMeta::default()
         };
         let launch = read.stage_launch(Scope::Cube, partitioning, resources, widths.out);
-        StageExtractor::new(stage).finalize_prepared_grid(
+        read.finalize_prepared(
             hw,
+            stage,
             contract,
             include_estimate,
             grid,
             launch,
-            &[],
+            widths,
+            compiled,
+            contract_meta,
             MicrokernelNode::Contract(node),
             meta,
             |grid, estimate| {
                 microkernel.estimate(&item, &cube_space, grid.planes(), estimate);
-                if let Some(staging) = estimate.staging.as_mut() {
+                CubeStagedContractPreparer::with_staging(estimate, |staging| {
                     CubeStagedContractPreparer::apply_operand_bytes(
                         staging,
                         stated.operand_bytes(),
                     );
-                }
+                });
             },
         )
     }

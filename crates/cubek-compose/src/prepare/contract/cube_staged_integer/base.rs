@@ -1,5 +1,4 @@
 use cubecl::tile::launch::Decline;
-use cubecl::tile::space::CubeOrder;
 use cubek_microkernel::matmul::cube::{
     CubeStagedIntegerMatmulMicrokernel, CubeStagedIntegerMatmulMicrokernelSettings,
 };
@@ -12,9 +11,7 @@ use cubek_std::sink::SinkContract;
 use super::widths::WordWidthResolver;
 use crate::planning::{ContractMicrokernel, StagePlan};
 use crate::prepare::contract::placed_cube::PlacedCube;
-use crate::prepare::contract::specs::{
-    MATMUL_GROUPED_ROWS_UNREAD, TiledContractProblem, TiledContractSpecs,
-};
+use crate::prepare::contract::specs::{TiledContractProblem, TiledContractSpecs};
 use crate::prepare::contract::tiled_view::TiledView;
 use crate::prepare::extract::StageExtractor;
 use crate::prepare::stage::PreparedStage;
@@ -48,12 +45,8 @@ impl CubeStagedIntegerContractPreparer {
         specs.check_no_epilogue()?;
         let stated = specs.resolve(hw, contract)?;
         stated.check_single_role()?;
-        if stated.has_slab_row_scales() {
-            return Err(MATMUL_SLAB_ROW_SCALES_UNFACTORED);
-        }
-        if stated.grouped_rows().is_some() {
-            return Err(MATMUL_GROUPED_ROWS_UNREAD);
-        }
+        stated.check_no_slab_row_scales(MATMUL_SLAB_ROW_SCALES_UNFACTORED)?;
+        stated.check_ungrouped()?;
         let item = TiledView::new(&stated, MatmulRowsKind::Tiled)?.work_item();
         let microkernel = CubeStagedIntegerMatmulMicrokernel::best(hw, &item, settings)?;
         let read = stated.read_as(microkernel.statement().planned_space);
@@ -76,11 +69,8 @@ fn placed(
     contract: Option<&SinkContract>,
 ) -> Result<PlacedCube<CubeStagedIntegerMatmulMicrokernel>, Decline> {
     let view = TiledView::new(read, MatmulRowsKind::Tiled)?;
-    let partitioning = view.partitioning(
-        microkernel.statement().tiling,
-        &microkernel.box_dimensions(),
-        CubeOrder::RowMajor,
-    );
+    let partitioning =
+        PlacedCube::partitioning_for(&view, &microkernel, &microkernel.box_dimensions());
     let resolution = microkernel.resolve(hw, &view.work_item(), &partitioning.stage());
     let resources = CubeResources {
         plane_width: microkernel.plane_width() as u32,
