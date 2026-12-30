@@ -3,7 +3,7 @@ use crate::dual_contract::walkers::{
     PlaneFragmentDualContract, plane_dv_origin_and_is_first, plane_slot_box, query_for_planes,
     store_fragment_plane_partials,
 };
-use crate::dual_contract::{DV, InterleavedStepTurn, S, StepBias, StepRange, StepSplit};
+use crate::dual_contract::{D, DV, InterleavedStepTurn, S, StepBias, StepRange, StepSplit};
 use crate::online_softmax_merge::SplitStateBox;
 use crate::online_softmax_merge::plane::PlaneOnlineSoftmaxMergeMicrokernel;
 use cubecl::tile::stage::OperandPair;
@@ -655,10 +655,12 @@ fn staged_walk<EA: Float, EV: Float>(
     let cache = planes.cache();
     // The stages hold the keys and values as stored, without the scales the planes' sums take
     // out of them.
-    let mut stages = Stages::smem(
+    let mut stages = Stages::smem_contracted_pair(
         &walk,
         &cache.key,
         &cache.value,
+        comptime!(Some(D)),
+        comptime!(Some(S)),
         storage,
         microkernel.pipelining,
         decoded,

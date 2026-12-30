@@ -11,7 +11,7 @@ use core::num::NonZeroUsize;
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::{CopyEngine, VectorRequirement, Vectorization};
 use cubecl::tile::stage::{FragmentLoads, Pipelining, RingRoom, RingShape};
-use cubecl::tile::{Levels, Partitioning, Region, Space, StageStorage, Tile};
+use cubecl::tile::{Dimension, Levels, Partitioning, Region, Space, StageStorage, Tile};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::Hardware;
 use cubek_std::microkernel::{
@@ -608,25 +608,27 @@ impl CubeStagedDualContractPlan<'_> {
     fn staged_cache(&self, hw: &Hardware, item: &DualContractWorkItem) -> [StagedOperand; 2] {
         let served = self.cube.served(item);
         let [key, value] = served.stage(self.cube.seq_kv(), self.cube.cache_order());
-        let side = |operand: StagedOperand, stored: ElemType, read: ElemType| {
-            let operand = match (stored != read, stored.size() < size_of::<u32>()) {
-                (true, true) => operand
-                    .decoded_by_fill(stored.size_bits())
-                    .without_register_fetch(),
-                (true, false) => operand.converted_by_fill(),
-                (false, _) => operand,
+        let side =
+            |operand: StagedOperand, stored: ElemType, read: ElemType, contracted: Dimension| {
+                let operand = operand.contracted_along(contracted);
+                let operand = if stored != read {
+                    operand
+                        .unscaled_decoded_from_bits(stored.size_bits())
+                        .without_register_fetch()
+                } else {
+                    operand
+                };
+                let operand = match item.cache {
+                    DualContractCacheKind::Pages { .. } => operand.without_register_fetch(),
+                    // Its sides are stated at the element they decode to, which reads as a plain copy.
+                    DualContractCacheKind::Packed => operand.converted_by_fill(),
+                    DualContractCacheKind::Sequences => operand,
+                };
+                operand.moved_on(hw)
             };
-            let operand = match item.cache {
-                DualContractCacheKind::Pages { .. } => operand.without_register_fetch(),
-                // Its sides are stated at the element they decode to, which reads as a plain copy.
-                DualContractCacheKind::Packed => operand.converted_by_fill(),
-                DualContractCacheKind::Sequences => operand,
-            };
-            operand.moved_on(hw)
-        };
         [
-            side(key, item.elements.rhs0, served.elements.rhs0),
-            side(value, item.elements.rhs1, served.elements.rhs1),
+            side(key, item.elements.rhs0, served.elements.rhs0, D),
+            side(value, item.elements.rhs1, served.elements.rhs1, S),
         ]
     }
 
