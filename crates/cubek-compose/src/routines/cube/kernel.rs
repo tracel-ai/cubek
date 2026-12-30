@@ -325,22 +325,16 @@ fn run_cube_units<EA: Numeric, E: Numeric, D: ServedDestination>(
     #[comptime] storage: StageStorage,
 ) {
     let define!(EO) = elem_type_of::<E>();
-    let a = match node.is_transposed {
-        true => operands.input1_tile(partitioning),
-        false => operands.input0_tile(partitioning),
-    };
-    let b = match node.is_transposed {
-        true => operands.input0_tile(partitioning),
-        false => operands.input1_tile(partitioning),
-    };
+    let input = operands.input0_tile(partitioning);
+    let rhs = operands.input1_tile(partitioning);
     let out = served.tile();
     let bias = serve_bias_tile::<EO>(operands, partitioning, node.epilogue, node.bias_dims);
 
     for cube in partitioning {
         node.microkernel.runtime().matmul::<EA, D>(
             cube.walk(),
-            &a.at(&cube),
-            &b.at(&cube),
+            &input.at(&cube),
+            &rhs.at(&cube),
             served,
             &cube,
             storage.clone(),

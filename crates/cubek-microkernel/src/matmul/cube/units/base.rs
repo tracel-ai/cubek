@@ -1,14 +1,18 @@
 use super::microkernel::cube_units_microkernel;
-use crate::matmul::MatmulOperand;
 use crate::matmul::unit::UnitRegistersMatmulMicrokernel;
+use crate::matmul::{MatmulDim, MatmulLayout, MatmulOperand, MatmulWorkItem};
 use cubecl::tile::launch::{ServedDestination, VectorRequirement, Vectorization};
-use cubecl::tile::{Dimension, Region, StageStorage, Tile, Walk};
+use cubecl::tile::stage::Pipelining;
+use cubecl::tile::{Region, StageStorage, Tile, Walk};
 use cubecl::{self as cubecl, CubeType, IntoRuntime, cube, prelude::*};
 use cubek_std::microkernel::Microkernel;
 
 /// A cube contracting its box of the output out of stages of both operands, each unit its own
 /// block in its registers. It asks no matrix instruction of the hardware, and reads each value of
 /// global memory once a cube where units reading for themselves read it once a block.
+///
+/// An lhs stored along the rows is contracted transposed, `cᵗ = bᵗ · aᵗ`: its lines then lie along
+/// the output's.
 ///
 /// It walks any contracted dimensions, as a convolution's taps, over float inputs read as stored.
 /// For a matrix product along `K` alone, or packed inputs, use
@@ -17,31 +21,48 @@ use cubek_std::microkernel::Microkernel;
 pub struct CubeUnitsMatmulMicrokernel {
     /// The block each unit holds.
     #[cube(comptime)]
-    block: UnitRegistersMatmulMicrokernel,
-    /// The dimension along which units start at different steps of a stage.
+    unit: UnitRegistersMatmulMicrokernel,
+    /// Whether it contracts the transposed product.
     #[cube(comptime)]
-    staggered: Option<Dimension>,
+    is_transposed: bool,
 }
 
 impl CubeUnitsMatmulMicrokernel {
-    /// The microkernel whose units each hold `block`, those apart along `staggered` starting at
-    /// different steps of a stage: for the rows of an operand laid along the contraction, which
-    /// units at one step read on one bank of shared memory.
-    pub const fn new(block: UnitRegistersMatmulMicrokernel, staggered: Option<Dimension>) -> Self {
-        Self { block, staggered }
+    /// The stages it holds in flight.
+    pub const PIPELINING: Pipelining = Pipelining::SINGLE;
+
+    /// The microkernel whose units each hold `unit`'s block of `item`.
+    pub fn new(unit: UnitRegistersMatmulMicrokernel, item: &MatmulWorkItem) -> Self {
+        Self {
+            unit,
+            is_transposed: item.layouts.lhs == MatmulLayout::Col,
+        }
     }
 
-    /// What the units ask of the lines of a product they compute, or of the one they compute
-    /// transposed: the lhs then lined with the output along the rows, and the rhs in lines of the
-    /// block's columns, each value of one a column.
-    pub fn vectorize(&self, is_transposed: bool, vectorization: &mut Vectorization<MatmulOperand>) {
-        if !is_transposed {
-            return self.block.vectorize(&(), vectorization);
+    /// Whether it contracts the transposed product.
+    pub fn is_transposed(&self) -> bool {
+        self.is_transposed
+    }
+
+    /// The dimension the lines of the output it writes run along.
+    pub fn output_lined_along(&self) -> MatmulDim {
+        match self.is_transposed {
+            true => MatmulDim::M,
+            false => MatmulDim::N,
         }
+    }
+
+    /// What its units ask of the lines they read and write. Transposed, the lhs is lined with the
+    /// output along the rows, and the rhs read in lines of the block's columns.
+    pub fn vectorize(&self, vectorization: &mut Vectorization<MatmulOperand>) {
+        if !self.is_transposed {
+            return self.unit.vectorize(&(), vectorization);
+        }
+        let block = self.unit.block();
         let requirements = [
             VectorRequirement::Access {
                 operand: MatmulOperand::Out,
-                elements: self.block.block().rows.get(),
+                elements: block.rows.get(),
             },
             VectorRequirement::Together {
                 operand: MatmulOperand::Lhs,
@@ -49,7 +70,7 @@ impl CubeUnitsMatmulMicrokernel {
             },
             VectorRequirement::Access {
                 operand: MatmulOperand::Rhs,
-                elements: self.block.block().columns.get(),
+                elements: block.columns.get(),
             },
         ];
         for requirement in requirements {
@@ -80,6 +101,29 @@ impl CubeUnitsMatmulMicrokernel {
         cube: &Region,
         #[comptime] storage: StageStorage,
     ) {
-        cube_units_microkernel::<EA, D>(run, a, b, dest, cube, self.block, self.staggered, storage)
+        if comptime!(self.is_transposed) {
+            // No line runs along the contraction, so units reading one step meet on no bank.
+            cube_units_microkernel::<EA, D>(
+                run,
+                b,
+                a,
+                dest,
+                cube,
+                comptime!(self.unit),
+                comptime!(None),
+                storage,
+            )
+        } else {
+            cube_units_microkernel::<EA, D>(
+                run,
+                a,
+                b,
+                dest,
+                cube,
+                comptime!(self.unit),
+                comptime!(Some(self.unit.dimensions().m)),
+                storage,
+            )
+        }
     }
 }

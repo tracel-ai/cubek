@@ -97,7 +97,12 @@ pub trait MatmulLaunch: Debug {
         MatmulLayout::Row
     }
 
-    /// `out = lhs · rhs`, `lhs` row-major `m × k`, `rhs` laid as [`rhs_layout`](Self::rhs_layout)
+    /// How the lhs is laid: `[m, k]` row-major, or its transpose, `[k, m]`.
+    fn lhs_layout(&self) -> MatmulLayout {
+        MatmulLayout::Row
+    }
+
+    /// `out = lhs · rhs`, `lhs` laid as [`lhs_layout`](Self::lhs_layout) says, `rhs` laid as [`rhs_layout`](Self::rhs_layout)
     /// says and `out` `m × n`.
     ///
     /// # Errors
@@ -193,10 +198,26 @@ impl MatmulElements {
             MatmulLayout::Col => &[N, K],
             _ => &[K, N],
         };
+        let dimensions = MatmulOperands {
+            lhs: &[M, K][..],
+            rhs: rhs_dimensions,
+            out: &[M, N],
+        };
+        self.bound_over(launcher, [lhs, rhs, out], dimensions, widths)
+    }
+
+    /// [`bound`](Self::bound) with each operand over its `dimensions`, outermost first.
+    pub(crate) fn bound_over(
+        &self,
+        launcher: &Launcher,
+        [lhs, rhs, out]: [TensorArg; 3],
+        dimensions: MatmulOperands<&[Dimension]>,
+        widths: MatmulOperands<usize>,
+    ) -> [TileTensorLaunch; 3] {
         [
-            bound(launcher, lhs, self.input, widths.lhs, &[M, K]),
-            bound(launcher, rhs, self.input, widths.rhs, rhs_dimensions),
-            bound(launcher, out, self.out, widths.out, &[M, N]),
+            bound(launcher, lhs, self.input, widths.lhs, dimensions.lhs),
+            bound(launcher, rhs, self.input, widths.rhs, dimensions.rhs),
+            bound(launcher, out, self.out, widths.out, dimensions.out),
         ]
     }
 

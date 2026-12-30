@@ -1,8 +1,6 @@
 //! Pure structural extraction and cube-/plane-scope launch preparation for windowed contractions
 //! (such as tiled convolutions) with optional per-channel bias epilogue.
 
-mod units;
-
 use core::cmp::Reverse;
 use core::num::NonZeroUsize;
 
@@ -39,7 +37,6 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 use cubek_std::{Hardware, Instructions, UnitDispatch, manual_mma};
 
-use self::units::CubeUnitsPreparer;
 use super::unit::UnitContractPreparer;
 use crate::planning::{
     ContractMicrokernel, CubeStagedContractNode, MicrokernelNode, PlaneWindowContractNode,
@@ -295,19 +292,32 @@ impl ContractSpecs {
 }
 
 impl ContractSpecs {
-    fn is_depthwise(&self) -> bool {
-        self.lhs_dims.contains(&self.dimensions.n)
+    /// Refuses a depthwise contraction, whose groups are one input and one output channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Decline::Unserved`] where the contraction is depthwise.
+    pub fn check_contracts_channels(&self) -> Result<(), Decline> {
+        match self.is_depthwise() {
+            true => Err(Decline::Unserved {
+                why: DEPTHWISE_UNSERVED,
+            }),
+            false => Ok(()),
+        }
     }
 
-    fn rhs_across(&self) -> Option<Dimension> {
+    /// The dimension laid across planes that the rhs varies along too, if any.
+    pub fn rhs_across(&self) -> Option<Dimension> {
         self.across.filter(|d| self.rhs_dims.contains(d))
     }
 
-    fn is_direct_output(&self) -> bool {
+    /// Whether the output is written where its dimensions say, through no gathering.
+    pub fn is_direct_output(&self) -> bool {
         self.sources.out == OperandSource::Direct
     }
 
-    fn work_item(&self) -> MatmulWorkItem {
+    /// The matmul work item its microkernels are asked for.
+    pub fn work_item(&self) -> MatmulWorkItem {
         MatmulWorkItem {
             elements: self.elements,
             sum: self.sum_elem,
@@ -321,6 +331,74 @@ impl ContractSpecs {
         }
     }
 
+    /// The rows and the columns in the order cubes take their boxes along them: rows that are
+    /// flattened positions, known only at launch, before the columns.
+    pub fn grid_dimensions(&self) -> [Dimension; 2] {
+        let MatmulDimensions { m, n, .. } = self.dimensions;
+        match self.is_flattened && self.dynamic_dims.contains(&m) {
+            true => [m, n],
+            false => [n, m],
+        }
+    }
+
+    /// Values contracted into each output element over `space`.
+    pub fn contracted_cell_count(&self, space: &Space) -> usize {
+        self.contracted_dims
+            .iter()
+            .map(|&dimension| space.extent(dimension))
+            .product()
+    }
+
+    /// Elements the output holds over `space`.
+    pub fn output_element_count(&self, space: &Space) -> usize {
+        self.free_dims
+            .iter()
+            .fold(1usize, |acc, &d| acc.saturating_mul(space.extent(d)))
+    }
+
+    /// The widths every operand is bound at: the widest `vectorization`, the buffers, the masks past
+    /// `partitioning`'s edges and `hw` allow.
+    pub fn settle_widths(
+        &self,
+        hw: &Hardware,
+        partitioning: &Partitioning,
+        mut vectorization: Vectorization<MatmulOperand>,
+    ) -> MatmulOperands<usize> {
+        for operand in MatmulOperand::ALL {
+            vectorization.require(VectorRequirement::Aligned {
+                operand,
+                alignment: self.alignments.get(operand),
+            });
+            vectorization.require(VectorRequirement::Aligned {
+                operand,
+                alignment: ElemAlignment::at_start(
+                    self.start_bytes.get(operand),
+                    self.elements.get(operand).size(),
+                ),
+            });
+            let innermost = self.inner.get(operand);
+            if operand == MatmulOperand::Lhs && self.underflows && partitioning.overhangs(innermost)
+            {
+                vectorization.require(VectorRequirement::Masked {
+                    operand,
+                    extent: MaskedExtent::Unknown,
+                });
+                continue;
+            }
+            StageExtractor::apply_overhang_masks(
+                &mut vectorization,
+                partitioning,
+                innermost,
+                &[operand],
+            );
+        }
+        self.elements.map(|operand, _| {
+            vectorization.width(operand, |lined| hw.vector_ceiling(self.elements.get(lined)))
+        })
+    }
+}
+
+impl ContractSpecs {
     fn plane_dimensions(&self) -> Vec<Dimension> {
         [self.dimensions.m, self.dimensions.n]
             .into_iter()
@@ -329,10 +407,8 @@ impl ContractSpecs {
             .collect()
     }
 
-    fn output_element_count(&self, space: &Space) -> usize {
-        self.free_dims
-            .iter()
-            .fold(1usize, |acc, &d| acc.saturating_mul(space.extent(d)))
+    fn is_depthwise(&self) -> bool {
+        self.lhs_dims.contains(&self.dimensions.n)
     }
 }
 
@@ -341,34 +417,27 @@ impl ContractSpecs {
 pub struct ContractPreparer;
 
 impl ContractPreparer {
-    /// Prepares a cube-scope staged contraction launch for `stage` on `hw` under `settings`.
+    /// Prepares a cube-scope staged contraction launch for `stage` on `hw` under `settings`, the
+    /// device's default when `None`.
     ///
     /// # Errors
     ///
     /// Returns [`Decline`] when flattening, depthwise grouping, across-plane layout, stage layout,
-    /// instruction availability, shared memory, grid limits, or `contract` refuse the launch, or,
-    /// for a contraction in the units' registers, when [`CubeUnitsPreparer::prepare`] does.
+    /// instruction availability, shared memory, grid limits, or `contract` refuse the launch.
     pub fn prepare_cube(
         hw: &Hardware,
         stage: &StagePlan,
         specs: &ContractSpecs,
-        settings: &CubeCompositionSettings,
+        settings: Option<&CubeContractSettings>,
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        let cube_settings = match settings.contract {
-            Some(CubeWindowedContractSettings::Units(units)) => {
-                return CubeUnitsPreparer::new(hw, specs, &units).prepare(
-                    stage,
-                    contract,
-                    include_estimate,
-                );
-            }
-            Some(CubeWindowedContractSettings::Staged(staged)) => staged,
-            None => default_cube_contract_settings(hw).ok_or(Decline::Unserved {
+        let cube_settings = settings
+            .copied()
+            .or_else(|| default_cube_contract_settings(hw))
+            .ok_or(Decline::Unserved {
                 why: INSTRUCTION_UNOFFERED,
-            })?,
-        };
+            })?;
         check_cube_contract_preconditions(specs, &cube_settings)?;
 
         let (plane, reads) = pick_plane_instruction(hw, specs, &cube_settings)?;
@@ -428,7 +497,7 @@ impl ContractPreparer {
                 .cost()
                 .line_requirement(MatmulOperand::Out, out_layout),
         );
-        let widths = settle_widths(hw, specs, &partitioning, vectorization);
+        let widths = specs.settle_widths(hw, &partitioning, vectorization);
 
         let node = MicrokernelNode::Contract(ContractMicrokernel::CubeStagedEpilogue(Box::new(
             CubeStagedContractNode {
@@ -439,7 +508,7 @@ impl ContractPreparer {
         )));
         let tile_slot_count = resolved.microkernel.pipelining().stage_count() as u16;
         let output_element_count = specs.output_element_count(space);
-        let boxes = values_walked(&block, contracted_cells, rhs_block_count);
+        let boxes = block.values_walked(contracted_cells, rhs_block_count);
         let stage_box = block.stage(specs);
         let resolved_mk = resolved.microkernel;
 
@@ -476,8 +545,7 @@ impl ContractPreparer {
                     slot_count: resolved_mk.estimated_ring(&item, &stage_box).slot_count as u32,
                     engine: resolved_mk.stage_engine(&item, &stage_box),
                     fill: resolved_mk.contraction_fill(&item, &stage_box),
-                    ..cube_staging(
-                        &block,
+                    ..block.staging(
                         contracted_cells,
                         rhs_block_count,
                         &runs,
@@ -507,10 +575,8 @@ impl ContractPreparer {
         contract: Option<&SinkContract>,
         include_estimate: bool,
     ) -> Result<PreparedStage, Decline> {
-        if specs.is_depthwise() && specs.epilogue != ContractEpilogue::None {
-            return Err(Decline::Unserved {
-                why: DEPTHWISE_UNSERVED,
-            });
+        if specs.epilogue != ContractEpilogue::None {
+            specs.check_contracts_channels()?;
         }
         if specs.sum_elem.size() > specs.elements.out.size() {
             return Err(Decline::Unserved {
@@ -570,11 +636,7 @@ impl ContractPreparer {
             columns: b_cols,
             depth: b_depth,
         };
-        let contracted_cells: usize = specs
-            .contracted_dims
-            .iter()
-            .map(|&d| space.extent(d))
-            .product();
+        let contracted_cells = specs.contracted_cell_count(space);
         let runs = specs
             .inner
             .map(|_, dimension| match specs.dimensions.dim(dimension) {
@@ -621,8 +683,7 @@ impl ContractPreparer {
             node,
             meta,
             |grid, estimate| {
-                estimate.staging = Some(cube_staging(
-                    &block,
+                estimate.staging = Some(block.staging(
                     contracted_cells,
                     1,
                     &runs,
@@ -644,11 +705,7 @@ fn check_cube_contract_preconditions(
             why: FLATTEN_ELSEWHERE,
         });
     }
-    if specs.is_depthwise() {
-        return Err(Decline::Unserved {
-            why: DEPTHWISE_UNSERVED,
-        });
-    }
+    specs.check_contracts_channels()?;
     if cube_settings.across_plane_count.get() > 1 && specs.across.is_none() {
         return Err(Decline::Unserved {
             why: NOTHING_ACROSS,
@@ -693,7 +750,7 @@ fn settle_plane_widths(
     partitioning: &Partitioning,
 ) -> MatmulOperands<usize> {
     let vectorization = plane_window_vectorization(space, specs, microkernel, runs);
-    let initial = settle_widths(hw, specs, partitioning, vectorization.clone());
+    let initial = specs.settle_widths(hw, partitioning, vectorization.clone());
     if LhsVectorDimension::of(
         &space.subspace(&specs.lhs_dims),
         &space.subspace(&specs.rhs_dims),
@@ -708,7 +765,7 @@ fn settle_plane_widths(
     narrowed.require(VectorRequirement::Elementwise {
         operand: MatmulOperand::Lhs,
     });
-    settle_widths(hw, specs, partitioning, narrowed)
+    specs.settle_widths(hw, partitioning, narrowed)
 }
 
 fn extract_contract_nodes(
@@ -872,20 +929,71 @@ fn pick_plane_instruction(
         })
 }
 
+/// The box of the contraction one cube or unit holds at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ContractBlock {
-    rows: usize,
-    across: usize,
-    columns: usize,
-    depth: usize,
+pub struct ContractBlock {
+    pub rows: usize,
+    /// Positions along the dimension before the rows.
+    pub across: usize,
+    pub columns: usize,
+    /// Contracted values one stage holds.
+    pub depth: usize,
 }
 
 impl ContractBlock {
-    fn positions(&self) -> usize {
+    /// The rows of every position across.
+    pub fn positions(&self) -> usize {
         self.rows * self.across
     }
 
-    fn stage(&self, specs: &ContractSpecs) -> MatmulStage {
+    /// Values of each operand the box walks over `contracted_cells`, the rhs once for each of
+    /// `rhs_block_count` blocks.
+    pub fn values_walked(
+        &self,
+        contracted_cells: usize,
+        rhs_block_count: usize,
+    ) -> MatmulOperands<u64> {
+        let (rows, columns) = (self.positions() as u64, self.columns as u64);
+        let contracted = contracted_cells as u64;
+        MatmulOperands {
+            lhs: rows * contracted,
+            rhs: columns * contracted * rhs_block_count as u64,
+            out: rows * columns,
+        }
+    }
+
+    /// What a cube holding the box reads, stages and writes over `contracted_cells`, each operand
+    /// in lines of `runs`.
+    pub fn staging(
+        &self,
+        contracted_cells: usize,
+        rhs_block_count: usize,
+        runs: &MatmulOperands<usize>,
+        elements: &MatmulOperands<ElemType>,
+        pipelining: Pipelining,
+    ) -> CubeStaging {
+        let boxes = self.values_walked(contracted_cells, rhs_block_count);
+        let stream = |operand: MatmulOperand| {
+            let size = elements.get(operand).size();
+            GlobalStream::new(boxes.get(operand) * size as u64, runs.get(operand) * size)
+        };
+        CubeStaging {
+            shared_reads: 0,
+            shared_writes: 0,
+            operations: (2 * boxes.lhs * self.columns as u64) as f64,
+            reads: vec![stream(MatmulOperand::Lhs), stream(MatmulOperand::Rhs)],
+            writes: vec![stream(MatmulOperand::Out)],
+            stages: contracted_cells.div_ceil(self.depth) as u64,
+            slot_count: pipelining.stage_count() as u32,
+            drain_atomics: 0,
+            pipelining,
+            engine: CopyEngine::Units,
+            fill: MoveFill::AsStored,
+        }
+    }
+
+    /// The stage of `specs` holding the box.
+    pub fn stage(&self, specs: &ContractSpecs) -> MatmulStage {
         let dimensions = specs.dimensions;
         match specs.rhs_across() {
             Some(across) => MatmulStage::new(
@@ -1115,11 +1223,7 @@ impl<'a> ContractTiles<'a> {
     fn levels(&self, stage: (Dimension, usize)) -> Vec<Level> {
         let dimensions = self.specs.dimensions;
         let planes = self.settings.microkernel.planes;
-        let grid = match self.specs.is_flattened && self.specs.dynamic_dims.contains(&dimensions.m)
-        {
-            true => [dimensions.m, dimensions.n],
-            false => [dimensions.n, dimensions.m],
-        };
+        let grid = self.specs.grid_dimensions();
         let across = self.specs.across;
         let extra = across.unwrap_or(dimensions.m);
         let plane_tiles = [
@@ -1178,88 +1282,6 @@ fn require_fill_runs(
             operand,
             elements: runs.get(operand),
         });
-    }
-}
-
-fn settle_widths(
-    hw: &Hardware,
-    specs: &ContractSpecs,
-    partitioning: &Partitioning,
-    mut vectorization: Vectorization<MatmulOperand>,
-) -> MatmulOperands<usize> {
-    for operand in MatmulOperand::ALL {
-        vectorization.require(VectorRequirement::Aligned {
-            operand,
-            alignment: specs.alignments.get(operand),
-        });
-        vectorization.require(VectorRequirement::Aligned {
-            operand,
-            alignment: ElemAlignment::at_start(
-                specs.start_bytes.get(operand),
-                specs.elements.get(operand).size(),
-            ),
-        });
-        let innermost = specs.inner.get(operand);
-        if operand == MatmulOperand::Lhs && specs.underflows && partitioning.overhangs(innermost) {
-            vectorization.require(VectorRequirement::Masked {
-                operand,
-                extent: MaskedExtent::Unknown,
-            });
-            continue;
-        }
-        StageExtractor::apply_overhang_masks(
-            &mut vectorization,
-            partitioning,
-            innermost,
-            &[operand],
-        );
-    }
-    specs.elements.map(|operand, _| {
-        vectorization.width(operand, |lined| {
-            hw.vector_ceiling(specs.elements.get(lined))
-        })
-    })
-}
-
-fn values_walked(
-    block: &ContractBlock,
-    contracted_cells: usize,
-    rhs_block_count: usize,
-) -> MatmulOperands<u64> {
-    let (rows, columns) = (block.positions() as u64, block.columns as u64);
-    let contracted = contracted_cells as u64;
-    MatmulOperands {
-        lhs: rows * contracted,
-        rhs: columns * contracted * rhs_block_count as u64,
-        out: rows * columns,
-    }
-}
-
-fn cube_staging(
-    block: &ContractBlock,
-    contracted_cells: usize,
-    rhs_block_count: usize,
-    runs: &MatmulOperands<usize>,
-    elements: &MatmulOperands<ElemType>,
-    pipelining: Pipelining,
-) -> CubeStaging {
-    let boxes = values_walked(block, contracted_cells, rhs_block_count);
-    let stream = |operand: MatmulOperand| {
-        let size = elements.get(operand).size();
-        GlobalStream::new(boxes.get(operand) * size as u64, runs.get(operand) * size)
-    };
-    CubeStaging {
-        shared_reads: 0,
-        shared_writes: 0,
-        operations: (2 * boxes.lhs * block.columns as u64) as f64,
-        reads: vec![stream(MatmulOperand::Lhs), stream(MatmulOperand::Rhs)],
-        writes: vec![stream(MatmulOperand::Out)],
-        stages: contracted_cells.div_ceil(block.depth) as u64,
-        slot_count: pipelining.stage_count() as u32,
-        drain_atomics: 0,
-        pipelining,
-        engine: CopyEngine::Units,
-        fill: MoveFill::AsStored,
     }
 }
 

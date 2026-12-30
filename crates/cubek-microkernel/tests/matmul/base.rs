@@ -38,6 +38,14 @@ impl HostMatmul {
         }
     }
 
+    /// The lhs laid in columns: `[k, m]`.
+    pub(crate) fn lhs_transposed(&self) -> Vec<f32> {
+        let [m, _, k] = self.shape;
+        (0..k * m)
+            .map(|idx| self.lhs[(idx % m) * k + idx / m])
+            .collect()
+    }
+
     /// The rhs laid in columns: `[n, k]`.
     pub(crate) fn rhs_transposed(&self) -> Vec<f32> {
         let [_, n, k] = self.shape;
@@ -70,11 +78,13 @@ impl HostMatmul {
             MatmulLayout::Col => input(product.rhs_transposed(), n, k, elements.input),
             _ => input(product.rhs.clone(), k, n, elements.input),
         };
+        let lhs = match launch.lhs_layout() {
+            MatmulLayout::Col => input(product.lhs_transposed(), k, m, elements.input),
+            _ => input(product.lhs, m, k, elements.input),
+        };
         launch.launch(
             client,
-            input(product.lhs, m, k, elements.input)
-                .binding()
-                .into_tensor_arg(),
+            lhs.binding().into_tensor_arg(),
             rhs.binding().into_tensor_arg(),
             out.clone().binding().into_tensor_arg(),
         )?;

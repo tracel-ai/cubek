@@ -1,13 +1,8 @@
+use super::base::CubeUnitsMatmulMicrokernel;
 use crate::matmul::unit::UnitRegistersMatmulMicrokernel;
 use cubecl::tile::launch::{ServedDestination, ServedDestinationExpand};
-use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Dimension, Region, Semiring, SoftwareMatmul, StageStorage, Stages, Tile, Walk};
+use cubecl::tile::{Dimension, Region, Semiring, StageStorage, Stages, Tile, Walk};
 use cubecl::{self as cubecl, cube, prelude::*};
-use cubek_std::UNIT_REGISTERS;
-
-/// The most partials a unit keeps, half its registers and one more: past that too few are left to
-/// read its operands in.
-const MAX_PARTIAL_COUNT: usize = UNIT_REGISTERS as usize / 2 + 1;
 
 /// One cube's box of the output, `c = a · b` over `run`, its run of the contraction: the cube
 /// stages both operands in shared memory a step of `run` at a time, and every unit contracts its
@@ -35,10 +30,17 @@ pub fn cube_units_microkernel<EA: Numeric, D: ServedDestination>(
     let sum = dest.tile().at(cube).register_accumulator::<EA>(
         a,
         b,
-        comptime!(software_matmul(&block)),
+        block.widest_software_matmul(),
         Semiring::SumProd,
     );
-    let mut stages = Stages::smem(&run, a, b, storage, Pipelining::SINGLE, None);
+    let mut stages = Stages::smem(
+        &run,
+        a,
+        b,
+        storage,
+        CubeUnitsMatmulMicrokernel::PIPELINING,
+        None,
+    );
 
     stages.walk(run, |slot, stage| {
         let sum_stage = sum.at(stage);
@@ -49,17 +51,6 @@ pub fn cube_units_microkernel<EA: Numeric, D: ServedDestination>(
     stages.free();
 
     sum.consumed_by::<D>(dest, cube);
-}
-
-/// How a unit sums `block`: one partial a lane of a line of `K` while those leave it registers to
-/// read its operands in, the lanes added every step past that.
-fn software_matmul(block: &UnitRegistersMatmulMicrokernel) -> SoftwareMatmul {
-    let held = block.block();
-    let partials = held.rows.get() * held.columns.get() * held.depth.get();
-    match partials <= MAX_PARTIAL_COUNT {
-        true => block.drained_software_matmul(),
-        false => block.software_matmul(),
-    }
 }
 
 /// Every unit's block of `stage`, contracted into `sum` out of `a` and `b`, the stage's operands.

@@ -9,9 +9,8 @@ use cubecl::tile::space::CubeOrder;
 use cubek_microkernel::matmul::cube::{
     CubeShuffleMatmulMicrokernelSettings, CubeStagedIntegerMatmulMicrokernelSettings,
     CubeStagedMatmulMicrokernelSettings, CubeStagedRegistersMatmulMicrokernelSettings,
-    MatmulPlaneLayout, MatmulUnitLayout,
+    CubeUnitsMatmulMicrokernelSettings,
 };
-use cubek_microkernel::matmul::unit::UnitRegistersMatmulMicrokernelSettings;
 use cubek_std::algebra::{NanOrder, TopKOrder};
 
 use super::dual_contract::{CubeDualContractGradSettings, CubeDualContractSettings};
@@ -93,27 +92,13 @@ pub struct CubeContractSettings {
     pub flatten_spatial: bool,
 }
 
-/// Tunable knobs for a cube-scope windowed contraction whose units each contract a block in their
-/// registers out of shared stages, for elements the device has no matrix instruction for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CubeUnitsContractSettings {
-    /// The block each unit holds.
-    pub block: UnitRegistersMatmulMicrokernelSettings,
-    /// Units a plane lays along the rows and the columns.
-    pub units: MatmulUnitLayout,
-    /// Planes a cube lays along the rows and the columns.
-    pub planes: MatmulPlaneLayout,
-    /// Block steps of the contraction one stage holds at most.
-    pub stage_step_count: NonZeroUsize,
-}
-
 /// Tunable knobs for a cube-scope windowed contraction launch, by what contracts its stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CubeWindowedContractSettings {
     /// The device's matrix instruction.
     Staged(CubeContractSettings),
     /// The units' registers, for elements the device has no matrix instruction for.
-    Units(CubeUnitsContractSettings),
+    Units(CubeUnitsMatmulMicrokernelSettings),
 }
 
 /// Tunable knobs for a cube-scope tiled contraction launch (staged, WGMMA, staged for registers,
