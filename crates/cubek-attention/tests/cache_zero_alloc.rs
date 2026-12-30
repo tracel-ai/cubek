@@ -217,13 +217,16 @@ fn forward_and_helper_schedules_hit_cache_with_zero_allocations() {
 
     // 4. Cube staged over codebook-packed cache (RoundOnly)
     let packed_round = AttentionRoutineProblem {
-        cache: AttentionCacheLayout::Packed(PackedLayout {
-            bits: KvBitWidths {
-                key_bits: 4,
-                value_bits: 4,
+        cache: AttentionCacheLayout::Packed {
+            layout: PackedLayout {
+                bits: KvBitWidths {
+                    key_bits: 4,
+                    value_bits: 4,
+                },
+                fixup: KeyFixup::RoundOnly,
             },
-            fixup: KeyFixup::RoundOnly,
-        }),
+            page_size: None,
+        },
         ..prefill.clone()
     };
     assert_zero_alloc_attention(
@@ -249,13 +252,16 @@ fn forward_and_helper_schedules_hit_cache_with_zero_allocations() {
 
     // 6. Hypercube last-arrival shuffle (packed with QJL fix-up)
     let packed_qjl = AttentionRoutineProblem {
-        cache: AttentionCacheLayout::Packed(PackedLayout {
-            bits: KvBitWidths {
-                key_bits: 4,
-                value_bits: 4,
+        cache: AttentionCacheLayout::Packed {
+            layout: PackedLayout {
+                bits: KvBitWidths {
+                    key_bits: 4,
+                    value_bits: 4,
+                },
+                fixup: KeyFixup::Qjl,
             },
-            fixup: KeyFixup::Qjl,
-        }),
+            page_size: None,
+        },
         ..decode.clone()
     };
     assert_zero_alloc_attention(

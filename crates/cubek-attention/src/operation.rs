@@ -52,6 +52,21 @@ impl Attention {
         AttentionExecutor::workspace_bytes_for_problem(&hw, &self.strategy, tensors.problem())
     }
 
+    /// Nothing, where a kernel the strategy names serves `tensors` once a workspace of
+    /// [`workspace_bytes`](Self::workspace_bytes) is attached.
+    ///
+    /// # Guarantees
+    ///
+    /// Launches nothing and reads nothing off the device.
+    ///
+    /// # Errors
+    ///
+    /// What [`execute`](Self::execute) returns before launching anything.
+    pub fn admit(&self, tensors: &AttentionTensors) -> Result<(), Decline> {
+        let hw = Hardware::from_client(tensors.client());
+        AttentionExecutor::admit(&hw, &self.strategy, tensors.problem())
+    }
+
     /// The attention `tensors` state, written into their output.
     ///
     /// # Errors

@@ -7,8 +7,10 @@
 unsupported decline and ending on the unit routine over a float cache; `Specific(kernel)`, one
 kernel at its lead; or `Configured(settings)`, one kernel at one setting. A caller that measures
 the kernels races the `AttentionCandidate`s of a call, keyed by `AttentionKey`, and runs the
-measured setting as a configured strategy. The kernels are compiled by the `tiled` feature, on by
-default.
+measured setting as a configured strategy. The key tells packed caches apart by how they are packed.
+The unit routine serves every float cache but no packed one, so a caller racing a packed cache
+asks `Attention::admit` first whether any kernel serves it. The kernels are compiled by the `tiled`
+feature, on by default.
 
 `execute` allocates nothing. The caller owns every buffer:
 

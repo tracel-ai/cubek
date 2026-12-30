@@ -8,7 +8,7 @@
 
 use crate::kernels::{
     ATTENTION_GROUP_UNEVEN, AttentionCacheLayout, AttentionRoutineProblem, AttentionScoring,
-    AttentionVisibility, AttentionWorkspaceBytes, QueryLayout, ScoreScale,
+    AttentionVisibility, AttentionWorkspaceBytes, PackedLayout, QueryLayout, ScoreScale,
 };
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
@@ -63,7 +63,8 @@ impl AttentionKeyElements {
 pub struct AttentionKey {
     /// The element each operand is read in: a cache's keys and values may each be stored in
     /// another than the query's, which a routine reads differently, so a winner measured over one
-    /// cache does not serve another.
+    /// cache does not serve another. A packed cache's are stated as the query's, and
+    /// [`packed`](Self::packed) says what its keys and values are stored in.
     pub elements: AttentionKeyElements,
     /// Query heads.
     pub head_count: usize,
@@ -102,6 +103,13 @@ pub struct AttentionKey {
     /// Whether the caller attaches a workspace: the routines keeping partials, counters or a
     /// converted query there decline a launch without one.
     pub has_workspace: bool,
+    /// How the keys and values are packed, where they are: fewer kernels read a packed cache, and
+    /// each decodes its widths and its fix-up at a cost of its own.
+    ///
+    /// Left out of a stored key where there is none: a tune is looked up by the bytes of its key,
+    /// and a float cache's say nothing of packing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed: Option<PackedLayout>,
 }
 
 impl AttentionKey {
@@ -122,10 +130,6 @@ impl AttentionKey {
             },
             dense @ QueryLayout::Dense { .. } => dense,
         };
-        let page_size = match problem.cache {
-            AttentionCacheLayout::Pages { page_size } => Some(page_size),
-            AttentionCacheLayout::Sequences | AttentionCacheLayout::Packed(_) => None,
-        };
         let elements = &problem.elements;
         Self::new(
             AttentionKeyElements {
@@ -142,11 +146,12 @@ impl AttentionKey {
             problem.batch_count,
             scoring.visibility,
             scoring.scale,
-            page_size,
+            problem.cache.page_size(),
             masked,
             false,
             query_layout,
             problem.workspace.is_some(),
+            problem.cache.packed(),
         )
     }
 
@@ -170,8 +175,8 @@ impl AttentionKey {
 
 /// The problem a tuning **key** describes, at its bucket's extents ([`AttentionKey`]): operands of
 /// the key's elements, the output at the query's, dense rows of the head and value dims starting
-/// where their buffers do, read through a page table where the key has a page size, and a
-/// workspace of every byte where the key has one.
+/// where their buffers do, packed where the key says how, read through a page table where the key
+/// has a page size, and a workspace of every byte where the key has one.
 impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
     type Error = Decline;
 
@@ -219,9 +224,10 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
                 rhs1: 0,
                 out: 0,
             },
-            cache: match key.page_size {
-                Some(page_size) => AttentionCacheLayout::Pages { page_size },
-                None => AttentionCacheLayout::Sequences,
+            cache: match (key.packed, key.page_size) {
+                (Some(layout), page_size) => AttentionCacheLayout::Packed { layout, page_size },
+                (None, Some(page_size)) => AttentionCacheLayout::Pages { page_size },
+                (None, None) => AttentionCacheLayout::Sequences,
             },
             queries: key.query_layout,
             distinct_query_count,
@@ -235,7 +241,8 @@ impl TryFrom<&AttentionKey> for AttentionRoutineProblem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{QueryDimension, QueryPlacement};
+    use crate::kernels::test_support::packed_layout;
+    use crate::kernels::{KeyFixup, QueryDimension, QueryPlacement};
     use cubecl::ir::FloatKind;
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -359,9 +366,94 @@ mod tests {
         }
     }
 
+    /// [`problem`] of `queries` over a cache packed as `layout` says, laid in one buffer or in
+    /// pages of `page_size`: under the fix-up, the query is twice as wide as a packed row.
+    fn packed_problem(
+        queries: usize,
+        layout: PackedLayout,
+        page_size: Option<usize>,
+    ) -> AttentionRoutineProblem {
+        let dense = problem(queries, 4096, None);
+        AttentionRoutineProblem {
+            head_dim_count: dense.value_dim_count * (1 + layout.fixup.bits() as usize),
+            cache: AttentionCacheLayout::Packed { layout, page_size },
+            ..dense
+        }
+    }
+
+    /// **Each packed layout is keyed apart.** The widths of the keys and of the values, the keys'
+    /// fix-up and the pages each change what a kernel reads and decodes, so no two of them, nor a
+    /// float cache, share a winner.
+    #[test]
+    fn each_packed_layout_is_keyed_apart() {
+        let layouts = [(4, 4), (8, 8), (4, 8), (8, 4)].map(|(key_bits, value_bits)| {
+            [KeyFixup::RoundOnly, KeyFixup::Qjl]
+                .map(|fixup| packed_layout(key_bits, value_bits, fixup))
+        });
+        for queries in [1, 512] {
+            let key_of = |problem| AttentionKey::at_depth(&problem, scoring(queries), false, 1024);
+            let packed = layouts.as_flattened().iter().flat_map(|&layout| {
+                [None, Some(16), Some(64)]
+                    .map(|page_size| key_of(packed_problem(queries, layout, page_size)))
+            });
+            let float = [None, Some(16)].map(|page_size| key(queries, 1024, 4096, page_size));
+
+            let keys: Vec<_> = packed.chain(float).collect();
+            let apart: std::collections::HashSet<_> = keys.iter().collect();
+
+            assert_eq!(apart.len(), keys.len(), "{queries} queries");
+        }
+    }
+
+    /// The names of `key`'s fields as a tune stores it.
+    fn stored_fields(key: &AttentionKey) -> Vec<String> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(key, &mut bytes).expect("a key serializes");
+        let stored: ciborium::Value = ciborium::from_reader(&bytes[..]).expect("a key reads back");
+        let read: AttentionKey = ciborium::from_reader(&bytes[..]).expect("a key reads back");
+        assert_eq!(&read, key);
+        stored
+            .into_map()
+            .expect("a key is a map of its fields")
+            .into_iter()
+            .map(|(name, _)| name.into_text().expect("a field is named"))
+            .collect()
+    }
+
+    /// **A float call is stored without a packed layout.** A tune is looked up by the bytes of its
+    /// key, so a float key holds these fields, in this order, and no other.
+    #[test]
+    fn a_float_key_is_stored_without_a_packed_layout() {
+        const FLOAT_FIELDS: [&str; 15] = [
+            "elements",
+            "head_count",
+            "kv_head_count",
+            "head_dim_count",
+            "value_dim_count",
+            "query_count",
+            "key_count",
+            "batch_count",
+            "visibility",
+            "scale",
+            "page_size",
+            "masked",
+            "biased",
+            "query_layout",
+            "has_workspace",
+        ];
+        let layout = packed_layout(4, 4, KeyFixup::Qjl);
+        let packed = packed_problem(1, layout, Some(16));
+
+        let float = stored_fields(&key(1, 1024, 4096, Some(16)));
+        let packed = stored_fields(&AttentionKey::at_depth(&packed, scoring(1), false, 1024));
+
+        assert_eq!(float, FLOAT_FIELDS);
+        assert_eq!(packed, [&FLOAT_FIELDS[..], &["packed"]].concat());
+    }
+
     /// A key states the problem it was keyed from, at its buckets, so keying that problem again
     /// gives the same key: at a single query, at several, end to end, at a value dim other than
-    /// the head dim, and with a workspace attached.
+    /// the head dim, with a workspace attached, and over a packed cache in one buffer or in pages.
     #[test]
     fn a_key_is_its_own_key() {
         let end_to_end = AttentionRoutineProblem {
@@ -381,6 +473,8 @@ mod tests {
             end_to_end,
             wide_values,
             with_workspace,
+            packed_problem(1, packed_layout(4, 8, KeyFixup::Qjl), Some(16)),
+            packed_problem(512, packed_layout(8, 4, KeyFixup::RoundOnly), None),
         ];
         for problem in problems {
             let queries = problem
@@ -436,6 +530,28 @@ mod tests {
         let kv_bytes = 2 * kv_heads * 2048 * head_dim * F16.size();
         let query_and_out_bytes = 2 * heads * head_dim * F16.size();
         assert_eq!(small.bytes, kv_bytes + query_and_out_bytes);
+    }
+
+    /// A decode over a packed cache is priced at the bytes its rows are stored in, their codes, a
+    /// norm each and the keys' residual length under the fix-up, whatever its lines decode to.
+    #[test]
+    fn a_packed_decode_is_priced_at_its_stored_bytes() {
+        let (heads, kv_heads, coords) = HEADS;
+        const NORM: usize = size_of::<f32>();
+        for (fixup, residual) in [(KeyFixup::RoundOnly, 0), (KeyFixup::Qjl, size_of::<f32>())] {
+            let problem = packed_problem(1, packed_layout(4, 8, fixup), Some(16));
+
+            let work = problem.one_query_work_at_depth(2048);
+
+            let key_row = coords / 2 + NORM + residual;
+            let value_row = coords + NORM;
+            let query_and_out = heads * (problem.head_dim_count + coords) * F16.size();
+            assert_eq!(
+                work.bytes,
+                kv_heads * 2048 * (key_row + value_row) + query_and_out,
+                "{fixup:?}"
+            );
+        }
     }
 
     /// **A decode is priced at no more than its buffers hold.** A depth its caller rounded up to

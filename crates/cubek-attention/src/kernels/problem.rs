@@ -111,8 +111,12 @@ pub enum AttentionCacheLayout {
     /// In two pools of pages of `page_size` positions, each sequence's pages named in order by a
     /// table.
     Pages { page_size: usize },
-    /// Packed into words of codebook indices, as the layout states.
-    Packed(PackedLayout),
+    /// Packed into words of codebook indices, as `layout` states: as sequences, or in pools of
+    /// pages of `page_size` positions a table names.
+    Packed {
+        layout: PackedLayout,
+        page_size: Option<usize>,
+    },
 }
 
 impl AttentionCacheLayout {
@@ -122,7 +126,24 @@ impl AttentionCacheLayout {
         match *self {
             Self::Sequences => DualContractCacheKind::Sequences,
             Self::Pages { page_size } => DualContractCacheKind::Pages { page_size },
-            Self::Packed(_) => DualContractCacheKind::Packed,
+            Self::Packed { .. } => DualContractCacheKind::Packed,
+        }
+    }
+
+    /// Positions a page holds, where the keys and values are read through a page table.
+    pub fn page_size(&self) -> Option<usize> {
+        match *self {
+            Self::Sequences => None,
+            Self::Pages { page_size } => Some(page_size),
+            Self::Packed { page_size, .. } => page_size,
+        }
+    }
+
+    /// How the keys and values are packed, where they are.
+    pub fn packed(&self) -> Option<PackedLayout> {
+        match *self {
+            Self::Sequences | Self::Pages { .. } => None,
+            Self::Packed { layout, .. } => Some(layout),
         }
     }
 }
@@ -309,8 +330,8 @@ impl AttentionRoutineProblem {
     }
 
     /// What one query of each head costs over the first `depth_count` keys, or every key the
-    /// buffers hold where fewer: both contractions, and every operand's elements read or written
-    /// once.
+    /// buffers hold where fewer: both contractions, and every operand's stored bytes read or
+    /// written once, a packed cache's its codes' and its norms'.
     ///
     /// # Guarantees
     ///
@@ -320,16 +341,15 @@ impl AttentionRoutineProblem {
         let (batch, heads, _) = self.caller_dims();
         let depth = depth_count.min(self.key_count);
         let (queries, keys) = (batch * heads, batch * self.kv_head_count * depth);
-        let size = |operand: DualContractOperand| self.elements.get(operand).size();
         Work {
             // **Two** contractions over the same scores, `q · kᵀ` and `p · v`, each one
             // multiply-accumulate, two operations, per key and dim: one query sits at the end of
             // the attended keys, so every key it scores is one it attends.
             compute_ops: 2 * queries * depth * (self.head_dim_count + self.value_dim_count),
-            bytes: queries * self.head_dim_count * size(DualContractOperand::Lhs)
-                + keys * self.head_dim_count * size(DualContractOperand::Rhs0)
-                + keys * self.value_dim_count * size(DualContractOperand::Rhs1)
-                + queries * self.value_dim_count * size(DualContractOperand::Out),
+            bytes: queries * self.row_bytes(DualContractOperand::Lhs)
+                + keys * self.row_bytes(DualContractOperand::Rhs0)
+                + keys * self.row_bytes(DualContractOperand::Rhs1)
+                + queries * self.row_bytes(DualContractOperand::Out),
         }
     }
 
@@ -345,6 +365,26 @@ impl AttentionRoutineProblem {
             .dimension()
             .caller_extents(self.group_count, self.query_count);
         (self.batch_count, self.kv_head_count * group, queries)
+    }
+}
+
+impl AttentionRoutineProblem {
+    /// Bytes one row of `operand` is stored in. A packed row holds a value dim of codes whichever
+    /// side it is on: a query widened for the keys' fix-up reads the same codes twice.
+    fn row_bytes(&self, operand: DualContractOperand) -> usize {
+        let element = self.elements.get(operand).size();
+        match (operand, self.cache.packed()) {
+            (DualContractOperand::Rhs0, Some(layout)) => layout.key_row_bytes(self.value_dim_count),
+            (DualContractOperand::Rhs1, Some(layout)) => {
+                layout.value_row_bytes(self.value_dim_count)
+            }
+            (DualContractOperand::Lhs | DualContractOperand::Rhs0, _) => {
+                self.head_dim_count * element
+            }
+            (DualContractOperand::Rhs1 | DualContractOperand::Out, _) => {
+                self.value_dim_count * element
+            }
+        }
     }
 }
 
@@ -426,7 +466,7 @@ impl Composable for AttentionRoutineProblem {
                     .set_projection(value, projection);
                 (k_base, v_base, Some(table))
             }
-            AttentionCacheLayout::Packed(layout) => {
+            AttentionCacheLayout::Packed { layout, .. } => {
                 let (k_packed, v_packed) = packed_cache_bindings(layout, k_base, v_base);
                 (k_packed, v_packed, None)
             }
@@ -796,7 +836,7 @@ impl QueryDimension {
 
 #[cfg(test)]
 mod tests {
-    use crate::kernels::test_support::{cached, offering, qwen, storing_fp8};
+    use crate::kernels::test_support::{cached, offering, packed_layout, qwen, storing_fp8};
     use crate::kernels::*;
     use cubecl::ir::{ElemType, FloatKind};
     use cubek_std::tensor::ELEMENT_NOT_ON_DEVICE;
@@ -1036,15 +1076,12 @@ mod tests {
             }
         }
         let hw = offering(devices::h100(), 16);
-        let layout = PackedLayout {
-            bits: crate::kernels::KvBitWidths {
-                key_bits: 4,
-                value_bits: 4,
-            },
-            fixup: crate::kernels::KeyFixup::RoundOnly,
-        };
+        let layout = packed_layout(4, 4, KeyFixup::RoundOnly);
         let packed = AttentionRoutineProblem {
-            cache: AttentionCacheLayout::Packed(layout),
+            cache: AttentionCacheLayout::Packed {
+                layout,
+                page_size: None,
+            },
             ..qwen(1, 4096).unbounded()
         };
         assert!(reads(
@@ -1064,10 +1101,13 @@ mod tests {
 
         // The staged cube stages its keys from one tile, which a QJL fix-up's second is not.
         let qjl = AttentionRoutineProblem {
-            cache: AttentionCacheLayout::Packed(PackedLayout {
-                fixup: crate::kernels::KeyFixup::Qjl,
-                ..layout
-            }),
+            cache: AttentionCacheLayout::Packed {
+                layout: PackedLayout {
+                    fixup: KeyFixup::Qjl,
+                    ..layout
+                },
+                page_size: None,
+            },
             ..packed
         };
         for settings in AttentionExecutor::settings(&hw, AttentionKernel::CubeStaged) {
@@ -1198,7 +1238,6 @@ mod tests {
 
     #[test]
     fn dense_causal_paged_and_packed_compile_to_attention_diamond() {
-        use crate::kernels::KvBitWidths;
         use cubek_compose::ExecutionPlan;
         use cubek_std::devices;
 
@@ -1221,13 +1260,17 @@ mod tests {
                 ..base.clone()
             },
             AttentionRoutineProblem {
-                cache: AttentionCacheLayout::Packed(PackedLayout {
-                    bits: KvBitWidths {
-                        key_bits: 4,
-                        value_bits: 4,
-                    },
-                    fixup: KeyFixup::Qjl,
-                }),
+                cache: AttentionCacheLayout::Packed {
+                    layout: packed_layout(4, 4, KeyFixup::Qjl),
+                    page_size: None,
+                },
+                ..base.clone()
+            },
+            AttentionRoutineProblem {
+                cache: AttentionCacheLayout::Packed {
+                    layout: packed_layout(8, 8, KeyFixup::RoundOnly),
+                    page_size: Some(64),
+                },
                 ..base.clone()
             },
             AttentionRoutineProblem {
