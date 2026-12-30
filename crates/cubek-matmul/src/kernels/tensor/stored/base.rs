@@ -35,9 +35,11 @@ pub const SCALES_NOT_ALONG_WORDS: Decline = Decline::Unserved {
 };
 
 /// What [`StoredTensor::of_quantized`] declines: a batch of matrices, or values stored other than
-/// in contiguous rows.
+/// in rows along the packed dimension, dense or padded to whole loads of the device. Padded rows
+/// of an lhs are declined too where the TMA engine may fill from them.
 pub const PACKED_NOT_ONE_MATRIX_IN_ROWS: Decline = Decline::Unserved {
-    why: "the packed routines read one quantized matrix in row-major rows",
+    why: "the packed routines read one quantized matrix in rows along its packed dimension, dense \
+          or padded to whole loads, and no padded lhs the TMA engine may fill from",
 };
 
 /// What reading a packed tensor as a stack of slabs declines: slabs that split one read of its
