@@ -796,8 +796,8 @@ fn store_merged_fragment_box_rows<EA: Float, EV: Float>(
         Tile::scratch::<EA>(&first.walk(), comptime!(vec![G, Q]), StageStorage::STRIDED);
     let sum_plane =
         Tile::scratch::<EA>(&first.walk(), comptime!(vec![G, Q]), StageStorage::STRIDED);
-    let mut shared_max = Shared::<[EA]>::new_slice(comptime!(layout.row_groups() * splits * seq_q));
-    let mut shared_sum = Shared::<[EA]>::new_slice(comptime!(layout.row_groups() * splits * seq_q));
+    let mut shared_max = Shared::<[EA]>::new_slice(layout.row_groups() * splits * seq_q);
+    let mut shared_sum = Shared::<[EA]>::new_slice(layout.row_groups() * splits * seq_q);
 
     publish_plane_softmax_rows::<EA, EV>(
         planes,
@@ -918,7 +918,6 @@ fn store_first_dv_softmax_rows<EA: Float, EV: Float>(
 ///   `shared_max` and `shared_sum` hold at least `layout.row_groups() * layout.planes_along_keys
 ///   * seq_q` entries, and every unit of `plane` passes the same `is_first_dv`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn copy_first_dv_softmax_rows<EA: Float>(
     max_tile: &Tile,
     sum_tile: &Tile,
@@ -951,7 +950,7 @@ fn copy_plane_softmax_rows<EA: Float>(
     base: usize,
     #[comptime] seq_q: usize,
 ) {
-    if comptime!(seq_q == 1) {
+    if seq_q == 1 {
         copy_single_plane_softmax_row::<EA>(max_tile, sum_tile, shared_max, shared_sum, base);
     } else {
         copy_multi_plane_softmax_rows::<EA>(
@@ -1098,7 +1097,7 @@ fn merged_fragment_row_scales_and_lse<EA: Float>(
         let own_weight =
             split_row_weight::<EA>(shared_max[own_idx], shared_sum[own_idx], merged_max);
         factors[r] = select(merged_sum > zero, own_weight / merged_sum, zero);
-        if comptime!(with_lse) {
+        if with_lse {
             merged_lse[r] = merged_logsumexp::<EA>(merged_max, merged_sum);
         }
     }
