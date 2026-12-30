@@ -284,9 +284,10 @@ mod tests {
 
     use crate::plan::ExecutionPlan;
     use crate::planning::{MicrokernelNode, ReduceMicrokernel};
+    use crate::prepare::StagePreparer;
+    use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::ProblemComposition;
-    use crate::routines::CubeRoutine;
-    use crate::settings::CubeCompositionSettings;
+    use crate::settings::{CubeCompositionSettings, ScopeSettings};
 
     const BATCH: Dimension = Dimension(0);
     const OH: Dimension = Dimension(1);
@@ -325,12 +326,26 @@ mod tests {
                 .clone()
         };
 
+        let preparer = StagePreparer::new();
+        let cube_default = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
         for monoid in [Monoid::Min, Monoid::Sum] {
             let stage = build(monoid, 2, 8, 8);
-            assert!(!CubeRoutine::settings(&h100, &stage).is_empty());
-            let prepared =
-                CubeRoutine::prepare(&h100, &stage, &CubeCompositionSettings::DEFAULT, None, true)
-                    .expect("window reduce prepares");
+            assert!(
+                preparer
+                    .all_settings(&h100, &stage)
+                    .iter()
+                    .any(|s| matches!(s, ScopeSettings::Cube(_)))
+            );
+            let prepared = preparer
+                .prepare(
+                    &h100,
+                    &stage,
+                    &cube_default,
+                    WorkspacePolicy::Absent,
+                    None,
+                    true,
+                )
+                .expect("window reduce prepares");
             let Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeWindow(microkernel))) =
                 prepared.blueprint.node_at(0)
             else {
@@ -342,22 +357,26 @@ mod tests {
 
         let small = build(Monoid::Max, 1, 8, 8);
         let large = build(Monoid::Max, 4, 16, 24);
-        let p_small = CubeRoutine::prepare(
-            &h100,
-            &small,
-            &CubeCompositionSettings::DEFAULT,
-            None,
-            false,
-        )
-        .expect("small window reduce prepares");
-        let p_large = CubeRoutine::prepare(
-            &h100,
-            &large,
-            &CubeCompositionSettings::DEFAULT,
-            None,
-            false,
-        )
-        .expect("large window reduce prepares");
+        let p_small = preparer
+            .prepare(
+                &h100,
+                &small,
+                &cube_default,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect("small window reduce prepares");
+        let p_large = preparer
+            .prepare(
+                &h100,
+                &large,
+                &cube_default,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect("large window reduce prepares");
         assert_eq!(p_small.blueprint, p_large.blueprint);
         assert_ne!(p_small.grid.cubes(), p_large.grid.cubes());
     }

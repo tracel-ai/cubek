@@ -300,9 +300,10 @@ mod tests {
     use crate::launch::prepared::PreparedLaunch;
     use crate::plan::ExecutionPlan;
     use crate::planning::{MicrokernelNode, ReduceMicrokernel};
+    use crate::prepare::StagePreparer;
+    use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::ProblemComposition;
-    use crate::routines::PlaneRoutine;
-    use crate::settings::PlaneCompositionSettings;
+    use crate::settings::{PlaneCompositionSettings, ScopeSettings};
 
     const SPLIT: Dimension = Dimension(9);
     const F16: ElemType = ElemType::Float(FloatKind::F16);
@@ -336,9 +337,18 @@ mod tests {
         assert_eq!(plan.stages().len(), 1);
         let stage = &plan.stages()[0];
 
-        let prepared =
-            PlaneRoutine::prepare(&h100, stage, &PlaneCompositionSettings::DEFAULT, None, true)
-                .expect("online softmax merge prepares on h100");
+        let preparer = StagePreparer::new();
+        let plane_default = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
+        let prepared = preparer
+            .prepare(
+                &h100,
+                stage,
+                &plane_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("online softmax merge prepares on h100");
         assert!(matches!(
             prepared.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(
@@ -354,14 +364,16 @@ mod tests {
         assert!(meta.out_width_scalars >= 1);
 
         let no_sub = devices::wgpu_no_subgroups();
-        let err = PlaneRoutine::prepare(
-            &no_sub,
-            stage,
-            &PlaneCompositionSettings::DEFAULT,
-            None,
-            false,
-        )
-        .expect_err("declines without committed plane width");
+        let err = preparer
+            .prepare(
+                &no_sub,
+                stage,
+                &plane_default,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect_err("declines without committed plane width");
         assert!(!err.is_broken());
     }
 

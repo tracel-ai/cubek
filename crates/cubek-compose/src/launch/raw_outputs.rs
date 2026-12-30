@@ -162,6 +162,17 @@ impl RawOutputsInnerLaunch {
             buf_f32_0: ComptimeOptionArgs::None,
         }
     }
+
+    fn has_raw_slots_with_raw3(&self, needs_raw3: bool) -> bool {
+        has_arg(&self.raw0)
+            && has_arg(&self.raw1)
+            && has_arg(&self.raw2)
+            && (!needs_raw3 || has_arg(&self.raw3))
+    }
+
+    fn has_atomics_with_second(&self, needs_second: bool) -> bool {
+        has_arg(&self.atomic0) && (!needs_second || has_arg(&self.atomic1))
+    }
 }
 
 /// Heap-boxed runtime launch payload for [`RawOutputs`].
@@ -288,15 +299,12 @@ impl RawOutputsLaunch {
 }
 
 impl RawOutputsLaunch {
-    pub(crate) fn has_raw_slots(&self, needs_raw3: bool) -> bool {
-        has_arg(&self.inner.raw0)
-            && has_arg(&self.inner.raw1)
-            && has_arg(&self.inner.raw2)
-            && (!needs_raw3 || has_arg(&self.inner.raw3))
+    pub(crate) fn has_raw_slots_with_raw3(&self, needs_raw3: bool) -> bool {
+        self.inner.has_raw_slots_with_raw3(needs_raw3)
     }
 
-    pub(crate) fn has_atomics(&self, needs_second: bool) -> bool {
-        has_arg(&self.inner.atomic0) && (!needs_second || has_arg(&self.inner.atomic1))
+    pub(crate) fn has_atomics_with_second(&self, needs_second: bool) -> bool {
+        self.inner.has_atomics_with_second(needs_second)
     }
 }
 

@@ -2243,9 +2243,10 @@ mod tests {
 
     use crate::plan::ExecutionPlan;
     use crate::planning::{MapMicrokernel, MicrokernelNode};
+    use crate::prepare::StagePreparer;
+    use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
-    use crate::routines::CubeRoutine;
-    use crate::settings::CubeCompositionSettings;
+    use crate::settings::{CubeCompositionSettings, ScopeSettings};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -2271,10 +2272,23 @@ mod tests {
         let stage = &plan.stages()[0];
         assert!(stage.problem.is_pointwise());
 
-        assert!(!CubeRoutine::settings(&h100, stage).is_empty());
-        let prepared =
-            CubeRoutine::prepare(&h100, stage, &CubeCompositionSettings::DEFAULT, None, true)
-                .expect("multi-op map prepares");
+        let preparer = StagePreparer::new();
+        assert!(
+            preparer
+                .all_settings(&h100, stage)
+                .iter()
+                .any(|s| matches!(s, ScopeSettings::Cube(_)))
+        );
+        let prepared = preparer
+            .prepare(
+                &h100,
+                stage,
+                &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("multi-op map prepares");
 
         let Some(MicrokernelNode::Map(MapMicrokernel::Cube { microkernel, store })) =
             prepared.blueprint.node_at(0)
@@ -2316,9 +2330,16 @@ mod tests {
         ];
         let plan = ExecutionPlan::plan(&h100, pc, &bindings).expect("relu_mul compiles");
         let stage = &plan.stages()[0];
-        let prepared =
-            CubeRoutine::prepare(&h100, stage, &CubeCompositionSettings::DEFAULT, None, true)
-                .expect("relu_mul prepares");
+        let prepared = StagePreparer::new()
+            .prepare(
+                &h100,
+                stage,
+                &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("relu_mul prepares");
         let Some(MicrokernelNode::Map(MapMicrokernel::Cube { microkernel, .. })) =
             prepared.blueprint.node_at(0)
         else {
@@ -2363,10 +2384,24 @@ mod tests {
         let stage = &plan.stages()[0];
         assert!(stage.problem.is_pointwise());
 
-        assert!(!CubeRoutine::settings(&h100, stage).is_empty());
-        let prepared =
-            CubeRoutine::prepare(&h100, stage, &CubeCompositionSettings::DEFAULT, None, true)
-                .expect("cube restricted map prepares");
+        let preparer = StagePreparer::new();
+        let cube_default = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+        assert!(
+            preparer
+                .all_settings(&h100, stage)
+                .iter()
+                .any(|s| matches!(s, ScopeSettings::Cube(_)))
+        );
+        let prepared = preparer
+            .prepare(
+                &h100,
+                stage,
+                &cube_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("cube restricted map prepares");
         assert!(matches!(
             prepared.blueprint.node_at(0),
             Some(MicrokernelNode::Map(MapMicrokernel::Cube {
@@ -2387,14 +2422,16 @@ mod tests {
             .expect("compiles")
             .stages()[0]
             .clone();
-        let err = CubeRoutine::prepare(
-            &no_sub,
-            &stage_scaled,
-            &CubeCompositionSettings::DEFAULT,
-            None,
-            true,
-        )
-        .expect_err("encoded map declines without plane ops");
+        let err = preparer
+            .prepare(
+                &no_sub,
+                &stage_scaled,
+                &cube_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect_err("encoded map declines without plane ops");
         assert!(!err.is_broken());
     }
 
@@ -2521,7 +2558,6 @@ mod tests {
 
     #[test]
     fn unit_index_compose_and_strided_cast_prepare_on_featureless_hardware() {
-        use crate::routines::UnitRoutine;
         use crate::settings::UnitCompositionSettings;
         use cubecl::ir::UIntKind;
         use cubecl::tile::Dimension;
@@ -2556,17 +2592,20 @@ mod tests {
         .expect("index compose compiles")
         .stages()[0]
             .clone();
-        let prepared = UnitRoutine::prepare(
-            &cpu_12,
-            &stage,
-            &UnitCompositionSettings {
-                units_per_cube_count: 256,
-                ..UnitCompositionSettings::DEFAULT
-            },
-            None,
-            true,
-        )
-        .expect("index compose prepares on small cube CPU");
+        let preparer = StagePreparer::new();
+        let prepared = preparer
+            .prepare(
+                &cpu_12,
+                &stage,
+                &ScopeSettings::Unit(UnitCompositionSettings {
+                    units_per_cube_count: 256,
+                    ..UnitCompositionSettings::DEFAULT
+                }),
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("index compose prepares on small cube CPU");
         assert_eq!(prepared.grid.launch.cube_dim.num_elems(), 12);
         assert!(matches!(
             prepared.blueprint.node_at(0),
@@ -2589,14 +2628,16 @@ mod tests {
         .expect("strided cast compiles")
         .stages()[0]
             .clone();
-        let cast_prepared = UnitRoutine::prepare(
-            &featureless,
-            &cast_stage,
-            &UnitCompositionSettings::DEFAULT,
-            None,
-            true,
-        )
-        .expect("strided cast prepares on featureless device");
+        let cast_prepared = preparer
+            .prepare(
+                &featureless,
+                &cast_stage,
+                &ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("strided cast prepares on featureless device");
         assert!(matches!(
             cast_prepared.blueprint.node_at(0),
             Some(MicrokernelNode::Map(MapMicrokernel::UnitStridedCast(_)))
@@ -2605,11 +2646,12 @@ mod tests {
 
     #[test]
     fn plane_copy_cast_single_and_paired_omit_unused_group_dimension() {
-        use crate::routines::PlaneRoutine;
         use crate::settings::PlaneCompositionSettings;
         use cubek_microkernel::dual_contract::{B, D, DV, G, KV, Q, S};
 
         let h100 = devices::h100();
+        let preparer = StagePreparer::new();
+        let plane_default = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
 
         // 1-buffer cast: [B, KV, G, Q, D]
         let mut single_pc =
@@ -2628,14 +2670,16 @@ mod tests {
         .expect("1-buffer cast compiles")
         .stages()[0]
             .clone();
-        let single_prep = PlaneRoutine::prepare(
-            &h100,
-            &single_stage,
-            &PlaneCompositionSettings::DEFAULT,
-            None,
-            true,
-        )
-        .expect("1-buffer PlaneCopyCast prepares");
+        let single_prep = preparer
+            .prepare(
+                &h100,
+                &single_stage,
+                &plane_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("1-buffer PlaneCopyCast prepares");
         assert!(matches!(
             single_prep.blueprint.node_at(0),
             Some(MicrokernelNode::Map(MapMicrokernel::PlaneCopyCast(_)))
@@ -2668,14 +2712,16 @@ mod tests {
         .expect("2-buffer cast compiles")
         .stages()[0]
             .clone();
-        let paired_prep = PlaneRoutine::prepare(
-            &h100,
-            &paired_stage,
-            &PlaneCompositionSettings::DEFAULT,
-            None,
-            true,
-        )
-        .expect("2-buffer PlaneCopyCast prepares");
+        let paired_prep = preparer
+            .prepare(
+                &h100,
+                &paired_stage,
+                &plane_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("2-buffer PlaneCopyCast prepares");
         assert!(
             !paired_prep.concrete_space.contains(G),
             "PlaneCopyCast partitioning must omit unused head-group axis G so zero idle planes run"

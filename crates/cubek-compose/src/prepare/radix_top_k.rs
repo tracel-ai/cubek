@@ -158,7 +158,9 @@ impl RadixTopKSpecs {
             has_tiled_operand: input_binding.is_tiled || out_binding.is_tiled || idx_tiled,
         })
     }
+}
 
+impl RadixTopKSpecs {
     fn work_item(&self, order: TopKOrder, nan_order: NanOrder) -> RadixTopKWorkItem {
         RadixTopKWorkItem {
             input_elem: self.input_elem,
@@ -175,31 +177,43 @@ impl RadixTopKSpecs {
     }
 }
 
+/// Hardware admission summary for cube and hypercube radix top-`k` selection microkernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadixTopKSupport {
+    /// Whether [`CubeRadixTopKMicrokernel`] admits the stage with default cube settings.
+    pub cube: bool,
+    /// Whether [`HypercubeRadixTopKMicrokernel`] admits the stage with default hypercube settings.
+    pub hypercube: bool,
+}
+
 /// Behavior struct preparing cube- and hypercube-scope radix top-`k` selection stages directly
 /// from graph structure.
 pub struct RadixTopKPreparer;
 
 impl RadixTopKPreparer {
-    /// Returns whether `stage` can be served by [`CubeRadixTopKMicrokernel`] on `hw` with default
-    /// cube settings.
-    pub fn supports_cube(hw: &Hardware, stage: &StagePlan) -> bool {
-        admitted_default_item(hw, stage).is_some_and(|item| {
-            CubeRadixTopKMicrokernel::best(hw, &item, &CubeRadixTopKMicrokernelSettings::DEFAULT)
-                .is_ok()
-        })
-    }
-
-    /// Returns whether `stage` can be served by [`HypercubeRadixTopKMicrokernel`] on `hw` with
-    /// default hypercube settings.
-    pub fn supports_hypercube(hw: &Hardware, stage: &StagePlan) -> bool {
-        admitted_default_item(hw, stage).is_some_and(|item| {
-            HypercubeRadixTopKMicrokernel::best(
+    /// Returns whether `stage` is admitted by cube and hypercube radix top-`k` microkernels on
+    /// `hw` with default settings.
+    pub fn supports(hw: &Hardware, stage: &StagePlan) -> RadixTopKSupport {
+        let Some(item) = admitted_default_item(hw, stage) else {
+            return RadixTopKSupport {
+                cube: false,
+                hypercube: false,
+            };
+        };
+        RadixTopKSupport {
+            cube: CubeRadixTopKMicrokernel::best(
+                hw,
+                &item,
+                &CubeRadixTopKMicrokernelSettings::DEFAULT,
+            )
+            .is_ok(),
+            hypercube: HypercubeRadixTopKMicrokernel::best(
                 hw,
                 &item,
                 &HypercubeRadixTopKMicrokernelSettings::DEFAULT,
             )
-            .is_ok()
-        })
+            .is_ok(),
+        }
     }
 
     /// Prepares a cube-scope 256-bin radix-histogram top-`k` stage on `hw`.

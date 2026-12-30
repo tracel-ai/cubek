@@ -176,8 +176,8 @@ impl SinkLauncher {
     ///
     /// # Safety
     ///
-    /// - `grid` and `blueprint` were produced by the owning scope routine's `prepare` on `client`'s
-    ///   device.
+    /// - `grid` and `blueprint` were produced by
+    ///   [`StagePreparer::prepare`](crate::prepare::StagePreparer::prepare) on `client`'s device.
     /// - Every operand in `operands`, `unbound_in`, `out`, `aux_out`, and `raw_outputs` was bound
     ///   through the launcher matching `partitioning`, `blueprint`, and `output_width_count`, with
     ///   writable outputs non-aliasing any input buffer.

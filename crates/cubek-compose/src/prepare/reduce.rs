@@ -813,7 +813,7 @@ impl ReducePreparer {
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] with `non_numeric_why` or `usage_why` when declined.
-    pub(crate) fn check_numeric_usage(
+    pub fn check_numeric_usage(
         hw: &Hardware,
         elem: ElemType,
         usage: TypeUsage,
@@ -836,7 +836,7 @@ impl ReducePreparer {
     /// # Errors
     ///
     /// Returns [`Decline::Unserved`] when `workspace` is absent or too small for `layout`.
-    pub(crate) fn check_workspace_policy(
+    pub fn check_workspace_policy(
         workspace: WorkspacePolicy,
         layout: &WorkspaceLayout,
         absent_why: &'static str,
@@ -1536,12 +1536,12 @@ mod tests {
 
     use crate::plan::ExecutionPlan;
     use crate::planning::{MicrokernelNode, ReduceMicrokernel};
+    use crate::prepare::StagePreparer;
     use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
-    use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
     use crate::settings::{
         CubeCompositionSettings, HypercubeCompositionSettings, HypercubeReduceMode,
-        PlaneCompositionSettings, UnitCompositionSettings,
+        PlaneCompositionSettings, ScopeSettings, UnitCompositionSettings,
     };
 
     const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -1572,52 +1572,78 @@ mod tests {
         let stage_a = sum_stage(&hw, 4, 256);
         let stage_b = sum_stage(&hw, 32, 1024);
 
-        let u_a =
-            UnitRoutine::prepare(&hw, &stage_a, &UnitCompositionSettings::DEFAULT, None, true)
-                .expect("unit");
-        let u_b =
-            UnitRoutine::prepare(&hw, &stage_b, &UnitCompositionSettings::DEFAULT, None, true)
-                .expect("unit");
+        let preparer = StagePreparer::new();
+        let unit_default = ScopeSettings::Unit(UnitCompositionSettings::DEFAULT);
+        let u_a = preparer
+            .prepare(
+                &hw,
+                &stage_a,
+                &unit_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("unit");
+        let u_b = preparer
+            .prepare(
+                &hw,
+                &stage_b,
+                &unit_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("unit");
         assert!(matches!(
             u_a.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::UnitDirect(_)))
         ));
         assert_eq!(u_a.blueprint, u_b.blueprint);
 
-        let p_a = PlaneRoutine::prepare(
-            &hw,
-            &stage_a,
-            &PlaneCompositionSettings::DEFAULT,
-            None,
-            true,
-        )
-        .expect("plane");
+        let p_a = preparer
+            .prepare(
+                &hw,
+                &stage_a,
+                &ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("plane");
         assert!(matches!(
             p_a.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneShuffle(_)))
         ));
 
-        let c_a =
-            CubeRoutine::prepare(&hw, &stage_a, &CubeCompositionSettings::DEFAULT, None, true)
-                .expect("cube");
+        let c_a = preparer
+            .prepare(
+                &hw,
+                &stage_a,
+                &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("cube");
         assert!(matches!(
             c_a.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeStaged(_)))
         ));
 
-        let hc_settings = HypercubeCompositionSettings {
+        let hc_settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
             reduce_mode: HypercubeReduceMode::LastArrival,
             ..HypercubeCompositionSettings::DEFAULT
-        };
-        let hc_a = HypercubeRoutine::prepare(
-            &hw,
-            &stage_a,
-            &hc_settings,
-            WorkspacePolicy::Unbounded,
-            None,
-            true,
-        )
-        .expect("hypercube last arrival");
+        });
+        let hc_a = preparer
+            .prepare(
+                &hw,
+                &stage_a,
+                &hc_settings,
+                WorkspacePolicy::Unbounded,
+                None,
+                true,
+            )
+            .expect("hypercube last arrival");
         assert!(matches!(
             hc_a.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(
@@ -1689,35 +1715,39 @@ mod tests {
         .expect("compiles")
         .stages()[0]
             .clone();
+        let preparer = StagePreparer::new();
         assert_eq!(
-            UnitRoutine::prepare(
-                &hw,
-                &tiled_stage,
-                &UnitCompositionSettings::DEFAULT,
-                None,
-                false,
-            )
-            .err(),
+            preparer
+                .prepare(
+                    &hw,
+                    &tiled_stage,
+                    &ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
+                    WorkspacePolicy::Absent,
+                    None,
+                    false,
+                )
+                .err(),
             Some(cubecl::tile::launch::Decline::Unserved {
                 why: super::TILED_OPERAND_UNSUPPORTED,
             })
         );
 
         let stage = sum_stage(&hw, 4, 256);
-        let hc_settings = HypercubeCompositionSettings {
+        let hc_settings = ScopeSettings::Hypercube(HypercubeCompositionSettings {
             reduce_mode: HypercubeReduceMode::LastArrival,
             ..HypercubeCompositionSettings::DEFAULT
-        };
+        });
         assert_eq!(
-            HypercubeRoutine::prepare(
-                &hw,
-                &stage,
-                &hc_settings,
-                WorkspacePolicy::Absent,
-                None,
-                false,
-            )
-            .err(),
+            preparer
+                .prepare(
+                    &hw,
+                    &stage,
+                    &hc_settings,
+                    WorkspacePolicy::Absent,
+                    None,
+                    false,
+                )
+                .err(),
             Some(cubecl::tile::launch::Decline::Unserved {
                 why: super::WRITES_NO_PARTIALS,
             })

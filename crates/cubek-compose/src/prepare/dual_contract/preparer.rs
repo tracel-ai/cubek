@@ -1245,7 +1245,6 @@ mod tests {
     use crate::prepare::stage::StagePreparer;
     use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
-    use crate::routines::{CubeRoutine, HypercubeRoutine, UnitRoutine};
     use crate::settings::{
         CubeCompositionSettings, CubeDualContractSettings, DualContractRowOrder,
         HypercubeCompositionSettings, HypercubeDualContractSettings, ScopeSettings,
@@ -1508,9 +1507,27 @@ mod tests {
             ..ForwardBuilder::default()
         }
         .build_stage(&h100);
-        let p_small = CubeRoutine::prepare(&h100, &stage_small, &settings, None, false)
+        let preparer = StagePreparer::new();
+        let scope_settings = ScopeSettings::Cube(settings);
+        let p_small = preparer
+            .prepare(
+                &h100,
+                &stage_small,
+                &scope_settings,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
             .expect("small prepares");
-        let p_large = CubeRoutine::prepare(&h100, &stage_large, &settings, None, false)
+        let p_large = preparer
+            .prepare(
+                &h100,
+                &stage_large,
+                &scope_settings,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
             .expect("large prepares");
         assert_eq!(
             p_small.blueprint, p_large.blueprint,
@@ -1536,34 +1553,37 @@ mod tests {
         }
         .build_stage(&h100);
 
-        let partial = HypercubeCompositionSettings {
+        let preparer = StagePreparer::new();
+        let partial = ScopeSettings::Hypercube(HypercubeCompositionSettings {
             dual_contract: Some(HypercubeDualContractSettings::PartialUnstaged {
                 microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
                 cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
             }),
             ..HypercubeCompositionSettings::DEFAULT
-        };
+        });
         assert_eq!(
-            HypercubeRoutine::prepare(
+            preparer
+                .prepare(
+                    &h100,
+                    &stage,
+                    &partial,
+                    WorkspacePolicy::Absent,
+                    None,
+                    false
+                )
+                .err(),
+            Some(DUAL_CONTRACT_WORKSPACE_ABSENT)
+        );
+        let prepared_partial = preparer
+            .prepare(
                 &h100,
                 &stage,
                 &partial,
-                WorkspacePolicy::Absent,
+                WorkspacePolicy::Unbounded,
                 None,
-                false
+                true,
             )
-            .err(),
-            Some(DUAL_CONTRACT_WORKSPACE_ABSENT)
-        );
-        let prepared_partial = HypercubeRoutine::prepare(
-            &h100,
-            &stage,
-            &partial,
-            WorkspacePolicy::Unbounded,
-            None,
-            true,
-        )
-        .expect("partial unstaged prepares");
+            .expect("partial unstaged prepares");
         let Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeDual(node))) =
             prepared_partial.blueprint.node_at(0)
         else {
@@ -1575,22 +1595,23 @@ mod tests {
             HypercubeDualContractKind::PartialUnstaged { .. }
         ));
 
-        let last_arrival_staged = HypercubeCompositionSettings {
+        let last_arrival_staged = ScopeSettings::Hypercube(HypercubeCompositionSettings {
             dual_contract: Some(HypercubeDualContractSettings::LastArrivalStaged {
                 microkernel: HypercubeStagedDualContractMicrokernelSettings::DEFAULT,
                 cubes_along_steps_count: NonZeroUsize::new(8).unwrap(),
             }),
             ..HypercubeCompositionSettings::DEFAULT
-        };
-        let prepared_la = HypercubeRoutine::prepare(
-            &h100,
-            &stage,
-            &last_arrival_staged,
-            WorkspacePolicy::Unbounded,
-            None,
-            true,
-        )
-        .expect("last-arrival staged prepares on h100");
+        });
+        let prepared_la = preparer
+            .prepare(
+                &h100,
+                &stage,
+                &last_arrival_staged,
+                WorkspacePolicy::Unbounded,
+                None,
+                true,
+            )
+            .expect("last-arrival staged prepares on h100");
         let Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeDual(la_node))) =
             prepared_la.blueprint.node_at(0)
         else {
@@ -1633,17 +1654,19 @@ mod tests {
             }
             .build_stage(&hw);
 
+            let preparer = StagePreparer::new();
             // Unit fallback must ALWAYS prepare on every device (even featureless CPU / WGPU).
-            let unit_res = UnitRoutine::prepare(
+            let unit_res = preparer.prepare(
                 &hw,
                 &stage,
-                &UnitCompositionSettings {
+                &ScopeSettings::Unit(UnitCompositionSettings {
                     dual_contract: Some(UnitDualContractSettings {
                         microkernel: UnitDualContractMicrokernelSettings::DEFAULT,
                         plane_count: NonZeroUsize::new(2).unwrap(),
                     }),
                     ..UnitCompositionSettings::DEFAULT
-                },
+                }),
+                WorkspacePolicy::Absent,
                 None,
                 true,
             );
@@ -1655,37 +1678,39 @@ mod tests {
 
             // Cube and hypercube settings must either succeed or decline cleanly (!is_broken()).
             let cube_settings = [
-                CubeCompositionSettings {
+                ScopeSettings::Cube(CubeCompositionSettings {
                     dual_contract: Some(CubeDualContractSettings::Staged {
                         microkernel: CubeStagedDualContractMicrokernelSettings::DEFAULT,
                         row_order: DualContractRowOrder::InOrder,
                     }),
                     ..CubeCompositionSettings::DEFAULT
-                },
-                CubeCompositionSettings {
+                }),
+                ScopeSettings::Cube(CubeCompositionSettings {
                     dual_contract: Some(CubeDualContractSettings::Unstaged {
                         microkernel: CubeUnstagedDualContractMicrokernelSettings::DEFAULT,
                         row_order: DualContractRowOrder::InOrder,
                     }),
                     ..CubeCompositionSettings::DEFAULT
-                },
+                }),
             ];
             for setting in &cube_settings {
-                if let Err(err) = CubeRoutine::prepare(&hw, &stage, setting, None, false) {
+                if let Err(err) =
+                    preparer.prepare(&hw, &stage, setting, WorkspacePolicy::Absent, None, false)
+                {
                     assert!(
                         !err.is_broken(),
                         "{name} returned Broken decline on cube dual contraction: {err:?}"
                     );
                 }
             }
-            let hc_setting = HypercubeCompositionSettings {
+            let hc_setting = ScopeSettings::Hypercube(HypercubeCompositionSettings {
                 dual_contract: Some(HypercubeDualContractSettings::LastArrivalUnstaged {
                     microkernel: HypercubeUnstagedDualContractMicrokernelSettings::DEFAULT,
                     cubes_along_steps_count: NonZeroUsize::new(4).unwrap(),
                 }),
                 ..HypercubeCompositionSettings::DEFAULT
-            };
-            if let Err(err) = HypercubeRoutine::prepare(
+            });
+            if let Err(err) = preparer.prepare(
                 &hw,
                 &stage,
                 &hc_setting,

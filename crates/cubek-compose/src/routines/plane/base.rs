@@ -4,65 +4,21 @@ use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::prelude::{ComptimeOptionArgs, LaunchArg};
 use cubecl::tile::TileTensorLaunch;
-#[cfg(test)]
-use cubecl::tile::launch::Decline;
 use cubecl::tile::launch::{DestinationLaunch, TileOperand};
-#[cfg(test)]
-use cubek_std::Hardware;
 use cubek_std::routine::Grid;
-#[cfg(test)]
-use cubek_std::sink::SinkContract;
 
 use super::kernel::plane_composition_kernel;
 use crate::blueprint::CompositionBlueprint;
 use crate::launch::operands::{KernelOperandsLaunch, PartitioningArg};
 use crate::launch::raw_outputs::RawOutputsLaunch;
-#[cfg(test)]
-use crate::planning::StagePlan;
-#[cfg(test)]
-use crate::prepare::workspace::WorkspacePolicy;
-#[cfg(test)]
-use crate::prepare::{PreparedStage, StagePreparer};
-#[cfg(test)]
-use crate::settings::{PlaneCompositionSettings, ScopeSettings};
 
-/// Canonical plane-scope routine: enumerates settings, prepares, and launches plane-scope stages
-/// through [`plane_composition_kernel`].
+/// Canonical plane-scope routine: launches plane-scope stages prepared by
+/// [`StagePreparer::prepare`](crate::prepare::StagePreparer::prepare) through
+/// [`plane_composition_kernel`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlaneRoutine;
 
 impl PlaneRoutine {
-    /// Lists hardware-admitted plane-scope settings for `stage`.
-    #[cfg(test)]
-    pub fn settings(hw: &Hardware, stage: &StagePlan) -> Vec<PlaneCompositionSettings> {
-        StagePreparer::new().plane_settings(hw, stage)
-    }
-
-    /// Purely prepares a plane-scope `stage` on `hw` under `settings`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Decline::Unserved`] when `stage` is not a supported plane reduction or
-    /// plain-store row reduction, when `hw` lacks committed plane width, or when `contract` is
-    /// violated.
-    #[cfg(test)]
-    pub fn prepare(
-        hw: &Hardware,
-        stage: &StagePlan,
-        settings: &PlaneCompositionSettings,
-        contract: Option<&SinkContract>,
-        include_estimate: bool,
-    ) -> Result<PreparedStage, Decline> {
-        StagePreparer::new().prepare(
-            hw,
-            stage,
-            &ScopeSettings::Plane(*settings),
-            WorkspacePolicy::Absent,
-            contract,
-            include_estimate,
-        )
-    }
-
     /// Dispatches a validated plane-scope composition launch onto `client`.
     ///
     /// # Safety
@@ -153,10 +109,11 @@ impl PlaneRoutine {
 
 #[cfg(test)]
 mod tests {
-    use super::PlaneRoutine;
     use crate::plan::ExecutionPlan;
+    use crate::prepare::StagePreparer;
+    use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::ProblemComposition;
-    use crate::settings::PlaneCompositionSettings;
+    use crate::settings::{PlaneCompositionSettings, ScopeSettings};
     use cubecl::ir::{ElemType, FloatKind};
     use cubecl::tile::{Dimension, Monoid, Space};
     use cubek_std::devices;
@@ -183,9 +140,16 @@ mod tests {
         .expect("plans")
         .stages()[0]
             .clone();
-        let err =
-            PlaneRoutine::prepare(&hw, &stage, &PlaneCompositionSettings::DEFAULT, None, false)
-                .expect_err("plane routine declines without plane features");
+        let err = StagePreparer::new()
+            .prepare(
+                &hw,
+                &stage,
+                &ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect_err("plane routine declines without plane features");
         assert!(!err.is_broken());
     }
 }

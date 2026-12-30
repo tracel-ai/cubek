@@ -621,38 +621,6 @@ impl StagePreparer {
             )
             .collect()
     }
-
-    /// Lists hardware-admitted unit-scope settings for `stage`.
-    #[cfg(test)]
-    pub fn unit_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<UnitCompositionSettings> {
-        unit_settings_for(hw, stage, &StageKind::classify(stage))
-    }
-
-    /// Lists hardware-admitted plane-scope settings for `stage`.
-    #[cfg(test)]
-    pub fn plane_settings(
-        &self,
-        hw: &Hardware,
-        stage: &StagePlan,
-    ) -> Vec<PlaneCompositionSettings> {
-        plane_settings_for(hw, stage, &StageKind::classify(stage))
-    }
-
-    /// Lists hardware-admitted cube-scope settings for `stage`.
-    #[cfg(test)]
-    pub fn cube_settings(&self, hw: &Hardware, stage: &StagePlan) -> Vec<CubeCompositionSettings> {
-        cube_settings_for_kind(hw, stage, &StageKind::classify(stage))
-    }
-
-    /// Lists hardware-admitted hypercube-scope settings for `stage`.
-    #[cfg(test)]
-    pub fn hypercube_settings(
-        &self,
-        hw: &Hardware,
-        stage: &StagePlan,
-    ) -> Vec<HypercubeCompositionSettings> {
-        hypercube_settings_for(hw, stage, &StageKind::classify(stage))
-    }
 }
 
 fn check_nonzero_workers(settings: &ScopeSettings) -> Result<(), Decline> {
@@ -1011,10 +979,12 @@ fn selection_cube_settings(hw: &Hardware, stage: &StagePlan) -> Vec<CubeComposit
         .then(|| cube_settings_for(&DEFAULT_PLANE_COUNTS))
         .into_iter()
         .flatten();
-    let radix = RadixTopKPreparer::supports_cube(hw, stage).then_some(CubeCompositionSettings {
-        top_k_method: CubeTopKMethod::Radix,
-        ..CubeCompositionSettings::DEFAULT
-    });
+    let radix = RadixTopKPreparer::supports(hw, stage)
+        .cube
+        .then_some(CubeCompositionSettings {
+            top_k_method: CubeTopKMethod::Radix,
+            ..CubeCompositionSettings::DEFAULT
+        });
     register.chain(radix).collect()
 }
 
@@ -1026,10 +996,12 @@ fn selection_hypercube_settings(
         && supports_hypercube_reduce_inner(hw, stage))
     .then_some(HypercubeCompositionSettings::DEFAULT);
     let radix =
-        RadixTopKPreparer::supports_hypercube(hw, stage).then_some(HypercubeCompositionSettings {
-            top_k_method: CubeTopKMethod::Radix,
-            ..HypercubeCompositionSettings::DEFAULT
-        });
+        RadixTopKPreparer::supports(hw, stage)
+            .hypercube
+            .then_some(HypercubeCompositionSettings {
+                top_k_method: CubeTopKMethod::Radix,
+                ..HypercubeCompositionSettings::DEFAULT
+            });
     register.into_iter().chain(radix).collect()
 }
 
@@ -1682,14 +1654,59 @@ mod tests {
             .clone();
 
         assert!(
-            !StagePreparer::new()
-                .hypercube_settings(&hw, &stage)
-                .is_empty()
+            StagePreparer::new()
+                .all_settings(&hw, &stage)
+                .iter()
+                .any(|s| matches!(s, ScopeSettings::Hypercube(_)))
         );
     }
 
     #[test]
-    fn stage_preparer_all_settings_matches_scope_union_and_declines_zero_workers() {
+    fn stage_preparer_all_settings_matches_scope_union() {
+        const R: Dimension = Dimension(0);
+        const K: Dimension = Dimension(1);
+        let hw = devices::h100();
+        let mut pc = ProblemComposition::new(Space::new(&[(R, 4), (K, 1024)]));
+        let x = pc.input(&[R, K]);
+        let out = pc.reduce(x, Monoid::Sum, &[K]);
+        pc.output(out).dynamic(&[R, K]);
+        let stage = ExecutionPlan::plan(
+            &hw,
+            pc,
+            &[
+                OperandBindingSpec::plain(x, F32),
+                OperandBindingSpec::plain(out, F32),
+            ],
+        )
+        .expect("sum plans")
+        .stages()[0]
+            .clone();
+
+        let kind = super::StageKind::classify(&stage);
+        let expected: Vec<ScopeSettings> = super::unit_settings_for(&hw, &stage, &kind)
+            .into_iter()
+            .map(ScopeSettings::Unit)
+            .chain(
+                super::plane_settings_for(&hw, &stage, &kind)
+                    .into_iter()
+                    .map(ScopeSettings::Plane),
+            )
+            .chain(
+                super::cube_settings_for_kind(&hw, &stage, &kind)
+                    .into_iter()
+                    .map(ScopeSettings::Cube),
+            )
+            .chain(
+                super::hypercube_settings_for(&hw, &stage, &kind)
+                    .into_iter()
+                    .map(ScopeSettings::Hypercube),
+            )
+            .collect();
+        assert_eq!(StagePreparer::new().all_settings(&hw, &stage), expected);
+    }
+
+    #[test]
+    fn stage_preparer_declines_zero_worker_settings() {
         use cubecl::tile::launch::Decline;
 
         const R: Dimension = Dimension(0);
@@ -1712,31 +1729,6 @@ mod tests {
             .clone();
 
         let preparer = StagePreparer::new();
-        let expected: Vec<ScopeSettings> = preparer
-            .unit_settings(&hw, &stage)
-            .into_iter()
-            .map(ScopeSettings::Unit)
-            .chain(
-                preparer
-                    .plane_settings(&hw, &stage)
-                    .into_iter()
-                    .map(ScopeSettings::Plane),
-            )
-            .chain(
-                preparer
-                    .cube_settings(&hw, &stage)
-                    .into_iter()
-                    .map(ScopeSettings::Cube),
-            )
-            .chain(
-                preparer
-                    .hypercube_settings(&hw, &stage)
-                    .into_iter()
-                    .map(ScopeSettings::Hypercube),
-            )
-            .collect();
-        assert_eq!(preparer.all_settings(&hw, &stage), expected);
-
         let zero_cases = [
             (
                 ScopeSettings::Unit(UnitCompositionSettings {

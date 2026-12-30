@@ -15,7 +15,7 @@ use crate::digest::DigestHasher;
 use crate::launch::prepared::PreparedLaunch;
 use crate::plan::ExecutionPlan;
 use crate::prepare::stage::StagePreparer;
-use crate::prepare::workspace::WorkspacePolicy;
+use crate::prepare::workspace::{WorkspaceBudget, WorkspacePolicy};
 use crate::problem::{Composable, CompositionRecorder};
 use crate::settings::{
     CubeCompositionSettings, HypercubeCompositionSettings, PlaneCompositionSettings, ScopeSettings,
@@ -366,19 +366,22 @@ fn hash_workspace(hasher: &mut DigestHasher, workspace: WorkspacePolicy) {
     match workspace {
         WorkspacePolicy::Absent => hasher.hash_u64(0),
         WorkspacePolicy::Unbounded => hasher.hash_u64(1),
-        WorkspacePolicy::Bounded(b) => {
-            for word in [
-                2,
-                b.value_count as u64,
-                b.index_count as u64,
-                b.arrival_count as u64,
-                b.partials_start_bytes,
-                b.partial_indices_start_bytes,
-                b.arrivals_start_bytes,
-            ] {
-                hasher.hash_u64(word);
-            }
-        }
+        WorkspacePolicy::Bounded(budget) => hash_workspace_budget(hasher, budget),
+    }
+}
+
+#[inline(always)]
+fn hash_workspace_budget(hasher: &mut DigestHasher, b: WorkspaceBudget) {
+    for word in [
+        2,
+        b.value_count as u64,
+        b.index_count as u64,
+        b.arrival_count as u64,
+        b.partials_start_bytes,
+        b.partial_indices_start_bytes,
+        b.arrivals_start_bytes,
+    ] {
+        hasher.hash_u64(word);
     }
 }
 

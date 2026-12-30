@@ -1252,9 +1252,10 @@ mod tests {
 
     use crate::plan::ExecutionPlan;
     use crate::planning::{MicrokernelNode, ReduceMicrokernel};
+    use crate::prepare::StagePreparer;
+    use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
-    use crate::routines::{CubeRoutine, PlaneRoutine};
-    use crate::settings::{CubeCompositionSettings, PlaneCompositionSettings};
+    use crate::settings::{CubeCompositionSettings, PlaneCompositionSettings, ScopeSettings};
 
     const F16: ElemType = ElemType::Float(FloatKind::F16);
     const F32: ElemType = ElemType::Float(FloatKind::F32);
@@ -1299,23 +1300,35 @@ mod tests {
         let stage_b = scaled_rms_norm_stage(&h100, 32, 256, plain);
         assert!(stage_a.problem.has_reduction());
 
-        assert!(!PlaneRoutine::settings(&h100, &stage_a).is_empty());
-        let p_a = PlaneRoutine::prepare(
-            &h100,
-            &stage_a,
-            &PlaneCompositionSettings::DEFAULT,
-            None,
-            true,
-        )
-        .expect("plane row reduce prepares");
-        let p_b = PlaneRoutine::prepare(
-            &h100,
-            &stage_b,
-            &PlaneCompositionSettings::DEFAULT,
-            None,
-            true,
-        )
-        .expect("plane row reduce prepares");
+        let preparer = StagePreparer::new();
+        let plane_default = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
+        let cube_default = ScopeSettings::Cube(CubeCompositionSettings::DEFAULT);
+        assert!(
+            preparer
+                .all_settings(&h100, &stage_a)
+                .iter()
+                .any(|s| matches!(s, ScopeSettings::Plane(_)))
+        );
+        let p_a = preparer
+            .prepare(
+                &h100,
+                &stage_a,
+                &plane_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("plane row reduce prepares");
+        let p_b = preparer
+            .prepare(
+                &h100,
+                &stage_b,
+                &plane_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("plane row reduce prepares");
         assert!(matches!(
             p_a.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(mk)))
@@ -1329,24 +1342,28 @@ mod tests {
             ..SinkContract::default()
         };
         assert!(
-            PlaneRoutine::prepare(
-                &h100,
-                &stage_a,
-                &PlaneCompositionSettings::DEFAULT,
-                Some(&tight),
-                true,
-            )
-            .is_err()
+            preparer
+                .prepare(
+                    &h100,
+                    &stage_a,
+                    &plane_default,
+                    WorkspacePolicy::Absent,
+                    Some(&tight),
+                    true,
+                )
+                .is_err()
         );
 
-        let c_h100 = CubeRoutine::prepare(
-            &h100,
-            &stage_a,
-            &CubeCompositionSettings::DEFAULT,
-            None,
-            true,
-        )
-        .expect("cube row reduce prepares on h100");
+        let c_h100 = preparer
+            .prepare(
+                &h100,
+                &stage_a,
+                &cube_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("cube row reduce prepares on h100");
         assert!(matches!(
             c_h100.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow {
@@ -1363,15 +1380,22 @@ mod tests {
 
         let no_sub = devices::wgpu_no_subgroups();
         let stage_no_sub = scaled_rms_norm_stage(&no_sub, 4, 256, plain);
-        assert!(PlaneRoutine::settings(&no_sub, &stage_no_sub).is_empty());
-        let c_floor = CubeRoutine::prepare(
-            &no_sub,
-            &stage_no_sub,
-            &CubeCompositionSettings::DEFAULT,
-            None,
-            true,
-        )
-        .expect("cube groups row reduce prepares without subgroups");
+        assert!(
+            !preparer
+                .all_settings(&no_sub, &stage_no_sub)
+                .iter()
+                .any(|s| matches!(s, ScopeSettings::Plane(_)))
+        );
+        let c_floor = preparer
+            .prepare(
+                &no_sub,
+                &stage_no_sub,
+                &cube_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("cube groups row reduce prepares without subgroups");
         assert!(matches!(
             c_floor.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow {
@@ -1406,14 +1430,17 @@ mod tests {
 
         let h100 = devices::h100();
         let stage = build(&h100);
-        let plane = PlaneRoutine::prepare(
-            &h100,
-            &stage,
-            &PlaneCompositionSettings::DEFAULT,
-            None,
-            true,
-        )
-        .expect("plane max centering prepares");
+        let preparer = StagePreparer::new();
+        let plane = preparer
+            .prepare(
+                &h100,
+                &stage,
+                &ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT),
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("plane max centering prepares");
         let Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRow(plane_mk))) =
             plane.blueprint.node_at(0)
         else {
@@ -1432,14 +1459,16 @@ mod tests {
 
         let no_sub = devices::wgpu_no_subgroups();
         let stage_no_sub = build(&no_sub);
-        let groups = CubeRoutine::prepare(
-            &no_sub,
-            &stage_no_sub,
-            &CubeCompositionSettings::DEFAULT,
-            None,
-            true,
-        )
-        .expect("cube groups max centering prepares");
+        let groups = preparer
+            .prepare(
+                &no_sub,
+                &stage_no_sub,
+                &ScopeSettings::Cube(CubeCompositionSettings::DEFAULT),
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("cube groups max centering prepares");
         assert!(matches!(
             groups.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, .. }))
@@ -1514,9 +1543,18 @@ mod tests {
         assert_eq!(plan.stages().len(), 1);
         let stage = &plan.stages()[0];
 
-        let prepared =
-            PlaneRoutine::prepare(&h100, stage, &PlaneCompositionSettings::DEFAULT, None, true)
-                .expect("PlaneRowDot prepares on h100");
+        let preparer = StagePreparer::new();
+        let plane_default = ScopeSettings::Plane(PlaneCompositionSettings::DEFAULT);
+        let prepared = preparer
+            .prepare(
+                &h100,
+                stage,
+                &plane_default,
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("PlaneRowDot prepares on h100");
         assert!(matches!(
             prepared.blueprint.node_at(0),
             Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneRowDot(_)))
@@ -1529,14 +1567,16 @@ mod tests {
         );
 
         let no_sub = devices::wgpu_no_subgroups();
-        let err = PlaneRoutine::prepare(
-            &no_sub,
-            stage,
-            &PlaneCompositionSettings::DEFAULT,
-            None,
-            false,
-        )
-        .expect_err("PlaneRowDot declines without committed plane width");
+        let err = preparer
+            .prepare(
+                &no_sub,
+                stage,
+                &plane_default,
+                WorkspacePolicy::Absent,
+                None,
+                false,
+            )
+            .expect_err("PlaneRowDot declines without committed plane width");
         assert!(!err.is_broken());
     }
 }

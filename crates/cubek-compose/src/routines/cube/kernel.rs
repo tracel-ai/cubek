@@ -50,7 +50,7 @@ use crate::routines::reduce_input::{resolve_top_k, serve_bias_tile, serve_reduce
 /// - `operands.in1`: right-hand or auxiliary input tile tensor bound through `partitioning`.
 /// - `operands.f32_scalar`, `operands.u32_scalar0`, `operands.u32_scalar1`, `operands.extra`:
 ///   optional runtime scalar leaves and boxed extended operand bundle (`in2..in5`,
-///   `raw_in0..raw_in1`, `u32_scalars`).
+///   `raw_in0..raw_in2`, `bound`, `divmod0`, `u32_scalars`, `f32_scalars`).
 /// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` (buffer, TMA store descriptor, external sink, or
 ///   region handoff) served at vector width `VO`; must not alias any input operand.

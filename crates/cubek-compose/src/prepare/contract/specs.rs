@@ -801,8 +801,7 @@ impl TiledContractProblem {
         match self.read_as(planned) {
             Cow::Borrowed(stated) => Ok((Cow::Borrowed(stated), existing)),
             Cow::Owned(restated) => {
-                let rebuilt = rebuild(&restated)?;
-                Ok((Cow::Owned(restated), rebuilt))
+                rebuild(&restated).map(|rebuilt| (Cow::Owned(restated), rebuilt))
             }
         }
     }

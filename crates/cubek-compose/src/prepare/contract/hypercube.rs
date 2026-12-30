@@ -27,7 +27,7 @@ use cubek_std::scope::Scope;
 use cubek_std::sink::SinkContract;
 
 use super::cube_shuffle::{CUBE_SHUFFLE_CAPPED_BATCHED, CubeShuffleContractPreparer};
-use super::cube_staged::CubeStagedContractPreparer;
+use super::cube_staged::{CubeStagedContractPreparer, StagedLaneRun};
 use super::specs::{
     MATMUL_ATOMIC_U32_UNSUPPORTED, MATMUL_PACKED_WALK_PAST_K, MATMUL_WORKSPACE_REQUIRED,
     MATMUL_WORKSPACE_TOO_SMALL, MATMUL_ZERO_EXTENT_UNSUPPORTED, TiledContractProblem,
@@ -582,6 +582,7 @@ fn hypercube_staged_widths(
         microkernel.cube(),
         partitioning,
         storage,
+        StagedLaneRun::Skip,
         |vectorization| {
             vectorization.require(VectorRequirement::Access {
                 operand: MatmulOperand::Out,

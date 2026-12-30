@@ -159,29 +159,42 @@ fn group_by_structure(nodes: Vec<ProblemNode>, operands: &[OperandSpec]) -> Vec<
     let mut groups: Vec<Vec<ProblemNode>> = Vec::with_capacity(1);
     let mut current_shape: Option<StageShape> = None;
     for node in nodes {
-        let node_shape = classify_node(&node.problem);
-        let bridge = node.problem.is_streaming_bridge();
-        let full_max_abs = is_full_space_max_abs(&node, operands);
-        let quantize_to = node
-            .problem
-            .as_map()
-            .and_then(MapOp::quantize_target)
-            .is_some();
-        if let Some(merged) = current_shape
-            .and_then(|shape| try_merge(shape, node_shape, bridge, full_max_abs, quantize_to))
-            && let Some(current) = groups.last_mut()
-        {
-            current_shape = Some(merged);
-            current.push(node);
-            continue;
-        }
-        let capacity = if groups.is_empty() { node_count } else { 1 };
-        let mut stage_nodes = Vec::with_capacity(capacity);
-        stage_nodes.push(node);
-        groups.push(stage_nodes);
-        current_shape = Some(node_shape);
+        current_shape =
+            append_node_to_groups(&mut groups, current_shape, node, operands, node_count);
     }
     groups
+}
+
+fn append_node_to_groups(
+    groups: &mut Vec<Vec<ProblemNode>>,
+    current_shape: Option<StageShape>,
+    node: ProblemNode,
+    operands: &[OperandSpec],
+    node_count: usize,
+) -> Option<StageShape> {
+    let node_shape = classify_node(&node.problem);
+    let bridge = node.problem.is_streaming_bridge();
+    let full_max_abs = is_full_space_max_abs(&node, operands);
+    let quantize_to = node
+        .problem
+        .as_map()
+        .and_then(MapOp::quantize_target)
+        .is_some();
+    if let Some(merged) = current_shape
+        .and_then(|shape| try_merge(shape, node_shape, bridge, full_max_abs, quantize_to))
+        && let Some(current) = groups.last_mut()
+    {
+        current.push(node);
+        return Some(merged);
+    }
+    let capacity = match groups.is_empty() {
+        true => node_count,
+        false => 1,
+    };
+    let mut stage_nodes = Vec::with_capacity(capacity);
+    stage_nodes.push(node);
+    groups.push(stage_nodes);
+    Some(node_shape)
 }
 
 fn try_merge(
@@ -240,26 +253,42 @@ fn build_stage_plans(
             bindings,
             dynamic_dims,
         )],
-        Err(groups) => {
-            let consumers = collect_later_consumers(&groups, &operands);
-            groups
-                .into_iter()
-                .enumerate()
-                .map(|(stage_index, nodes)| {
-                    build_one_stage(
-                        space.clone(),
-                        nodes,
-                        stage_index,
-                        &external_set,
-                        &consumers,
-                        &operands,
-                        bindings,
-                        dynamic_dims.clone(),
-                    )
-                })
-                .collect()
-        }
+        Err(groups) => build_multi_stage_plans(
+            space,
+            operands,
+            &external_set,
+            groups,
+            bindings,
+            dynamic_dims,
+        ),
     }
+}
+
+fn build_multi_stage_plans(
+    space: Space,
+    operands: Vec<OperandSpec>,
+    external_set: &IdSet,
+    groups: Vec<Vec<ProblemNode>>,
+    bindings: &[OperandBindingSpec],
+    dynamic_dims: Vec<Dimension>,
+) -> Vec<StagePlan> {
+    let consumers = collect_later_consumers(&groups, &operands);
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(stage_index, nodes)| {
+            build_one_stage(
+                space.clone(),
+                nodes,
+                stage_index,
+                external_set,
+                &consumers,
+                &operands,
+                bindings,
+                dynamic_dims.clone(),
+            )
+        })
+        .collect()
 }
 
 fn build_single_stage(

@@ -132,7 +132,9 @@ impl CubeShuffleContractPreparer {
                 CubeShuffleMatmulMicrokernel::best(hw, &view.work_item(), settings)
             })?;
         let packing = read.rhs_packing().unwrap_or(fallback_packing);
-        TiledView::new(&read, MatmulRowsKind::Whole)?.check_reads(hw)?;
+        if matches!(read, Cow::Borrowed(_)) {
+            TiledView::new(&read, MatmulRowsKind::Whole)?.check_reads(hw)?;
+        }
         let microkernel = match force_in_slots {
             true => microkernel.with_meet(CubeMeet::InSlots),
             false => microkernel,

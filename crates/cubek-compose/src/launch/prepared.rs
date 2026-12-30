@@ -617,7 +617,7 @@ fn check_hypercube_preconditions(
     operands: &KernelOperandsLaunch,
     merge: &HypercubeMergeArgs,
 ) -> Result<(), Decline> {
-    use crate::planning::{ContractMicrokernel, HypercubeDualContractKind, MicrokernelNode};
+    use crate::planning::{ContractMicrokernel, MicrokernelNode};
 
     require(
         inner.blueprint.scope() == Scope::Hypercube,
@@ -629,33 +629,47 @@ fn check_hypercube_preconditions(
     )?;
     match inner.blueprint.node_at(0) {
         Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeDual(node))) => {
-            let needs_raw3 = matches!(
-                node.kind,
-                HypercubeDualContractKind::LastArrivalUnstaged { .. }
-            );
-            let raw_ok = merge
-                .raw_outputs
-                .as_ref()
-                .is_some_and(|raw| raw.has_raw_slots(needs_raw3));
-            require(raw_ok, HYPERCUBE_MISSING_RAW_OUTPUTS)?;
-            require(
-                !node.needs_arrivals() || merge.arrivals.is_some(),
-                HYPERCUBE_MISSING_ARRIVALS,
-            )
+            check_hypercube_dual_preconditions(node, merge)
         }
         Some(MicrokernelNode::Contract(ContractMicrokernel::HypercubeDualGrad(node))) => {
-            let raw_ok = merge
-                .raw_outputs
-                .as_ref()
-                .is_some_and(|raw| raw.has_atomics(node.atomic_kv));
-            require(raw_ok, HYPERCUBE_MISSING_RAW_OUTPUTS)?;
-            require(
-                node.atomic_kv || merge.aux_out0.is_some(),
-                MISSING_AUX_OUTPUT,
-            )
+            check_hypercube_dual_grad_preconditions(node, merge)
         }
         node => check_hypercube_workspace_preconditions(inner, node, operands, merge),
     }
+}
+
+fn check_hypercube_dual_preconditions(
+    node: &crate::planning::HypercubeDualContractNode,
+    merge: &HypercubeMergeArgs,
+) -> Result<(), Decline> {
+    let needs_raw3 = matches!(
+        node.kind,
+        crate::planning::HypercubeDualContractKind::LastArrivalUnstaged { .. }
+    );
+    let raw_ok = merge
+        .raw_outputs
+        .as_ref()
+        .is_some_and(|raw| raw.has_raw_slots_with_raw3(needs_raw3));
+    require(raw_ok, HYPERCUBE_MISSING_RAW_OUTPUTS)?;
+    require(
+        !node.needs_arrivals() || merge.arrivals.is_some(),
+        HYPERCUBE_MISSING_ARRIVALS,
+    )
+}
+
+fn check_hypercube_dual_grad_preconditions(
+    node: &crate::planning::HypercubeDualContractGradNode,
+    merge: &HypercubeMergeArgs,
+) -> Result<(), Decline> {
+    let raw_ok = merge
+        .raw_outputs
+        .as_ref()
+        .is_some_and(|raw| raw.has_atomics_with_second(node.atomic_kv));
+    require(raw_ok, HYPERCUBE_MISSING_RAW_OUTPUTS)?;
+    require(
+        node.atomic_kv || merge.aux_out0.is_some(),
+        MISSING_AUX_OUTPUT,
+    )
 }
 
 fn check_hypercube_workspace_preconditions(
@@ -687,7 +701,7 @@ fn check_hypercube_workspace_preconditions(
         ))
     );
     require(
-        operands.has_split_scalars(needs_second),
+        operands.has_split_scalars_with_second(needs_second),
         HYPERCUBE_MISSING_SPLIT_SCALARS,
     )
 }
@@ -715,7 +729,7 @@ fn check_raw_node_preconditions(
 
     match inner.blueprint.node_at(0) {
         Some(MicrokernelNode::Reduce(ReduceMicrokernel::PlaneOnlineSoftmaxMerge(_))) => require(
-            raw_outputs.is_some_and(|raw| raw.has_raw_slots(true)),
+            raw_outputs.is_some_and(|raw| raw.has_raw_slots_with_raw3(true)),
             MISSING_RAW_OUTPUT_SLOTS,
         ),
         Some(MicrokernelNode::Contract(ContractMicrokernel::CubeDualGrad(node))) => match node.kind
@@ -723,7 +737,7 @@ fn check_raw_node_preconditions(
             CubeDualContractGradKind::ColGrad {
                 atomic_sum: true, ..
             } => require(
-                raw_outputs.is_some_and(|raw| raw.has_atomics(false)),
+                raw_outputs.is_some_and(|raw| raw.has_atomics_with_second(false)),
                 MISSING_RAW_OUTPUT_SLOTS,
             ),
             CubeDualContractGradKind::RowGrad(_)

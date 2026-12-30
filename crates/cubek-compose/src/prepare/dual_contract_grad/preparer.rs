@@ -368,7 +368,7 @@ impl DualContractGradPreparer {
             &partitioning,
             &microkernel.cube(),
             pipelining,
-            specs.grad_elem(heads_apart),
+            specs.grad_elem_for_atomic(heads_apart),
             (microkernel.share_bytes(&item) as u64, drain_atomics),
         )
         .adding_row_gradient();
@@ -685,7 +685,7 @@ fn prepare_cube_col(
         &partitioning,
         &microkernel,
         pipelining,
-        specs.grad_elem(heads_apart),
+        specs.grad_elem_for_atomic(heads_apart),
         NO_EXTRA_DRAIN,
     );
     finalize_grad_stage(
@@ -951,7 +951,7 @@ where
 {
     let atomic_q = scope == Scope::Hypercube;
     let widths = settle_grad_widths(hw, specs, &microkernel, &partitioning, atomic_kv, atomic_q);
-    let out_elem = specs.grad_elem(atomic_kv);
+    let out_elem = specs.grad_elem_for_atomic(atomic_kv);
     let meta = DualContractGradBindMeta {
         widths,
         kernel_elements: [
@@ -1025,7 +1025,6 @@ mod tests {
     use crate::prepare::stage::StagePreparer;
     use crate::prepare::workspace::WorkspacePolicy;
     use crate::problem::{MapOp, ProblemComposition};
-    use crate::routines::{CubeRoutine, HypercubeRoutine, PlaneRoutine, UnitRoutine};
     use crate::settings::{
         CubeCompositionSettings, CubeDualContractGradSettings, HypercubeCompositionSettings,
         PlaneCompositionSettings, PlaneDualContractGradSettings, PlaneStageSettings, ScopeSettings,
@@ -1162,22 +1161,25 @@ mod tests {
         assert_eq!(joint_specs.role, DualContractGradRole::Joint);
         assert_eq!(joint_specs.visibility, causal);
 
+        let preparer = StagePreparer::new();
         // Cube ColGrad with heads_apart sets atomic_sum=true on GQA (group=2).
-        let cube_col = CubeRoutine::prepare(
-            &h100,
-            &col_stage,
-            &CubeCompositionSettings {
-                dual_contract_grad: Some(CubeDualContractGradSettings::Col {
-                    microkernel: CubeColGradMicrokernelSettings::DEFAULT,
-                    pipelining: Pipelining::SINGLE,
-                    heads_apart: true,
+        let cube_col = preparer
+            .prepare(
+                &h100,
+                &col_stage,
+                &ScopeSettings::Cube(CubeCompositionSettings {
+                    dual_contract_grad: Some(CubeDualContractGradSettings::Col {
+                        microkernel: CubeColGradMicrokernelSettings::DEFAULT,
+                        pipelining: Pipelining::SINGLE,
+                        heads_apart: true,
+                    }),
+                    ..CubeCompositionSettings::DEFAULT
                 }),
-                ..CubeCompositionSettings::DEFAULT
-            },
-            None,
-            true,
-        )
-        .expect("cube ColGrad heads_apart prepares on h100");
+                WorkspacePolicy::Absent,
+                None,
+                true,
+            )
+            .expect("cube ColGrad heads_apart prepares on h100");
         assert!(matches!(
             cube_col.blueprint.node_at(0),
             Some(MicrokernelNode::Contract(ContractMicrokernel::CubeDualGrad(node)))
@@ -1189,15 +1191,16 @@ mod tests {
             .into_iter()
             .filter(|s| s.dual_contract_grad.is_some_and(|d| d.heads_apart))
             .find_map(|s| {
-                HypercubeRoutine::prepare(
-                    &h100,
-                    &joint_stage,
-                    &s,
-                    WorkspacePolicy::Absent,
-                    None,
-                    true,
-                )
-                .ok()
+                preparer
+                    .prepare(
+                        &h100,
+                        &joint_stage,
+                        &ScopeSettings::Hypercube(s),
+                        WorkspacePolicy::Absent,
+                        None,
+                        true,
+                    )
+                    .ok()
             })
             .expect("at least one listed hypercube JointGrad setting prepares on h100");
         assert!(matches!(
@@ -1223,13 +1226,15 @@ mod tests {
             ),
         ];
 
+        let preparer = StagePreparer::new();
         for (name, hw) in profiles {
             for role in [DualContractGradRole::Row, DualContractGradRole::Col] {
                 let stage = build_backward_stage(&hw, role, F32, 2, BandVisibility::All);
-                let unit_res = UnitRoutine::prepare(
+                let unit_res = preparer.prepare(
                     &hw,
                     &stage,
-                    &UnitCompositionSettings::DEFAULT,
+                    &ScopeSettings::Unit(UnitCompositionSettings::DEFAULT),
+                    WorkspacePolicy::Absent,
                     None,
                     true,
                 );
@@ -1239,7 +1244,7 @@ mod tests {
                     unit_res.err()
                 );
 
-                let plane_setting = match role {
+                let plane_setting = ScopeSettings::Plane(match role {
                     DualContractGradRole::Row => PlaneCompositionSettings {
                         stage: Some(PlaneStageSettings::DualContractGrad(
                             PlaneDualContractGradSettings::Row {
@@ -1261,15 +1266,22 @@ mod tests {
                         ..PlaneCompositionSettings::DEFAULT
                     },
                     DualContractGradRole::Joint => unreachable!(),
-                };
-                if let Err(err) = PlaneRoutine::prepare(&hw, &stage, &plane_setting, None, false) {
+                });
+                if let Err(err) = preparer.prepare(
+                    &hw,
+                    &stage,
+                    &plane_setting,
+                    WorkspacePolicy::Absent,
+                    None,
+                    false,
+                ) {
                     assert!(
                         !err.is_broken(),
                         "{name} returned Broken on plane {role:?}: {err:?}"
                     );
                 }
 
-                let cube_setting = match role {
+                let cube_setting = ScopeSettings::Cube(match role {
                     DualContractGradRole::Row => CubeCompositionSettings {
                         dual_contract_grad: Some(CubeDualContractGradSettings::Row {
                             microkernel: CubeRowGradMicrokernelSettings::DEFAULT,
@@ -1286,8 +1298,15 @@ mod tests {
                         ..CubeCompositionSettings::DEFAULT
                     },
                     DualContractGradRole::Joint => unreachable!(),
-                };
-                if let Err(err) = CubeRoutine::prepare(&hw, &stage, &cube_setting, None, false) {
+                });
+                if let Err(err) = preparer.prepare(
+                    &hw,
+                    &stage,
+                    &cube_setting,
+                    WorkspacePolicy::Absent,
+                    None,
+                    false,
+                ) {
                     assert!(
                         !err.is_broken(),
                         "{name} returned Broken on cube {role:?}: {err:?}"
@@ -1295,7 +1314,7 @@ mod tests {
                 }
 
                 let prepared = PreparedLaunch::from_stage(
-                    StagePreparer::new()
+                    preparer
                         .prepare(
                             &hw,
                             &stage,
@@ -1316,10 +1335,10 @@ mod tests {
                 2,
                 BandVisibility::All,
             );
-            if let Err(err) = HypercubeRoutine::prepare(
+            if let Err(err) = preparer.prepare(
                 &hw,
                 &joint_stage,
-                &HypercubeCompositionSettings::DEFAULT,
+                &ScopeSettings::Hypercube(HypercubeCompositionSettings::DEFAULT),
                 WorkspacePolicy::Absent,
                 None,
                 false,

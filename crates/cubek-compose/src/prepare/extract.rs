@@ -255,7 +255,7 @@ impl<'a> ExtractedOperand<'a> {
     pub fn require_scalar_int(&self, why: &'static str) -> Result<ElemType, Decline> {
         let binding = self.binding_or(why)?;
         let elem = binding.storage_elem;
-        let is_int = matches!(elem, ElemType::Int(_) | ElemType::UInt(_));
+        let is_int = matches!(elem, ElemType::Int(_) | ElemType::UInt(_) | ElemType::Index);
         (self.spec.is_scalar && is_int)
             .then_some(elem)
             .ok_or(Decline::Unserved { why })
@@ -363,10 +363,11 @@ impl<'a> StageExtractor<'a> {
         elem_bytes: usize,
     ) {
         if binding.alignment_bytes > 0 {
-            let elems = (binding.alignment_bytes as usize) / elem_bytes;
             vectorization.require(VectorRequirement::Aligned {
                 operand,
-                alignment: ElemAlignment::dense_rows(elems.max(1)),
+                alignment: ElemAlignment::dense_rows(
+                    ((binding.alignment_bytes as usize) / elem_bytes).max(1),
+                ),
             });
         }
         let start = ElemAlignment::at_start(binding.placement.start_bytes, elem_bytes);
@@ -490,7 +491,7 @@ impl<'a> StageExtractor<'a> {
 
     /// Clamps `hw.dispatch_plane_size()` so `plane_count` planes fit within `max_units_per_cube`.
     pub fn clamped_plane_width(hw: &Hardware, plane_count: usize) -> u32 {
-        (hw.properties.hardware.max_units_per_cube / plane_count as u32)
+        (hw.properties.hardware.max_units_per_cube / plane_count.max(1) as u32)
             .min(hw.dispatch_plane_size())
             .max(1)
     }
@@ -888,6 +889,13 @@ mod tests {
             binding: Some(&u32_bind),
         };
         assert_eq!(scalar_u32.require_scalar_int(WHY), Ok(U32));
+
+        let index_bind = OperandBindingSpec::plain(TensorId::new(0), ElemType::Index);
+        let scalar_index = ExtractedOperand {
+            spec: &scalar_spec,
+            binding: Some(&index_bind),
+        };
+        assert_eq!(scalar_index.require_scalar_int(WHY), Ok(ElemType::Index));
 
         let scalar_f32 = ExtractedOperand {
             spec: &scalar_spec,

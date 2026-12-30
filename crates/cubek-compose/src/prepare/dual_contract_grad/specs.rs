@@ -241,7 +241,7 @@ impl DualContractGradSpecs {
     }
 
     /// Returns `Self::SUM` when `atomic` accumulation is active and `self.element` otherwise.
-    pub const fn grad_elem(&self, atomic: bool) -> ElemType {
+    pub const fn grad_elem_for_atomic(&self, atomic: bool) -> ElemType {
         match atomic {
             true => Self::SUM,
             false => self.element,

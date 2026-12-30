@@ -400,24 +400,19 @@ impl CubeStagedContractPreparer {
         cube_microkernel: &CubeStagedMatmulMicrokernel,
         partitioning: &TiledPartitioning,
         storage: &StageStorage,
+        lane_run: StagedLaneRun,
         out_extra: impl FnOnce(&mut Vectorization<MatmulOperand>),
     ) -> MatmulOperands<usize> {
         match item.blocks {
-            None => {
-                let mut vectorization = Vectorization::new();
-                microkernel.vectorize(&partitioning.cube_space(), &mut vectorization);
-                let lane_run = (cube_microkernel.staged() != StagedOperands::Both
-                    && cube_microkernel.plane().grid().depth.get() > 1)
-                    .then(|| cube_microkernel.plane().lane_run(hw))
-                    .flatten();
-                if let Some(elements) = lane_run {
-                    for operand in MatmulOperand::INPUTS {
-                        vectorization.require(VectorRequirement::Access { operand, elements });
-                    }
-                }
-                out_extra(&mut vectorization);
-                problem.resolve_float_widths(hw, microkernel, partitioning, vectorization)
-            }
+            None => resolve_plain_staged_widths(
+                hw,
+                problem,
+                microkernel,
+                cube_microkernel,
+                partitioning,
+                lane_run,
+                out_extra,
+            ),
             Some(_) => Self::widths_in_blocks(
                 hw,
                 problem,
@@ -826,6 +821,51 @@ fn check_staged_roles(
     )
 }
 
+/// Whether [`CubeStagedContractPreparer::resolve_staged_widths`] enforces the plane microkernel's
+/// `lane_run` access constraint on plain float inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedLaneRun {
+    /// Enforce the plane `lane_run` input vectorization constraint.
+    Apply,
+    /// Skip the plane `lane_run` input vectorization constraint.
+    Skip,
+}
+
+fn resolve_plain_staged_widths<MK: MatmulMicrokernel + Microkernel<CubeSpace = MatmulCubeSpace>>(
+    hw: &Hardware,
+    problem: &TiledContractProblem,
+    microkernel: &MK,
+    cube_microkernel: &CubeStagedMatmulMicrokernel,
+    partitioning: &TiledPartitioning,
+    lane_run: StagedLaneRun,
+    out_extra: impl FnOnce(&mut Vectorization<MatmulOperand>),
+) -> MatmulOperands<usize> {
+    let mut vectorization = Vectorization::new();
+    microkernel.vectorize(&partitioning.cube_space(), &mut vectorization);
+    if lane_run == StagedLaneRun::Apply {
+        require_lane_run(hw, cube_microkernel, &mut vectorization);
+    }
+    out_extra(&mut vectorization);
+    problem.resolve_float_widths(hw, microkernel, partitioning, vectorization)
+}
+
+fn require_lane_run(
+    hw: &Hardware,
+    cube_microkernel: &CubeStagedMatmulMicrokernel,
+    vectorization: &mut Vectorization<MatmulOperand>,
+) {
+    let Some(elements) = (cube_microkernel.staged() != StagedOperands::Both
+        && cube_microkernel.plane().grid().depth.get() > 1)
+        .then(|| cube_microkernel.plane().lane_run(hw))
+        .flatten()
+    else {
+        return;
+    };
+    for operand in MatmulOperand::INPUTS {
+        vectorization.require(VectorRequirement::Access { operand, elements });
+    }
+}
+
 fn resolve_cube_staged_widths(
     hw: &Hardware,
     read: &TiledContractProblem,
@@ -843,6 +883,7 @@ fn resolve_cube_staged_widths(
         microkernel,
         partitioning,
         storage,
+        StagedLaneRun::Apply,
         |_| {},
     );
     if let Some((region_align, region_start)) = region_output {

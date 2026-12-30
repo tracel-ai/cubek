@@ -16,8 +16,9 @@ pub type PartitioningArg = <Partitioning as LaunchArg>::RuntimeArg;
 ///
 /// Holds up to two inline [`TileTensor`] inputs, one optional runtime `f32` scalar leaf, two
 /// optional inline runtime `u32` scalar leaves, and an optional heap-boxed [`ExtraOperands`]
-/// extension (`in2..in5`, `raw_in0..raw_in1`, `u32_scalars`); absent slots compile away via
-/// [`ComptimeOption`] with zero heap allocation on single- and dual-input launches.
+/// extension (`in2..in5`, `raw_in0..raw_in2`, `bound`, `divmod0`, `u32_scalars`, `f32_scalars`);
+/// absent slots compile away via [`ComptimeOption`] with zero heap allocation on single- and
+/// dual-input launches.
 #[derive(CubeType, CubeLaunch)]
 #[allow(
     clippy::large_enum_variant,
@@ -34,8 +35,8 @@ pub struct KernelOperands {
     pub u32_scalar0: ComptimeOption<u32>,
     /// Optional inline runtime `u32` scalar leaf 1 (such as partial value count).
     pub u32_scalar1: ComptimeOption<u32>,
-    /// Optional extended operand bundle (`in2..in5`, `raw_in0..raw_in1`, `u32_scalars`), boxed to
-    /// a single pointer when absent.
+    /// Optional extended operand bundle (`in2..in5`, `raw_in0..raw_in2`, `bound`, `divmod0`,
+    /// `u32_scalars`, `f32_scalars`), boxed to a single pointer when absent.
     pub extra: ComptimeOption<ExtraOperands>,
 }
 
@@ -405,7 +406,7 @@ impl KernelOperandsLaunch {
         }
     }
 
-    pub(crate) fn has_split_scalars(&self, needs_second: bool) -> bool {
+    pub(crate) fn has_split_scalars_with_second(&self, needs_second: bool) -> bool {
         Self::option_ref(&self.u32_scalar0).is_some()
             && (!needs_second || Self::option_ref(&self.u32_scalar1).is_some())
     }
@@ -426,6 +427,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `in0` is `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`in0` is `ComptimeOption::None`).
     pub fn input0_element(&self) -> comptime_type!(ElemType) {
         self.in0.as_ref().unwrap().element()
     }
@@ -445,6 +450,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `in0` is `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`in0` is `ComptimeOption::None`).
     pub fn input0_tile(&self, partitioning: &Partitioning) -> Tile {
         unwrap_tile(&self.in0, partitioning)
     }
@@ -454,6 +463,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `in1` is `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`in1` is `ComptimeOption::None`).
     pub fn input1_tile(&self, partitioning: &Partitioning) -> Tile {
         unwrap_tile(&self.in1, partitioning)
     }
@@ -473,6 +486,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` and `extra.in2` are `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` or `extra.in2` is `ComptimeOption::None`).
     pub fn input2_element(&self) -> comptime_type!(ElemType) {
         self.input2_tensor().element()
     }
@@ -482,6 +499,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` and `extra.in2` are `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` or `extra.in2` is `ComptimeOption::None`).
     pub fn input2_tensor(&self) -> &TileTensor<'static> {
         self.extra_ref().in2.as_ref().unwrap()
     }
@@ -491,6 +512,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` and `extra.in2` are `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` or `extra.in2` is `ComptimeOption::None`).
     pub fn input2_tile(&self, partitioning: &Partitioning) -> Tile {
         unwrap_tile(&self.extra_ref().in2, partitioning)
     }
@@ -500,6 +525,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` and `extra.in3` are `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` or `extra.in3` is `ComptimeOption::None`).
     pub fn input3_tile(&self, partitioning: &Partitioning) -> Tile {
         unwrap_tile(&self.extra_ref().in3, partitioning)
     }
@@ -509,6 +538,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` and `extra.in4` are `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` or `extra.in4` is `ComptimeOption::None`).
     pub fn input4_tile(&self, partitioning: &Partitioning) -> Tile {
         unwrap_tile(&self.extra_ref().in4, partitioning)
     }
@@ -518,6 +551,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` and `extra.in5` are `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` or `extra.in5` is `ComptimeOption::None`).
     pub fn input5_tile(&self, partitioning: &Partitioning) -> Tile {
         unwrap_tile(&self.extra_ref().in5, partitioning)
     }
@@ -547,6 +584,11 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` and `extra.raw_in0` are `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` or `extra.raw_in0` is
+    /// `ComptimeOption::None`).
     pub fn raw_input0(&self) -> &RawTensor {
         unwrap_raw(&self.extra_ref().raw_in0)
     }
@@ -556,6 +598,11 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` and `extra.raw_in1` are `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` or `extra.raw_in1` is
+    /// `ComptimeOption::None`).
     pub fn raw_input1(&self) -> &RawTensor {
         unwrap_raw(&self.extra_ref().raw_in1)
     }
@@ -565,6 +612,11 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` and `extra.raw_in2` are `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` or `extra.raw_in2` is
+    /// `ComptimeOption::None`).
     pub fn raw_input2(&self) -> &RawTensor {
         unwrap_raw(&self.extra_ref().raw_in2)
     }
@@ -574,6 +626,11 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` and `extra.bound` are `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` or `extra.bound` is
+    /// `ComptimeOption::None`).
     pub fn nvfp4_bound(&self) -> &BoundScalar {
         self.extra_ref().bound.as_ref().unwrap()
     }
@@ -584,6 +641,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` is `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` is `ComptimeOption::None`).
     pub fn has_divmod0(&self) -> comptime_type!(bool) {
         self.extra_ref().divmod0.is_some()
     }
@@ -593,6 +654,11 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` and `extra.divmod0` are `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` or `extra.divmod0` is
+    /// `ComptimeOption::None`).
     pub fn divmod0(&self) -> FastDivmod<u32> {
         self.extra_ref().divmod0.unwrap()
     }
@@ -602,6 +668,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` is `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` is `ComptimeOption::None`).
     pub fn has_raw_input1(&self) -> comptime_type!(bool) {
         self.extra_ref().raw_in1.is_some()
     }
@@ -611,6 +681,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `extra` is `ComptimeOption::Some` and, when present, `extra.raw_in1` holds `u32` elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`extra` is `ComptimeOption::None`).
     pub fn optional_raw_input1_u32(&self) -> ComptimeOption<&Tensor<u32>> {
         self.extra_ref()
             .raw_in1
@@ -623,6 +697,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `f32_scalar` is `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`f32_scalar` is `ComptimeOption::None`).
     pub fn f32_scalar(&self) -> f32 {
         self.f32_scalar.unwrap()
     }
@@ -639,6 +717,11 @@ impl KernelOperands {
     ///
     /// - Either `index == 0 && self.f32_scalar.is_some()`, or `extra` is `ComptimeOption::Some`
     ///   and `index < extra.f32_scalars.len()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (inline slot absent and `extra` absent or `index`
+    /// out of bounds).
     pub fn f32_scalar_at(&self, #[comptime] index: usize) -> f32 {
         if comptime!(index == 0 && self.f32_scalar.is_some()) {
             self.f32_scalar.unwrap()
@@ -652,6 +735,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `u32_scalar0` is `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`u32_scalar0` is `ComptimeOption::None`).
     pub fn u32_scalar0(&self) -> u32 {
         self.u32_scalar0.unwrap()
     }
@@ -666,6 +753,10 @@ impl KernelOperands {
     /// # Assumptions
     ///
     /// - `u32_scalar1` is `ComptimeOption::Some` for this launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (`u32_scalar1` is `ComptimeOption::None`).
     pub fn u32_scalar1(&self) -> u32 {
         self.u32_scalar1.unwrap()
     }
@@ -682,6 +773,11 @@ impl KernelOperands {
     ///
     /// - Either the matching inline slot (`0` or `1`) is `ComptimeOption::Some`, or `extra` is
     ///   `ComptimeOption::Some` and `index < extra.u32_scalars.len()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `# Assumptions` is violated (inline slot absent and `extra` absent or `index`
+    /// out of bounds).
     pub fn u32_scalar(&self, #[comptime] index: usize) -> u32 {
         if comptime!(index == 0 && self.u32_scalar0.is_some()) {
             self.u32_scalar0.unwrap()
@@ -699,14 +795,17 @@ impl KernelOperands {
         #[comptime] present: bool,
     ) -> ComptimeOption<&Tensor<C>> {
         if present {
-            let raw = match slot {
-                0usize => self.raw_input0(),
-                1usize => self.raw_input1(),
-                _ => self.raw_input2(),
-            };
-            ComptimeOption::new_Some(raw.as_tensor::<C>())
+            ComptimeOption::new_Some(self.raw_input_tensor::<C>(slot))
         } else {
             ComptimeOption::new_None()
+        }
+    }
+
+    fn raw_input_tensor<C: CubePrimitive>(&self, #[comptime] slot: usize) -> &Tensor<C> {
+        match slot {
+            0usize => self.raw_input0().as_tensor::<C>(),
+            1usize => self.raw_input1().as_tensor::<C>(),
+            _ => self.raw_input2().as_tensor::<C>(),
         }
     }
 
