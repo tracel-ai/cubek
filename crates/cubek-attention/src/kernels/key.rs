@@ -13,7 +13,7 @@ use crate::kernels::{
 use cubecl::ir::ElemType;
 use cubecl::tile::launch::Decline;
 use cubecl::tile::layout::ElemAlignment;
-use cubecl::{self as cubecl, AutotuneKey};
+use cubecl::tune::{Anchor, AutotuneKey};
 use cubek_compose::settings::DualContractOperands;
 use serde::{Deserialize, Serialize};
 
@@ -58,8 +58,9 @@ impl AttentionKeyElements {
 /// # Guarantees
 ///
 /// A key built by [`at_depth`](Self::at_depth) from the problem a key states, at the key's own
-/// scoring, mask and keys, is that key, but for [`biased`](Self::biased), which it leaves unset.
-#[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize, AutotuneKey)]
+/// scoring, mask and keys, is that key, but for [`biased`](Self::biased) and
+/// [`lookahead`](Self::lookahead), which it leaves unset.
+#[derive(Hash, Eq, PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct AttentionKey {
     /// The element each operand is read in: a cache's keys and values may each be stored in
     /// another than the query's, which a routine reads differently, so a winner measured over one
@@ -79,7 +80,7 @@ pub struct AttentionKey {
     /// Key positions: the depth the call attends, as its caller states it, at its bucket
     /// ([`positions_bucket`](Self::positions_bucket)).
     pub key_count: usize,
-    #[autotune(anchor(exp(min = 1, max = 64, base = 2)))]
+    /// Sequences, rounded up to a power of a base the autotune level sets, from 1 to 64.
     pub batch_count: usize,
     /// Which keys a query sees: a causal mask and a window are part of the computation, not a
     /// detail of it.
@@ -102,9 +103,74 @@ pub struct AttentionKey {
     /// Whether the caller attaches a workspace: the routines keeping partials, counters or a
     /// converted query there decline a launch without one.
     pub has_workspace: bool,
+    /// Whether queries see past their own positions ([`with_lookahead`](Self::with_lookahead)): it
+    /// changes which steps go unchecked and what a stream walks. Left out of the encoding when
+    /// unset.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub lookahead: bool,
+}
+
+/// How a key rounds its count of sequences.
+const BATCH_ANCHOR: Anchor = Anchor {
+    max: Some(64),
+    min: Some(1),
+    base: Some(2),
+};
+
+impl AutotuneKey for AttentionKey {}
+
+impl core::fmt::Display for AttentionKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self, f)
+    }
 }
 
 impl AttentionKey {
+    /// The key of these fields, for queries that see no key past their own position. Written out
+    /// because the derived one takes every field, and each new one would break its callers.
+    #[allow(clippy::too_many_arguments, reason = "one argument a field")]
+    pub fn new(
+        elements: AttentionKeyElements,
+        head_count: usize,
+        kv_head_count: usize,
+        head_dim_count: usize,
+        value_dim_count: usize,
+        query_count: usize,
+        key_count: usize,
+        batch_count: usize,
+        visibility: AttentionVisibility,
+        scale: ScoreScale,
+        page_size: Option<usize>,
+        masked: bool,
+        biased: bool,
+        query_layout: QueryLayout,
+        has_workspace: bool,
+    ) -> Self {
+        Self {
+            elements,
+            head_count,
+            kv_head_count,
+            head_dim_count,
+            value_dim_count,
+            query_count,
+            key_count,
+            batch_count: BATCH_ANCHOR.round(batch_count),
+            visibility,
+            scale,
+            page_size,
+            masked,
+            biased,
+            query_layout,
+            has_workspace,
+            lookahead: false,
+        }
+    }
+
+    /// The same key, for queries that see past their own positions where `lookahead` holds.
+    pub fn with_lookahead(self, lookahead: bool) -> Self {
+        Self { lookahead, ..self }
+    }
+
     /// The key of `problem` scored as `scoring` says, masked where `masked` holds, over the first
     /// `depth_count` keys: its queries, its depth and the total of queries end to end at their
     /// buckets. `scoring` is the caller's: the problem's visibility is the one its query dimension
@@ -413,6 +479,17 @@ mod tests {
                 Some(ATTENTION_GROUP_UNEVEN)
             );
         }
+    }
+
+    /// A stored key is looked up by its bytes.
+    #[test]
+    fn a_key_without_a_lookahead_encodes_without_the_field() {
+        let key = AttentionKey::at_depth(&problem(8, 64, None), scoring(8), false, 64);
+        let mut bytes = Vec::new();
+
+        ciborium::ser::into_writer(&key, &mut bytes).expect("a key serializes");
+
+        assert!(!bytes.windows(9).any(|window| window == b"lookahead"));
     }
 
     /// **Both contractions, and nothing between them.** A roofline that counted one would be

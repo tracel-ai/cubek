@@ -631,6 +631,7 @@ fn launch_buffered_main(
         binding.distance_bias,
         RawTensorLaunch::u32(binding.lengths),
         query_ends,
+        binding.lookahead.map(RawTensorLaunch::u32),
         scalars,
         binding.scale,
     );
@@ -721,6 +722,7 @@ fn launch_hypercube_main(
                 binding.distance_bias,
                 RawTensorLaunch::u32(binding.lengths),
                 query_ends,
+                binding.lookahead.map(RawTensorLaunch::u32),
                 &scalars,
                 binding.scale,
             );
@@ -762,6 +764,7 @@ fn launch_hypercube_main(
                 binding.distance_bias,
                 RawTensorLaunch::u32(binding.lengths),
                 None,
+                binding.lookahead.map(RawTensorLaunch::u32),
                 &scalars,
                 binding.scale,
             );
@@ -1892,6 +1895,7 @@ mod tests {
                     binding.distance_bias,
                     RawTensorLaunch::u32(binding.lengths),
                     None,
+                    None,
                     &[binding.query_count, decode_problem.key_count as u32],
                     binding.scale,
                 );
@@ -2170,6 +2174,7 @@ mod tests {
                 binding.distance_bias,
                 RawTensorLaunch::u32(binding.lengths),
                 binding.query_ends.map(RawTensorLaunch::u32),
+                binding.lookahead.map(RawTensorLaunch::u32),
                 &[binding.query_count, max_q_blocks, problem.key_count as u32],
                 binding.scale,
             );

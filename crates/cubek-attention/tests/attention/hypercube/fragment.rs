@@ -12,10 +12,10 @@ use cubek_test_utils::ScopeChecker;
 use crate::attention::{
     AttentionCase, DECODE, DECODE_WIDE, DECODE_WINDOWED_LONG, DECODE_WINDOWED_LONG_PAGED,
     DECODE_WINDOWED_TINY_LONG, DECODES, DECODES_WIDE_FP8, DECODES_WIDE_PAGED,
-    DECODES_WIDE_PAGED_DISTANCE, Forward, PROMPT_PAGED_F32, PROMPT_SUNK_FP8, PROMPT_WIDE,
-    PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8,
-    PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
-    VERIFY_DISTANCE, VERIFY_HEAD_DIM_256, VERIFY_HEAD_DIM_256_FP8,
+    DECODES_WIDE_PAGED_DISTANCE, Forward, LOOKAHEADS, PROMPT_PAGED_F32, PROMPT_SUNK_FP8,
+    PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPTS, PROMPTS_DISTANCE,
+    PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR,
+    PROMPTS_WINDOWED_LONG_DISTANCE, VERIFY_DISTANCE, VERIFY_HEAD_DIM_256, VERIFY_HEAD_DIM_256_FP8,
 };
 
 /// The routine's lead, merged, on every prompt case.
@@ -325,4 +325,18 @@ fn hypercube_fragment_wide_multiwarp_and_last_arrival_match_host() {
         )
     });
     reused.check(reused.at(reused_settings, &[SKEWED_PAGED_FP8]));
+}
+
+/// The routine's lead under a lookahead, at the edges of its boxes.
+#[test]
+fn the_hypercube_fragment_routine_sees_its_lookahead() {
+    let forward = Forward::new(AttentionKernel::HypercubeFragmentPartial);
+    forward.check(forward.at_its_lead(&LOOKAHEADS));
+}
+
+/// The routine's lead under a lookahead, at the edges of its boxes.
+#[test]
+fn the_last_arrival_fragment_routine_sees_its_lookahead() {
+    let forward = Forward::new(AttentionKernel::HypercubeLastArrivalFragment);
+    forward.check(forward.at_its_lead(&LOOKAHEADS));
 }

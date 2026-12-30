@@ -334,6 +334,11 @@ impl<'a> AttentionBinder<'a> {
                 }
                 AdmittedQueries::Dense => None,
             },
+            lookahead: self
+                .tensors
+                .lookahead
+                .as_ref()
+                .map(|counts| counts.binding().clone().into_tensor_arg()),
             query_count: self.query_count() as u32,
             scale: self
                 .tensors

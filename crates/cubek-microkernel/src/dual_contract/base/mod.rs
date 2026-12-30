@@ -2,6 +2,7 @@ mod dimensions;
 mod distance_bias;
 mod microkernel;
 mod operand;
+mod query_lookahead;
 mod staging_count;
 mod visible_steps;
 mod work_item;
