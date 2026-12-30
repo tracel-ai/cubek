@@ -56,7 +56,7 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
         let scores = Tile::scratch::<EA>(
             walk,
             comptime!(vec![G, Q, S]),
-            comptime!(plan.storage(&plan.score_space())),
+            plan.storage(&plan.score_space()),
         );
         let factors = Tile::scratch::<EA>(
             walk,
@@ -64,7 +64,7 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
             comptime!(StageStorage::STRIDED),
         );
 
-        let sum = zeroed::<EA>(comptime!(plan.unit_sum_count()));
+        let sum = zeroed::<EA>(plan.unit_sum_count());
 
         let mut max = Array::<EA>::new(1usize);
         let mut total = Array::<EA>::new(1usize);
@@ -142,14 +142,14 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
     /// unit contracts its block of rows and keys along the head dim, a step of it at a time.
     fn score(&self, plane: &Region, keys: &Tile) {
         let plan = comptime!(self.plan);
-        let levels = comptime!(plan.score_levels());
+        let levels = plan.score_levels();
         let query = self
             .query
             .at(plane)
             .with_levels(PLANE_DEPTH, levels.clone());
         let keys = keys.with_levels(PLANE_DEPTH, levels.clone());
 
-        let mut scores = zeroed::<EA>(comptime!(plan.unit_score_count()));
+        let mut scores = zeroed::<EA>(plan.unit_score_count());
         for step in plane_walk(plan, comptime!(vec![Q, S, D]), levels) {
             score_step::<EA>(&mut scores, &step, &query, &keys, plan);
         }
@@ -162,12 +162,12 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
     /// `scores`, this unit's block of its plane's, written into the plane's window of them.
     fn write_scores(&self, plane: &Region, scores: &Array<EA>) {
         let plan = comptime!(self.plan);
-        let levels = comptime!(plan.score_block_levels());
+        let levels = plan.score_block_levels();
         let window = self
             .scores
             .at(plane)
             .with_levels(PLANE_DEPTH, levels.clone());
-        let keys = comptime!(plan.unit_key_count());
+        let keys = plan.unit_key_count();
 
         for cells in plane_walk(plan, comptime!(vec![Q, S]), levels).unrolled() {
             let score = scores[cells.coord(Q) * keys + cells.coord(S)];
@@ -200,7 +200,7 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
     ) {
         let plan = comptime!(self.plan);
         let keys = plan.stage_key_count;
-        let levels = comptime!(plan.owned_row_levels());
+        let levels = plan.owned_row_levels();
         let window = self
             .scores
             .at(plane)
@@ -249,12 +249,12 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
     /// This unit's rows of the sum multiplied by their factors.
     fn rescale(&mut self, plane: &Region) {
         let plan = comptime!(self.plan);
-        let levels = comptime!(plan.summed_row_levels());
+        let levels = plan.summed_row_levels();
         let window = self
             .factors
             .at(plane)
             .with_levels(PLANE_DEPTH, levels.clone());
-        let values = comptime!(plan.unit_value_count());
+        let values = plan.unit_value_count();
 
         for rows in plane_walk(plan, comptime!(vec![Q, DV]), levels).unrolled() {
             let row = rows.coord(Q);
@@ -274,7 +274,7 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
     /// Every row reads the same values, and every value of a row the same probability.
     fn add_values(&mut self, plane: &Region, values: &Tile) {
         let plan = comptime!(self.plan);
-        let levels = comptime!(plan.value_levels());
+        let levels = plan.value_levels();
         let probabilities = self
             .scores
             .at(plane)
@@ -290,10 +290,10 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
     fn add_step(&mut self, step: &Region, probabilities: &Tile, values: &Tile) {
         let plan = comptime!(self.plan);
         let (rows, keys) = comptime!((plan.units_along_values, plan.value_depth));
-        let columns = comptime!(plan.unit_value_count());
+        let columns = plan.unit_value_count();
         let define!(Staged) = plan.staged_value;
 
-        let mut weights = Array::<EA>::new(comptime!(rows * keys));
+        let mut weights = Array::<EA>::new(rows * keys);
         for cells in step.walk().unrolled() {
             let row = cells.coord(Q);
             for unit in &cells {
@@ -306,7 +306,7 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
         }
 
         for unit in &step.walk().region(0) {
-            let read = window_cells::<EA, Staged>(&values.at(&unit), comptime!(keys * columns));
+            let read = window_cells::<EA, Staged>(&values.at(&unit), keys * columns);
             #[unroll]
             for key in 0..keys {
                 #[unroll]
@@ -326,9 +326,9 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
     /// output.
     fn write_sum(&self, out: &Tile, scale: EA) {
         let plan = comptime!(self.plan);
-        let levels = comptime!(plan.output_levels());
+        let levels = plan.output_levels();
         let out = out.with_levels(PLANE_DEPTH, levels.clone());
-        let columns = comptime!(plan.unit_value_count());
+        let columns = plan.unit_value_count();
         let define!(Written) = plan.written;
 
         for rows in plane_walk(plan, comptime!(vec![Q, DV]), levels).unrolled() {
@@ -349,7 +349,7 @@ impl<EA: Float> CubeRegistersDualContract<EA> {
     /// this unit owns.
     fn write_row(&self, rows: &Tile, value: EA) {
         let plan = comptime!(self.plan);
-        let levels = comptime!(plan.owned_row_levels());
+        let levels = plan.owned_row_levels();
         let rows = rows.with_levels(PLANE_DEPTH, levels.clone());
         for row in plane_walk(plan, comptime!(vec![Q]), levels) {
             let mut row = rows.at(&row);
@@ -367,7 +367,7 @@ fn plane_walk(
     #[comptime] dimensions: Vec<Dimension>,
     #[comptime] levels: Vec<Level>,
 ) -> Walk {
-    Procedural::zero::<f32>(comptime!(plan.plane_space().subspace(&dimensions)))
+    Procedural::zero::<f32>(plan.plane_space().subspace(&dimensions))
         .tile::<f32>()
         .with_levels(PLANE_DEPTH, levels)
         .walk()
@@ -385,15 +385,15 @@ fn score_step<EA: Float>(
     #[comptime] plan: CubeStagedRegistersDualContractPlan,
 ) {
     let (row_count, key_count) = comptime!((plan.units_along_keys, plan.unit_key_count()));
-    let depth = comptime!(plan.score_depth);
+    let depth = plan.score_depth;
     let define!(Query) = plan.staged_query;
     let define!(Key) = plan.staged_key;
     let cells = step.walk();
 
-    let mut row_values = Array::<EA>::new(comptime!(row_count * depth));
+    let mut row_values = Array::<EA>::new(row_count * depth);
     #[unroll]
     for row in 0..row_count {
-        for unit in &cells.region(comptime!(row * key_count)) {
+        for unit in &cells.region(row * key_count) {
             let read = window_cells::<EA, Query>(&query.at(&unit), depth);
             #[unroll]
             for d in 0..depth {
@@ -402,7 +402,7 @@ fn score_step<EA: Float>(
         }
     }
 
-    let mut key_values = Array::<EA>::new(comptime!(key_count * depth));
+    let mut key_values = Array::<EA>::new(key_count * depth);
     #[unroll]
     for key in 0..key_count {
         for unit in &cells.region(key) {

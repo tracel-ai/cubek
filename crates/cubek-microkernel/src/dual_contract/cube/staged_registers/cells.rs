@@ -40,7 +40,7 @@ pub fn window_cells<EA: Float, Stored: Numeric>(
     for line in 0..line_count {
         let first = comptime!(line * width);
         let read = lines.read(line);
-        if comptime!(in_words) {
+        if in_words {
             place_half_words::<EA, Stored, W>(&mut cells, read, first);
         } else {
             place_lanes::<EA, Stored, W>(&mut cells, read, first);

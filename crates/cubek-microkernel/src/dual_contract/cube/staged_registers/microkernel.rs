@@ -36,7 +36,7 @@ pub fn cube_staged_registers_dual_contract_microkernel<EA: Float>(
     );
     sync_cube();
 
-    let seen_by_all = visible.seen_by_all(cube, comptime!(plan.query_count()));
+    let seen_by_all = visible.seen_by_all(cube, plan.query_count());
     let mut stages = Stages::smem_in(
         &walk,
         &key,
