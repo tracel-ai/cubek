@@ -10,11 +10,11 @@ use cubek_test_utils::ScopeChecker;
 
 use crate::attention::{
     AttentionCase, DECODE_WINDOWED_LONG_PAGED, DECODES, DECODES_WIDE_PAGED,
-    DECODES_WINDOWED_LONG_DISTANCE, Forward, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_MASKED,
-    PROMPT_PAGED_F32, PROMPT_SUNK_FP8, PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG,
-    PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED, PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8,
-    PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE, PROMPTS_WIDE_PAGED_FP8,
-    PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
+    DECODES_WINDOWED_LONG_DISTANCE, Forward, LOOKAHEAD_BESIDE_A_MASK, LOOKAHEAD_OVER_UNEQUAL_RUNS,
+    LOOKAHEADS, PROMPT, PROMPT_HEAD_DIM_256, PROMPT_MASKED, PROMPT_PAGED_F32, PROMPT_SUNK_FP8,
+    PROMPT_WIDE, PROMPT_WINDOWED_FIRST_LONG, PROMPT_WINDOWED_LONG, PROMPT_WINDOWED_LONG_PAGED,
+    PROMPTS, PROMPTS_DISTANCE, PROMPTS_WIDE_FP8, PROMPTS_WIDE_PAGED, PROMPTS_WIDE_PAGED_DISTANCE,
+    PROMPTS_WIDE_PAGED_FP8, PROMPTS_WIDE_PER_TENSOR, PROMPTS_WINDOWED_LONG_DISTANCE,
 };
 
 fn forward() -> Forward {
@@ -191,4 +191,24 @@ fn the_lead_adds_a_distance_bias() {
     forward.check(forward.at_its_lead(&PROMPTS_WINDOWED_LONG_DISTANCE));
     forward.check(forward.at_its_lead(&DECODES_WINDOWED_LONG_DISTANCE));
     forward.check(forward.at_its_lead(&PROMPTS_WIDE_PAGED_DISTANCE));
+}
+
+/// Every setting under a lookahead at the edges of its boxes, and beside a mask.
+#[test]
+fn every_setting_sees_its_lookahead() {
+    let forward = forward();
+    forward.check(forward.at_every_setting(&LOOKAHEADS));
+    forward.check(forward.at_every_setting(&[LOOKAHEAD_BESIDE_A_MASK]));
+}
+
+/// The lead under a lookahead over queries lying end to end, in runs of one length and of several.
+#[test]
+fn the_lead_sees_its_lookahead_over_queries_end_to_end() {
+    let forward = forward();
+    let end_to_end = LOOKAHEADS.map(|case| AttentionCase {
+        end_to_end: true,
+        ..case
+    });
+    forward.check(forward.at_its_lead(&end_to_end));
+    forward.check(forward.at_its_lead(&[LOOKAHEAD_OVER_UNEQUAL_RUNS]));
 }
