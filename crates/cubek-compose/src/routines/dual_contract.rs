@@ -57,10 +57,12 @@ fn visible_steps_from_operands(
     } else {
         ComptimeOption::new_None()
     };
+    let lookahead = operands.optional_raw_input2_u32();
     VisibleSteps::new(
         len, &run_ends, owner, row_count, step_count, mask, visibility,
     )
     .with_distance_bias(step_bias)
+    .with_lookahead(&lookahead)
 }
 
 /// Runs a unit-scope [`UnitDualContractNode`].
@@ -1632,7 +1634,14 @@ fn execute_hypercube_stream_staged_typed<
         comptime!((microkernel.cube().seq_q(), microkernel.cube().seq_kv()));
     let runtime = microkernel.runtime();
 
-    let longest = max_stream_key_steps(len, steps_total, seq_q, steps_per_block, visibility);
+    // A lookahead widens a box past what its window spans.
+    let has_lookahead = operands.has_raw_input2();
+    let walked = comptime!(if has_lookahead {
+        BandVisibility::All
+    } else {
+        visibility
+    });
+    let longest = max_stream_key_steps(len, steps_total, seq_q, steps_per_block, walked);
 
     let portion = partitioning.walk().portion_of(longest);
     for i in 0..portion.touched() {
