@@ -562,8 +562,8 @@ impl MicrokernelNode {
         let broken = [
             (program.load.is_some() && !has_addend, MISSING_ADDEND),
             (program.load.is_none() && has_addend, UNEXPECTED_ADDEND),
-            (program.writes_sum && !has_sum, MISSING_SUM_OUTPUT),
-            (!program.writes_sum && has_sum, UNEXPECTED_SUM_OUTPUT),
+            (program.writes_held && !has_sum, MISSING_SUM_OUTPUT),
+            (!program.writes_held && has_sum, UNEXPECTED_SUM_OUTPUT),
         ]
         .into_iter()
         .find_map(|(broken, condition)| broken.then_some(condition));

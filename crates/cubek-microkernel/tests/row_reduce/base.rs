@@ -57,7 +57,7 @@ impl RowReduceProgramKind {
         match self {
             Self::ResidualRmsNorm => RowReduceProgram {
                 load: Some(add_program()),
-                writes_sum: true,
+                writes_held: true,
                 ..Self::RmsNorm.program()
             },
             Self::RmsNorm => {
@@ -92,7 +92,7 @@ impl RowReduceProgramKind {
                 RowReduceProgram {
                     monoid: Monoid::Sum,
                     load: None,
-                    writes_sum: false,
+                    writes_held: false,
                     prologue: MapProgram {
                         input_count: 1,
                         inputs: [MapInputView::UNUSED; MAX_MAP_INPUT_COUNT],
@@ -145,7 +145,7 @@ impl RowReduceProgramKind {
                 RowReduceProgram {
                     monoid: Monoid::Max,
                     load: None,
-                    writes_sum: false,
+                    writes_held: false,
                     prologue: identity,
                     scalar_post: MapProgram {
                         input_count: 3,

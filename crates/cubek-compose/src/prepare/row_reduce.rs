@@ -1014,7 +1014,7 @@ fn compile_row_reduce_program(
     extractor: &StageExtractor<'_>,
     reduce: &ReduceNodeInfo,
     add: Option<LeadingAdd>,
-    writes_sum: bool,
+    writes_held: bool,
     primary_id: TensorId,
     aux_id: Option<TensorId>,
     scalar_id: Option<TensorId>,
@@ -1078,7 +1078,7 @@ fn compile_row_reduce_program(
     Ok(RowReduceProgram {
         monoid: reduce.monoid,
         load,
-        writes_sum,
+        writes_held,
         prologue,
         scalar_post,
         epilogue,

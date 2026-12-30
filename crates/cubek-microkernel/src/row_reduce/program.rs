@@ -7,7 +7,7 @@ use cubecl::tile::Monoid;
 ///
 /// - `load` reads only input slots `0` (the input element) and `1` (the addend element), both in
 ///   `f32`.
-/// - `writes_sum` is set only beside a `load`.
+/// - `writes_held` is set only beside a `load`.
 /// - `prologue` reads only input slot `0` (the held element `x` in `f32`).
 /// - `scalar_post` reads only input slots `0` (reduced scalar), `1` (optional runtime `f32`
 ///   scalar `scalar0`, active when `has_scalar_input`), and `2` (row extent cast to `f32`).
@@ -22,7 +22,7 @@ pub struct RowReduceProgram {
     /// input's element before anything reads it. Without it the held row is the input.
     pub load: Option<MapProgram>,
     /// Whether the held row is written too: a launch binds a second output exactly then.
-    pub writes_sum: bool,
+    pub writes_held: bool,
     /// Per-element prologue evaluated in `f32` over `Input(0) = x` before reduction.
     pub prologue: MapProgram,
     /// Per-row scalar post-reduction program evaluated in `f32` over
@@ -81,7 +81,7 @@ impl RowReduceProgram {
         Self {
             monoid: Monoid::Max,
             load: None,
-            writes_sum: false,
+            writes_held: false,
             prologue: identity,
             scalar_post: MapProgram {
                 input_count: 3,
