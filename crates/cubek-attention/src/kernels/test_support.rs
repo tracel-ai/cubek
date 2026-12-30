@@ -144,7 +144,6 @@ pub fn qwen_key(queries: usize, keys: usize) -> AttentionKey {
     let f16 = ElemType::Float(FloatKind::F16);
     let visibility = AttentionVisibility::new(queries > 1, None, QueryPlacement::Last);
     let biased = false;
-    let lookahead = false;
     AttentionKey::new(
         AttentionKeyElements::one(f16),
         32,
@@ -163,7 +162,6 @@ pub fn qwen_key(queries: usize, keys: usize) -> AttentionKey {
             dimension: QueryDimension::new(queries, visibility),
         },
         false,
-        lookahead,
     )
 }
 

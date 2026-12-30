@@ -640,15 +640,15 @@ impl AttentionTensors {
     /// [`ATTENTION_PACKED_UNREAD`] over a packed cache.
     pub fn key_at_depth(&self, depth_count: usize) -> Result<AttentionKey, Decline> {
         self.float_cache()?;
+        let key = AttentionKey::at_depth(
+            &self.problem,
+            self.scoring,
+            self.mask.is_some(),
+            depth_count,
+        );
         Ok(AttentionKey {
             biased: self.distance_bias.is_some(),
-            lookahead: self.lookahead.is_some(),
-            ..AttentionKey::at_depth(
-                &self.problem,
-                self.scoring,
-                self.mask.is_some(),
-                depth_count,
-            )
+            ..key.with_lookahead(self.lookahead.is_some())
         })
     }
 
