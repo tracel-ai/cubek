@@ -4,9 +4,12 @@ use cubecl::client::Client;
 use cubecl::ir::ElemType;
 use cubecl::server::Handle;
 use cubecl::std::tensor::TensorHandle;
+use cubecl::tile::Dimension;
 use cubecl::tile::launch::Decline;
 use cubecl::zspace::{Shape, Strides, shape};
 use cubek_matmul::kernels::tensor::{PlainTensor, StoredTensor};
+use cubek_matmul::tiled::storage::{StorageLevels, tile, untile};
+use cubek_microkernel::row_store::{ROWS, WIDTH};
 use cubek_rms_norm::kernels::{
     RMS_NORM_OUTPUT_UNREAD, RmsNormCall, RmsNormCandidate, RmsNormTensors,
 };
@@ -24,6 +27,12 @@ const WIDE_DIM: usize = 5120;
 const BLOCKED_DIM: usize = 192;
 const TENSOR_SCALE: f32 = 1.0 / 256.0;
 const PACKED_TOLERANCE: f32 = 0.3;
+/// No norm or sum of these cases, so a cell no launch wrote shows.
+const UNWRITTEN: f32 = -7.0;
+/// The NVFP4 spelling of `-6` in every value of a word, and the `ue4m3` block scale of `256` that
+/// undoes [`TENSOR_SCALE`].
+const UNWRITTEN_WORD_BYTE: u8 = 0xff;
+const UNWRITTEN_SCALE_BYTE: u8 = 0x78;
 
 #[test]
 fn plane_routine_normalizes_the_residual_sum() {
@@ -80,6 +89,24 @@ fn every_scope_normalizes_the_residual_sum_of_laid_out_tensors() {
         })
         .collect::<Vec<_>>();
     LaidOutResidualRmsNorm.check(cases);
+}
+
+#[test]
+fn plane_routine_writes_the_residual_sum_norm_in_tiles() {
+    let hw = hardware();
+    TiledResidualRmsNorm.check(tiled_cases(RmsNormCandidate::list_plane(&hw)));
+}
+
+#[test]
+fn cube_routine_writes_the_residual_sum_norm_in_tiles() {
+    let hw = hardware();
+    TiledResidualRmsNorm.check(tiled_cases(RmsNormCandidate::list_cube(&hw)));
+}
+
+#[test]
+fn cube_groups_routine_writes_the_residual_sum_norm_in_tiles() {
+    let hw = hardware();
+    TiledResidualRmsNorm.check(tiled_cases(RmsNormCandidate::list_cube_groups(&hw)));
 }
 
 fn hardware() -> Hardware {
@@ -142,12 +169,8 @@ impl ResidualCase {
     /// Dense, as the tensors take it: an allocator may pad the rows of an uneven width.
     fn sum_buffer(&self, client: &Client) -> Option<TensorHandle> {
         let Rows { rows, dim, .. } = self.rows;
-        self.sum_written.then(|| {
-            TestInput::builder(client.clone(), shape![rows, dim])
-                .dtype(self.element)
-                .custom(vec![0.0; rows * dim])
-                .generate_without_host_data()
-        })
+        self.sum_written
+            .then(|| unwritten(client, shape![rows, dim], self.element))
     }
 
     fn written_sum(sum: Option<TensorHandle>) -> Option<Written> {
@@ -198,6 +221,24 @@ fn cases<const N: usize>(
         }
     }
     cases
+}
+
+/// A dense tensor of `shape` holding [`UNWRITTEN`].
+fn unwritten(client: &Client, shape: Shape, element: ElemType) -> TensorHandle {
+    let values = vec![UNWRITTEN; shape.num_elements()];
+    TestInput::builder(client.clone(), shape)
+        .dtype(element)
+        .custom(values)
+        .generate_without_host_data()
+}
+
+/// `out`, its words and block scales decoding to a wrong value wherever a launch leaves them.
+fn unwritten_nvfp4(client: &Client, mut out: Nvfp4Out) -> Nvfp4Out {
+    let word_bytes = out.rows * out.words.strides()[0] * size_of::<u32>();
+    out.words.handle = client.create_from_slice(&vec![UNWRITTEN_WORD_BYTE; word_bytes]);
+    let scale_count = out.scales.shape().num_elements();
+    out.scales.handle = client.create_from_slice(&vec![UNWRITTEN_SCALE_BYTE; scale_count]);
+    out
 }
 
 /// A refused sum buffer is a fault of the case, never a reason to skip it.
@@ -262,7 +303,7 @@ impl ScopeChecker for PackedResidualRmsNorm {
     fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
         let Rows { rows, dim, .. } = case.rows;
         let (call, residual) = case.call(client);
-        let out = Nvfp4Out::new(client, rows, dim, TENSOR_SCALE);
+        let out = unwritten_nvfp4(client, Nvfp4Out::new(client, rows, dim, TENSOR_SCALE));
         let stored = StoredTensor::new(
             PlainTensor::from_handle(out.words.clone()),
             PlainTensor::from_handle(out.scales.clone()),
@@ -407,7 +448,8 @@ impl ScopeChecker for LaidOutResidualRmsNorm {
             epsilon: EPSILON,
         };
         let residual = PlainTensor::from_handle(case.residual(client, values.residual()));
-        let sum = case.dense(client, vec![0.0; LaidOutCase::ROWS * ODD_DIM], case.lead());
+        let unwritten_sum = vec![UNWRITTEN; LaidOutCase::ROWS * ODD_DIM];
+        let sum = case.dense(client, unwritten_sum, case.lead());
         let launched = case
             .candidate
             .launch_residual(&call, residual, Some(sum.clone()));
@@ -439,5 +481,149 @@ impl ScopeChecker for LaidOutResidualRmsNorm {
             "sum" => 0.0,
             _ => self.tolerance(case),
         }
+    }
+}
+
+/// A norm written in tiles: the matrix, the tiles it is stored in, and the batch entries the rows
+/// come in.
+#[derive(Debug, Clone, Copy)]
+struct TiledShape {
+    rows: usize,
+    dim: usize,
+    tiles: &'static [(Dimension, usize)],
+    entries: usize,
+}
+
+/// A stored tile divides what it cuts, so the width no tile divides has only its rows in tiles.
+const TILED_SHAPES: [TiledShape; 3] = [
+    TiledShape {
+        rows: 8,
+        dim: 112,
+        tiles: &[(WIDTH, 16), (ROWS, 8)],
+        entries: 1,
+    },
+    TiledShape {
+        rows: 6,
+        dim: ODD_DIM,
+        tiles: &[(ROWS, 2)],
+        entries: 1,
+    },
+    TiledShape {
+        rows: 6,
+        dim: 112,
+        tiles: &[(WIDTH, 16), (ROWS, 2)],
+        entries: 2,
+    },
+];
+
+#[derive(Clone)]
+struct TiledCase {
+    values: ResidualCase,
+    shape: TiledShape,
+}
+
+impl core::fmt::Debug for TiledCase {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?} {:?}", self.values, self.shape)
+    }
+}
+
+impl TiledCase {
+    /// The shape the input, the residual and the sum take.
+    fn input_shape(&self) -> Shape {
+        let TiledShape {
+            rows, dim, entries, ..
+        } = self.shape;
+        match entries {
+            1 => shape![rows, dim],
+            entries => shape![entries, rows / entries, dim],
+        }
+    }
+}
+
+fn tiled_cases(candidates: Vec<RmsNormCandidate>) -> Vec<TiledCase> {
+    let mut cases = Vec::new();
+    for candidate in candidates {
+        for element in [F32, F16] {
+            for shape in TILED_SHAPES {
+                let values = ResidualCase {
+                    candidate: candidate.clone(),
+                    element,
+                    rows: Rows::new(shape.rows, shape.dim),
+                    sum_written: true,
+                };
+                cases.push(TiledCase { values, shape });
+            }
+        }
+    }
+    cases
+}
+
+/// Only the launch of a tiled case may decline: a refusal to stage it fails the test.
+fn staged<T>(case: &TiledCase, staged: Result<T, Decline>) -> T {
+    staged.unwrap_or_else(|why| panic!("{case:?} refused before its launch: {why:?}"))
+}
+
+struct TiledResidualRmsNorm;
+
+impl ScopeChecker for TiledResidualRmsNorm {
+    type Case = TiledCase;
+
+    fn launch(&self, client: &Client, case: &Self::Case) -> Result<Vec<Written>, Decline> {
+        let values = &case.values;
+        let Rows { rows, dim, .. } = values.rows;
+        let element = values.element;
+        let tensor = |data, shape: Shape| RmsNorm::tensor(client, data, shape, element);
+        let storage = StorageLevels::new(case.shape.tiles).grid(&[WIDTH, ROWS]);
+        let dense = unwritten(client, shape![rows, dim], element);
+        let out = tile(
+            client,
+            dense.binding(),
+            &[ROWS, WIDTH],
+            element,
+            None,
+            storage,
+        )
+        .expect("the tiles divide what they cut");
+        let sum = unwritten(client, case.input_shape(), element);
+        let hw = Hardware::from_client(client);
+        let tensors = RmsNormTensors::tiled(
+            client,
+            &hw,
+            tensor(values.rows.input(), case.input_shape()),
+            tensor(values.rows.weight(), shape![dim]),
+            PlainTensor::from_handle(out.clone()),
+        );
+        let tensors = staged(case, tensors).with_residual(
+            &hw,
+            tensor(values.residual(), case.input_shape()),
+            Some(sum.clone()),
+        );
+        let tensors = staged(case, tensors);
+        values.candidate.launch_staged(&tensors, EPSILON)?;
+        let out = Written {
+            name: "out",
+            tensor: untile(client, out.binding(), element).expect("a float matrix untiles"),
+            host: HostDataType::F32,
+        };
+        Ok([out]
+            .into_iter()
+            .chain(ResidualCase::written_sum(Some(sum)))
+            .collect())
+    }
+
+    fn reference(&self, case: &Self::Case) -> Vec<HostData> {
+        let values = &case.values;
+        let norm = values.rows.reference_of(values.sum(), values.element);
+        let sum = HostData::row_major(HostDataVec::F32(values.sum()), case.input_shape());
+        vec![norm, sum]
+    }
+
+    fn tolerance(&self, case: &Self::Case) -> f32 {
+        ResidualRmsNorm.tolerance(&case.values)
+    }
+
+    fn tolerance_of(&self, case: &Self::Case, name: &'static str) -> f32 {
+        ResidualRmsNorm.tolerance_of(&case.values, name)
     }
 }

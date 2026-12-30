@@ -25,7 +25,7 @@ use cubek_std::routine::EstimatedProblem;
 
 use crate::kernels::{
     RmsNormBinding, RmsNormCall, RmsNormKey, RmsNormPrepared, RmsNormRoutineProblem,
-    RmsNormSinkLaunch, RmsNormTensors,
+    RmsNormRowsOutput, RmsNormSinkLaunch, RmsNormTensors,
 };
 
 /// What a sink launch declines: zero rows, which no grid spawns and no sink takes.
@@ -277,7 +277,11 @@ impl RmsNormCandidate {
     /// # Errors
     ///
     /// Returns [`Decline`] when this setting cannot run on the device.
-    pub fn launch_staged(&self, tensors: &RmsNormTensors, epsilon: f32) -> Result<(), Decline> {
+    pub fn launch_staged<Out: RmsNormRowsOutput<Operand = Bound>>(
+        &self,
+        tensors: &RmsNormTensors<Out>,
+        epsilon: f32,
+    ) -> Result<(), Decline> {
         self.launch_buffered(epsilon, tensors, |prepared| tensors.bind_norm(prepared))
     }
 
@@ -333,7 +337,7 @@ impl RmsNormCandidate {
             call.weight.clone(),
             out,
         )?;
-        self.launch_buffered(call.epsilon, &tensors, |prepared| tensors.bind(prepared))
+        self.launch_staged(&tensors, call.epsilon)
     }
 
     /// Launches and encodes into a quantized [`StoredTensor`] output `out`.
