@@ -3,15 +3,12 @@
 use cubecl::tile::launch::{Destination, ServedDestination, ServedDestinationExpand, TileOperand};
 use cubecl::tile::space::ComputeScope;
 use cubecl::tile::stage::Pipelining;
-use cubecl::tile::{Dimension, Partitioning, Region, StageStorage, Stages, Tile};
+use cubecl::tile::{Partitioning, Region, StageStorage, Stages, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
 use cubek_microkernel::fft::cube::CubeFftMicrokernel;
 use cubek_microkernel::map::cube::{CubeMapMicrokernel, CubeTileCastMicrokernel};
 use cubek_microkernel::map::procedural::separable_weights;
-use cubek_microkernel::matmul::cube::{
-    CubeShuffleMatmulResolved, CubeStagedIntegerMatmulResolved, CubeStagedMatmulResolved,
-    CubeStagedRegistersMatmulResolved,
-};
+use cubek_microkernel::matmul::cube::CubeShuffleMatmulResolved;
 use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue, MatmulOperands, MatmulRead};
 use cubek_microkernel::radix_top_k::cube::CubeRadixTopKMicrokernel;
 use cubek_microkernel::reduce::cube::CubeStagedReduceMicrokernel;
@@ -23,7 +20,7 @@ use cubek_microkernel::row_reduce::cube::{
     CubeGroupsRowReduceMicrokernel, CubeRowReduceMicrokernel,
 };
 use cubek_microkernel::row_reduce::{R, window_optional};
-use cubek_microkernel::row_store::CubeStage;
+use cubek_microkernel::row_store::RowStore;
 use cubek_microkernel::window_reduce::cube::CubeWindowReduceMicrokernel;
 
 use crate::blueprint::CompositionBlueprint;
@@ -38,7 +35,7 @@ use crate::planning::{
 use crate::routines::cube::region_destination::RegionMapServedDestination;
 use crate::routines::dual_contract::{elem_type_of, execute_cube_dual_contract};
 use crate::routines::dual_contract_grad::execute_cube_dual_grad;
-use crate::routines::reduce_input::serve_reduce_input;
+use crate::routines::reduce_input::{resolve_top_k, serve_bias_tile, serve_reduce_input};
 
 /// Runs a cube-scope [`CompositionBlueprint`] over `operands`, delivering its output through
 /// destination `O` at vector width `VO`.
@@ -53,7 +50,7 @@ use crate::routines::reduce_input::serve_reduce_input;
 /// - `operands.in1`: right-hand or auxiliary input tile tensor bound through `partitioning`.
 /// - `operands.f32_scalar`, `operands.u32_scalar0`, `operands.u32_scalar1`, `operands.extra`:
 ///   optional runtime scalar leaves and boxed extended operand bundle (`in2..in5`,
-///   `raw_in0..raw_in1`, `u32_scalars`).
+///   `raw_in0..raw_in2`, `bound`, `divmod0`, `u32_scalars`, `f32_scalars`).
 /// - `unbound_in`: optional caller-bound [`TileOperand`] input used by fused reduction launches.
 /// - `dest`: destination operand `O::Arg<E>` (buffer, TMA store descriptor, external sink, or
 ///   region handoff) served at vector width `VO`; must not alias any input operand.
@@ -87,44 +84,29 @@ pub fn cube_composition_kernel<
     let served = O::serve::<E, VO>(dest, &partitioning);
     let aux0: ComptimeOption<Tile> = aux_out.map(|tensor| tensor.tile_mut(&partitioning));
     let node_count = blueprint.step_count();
+    let storage = comptime!(blueprint.storage().clone());
 
     #[unroll]
     for node_index in 0..node_count {
         match blueprint.step_at(node_index) {
-            MicrokernelNode::Contract(ContractMicrokernel::CubeStaged(walk)) => {
-                run_cube_staged::<EA, O::Served<E>>(
-                    operands,
-                    &served,
-                    &partitioning,
-                    *walk,
-                    blueprint.storage().clone(),
-                );
-            }
-            MicrokernelNode::Contract(ContractMicrokernel::CubeStagedRegisters(walk)) => {
-                run_cube_staged_registers::<EA, O::Served<E>>(
-                    operands,
-                    &served,
-                    &partitioning,
-                    walk,
-                    blueprint.storage().clone(),
-                );
-            }
-            MicrokernelNode::Contract(ContractMicrokernel::CubeStagedInteger(walk)) => {
-                run_cube_staged_integer::<EA, O::Served<E>>(
-                    operands,
-                    &served,
-                    &partitioning,
-                    walk,
-                    blueprint.storage().clone(),
-                );
-            }
+            MicrokernelNode::Contract(
+                contract @ (ContractMicrokernel::CubeStaged(_)
+                | ContractMicrokernel::CubeStagedRegisters(_)
+                | ContractMicrokernel::CubeStagedInteger(_)),
+            ) => run_cube_staged_step::<EA, O::Served<E>>(
+                operands,
+                &served,
+                &partitioning,
+                contract,
+                storage.clone(),
+            ),
             MicrokernelNode::Contract(ContractMicrokernel::CubeStagedEpilogue(node)) => {
                 run_cube_staged_epilogue::<EA, E, O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
                     *node,
-                    blueprint.storage().clone(),
+                    storage.clone(),
                 );
             }
             MicrokernelNode::Contract(ContractMicrokernel::CubeRegionContract(node)) => {
@@ -134,7 +116,7 @@ pub fn cube_composition_kernel<
                     raw_outputs,
                     &partitioning,
                     *node,
-                    blueprint.storage().clone(),
+                    storage.clone(),
                 );
             }
             MicrokernelNode::Contract(ContractMicrokernel::CubeShuffle {
@@ -161,7 +143,7 @@ pub fn cube_composition_kernel<
                     &aux0,
                     &partitioning,
                     *node,
-                    blueprint.storage().clone(),
+                    storage.clone(),
                 );
             }
             MicrokernelNode::Contract(ContractMicrokernel::CubeDualGrad(node)) => {
@@ -175,41 +157,33 @@ pub fn cube_composition_kernel<
                 );
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeRow { microkernel, store }) => {
-                let stage = comptime!(
-                    store.cube_stage(&blueprint.partitioning().box_of(ComputeScope::Cube))
-                );
                 run_cube_row_reduce::<O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
+                    blueprint.clone(),
                     *microkernel,
-                    stage,
+                    store,
                 );
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeGroupsRow { microkernel, store }) => {
-                let (group_count, stage) = comptime!({
-                    let cube_box = blueprint.partitioning().box_of(ComputeScope::Cube);
-                    (cube_box.extent(R), store.cube_stage(&cube_box))
-                });
                 run_cube_groups_row_reduce::<O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
+                    blueprint.clone(),
                     *microkernel,
-                    group_count,
-                    stage,
+                    store,
                 );
             }
             MicrokernelNode::Map(MapMicrokernel::Cube { microkernel, store }) => {
-                let stage = comptime!(
-                    store.cube_stage(&blueprint.partitioning().box_of(ComputeScope::Cube))
-                );
                 run_cube_map::<O::Served<E>>(
                     operands,
                     &served,
                     &partitioning,
+                    blueprint.clone(),
                     *microkernel,
-                    stage,
+                    store,
                     comptime!(elements[1]),
                 );
             }
@@ -217,21 +191,13 @@ pub fn cube_composition_kernel<
                 run_cube_tile_cast::<O::Served<E>>(operands, &served, &partitioning, microkernel);
             }
             MicrokernelNode::DomainTransform(domain) => {
-                if let DomainTransformMicrokernel::CubeFft(microkernel) = *domain {
-                    let (work_dim, items_per_cube) = comptime!({
-                        let p = blueprint.partitioning();
-                        let d = p.space().dimension_at(0);
-                        (d, p.box_of(ComputeScope::Cube).extent(d))
-                    });
-                    run_cube_fft(
-                        operands,
-                        raw_outputs,
-                        &partitioning,
-                        microkernel,
-                        work_dim,
-                        items_per_cube,
-                    );
-                }
+                run_cube_domain_transform(
+                    operands,
+                    raw_outputs,
+                    &partitioning,
+                    blueprint.clone(),
+                    *domain,
+                );
             }
             MicrokernelNode::Reduce(ReduceMicrokernel::CubeStaged(microkernel)) => {
                 run_cube_reduce::<EL, EA, E, ER, VO, O::Served<E>, I>(
@@ -269,74 +235,48 @@ pub fn cube_composition_kernel<
 }
 
 #[cube]
-fn run_cube_staged<EA: Numeric, D: ServedDestination>(
+fn run_cube_staged_step<EA: Numeric, D: ServedDestination>(
     operands: &KernelOperands,
     served: &D,
     partitioning: &Partitioning,
-    #[comptime] walk: CubeStagedMatmulResolved,
+    #[comptime] contract: ContractMicrokernel,
     #[comptime] storage: StageStorage,
 ) {
     let a = operands.input0_tile(partitioning);
     let b = operands.input1_tile(partitioning);
 
     for cube in partitioning {
+        let a_cube = a.at(&cube);
         let b_cube = b.at(&cube);
-        walk.runtime().matmul::<EA, D>(
-            cube.walk_within(&b_cube),
-            &a.at(&cube),
-            &b_cube,
-            served,
-            &cube,
-            storage.clone(),
-        );
-    }
-}
-
-#[cube]
-fn run_cube_staged_registers<EA: Numeric, D: ServedDestination>(
-    operands: &KernelOperands,
-    served: &D,
-    partitioning: &Partitioning,
-    #[comptime] walk: CubeStagedRegistersMatmulResolved,
-    #[comptime] storage: StageStorage,
-) {
-    let a = operands.input0_tile(partitioning);
-    let b = operands.input1_tile(partitioning);
-
-    for cube in partitioning {
-        let b_cube = b.at(&cube);
-        walk.runtime().matmul::<EA, D>(
-            cube.walk_within(&b_cube),
-            &a.at(&cube),
-            &b_cube,
-            served,
-            &cube,
-            storage.clone(),
-        );
-    }
-}
-
-#[cube]
-fn run_cube_staged_integer<EA: Numeric, D: ServedDestination>(
-    operands: &KernelOperands,
-    served: &D,
-    partitioning: &Partitioning,
-    #[comptime] walk: CubeStagedIntegerMatmulResolved,
-    #[comptime] storage: StageStorage,
-) {
-    let a = operands.input0_tile(partitioning);
-    let b = operands.input1_tile(partitioning);
-
-    for cube in partitioning {
-        let b_cube = b.at(&cube);
-        walk.runtime().matmul::<EA, D>(
-            cube.walk_within(&b_cube),
-            &a.at(&cube),
-            &b_cube,
-            served,
-            &cube,
-            storage.clone(),
-        );
+        let steps = cube.walk_within(&b_cube);
+        let stage_storage = storage.clone();
+        match contract.clone() {
+            ContractMicrokernel::CubeStaged(walk) => walk.runtime().matmul::<EA, D>(
+                steps,
+                &a_cube,
+                &b_cube,
+                served,
+                &cube,
+                stage_storage,
+            ),
+            ContractMicrokernel::CubeStagedRegisters(walk) => walk.runtime().matmul::<EA, D>(
+                steps,
+                &a_cube,
+                &b_cube,
+                served,
+                &cube,
+                stage_storage,
+            ),
+            ContractMicrokernel::CubeStagedInteger(walk) => walk.runtime().matmul::<EA, D>(
+                steps,
+                &a_cube,
+                &b_cube,
+                served,
+                &cube,
+                stage_storage,
+            ),
+            _ => {}
+        }
     }
 }
 
@@ -352,17 +292,7 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
     let input = operands.input0_tile(partitioning);
     let rhs = operands.input1_tile(partitioning);
     let out = served.tile();
-    let bias: ComptimeOption<Tile> = match node.epilogue {
-        ContractEpilogue::BiasAdd { dim } => {
-            let epilogue = comptime!(BiasEpilogue::new(dim));
-            ComptimeOption::new_Some(epilogue.runtime().bias_tile::<EO>(
-                operands.input2_tensor(),
-                partitioning,
-                node.bias_dims.clone(),
-            ))
-        }
-        ContractEpilogue::None => ComptimeOption::new_None(),
-    };
+    let bias = serve_bias_tile::<EO>(operands, partitioning, node.epilogue, node.bias_dims);
 
     for cube in partitioning {
         node.walk.runtime().matmul::<EA, D>(
@@ -373,16 +303,27 @@ fn run_cube_staged_epilogue<EA: Numeric, E: Numeric, D: ServedDestination>(
             &cube,
             storage.clone(),
         );
-        #[comptime]
-        match node.epilogue {
-            ContractEpilogue::BiasAdd { dim } => {
-                let epilogue = comptime!(BiasEpilogue::new(dim));
-                epilogue
-                    .runtime()
-                    .apply_cube_bias::<EO>(&bias, &out, &cube, node.walk.drain());
-            }
-            ContractEpilogue::None => {}
+        apply_cube_epilogue::<EO>(&bias, &out, &cube, node.epilogue, node.walk.drain());
+    }
+}
+
+#[cube]
+fn apply_cube_epilogue<EO: Float>(
+    bias: &ComptimeOption<Tile>,
+    out: &Tile,
+    cube: &Region,
+    #[comptime] epilogue: ContractEpilogue,
+    #[comptime] drain: cubek_microkernel::matmul::cube::CubeStagedDrain,
+) {
+    #[comptime]
+    match epilogue {
+        ContractEpilogue::BiasAdd { dim } => {
+            let epilogue = comptime!(BiasEpilogue::new(dim));
+            epilogue
+                .runtime()
+                .apply_cube_bias::<EO>(bias, out, cube, drain);
         }
+        ContractEpilogue::None => {}
     }
 }
 
@@ -435,11 +376,11 @@ fn run_cube_region_contract<E: Numeric, EA: Numeric, VO: Size, S: ServedDestinat
     );
     match node.contract {
         CubeRegionContractKind::Staged(walk) => {
-            run_cube_staged::<EA, RegionMapServedDestination<E>>(
+            run_cube_staged_step::<EA, RegionMapServedDestination<E>>(
                 operands,
                 &region_dest,
                 partitioning,
-                *walk,
+                comptime!(ContractMicrokernel::CubeStaged(walk)),
                 storage,
             );
         }
@@ -495,42 +436,96 @@ fn run_cube_window_contract<S: ServedDestination>(
         node.axes.clone(),
     );
     let output = served.tile();
+    let stage_input = node.stage_input;
+    let padded_width_count = node.padded_width_count;
+    let microkernel = node.microkernel;
     for cube in partitioning {
-        if node.stage_input {
-            let input_cube = input.at(&cube);
-            let blocks = cube.walk();
-            let mut stages = Stages::smem_single_at(
-                &blocks,
-                &input_cube,
-                StageStorage::STRIDED,
-                node.padded_width_count,
-                Pipelining::SINGLE,
-                None,
+        run_cube_window_cube(
+            &cube,
+            &weights,
+            &input,
+            &output,
+            stage_input,
+            padded_width_count,
+            microkernel,
+        );
+    }
+}
+
+#[cube]
+fn run_cube_window_cube(
+    cube: &Region,
+    weights: &Tile,
+    input: &Tile,
+    output: &Tile,
+    #[comptime] stage_input: bool,
+    #[comptime] padded_width_count: Option<usize>,
+    #[comptime] microkernel: cubek_microkernel::matmul::plane::PlaneWindowMatmulMicrokernel,
+) {
+    if stage_input {
+        run_cube_window_staged(
+            cube,
+            weights,
+            input,
+            output,
+            padded_width_count,
+            microkernel,
+        );
+    } else {
+        run_cube_window_direct(cube, weights, input, output, microkernel);
+    }
+}
+
+#[cube]
+fn run_cube_window_staged(
+    cube: &Region,
+    weights: &Tile,
+    input: &Tile,
+    output: &Tile,
+    #[comptime] padded_width_count: Option<usize>,
+    #[comptime] microkernel: cubek_microkernel::matmul::plane::PlaneWindowMatmulMicrokernel,
+) {
+    let input_cube = input.at(cube);
+    let blocks = cube.walk();
+    let mut stages = Stages::smem_single_at(
+        &blocks,
+        &input_cube,
+        StageStorage::STRIDED,
+        padded_width_count,
+        Pipelining::SINGLE,
+        None,
+    );
+    stages.walk(blocks, |slot, block| {
+        let output_block = output.at(block);
+        let weights_block = weights.at(block);
+        slot.consume(|input_block| {
+            run_cube_window_block(
+                block,
+                &weights_block,
+                input_block,
+                &output_block,
+                microkernel,
             );
-            stages.walk(blocks, |slot, block| {
-                let output_block = output.at(block);
-                let weights_block = weights.at(block);
-                slot.consume(|input_block| {
-                    run_cube_window_block(
-                        block,
-                        &weights_block,
-                        input_block,
-                        &output_block,
-                        node.microkernel,
-                    );
-                });
-            });
-        } else {
-            for block in cube.walk() {
-                run_cube_window_block(
-                    &block,
-                    &weights.at(&block),
-                    &input.at(&block),
-                    &output.at(&block),
-                    node.microkernel,
-                );
-            }
-        }
+        });
+    });
+}
+
+#[cube]
+fn run_cube_window_direct(
+    cube: &Region,
+    weights: &Tile,
+    input: &Tile,
+    output: &Tile,
+    #[comptime] microkernel: cubek_microkernel::matmul::plane::PlaneWindowMatmulMicrokernel,
+) {
+    for block in cube.walk() {
+        run_cube_window_block(
+            &block,
+            &weights.at(&block),
+            &input.at(&block),
+            &output.at(&block),
+            microkernel,
+        );
     }
 }
 
@@ -539,9 +534,11 @@ fn run_cube_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
     partitioning: &Partitioning,
+    #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: CubeRowReduceMicrokernel,
-    #[comptime] stage: CubeStage,
+    #[comptime] store: RowStore,
 ) {
+    let stage = comptime!(store.cube_stage(&blueprint.partitioning().box_of(ComputeScope::Cube)));
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
     let aux = operands.optional_input1_tile(partitioning);
@@ -566,10 +563,14 @@ fn run_cube_groups_row_reduce<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
     partitioning: &Partitioning,
+    #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: CubeGroupsRowReduceMicrokernel,
-    #[comptime] group_count: usize,
-    #[comptime] stage: CubeStage,
+    #[comptime] store: RowStore,
 ) {
+    let (group_count, stage) = comptime!({
+        let cube_box = blueprint.partitioning().box_of(ComputeScope::Cube);
+        (cube_box.extent(R), store.cube_stage(&cube_box))
+    });
     let define!(EF) = operands.input0_element();
     let x = operands.input0_tile(partitioning);
     let aux = operands.optional_input1_tile(partitioning);
@@ -595,10 +596,12 @@ fn run_cube_map<S: ServedDestination>(
     operands: &KernelOperands,
     served: &S,
     partitioning: &Partitioning,
+    #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: CubeMapMicrokernel,
-    #[comptime] stage: CubeStage,
+    #[comptime] store: RowStore,
     #[comptime] fallback_elem: ElemType,
 ) {
+    let stage = comptime!(store.cube_stage(&blueprint.partitioning().box_of(ComputeScope::Cube)));
     let define!(EF) = operands.input0_element_or(fallback_elem);
     let in0 = operands.optional_input0_tile(partitioning);
     let in1 = operands.optional_input1_tile(partitioning);
@@ -638,37 +641,51 @@ fn run_cube_tile_cast<S: ServedDestination>(
 }
 
 #[cube]
+fn run_cube_domain_transform(
+    operands: &KernelOperands,
+    raw_outputs: &mut ComptimeOption<RawOutputs>,
+    partitioning: &Partitioning,
+    #[comptime] blueprint: CompositionBlueprint,
+    #[comptime] domain: DomainTransformMicrokernel,
+) {
+    #[allow(clippy::single_match)]
+    match domain {
+        DomainTransformMicrokernel::CubeFft(microkernel) => {
+            run_cube_fft(operands, raw_outputs, partitioning, blueprint, microkernel);
+        }
+        DomainTransformMicrokernel::UnitFft(_) => {}
+    }
+}
+
+#[cube]
 fn run_cube_fft(
     operands: &KernelOperands,
     raw_outputs: &mut ComptimeOption<RawOutputs>,
     partitioning: &Partitioning,
+    #[comptime] blueprint: CompositionBlueprint,
     #[comptime] microkernel: CubeFftMicrokernel,
-    #[comptime] work_dim: Dimension,
-    #[comptime] items_per_cube: usize,
 ) {
+    let (work_dim, items_per_cube) = comptime!({
+        let p = blueprint.partitioning();
+        let d = p.space().dimension_at(0);
+        (d, p.box_of(ComputeScope::Cube).extent(d))
+    });
     let raw = raw_outputs.as_mut().unwrap();
-    let out0_raw = raw.raw0.as_mut().unwrap();
-    let define!(F) = out0_raw.element();
-    let rank = out0_raw.rank();
-    let mut out0 = out0_raw.as_owned::<F>();
+    let raw0 = raw.raw0_ref();
+    let define!(F) = raw0.element();
+    let rank = raw0.rank();
+    let mut out0 = raw.raw0_owned::<F>();
 
-    let in0: ComptimeOption<&Tensor<F>> = if microkernel.has_separate_input0() {
-        ComptimeOption::new_Some(operands.raw_input0().as_tensor::<F>())
-    } else {
-        ComptimeOption::new_None()
-    };
-    let in1: ComptimeOption<&Tensor<F>> = if microkernel.has_separate_input1() {
-        ComptimeOption::new_Some(operands.raw_input1().as_tensor::<F>())
-    } else {
-        ComptimeOption::new_None()
-    };
+    let in0 = operands.optional_raw_tensor::<F>(0usize, microkernel.has_separate_input0());
+    let in1 = operands.optional_raw_tensor::<F>(1usize, microkernel.has_separate_input1());
     let total_work = operands.u32_scalar(0usize);
     let runtime_param = operands.u32_scalar(1usize);
     let scale = operands.f32_scalar_at(0usize);
 
+    let runtime = microkernel.runtime();
     if microkernel.has_output1() {
-        let mut out1 = raw.raw1.as_mut().unwrap().as_owned::<F>();
-        microkernel.runtime().fft::<F>(
+        let mut out1 = raw.raw1_owned::<F>();
+        runtime.fft::<F>(
             partitioning,
             &in0,
             &in1,
@@ -682,7 +699,7 @@ fn run_cube_fft(
             rank,
         );
     } else {
-        microkernel.runtime().fft::<F>(
+        runtime.fft::<F>(
             partitioning,
             &in0,
             &in1,
@@ -738,11 +755,7 @@ fn run_cube_radix_top_k<
 
     for cube in partitioning {
         let mut o_cube = o.at(&cube);
-        let k = if comptime!(runtime_k.is_some()) {
-            runtime_k.unwrap()
-        } else {
-            o_cube.flat::<Out, Const<1>>().shape() as u32
-        };
+        let k = resolve_top_k::<Out>(&o_cube, runtime_k);
         microkernel.runtime().top_k::<In, Out, Idx>(
             &x.at(&cube),
             &mut o_cube,

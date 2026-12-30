@@ -1,9 +1,10 @@
-//! Shared device helpers for serving reduction inputs and hypercube split coordinates across
-//! scope composition kernels.
+//! Shared device helpers for serving reduction inputs, top-`k` counts, bias epilogues, and
+//! hypercube split coordinates across scope composition kernels.
 
 use cubecl::tile::launch::TileOperand;
-use cubecl::tile::{Partitioning, Region, Tile};
+use cubecl::tile::{Dimension, Partitioning, Region, Tile};
 use cubecl::{self as cubecl, cube, prelude::*};
+use cubek_microkernel::matmul::{BiasEpilogue, ContractEpilogue};
 use cubek_microkernel::reduce::{BATCH, REDUCED, ReduceWorkItem};
 
 use crate::launch::operands::KernelOperands;
@@ -20,6 +21,37 @@ pub fn serve_reduce_input<In: Numeric, I: TileOperand>(
         I::tile::<In>(unbound_in.as_ref().unwrap(), partitioning)
     } else {
         operands.input0_tile(partitioning)
+    }
+}
+
+/// Resolves the runtime top-`k` count from an optional scalar or the output tile's flat length.
+#[cube]
+pub fn resolve_top_k<Out: Numeric>(o_cube: &Tile, runtime_k: ComptimeOption<u32>) -> u32 {
+    if comptime!(runtime_k.is_some()) {
+        runtime_k.unwrap()
+    } else {
+        o_cube.flat::<Out, Const<1>>().shape() as u32
+    }
+}
+
+/// Serves an optional contraction bias [`Tile`] when `epilogue` requests `BiasAdd`.
+#[cube]
+pub fn serve_bias_tile<EO: Float>(
+    operands: &KernelOperands,
+    partitioning: &Partitioning,
+    #[comptime] epilogue: ContractEpilogue,
+    #[comptime] bias_dims: Vec<Dimension>,
+) -> ComptimeOption<Tile> {
+    match epilogue {
+        ContractEpilogue::BiasAdd { dim } => {
+            let epilogue = comptime!(BiasEpilogue::new(dim));
+            ComptimeOption::new_Some(epilogue.runtime().bias_tile::<EO>(
+                operands.input2_tensor(),
+                partitioning,
+                bias_dims,
+            ))
+        }
+        ContractEpilogue::None => ComptimeOption::new_None(),
     }
 }
 

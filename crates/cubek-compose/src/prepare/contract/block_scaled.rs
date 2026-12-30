@@ -97,12 +97,12 @@ impl BlockScaledStep {
             (N, grid.along_n.get() * n),
             (K, grid.depth.get() * k),
         ];
-        match extents
+        if !extents
             .into_iter()
             .all(|(dimension, extent)| extent % step.region.along(dimension) == 0)
         {
-            true => Ok(()),
-            false => Err(MATMUL_BLOCK_SCALED_STEP_UNWHOLE),
+            return Err(MATMUL_BLOCK_SCALED_STEP_UNWHOLE);
         }
+        Ok(())
     }
 }

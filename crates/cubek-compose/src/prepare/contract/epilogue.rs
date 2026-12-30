@@ -20,7 +20,7 @@ use cubek_std::routine::Grid;
 use crate::planning::{Nvfp4OutputLayoutKind, RegionEpilogue, StagePlan};
 use crate::prepare::extract::StageExtractor;
 use crate::prepare::row_store::RowStorePreparer;
-use crate::problem::{ElementaryProblem, MapOp};
+use crate::problem::MapOp;
 
 /// Declined when a region-epilogue graph does not match `Contract -> Map* [+ MaxAbs | QuantizeTo]`.
 pub const REGION_EPILOGUE_UNSUPPORTED: Decline = Decline::Unserved {
@@ -285,37 +285,13 @@ impl<'a> RegionEpilogueExtractor<'a> {
         let mut amax_out: Option<(TensorId, TensorId)> = None;
 
         for node in trailing {
-            match &node.problem {
-                ElementaryProblem::Map(MapOp::QuantizeTo { target_scheme }) => {
-                    let ([src], [dst]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
-                        return Err(REGION_EPILOGUE_UNSUPPORTED);
-                    };
-                    if quantize_out.is_some() {
-                        return Err(REGION_EPILOGUE_UNSUPPORTED);
-                    }
-                    quantize_out = Some((*dst, *target_scheme, *src));
-                }
-                ElementaryProblem::Map(op) => {
-                    let [dst] = node.outputs.as_slice() else {
-                        return Err(REGION_EPILOGUE_UNSUPPORTED);
-                    };
-                    compiler.compile_map(*op, &node.inputs, *dst)?;
-                    map_out_id = Some(*dst);
-                }
-                ElementaryProblem::Reduce {
-                    algebra: Algebra::MaxAbs,
-                    ..
-                } => {
-                    let ([src], [dst]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
-                        return Err(REGION_EPILOGUE_UNSUPPORTED);
-                    };
-                    if amax_out.is_some() {
-                        return Err(REGION_EPILOGUE_UNSUPPORTED);
-                    }
-                    amax_out = Some((*dst, *src));
-                }
-                _ => return Err(REGION_EPILOGUE_UNSUPPORTED),
-            }
+            record_trailing_node(
+                node,
+                &mut compiler,
+                &mut map_out_id,
+                &mut quantize_out,
+                &mut amax_out,
+            )?;
         }
 
         let final_float_id = map_out_id.unwrap_or(prod_id);
@@ -333,52 +309,47 @@ impl<'a> RegionEpilogueExtractor<'a> {
 
         let outputs = self.stage.problem.outputs();
         let extractor = StageExtractor::new(self.stage);
-        let (primary_out_id, output) = match quantize_out {
-            Some((q_id, scheme, q_src)) => {
-                if q_src != final_float_id {
-                    return Err(REGION_EPILOGUE_UNSUPPORTED);
-                }
-                let with_amax = check_epilogue_outputs(outputs, q_id, final_float_id, amax_out)?;
-                let layout = extractor
-                    .binding(q_id)
-                    .map_or(Nvfp4OutputLayoutKind::Rows, nvfp4_layout_from_binding);
-                (
-                    q_id,
-                    RegionEpilogueOutput::Nvfp4 {
-                        scheme,
-                        layout,
-                        with_amax,
-                    },
-                )
+        if let Some((q_id, scheme, q_src)) = quantize_out {
+            if q_src != final_float_id {
+                return Err(REGION_EPILOGUE_UNSUPPORTED);
             }
-            None => {
-                let with_amax =
-                    check_epilogue_outputs(outputs, final_float_id, final_float_id, amax_out)?;
-                let (alignment, start_bytes) = float_placement(extractor.binding(final_float_id));
-                (
-                    final_float_id,
-                    RegionEpilogueOutput::Float {
-                        alignment,
-                        start_bytes,
-                        with_amax,
-                    },
-                )
-            }
-        };
+            let with_amax = check_epilogue_outputs(outputs, q_id, final_float_id, amax_out)?;
+            let layout = extractor
+                .binding(q_id)
+                .map_or(Nvfp4OutputLayoutKind::Rows, nvfp4_layout_from_binding);
+            return Ok(RegionEpilogueSpec {
+                program,
+                primary_out_id: q_id,
+                output: RegionEpilogueOutput::Nvfp4 {
+                    scheme,
+                    layout,
+                    with_amax,
+                },
+            });
+        }
+        let with_amax = check_epilogue_outputs(outputs, final_float_id, final_float_id, amax_out)?;
+        let (alignment, start_bytes) = float_placement(extractor.binding(final_float_id));
         Ok(RegionEpilogueSpec {
             program,
-            primary_out_id,
-            output,
+            primary_out_id: final_float_id,
+            output: RegionEpilogueOutput::Float {
+                alignment,
+                start_bytes,
+                with_amax,
+            },
         })
     }
 
     /// Restates a single-role staged contraction `staging` estimate across `shape.roles` and
-    /// replaces its write stream with the fused epilogue output bytes.
+    /// replaces its write stream with the fused epilogue output bytes when `spec` is present.
     pub fn adjust_staged_estimate(
-        spec: &RegionEpilogueSpec,
+        spec: Option<&RegionEpilogueSpec>,
         staging: &mut CubeStaging,
         shape: RegionEstimateShape,
     ) {
+        let Some(spec) = spec else {
+            return;
+        };
         if spec
             .output_run_bytes(shape.box_col_count, shape.out_elem)
             .is_none()
@@ -389,16 +360,19 @@ impl<'a> RegionEpilogueExtractor<'a> {
         if let [_, rhs] = staging.reads.as_mut_slice() {
             *rhs = scale_stream(*rhs, shape.roles as u64);
         }
-        Self::adjust_shuffle_write_estimate(spec, staging, shape);
+        Self::adjust_shuffle_write_estimate(Some(spec), staging, shape);
     }
 
     /// Adjusts a cube-shuffle region `staging` estimate's write stream for the fused epilogue
-    /// output bytes (after multi-role read/operation scaling).
+    /// output bytes (after multi-role read/operation scaling) when `spec` is present.
     pub fn adjust_shuffle_write_estimate(
-        spec: &RegionEpilogueSpec,
+        spec: Option<&RegionEpilogueSpec>,
         staging: &mut CubeStaging,
         shape: RegionEstimateShape,
     ) {
+        let Some(spec) = spec else {
+            return;
+        };
         let Some(run_bytes) = spec.output_run_bytes(shape.box_col_count, shape.out_elem) else {
             return;
         };
@@ -415,6 +389,42 @@ impl<'a> RegionEpilogueExtractor<'a> {
             operand_bytes: out_operand_bytes,
         }];
     }
+}
+
+fn record_trailing_node(
+    node: &crate::planning::ProblemNode,
+    compiler: &mut EpilogueCompiler,
+    map_out_id: &mut Option<TensorId>,
+    quantize_out: &mut Option<(TensorId, QuantScheme, TensorId)>,
+    amax_out: &mut Option<(TensorId, TensorId)>,
+) -> Result<(), Decline> {
+    if let Some(op) = node.problem.as_map() {
+        if let Some(target_scheme) = op.quantize_target() {
+            let (src, dst) = node.unary_io().ok_or(REGION_EPILOGUE_UNSUPPORTED)?;
+            if quantize_out.is_some() {
+                return Err(REGION_EPILOGUE_UNSUPPORTED);
+            }
+            *quantize_out = Some((dst, target_scheme, src));
+            return Ok(());
+        }
+        let dst = node.sole_output().ok_or(REGION_EPILOGUE_UNSUPPORTED)?;
+        compiler.compile_map(op, &node.inputs, dst)?;
+        *map_out_id = Some(dst);
+        return Ok(());
+    }
+    if node
+        .problem
+        .as_reduce()
+        .is_some_and(|reduce| reduce.algebra == Algebra::MaxAbs)
+    {
+        let (src, dst) = node.unary_io().ok_or(REGION_EPILOGUE_UNSUPPORTED)?;
+        if amax_out.is_some() {
+            return Err(REGION_EPILOGUE_UNSUPPORTED);
+        }
+        *amax_out = Some((dst, src));
+        return Ok(());
+    }
+    Err(REGION_EPILOGUE_UNSUPPORTED)
 }
 
 struct EpilogueCompiler {
@@ -581,6 +591,13 @@ fn check_amax_support(hw: &Hardware) -> Result<(), Decline> {
     Ok(())
 }
 
+fn has_float_conversion(hw: &Hardware, kind: FloatKind) -> bool {
+    hw.properties
+        .features
+        .type_usage(ElemType::Float(kind))
+        .contains(TypeUsage::Conversion)
+}
+
 fn check_nvfp4_support(
     hw: &Hardware,
     rows: usize,
@@ -597,43 +614,32 @@ fn check_nvfp4_support(
         return Err(REGION_NVFP4_OUT_ELEMENT_UNSERVED);
     }
     check_plane_ops(hw)?;
-    let has_e2m1 = hw
-        .properties
-        .features
-        .type_usage(ElemType::Float(FloatKind::E2M1x2))
-        .contains(TypeUsage::Conversion);
-    if !has_e2m1 {
+    if !has_float_conversion(hw, FloatKind::E2M1x2) {
         return Err(REGION_NVFP4_NEEDS_E2M1_CONVERSION);
     }
-    let has_e4m3 = hw
-        .properties
-        .features
-        .type_usage(ElemType::Float(FloatKind::E4M3))
-        .contains(TypeUsage::Conversion);
-    if !has_e4m3 {
+    if !has_float_conversion(hw, FloatKind::E4M3) {
         return Err(REGION_NVFP4_NEEDS_E4M3_CONVERSION);
     }
     let group = packing.group_value_count();
     if n_half == 0 || !n_half.is_multiple_of(group) {
         return Err(REGION_NVFP4_LAYOUT_UNSERVED);
     }
-    match layout {
-        Nvfp4OutputLayoutKind::Rows => Ok(()),
-        Nvfp4OutputLayoutKind::TileOrder {
-            tile_k_count,
-            tile_row_count,
-        } => {
-            let valid = tile_k_count > 0
-                && tile_k_count.is_multiple_of(group)
-                && tile_row_count > 0
-                && n_half.is_multiple_of(tile_k_count)
-                && rows.is_multiple_of(tile_row_count);
-            match valid {
-                true => Ok(()),
-                false => Err(REGION_NVFP4_LAYOUT_UNSERVED),
-            }
-        }
+    let Nvfp4OutputLayoutKind::TileOrder {
+        tile_k_count,
+        tile_row_count,
+    } = layout
+    else {
+        return Ok(());
+    };
+    let valid = tile_k_count > 0
+        && tile_k_count.is_multiple_of(group)
+        && tile_row_count > 0
+        && n_half.is_multiple_of(tile_k_count)
+        && rows.is_multiple_of(tile_row_count);
+    if !valid {
+        return Err(REGION_NVFP4_LAYOUT_UNSERVED);
     }
+    Ok(())
 }
 
 fn scale_stream(stream: GlobalStream, factor: u64) -> GlobalStream {

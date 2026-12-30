@@ -1,4 +1,3 @@
-use cubecl::tile::Dimension;
 use cubecl::tile::launch::{Decline, VectorRequirement, Vectorization};
 use cubek_microkernel::matmul::cube::CubeStagedRegistersMatmulMicrokernel;
 use cubek_microkernel::matmul::{MatmulLines, MatmulMicrokernel, MatmulOperand, MatmulOperands};
@@ -57,17 +56,20 @@ impl<'a> LineWidthResolver<'a> {
         let mut vectorization = Vectorization::new();
         self.microkernel
             .vectorize(&self.partitioning.cube_space(), &mut vectorization);
+        let packings = self.problem.packings();
         for operand in MatmulOperand::ALL {
             self.require_edges(operand, &mut vectorization);
-            match self.problem.input_packing(operand) {
+            match packings.get(operand) {
                 Some(packing) => self.require_words(operand, &packing, &mut vectorization),
                 None => self.require_values(operand, &mut vectorization),
             }
         }
         let widths = MatmulOperands::all(()).map(|operand, ()| {
-            vectorization.width(operand, |operand| match self.values_per_word(operand) {
-                Some(values) => hw.vector_ceiling(PACKED_WORD) * values,
-                None => hw.vector_ceiling(self.problem.elements.get(operand)),
+            vectorization.width(operand, |operand| {
+                self.values_per_word(operand).map_or_else(
+                    || hw.vector_ceiling(self.problem.elements.get(operand)),
+                    |values| hw.vector_ceiling(PACKED_WORD) * values,
+                )
             })
         });
         let splits_a_word = |operand: MatmulOperand| {
@@ -89,7 +91,9 @@ impl LineWidthResolver<'_> {
     fn values_per_word(&self, operand: MatmulOperand) -> Option<usize> {
         let packed = self
             .problem
-            .input_packing(operand)
+            .inputs
+            .get(operand)
+            .packing()
             .map(|packing| packing.scheme.num_quants());
         let float = (self.microkernel.statement().lines.get(operand) != MatmulLines::AsStored)
             .then(|| PACKED_WORD.size() / self.problem.elements.get(operand).size());
@@ -113,19 +117,17 @@ impl LineWidthResolver<'_> {
         let innermost = self.microkernel.statement().orders.innermost(operand);
         let along = [innermost, self.microkernel.lined_along(operand)];
         for dimension in along.map(|dim| dimensions.of(dim)) {
-            let whole = self.run_along_k(operand) && dimension == dimensions.k;
-            if whole || self.partitioning.overhangs(dimension) {
-                vectorization.require(self.masked(operand, dimension));
+            if self.run_along_k(operand) && dimension == dimensions.k {
+                vectorization.require(VectorRequirement::masked(
+                    operand,
+                    self.partitioning.space(),
+                    dimension,
+                ));
+                continue;
             }
+            self.partitioning
+                .require_masked_if_overhanging(vectorization, operand, dimension);
         }
-    }
-
-    fn masked(
-        &self,
-        operand: MatmulOperand,
-        dimension: Dimension,
-    ) -> VectorRequirement<MatmulOperand> {
-        VectorRequirement::masked(operand, self.partitioning.space(), dimension)
     }
 
     /// What packed `operand` asks of its lines: to start where its view does, and to be a read of
@@ -144,21 +146,23 @@ impl LineWidthResolver<'_> {
             let rows = self.problem.dimensions().m;
             index.indexed_dimensions(rows).get(operand) == Some(lined)
         });
-        if placed_along_a_line {
-            vectorization.require(VectorRequirement::Elementwise { operand });
-        }
-        let start_words = self.problem.start_bytes.get(operand) as usize / PACKED_WORD.size();
-        if start_words > 0 {
-            vectorization.require(VectorRequirement::Access {
+        let start_words = self.problem.start_words(operand);
+        let requirements = [
+            placed_along_a_line.then_some(VectorRequirement::Elementwise { operand }),
+            (start_words > 0).then(|| VectorRequirement::Access {
                 operand,
                 elements: start_words * packing.scheme.num_quants(),
-            });
-        }
-        if packing.operand.tile_order().is_some() {
-            vectorization.require(VectorRequirement::Access {
-                operand,
-                elements: packing.operand.read_values(),
-            });
+            }),
+            packing
+                .operand
+                .tile_order()
+                .map(|_| VectorRequirement::Access {
+                    operand,
+                    elements: packing.operand.read_values(),
+                }),
+        ];
+        for requirement in requirements.into_iter().flatten() {
+            vectorization.require(requirement);
         }
     }
 

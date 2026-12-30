@@ -54,7 +54,7 @@ pub fn store_fragment_plane_partials<EA: Float, EV: Float, N: Size>(
     let first = run.region(0);
     let slot_box = plane_slot_box::<EA>(slot_max, &first, queries * layout.planes_along_queries);
 
-    if comptime!(layout.row_groups() == 1) {
+    if layout.row_groups() == 1 {
         store_single_group_fragment_partials::<EA, EV, N>(
             planes, run, cube_slot, slot_out, slot_max, slot_sum, layout, queries, splits,
         );

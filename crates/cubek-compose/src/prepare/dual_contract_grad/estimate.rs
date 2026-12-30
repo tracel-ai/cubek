@@ -13,15 +13,6 @@ use cubek_std::microkernel::{CubeStaging, GlobalStream};
 
 use super::specs::DualContractGradSpecs;
 
-/// Element kind written by a column-gradient walk (`Stored` or `Summed` in `f32`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ColGradElement {
-    /// Writes directly in the problem's stored element.
-    Stored,
-    /// Accumulates atomically in `f32` for a follow-up copy-cast.
-    Summed,
-}
-
 /// One operand stream moved through global memory by each owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalkStream {
@@ -45,10 +36,10 @@ impl WalkStream {
 }
 
 /// Shared-memory staging profile for a plane- or cube-staged adjoint walk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalkSharing {
-    /// Walked operands staged once per step and read by `reader_count` planes. Membership Usage.
-    pub walked: Vec<DualContractGradOperand>,
+    /// Walked operands staged once per step and read by `reader_count` planes.
+    pub walked: [DualContractGradOperand; 2],
     /// Number of planes reading each staged step.
     pub reader_count: u64,
     /// Owned operands staged once and re-read on every step.
@@ -61,9 +52,9 @@ pub struct WalkSharing {
 
 impl WalkSharing {
     /// Staging profile for a row-owned (`RowGrad`) walk.
-    pub fn row_walk(reader_count: usize, window_bytes: usize) -> Self {
+    pub const fn row_walk(reader_count: usize, window_bytes: usize) -> Self {
         Self {
-            walked: vec![DualContractGradOperand::Rhs0, DualContractGradOperand::Rhs1],
+            walked: [DualContractGradOperand::Rhs0, DualContractGradOperand::Rhs1],
             reader_count: reader_count as u64,
             owned: [
                 DualContractGradOperand::Lhs,
@@ -75,9 +66,9 @@ impl WalkSharing {
     }
 
     /// Staging profile for a column-owned (`ColGrad` / `JointGrad`) walk.
-    pub fn col_walk(reader_count: usize, window_bytes: usize) -> Self {
+    pub const fn col_walk(reader_count: usize, window_bytes: usize) -> Self {
         Self {
-            walked: vec![
+            walked: [
                 DualContractGradOperand::Lhs,
                 DualContractGradOperand::OutGrad,
             ],
@@ -164,16 +155,12 @@ impl WalkCount {
         partitioning: &Partitioning,
         scope: ComputeScope,
         seq_q: usize,
-        written: ColGradElement,
+        grad_elem: ElemType,
     ) -> Self {
         use DualContractGradOperand as Op;
         let (owner, owner_count) = Self::owners(partitioning, scope);
         let elements = specs.elements();
         let once = |op| WalkStream::once(op, elements.get(op));
-        let grad_elem = match written {
-            ColGradElement::Stored => specs.element,
-            ColGradElement::Summed => DualContractGradSpecs::SUM,
-        };
         Self {
             operation_count: products(&owner, &[D, DV, DV, D]),
             owner,
@@ -216,9 +203,9 @@ impl WalkCount {
     }
 
     /// Attaches shared-memory staging and pipelining depth to this walk count.
-    pub fn staged(self, pipelining: &Pipelining, sharing: WalkSharing) -> Self {
+    pub fn staged(self, pipelining: Pipelining, sharing: WalkSharing) -> Self {
         Self {
-            pipelining: *pipelining,
+            pipelining,
             sharing: Some(sharing),
             ..self
         }
@@ -233,14 +220,14 @@ impl WalkCount {
     ) -> (Work, CubeStaging) {
         let cubes = cube_count.unwrap_or(self.owner_count).max(1);
         let share = |per_owner: u64| (per_owner * self.owner_count).div_ceil(cubes);
-        let walked = |dimension| self.steps.iter().find(|&&(w, _)| w == dimension);
         let stream = |stream: &WalkStream| {
             let size = stream.element.size();
             let innermost = stream.operand.innermost();
-            let run = match walked(innermost) {
-                Some(&(_, step)) => step,
-                None => self.owner.extent(innermost),
-            };
+            let run = self
+                .steps
+                .iter()
+                .find(|&&(w, _)| w == innermost)
+                .map_or_else(|| self.owner.extent(innermost), |&(_, step)| step);
             GlobalStream::new(
                 share(stream.mover_count * box_elements(&self.owner, stream.operand) * size as u64),
                 run * size,
@@ -248,24 +235,8 @@ impl WalkCount {
         };
         let reads: Vec<GlobalStream> = self.reads.iter().map(stream).collect();
         let stages = self.stages();
-        let (shared_reads, shared_writes, drain_atomics) = match &self.sharing {
-            Some(sharing) => {
-                let staged = |operands: &[DualContractGradOperand]| -> u64 {
-                    self.reads
-                        .iter()
-                        .zip(&reads)
-                        .filter(|(read, _)| operands.contains(&read.operand))
-                        .map(|(_, s)| s.bytes)
-                        .sum()
-                };
-                let (walked_bytes, owned_bytes) = (staged(&sharing.walked), staged(&sharing.owned));
-                let windows = share(stages * sharing.window_bytes);
-                (
-                    sharing.reader_count * walked_bytes + stages * owned_bytes + windows,
-                    walked_bytes + owned_bytes + windows,
-                    share(stages * sharing.drain_atomic_count),
-                )
-            }
+        let (shared_reads, shared_writes, drain_atomics) = match self.sharing {
+            Some(sharing) => sharing_traffic(&self.reads, &reads, sharing, stages, share),
             None => (0, 0, 0),
         };
         let touched = |streams: &[WalkStream]| -> usize {
@@ -302,6 +273,31 @@ impl WalkCount {
             .map(|&(dimension, step)| self.owner.extent(dimension).div_ceil(step.max(1)) as u64)
             .product()
     }
+}
+
+fn sharing_traffic(
+    read_specs: &[WalkStream],
+    reads: &[GlobalStream],
+    sharing: WalkSharing,
+    stages: u64,
+    share: impl Fn(u64) -> u64,
+) -> (u64, u64, u64) {
+    let staged = |operands: &[DualContractGradOperand]| -> u64 {
+        read_specs
+            .iter()
+            .zip(reads)
+            .filter(|(read, _)| operands.contains(&read.operand))
+            .map(|(_, s)| s.bytes)
+            .sum()
+    };
+    let walked_bytes = staged(&sharing.walked);
+    let owned_bytes = staged(&sharing.owned);
+    let windows = share(stages * sharing.window_bytes);
+    (
+        sharing.reader_count * walked_bytes + stages * owned_bytes + windows,
+        walked_bytes + owned_bytes + windows,
+        share(stages * sharing.drain_atomic_count),
+    )
 }
 
 fn box_elements(owner: &Space, operand: DualContractGradOperand) -> u64 {
